@@ -130,6 +130,18 @@ class AreaTests(Bundles):
         self.assertEqual(prefs_sync.load()['groupProjects'], {})
         self.assertFalse(projects.bundle(pid).exists())
 
+    def test_remove_unlinks_before_it_archives(self):
+        # A failed archive (or a crash before it) must leave an unlinked bundle, never a link to an archived pid.
+        pid = areas.context('work')
+        projects.set_instructions(pid, 'Kept.', 0)
+        run = mock.Mock(return_value=subprocess.CompletedProcess([], 1, '', 'no server running on /tmp/x'))
+        with mock.patch.object(projects, 'archive', side_effect=OSError('busy')):
+            handler = Handler(areas_api.REMOVE, {'group': 'work', 'members': []})
+            areas_api.post(handler, run)
+        self.assertEqual((handler.status, handler.body), (200, {'ok': True, 'failed': []}))
+        self.assertEqual(prefs_sync.load()['groupProjects'], {})
+        self.assertEqual(projects.instructions(pid), 'Kept.\n')
+
     @unittest.skipUnless(shutil.which(paths.TMUX), 'tmux is not installed')
     def test_remove_clears_listed_and_unlisted_members_and_archives_context(self):
         folder = self.enterContext(tempfile.TemporaryDirectory(dir='/tmp', prefix='area-tmux-'))

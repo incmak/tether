@@ -368,6 +368,8 @@ def _group_parts(group, home, *, area=False):
     else:
         intro = (f'This tab is in the stack "{name}" of this tmux session. '
                  + ('The user wrote this guidance for agents in the stack. Follow it.\n' if text or pinned else '\n'))
+    # Short on purpose: this line is reserved at every budget (BUDGET_MIN too), so a longer scope sentence would push out
+    # the session's own instructions. The session Notes part already says where facts for the whole session go.
     rule = f'Save {level.lower()} notes in {folder}/notes/\n'
     heading = f'\n## {level}: {name}\n{intro}{level} folder: {folder}\n{rule}'
     main = []

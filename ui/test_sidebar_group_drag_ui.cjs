@@ -126,6 +126,11 @@ async function main() {
     assert.equal(merges.length, 0, 'The confirmation preserves existing merge safety')
     await page.keyboard.press('Escape')
 
+    // Sketch shows under Lab only through legacy groupOf; a drop on Lab confirms it, and the notice says so.
+    await desktop.row(2).dragTo(desktop.heading('lab'))
+    assert.deepEqual(assignments.at(-1), { session: '$2', name: 'Sketch', group: 'lab' })
+    await page.getByRole('status').filter({ hasText: 'Sketch confirmed in group Lab' }).waitFor()
+
     await desktop.row(1).dragTo(desktop.heading(''))
     await desktop.inGroup('', 1).waitFor()
     assert.deepEqual(assignments.at(-1), { session: '$1', name: 'Roadmap', group: '' })
@@ -151,7 +156,7 @@ async function main() {
       assert.deepEqual(assignments.at(-1), { session: '$1', name: 'Roadmap', group: 'lab' })
       await phone.sidebar.getByRole('status').filter({ hasText: 'Roadmap moved to group Lab' }).waitFor()
       await phone.heading('lab').and(page.locator('.drop-over')).waitFor({ state: 'detached' })
-      assert.equal(assignments.length, 3)
+      assert.equal(assignments.length, 4)
       console.log('Phone: 24 px target, touch hold, drop highlight, assignment and live status pass')
     } finally { await cdp.detach() }
     assert.deepEqual(errors, [])

@@ -115,15 +115,13 @@ def remove(group_id, members, run=subprocess.run):
 
         stored['prefs']['groups'] = [item for item in groups if not isinstance(item, dict) or item.get('id') != group_id]
         pid = stored['groupProjects'].pop(group_id, '')
-        archived = bool(pid and projects.bundle(pid).exists())
-        if archived:
-            projects.archive(pid)
-        try:
-            prefs_sync._write(stored)
-        except OSError:
-            if archived:
-                projects.unarchive(pid)
-            raise
+        # Unlink first, then archive: a crash between the two leaves an unlinked bundle, never a link to an archived pid.
+        prefs_sync._write(stored)
+        if pid and projects.bundle(pid).exists():
+            try:
+                projects.archive(pid)
+            except OSError:
+                pass  # the group is gone; its bundle stays in place, unlinked, and keeps its files
         return {'ok': True, 'failed': []}
 
 

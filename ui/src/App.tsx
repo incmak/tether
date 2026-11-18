@@ -933,10 +933,11 @@ function App() {
     const name = prefs.groups.find(item => item.id === group)?.name
     if (group && !name) return
     try {
+      const confirming = !!group && !session.area && groupOfSession(session, prefs) === group
       await assignSessionGroup(api, session, group)
       await refresh()
       loadMarks()
-      setNotice(group ? `${session.name} moved to group ${name}` : `${session.name} moved to No group`)
+      setNotice(confirming ? `${session.name} confirmed in group ${name}` : group ? `${session.name} moved to group ${name}` : `${session.name} moved to No group`)
     } catch (failure) { setNotice(errorText(failure)) }
   }
   const ordered = sortByPrefs(sessions, prefs.order).map(item => item.id)

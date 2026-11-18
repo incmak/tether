@@ -1,7 +1,7 @@
-import { useRef, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import { ArrowDown, ArrowUp, BookMarked, Pencil, Trash2, X } from 'lucide-react'
 import { errorText } from './api'
-import { confirmedGroupOf } from './areas'
+import { confirmedGroupOf, groupOfSession } from './areas'
 import type { Anchor } from './hooks'
 import type { SaveGroups, SessionGroup } from './Organize'
 import type { Prefs, RemoveGroup } from './prefs'
@@ -21,10 +21,23 @@ export function GroupActions({ group, prefs, sessions, saveGroups, removeGroup, 
   const dialog = useActionsDialog(at, () => { if (!pending) onClose() })
   const index = prefs.groups.findIndex(item => item.id === group.id)
   const members = sessions.filter(session => confirmedGroupOf(session, prefs) === group.id)
+  // The count the user sees under the heading, legacy members included: they also fall back to Ungrouped.
+  const shown = sessions.filter(session => groupOfSession(session, prefs) === group.id).length
+  const upButton = useRef<HTMLButtonElement>(null)
+  const downButton = useRef<HTMLButtonElement>(null)
+  const moved = useRef<-1 | 1 | 0>(0)
+  useEffect(() => {
+    // After a move the buttons are enabled again; focus the same direction, or the other one at an end of the list.
+    if (pending || !moved.current) return
+    const first = moved.current < 0 ? upButton.current : downButton.current
+    const other = moved.current < 0 ? downButton.current : upButton.current
+    moved.current = 0
+    ;(first && !first.disabled ? first : other)?.focus()
+  }, [pending, index])
 
-  async function run(action: () => Promise<void>) {
+  async function run(action: () => Promise<void>, close = true) {
     setPending(true); setError('')
-    try { await action(); onClose() }
+    try { await action(); if (close) onClose() }
     catch (failure) { setError(errorText(failure)) }
     finally { setPending(false) }
   }
@@ -54,7 +67,9 @@ export function GroupActions({ group, prefs, sessions, saveGroups, removeGroup, 
         groups.splice(to, 0, moved)
         return { groups }
       })
-    })
+      // Keep the menu open so a keyboard user can move the group again; the effect below puts focus back.
+      moved.current = step
+    }, false)
   }
 
   function remove() {
@@ -85,13 +100,13 @@ export function GroupActions({ group, prefs, sessions, saveGroups, removeGroup, 
       <input id="group-rename-input" autoFocus value={name} disabled={pending} autoComplete="off" onChange={event => { setName(event.target.value); setError('') }} />
       <div className="sheet-buttons"><button type="button" className="secondary" disabled={pending} onClick={cancel}>Cancel</button><button className="primary" disabled={pending}>{pending ? 'Renaming…' : 'Rename'}</button></div>
     </form> : mode === 'remove' ? <div className="confirm-box" role="alertdialog" aria-labelledby="group-remove-title">
-      <p id="group-remove-title"><strong>Remove the group {group.name}?</strong> {members.length === 1 ? 'Its 1 session goes' : `Its ${members.length} sessions go`} to No group. They stop getting its context. The context goes to the archive folder.</p>
+      <p id="group-remove-title"><strong>Remove the group {group.name}?</strong> {shown === 1 ? 'Its 1 session goes' : `Its ${shown} sessions go`} to No group. They stop getting its context. The context goes to the archive folder.</p>
       <div className="sheet-buttons"><button type="button" className="secondary" autoFocus disabled={pending} onClick={cancel}>Cancel</button><button type="button" className="danger" disabled={pending} onClick={remove}>{pending ? 'Removing…' : 'Remove group'}</button></div>
     </div> : <div className="action-list">
       <button type="button" disabled={pending} onClick={event => onContext(event.currentTarget)}><BookMarked size={18} />Group context…</button>
       <button type="button" ref={renameTrigger} disabled={pending} onClick={() => { setName(group.name); setMode('rename') }}><Pencil size={18} />Rename group</button>
-      <button type="button" disabled={pending || index <= 0} onClick={() => move(-1)}><ArrowUp size={18} />Move up</button>
-      <button type="button" disabled={pending || index < 0 || index === prefs.groups.length - 1} onClick={() => move(1)}><ArrowDown size={18} />Move down</button>
+      <button type="button" ref={upButton} disabled={pending || index <= 0} onClick={() => move(-1)}><ArrowUp size={18} />Move up</button>
+      <button type="button" ref={downButton} disabled={pending || index < 0 || index === prefs.groups.length - 1} onClick={() => move(1)}><ArrowDown size={18} />Move down</button>
       <button type="button" ref={removeTrigger} className="danger-item" disabled={pending} onClick={() => { setError(''); setMode('remove') }}><Trash2 size={18} />Remove group</button>
     </div>}
     {error && <p className="error" role="alert">{error}</p>}
