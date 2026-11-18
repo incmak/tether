@@ -1,3 +1,4 @@
+import hashlib
 import io
 import json
 import os
@@ -177,6 +178,69 @@ class ProjectTests(unittest.TestCase):
         self.assertEqual(projects.pins(PID, self.home), [])
         with self.assertRaises(projects.ProjectError):
             projects.unpin(PID, '../project.json', 4)
+
+    def test_context_tree_orders_guidance_and_notes(self):
+        area = {'pid': 'b1b2c3d4e5f6', 'name': 'Work'}
+        stack = {'pid': 'c1b2c3d4e5f6', 'name': 'Docs'}
+        projects.set_budget(PID, projects.BUDGET_MAX, 0)
+        projects.set_instructions(PID, 'Session rule.', 1)
+        projects.set_instructions(stack['pid'], 'Stack rule.', 0)
+        without = projects.render(PID, home=self.home, group=stack)
+        self.assertEqual(projects.render(PID, home=self.home, group=stack, area=area), without)
+        projects.set_instructions(area['pid'], 'Group rule.', 0)
+        for pid, name in ((area['pid'], 'group'), (PID, 'session'), (stack['pid'], 'stack')):
+            (self.home / f'{name}.txt').write_text(name)
+            projects.pin(pid, f'~/{name}.txt', 'link', projects.meta(pid)['revision'], self.home)
+            projects.write_note(pid, f'{name}.md', f'# A {name} note\nA {name} fact.')
+        text = projects.render(PID, home=self.home, group=stack, area=area)
+        expected = ['# Tether project', '## Notes', '## Group: Work', 'Every session in this group',
+                    'Group folder:', 'Group rule.', 'group.txt', 'Save facts for the whole group', 'Session rule.',
+                    'session.txt', '## Stack: Docs', 'Stack rule.', 'stack.txt', '## Tab icon', '### Group notes',
+                    '### Project notes', '### Stack notes', 'A group fact.', 'A session fact.', 'A stack fact.']
+        offsets = [text.index(part) for part in expected]
+        self.assertEqual(offsets, sorted(offsets))
+        self.assertEqual(text.count('When these parts conflict, the closest one wins: stack, then session, then group.'), 1)
+        projects.set_budget(PID, projects.BUDGET_MIN, projects.meta(PID)['revision'])
+        text = projects.render(PID, home=self.home, group=stack, area=area)
+        for rule in ('Group rule.', 'Session rule.', 'Stack rule.'):
+            self.assertIn(rule, text)
+
+    def test_groupless_render_matches_the_pre_area_fixtures(self):
+        projects.set_budget(PID, projects.BUDGET_MAX, 0)
+
+        def digest():
+            text = projects.render(PID, home=self.home)
+            for path, label in ((paths.TETHER, '<TETHER>'), (Path(projects.__file__).resolve().parent, '<SERVER>'),
+                                (sys.executable, '<PYTHON>')):
+                text = text.replace(str(path), label)
+            return hashlib.sha256(text.encode()).hexdigest()
+
+        # Pre-area output on f1623e1 with install paths replaced above.
+        self.assertEqual(digest(), 'bc629ba93837264673c62bb03ddb86ba6d5dcc60fb2c2f5807b9c27bbea22457')
+        (self.home / 'spec.md').write_text('spec')
+        projects.set_instructions(PID, 'Use pnpm.', 1)
+        projects.pin(PID, '~/spec.md', 'copy', 2, self.home)
+        projects.write_note(PID, 'setup.md', '# Setup\nRun make.')
+        projects.set_name(PID, 'Web')
+        self.assertEqual(digest(), '440dfce614a56552212a5773c5a4c9cdaef6db829fdff266e9e67ce3dfe244a3')
+
+    def test_oversized_guidance_cannot_evict_another_level(self):
+        area = {'pid': 'b1b2c3d4e5f6', 'name': 'Work'}
+        stack = {'pid': 'c1b2c3d4e5f6', 'name': 'Docs'}
+        for pid in (PID, area['pid'], stack['pid']):
+            projects.set_instructions(pid, 'Long instruction. ' * 1000, 0)
+        projects.set_name(PID, 'Web')
+        for budget in (projects.BUDGET, projects.BUDGET_MIN):
+            with self.subTest(budget=budget):
+                projects.set_budget(PID, budget, projects.meta(PID)['revision'])
+                text = projects.render(PID, home=self.home, group=stack, area=area)
+                self.assertLessEqual(len(text), budget)
+                for title, name, pid in (('# Tether project: Web', 'Project', PID),
+                                         ('## Group: Work', 'Group', area['pid']),
+                                         ('## Stack: Docs', 'Stack', stack['pid'])):
+                    self.assertIn(title, text)
+                    self.assertIn(f'{name} folder: {projects.bundle(pid)}\n', text)
+                    self.assertIn(f'Full text is in the {name.lower()} folder.', text)
 
     def test_notes_list_new_badge_and_soft_delete(self):
         projects.write_note(PID, 'MEMORY.md', '- [Build](build.md)\n')

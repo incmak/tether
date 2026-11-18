@@ -12,6 +12,7 @@ from quota_notices import error_message, merge as merge_quota_notices
 import codex_provider
 import tool_details
 import activity
+import areas
 import history
 import paths
 import procinfo
@@ -573,7 +574,7 @@ def codex_recheck(entry, run):
 def discover(config, run):
     pane_view.zoom_repair_all()
     result = run([paths.TMUX, 'list-panes', '-a', '-F',
-                  '#{pane_id}\t#{session_id}\t#{session_name}\t#{window_index}.#{pane_index}\t#{pane_pid}\t#{pane_current_path}\t#{@chat_name_at}\t#{@chat_name}\t#{@chat_icon}\t#{@worktree}\t#{@group}\t#{@zoom_for}\t#{@tether_role}'],
+                  '#{pane_id}\t#{session_id}\t#{session_name}\t#{window_index}.#{pane_index}\t#{pane_pid}\t#{@area}\t#{pane_current_path}\t#{@chat_name_at}\t#{@chat_name}\t#{@chat_icon}\t#{@worktree}\t#{@group}\t#{@zoom_for}\t#{@tether_role}'],
                  capture_output=True, text=True, timeout=5)
     if result.returncode:
         return ([{'id': 'saved', 'label': 'Last chat', 'agent': 'codex',
@@ -592,6 +593,7 @@ def discover(config, run):
     try:
         for line in result.stdout.splitlines():
             fields = line.split('\t')
+            area = areas.normalize(fields.pop(5)) if len(fields) > 13 else ''
             # @tether_role (delegate.ROLES): a helper tab's job, such as "advisor". Older callers send no such field.
             role = fields.pop() if len(fields) > 12 else ''
             if len(fields) > 9 and fields.pop():
@@ -617,6 +619,7 @@ def discover(config, run):
             names = {processes[p][1] for p in tree if p in processes}
             entry = {'id': pane, 'tmux_session': tmux_session, 'label': label, 'position': position,
                      'agent': 'shell', 'writable': False, 'worktree': worktree.strip()[:200], 'group': group.strip()[:16],
+                     'area': area,
                      'pane_pid': int(pid), 'pane_start': process_start(int(pid)), 'cwd': cwd, 'pane_name': pane_name.strip()[:40], 'tmux_pane_name': pane_name.strip()[:40], 'full_pane_name': pane_name.strip(), 'pane_icon': icon if ICON.fullmatch(icon) else '',
                      'pane_named_at': int(named_at) if named_at.isdigit() else 0}
             if role in ('advisor', 'second-advisor'):

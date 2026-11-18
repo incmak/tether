@@ -138,7 +138,7 @@ def _apply_project(run, target, kept, dropped):
 def merge_session(source, target, run=subprocess.run, keep=None):
     """Move every window of source into target, with its layout. The emptied source session closes;
     its name stays on the moved panes. keep ('source' or 'target') says whose project the merged session keeps;
-    the other project's folder goes to the archive."""
+    the other project's folder goes to the archive. Sidebar group membership belongs to the target session."""
     source, target = _session(run, source), _session(run, target)
     if source == target:
         raise ValueError('Drop the session on a different session.')

@@ -73,6 +73,14 @@ class TmuxMergeTests(unittest.TestCase):
     def project(self, session):
         return self.tmux('show-options', '-v', '-t', session, '@project').stdout.strip()
 
+    def test_merge_keeps_the_target_area_even_when_it_takes_the_source_project(self):
+        pid, _ = self.with_projects()
+        self.tmux('set-option', '-t', self.a, '@area', 'source')
+        self.tmux('set-option', '-t', self.b, '@area', '-')
+        tmux_merge.merge_session(self.a, self.b, self.run_tmux, keep='source')
+        self.assertEqual(self.project(self.b), pid)
+        self.assertEqual(self.tmux('show-options', '-v', '-t', self.b, '@area').stdout.strip(), '-')
+
     def archived(self):
         folder = projects.root() / '.archive'
         return sorted(item.name[:12] for item in folder.iterdir()) if folder.exists() else []

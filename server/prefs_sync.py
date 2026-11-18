@@ -15,6 +15,7 @@ import time
 from pathlib import Path
 from urllib.parse import urlsplit
 import paths
+import projects
 
 FILE = paths.CACHE / 'prefs.json'
 KEYS = {'pinned': list, 'sidePins': list, 'order': list, 'paneOrder': dict, 'sort': str, 'seen': dict, 'collapsed': dict,
@@ -39,8 +40,23 @@ def load():
     except (OSError, ValueError):
         data = {}
     prefs = data.get('prefs') if isinstance(data, dict) else None
-    return {'prefs': {key: value for key, value in (prefs or {}).items() if isinstance(value, KEYS.get(key, ()))},
+    return {'prefs': {key: value for key, value in (prefs if isinstance(prefs, dict) else {}).items()
+                      if isinstance(value, KEYS.get(key, ()))},
             'version': data.get('version', 0) if isinstance(data, dict) and isinstance(data.get('version'), int) else 0}
+
+
+def group_project(item):
+    pid = item.get('project')
+    return pid if isinstance(pid, str) and projects.ID.fullmatch(pid) else ''
+
+
+def _write(stored):
+    """Publish a preference change. The caller holds LOCK."""
+    stored['version'] += 1
+    FILE.parent.mkdir(parents=True, exist_ok=True)
+    temporary = FILE.with_suffix('.tmp')
+    temporary.write_text(json.dumps(stored))
+    os.replace(temporary, FILE)
 
 
 ORIGIN = re.compile(r'https?://[a-z0-9.-]{1,253}(:[0-9]{1,5})?')
@@ -127,6 +143,7 @@ def save(changes):
     with _lock:
         stored = load()
         prefs = stored['prefs']
+        removed = set()
         for key, value in changes.items():
             try:
                 if key == 'colors':
@@ -134,9 +151,15 @@ def save(changes):
                              if isinstance(item, str) and re.fullmatch(r'[$%][0-9]+', item)
                              and isinstance(color, str) and color in ('red', 'orange', 'yellow', 'green', 'blue', 'purple')}
                 if key == 'groups':
+                    old = {item['id']: group_project(item) for item in prefs.get('groups', [])
+                           if isinstance(item, dict) and isinstance(item.get('id'), str)}
                     value = [{'id': item['id'], 'name': item['name'].strip()} for item in value
                              if isinstance(item, dict) and isinstance(item.get('id'), str) and GROUP_ID.fullmatch(item['id'])
                              and isinstance(item.get('name'), str) and 1 <= len(item['name'].strip()) <= 40][:20]
+                    for item in value:
+                        if pid := old.get(item['id']):
+                            item['project'] = pid
+                    removed = set(old.values()) - {group_project(item) for item in value} - {''}
                 if key == 'groupOf':
                     value = {item: group for item, group in value.items()
                              if isinstance(item, str) and re.fullmatch(r'\$[0-9]+', item)
@@ -155,11 +178,17 @@ def save(changes):
                 prefs[key] = value
             except (TypeError, ValueError):
                 raise ValueError('Invalid preference: %s.' % key) from None
-        stored['version'] += 1
-        FILE.parent.mkdir(parents=True, exist_ok=True)
-        temporary = FILE.with_suffix('.tmp')
-        temporary.write_text(json.dumps(stored))
-        os.replace(temporary, FILE)
+        archived = []
+        try:
+            for pid in sorted(removed):
+                if projects.bundle(pid).exists():
+                    projects.archive(pid)
+                    archived.append(pid)
+            _write(stored)
+        except OSError:
+            for pid in archived:
+                projects.unarchive(pid)
+            raise
         return stored
 
 

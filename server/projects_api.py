@@ -40,9 +40,10 @@ def get(handler, run=subprocess.run, home=None):
 
     def work():
         if name == 'project':  # the Project sheet: the session's project, made on first look
-            pid, session_name = projects.session_project(query.get('session'), run)
+            session_id = query.get('session')
+            pid, session_name = projects.session_project(session_id, run)
             projects.set_name(pid, session_name)
-            return dict(projects.state(pid, home), session_name=session_name)
+            return dict(projects.state(pid, home, session_id=session_id, run=run), session_name=session_name)
         if name == 'marks':  # the sidebar mark and the "restart to apply" badge
             return projects.marks(run, home)
         if name == 'note':

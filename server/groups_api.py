@@ -60,7 +60,10 @@ def get(handler, run=subprocess.run, home=None):
             group = next((g for g in found if g['id'] == group_id), None)
             if group is None:
                 raise groups.GroupError(404, groups.GONE_GROUP)
-            return dict(projects.state(pid, home), group_name=group['name'], session_name=session_name)
+            session_pid, session_name = projects.session_project(session_id, run)
+            parent = {'kind': 'session', 'id': session_id, 'name': session_name, 'pid': session_pid}
+            state = projects.state(pid, home, session_id=session_id, run=run, parent=parent)
+            return dict(state, group_name=group['name'], session_name=session_name)
         raise groups.GroupError(404, 'Not found')
     _answer(handler, work)
 

@@ -80,15 +80,29 @@ def current_group():
         return None
 
 
-def record_revision(pid, group=None):
+def current_area():
+    """The sidebar group of this pane's session, or None on any failure."""
+    pane = os.environ.get('TMUX_PANE', '')
+    if not os.environ.get('TMUX') or not re.fullmatch(r'%[0-9]+', pane):
+        return None
+    try:
+        import areas
+        shown = _tmux('display-message', '-p', '-t', pane, '#{session_id}')
+        return areas.resolve(shown.stdout.strip()) if shown.returncode == 0 else None
+    except Exception:
+        return None
+
+
+def record_revision(pid, group=None, area=None):
     """The pane remembers which project revision its agent started with, so Tether can say "restart to apply".
-    A tab in a group remembers both: "pid:rev+gpid:grev" (projects.marks)."""
+    The optional stack and area parts are "pid:rev+gpid:grev+a:apid:arev" (projects.marks)."""
     import projects
     pane = os.environ.get('TMUX_PANE', '')
     if os.environ.get('TMUX') and re.fullmatch(r'%[0-9]+', pane):
         mark = f'{pid}:{projects.meta(pid)["revision"]}'
         if group:
             mark += f'+{group["pid"]}:{projects.meta(group["pid"])["revision"]}'
+        mark += projects.area_revision(area)
         _tmux('set-option', '-p', '-t', pane, '@project_rev', mark)
 
 
@@ -102,7 +116,7 @@ def own_settings(args):
     return False
 
 
-def claude_args(pid, args, group=None):
+def claude_args(pid, args, group=None, area=None):
     if own_settings(args):
         return args
     import projects
@@ -112,12 +126,17 @@ def claude_args(pid, args, group=None):
     settings = {'hooks': {'SessionStart': [{'matcher': 'startup|resume|clear|compact',
                                             'hooks': [{'type': 'command', 'command': hook, 'timeout': 10}]}]}}
     advisor = advisor_settings(pid)
-    record_revision(pid, group)
+    record_revision(pid, group, area)
     # The project folders go in as settings, not --add-dir: from Claude Code 2.1.326, --add-dir stops a new tab on a
     # trust prompt for each folder not yet trusted (changelog 2.1.326; B188). additionalDirectories gives the same
     # file access without the prompt (code.claude.com/docs/en/permissions#working-directories). The bundle has no
     # .claude/ folder, so nothing that only --add-dir loads (skills, commands, agents) is lost.
-    settings['permissions'] = {'additionalDirectories': [str(folder), str(projects.bundle(group['pid']))] if group else [str(folder)]}
+    directories = [str(folder)]
+    if group:
+        directories.append(str(projects.bundle(group['pid'])))
+    if area and projects.has_context(area['pid']):
+        directories.append(str(projects.bundle(area['pid'])))
+    settings['permissions'] = {'additionalDirectories': directories}
     settings.update(advisor)
     return ['--settings', json.dumps(settings), *args]
 
@@ -459,7 +478,7 @@ def codex_folders(args=()):
     return out
 
 
-def codex_args(pid, args, group=None):
+def codex_args(pid, args, group=None, area=None):
     if any(arg in CODEX_PLAIN for arg in args):
         return args
     folder_args = codex_folders(args) if pid else []
@@ -469,8 +488,8 @@ def codex_args(pid, args, group=None):
     if pid:
         import backlog
         import projects
-        text = projects.render(pid, 'codex', group=group, backlog_project=backlog.project_name())
-        record_revision(pid, group)
+        text = projects.render(pid, 'codex', group=group, backlog_project=backlog.project_name(), area=area)
+        record_revision(pid, group, area)
     if os.environ.get('TETHER_CDP_URL'):
         from agent_browser_cli import note
         text = text + '\n\n' + note() if text else note()
@@ -526,7 +545,8 @@ def launch(agent, args):
             pid = current_project()
             if pid or agent == 'codex':
                 group = current_group() if pid else None
-                final = (claude_args if agent == 'claude' else codex_args)(pid, list(args), group)
+                area = current_area() if pid else None
+                final = (claude_args if agent == 'claude' else codex_args)(pid, list(args), group, area)
             else:
                 final = claude_plain_args(list(args))
         except Exception as exc:  # noqa: BLE001 - any failure: start the plain agent
@@ -546,8 +566,9 @@ def hook(pid):
         import backlog
         import projects
         group = current_group()
-        text = projects.render(pid, 'claude', group=group, backlog_project=backlog.project_name())
-        record_revision(pid, group)
+        area = current_area()
+        text = projects.render(pid, 'claude', group=group, backlog_project=backlog.project_name(), area=area)
+        record_revision(pid, group, area)
     except Exception:  # noqa: BLE001 - a hook must never stop a session
         return
     if text:

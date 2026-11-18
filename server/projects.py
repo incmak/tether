@@ -316,7 +316,7 @@ def mark_seen(pid):
 
 # ---- what an agent gets ----
 
-def _fit(parts, budget):
+def _fit(parts, budget, cut=None):
     """Join the parts in order. The first part that does not fit is cut, and the rest are left out."""
     out, used = [], 0
     for part in parts:
@@ -324,9 +324,11 @@ def _fit(parts, budget):
             out.append(part)
             used += len(part)
             continue
-        note = '\n[Cut to fit the project size limit. The full text is in the project folder.]\n'
+        note = cut or '\n[Cut to fit the project size limit. The full text is in the project folder.]\n'
         room = budget - used - len(note)
-        if room > 200:
+        if cut and room > 0:
+            out.append(part[:room].rstrip() + note)
+        elif room > 200:
             out.append(part[:room].rsplit('\n', 1)[0] + note)
         elif budget - used >= len(note):
             out.append(note)
@@ -334,38 +336,63 @@ def _fit(parts, budget):
     return ''.join(out)
 
 
-def _group_parts(group, home):
-    """A group's context in three tiers, most important first: (main part, notes list, note excerpts)."""
+def _fit_levels(levels, rest, budget):
+    """Reserve each level's heading and folder, then share room for guidance. Short levels give back unused room."""
+    room = budget - sum(len(heading) for heading, _, _ in levels)
+    fitted = {}
+    order = sorted(range(len(levels)), key=lambda i: sum(map(len, levels[i][1])))
+    for left, i in enumerate(order):
+        _, parts, name = levels[i]
+        fitted[i] = _fit(parts, room // (len(levels) - left), f'\n[Cut to fit. Full text is in the {name} folder.]\n')
+        room -= len(fitted[i])
+    return ''.join(heading + fitted[i] for i, (heading, _, _) in enumerate(levels)) + _fit(rest, room)
+
+
+def _pinned_part(pinned, heading):
+    lines = '\n'.join(f'- {item["name"]}: {item["path"]}{" (gone)" if item["missing"] else ""}' for item in pinned)
+    return f'\n{heading}\nRead a file when the task needs it.\n{lines}\n'
+
+
+def _group_parts(group, home, *, area=False):
+    """A group or stack's heading and guidance, note list, and excerpts."""
     gpid, name = group['pid'], group['name']
     text = instructions(gpid).strip()
     pinned = pins(gpid, home)
     found = notes(gpid)
     folder = bundle(gpid)
-    main = (f'\n## Stack: {name}\nThis tab is in the stack "{name}" of this tmux session. '
-            + ('The user wrote this guidance for agents in the stack. Follow it.\n' if text or pinned else '\n')
-            + f'Stack folder: {folder}\n'
-            + f'Save a fact that only this stack needs as a Markdown note in {folder}/notes/ (same rules as project notes). '
-            'Facts for the whole session go in the project notes folder.\n')
+    if area and not (text or pinned or found):
+        return None
+    level = 'Group' if area else 'Stack'
+    if area:
+        intro = 'Every session in this group shares this context.\n'
+        rule = f'Save facts for the whole group as Markdown notes in {folder}/notes/ (same rules as project notes).\n'
+    else:
+        intro = (f'This tab is in the stack "{name}" of this tmux session. '
+                 + ('The user wrote this guidance for agents in the stack. Follow it.\n' if text or pinned else '\n'))
+        rule = (f'Save a fact that only this stack needs as a Markdown note in {folder}/notes/ (same rules as project notes). '
+                'Facts for the whole session go in the project notes folder.\n')
+    heading = f'\n## {level}: {name}\n{intro}{level} folder: {folder}\n'
+    main = []
     if text:
-        main += f'\n### Stack instructions\n{text}\n'
+        main.append(f'\n### {level} instructions\n{text}\n')
     if pinned:
-        lines = '\n'.join(f'- {item["name"]}: {item["path"]}{" (gone)" if item["missing"] else ""}' for item in pinned)
-        main += f'\n### Stack pinned files\nRead a file when the task needs it.\n{lines}\n'
-    listing = ('\n### Stack notes\n' + ''.join(f'- {item["name"]}: {item["title"]}\n' for item in found)) if found else ''
+        main.append(_pinned_part(pinned, f'### {level} pinned files'))
+    main.append(('\n' if main else '') + rule)
+    listing = (f'\n### {level} notes\n' + ''.join(f'- {item["name"]}: {item["title"]}\n' for item in found)) if found else ''
     excerpts = []
     for item in found[:NEWEST]:
         body = _read(folder / 'notes' / item['name'], EXCERPT + 1).strip()
         excerpts.append(f'\n#### {item["name"]}\n{body[:EXCERPT]}{" …" if len(body) > EXCERPT else ""}\n')
-    return main, listing, excerpts
+    return (heading, main, level.lower()), listing, excerpts
 
 
-def render(pid, agent='claude', home=None, group=None, backlog_project=None):
+def render(pid, agent='claude', home=None, group=None, backlog_project=None, area=None):
     """The text an agent gets. An empty project still gets the Notes part: without it no agent knows the notes folder,
     so no note is ever written. Claude keeps its own auto memory where it is: Tether does not move it, so Claude's
     notes from before stay in reach. Both agents get the same text. Reading never makes the bundle folder.
-    The project header, notes directions, instructions, pinned files, and stack guidance come first. The fixed
-    Tether rules follow, then open backlog items, note lists, and note excerpts. _fit keeps this order when it cuts.
-    group: {'pid', 'name'} for a tab in a group (groups.py). Stack note lists and excerpts follow the project's.
+    The project header and notes directions come first, then group, session and stack context. The fixed
+    Tether rules follow, then open backlog items, note lists, and note excerpts.
+    area and group are {'pid', 'name'} for a sidebar group and a stack (groups.py), respectively.
     backlog_project: the agent's repository name (backlog.project_name). With it, the open backlog items for the inbox
     and that project are listed. The project preview has no tab, so it passes none."""
     data = meta(pid)
@@ -373,20 +400,20 @@ def render(pid, agent='claude', home=None, group=None, backlog_project=None):
     pinned = pins(pid, home)
     found = notes(pid)
     folder = bundle(pid)
-    parts = [f'# Tether project{": " + data["name"] if data["name"] else ""}\n'
-             + ('Project guidance from Tether. The user wrote it for every agent in this tmux session. Follow it.\n'
+    header = (f'# Tether project{": " + data["name"] if data["name"] else ""}\n'
+              + ('Project guidance from Tether. The user wrote it for every agent in this tmux session. Follow it.\n'
                 if text or pinned else 'Agents in this tmux session share this project folder.\n')
-             + f'Project folder: {folder}\n']
-    parts.append(f'\n## Notes\nSave a project fact that other agents in this session need as a Markdown file in {folder}/notes/ '
+              + f'Project folder: {folder}\n')
+    note_rule = (f'\n## Notes\nSave a project fact that other agents in this session need as a Markdown file in {folder}/notes/ '
                  '(one topic per file, a "# Title" first line). Keep your own memory as before. The user reviews notes in Tether.\n')
+    session_parts = []
     if text:
-        parts.append(f'\n## Instructions\n{text}\n')
+        session_parts.append(f'\n## Instructions\n{text}\n')
     if pinned:
-        lines = '\n'.join(f'- {item["name"]}: {item["path"]}{" (gone)" if item["missing"] else ""}' for item in pinned)
-        parts.append(f'\n## Pinned files\nRead a file when the task needs it.\n{lines}\n')
-    if group:
-        main, group_listing, group_excerpts = _group_parts(group, home)
-        parts.append(main)
+        session_parts.append(_pinned_part(pinned, '## Pinned files'))
+    area_parts = _group_parts(area, home, area=True) if area else None
+    stack_parts = _group_parts(group, home) if group else None
+    parts = []
     parts.append('\n## Tab icon\nOnce the task is clear, run `tmux set-option -p -t "$TMUX_PANE" @chat_icon NAME`. NAME: a lucide.dev '
                  f'icon name, or svg-X after you write a 24x24 stroke SVG to {paths.TETHER}/icons/X.svg. Skip it if @chat_icon_by is "user" or "tether".\n')
     parts.append('\n## Naming tabs\nIn replies, write the visible name of a tab in backticks, like `B69 review`: Tether links it. Never write a pane id like %71 unless the user must type it.\n')
@@ -420,6 +447,11 @@ def render(pid, agent='claude', home=None, group=None, backlog_project=None):
                  '- Work on an item only when the user asks. Run `start` first. When finished, run `done` with the commit, PR, or outcome.\n'
                  '- Reminders for the user, only when asked: `agent_reminder_cli.py` in the same folder, `add "text" --at "tomorrow 10:00"` (IST), `list`, `done R3`.\n')
     listing, excerpts, waiting = [], [], []
+    if area_parts:
+        _, area_listing, area_excerpts = area_parts
+        if area_listing:
+            listing.append(area_listing)
+        excerpts.extend(area_excerpts)
     if backlog_project is not None:
         import backlog as backlog_store  # backlog imports this module
         items, count = backlog_store.summary(backlog_project)
@@ -432,20 +464,41 @@ def render(pid, agent='claude', home=None, group=None, backlog_project=None):
         for item in found[:NEWEST]:
             body = _read(folder / 'notes' / item['name'], EXCERPT + 1).strip()
             excerpts.append(f'\n### {item["name"]}\n{body[:EXCERPT]}{" …" if len(body) > EXCERPT else ""}\n')
-    if group:
-        listing += [group_listing] if group_listing else []
-        excerpts += group_excerpts
-    return _fit(parts + waiting + listing + excerpts, data['budget'])
+    if stack_parts:
+        _, stack_listing, stack_excerpts = stack_parts
+        if stack_listing:
+            listing.append(stack_listing)
+        excerpts.extend(stack_excerpts)
+    rest = parts + waiting + listing + excerpts
+    if not (area_parts or stack_parts):
+        return _fit([header, note_rule, *session_parts, *rest], data['budget'])
+    precedence = '\nWhen these parts conflict, the closest one wins: stack, then session, then group.\n'
+    levels = [(header, [note_rule], 'project'), (precedence, [], 'project')]
+    if area_parts:
+        levels.append(area_parts[0])
+    levels.append(('', session_parts, 'project'))
+    if stack_parts:
+        levels.append(stack_parts[0])
+    return _fit_levels(levels, rest, data['budget'])
 
 
-def state(pid, home=None):
+def state(pid, home=None, *, session_id=None, run=subprocess.run, parent=None):
     """What the Project sheet shows."""
     data = meta(pid)
     preview = render(pid, 'claude', home)
-    return {'id': pid, 'name': data['name'], 'revision': data['revision'], 'budget': data['budget'],
+    result = {'id': pid, 'name': data['name'], 'revision': data['revision'], 'budget': data['budget'],
             'budget_min': BUDGET_MIN, 'budget_max': BUDGET_MAX, 'instructions': instructions(pid),
             'pins': pins(pid, home), 'notes': notes(pid), 'preview': preview, 'chars': len(preview),
             'folder': str(bundle(pid))}
+    if session_id:
+        import areas
+        area = areas.resolve(session_id, run)
+        inherits = [dict(area, kind='group')] if area else []
+        if parent:
+            inherits.append(parent)
+        if inherits:
+            result['inherits'] = inherits
+    return result
 
 
 def has_context(pid, home=None):
@@ -454,24 +507,35 @@ def has_context(pid, home=None):
     return bundle(pid).is_dir() and bool(instructions(pid).strip() or pins(pid, home) or notes(pid))
 
 
+def area_revision(area, home=None):
+    """The optional area suffix of a pane's revision mark."""
+    if area and has_context(area['pid'], home):
+        pid = area['pid']
+        return f'+a:{pid}:{meta(pid)["revision"]}'
+    return ''
+
+
 def marks(run=subprocess.run, home=None):
     """For the sidebar: {session id: {project, context, revision, stale: [pane ids]}}. Read only: a session with no
     @project yet is left out. A pane is stale when its agent started with an older revision or another project
     (@project_rev, set by project_launch.py). A pane with no @project_rev did not start through Tether.
     A pane in a group (groups.py) started with "pid:rev+gpid:grev"; it is stale when either part changed."""
-    import groups  # groups imports this module
+    import areas
+    import groups
+    import prefs_sync
     shown = run([paths.TMUX, 'list-panes', '-a', '-f', '#{==:#{@zoom_for},}', '-F',
-                 '#{session_id}\t#{@project}\t#{pane_id}\t#{@project_rev}\t#{@group}\t#{@groups}'],
+                 '#{session_id}\t#{@project}\t#{pane_id}\t#{@project_rev}\t#{@group}\t#{@groups}\t#{@area}'],
                 capture_output=True, text=True, timeout=5)
     if shown.returncode:
         return {}
-    out, revisions = {}, {}
+    out, revisions, area_revisions = {}, {}, {}
+    saved_groups = prefs_sync.load()['prefs'].get('groups', [])
     for line in shown.stdout.splitlines():
-        fields = line.split('\t', 5)
-        if len(fields) not in (4, 6) or not ID.fullmatch(fields[1]):
+        fields = line.split('\t', 6)
+        if len(fields) not in (4, 6, 7) or not ID.fullmatch(fields[1]):
             continue
         session_id, pid, pane, started = fields[:4]
-        label, raw = fields[4:] if len(fields) == 6 else ('', '')
+        label, raw, area_id = (fields[4:] + ['', '', ''])[:3]
         if session_id not in out:
             data = meta(pid)
             out[session_id] = {'project': pid, 'revision': data['revision'], 'stale': [], 'context': has_context(pid, home)}
@@ -482,6 +546,9 @@ def marks(run=subprocess.run, home=None):
             if gpid not in revisions:
                 revisions[gpid] = meta(gpid)['revision']
             expected += f'+{gpid}:{revisions[gpid]}'
+        if area_id not in area_revisions:
+            area_revisions[area_id] = area_revision(areas.resolve_id(area_id, saved_groups), home)
+        expected += area_revisions[area_id]
         if started and started != expected:
             mark['stale'].append(pane)
     return out

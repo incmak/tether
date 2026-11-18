@@ -4,7 +4,9 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
+import areas
 import prefs_sync
+import projects
 
 
 class PrefsSyncTests(unittest.TestCase):
@@ -127,6 +129,27 @@ class PrefsSyncTests(unittest.TestCase):
         good = [{'id': str(index).ljust(40, 'a'), 'name': '  ' + 'n' * 40 + '  '} for index in range(21)]
         self.assertEqual(prefs_sync.save({'groups': bad + good})['prefs']['groups'],
                          [{'id': item['id'], 'name': 'n' * 40} for item in good[:20]])
+
+    def test_group_project_is_server_owned_and_archived_on_removal(self):
+        group = {'id': 'docs', 'name': 'Docs'}
+        legacy = {'$2': 'docs'}
+        forged = '123456abcdef'
+        self.enterContext(mock.patch.object(projects.paths, 'TETHER', Path(self.folder.name)))
+        stored = prefs_sync.save({'groups': [dict(group, project=forged)], 'groupOf': legacy})
+        self.assertEqual(stored['prefs']['groups'], [group])
+        pid = areas.context('docs')
+        projects.set_instructions(pid, 'Keep this.', 0)
+        changed = prefs_sync.save({'groups': [dict(group, name='Guides', project=forged)]})
+        self.assertEqual(changed['prefs']['groups'], [dict(group, name='Guides', project=pid)])
+        with mock.patch.object(prefs_sync, '_write', side_effect=OSError('disk full')):
+            with self.assertRaises(OSError):
+                prefs_sync.save({'groups': []})
+        self.assertEqual(prefs_sync.load(), changed)
+        self.assertTrue(projects.bundle(pid).is_dir())
+        self.assertEqual(prefs_sync.save({'groups': []})['prefs'], {'groups': [], 'groupOf': legacy})
+        self.assertFalse(projects.bundle(pid).exists())
+        self.assertTrue(projects.unarchive(pid))
+        self.assertEqual(projects.instructions(pid), 'Keep this.\n')
 
     def test_sidebar_group_assignments_drop_bad_ids(self):
         assignments = {'$6': 'project-1', '%12': 'project-1', 'session': 'project-1', '$7': '',

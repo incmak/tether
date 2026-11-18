@@ -85,6 +85,11 @@ class FakeTmux:
             output = pane
         elif command == 'set-option' and '-p' in argv:
             self.panes[argv[argv.index('-t') + 1]][argv[-2]] = argv[-1]
+        elif command == 'set-option' and '-oq' in argv:
+            target = argv[argv.index('-t') + 1]
+            for row in self.panes.values():
+                if row['session_id'] == target:
+                    row.setdefault(argv[-2], argv[-1])
         elif command == 'capture-pane':
             output = self.screen
         elif command == 'kill-pane':
@@ -407,6 +412,36 @@ class AutoResumeTests(unittest.TestCase):
         project = calls.index([paths.TMUX, 'set-option', '-t', session_id, '@project', 'project-1'])
         self.assertLess(project, send)
         self.assertEqual([call[1] for call in calls].count('new-window'), 1)
+
+    def test_restart_restores_area_on_new_sessions_before_their_first_keys(self):
+        self.tmux.panes['%1']['@area'] = 'work'
+        second = self.add(2, tmux_session='$2', label='other')
+        self.tmux.panes['%2']['@area'] = '-'
+        self.tick()
+        self.assertEqual(self.saved()['tabs'][THREAD]['session_options']['@area'], 'work')
+        self.assertEqual(self.saved()['tabs'][second['thread']]['session_options']['@area'], '-')
+        self.restart()
+        for thread, area in ((THREAD, 'work'), (second['thread'], '-')):
+            tab = self.saved()['tabs'][thread]
+            calls = self.tmux.calls
+            restore = calls.index([paths.TMUX, 'set-option', '-oq', '-t', tab['session_id'], '@area', area])
+            send = next(i for i, call in enumerate(calls) if call[1:4] == ['send-keys', '-t', tab['pane']])
+            self.assertLess(restore, send)
+            self.assertEqual(self.tmux.panes[tab['pane']]['@area'], area)
+
+    def test_restart_never_assigns_an_area_to_an_existing_session(self):
+        self.tmux.panes['%1']['@area'] = 'old'
+        other = self.add(2, tmux_session='$2', label='other')
+        self.tmux.panes['%2']['@area'] = '-'
+        self.tick()
+        self.entries = []
+        self.tmux.server = '30:300'
+        self.tmux.panes['%1']['@area'] = '-'
+        self.tmux.panes['%2']['@area'] = 'new'
+        self.tick()
+        self.assertEqual([self.tmux.panes[pane]['@area'] for pane in ('%1', '%2')], ['-', 'new'])
+        self.assertFalse(any(call[1] == 'set-option' and call[-2] == '@area' for call in self.tmux.calls))
+        self.assertEqual(self.saved()['tabs'][other['thread']]['state'], 'resuming')
 
     def test_same_server_after_tether_reload_does_not_resume(self):
         self.tick()
@@ -1044,21 +1079,15 @@ class AutoResumeTests(unittest.TestCase):
         self.assertEqual(set(self.tmux.panes), {'%1'})
         self.assertEqual([call[1] for call in self.tmux.calls].count('kill-pane'), 1)
 
-    def test_new_session_options_failure_keeps_pane_and_retry_does_not_resume_twice(self):
+    def test_new_session_options_failure_sends_no_command_and_cleans_up(self):
         self.tick()
         with patch.object(auto_resume, '_options', side_effect=OSError('options failed')):
             self.restart()
         self.assertEqual(auto_resume.notice()['failed'], 1)
         self.assertEqual(auto_resume.notice()['tabs'][0]['error'], 'options failed')
-        self.assertEqual(len(self.sends()), 2)
-        self.assertEqual(auto_resume.retry(), 1)
-        self.tick()
-        self.assertEqual(len(self.sends()), 2)
+        self.assertEqual(self.sends(), [])
+        self.assertFalse(self.tmux.panes)
         self.assertEqual([call[1] for call in self.tmux.calls].count('new-session'), 1)
-        self.assertFalse(any(call[1] == 'new-window' for call in self.tmux.calls))
-        tab = self.saved()['tabs'][THREAD]
-        self.assertEqual(tab['state'], 'resuming')
-        self.assertIn(tab['pane'], self.tmux.panes)
 
     def test_failed_waits_for_retry_across_another_loss(self):
         self.tick()

@@ -13,12 +13,13 @@ import tempfile
 import threading
 import time
 
+import areas
 import groups
 import history
 import paths
 import prefs_sync
 import side_shells
-from terminal_input import UUID, new_window_after, resume_command, resume_session
+from terminal_input import UUID, create_session, new_window_after, resume_command
 
 TICK = 2
 CLOSE_AFTER = 3
@@ -27,7 +28,7 @@ MAX_PASS = 20
 GAP = 1.5
 OPTIONS = ('@chat_name', '@chat_name_at', '@chat_name_auto', '@chat_name_by', '@chat_icon', '@chat_icon_by',
            '@project_rev', '@worktree', '@group', '@tether_role', '@group_by')
-SESSION_OPTIONS = ('@project', '@groups')  # @groups: the session's groups (groups.py), so restored @group labels resolve
+SESSION_OPTIONS = ('@project', '@groups', '@area')
 _STATES = ('open', 'pending', 'resuming', 'failed', 'deferred')
 _FORMAT = '\t'.join('#{' + field + '}' for field in
                     ('pane_id', *OPTIONS, *SESSION_OPTIONS))
@@ -322,7 +323,7 @@ def tick(*, entries, folder_of, status_of, display_dir, run=subprocess.run,
         on_change()
 
 
-def _options(tab, pane, session_id, *, run):
+def _options(tab, pane, session_id, *, run, restore_area=False):
     # Set the name first: the tmux_names rename hook must see the saved name.
     options = tab['options']
     name = options.get('@chat_name') or tab['name']
@@ -338,6 +339,8 @@ def _options(tab, pane, session_id, *, run):
             _tmux(run, 'set-option', '-p', '-t', pane, opt, options[opt], check=True)
     if tab['session_options'].get('@project'):
         _tmux(run, 'set-option', '-t', session_id, '@project', tab['session_options']['@project'], check=True)
+    if restore_area and (area := areas.normalize(tab['session_options'].get('@area', ''))):
+        _tmux(run, 'set-option', '-oq', '-t', session_id, '@area', area, check=True)
     if tab['name']:
         _tmux(run, 'rename-window', '-t', pane, tab['name'], check=True)
         _tmux(run, 'set-option', '-w', '-t', pane, 'automatic-rename', 'off', check=True)
@@ -397,22 +400,20 @@ def launch(*, entries, run=subprocess.run, now=time.time, sleep=time.sleep):
             panes = existing.stdout.splitlines() if existing.returncode == 0 else []
             if panes:
                 pane = new_window_after(panes[-1], run, cwd=tab['folder'], group=tab['options'].get('@group', ''))
-                cleanup = True
             else:
-                pane = resume_session(tab['session'], tab['folder'], thread, run=run,
-                                      agent=tab['agent'], profile=tab['profile'])
+                pane = create_session(tab['session'], tab['folder'], run=run)
+            cleanup = True
+            if not panes:
                 _update(thread, pane=pane)
             session_id = _tmux(run, 'display-message', '-p', '-t', pane, '#{session_id}', check=True).stdout.strip()
-            # For a new session resume_session already sent the keys. The shell
-            # buffers them during startup; the launcher reads @project afterwards.
-            _options(tab, pane, session_id, run=run)
-            if panes:
-                # The project launcher needs the options before these shell keys.
-                if _tab(thread) is None:
-                    _tmux(run, 'kill-pane', '-t', pane)
-                    continue
-                _tmux(run, 'send-keys', '-t', pane, '-l', command, check=True)
-                _tmux(run, 'send-keys', '-t', pane, 'Enter', check=True)
+            # The launcher needs the restored context before the shell gets any keys.
+            _options(tab, pane, session_id, run=run, restore_area=not panes)
+            if _tab(thread) is None:
+                _tmux(run, 'kill-pane', '-t', pane)
+                continue
+            _tmux(run, 'send-keys', '-t', pane, '-l', command, check=True)
+            _tmux(run, 'send-keys', '-t', pane, 'Enter', check=True)
+            cleanup = False
             transcript = tab['transcript'] or (chat or {}).get('transcript') or ''
             try:
                 offset = os.path.getsize(transcript)
