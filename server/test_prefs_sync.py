@@ -1,3 +1,4 @@
+import json
 import tempfile
 import time
 import unittest
@@ -51,7 +52,7 @@ class PrefsSyncTests(unittest.TestCase):
             with self.subTest(key=key):
                 with self.assertRaisesRegex(ValueError, rf'^Invalid preference: {key}\.$'):
                     prefs_sync.save({'theme': 'dark', key: value})
-                self.assertEqual(prefs_sync.load(), {'prefs': {}, 'version': 0})
+                self.assertEqual(prefs_sync.load(), {'prefs': {}, 'version': 0, 'groupProjects': {}})
                 self.assertFalse(prefs_sync.FILE.exists())
         original = prefs_sync.save({'theme': 'light'})
         contents = prefs_sync.FILE.read_bytes()
@@ -66,11 +67,11 @@ class PrefsSyncTests(unittest.TestCase):
                                (str(Path(self.folder.name) / 'missing'), r'^The default session folder is unavailable\.')):
             with self.subTest(value=value), self.assertRaisesRegex(ValueError, message):
                 prefs_sync.save({'theme': 'dark', 'sessionFolder': value})
-        self.assertEqual(prefs_sync.load(), {'prefs': {}, 'version': 0})
+        self.assertEqual(prefs_sync.load(), {'prefs': {}, 'version': 0, 'groupProjects': {}})
         self.assertFalse(prefs_sync.FILE.exists())
 
     def test_empty_store_is_version_zero(self):
-        self.assertEqual(prefs_sync.load(), {'prefs': {}, 'version': 0})
+        self.assertEqual(prefs_sync.load(), {'prefs': {}, 'version': 0, 'groupProjects': {}})
 
     def test_changed_keys_merge_and_bump_version(self):
         prefs_sync.save({'pinned': ['$1'], 'theme': 'dark'})
@@ -130,26 +131,41 @@ class PrefsSyncTests(unittest.TestCase):
         self.assertEqual(prefs_sync.save({'groups': bad + good})['prefs']['groups'],
                          [{'id': item['id'], 'name': 'n' * 40} for item in good[:20]])
 
-    def test_group_project_is_server_owned_and_archived_on_removal(self):
-        group = {'id': 'docs', 'name': 'Docs'}
-        legacy = {'$2': 'docs'}
-        forged = '123456abcdef'
+    def test_stale_group_saves_preserve_context(self):
+        guides = {'id': 'guides', 'name': 'Guides'}
+        docs = {'id': 'docs', 'name': 'Docs'}
         self.enterContext(mock.patch.object(projects.paths, 'TETHER', Path(self.folder.name)))
-        stored = prefs_sync.save({'groups': [dict(group, project=forged)], 'groupOf': legacy})
-        self.assertEqual(stored['prefs']['groups'], [group])
+        prefs_sync.save({'groups': [guides, docs]})
         pid = areas.context('docs')
         projects.set_instructions(pid, 'Keep this.', 0)
-        changed = prefs_sync.save({'groups': [dict(group, name='Guides', project=forged)]})
-        self.assertEqual(changed['prefs']['groups'], [dict(group, name='Guides', project=pid)])
-        with mock.patch.object(prefs_sync, '_write', side_effect=OSError('disk full')):
-            with self.assertRaises(OSError):
-                prefs_sync.save({'groups': []})
-        self.assertEqual(prefs_sync.load(), changed)
-        self.assertTrue(projects.bundle(pid).is_dir())
-        self.assertEqual(prefs_sync.save({'groups': []})['prefs'], {'groups': [], 'groupOf': legacy})
-        self.assertFalse(projects.bundle(pid).exists())
-        self.assertTrue(projects.unarchive(pid))
+        for groups in ([guides], []):
+            with self.subTest(groups=groups):
+                prefs_sync.save({'groups': groups})
+                self.assertTrue(projects.bundle(pid).is_dir())
+                self.assertEqual(prefs_sync.load()['groupProjects'], {'docs': pid})
+        prefs_sync.save({'theme': 'dark'})
+        self.assertEqual(prefs_sync.load()['groupProjects'], {'docs': pid})
+        self.assertEqual(json.loads(prefs_sync.FILE.read_text())['groupProjects'], {'docs': pid})
+        prefs_sync.save({'groups': [guides, docs]})
+        self.assertEqual(areas.context('docs'), pid)
         self.assertEqual(projects.instructions(pid), 'Keep this.\n')
+        self.assertFalse((projects.root() / '.archive').exists())
+
+    def test_group_projects_are_server_owned_and_legacy_links_migrate(self):
+        pid = '123456abcdef'
+        group = {'id': 'docs', 'name': 'Docs', 'project': pid}
+        prefs_sync.FILE.write_text(json.dumps({
+            'version': 7, 'prefs': {'groups': [group, {'id': 'invalid', 'project': '../bad'}],
+                                    'groupProjects': {'forged': pid}},
+            'groupProjects': {'extra': pid, '../bad': pid, 'broken': ['bad']},
+        }))
+        self.assertEqual(prefs_sync.load()['groupProjects'], {'docs': pid, 'extra': pid})
+        stored = prefs_sync.save({'groups': [dict(group, project='aabbccddeeff')]})
+        self.assertEqual(stored['prefs'], {'groups': [{'id': 'docs', 'name': 'Docs'}]})
+        self.assertEqual(stored['groupProjects'], {'docs': pid, 'extra': pid})
+        with self.assertRaisesRegex(ValueError, 'Invalid preference: groupProjects'):
+            prefs_sync.save({'groupProjects': {'docs': 'aabbccddeeff'}})
+        self.assertEqual(prefs_sync.load(), stored)
 
     def test_sidebar_group_assignments_drop_bad_ids(self):
         assignments = {'$6': 'project-1', '%12': 'project-1', 'session': 'project-1', '$7': '',

@@ -1,6 +1,9 @@
 import io
 import json
+import shutil
 import subprocess
+import tempfile
+import threading
 import unittest
 from unittest import mock
 from urllib.parse import urlencode
@@ -94,6 +97,81 @@ class AreaTests(Bundles):
         areas_api.post(handler, self.run)
         self.assertEqual(handler.status, 400)
 
+    def test_remove_reports_changed_and_gone_sessions_and_keeps_context(self):
+        pid = areas.context('work')
+        self.run.area = 'work'
+        handler = Handler(areas_api.REMOVE, {'group': 'work', 'members': [
+            {'session': '$3', 'name': 'Old name'}, {'session': '$9', 'name': 'Gone'},
+        ]})
+        areas_api.post(handler, self.run)
+        self.assertEqual((handler.status, handler.body), (200, {'ok': False, 'failed': [
+            {'session': '$3', 'error': areas.RENAMED}, {'session': '$9', 'error': areas.GONE},
+        ]}))
+        self.assertEqual(self.run.area, 'work')
+        self.assertEqual(prefs_sync.load()['prefs']['groups'], [self.group])
+        self.assertEqual(prefs_sync.load()['groupProjects'], {'work': pid})
+        self.assertTrue(projects.bundle(pid).is_dir())
+        self.assertFalse((projects.root() / '.archive').exists())
+
+    def test_remove_distinguishes_no_tmux_server_from_a_failed_listing(self):
+        pid = areas.context('work')
+        body = {'group': 'work', 'members': []}
+        run = mock.Mock(return_value=subprocess.CompletedProcess([], 1, '', 'error connecting to socket (Permission denied)'))
+        handler = Handler(areas_api.REMOVE, body)
+        areas_api.post(handler, run)
+        self.assertEqual(handler.status, 503)
+        self.assertEqual(prefs_sync.load()['groupProjects'], {'work': pid})
+        self.assertTrue(projects.bundle(pid).is_dir())
+
+        run.return_value.stderr = 'error connecting to socket (No such file or directory)'
+        handler = Handler(areas_api.REMOVE, body)
+        areas_api.post(handler, run)
+        self.assertEqual((handler.status, handler.body), (200, {'ok': True, 'failed': []}))
+        self.assertEqual(prefs_sync.load()['groupProjects'], {})
+        self.assertFalse(projects.bundle(pid).exists())
+
+    @unittest.skipUnless(shutil.which(paths.TMUX), 'tmux is not installed')
+    def test_remove_clears_listed_and_unlisted_members_and_archives_context(self):
+        folder = self.enterContext(tempfile.TemporaryDirectory(dir='/tmp', prefix='area-tmux-'))
+        socket = folder + '/socket'
+
+        def run(args, **kwargs):
+            return subprocess.run([args[0], '-S', socket, '-f', '/dev/null', *args[1:]], **kwargs)
+
+        def tmux(*args, check=True):
+            return run([paths.TMUX, *args], check=check, capture_output=True, text=True, timeout=5).stdout.strip()
+
+        self.addCleanup(lambda: tmux('kill-server', check=False))
+        alpha = tmux('new-session', '-dP', '-F', '#{session_id}', '-s', 'alpha')
+        hidden = tmux('new-session', '-dP', '-F', '#{session_id}', '-s', 'hidden')
+        moved = tmux('new-session', '-dP', '-F', '#{session_id}', '-s', 'moved')
+        for session, group in ((alpha, 'work'), (hidden, 'work'), (moved, 'other')):
+            tmux('set-option', '-t', session, '@area', group)
+        pid = areas.context('work')
+        projects.set_instructions(pid, 'Saved instructions.', 0)
+        body = {'group': 'work', 'members': [
+            {'session': alpha, 'name': 'alpha'}, {'session': moved, 'name': 'moved'},
+        ]}
+        lock = threading.Lock()
+
+        # A preference write failure restores the bundle. A retry works after sessions were cleared.
+        with mock.patch.object(prefs_sync, '_write', side_effect=OSError('disk full')):
+            handler = Handler(areas_api.REMOVE, body)
+            areas_api.post(handler, run, lock=lock)
+            self.assertEqual(handler.status, 503)
+        self.assertEqual(prefs_sync.load()['groupProjects'], {'work': pid})
+        self.assertEqual(projects.instructions(pid), 'Saved instructions.\n')
+        self.assertEqual([areas.read(session, run) for session in (alpha, hidden, moved)], ['-', '-', 'other'])
+
+        handler = Handler(areas_api.REMOVE, body)
+        areas_api.post(handler, run, lock=lock)
+        self.assertEqual((handler.status, handler.body), (200, {'ok': True, 'failed': []}))
+        self.assertEqual(prefs_sync.load()['prefs'], {'groups': [], 'groupOf': {'$3': 'work'}})
+        self.assertEqual(prefs_sync.load()['groupProjects'], {})
+        self.assertFalse(projects.bundle(pid).exists())
+        archive, = (projects.root() / '.archive').glob(pid + '-*')
+        self.assertEqual((archive / 'INSTRUCTIONS.md').read_text(), 'Saved instructions.\n')
+
     def test_session_and_stack_editor_inheritance(self):
         session = Handler(projects_api.PREFIX + 'project?' + urlencode({'session': '$3'}))
         projects_api.get(session, self.run, self.home)
@@ -124,7 +202,7 @@ class AreaTests(Bundles):
             return handler
 
         with mock.patch.object(areas_api, 'post') as dispatch:
-            for path in (areas_api.ASSIGN, areas_api.CONTEXT):
+            for path in (areas_api.ASSIGN, areas_api.REMOVE, areas_api.CONTEXT):
                 post(path, denied=True)
                 dispatch.assert_not_called()
                 for headers in ({'Origin': 'http://other.test'}, {'X-Codex-Mobile': ''}):
@@ -135,6 +213,7 @@ class AreaTests(Bundles):
                 dispatch.assert_called_once_with(handler, lock=server.SEND_LOCK)
                 dispatch.reset_mock()
         self.assertIn(areas_api.ASSIGN, server.TMUX_WRITES)
+        self.assertIn(areas_api.REMOVE, server.TMUX_WRITES)
 
     def test_sessions_get_reports_raw_area(self):
         shells = ('work', '-', '', '../bad', 'missing')

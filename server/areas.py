@@ -65,30 +65,92 @@ def assign(session_id, group_id_or_empty, expected_name, run=subprocess.run):
             raise projects.ProjectError(500, 'Could not assign the session to the group.')
 
 
+def remove(group_id, members, run=subprocess.run):
+    if not isinstance(members, list) or any(
+        not isinstance(member, dict)
+        or not isinstance(member.get('session'), str) or not SESSION.fullmatch(member['session'])
+        or not isinstance(member.get('name'), str) or not member['name']
+        for member in members
+    ):
+        raise projects.invalid('Choose sessions by their current names.')
+
+    failed = []
+
+    def clear(session_id, expected_name=None):
+        try:
+            if expected_name is not None and _session(session_id, run, '#{session_name}') != expected_name:
+                raise projects.ProjectError(409, RENAMED)
+            if _session(session_id, run, '#{@area}') == group_id:
+                result = _tmux(run, 'set-option', '-t', session_id, '@area', '-')
+                if result.returncode:
+                    raise projects.ProjectError(500, 'Could not remove the session from the group.')
+        except projects.ProjectError as exc:
+            failed.append({'session': session_id, 'error': str(exc)})
+        except (OSError, subprocess.SubprocessError):
+            failed.append({'session': session_id, 'error': 'Could not remove the session from the group.'})
+
+    with prefs_sync.LOCK:
+        stored = prefs_sync.load()
+        groups = stored['prefs'].get('groups', [])
+        if not find(group_id, groups):
+            raise projects.invalid('Choose a sidebar group.')
+        for member in members:
+            clear(member['session'], member['name'])
+        if failed:
+            return {'ok': False, 'failed': failed}
+
+        shown = _tmux(run, 'list-sessions', '-F', '#{session_id}\t#{@area}')
+        if shown.returncode:
+            error = shown.stderr.strip()
+            empty = (error == 'no sessions' or error.startswith('no server running on ')
+                     or error.startswith('error connecting to ') and error.endswith('(No such file or directory)'))
+            if not empty:
+                raise projects.ProjectError(503, 'Could not list the live sessions.')
+        for line in shown.stdout.split('\n'):
+            session_id, _, area_id = line.partition('\t')
+            if area_id == group_id and SESSION.fullmatch(session_id):
+                clear(session_id)
+        if failed:
+            return {'ok': False, 'failed': failed}
+
+        stored['prefs']['groups'] = [item for item in groups if not isinstance(item, dict) or item.get('id') != group_id]
+        pid = stored['groupProjects'].pop(group_id, '')
+        archived = bool(pid and projects.bundle(pid).exists())
+        if archived:
+            projects.archive(pid)
+        try:
+            prefs_sync._write(stored)
+        except OSError:
+            if archived:
+                projects.unarchive(pid)
+            raise
+        return {'ok': True, 'failed': []}
+
+
 def context(group_id):
     with prefs_sync.LOCK:
         stored = prefs_sync.load()
         group = find(group_id, stored['prefs'].get('groups', []))
         if group is None:
             raise projects.invalid('Choose a sidebar group.')
-        pid = prefs_sync.group_project(group)
+        pid = prefs_sync.group_project(group_id, stored)
         if not pid:
-            pid = group['project'] = secrets.token_hex(6)
+            pid = stored['groupProjects'][group_id] = secrets.token_hex(6)
             prefs_sync._write(stored)
         (projects.bundle(pid) / 'notes').mkdir(mode=0o700, parents=True, exist_ok=True)
         projects.set_name(pid, group['name'])
         return pid
 
 
-def resolve_id(group_id, groups):
-    group = find(group_id, groups)
-    pid = prefs_sync.group_project(group) if group else ''
+def resolve_id(group_id, stored):
+    group = find(group_id, stored['prefs'].get('groups', []))
+    pid = prefs_sync.group_project(group_id, stored) if group else ''
     return {'pid': pid, 'name': group['name'], 'id': group_id} if pid else None
 
 
 def resolve(session_id, run=subprocess.run):
     """Resolve a live session's explicit membership without making a bundle."""
     try:
-        return resolve_id(read(session_id, run), prefs_sync.load()['prefs'].get('groups', []))
+        return resolve_id(read(session_id, run), prefs_sync.load())
     except Exception:  # a group lookup must not stop a launch
         return None

@@ -8,6 +8,7 @@ import projects
 
 PREFIX = '/mobile/api/areas/'
 ASSIGN = PREFIX + 'assign'
+REMOVE = PREFIX + 'remove'
 CONTEXT = PREFIX + 'context'
 BODY_LIMIT = 16384
 
@@ -25,10 +26,13 @@ def post(handler, run=subprocess.run, home=None, *, lock=None):
         if not isinstance(body, dict):
             raise ValueError('Invalid request.')
         path = handler.path.split('?', 1)[0]
-        if path == ASSIGN:
+        if path in (ASSIGN, REMOVE):
             with lock if lock is not None else nullcontext():
-                areas.assign(body.get('session'), body.get('group'), body.get('name'), run)
-            result = {'ok': True}
+                if path == ASSIGN:
+                    areas.assign(body.get('session'), body.get('group'), body.get('name'), run)
+                    result = {'ok': True}
+                else:
+                    result = areas.remove(body.get('group'), body.get('members'), run)
         elif path == CONTEXT:
             pid = areas.context(body.get('group'))
             result = projects.state(pid, home)

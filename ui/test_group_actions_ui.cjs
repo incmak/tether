@@ -14,6 +14,7 @@ let prefs = { groups: [{ id: 'tether', name: 'Tether' }, { id: 'work', name: 'Wo
 let version = 1
 let rejectBeta = false
 const writes = []
+const reads = []
 const fixture = {
   chat: { messages: [], busy: false, thread: 't1', agent: 'claude', writable: true, session: '%1', earlier: 0, limit: 100, state: 'Idle', approval: null },
   footer: { observed: true, model: 'Opus', mode: 'default', notices: [] },
@@ -49,19 +50,37 @@ async function main() {
             const { changes } = request.postDataJSON()
             writes.push({ endpoint, changes })
             prefs = { ...prefs, ...changes }; version++
-          }
+          } else reads.push(endpoint)
           return route.fulfill({ json: { prefs, version } })
         }
-        if (endpoint === 'sessions') return route.fulfill({ json: { sessions: panes, default_thread: 't1' } })
+        if (endpoint === 'sessions') {
+          reads.push(endpoint)
+          return route.fulfill({ json: { sessions: panes, default_thread: 't1' } })
+        }
         if (endpoint === 'suggest-groups') return route.fulfill({ json: { source: 'folder', groups: [{ name: 'work', sessions: ['$1', '$2'] }, { name: 'New group', sessions: ['$4'] }] } })
         if (endpoint === 'areas/assign') {
           const body = request.postDataJSON()
           writes.push({ endpoint, ...body })
           const match = panes.find(item => item.tmux_session === body.session)
-          if (!match || match.label !== body.name || (rejectBeta && body.session === '$2')) return route.fulfill({ status: 409, json: { error: 'Name changed.' } })
+          if (!match || match.label !== body.name) return route.fulfill({ status: 409, json: { error: 'Name changed.' } })
           if (body.group && !prefs.groups.some(group => group.id === body.group)) return route.fulfill({ status: 400, json: { error: 'Choose a group.' } })
           match.area = body.group || '-'
           return route.fulfill({ json: { ok: true } })
+        }
+        if (endpoint === 'areas/remove') {
+          const body = request.postDataJSON()
+          writes.push({ endpoint, ...body })
+          reads.length = 0
+          const failed = []
+          for (const member of body.members) {
+            const match = panes.find(item => item.tmux_session === member.session)
+            if (!match || match.label !== member.name || (rejectBeta && member.session === '$2')) {
+              failed.push({ session: member.session, error: 'The session name changed. Refresh the list and try again.' })
+            } else if (match.area === body.group) match.area = '-'
+          }
+          if (failed.length) return route.fulfill({ json: { ok: false, failed } })
+          prefs = { ...prefs, groups: prefs.groups.filter(group => group.id !== body.group) }; version++
+          return route.fulfill({ json: { ok: true, failed } })
         }
         return route.fulfill({ json: endpoint.startsWith('chat') ? fixture.chat : fixture[endpoint] || {} })
       }
@@ -131,26 +150,33 @@ async function main() {
     console.log('ok Move down and Move up save the group order')
 
     await open('Tether tools').click()
+    const beforeRemoval = writes.length
     await action('Remove group').click()
     const warning = menu.getByRole('alertdialog')
     await warning.getByText(/Its 2 sessions go to No group.*The context goes to the archive folder/).waitFor()
     await action('Cancel').click()
-    assert.equal(assignments().length, 0)
+    assert.equal(writes.length, beforeRemoval)
     await action('Remove group').click()
     rejectBeta = true
     await action('Remove group').click()
     const failure = menu.getByRole('alert')
-    await failure.filter({ hasText: 'Beta: This session changed. Refresh and try again.' }).waitFor()
-    assert.deepEqual(assignments(), [{ session: '$1', name: 'Alpha', group: '' }, { session: '$2', name: 'Beta', group: '' }])
+    await failure.filter({ hasText: 'Beta: The session name changed. Refresh the list and try again.' }).waitFor()
+    const beta = { session: '$2', name: 'Beta' }
+    const removal = members => ({ endpoint: 'areas/remove', group: 'tether', members })
+    const first = removal([{ session: '$1', name: 'Alpha' }, beta])
+    assert.deepEqual(writes.slice(beforeRemoval), [first])
+    assert.ok(reads.includes('prefs') && reads.includes('sessions'))
     assert.equal(prefs.groups.some(group => group.id === 'tether'), true)
     assert.equal(panes[2].area, '')
     rejectBeta = false
     await action('Remove group').click()
     await gone()
-    assert.deepEqual(assignments().slice(2), [{ session: '$2', name: 'Beta', group: '' }])
+    await heading('tether').waitFor({ state: 'detached' })
+    assert.deepEqual(writes.slice(beforeRemoval), [first, removal([beta])])
+    assert.ok(reads.includes('prefs'))
     assert.deepEqual(prefs.groups, [{ id: 'work', name: 'Work' }])
     assert.deepEqual(prefs.groupOf, legacy)
-    console.log('ok removal clears only confirmed sessions, retains the group after a named failure, and archives it after retry')
+    console.log('ok confirmed removal calls areas/remove, refreshes both lists, and shows named failures for retry')
 
     writes.length = 0
     const organize = page.locator('dialog[aria-labelledby="organize-title"][open]')

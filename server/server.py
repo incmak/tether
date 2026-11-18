@@ -560,7 +560,7 @@ def sessions():
 TMUX_WRITES = {quick_tab.START_PATH, quick_tab.MOVE_PATH, '/mobile/api/split', '/mobile/api/fork', '/mobile/api/delegate', '/mobile/api/agent-tab', '/mobile/api/continue', '/mobile/api/review-link', '/mobile/api/resume', '/mobile/api/shell', '/mobile/api/session',
                '/mobile/api/tmux-sessions', '/mobile/api/rename', '/mobile/api/pane-name', '/mobile/api/pane-icon', '/mobile/api/pane-icon/draw', tab_brief.PATH, '/mobile/api/side-shell',
                '/mobile/api/side-shell/end', '/mobile/api/start', '/mobile/api/merge', '/mobile/api/auto-resume', '/mobile/api/review-stalled', undo_api.PATH,
-               areas_api.ASSIGN} | groups_api.WRITES
+               areas_api.ASSIGN, areas_api.REMOVE} | groups_api.WRITES
 
 
 def _web_draft(pane):
@@ -2041,7 +2041,8 @@ class Handler(BaseHTTPRequestHandler):
             elif path == '/mobile/api/shortcuts':
                 self.respond(200, {'shortcuts': shortcuts.load()})
             elif path == '/mobile/api/prefs':
-                self.respond(200, prefs_sync.load())
+                stored = prefs_sync.load()
+                self.respond(200, {'prefs': stored['prefs'], 'version': stored['version']})
             elif path == undo_api.PATH:
                 undo_api.get(self, undo_env())
             elif path == '/mobile/api/auto-resume':
@@ -2673,7 +2674,7 @@ class Handler(BaseHTTPRequestHandler):
                         for key in ('order', 'paneOrder'):  # a drag that reorders sessions or tabs
                             if isinstance(body.get('changes'), dict) and key in body['changes']:
                                 undo.record_order(key, before.get(key), saved['prefs'].get(key))
-                    self.respond(200, saved)
+                    self.respond(200, {'prefs': saved['prefs'], 'version': saved['version']})
                 except ValueError as exc:
                     self.respond(400, {'error': str(exc)})
                 return

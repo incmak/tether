@@ -144,7 +144,7 @@ function App() {
     }
   }, [])
   const { data, error, loading, refresh } = usePolling(fetchSessions, 4000)
-  const [prefs, update, saveGroups] = usePrefs()
+  const [prefs, update, saveGroups, removeGroup] = usePrefs()
   useEffect(() => {
     const pending = resumeBackground(api)
     if (pending) void pending.promise.then(item => applyPhoto(item, update)).catch(() => { /* A resumed job can expire or disappear after a server restart. */ })
@@ -1144,7 +1144,7 @@ function App() {
         loadMarks()
       }}
       onMove={step => move(actionSession.id, step)} onProject={opener => openProject({ session: actionSession.id, opener })} onClose={() => setActions(null)} onDone={(newPane, direction) => { setActions(null); if (newPane) void openNewPane(newPane, direction); else void refresh() }} />}
-    {groupActions && menuGroup && <GroupActions key={menuGroup.id} api={api} group={menuGroup} prefs={prefs} sessions={allSessions} saveGroups={saveGroups} refresh={refresh} at={groupActions.at}
+    {groupActions && menuGroup && <GroupActions key={menuGroup.id} group={menuGroup} prefs={prefs} sessions={allSessions} saveGroups={saveGroups} removeGroup={removeGroup} refresh={refresh} at={groupActions.at}
       onContext={opener => openProject({ area: menuGroup.id, opener })} onClose={() => setGroupActions(null)} />}
     {paneActions && panes.find(item => item.id === paneActions) && (() => { const target = panes.find(item => item.id === paneActions)!; const shown = sessions.find(item => item.id === target.tmux_session); const archived = isTabArchived(target, prefs.archivedTabs) || (!!shown && shown.panes.length <= 1 && isArchived(shown, prefs.archived)); return <PaneActions key={`${target.id}-${paneClose}`} startClose={paneClose} onSelect={() => { setTabPick(stamp({ ids: [target.id], anchor: target.id }, paneThreads)); setChoosing(true) }} api={api} mainModel={prefs.mainModel} panes={panes} tabCount={panes.filter(item => item.tmux_session === target.tmux_session).length} archived={archived} onArchive={() => archived ? restoreTab(target) : archiveTab(target)} pane={target} color={prefs.colors?.[target.id]} onColor={color => update(current => ({ colors: withColor(current.colors, target.id, color) }))} at={menuAt} place={placeFor(target.id)} session={sessions.find(item => item.id === target.tmux_session)} targets={moveTargets} onClose={() => setPaneActions(null)} onFork={() => { setPaneActions(null); void fork(target) }} onDone={(newPane, direction) => { setPaneActions(null); if (newPane) void openNewPane(newPane, direction); else void refresh() }} /> })()}
     {(choosing || tabPick.ids.length > 0) && <TabSelectionBar api={api} panes={panes} sessions={sessions} ids={tabPick.ids} threads={tabPick.threads} choosing={choosing} mainModel={prefs.mainModel} onKeep={ids => setTabPick(current => ({ ids, anchor: ids[0] ?? null, threads: current.threads }))} onClear={clearPick} onDone={() => void refresh()} />}

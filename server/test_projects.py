@@ -194,8 +194,9 @@ class ProjectTests(unittest.TestCase):
             projects.write_note(pid, f'{name}.md', f'# A {name} note\nA {name} fact.')
         text = projects.render(PID, home=self.home, group=stack, area=area)
         expected = ['# Tether project', '## Notes', '## Group: Work', 'Every session in this group',
-                    'Group folder:', 'Group rule.', 'group.txt', 'Save facts for the whole group', 'Session rule.',
-                    'session.txt', '## Stack: Docs', 'Stack rule.', 'stack.txt', '## Tab icon', '### Group notes',
+                    'Group folder:', 'Save group notes', 'Group rule.', 'group.txt', 'Session rule.',
+                    'session.txt', '## Stack: Docs', 'Save stack notes', 'Stack rule.', 'stack.txt',
+                    '## Tab icon', '### Group notes',
                     '### Project notes', '### Stack notes', 'A group fact.', 'A session fact.', 'A stack fact.']
         offsets = [text.index(part) for part in expected]
         self.assertEqual(offsets, sorted(offsets))
@@ -241,6 +242,8 @@ class ProjectTests(unittest.TestCase):
                     self.assertIn(title, text)
                     self.assertIn(f'{name} folder: {projects.bundle(pid)}\n', text)
                     self.assertIn(f'Full text is in the {name.lower()} folder.', text)
+                for level, pid in (('group', area['pid']), ('stack', stack['pid'])):
+                    self.assertIn(f'Save {level} notes in {projects.bundle(pid)}/notes/', text)
 
     def test_notes_list_new_badge_and_soft_delete(self):
         projects.write_note(PID, 'MEMORY.md', '- [Build](build.md)\n')

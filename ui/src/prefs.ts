@@ -137,6 +137,9 @@ export function savePending(pending: Shared): void {
 }
 
 interface Stored { prefs: Shared; version: number }
+interface GroupMember { session: string; name: string }
+interface RemoveGroupResult { ok: boolean; failed: { session: string; error: string }[] }
+export type RemoveGroup = (group: string, members: GroupMember[]) => Promise<RemoveGroupResult>
 const PULL_MS = 20000
 export const PREFS_PULL_EVENT = 'tether-prefs-pull'
 
@@ -268,24 +271,13 @@ export function usePrefs() {
     setPrefs(next)
   }, [flush, persist])
 
-  // Assignments depend on the server having accepted the group. A failed removal must leave it visible.
-  const saveGroups = useCallback((change: (current: Prefs) => Pick<Partial<Prefs>, 'groups' | 'groupBy'>) => {
+  // Keep group operations in order with the preferences they read and write.
+  const writeGroups = useCallback(<T>(write: () => Promise<T>) => {
     const done = groupWrites.current.catch(() => {}).then(async () => {
       if (flushing.current) await flushing.current
       busy.current = true
       try {
-        // Group edits replace the server's list. Read it first so unrelated groups from another device stay.
-        apply(await request<Stored>('prefs'))
-        const changes = change(latest.current)
-        if (!Object.keys(changes).length) return latest.current.groups
-        const queued = { ...pending.current }
-        const saved = await request<Stored>('prefs', { changes })
-        for (const key of ['groups', 'groupBy'] as const) {
-          if (key in changes && pending.current[key] === queued[key]) delete pending.current[key]
-        }
-        persist()
-        apply(saved)
-        return saved.prefs.groups ?? latest.current.groups
+        return await write()
       } finally {
         busy.current = false
         if (Object.keys(pending.current).length) {
@@ -296,6 +288,33 @@ export function usePrefs() {
     })
     groupWrites.current = done
     return done
-  }, [apply, flush, persist])
-  return [prefs, update, saveGroups] as const
+  }, [flush])
+
+  const saveGroups = useCallback((change: (current: Prefs) => Pick<Partial<Prefs>, 'groups' | 'groupBy'>) => writeGroups(async () => {
+    // Group edits replace the server's list. Read it first so unrelated groups from another device stay.
+    apply(await request<Stored>('prefs'))
+    const changes = change(latest.current)
+    if (!Object.keys(changes).length) return latest.current.groups
+    const queued = { ...pending.current }
+    const saved = await request<Stored>('prefs', { changes })
+    for (const key of ['groups', 'groupBy'] as const) {
+      if (key in changes && pending.current[key] === queued[key]) delete pending.current[key]
+    }
+    persist()
+    apply(saved)
+    return saved.prefs.groups ?? latest.current.groups
+  }), [apply, persist, writeGroups])
+
+  const removeGroup = useCallback<RemoveGroup>((group, members) => writeGroups(async () => {
+    const result = await request<RemoveGroupResult>('areas/remove', { group, members })
+    if (result.ok && pending.current.groups) {
+      pending.current.groups = pending.current.groups.filter(item => item.id !== group)
+      persist()
+    }
+    try { apply(await request<Stored>('prefs')) }
+    catch (error) { if (result.ok) throw error } // Keep the named failures if the refresh also fails.
+    return result
+  }), [apply, persist, writeGroups])
+
+  return [prefs, update, saveGroups, removeGroup] as const
 }

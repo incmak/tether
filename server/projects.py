@@ -365,19 +365,16 @@ def _group_parts(group, home, *, area=False):
     level = 'Group' if area else 'Stack'
     if area:
         intro = 'Every session in this group shares this context.\n'
-        rule = f'Save facts for the whole group as Markdown notes in {folder}/notes/ (same rules as project notes).\n'
     else:
         intro = (f'This tab is in the stack "{name}" of this tmux session. '
                  + ('The user wrote this guidance for agents in the stack. Follow it.\n' if text or pinned else '\n'))
-        rule = (f'Save a fact that only this stack needs as a Markdown note in {folder}/notes/ (same rules as project notes). '
-                'Facts for the whole session go in the project notes folder.\n')
-    heading = f'\n## {level}: {name}\n{intro}{level} folder: {folder}\n'
+    rule = f'Save {level.lower()} notes in {folder}/notes/\n'
+    heading = f'\n## {level}: {name}\n{intro}{level} folder: {folder}\n{rule}'
     main = []
     if text:
         main.append(f'\n### {level} instructions\n{text}\n')
     if pinned:
         main.append(_pinned_part(pinned, f'### {level} pinned files'))
-    main.append(('\n' if main else '') + rule)
     listing = (f'\n### {level} notes\n' + ''.join(f'- {item["name"]}: {item["title"]}\n' for item in found)) if found else ''
     excerpts = []
     for item in found[:NEWEST]:
@@ -529,7 +526,7 @@ def marks(run=subprocess.run, home=None):
     if shown.returncode:
         return {}
     out, revisions, area_revisions = {}, {}, {}
-    saved_groups = prefs_sync.load()['prefs'].get('groups', [])
+    stored = prefs_sync.load()
     for line in shown.stdout.splitlines():
         fields = line.split('\t', 6)
         if len(fields) not in (4, 6, 7) or not ID.fullmatch(fields[1]):
@@ -547,7 +544,7 @@ def marks(run=subprocess.run, home=None):
                 revisions[gpid] = meta(gpid)['revision']
             expected += f'+{gpid}:{revisions[gpid]}'
         if area_id not in area_revisions:
-            area_revisions[area_id] = area_revision(areas.resolve_id(area_id, saved_groups), home)
+            area_revisions[area_id] = area_revision(areas.resolve_id(area_id, stored), home)
         expected += area_revisions[area_id]
         if started and started != expected:
             mark['stale'].append(pane)

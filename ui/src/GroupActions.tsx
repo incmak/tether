@@ -1,16 +1,15 @@
 import { useRef, useState } from 'react'
 import { ArrowDown, ArrowUp, BookMarked, Pencil, Trash2, X } from 'lucide-react'
 import { errorText } from './api'
-import type { Api } from './api'
-import { assignSessionGroups, confirmedGroupOf } from './areas'
+import { confirmedGroupOf } from './areas'
 import type { Anchor } from './hooks'
 import type { SaveGroups, SessionGroup } from './Organize'
-import type { Prefs } from './prefs'
+import type { Prefs, RemoveGroup } from './prefs'
 import { useActionsDialog } from './Sheets'
 import type { Session } from './Sidebar'
 
-export function GroupActions({ api, group, prefs, sessions, saveGroups, refresh, at, onContext, onClose }: {
-  api: Api; group: SessionGroup; prefs: Prefs; sessions: Session[]; saveGroups: SaveGroups; refresh: () => Promise<unknown>
+export function GroupActions({ group, prefs, sessions, saveGroups, removeGroup, refresh, at, onContext, onClose }: {
+  group: SessionGroup; prefs: Prefs; sessions: Session[]; saveGroups: SaveGroups; removeGroup: RemoveGroup; refresh: () => Promise<unknown>
   at?: Anchor; onContext: (opener: HTMLButtonElement) => void; onClose: () => void
 }) {
   const [mode, setMode] = useState<'menu' | 'rename' | 'remove'>('menu')
@@ -60,10 +59,17 @@ export function GroupActions({ api, group, prefs, sessions, saveGroups, refresh,
 
   function remove() {
     void run(async () => {
-      const failures = await assignSessionGroups(api, members.map(session => ({ session, group: '' })))
-      await refresh()
-      if (failures.length) throw new Error(failures.join(' '))
-      await saveGroups(current => ({ groups: current.groups.filter(item => item.id !== group.id) }))
+      try {
+        const result = await removeGroup(group.id, members.map(({ id, name }) => ({ session: id, name })))
+        if (!result.ok) {
+          throw new Error(result.failed.map(({ session, error }) => {
+            const name = sessions.find(item => item.id === session)?.name ?? session
+            return `${name}: ${error}`
+          }).join(' '))
+        }
+      } finally {
+        await refresh()
+      }
     })
   }
 
