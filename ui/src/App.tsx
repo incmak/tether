@@ -21,13 +21,16 @@ import './layouts.css'
 import './glass.css'
 import { PlanUsage, Sidebar, groupSessions, isArchived, isDone, needsYou, paneTitle, runningPanes, shownIndex, sortByPrefs, toggleArchive } from './Sidebar'
 import type { Session } from './Sidebar'
-import { withColor, withGroup } from './Organize'
+import { withColor } from './Organize'
+import { GroupActions } from './GroupActions'
+import { assignSessionGroup, confirmedGroupOf, groupOfSession } from './areas'
 import { PaneActions, ResumeChat, SessionActions, Settings } from './Sheets'
 import { NO_SELECTION, choose, keepLive, stamp } from './tabSelection'
 import type { TabPickControls, TabSelection } from './tabSelection'
 import { TabSelectionBar } from './TabSelectionBar'
 import type { Place } from './Sheets'
 import { ProjectSheet, useProjectMarks } from './Project'
+import type { ContextParent } from './Project'
 import { BacklogSheet } from './Backlog'
 import { RemindersSheet } from './Reminders'
 import { groupReminders, useReminders } from './reminders'
@@ -101,6 +104,20 @@ import { useActivityPing } from './activityPing'
 import { useUsageLog } from './uiUsage'
 import { useQuickCreate } from './QuickToast'
 
+type ProjectTarget = ({ session: string; group?: string; pin?: string } | { area: string }) & { opener?: HTMLButtonElement }
+
+function returnFocus(opener: HTMLElement) {
+  requestAnimationFrame(() => {
+    if (opener.isConnected && opener.getClientRects().length) opener.focus({ preventScroll: true })
+    else {
+      const dialogs = [...document.querySelectorAll<HTMLDialogElement>('dialog[open]')].filter(item => item.matches(':modal'))
+      const dialog = dialogs[dialogs.length - 1]
+      const fallback = dialog?.querySelector<HTMLButtonElement>('button:not(:disabled)') ?? document.querySelector<HTMLButtonElement>('.sidebar .organize-button')
+      fallback?.focus({ preventScroll: true })
+    }
+  })
+}
+
 // One tap turns notifications for this pane off or on. Hidden until this browser has notifications on.
 
 function App() {
@@ -127,7 +144,7 @@ function App() {
     }
   }, [])
   const { data, error, loading, refresh } = usePolling(fetchSessions, 4000)
-  const [prefs, update] = usePrefs()
+  const [prefs, update, saveGroups] = usePrefs()
   useEffect(() => {
     const pending = resumeBackground(api)
     if (pending) void pending.promise.then(item => applyPhoto(item, update)).catch(() => { /* A resumed job can expire or disappear after a server restart. */ })
@@ -137,6 +154,7 @@ function App() {
   const [newSession, setNewSession] = useState<false | { at?: Anchor }>(false)
   const [newStack, setNewStack] = useState<{ pane: Pane; at?: Anchor } | null>(null)
   const [actions, setActions] = useState<string | null>(null)
+  const [groupActions, setGroupActions] = useState<{ id: string; at?: Anchor; opener: HTMLElement } | null>(null)
   const [actionsDelete, setActionsDelete] = useState(false)
   const [paneActions, setPaneActions] = useState<string | null>(null)
   // The × on a tab opens the tab menu at its close question (PaneActions startClose).
@@ -159,7 +177,19 @@ function App() {
   const menuBacklog = useMemo(() => ({ api, open: (query: string) => setBacklog({ mode: 'page', query }) }), [api])
   const [backlogAdd, setBacklogAdd] = useState<{ text: string; pane: Pane } | null>(null)
   // The Project sheet for a tmux session, with a file from Files to pin when it came from there.
-  const [project, setProject] = useState<{ session: string; pin?: string; group?: string } | null>(null)
+  const [projects, setProjects] = useState<ProjectTarget[]>([])
+  const openProject = (target: ProjectTarget) => setProjects([target])
+  const previousProjects = useRef(projects)
+  useEffect(() => {
+    const opener = previousProjects.current[projects.length]?.opener
+    previousProjects.current = projects
+    if (opener) returnFocus(opener)
+  }, [projects])
+  const previousGroupActions = useRef(groupActions)
+  useEffect(() => {
+    if (!groupActions && previousGroupActions.current) returnFocus(previousGroupActions.current.opener)
+    previousGroupActions.current = groupActions
+  }, [groupActions])
   const [planSheet, setPlanSheet] = useState(false)
   const [liveMode, setLive] = useState(false)
   const [liveReveal, setLiveReveal] = useState(0)  // a new ask while Friday runs as a bubble opens its window again
@@ -230,7 +260,8 @@ function App() {
   const tabPick = useMemo(() => keepLive(tabPickState, paneThreads), [tabPickState, paneThreads])
   const clearPick = useCallback(() => { setTabPick(NO_SELECTION); setChoosing(false) }, [])
   const sessions = useMemo(() => groupSessions(panes, item => isTabArchived(item, prefs.archivedTabs) && item.id !== prefs.selected).map(item => ({ ...item, panes: orderPanes(item.panes, prefs.paneOrder[item.id]), groups: data?.groups?.[item.id] })), [panes, data?.groups, prefs.archivedTabs, prefs.selected, prefs.paneOrder])
-  const archivedTabs = useMemo(() => groupSessions(panes).flatMap(session => session.panes.filter(item => isTabArchived(item, prefs.archivedTabs) && item.id !== prefs.selected)), [panes, prefs.archivedTabs, prefs.selected])
+  const allSessions = useMemo(() => groupSessions(panes), [panes])
+  const archivedTabs = useMemo(() => allSessions.flatMap(session => session.panes.filter(item => isTabArchived(item, prefs.archivedTabs) && item.id !== prefs.selected)), [allSessions, prefs.archivedTabs, prefs.selected])
   const livePins = useMemo(() => prefs.sidePins.flatMap(pin => { const pane = panes.find(item => item.id === pin.pane && item.agent !== 'shell'); return pane ? [{ pin, pane }] : [] }), [prefs.sidePins, panes])
   const pinKeys = useRef<(dir: 1 | -1) => boolean>(() => false)
   const groupKeys = useRef<(dir: 1 | -1) => boolean>(() => false)
@@ -319,8 +350,7 @@ function App() {
   const live = useMemo(() => new Set(sessions.flatMap(session => session.panes.map(item => item.id))), [sessions])
   const owner = pane ? sessions.find(item => item.id === pane.tmux_session) : undefined
   const [marks, loadMarks] = useProjectMarks(api, panes.length > 0)
-  // Files → "Pin to project": the open chat's session gets the file.
-  const pinTarget = owner ? { label: `Pin to ${owner.name} project`, run: (path: string) => setProject({ session: owner.id, pin: path }) } : undefined
+  const pinTarget = owner ? { label: `Pin to ${owner.name} session context`, run: (path: string) => openProject({ session: owner.id, pin: path }) } : undefined
   // Each tmux session keeps its own layout. Selecting a pane that the current layout shows only moves focus;
   // selecting any other pane opens its own session's layout, so other sessions never land in this split.
   const deskKey = deskKeyFor(prefs.layout, pane?.id, owner?.id, sessions.map(item => item.id))
@@ -877,6 +907,38 @@ function App() {
     } catch (error) { setNotice(errorText(error)) }
   }
   const actionSession = sessions.find(item => item.id === actions)
+  const actionGroup = actionSession && groupOfSession(actionSession, prefs)
+  const confirmedActionGroup = actionSession && confirmedGroupOf(actionSession, prefs)
+  const menuGroup = groupActions && prefs.groups.find(group => group.id === groupActions.id)
+  if (groupActions && !menuGroup) setGroupActions(null)
+  const projectTargets = projects.map(target => {
+    if ('area' in target) {
+      const area = prefs.groups.find(group => group.id === target.area)
+      return area ? { key: `area:${area.id}`, props: { area, sessions: allSessions, prefs, refresh } } : null
+    }
+    const session = sessions.find(item => item.id === target.session) ?? allSessions.find(item => item.id === target.session)
+    const group = data?.groups?.[target.session]?.find(item => item.id === target.group)
+    return session && (!target.group || group) ? {
+      key: `${session.id}/${group?.id ?? ''}`,
+      props: { session, group, mark: marks[session.id], pin: target.pin },
+    } : null
+  })
+  const goneProject = projectTargets.indexOf(null)
+  if (goneProject !== -1) setProjects(projects.slice(0, goneProject))
+  const openParent = (parent: ContextParent, opener: HTMLButtonElement) => {
+    const target = parent.kind === 'group' ? { area: parent.id, opener } : { session: parent.id, opener }
+    setProjects(current => [...current, target])
+  }
+  async function dropSessionGroup(session: Session, group: string) {
+    const name = prefs.groups.find(item => item.id === group)?.name
+    if (group && !name) return
+    try {
+      await assignSessionGroup(api, session, group)
+      await refresh()
+      loadMarks()
+      setNotice(group ? `${session.name} moved to group ${name}` : `${session.name} moved to No group`)
+    } catch (failure) { setNotice(errorText(failure)) }
+  }
   const ordered = sortByPrefs(sessions, prefs.order).map(item => item.id)
   // Sessions a pane or a session can move into from the ⋯ menus (the keyboard path for drag to merge).
   const moveTargets = sortByPrefs(sessions, prefs.order).filter(item => !isArchived(item, prefs.archived))
@@ -894,7 +956,12 @@ function App() {
   }
   const canMessage = sessions.some(item => item.panes.some(p => p.agent !== 'shell' && p.writable))
   const words = useMemo(() => wordsFor(prefs.tmuxWords), [prefs.tmuxWords])
-  const sidebarProps = { onDeck: () => setDeck(true), review, archivedTabs, stacks: data?.groups, onRestoreTab: restoreTab, api, sessions, marks, onMarks: loadMarks, selected: openId, slots: multi && !home ? view?.slots : undefined, drag: !!view && !home, onDropPane: view && !home ? dropPane : undefined, onDropSession: view && !home ? dropSession : undefined, onDropChat: view && !home ? dropChat : undefined, prefs, update, loading, loaded: !!data, error, onRetry: () => refresh(), onReload: reload, onOpen: openPane, onNew: (at?: Anchor) => { setDrawer(false); setNewSession({ at: view ? at : undefined }) }, onActions: (item: Session, remove?: boolean, at?: Anchor) => { if (remove) setDrawer(false); setMenuAt(view ? at : undefined); setActionsDelete(!!remove); setActions(item.id) }, onPaneActions: (item: Pane, at?: Anchor) => { setDrawer(false); setMenuAt(view ? at : undefined); setPaneClose(false); setPaneActions(item.id) }, tabPick: tabPickControls, onPastChat: pickPastChat, onSettings: () => { setDrawer(false); setSettings(true) }, onUndoHistory: () => { setDrawer(false); setUndoHistory(true) }, onBacklog: () => { setDrawer(false); setBacklog({ mode: 'sheet' }) }, reminders: { due: dueReminders.length, onOpen: () => { setDrawer(false); setRemindersOpen(true) } }, reminder: reminderEntry, work: workLinks, onCommandMenu: view && !home ? () => setMenu('commands') : undefined, onFactory: () => { setDrawer(false); setFactory(true) }, onMessageAll: canMessage ? () => { setDrawer(false); setAgentsPage('message') } : undefined, onOpenShell: view ? openShell : undefined, onShellsEnded: shellsEnded, onAddPane: (item: Session, at: Anchor) => { setDrawer(false); setTabTask({ pane: item.panes.find(entry => entry.id === prefs.lastPane[item.id]) ?? item.panes[0], at }) } }
+  const groupSidebarProps = {
+    saveGroups, refresh,
+    onGroupActions: (id: string, at: Anchor, opener: HTMLElement) => setGroupActions({ id, at: view ? at : undefined, opener }),
+    onDropSessionGroup: (session: Session, group: string) => void dropSessionGroup(session, group),
+  }
+  const sidebarProps = { ...groupSidebarProps, onDeck: () => setDeck(true), review, archivedTabs, stacks: data?.groups, onRestoreTab: restoreTab, api, sessions, marks, onMarks: loadMarks, selected: openId, slots: multi && !home ? view?.slots : undefined, drag: !!view && !home, onDropPane: view && !home ? dropPane : undefined, onDropSession: view && !home ? dropSession : undefined, onDropChat: view && !home ? dropChat : undefined, prefs, update, loading, loaded: !!data, error, onRetry: () => refresh(), onReload: reload, onOpen: openPane, onNew: (at?: Anchor) => { setDrawer(false); setNewSession({ at: view ? at : undefined }) }, onActions: (item: Session, remove?: boolean, at?: Anchor) => { if (remove) setDrawer(false); setMenuAt(view ? at : undefined); setActionsDelete(!!remove); setActions(item.id) }, onPaneActions: (item: Pane, at?: Anchor) => { setDrawer(false); setMenuAt(view ? at : undefined); setPaneClose(false); setPaneActions(item.id) }, tabPick: tabPickControls, onPastChat: pickPastChat, onSettings: () => { setDrawer(false); setSettings(true) }, onUndoHistory: () => { setDrawer(false); setUndoHistory(true) }, onBacklog: () => { setDrawer(false); setBacklog({ mode: 'sheet' }) }, reminders: { due: dueReminders.length, onOpen: () => { setDrawer(false); setRemindersOpen(true) } }, reminder: reminderEntry, work: workLinks, onCommandMenu: view && !home ? () => setMenu('commands') : undefined, onFactory: () => { setDrawer(false); setFactory(true) }, onMessageAll: canMessage ? () => { setDrawer(false); setAgentsPage('message') } : undefined, onOpenShell: view ? openShell : undefined, onShellsEnded: shellsEnded, onAddPane: (item: Session, at: Anchor) => { setDrawer(false); setTabTask({ pane: item.panes.find(entry => entry.id === prefs.lastPane[item.id]) ?? item.panes[0], at }) } }
   // The command menu runs the same actions as the keys. A command shows only when it would do something now.
   const commands: Command[] = view ? [
     { label: 'Home', key: '⌥H', run: () => chooseScreen('home') },
@@ -938,7 +1005,7 @@ function App() {
     const groupHooks: GroupHooks | undefined = owner?.groups?.length ? {
       seen: prefs.seen, selected: openId, hidden: archivedTabs.filter(item => item.tmux_session === owner.id),
       onStart: (group, from) => void split('right', from, group),
-      onContext: group => setProject({ session: owner.id, group: group.id }),
+      onContext: (group, opener) => openProject({ session: owner.id, group: group.id, opener }),
       onNewStack: (from, at) => setNewStack({ pane: from, at: view ? at : undefined }),
       mainModel: prefs.mainModel,
     } : undefined
@@ -980,7 +1047,8 @@ function App() {
     'data-tint': tint ? '' : undefined, 'data-fill': fill !== undefined ? '' : undefined,
   }
   if (unauthorized) return <main className="signin"><Terminal size={32} strokeWidth={1.4} /><h1>Sign in</h1><p>Sign in to access your terminal sessions.</p><a className="primary" href="/mobile/login?next=/chat/">Sign in</a></main>
-  return <WordsContext.Provider value={words}><main className={['app-shell', (view || (wide && home)) && !desk.sidebar && 'no-sidebar', wide && 'with-rail', files && 'screen-files', wide && share && 'screen-share', home && wide && 'screen-home', (home || noTerminal) && !wide && 'phone-home', !wide && 'phone-tabs', phoneFiles && 'phone-files', !wide && share && 'phone-share'].filter(Boolean).join(' ')} style={shellStyle} {...lookAttrs}>{wide && <Rail screen={home ? 'home' : screen} waiting={waitingCount} onScreen={chooseScreen} onLive={openLive} nav={{ ...navAvailable, onBack: goBack, onForward: goForward }} />}<aside className="sidebar"><Sidebar {...sidebarProps} /></aside><dialog {...drawerModal} className="drawer" aria-label="Sessions" onClick={event => { const box = event.currentTarget.getBoundingClientRect(); if (event.target === event.currentTarget && (event.clientX > box.right || event.clientX < box.left || event.clientY < box.top || event.clientY > box.bottom)) setDrawer(false) }} onClose={() => setDrawerPresent(false)}>{(drawer || drawerPresent) && <Sidebar {...sidebarProps} onClose={() => setDrawer(false)} />}</dialog>
+  const noticeToast = notice && <div className="toast app-toast" role="status">{notice}</div>
+  return <WordsContext.Provider value={words}><main className={['app-shell', (view || (wide && home)) && !desk.sidebar && 'no-sidebar', wide && 'with-rail', files && 'screen-files', wide && share && 'screen-share', home && wide && 'screen-home', (home || noTerminal) && !wide && 'phone-home', !wide && 'phone-tabs', phoneFiles && 'phone-files', !wide && share && 'phone-share'].filter(Boolean).join(' ')} style={shellStyle} {...lookAttrs}>{wide && <Rail screen={home ? 'home' : screen} waiting={waitingCount} onScreen={chooseScreen} onLive={openLive} nav={{ ...navAvailable, onBack: goBack, onForward: goForward }} />}<aside className="sidebar"><Sidebar {...sidebarProps} /></aside><dialog {...drawerModal} className="drawer" aria-label="Sessions" onClick={event => { const box = event.currentTarget.getBoundingClientRect(); if (event.target === event.currentTarget && (event.clientX > box.right || event.clientX < box.left || event.clientY < box.top || event.clientY > box.bottom)) setDrawer(false) }} onClose={() => setDrawerPresent(false)}>{(drawer || drawerPresent) && <Sidebar {...sidebarProps} onClose={() => setDrawer(false)} />}{drawer && noticeToast}</dialog>
     {pane ? (view ? <Workspace layout={desk} slots={slotPanes} focus={view.focus} zoomed={zoomed && multi} onCount={setCount} onFocus={focusSlot} onLayout={setDesk}
       renderSlot={(target, index, shown) => chatFor(target, shown > 1 || zoomed ? { index, zoomed, onZoom: toggleZoom, onClose: zoomed ? undefined : () => closeSlot(index), onPick: () => setPicking(index), onSwapTo: to => swap(index, to), onDragStart: event => { event.dataTransfer.setData(DRAG_SLOT, String(index)); event.dataTransfer.effectAllowed = 'move' } } : undefined)}
       onDropPane={dropPane} onDropSession={dropSession} onDropChat={dropChat} onSwap={swap}
@@ -1031,7 +1099,7 @@ function App() {
       onClose={name => { if (name === 'sessions') setDesk({ sidebar: false }); else if (name === 'inbox') setDesk({ inbox: false }); else update(current => ({ panelsClosed: { ...current.panelsClosed, [lookId]: [...new Set([...(current.panelsClosed[lookId] ?? []), name])] } })) }}
       onOpen={name => update(current => ({ panelsClosed: { ...current.panelsClosed, [lookId]: (current.panelsClosed[lookId] ?? []).filter(item => item !== name) } }))} />}
     {view && picking !== null && picking < view.slots.length && <SlotPicker index={picking} sessions={sortByPrefs(sessions, prefs.order).filter(item => !isArchived(item, prefs.archived))} slots={view.slots} onPane={id => { showInSlot(id, picking); setPicking(null) }} onSession={target => { showSession(target); setPicking(null) }} onClose={() => setPicking(null)} />}
-    {project && sessions.some(item => item.id === project.session && (!project.group || item.groups?.some(group => group.id === project.group))) && <ProjectSheet key={`${project.session}/${project.group ?? ''}`} api={api} session={sessions.find(item => item.id === project.session)!} group={project.group ? sessions.find(item => item.id === project.session)!.groups?.find(item => item.id === project.group) : undefined} mark={marks[project.session]} pin={project.pin} onChanged={loadMarks} onClose={() => setProject(null)} />}
+    {projectTargets.map((target, index) => target && <ProjectSheet key={target.key} {...target.props} api={api} onChanged={loadMarks} onInherit={openParent} onClose={() => setProjects(current => current.slice(0, index))} />)}
     {backlog && <BacklogSheet key={backlog.query ?? ''} api={api} panes={panes} onOpenPane={openPane} page={backlog.mode === 'page'} query={backlog.query}
       onResize={() => setBacklog({ ...backlog, mode: backlog.mode === 'page' ? 'sheet' : 'page' })} onClose={() => setBacklog(null)} />}
     {remindersOpen && <RemindersSheet api={api} polled={reminderList} panes={panes} current={panes.find(item => item.id === openId)} onOpenPane={openPane}
@@ -1057,13 +1125,31 @@ function App() {
       onPin={() => update(current => ({ pinned: current.pinned.includes(actionSession.id) ? current.pinned.filter(id => id !== actionSession.id) : [...current.pinned, actionSession.id] }))}
       onArchive={() => update(toggleArchive(actionSession))}
       color={prefs.colors?.[actionSession.id]} onColor={color => update(current => ({ colors: withColor(current.colors, actionSession.id, color) }))}
-      groups={prefs.groups} group={prefs.groupOf?.[actionSession.id]}
-      onGroup={(group, created) => update(current => ({ groups: created ? [...current.groups, created] : current.groups, groupOf: withGroup(current.groupOf, actionSession.id, group?.id), ...current.groupBy === 'custom' || !group ? {} : { groupBy: 'custom' as const } }))}
-      onMove={step => move(actionSession.id, step)} onProject={() => { setActions(null); setProject({ session: actionSession.id }) }} onClose={() => setActions(null)} onDone={(newPane, direction) => { setActions(null); if (newPane) void openNewPane(newPane, direction); else void refresh() }} />}
+      groups={prefs.groups} group={actionGroup} legacyGroup={!!actionGroup && !confirmedActionGroup}
+      onGroupContext={confirmedActionGroup ? opener => openProject({ area: confirmedActionGroup, opener }) : undefined}
+      onGroup={async (target, group, created) => {
+        let id = group?.id ?? ''
+        if (created) {
+          const saved = await saveGroups(current => {
+            if (current.groups.some(item => item.name.toLowerCase() === created.name.toLowerCase())) return {}
+            if (current.groups.length >= 20) throw new Error('You can have up to 20 groups.')
+            return { groups: [...current.groups, created] }
+          })
+          const found = saved.find(item => item.name.toLowerCase() === created.name.toLowerCase())
+          if (!found) throw new Error('Tether could not save the group.')
+          id = found.id
+        }
+        await assignSessionGroup(api, target, id)
+        if (id) update(current => current.groupBy === 'custom' ? {} : { groupBy: 'custom' })
+        loadMarks()
+      }}
+      onMove={step => move(actionSession.id, step)} onProject={opener => openProject({ session: actionSession.id, opener })} onClose={() => setActions(null)} onDone={(newPane, direction) => { setActions(null); if (newPane) void openNewPane(newPane, direction); else void refresh() }} />}
+    {groupActions && menuGroup && <GroupActions key={menuGroup.id} api={api} group={menuGroup} prefs={prefs} sessions={allSessions} saveGroups={saveGroups} refresh={refresh} at={groupActions.at}
+      onContext={opener => openProject({ area: menuGroup.id, opener })} onClose={() => setGroupActions(null)} />}
     {paneActions && panes.find(item => item.id === paneActions) && (() => { const target = panes.find(item => item.id === paneActions)!; const shown = sessions.find(item => item.id === target.tmux_session); const archived = isTabArchived(target, prefs.archivedTabs) || (!!shown && shown.panes.length <= 1 && isArchived(shown, prefs.archived)); return <PaneActions key={`${target.id}-${paneClose}`} startClose={paneClose} onSelect={() => { setTabPick(stamp({ ids: [target.id], anchor: target.id }, paneThreads)); setChoosing(true) }} api={api} mainModel={prefs.mainModel} panes={panes} tabCount={panes.filter(item => item.tmux_session === target.tmux_session).length} archived={archived} onArchive={() => archived ? restoreTab(target) : archiveTab(target)} pane={target} color={prefs.colors?.[target.id]} onColor={color => update(current => ({ colors: withColor(current.colors, target.id, color) }))} at={menuAt} place={placeFor(target.id)} session={sessions.find(item => item.id === target.tmux_session)} targets={moveTargets} onClose={() => setPaneActions(null)} onFork={() => { setPaneActions(null); void fork(target) }} onDone={(newPane, direction) => { setPaneActions(null); if (newPane) void openNewPane(newPane, direction); else void refresh() }} /> })()}
     {(choosing || tabPick.ids.length > 0) && <TabSelectionBar api={api} panes={panes} sessions={sessions} ids={tabPick.ids} threads={tabPick.threads} choosing={choosing} mainModel={prefs.mainModel} onKeep={ids => setTabPick(current => ({ ids, anchor: ids[0] ?? null, threads: current.threads }))} onClear={clearPick} onDone={() => void refresh()} />}
     {resume && <ResumeChat api={api} chat={resume} sessions={sessions} onClose={() => setResume(null)} onOpened={id => { setResume(null); openById(id) }} />}
-    {notice && <div className="toast app-toast" role="status">{notice}</div>}
+    {!drawer && noticeToast}
     {planSheet && <PlanUsage api={api} onClose={() => setPlanSheet(false)} />}
     {menu === 'commands' && <CommandMenu sessions={sortByPrefs(sessions, prefs.order).filter(item => !isArchived(item, prefs.archived))} seen={prefs.seen} selected={openId} slots={view && multi ? view.slots : []} commands={commands} onPane={openPane} onSession={showSession} onClose={() => setMenu(null)} groups={prefs} stacks={data?.groups} backlog={menuBacklog} work={menuWork} create={quick.create} />}
     {quick.toast}

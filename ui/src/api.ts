@@ -71,6 +71,7 @@ export interface BrowserFrame extends BrowserSelection { seq: number; width: num
 export interface Pane {
   id: string
   tmux_session: string
+  area?: string  // explicit sidebar group id, '-' for No group, or empty if unset
   label: string
   agent: Agent
   dir: string

@@ -119,7 +119,7 @@ async function main() {
       await page.goto(`${origin}/chat/?session=%251`, { waitUntil: 'load' })
       await page.getByRole('button', { name: /^Session, .* and keys$/ }).click()
       await page.getByRole('button', { name: 'Session options' }).click()
-      await page.getByRole('button', { name: 'Project…' }).click()
+      await page.getByRole('button', { name: 'Session context…' }).click()
       await sheet.waitFor()
     }
     const shot = async name => {
@@ -222,7 +222,7 @@ async function main() {
       await page.keyboard.press('Enter')
       const detail = sheet.locator('.advisor-detail')
       await detail.getByText('Evidence').waitFor()
-      check(`${at} heading names the view`, (await sheet.locator('#project-title').innerText()) === 'Advisor decision')
+      check(`${at} heading names the view`, (await sheet.getByRole('heading', { level: 2 }).innerText()) === 'Advisor decision')
       check(`${at} Back has focus`, await page.evaluate(() => document.activeElement?.textContent === 'All decisions'))
       check(`${at} full question and answer`, (await detail.locator('.advisor-text').first().innerText()) === longQuestion.trim() || (await detail.locator('.advisor-text').first().innerText()).startsWith(longQuestion.slice(0, 200)))
       check(`${at} both advisors shown`, await detail.getByText('Advisor (claude fable) · high confidence').isVisible() && await detail.getByText('Second advisor (codex gpt) · high confidence').isVisible())

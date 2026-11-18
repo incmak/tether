@@ -24,8 +24,8 @@ export interface GroupHooks {
   hidden: Pane[]
   /** Start a new tab in a group ('' = Unstacked), next to `from`. */
   onStart: (group: string, from: Pane) => void
-  /** Open the group's context in the project editor. */
-  onContext: (group: GroupInfo) => void
+  /** Open the stack's context, then return focus to the menu item. */
+  onContext: (group: GroupInfo, opener: HTMLButtonElement) => void
   /** New stack: a name, a folder and an optional first task, beside `from` (NewTask.tsx). `at` = the popover anchor. */
   onNewStack: (from: Pane, at?: Anchor) => void
   /** The main AI model from Settings, for "Suggest stacks". */
@@ -241,7 +241,7 @@ function GroupMenu({ api, session, place, order, at, from, hooks, onClose, onDon
             <button disabled={pending || index <= 0} onClick={() => shift(-1)}>{at ? <ArrowLeft size={18} /> : <ArrowUp size={18} />}{at ? 'Move left' : 'Move up'}</button>
             <button disabled={pending || index >= ids.length - 1} onClick={() => shift(1)}>{at ? <ArrowRight size={18} /> : <ArrowDown size={18} />}{at ? 'Move right' : 'Move down'}</button>
           </>}
-          <button disabled={pending} onClick={() => { onClose(); hooks.onContext(group) }}><ScrollText size={18} />Stack context</button>
+          <button disabled={pending} onClick={event => hooks.onContext(group, event.currentTarget)}><ScrollText size={18} />Stack context</button>
           <hr />
           {count > 0 && <button disabled={pending} title={`Move ${tabs} to Unstacked. No agent stops.`} onClick={() => void run(() => api('groups/ungroup', { session: session.id, group: group.id }))}><FolderOutput size={18} />Unstack<small>{tabs} to Unstacked</small></button>}
           {count > 0

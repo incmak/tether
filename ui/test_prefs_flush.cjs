@@ -90,7 +90,7 @@ async function testFlush(error, newer, expected, retries, warns) {
   const timers = []
   const warnings = []
   const context = {
-    pending, busy, sending, persist, timer: { current: 0 }, rejectedKeep, savePending, ApiError: api.ApiError,
+    pending, busy, sending, persist, timer: { current: 0 }, flushRef: { current: async () => {} }, rejectedKeep, savePending, ApiError: api.ApiError,
     request: async (path, body) => {
       calls.push({ path, body: JSON.parse(JSON.stringify(body)) })
       // The sent batch stays on disk until the server answers, so closing the page mid-request loses nothing.

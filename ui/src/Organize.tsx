@@ -3,6 +3,7 @@ import { Check, FolderPlus, Sparkles, X } from 'lucide-react'
 import { Spinner } from './Skeleton'
 import type { Api } from './api'
 import { errorText } from './api'
+import { assignSessionGroups } from './areas'
 import type { Anchor } from './hooks'
 import type { Prefs } from './prefs'
 import { Choice } from './SettingsControls'
@@ -15,17 +16,13 @@ export type TagColor = typeof TAG_COLORS[number]
 export interface SessionGroup { id: string; name: string }
 export type GroupBy = 'custom' | 'folder' | 'agent' | 'none'
 export type SortBy = 'smart' | 'manual' | 'name' | 'recent'
+export type SaveGroups = (change: (current: Prefs) => Partial<Prefs>) => Promise<SessionGroup[]>
+const GROUP_LIMIT = 20
 
 /** A copy of `colors` with `id` set to `color`, or removed for null. */
 export function withColor(colors: Record<string, string> | undefined, id: string, color: TagColor | null) {
   const next = { ...colors }
   if (color) next[id] = color; else delete next[id]
-  return next
-}
-/** A copy of `groupOf` with session `id` in `group`, or in no group. */
-export function withGroup(groupOf: Record<string, string> | undefined, id: string, group: string | undefined) {
-  const next = { ...groupOf }
-  if (group) next[id] = group; else delete next[id]
   return next
 }
 /** The row style for a color, or nothing. */
@@ -39,9 +36,12 @@ export const tagDot = (color: string | undefined) => {
 
 /** A group id from its name: lower case, a-z 0-9 and "-", unique among `taken`. */
 export function groupId(name: string, taken: string[]) {
-  const base = name.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 32) || 'group'
-  let id = base
-  for (let n = 2; taken.includes(id); n++) id = `${base}-${n}`
+  const base = name.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 33).replace(/-+$/g, '') || 'group'
+  let id: string
+  do {
+    const suffix = Array.from(crypto.getRandomValues(new Uint8Array(3)), byte => byte.toString(16).padStart(2, '0')).join('')
+    id = `${base}-${suffix}`
+  } while (taken.includes(id))
   return id
 }
 
@@ -53,60 +53,76 @@ export function ColorRow({ value, disabled, onChange }: { value?: string; disabl
 }
 
 /** Choose the group of one session, or make a new one. */
-export function GroupPicker({ groups, value, onPick, onBack }: { groups: SessionGroup[]; value?: string; onPick: (group: SessionGroup | null, created?: SessionGroup) => void; onBack: () => void }) {
+export function GroupPicker({ groups, value, pending, onPick, onBack }: { groups: SessionGroup[]; value?: string; pending?: boolean; onPick: (group: SessionGroup | null, created?: SessionGroup) => void; onBack: () => void }) {
   const [name, setName] = useState('')
   const add = (event: React.FormEvent) => {
     event.preventDefault()
     const clean = name.trim().slice(0, 40)
-    if (!clean) return
+    if (pending || !clean) return
     const same = groups.find(group => group.name.toLowerCase() === clean.toLowerCase())
     if (same) { onPick(same); return }
     const created = { id: groupId(clean, groups.map(group => group.id)), name: clean }
     onPick(created, created)
   }
-  return <div className="group-picker">
+  return <div className="group-picker" aria-busy={pending}>
     <div className="action-list" role="radiogroup" aria-label="Group">
-      {groups.map(group => <button key={group.id} type="button" role="radio" aria-checked={value === group.id} onClick={() => onPick(group)}>{value === group.id ? <Check size={18} /> : <span className="picker-space" />}{group.name}</button>)}
-      <button type="button" role="radio" aria-checked={!value} onClick={() => onPick(null)}>{!value ? <Check size={18} /> : <span className="picker-space" />}No group</button>
+      {groups.map(group => <button key={group.id} type="button" role="radio" aria-checked={value === group.id} autoFocus={value === group.id} disabled={pending} onClick={() => onPick(group)}>{value === group.id ? <Check size={18} /> : <span className="picker-space" />}<span className="action-detail">{group.name}</span></button>)}
+      <button type="button" role="radio" aria-checked={!value} autoFocus={!value} disabled={pending} onClick={() => onPick(null)}>{!value ? <Check size={18} /> : <span className="picker-space" />}No group</button>
     </div>
-    {groups.length < 20 && <form className="group-new" onSubmit={add}>
-      <input aria-label="New group name" placeholder="New group" maxLength={40} value={name} autoComplete="off" onChange={event => setName(event.target.value)} />
-      <button type="submit" className="secondary" disabled={!name.trim()}><FolderPlus size={16} />Add</button>
+    {groups.length < GROUP_LIMIT && <form className="group-new" onSubmit={add}>
+      <input aria-label="New group name" placeholder="New group" maxLength={40} disabled={pending} value={name} autoComplete="off" onChange={event => setName(event.target.value)} />
+      <button type="submit" className="secondary" disabled={pending || !name.trim()}><FolderPlus size={16} />Add</button>
     </form>}
-    <div className="sheet-buttons"><button type="button" className="secondary" onClick={onBack}>Back</button></div>
+    <div className="sheet-buttons"><button type="button" className="secondary" disabled={pending} onClick={onBack}>Back</button></div>
   </div>
 }
 
 interface Suggestion { groups: { name: string; sessions: string[] }[]; source: 'claude' | 'codex' | 'llm' | 'folder' }
 
-/** Group by, sort, and groups suggested by the local model. Applying a suggestion replaces the custom groups. */
-export function OrganizeMenu({ api, sessions, prefs, update, at, onClose }: { api: Api; sessions: Session[]; prefs: Prefs; update: (change: (current: Prefs) => Partial<Prefs>) => void; at?: Anchor; onClose: () => void }) {
-  const dialog = useActionsDialog(at, onClose)
+/** Group by, sort, and group suggestions. Existing group ids own their context. */
+export function OrganizeMenu({ api, sessions, prefs, update, saveGroups, refresh, at, onClose }: { api: Api; sessions: Session[]; prefs: Prefs; update: (change: (current: Prefs) => Partial<Prefs>) => void; saveGroups: SaveGroups; refresh: () => Promise<unknown>; at?: Anchor; onClose: () => void }) {
   const [asking, setAsking] = useState(false)
-  const [suggestion, setSuggestion] = useState<Suggestion | null>(null)
+  const [applying, setApplying] = useState(false)
+  const [suggestion, setSuggestion] = useState<(Suggestion & { sessionsById: Map<string, Session> }) | null>(null)
   const [error, setError] = useState('')
-  const names = new Map(sessions.map(session => [session.id, session.name]))
+  const dialog = useActionsDialog(at, () => { if (!applying) onClose() })
   async function suggest() {
     setAsking(true); setError(''); setSuggestion(null)
     try {
-      const body = { sessions: sessions.slice(0, 200).map(session => ({ id: session.id, name: session.name, dir: session.dir, chats: session.panes.map(pane => pane.pane_name || pane.agent_name || '').filter(Boolean).slice(0, 12) })), ...(prefs.mainModel !== 'none' ? { agent: prefs.mainModel } : {}) }
+      const requested = sessions.slice(0, 200)
+      const body = { sessions: requested.map(session => ({ id: session.id, name: session.name, dir: session.dir, chats: session.panes.map(pane => pane.pane_name || pane.agent_name || '').filter(Boolean).slice(0, 12) })), ...(prefs.mainModel !== 'none' ? { agent: prefs.mainModel } : {}) }
       // The server tries the main AI model (up to 45 s), then the local model (up to 90 s), then folders.
-      setSuggestion(await api<Suggestion>('suggest-groups', body, undefined, undefined, 150000))
+      const found = await api<Suggestion>('suggest-groups', body, undefined, undefined, 150000)
+      setSuggestion({ ...found, sessionsById: new Map(requested.map(session => [session.id, session])) })
     } catch (failure) { setError(errorText(failure)) } finally { setAsking(false) }
   }
-  function apply(found: Suggestion) {
-    const groups: SessionGroup[] = []
-    const groupOf: Record<string, string> = {}
-    for (const item of found.groups.slice(0, 20)) {
-      const group = { id: groupId(item.name, groups.map(other => other.id)), name: item.name.slice(0, 40) }
-      groups.push(group)
-      for (const id of item.sessions) groupOf[id] = group.id
-    }
-    update(() => ({ groups, groupOf, groupBy: 'custom' }))
-    onClose()
+  async function apply(found: NonNullable<typeof suggestion>) {
+    setApplying(true); setError('')
+    try {
+      const saved = await saveGroups(current => {
+        const groups = [...current.groups]
+        for (const item of found.groups) {
+          if (groups.some(group => group.name.toLowerCase() === item.name.toLowerCase())) continue
+          if (groups.length >= GROUP_LIMIT) throw new Error('My groups can hold up to 20 groups. Remove a group before applying these suggestions.')
+          groups.push({ id: groupId(item.name, groups.map(group => group.id)), name: item.name })
+        }
+        return { groups, groupBy: 'custom' }
+      })
+      const entries = found.groups.flatMap(item => {
+        const group = saved.find(group => group.name.toLowerCase() === item.name.toLowerCase())
+        if (!group) throw new Error(`Could not save group ${item.name}.`)
+        return item.sessions.flatMap(id => {
+          const session = found.sessionsById.get(id)
+          return session ? [{ session, group: group.id }] : []
+        })
+      })
+      const failures = await assignSessionGroups(api, entries)
+      await refresh()
+      if (failures.length) setError(failures.join(' ')); else onClose()
+    } catch (failure) { setError(errorText(failure)) } finally { setApplying(false) }
   }
   return <dialog {...dialog} aria-labelledby="organize-title">
-    <div className="sheet-heading"><h2 id="organize-title">Organize sessions</h2>{!at && <button type="button" className="icon-button" aria-label="Close" onClick={onClose}><X /></button>}</div>
+    <div className="sheet-heading"><h2 id="organize-title">Organize sessions</h2>{!at && <button type="button" className="icon-button" aria-label="Close" disabled={applying} onClick={onClose}><X /></button>}</div>
     <div className="organize-body">
       <Choice legend="Group by" name="group-by" value={prefs.groupBy} options={[['agent', 'Agent'], ['folder', 'Folder'], ['custom', 'My groups'], ['none', 'None']]} onChange={groupBy => update(() => ({ groupBy }))} />
       <Choice legend="Sort" name="sort" value={prefs.sort} options={[['smart', 'Smart'], ['recent', 'Recent'], ['name', 'Name'], ['manual', 'Manual']]} onChange={sort => update(() => ({ sort }))} />
@@ -114,9 +130,9 @@ export function OrganizeMenu({ api, sessions, prefs, update, at, onClose }: { ap
       <section className="suggest-box" aria-live="polite">
         {!suggestion && <button type="button" className="secondary suggest-button" disabled={asking} onClick={() => void suggest()}>{asking ? <Spinner size={16} /> : <Sparkles size={16} />}{asking ? 'Suggesting groups… about 15 seconds' : 'Suggest groups'}</button>}
         {suggestion && <>
-          <p className="suggest-note">{suggestion.source === 'claude' ? 'Suggested by Claude.' : suggestion.source === 'codex' ? 'Suggested by Codex.' : suggestion.source === 'llm' ? 'Suggested by the local model.' : 'The model gave no useful groups. These groups follow the folders.'} Apply replaces your groups.</p>
-          <ul className="suggest-list">{suggestion.groups.map(group => <li key={group.name}><strong>{group.name}</strong><span>{group.sessions.map(id => names.get(id) ?? id).join(', ')}</span></li>)}</ul>
-          <div className="sheet-buttons"><button type="button" className="secondary" onClick={() => setSuggestion(null)}>Discard</button><button type="button" className="primary" disabled={!suggestion.groups.length} onClick={() => apply(suggestion)}>Apply groups</button></div>
+          <p className="suggest-note">{suggestion.source === 'claude' ? 'Suggested by Claude.' : suggestion.source === 'codex' ? 'Suggested by Codex.' : suggestion.source === 'llm' ? 'Suggested by the local model.' : 'The model gave no useful groups. These groups follow the folders.'} Apply moves the listed sessions and keeps your existing groups.</p>
+          <ul className="suggest-list">{suggestion.groups.map(group => <li key={group.sessions[0]}><strong>{group.name}</strong><span>{group.sessions.map(id => suggestion.sessionsById.get(id)?.name ?? id).join(', ')}</span></li>)}</ul>
+          <div className="sheet-buttons"><button type="button" className="secondary" disabled={applying} onClick={() => { setSuggestion(null); setError('') }}>Discard</button><button type="button" className="primary" disabled={applying || !suggestion.groups.length} onClick={() => void apply(suggestion)}>{applying ? 'Applying groups…' : 'Apply groups'}</button></div>
         </>}
         {error && <p className="error" role="alert">{error}</p>}
       </section>

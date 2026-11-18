@@ -173,6 +173,8 @@ export function usePrefs() {
   const persist = useCallback(() => savePending({ ...sending.current, ...pending.current }), [])
   const timer = useRef(0)
   const flushRef = useRef<() => Promise<void>>(async () => {})
+  const flushing = useRef<Promise<void> | null>(null)
+  const groupWrites = useRef<Promise<unknown>>(Promise.resolve())
 
   // Take the server copy, but keep keys this device changed and has not saved yet.
   const apply = useCallback((stored: Stored) => {
@@ -189,16 +191,15 @@ export function usePrefs() {
       incoming.drafts = merged
     }
     if (!Object.keys(incoming).length) return
-    setPrefs(current => {
-      const next = { ...current, ...incoming }
-      if (JSON.stringify(pick(next)) === JSON.stringify(pick(current))) return current
-      store(next)
-      latest.current = next
-      return next
-    })
+    const current = latest.current
+    const next = { ...current, ...incoming }
+    if (JSON.stringify(pick(next)) === JSON.stringify(pick(current))) return
+    store(next)
+    latest.current = next
+    setPrefs(next)
   }, [persist])
 
-  const flush = useCallback(async function flush() {
+  const flushBatch = useCallback(async function flush() {
     if (busy.current || !Object.keys(pending.current).length) return
     busy.current = true
     const changes = pending.current
@@ -214,16 +215,23 @@ export function usePrefs() {
       if (rejected !== null && error instanceof ApiError) console.warn('Preference save rejected:', error.status, error.message)
     }
     busy.current = false
-    if (Object.keys(pending.current).length) timer.current = window.setTimeout(flush, 2000)
+    if (Object.keys(pending.current).length) timer.current = window.setTimeout(() => void flushRef.current(), 2000)
   }, [apply, persist])
+  const flush = useCallback(() => {
+    if (flushing.current || busy.current) return Promise.resolve()
+    const done = flushBatch().finally(() => { flushing.current = null })
+    flushing.current = done
+    return done
+  }, [flushBatch])
   useLayoutEffect(() => { flushRef.current = flush }, [flush])
 
   const pull = useCallback(async () => {
     if (busy.current) return
     if (Object.keys(pending.current).length) { void flush(); return }
+    const before = version.current
     try {
       const stored = await request<Stored>('prefs')
-      if (busy.current || Object.keys(pending.current).length) return
+      if (busy.current || version.current !== before || Object.keys(pending.current).length) return
       // A device's first sync adds its own choices to the shared copy, so nothing set before sync is lost.
       if (!firstSyncDone()) {
         pending.current = stored.version === 0 ? pick(latest.current) : joined(stored.prefs, latest.current)
@@ -249,16 +257,45 @@ export function usePrefs() {
   }, [pull])
 
   const update = useCallback((change: (current: Prefs) => Partial<Prefs>) => {
-    setPrefs(current => {
-      const next = { ...current, ...change(current) }
-      store(next)
-      latest.current = next
-      for (const key of SYNCED) if (JSON.stringify(next[key]) !== JSON.stringify(current[key])) (pending.current as Record<string, unknown>)[key] = next[key]
-      persist()
-      window.clearTimeout(timer.current)
-      timer.current = window.setTimeout(flush, 400)
-      return next
-    })
+    const current = latest.current
+    const next = { ...current, ...change(current) }
+    store(next)
+    latest.current = next
+    for (const key of SYNCED) if (JSON.stringify(next[key]) !== JSON.stringify(current[key])) (pending.current as Record<string, unknown>)[key] = next[key]
+    persist()
+    window.clearTimeout(timer.current)
+    timer.current = window.setTimeout(flush, 400)
+    setPrefs(next)
   }, [flush, persist])
-  return [prefs, update] as const
+
+  // Assignments depend on the server having accepted the group. A failed removal must leave it visible.
+  const saveGroups = useCallback((change: (current: Prefs) => Pick<Partial<Prefs>, 'groups' | 'groupBy'>) => {
+    const done = groupWrites.current.catch(() => {}).then(async () => {
+      if (flushing.current) await flushing.current
+      busy.current = true
+      try {
+        // Group edits replace the server's list. Read it first so unrelated groups from another device stay.
+        apply(await request<Stored>('prefs'))
+        const changes = change(latest.current)
+        if (!Object.keys(changes).length) return latest.current.groups
+        const queued = { ...pending.current }
+        const saved = await request<Stored>('prefs', { changes })
+        for (const key of ['groups', 'groupBy'] as const) {
+          if (key in changes && pending.current[key] === queued[key]) delete pending.current[key]
+        }
+        persist()
+        apply(saved)
+        return saved.prefs.groups ?? latest.current.groups
+      } finally {
+        busy.current = false
+        if (Object.keys(pending.current).length) {
+          window.clearTimeout(timer.current)
+          timer.current = window.setTimeout(flush, 400)
+        }
+      }
+    })
+    groupWrites.current = done
+    return done
+  }, [apply, flush, persist])
+  return [prefs, update, saveGroups] as const
 }

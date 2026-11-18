@@ -9,7 +9,7 @@ import { needsYou, isDone } from './paneState'
 import { placesOf, tabFor, topState } from './groups'
 import { Suspense, lazy, useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import type { CSSProperties } from 'react'
-import { Archive, CalendarClock, ArchiveRestore, ListFilter, History, Asterisk, BarChart3, BookMarked, BookOpen, Bug, Cpu, Database, FileText, FlaskConical, GitBranch, Globe, LayoutDashboard, MessageSquare, MessagesSquare, Mic, Palette, Rocket, Server, Shield, Sparkles, Wrench, Zap, ChevronRight, ChevronsDownUp, ChevronsUpDown, Code2, GripVertical, Layers, Pin, PinOff, Plus, RefreshCw, RotateCw, Search, Settings, SlidersHorizontal, Terminal, Trash2, X, Factory } from 'lucide-react'
+import { Archive, CalendarClock, ArchiveRestore, ListFilter, History, Asterisk, BarChart3, BookMarked, BookOpen, Bug, Cpu, Database, FileText, FlaskConical, GitBranch, Globe, LayoutDashboard, MessageSquare, MessagesSquare, Mic, MoreHorizontal, Palette, Rocket, Server, Shield, Sparkles, Wrench, Zap, ChevronRight, ChevronsDownUp, ChevronsUpDown, Code2, GripVertical, Layers, Pin, PinOff, Plus, RefreshCw, RotateCw, Search, Settings, SlidersHorizontal, Terminal, Trash2, X, Factory } from 'lucide-react'
 import { KeepChoice, keepNeeded } from './Project'
 import { FolderMenu } from './SelectMenu'
 import type { Keep, ProjectMark, ProjectMarks } from './Project'
@@ -33,7 +33,7 @@ import { HostMenu } from './HostMenu'
 import { UpdateBanner } from './UpdateBanner'
 import { Elapsed } from './Notices'
 import { ShellList } from './ShellList'
-import { OrganizeMenu, tagDot } from './Organize'
+import { OrganizeMenu, tagDot, type SaveGroups } from './Organize'
 import { useWords } from './words'
 import { CatchUp } from './CatchUp'
 import { isQuiet, waitCount } from './catchUp'
@@ -42,6 +42,7 @@ import { useNow } from './attention'
 import { HOLD_MS } from './gesture'
 import { field, matchSessions, searchWords } from './search'
 import type { SearchEntry, SessionMatch } from './search'
+import { groupOfSession } from './areas'
 
 // The avatars layout variant (layouts.css) shows a round avatar per session and tab: up to two initials, a colour from the name.
 const initials = (name: string) => (name.match(/[\p{L}\p{N}]+/gu) ?? ['?']).slice(0, 2).map(word => [...word][0]).join('').toUpperCase()
@@ -77,7 +78,7 @@ export function AgentIcon({ agent, icon, size = 16 }: { agent: Agent; icon?: str
 export const chatTitle = (pane: Pane, session?: { name: string }) => pane.pane_name || pane.agent_name || session?.name || pane.label
 
 // One tmux session with all its panes. "ESEF:0.1" is session ESEF, window 0, pane 1.
-export interface Session { id: string; name: string; panes: Pane[]; agent: Agent; state: string; dir: string; groups?: GroupInfo[] }
+export interface Session { id: string; name: string; panes: Pane[]; agent: Agent; state: string; dir: string; area?: string; groups?: GroupInfo[] }
 
 export { needsYou, isDone } from './paneState'
 type Status = { kind: 'approval' | 'working' | 'done' | 'background' | 'unknown' | 'idle' | 'unavailable'; label: string; at: number }
@@ -122,9 +123,9 @@ export function searchIndex(sessions: Session[], archivedTabs: Pane[], prefs: Pi
   const groupNames = new Map(prefs.groups.map(group => [group.id, group.name]))
   const stacksOf = new Map(Object.entries(stacks ?? {}).map(([id, list]) => [id, new Map(list.map(stack => [stack.id, stack.name]))]))
   const tabFields = (pane: Pane) => [field(2, paneTitle(pane), shownIndex(pane), pane.tmux_pane_name), field(1, pane.agent_name, agentNames[pane.agent], stacksOf.get(pane.tmux_session)?.get(pane.group ?? ''), pane.worktree)]
-  const sessionFields = (id: string, name: string, dir: string) => [field(2, name), field(1, dir, groupNames.get(prefs.groupOf[id] ?? ''))]
-  const live = sessions.map(session => ({ id: session.id, fields: sessionFields(session.id, session.name, session.dir), tabs: session.panes.map(pane => ({ id: pane.id, fields: tabFields(pane) })) }))
-  const hidden = archivedTabs.map(pane => ({ id: pane.id, fields: sessionFields(pane.tmux_session, sessionName(pane), pane.dir), tabs: [{ id: pane.id, fields: tabFields(pane) }] }))
+  const sessionFields = (session: Pick<Session, 'id' | 'name' | 'dir' | 'area'>) => [field(2, session.name), field(1, session.dir, groupNames.get(groupOfSession(session, prefs) ?? ''))]
+  const live = sessions.map(session => ({ id: session.id, fields: sessionFields(session), tabs: session.panes.map(pane => ({ id: pane.id, fields: tabFields(pane) })) }))
+  const hidden = archivedTabs.map(pane => ({ id: pane.id, fields: sessionFields({ id: pane.tmux_session, name: sessionName(pane), dir: pane.dir, area: pane.area }), tabs: [{ id: pane.id, fields: tabFields(pane) }] }))
   return [live, hidden]
 }
 
@@ -137,7 +138,7 @@ export function groupSessions(panes: Pane[], hide?: (pane: Pane) => boolean): Se
     if (!shown.length) return []
     const states = shown.map(pane => pane.state)
     return [{
-      id, name: sessionName(sorted[0]), panes: shown, dir: sorted[0].dir,
+      id, name: sessionName(sorted[0]), panes: shown, dir: sorted[0].dir, area: sorted[0].area,
       agent: shown.find(pane => pane.agent !== 'shell')?.agent ?? 'shell',
       state: states.find(needsYou) ?? (states.includes('Working') ? 'Working' : states[0]),
     }]
@@ -166,7 +167,7 @@ export function sortSessions(sessions: Session[], prefs: Pick<Prefs, 'sort' | 'o
 }
 const lastFolder = (dir: string) => dir.split('/').filter(Boolean).pop() || '/'
 /** The body groups under Needs you and Pinned. Each session shows in exactly one group. */
-function bodyGroups(rest: Session[], prefs: Prefs): { key: Section; title: string; items: Session[] }[] {
+function bodyGroups(rest: Session[], prefs: Prefs, searching: boolean): { key: Section; title: string; items: Session[] }[] {
   if (prefs.groupBy === 'none') return [{ key: 'all', title: 'Sessions', items: rest }]
   if (prefs.groupBy === 'folder') {
     const byFolder = new Map<string, Session[]>()
@@ -176,10 +177,17 @@ function bodyGroups(rest: Session[], prefs: Prefs): { key: Section; title: strin
     return [...shared.map(([folder, items]) => ({ key: `f:${folder}` as const, title: folder, items })), ...(single.length ? [{ key: 'other' as const, title: 'Other', items: single }] : [])]
   }
   if (prefs.groupBy === 'custom') {
-    const known = new Set(prefs.groups.map(group => group.id))
-    const own = prefs.groups.map(group => ({ key: `g:${group.id}` as const, title: group.name, items: rest.filter(session => prefs.groupOf[session.id] === group.id) })).filter(group => group.items.length)
-    const loose = rest.filter(session => !known.has(prefs.groupOf[session.id]))
-    return [...own, ...(loose.length || !own.length ? [{ key: 'other' as const, title: own.length ? 'Ungrouped' : 'Sessions', items: loose }] : [])]
+    const members = new Map<string, Session[]>()
+    for (const session of rest) {
+      const id = groupOfSession(session, prefs) ?? ''
+      const items = members.get(id)
+      if (items) items.push(session); else members.set(id, [session])
+    }
+    const own = prefs.groups.map(group => ({ key: `g:${group.id}` as const, title: group.name, items: members.get(group.id) ?? [] }))
+    const loose = { key: 'other' as const, title: 'Ungrouped', items: members.get('') ?? [] }
+    const all = [...own, loose]
+    const visible = searching ? all.filter(group => group.items.length) : all
+    return visible.length ? visible : [loose]
   }
   return [{ key: 'agents', title: 'Claude & Codex', items: rest.filter(session => session.agent !== 'shell') },
     ...(rest.some(session => session.agent === 'shell') ? [{ key: 'terminals' as const, title: 'Terminals', items: rest.filter(session => session.agent === 'shell') }] : [])]
@@ -244,7 +252,7 @@ function RunningNow({ sessions, selected, onOpen }: { sessions: Session[]; selec
 // Fixed sections, plus g:<id> (your groups) and f:<folder> (folder groups).
 type Section = 'pinned' | 'agents' | 'terminals' | 'shells' | 'archived' | 'past' | 'other' | 'all' | `g:${string}` | `f:${string}`
 // What a sidebar drag carries: a whole session, or one pane of a session with several panes.
-type Carry = { session: string; pane?: string; chat?: PastChat }
+type Carry = { session: string; pane?: string; chat?: PastChat; source?: Session }
 // The server's answer to a merge: the session that now holds the moved panes, for the rename prompt.
 type Moved = { session: string; name: string; pane: string }
 interface Props {
@@ -269,6 +277,10 @@ interface Props {
   onNew: (at?: Anchor) => void
   onActions: (session: Session, remove?: boolean, at?: Anchor) => void
   onPaneActions: (pane: Pane, at?: Anchor) => void
+  onGroupActions?: (id: string, at: Anchor, opener: HTMLElement) => void
+  onDropSessionGroup?: (session: Session, group: string) => void
+  saveGroups: SaveGroups
+  refresh: () => Promise<unknown>
   /** The × close and multi-select on chat rows (tabSelection.ts). */
   tabPick?: TabPickControls
   archivedTabs: Pane[]
@@ -308,13 +320,14 @@ interface Props {
 // The drawer unmounts on close; the wide sidebar keeps its own scroll.
 let drawerScrollTop = 0
 
-export function Sidebar({ onDeck, review, reminder, reminders, api, sessions, selected, prefs, update, loaded, error, onRetry, onReload, onOpen, onNew, onActions, onPaneActions, onPastChat, onSettings, onUndoHistory, onBacklog, work, onClose, slots, drag, onDropPane, onDropSession, onDropChat, onCommandMenu, onMessageAll, onFactory, marks, onMarks, onOpenShell, onShellsEnded, onAddPane, archivedTabs, onRestoreTab, stacks, tabPick }: Props) {
+export function Sidebar({ onDeck, review, reminder, reminders, api, sessions, selected, prefs, update, loaded, error, onRetry, onReload, onOpen, onNew, onActions, onPaneActions, onGroupActions, onDropSessionGroup, saveGroups, refresh, onPastChat, onSettings, onUndoHistory, onBacklog, work, onClose, slots, drag, onDropPane, onDropSession, onDropChat, onCommandMenu, onMessageAll, onFactory, marks, onMarks, onOpenShell, onShellsEnded, onAddPane, archivedTabs, onRestoreTab, stacks, tabPick }: Props) {
   const host = useHost()
   const [query, setQuery] = useState('')
   const [reorder, setReorder] = useState<Section | null>(null)
   // Drag a session or a pane onto another session to merge them. Drag one pane to "New session" to give it its own.
   const [carry, setCarry] = useState<Carry | null>(null)
   const [overNew, setOverNew] = useState(false)
+  const [overGroup, setOverGroup] = useState<string>()
   // The rename box waits for the list that holds the moved panes (`before` is the list at the merge).
   const [renaming, setRenaming] = useState<{ moved: Moved; before: Session[] } | null>(null)
   const [mergeError, setMergeError] = useState('')
@@ -343,7 +356,15 @@ export function Sidebar({ onDeck, review, reminder, reminders, api, sessions, se
     if (carry?.pane) merge('pane', carry.pane, target.id)
     else if (source) { setCarry(null); setConfirming({ source, target }) }
   }
-  const startCarry = (next: Carry | null) => { if (next) setRenaming(null); setCarry(next) }
+  const canDropGroup = (source: Session | undefined, id: string | undefined) =>
+    !!onDropSessionGroup && prefs.groupBy === 'custom' && !!source && id !== undefined &&
+    (id ? source.area !== id && prefs.groups.some(group => group.id === id) : !!groupOfSession(source, prefs))
+  const dropOnGroup = (source: Session | undefined, id: string) => {
+    setCarry(null)
+    setOverGroup(undefined)
+    if (source && canDropGroup(source, id)) onDropSessionGroup?.(source, id)
+  }
+  const startCarry = (next: Carry | null) => { if (next) setRenaming(null); setOverGroup(undefined); setCarry(next) }
   // Touch lifts a row at every width. A hold released on the spot still opens the menu.
   const root = useRef<HTMLDivElement>(null)
   const hold = useRef<{ timer: number; x: number; y: number; lastX: number; lastY: number; lastAt: number; vx: number; vy: number; carried: Carry; label: string; menu: () => void; active: boolean; moved: boolean } | null>(null)
@@ -351,8 +372,8 @@ export function Sidebar({ onDeck, review, reminder, reminders, api, sessions, se
   const ghostTimer = useRef(0)
   const [ghost, setGhost] = useState<{ x: number; y: number; label: string } | null>(null)
   const [touchOver, setTouchOver] = useState<string | null>(null)
-  const latest = useRef({ dropOn, merge, openChat, sessions, onDropPane, onDropSession, onDropChat })
-  useEffect(() => { latest.current = { dropOn, merge, openChat, sessions, onDropPane, onDropSession, onDropChat } })
+  const latest = useRef({ dropOn, merge, openChat, sessions, onDropPane, onDropSession, onDropChat, canDropGroup, dropOnGroup })
+  useEffect(() => { latest.current = { dropOn, merge, openChat, sessions, onDropPane, onDropSession, onDropChat, canDropGroup, dropOnGroup } })
   const ghostX = (x: number) => {
     const edge = x < 118 ? 118 : x > window.innerWidth - 118 ? window.innerWidth - 118 : x
     return edge + (x - edge) * .25
@@ -377,8 +398,9 @@ export function Sidebar({ onDeck, review, reminder, reminders, api, sessions, se
     const el = root.current
     if (!el) return
     let overNew = false, overSession: string | null = null
+    let touchGroup: string | undefined
     let overSlot: HTMLElement | null = null
-    const spotAt = (x: number, y: number) => document.elementFromPoint(x, y)?.closest<HTMLElement>('.slot[data-slot], .new-session-drop, .session-list > li[data-id]') ?? null
+    const spotAt = (x: number, y: number) => document.elementFromPoint(x, y)?.closest<HTMLElement>('.slot[data-slot], .new-session-drop, .session-list > li[data-id], [data-session-group]') ?? null
     const finishGhost = (x: number, y: number, committed: boolean, speed: number) => {
       const node = ghostRef.current
       if (!node) { setGhost(null); return }
@@ -391,7 +413,7 @@ export function Sidebar({ onDeck, review, reminder, reminders, api, sessions, se
       if (duration) ghostTimer.current = window.setTimeout(() => { ghostTimer.current = 0; setGhost(null) }, duration)
       else { ghostTimer.current = 0; setGhost(null) }
     }
-    const end = () => { if (hold.current) window.clearTimeout(hold.current.timer); hold.current = null; setTouchOver(null); setOverNew(false); overNew = false; overSession = null; overSlot?.removeAttribute('data-touch-drop'); overSlot = null }
+    const end = () => { if (hold.current) window.clearTimeout(hold.current.timer); hold.current = null; setTouchOver(null); setOverNew(false); setOverGroup(undefined); overNew = false; overSession = null; touchGroup = undefined; overSlot?.removeAttribute('data-touch-drop'); overSlot = null }
     const move = (event: TouchEvent) => {
       const held = hold.current, touch = event.touches[0]
       if (!held || !touch) return
@@ -412,6 +434,9 @@ export function Sidebar({ onDeck, review, reminder, reminders, api, sessions, se
       const id = spot?.dataset.id
       const nextSession = id && id !== held.carried.session ? id : null
       if (overSession !== nextSession) { overSession = nextSession; setTouchOver(nextSession) }
+      const group = spot?.dataset.sessionGroup
+      const nextGroup = latest.current.canDropGroup(held.carried.source, group) ? group : undefined
+      if (touchGroup !== nextGroup) { touchGroup = nextGroup; setOverGroup(nextGroup) }
       // Near the top or bottom edge of the list, the list scrolls so far rows can be reached.
       const nav = el.querySelector<HTMLElement>('.session-groups')
       if (nav && !nextSlot) { const box = nav.getBoundingClientRect(); if (touch.clientY < box.top + 48) nav.scrollTop -= 14; else if (touch.clientY > box.bottom - 48) nav.scrollTop += 14 }
@@ -423,13 +448,14 @@ export function Sidebar({ onDeck, review, reminder, reminders, api, sessions, se
       event.preventDefault()  // no click after a hold
       const touch = event.changedTouches[0]
       const spot = touch ? spotAt(touch.clientX, touch.clientY) : null
-      const { dropOn, merge, openChat, sessions, onDropPane, onDropSession, onDropChat } = latest.current
+      const { dropOn, merge, openChat, sessions, onDropPane, onDropSession, onDropChat, canDropGroup, dropOnGroup } = latest.current
       const speed = matchMedia('(prefers-reduced-motion: reduce)').matches || performance.now() - held.lastAt > 100 ? 0 : Math.hypot(held.vx, held.vy)
       held.moved ||= speed > .4
       const source = sessions.find(session => session.id === held.carried.session)
       const slot = spot?.matches('.slot[data-slot]') ? Number(spot.dataset.slot) : NaN
       const target = sessions.find(session => session.id === spot?.dataset.id)
-      const committed = held.moved && !!(Number.isInteger(slot) && onDropPane || spot?.classList.contains('new-session-drop') && (held.carried.pane || held.carried.chat) || target && target.id !== held.carried.session)
+      const group = spot?.dataset.sessionGroup
+      const committed = held.moved && !!(Number.isInteger(slot) && onDropPane || spot?.classList.contains('new-session-drop') && (held.carried.pane || held.carried.chat) || target && target.id !== held.carried.session || canDropGroup(held.carried.source, group))
       const box = committed ? spot?.getBoundingClientRect() : null
       finishGhost(box ? ghostX(box.left + box.width / 2) : ghostX(held.x), box ? box.top + box.height / 2 : held.y, committed, speed)
       end()
@@ -444,6 +470,7 @@ export function Sidebar({ onDeck, review, reminder, reminders, api, sessions, se
       }
       if (spot?.classList.contains('new-session-drop') && held.carried.chat) { openChat(held.carried.chat, null); return }
       if (spot?.classList.contains('new-session-drop') && held.carried.pane) { merge('break', held.carried.pane); return }
+      if (group !== undefined) { dropOnGroup(held.carried.source, group); return }
       if (target && target.id !== held.carried.session) dropOn(target)
       else setCarry(null)
     }
@@ -507,7 +534,7 @@ export function Sidebar({ onDeck, review, reminder, reminders, api, sessions, se
   const rest = live.filter(session => !prefs.pinned.includes(session.id))
   const groups: { key: Section; title: string; items: Session[] }[] = [
     ...(pinned.length ? [{ key: 'pinned' as const, title: 'Pinned', items: pinned }] : []),
-    ...bodyGroups(rest, prefs),
+    ...bodyGroups(rest, prefs, !!search),
     ...(archived.length || hiddenTabs.length ? [{ key: 'archived' as const, title: 'Archived', items: archived }] : []),
   ]
   // Keep each group's size for the next first paint of the skeleton.
@@ -566,7 +593,7 @@ export function Sidebar({ onDeck, review, reminder, reminders, api, sessions, se
       {!catchUp && foldable.length > 0 && <button type="button" className="side-fold" aria-label={anyOpen ? 'Collapse all sessions' : 'Expand all sessions'} title={anyOpen ? 'Collapse all' : 'Expand all'} onClick={() => foldAll(!anyOpen)}>{anyOpen ? <ChevronsDownUp size={16} aria-hidden="true" /> : <ChevronsUpDown size={16} aria-hidden="true" />}</button>}
       {!catchUp && <button type="button" className="side-active" aria-pressed={prefs.activeOnly} title={prefs.activeOnly ? 'Show quiet sessions and tabs' : 'Fold sessions and tabs with nothing new'} aria-label="Active only" onClick={() => update(current => ({ activeOnly: !current.activeOnly }))}><ListFilter size={16} aria-hidden="true" /></button>}
     </div>}
-    {organizing && <OrganizeMenu api={api} sessions={sessions.filter(session => !isArchived(session, prefs.archived))} prefs={prefs} update={update} at={organizing.at} onClose={() => setOrganizing(null)} />}
+    {organizing && <OrganizeMenu api={api} sessions={sessions.filter(session => !isArchived(session, prefs.archived))} prefs={prefs} update={update} saveGroups={saveGroups} refresh={refresh} at={organizing.at} onClose={() => setOrganizing(null)} />}
     <nav className="session-groups" aria-label="Sessions" data-select-scope="">
       {error && <div className="sidebar-error" role="alert"><span>{loaded ? 'Could not refresh sessions.' : 'Could not load sessions.'} {error}</span><RetryButton onRetry={onRetry} /></div>}
       {openingChat && <div className="past-opening" role="status">Opening {openingChat}…</div>}
@@ -575,13 +602,28 @@ export function Sidebar({ onDeck, review, reminder, reminders, api, sessions, se
       {groups.map(group => { const waits = group.key === 'archived' ? 0 : waitCount(group.items.flatMap(session => session.panes), now, prefs.attention)
         const quiet = foldQuiet(group.key) ? group.items.filter(quietSession) : [], showQuiet = quietOpen.includes(group.key)
         const items = showQuiet || !quiet.length ? group.items : group.items.filter(session => !quiet.includes(session))
+        const custom = group.key.startsWith('g:') ? group.key.slice(2) : undefined
+        const destination = group.key === 'other' && prefs.groupBy === 'custom' ? '' : custom
+        const dropTarget = destination !== undefined && canDropGroup(carry?.source, destination) ? {
+          onDragOver: (event: React.DragEvent) => { event.preventDefault(); event.dataTransfer.dropEffect = 'move'; setOverGroup(destination) },
+          onDragLeave: (event: React.DragEvent) => {
+            if (!(event.relatedTarget instanceof Node) || !event.currentTarget.contains(event.relatedTarget)) setOverGroup(current => current === destination ? undefined : current)
+          },
+          onDrop: (event: React.DragEvent) => { event.preventDefault(); dropOnGroup(carry?.source, destination) },
+        } : {}
+        const actionsLabel = `Group actions: ${group.title}`
         return <section key={group.key} className="group">
-        <div className="group-head">
+        <div className={`group-head${destination !== undefined && overGroup === destination ? ' drop-over' : ''}`} data-session-group={destination} {...dropTarget}
+          onContextMenu={custom && onGroupActions ? event => {
+            const opener = event.currentTarget.querySelector<HTMLButtonElement>('.group-actions-button')
+            if (opener) { event.preventDefault(); onGroupActions(custom, anchorOf(event), opener) }
+          } : undefined}>
           <button className="group-toggle" aria-expanded={isOpen(group.key)} onClick={() => toggle(group.key)}><span className="side-group-name" title={group.title}>{group.title}</span>{loaded ? <span className="group-count">· {group.items.length + (group.key === 'archived' ? hiddenTabs.length : 0)}</span> : !error && <span className="group-count" aria-hidden="true"><Bone w="1.4em" /></span>}{waits > 0 && <span className="rollup">{waits}<span className="visually-hidden"> need you</span></span>}{group.key === 'archived' && !isOpen('archived') && [...group.items.map(session => session.panes), ...hiddenTabs.map(pane => [pane])].some(list => status(list, prefs.seen, selected).kind === 'approval') && <span className="state-dot approval" role="img" aria-label="An archived session needs you" />}<ChevronRight size={14} className="chevron" /></button>
           {isOpen(group.key) && group.items.length > 1 && !search && manual && group.key !== 'archived' && <button className="group-edit" onClick={() => setReorder(reorder === group.key ? null : group.key)}>{reorder === group.key ? 'Done' : 'Reorder'}</button>}
+          {custom && onGroupActions && <button type="button" className="icon-button sm group-actions-button" aria-label={actionsLabel} title={actionsLabel} aria-haspopup="dialog" onClick={event => onGroupActions(custom, anchorOf(event), event.currentTarget)}><MoreHorizontal size={16} aria-hidden="true" /></button>}
         </div>
         {isOpen(group.key) && group.key === 'archived' && !group.items.length ? null : isOpen(group.key) && (group.items.length
-          ? <SessionList workMarks={work?.marks} items={items} now={now} activeOnly={foldQuiet(group.key)} reorder={reorder === group.key} selected={selected} prefs={prefs} update={update} onOpen={onOpen} onActions={onActions} onPaneActions={onPaneActions} onMove={ids => moveWithin(group.items, ids)} pinned={group.key === 'pinned'} slots={slots ?? []} canDrag={!!drag} swipe={!drawer} api={api} carry={carry} onCarry={startCarry} onDrop={dropOn} onHold={holdStart} touchOver={touchOver} renaming={renameRow} onRenamed={renamed} marks={marks} onAddPane={onAddPane} matches={matches} tabPick={tabPick} />
+          ? <SessionList workMarks={work?.marks} items={items} now={now} activeOnly={foldQuiet(group.key)} reorder={reorder === group.key} selected={selected} prefs={prefs} update={update} onOpen={onOpen} onActions={onActions} onPaneActions={onPaneActions} onMove={ids => moveWithin(group.items, ids)} pinned={group.key === 'pinned'} slots={slots ?? []} canDrag={!!drag} canDragSession={!!onDropSessionGroup && prefs.groupBy === 'custom'} swipe={!drawer} api={api} carry={carry} onCarry={startCarry} onDrop={dropOn} onHold={holdStart} touchOver={touchOver} renaming={renameRow} onRenamed={renamed} marks={marks} onAddPane={onAddPane} matches={matches} tabPick={tabPick} />
           : !loaded ? !error && <SkeletonRows count={rememberedCount(`sidebar.${group.key}`, 2, 6)} label="Finding sessions…" className="sidebar-skeleton" meta={false} />
           : <p className="group-empty">{search ? 'No sessions or tabs match.' : group.key === 'terminals' ? 'No plain terminals. Create one with New session.' : 'Nothing here yet.'}</p>)}
         {isOpen(group.key) && quiet.length > 0 && <button type="button" className="quiet-more" aria-expanded={showQuiet} onClick={() => setQuietOpen(list => showQuiet ? list.filter(key => key !== group.key) : [...list, group.key])}>{showQuiet ? 'Fold' : 'Show'} {quiet.length} quiet {quiet.length === 1 ? 'session' : 'sessions'}</button>}
@@ -620,13 +662,13 @@ function ReloadButton({ onReload }: { onReload: () => void }) {
 function projectMark(mark: ProjectMark | undefined) {
   if (!mark || (!mark.context && !mark.stale.length)) return null
   const stale = mark.stale.length > 0
-  return <BookMarked size={11} className={`project-mark ${stale ? 'stale' : ''}`} aria-label={stale ? 'Project changed. Restart its agents to apply.' : 'Has project context'} />
+  return <BookMarked size={11} className={`project-mark ${stale ? 'stale' : ''}`} aria-label={stale ? 'Context changed. Restart its agents to apply.' : 'Has session context'} />
 }
 
 // The stack state dot, as in the chat header's stack row (Groups.tsx).
 const STACK_DOT = { needs: 'approval', done: 'done', working: 'working', idle: 'idle' } as const
 
-function SessionList({ now, activeOnly, matches, workMarks, items, reorder, selected, prefs, update, onOpen, onActions, onPaneActions, onMove, pinned, slots, canDrag, swipe, api, carry, onCarry, onDrop, onHold, touchOver, renaming, onRenamed, marks, onAddPane, tabPick }: { tabPick?: TabPickControls; now: number; activeOnly: boolean; workMarks?: WorkLinks['marks']; onAddPane?: Props['onAddPane']; marks?: ProjectMarks; onHold: (event: React.TouchEvent, carried: Carry, label: string, menu: () => void) => void; touchOver: string | null; items: Session[]; reorder: boolean; selected: string | undefined; prefs: Prefs; update: Props['update']; onOpen: Props['onOpen']; onActions: Props['onActions']; onPaneActions: Props['onPaneActions']; onMove: (ids: string[]) => void; pinned: boolean; slots: string[]; canDrag: boolean; swipe: boolean; api: Api; carry: Carry | null; onCarry: (carry: Carry | null) => void; onDrop: (target: Session) => void; renaming: Moved | null; onRenamed: () => void; matches?: Map<string, SessionMatch> | null }) {
+function SessionList({ now, activeOnly, matches, workMarks, items, reorder, selected, prefs, update, onOpen, onActions, onPaneActions, onMove, pinned, slots, canDrag, canDragSession, swipe, api, carry, onCarry, onDrop, onHold, touchOver, renaming, onRenamed, marks, onAddPane, tabPick }: { tabPick?: TabPickControls; now: number; activeOnly: boolean; workMarks?: WorkLinks['marks']; onAddPane?: Props['onAddPane']; marks?: ProjectMarks; onHold: (event: React.TouchEvent, carried: Carry, label: string, menu: () => void) => void; touchOver: string | null; items: Session[]; reorder: boolean; selected: string | undefined; prefs: Prefs; update: Props['update']; onOpen: Props['onOpen']; onActions: Props['onActions']; onPaneActions: Props['onPaneActions']; onMove: (ids: string[]) => void; pinned: boolean; slots: string[]; canDrag: boolean; canDragSession: boolean; swipe: boolean; api: Api; carry: Carry | null; onCarry: (carry: Carry | null) => void; onDrop: (target: Session) => void; renaming: Moved | null; onRenamed: () => void; matches?: Map<string, SessionMatch> | null }) {
   const stackListId = useId()
   // A row with focus unmounts when its stack folds again (the selection moved out of it). Focus then goes to that stack's fold button.
   // Only a removed row counts: a blur while the row is still in the page clears the record, so focus the user moved stays put.
@@ -696,7 +738,7 @@ function SessionList({ now, activeOnly, matches, workMarks, items, reorder, sele
   const togglePin = (id: string) => update(current => ({ pinned: current.pinned.includes(id) ? current.pinned.filter(other => other !== id) : [...current.pinned, id] }))
   // In the desktop workspace, a pane on screen shows its slot key.
   // The same drag drops into a workspace slot (the data) or onto another session row (the carry).
-  const dragAs = (type: string, value: string, carried: Carry) => canDrag && !reorder ? { draggable: true, onDragStart: (event: React.DragEvent) => { event.dataTransfer.setData(type, value); event.dataTransfer.effectAllowed = 'copyMove'; onCarry(carried) }, onDragEnd: () => onCarry(null) } : {}
+  const dragAs = (type: string, value: string, carried: Carry) => (canDrag || canDragSession && carried.source) && !reorder ? { draggable: true, onDragStart: (event: React.DragEvent) => { event.dataTransfer.setData(type, value); event.dataTransfer.effectAllowed = 'copyMove'; onCarry(carried) }, onDragEnd: () => onCarry(null) } : {}
   const [over, setOver] = useState<string | null>(null)
   const dropTarget = (session: Session) => carry && carry.session !== session.id && !reorder ? {
     onDragOver: (event: React.DragEvent) => { event.preventDefault(); event.dataTransfer.dropEffect = 'move'; setOver(session.id) },
@@ -812,7 +854,7 @@ function SessionList({ now, activeOnly, matches, workMarks, items, reorder, sele
           <button type="button" className="swipe-delete" tabIndex={swiped === session.id ? 0 : -1} onClick={() => { setSwiped(null); onActions(session, true) }}><Trash2 size={18} />Delete</button>
         </span>
         <div className={`session-row ${active && !multi ? 'selected' : ''} ${multi ? 'session-head' : ''}`}>
-          {renaming?.session === session.id ? <RenameRow key={renaming.pane} api={api} moved={renaming} onDone={onRenamed} /> : <button className={!multi && tabPick?.picked.has(session.panes[0].id) ? 'session-main picked' : 'session-main'} {...dragAs(multi ? DRAG_SESSION : DRAG_PANE, multi ? session.id : session.panes[0].id, { session: session.id })} data-select-pane={multi ? undefined : session.panes[0].id} aria-current={active && !multi ? 'page' : undefined} aria-expanded={multi && !filtered ? open : undefined} onMouseEnter={clipTitle} onTouchStart={event => onHold(event, { session: session.id }, session.name, () => onActions(session))} onClick={event => { if (swiped) { setSwiped(null); return } if (multi && !filtered) toggleOpen(); else if (multi) onOpen(target); else pickOr(event, target.id, () => onOpen(target)) }} onContextMenu={event => { event.preventDefault(); onActions(session, false, anchorOf(event)) }}>
+          {renaming?.session === session.id ? <RenameRow key={renaming.pane} api={api} moved={renaming} onDone={onRenamed} /> : <button className={!multi && tabPick?.picked.has(session.panes[0].id) ? 'session-main picked' : 'session-main'} {...dragAs(multi ? DRAG_SESSION : DRAG_PANE, multi ? session.id : session.panes[0].id, { session: session.id, source: session })} data-select-pane={multi ? undefined : session.panes[0].id} aria-current={active && !multi ? 'page' : undefined} aria-expanded={multi && !filtered ? open : undefined} onMouseEnter={clipTitle} onTouchStart={event => onHold(event, { session: session.id, source: session }, session.name, () => onActions(session))} onClick={event => { if (swiped) { setSwiped(null); return } if (multi && !filtered) toggleOpen(); else if (multi) onOpen(target); else pickOr(event, target.id, () => onOpen(target)) }} onContextMenu={event => { event.preventDefault(); onActions(session, false, anchorOf(event)) }}>
             {multi && !filtered && <ChevronRight size={14} className="chevron" aria-hidden="true" />}
             {!multi && dot(state)}
             {!multi && avatar(session.name)}

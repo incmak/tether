@@ -114,18 +114,21 @@ export function useActionsDialog(at: Anchor | undefined, close: () => void) {
   return { ...modal, ...popover, className: at ? 'sheet popover' : 'sheet' }
 }
 
-export function SessionActions({ api, session, tabCount, pane, pinned, archived, canMoveUp, canMoveDown, startDelete = false, at, place, targets, marks, onMarks, onPin, onArchive, onMove, onProject, onDone, onClose, color, onColor, groups = [], group, onGroup, mainModel }: {
+export function SessionActions({ api, session, tabCount, pane, pinned, archived, canMoveUp, canMoveDown, startDelete = false, at, place, targets, marks, onMarks, onPin, onArchive, onMove, onProject, onDone, onClose, color, onColor, groups = [], group, legacyGroup, onGroup, onGroupContext, mainModel }: {
   mainModel?: MainModel
-  color?: string; onColor?: (color: TagColor | null) => void; groups?: SessionGroup[]; group?: string; onGroup?: (group: SessionGroup | null, created?: SessionGroup) => void
+  color?: string; onColor?: (color: TagColor | null) => void; groups?: SessionGroup[]; group?: string; legacyGroup?: boolean
+  onGroup?: (target: Pick<Session, 'id' | 'name'>, group: SessionGroup | null, created?: SessionGroup) => Promise<void>
+  onGroupContext?: (opener: HTMLButtonElement) => void
   api: Api; session: Session; tabCount: number; pane: string; pinned: boolean; archived: boolean; canMoveUp: boolean; canMoveDown: boolean; startDelete?: boolean; at?: Anchor; place?: Place; targets: Session[]; marks?: ProjectMarks; onMarks?: () => void
-  onPin: () => void; onArchive: () => void; onMove: (step: -1 | 1) => void; onProject: () => void; onDone: (newPane?: string, direction?: 'right' | 'down') => void; onClose: () => void
+  onPin: () => void; onArchive: () => void; onMove: (step: -1 | 1) => void; onProject: (opener: HTMLButtonElement) => void; onDone: (newPane?: string, direction?: 'right' | 'down') => void; onClose: () => void
 }) {
   const words = useWords()
   const [renaming, setRenaming] = useState(false)
   const [confirming, setConfirming] = useState(startDelete)
   // "Merge into…": choose a session, then confirm, as a drop of the whole session asks first.
   const [merging, setMerging] = useState<Session | 'pick' | null>(null)
-  const [grouping, setGrouping] = useState(false)
+  const [grouping, setGrouping] = useState<{ id: string; name: string; group?: string } | null>(null)
+  const groupTrigger = useRef<HTMLButtonElement>(null)
   const [stacking, setStacking] = useState(false)
   const [keep, setKeep] = useState<Keep | null>(null)  // which project a merge keeps, when both sessions have one
   const [name, setName] = useState(session.name)
@@ -148,13 +151,19 @@ export function SessionActions({ api, session, tabCount, pane, pinned, archived,
     })()
   }
   const split = (direction: 'right' | 'down') => run(async () => (await api<{ pane: string }>('split', { session: pane, direction })).pane, direction)
+  const groupName = groups.find(item => item.id === group)?.name
   return <dialog {...dialog} aria-labelledby="actions-title">
-    <div className="sheet-heading"><h2 id="actions-title">{session.name}</h2>{!at && <button type="button" className="icon-button" aria-label="Close" disabled={pending} onClick={onClose}><X /></button>}</div>
+    <div className="sheet-heading"><h2 id="actions-title">{grouping?.name ?? session.name}</h2>{!at && <button type="button" className="icon-button" aria-label="Close" disabled={pending} onClick={onClose}><X /></button>}</div>
     <p className="sheet-sub">{count(words, tabCount)} · {session.dir}</p>
     {stacking
       ? <SuggestStacks api={api} session={session} mainModel={mainModel} onBack={() => setStacking(false)} onDone={() => onDone(undefined)} />
       : grouping && onGroup
-      ? <GroupPicker groups={groups} value={group} onPick={(picked, created) => { onGroup(picked, created); onClose() }} onBack={() => setGrouping(false)} />
+      ? <GroupPicker groups={groups} value={grouping.group} pending={pending} onPick={(picked, created) => {
+        void run(async () => { await onGroup(grouping, picked, created); return undefined })
+      }} onBack={() => {
+        setGrouping(null); setError('')
+        requestAnimationFrame(() => groupTrigger.current?.focus())
+      }} />
       : merging === 'pick'
       ? <SessionPicker label={`Merge ${session.name} into`} targets={targets.filter(target => target.id !== session.id)} pending={pending} onPick={target => { setKeep(null); setMerging(target) }} onCancel={() => setMerging(null)} />
       : merging
@@ -181,8 +190,9 @@ export function SessionActions({ api, session, tabCount, pane, pinned, archived,
           <button disabled={pending} onClick={() => { onArchive(); onClose() }}>{archived ? <ArchiveRestore size={18} /> : <Archive size={18} />}{archived ? 'Restore from archive' : 'Archive'}</button>
           <button disabled={pending} onClick={() => setRenaming(true)}><Pencil size={18} />Rename</button>
           <CopyNames pane={session.panes.find(item => item.id === pane) ?? session.panes[0]} disabled={pending} onCopied={onClose} />
-          <button disabled={pending} onClick={onProject}><BookMarked size={18} />Project…</button>
-          {onGroup && <button disabled={pending} onClick={() => setGrouping(true)}><FolderInput size={18} />{group && groups.some(item => item.id === group) ? `Group: ${groups.find(item => item.id === group)!.name}` : 'Add to group…'}</button>}
+          <button disabled={pending} onClick={event => onProject(event.currentTarget)}><BookMarked size={18} />Session context…</button>
+          {groupName && onGroupContext && <button disabled={pending} onClick={event => onGroupContext(event.currentTarget)}><BookMarked size={18} /><span className="action-detail">Group context: {groupName}</span></button>}
+          {onGroup && <button ref={groupTrigger} disabled={pending} onClick={() => setGrouping({ id: session.id, name: session.name, group })}><FolderInput size={18} /><span className="action-detail">{groupName ? `Group: ${groupName}` : 'Add to group…'}{legacyGroup && <small>Not confirmed: no group context yet</small>}</span></button>}
           <button disabled={pending || !canMoveUp} onClick={() => onMove(-1)}><ArrowUp size={18} />Move up</button>
           <button disabled={pending || !canMoveDown} onClick={() => onMove(1)}><ArrowDown size={18} />Move down</button>
           <button disabled={pending} onClick={() => setMerging('pick')}><Merge size={18} />Merge into…</button>
