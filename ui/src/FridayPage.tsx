@@ -38,7 +38,7 @@ export function FridayPage({ api, calling, onCall, onClose }: { api: Api; callin
         {!list ? (error
           ? <p className="friday-problem" role="alert">{error} <RetryButton onRetry={() => reload()} note={false} /></p>
           : <p className="friday-quiet" role="status">Loading…</p>)
-          : open ? <OpenChat api={api} chat={open} onChanged={() => void reload()} />
+          : open ? <OpenChat key={open.id} api={api} chat={open} onChanged={() => void reload()} />
           : <p className="friday-quiet">No thinking chat is open. On a call, ask {ASSISTANT} to think something through with Claude. {ASSISTANT} asks first, then passes on what you say.</p>}
         {list && error && <p className="friday-problem" role="alert">Could not refresh: {error}</p>}
       </section>
@@ -52,7 +52,11 @@ export function FridayPage({ api, calling, onCall, onClose }: { api: Api; callin
             return <li key={topic.id}>
               <h4>{topic.title}{topic.chat && <span> for {topic.chat}</span>}</h4>
               <ol>{topic.notes.map(note => <li key={`${note.at}-${note.text}`}>{note.text}</li>)}</ol>
-              {draft?.state === 'ready' && latest && <p className="friday-quiet">Prompt ready, version {latest.rev}.</p>}
+              {draft?.state === 'ready' && latest && <details className="friday-draft">
+                <summary>Prompt ready, version {latest.rev}</summary>
+                {latest.summary && <p className="friday-quiet">{latest.summary}</p>}
+                <pre>{latest.text}</pre>
+              </details>}
               {draft?.state === 'drafting' && <p className="friday-quiet">Writing the prompt…</p>}
             </li>
           })}
@@ -76,18 +80,24 @@ export function FridayPage({ api, calling, onCall, onClose }: { api: Api; callin
 }
 
 function OpenChat({ api, chat, onChanged }: { api: Api; chat: ThinkChat; onChanged: () => void }) {
-  const [arming, setArming] = useState(false)
+  // Closing ends the Claude chat, so Close asks first. The question has no time limit (WCAG 2.2.1) and
+  // holds the chat it asked about: a poll that brings a new chat remounts this (key) and drops the question.
+  const [asking, setAsking] = useState<{ id: string; pane: string; thread: string } | null>(null)
   const [closing, setClosing] = useState(false)
   const [problem, setProblem] = useState('')
-  const disarm = useRef<ReturnType<typeof setTimeout> | undefined>(undefined)
-  useEffect(() => () => clearTimeout(disarm.current), [])
+  const keep = useRef<HTMLButtonElement>(null)
+  const ask = useRef<HTMLButtonElement>(null)
+  const asked = useRef(false)
+  useEffect(() => {
+    if (asking) keep.current?.focus()
+    else if (asked.current) ask.current?.focus()
+    asked.current = !!asking
+  }, [asking])
   const close = async () => {
-    if (!chat.chat) return
-    // Closing ends the Claude chat, so the first tap only arms it. The text stays readable under Earlier.
-    if (!arming) { setArming(true); clearTimeout(disarm.current); disarm.current = setTimeout(() => setArming(false), 5000); return }
-    clearTimeout(disarm.current); setArming(false); setClosing(true); setProblem('')
-    try { await api('friday-think/close', { id: chat.id, pane: chat.chat.pane, thread: chat.chat.thread }); onChanged() }
-    catch (failure) { setProblem(errorText(failure)) }
+    if (!asking) return
+    setClosing(true); setProblem('')
+    try { await api('friday-think/close', asking); onChanged() }
+    catch (failure) { setProblem(errorText(failure)); setAsking(null) }
     finally { setClosing(false) }
   }
   return <article className="friday-chat" aria-labelledby={`friday-chat-${chat.id}`}>
@@ -100,9 +110,13 @@ function OpenChat({ api, chat, onChanged }: { api: Api; chat: ThinkChat; onChang
           {chat.context && <span>About {chat.context}</span>}
         </p>
       </div>
-      {chat.chat && <button type="button" className={arming ? 'friday-close armed' : 'friday-close'} disabled={closing} onClick={() => void close()}>
-        {closing ? 'Closing…' : arming ? 'Tap again to close' : 'Close chat'}
-      </button>}
+      {chat.chat && (asking
+        ? <div className="friday-confirm" role="group" aria-labelledby={`friday-confirm-${chat.id}`}>
+          <span id={`friday-confirm-${chat.id}`}>Close this chat? Its text stays under Earlier.</span>
+          <button type="button" className="friday-close armed" disabled={closing} onClick={() => void close()}>{closing ? 'Closing…' : 'Close'}</button>
+          <button type="button" ref={keep} className="friday-close" disabled={closing} onClick={() => setAsking(null)}>Keep</button>
+        </div>
+        : <button type="button" ref={ask} className="friday-close" onClick={() => chat.chat && setAsking({ id: chat.id, pane: chat.chat.pane, thread: chat.chat.thread })}>Close chat</button>)}
     </div>
     {chat.error && <p className="friday-problem" role="alert">{chat.error}</p>}
     {problem && <p className="friday-problem" role="alert">{problem}</p>}

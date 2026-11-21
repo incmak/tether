@@ -23,11 +23,16 @@ const settle = () => new Promise(resolve => realTimeout(resolve, 20))
   // The voice block is for speech only: the page and "read all" leave it out.
   assert.strictEqual(think.withoutSpeak('## Plan\n\nDo A.' + SPEAK), '## Plan\n\nDo A.')
   assert.strictEqual(think.withoutSpeak('No block here.'), 'No block here.')
-  assert.strictEqual(think.withoutSpeak('```tether-speak\nnot at the end\n```\nmore'), '```tether-speak\nnot at the end\n```\nmore')
+  // Same fence rules as the server: tildes count, a longer outer fence keeps nested code, other blocks stay.
+  assert.strictEqual(think.withoutSpeak('Text.\n\n~~~tether-speak\nShort.\n~~~\n'), 'Text.')
+  assert.strictEqual(think.withoutSpeak('Before.\n```tether-speak\nShort.\n```\nAfter.'), 'Before.\nAfter.')
+  const nested = 'Use this:\n\n````markdown\n```js\nrun()\n```\n````'
+  assert.strictEqual(think.withoutSpeak(nested + SPEAK), nested)
+  assert.strictEqual(think.withoutSpeak('```js\nconst a = 1\n```'), '```js\nconst a = 1\n```')
 
   // think_start: topic and first words are required; the named chat is optional.
   const calls = []
-  const watched = []
+  const watched = [], watchedFrom = []
   let api = async (url, body) => { calls.push({ url, body }); return { id: 'T3', state: 'starting', chat: '%9' } }
   assert.ok((await think.thinkStart(api, { topic: ' ', first: 'x' }, id => watched.push(id))).error)
   const started = await think.thinkStart(api, { topic: ' Weekly review ', first: ' Shorter. ', chat: 'API Server' }, id => watched.push(id))
@@ -41,20 +46,22 @@ const settle = () => new Promise(resolve => realTimeout(resolve, 20))
   assert.deepStrictEqual(await think.thinkSay(api, { text: 'hi' }, () => undefined), { error: 'No thinking chat is open.' })
   assert.strictEqual(calls.length, 0)
   api = async (url, body) => { calls.push({ url, body }); return { id: 'T1', n: 2, state: 'thinking' } }
-  const said = await think.thinkSay(api, { id: 'T1', pane: '%5', thread: 'th', text: ' Keep rollout for later. ', skill: 'grilling' }, id => watched.push(id))
+  const said = await think.thinkSay(api, { id: 'T1', pane: '%5', thread: 'th', text: ' Keep rollout for later. ', skill: 'grilling' }, (id, from) => { watched.push(id); watchedFrom.push([id, from]) })
   assert.deepStrictEqual(calls.pop(), { url: 'friday-think/say', body: { id: 'T1', pane: '%5', thread: 'th', text: 'Keep rollout for later.', skill: 'grilling' } })
   assert.strictEqual(said.ok, true)
   assert.strictEqual(watched.at(-1), 'T1')
+  assert.deepStrictEqual(watchedFrom.at(-1), ['T1', 2], 'the watch starts at the turn just sent')
   api = async () => { throw new Error('The thinking chat closed.') }
   assert.deepStrictEqual(await think.thinkSay(api, { id: 'T1', pane: '%5', thread: 'th', text: 'x' }, () => undefined), { error: 'The thinking chat closed.' })
 
-  // think_close: closes the open chat with its identity.
-  let list = { open: 'T1', chats: [chat()] }
+  // think_close: closes exactly the chat the server resolved, never whichever chat is open now.
+  let list = { open: 'T2', chats: [chat({ id: 'T2', chat: { pane: '%7', thread: 'other', name: 'x' } })] }
   api = async (url, body) => { calls.push({ url, body }); return url === 'friday-think' ? list : { ok: true } }
-  assert.deepStrictEqual(await think.thinkClose(api), { ok: true, topic: 'Weekly review' })
+  assert.deepStrictEqual(await think.thinkClose(api, { id: 'T1', pane: '%5', thread: 'th' }), { ok: true })
   assert.deepStrictEqual(calls.pop(), { url: 'friday-think/close', body: { id: 'T1', pane: '%5', thread: 'th' } })
-  list = { open: null, chats: [] }
-  assert.deepStrictEqual(await think.thinkClose(api), { error: 'No thinking chat is open.' })
+  assert.strictEqual(calls.length, 0, 'no list read decides the target')
+  assert.deepStrictEqual(await think.thinkClose(api, {}), { error: 'No thinking chat is open.' })
+  assert.strictEqual(calls.length, 0)
 
   // think_read: the short form, or all of it without the voice block.
   list = { open: 'T1', chats: [chat({ turns: [turn(1, 'First full reply.' + SPEAK), turn(2, null)] , state: 'thinking' })] }
@@ -79,6 +86,36 @@ const settle = () => new Promise(resolve => realTimeout(resolve, 20))
     await settle()
     assert.strictEqual(spoken.length, 1, 'the same reply is not spoken twice')
 
+    // Two turns that both land between polls are both spoken, in order; earlier turns are not.
+    spoken.length = 0
+    const two = [turn(1, 'Old.', { short: 'Old.' }), turn(2, 'A.', { short: 'Second.', short_cut: false }), turn(3, 'B.', { short: 'Third.', short_cut: false })]
+    api = async () => ({ open: 'T5', chats: [chat({ id: 'T5', turns: two })] })
+    think.createThinkWatch(api, text => spoken.push(text)).start('T5', 2)
+    await settle()
+    assert.deepStrictEqual(spoken, ['Claude: Second.', 'Claude: Third.'])
+
+    // A failed read retries; it does not end the watch.
+    spoken.length = 0
+    let reads = 0
+    api = async () => { if (++reads < 3) throw new Error('offline'); return { open: 'T6', chats: [chat({ id: 'T6', turns: [turn(1, 'R.', { short: 'Back.', short_cut: false })] })] } }
+    think.createThinkWatch(api, text => spoken.push(text)).start('T6')
+    await settle()
+    assert.deepStrictEqual(spoken, ['Claude: Back.'])
+
+    // Closed is final: a spoken reply is not repeated and a late one is not spoken.
+    spoken.length = 0
+    let step = 0
+    const closing = think.createThinkWatch(async () => (++step === 1
+      ? { open: 'T7', chats: [chat({ id: 'T7', state: 'thinking', turns: [turn(1, 'R.', { short: 'One.', short_cut: false }), turn(2, null)] })] }
+      : { open: null, chats: [chat({ id: 'T7', state: 'closed', turns: [turn(1, 'R.', { short: 'One.', short_cut: false }), turn(2, 'L.', { short: 'Late.' })] })] }), text => spoken.push(text))
+    closing.start('T7')
+    await settle()
+    assert.deepStrictEqual(spoken, ['Claude: One.'])
+    closing.start('T7')
+    await settle()
+    assert.deepStrictEqual(spoken, ['Claude: One.'])
+    spoken.length = 0
+
     // A failed chat says why; clear() stops a watch before it speaks.
     api = async () => ({ open: null, chats: [chat({ state: 'failed', error: 'Claude did not start.', turns: [turn(1, null)] })] })
     const failing = think.createThinkWatch(api, text => spoken.push(text))
@@ -88,7 +125,7 @@ const settle = () => new Promise(resolve => realTimeout(resolve, 20))
     const cleared = think.createThinkWatch(async () => { throw new Error('never') }, text => spoken.push(text))
     cleared.start('T1'); cleared.clear()
     await settle()
-    assert.strictEqual(spoken.length, 2)
+    assert.strictEqual(spoken.length, 1)
   } finally { restore() }
 
   // Ask once to close: only for an open chat the server has not asked about.

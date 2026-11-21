@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react'
-import { ArrowDown, ArrowUp, AudioLines, BookOpenText, Check, ChevronDown, ChevronRight, GripHorizontal, Maximize2, Mic, MicOff, Minimize2, Minus, PhoneOff, Square } from 'lucide-react'
+import { ArrowDown, ArrowUp, AudioLines, BookOpenText, Check, ChevronDown, GripHorizontal, Maximize2, Mic, MicOff, Minimize2, Minus, PhoneOff, Square } from 'lucide-react'
 import { chatMessages, errorText, SESSION_NAME, type Api, type Approval, type ChatData, type Choice, type Pane, type SessionsData } from './api'
 import type { Command } from './CommandMenu'
 import { agentNames, groupSessions, paneTitle, type Session } from './Sidebar'
@@ -17,6 +17,7 @@ import { BACKLOG_PATH } from './backlogNews'
 import { addReminders, listReminders } from './fridayReminders'
 import { closeDraft, createDraftWatch, dropNotes, editPrompt, holdNotes, makePrompt, readNotes, sendPrompt, useHeldNotes } from './fridayNotes'
 import { HeldNotes } from './HeldNotes'
+import { LiveRelay } from './LiveRelay'
 import { askToClose, createThinkWatch, thinkClose, thinkRead, thinkSay, thinkStart } from './fridayThink'
 import { parseBacklog, type Item } from './backlogItems'
 import { itemPrompt } from './backlogSend'
@@ -546,10 +547,10 @@ export function Live({ api, panes, selected, commands, acts, onShowPane, onShowS
     close_draft: args => closeDraft(live.current.api, args).finally(() => void held.current()),
     think_start: args => thinkStart(live.current.api, args, watchThink),
     think_say: args => thinkSay(live.current.api, args, watchThink),
-    think_close: () => thinkClose(live.current.api),
+    think_close: args => thinkClose(live.current.api, args),
     think_read: args => thinkRead(live.current.api, args),
   })
-  function watchThink(id: string) { thinkWatches.current?.start(id) }
+  function watchThink(id: string, from?: number) { thinkWatches.current?.start(id, from) }
   function startDraft(tool: typeof makePrompt, args: Record<string, unknown>) {
     const watches = draftWatches.current
     return tool(live.current.api, args, id => {
@@ -922,6 +923,8 @@ export function Live({ api, panes, selected, commands, acts, onShowPane, onShowS
     const key = (event: KeyboardEvent) => {
       const target = event.target as Element
       if (mode !== 'full' && !root.current?.contains(target)) return
+      // A dialog over Live (the Friday page) owns its keys: Esc closes it, not the Live window behind it.
+      if (target.closest('dialog[open]') && !root.current?.contains(target)) return
       if (event.key === 'Escape') { event.preventDefault(); if (menu) setMenu(false); else if (mode === 'full') setMode('window'); else if (mode === 'window') shrink(true) }
       else if (event.key === ' ' && mode !== 'bubble' && !target.closest('input, textarea, button, [role="menu"]')) { event.preventDefault(); talkButton.current?.click() }
     }
@@ -993,9 +996,7 @@ export function Live({ api, panes, selected, commands, acts, onShowPane, onShowS
           <canvas ref={canvas} aria-hidden="true" onClick={talk} />
         </div>
         <div className="live-status" aria-live="polite" title={`${awake ? 'Screen on' : 'Screen may sleep'}${agentOn ? ` · ${voiceInfo}` : ''}`}>{status}{working ? <span> · {working} working</span> : null}</div>
-        {thinking && <button type="button" className="live-relay" data-no-drag aria-label={`Talking to Claude about ${thinking.title}. Open the ${ASSISTANT} page for the full replies.`} onClick={onPage} disabled={!onPage}>
-          <span className="live-relay-dot" aria-hidden="true" /><span className="live-relay-text"><b>Talking to Claude</b><span>{thinking.title}</span></span>{onPage && <ChevronRight size={16} aria-hidden="true" />}
-        </button>}
+        {thinking && <LiveRelay thinking={thinking} onPage={onPage} />}
         <HeldNotes api={api} topics={notes.topics} refresh={notes.refresh} onEmpty={focusControls} show={shownDraft} />
         <div ref={words} className="live-words" data-no-drag tabIndex={past.length ? 0 : undefined} role={past.length ? 'region' : undefined} aria-label={past.length ? 'Conversation' : undefined} onScroll={onWordsScroll} onWheel={stopJump} onTouchStart={stopJump} onKeyDown={stopJump}>
           {past.length > 0 && <ol className="live-past" aria-label="Earlier in this call">

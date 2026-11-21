@@ -48,7 +48,9 @@ async function openChat(api: Api) {
 }
 
 /** think_start: the server read back the topic and heard yes before this runs. */
-export async function thinkStart(api: Api, args: Record<string, unknown>, watch: (id: string) => void) {
+type Watch = (id: string, from?: number) => void
+
+export async function thinkStart(api: Api, args: Record<string, unknown>, watch: Watch) {
   const title = text(args.topic)
   const first = text(args.first)
   const chat = text(args.chat)
@@ -63,7 +65,7 @@ export async function thinkStart(api: Api, args: Record<string, unknown>, watch:
 }
 
 /** think_say: the server fills id, pane and thread from its grant and checks the words are the user's own. */
-export async function thinkSay(api: Api, args: Record<string, unknown>, watch: (id: string) => void) {
+export async function thinkSay(api: Api, args: Record<string, unknown>, watch: Watch) {
   const { id, pane, thread } = args
   if (typeof id !== 'string' || typeof pane !== 'string' || typeof thread !== 'string') return { error: 'No thinking chat is open.' }
   const said = text(args.text)
@@ -71,19 +73,20 @@ export async function thinkSay(api: Api, args: Record<string, unknown>, watch: (
   if (!said) return { error: 'There is nothing to pass on.' }
   try {
     const result = await api<{ id: string; n: number; state: ThinkState }>(`${PATH}/say`, { id, pane, thread, text: said, ...(skill && { skill }) })
-    watch(id)
+    watch(id, result.n)
     return { ok: true, ...result }
   } catch (error) {
     return { error: errorText(error) }
   }
 }
 
-export async function thinkClose(api: Api) {
+/** think_close: the server resolved the chat Mak agreed to close and sends its id, pane and thread. Close only that one. */
+export async function thinkClose(api: Api, args: Record<string, unknown>) {
+  const { id, pane, thread } = args
+  if (typeof id !== 'string' || typeof pane !== 'string' || typeof thread !== 'string') return { error: 'No thinking chat is open.' }
   try {
-    const chat = await openChat(api)
-    if (!chat?.chat) return { error: 'No thinking chat is open.' }
-    await api(`${PATH}/close`, { id: chat.id, pane: chat.chat.pane, thread: chat.chat.thread })
-    return { ok: true, topic: chat.title }
+    await api(`${PATH}/close`, { id, pane, thread })
+    return { ok: true }
   } catch (error) {
     return { error: errorText(error) }
   }
@@ -105,42 +108,67 @@ export async function thinkRead(api: Api, args: Record<string, unknown>) {
   }
 }
 
-/** The reply as Mak reads it: the tether-speak block is for the voice, so the page and "read all" leave it out. */
+const FENCE = /^[ \t]*(`{3,}|~{3,})(.*)$/
+
+/**
+ * The reply as Mak reads it: tether-speak blocks are for the voice, so the page and "read all" leave them out.
+ * Same fence rules as the server's _short (server/friday_think.py): backticks or tildes, closed by a fence at least as long.
+ */
 export function withoutSpeak(reply: string) {
-  return reply.replace(/\n?```tether-speak[^\n]*\n[\s\S]*?```\s*$/, '').trimEnd()
+  const kept: string[] = []
+  let fence = ''
+  let speak = false
+  for (const line of reply.split('\n')) {
+    if (fence) {
+      const end = line.trim()
+      const closes = end.length >= fence.length && [...end].every(char => char === fence[0])
+      if (!speak) kept.push(line)
+      if (closes) { fence = ''; speak = false }
+      continue
+    }
+    const match = FENCE.exec(line)
+    if (match) { fence = match[1]; speak = match[2].trim() === 'tether-speak' }
+    if (!speak) kept.push(line)
+  }
+  return kept.join('\n').trimEnd()
 }
 
 /**
- * Polls one chat until its reply lands, then says the short form once (or why it stopped).
+ * Polls one chat while Claude works and says each new reply's short form once (or why the chat stopped).
+ * from: the first turn to speak; earlier replies were heard already. A failed read retries until the deadline.
  */
 export function createThinkWatch(api: Api, speak: (text: string) => void) {
   const watches = new Map<string, () => void>()
   const spoken = new Set<string>()
+  const once = (key: string, words: string) => { if (!spoken.has(key)) { spoken.add(key); speak(words) } }
   return {
-    start(id: string) {
+    start(id: string, from = 1) {
       watches.get(id)?.()
       const abort = new AbortController()
       let timer: ReturnType<typeof setTimeout>
       const stop = () => { abort.abort(); clearTimeout(timer); clearTimeout(deadline); watches.delete(id) }
       const poll = async () => {
+        let chat: ThinkChat | undefined
         try {
           const { chats } = await api<ThinkList>(PATH, undefined, abort.signal, undefined, undefined, 'low')
-          if (abort.signal.aborted) return
-          const chat = chats.find(item => item.id === id)
-          if (chat && busy(chat)) { timer = setTimeout(poll, POLL_MS); return }
-          stop()
-          if (!chat) return
-          const turn = chat.turns[chat.turns.length - 1]
-          const key = `${id}:${turn?.n ?? 0}:${chat.state}`
-          if (spoken.has(key)) return
-          spoken.add(key)
-          if (chat.state === 'failed') speak(`The thinking chat about ${chat.title} stopped.${chat.error ? ` ${chat.error}` : ''}`)
-          else if (turn?.reply) speak(`Claude: ${turn.short || 'replied.'}${turn.short_cut ? ' Say read all of it for the rest.' : ''}`)
-          else if (chat.error) speak(chat.error)
-          else if (chat.state === 'ready' && !turn) speak(`The thinking chat about ${chat.title} is ready.`)
+          chat = chats.find(item => item.id === id)
         } catch {
-          if (!abort.signal.aborted) stop()
+          if (!abort.signal.aborted) timer = setTimeout(poll, POLL_MS)
+          return
         }
+        if (abort.signal.aborted) return
+        // Closed is final: Mak ended the chat, so a late reply is on the Friday page, not spoken.
+        if (!chat || chat.state === 'closed') { stop(); return }
+        const turns = chat.turns.filter(turn => turn.n >= from)
+        for (const turn of turns) {
+          if (turn.reply) once(`${id}:${turn.n}`, `Claude: ${turn.short || 'replied.'}${turn.short_cut ? ' Say read all of it for the rest.' : ''}`)
+        }
+        if (busy(chat)) { timer = setTimeout(poll, POLL_MS); return }
+        stop()
+        const last = turns[turns.length - 1]
+        if (chat.state === 'failed') once(`${id}:failed`, `The thinking chat about ${chat.title} stopped.${chat.error ? ` ${chat.error}` : ''}`)
+        else if (last && !last.reply && chat.error) once(`${id}:${last.n}:error`, chat.error)
+        else if (chat.state === 'ready' && !chat.turns.length) once(`${id}:ready`, `The thinking chat about ${chat.title} is ready.`)
       }
       timer = setTimeout(poll, POLL_MS)
       const deadline = setTimeout(stop, WATCH_MS)
