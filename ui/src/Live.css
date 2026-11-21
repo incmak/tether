@@ -248,6 +248,17 @@
 }
 
 /* Held notes: a quiet chip under the status; tap for a solid sheet that reads and clears them. */
+/* B347: Friday passes Mak's words to the thinking chat. The banner says so and opens the Friday page. */
+.live .live-relay { position: relative; z-index: 5; justify-self: center; align-self: center; display: inline-flex; align-items: center; gap: 10px; max-width: min(100%, 26em); min-height: 44px; padding: 4px 10px 4px 14px; border-radius: 99px;
+  border: 1px solid color-mix(in oklab, var(--live-agent) 45%, transparent); background: var(--live-well); color: var(--text); font-size: 13px; text-align: left; cursor: pointer; }
+.live .live-relay:hover { background: color-mix(in oklab, var(--live-agent) 14%, var(--live-well)); }
+.live .live-relay:disabled { cursor: default; }
+.live-relay-dot { flex: none; width: 8px; height: 8px; border-radius: 50%; background: var(--live-agent); }
+.live-relay-text { display: grid; min-width: 0; line-height: 1.25; }
+.live-relay-text b { font-weight: 600; }
+.live-relay-text span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--muted); }
+.live-relay svg { flex: none; color: var(--muted); }
+@media (prefers-reduced-motion: no-preference) { .live-relay-dot { animation: live-relay-pulse 1.6s ease-in-out infinite; } @keyframes live-relay-pulse { 50% { opacity: .35; } } }
 .live-held { position: relative; z-index: 5; display: flex; justify-content: center; max-width: 100%; }
 .live .live-held-chip { display: inline-flex; align-items: center; gap: 6px; max-width: min(100%, 22em); min-height: 32px; padding: 0 6px 0 12px; border-radius: 99px; border: 1px solid var(--live-hair); background: var(--live-well); color: var(--text); font-size: 13px; cursor: pointer; transition: transform .16s ease-out; }
 .live-held-chip svg { flex: none; color: var(--muted); }

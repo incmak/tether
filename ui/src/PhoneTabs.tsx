@@ -23,7 +23,7 @@ const MORE_MENU = 'phone-more-menu'
 /** browser: opens the shared browser full screen. busy = an agent has tabs open, asking = an agent needs the person there. */
 export interface PhoneBrowser { onOpen: () => void; busy: boolean; asking: boolean }
 
-export function PhoneTabs({ screen, waiting = 0, onScreen, setScreen, onLive, browser }: { screen: Screen; waiting?: number; onScreen: (screen: Screen) => void; setScreen: (screen: Screen) => void; onLive?: (event?: { currentTarget: Element | null }) => void; browser?: PhoneBrowser }) {
+export function PhoneTabs({ screen, waiting = 0, onScreen, setScreen, onLive, onFriday, browser }: { screen: Screen; waiting?: number; onScreen: (screen: Screen) => void; setScreen: (screen: Screen) => void; onLive?: (event?: { currentTarget: Element | null }) => void; onFriday?: () => void; browser?: PhoneBrowser }) {
   const [more, setMore] = useState(false)
   const moreButton = useRef<HTMLButtonElement>(null)
   const menu = useRef<HTMLDivElement>(null)
@@ -77,8 +77,8 @@ export function PhoneTabs({ screen, waiting = 0, onScreen, setScreen, onLive, br
           <span className="phone-tab-icon"><Globe size={22} aria-hidden="true" />{browserState && <span className={`phone-tab-dot${browser.asking ? ' asking' : ''}`} aria-hidden="true" />}</span>
           <span>Browser</span>{browserState && <small>{browser.asking ? 'An agent needs you' : 'Agents are using it'}</small>}
         </button>}
-        {/* The assistant's panel grows from the More tab. */}
-        {onLive && <button type="button" role="menuitem" onClick={() => choose(() => onLive({ currentTarget: moreButton.current }))}>
+        {/* The assistant's page (B347), with its call button; without it, the call panel grows from the More tab. */}
+        {(onFriday || onLive) && <button type="button" role="menuitem" onClick={() => choose(() => onFriday ? onFriday() : onLive?.({ currentTarget: moreButton.current }))}>
           <span className="phone-tab-icon"><AudioLines size={22} aria-hidden="true" /></span><span>{ASSISTANT}</span>
         </button>}
       </div>

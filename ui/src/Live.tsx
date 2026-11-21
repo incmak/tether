@@ -1,9 +1,9 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react'
-import { ArrowDown, ArrowUp, AudioLines, Check, ChevronDown, GripHorizontal, Maximize2, Mic, MicOff, Minimize2, Minus, PhoneOff, Square } from 'lucide-react'
+import { ArrowDown, ArrowUp, AudioLines, BookOpenText, Check, ChevronDown, ChevronRight, GripHorizontal, Maximize2, Mic, MicOff, Minimize2, Minus, PhoneOff, Square } from 'lucide-react'
 import { chatMessages, errorText, SESSION_NAME, type Api, type Approval, type ChatData, type Choice, type Pane, type SessionsData } from './api'
 import type { Command } from './CommandMenu'
 import { agentNames, groupSessions, paneTitle, type Session } from './Sidebar'
-import { agentReady, FridayAgent, type AgentChats, type AgentEvent, type ToolHandler } from './fridayAgent'
+import { agentReady, FridayAgent, type AgentChats, type AgentEvent, type AgentThinking, type ToolHandler } from './fridayAgent'
 import { findPane, findSession, fridayHomePane, sessionChoice, sessionPanes, spokenForm, spokenName } from './fridayNames'
 import { fridayChatList } from './fridaySessions'
 import { fridayChatFolder } from './fridayFolders'
@@ -17,6 +17,7 @@ import { BACKLOG_PATH } from './backlogNews'
 import { addReminders, listReminders } from './fridayReminders'
 import { closeDraft, createDraftWatch, dropNotes, editPrompt, holdNotes, makePrompt, readNotes, sendPrompt, useHeldNotes } from './fridayNotes'
 import { HeldNotes } from './HeldNotes'
+import { askToClose, createThinkWatch, thinkClose, thinkRead, thinkSay, thinkStart } from './fridayThink'
 import { parseBacklog, type Item } from './backlogItems'
 import { itemPrompt } from './backlogSend'
 import { reportVoice } from './voiceLog'
@@ -97,11 +98,13 @@ interface LiveProps {
   onShowSession: (sessionId: string) => { pane: string } | { error: string }
   onClose: () => void
   onBacklog?: () => void
+  /** Opens the Friday page: the thinking chat in full, held notes, earlier chats. */
+  onPage?: () => void
   reveal?: number
   from?: DOMRect | null
 }
 
-export function Live({ api, panes, selected, commands, acts, onShowPane, onShowSession, onClose, onBacklog, reveal = 0, from = null }: LiveProps) {
+export function Live({ api, panes, selected, commands, acts, onShowPane, onShowSession, onClose, onBacklog, onPage, reveal = 0, from = null }: LiveProps) {
   // The floating window refits on viewport resize; its minimum must fit the same viewport too.
   const viewport = window.visualViewport
   const { ref: attachWindow, mode, setMode, moving, bubble, windowStyle, bubbleStyle, move, resize, bubbleHandlers } = useFloatingWindow('tether.live-window.v1', { minW: Math.min(300, (viewport?.width ?? window.innerWidth) - 16), minH: Math.min(360, (viewport?.height ?? window.innerHeight) - 16), bubble: BUBBLE, initial: firstRect, initialMode: 'window' })
@@ -175,6 +178,9 @@ export function Live({ api, panes, selected, commands, acts, onShowPane, onShowS
   const notes = useHeldNotes(api)
   const [shownDraft, setShownDraft] = useState<{ id: string; rev: number; at: number } | null>(null)
   const draftWatches = useRef<ReturnType<typeof createDraftWatch> | null>(null)
+  // The thinking chat (B347): its watch speaks each reply's short form; `thinking` shows while Friday passes words to it.
+  const thinkWatches = useRef<ReturnType<typeof createThinkWatch> | null>(null)
+  const [thinking, setThinking] = useState<AgentThinking | null>(null)
   const held = useRef(notes.refresh)
   held.current = notes.refresh
   const [menu, setMenu] = useState(false)
@@ -538,7 +544,12 @@ export function Live({ api, panes, selected, commands, acts, onShowPane, onShowS
     edit_prompt: args => startDraft(editPrompt, args),
     send_prompt: args => sendPrompt(live.current.api, args).finally(() => void held.current()),
     close_draft: args => closeDraft(live.current.api, args).finally(() => void held.current()),
+    think_start: args => thinkStart(live.current.api, args, watchThink),
+    think_say: args => thinkSay(live.current.api, args, watchThink),
+    think_close: () => thinkClose(live.current.api),
+    think_read: args => thinkRead(live.current.api, args),
   })
+  function watchThink(id: string) { thinkWatches.current?.start(id) }
   function startDraft(tool: typeof makePrompt, args: Record<string, unknown>) {
     const watches = draftWatches.current
     return tool(live.current.api, args, id => {
@@ -595,9 +606,17 @@ export function Live({ api, panes, selected, commands, acts, onShowPane, onShowS
       else flow.current.announce(ASSISTANT, text)
     })
     draftWatches.current = watches
+    // A thinking chat reply is the active planning work: it speaks after answers to Mak, before other news.
+    const thinks = createThinkWatch(live.current.api, text => {
+      if (agent.current) agent.current.say(text, 'plan')
+      else flow.current.announce(ASSISTANT, text)
+    })
+    thinkWatches.current = thinks
     const stopDraftWatches = () => {
       draftWatches.current = null
       watches.clear()
+      thinkWatches.current = null
+      thinks.clear()
     }
     window.addEventListener('pagehide', stopDraftWatches)
     const blocked = (failure: unknown) => failure instanceof DOMException && failure.name === 'NotAllowedError'
@@ -628,11 +647,13 @@ export function Live({ api, panes, selected, commands, acts, onShowPane, onShowS
         onMetrics: metrics => console.debug('Friday turn', metrics),
         onVoice: kind => { if (!gone) setVoiceKind(kind) },
         onShowDraft: show => { if (!gone && agent.current === friday) setShownDraft({ ...show, at: Date.now() }) },
+        onThinking: next => { if (!gone && agent.current === friday) setThinking(next) },
         onClosed: reason => {
           reportVoice({ kind: 'friday', event: 'closed', detail: String(reason) })
           if (gone || agent.current !== friday) return
           agent.current = null
           setAgentOn(false)
+          setThinking(null)
           friday.close('transport')
           setProblem(`${reason} Using the basic voice instead.`)
           classic()
@@ -646,6 +667,10 @@ export function Live({ api, panes, selected, commands, acts, onShowPane, onShowS
         // No spoken briefing: Friday has the chat state and answers when asked.
         friday.state(chats())
         go('listening')
+        // Mak, design Q10: ask once to close a thinking chat left open; otherwise it closes after 7 quiet days.
+        void askToClose(live.current.api).then(open => {
+          if (open && !gone && agent.current === friday) friday.say(`Your thinking chat about ${open.title} is still open. Should I close the thinking chat?`, 'plan')
+        })
       } catch (failure) {
         reportVoice({ kind: 'friday', event: 'start-failed', detail: errorText(failure) })
         if (gone || agent.current !== friday) return  // onClosed already fell back
@@ -955,6 +980,7 @@ export function Live({ api, panes, selected, commands, acts, onShowPane, onShowS
         <span className="live-info" title={awake ? 'The screen stays on while Live mode runs.' : 'This browser can turn the screen off.'}>{awake ? 'Screen on' : 'Screen may sleep'}</span>
         {agentOn && <span className="live-info" title={voiceKind ? 'This device speaks Friday’s replies, so a busy server cannot break the voice.' : 'The server speaks Friday’s replies.'}>{voiceInfo}</span>}
         <span className="live-window-buttons">
+          {onPage && <button type="button" className="live-icon" aria-label={`Open the ${ASSISTANT} page`} title={`${ASSISTANT} page: thinking chats in full, held notes`} onClick={onPage}><BookOpenText size={17} aria-hidden="true" /></button>}
           <button type="button" className="live-icon" aria-label="Shrink Friday to a bubble" title="Shrink to a bubble (Esc). The call stays on." onClick={() => shrink()}><Minus size={18} aria-hidden="true" /></button>
           {mode === 'full'
             ? <button type="button" className="live-icon" aria-label="Show Friday in a window" title="Window" onClick={() => setMode('window')}><Minimize2 size={16} aria-hidden="true" /></button>
@@ -967,6 +993,9 @@ export function Live({ api, panes, selected, commands, acts, onShowPane, onShowS
           <canvas ref={canvas} aria-hidden="true" onClick={talk} />
         </div>
         <div className="live-status" aria-live="polite" title={`${awake ? 'Screen on' : 'Screen may sleep'}${agentOn ? ` · ${voiceInfo}` : ''}`}>{status}{working ? <span> · {working} working</span> : null}</div>
+        {thinking && <button type="button" className="live-relay" data-no-drag aria-label={`Talking to Claude about ${thinking.title}. Open the ${ASSISTANT} page for the full replies.`} onClick={onPage} disabled={!onPage}>
+          <span className="live-relay-dot" aria-hidden="true" /><span className="live-relay-text"><b>Talking to Claude</b><span>{thinking.title}</span></span>{onPage && <ChevronRight size={16} aria-hidden="true" />}
+        </button>}
         <HeldNotes api={api} topics={notes.topics} refresh={notes.refresh} onEmpty={focusControls} show={shownDraft} />
         <div ref={words} className="live-words" data-no-drag tabIndex={past.length ? 0 : undefined} role={past.length ? 'region' : undefined} aria-label={past.length ? 'Conversation' : undefined} onScroll={onWordsScroll} onWheel={stopJump} onTouchStart={stopJump} onKeyDown={stopJump}>
           {past.length > 0 && <ol className="live-past" aria-label="Earlier in this call">

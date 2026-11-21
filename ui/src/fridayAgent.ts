@@ -22,7 +22,12 @@ export type AgentTurn = 'listening' | 'thinking' | 'speaking'
 export type ToolResult = Record<string, unknown>
 export type ToolHandler = (args: Record<string, unknown>) => Promise<ToolResult>
 export interface AgentMetrics { turn: number; stop_to_first_audio: number; stt: number; llm_ttft: number; tts_ttfb: number }
-export interface AgentEvent { id: string; chat: string; kind: 'approval' | 'question' | 'plan' | 'done' | 'error'; text: string; priority: 'now' | 'idle' }
+// Speech order (B347, Mak's design Q9): answers to Mak first, then the thinking chat ('plan'), then all other news in
+// arrival order. 'now' is the old approval level; the server files it with the other news.
+export interface AgentEvent { id: string; chat: string; kind: 'approval' | 'question' | 'plan' | 'done' | 'error'; text: string; priority: 'now' | 'idle' | 'plan' }
+export type SayPriority = 'answer' | 'plan' | 'idle'
+/** The thinking chat Friday passes Mak's words to, while it does (null: Friday answers itself). */
+export interface AgentThinking { id: string; title: string }
 // Kept small: the state goes into the LLM prompt on most turns (about 7 ms per token on this CPU).
 export interface AgentChats { target: string; busy: string[]; needs: { chat: string; needs: string }[]; idle: number }
 export interface AgentChatList { target: string; chats: string[]; sessions: string[] }
@@ -36,6 +41,7 @@ export interface AgentEvents {
   onMetrics?: (metrics: AgentMetrics) => void
   onVoice?: (kind: VoiceKind | null) => void
   onShowDraft?: (draft: AgentShowDraft) => void
+  onThinking?: (thinking: AgentThinking | null) => void
   onClosed: (reason: string) => void
   tools: Record<string, ToolHandler>
 }
@@ -155,6 +161,7 @@ export class FridayAgent {
         onServerMessage: (message: { t?: string; d?: unknown }) => {
           if (message?.t === 'metrics') this.events.onMetrics?.(message.d as AgentMetrics)
           else if (message?.t === 'show_draft') this.events.onShowDraft?.(message.d as AgentShowDraft)
+          else if (message?.t === 'thinking') this.events.onThinking?.((message.d as AgentThinking | null) ?? null)
           else if (message?.t === 'ready') { if (this.voice.kind) this.mode(this.voice.kind) }
           else if (message?.t === 'say') { const d = message.d as { turn: number; seq: number; text: string }; this.bot = d.seq ? `${this.bot} ${d.text}` : d.text; this.events.onBotText(this.bot, !d.seq); this.voice.say(d.turn, d.seq, d.text) }
           else if (message?.t === 'say_end') { const d = message.d as { turn: number; count: number }; this.voice.end(d.turn, d.count) }
@@ -265,7 +272,7 @@ export class FridayAgent {
   }
   state(chats: AgentChats) { this.send('state', chats) }
   event(event: AgentEvent) { this.send('event', event) }
-  say(text: string) { this.send('say', { text }) }
+  say(text: string, priority?: SayPriority) { this.send('say', priority ? { text, priority } : { text }) }
   note(text: string) { this.send('note', { text }) }
   /** Stop Friday now. Phones on speaker often hide the user's voice from the server, so a tap must work too. */
   interrupt(source = 'tap', phase?: string) { this.send('interrupt', { source, ...(phase !== undefined ? { phase } : {}) }); this.voice.stop(); this.setTurn('listening') }

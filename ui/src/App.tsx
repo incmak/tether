@@ -78,7 +78,7 @@ import { useKeyboardState } from './keyboardState'
 import { requestUndo, useUndoNext } from './undoState'
 import { ASSISTANT } from './assistant'
 import { Loading } from './Skeleton'
-import { Explorer, ExplorerPhone, Live, prefetchPanels, Share } from './lazyPanels'
+import { Explorer, ExplorerPhone, FridayPage, Live, prefetchPanels, Share } from './lazyPanels'
 import { BrowserFloat } from './BrowserWindow'
 import { BrowserSheet, WATCH_EVENT, browserAsks, setPaneLabels, useAgentBrowser, watchTab } from './AgentBrowser'
 import { AgentBubble } from './AgentBubble'
@@ -167,6 +167,7 @@ function App() {
   const [project, setProject] = useState<{ session: string; pin?: string; group?: string } | null>(null)
   const [planSheet, setPlanSheet] = useState(false)
   const [liveMode, setLive] = useState(false)
+  const [fridayPage, setFridayPage] = useState(false)  // More › Friday: the thinking chat in full (B347)
   const [liveReveal, setLiveReveal] = useState(0)  // a new ask while Friday runs as a bubble opens its window again
   const [liveFrom, setLiveFrom] = useState<DOMRect | null>(null)  // the button that opened Friday: the window grows out of it
   const openLive = (event?: unknown) => {
@@ -365,6 +366,7 @@ function App() {
       else if (view === 'work:board' || view === 'work:needs') setWorkSheet(view === 'work:board' ? 'board' : 'needs')
       else if (view === 'settings') setSettings(true)
       else if (view === 'agents') setAgentsPage('list')
+      else if (view === 'friday') setFridayPage(true)
       else if (view === 'factory') setFactory(true)
       else if (view === 'lessons') setReviewing(true)
       else if (view === 'cleanup') setCleanup(true)
@@ -985,6 +987,7 @@ function App() {
     { label: 'Factory view', run: () => setFactory(true) },
     ...(canMessage ? [{ label: 'Message all sessions', run: () => setAgentsPage('message') }] : []),
     { label: `${ASSISTANT} Live mode: talk hands-free`, run: openLive },
+    { label: `${ASSISTANT} page`, run: () => setFridayPage(true) },
   ]
   // The phone shows no key hints: its sheets have no shortcut keys to learn.
   const commands = wide ? commandList : commandList.map(command => ({ ...command, key: undefined }))
@@ -1085,7 +1088,7 @@ function App() {
       } : undefined} /></Suspense>}
     {!home && prefs.agentBubble && sessions.some(item => item.panes.some(p => p.agent !== 'shell')) && <AgentBubble sessions={sessions} seen={prefs.seen} selected={openId} onOpen={openPane} onMarkRead={markRead} onPage={() => setAgentsPage('list')} onHide={() => { update(() => ({ agentBubble: false })); setNotice('Agents bubble hidden. Turn it on in Settings › Chat.') }} />}
     {livePins.length > 0 && <SidePins api={api} pins={prefs.sidePins} sessions={sessions} seen={prefs.seen} selected={openId} onOpen={openPane} onPin={pinPane} onUnpin={unpinPane} onNote={notePin} onMove={movePin} onUpdate={() => void refresh()} />}
-    {!wide && <PhoneTabs screen={home ? 'home' : screen} waiting={waitingCount} onScreen={next => choosePhoneScreen(next, setScreen)} setScreen={setScreen} onLive={openLive}
+    {!wide && <PhoneTabs screen={home ? 'home' : screen} waiting={waitingCount} onScreen={next => choosePhoneScreen(next, setScreen)} setScreen={setScreen} onLive={openLive} onFriday={() => setFridayPage(true)}
       browser={pane ? {
         // An open ask goes straight to the agent's page. Otherwise the browser opens on the last tab.
         onOpen: () => { const ask = asks.find(item => item.tab); if (ask?.tab && ask.pane) watchTab(ask.tab, ask.pane); else setBrowserSheet(true) },
@@ -1095,7 +1098,8 @@ function App() {
     {reviewing && <LessonsReview api={api} onClose={() => { setReviewing(false); void refreshReview() }} />}
     {cleanup && <CleanUp api={api} onClose={() => setCleanup(false)} />}
     {deck && <ActionDeck api={api} items={deckCards} sessions={sessions} review={review} onOpen={openPane} onClose={() => setDeck(false)} onUpdate={() => void refresh()} />}
-    {liveMode && <Suspense fallback={<Loading as="div" className="lazy-float" label={`Opening ${ASSISTANT}…`} />}><Live api={api} panes={panes} selected={pane} acts={prefs.fridayActs} onShowPane={onShowPane} onShowSession={onShowSession} commands={view ? commands.filter(item => !item.label.includes('Live mode')) : []} onClose={() => setLive(false)} onBacklog={() => setBacklog({ mode: 'sheet' })} reveal={liveReveal} from={liveFrom} /></Suspense>}
+    {liveMode && <Suspense fallback={<Loading as="div" className="lazy-float" label={`Opening ${ASSISTANT}…`} />}><Live api={api} panes={panes} selected={pane} acts={prefs.fridayActs} onShowPane={onShowPane} onShowSession={onShowSession} commands={view ? commands.filter(item => !item.label.includes('Live mode')) : []} onClose={() => setLive(false)} onBacklog={() => setBacklog({ mode: 'sheet' })} onPage={() => setFridayPage(true)} reveal={liveReveal} from={liveFrom} /></Suspense>}
+    {fridayPage && <Suspense fallback={<Loading as="div" className="lazy-float" label={`Opening the ${ASSISTANT} page…`} />}><FridayPage api={api} calling={liveMode} onCall={() => { setFridayPage(false); openLive() }} onClose={() => setFridayPage(false)} /></Suspense>}
     {view && <Inbox api={api} items={inbox} sessions={sessions} selected={openId} open={desk.inbox} decisions={decisionsGroup(true)} decisionCount={decisionCount} onToggle={() => { if (!home) setDesk({ inbox: !desk.inbox }) }} onOpen={openPane} onUpdate={() => void refresh()} />}
     {panelsOn && <PanelHandles grid={lookShown.grid} closed={panelsClosed}
       onSize={(key, size) => update(current => { const sizes = { ...current.panelSizes[lookId] }; if (size === null) delete sizes[key]; else sizes[key] = size; return { panelSizes: { ...current.panelSizes, [lookId]: sizes } } })}
