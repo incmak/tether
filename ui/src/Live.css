@@ -38,13 +38,14 @@
 .live[data-asking="true"] .live-aurora { height: 46%; }
 
 /* Top bar: the chat, plain text, then the window buttons. */
-.live-top { position: relative; z-index: 3; display: flex; align-items: center; gap: 2px; min-width: 0; }
+.live-top { position: relative; z-index: 3; display: flex; align-items: center; gap: 2px; min-width: 0; container: live-top / inline-size; }
 .live-target-wrap { position: relative; min-width: 0; margin-right: auto; }
 .live .live-target { display: flex; align-items: center; gap: 7px; max-width: 100%; min-height: 44px; padding: 0 8px 0 6px; border-radius: 99px; font-size: 14px; white-space: nowrap; }
 .live-target b { min-width: 0; font-weight: 500; overflow: hidden; text-overflow: ellipsis; }
 .live-target span { flex: none; color: var(--muted); }
-/* Phone width: the chat name says where commands go, so the agent name gives way (the chat menu still shows it). */
-@media (max-width: 400px) { .live-target span { display: none; } }
+/* A narrow header (phone, or a small Live window): the chat name says where commands go, so the agent name
+   gives way (the chat menu still shows it). The header's own width, so it follows a window resize. */
+@container live-top (max-width: 370px) { .live-target span { display: none; } }
 .live-target svg { flex: none; color: var(--muted); }
 .live .live-target:hover { background: var(--live-hair); }
 .live-info { display: none; }
