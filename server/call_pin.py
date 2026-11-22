@@ -85,27 +85,43 @@ class PinStore:
                 return 'locked'
             if data is None:
                 return 'unset'
-            count = data['calls'].get(call_id, [0])[0]
+            previous = data['calls'].get(call_id)
+            count = previous[0] if previous else 0
             if count >= 3:
                 return 'call_locked'
             now = self.clock()
-            matched = (isinstance(pin, str) and PIN.fullmatch(pin)
-                       and hmac.compare_digest(_hash(pin, bytes.fromhex(data['salt'])), bytes.fromhex(data['hash'])))
             data['wrong'] = [at for at in data['wrong'] if at > now - WINDOW]
             # Calls are capped at 15 min. Retain their counts well past that cap, including across a restart.
             data['calls'] = {key: item for key, item in data['calls'].items() if key == call_id or item[1] > now - WINDOW}
-            if not matched:
-                count += 1
-                data['wrong'].append(now)
-                data['calls'][call_id] = [count, now]
-                data['locked'] = len(data['wrong']) >= 5
-            data['last_attempt'] = {'at': now, 'call_id': call_id, 'ok': bool(matched)}
+            count += 1
+            data['wrong'].append(now)
+            data['calls'][call_id] = [count, now]
+            locked = data['locked'] = len(data['wrong']) >= 5
+            data['last_attempt'] = {'at': now, 'call_id': call_id, 'ok': False}
             try:
                 write_private_json(self.path, data)
             except OSError:
                 self.write_failed = True
                 return 'locked'
-        if data['locked']:
+
+            matched = (isinstance(pin, str) and PIN.fullmatch(pin)
+                       and hmac.compare_digest(_hash(pin, bytes.fromhex(data['salt'])), bytes.fromhex(data['hash'])))
+            if matched:
+                data['wrong'].pop()
+                if previous is None:
+                    del data['calls'][call_id]
+                else:
+                    data['calls'][call_id] = previous
+                data['locked'] = False
+                data['last_attempt']['ok'] = True
+                try:
+                    write_private_json(self.path, data)
+                except OSError:
+                    pass  # The attempt is already counted on disk.
+                else:
+                    locked = False
+        if locked:
             self.alert(ALERT)
-            return 'locked'
-        return 'ok' if matched else 'call_locked' if count >= 3 else 'wrong'
+        if matched:
+            return 'ok'
+        return 'locked' if locked else 'call_locked' if count >= 3 else 'wrong'

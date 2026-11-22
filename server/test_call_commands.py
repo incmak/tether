@@ -7,6 +7,7 @@ from pathlib import Path
 import tempfile
 import unittest
 from unittest import mock
+from urllib.error import HTTPError
 from zoneinfo import ZoneInfo
 
 import attention
@@ -121,10 +122,22 @@ class InterpretTest(unittest.TestCase):
         self.assertEqual(request.full_url, 'http://127.0.0.1:8765/command')
         self.assertEqual(request.get_method(), 'POST')
         self.assertEqual(json.loads(request.data), {'text': 'Calls on', 'now_local': '2026-11-22T14:40:00+05:30'})
-        self.assertEqual(open_url.call_args.kwargs, {'timeout': 4})
+        self.assertEqual(open_url.call_args.kwargs, {'timeout': 8})
+
+    def test_only_explicit_worker_busy_response_survives_interpretation(self):
+        for status, body, expected in ((503, b'{"busy":true}', 'BrainBusy'),
+                                       (503, b'{"busy":1}', 'BrainDown'),
+                                       (503, b'{', 'BrainDown'),
+                                       (500, b'{"busy":true}', 'BrainDown')):
+            with self.subTest(status=status, body=body):
+                error = HTTPError('http://worker/command', status, '', {}, BytesIO(body))
+                with mock.patch.object(call_commands, 'urlopen', side_effect=error), \
+                     self.assertRaises(call_commands.BrainDown) as caught:
+                    call_commands.interpret('later', now=NOW, zone=KOLKATA, classify=call_commands.classify)
+                self.assertEqual(type(caught.exception).__name__, expected)
 
     def test_worker_errors_are_safe_to_print(self):
-        for response in (TimeoutError('private reply'), BytesIO(b'{"action": "private reply"}'),
+        for response in (ConnectionRefusedError(), TimeoutError('private reply'), BytesIO(b'{"action": "private reply"}'),
                          BytesIO(b'private reply')):
             with self.subTest(response_type=type(response)), mock.patch.object(call_commands, 'urlopen') as open_url:
                 if isinstance(response, Exception):
@@ -151,13 +164,22 @@ class ExecuteTest(unittest.TestCase):
         self.attention.act.assert_called_once_with('%7', 'thread-a', 'snooze', ask_id='ask-a', seconds=5400)
         self.planner.assert_not_called()
 
-    def test_stale_ask_and_missing_legacy_ask(self):
-        for target, result in ((TARGET, False), ({'pane': '%7', 'thread': 'thread-a'}, None)):
-            with self.subTest(target=target):
-                self.attention.act.return_value = result
-                self.assertEqual(self.execute(interpret('snooze'), target),
-                                 {'result': 'failed', 'reason': 'That ask is gone.'})
-                self.attention.act.assert_called_with('%7', 'thread-a', 'snooze', ask_id=target.get('ask_id'), seconds=7200)
+    def test_legacy_card_cannot_snooze_the_current_ask(self):
+        target = {'pane': '%7', 'thread': 'thread-a'}
+        self.attention.act.return_value = {'snoozed_until': NOW + 7200}
+        self.assertEqual(self.execute(interpret('snooze'), target),
+                         {'result': 'failed', 'reason': 'This card is too old to snooze. Snooze in Tether.'})
+        self.attention.act.assert_not_called()
+
+    def test_stale_card_snooze_leaves_the_newer_ask_alone(self):
+        with tempfile.TemporaryDirectory() as folder:
+            self.attention = attention.Attention(Path(folder) / 'attention.json', clock=lambda: NOW)
+            self.attention.note_reply('%7', 'thread-a', 'Pick a plan.\nNeeds you: yes', 'first')
+            old_id = self.attention.ask('%7', 'thread-a')['id']
+            self.attention.note_reply('%7', 'thread-a', 'Pick another plan.\nNeeds you: yes', 'second')
+            self.assertEqual(self.execute(interpret('snooze'), dict(TARGET, ask_id=old_id)),
+                             {'result': 'failed', 'reason': 'That ask is gone.'})
+            self.assertIsNone(self.attention.ask('%7', 'thread-a')['snoozed_until'])
 
     def test_dnd_and_stop_today_use_until_and_configured_start(self):
         command = interpret('dnd', until='2026-11-22T18:00')
@@ -225,8 +247,8 @@ class TeamsAnswerTest(unittest.TestCase):
             patch.start()
             self.addCleanup(patch.stop)
 
-    def submit(self, text):
-        return server.teams_answer(teams_replies.ANSWER_PREFIX + text, TARGET, classify=self.worker,
+    def submit(self, text, target=TARGET):
+        return server.teams_answer(teams_replies.ANSWER_PREFIX + text, target, classify=self.worker,
                                    clock=lambda: NOW, zone=lambda: KOLKATA)
 
     def test_brain_down_delivers_original_once_and_logs_no_reply_text(self):
@@ -237,13 +259,38 @@ class TeamsAnswerTest(unittest.TestCase):
         self.assertEqual(stderr.getvalue(), 'commands: brain down\n')
         self.deliver.assert_called_once()
         self.assertEqual(self.deliver.call_args.args, ('[Answer from Teams] private reply', [TARGET]))
-        self.store.clear.assert_called_once_with('%7', 'thread-a')
+        self.store.clear.assert_called_once_with('%7', 'thread-a', ask_id='ask-a')
+
+    def test_stale_and_legacy_card_answers_keep_the_newer_ask(self):
+        with tempfile.TemporaryDirectory() as folder:
+            store = attention.Attention(Path(folder) / 'attention.json', clock=lambda: NOW)
+            store.note_reply('%7', 'thread-a', 'Pick a plan.\nNeeds you: yes', 'first')
+            old_id = store.ask('%7', 'thread-a')['id']
+            store.note_reply('%7', 'thread-a', 'Pick another plan.\nNeeds you: yes', 'second')
+            new_id = store.ask('%7', 'thread-a')['id']
+            with mock.patch.object(server.attention, 'STORE', store):
+                for target in (dict(TARGET, ask_id=old_id), {'pane': '%7', 'thread': 'thread-a'}):
+                    with self.subTest(target=target):
+                        self.assertEqual(self.submit('send: Use plan A.', target), self.answer)
+                        self.assertEqual(store.ask('%7', 'thread-a')['id'], new_id)
+        self.assertEqual(self.deliver.call_count, 2)
 
     def test_bypass_delivers_without_prefix_and_without_worker(self):
         self.assertEqual(self.submit('AgEnT: snooze the alarm'), self.answer)
         self.deliver.assert_called_once()
         self.assertEqual(self.deliver.call_args.args, ('[Answer from Teams] snooze the alarm', [TARGET]))
         self.worker.assert_not_called()
+
+    def test_busy_brain_asks_back_without_forwarding_the_command(self):
+        error = HTTPError('http://worker/command', 503, '', {}, BytesIO(b'{"busy":true}'))
+        self.worker.side_effect = call_commands.classify
+        with mock.patch.object(call_commands, 'urlopen', side_effect=error):
+            self.assertEqual(self.submit('No calls for three hours'), {
+                'result': 'question',
+                'reason': "Tether is busy on a call. Reply again in a minute, or 'send: <text>' to send it to the tab.",
+            })
+        self.deliver.assert_not_called()
+        self.store.clear.assert_not_called()
 
     def test_empty_bypass_keeps_the_ask(self):
         self.assertEqual(self.submit('send:  ')['result'], 'failed')

@@ -122,7 +122,7 @@ class TeamsRepliesTest(unittest.TestCase):
         self.assertEqual(len(self.confirms()), 1)
         self.assertIn('Not sent to B126 work: The tab shows a prompt. Answer in Tether.', self.confirms()[0])
 
-    def test_command_and_question_go_on_the_card_without_a_message(self):
+    def test_command_is_done_and_question_posts_new_card_with_same_target(self):
         self.with_status_tool()
         key = teams_replies.open_key('%7', 'thread-a', ask_id='ask-a', clock=lambda: self.now)
         self.pages[0] = {'replies': [{'sequence': 1, 'key': key, 'text': 'later'},
@@ -138,18 +138,53 @@ class TeamsRepliesTest(unittest.TestCase):
 
         teams_replies.poll_once(self.config, process, clock=lambda: self.now, runner=self.runner)
         self.assertEqual(self.statuses(), [
-            ['--sequence', '1', '--state', 'failed', '--tab=%7', '--reason=Snoozed until 16:40.'],
-            ['--sequence', '2', '--state', 'failed', '--tab=%7', '--reason=Which one?'],
+            ['--sequence', '1', '--state', 'done', '--tab=%7', '--reason=Snoozed until 16:40.'],
+            ['--sequence', '2', '--state', 'done', '--tab=%7', '--reason=Tether asked a question below.'],
         ])
-        self.assertEqual(self.confirms(), [])
+        card, = self.confirms()
+        self.assertEqual(card[2:4], ['Tether', 'Tether asked a question'])
+        self.assertIn('--line=Question|Which one?', card)
+        self.assertNotIn('--urgent', card)
+        self.assertNotIn('--plain', card)
+        followup = card[card.index('--reply-key') + 1]
+        self.assertNotEqual(followup, key)
 
-    def test_question_falls_back_to_a_message_with_only_the_question(self):
-        self.with_status_tool(code=3)
+        self.pages[2] = {'replies': [{'sequence': 3, 'key': followup, 'text': 'send: Plan B'}], 'last': 3}
+        self.poll()
+        self.assertEqual(self.delivered, [('[Answer from Teams] send: Plan B',
+                                          {'pane': '%7', 'thread': 'thread-a', 'ask_id': 'ask-a'})])
+
+    def test_question_falls_back_to_plain_message_when_card_post_fails(self):
+        self.with_status_tool()
         key = teams_replies.open_key('%7', 'thread-a', clock=lambda: self.now)
         self.pages[0] = {'replies': [{'sequence': 1, 'key': key, 'text': 'maybe'}], 'last': 1}
         self.deliver = lambda *_: {'result': 'question', 'reason': 'Which one?'}
+        run = self.runner
+
+        def runner(argv, **kwargs):
+            result = run(argv, **kwargs)
+            if '--reply-key' in argv:
+                result.returncode = 1
+            return result
+
+        self.runner = runner
         self.poll()
-        self.assertEqual([argv[3] for argv in self.confirms()], ['Which one?'])
+        card, plain = self.confirms()
+        self.assertIn('--reply-key', card)
+        self.assertIn('--plain', plain)
+        self.assertEqual(plain[-1], 'Which one?')
+
+    def test_command_falls_back_to_plain_confirmation_when_done_is_refused(self):
+        self.with_status_tool(code=2)  # The old CLI rejects done in argparse.
+        key = teams_replies.open_key('%7', 'thread-a', clock=lambda: self.now)
+        self.pages[0] = {'replies': [{'sequence': 1, 'key': key, 'text': 'later'}], 'last': 1}
+        self.deliver = lambda *_: {'result': 'command', 'reason': 'Snoozed until 16:40.'}
+        self.poll()
+        self.assertEqual(self.statuses(), [['--sequence', '1', '--state', 'done', '--tab=',
+                                           '--reason=Snoozed until 16:40.']])
+        plain, = self.confirms()
+        self.assertIn('--plain', plain)
+        self.assertEqual(plain[-1], 'Snoozed until 16:40.')
 
     def test_errors_do_not_log_reply_text_or_card_reason(self):
         self.with_status_tool()

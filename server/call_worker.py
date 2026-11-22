@@ -96,6 +96,10 @@ def decision_schema(value, command=False):
         return unsure
 
 
+class BrainBusy(RuntimeError):
+    pass
+
+
 class Brain:
     def __init__(self, env):
         import friday_agent
@@ -116,10 +120,11 @@ class Brain:
                               {'role': 'user', 'content': json.dumps(body, ensure_ascii=False)}])
                 return next((choice.message.content for choice in result.choices if choice.finish_reason == 'stop'), None)
 
-    def __call__(self, prompt, body, timeout):
+    def __call__(self, prompt, body, timeout, *, lock_timeout=0):
         # Keep at most one request in flight, including when ADC is slow to refresh.
-        if not self.lock.acquire(blocking=False):
-            raise RuntimeError('Call brain busy.')
+        acquired = self.lock.acquire(timeout=lock_timeout) if lock_timeout else self.lock.acquire(blocking=False)
+        if not acquired:
+            raise BrainBusy('Call brain busy.')
         try:
             future = self.executor.submit(asyncio.run, self._request(prompt, body, timeout))
         except RuntimeError:
@@ -191,12 +196,10 @@ class Worker:
         if not command and not body['transcript'].strip():
             return {'action': 'unsure'}
         if command:
-            prompt, timeout = COMMAND_PROMPT, 4
-        else:
-            prompt = DECIDE_PROMPT + f' Current Tether time is {tether_zone.now().isoformat(timespec="seconds")}.'
-            timeout = 6
-        result = decision_schema(self.brain(prompt, body, timeout), command)
-        if not command and body['phase'] == 'other_asks' and result['action'] not in ('next', 'repeat', 'stop', 'unsure'):
+            return decision_schema(self.brain(COMMAND_PROMPT, body, 4, lock_timeout=3), command=True)
+        prompt = DECIDE_PROMPT + f' Current Tether time is {tether_zone.now().isoformat(timespec="seconds")}.'
+        result = decision_schema(self.brain(prompt, body, 6), command=False)
+        if body['phase'] == 'other_asks' and result['action'] not in ('next', 'repeat', 'stop', 'unsure'):
             return {'action': 'unsure'}
         return result
 
@@ -252,6 +255,8 @@ class Handler(BaseHTTPRequestHandler):
                 result = worker.decide(body, command=endpoint == '/command')
         except (ValueError, RecursionError):
             self.respond(400, {'error': 'Invalid request.'})
+        except BrainBusy:
+            self.respond(503, {'busy': True} if endpoint == '/command' else {'error': 'Worker unavailable.'})
         except Exception:
             self.respond(503, {'error': 'Worker unavailable.'})
         else:

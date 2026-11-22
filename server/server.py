@@ -1897,6 +1897,9 @@ def teams_answer(text, item, *, classify=call_commands.classify, clock=time.time
     if text.startswith(prefix):
         try:
             command = call_commands.interpret(text[len(prefix):], now=clock(), zone=zone(), classify=classify)
+        except call_commands.BrainBusy:
+            return {'result': 'question', 'reason': "Tether is busy on a call. Reply again in a minute, "
+                                                   "or 'send: <text>' to send it to the tab."}
         except call_commands.BrainDown:
             print('commands: brain down', file=sys.stderr)
         else:
@@ -1910,8 +1913,8 @@ def teams_answer(text, item, *, classify=call_commands.classify, clock=time.time
                     return {'pane': item['pane'], 'result': 'failed', 'reason': 'Enter an answer after the prefix.'}
                 text = prefix + command.answer_text
     result = broadcast.deliver(text, [item], entries=sessions, status=live_status, send=partial(send_text, user=True))['results'][0]
-    if result.get('result') in ('sent', 'sent_busy'):
-        attention.STORE.clear(item['pane'], item.get('thread'))
+    if result.get('result') in ('sent', 'sent_busy') and item.get('ask_id'):
+        attention.STORE.clear(item['pane'], item.get('thread'), ask_id=item['ask_id'])
     return result
 
 

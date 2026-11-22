@@ -143,6 +143,8 @@ class Driver:
                     raise WorkerError()
             except Exception:
                 raise CallRefused('speech worker unavailable') from None
+            if not self.planner.may_ring(self.clock(), ignore_mode=test):
+                raise CallRefused('paused')
             try:
                 call_id = self.bot.create()
             except BotError as exc:
@@ -191,7 +193,7 @@ class Session:
         self.told = []
         self.seq = 0
         self.events = deque()
-        self.tones = set()
+        self.last_tone = None
         self.poll_at = self.started
         self.last_prompt = ''
         self.close_names = {}
@@ -215,10 +217,13 @@ class Session:
                     self.established = self.driver.monotonic()
                     self.deadline = self.established + CALL_SECONDS
                 tone = event.get('toneInfo') or {}
-                index, key = tone.get('sequenceId'), TONE_KEYS.get(tone.get('tone'))
-                if type(index) is int and key and index not in self.tones:
-                    self.tones.add(index)
-                    return event, key
+                index = tone.get('sequenceId')
+                if type(index) is int:
+                    if self.last_tone is not None and index <= self.last_tone:
+                        self.log('stale_tone')
+                    else:
+                        self.last_tone = index
+                        return event, TONE_KEYS.get(tone.get('tone'))
                 return event, None
             now = self.driver.monotonic()
             if now < self.poll_at:
@@ -291,12 +296,14 @@ class Session:
         self.last_prompt = text
         self._utter(text)
 
-    def _key(self, allowed, until):
+    def _key(self, allowed, until, *, after=None):
         while True:
             event, key = self._event(until)
             if self.terminated:
                 raise CallEnded()
-            if event is None or (key is not None and key in allowed):
+            if event is None:
+                return None
+            if key is not None and key in allowed and (after is None or event['toneInfo']['sequenceId'] > after):
                 return key
 
     def _gate(self):
@@ -444,7 +451,8 @@ class Session:
             return None
         self._utter(details)
         self._fixed('approve')
-        key = self._key('59#', self.driver.monotonic() + APPROVAL_SECONDS)
+        approval_mark = self.last_tone
+        key = self._key('59#', self.driver.monotonic() + APPROVAL_SECONDS, after=approval_mark)
         if key in (None, '#'):
             return 'stop' if key == '#' else None
         action = 'reject'
@@ -453,10 +461,11 @@ class Session:
                 self._utter('Call approvals are off.')
                 return None
             self._fixed('pin')
+            pin_mark = self.last_tone
             pin = []
             deadline = self.driver.monotonic() + PIN_SECONDS
             for _ in range(4):
-                digit = self._key('0123456789#', deadline)
+                digit = self._key('0123456789#', deadline, after=pin_mark)
                 if digit in (None, '#'):
                     return None
                 pin.append(digit)

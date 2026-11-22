@@ -1,5 +1,6 @@
 """Exercise the worker's HTTP handlers in memory with no models or sockets."""
 import unittest_isolated  # noqa: F401
+from concurrent.futures import Future
 from email.message import Message
 import io
 import json
@@ -128,3 +129,23 @@ class WorkerTests(unittest.TestCase):
     def test_brain_transport_error_is_unavailable(self):
         self.brain.side_effect = TimeoutError('private text')
         self.assertEqual(self.request('/decide', self.turn), (503, {'error': 'Worker unavailable.'}))
+
+    def test_command_waits_for_brain_lock_but_voice_refuses_without_waiting(self):
+        brain = object.__new__(call_worker.Brain)
+        brain.lock = mock.Mock()
+        brain.lock.acquire.side_effect = [False, False, True]
+        brain.executor = mock.Mock()
+        brain._request = mock.Mock()
+        completed = Future()
+        completed.set_result('{"action":"calls_on"}')
+        brain.executor.submit.return_value = completed
+        self.worker.brain = brain
+
+        self.assertEqual(self.request('/decide', self.turn), (503, {'error': 'Worker unavailable.'}))
+        brain.lock.acquire.assert_called_once_with(blocking=False)
+        self.assertEqual(self.request('/command', self.command), (503, {'busy': True}))
+        brain.lock.acquire.assert_called_with(timeout=3)
+        brain.executor.submit.assert_not_called()
+        self.assertEqual(self.request('/command', self.command), (200, {'action': 'calls_on'}, 'application/json'))
+        brain.lock.acquire.assert_called_with(timeout=3)
+        brain.lock.release.assert_called_once_with()

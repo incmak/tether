@@ -4,6 +4,7 @@ from datetime import datetime, time as wall_time, timedelta
 import json
 import os
 import re
+from urllib.error import HTTPError
 from urllib.request import Request, urlopen
 
 import tether_zone
@@ -19,6 +20,10 @@ DEFAULT_QUESTION = ("Do you want me to change calls, or send this to the agent? 
 
 class BrainDown(Exception):
     """The worker returned no usable result. Its details can contain private text."""
+
+
+class BrainBusy(BrainDown):
+    """The worker could not acquire the brain lock in time."""
 
 
 @dataclass(frozen=True)
@@ -44,14 +49,22 @@ def _response(value):
 
 
 def classify(text, now_local_iso, *, url=None):
-    """Call the speech worker with a four-second timeout."""
+    """Allow time for the brain lock and the command decision."""
     base = url or os.environ.get('TETHER_CALL_WORKER_URL') or DEFAULT_WORKER_URL
     try:
         request = Request(base.rstrip('/') + '/command',
                           data=json.dumps({'text': text, 'now_local': now_local_iso}).encode(),
                           headers={'Content-Type': 'application/json'}, method='POST')
-        with urlopen(request, timeout=4) as response:
-            return _response(json.loads(response.read(4096)))
+        try:
+            with urlopen(request, timeout=8) as response:
+                return _response(json.loads(response.read(4096)))
+        except HTTPError as exc:
+            with exc:
+                if exc.code == 503 and json.loads(exc.read(4096)).get('busy') is True:
+                    raise BrainBusy('Command worker busy.') from None
+            raise
+    except BrainBusy:
+        raise
     except Exception:
         raise BrainDown('Command worker unavailable.') from None
 
@@ -87,6 +100,8 @@ def interpret(text, *, now, zone, classify):
     local = datetime.fromtimestamp(now, zone)
     try:
         result = _response(classify(text, local.isoformat()))
+    except BrainBusy:
+        raise
     except Exception:
         raise BrainDown('Command worker unavailable.') from None
 
@@ -119,7 +134,9 @@ def execute(command, target, *, planner, attention, settings):
     if action == 'unsure':
         return {'result': 'question', 'reason': command.question}
     if action == 'snooze':
-        ask = attention.act(target['pane'], target['thread'], 'snooze', ask_id=target.get('ask_id'),
+        if not target.get('ask_id'):
+            return {'result': 'failed', 'reason': 'This card is too old to snooze. Snooze in Tether.'}
+        ask = attention.act(target['pane'], target['thread'], 'snooze', ask_id=target['ask_id'],
                             seconds=round(until - command.local_now.timestamp()))
         if not ask:
             return {'result': 'failed', 'reason': 'That ask is gone.'}

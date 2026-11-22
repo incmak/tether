@@ -218,6 +218,40 @@ class DriverTests(unittest.TestCase):
         self.pins.check.assert_not_called()
         self.approve.assert_not_called()
 
+    def test_delayed_lower_tone_cannot_select_approval(self):
+        self.make()
+        self.bot.gate_tones = [tone(1, '1')]
+        self.quick()
+        self.decision(action='approve')
+        self.bot.records = ['approve this transcript', self.keypad('#', 20)]
+        self.bot.play_after[b'approve'] = [(.6, tone(7, '3')), (1.2, tone(6, '5'))]
+        self.run_session()
+        self.pins.usable.assert_not_called()
+        self.approve.assert_not_called()
+        self.log.assert_any_call('stale_tone', call_id='test-call-id')
+
+    def test_delayed_choice_before_approval_prompt_end_is_ignored(self):
+        self.make()
+        self.quick()
+        self.decision(action='approve')
+        self.bot.records = ['approve this transcript', self.keypad('#', 40)]
+        self.bot.play_after[b'approve'] = [(0, tone(31, '3')), (.6, tone(30, '5'))]
+        self.run_session()
+        self.pins.usable.assert_not_called()
+        self.approve.assert_not_called()
+
+    def test_delayed_pin_digit_cannot_replace_a_fresh_digit(self):
+        self.make()
+        self.quick()
+        self.decision(action='approve')
+        self.bot.records = ['approve this transcript']
+        self.bot.play_after[b'approve'] = [(.6, tone(20, '5'))]
+        self.bot.play_after[b'pin'] = [(0, tone(22, '9')), (.6, tone(21, '8')),
+                                      (1.2, tone(23, '4')), (1.8, tone(24, '1')),
+                                      (2.4, tone(25, '6')), (3, tone(26, '7'))]
+        self.run_session()
+        self.pins.check.assert_called_once_with('4167', 'test-call-id')
+
     def test_no_quick_approval(self):
         self.make()
         self.bot.records = [self.keypad('5'), self.keypad('#', 21)]
@@ -277,6 +311,49 @@ class DriverTests(unittest.TestCase):
         with self.assertRaisesRegex(urgent_call.CallRefused, 'speech worker unavailable'):
             self.driver.place([self.ask])
         self.assertEqual(self.bot.requests, [])
+
+    def test_dnd_during_preflight_releases_the_call_reservation(self):
+        self.make()
+        with tempfile.TemporaryDirectory() as folder:
+            planner = urgent_call.Planner(Path(folder) / 'calls.json', clock=self.clock,
+                                          place=self.driver.place, log=self.log)
+            self.driver.planner = planner
+
+            def health():
+                planner.set_dnd(self.clock() + 3600)
+                return True
+
+            self.worker.health.side_effect = health
+            with mock.patch.object(self.bot, 'create', side_effect=briskbot_calls.BotError(503)) as create:
+                self.assertIsNone(planner.tick([self.ask])['placed'])
+            create.assert_not_called()
+            self.assertIsNone(planner.status()['live'])
+            self.assertEqual(planner.status()['calls_today'], 0)
+            self.log.assert_any_call('refused', call_id=mock.ANY, reason='paused')
+
+    def test_test_call_skips_mode_but_obeys_dnd_and_hold(self):
+        self.make()
+        with tempfile.TemporaryDirectory() as folder:
+            planner = urgent_call.Planner(Path(folder) / 'calls.json', clock=self.clock,
+                                          settings=lambda: {'mode': 'off'}, place=lambda _: 'declined-call')
+            self.driver.planner = planner
+            self.worker.health.side_effect = lambda: planner.set_dnd(self.clock() + 60) or True
+            with mock.patch.object(self.bot, 'create', side_effect=briskbot_calls.BotError(403)) as create:
+                with self.assertRaisesRegex(urgent_call.CallRefused, '^paused$'):
+                    self.driver.test_call()
+                create.assert_not_called()
+                planner.calls_back_on()
+                self.worker.health.side_effect = None
+                with self.assertRaisesRegex(urgent_call.CallRefused, '^BriskBot HTTP 403$'):
+                    self.driver.test_call()
+                create.assert_called_once_with()
+
+                planner.settings = lambda: {'mode': 'on'}
+                self.assertEqual(planner.tick([self.ask])['placed'], 'declined-call')
+                self.assertTrue(planner.finish('declined-call', 'declined'))
+                with self.assertRaisesRegex(urgent_call.CallRefused, '^paused$'):
+                    self.driver.test_call()
+                create.assert_called_once_with()
 
     def test_placement_refusal_uses_status_only(self):
         self.make()
