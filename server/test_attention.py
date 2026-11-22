@@ -94,6 +94,30 @@ class AttentionTest(unittest.TestCase):
         self.assertNotIn('reply', ask)
         self.assertFalse(ask['urgent'])
 
+    def test_call_snooze_duration_and_default_snooze(self):
+        self.world.turn('%1', 'Next: Confirm the change.\nNeeds you: yes', 10)
+        self.world.observe(entry())
+        ask_id = self.store.ask('%1', 't1')['id']
+        for seconds in (60, 7200, None):
+            with self.subTest(seconds=seconds):
+                updated = self.store.act('%1', 't1', 'snooze', ask_id=ask_id, seconds=seconds)
+                self.assertEqual(updated['snoozed_until'], self.clock.now + (seconds or attention.SNOOZE))
+        for seconds in (False, 59, 86401, '60', float('nan')):
+            with self.subTest(seconds=seconds), self.assertRaises(ValueError):
+                self.store.act('%1', 't1', 'snooze', ask_id=ask_id, seconds=seconds)
+        self.assertEqual(self.store.ask('%1', 't1')['snoozed_until'], self.clock.now + attention.SNOOZE)
+
+    def test_clear_with_ask_id_preserves_the_replacement(self):
+        self.store.note_reply('%1', 't1', 'Needs you: yes', 'turn1')
+        first = self.store.ask('%1', 't1')['id']
+        self.store.note_reply('%1', 't1', 'Urgent: Confirm this.\nNeeds you: yes', 'turn2')
+        current = self.store.ask('%1', 't1')['id']
+        self.assertNotEqual(first, current)
+        self.assertFalse(self.store.clear('%1', 't1', ask_id=first))
+        self.assertEqual(self.store.ask('%1', 't1')['id'], current)
+        self.assertTrue(self.store.clear('%1', 't1', ask_id=current))
+        self.assertIsNone(self.store.ask('%1', 't1'))
+
     def test_urgent_text_uses_last_matching_line_and_strips_markdown(self):
         for prefix in ('Urgent:', '**Urgent:**', '- **URGENT:**', '• Urgent:', '> **urgent:**', '`Urgent:`'):
             with self.subTest(prefix=prefix):

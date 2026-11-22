@@ -1898,6 +1898,105 @@ def teams_answer(text, item):
     return result
 
 
+# Urgent Teams calls. The speech and intent models run in the loopback worker.
+import briskbot_calls
+import call_driver
+import call_pin
+import call_settings as CALL_SETTINGS
+import urgent_call
+
+
+def _call_log(event, **fields):
+    print('Urgent call ' + json.dumps(dict(event=event, **fields)), file=sys.stderr, flush=True)
+
+
+def _call_entry(pane, thread):
+    return next((entry for entry in fresh_sessions() if entry['id'] == pane and entry.get('thread') == thread), None)
+
+
+def _call_pane_state(pane, thread):
+    entry = _call_entry(pane, thread)
+    if entry is not None:
+        return dict(entry, **live_status(entry), name=broadcast.title(entry), last_reply=last_reply(entry))
+    return None
+
+
+def _call_reply(pane, thread, ask_id, text):
+    def send(entry, message, state):
+        ask = attention.STORE.ask(pane, thread)
+        if not ask or ask['id'] != ask_id or ask['later'] or (ask['snoozed_until'] or 0) > time.time():
+            raise RuntimeError('The ask changed.')
+        return send_text(entry, message, state, user=True, held=True)
+
+    with SEND_LOCK:
+        result = broadcast.deliver('[Answer from Teams call] ' + text, [{'pane': pane, 'thread': thread}],
+                                   entries=fresh_sessions, status=live_status, send=send)['results'][0]
+        if result['result'] in ('sent', 'sent_busy'):
+            attention.STORE.clear(pane, thread, ask_id=ask_id)
+        return result
+
+
+def _call_approve(pane, thread, approval_id, action):
+    with SEND_LOCK:
+        entry = _call_entry(pane, thread)
+        if (entry is None or not entry.get('writable') or entry.get('ambiguous')
+                or push.quick_approval(live_status(entry).get('approval')) != approval_id):
+            raise RuntimeError('The approval changed.')
+        tab = broadcast.title(entry)
+
+        def on_answer(answer):
+            caption = 'Approved' if answer == 'approve' else 'Denied'
+            audit.record('approval.' + answer, f'{caption} a permission prompt in {tab}',
+                         tab=tab, action=answer, via='call', pane=pane, thread=thread)
+
+        respond_approval(entry, approval_id, action, on_answer=on_answer)
+        attention.STORE.clear(pane, thread)
+
+
+def _call_summary(text):
+    command = urgent_ping._config().get('command')
+    if (not isinstance(command, list) or len(command) < 2
+            or not all(isinstance(part, str) and part and '\0' not in part for part in command[:2])
+            or Path(command[1]).name != 'post-update.py'):
+        return
+    argv = [*command[:2], 'Tether', text, '--space', 'dm', '--plain', '--force', '--topic', 'tether-call', '--no-collab']
+
+    def post():
+        try:
+            result = subprocess.run(argv, stdin=subprocess.DEVNULL, capture_output=True, timeout=60)
+            if result.returncode:
+                _call_log('summary_failed', status=result.returncode)
+        except (OSError, subprocess.SubprocessError) as exc:
+            _call_log('summary_failed', error=type(exc).__name__)
+
+    threading.Thread(target=post, daemon=True, name='urgent-call-summary').start()
+
+
+PINS = call_pin.PinStore(paths.CALL_PIN, alert=urgent_ping.alert)
+PLANNER = urgent_call.Planner(settings=CALL_SETTINGS.load, mark_opened=attention.STORE.mark_opened, log=_call_log)
+DRIVER = call_driver.Driver(briskbot_calls.BriskBot(), call_driver.WorkerClient(), PLANNER, attention.STORE, PINS,
+                            pane_state=_call_pane_state, send_reply=_call_reply, approve=_call_approve,
+                            summary=_call_summary, log=_call_log)
+PLANNER.place = DRIVER.place
+
+
+def _start_calls():
+    DRIVER.recover()
+    if not briskbot_calls.available():
+        return
+
+    def tick():
+        while True:
+            try:
+                now = time.time()
+                PLANNER.tick(attention.STORE.call_candidates(now), now=now)
+            except Exception as exc:
+                _call_log('tick_failed', error=type(exc).__name__)
+            time.sleep(15)
+
+    threading.Thread(target=tick, daemon=True, name='urgent-call-planner').start()
+
+
 def broadcast_message(body, *, user=False):
     """POST /mobile/api/broadcast: one guarded broker for every multi-pane send (the Agents page and `tether broadcast`)."""
     return broadcast.deliver(body.get('message'), body.get('panes'), via=body.get('via') or 'direct', master=body.get('master'), exclude=body.get('exclude'),
@@ -4185,6 +4284,7 @@ if __name__ == '__main__':
     threading.Thread(target=window_size.watch, daemon=True).start()
     threading.Thread(target=backlog.watch, daemon=True).start()
     threading.Thread(target=teams_replies.watch, args=(urgent_ping._config, teams_answer), daemon=True).start()
+    _start_calls()
     backgrounds.upgrade_soon()  # small copies for photos saved before they existed
     office_addon.start_listener()
     start_office_origin(host)

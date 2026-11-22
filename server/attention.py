@@ -546,11 +546,13 @@ class Attention:
             except Exception:  # A notification must never stop observation.
                 pass
 
-    def clear(self, pane, thread=None, save=True):
+    def clear(self, pane, thread=None, save=True, *, ask_id=None):
         """You answered the pane (any write that submits text to it). Returns True when an ask cleared."""
         now = self.clock()
         with self.lock:
             ask = self.asks.get(pane)
+            if ask_id is not None and (not ask or ask['id'] != ask_id or ask.get('thread') != thread):
+                return False
             self.quiet[pane] = now + QUIET
             if not ask or (thread is not None and (ask.get('thread') or None) != (thread or None)):
                 return False
@@ -565,7 +567,7 @@ class Attention:
             self.seen.setdefault(pane, {'thread': ask.get('thread')})['dismissed'] = ask['next']
         del self.asks[pane]
 
-    def act(self, pane, thread, action, ask_id=None, entry_id=None):
+    def act(self, pane, thread, action, ask_id=None, entry_id=None, *, seconds=None):
         """Return the updated ask, False for a stale target, or None if there is no ask and no id was given."""
         now = self.clock()
         with self.lock:
@@ -581,7 +583,9 @@ class Attention:
             if action == 'handled':
                 self._forget(pane, ask)
             elif action == 'snooze':
-                ask.update(snoozed_until=now + SNOOZE, later=None)
+                if seconds is not None and (type(seconds) not in (int, float) or not 60 <= seconds <= SNOOZE):
+                    raise ValueError('Snooze for between one minute and 24 hours.')
+                ask.update(snoozed_until=now + (SNOOZE if seconds is None else seconds), later=None)
             elif action == 'opened':
                 if ask.get('opened'):
                     return self.public(ask)
