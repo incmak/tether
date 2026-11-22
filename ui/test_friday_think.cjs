@@ -29,6 +29,7 @@ const settle = () => new Promise(resolve => realTimeout(resolve, 20))
   const nested = 'Use this:\n\n````markdown\n```js\nrun()\n```\n````'
   assert.strictEqual(think.withoutSpeak(nested + SPEAK), nested)
   assert.strictEqual(think.withoutSpeak('```js\nconst a = 1\n```'), '```js\nconst a = 1\n```')
+  assert.strictEqual(think.withoutSpeak('Text.\r\n\r\n~~~tether-speak\r\nShort.\r\n~~~\r\n'), 'Text.', 'CRLF replies lose the voice block too')
 
   // think_start: topic and first words are required; the named chat is optional.
   const calls = []
@@ -93,6 +94,15 @@ const settle = () => new Promise(resolve => realTimeout(resolve, 20))
     think.createThinkWatch(api, text => spoken.push(text)).start('T5', 2)
     await settle()
     assert.deepStrictEqual(spoken, ['Claude: Second.', 'Claude: Third.'])
+
+    // A second watch on the same chat keeps the earlier unread turn: turn 2's reply lands after turn 3 is sent.
+    spoken.length = 0
+    const restart = think.createThinkWatch(async () => ({ open: 'T8', chats: [chat({ id: 'T8', turns: [
+      turn(1, 'Old.', { short: 'Old.' }), turn(2, 'A.', { short: 'Two.', short_cut: false }), turn(3, 'B.', { short: 'Three.', short_cut: false })] })] }), text => spoken.push(text))
+    restart.start('T8', 2)
+    restart.start('T8', 3)
+    await settle()
+    assert.deepStrictEqual(spoken, ['Claude: Two.', 'Claude: Three.'])
 
     // A failed read retries; it does not end the watch.
     spoken.length = 0

@@ -105,6 +105,8 @@ async function main() {
         if (state === 'hover') await call.hover(); else await page.mouse.move(0, 0)
         const ratio = await call.evaluate((node, fn) => { const s = getComputedStyle(node); return eval(fn)([s.color, s.backgroundColor]) }, CONTRAST)
         check(`call button contrast ${theme} ${state} >= 4.5`, ratio >= 4.5, ratio.toFixed(2))
+        // The ratio uses the CSS colours; a filter would change the painted colours after them.
+        check(`call button has no filter ${theme} ${state}`, await call.evaluate(node => getComputedStyle(node).filter) === 'none')
       }
     }
 

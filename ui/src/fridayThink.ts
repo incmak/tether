@@ -118,7 +118,7 @@ export function withoutSpeak(reply: string) {
   const kept: string[] = []
   let fence = ''
   let speak = false
-  for (const line of reply.split('\n')) {
+  for (const line of reply.split(/\r?\n/)) {
     if (fence) {
       const end = line.trim()
       const closes = end.length >= fence.length && [...end].every(char => char === fence[0])
@@ -139,14 +139,19 @@ export function withoutSpeak(reply: string) {
  */
 export function createThinkWatch(api: Api, speak: (text: string) => void) {
   const watches = new Map<string, () => void>()
+  const starts = new Map<string, number>()
   const spoken = new Set<string>()
   const once = (key: string, words: string) => { if (!spoken.has(key)) { spoken.add(key); speak(words) } }
   return {
     start(id: string, from = 1) {
+      // A restart keeps the earliest turn the old watch still waited for, so its reply is not lost.
+      const waiting = starts.get(id)
+      if (waiting !== undefined) from = Math.min(from, waiting)
       watches.get(id)?.()
+      starts.set(id, from)
       const abort = new AbortController()
       let timer: ReturnType<typeof setTimeout>
-      const stop = () => { abort.abort(); clearTimeout(timer); clearTimeout(deadline); watches.delete(id) }
+      const stop = () => { abort.abort(); clearTimeout(timer); clearTimeout(deadline); watches.delete(id); starts.delete(id) }
       const poll = async () => {
         let chat: ThinkChat | undefined
         try {

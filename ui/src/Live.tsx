@@ -924,7 +924,8 @@ export function Live({ api, panes, selected, commands, acts, onShowPane, onShowS
       const target = event.target as Element
       if (mode !== 'full' && !root.current?.contains(target)) return
       // A dialog over Live (the Friday page) owns its keys: Esc closes it, not the Live window behind it.
-      if (target.closest('dialog[open]') && !root.current?.contains(target)) return
+      // Also when focus fell to the body (a poll removed the focused control): any open dialog outside Live wins.
+      if ([...document.querySelectorAll('dialog[open]')].some(dialog => !root.current?.contains(dialog))) return
       if (event.key === 'Escape') { event.preventDefault(); if (menu) setMenu(false); else if (mode === 'full') setMode('window'); else if (mode === 'window') shrink(true) }
       else if (event.key === ' ' && mode !== 'bubble' && !target.closest('input, textarea, button, [role="menu"]')) { event.preventDefault(); talkButton.current?.click() }
     }
