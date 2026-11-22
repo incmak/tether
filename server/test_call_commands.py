@@ -235,50 +235,135 @@ class ExecuteTest(unittest.TestCase):
 
 class TeamsAnswerTest(unittest.TestCase):
     def setUp(self):
-        self.store = mock.Mock()
+        folder = self.enterContext(tempfile.TemporaryDirectory())
+        self.store = attention.Attention(Path(folder) / 'attention.json', clock=lambda: NOW)
+        self.target = self.card_for('Pick a plan.', 'first')
+        self.entry = {'id': '%7', 'thread': 'thread-a', 'writable': True, 'agent': 'codex'}
+        self.status = mock.Mock(return_value={'state': 'Idle'})
+        self.send = mock.Mock(return_value='submitted')
         self.planner = mock.Mock()
         self.planner.settings.return_value = {'day_start': '10:00'}
         self.worker = mock.Mock()
-        self.answer = {'result': 'sent', 'pane': '%7'}
-        self.deliver = mock.Mock(return_value={'results': [self.answer]})
         for patch in (mock.patch.object(server.attention, 'STORE', self.store),
                       mock.patch.object(server, 'PLANNER', self.planner),
-                      mock.patch.object(server.broadcast, 'deliver', self.deliver)):
-            patch.start()
-            self.addCleanup(patch.stop)
+                      mock.patch.object(server, 'sessions', return_value=[self.entry]),
+                      mock.patch.object(server, 'live_status', self.status),
+                      mock.patch.object(server, 'send_text', self.send)):
+            self.enterContext(patch)
 
-    def submit(self, text, target=TARGET):
-        return server.teams_answer(teams_replies.ANSWER_PREFIX + text, target, classify=self.worker,
+    def card_for(self, question, turn):
+        self.store.note_reply('%7', 'thread-a', question + '\nNeeds you: yes', turn)
+        return dict(TARGET, ask_id=self.store.ask('%7', 'thread-a')['id'])
+
+    def submit(self, text, target=None):
+        return server.teams_answer(teams_replies.ANSWER_PREFIX + text, self.target if target is None else target,
+                                   classify=self.worker,
                                    clock=lambda: NOW, zone=lambda: KOLKATA)
 
     def test_brain_down_delivers_original_once_and_logs_no_reply_text(self):
         self.worker.side_effect = TimeoutError('private reply')
         stderr = StringIO()
         with redirect_stderr(stderr):
-            self.assertEqual(self.submit('private reply'), self.answer)
+            self.assertEqual(self.submit('private reply')['result'], 'sent')
         self.assertEqual(stderr.getvalue(), 'commands: brain down\n')
-        self.deliver.assert_called_once()
-        self.assertEqual(self.deliver.call_args.args, ('[Answer from Teams] private reply', [TARGET]))
-        self.store.clear.assert_called_once_with('%7', 'thread-a', ask_id='ask-a')
+        self.send.assert_called_once()
+        self.assertEqual(self.send.call_args.args, (self.entry, '[Answer from Teams] private reply', 'Idle'))
+        self.assertIsNone(self.store.ask('%7', 'thread-a'))
 
-    def test_stale_and_legacy_card_answers_keep_the_newer_ask(self):
-        with tempfile.TemporaryDirectory() as folder:
-            store = attention.Attention(Path(folder) / 'attention.json', clock=lambda: NOW)
-            store.note_reply('%7', 'thread-a', 'Pick a plan.\nNeeds you: yes', 'first')
-            old_id = store.ask('%7', 'thread-a')['id']
-            store.note_reply('%7', 'thread-a', 'Pick another plan.\nNeeds you: yes', 'second')
-            new_id = store.ask('%7', 'thread-a')['id']
-            with mock.patch.object(server.attention, 'STORE', store):
-                for target in (dict(TARGET, ask_id=old_id), {'pane': '%7', 'thread': 'thread-a'}):
-                    with self.subTest(target=target):
-                        self.assertEqual(self.submit('send: Use plan A.', target), self.answer)
-                        self.assertEqual(store.ask('%7', 'thread-a')['id'], new_id)
-        self.assertEqual(self.deliver.call_count, 2)
+    def test_stale_card_answers_leave_the_newer_ask_and_send_nothing(self):
+        self.worker.return_value = {'action': 'answer'}
+        for text, turn in (('Use plan A.', 'second'), ('send: Use plan A.', 'third')):
+            with self.subTest(text=text):
+                # The current ask can change while the broadcast checks the pane.
+                self.target = self.card_for(f'Pick a plan before {turn}.', turn + '-before')
+                newer = None
+
+                def status(_):
+                    nonlocal newer
+                    newer = self.card_for(f'Pick a plan for {turn}.', turn)
+                    return {'state': 'Idle'}
+
+                self.status.side_effect = status
+                self.assertEqual(self.submit(text), {
+                    'pane': '%7', 'result': 'failed', 'reason': 'This card is for an older question. Answer in Tether.',
+                })
+                self.send.assert_not_called()
+                self.assertEqual(self.store.ask('%7', 'thread-a')['id'], newer['ask_id'])
+
+    def test_card_answer_without_a_current_ask_sends_nothing(self):
+        self.store.clear('%7', 'thread-a', ask_id=self.target['ask_id'])
+        self.worker.return_value = {'action': 'answer'}
+        self.assertEqual(self.submit('Use plan A.'), {
+            'pane': '%7', 'result': 'failed', 'reason': 'This card is for an older question. Answer in Tether.',
+        })
+        self.send.assert_not_called()
+
+    def test_current_card_answer_sends_and_clears_under_send_lock(self):
+        self.worker.return_value = {'action': 'answer'}
+        clear = self.store.clear
+
+        def clear_ask(*args, **kwargs):
+            self.assertTrue(server.SEND_LOCK.locked())
+            self.assertEqual(kwargs['ask_id'], self.target['ask_id'])
+            return clear(*args, **kwargs)
+
+        def send(entry, message, state, **kwargs):
+            self.assertTrue(server.SEND_LOCK.locked())
+            self.assertTrue(kwargs.get('held'))
+            return 'queued' if state == 'Working' else 'submitted'
+
+        self.send.side_effect = send
+        for turn, action, state, text, expected in (
+            ('active', None, 'Idle', 'Use plan A.', 'sent'),
+            ('snoozed', 'snooze', 'Working', 'send: Use plan A.', 'sent_busy'),
+            ('parked', 'later', 'Idle', 'Use plan A.', 'sent'),
+        ):
+            with self.subTest(turn=turn):
+                self.target = self.card_for(f'Pick a plan for {turn}.', turn)
+                if action:
+                    self.store.act('%7', 'thread-a', action, ask_id=self.target['ask_id'])
+                self.status.return_value = {'state': state}
+                with mock.patch.object(self.store, 'clear', side_effect=clear_ask):
+                    self.assertEqual(self.submit(text)['result'], expected)
+                self.assertIsNone(self.store.ask('%7', 'thread-a'))
+
+    def test_legacy_card_refuses_answers_and_commands_before_classification(self):
+        target = {'pane': '%7', 'thread': 'thread-a'}
+        for text, action in (('Use plan A.', 'answer'), ('Snooze this.', 'snooze')):
+            with self.subTest(action=action):
+                self.worker.return_value = {'action': action}
+                self.assertEqual(self.submit(text, target), {
+                    'result': 'failed', 'reason': 'This card is too old. Answer in Tether.',
+                })
+                self.worker.assert_not_called()
+                self.send.assert_not_called()
+                ask = self.store.ask('%7', 'thread-a')
+                self.assertEqual(ask['id'], self.target['ask_id'])
+                self.assertIsNone(ask['snoozed_until'])
+
+    def test_stale_card_commands_leave_the_planner_and_ask_unchanged(self):
+        newer = self.card_for('Pick another plan.', 'second')
+        for text, fields in (
+            ('No calls for 2 hours', {'action': 'dnd', 'minutes': 120}),
+            ('Stop calls today', {'action': 'stop_today'}),
+            ('Turn calls back on', {'action': 'calls_on'}),
+            ('Snooze this', {'action': 'snooze'}),
+        ):
+            with self.subTest(action=fields['action']):
+                self.worker.return_value = fields
+                self.assertEqual(self.submit(text), {
+                    'pane': '%7', 'result': 'failed', 'reason': 'This card is for an older question. Answer in Tether.',
+                })
+                self.assertEqual(self.planner.mock_calls, [])
+                self.send.assert_not_called()
+                ask = self.store.ask('%7', 'thread-a')
+                self.assertEqual(ask['id'], newer['ask_id'])
+                self.assertIsNone(ask['snoozed_until'])
 
     def test_bypass_delivers_without_prefix_and_without_worker(self):
-        self.assertEqual(self.submit('AgEnT: snooze the alarm'), self.answer)
-        self.deliver.assert_called_once()
-        self.assertEqual(self.deliver.call_args.args, ('[Answer from Teams] snooze the alarm', [TARGET]))
+        self.assertEqual(self.submit('AgEnT: snooze the alarm')['result'], 'sent')
+        self.send.assert_called_once()
+        self.assertEqual(self.send.call_args.args, (self.entry, '[Answer from Teams] snooze the alarm', 'Idle'))
         self.worker.assert_not_called()
 
     def test_busy_brain_asks_back_without_forwarding_the_command(self):
@@ -289,22 +374,22 @@ class TeamsAnswerTest(unittest.TestCase):
                 'result': 'question',
                 'reason': "Tether is busy on a call. Reply again in a minute, or 'send: <text>' to send it to the tab.",
             })
-        self.deliver.assert_not_called()
-        self.store.clear.assert_not_called()
+        self.send.assert_not_called()
+        self.assertEqual(self.store.ask('%7', 'thread-a')['id'], self.target['ask_id'])
 
     def test_empty_bypass_keeps_the_ask(self):
         self.assertEqual(self.submit('send:  ')['result'], 'failed')
-        self.deliver.assert_not_called()
-        self.store.clear.assert_not_called()
+        self.send.assert_not_called()
+        self.assertEqual(self.store.ask('%7', 'thread-a')['id'], self.target['ask_id'])
 
     def test_question_command_and_failed_command_keep_the_ask_and_do_not_send(self):
         self.worker.side_effect = [{'action': 'unsure'}, {'action': 'stop_today'}, {'action': 'snooze'}]
         self.assertEqual(self.submit('maybe?')['result'], 'question')
         self.assertEqual(self.submit('stop calling today')['reason'], 'No calls until 10:00 tomorrow.')
-        self.store.act.return_value = False
-        self.assertEqual(self.submit('later')['reason'], 'That ask is gone.')
-        self.deliver.assert_not_called()
-        self.store.clear.assert_not_called()
+        with mock.patch.object(self.store, 'act', return_value=False):
+            self.assertEqual(self.submit('later')['reason'], 'That ask is gone.')
+        self.send.assert_not_called()
+        self.assertEqual(self.store.ask('%7', 'thread-a')['id'], self.target['ask_id'])
 
 
 class EvalTest(unittest.TestCase):

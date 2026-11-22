@@ -1893,6 +1893,17 @@ def review_send(config, message, state=None, *, receipt=False, held=False):
 
 def teams_answer(text, item, *, classify=call_commands.classify, clock=time.time, zone=tether_zone.zone):
     """Apply a card command or deliver the answer through the broadcast guards."""
+    ask_id = item.get('ask_id')
+    if not ask_id:
+        return {'result': 'failed', 'reason': 'This card is too old. Answer in Tether.'}
+    pane, thread = item['pane'], item.get('thread')
+    stale_reason = 'This card is for an older question. Answer in Tether.'
+    stale_result = {'pane': pane, 'result': 'failed', 'reason': stale_reason}
+
+    def current_ask():
+        ask = attention.STORE.ask(pane, thread)
+        return ask is not None and ask['id'] == ask_id
+
     prefix = teams_replies.ANSWER_PREFIX
     if text.startswith(prefix):
         try:
@@ -1904,18 +1915,28 @@ def teams_answer(text, item, *, classify=call_commands.classify, clock=time.time
             print('commands: brain down', file=sys.stderr)
         else:
             if command.action != 'answer':
-                planner = PLANNER
-                settings = planner.settings() if planner is not None and command.action == 'stop_today' else {}
-                return {'pane': item['pane'], **call_commands.execute(
-                    command, item, planner=planner, attention=attention.STORE, settings=settings)}
+                with SEND_LOCK:
+                    if command.action != 'unsure' and not current_ask():
+                        return stale_result
+                    planner = PLANNER
+                    settings = planner.settings() if planner is not None and command.action == 'stop_today' else {}
+                    return {'pane': pane, **call_commands.execute(
+                        command, item, planner=planner, attention=attention.STORE, settings=settings)}
             if command.answer_text is not None:
                 if not command.answer_text:
-                    return {'pane': item['pane'], 'result': 'failed', 'reason': 'Enter an answer after the prefix.'}
+                    return {'pane': pane, 'result': 'failed', 'reason': 'Enter an answer after the prefix.'}
                 text = prefix + command.answer_text
-    result = broadcast.deliver(text, [item], entries=sessions, status=live_status, send=partial(send_text, user=True))['results'][0]
-    if result.get('result') in ('sent', 'sent_busy') and item.get('ask_id'):
-        attention.STORE.clear(item['pane'], item.get('thread'), ask_id=item['ask_id'])
-    return result
+
+    def send(entry, message, state):
+        if not current_ask():
+            raise RuntimeError(stale_reason)
+        return send_text(entry, message, state, user=True, held=True)
+
+    with SEND_LOCK:
+        result = broadcast.deliver(text, [item], entries=sessions, status=live_status, send=send)['results'][0]
+        if result['result'] in ('sent', 'sent_busy'):
+            attention.STORE.clear(pane, thread, ask_id=ask_id)
+        return stale_result if result.get('reason') == stale_reason else result
 
 
 # Urgent Teams calls. The speech and intent models run in the loopback worker.
