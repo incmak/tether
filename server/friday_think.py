@@ -1,5 +1,6 @@
 """Friday's temporary Claude thinking chats and their saved turns."""
 import json
+import logging
 import re
 import subprocess
 import sys
@@ -8,12 +9,13 @@ import time
 from urllib.parse import parse_qs, urlsplit
 
 try:
-    from . import agents, command_history, friday_drafts as drafts, friday_notes as notes, paths, terminal_input
+    from . import agents, command_history, friday_drafts as drafts, friday_notes as notes, friday_proxy, paths, terminal_input
 except ImportError:
     import agents
     import command_history
     import friday_drafts as drafts
     import friday_notes as notes
+    import friday_proxy
     import paths
     import terminal_input
 
@@ -34,8 +36,9 @@ TEXT_LIMIT = 4000
 REPLY_LIMIT = 60000
 SHORT_LIMIT = 400
 STOPPED = 'Thinking stopped. Say it again.'
-GONE = 'The thinking chat closed. Say open a thinking chat to start again.'
+GONE = 'The thinking chat changed. Say open a thinking chat to start again.'
 THINK_CLOSE_QUESTION = 'Should I close the thinking chat?'
+UNVERIFIED_CLOSE = 'The pane was left open because its thinking chat could not be verified.'
 BUSY = 'Claude is still thinking about the last point.'
 NO_REPLY = ('Claude did not answer in 10 minutes. If it shows a question on screen, '
             'Tether does not answer it.')
@@ -84,7 +87,9 @@ def _valid(record):
         return False
     if 'close_question' in record:
         question = record['close_question']
-        if (record['asked_close'] is not True or not notes._fields(question, 'at', 'pane', 'thread')
+        if (not isinstance(question, dict) or question.keys() - {'call_started'} != {'at', 'pane', 'thread'}
+                or ('call_started' in question and not notes._valid_time(question['call_started']))
+                or ('call_started' not in question and record['asked_close'] is not True)
                 or not notes._valid_time(question['at']) or not isinstance(question['pane'], str)
                 or not notes.PANE.fullmatch(question['pane']) or not isinstance(question['thread'], str)):
             return False
@@ -278,18 +283,21 @@ def _end(chat, runtime):
     def matches():
         if drafts._stamp(identity['pane'], runtime.run, GONE) != identity['stamp']:
             return False
+        if identity['thread']:
+            entry = drafts._bound(runtime.entries(), identity['pane'], identity['thread'], GONE, agent='claude')
+            return entry.get('friday_think', False)
         entry = next((item for item in runtime.entries() if item['id'] == identity['pane']), None)
-        if not entry or not entry.get('friday_think'):
-            return False
-        if entry['agent'] == 'shell' or not identity['thread'] and entry['agent'] == 'claude':
-            return True
-        return drafts.helper_tabs.verified_thread(entry) == identity['thread'] and entry['agent'] == 'claude'
+        return bool(entry and entry.get('friday_think') and entry['agent'] in ('shell', 'claude'))
 
     def still_ours():
         try:
             return matches()
         except notes.NotesError:
             return False
+        except (OSError, RuntimeError, ValueError, subprocess.SubprocessError):
+            if identity['thread']:
+                return False
+            raise
 
     return drafts._end(identity, runtime, stamp_only=True, matches=still_ours)
 
@@ -303,6 +311,8 @@ def _job(folder, expected, runtime, *, profile=None, context=None):
         message += '\n\n' + context
     try:
         identity = expected['chat']
+        if identity is None:
+            return
         if launching:
             identity = drafts._launch(
                 identity, expected['folder'], runtime, profile=profile, store_lock=lambda: _locked(folder),
@@ -470,7 +480,8 @@ def say(chat_id, pane, thread, text, skill=None, now=None, *, runtime):
 
 
 def _close(chat, now, runtime):
-    _end(chat, runtime)
+    if not _end(chat, runtime) and chat['chat'] and chat['chat']['thread']:
+        chat['error'] = UNVERIFIED_CLOSE
     chat.update(state='closed', updated=now, closed_at=now)
 
 
@@ -481,7 +492,10 @@ def close(chat_id, pane, thread, now=None, *, runtime):
         chat = _find(data['chats'], chat_id)
         identity = chat and chat['chat']
         opened = _open(data['chats'])
-        if (not identity or (pane, thread) != (identity['pane'], identity['thread'])
+        # An empty pair can only cancel a starting record with no pane attached.
+        expected = ((identity['pane'], identity['thread']) if identity else
+                    ('', '') if chat and chat['state'] == 'starting' else None)
+        if ((pane, thread) != expected
                 or (opened is not None and opened is not chat)):
             raise notes.NotesError(GONE, 409)
         if chat['state'] != 'closed':
@@ -491,18 +505,27 @@ def close(chat_id, pane, thread, now=None, *, runtime):
     return {'state': 'closed'}
 
 
-def mark_asked(chat_id, now=None):
+def mark_asked(chat_id, call_started, now=None):
     now, folder = time.time() if now is None else now, paths.friday_notes()
+    if call_started is None:
+        return {'ask_close': False}
     with _locked(folder):
         data = _load(folder, now, strict=True)
         chat = _find(data['chats'], chat_id)
-        if not chat or chat['state'] not in OPEN or chat['asked_close']:
+        if (not chat or chat['state'] not in OPEN or chat['asked_close'] or not chat['chat']
+                or chat.get('close_question', {}).get('call_started', float('-inf')) >= call_started):
             return {'ask_close': False}
-        chat['asked_close'] = True
-        if identity := chat['chat']:
-            chat['close_question'] = dict(at=now, pane=identity['pane'], thread=identity['thread'])
+        identity = chat['chat']
+        chat['close_question'] = dict(at=now, call_started=call_started, pane=identity['pane'], thread=identity['thread'])
         _save(folder, data)
     return {'ask_close': True}
+
+
+def is_close_question(text):
+    text = text.strip()
+    return text == THINK_CLOSE_QUESTION or (
+        text.startswith('Your thinking chat about ')
+        and text.endswith(f' is still open. {THINK_CLOSE_QUESTION}'))
 
 
 def close_question_target(text, call_started, now=None):
@@ -512,11 +535,31 @@ def close_question_target(text, call_started, now=None):
     matches = []
     for chat in data['chats']:
         question = chat.get('close_question')
-        if (question is not None and question['at'] >= call_started
+        if (question is not None and question.get('call_started') == call_started
                 and text == f"Your thinking chat about {chat['title']} is still open. {THINK_CLOSE_QUESTION}"):
             matches.append((chat['id'], question['pane'], question['thread']))
     # The say event carries text only. Two questions with identical text in one call are ambiguous.
     return matches[0] if len(matches) == 1 else None
+
+
+def deliver_close_question(call_started, target, *, own_question=False, now=None):
+    """Record the spoken question and return the identity its answer may close."""
+    if target is None:
+        return None
+    now, folder = time.time() if now is None else now, paths.friday_notes()
+    with _locked(folder):
+        data = _load(folder, now, strict=True)
+        chat = _open(data['chats'])
+        if not chat or not chat['chat'] or (chat['id'], chat['chat']['pane'], chat['chat']['thread']) != target:
+            return None
+        if not own_question:
+            question = chat.get('close_question', {})
+            if (question.get('call_started'), question.get('pane'), question.get('thread')) != (call_started, *target[1:]):
+                return None
+        if not chat['asked_close']:
+            chat['asked_close'] = True
+            _save(folder, data)
+        return target
 
 
 def sweep(now=None, *, runtime):
@@ -553,8 +596,8 @@ def schedule_sweep(*, runtime):
     def job():
         try:
             sweep(runtime=runtime)
-        except (OSError, notes.NotesError) as exc:
-            print(f'Friday thinking sweep: {type(exc).__name__}', file=sys.stderr)
+        except Exception:
+            logging.exception('Friday thinking sweep failed')
 
     runtime.spawn(job)
 
@@ -630,11 +673,12 @@ def serve(handler, body, *, runtime):
         elif action in ('say', 'close', 'asked'):
             ident = _identifier(body.get('id'))
             if action == 'asked':
-                result = mark_asked(ident, runtime.clock())
+                result = mark_asked(ident, friday_proxy.call_started(), runtime.clock())
             else:
                 pane, thread = body.get('pane'), body.get('thread')
-                if (not isinstance(pane, str) or not notes.PANE.fullmatch(pane) or not isinstance(thread, str)
-                        or not (thread.strip() or action == 'close' and thread == '')):
+                if (not (action == 'close' and (pane, thread) == ('', ''))
+                        and (not isinstance(pane, str) or not notes.PANE.fullmatch(pane)
+                             or not isinstance(thread, str) or not (thread.strip() or action == 'close' and thread == ''))):
                     raise notes.NotesError('Use a pane and conversation id.')
                 if action == 'say':
                     result = say(ident, pane, thread, body.get('text'), body.get('skill'), runtime=runtime)

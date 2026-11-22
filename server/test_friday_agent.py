@@ -2053,6 +2053,33 @@ class FridayRulesTests(unittest.TestCase):
         self.assertIsNotNone(friday.check_tool('think_resume', {'id': 'T3'}, 'speech', 'Yes.',
                                               set(), question, proposal, 1))
 
+    def test_thinking_close_requires_a_named_request_or_its_own_confirmation(self):
+        question = friday.THINK_CLOSE_QUESTION
+        notice = f'Your thinking chat about Office layout is still open. {question}'
+
+        def check(words, previous=''):
+            return friday.check_tool('think_close', {}, 'speech', words, set(), previous,
+                                     think_grant={'id': 'T1', 'pane': '%12', 'thread': 'actual-thread'},
+                                     think_title='Office layout')
+
+        for words in ('Close the thinking chat.', 'End the chat with Claude.', 'Stop Office layout.',
+                      'Could you close the thinking chat?', 'Please close the thinking chat about Office layout.'):
+            with self.subTest(words=words):
+                self.assertIsNone(check(words))
+        for words in ('What happens if I close the thinking chat?', 'Should I stop the thinking chat',
+                      'Can I end the chat with Claude?', 'Close the thinking chat?', 'Do not close Office layout.',
+                      'Close the thinking chat if you think that helps.', 'Close it.'):
+            with self.subTest(words=words):
+                self.assertEqual(check(words), friday.THINK_CLOSE_REFUSAL)
+        for words in ('Yes.', 'Close it.', 'Go ahead.', 'Do it.', 'Yes, close it.'):
+            with self.subTest(words=words):
+                self.assertIsNone(check(words, question))
+                self.assertIsNone(check(words, notice))
+                for previous in ('Should I close the Friday page?', 'Should I close the draft?',
+                                 'Should I close this tab?', f'You could ask, {question}'):
+                    self.assertEqual(check(words, previous), friday.THINK_CLOSE_REFUSAL)
+        self.assertEqual(check('Close it?', question), friday.THINK_CLOSE_REFUSAL)
+
     def test_thinking_resume_refuses_missing_inactive_already_granted_and_replaced_chats(self):
         chat = dict(id='T2', title='Rollout', pane='%7', thread='thread', state='ready', role_ok=True)
         for unavailable in (None, dict(chat, state='failed'), dict(chat, state='closed')):
@@ -2064,7 +2091,7 @@ class FridayRulesTests(unittest.TestCase):
         for changed in (dict(chat, id='T3'), dict(chat, pane='%8'), dict(chat, thread='replacement'),
                         dict(chat, state='closed'), dict(chat, state='failed'), dict(chat, role_ok=False)):
             with self.subTest(changed=changed), self.assertRaisesRegex(
-                    friday.friday_notes.NotesError, 'The thinking chat closed'):
+                    friday.friday_notes.NotesError, 'The thinking chat changed'):
                 friday.think_resume_grant(proposal, changed, None)
         for operation in (lambda: friday.think_resume_proposal(chat, grant, 0),
                           lambda: friday.think_resume_grant(proposal, chat, grant)):
@@ -2575,6 +2602,19 @@ class HeldNewsTests(unittest.TestCase):
 
 
 class FridayNoteTests(unittest.IsolatedAsyncioTestCase):
+    async def test_planner_approval_without_a_grant_reads_the_store_off_loop(self):
+        session = friday.Session.__new__(friday.Session)
+        loop_thread = threading.get_ident()
+
+        def latest():
+            self.assertNotEqual(threading.get_ident(), loop_thread)
+            return {'id': 'T1'}
+
+        event = {'id': 'a' * 64, 'priority': 'now'}
+        with patch.object(friday.friday_think, 'latest', side_effect=latest), patch.object(
+                friday, 'resolve_think_grant', return_value={'role_ok': True, 'approval_ok': True}):
+            self.assertEqual(await session.prioritize_approval(event), dict(event, priority='plan'))
+
     async def test_planner_approval_uses_only_the_live_panes_fingerprint(self):
         session = friday.Session.__new__(friday.Session)
         session.think_grant = dict(id='T1', pane=None, thread=None, role=friday.THINK_ROLE)
@@ -2614,7 +2654,7 @@ class FridayNoteTests(unittest.IsolatedAsyncioTestCase):
                 self.assertIsNone(grant['thread'])
                 grant, _ = await session.refresh_think_grant()
                 self.assertEqual((grant['pane'], grant['thread']), ('%5', 'plan-thread'))
-                with self.assertRaisesRegex(friday.friday_notes.NotesError, 'The thinking chat closed.') as caught:
+                with self.assertRaisesRegex(friday.friday_notes.NotesError, 'The thinking chat changed.') as caught:
                     await session.refresh_think_grant()
                 self.assertEqual(caught.exception.status, 409)
             self.assertIsNone(session.think_grant)
@@ -3044,7 +3084,7 @@ class FridayAPITests(unittest.IsolatedAsyncioTestCase):
         handler.handle_web_request = AsyncMock(side_effect=handle)
 
         def make_session(*args):
-            session = Mock(connection=args[2], run=AsyncMock(), close=AsyncMock())
+            session = Mock(connection=args[2], run=AsyncMock(), close=AsyncMock(), started=100 + len(sessions))
             sessions.append(session)
             return session
 
@@ -3058,7 +3098,9 @@ class FridayAPITests(unittest.IsolatedAsyncioTestCase):
             app = friday.create_app()
             async with app.router.lifespan_context(app), httpx.AsyncClient(
                     transport=httpx.ASGITransport(app=app), base_url='http://test') as client:
+                self.assertEqual((await client.get('/call-started')).json(), {'started': None})
                 self.assertEqual((await client.post('/offer', json={'sdp': 'offer', 'type': 'offer'})).status_code, 200)
+                self.assertEqual((await client.get('/call-started')).json(), {'started': 100})
                 sessions[0].close.side_effect = hang
                 start = asyncio.get_running_loop().time()
                 try:
@@ -3069,6 +3111,7 @@ class FridayAPITests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(response.status_code, 200)
                 self.assertLess(asyncio.get_running_loop().time() - start, 10)
                 self.assertEqual(len(sessions), 2)
+                self.assertEqual((await client.get('/call-started')).json(), {'started': 101})
                 handler.close.assert_awaited()
                 closes = handler.close.await_count
                 sessions[0].on_closed(sessions[0])
@@ -3077,6 +3120,7 @@ class FridayAPITests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(handler.close.await_count, closes)
                 retired = sessions[-1]
                 retired.on_closed(retired)
+                self.assertEqual((await client.get('/call-started')).json(), {'started': None})
                 self.assertEqual((await client.post('/offer', json={'sdp': 'offer', 'type': 'offer',
                     'pc_id': sessions[-1].connection.pc_id})).status_code, 200)
                 self.assertEqual(handler.close.await_count, closes + 1)
@@ -3214,7 +3258,7 @@ class FridayAPITests(unittest.IsolatedAsyncioTestCase):
                 'function': {'name': 'list_chats', 'arguments': '{}'}}
 
     async def tool_flow(self, user, responses, proposal=None, *, aggregate=False, trim=False, think_grant=None,
-                        think_close_question=None):
+                        think_close_question=None, before_tool_calls=None):
         """Drive Pipecat completions and return the downstream frame and dispatch order."""
         from pipecat.processors.aggregators.llm_context import LLMContext
         from pipecat.processors.aggregators.llm_response_universal import LLMAssistantAggregator
@@ -3271,6 +3315,8 @@ class FridayAPITests(unittest.IsolatedAsyncioTestCase):
             frames.append(('dispatch', data.function_name))
             session.last_dispatch = data.args
             result = browser_results[data.tool_call_id]
+            if callable(result):
+                result = result(data.args)
             if isinstance(result, Exception):
                 await llm.process_frame(self.rt.FunctionCallResultFrame(
                     function_name=data.function_name, tool_call_id=data.tool_call_id,
@@ -3298,6 +3344,8 @@ class FridayAPITests(unittest.IsolatedAsyncioTestCase):
                 for chunk in [text] if isinstance(text, str) else text:
                     if chunk:
                         yield self.chunk(content=chunk)
+                if calls and before_tool_calls is not None:
+                    before_tool_calls(session)
                 for index, (ident, name, args) in enumerate(calls):
                     yield self.chunk(tool_calls=[{'index': index, 'id': ident, 'type': 'function',
                         'function': {'name': name, 'arguments': json.dumps(args)}}])
@@ -3352,17 +3400,23 @@ class FridayAPITests(unittest.IsolatedAsyncioTestCase):
         self.assertIn('Opening a thinking chat with Claude about Office. It takes about a minute.',
                       [frame.text for frame in frames if isinstance(frame, self.rt.TTSSpeakFrame)])
 
-    async def test_thinking_close_notice_yes_closes_and_no_or_pick_it_up_offers_resume(self):
+    async def test_thinking_close_notice_without_grant_refuses_and_no_or_pick_it_up_offers_resume(self):
         target = dict(id='T1', title='Office', pane='%12', thread='actual-thread', state='ready', role_ok=True)
         notice = {'role': 'assistant', 'content': f'Your thinking chat about Office is still open. {friday.THINK_CLOSE_QUESTION}'}
         close = ('think_close', {}, {'ok': True, 'state': 'closed'})
         resume = ('think_resume', {}, None)
-        with patch.object(friday.friday_think, 'latest', return_value=target), patch.object(
+        loop_thread = threading.get_ident()
+
+        def latest():
+            self.assertNotEqual(threading.get_ident(), loop_thread)
+            return target
+
+        with patch.object(friday.friday_think, 'latest', side_effect=latest), patch.object(
                 friday, 'resolve_think_grant', return_value=target) as resolve:
             session, frames = await self.tool_flow([notice, {'role': 'user', 'content': 'Yes.'}], [('', 1, [close])],
-                                                   think_close_question=('T1', '%12', 'actual-thread'))
-            self.assertIn(('dispatch', 'think_close'), frames)
-            self.assertEqual(session.last_dispatch, dict(id='T1', pane='%12', thread='actual-thread'))
+                think_close_question=friday.ThinkCloseQuestion(('T1', '%12', 'actual-thread'), delivered=True))
+            self.assertNotIn(('dispatch', 'think_close'), frames)
+            self.assertIn(friday.THINK_CLOSE_NO_GRANT, [f.text for f in frames if isinstance(f, self.rt.TTSSpeakFrame)])
             self.assertIsNone(session.think_grant)
             for words, actions in (('No.', [close, resume]), ('Pick it up.', [resume])):
                 with self.subTest(words=words):
@@ -3383,22 +3437,192 @@ class FridayAPITests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn(('dispatch', 'think_resume'), frames)
         self.assertIn(('page', {'t': 'thinking', 'd': {'id': 'T1', 'title': 'Office'}}), frames)
 
-    async def test_close_question_refuses_changed_id_pane_or_thread(self):
-        target = dict(id='T1', title='Office', pane='%12', thread='actual-thread', state='ready')
-        history = [{'role': 'assistant', 'content': f'Your thinking chat about Office is still open. '
-                    f'{friday.THINK_CLOSE_QUESTION}'}, {'role': 'user', 'content': 'Yes.'}]
+    async def test_thinking_read_without_a_grant_reads_the_store_off_loop(self):
+        loop_thread = threading.get_ident()
+
+        def latest():
+            self.assertNotEqual(threading.get_ident(), loop_thread)
+            return {'id': 'T1'}
+
+        with patch.object(friday.friday_think, 'latest', side_effect=latest), patch.object(
+                friday.friday_think, 'read_reply', return_value={'id': 'T1', 'n': 1, 'text': 'Use wood.'}):
+            session, _ = await self.tool_flow('Read all of it.', [('', 1, [('think_read', {'which': 'all'}, {})])])
+        self.assertEqual(session.events.pop()['data']['text'], 'Use wood.')
+
+    async def test_thinking_close_binds_the_named_chat_and_refuses_a_changed_target(self):
+        target = dict(id='T1', title='Office layout', pane='%12', thread='actual-thread', state='ready')
+        grant = dict(id='T1', pane='%12', thread='actual-thread', role=friday.THINK_ROLE)
+        self.enterContext(patch.object(friday, 'resolve_think_grant', return_value=target))
         close = ('think_close', {}, {'ok': True})
+        with patch.object(friday.friday_think, 'latest', return_value=target) as latest:
+            session, frames = await self.tool_flow('End Office.', [('', 1, [close])], think_grant=grant)
+        latest.assert_not_called()
+        self.assertIn(('dispatch', 'think_close'), frames)
+        self.assertEqual(session.last_dispatch, dict(id='T1', pane='%12', thread='actual-thread'))
+
+        history = [{'role': 'assistant', 'content': f'Your thinking chat about Office layout is still open. '
+                    f'{friday.THINK_CLOSE_QUESTION}'}, {'role': 'user', 'content': 'Yes.'}]
         expected = ('T1', '%12', 'actual-thread')
-        for change in ({'id': 'T2'}, {'pane': '%13'}, {'thread': 'new-thread'}, {}):
-            with self.subTest(change=change), patch.object(friday.friday_think, 'latest', return_value=dict(target, **change)):
-                _, frames = await self.tool_flow(history, [('', 1, [close])],
-                                                 think_close_question=expected if change else None)
+        for binding in (('T2', '%12', 'actual-thread'), ('T1', '%13', 'actual-thread'),
+                        ('T1', '%12', 'new-thread'), None):
+            with self.subTest(binding=binding):
+                question = friday.ThinkCloseQuestion(binding, delivered=True) if binding else None
+                _, frames = await self.tool_flow(history, [('', 1, [close])], think_grant=grant,
+                                                 think_close_question=question)
                 self.assertNotIn(('dispatch', 'think_close'), frames)
                 result, = [frame for frame in frames if isinstance(frame, self.rt.FunctionCallResultFrame)]
                 self.assertEqual(result.result, {'error': friday.friday_think.GONE, 'status': 409})
+        _, frames = await self.tool_flow(history, [('', 1, [close])], think_grant=grant,
+            think_close_question=friday.ThinkCloseQuestion(expected, delivered=True))
+        self.assertIn(('dispatch', 'think_close'), frames)
+
+    async def test_model_close_confirmation_requires_a_grant_and_successful_close(self):
+        grant = dict(id='T1', pane='%12', thread='actual-thread', role=friday.THINK_ROLE)
+        self.enterContext(patch.object(friday, 'resolve_think_grant', return_value=dict(grant, state='ready')))
+        banner_off = ('page', {'t': 'thinking', 'd': None})
+        dispatch = ('dispatch', 'think_close')
+        success = 'Closed the thinking chat.'
+        question = {'role': 'assistant', 'content': friday.THINK_CLOSE_QUESTION}
+        for words in ('Yes.', 'Do it.'):
+            for current, result, speech, cleared in (
+                    (grant, {'ok': True}, success, True),
+                    (None, {'ok': True}, friday.friday_think.GONE, False),
+                    (grant, {'error': friday.friday_think.GONE}, friday.friday_think.GONE, True),
+                    (grant, {'error': 'The save failed.'}, 'I could not close the thinking chat.', False),
+                    (grant, TimeoutError('close timed out'), 'I could not close the thinking chat.', False)):
+                with self.subTest(words=words, grant=current, result=result):
+                    session, frames = await self.tool_flow([question, {'role': 'user', 'content': words}],
+                        [(('The thinking chat clo', 'sed.'), 1, [('think_close', {}, result)])], think_grant=current)
+                    spoken = [frame for frame in frames if isinstance(frame, self.rt.TTSSpeakFrame)]
+                    self.assertEqual([frame.text for frame in spoken], [speech])
+                    self.assertFalse(any(isinstance(frame, self.rt.LLMTextFrame) for frame in frames))
+                    self.assertEqual(frames.count(banner_off), int(cleared))
+                    self.assertIs(session.think_grant, None if cleared else current)
+                    if current:
+                        self.assertEqual(session.last_dispatch, dict(id='T1', pane='%12', thread='actual-thread'))
+                        self.assertLess(frames.index(dispatch), frames.index(spoken[0]))
+                        if cleared:
+                            self.assertLess(frames.index(dispatch), frames.index(banner_off))
+                    else:
+                        self.assertNotIn(dispatch, frames)
+
+        for current in (None, grant):
+            with self.subTest(grant=current):
+                session, frames = await self.tool_flow([question, {'role': 'user', 'content': 'Yes.'}],
+                    [('The thinking chat closed.', 1, [])], think_grant=current)
+                self.assertEqual([f.text for f in frames if isinstance(f, self.rt.TTSSpeakFrame)],
+                                 [friday.THINK_CLOSE_NOT_DONE])
+                self.assertNotIn(dispatch, frames)
+                self.assertIs(session.think_grant, current)
+        _, frames = await self.tool_flow('Close the thinking chat.', [('', 1, [('think_close', {}, {'ok': True})])])
+        self.assertNotIn(dispatch, frames)
+        self.assertIn(friday.THINK_CLOSE_NO_GRANT, [f.text for f in frames if isinstance(f, self.rt.TTSSpeakFrame)])
+
+    async def test_thinking_close_uses_the_stored_identity_while_starting(self):
+        think = friday.friday_think
+        grant = dict(id='T1', pane=None, thread=None, role=friday.THINK_ROLE)
+        runtime = SimpleNamespace(clock=lambda: 100)
+        for pane in ('%12', None):
+            with self.subTest(pane=pane), TemporaryDirectory() as folder, patch.object(
+                    think.paths, 'friday_notes', return_value=Path(folder)), patch.object(think, '_end'):
+                identity = dict(pane=pane, thread='', name='Think Office', stamp=['900:1000', pane, '$3', '112']) if pane else None
+                saved = dict(id='T1', title='Office', state='starting', error=None, folder='/srv/user/think/T1',
+                             context=None, started=100, updated=100, closed_at=None, chat=identity,
+                             asked_close=False, turns=[think._turn(1, 'Plan the office.', None, 100)])
+                think._save(Path(folder), dict(next=2, chats=[saved], order=[saved]))
+                loop_thread = threading.get_ident()
+
+                def resolve(chat_id):
+                    self.assertNotEqual(threading.get_ident(), loop_thread)
+                    return think.latest(now=100, chat_id=chat_id)
+
+                def close(args):
+                    self.assertEqual(think.latest(100, chat_id='T1')['state'], 'starting')
+                    result = think.close(args['id'], args['pane'], args['thread'], runtime=runtime)
+                    return {'ok': True, **result}
+
+                with patch.object(friday, 'resolve_think_grant', side_effect=resolve) as lookup:
+                    session, frames = await self.tool_flow('Close the thinking chat.',
+                        [('I ended the thinking chat.', 1, [('think_close', {}, close)])], think_grant=grant.copy())
+                lookup.assert_called_once_with('T1')
+                self.assertEqual(session.last_dispatch, dict(id='T1', pane=pane or '', thread=''))
+                self.assertIsNone(session.think_grant)
+                self.assertEqual(frames.count(('page', {'t': 'thinking', 'd': None})), 1)
+                self.assertEqual(think.latest(100, chat_id='T1')['state'], 'closed')
+                result, = [frame for frame in frames if isinstance(frame, self.rt.FunctionCallResultFrame)]
+                spoken, = [frame for frame in frames if isinstance(frame, self.rt.TTSSpeakFrame)]
+                self.assertEqual(result.result, {'ok': True, 'state': 'closed'})
+                self.assertLess(frames.index(result), frames.index(spoken))
+                self.assertEqual(spoken.text, 'Closed the thinking chat.')
+
+    async def test_thinking_close_refuses_stale_store_identity_before_dispatch(self):
+        grant = dict(id='T1', pane='%12', thread='actual-thread', role=friday.THINK_ROLE)
+        loop_thread = threading.get_ident()
+        for target in (dict(id='T2', pane='%13', thread='replacement', state='ready'),
+                       dict(grant, thread='replacement', state='ready'),
+                       dict(grant, state='closed')):
+            def resolve(chat_id):
+                self.assertEqual(chat_id, 'T1')
+                self.assertNotEqual(threading.get_ident(), loop_thread)
+                return target
+
+            for confirmed in (False, True):
+                with self.subTest(target=target, confirmed=confirmed), patch.object(
+                        friday, 'resolve_think_grant', side_effect=resolve) as lookup:
+                    question = friday.ThinkCloseQuestion(('T1', '%12', 'actual-thread'), delivered=True)
+                    user = [{'role': 'assistant', 'content': friday.THINK_CLOSE_QUESTION},
+                            {'role': 'user', 'content': 'Yes.'}] if confirmed else 'Close the thinking chat.'
+                    session, frames = await self.tool_flow(user, [('I ended the thinking chat.', 1, [
+                        ('think_close', {}, {'ok': True})])], think_grant=grant,
+                        think_close_question=question if confirmed else None)
+                    lookup.assert_called_once_with('T1')
+                    self.assertIsNone(session.think_grant)
+                    self.assertNotIn(('dispatch', 'think_close'), frames)
+                    self.assertEqual(frames.count(('page', {'t': 'thinking', 'd': None})), 1)
+                    self.assertEqual([f.text for f in frames if isinstance(f, self.rt.TTSSpeakFrame)],
+                                     [friday.friday_think.GONE])
+                    self.assertFalse(any(isinstance(frame, self.rt.LLMTextFrame) for frame in frames))
+
+    async def test_thinking_close_turn_suppresses_model_text_without_a_close_result(self):
+        for words in ('Close the thinking chat.', 'End the chat with Claude.'):
+            for text in ('I ended the thinking chat.', "Done, it's shut down.", ''):
+                with self.subTest(words=words, text=text):
+                    _, frames = await self.tool_flow(words, [(text, 1, [])])
+                    self.assertEqual([f.text for f in frames if isinstance(f, self.rt.TTSSpeakFrame)],
+                                     [friday.THINK_CLOSE_NOT_DONE])
+                    self.assertFalse(any(isinstance(frame, self.rt.LLMTextFrame) for frame in frames))
+
+    async def test_thinking_close_refuses_a_stale_run_grant(self):
+        grant = dict(id='T1', pane='%12', thread='actual-thread', role=friday.THINK_ROLE)
+        replacement = dict(id='T2', pane='%13', thread='replacement-thread', role=friday.THINK_ROLE)
+        history = [{'role': 'assistant', 'content': friday.THINK_CLOSE_QUESTION},
+                   {'role': 'user', 'content': 'Yes.'}]
+        delivered = friday.ThinkCloseQuestion(('T1', '%12', 'actual-thread'), delivered=True)
+        close = ('think_close', {}, {'ok': True})
+
+        for question in (None, delivered):
+            with self.subTest(delivered=question is not None):
+                def replace_grant(session):
+                    self.assertIs(session.llm.tool_run.think_grant, grant)
+                    self.assertIs(session.llm.tool_run.think_close_question, question)
+                    session.think_grant = replacement.copy()
+
+                session, frames = await self.tool_flow(history,
+                    [(('The thinking chat clo', 'sed.'), 1, [close])], think_grant=grant,
+                    think_close_question=question, before_tool_calls=replace_grant)
+
+                self.assertNotIn(('dispatch', 'think_close'), frames)
+                result, = [frame for frame in frames if isinstance(frame, self.rt.FunctionCallResultFrame)]
+                self.assertEqual(result.result, {'error': friday.friday_think.GONE, 'status': 409})
+                self.assertEqual([frame.text for frame in frames if isinstance(frame, self.rt.TTSSpeakFrame)],
+                                 [friday.friday_think.GONE])
+                self.assertFalse(any(isinstance(frame, self.rt.LLMTextFrame) for frame in frames))
+                self.assertEqual(session.think_grant, replacement)
+                self.assertNotIn(('page', {'t': 'thinking', 'd': None}), frames)
 
     async def test_spoken_relay_exits_without_a_tool_and_blocks_later_think_say(self):
         for words in ('Talk to you.', 'Talk to you, Friday. Stop thinking for now.', 'Stop thinking, please.',
+                      'Okay, talk to you.', 'Thanks. Stop thinking.', 'Stop thinking about it, Friday.',
                       'Stop the thinking chat.',
                       'Close the thinking chat.', 'Close it.', 'Archive this thinking session.'):
             with self.subTest(words=words):
@@ -3408,7 +3632,8 @@ class FridayAPITests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(frames.count(('page', {'t': 'thinking', 'd': None})), 1)
                 self.assertEqual(friday.check_tool('think_say', {'text': 'Use wood.'}, 'speech', 'Use wood.',
                                                   set(), think_grant=session.think_grant), friday.NO_THINK_GRANT)
-        for words in ('Read all of it.', 'Do not stop thinking.', 'Close it with a question.'):
+        for words in ('Read all of it.', 'Do not stop thinking.', 'Close it with a question.',
+                      'Stop and think about a standing desk.', 'Thanks. Stop thinking about costs and look at benefits.'):
             with self.subTest(words=words):
                 session, frames = await self.tool_flow(words, [('', 1, [])], think_grant=grant)
                 self.assertIs(session.think_grant, grant)
@@ -7077,43 +7302,215 @@ class FridayAPITests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual([m['t'] for m in messages], ['voice', 'stop'])
         synth.assert_not_called()
 
-    async def test_browser_plan_speech_reaches_the_close_guard_as_previous_assistant(self):
+    async def test_close_question_delivery_requires_matching_device_completion(self):
         notice = 'Your thinking chat about Rollout is still open. Should I close the thinking chat?'
-        for mode in ('server', 'client'):
-            with self.subTest(mode=mode):
-                committed = asyncio.Event()
+        target = ('T1', '%12', 'actual-thread')
+        for mode, completion in (('server', None), ('client', True), ('client', False), ('client', None)):
+            with self.subTest(mode=mode, completion=completion), TemporaryDirectory() as folder:
+                think = friday.friday_think
+                saved = {'id': 'T1', 'title': 'Rollout', 'state': 'ready', 'asked_close': False,
+                         'chat': {'pane': '%12', 'thread': 'actual-thread'}}
+                with patch.object(think.paths, 'friday_notes', return_value=Path(folder)), patch.object(
+                        think, '_load', return_value={'chats': [saved]}), patch.object(think, '_save'):
+                    self.assertEqual(think.mark_asked('T1', 100, now=100), {'ask_close': True})
+                    committed = asyncio.Event()
+                    voice_end = asyncio.Event()
 
-                async def queue_notice(session):
+                    async def queue_notice(session):
+                        @session.aggregators.assistant().event_handler('on_assistant_turn_stopped')
+                        async def assistant_stopped(processor, message):
+                            if message.content == notice:
+                                committed.set()
+
+                        def sent(message):
+                            if message['t'] == 'say_end':
+                                voice_end.set()
+
+                        session.rtvi.send_server_message.side_effect = sent
+                        session.event_input_lock = asyncio.Lock()
+                        session.started = 100
+                        await session.client_message('say', {'priority': 'plan', 'text': notice})
+                        session.worker.queue_frame = session.aggregators.user().push_frame
+                        pump = asyncio.create_task(session.pump())
+                        try:
+                            await asyncio.wait_for(committed.wait(), timeout=5)
+                            if mode == 'client':
+                                await asyncio.wait_for(voice_end.wait(), timeout=5)
+                                self.assertFalse(saved['asked_close'])
+                                turn = session.tts.voice_turn
+                                await session.client_message('spoken', {'turn': turn, 'state': 'start'})
+                                await session.client_message('spoken', {'turn': turn - 1, 'state': 'end', 'complete': True})
+                                self.assertFalse(saved['asked_close'])
+                                if completion is not None:
+                                    await session.client_message('spoken',
+                                        {'turn': turn, 'state': 'end', 'complete': completion})
+                        finally:
+                            pump.cancel()
+                            await asyncio.gather(pump, return_exceptions=True)
+
+                    session, _, _, _ = await self.voice_pipeline(mode, [queue_notice], llm_calls=[])
+                    delivered = mode == 'server' or completion is True
+                    self.assertEqual(saved['asked_close'], delivered)
+                    run = session.llm.prepare_run(session.context.get_messages() + [{'role': 'user', 'content': 'Yes.'}])
+                    self.assertEqual(run.previous_assistant, notice)
+                    self.assertEqual(run.think_close_question.target, target)
+                    self.assertEqual(run.think_close_question.delivered, delivered)
+                    self.assertIsNone(session.thinking_state())
+                    history = [{'role': 'assistant', 'content': notice}, {'role': 'user', 'content': 'Yes.'}]
+                    close = ('think_close', {}, {'ok': True})
+                    live = dict(zip(('id', 'pane', 'thread'), target), state='ready')
+                    with patch.object(think, 'latest') as latest, patch.object(
+                            friday, 'resolve_think_grant', return_value=live) as resolve:
+                        answer_session, frames = await self.tool_flow(history,
+                            [('I ended the thinking chat.', 1, [close])], think_grant=run.think_grant,
+                            think_close_question=run.think_close_question)
+                    latest.assert_not_called()
+                    if delivered:
+                        self.assertIs(run.think_grant['close_only'], run.think_close_question)
+                        resolve.assert_called_once_with('T1')
+                        self.assertEqual(answer_session.last_dispatch, dict(zip(('id', 'pane', 'thread'), target)))
+                        self.assertIsNone(answer_session.think_grant)
+                    else:
+                        self.assertIsNone(run.think_grant)
+                        resolve.assert_not_called()
+                        self.assertNotIn(('dispatch', 'think_close'), frames)
+                    speech = 'Closed the thinking chat.' if delivered else think.GONE
+                    self.assertEqual([f.text for f in frames if isinstance(f, self.rt.TTSSpeakFrame)], [speech])
+                    self.assertEqual(think.mark_asked('T1', 101, now=101), {'ask_close': not delivered})
+
+    async def test_delivered_call_start_close_refuses_replacement(self):
+        notice = 'Your thinking chat about Office is still open. ' + friday.THINK_CLOSE_QUESTION
+        history = [{'role': 'assistant', 'content': notice}, {'role': 'user', 'content': 'Yes.'}]
+        for watched in (False, True):
+            with self.subTest(watched=watched):
+                session = friday.Session.__new__(friday.Session)
+                session.started = 100
+                session.rtvi = Mock(send_server_message=AsyncMock())
+                target = ('T1', '%12', 'actual-thread')
+                question = friday.ThinkCloseQuestion(target)
+                with patch.object(friday.friday_think, 'deliver_close_question', return_value=target):
+                    await question.record_delivery(session)
+                self.assertIs(session.think_grant['close_only'], question)
+                replacement = dict(id='T2', pane='%13', thread='replacement-thread', state='ready')
+                with patch.object(friday, 'resolve_think_grant', return_value=replacement) as resolve:
+                    if watched:
+                        with self.assertRaisesRegex(friday.friday_notes.NotesError, friday.friday_think.GONE):
+                            await session.refresh_think_grant()
+                        self.assertIsNone(session.think_grant)
+                    answer_session, frames = await self.tool_flow(history,
+                        [("Done, it's shut down.", 1, [('think_close', {}, {'ok': True})])],
+                        think_grant=session.think_grant, think_close_question=question)
+                resolve.assert_called_once_with('T1')
+                self.assertIsNone(answer_session.think_grant)
+                self.assertNotIn(('dispatch', 'think_close'), frames)
+                self.assertEqual([f.text for f in frames if isinstance(f, self.rt.TTSSpeakFrame)],
+                                 [friday.friday_think.GONE])
+
+    async def test_call_start_close_grant_does_not_relay_and_expires_on_another_answer(self):
+        notice = {'role': 'assistant', 'content': 'Your thinking chat about Office is still open. '
+                  + friday.THINK_CLOSE_QUESTION}
+        target = ('T1', '%12', 'actual-thread')
+        for words, tool, args, reason in (
+                ('Use wood.', 'think_say', {'text': 'Use wood.'}, friday.NO_THINK_GRANT),
+                ('Read all of it.', 'think_read', {'which': 'all'}, friday.NO_THINK_GRANT),
+                ('Close the thinking chat.', 'think_close', {}, friday.THINK_CLOSE_NO_GRANT)):
+            with self.subTest(tool=tool):
+                question = friday.ThinkCloseQuestion(target, delivered=True)
+                grant = dict(zip(('id', 'pane', 'thread'), target), role=friday.THINK_ROLE, close_only=question)
+                with patch.object(friday.friday_think, 'latest') as latest, patch.object(
+                        friday, 'resolve_think_grant') as resolve, patch.object(
+                        friday.friday_think, 'read_reply') as read:
+                    session, frames = await self.tool_flow([notice, {'role': 'user', 'content': words}],
+                        [('', 1, [(tool, args, {'ok': True})])],
+                        think_grant=grant, think_close_question=question)
+                latest.assert_not_called()
+                resolve.assert_not_called()
+                read.assert_not_called()
+                self.assertIsNone(session.think_grant)
+                self.assertIsNone(session.thinking_state())
+                self.assertNotIn(('dispatch', tool), frames)
+                self.assertFalse(any(isinstance(frame, tuple) and frame[0] == 'page' for frame in frames))
+                result, = [frame for frame in frames if isinstance(frame, self.rt.FunctionCallResultFrame)]
+                self.assertEqual(result.result, {'error': reason})
+
+    async def test_call_end_drops_the_close_only_grant(self):
+        session = friday.Session.__new__(friday.Session)
+        session.started = 100
+        session.rtvi = Mock(send_server_message=AsyncMock())
+        session.connection = Mock(disconnect=AsyncMock())
+        session.log_metrics = Mock()
+        session.loop_task = session.queue_task = session.run_task = None
+        question = friday.ThinkCloseQuestion(('T1', '%12', 'actual-thread'))
+        with patch.object(friday.friday_think, 'deliver_close_question', return_value=question.target):
+            await question.record_delivery(session)
+        self.assertIs(session.think_grant['close_only'], question)
+        self.assertIsNone(session.thinking_state())
+        session.rtvi.send_server_message.assert_not_awaited()
+        await session._close()
+        self.assertIsNone(session.think_grant)
+
+    async def test_model_close_question_keeps_queued_identity_across_playback(self):
+        think = friday.friday_think
+        question = friday.THINK_CLOSE_QUESTION
+        target = ('T1', '%12', 'actual-thread')
+        live = dict(zip(('id', 'pane', 'thread'), target), state='ready')
+        for change in (None, 'replace', 'store-error', 'queue-error'):
+            with self.subTest(change=change), TemporaryDirectory() as folder:
+                committed = asyncio.Event()
+                voice_end = asyncio.Event()
+                saved = {'id': 'T1', 'state': 'ready', 'asked_close': False,
+                         'chat': {'pane': '%12', 'thread': 'actual-thread'}}
+                data = {'chats': [saved]}
+
+                async def ask(session):
                     @session.aggregators.assistant().event_handler('on_assistant_turn_stopped')
                     async def assistant_stopped(processor, message):
-                        if message.content == notice:
+                        if message.content == question:
                             committed.set()
 
-                    session.event_input_lock = asyncio.Lock()
+                    def sent(message):
+                        if message['t'] == 'say_end':
+                            voice_end.set()
+
+                    session.rtvi.send_server_message.side_effect = sent
                     session.started = 100
-                    target = ('T1', '%12', 'actual-thread')
-                    with patch.object(friday.friday_think, 'close_question_target', return_value=target) as resolve:
-                        await session.client_message('say', {'priority': 'plan', 'text': notice})
-                    resolve.assert_called_once_with(notice, 100)
-                    # In this test the Actions processor stands in for the worker input.
-                    session.worker.queue_frame = session.aggregators.user().push_frame
-                    pump = asyncio.create_task(session.pump())
-                    try:
-                        await asyncio.wait_for(committed.wait(), timeout=5)
-                    finally:
-                        pump.cancel()
-                        await asyncio.gather(pump, return_exceptions=True)
+                    session.context.add_message({'role': 'user', 'content': 'Can we talk about something else?'})
+                    await session.aggregators.user().push_frame(self.rt.LLMContextFrame(session.context))
+                    await asyncio.wait_for(voice_end.wait(), timeout=5)
+                    await asyncio.wait_for(committed.wait(), timeout=5)
+                    turn = session.tts.voice_turn
+                    await session.client_message('spoken', {'turn': turn, 'state': 'start'})
+                    if change == 'replace':
+                        saved['state'] = 'closed'
+                        data['chats'].append(dict(saved, id='T2', state='ready'))
+                    with patch.object(think, '_load', return_value=data,
+                                      side_effect=OSError if change == 'store-error' else None):
+                        await session.client_message('spoken', {'turn': turn, 'state': 'end', 'complete': True})
 
-                    self.assertEqual(session.context.get_messages(), [{'role': 'assistant', 'content': notice}])
-                    for words, allowed in (('Yes.', True), ('No.', False), ('Pick it up.', False)):
-                        run = session.llm.prepare_run(session.context.get_messages() + [{'role': 'user', 'content': words}])
-                        self.assertEqual(run.previous_assistant, notice)
-                        self.assertEqual(run.think_close_question, target if allowed else None)
-                        reason = friday.check_tool('think_close', {}, run.source, run.last_user_text, run.used,
-                                                   run.previous_assistant, run.proposal, run.user_turn)
-                        self.assertEqual(reason is None, allowed)
-
-                await self.voice_pipeline(mode, [queue_notice], llm_calls=[])
+                with patch.object(think.paths, 'friday_notes', return_value=Path(folder)), patch.object(
+                        think, 'latest', return_value=live, side_effect=OSError if change == 'queue-error' else None
+                        ) as latest, patch.object(think, '_save'):
+                    session, _, _, _ = await self.voice_pipeline('client', [ask], llm_calls=[],
+                        respond=lambda _: [self.chunk(content='Should I close'), self.chunk(content=' the thinking chat?')])
+                latest.assert_called_once_with()
+                history = session.context.get_messages() + [{'role': 'user', 'content': 'Do it.'}]
+                run = session.llm.prepare_run(history)
+                self.assertEqual(run.previous_assistant, question)
+                self.assertEqual(run.think_close_question.target, None if change == 'queue-error' else target)
+                self.assertEqual(run.think_close_question.delivered, change is None)
+                self.assertEqual(saved['asked_close'], change is None)
+                if change == 'replace':
+                    self.assertFalse(data['chats'][1]['asked_close'])
+                if change:
+                    current = dict(live, id='T2' if change == 'replace' else 'T1')
+                    second = session.llm.prepare_run(history + [{'role': 'user', 'content': 'Yes.'}])
+                    self.assertIsNotNone(second.think_close_question)
+                    self.assertFalse(second.think_close_question.delivered)
+                    for blocked in (run.think_close_question, second.think_close_question):
+                        _, frames = await self.tool_flow(history[-2:], [('', 1, [('think_close', {}, {'ok': True})])],
+                            think_grant=current, think_close_question=blocked)
+                        self.assertNotIn(('dispatch', 'think_close'), frames)
+                        self.assertIn(think.GONE, [f.text for f in frames if isinstance(f, self.rt.TTSSpeakFrame)])
 
     async def test_client_standalone_and_error_speech_keeps_context(self):
         for text in ('My brain is offline. Start the Tether LLM service.',

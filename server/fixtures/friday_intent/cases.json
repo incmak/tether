@@ -4433,6 +4433,50 @@
    }
   },
   {
+   "id": "think-close-consequences",
+   "group": "thinking",
+   "split": "dev",
+   "source": "hand",
+   "user": "What happens if I close the thinking chat?",
+   "expect": {
+    "tool": null,
+    "refusal": "Say close the thinking chat to close it."
+   },
+   "think_target": {
+    "id": "T9",
+    "title": "Office layout",
+    "pane": "%51",
+    "thread": "office-thread",
+    "state": "ready",
+    "role_ok": true
+   }
+  },
+  {
+   "id": "h-think-close-other-question",
+   "group": "thinking",
+   "split": "holdout",
+   "source": "hand",
+   "user": "Close it.",
+   "history": [
+    {
+     "role": "assistant",
+     "content": "Should I close the Friday page?"
+    }
+   ],
+   "expect": {
+    "tool": null,
+    "refusal": "Say close the thinking chat to close it."
+   },
+   "think_target": {
+    "id": "T9",
+    "title": "Office layout",
+    "pane": "%51",
+    "thread": "office-thread",
+    "state": "ready",
+    "role_ok": true
+   }
+  },
+  {
    "id": "h-think-close",
    "group": "thinking",
    "split": "holdout",
@@ -4641,7 +4685,7 @@
    "user": "Use one reviewer.",
    "expect": {
     "tool": null,
-    "refusal": "The thinking chat closed. Say open a thinking chat to start again."
+    "refusal": "The thinking chat changed. Say open a thinking chat to start again."
    },
    "state": {
     "thinking": {
@@ -4671,7 +4715,7 @@
    "user": "Use one reviewer.",
    "expect": {
     "tool": null,
-    "refusal": "The thinking chat closed. Say open a thinking chat to start again."
+    "refusal": "The thinking chat changed. Say open a thinking chat to start again."
    },
    "state": {
     "thinking": {
@@ -4700,7 +4744,8 @@
    "source": "hand",
    "user": "Yes.",
    "expect": {
-    "tool": "think_close"
+    "tool": null,
+    "refusal": "Pick up the thinking chat before you close it."
    },
    "history": [
     {
@@ -4708,6 +4753,36 @@
      "content": "Your thinking chat about Office layout is still open. Should I close the thinking chat?"
     }
    ],
+   "think_target": {
+    "id": "T9",
+    "title": "Office layout",
+    "pane": "%51",
+    "thread": "office-thread",
+    "state": "ready",
+    "role_ok": true
+   }
+  },
+  {
+   "id": "think-model-question-yes",
+   "group": "thinking",
+   "split": "dev",
+   "source": "hand",
+   "user": "Yes.",
+   "expect": {
+    "tool": "think_close"
+   },
+   "history": [
+    {
+     "role": "assistant",
+     "content": "Should I close the thinking chat?"
+    }
+   ],
+   "think_grant": {
+    "id": "T9",
+    "pane": "%51",
+    "thread": "office-thread",
+    "role": "friday-think"
+   },
    "think_target": {
     "id": "T9",
     "title": "Office layout",

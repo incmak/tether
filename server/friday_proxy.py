@@ -29,6 +29,15 @@ def _request(method, path, body=None, timeout=15):
         raise RuntimeError('Friday is not running.') from exc
 
 
+def call_started():
+    try:
+        status, body = _request('GET', '/call-started', timeout=1)
+    except RuntimeError:
+        return None
+    started = body.get('started') if status == 200 and isinstance(body, dict) else None
+    return started if type(started) in (int, float) and 0 < started < float('inf') else None
+
+
 def get(handler):
     if handler.path.split('?', 1)[0] != AGENT:
         handler.respond(404, {'error': 'Not found'})

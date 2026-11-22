@@ -199,9 +199,16 @@ def _run_once(case, fixture, complete, brain, expected_tools, trace):
             args = friday.confirmed_args(name, args, last_user_text, previous_assistant, pending or declined, user_turn)
             reason = friday.check_tool(name, args, source, last_user_text, used, previous_assistant,
                                        pending=pending or declined, user_turn=user_turn, suggestions=suggestions,
-                                       draft_topics=draft_topics, think_grant=think_grant)
+                                       draft_topics=draft_topics, think_grant=think_grant,
+                                       think_title=(think_target or {}).get('title', ''))
             if reason is None and name in ('think_say', 'think_close', 'think_read'):
-                if think_grant is None:
+                if name == 'think_close':
+                    if (not think_target or think_target['state'] not in friday.friday_think.OPEN
+                            or (think_target['id'], think_target['pane'], think_target['thread'])
+                            != (think_grant['id'], think_grant['pane'], think_grant['thread'])
+                            or not isinstance(think_grant['pane'], str) or not isinstance(think_grant['thread'], str)):
+                        reason = friday.friday_think.GONE
+                elif think_grant is None:
                     if not think_target or think_target['state'] not in friday.friday_think.OPEN:
                         reason = friday.NO_THINK_GRANT
                 elif not friday.check_think_target(think_grant, think_target):

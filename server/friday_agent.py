@@ -129,7 +129,13 @@ SYSTEM_PROMPT = (
     'For deep ideation or planning, offer once to open a thinking chat with Claude Opus; open it only after a yes. '
     'Use think_start to make the offer, with the topic and the first words the user wants Claude to hear. '
     'When relay is off and the user says "pick it up", "keep thinking", or "go back to the thinking chat", call think_resume. '
-    'When you say "Should I close the thinking chat?", call think_close on a plain yes. '
+    'The thinking chat must be active in this call before you call think_close, '
+    'except when the user answers yes to the close question at the start of the call. '
+    'Call think_close on a direct request that names the chat or its topic, '
+    'or on a yes, close it, go ahead, or do it after you say "Should I close the thinking chat?". '
+    'Questions about what would happen if it closed do not ask you to close it. '
+    'For other close requests when the chat is not active, ask the user to pick it up first. '
+    'Say the thinking chat closed only after think_close succeeds. '
     'On no or pick it up, call think_resume to ask for consent to resume. '
     'Call think_resume again on yes to "Pick up the thinking chat". '
     'With the thinking chat active in this call, pass the user\'s ideas and answers to it with think_say in their own words; '
@@ -188,8 +194,18 @@ THINK_ALREADY_ACTIVE = 'The thinking chat is already active in this call.'
 THINK_OWN_WORDS = 'Friday must pass your own words.'
 THINK_ROLE = friday_think.agents.FRIDAY_THINK_ROLE
 THINK_CLOSE_QUESTION = friday_think.THINK_CLOSE_QUESTION
-THINK_CLOSE_REQUEST = re.compile(r'\b(?:close|archive|end)\s+(?:it|(?:(?:the|this|our|my)\s+)?thinking (?:chat|session))\b', re.I)
-THINK_RELAY_STOP = re.compile(r'(?:(?:friday|please) )?(?:talk to you|stop thinking|stop the thinking chat)'
+THINK_CLOSE_REQUEST = re.compile(
+    r'(?:(?:friday|please) )*(?:(?P<polite>can you|could you|would you|will you) (?:please )?'
+    r'|(?:i want you to|i d like you to|let s) )?(?:close|archive|end|stop) (?P<target>.+)')
+THINK_CLOSE_NAMES = re.compile(r'(?:(?:the|this|our|my) )?(?:thinking (?:chat|session)|chat with claude)')
+THINK_CLOSE_REFUSAL = 'Say close the thinking chat to close it.'
+THINK_CLOSE_NO_GRANT = 'Pick up the thinking chat before you close it.'
+THINK_CLOSE_FAILED = 'I could not close the thinking chat.'
+THINK_CLOSE_NOT_DONE = 'I did not close the thinking chat.'
+THINK_CLOSE_CLAIM = re.compile(r'\b(?:closed|archived)\b', re.I)
+THINK_RELAY_ACK = r'(?:okay|ok|thanks|thank you|all right)'
+THINK_RELAY_STOP = re.compile(rf'(?:(?:{THINK_RELAY_ACK}|friday|please) )*'
+                              r'(?:talk to you|stop thinking(?: about it)?|stop the thinking chat)'
                               r'(?: (?:for now|please|friday))*')
 THINK_GRANT_CHECK_INTERVAL = 5
 SEND_READBACK_END = '. Yes or no?'
@@ -525,7 +541,7 @@ def action_ack(name, args, result, *, call_turn_count=0):
     if name == 'think_say':
         return 'Asking Claude.'
     if name == 'think_close':
-        return 'Closing the thinking chat.'
+        return 'Closed the thinking chat.'
     return None
 
 
@@ -1066,18 +1082,44 @@ def answers_question(previous):
     return '?' in previous
 
 
-def think_close_requested(words):
-    return not DROP_NEGATION.search(words) and bool(THINK_CLOSE_REQUEST.search(words))
+def think_close_request_target(words):
+    request = THINK_CLOSE_REQUEST.fullmatch(norm(words).removesuffix(' please').removesuffix(' friday'))
+    if (request is None or request['target'] in ('it', 'this', 'that')
+            or (QUESTION_MARK.search(words) and not request['polite'])):
+        return None
+    return request['target']
 
 
-def leaves_think_relay(words):
-    clauses = [text for clause in re.split(r'[.!?]+', words) if (text := norm(clause))]
+def think_close_requested(words, title=''):
+    target = think_close_request_target(words)
+    if not target:
+        return False
+    title = norm(title)
+    return (THINK_CLOSE_NAMES.fullmatch(target) is not None
+            or bool(title and target in (title, f'the {title} chat', f'the thinking chat about {title}')))
+
+
+def think_close_confirmed(words, previous):
+    if not friday_think.is_close_question(previous) or QUESTION_MARK.search(words):
+        return False
+    confirmation = norm(words).removeprefix('please ').removesuffix(' please')
+    if confirmation in ('close it', 'do it'):
+        return True
+    if confirmation.endswith(' close it'):
+        words = confirmation.removesuffix(' close it')
+    return plain_yes(words, PROMPT_YES_WORDS) and 'send' not in confirmation.split()
+
+
+def leaves_think_relay(words, title=''):
+    clauses = [text for clause in re.split(r'[.!?]+', words)
+               if (text := norm(clause)) and not re.fullmatch(THINK_RELAY_ACK, text)]
     return (bool(clauses) and all(THINK_RELAY_STOP.fullmatch(clause) for clause in clauses)
-            or THINK_CLOSE_REQUEST.fullmatch(norm(words).removesuffix(' please')) is not None)
+            or think_close_requested(words, title) or norm(words).removesuffix(' please') == 'close it')
 
 
 def check_tool(name, args, source, last_user_text, used, previous_assistant='', pending=None, user_turn=0,
-               *, suggestions=(), readback_debt=False, drop_followup=False, draft_topics=None, think_grant=None):
+               *, suggestions=(), readback_debt=False, drop_followup=False, draft_topics=None, think_grant=None,
+               think_title=''):
     """Return a short refusal, without changing the originating turn's state."""
     guarded_action = name in ACTION_TOOLS and name != 'open_panel'
     if source == 'event' and guarded_action:
@@ -1107,7 +1149,7 @@ def check_tool(name, args, source, last_user_text, used, previous_assistant='', 
         if (plain_yes(last_user_text) and ((live and pending.name != name)
                 or previous_assistant.strip().startswith((SEND_READBACK_START, DROP_READBACK_START,
                                                           THINK_RESUME_READBACK_START))
-                or previous_assistant.strip().endswith(THINK_CLOSE_QUESTION))):
+                or friday_think.is_close_question(previous_assistant))):
             return 'That yes was for another action.'
         return READBACK_REQUIRED
     if name == 'think_resume':
@@ -1125,24 +1167,30 @@ def check_tool(name, args, source, last_user_text, used, previous_assistant='', 
         return READBACK_REQUIRED
     if name in ('think_say', 'think_close', 'think_read'):
         if name == 'think_say':
-            if not think_grant:
+            if not think_grant or think_grant.get('close_only'):
                 return NO_THINK_GRANT
             if live or 'think_resume' in used:
                 return 'Answer the pending read-back before relaying.'
             text = args.get('text')
             if not isinstance(text, str) or not norm(last_user_text) or norm(text) != norm(last_user_text):
                 return THINK_OWN_WORDS
-            if leaves_think_relay(last_user_text) or norm(last_user_text).removesuffix(' please') == 'read all of it':
+            if (leaves_think_relay(last_user_text, think_title) or think_close_confirmed(last_user_text, previous_assistant)
+                    or norm(last_user_text).removesuffix(' please') == 'read all of it'):
                 return 'The user asked Friday to act on the thinking chat.'
             if args.get('skill') is not None and args['skill'] not in friday_think.PLANNING_SKILLS:
                 return 'Choose an allowed planning skill.'
         if name == 'think_close':
-            asked = think_close_requested(last_user_text)
-            yes = not live and previous_assistant.strip().endswith(THINK_CLOSE_QUESTION) and plain_yes(last_user_text)
+            asked = think_close_requested(last_user_text, think_title)
+            yes = not live and think_close_confirmed(last_user_text, previous_assistant)
             if name in used or not (asked or yes):
-                return 'The user has not asked to close this thinking chat.'
-        if name == 'think_read' and args.get('which') not in ('short', 'all'):
-            return 'Choose short or all.'
+                return THINK_CLOSE_REFUSAL
+            if not think_grant or (think_grant.get('close_only') and not yes):
+                return THINK_CLOSE_NO_GRANT
+        if name == 'think_read':
+            if think_grant and think_grant.get('close_only'):
+                return NO_THINK_GRANT
+            if args.get('which') not in ('short', 'all'):
+                return 'Choose short or all.'
     attach = name == 'send_to_chat' and bool(args.get('attach_call'))
     if attach and excludes_call(last_user_text):
         return CALL_NOT_REQUESTED
@@ -1511,14 +1559,23 @@ def resolve_think_grant(chat_id, *, approval=None):
     return _friday_read(friday_think.FRIDAY_GRANT, args, 'The thinking chat could not be checked.')
 
 
-def check_think_target(grant, target):
-    """Bind only a verified ready pane. A changed binding can never be renewed."""
+def check_think_target(grant, target, *, closing=False):
+    """Check the stored identity. Relaying also needs a verified live thread."""
     if (not isinstance(target, dict) or target.get('id') != grant['id']
             or target.get('state') not in friday_think.OPEN):
         return False
-    pane, thread = target.get('pane'), target.get('thread')
+    if not {'pane', 'thread'} <= target.keys():
+        return False
+    pane, thread = target['pane'], target['thread']
+    if pane is None and thread is None:
+        return grant['pane'] is None and grant['thread'] is None and target['state'] == 'starting'
     if not isinstance(pane, str) or not friday_notes.PANE.fullmatch(pane) or not isinstance(thread, str):
         return False
+    if closing:
+        # The close endpoint checks the identity again and only kills a verified pane.
+        if grant['pane'] is not None:
+            return (pane, thread) == (grant['pane'], grant['thread'])
+        return bool(thread.strip()) or (thread == '' and target['state'] == 'starting')
     verified = target.get('role_ok') is True and bool(thread.strip())
     if grant['pane'] is not None:
         return verified and (pane, thread) == (grant['pane'], grant['thread'])
@@ -1549,27 +1606,41 @@ def think_resume_grant(proposal, target, current_grant):
     return grant
 
 
-async def think_close_args(grant, question, *, after_question):
-    if after_question and question is None:
+@dataclass
+class ThinkCloseQuestion:
+    target: tuple | None
+    own: bool = False
+    client_voice: bool = False
+    delivered: bool = False
+    changed: bool = False
+    answered: bool = False
+
+    async def record_delivery(self, session):
+        if self.target is None or getattr(session, 'close_task', None) is not None:
+            return
+        try:
+            target = await asyncio.to_thread(friday_think.deliver_close_question,
+                session.started, self.target, own_question=self.own)
+        except (friday_notes.NotesError, OSError):
+            return
+        self.delivered = target == self.target
+        self.changed = not self.delivered
+        grant = getattr(session, 'think_grant', None)
+        if (self.delivered and not self.own and not self.answered and getattr(session, 'close_task', None) is None
+                and (not grant or grant.get('close_only'))):
+            ident, pane, thread = self.target
+            # Only an answer to this delivered question can use the grant.
+            session.think_grant = dict(id=ident, pane=pane, thread=thread, role=THINK_ROLE, close_only=self)
+
+
+def think_close_args(grant, target, question):
+    ident = grant['id']
+    pane, thread = (target['pane'], target['thread']) if grant['pane'] is None else (grant['pane'], grant['thread'])
+    if grant.get('close_only') and question is not grant['close_only']:
+        raise friday_notes.NotesError(THINK_CLOSE_NO_GRANT, 409)
+    if question and question.target != (ident, pane, thread):
         raise friday_notes.NotesError(friday_think.GONE, 409)
-    if grant is not None:
-        target = await asyncio.to_thread(resolve_think_grant, grant['id'])
-        if not check_think_target(grant, target):
-            raise friday_notes.NotesError(friday_think.GONE, 409)
-        # A grant can still be waiting for the first ready turn. Use only its own chat.
-        identity = (grant['id'], grant['pane'], grant['thread']) if grant['pane'] is not None else (
-            grant['id'], target['pane'], target['thread'])
-    else:
-        target = await asyncio.to_thread(friday_think.latest)
-        identity = (target['id'], target['pane'], target['thread']) if target else None
-    if after_question and identity != question:
-        raise friday_notes.NotesError(friday_think.GONE, 409)
-    if identity is None:
-        raise friday_notes.NotesError(NO_THINK_GRANT, 409)
-    ident, pane, thread = identity
-    if not isinstance(pane, str) or not isinstance(thread, str):
-        raise friday_notes.NotesError(friday_think.GONE, 409)
-    return dict(id=ident, pane=pane, thread=thread)
+    return dict(id=ident, pane=pane or '', thread=thread or '')
 
 
 def load_prompt_readback(args, turn):
@@ -1949,8 +2020,9 @@ def runtime_types():
     from pipecat.audio.vad.vad_analyzer import VADAnalyzer, VADParams
     from pipecat.audio.turn.smart_turn.base_smart_turn import BaseSmartTurn
     from pipecat.audio.turn.smart_turn.local_smart_turn_v3 import LocalSmartTurnAnalyzerV3
-    from pipecat.frames.frames import (AggregatedTextFrame, BotStartedSpeakingFrame, BotStoppedSpeakingFrame, DataFrame,
-        FunctionCallCancelFrame, FunctionCallResultFrame, FunctionCallResultProperties, FunctionCallsStartedFrame,
+    from pipecat.frames.frames import (AggregatedTextFrame, BotStartedSpeakingFrame, BotStoppedSpeakingFrame,
+        CancelFrame, DataFrame, FunctionCallCancelFrame, FunctionCallResultFrame, FunctionCallResultProperties,
+        FunctionCallsStartedFrame,
         InterruptionFrame, LLMContextFrame,
         LLMFullResponseEndFrame, LLMFullResponseStartFrame, LLMTextFrame,
         LLMAssistantPushAggregationFrame, MetricsFrame,
@@ -2129,6 +2201,7 @@ def runtime_types():
             self._readback_marker_id = None
             self._readback_output = None
             self._reading_think_reply = False
+            self.voice_close_question = None
 
         def begin_voice_turn(self):
             self.voice_turn += 1
@@ -2136,6 +2209,7 @@ def runtime_types():
             self.voice_text = ''
             self.voice_replayed = False
             self.voice_count = 0
+            self.voice_close_question = None
             self.voice_open = True
             self.voice_client = self.session.voice_mode == 'client'
             self.voice_cancelled = self.voice_speaking = self.voice_playback_ended = False
@@ -2165,10 +2239,21 @@ def runtime_types():
             self.begin_voice_turn()
             await super()._handle_llm_response_start(frame)
 
+        async def _handle_llm_response_end(self, frame, direction):
+            self.bind_close_question_to_voice(frame)
+            await super()._handle_llm_response_end(frame, direction)
+
+        def bind_close_question_to_voice(self, frame):
+            question = getattr(frame, 'friday_close_question', None)
+            if question is not None:
+                question.client_voice = self.voice_client or self.session.voice_mode == 'client'
+                self.voice_close_question = question
+
         async def _handle_tts_speak(self, frame):
             standalone = not self._turn_context_id
             if not self.voice_open:
                 self.begin_voice_turn()
+            self.bind_close_question_to_voice(frame)
             if isinstance(frame, FridayReadbackSpeechFrame):
                 self._readback_speech = frame
                 self._readback_marker_id = frame.marker_id
@@ -2252,10 +2337,11 @@ def runtime_types():
                 # Release the device end only after the assistant sees the marker.
                 self.voice_open = False
                 return
-            if self.voice_open and self.voice_client and not self.voice_cancelled:
+            device_end = self.voice_open and self.voice_client and not self.voice_cancelled
+            self.voice_open = False
+            if device_end:
                 await self.session.rtvi.send_server_message({'t': 'say_end', 'd': {
                     'turn': self.voice_turn, 'count': self.voice_count}})
-            self.voice_open = False
 
         async def _handle_interruption(self, frame, direction):
             was_speaking = self.voice_speaking
@@ -2293,6 +2379,9 @@ def runtime_types():
                         and self.session.llm.tool_run and self.session.llm.tool_run.source == 'speech'
                         and data.get('complete') is True and not readback_overlapped(self.session)):
                     self.session.llm.mark_readback_heard(proposal)
+                if (self.voice_close_question is not None and not self.voice_open
+                        and data.get('complete') is True and not readback_overlapped(self.session)):
+                    await self.voice_close_question.record_delivery(self.session)
                 await self.session.output.broadcast_frame(BotStoppedSpeakingFrame)
 
         def device_voice_pending(self):
@@ -2444,7 +2533,8 @@ def runtime_types():
                     self.session.waiting_for_read = False
                 response = SimpleNamespace(turn=turn, text=False, tool_output=False,
                                            ttfb=None, completed=False, call_count=0, buffered_text=None,
-                                           held_text=[], plain_text=False, request_messages=(), context_frame=frame)
+                                           held_text=[], plain_text=False, request_messages=(), context_frame=frame,
+                                           think_close_question=None, close_called=False, resume_called=False)
                 token = self._active_response.set(response)
                 try:
                     await super().process_frame(frame, direction)
@@ -2455,7 +2545,8 @@ def runtime_types():
             await super().process_frame(frame, direction)
 
         async def finish_browser_tool(self, frame):
-            run = self.tool_run
+            run = (self.tool_batch_runs.get(frame.tool_call_id) if frame.function_name == 'think_close'
+                   else self.tool_run)
             if not run or (isinstance(frame, FunctionCallResultFrame)
                            and frame.properties and not frame.properties.is_final):
                 return None
@@ -2470,12 +2561,20 @@ def runtime_types():
             # A partial reminder batch succeeds for the items it saved and still needs a follow-up.
             if ack or (call.name == 'reminder_add' and action_ok(result) and result.get('set')):
                 run.succeeded_action = True
+                if call.name == 'think_close':
+                    await self.session.clear_think_grant(call.grant)
             elif run.source == 'speech':
                 run.failed_action = True
                 reason = result.get('error') if isinstance(result, dict) else None
                 run.failed_reason = reason if isinstance(reason, str) else None
-                if call.name == 'think_say' and friday_think.GONE in (reason, getattr(frame, 'error', None)):
+                if call.name in ('think_say', 'think_close') and friday_think.GONE in (reason, getattr(frame, 'error', None)):
                     await self.session.clear_think_grant(call.grant)
+            if call.name == 'think_close' and not ack:
+                if (isinstance(frame, FunctionCallResultFrame) and call.response.turn == self.session.turn):
+                    text = (friday_think.GONE if friday_think.GONE in (run.failed_reason, frame.error)
+                            else THINK_CLOSE_FAILED)
+                    frame.properties = FridaySpokenToolResult(run_llm=False, text=text)
+                return None
             if not ack:
                 return None
             think_changed = False
@@ -2496,7 +2595,8 @@ def runtime_types():
                 self.readback_budget.reset(run.proposal)
                 self.session.pending_proposal = None
                 self.session.readback_debt = False
-            if (call.response.turn == getattr(self.session, 'turn', None) and call.response.call_count == 1
+            if (call.response.turn == getattr(self.session, 'turn', None)
+                    and (call.name == 'think_close' or call.response.call_count == 1)
                     and frame.properties is None and frame.run_llm is None):
                 frame.properties = FridaySpokenToolResult(run_llm=False, text=ack)
             return think_changed
@@ -2505,7 +2605,8 @@ def runtime_types():
             # Until the reply shows a Latin letter or a digit, hold every chunk: the decision is per reply,
             # never per chunk boundary ("“", "東京", "”" is the same reply as "“東京”").
             if not response.plain_text:
-                if not has_plain(frame.text):
+                prefix = ''.join(chunk.text for chunk in response.held_text) + frame.text
+                if THINK_CLOSE_QUESTION.startswith(prefix.strip()) or not has_plain(prefix):
                     response.held_text.append(frame)
                     return
                 response.plain_text = True
@@ -2560,6 +2661,8 @@ def runtime_types():
             if response and direction == FrameDirection.DOWNSTREAM:
                 if isinstance(frame, LLMFullResponseStartFrame):
                     frame.friday_response = response
+                elif isinstance(frame, LLMFullResponseEndFrame):
+                    frame.friday_close_question = response.think_close_question
                 elif isinstance(frame, LLMTextFrame):
                     if not getattr(response, 'thinking_read_queued', False):
                         await self.push_response_text(response, frame)
@@ -2647,10 +2750,18 @@ def runtime_types():
                         self.call_log.record_messages((reply,), generation=self.call_log_generation)
                         snapshot = response.request_messages if response is not None else speech_snapshot
                         self._last_reply = (reply, snapshot)
-                        notice = getattr(self.session, 'think_close_notice', None)
-                        if notice and response is None and reply.get('content') == notice[0]:
-                            self._think_close_reply = (reply, notice[1])
-                            self.session.think_close_notice = None
+                        s = self.session
+                        notice = getattr(s, 'think_close_notice', None)
+                        spoken = reply.get('content')
+                        if isinstance(spoken, str) and friday_think.is_close_question(spoken):
+                            question = response.think_close_question if response is not None else None
+                            if response is None and notice and spoken == notice[0]:
+                                question = notice[1]
+                            s.think_close_notice = None
+                            question = question or ThinkCloseQuestion(None)
+                            self._think_close_reply = (reply, question)
+                            if not question.client_voice and not isinstance(cause, (InterruptionFrame, CancelFrame)):
+                                await question.record_delivery(s)
 
             @assistant.event_handler('on_after_process_frame')
             async def after_process(processor, frame):
@@ -2714,6 +2825,8 @@ def runtime_types():
             response = self._active_response.get()
             if response:
                 response.call_count = len(function_calls)
+                response.close_called = any(call.function_name == 'think_close' for call in function_calls)
+                response.resume_called = any(call.function_name == 'think_resume' for call in function_calls)
             await super().run_function_calls(function_calls)
 
         async def get_chat_completions(self, context):
@@ -2810,14 +2923,23 @@ def runtime_types():
                 drop_followup = proposal is not None and proposal.name == 'drop_notes'
                 declined = replay = False
                 close_question = None
+                grant = getattr(self.session, 'think_grant', None)
                 if self.run_source == 'speech':
                     self.user_turn += 1
-                    close_reply, self._think_close_reply = self._think_close_reply, None
+                    close_reply = self._think_close_reply
                     if close_reply and i >= 0 and messages[i] is close_reply[0]:
                         close_question = close_reply[1]
+                    if i >= 0 and friday_think.is_close_question(previous):
+                        # Keep the consumed marker so a second answer cannot use the unrecorded-model fallback.
+                        self._think_close_reply = (messages[i], ThinkCloseQuestion(None))
                     self.last_user_text = ' '.join(m['content'].strip() for m in messages[i + 1:]
                         if is_real_user(m) and isinstance(m.get('content'), str)
                         and m['content'].strip() and not m['content'].startswith(EVENT_PREFIX))
+                    if close_question:
+                        close_question.answered = True
+                    if (grant and (close_only := grant.get('close_only'))
+                            and (close_question is not close_only or not think_close_confirmed(self.last_user_text, previous))):
+                        self.session.think_grant = None
                     live = proposal is not None and proposal.live(self.user_turn)
                     if not live or (not proposal.follows(previous) and (proposal.heard or previous)):
                         self.session.pending_proposal = proposal = None
@@ -2835,14 +2957,16 @@ def runtime_types():
                     drop_followup=drop_followup,
                     previous_assistant=previous,
                     think_close_question=close_question,
-                    think_grant=getattr(self.session, 'think_grant', None),
+                    think_grant=grant,
+                    think_title=getattr(self.session, 'think_title', ''),
                     suggestions=suggested_replies(messages) if self.run_source == 'speech' else (),
                     user_turn=self.user_turn, proposal=proposal, declined=declined,
                     replay=replay, readback_debt=getattr(self.session, 'readback_debt', False),
                     # Async tool calls keep the transcript as of the spoken request.
                     call_turns=tuple(self.call_log.turns),
                     pending={}, filler_spoken=False, failed_action=False, failed_reason=None,
-                    succeeded_action=False, readback_spoken=False)
+                    succeeded_action=False, readback_spoken=False, relay_ended=False,
+                    think_close_attempted=False)
             else:
                 self.run_source = 'tool'
                 if self.tool_run and self.tool_run.source == 'speech':
@@ -2854,6 +2978,7 @@ def runtime_types():
             # Async tool tasks inherit this context. A later turn cannot lend
             # its consent or fresh action budget to an earlier call.
             run = self._active_run.get()
+            name = params.function_name
             proposal = None
             if run and (run.declined or run.proposal is getattr(self.session, 'pending_proposal', None)):
                 proposal = run.proposal
@@ -2862,14 +2987,26 @@ def runtime_types():
                                                   run.previous_assistant, proposal, run.user_turn)
             # A later turn clearing the debt does not authorize an older tool call.
             readback_debt = getattr(self.session, 'readback_debt', False) or (run is not None and run.readback_debt)
+            think_title = run.think_title if run else ''
+            after_question = False
+            if name == 'think_close' and run and run.source == 'speech':
+                run.think_close_attempted = True
+                after_question = think_close_confirmed(run.last_user_text, run.previous_assistant)
+            tool_grant = getattr(self.session, 'think_grant', None)
+            if run and name == 'think_close':
+                tool_grant = run.think_grant
+            elif (run and name == 'think_read' and tool_grant is None
+                    and run.think_grant and run.think_grant.get('close_only')):
+                # The answer may have dropped the grant. It still cannot authorize a read on this turn.
+                tool_grant = run.think_grant
             reason = check_tool(params.function_name, params.arguments,
                 run.source if run else None, run.last_user_text if run else '',
                 run.used if run else set(), run.previous_assistant if run else '',
                 proposal, run.user_turn if run else 0, suggestions=run.suggestions if run else (),
                 readback_debt=readback_debt, drop_followup=getattr(run, 'drop_followup', False),
-                think_grant=getattr(self.session, 'think_grant', None))
+                think_grant=tool_grant,
+                think_title=think_title)
             response = self._active_response.get()
-            name = params.function_name
             if name == 'think_say' and run and run.readback_spoken:
                 reason = 'Answer the pending read-back before relaying.'
             if run and getattr(run, 'queued_think_read', False):
@@ -2925,8 +3062,14 @@ def runtime_types():
                             proposal = draft_readback
                         elif name == 'think_resume':
                             try:
-                                proposal = think_resume_proposal(
-                                    friday_think.latest(), self.session.think_grant, run.user_turn)
+                                chat = await asyncio.to_thread(friday_think.latest)
+                                if (run is not self.tool_run or run.readback_spoken
+                                        or (response and response.turn != self.session.turn)
+                                        or getattr(self.session, 'close_task', None) is not None):
+                                    await params.result_callback({'error': friday_think.GONE},
+                                                                 properties=FunctionCallResultProperties(run_llm=False))
+                                    return
+                                proposal = think_resume_proposal(chat, self.session.think_grant, run.user_turn)
                             except (friday_notes.NotesError, OSError) as exc:
                                 failure = str(exc) if isinstance(exc, friday_notes.NotesError) else friday_think.STORE_ERROR
                                 await params.result_callback({'error': failure},
@@ -2950,6 +3093,15 @@ def runtime_types():
                                   else FunctionCallResultProperties(run_llm=False))
                     await params.result_callback({'error': reason}, properties=properties)
                     return
+                if name == 'think_close' and run and run.source == 'speech':
+                    question = run.think_close_question
+                    if (reason == THINK_CLOSE_NO_GRANT and after_question
+                            and (not question or not question.delivered or question.changed)):
+                        reason = friday_think.GONE
+                    properties = (FridaySpokenToolResult(run_llm=False, text=reason)
+                                  if run is self.tool_run else FunctionCallResultProperties(run_llm=False))
+                    await params.result_callback({'error': reason}, properties=properties)
+                    return
                 await params.result_callback({'error': reason})
                 return
             if run:
@@ -2965,18 +3117,35 @@ def runtime_types():
                         target = await asyncio.to_thread(resolve_think_grant, proposal.target[0])
                     elif name == 'think_close':
                         grant = run.think_grant
-                        after_question = run.previous_assistant.endswith(THINK_CLOSE_QUESTION)
-                        if not after_question and run is self.tool_run:
-                            await self.session.clear_think_grant(grant)
-                        close_args = await think_close_args(grant, run.think_close_question, after_question=after_question)
-                        if self.session.think_grant is not None and self.session.think_grant is not grant:
+                        current = self.session.think_grant
+                        if current is not grant and (current is not None or not run.relay_ended):
                             raise friday_notes.NotesError(friday_think.GONE, 409)
-                        if after_question and run is self.tool_run:
-                            await self.session.clear_think_grant(grant)
+                        question = run.think_close_question if after_question else None
+                        if after_question:
+                            # Only a bare model question can use a grant without a recorded binding.
+                            if question is None and run.previous_assistant != THINK_CLOSE_QUESTION:
+                                raise friday_notes.NotesError(friday_think.GONE, 409)
+                            if question and (not question.delivered or question.changed):
+                                if (question.changed
+                                        and question.target == (grant['id'], grant['pane'], grant['thread'])):
+                                    await self.session.clear_think_grant(grant)
+                                raise friday_notes.NotesError(friday_think.GONE, 409)
+                        try:
+                            target = await asyncio.to_thread(resolve_think_grant, grant['id'])
+                        except friday_notes.NotesError as exc:
+                            if exc.status not in (404, 409):
+                                raise
+                            target = None
+                        if not check_think_target(grant, target, closing=True):
+                            await self.session.clear_think_grant(grant, gone=True)
+                            raise friday_notes.NotesError(friday_think.GONE, 409)
+                        if self.session.think_grant is not current:
+                            raise friday_notes.NotesError(friday_think.GONE, 409)
+                        close_args = think_close_args(grant, target, question)
                     elif getattr(self.session, 'think_grant', None):
                         grant, target = await self.session.refresh_think_grant()
                     else:
-                        target = friday_think.latest()
+                        target = await asyncio.to_thread(friday_think.latest)
                         if not target:
                             raise friday_notes.NotesError(NO_THINK_GRANT, 409)
                     if (getattr(self.session, 'close_task', None) is not None
@@ -3005,8 +3174,11 @@ def runtime_types():
                         args = dict(text=run.last_user_text, **({'skill': args['skill']} if args.get('skill') else {}))
                         params.arguments = dict(args, id=target['id'], pane=target['pane'], thread=target['thread'])
                     elif name == 'think_read':
-                        result = friday_think.read_reply(target['id'], args['which'])
+                        result = await asyncio.to_thread(friday_think.read_reply, target['id'], args['which'])
                         if run and run.source == 'speech':
+                            if (run is not self.tool_run or (response and response.turn != self.session.turn)
+                                    or getattr(self.session, 'close_task', None) is not None):
+                                raise friday_notes.NotesError(friday_think.GONE, 409)
                             words = result.pop('text')
                             speech = {'text': words, 'priority': 'answer', 'thinking_reply': True}
                             if not self.session.events.put('say', speech):
@@ -3022,7 +3194,9 @@ def runtime_types():
                         run.failed_reason = None
                     failure = str(exc) if isinstance(exc, friday_notes.NotesError) else friday_think.STORE_ERROR
                     status = exc.status if isinstance(exc, friday_notes.NotesError) else 503
-                    properties = (FridaySpokenToolResult(run_llm=False, text=failure)
+                    spoken = (THINK_CLOSE_FAILED if name == 'think_close'
+                              and failure not in (friday_think.GONE, THINK_CLOSE_NO_GRANT) else failure)
+                    properties = (FridaySpokenToolResult(run_llm=False, text=spoken)
                                   if run and run.source == 'speech' and run is self.tool_run else None)
                     await params.result_callback({'error': failure, 'status': status}, properties=properties)
                     return
@@ -3090,7 +3264,12 @@ def runtime_types():
                 print('Friday reordered reply before newer messages', file=sys.stderr, flush=True)
             messages = self.session.prepare_messages(run_messages)
             run = self.prepare_run(run_messages)
-            if self.run_source == 'speech' and run.think_grant is not None and leaves_think_relay(run.last_user_text):
+            if (self.run_source == 'speech' and run.think_grant is not None
+                    and not run.think_grant.get('close_only')
+                    and self.session.think_grant is run.think_grant
+                    and leaves_think_relay(run.last_user_text, run.think_title)
+                    and not think_close_confirmed(run.last_user_text, run.previous_assistant)):
+                run.relay_ended = True
                 await self.session.clear_think_grant(run.think_grant)
             context.set_messages(messages)
             response = self._active_response.get()
@@ -3119,7 +3298,13 @@ def runtime_types():
             if response and response.turn is not None:
                 self.session.llm_calls += 1
             declined_approval = bool(run and run.declined and run.proposal.name == 'answer_approval')
-            if response and run and (run.failed_action or declined_approval) and not run.succeeded_action:
+            close_request = bool(run and run.source == 'speech' and (
+                think_close_requested(run.last_user_text, run.think_title)
+                or think_close_confirmed(run.last_user_text, run.previous_assistant)))
+            close_turn = close_request or bool(run and run.source == 'speech'
+                                               and friday_think.is_close_question(run.previous_assistant))
+            if response and (close_turn or run and (run.think_close_attempted
+                    or (run.failed_action or declined_approval) and not run.succeeded_action)):
                 # Check the full reply before speaking: a later chunk can negate an earlier one.
                 response.buffered_text = []
             token = self._active_run.set(run)
@@ -3157,9 +3342,28 @@ def runtime_types():
                 if response:
                     response.completed = True
                     self.record_llm_ttft(response)
+                    if close_turn:
+                        # The close tool owns this reply even if its result arrives after the stream ends.
+                        if (not run.think_close_attempted and not response.close_called
+                                and (close_request or not (response.resume_called or run.readback_spoken))):
+                            await self.push_frame(TTSSpeakFrame(THINK_CLOSE_NOT_DONE))
+                        return
                     if response.held_text:
                         held, response.held_text = response.held_text, []
-                        if stray_text(''.join(frame.text for frame in held)):
+                        text = ''.join(frame.text for frame in held)
+                        if text.strip() == THINK_CLOSE_QUESTION:
+                            grant = run.think_grant if run else None
+                            target = grant
+                            if grant is None:
+                                try:
+                                    target = await asyncio.to_thread(friday_think.latest)
+                                except (friday_notes.NotesError, OSError):
+                                    target = None
+                            identity = None
+                            if target and isinstance(target['pane'], str) and isinstance(target['thread'], str):
+                                identity = (target['id'], target['pane'], target['thread'])
+                            response.think_close_question = ThinkCloseQuestion(identity, own=True)
+                        if stray_text(text):
                             chars = sum(len(frame.text) for frame in held)
                             print(f'Friday dropped stray text: {chars} chars', file=sys.stderr, flush=True)
                         else:
@@ -3167,6 +3371,8 @@ def runtime_types():
                     if response.text and response.buffered_text is not None:
                         spoken = ''.join(frame.text for frame in response.buffered_text)
                         declined_approval = run.declined and run.proposal.name == 'answer_approval'
+                        if run.think_close_attempted and THINK_CLOSE_CLAIM.search(spoken):
+                            return  # The refusal already speaks for this unauthorized close attempt.
                         if declined_approval and not run.succeeded_action and declined_claim(spoken):
                             print('Friday corrected a decision claim after no', file=sys.stderr, flush=True)
                             await self.push_frame(TTSSpeakFrame(APPROVAL_DECLINED_REPLY))
@@ -3494,13 +3700,15 @@ class Session:
 
     def thinking_state(self):
         grant = getattr(self, 'think_grant', None)
-        return {'id': grant['id'], 'title': self.think_title} if grant else None
+        return {'id': grant['id'], 'title': self.think_title} if grant and not grant.get('close_only') else None
 
     async def send_thinking_state(self):
         await self.rtvi.send_server_message({'t': 'thinking', 'd': self.thinking_state()})
 
-    async def clear_think_grant(self, grant):
+    async def clear_think_grant(self, grant, *, gone=False):
         if grant is not None and self.think_grant is grant:
+            if gone and (question := grant.get('close_only')):
+                question.changed = True
             self.think_grant = None
             await self.send_thinking_state()
 
@@ -3518,9 +3726,9 @@ class Session:
                 raise
             target = None
         if grant is self.think_grant:
-            if check_think_target(grant, target):
+            if check_think_target(grant, target, closing=bool(grant.get('close_only'))):
                 return grant, target
-            await self.clear_think_grant(grant)
+            await self.clear_think_grant(grant, gone=True)
         raise friday_notes.NotesError(friday_think.GONE, 409)
 
     async def watch_think_grant(self):
@@ -3664,7 +3872,7 @@ class Session:
                     data = dict(data, _think_close_target=None)
                     text = data.get('text')
                     if (data.get('priority') == 'plan' and isinstance(text, str)
-                            and text.endswith(THINK_CLOSE_QUESTION)):
+                            and friday_think.is_close_question(text)):
                         try:
                             data['_think_close_target'] = await asyncio.to_thread(
                                 friday_think.close_question_target, text, self.started)
@@ -3678,10 +3886,10 @@ class Session:
         if not isinstance(approval, str) or not friday_think.APPROVAL_ID.fullmatch(approval):
             return data
         try:
-            if self.think_grant:
+            if self.think_grant and not self.think_grant.get('close_only'):
                 _, target = await self.refresh_think_grant(approval=approval)
             else:
-                chat = friday_think.latest()
+                chat = await asyncio.to_thread(friday_think.latest)
                 if chat is None:
                     return data
                 target = await asyncio.to_thread(resolve_think_grant, chat['id'], approval=approval)
@@ -3719,9 +3927,14 @@ class Session:
             generation = self.event_generation
             if item['type'] == 'say':
                 target = data.get('_think_close_target')
-                self.think_close_notice = (data['text'], target) if target is not None else None
                 frame = self.rt.FridayThinkingReadFrame if data.get('thinking_reply') else self.rt.TTSSpeakFrame
-                await self.queue_event_frame(frame(data['text']))
+                speech = frame(data['text'])
+                self.think_close_notice = None
+                if target is not None:
+                    question = ThinkCloseQuestion(target)
+                    self.think_close_notice = (data['text'], question)
+                    speech.friday_close_question = question
+                await self.queue_event_frame(speech)
             elif await self.models.llm_health():
                 if generation != self.event_generation:
                     self.release_event()
@@ -3835,6 +4048,10 @@ def create_app():
     async def health():
         return {'ok': models is not None, 'llm': await models.llm_health() if models else False,
                 'stt': models is not None, 'tts': models is not None}
+
+    @app.get('/call-started')
+    async def call_started():
+        return {'started': active.started if active is not None else None}
 
     @app.post('/offer')
     async def offer(request: Request):

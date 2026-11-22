@@ -1,7 +1,7 @@
 """Thinking store, launch, and routes with a fake tmux and controlled clock."""
 import unittest_isolated  # noqa: F401
-import asyncio
 from contextlib import nullcontext
+from dataclasses import replace
 from io import BytesIO
 import json
 import os
@@ -12,7 +12,6 @@ from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import Mock, patch
 
-import friday_agent
 import friday_drafts as drafts
 import friday_notes as notes
 import friday_think as think
@@ -46,6 +45,7 @@ class ThinkingTests(unittest.TestCase):
         self.file = self.folder / 'think.json'
         self.jobs, self.panes, self.kills = [], {}, []
         self.now, self.elapsed = NOW, 0
+        self.call_started = self.enterContext(patch.object(think.friday_proxy, 'call_started', return_value=NOW))
         self.stamp = STAMP[:]
         self.send = Mock()
         self.read = Mock(return_value=REPLY)
@@ -176,8 +176,8 @@ class ThinkingTests(unittest.TestCase):
         self.assertEqual(self.say(), dict(id=started['id'], n=2, state='thinking'))
         self.assert_refused(409, think.BUSY, self.say)
         self.assert_refused(409, 'A thinking chat about Office is open. Say pick it up, or close it first.', self.start)
-        self.assertEqual(think.mark_asked('T1', self.now), {'ask_close': True})
-        self.assertEqual(think.mark_asked('T1', self.now), {'ask_close': False})
+        self.assertEqual(think.mark_asked('T1', NOW, self.now), {'ask_close': True})
+        self.assertEqual(think.mark_asked('T1', NOW, self.now), {'ask_close': False})
         self.jobs.pop(0)()
         self.assertEqual(self.send.call_args.args[1], '  Keep this wording.\nAll of it.  ')
         self.assertEqual(think.read_reply('T1', 'all', self.now), {'id': 'T1', 'n': 2, 'text': REPLY})
@@ -220,12 +220,66 @@ class ThinkingTests(unittest.TestCase):
 
     def test_close_during_launch_uses_creation_stamp_and_stops_the_job(self):
         self.start()
+        self.assertEqual(self.request('POST', '/close', dict(id='T1', pane='', thread='')),
+                         (409, {'error': think.GONE}))
         think.close('T1', PANE, '', runtime=self.runtime)
         self.jobs.pop(0)()
         self.launch.assert_not_called()
         self.send.assert_not_called()
         self.assertEqual(self.kills, [PANE])
         self.assertEqual(self.saved()['state'], 'closed')
+
+    def test_close_saves_a_starting_record_with_no_pane_before_its_job_runs(self):
+        with patch.object(drafts, '_make_pane'):
+            self.start()
+        self.assertIsNone(self.saved()['chat'])
+        self.assertEqual(self.request('POST', '/close', {'id': 'T1'}), (400, {
+            'error': 'Use a pane and conversation id.'}))
+        self.assertEqual(self.request('POST', '/close', dict(id='T1', pane='', thread='')),
+                         (200, {'state': 'closed'}))
+        self.assertEqual(self.saved()['state'], 'closed')
+        self.jobs.pop(0)()
+        self.assertIsNone(self.saved()['chat'])
+        self.assertEqual(self.saved()['state'], 'closed')
+        self.launch.assert_not_called()
+        self.send.assert_not_called()
+        self.assertEqual(self.kills, [])
+
+    def check_close_requires_a_live_thread(self, *, swept):
+        for case in ('bound', 'shell', 'different thread', 'missing registry', 'unreadable'):
+            with self.subTest(case=case):
+                self.panes.clear()
+                self.kills.clear()
+                ident = self.ready()
+                entry = self.panes[PANE]
+                entries = self.runtime.entries
+                if case == 'shell':
+                    entry.update(agent='shell', registry=None, thread=None)
+                elif case == 'different thread':
+                    entry['thread'] = REUSED
+                elif case == 'missing registry':
+                    entry['registry'] = None
+                elif case == 'unreadable':
+                    entries = Mock(side_effect=PermissionError('Cannot read sessions'))
+                runtime = replace(self.runtime, entries=entries)
+                if swept:
+                    self.advance(drafts.CLOSE_AGE + 1)
+                    think.sweep(runtime=runtime)
+                else:
+                    with patch.object(server, 'friday_draft_runtime', return_value=runtime):
+                        self.assertEqual(self.request('POST', '/close', dict(id=ident, pane=PANE, thread=THREAD)),
+                                         (200, {'state': 'closed'}))
+                chat = self.saved(ident)
+                self.assertEqual(chat['state'], 'closed')
+                self.assertEqual(chat['turns'][0]['reply'], REPLY)
+                self.assertEqual(self.kills, [PANE] if case == 'bound' else [])
+                self.assertEqual(chat['error'], None if case == 'bound' else think.UNVERIFIED_CLOSE)
+
+    def test_manual_close_archives_even_if_it_cannot_kill_the_pane(self):
+        self.check_close_requires_a_live_thread(swept=False)
+
+    def test_sweep_archives_even_if_it_cannot_kill_the_pane(self):
+        self.check_close_requires_a_live_thread(swept=True)
 
     def test_late_reply_after_pane_reuse_does_not_bind(self):
         self.ready()
@@ -361,24 +415,79 @@ class ThinkingTests(unittest.TestCase):
     def test_close_question_keeps_identity_across_same_title_replacement(self):
         text = f'Your thinking chat about Office is still open. {think.THINK_CLOSE_QUESTION}'
         self.ready()
-        self.assertEqual(think.mark_asked('T1', self.now), {'ask_close': True})
+        self.assertEqual(think.mark_asked('T1', NOW, self.now), {'ask_close': True})
         self.assertNotIn('close_question', think.listing(self.now)['chats'][0])
         question = think.close_question_target(text, NOW, self.now)
         self.assertEqual(question, ('T1', PANE, THREAD))
-        close_args = asyncio.run(friday_agent.think_close_args(None, question, after_question=True))
+        close_args = dict(zip(('id', 'pane', 'thread'), question))
         self.assertEqual(self.request('POST', '/close', close_args), (200, {'state': 'closed'}))
         self.assertEqual(self.saved('T1')['state'], 'closed')
         self.advance(1)
         self.assertEqual(self.ready(), 'T2')
         self.assertEqual(think.close_question_target(text, NOW, self.now), ('T1', PANE, THREAD))
-        self.assert_refused(409, think.GONE, asyncio.run,
-                            friday_agent.think_close_args(None, question, after_question=True))
         self.assertEqual(self.request('POST', '/close', dict(id='T1', pane=PANE, thread=THREAD)),
                          (409, {'error': think.GONE}))
         self.assertEqual(self.saved('T2')['state'], 'ready')
-        self.assertEqual(think.mark_asked('T2', self.now), {'ask_close': True})
+        self.assertEqual(think.mark_asked('T2', NOW, self.now), {'ask_close': True})
         self.assertIsNone(think.close_question_target(text, NOW, self.now))
+        self.assertEqual(think.mark_asked('T2', NOW + 1, self.now), {'ask_close': True})
         self.assertEqual(think.close_question_target(text, NOW + 1, self.now), ('T2', PANE, THREAD))
+
+    def test_model_close_question_delivery_cannot_attach_to_replacement(self):
+        self.ready()
+        target = ('T1', PANE, THREAD)
+        self.assertEqual(think.deliver_close_question(NOW, target, own_question=True, now=self.now), target)
+        self.assertTrue(self.saved()['asked_close'])
+        self.request('POST', '/close', dict(id='T1', pane=PANE, thread=THREAD))
+        self.advance(1)
+        self.assertEqual(self.ready(), 'T2')
+        for binding in (target, None, ('T2', PANE, 'other-thread')):
+            with self.subTest(binding=binding):
+                self.assertIsNone(think.deliver_close_question(NOW, binding, own_question=True, now=self.now))
+                self.assertFalse(self.saved('T2')['asked_close'])
+
+    def test_failed_thinking_sweep_leaves_periodic_thread_running(self):
+        stop = Mock()
+        stop.is_set.return_value = False
+        stop.wait.side_effect = lambda interval: self.advance(interval) if stop.wait.call_count == 1 else True
+        with patch.object(think, 'sweep', side_effect=[RuntimeError('bad sweep'), None]) as sweep, \
+                patch.object(drafts, 'schedule_sweep') as draft_sweep, self.assertLogs(level='ERROR') as log:
+            worker = threading.Thread(target=server._run_friday_sweeps, args=(stop,))
+            worker.start()
+            worker.join(5)
+            self.assertFalse(worker.is_alive())
+        self.assertEqual(sweep.call_count, 2)
+        self.assertEqual(draft_sweep.call_count, 2)
+        self.assertIn('RuntimeError: bad sweep', log.output[0])
+
+    def test_asked_posts_are_deduplicated_per_call_until_speech_is_delivered(self):
+        self.ready()
+        text = f'Your thinking chat about Office is still open. {think.THINK_CLOSE_QUESTION}'
+        target = ('T1', PANE, THREAD)
+
+        def ask():
+            status, result = self.request('POST', '/asked', {'id': 'T1'})
+            self.assertEqual(status, 200)
+            return result['ask_close']
+
+        self.assertTrue(ask())
+        self.assertFalse(ask())
+        self.assertFalse(self.saved()['asked_close'])
+
+        self.advance(1)
+        self.call_started.return_value = None
+        self.assertFalse(ask())
+        self.call_started.return_value = self.now
+        self.assertTrue(ask())
+        self.assertIsNone(think.deliver_close_question(NOW, target, now=self.now))
+        self.assertFalse(self.saved()['asked_close'])
+        self.assertEqual(think.close_question_target(text, self.now, self.now), target)
+        self.assertEqual(think.deliver_close_question(self.now, target, now=self.now), target)
+        self.assertTrue(self.saved()['asked_close'])
+
+        self.advance(1)
+        self.call_started.return_value = self.now
+        self.assertFalse(ask())
 
     def test_post_and_get_guards_and_sweep_throttle(self):
         for headers, code in ((dict(cookie=False), 401), (dict(origin='https://other.test'), 403),
