@@ -229,6 +229,59 @@ class ThinkingTests(unittest.TestCase):
         self.assertEqual(self.kills, [PANE])
         self.assertEqual(self.saved()['state'], 'closed')
 
+    def test_close_during_launch_accepts_thread_saved_after_request(self):
+        self.start()
+        identity = self.saved()['chat']
+        self.assertEqual(identity['thread'], '')
+        request = dict(id='T1', pane=PANE, thread='')
+        launch = drafts._launch
+
+        def close_after_thread_save(*args, save_thread, **kwargs):
+            def saved(thread):
+                self.assertTrue(save_thread(thread))
+                self.assertEqual(self.saved()['chat']['thread'], THREAD)
+                for invalid in ('role', 'stamp'):
+                    with self.subTest(invalid=invalid):
+                        if invalid == 'role':
+                            self.panes[PANE]['friday_think'] = False
+                        else:
+                            self.stamp[0] = 'reused stamp'
+                        self.assertEqual(self.request('POST', '/close', request), (409, {'error': think.GONE}))
+                        self.assertEqual(self.saved()['state'], 'starting')
+                        self.assertEqual(self.kills, [])
+                        self.panes[PANE]['friday_think'] = True
+                        self.stamp[:] = STAMP
+                self.assertEqual(self.request('POST', '/close', request), (200, {'state': 'closed'}))
+                self.assertEqual(self.saved()['state'], 'closed')
+                return True
+
+            return launch(*args, save_thread=saved, **kwargs)
+
+        with patch.object(drafts, '_launch', side_effect=close_after_thread_save):
+            self.jobs.pop(0)()
+        self.assertEqual(self.saved()['state'], 'closed')
+        self.assertEqual(self.kills, [PANE])
+        self.send.assert_not_called()
+
+    def test_latest_can_find_the_last_chat_for_speech_after_close(self):
+        first = self.ready()
+        think.close(first, PANE, THREAD, runtime=self.runtime)
+        self.assertIsNone(think.latest(self.now))
+        self.assertEqual(think.latest(self.now, include_last=True)['state'], 'closed')
+        self.advance(1)
+        second = self.start('New topic', 'Plan the next step.')['id']
+        self.assertEqual(think.latest(self.now, include_last=True)['id'], second)
+        self.assertEqual(think.latest(self.now, chat_id=first, include_last=True)['id'], first)
+
+    def test_close_question_requires_the_exact_last_sentence(self):
+        question = think.THINK_CLOSE_QUESTION
+        for reply in (question, f'Sure. {question}', f'All set!\n{question}'):
+            with self.subTest(reply=reply):
+                self.assertTrue(think.is_close_question(reply))
+        for reply in (f'Sure, {question}', f'{question} Let me know.', f'Sure. "{question}"'):
+            with self.subTest(reply=reply):
+                self.assertFalse(think.is_close_question(reply))
+
     def test_close_saves_a_starting_record_with_no_pane_before_its_job_runs(self):
         with patch.object(drafts, '_make_pane'):
             self.start()

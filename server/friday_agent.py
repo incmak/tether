@@ -131,6 +131,7 @@ SYSTEM_PROMPT = (
     'When relay is off and the user says "pick it up", "keep thinking", or "go back to the thinking chat", call think_resume. '
     'The thinking chat must be active in this call before you call think_close, '
     'except when the user answers yes to the close question at the start of the call. '
+    'When you ask "Should I close the thinking chat?", make it a separate sentence at the end of your reply. '
     'Call think_close on a direct request that names the chat or its topic, '
     'or on a yes, close it, go ahead, or do it after you say "Should I close the thinking chat?". '
     'Questions about what would happen if it closed do not ask you to close it. '
@@ -194,15 +195,34 @@ THINK_ALREADY_ACTIVE = 'The thinking chat is already active in this call.'
 THINK_OWN_WORDS = 'Friday must pass your own words.'
 THINK_ROLE = friday_think.agents.FRIDAY_THINK_ROLE
 THINK_CLOSE_QUESTION = friday_think.THINK_CLOSE_QUESTION
+THINK_CLOSE_FILLER = r'(?:friday|please|ok|okay|well|uh|um|so|like|yeah|you know|kind of|kinda)'
 THINK_CLOSE_REQUEST = re.compile(
-    r'(?:(?:friday|please) )*(?:(?P<polite>can you|could you|would you|will you) (?:please )?'
-    r'|(?:i want you to|i d like you to|let s) )?(?:close|archive|end|stop) (?P<target>.+)')
-THINK_CLOSE_NAMES = re.compile(r'(?:(?:the|this|our|my) )?(?:thinking (?:chat|session)|chat with claude)')
+    rf'(?:{THINK_CLOSE_FILLER} )*(?:(?P<polite>can you|could you|would you|will you) '
+    rf'|(?:i want you to|i d like you to|let s) )?(?:{THINK_CLOSE_FILLER} )*'
+    r'(?:close|archive|end|stop) (?P<target>.+?)')
+THINK_CLOSE_NAMES = re.compile(r'(?:(?:the|this|our|my) )?(?:thinking (?:chat|session)|chat with claude|claude chat)')
+THINK_CLOSE_SUFFIX = re.compile(rf'(?: (?:{THINK_CLOSE_FILLER}|for me))+$')
 THINK_CLOSE_REFUSAL = 'Say close the thinking chat to close it.'
 THINK_CLOSE_NO_GRANT = 'Pick up the thinking chat before you close it.'
 THINK_CLOSE_FAILED = 'I could not close the thinking chat.'
 THINK_CLOSE_NOT_DONE = 'I did not close the thinking chat.'
-THINK_CLOSE_CLAIM = re.compile(r'\b(?:closed|archived)\b', re.I)
+THINK_STATUS_OPEN = 'The thinking chat about {title} is still open.'
+THINK_STATUS_STARTING = 'The thinking chat about {title} is still starting.'
+THINK_REFERENCE = re.compile(r'\b(?:thinking (?:chat|session)|chat with claude|claude (?:chat|thing|session))\b')
+THINK_CONVERSATION = re.compile(r'\b(?:chat|session|thread|conversation)\b')
+THINK_END_WORDS = re.compile(
+    r'\b(?:clos(?:e[ds]?|ing)|end(?:s|ed|ing)?|shut(?:s|ting)?|stop(?:s|ped|ping)?|'
+    r'finish(?:es|ed|ing)?|done|wrap(?:s|ped|ping)?|kill(?:s|ed|ing)?|quit(?:s|ting)?|'
+    r'terminat(?:e[ds]?|ing)|cancel(?:s|led|ed|l?ing)?|archiv(?:e[ds]?|ing)|'
+    r'conclud(?:e[ds]?|ing)|over|gone|no longer|dismiss(?:es|ed|ing)?|handled|taken care of|'
+    r'remov(?:e[ds]?|ing)|(?:get|got|gotten) rid|go(?:ne)? away|let (?:it|that|claude|them) go)\b')
+# Mak's words that may be about ending the chat. Used only to hold model text, never to allow a close.
+THINK_USER_END = re.compile(r'\b(?:drop|bye|away)\b')
+THINK_END_REFERENCE = re.compile(r'\b(?:it|that|chat|session|claude|thread|conversation)\b')
+THINK_END_SHORT = re.compile(
+    r'(?:(?:okay|ok|sure|yes|all) )*(?:done|closed|finished|ended|archived|wrapped up|shut down|'
+    r'over|gone|(?:we re|we are) done)')
+SPEECH_SENTENCES = re.compile(r'(?<=[.!?])(?=\s|[A-Z])|(?<=[.!?][”’"\')])(?=\s)|(?<=\n)(?=\S)')
 THINK_RELAY_ACK = r'(?:okay|ok|thanks|thank you|all right)'
 THINK_RELAY_STOP = re.compile(rf'(?:(?:{THINK_RELAY_ACK}|friday|please) )*'
                               r'(?:talk to you|stop thinking(?: about it)?|stop the thinking chat)'
@@ -1083,7 +1103,7 @@ def answers_question(previous):
 
 
 def think_close_request_target(words):
-    request = THINK_CLOSE_REQUEST.fullmatch(norm(words).removesuffix(' please').removesuffix(' friday'))
+    request = THINK_CLOSE_REQUEST.fullmatch(THINK_CLOSE_SUFFIX.sub('', norm(words)))
     if (request is None or request['target'] in ('it', 'this', 'that')
             or (QUESTION_MARK.search(words) and not request['polite'])):
         return None
@@ -1097,6 +1117,33 @@ def think_close_requested(words, title=''):
     title = norm(title)
     return (THINK_CLOSE_NAMES.fullmatch(target) is not None
             or bool(title and target in (title, f'the {title} chat', f'the thinking chat about {title}')))
+
+
+def gate_thinking_sentences(reply, words, titles, *, chat_context, tool_succeeded):
+    """Return the sentences safe to speak. False positives are the safe direction."""
+    def names_chat(text):
+        return (THINK_REFERENCE.search(text)
+                or re.search(r'\bclaude\b', text) and THINK_CONVERSATION.search(text)
+                or any(re.search(rf'\b{re.escape(title)}\b', text) for title in titles))
+
+    user = norm(words)
+    sentences = SPEECH_SENTENCES.split(reply)
+    # Turn rule: while a chat is open and no thinking-chat tool succeeded, a turn whose words name the chat or use
+    # an end word holds all model text. A sentence check alone cannot list every way to claim a close.
+    if (chat_context and not tool_succeeded and reply.strip()
+            and (names_chat(user) or THINK_END_WORDS.search(user) or THINK_USER_END.search(user))):
+        return '', True
+    explicit = [bool(names_chat(norm(sentence))) for sentence in sentences]
+    context = (chat_context or tool_succeeded or any(explicit) or names_chat(user)
+               or re.search(r'\bclaude\b', user) and THINK_END_WORDS.search(user))
+    allowed = []
+    for sentence, named in zip(sentences, explicit):
+        text = norm(sentence)
+        closes = THINK_END_WORDS.search(text) and (
+            named or context and (THINK_END_REFERENCE.search(text) or THINK_END_SHORT.fullmatch(text)))
+        if not closes and (tool_succeeded or not named):
+            allowed.append(sentence)
+    return ''.join(allowed), len(allowed) != len(sentences)
 
 
 def think_close_confirmed(words, previous):
@@ -1556,7 +1603,13 @@ def resolve_think_grant(chat_id, *, approval=None):
     args = {'id': chat_id}
     if approval is not None:
         args['approval'] = approval
-    return _friday_read(friday_think.FRIDAY_GRANT, args, 'The thinking chat could not be checked.')
+    unavailable = 'The thinking chat could not be checked.'
+    target = _friday_read(friday_think.FRIDAY_GRANT, args, unavailable)
+    if (not isinstance(target, dict) or not isinstance(target.get('id'), str)
+            or target.get('state') not in (*friday_think.OPEN, 'closed', 'failed')
+            or not {'pane', 'thread'} <= target.keys()):
+        raise friday_notes.NotesError(unavailable, 503)
+    return target
 
 
 def check_think_target(grant, target, *, closing=False):
@@ -2026,7 +2079,7 @@ def runtime_types():
         InterruptionFrame, LLMContextFrame,
         LLMFullResponseEndFrame, LLMFullResponseStartFrame, LLMTextFrame,
         LLMAssistantPushAggregationFrame, MetricsFrame,
-        TTSSpeakFrame, TTSStartedFrame, TTSStoppedFrame, TTSTextFrame, TranscriptionFrame,
+        TTSAudioRawFrame, TTSSpeakFrame, TTSStartedFrame, TTSStoppedFrame, TTSTextFrame, TranscriptionFrame,
         InterimTranscriptionFrame, VADUserStartedSpeakingFrame, VADUserStoppedSpeakingFrame)
     from pipecat.metrics.metrics import TTFBMetricsData
     from pipecat.observers.base_observer import BaseObserver
@@ -2202,6 +2255,7 @@ def runtime_types():
             self._readback_output = None
             self._reading_think_reply = False
             self.voice_close_question = None
+            self._embedded_close_question = False
 
         def begin_voice_turn(self):
             self.voice_turn += 1
@@ -2239,21 +2293,19 @@ def runtime_types():
             self.begin_voice_turn()
             await super()._handle_llm_response_start(frame)
 
-        async def _handle_llm_response_end(self, frame, direction):
-            self.bind_close_question_to_voice(frame)
-            await super()._handle_llm_response_end(frame, direction)
-
-        def bind_close_question_to_voice(self, frame):
-            question = getattr(frame, 'friday_close_question', None)
-            if question is not None:
-                question.client_voice = self.voice_client or self.session.voice_mode == 'client'
-                self.voice_close_question = question
-
         async def _handle_tts_speak(self, frame):
             standalone = not self._turn_context_id
             if not self.voice_open:
                 self.begin_voice_turn()
-            self.bind_close_question_to_voice(frame)
+            question = getattr(frame, 'friday_close_question', None)
+            if question is not None:
+                if not standalone:
+                    # Finish the prefix first. Only the question's own audio can prove delivery.
+                    remaining = await self._text_aggregator.flush()
+                    if remaining:
+                        await self._handle_aggregated_text(self._aggregated_text_frame(remaining))
+                question.client_voice = self.session.voice_mode == 'client'
+                self.voice_close_question = question
             if isinstance(frame, FridayReadbackSpeechFrame):
                 self._readback_speech = frame
                 self._readback_marker_id = frame.marker_id
@@ -2269,10 +2321,12 @@ def runtime_types():
                     self._readback_speech = None
             else:
                 self._reading_think_reply = isinstance(frame, FridayThinkingReadFrame)
+                self._embedded_close_question = question is not None and not standalone
                 try:
                     await super()._handle_tts_speak(frame)
                 finally:
                     self._reading_think_reply = False
+                    self._embedded_close_question = False
             # No audio context exists to commit standalone client speech.
             if standalone and self.voice_count and frame.append_to_context:
                 await self._audio_context_manager.put_frame(TTSStoppedFrame())
@@ -2326,6 +2380,8 @@ def runtime_types():
 
         async def on_turn_context_completed(self):
             await super().on_turn_context_completed()
+            if self._embedded_close_question:
+                return  # The LLM response end owns the playback completion.
             speech = self._readback_speech
             if speech is not None and speech.marker_id is None:
                 # The cue and read-back are separate utterances in one device turn.
@@ -2532,9 +2588,11 @@ def runtime_types():
                 if turn is not None:
                     self.session.waiting_for_read = False
                 response = SimpleNamespace(turn=turn, text=False, tool_output=False,
-                                           ttfb=None, completed=False, call_count=0, buffered_text=None,
-                                           held_text=[], plain_text=False, request_messages=(), context_frame=frame,
-                                           think_close_question=None, close_called=False, resume_called=False)
+                                           ttfb=None, completed=False, call_count=0,
+                                           buffered_text=[], text_lock=asyncio.Lock(),
+                                           request_messages=(),
+                                           context_frame=frame, think_close_question=None,
+                                           close_requested=False, close_called=False)
                 token = self._active_response.set(response)
                 try:
                     await super().process_frame(frame, direction)
@@ -2561,6 +2619,8 @@ def runtime_types():
             # A partial reminder batch succeeds for the items it saved and still needs a follow-up.
             if ack or (call.name == 'reminder_add' and action_ok(result) and result.get('set')):
                 run.succeeded_action = True
+                if call.name in ('think_start', 'think_say', 'think_close'):
+                    run.think_succeeded = True
                 if call.name == 'think_close':
                     await self.session.clear_think_grant(call.grant)
             elif run.source == 'speech':
@@ -2601,25 +2661,75 @@ def runtime_types():
                 frame.properties = FridaySpokenToolResult(run_llm=False, text=ack)
             return think_changed
 
-        async def push_response_text(self, response, frame):
-            # Until the reply shows a Latin letter or a digit, hold every chunk: the decision is per reply,
-            # never per chunk boundary ("“", "東京", "”" is the same reply as "“東京”").
-            if not response.plain_text:
-                prefix = ''.join(chunk.text for chunk in response.held_text) + frame.text
-                if THINK_CLOSE_QUESTION.startswith(prefix.strip()) or not has_plain(prefix):
-                    response.held_text.append(frame)
+        async def flush_response_text(self, response, run, *, before_readback=False):
+            frames, response.buffered_text = response.buffered_text, []
+            spoken = ''.join(frame.text for frame in frames)
+            if not spoken:
+                return
+            try:
+                chat = await asyncio.to_thread(friday_think.latest, include_last=True)
+                status = NO_THINK_GRANT
+            except (friday_notes.NotesError, OSError):
+                chat, status = None, friday_think.STORE_ERROR
+            if response.turn is not None and response.turn != self.session.turn:
+                return
+            opened = bool(chat and chat['state'] in friday_think.OPEN)
+            if opened:
+                message = THINK_STATUS_STARTING if chat['state'] == 'starting' else THINK_STATUS_OPEN
+                status = message.format(title=chat['title'])
+            grant = run.think_grant if run else None
+            title = chat.get('title', '') if chat else ''
+            titles = set(map(norm, (title, run.think_title if run else ''))) - {''}
+            words = run.last_user_text if run and run.source == 'speech' else ''
+            chat_context = opened or grant is not None or status == friday_think.STORE_ERROR or bool(
+                run and friday_think.is_close_question(run.previous_assistant))
+            tool_succeeded = bool(run and run.think_succeeded)
+            # Use the fixed question and bind it before speech. Its answer still needs a grant.
+            asks_close = not before_readback and friday_think.is_close_question(spoken)
+            body = spoken.rstrip().removesuffix(THINK_CLOSE_QUESTION) if asks_close else spoken
+            prefix, held = gate_thinking_sentences(
+                body, words, titles, chat_context=chat_context, tool_succeeded=tool_succeeded)
+            if stray_text(prefix):
+                print(f'Friday dropped stray text: {len(prefix)} chars', file=sys.stderr, flush=True)
+                if not (held or asks_close):
+                    response.text = False
                     return
-                response.plain_text = True
-            await self.release_text(response, [*response.held_text, frame])
-            response.held_text.clear()
-
-        async def release_text(self, response, frames):
-            for chunk in frames:
-                response.text |= bool(chunk.text.strip())
-                if response.buffered_text is not None:
-                    response.buffered_text.append(chunk)
+                prefix = ''
+            response.text |= bool(spoken.strip())
+            correction = None
+            if run and not run.succeeded_action:
+                if run.declined and run.proposal.name == 'answer_approval' and declined_claim(prefix):
+                    print('Friday corrected a decision claim after no', file=sys.stderr, flush=True)
+                    correction = APPROVAL_DECLINED_REPLY
+                elif run.failed_action and false_success(prefix):
+                    print('Friday corrected false success', file=sys.stderr, flush=True)
+                    correction = spoken_failure(run.failed_reason)
+            if correction is not None and not (held or asks_close or before_readback):
+                await self.push_frame(TTSSpeakFrame(correction))
+                return
+            if not (held or asks_close or correction):
+                for frame in frames:
+                    await super().push_frame(frame)
+                return
+            prefix = correction or prefix.strip()
+            if held:
+                if prefix:
+                    prefix += ' ' + status
+                elif asks_close or before_readback or response.call_count:
+                    prefix = status
                 else:
-                    await super().push_frame(chunk)
+                    await self.push_frame(TTSSpeakFrame(status))
+            if prefix:
+                await super().push_frame(LLMTextFrame(prefix))
+            if asks_close:
+                target = grant if grant is not None else chat if opened else None
+                identity = None
+                if target and isinstance(target['pane'], str) and isinstance(target['thread'], str):
+                    identity = (target['id'], target['pane'], target['thread'])
+                question = response.think_close_question = ThinkCloseQuestion(identity, own=True)
+                speech = TTSSpeakFrame(THINK_CLOSE_QUESTION)
+                speech.friday_close_question = question
+                await self.push_frame(speech)
 
         def gate_tool_followup(self, frame):
             ident = frame.tool_call_id
@@ -2661,11 +2771,11 @@ def runtime_types():
             if response and direction == FrameDirection.DOWNSTREAM:
                 if isinstance(frame, LLMFullResponseStartFrame):
                     frame.friday_response = response
-                elif isinstance(frame, LLMFullResponseEndFrame):
-                    frame.friday_close_question = response.think_close_question
                 elif isinstance(frame, LLMTextFrame):
                     if not getattr(response, 'thinking_read_queued', False):
-                        await self.push_response_text(response, frame)
+                        # A later chunk may complete a chat reference or lead to a close tool.
+                        response.text |= has_plain(frame.text)
+                        response.buffered_text.append(frame)
                     return
                 elif isinstance(frame, MetricsFrame) and response.ttfb is None:
                     response.ttfb = next((m.value for m in frame.data if isinstance(m, TTFBMetricsData)
@@ -2675,7 +2785,11 @@ def runtime_types():
                 if speech.readback_id:
                     proposal = self.session.pending_proposal
                     if proposal is not None and speech.readback_id == proposal.marker_id:
-                        await self.speak_readback(speech.text, speech.readback_id, cue=speech.cue)
+                        if response and not (response.close_requested or response.close_called):
+                            async with response.text_lock:
+                                await self.flush_response_text(response, self._active_run.get(), before_readback=True)
+                        if self.session.pending_proposal is proposal:
+                            await self.speak_readback(speech.text, speech.readback_id, cue=speech.cue)
                 else:
                     await self.push_frame(TTSSpeakFrame(speech.text))
                 # TTS and the output transport serialize this behind the spoken result.
@@ -2715,21 +2829,49 @@ def runtime_types():
         def track_assistant(self, assistant, context):
             response = None
             speech_snapshot = ()
+            audio_context = None
+            sent_audio = spoken_question = played_close_question = False
+            pending_server_close = None
             # Pipecat can process a system frame while a data frame is in progress.
             processing = ContextVar('friday_assistant_frame', default=(None, None))
 
             @assistant.event_handler('on_before_process_frame')
             async def before_process(processor, frame):
-                nonlocal response, speech_snapshot
+                nonlocal response, speech_snapshot, audio_context, sent_audio, spoken_question, played_close_question
+                nonlocal pending_server_close
                 messages = context.get_messages()
                 processing.set((frame, messages[-1] if messages else None))
                 if isinstance(frame, LLMFullResponseStartFrame):
                     response = getattr(frame, 'friday_response', None)
-                elif isinstance(frame, TTSStartedFrame) and frame.append_to_context and response is None:
-                    speech_snapshot = tuple(messages)
+                    played_close_question = False
+                elif isinstance(frame, TTSStartedFrame):
+                    audio_context = frame.context_id
+                    sent_audio = spoken_question = False
+                    pending_server_close = None
+                    if frame.append_to_context and response is None:
+                        speech_snapshot = tuple(messages)
+                elif isinstance(frame, TTSAudioRawFrame) and audio_context is not None and frame.audio:
+                    # The output transport forwards this frame only after a successful write.
+                    sent_audio = True
+                elif isinstance(frame, TTSTextFrame) and frame.context_id == audio_context and frame.append_to_context:
+                    spoken_question = friday_think.is_close_question(frame.text)
+                elif (isinstance(frame, TTSStoppedFrame) and audio_context is not None
+                        and frame.context_id == audio_context):
+                    played_close_question |= sent_audio and spoken_question
+                    audio_context = None
+                    if pending_server_close is not None:
+                        question, pending_server_close = pending_server_close, None
+                        if played_close_question and not readback_overlapped(self.session):
+                            await question.record_delivery(self.session)
+                        played_close_question = False
+                elif isinstance(frame, (InterruptionFrame, CancelFrame)):
+                    audio_context = None
+                    played_close_question = False
+                    pending_server_close = None
 
             @assistant.event_handler('on_before_push_frame')
             async def before_push(processor, frame):
+                nonlocal pending_server_close
                 if not isinstance(frame, LLMContextFrame):
                     return
                 cause, previous_tail = processing.get()
@@ -2760,20 +2902,27 @@ def runtime_types():
                             s.think_close_notice = None
                             question = question or ThinkCloseQuestion(None)
                             self._think_close_reply = (reply, question)
-                            if not question.client_voice and not isinstance(cause, (InterruptionFrame, CancelFrame)):
-                                await question.record_delivery(s)
+                            if (not question.client_voice and not isinstance(cause, (InterruptionFrame, CancelFrame))
+                                    and not readback_overlapped(s)):
+                                if played_close_question:
+                                    await question.record_delivery(s)
+                                elif audio_context is not None and spoken_question:
+                                    # Standalone text commits just before the transport flushes its last audio.
+                                    pending_server_close = question
 
             @assistant.event_handler('on_after_process_frame')
             async def after_process(processor, frame):
-                nonlocal response, speech_snapshot
+                nonlocal response, speech_snapshot, played_close_question
                 processing.set((None, None))
                 s = self.session
                 if (isinstance(frame, LLMFullResponseEndFrame) and response is not None
                         and self.tool_followup is response.context_frame):
                     self.tool_followup = None
                     s.wake.set()
-                if isinstance(frame, (LLMFullResponseEndFrame, InterruptionFrame, LLMAssistantPushAggregationFrame)):
+                if isinstance(frame, (LLMFullResponseEndFrame, InterruptionFrame, CancelFrame,
+                                      LLMAssistantPushAggregationFrame)):
                     response, speech_snapshot = None, ()
+                    played_close_question = False
                 if isinstance(frame, InterruptionFrame):
                     self.tools_in_flight.clear()
                     self.tool_followup = None
@@ -2826,7 +2975,6 @@ def runtime_types():
             if response:
                 response.call_count = len(function_calls)
                 response.close_called = any(call.function_name == 'think_close' for call in function_calls)
-                response.resume_called = any(call.function_name == 'think_resume' for call in function_calls)
             await super().run_function_calls(function_calls)
 
         async def get_chat_completions(self, context):
@@ -2965,7 +3113,7 @@ def runtime_types():
                     # Async tool calls keep the transcript as of the spoken request.
                     call_turns=tuple(self.call_log.turns),
                     pending={}, filler_spoken=False, failed_action=False, failed_reason=None,
-                    succeeded_action=False, readback_spoken=False, relay_ended=False,
+                    succeeded_action=False, readback_spoken=False, think_succeeded=False,
                     think_close_attempted=False)
             else:
                 self.run_source = 'tool'
@@ -3118,7 +3266,7 @@ def runtime_types():
                     elif name == 'think_close':
                         grant = run.think_grant
                         current = self.session.think_grant
-                        if current is not grant and (current is not None or not run.relay_ended):
+                        if current is not grant:
                             raise friday_notes.NotesError(friday_think.GONE, 409)
                         question = run.think_close_question if after_question else None
                         if after_question:
@@ -3126,14 +3274,11 @@ def runtime_types():
                             if question is None and run.previous_assistant != THINK_CLOSE_QUESTION:
                                 raise friday_notes.NotesError(friday_think.GONE, 409)
                             if question and (not question.delivered or question.changed):
-                                if (question.changed
-                                        and question.target == (grant['id'], grant['pane'], grant['thread'])):
-                                    await self.session.clear_think_grant(grant)
                                 raise friday_notes.NotesError(friday_think.GONE, 409)
                         try:
                             target = await asyncio.to_thread(resolve_think_grant, grant['id'])
                         except friday_notes.NotesError as exc:
-                            if exc.status not in (404, 409):
+                            if exc.status not in (404, 409) or str(exc) != friday_think.GONE:
                                 raise
                             target = None
                         if not check_think_target(grant, target, closing=True):
@@ -3186,6 +3331,8 @@ def runtime_types():
                             self.session.wake.set()
                             result.update(queued=True, length=len(words))
                             run.queued_think_read = True
+                        if run:
+                            run.think_succeeded = True
                         await params.result_callback({'ok': True, **result})
                         return
                 except (friday_notes.NotesError, OSError) as exc:
@@ -3264,15 +3411,19 @@ def runtime_types():
                 print('Friday reordered reply before newer messages', file=sys.stderr, flush=True)
             messages = self.session.prepare_messages(run_messages)
             run = self.prepare_run(run_messages)
-            if (self.run_source == 'speech' and run.think_grant is not None
+            speech_run = run is not None and run.source == 'speech'
+            close_request = speech_run and (
+                think_close_requested(run.last_user_text, run.think_title)
+                or think_close_confirmed(run.last_user_text, run.previous_assistant))
+            if (self.run_source == 'speech' and not close_request and run.think_grant is not None
                     and not run.think_grant.get('close_only')
                     and self.session.think_grant is run.think_grant
-                    and leaves_think_relay(run.last_user_text, run.think_title)
-                    and not think_close_confirmed(run.last_user_text, run.previous_assistant)):
-                run.relay_ended = True
+                    and leaves_think_relay(run.last_user_text, run.think_title)):
                 await self.session.clear_think_grant(run.think_grant)
             context.set_messages(messages)
             response = self._active_response.get()
+            if response is not None:
+                response.close_requested = close_request
             if response and run and getattr(run, 'queued_think_read', False):
                 response.thinking_read_queued = True
             if run and run.replay and self.run_source == 'speech':
@@ -3297,16 +3448,6 @@ def runtime_types():
                 return
             if response and response.turn is not None:
                 self.session.llm_calls += 1
-            declined_approval = bool(run and run.declined and run.proposal.name == 'answer_approval')
-            close_request = bool(run and run.source == 'speech' and (
-                think_close_requested(run.last_user_text, run.think_title)
-                or think_close_confirmed(run.last_user_text, run.previous_assistant)))
-            close_turn = close_request or bool(run and run.source == 'speech'
-                                               and friday_think.is_close_question(run.previous_assistant))
-            if response and (close_turn or run and (run.think_close_attempted
-                    or (run.failed_action or declined_approval) and not run.succeeded_action)):
-                # Check the full reply before speaking: a later chunk can negate an earlier one.
-                response.buffered_text = []
             token = self._active_run.set(run)
             # The aggregator can add a reply while Gemini refreshes its credentials.
             request_messages = messages[:]
@@ -3342,46 +3483,14 @@ def runtime_types():
                 if response:
                     response.completed = True
                     self.record_llm_ttft(response)
-                    if close_turn:
+                    close_called = speech_run and (run.think_close_attempted or response.close_called)
+                    if close_request or close_called:
                         # The close tool owns this reply even if its result arrives after the stream ends.
-                        if (not run.think_close_attempted and not response.close_called
-                                and (close_request or not (response.resume_called or run.readback_spoken))):
+                        if not close_called:
                             await self.push_frame(TTSSpeakFrame(THINK_CLOSE_NOT_DONE))
                         return
-                    if response.held_text:
-                        held, response.held_text = response.held_text, []
-                        text = ''.join(frame.text for frame in held)
-                        if text.strip() == THINK_CLOSE_QUESTION:
-                            grant = run.think_grant if run else None
-                            target = grant
-                            if grant is None:
-                                try:
-                                    target = await asyncio.to_thread(friday_think.latest)
-                                except (friday_notes.NotesError, OSError):
-                                    target = None
-                            identity = None
-                            if target and isinstance(target['pane'], str) and isinstance(target['thread'], str):
-                                identity = (target['id'], target['pane'], target['thread'])
-                            response.think_close_question = ThinkCloseQuestion(identity, own=True)
-                        if stray_text(text):
-                            chars = sum(len(frame.text) for frame in held)
-                            print(f'Friday dropped stray text: {chars} chars', file=sys.stderr, flush=True)
-                        else:
-                            await self.release_text(response, held)  # only punctuation or space: say it as before
-                    if response.text and response.buffered_text is not None:
-                        spoken = ''.join(frame.text for frame in response.buffered_text)
-                        declined_approval = run.declined and run.proposal.name == 'answer_approval'
-                        if run.think_close_attempted and THINK_CLOSE_CLAIM.search(spoken):
-                            return  # The refusal already speaks for this unauthorized close attempt.
-                        if declined_approval and not run.succeeded_action and declined_claim(spoken):
-                            print('Friday corrected a decision claim after no', file=sys.stderr, flush=True)
-                            await self.push_frame(TTSSpeakFrame(APPROVAL_DECLINED_REPLY))
-                        elif run.failed_action and not run.succeeded_action and false_success(spoken):
-                            print('Friday corrected false success', file=sys.stderr, flush=True)
-                            await self.push_frame(TTSSpeakFrame(spoken_failure(run.failed_reason)))
-                        else:
-                            for frame in response.buffered_text:
-                                await super().push_frame(frame)
+                    async with response.text_lock:
+                        await self.flush_response_text(response, run, before_readback=bool(run and run.readback_spoken))
                     if (not response.text and not response.call_count
                             and not (run and (run.source == 'event' or getattr(run, 'queued_think_read', False)))):
                         await self.push_frame(TTSSpeakFrame('Sorry, I lost my words. Say that again?'))
@@ -3722,7 +3831,7 @@ class Session:
             else:
                 target = await asyncio.to_thread(resolve_think_grant, grant['id'], approval=approval)
         except friday_notes.NotesError as exc:
-            if exc.status not in (404, 409):
+            if exc.status not in (404, 409) or str(exc) != friday_think.GONE:
                 raise
             target = None
         if grant is self.think_grant:

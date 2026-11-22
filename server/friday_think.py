@@ -174,10 +174,13 @@ def listing(now=None, *, strict=False):
             'open': opened['id'] if opened else None}
 
 
-def latest(now=None, *, chat_id=None):
+def latest(now=None, *, chat_id=None, include_last=False):
     """A small result for the voice worker, with no transcript or pane stamp."""
-    data = _load(paths.friday_notes(), time.time() if now is None else now, strict=True)
+    now = time.time() if now is None else now
+    data = _load(paths.friday_notes(), now, strict=True)
     chat = _find(data['chats'], chat_id) if chat_id else _open(data['chats'])
+    if chat is None and include_last and not chat_id:
+        chat = max(reversed(_archive(data['chats'], now)), key=lambda entry: entry['started'], default=None)
     if chat is None:
         return None
     identity = chat['chat'] or {}
@@ -495,9 +498,17 @@ def close(chat_id, pane, thread, now=None, *, runtime):
         # An empty pair can only cancel a starting record with no pane attached.
         expected = ((identity['pane'], identity['thread']) if identity else
                     ('', '') if chat and chat['state'] == 'starting' else None)
-        if ((pane, thread) != expected
-                or (opened is not None and opened is not chat)):
+        if opened is not None and opened is not chat:
             raise notes.NotesError(GONE, 409)
+        if (pane, thread) != expected:
+            # The launcher can save the thread after Friday resolves the starting pane.
+            if not identity or opened is not chat or pane != identity['pane'] or thread != '':
+                raise notes.NotesError(GONE, 409)
+            with runtime.lock:
+                entry = next((item for item in runtime.entries() if item['id'] == pane), None)
+                if (not entry or not entry.get('friday_think')
+                        or drafts._stamp(pane, runtime.run, GONE) != identity['stamp']):
+                    raise notes.NotesError(GONE, 409)
         if chat['state'] != 'closed':
             _close(chat, now, runtime)
             data['chats'] = _archive(data['chats'], now)
@@ -521,11 +532,12 @@ def mark_asked(chat_id, call_started, now=None):
     return {'ask_close': True}
 
 
+def last_sentence(text):
+    return re.split(r'(?<=[.!?])\s+(?=\S)', text.lstrip())[-1]
+
+
 def is_close_question(text):
-    text = text.strip()
-    return text == THINK_CLOSE_QUESTION or (
-        text.startswith('Your thinking chat about ')
-        and text.endswith(f' is still open. {THINK_CLOSE_QUESTION}'))
+    return last_sentence(text).rstrip() == THINK_CLOSE_QUESTION
 
 
 def close_question_target(text, call_started, now=None):
