@@ -22,8 +22,8 @@
 .friday-head .icon-button { width: 44px; height: 44px; border-radius: 50%; color: var(--text); }
 .friday-call { display: inline-flex; align-items: center; gap: 8px; min-height: 44px; padding: 0 18px; border-radius: 99px; border: 0;
   background: var(--accent-fill); color: var(--accent-text); font-weight: 600; font-size: 15px; white-space: nowrap; }
-/* Hover darkens the fill: --accent-text keeps more than 4.5:1 (a brighter fill would drop below it). */
-.friday-page .friday-call:hover { background: color-mix(in oklab, var(--accent-fill) 88%, black); color: var(--accent-text); }
+/* The shared hover shade: tones.ts accentFill keeps --accent-text at 4.5:1 on it, in custom layouts too. */
+.friday-page .friday-call:hover { background: var(--accent-hover); color: var(--accent-text); }
 
 .friday-body { overflow-y: auto; overscroll-behavior: contain; padding: 4px max(16px, env(safe-area-inset-right)) max(32px, env(safe-area-inset-bottom)) max(16px, env(safe-area-inset-left)); }
 .friday-section { width: 100%; max-width: 760px; margin: 0 auto 36px; }

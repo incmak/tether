@@ -14,8 +14,9 @@ const ENTRY = `
 import { createRoot } from 'react-dom/client'
 import { FridayPage } from './FridayPage'
 import { LiveRelay } from './LiveRelay'
+import { accentFill } from './tones'
 const w = window as any
-w.calls = []; w.shut = 0
+w.calls = []; w.shut = 0; w.accentFill = accentFill
 const api: any = async (path: string, body?: unknown) => {
   if (path === 'friday-think') return w.list
   if (path === 'friday-notes') return { topics: w.topics }
@@ -52,7 +53,7 @@ async function main() {
     const code = esbuild.buildSync({ stdin: { contents: ENTRY, resolveDir: SRC, loader: 'tsx', sourcefile: 'friday-page-harness.tsx' },
       bundle: true, write: false, format: 'iife', jsx: 'automatic', logLevel: 'silent', define: { 'process.env.NODE_ENV': '"production"' },
       loader: { '.css': 'empty', '.svg': 'empty', '.png': 'empty' } }).outputFiles[0].text
-    const css = ['index.css', 'Live.css', 'FridayPage.css'].map(file => fs.readFileSync(path.join(SRC, file), 'utf8')).join('\n')
+    const css = ['index.css', 'controls.css', 'Live.css', 'FridayPage.css'].map(file => fs.readFileSync(path.join(SRC, file), 'utf8')).join('\n')
     fs.mkdirSync(SHOTS, { recursive: true })
     browser = await getBrowser()
     const context = browser.contexts()[0]
@@ -97,9 +98,15 @@ async function main() {
     check('Close posts the identity of the chat it asked about', JSON.stringify(await calls()) === JSON.stringify([['friday-think/close', { id: 'T2', pane: '%7', thread: 'th-T2' }]]), JSON.stringify(await calls()))
 
     // 3. Text contrast of the call button at rest and on hover (WCAG 1.4.3), in dark and light themes.
-    for (const theme of ['dark', 'light']) {
+    //    'custom': a valid custom layout (accent #888888, text #111111) with the fill tones.ts picks for it.
+    for (const theme of ['dark', 'light', 'custom']) {
       await open({ list: listOf(T1), topics: [] })
-      await page.evaluate(theme => document.documentElement.setAttribute('data-theme', theme), theme)
+      await page.evaluate(theme => {
+        const root = document.documentElement
+        if (theme !== 'custom') { root.setAttribute('data-theme', theme); return }
+        root.style.setProperty('--accent-text', '#111111')
+        root.style.setProperty('--accent-fill', window.accentFill('#888888', '#111111'))
+      }, theme)
       const call = page.locator('.friday-call')
       for (const state of ['rest', 'hover']) {
         if (state === 'hover') await call.hover(); else await page.mouse.move(0, 0)
