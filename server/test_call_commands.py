@@ -1,0 +1,259 @@
+import unittest_isolated  # noqa: F401 (isolate before importing the server)
+from contextlib import redirect_stderr, redirect_stdout
+from datetime import datetime
+from io import BytesIO, StringIO
+import json
+from pathlib import Path
+import tempfile
+import unittest
+from unittest import mock
+from zoneinfo import ZoneInfo
+
+import attention
+import call_commands
+import call_commands_eval
+import server
+import teams_replies
+
+
+KOLKATA = ZoneInfo('Asia/Kolkata')
+NEW_YORK = ZoneInfo('America/New_York')
+TARGET = {'pane': '%7', 'thread': 'thread-a', 'ask_id': 'ask-a'}
+
+
+def stamp(value):
+    return datetime.fromisoformat(value).timestamp()
+
+
+NOW = stamp('2026-11-22T14:40:00+05:30')
+
+
+def interpret(action, *, now=NOW, zone=KOLKATA, **fields):
+    return call_commands.interpret('short reply', now=now, zone=zone,
+                                   classify=lambda *_: {'action': action, **fields})
+
+
+class InterpretTest(unittest.TestCase):
+    def test_bypasses_and_cheap_guards_do_not_call_worker(self):
+        worker = mock.Mock(side_effect=AssertionError)
+        for text, expected in (
+            ('sEnD:  later', 'later'), ('AGENT: please\ncontinue', 'please\ncontinue'),
+            ('x' * 201, None), ('thanks\n', None), ('a\u2028b', None),
+            ('a ```code```', None), ('~~~code~~~', None),
+        ):
+            with self.subTest(text=text):
+                command = call_commands.interpret(text, now=NOW, zone=KOLKATA, classify=worker)
+                self.assertEqual((command.action, command.answer_text), ('answer', expected))
+        worker.assert_not_called()
+
+    def test_worker_gets_original_short_text_and_local_time(self):
+        for zone, local in ((KOLKATA, '2026-11-22T14:40:00+05:30'),
+                            (NEW_YORK, '2026-11-22T04:10:00-05:00')):
+            with self.subTest(zone=zone):
+                worker = mock.Mock(return_value={'action': 'answer'})
+                text = 'x' * 200
+                self.assertEqual(call_commands.interpret(text, now=NOW, zone=zone, classify=worker).action, 'answer')
+                worker.assert_called_once_with(text, local)
+
+    def test_snooze_default_and_valid_custom_minutes(self):
+        for fields, minutes in (({}, 120), ({'minutes': 90}, 90), ({'minutes': 1}, 1), ({'minutes': 1440}, 1440)):
+            with self.subTest(fields=fields):
+                self.assertEqual(interpret('snooze', **fields).until, NOW + minutes * 60)
+
+    def test_invalid_snooze_and_worker_schema_fail_privately(self):
+        for value in (None, [], {'action': []}, {'action': 'private reply'}, {'action': 'unsure', 'question': []},
+                      *({'action': 'snooze', 'minutes': value} for value in (True, None, '90', 0, 1441, 1.5))):
+            with self.subTest(value=value):
+                with self.assertRaisesRegex(call_commands.BrainDown, '^Command worker unavailable\\.$'):
+                    call_commands.interpret('private reply', now=NOW, zone=KOLKATA, classify=lambda *_: value)
+
+    def test_dnd_accepts_future_local_time_or_offset_up_to_24_hours(self):
+        for until, expected in (('2026-11-22T18:00', '2026-11-22T18:00:00+05:30'),
+                                ('2026-11-22T12:30:00Z', '2026-11-22T18:00:00+05:30'),
+                                ('2026-11-23T14:40:00+05:30', '2026-11-23T14:40:00+05:30')):
+            with self.subTest(until=until):
+                self.assertEqual(interpret('dnd', until=until).until, stamp(expected))
+
+    def test_dnd_asks_back_for_missing_invalid_past_or_over_24_hours(self):
+        for until in (None, [], '18:00', '2026-11-23', '2026-11-22T14:40',
+                      '2026-11-22T14:39:59', '2026-11-23T14:40:01'):
+            with self.subTest(until=until):
+                command = interpret('dnd', until=until)
+                self.assertEqual((command.action, command.question), ('unsure', call_commands.UNTIL_QUESTION))
+        self.assertEqual(interpret('dnd', minutes=180).question, call_commands.UNTIL_QUESTION)
+
+    def test_stop_today_uses_next_daytime_start(self):
+        for now, expected in (('2026-11-22T06:25:00+05:30', '2026-11-22T08:00:00+05:30'),
+                              ('2026-11-22T08:00:00+05:30', '2026-11-23T08:00:00+05:30'),
+                              ('2026-11-22T18:00:00+05:30', '2026-11-23T08:00:00+05:30')):
+            with self.subTest(now=now):
+                self.assertEqual(interpret('stop_today', now=stamp(now)).until, stamp(expected))
+
+    def test_timed_commands_use_elapsed_hours_and_tether_dst_rules(self):
+        now = stamp('2026-03-08T01:30:00-05:00')
+        self.assertEqual(interpret('snooze', now=now, zone=NEW_YORK).until, stamp('2026-03-08T04:30:00-04:00'))
+        self.assertEqual(interpret('dnd', now=now, zone=NEW_YORK, until='2026-03-08T02:45').until,
+                         stamp('2026-03-08T03:45:00-04:00'))
+        now = stamp('2026-11-01T00:30:00-04:00')
+        self.assertEqual(interpret('dnd', now=now, zone=NEW_YORK, until='2026-11-01T01:45').until,
+                         stamp('2026-11-01T01:45:00-05:00'))
+
+    def test_unsure_keeps_a_question_or_supplies_the_default(self):
+        self.assertEqual(interpret('unsure', question=' Which one? ').question, 'Which one?')
+        self.assertEqual(interpret('unsure').question, call_commands.DEFAULT_QUESTION)
+        self.assertEqual(interpret('unsure', question='  ').question, call_commands.DEFAULT_QUESTION)
+
+    def test_worker_request_path_payload_and_timeout(self):
+        with mock.patch.dict('os.environ', {'TETHER_CALL_WORKER_URL': 'http://127.0.0.1:8765/'}), \
+                mock.patch.object(call_commands, 'urlopen', return_value=BytesIO(b'{"action":"calls_on"}')) as open_url:
+            self.assertEqual(call_commands.classify('Calls on', '2026-11-22T14:40:00+05:30'), {'action': 'calls_on'})
+        request, = open_url.call_args.args
+        self.assertEqual(request.full_url, 'http://127.0.0.1:8765/command')
+        self.assertEqual(request.get_method(), 'POST')
+        self.assertEqual(json.loads(request.data), {'text': 'Calls on', 'now_local': '2026-11-22T14:40:00+05:30'})
+        self.assertEqual(open_url.call_args.kwargs, {'timeout': 4})
+
+    def test_worker_errors_are_safe_to_print(self):
+        for response in (TimeoutError('private reply'), BytesIO(b'{"action": "private reply"}'),
+                         BytesIO(b'private reply')):
+            with self.subTest(response_type=type(response)), mock.patch.object(call_commands, 'urlopen') as open_url:
+                if isinstance(response, Exception):
+                    open_url.side_effect = response
+                else:
+                    open_url.return_value = response
+                with self.assertRaisesRegex(call_commands.BrainDown, '^Command worker unavailable\\.$') as caught:
+                    call_commands.classify('private reply', '2026-11-22T14:40:00+05:30')
+                self.assertTrue(caught.exception.__suppress_context__)
+
+
+class ExecuteTest(unittest.TestCase):
+    def setUp(self):
+        self.planner = mock.Mock()
+        self.attention = mock.Mock()
+
+    def execute(self, command, target=TARGET, settings=None):
+        return call_commands.execute(command, target, planner=self.planner, attention=self.attention, settings=settings or {})
+
+    def test_snooze_uses_ask_identity_duration_and_applied_until(self):
+        self.attention.act.return_value = {'snoozed_until': NOW + 90 * 60 + 60}
+        self.assertEqual(self.execute(interpret('snooze', minutes=90)),
+                         {'result': 'command', 'reason': 'Snoozed until 16:11.'})
+        self.attention.act.assert_called_once_with('%7', 'thread-a', 'snooze', ask_id='ask-a', seconds=5400)
+        self.planner.assert_not_called()
+
+    def test_stale_ask_and_missing_legacy_ask(self):
+        for target, result in ((TARGET, False), ({'pane': '%7', 'thread': 'thread-a'}, None)):
+            with self.subTest(target=target):
+                self.attention.act.return_value = result
+                self.assertEqual(self.execute(interpret('snooze'), target),
+                                 {'result': 'failed', 'reason': 'That ask is gone.'})
+                self.attention.act.assert_called_with('%7', 'thread-a', 'snooze', ask_id=target.get('ask_id'), seconds=7200)
+
+    def test_dnd_and_stop_today_use_until_and_configured_start(self):
+        command = interpret('dnd', until='2026-11-22T18:00')
+        self.assertEqual(self.execute(command), {'result': 'command', 'reason': 'No calls until 18:00.'})
+        self.planner.set_dnd.assert_called_once_with(stamp('2026-11-22T18:00:00+05:30'))
+        command = interpret('stop_today')
+        self.assertEqual(self.execute(command), {'result': 'command', 'reason': 'No calls until 08:00 tomorrow.'})
+        self.assertEqual(self.execute(command, settings={'day_start': '09:30'}),
+                         {'result': 'command', 'reason': 'No calls until 09:30 tomorrow.'})
+        self.planner.set_dnd.assert_called_with(stamp('2026-11-23T09:30:00+05:30'))
+        self.attention.act.assert_not_called()
+
+    def test_stop_today_respects_24_hour_limit_across_dst(self):
+        now = stamp('2026-10-31T08:00:00-04:00')
+        command = interpret('stop_today', now=now, zone=NEW_YORK)
+        self.assertEqual(self.execute(command), {'result': 'command', 'reason': 'No calls until 07:00 tomorrow.'})
+        self.planner.set_dnd.assert_called_once_with(now + 86400)
+
+    def test_calls_on_and_question(self):
+        self.assertEqual(self.execute(interpret('calls_on')), {'result': 'command', 'reason': 'Calls are back on.'})
+        self.planner.calls_back_on.assert_called_once_with()
+        self.assertEqual(self.execute(interpret('unsure', question='Which one?')),
+                         {'result': 'question', 'reason': 'Which one?'})
+        self.attention.act.assert_not_called()
+        self.planner.set_dnd.assert_not_called()
+
+    def test_commands_that_need_a_planner_fail_when_it_is_missing(self):
+        self.planner = None
+        for action, fields in (('dnd', {'until': '2026-11-22T18:00'}), ('stop_today', {}), ('calls_on', {})):
+            with self.subTest(action=action):
+                self.assertEqual(self.execute(interpret(action, **fields)),
+                                 {'result': 'failed', 'reason': 'Urgent calls are off.'})
+        self.attention.act.assert_not_called()
+
+    def test_attention_uses_default_and_boundaries_without_retargeting_a_snooze(self):
+        with tempfile.TemporaryDirectory() as folder:
+            store = attention.Attention(Path(folder) / 'attention.json', clock=lambda: NOW)
+            store.note_reply('%7', 'thread-a', 'Pick a plan.\nNeeds you: yes', 'first')
+            old_id = store.ask('%7', 'thread-a')['id']
+            store.note_reply('%7', 'thread-a', 'Pick another plan.\nNeeds you: yes', 'second')
+            new_id = store.ask('%7', 'thread-a')['id']
+            self.assertFalse(store.act('%7', 'thread-a', 'snooze', ask_id=old_id, seconds=60))
+            self.assertIsNone(store.ask('%7', 'thread-a')['snoozed_until'])
+            for args, duration in (({}, 86400), ({'seconds': 60}, 60), ({'seconds': 86400}, 86400)):
+                with self.subTest(args=args):
+                    result = store.act('%7', 'thread-a', 'snooze', ask_id=new_id, **args)
+                    self.assertEqual(result['snoozed_until'], NOW + duration)
+            for seconds in (59, 86401, True, float('nan')):
+                with self.subTest(seconds=seconds), self.assertRaises(ValueError):
+                    store.act('%7', 'thread-a', 'snooze', ask_id=new_id, seconds=seconds)
+            self.assertEqual(store.ask('%7', 'thread-a')['snoozed_until'], NOW + 86400)
+
+
+class TeamsAnswerTest(unittest.TestCase):
+    def setUp(self):
+        self.store = mock.Mock()
+        self.planner = mock.Mock()
+        self.planner.settings.return_value = {'day_start': '10:00'}
+        self.worker = mock.Mock()
+        self.answer = {'result': 'sent', 'pane': '%7'}
+        self.deliver = mock.Mock(return_value={'results': [self.answer]})
+        for patch in (mock.patch.object(server.attention, 'STORE', self.store),
+                      mock.patch.object(server, 'PLANNER', self.planner),
+                      mock.patch.object(server.broadcast, 'deliver', self.deliver)):
+            patch.start()
+            self.addCleanup(patch.stop)
+
+    def submit(self, text):
+        return server.teams_answer(teams_replies.ANSWER_PREFIX + text, TARGET, classify=self.worker,
+                                   clock=lambda: NOW, zone=lambda: KOLKATA)
+
+    def test_brain_down_delivers_original_once_and_logs_no_reply_text(self):
+        self.worker.side_effect = TimeoutError('private reply')
+        stderr = StringIO()
+        with redirect_stderr(stderr):
+            self.assertEqual(self.submit('private reply'), self.answer)
+        self.assertEqual(stderr.getvalue(), 'commands: brain down\n')
+        self.deliver.assert_called_once()
+        self.assertEqual(self.deliver.call_args.args, ('[Answer from Teams] private reply', [TARGET]))
+        self.store.clear.assert_called_once_with('%7', 'thread-a')
+
+    def test_bypass_delivers_without_prefix_and_without_worker(self):
+        self.assertEqual(self.submit('AgEnT: snooze the alarm'), self.answer)
+        self.deliver.assert_called_once()
+        self.assertEqual(self.deliver.call_args.args, ('[Answer from Teams] snooze the alarm', [TARGET]))
+        self.worker.assert_not_called()
+
+    def test_empty_bypass_keeps_the_ask(self):
+        self.assertEqual(self.submit('send:  ')['result'], 'failed')
+        self.deliver.assert_not_called()
+        self.store.clear.assert_not_called()
+
+    def test_question_command_and_failed_command_keep_the_ask_and_do_not_send(self):
+        self.worker.side_effect = [{'action': 'unsure'}, {'action': 'stop_today'}, {'action': 'snooze'}]
+        self.assertEqual(self.submit('maybe?')['result'], 'question')
+        self.assertEqual(self.submit('stop calling today')['reason'], 'No calls until 10:00 tomorrow.')
+        self.store.act.return_value = False
+        self.assertEqual(self.submit('later')['reason'], 'That ask is gone.')
+        self.deliver.assert_not_called()
+        self.store.clear.assert_not_called()
+
+
+class EvalTest(unittest.TestCase):
+    def test_offline_fixture_and_rules_pass_without_network(self):
+        out = StringIO()
+        with mock.patch.object(call_commands, 'urlopen') as open_url, redirect_stdout(out):
+            self.assertEqual(call_commands_eval.main([]), 0)
+        open_url.assert_not_called()
+        self.assertIn('Overall', out.getvalue())

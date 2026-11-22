@@ -1,5 +1,7 @@
 import unittest_isolated  # noqa: F401  (B290: isolate before fixtures)
 from collections import deque
+from contextlib import redirect_stderr
+from io import StringIO
 import json
 import os
 from pathlib import Path
@@ -120,6 +122,57 @@ class TeamsRepliesTest(unittest.TestCase):
         self.assertEqual(len(self.confirms()), 1)
         self.assertIn('Not sent to B126 work: The tab shows a prompt. Answer in Tether.', self.confirms()[0])
 
+    def test_command_and_question_go_on_the_card_without_a_message(self):
+        self.with_status_tool()
+        key = teams_replies.open_key('%7', 'thread-a', ask_id='ask-a', clock=lambda: self.now)
+        self.pages[0] = {'replies': [{'sequence': 1, 'key': key, 'text': 'later'},
+                                     {'sequence': 2, 'key': key, 'text': 'maybe'}], 'last': 2}
+        results = iter([('command', 'Snoozed until 16:40.'), ('question', 'Which one?')])
+
+        def process(text, item):
+            kind, reason = next(results)
+            saved = json.loads((paths.CACHE / 'teams-replies.json').read_text())
+            self.assertEqual(saved['after'], 1 if kind == 'command' else 2)
+            self.assertEqual(item, {'pane': '%7', 'thread': 'thread-a', 'ask_id': 'ask-a'})
+            return {'pane': '%7', 'result': kind, 'reason': reason}
+
+        teams_replies.poll_once(self.config, process, clock=lambda: self.now, runner=self.runner)
+        self.assertEqual(self.statuses(), [
+            ['--sequence', '1', '--state', 'failed', '--tab=%7', '--reason=Snoozed until 16:40.'],
+            ['--sequence', '2', '--state', 'failed', '--tab=%7', '--reason=Which one?'],
+        ])
+        self.assertEqual(self.confirms(), [])
+
+    def test_question_falls_back_to_a_message_with_only_the_question(self):
+        self.with_status_tool(code=3)
+        key = teams_replies.open_key('%7', 'thread-a', clock=lambda: self.now)
+        self.pages[0] = {'replies': [{'sequence': 1, 'key': key, 'text': 'maybe'}], 'last': 1}
+        self.deliver = lambda *_: {'result': 'question', 'reason': 'Which one?'}
+        self.poll()
+        self.assertEqual([argv[3] for argv in self.confirms()], ['Which one?'])
+
+    def test_errors_do_not_log_reply_text_or_card_reason(self):
+        self.with_status_tool()
+        key = teams_replies.open_key('%7', 'thread-a', clock=lambda: self.now)
+        self.pages[0] = {'replies': [{'sequence': 1, 'key': key, 'text': 'private reply'},
+                                     {'sequence': 2, 'key': key, 'text': 'private reply'}], 'last': 2}
+        self.deliver = mock.Mock(side_effect=[ValueError('private reply'),
+                                             {'result': 'question', 'reason': 'private reply'}])
+        read = self.runner
+
+        def runner(argv, **kwargs):
+            if Path(argv[1]).name != 'chat-replies.py':
+                raise OSError(f'private reply in {argv}')
+            return read(argv, **kwargs)
+
+        stderr = StringIO()
+        with redirect_stderr(stderr):
+            teams_replies.poll_once(self.config, self.deliver, clock=lambda: self.now, runner=runner)
+        self.assertIn('delivery failed (ValueError)', stderr.getvalue())
+        self.assertIn('status failed (OSError)', stderr.getvalue())
+        self.assertIn('confirm failed (OSError)', stderr.getvalue())
+        self.assertNotIn('private reply', stderr.getvalue())
+
     def test_a_card_that_cannot_show_the_result_gets_a_message(self):
         self.with_status_tool(code=3)  # an old card, or Teams refused the update
         key = teams_replies.open_key('%7', 'thread-a', clock=lambda: self.now)
@@ -200,12 +253,13 @@ class TeamsRepliesTest(unittest.TestCase):
         with mock.patch.object(urgent_ping, '_PANES', {}), mock.patch.object(urgent_ping, '_SENT', deque()), \
                 mock.patch.object(urgent_ping, '_name', lambda pane: ''), \
                 mock.patch.object(urgent_ping.threading, 'Thread') as thread:
-            self.assertTrue(urgent_ping.send({'pane': '%7', 'thread': 'thread-a', 'next': 'Pick one'}, runner=runner))
+            self.assertTrue(urgent_ping.send({'pane': '%7', 'thread': 'thread-a', 'id': 'ask-a', 'next': 'Pick one'}, runner=runner))
             argv = thread.call_args.kwargs['args'][0]
             key = argv[argv.index('--reply-key') + 1]
             self.assertTrue(teams_replies.reader(self.config))
             saved = json.loads((paths.CACHE / 'teams-replies.json').read_text())['keys'][key]
             self.assertEqual((saved['pane'], saved['thread']), ('%7', 'thread-a'))
+            self.assertEqual(saved['ask_id'], 'ask-a')
             (paths.CONFIG / 'urgent-ping.json').write_text(json.dumps({**self.config, 'fields': {'space': 'team'}}))
             self.assertTrue(urgent_ping.send({'pane': '%8', 'thread': 't', 'next': 'Pick'}, runner=runner))
             self.assertNotIn('--reply-key', thread.call_args.kwargs['args'][0])

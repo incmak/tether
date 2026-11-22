@@ -94,6 +94,7 @@ import previews
 import dev_previews
 import repo_panel
 import teams_replies
+import call_commands
 import urgent_ping
 import files
 import office_addon
@@ -161,6 +162,7 @@ TERMINAL_ASSETS = {'html': (ROOT / 'termius.html').read_text(), 'js': (ROOT / 't
 CONFIG = paths.private_file('default_conversation.json')
 TTYD_PORT = int(os.environ.get('MOBILE_TMUX_TTYD_PORT', '7682'))
 MAIN_PORT = int(os.environ.get('MOBILE_TMUX_PORT', '7683'))
+PLANNER = None  # The call driver supplies the shared planner when calls are configured.
 # Container response headers that act on the whole host or would let the container pick who frames it.
 LIVE_DROPPED_HEADERS = {'set-cookie', 'set-cookie2', 'clear-site-data', 'content-security-policy',
                         'content-security-policy-report-only', 'x-frame-options', 'access-control-allow-origin',
@@ -1889,9 +1891,24 @@ def review_send(config, message, state=None, *, receipt=False, held=False):
     return result
 
 
-def teams_answer(text, item):
-    """Deliver one Teams answer (B126) to its tab through the broadcast guards; returns the result row.
-    A delivered answer is your answer to that tab, like one typed in Tether: its ask clears."""
+def teams_answer(text, item, *, classify=call_commands.classify, clock=time.time, zone=tether_zone.zone):
+    """Apply a card command or deliver the answer through the broadcast guards."""
+    prefix = teams_replies.ANSWER_PREFIX
+    if text.startswith(prefix):
+        try:
+            command = call_commands.interpret(text[len(prefix):], now=clock(), zone=zone(), classify=classify)
+        except call_commands.BrainDown:
+            print('commands: brain down', file=sys.stderr)
+        else:
+            if command.action != 'answer':
+                planner = PLANNER
+                settings = planner.settings() if planner is not None and command.action == 'stop_today' else {}
+                return {'pane': item['pane'], **call_commands.execute(
+                    command, item, planner=planner, attention=attention.STORE, settings=settings)}
+            if command.answer_text is not None:
+                if not command.answer_text:
+                    return {'pane': item['pane'], 'result': 'failed', 'reason': 'Enter an answer after the prefix.'}
+                text = prefix + command.answer_text
     result = broadcast.deliver(text, [item], entries=sessions, status=live_status, send=partial(send_text, user=True))['results'][0]
     if result.get('result') in ('sent', 'sent_busy'):
         attention.STORE.clear(item['pane'], item.get('thread'))
