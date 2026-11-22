@@ -377,6 +377,24 @@ class TeamsAnswerTest(unittest.TestCase):
         self.send.assert_not_called()
         self.assertEqual(self.store.ask('%7', 'thread-a')['id'], self.target['ask_id'])
 
+    def test_stale_card_is_refused_before_classification(self):
+        # An unsure or busy answer would post a new reply box for the old ask.
+        newer = self.card_for('Pick another plan.', 'second')
+        error = HTTPError('http://worker/command', 503, '', {}, BytesIO(b'{"busy":true}'))
+        for name, worker in (('unsure', {'return_value': {'action': 'unsure', 'question': 'Which?'}}),
+                             ('busy', {'side_effect': call_commands.classify})):
+            with self.subTest(name=name):
+                self.worker.reset_mock(return_value=True, side_effect=True)
+                self.worker.configure_mock(**worker)
+                with mock.patch.object(call_commands, 'urlopen', side_effect=error) as opened:
+                    self.assertEqual(self.submit('No calls for three hours'), {
+                        'pane': '%7', 'result': 'failed', 'reason': 'This card is for an older question. Answer in Tether.',
+                    })
+                opened.assert_not_called()
+                self.worker.assert_not_called()
+                self.send.assert_not_called()
+                self.assertEqual(self.store.ask('%7', 'thread-a')['id'], newer['ask_id'])
+
     def test_empty_bypass_keeps_the_ask(self):
         self.assertEqual(self.submit('send:  ')['result'], 'failed')
         self.send.assert_not_called()

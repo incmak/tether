@@ -1904,6 +1904,11 @@ def teams_answer(text, item, *, classify=call_commands.classify, clock=time.time
         ask = attention.STORE.ask(pane, thread)
         return ask is not None and ask['id'] == ask_id
 
+    # Refuse an old card before the command model runs: an unsure or busy result would post a new reply box
+    # for the old ask. The checks under SEND_LOCK below still catch a newer ask that arrives meanwhile.
+    with SEND_LOCK:
+        if not current_ask():
+            return stale_result
     prefix = teams_replies.ANSWER_PREFIX
     if text.startswith(prefix):
         try:
