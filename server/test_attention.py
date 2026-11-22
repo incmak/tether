@@ -1,5 +1,5 @@
 import unittest_isolated  # noqa: F401  (B290: isolate before fixtures)
-from datetime import datetime
+from datetime import datetime, timezone
 import hashlib
 import io
 import json
@@ -11,6 +11,8 @@ from unittest import mock
 
 import attention
 import lessons
+import prefs_sync
+import tether_zone
 
 
 class Clock:
@@ -100,6 +102,85 @@ class AttentionTest(unittest.TestCase):
         for text in (None, '', 'No urgent ask.', 'Urgent:', 'An Urgent: aside'):
             self.assertIsNone(attention.urgent_text(text))
         self.assertEqual(attention.urgent_text('Urgent: ' + 'x' * 200), 'x' * (attention.LIMIT - 1) + '…')
+
+    def test_call_text_requires_urgent_just_above_final_yes(self):
+        for urgent, gap, status in (
+            ('Urgent: Pick  one?', '\n', 'Needs you: yes'),
+            ('**Urgent:** **Pick** `one`?', '\n\n \n', '`Needs you: yes`'),
+        ):
+            with self.subTest(urgent=urgent):
+                self.assertEqual(attention.call_text(urgent + gap + status), 'Pick one?')
+        for reply in ('Urgent: Pick one?\nNeeds you: no', 'Urgent: Pick one?', 'Needs you: yes',
+                      'Urgent: **\nNeeds you: yes', 'Urgent: Pick one?\nNeeds you: yes\nExtra text'):
+            with self.subTest(reply=reply):
+                self.assertIsNone(attention.call_text(reply))
+        quoted = '> Urgent: An example?\nThat was only an example.\nNeeds you: yes'
+        self.assertIsNone(attention.call_text(quoted))
+        self.assertEqual(attention.urgent_text(quoted), 'An example?')
+        self.assertEqual(attention.call_text('Urgent: ' + 'x' * 400 + '\nNeeds you: yes'), 'x' * 299 + '…')
+
+    def test_new_reply_replaces_then_removes_call_text(self):
+        self.world.turn('%1', 'Urgent: First question?\nNeeds you: yes', 10)
+        self.world.observe(entry())
+        self.world.turn('%1', 'Urgent: Second question?\nNeeds you: yes', 20)
+        self.world.observe(entry())
+        self.assertEqual(self.store.call_candidates()[0]['call'], 'Second question?')
+        self.world.turn('%1', '> Urgent: Example?\nNext: Choose a plan.\nNeeds you: yes', 30)
+        self.world.observe(entry())
+        self.assertNotIn('call', self.store.asks['%1'])
+        self.assertEqual(self.store.call_candidates(), [])
+        self.assertTrue(self.store.ask('%1', 't1')['urgent'])
+
+    def test_mark_opened_retries_when_the_ask_moves_before_the_write(self):
+        self.world.turn('%1', 'Urgent: Pick one?\nNeeds you: yes', 10)
+        self.world.observe(entry())
+        ask = self.store.ask('%1', 't1')
+        act = self.store.act
+
+        def move_then_act(pane, thread, action, ask_id=None):
+            if pane == '%1':
+                with self.store.lock:
+                    self.store.asks['%3'] = self.store.asks.pop('%1')
+            return act(pane, thread, action, ask_id=ask_id)
+
+        with mock.patch.object(self.store, 'act', side_effect=move_then_act):
+            self.assertTrue(self.store.mark_opened('%1', ask['id'])['opened'])
+        self.assertTrue(self.store.asks['%3']['opened'])
+
+    def test_mark_opened_opens_an_ask_parked_between_panes(self):
+        self.world.turn('%1', 'Urgent: Pick one?\nNeeds you: yes', 10)
+        self.world.observe(entry())
+        ask = self.store.ask('%1', 't1')
+        with self.store.lock:
+            self.store.parked['t1'] = dict(self.store.asks.pop('%1'), parked_at=self.clock.now)
+        self.assertTrue(self.store.mark_opened('%1', ask['id'])['opened'])
+        self.assertTrue(attention.Attention(self.path, self.clock).parked['t1']['opened'])
+
+    def test_call_candidates_are_private_snapshots_and_mark_opened_checks_id(self):
+        self.world.turn('%1', 'Urgent: Pick one?\nNeeds you: yes', 10)
+        self.world.observe(entry())
+        ask = self.store.ask('%1', 't1')
+        self.assertNotIn('call', ask)
+        candidate, = self.store.call_candidates()
+        self.assertEqual(candidate, dict(id=ask['id'], pane='%1', thread='t1', call='Pick one?',
+                                         grace_end=self.clock.now + attention.URGENT_GRACE,
+                                         opened=False, snoozed=False, later=False))
+        candidate['call'] = 'Changed snapshot'
+        self.assertFalse(self.store.mark_opened('%1', 'stale'))
+        # The pane is a hint: an ask that moved to another pane still opens by its id.
+        self.assertTrue(self.store.mark_opened('%2', ask['id'])['opened'])
+        candidate, = self.store.call_candidates()
+        self.assertEqual((candidate['call'], candidate['opened']), ('Pick one?', True))
+
+        self.store.act('%1', 't1', 'snooze', ask_id=ask['id'])
+        self.assertTrue(self.store.call_candidates()[0]['snoozed'])
+        self.assertFalse(self.store.call_candidates(self.clock.now + attention.SNOOZE)[0]['snoozed'])
+        self.store.act('%1', 't1', 'later', ask_id=ask['id'])
+        self.assertTrue(self.store.call_candidates()[0]['later'])
+        for kind, due in (('approval', self.clock.now), ('reply', None), ('reply', 'soon'), ('reply', True)):
+            with self.subTest(kind=kind, due=due):
+                self.store.asks['%1'].update(kind=kind, ping_due=due)
+                self.assertEqual(self.store.call_candidates(), [])
 
     def test_new_urgent_replies_notify_once_each_and_keep_the_first_since(self):
         self.world.turn('%1', 'Next: normal\nNeeds you: yes', 10)
@@ -696,19 +777,36 @@ class AttentionTest(unittest.TestCase):
     def test_digest_is_off_by_default_and_sends_once_a_day(self):
         self.world.turn('%1', 'Next: a.\nNeeds you: yes', 10)
         self.world.observe(entry())
-        morning = datetime(2026, 11, 8, 9, 5)
+        zone = tether_zone.zone()
+        morning = datetime(2026, 11, 8, 9, 5, tzinfo=zone)
         self.assertIsNone(self.store.digest_due(morning))
         self.store.set_digest(True, 9)
-        self.assertIsNone(self.store.digest_due(datetime(2026, 11, 8, 8, 59)))
+        self.assertIsNone(self.store.digest_due(datetime(2026, 11, 8, 8, 59, tzinfo=zone)))
         self.clock.now += 3 * 86400
         payload = self.store.digest_due(morning)
         self.assertEqual(payload['body'], '1 tab waits on you, oldest 3 days.')
-        self.assertIsNone(self.store.digest_due(datetime(2026, 11, 8, 15, 0)))
+        self.assertIsNone(self.store.digest_due(datetime(2026, 11, 8, 15, tzinfo=zone)))
         with self.assertRaises(ValueError):
             self.store.set_digest(True, 24)
 
+    def test_digest_uses_the_preference_hour_and_day(self):
+        self.enterContext(mock.patch.object(prefs_sync, 'FILE', self.path.with_name('prefs.json')))
+        prefs_sync.save({'timeZone': 'America/New_York'})
+        self.world.turn('%1', 'Next: a.\nNeeds you: yes', 10)
+        self.world.observe(entry())
+        self.store.set_digest(True, 20)
+        at = datetime(2026, 11, 19, 1, tzinfo=timezone.utc).timestamp()
+        # New York reaches 20:00 on the 18th while Kolkata is at 06:30 on the 19th.
+        with mock.patch.object(tether_zone.time, 'time', return_value=at - 60):
+            self.assertIsNone(self.store.digest_due())
+        with mock.patch.object(tether_zone.time, 'time', return_value=at):
+            self.assertEqual(self.store.digest_due()['title'], 'Waiting on you')
+            self.assertEqual(self.store.digest['sent'], '2026-11-18')
+            self.assertIsNone(self.store.digest_due())
+
 
     def test_digest_includes_lesson_review_with_or_without_asks(self):
+        zone = tether_zone.zone()
         for asks in (False, True):
             for reason, count in (('disputed', 7), ('new', 7), ('time', 20)):
                 with self.subTest(asks=asks, reason=reason):
@@ -718,28 +816,29 @@ class AttentionTest(unittest.TestCase):
                     if asks:
                         self.world.turn('%1', 'Next: choose.\nNeeds you: yes', 10)
                         self.world.observe(entry())
-                    payload = self.store.digest_due(datetime(2026, 11, 8, 9, 5))
+                    payload = self.store.digest_due(datetime(2026, 11, 8, 9, 5, tzinfo=zone))
                     expected = (f'1 tab waits on you, oldest 1 minutes. {count} lessons to review.' if asks
                                 else f'Lessons to review: {count}.')
                     self.assertEqual(payload['body'], expected)
                     self.assertEqual(payload['url'], '/chat/?go=attention')
-                    self.assertIsNone(self.store.digest_due(datetime(2026, 11, 8, 15)))
+                    self.assertIsNone(self.store.digest_due(datetime(2026, 11, 8, 15, tzinfo=zone)))
 
     def test_digest_review_count_of_one_is_singular(self):
         self.store.set_digest(True, 9)
         self.review.return_value = {'due': True, 'reason': 'disputed', 'new': 0, 'disputed': 1, 'total': 4}
         self.world.turn('%1', 'Next: choose.\nNeeds you: yes', 10)
         self.world.observe(entry())
-        payload = self.store.digest_due(datetime(2026, 11, 8, 9, 5))
+        payload = self.store.digest_due(datetime(2026, 11, 8, 9, 5, tzinfo=tether_zone.zone()))
         self.assertEqual(payload['body'], '1 tab waits on you, oldest 1 minutes. 1 lesson to review.')
 
     def test_digest_review_error_keeps_previous_behavior(self):
+        zone = tether_zone.zone()
         self.store.set_digest(True, 9)
         self.review.side_effect = RuntimeError('review unavailable')
-        self.assertIsNone(self.store.digest_due(datetime(2026, 11, 8, 9)))
+        self.assertIsNone(self.store.digest_due(datetime(2026, 11, 8, 9, tzinfo=zone)))
         self.world.turn('%1', 'Next: choose.\nNeeds you: yes', 10)
         self.world.observe(entry())
-        payload = self.store.digest_due(datetime(2026, 11, 9, 9))
+        payload = self.store.digest_due(datetime(2026, 11, 9, 9, tzinfo=zone))
         self.assertEqual(payload['body'], '1 tab waits on you, oldest 1 minutes.')
 
 
@@ -755,7 +854,7 @@ class StaleAskTest(unittest.TestCase):
     def setUp(self):
         folder = self.enterContext(tempfile.TemporaryDirectory())
         self.path = Path(folder) / 'attention.json'
-        self.clock = Clock(datetime(2026, 11, 5, 10).timestamp())
+        self.clock = Clock(datetime(2026, 11, 5, 10, tzinfo=tether_zone.zone()).timestamp())
         self.log = FakeLog(self.clock)
         self.on_urgent = mock.Mock()
         self.store = attention.Attention(self.path, self.clock, on_urgent=self.on_urgent, log=self.log)
@@ -1160,7 +1259,7 @@ class RouteTest(unittest.TestCase):
     def setUp(self):
         self.dir = tempfile.TemporaryDirectory()
         self.path = Path(self.dir.name) / 'a.json'
-        self.clock = Clock(datetime(2026, 11, 21, 11).timestamp())
+        self.clock = Clock(datetime(2026, 11, 21, 11, tzinfo=tether_zone.zone()).timestamp())
         self.log = FakeLog(self.clock)
         self.store = attention.Attention(self.path, self.clock, log=self.log)
         self.store.note_reply('%1', 't1', 'Next: a.\nNeeds you: yes', 'first')
@@ -1487,7 +1586,7 @@ class RouteTest(unittest.TestCase):
         return move
 
     def test_undo_dated_before_midnight_counts_the_same_on_home_and_log(self):
-        midnight = attention._local_midnight(datetime(2026, 11, 23, 12).timestamp())
+        midnight = datetime(2026, 11, 23, tzinfo=tether_zone.zone()).timestamp()
         move = self.undo_with_pending_line(midnight + 10)
         self.clock.now = midnight - 10                     # the clock steps back across midnight
         self.store._failed_undos.clear()
@@ -1593,7 +1692,7 @@ class RouteTest(unittest.TestCase):
 
     def test_get_log_adds_undo_targets_and_counts_moves_since_local_midnight(self):
         today = self.clock.now
-        midnight = datetime(2026, 11, 21).timestamp()
+        midnight = datetime(2026, 11, 21, tzinfo=tether_zone.zone()).timestamp()
         ask = self.store.ask('%1', 't1')
         self.clock.now = today - 8 * 86400
         self.log.record('auto.stale_ask', 'Outside the window')
@@ -1650,13 +1749,14 @@ class RouteTest(unittest.TestCase):
                 }))
                 self.assertEqual(self.post('rules', {'stale': False}), (200, {'rules': {'stale': False}}))
 
-    def test_log_today_start_is_server_local_midnight(self):
+    def test_log_today_start_is_tether_zone_midnight(self):
+        zone = tether_zone.zone()
         for day, hour in ((21, 23), (22, 0)):
             with self.subTest(day=day, hour=hour):
-                self.clock.now = datetime(2026, 11, day, hour, 15).timestamp()
+                self.clock.now = datetime(2026, 11, day, hour, 15, tzinfo=zone).timestamp()
                 status, log = self.get('/log')
                 self.assertEqual(status, 200)
-                self.assertEqual(log['today_start'], datetime(2026, 11, day).timestamp())
+                self.assertEqual(log['today_start'], datetime(2026, 11, day, tzinfo=zone).timestamp())
 
 
 class AnswerEndpointTest(unittest.TestCase):
@@ -1755,3 +1855,37 @@ class AnswerEndpointTest(unittest.TestCase):
 
 if __name__ == '__main__':
     unittest.main()
+
+
+class TetherZoneDayTest(unittest.TestCase):
+    """B351: Attention's "today" starts at midnight in the Tether zone, not the host zone."""
+
+    def test_today_starts_at_midnight_in_the_tether_zone(self):
+        from zoneinfo import ZoneInfo
+        at = datetime(2026, 11, 22, 3, 0, tzinfo=timezone.utc).timestamp()  # New York 21 Nov 22:00, Kolkata 22 Nov 08:30
+        cases = {'America/New_York': datetime(2026, 11, 21, 5, 0, tzinfo=timezone.utc),
+                 'Asia/Kolkata': datetime(2026, 11, 21, 18, 30, tzinfo=timezone.utc)}
+        for name, start in cases.items():
+            with self.subTest(zone=name), mock.patch.object(tether_zone, 'zone', return_value=ZoneInfo(name)):
+                self.assertEqual(attention._local_midnight(at), start.timestamp())
+
+    def test_automation_log_uses_the_same_zone_for_the_name_and_today(self):
+        clock = Clock(datetime(2026, 11, 21, 12, tzinfo=timezone.utc).timestamp())
+        audit = FakeLog(clock)
+        audit.record('auto.stale_ask', 'Moved an ask to Later')
+        clock.now = datetime(2026, 11, 22, 3, tzinfo=timezone.utc).timestamp()
+        folder = self.enterContext(tempfile.TemporaryDirectory())
+        store = attention.Attention(Path(folder) / 'attention.json', clock, log=audit)
+        cases = (
+            ('America/New_York', datetime(2026, 11, 21, 5, tzinfo=timezone.utc), 1, 'Asia/Kolkata'),
+            ('Asia/Kolkata', datetime(2026, 11, 21, 18, 30, tzinfo=timezone.utc), 0, 'America/New_York'),
+        )
+        for name, start, count, changed in cases:
+            with self.subTest(zone=name), mock.patch.object(tether_zone, 'name', return_value=name) as zone_name:
+                # A preference change after the first read must not affect this response.
+                zone_name.side_effect = [name, changed, changed]
+                log = store.automation_log()
+                self.assertEqual(log['zone'], name)
+                self.assertEqual(log['today_start'], start.timestamp())
+                self.assertEqual(log['handled_today'], count)
+                zone_name.assert_called_once_with()

@@ -1,10 +1,10 @@
-// Settings › Activity (ActivityLog.tsx) and the level Undo toast (LevelUndo.tsx), against an existing build. Every API
+// Settings › Activity log (ActivityLog.tsx) and the level Undo toast (LevelUndo.tsx), against an existing build. Every API
 // request stays in this page's fixtures; no terminal and no real setting is touched.
 // Run: cd ui && npm run test:ui (or node test_activity_log_ui.cjs after a build).
 const http = require('node:http')
 const fs = require('node:fs/promises')
 const path = require('node:path')
-const { getBrowser, serveLocal, shotsDir } = require('./browser_test_helper.cjs')
+const { getBrowser, serveLocal, shotsDir, prefsStore } = require('./browser_test_helper.cjs')
 
 const DIST = path.resolve(process.env.DIST || path.join(__dirname, 'dist'))
 const SHOTS = shotsDir('activity-log')
@@ -65,7 +65,7 @@ const fixture = {
   sessions: { sessions: [pane], default_thread: 't1' },
   chat: { messages: [], busy: false, thread: 't1', agent: 'claude', writable: true, session: '%1', earlier: 0, limit: 100, state: 'Idle', approval: null },
   footer: { observed: true, model: 'Opus 5.5', mode: 'default', notices: [] }, subagents: { main: null, agents: [], tasks: [] },
-  prefs: { prefs: {}, version: 1 }, 'projects/marks': {}, 'projects/backlog': { text: '' }, 'side-shells': { shells: [] },
+  'projects/marks': {}, 'projects/backlog': { text: '' }, 'side-shells': { shells: [] },
   update: { current: '0.0.0', latest: '0.0.0', available: false }, host: { name: 'Test server', office: false },
   catalog: { commands: [], plugins: [], mcp: [], note: '' }, stream: {}, 'codex-runs': { pane: '%1', running: 0, runs: [] },
   'autonomy/review': { due: false, reason: null, new: 0, disputed: 0, total: 0, last_review: 0, snoozed_until: 0, groups: [] },
@@ -85,6 +85,7 @@ async function main() {
   const pageErrors = [], unexpected = new Set(), asks = [], posts = []
   let mode = 'rows'  // rows | empty | error
   let all = entries(), level = 3, rev = 0, autonomy = 4, projectCodex = { override: false, level: 3 }
+  let prefs = prefsStore({ zone: 'America/New_York' })
   // A request the test holds: `seen` resolves when it arrives, and it is answered only on `release()`, or with
   // release({ status, json }) instead. The test waits on these events, never on a timer.
   const gates = []
@@ -137,7 +138,7 @@ async function main() {
       if (url.pathname.endsWith('/sw.js')) return route.fulfill({ status: 404, body: '' })
       if (url.pathname.includes('/api/')) {
         const endpoint = url.pathname.split('/api/')[1]
-        if (request.method() !== 'GET' && endpoint === 'prefs') return route.fulfill({ json: { prefs: {}, version: 1 } })
+        if (endpoint === 'prefs') return route.fulfill({ json: request.method() === 'GET' ? prefs.get() : prefs.post(request.postDataJSON()) })
         if (request.method() === 'POST' && endpoint === 'ui-usage') return route.fulfill({ json: { gen: '' } })
         if (endpoint === 'audit') {
           if (request.method() !== 'GET') { unexpected.add(`${request.method()} audit`); return route.fulfill({ status: 405, json: { error: 'read only' } }) }
@@ -436,12 +437,35 @@ async function main() {
         && asks[asks.length - 1].get('actor') === 'An agent tab')
       await section.locator('.audit-tools').getByRole('button', { name: 'Clear filters' }).click()
       await page.waitForFunction(() => document.querySelectorAll('section.activity-log .audit-row').length === 50)
-      // Date range: From today sends since = the start of today, local time.
-      // The browser's day and time zone, not the runner's: they differ when CI sets TZ (B56 review).
-      const [day, since] = await page.evaluate(() => { const now = new Date(); return [now.toLocaleDateString('en-CA'), String(new Date(now.getFullYear(), now.getMonth(), now.getDate()).getTime() / 1000)] })
-      await section.locator('.audit-dates input').first().fill(day)
-      await page.waitForFunction(() => document.querySelectorAll('section.activity-log .audit-row').length === 5)
-      check(`${at} From sends the start of the local day`, asks[asks.length - 1].get('since') === since, `${asks[asks.length - 1].get('since')} ${since}`)
+      // A date filter covers a whole day in Tether, including the 23-hour spring DST day.
+      const from = section.locator('.audit-dates input').first(), to = section.locator('.audit-dates input').last()
+      const dateRange = (start, end) => page.waitForRequest(request => isAudit(new URL(request.url()), params => (
+        Number(params.get('since')) === Date.parse(start) / 1000 && Number(params.get('until')) === Date.parse(end) / 1000)))
+      const ranges = (start, end) => dateRange(`2026-03-08T${start}Z`, `2026-03-09T${end}Z`)
+      const pullPrefs = () => page.evaluate(() => window.dispatchEvent(new Event('tether-prefs-pull')))
+      const spring = ranges('05:00:00', '04:00:00')
+      await from.fill('2026-03-08')
+      await to.fill('2026-03-08')
+      await spring
+      check(`${at} the server's zone covers the 23-hour day`, true)
+      prefs.post({ changes: { timeZone: 'Asia/Kolkata' } })
+      const kolkata = dateRange('2026-03-07T18:30:00Z', '2026-03-08T18:30:00Z')
+      await pullPrefs()
+      await kolkata
+      check(`${at} the synced override updates the open date filter`, true)
+      prefs.post({ changes: { timeZone: undefined } })
+      const restored = ranges('05:00:00', '04:00:00')
+      await pullPrefs()
+      await restored
+      prefs = prefsStore({ ...prefs.get(), zone: 'UTC' })
+      const utc = ranges('00:00:00', '00:00:00')
+      await pullPrefs()
+      await utc
+      check(`${at} the server default updates without a prefs version change`, true)
+      prefs = prefsStore({ ...prefs.get(), zone: 'America/New_York' })
+      const resetZone = ranges('05:00:00', '04:00:00')
+      await pullPrefs()
+      await resetZone
       await section.locator('.audit-tools').getByRole('button', { name: 'Clear filters' }).click()
 
       // Empty and error states.

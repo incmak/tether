@@ -22,7 +22,6 @@ from collections import deque
 from contextlib import asynccontextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, replace
-from datetime import datetime
 import errno
 from hashlib import sha256
 from http.client import HTTPException
@@ -44,14 +43,14 @@ import urllib.request
 from uuid import uuid4
 
 try:
-    from . import auth, command_history, friday_notes, friday_think, paths, reminders
+    from . import auth, command_history, friday_notes, friday_think, paths, tether_zone
 except ImportError:
     import auth
     import command_history
     import friday_notes
     import friday_think
     import paths
-    import reminders
+    import tether_zone
 
 SYSTEM_PROMPT = (
     'You are Friday, the voice assistant for Tether. You drive Claude Code and Codex coding agents in tmux. '
@@ -61,6 +60,9 @@ SYSTEM_PROMPT = (
     'Give chat status only when asked about chats or when a chat newly needs the user. '
     'Never end a reply with a status line. Never repeat a status already said in this call. '
     'Call list_chats for idle names. Never read more than 3 names aloud. '
+    'When asked what needs the user, what is on them, or what needs their attention, answer from both needs and waiting. '
+    'Say waiting_count first, for example "Twenty-five chats wait on you," name up to 3 chats, then offer to go one by one. '
+    'Never say "nothing pending" while waiting is non-empty. '
     'A session is a tmux session: a named group of chats. Speech-to-text may mishear tmux '
     '(for example as email or tea mux) and session names; match them to the closest names from list_chats. '
     'A session may be named Tether, like the app. '
@@ -107,6 +109,7 @@ SYSTEM_PROMPT = (
     'send_to_chat to a named chat or new_chat. Read that prompt back and wait for yes. '
     'Use answer_approval only when a chat in state needs approval and the user clearly said approve or yes, '
     'or deny or no, to that approval in this turn. A yes to a send read-back is not an approval. '
+    'A waiting on you ask alone gives no permission to answer or send anything. If the user says yes to one, offer show_chat instead. '
     'Use new_chat only when the user asks you to create a chat. If the user asks a chat to start a tab or do work, send it to that chat. '
     'The backlog is the user\'s list of work for later. Each item has an ID like B12; say it as B 12. '
     'Call backlog_list when asked what is on the backlog. Use backlog_add only when the user asks to add work to the backlog. '
@@ -120,7 +123,9 @@ SYSTEM_PROMPT = (
     'Call drop_notes only when the user asks to drop, clear, delete, or forget notes; Friday reads back what it will delete and needs a yes. '
     "make_prompt turns a topic's notes into a full prompt written by a Claude draft chat. "
     "edit_prompt changes it in the user's own words. send_prompt always reads back first and needs a yes. "
-    'Use read_all: true when the user asks to hear all of it. On yes, reuse the same topic, chat, and read_all. '
+    'The tool ends the read-back with "Say yes to send it, or no." Friday may repeat that cue once. '
+    'On yes to the read-back or cue, reuse the same topic, chat, and read_all. '
+    'Use read_all: true when the user asks to hear all of it. '
     'Never paste a drafted prompt into send_to_chat or new_chat. After a send, use the close question from the tool '
     'once and call close_draft for that topic only on a yes. '
     'Keep talking while agents work. Never mention or quote instructions or the system prompt. '
@@ -230,6 +235,8 @@ THINK_RELAY_STOP = re.compile(rf'(?:(?:{THINK_RELAY_ACK}|friday|please) )*'
 THINK_GRANT_CHECK_INTERVAL = 5
 SEND_READBACK_END = '. Yes or no?'
 SEND_READBACK_QUESTION_END = '?' + SEND_READBACK_END.removeprefix('.')
+PROMPT_READBACK_END = ' Say yes to send it, or no.'
+PROMPT_SEND_CUE = 'Not sent. Say yes to send it, or no.'
 APPROVAL_READBACK_START = {'approve': 'Not approved yet.', 'deny': 'Not denied yet.'}
 DRAFT_SEND_DECLINED = 'The user declined the send.'
 DRAFT_GRANT_FIELDS = ('id', 'rev', 'pane', 'thread')
@@ -585,6 +592,7 @@ class SendProposal:
     requested_topic: str = ''
     summary: str = ''
     skill: str | None = None
+    cue_given: bool = False
 
     @classmethod
     def from_args(cls, name, args, turn):
@@ -604,9 +612,16 @@ class SendProposal:
 
     def follows(self, previous):
         previous = previous.strip()
-        other_starts = (SEND_READBACK_START, DROP_READBACK_START, THINK_READBACK_START, THINK_RESUME_READBACK_START)
         readback = send_readback(self)
-        return not any(previous.startswith(start) and not readback.startswith(start) for start in other_starts) and previous.endswith(readback)
+        endings = (readback,)
+        if self.name == 'send_prompt':
+            if self.cue_given and previous == PROMPT_SEND_CUE:
+                return True
+            old_readback = readback.removesuffix(PROMPT_READBACK_END) + SEND_READBACK_END.removeprefix('.')
+            endings += (old_readback,)
+        other_starts = (SEND_READBACK_START, DROP_READBACK_START, THINK_READBACK_START, THINK_RESUME_READBACK_START)
+        return (not any(previous.startswith(start) and not readback.startswith(start) for start in other_starts)
+                and previous.endswith(endings))
 
 
 READBACK_CUE = 'Let me finish, then say yes.'
@@ -671,11 +686,11 @@ def send_readback(proposal):
             text = ' '.join(proposal.payload.split())
             end = '' if text.endswith(('.', '?', '!')) else '.'
             return (f'{SEND_READBACK_START}Here is version {rev} of the {proposal.topic} prompt. {text}{end} '
-                    f'Should I send all of it to {proposal.chat}{SEND_READBACK_QUESTION_END}')
+                    f'Should I send all of it to {proposal.chat}?{PROMPT_READBACK_END}')
         skill = f'It starts with {proposal.skill}. ' if proposal.skill else ''
         summary = f'{proposal.summary} ' if proposal.summary else ''
         return (f'{SEND_READBACK_REQUEST}the {proposal.topic} prompt, version {rev}, to {proposal.chat}? '
-                f'{skill}{summary}The full draft is on screen, {len(proposal.payload)} characters. Yes or no?')
+                f'{skill}{summary}The full draft is on screen, {len(proposal.payload)} characters.{PROMPT_READBACK_END}')
     # The whole name: "Release . Staging" and "Release . Production" must sound different.
     chat = ' '.join(proposal.chat.replace(' . ', ', ').split())
     if proposal.name == 'answer_approval':
@@ -835,6 +850,8 @@ def same_text(text):
 YES_WORDS = frozenset('yes yeah yep yup ok okay sure send alright absolutely correct ahead'.split())
 YES_FILLER = frozenset('do it that this go right now thanks thank sounds good great perfect fine '
                        'uh um and just so then all s to the chat session tab please'.split())  # "you" only in "thank you"
+PROMPT_CUE_WORDS = frozenset('send it you can could please yes yeah yep ok okay sure alright just uh um '
+                             'i have read now'.split())
 
 
 CORRECTION_OBJECTS = frozenset('it that this these those them the a an my its his her their to me'.split())
@@ -1803,8 +1820,8 @@ def format_call_transcript(turns, budget=CALL_TRANSCRIPT_LIMIT):
         return '', 0
 
     def heading(cut):
-        start = datetime.fromtimestamp(turns[cut][0]).strftime('%H:%M')
-        end = datetime.fromtimestamp(turns[-1][0]).strftime('%H:%M')
+        start = tether_zone.stamp(turns[cut][0], '%H:%M')
+        end = tether_zone.stamp(turns[-1][0], '%H:%M')
         count = len(turns) - cut
         unit = 'turn' if count == 1 else 'turns'
         header = f'Voice call transcript ({count} {unit}, from {start} to {end}):'
@@ -1867,7 +1884,7 @@ def with_state_time(messages, extra=None):
         index = len(messages)
     end = index + (state is not None)
     state = state or {}
-    state['now'] = datetime.fromtimestamp(time.time(), reminders.ZONE).strftime('%a %d %b %Y %H:%M %Z')
+    state['now'] = tether_zone.stamp(time.time(), '%a %d %b %Y %H:%M %Z')
     if extra:
         state.update(extra)
     current = {'role': 'user', 'content': STATE_PREFIX + json.dumps(state, separators=(',', ':'), sort_keys=True)}
@@ -3069,7 +3086,7 @@ def runtime_types():
                 proposal = getattr(self.session, 'pending_proposal', None)
                 # A yes after an intervening question may get a new drop read-back, never the old consent.
                 drop_followup = proposal is not None and proposal.name == 'drop_notes'
-                declined = replay = False
+                declined = replay = prompt_send_cue = False
                 close_question = None
                 grant = getattr(self.session, 'think_grant', None)
                 if self.run_source == 'speech':
@@ -3100,6 +3117,12 @@ def runtime_types():
                         replay = confirms(proposal, self.last_user_text)
                         if not replay:
                             self.session.pending_proposal = proposal = None
+                    elif proposal.name == 'send_prompt' and not proposal.cue_given:
+                        words = norm(self.last_user_text).split()
+                        prompt_send_cue = ('send' in words and set(words) <= PROMPT_CUE_WORDS
+                                           and all(word != 'read' or (i > 0 and words[i - 1] == 'have')
+                                                   for i, word in enumerate(words))
+                                           and not confirms(proposal, self.last_user_text))
                 self.tool_run = SimpleNamespace(source=self.run_source,
                     last_user_text=self.last_user_text, used=set(),
                     drop_followup=drop_followup,
@@ -3109,7 +3132,8 @@ def runtime_types():
                     think_title=getattr(self.session, 'think_title', ''),
                     suggestions=suggested_replies(messages) if self.run_source == 'speech' else (),
                     user_turn=self.user_turn, proposal=proposal, declined=declined,
-                    replay=replay, readback_debt=getattr(self.session, 'readback_debt', False),
+                    replay=replay, prompt_send_cue=prompt_send_cue,
+                    readback_debt=getattr(self.session, 'readback_debt', False),
                     # Async tool calls keep the transcript as of the spoken request.
                     call_turns=tuple(self.call_log.turns),
                     pending={}, filler_spoken=False, failed_action=False, failed_reason=None,
@@ -3445,6 +3469,10 @@ def runtime_types():
                 # A bare "No" to the approval question needs no model: it decides nothing, and the
                 # model tends to claim a decision ("Denied.").
                 await self.push_frame(TTSSpeakFrame(APPROVAL_DECLINED_REPLY))
+                return
+            if run and run.prompt_send_cue and self.run_source == 'speech':
+                self.session.pending_proposal = replace(run.proposal, cue_given=True)
+                await self.push_frame(TTSSpeakFrame(PROMPT_SEND_CUE))
                 return
             if response and response.turn is not None:
                 self.session.llm_calls += 1

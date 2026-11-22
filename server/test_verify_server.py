@@ -241,7 +241,8 @@ BLOCKED_REQUESTS = [
 
 UI_SRC = HERE.parent / 'ui/src'
 CALL = re.compile(
-    r'\b(?<!function )(?<!wakeLock\.)(api|baseApi|request|requestIfChanged|withApproval|usePoll|'
+    # Web Locks (navigator.locks.request) and Screen Wake Lock (wakeLock.request) calls are not HTTP requests.
+    r'\b(?<!function )(?<!wakeLock\.)(?<!locks\.)(api|baseApi|request|requestIfChanged|withApproval|usePoll|'
     r'fetch|reach|EventSource|openLive|xhr\.open|usePolling|write|act)\s*(?:<(?:[^\n]*?|[^()]*?)>\s*)?\('
 )
 JS_TOKEN = re.compile(r"""'(?:\\.|[^'\\])*'|"(?:\\.|[^"\\])*"|\x60|//[^\n]*|/\*.*?\*/|[()[\]{},]""", re.S)
@@ -270,6 +271,7 @@ COMPUTED_ROUTES = {
     # These variables or functions supply the path and possibly its query.
     ('ActivityLog.tsx', 'GET', 'api', 'path'): ('audit',),
     ('ActivityLog.tsx', 'GET', 'api', 'queryOf(filters, next)'): ('audit',),
+    ('ActivityLog.tsx', 'GET', 'api', 'queryOf(filters, zone, next)'): ('audit',),
     ('Autonomy.tsx', 'GET', 'api', 'path'): ('autonomy',),
     ('Chat.tsx', 'GET', 'usePolling', 'streamPath'): ('stream',),
     ('ClaudeAdvisor.tsx', 'GET', 'api', 'path'): ('claude-advisor',),

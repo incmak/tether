@@ -61,6 +61,7 @@ import notification_priority
 import push
 import shortcuts
 import prefs_sync
+import tether_zone
 import tab_brief
 import backlog
 import codex_provider
@@ -324,7 +325,12 @@ def review_turn_source(entry):
 
 
 REVIEW_GATE_TAIL_BYTES = 256 * 1024
-REVIEW_GATE_TAIL = (None, {})  # (path, size, mtime) -> the newest record per (agent, thread)
+REVIEW_GATE_TAIL = (None, {})  # (path, size, mtime) -> the newest rows per (agent, thread)
+REVIEW_GATE_ROWS = 8
+REVIEW_GATE_LANDED = {}  # digest of the log row for confirmed landings
+REVIEW_GATE_LANDED_MAX = 256
+REVIEW_GATE_LANDED_LOCK = threading.Lock()
+REVIEW_GATE_SECONDS = 1.5
 
 
 def review_gate_records():
@@ -352,7 +358,7 @@ def review_gate_records():
     if start:
         data = data.partition(b'\n')[2]  # The first line may start inside a record.
     records = {}
-    for line in data.rpartition(b'\n')[0].split(b'\n'):  # A writer may not have finished the last line.
+    for line in reversed(data.rpartition(b'\n')[0].split(b'\n')):  # Drop a partial last line and break ties by log order.
         try:
             row = json.loads(line)
         except (ValueError, RecursionError):
@@ -366,14 +372,37 @@ def review_gate_records():
                 or head is not None and not isinstance(head, str)):
             continue
         identity = (source, session)
-        if identity not in records or at >= records[identity][0]:
-            records[identity] = (at, folder)
+        recent = records.setdefault(identity, [])
+        recent.append(dict(row, cache_key=hashlib.sha256(line).digest()))
+        recent.sort(key=lambda record: record['at'], reverse=True)
+        del recent[REVIEW_GATE_ROWS:]
     REVIEW_GATE_TAIL = key, records
     return records
 
 
+def _review_gate_landed(row, *, deadline):
+    """True, False, None or 'pending' (commit_gate.record_landed). Only a confirmed landing is cached."""
+    if time.monotonic() >= deadline:
+        return None
+    folder = row['folder']
+    key = row['cache_key']
+    if key in REVIEW_GATE_LANDED:
+        return True if commit_gate.cached_git_dir_matches(folder, commit_gate.git_dir_key(row.get('git_dir'))) else None
+    landed = commit_gate.record_landed(row, deadline=deadline)
+    if landed is True:
+        with REVIEW_GATE_LANDED_LOCK:
+            if key not in REVIEW_GATE_LANDED and len(REVIEW_GATE_LANDED) >= REVIEW_GATE_LANDED_MAX:
+                del REVIEW_GATE_LANDED[next(iter(REVIEW_GATE_LANDED))]
+            REVIEW_GATE_LANDED[key] = True
+    return landed
+
+
 def review_folder(entry):
-    """Resolve a bound request, a post-verdict scope, or a new request's folder."""
+    """Resolve a bound request, a post-verdict scope, or a new request's folder.
+
+    B369: the gate rows of the session are read newest first. A row whose commit Git proves did not land (False) is
+    skipped. A confirmed, pending or uncertain row selects its folder, as every row did before B369: a commit still
+    in its hook, or one that Git cannot confirm, keeps the request on that worktree and its current HEAD."""
     folder, after = entry.get('review_folder'), entry.get('review_after')
     follow_up = 'review_after' in entry
     if folder and not follow_up:
@@ -383,19 +412,23 @@ def review_folder(entry):
     started = entry.get('process_start')
     use_gate = after is not None if follow_up else started
     if source in ('claude', 'codex') and thread and not entry.get('codex_unresolved') and use_gate:
-        record = review_gate_records().get((source, thread))
-        if record is not None:
-            at, gate_folder = record
-            if after is not None:
-                if at > after:
-                    return gate_folder  # the scope read checks this exact worktree
-            elif started:
-                try:
-                    started_ms = agents.started_ms(started)
-                except (OSError, TypeError, ValueError, OverflowError):
-                    started_ms = None
-                if started_ms is not None and at > started_ms / 1000 and review_scope.head(gate_folder):
-                    return gate_folder
+        threshold = after
+        if not follow_up:
+            try:
+                started_ms = agents.started_ms(started)
+            except (OSError, TypeError, ValueError, OverflowError):
+                started_ms = None
+            threshold = started_ms / 1000 if started_ms is not None else None
+        if threshold is not None:
+            deadline = time.monotonic() + REVIEW_GATE_SECONDS
+            for record in review_gate_records().get((source, thread), ()):
+                if not record['at'] > threshold:
+                    break
+                if _review_gate_landed(record, deadline=deadline) is False:
+                    continue
+                if follow_up or review_scope.head(record['folder']):
+                    return record['folder']  # the scope read checks this exact worktree
+                break
     return folder if after is not None else folder or agent_folder(entry)
 
 
@@ -909,7 +942,7 @@ def brief_messages(entry):
 
 
 def brief_enabled():
-    """Settings › Main AI model = Local only keeps every chat on the server."""
+    """Settings › Models & helpers › Main AI model = Local only keeps every chat on the server."""
     return prefs_sync.load()['prefs'].get('mainModel') != 'none'
 
 
@@ -2597,7 +2630,9 @@ class Handler(BaseHTTPRequestHandler):
             elif path == '/mobile/api/shortcuts':
                 self.respond(200, {'shortcuts': shortcuts.load()})
             elif path == '/mobile/api/prefs':
-                saved = prefs_sync.load()
+                with prefs_sync.LOCK:
+                    saved = prefs_sync.load()
+                    saved['zone'] = tether_zone.name()
                 saved['prefs'].setdefault('task_auto_close', False)
                 self.respond(200, saved)
             elif path == task_tree_api.PLAN:
@@ -3274,6 +3309,7 @@ class Handler(BaseHTTPRequestHandler):
                     with prefs_sync.LOCK:  # the read before, the save and the record are one step for an undo (undo.run)
                         before = prefs_sync.load()['prefs']
                         saved = prefs_sync.save(body.get('changes'))
+                        saved['zone'] = tether_zone.name()
                         for key in ('order', 'paneOrder'):  # a drag that reorders sessions or tabs
                             if isinstance(body.get('changes'), dict) and key in body['changes']:
                                 undo.record_order(key, before.get(key), saved['prefs'].get(key))

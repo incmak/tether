@@ -4,6 +4,7 @@ import { chatMessages, errorText, SESSION_NAME, type Api, type Approval, type Ch
 import type { Command } from './CommandMenu'
 import { agentNames, groupSessions, paneTitle, type Session } from './Sidebar'
 import { agentReady, FridayAgent, type AgentChats, type AgentEvent, type AgentThinking, type ToolHandler } from './fridayAgent'
+import type { Waiting } from './attention'
 import { findPane, findSession, fridayHomePane, sessionChoice, sessionPanes, spokenForm, spokenName } from './fridayNames'
 import { fridayChatList } from './fridaySessions'
 import { fridayChatFolder } from './fridayFolders'
@@ -12,7 +13,7 @@ import { LiveVoice, sentences } from './liveVoice'
 import { useBackStep } from './backNav'
 import { useFloatingWindow, type Edge, type FloatMode, type Point, type Rect } from './floatingWindow'
 import { bloomFromBubble, foldToBubble, openFrom, popBubble, settle } from './liveMotion'
-import { speakable } from './speech'
+import { holdReadAloud, speakable } from './speech'
 import { BACKLOG_PATH } from './backlogNews'
 import { addReminders, listReminders } from './fridayReminders'
 import { closeDraft, createDraftWatch, dropNotes, editPrompt, holdNotes, makePrompt, readNotes, sendPrompt, useHeldNotes } from './fridayNotes'
@@ -25,6 +26,7 @@ import { reportVoice } from './voiceLog'
 import { ASSISTANT } from './assistant'
 import { answered, heard, remember, type Hero, type Line, type Spoken } from './liveHistory'
 import './Live.css'
+import { zoneParts } from './zone'
 
 // Live mode: talk to the agents hands-free. The orb listens, the words go to the target pane,
 // and the reply comes back as one or two spoken sentences. Colors come from the Settings color scheme.
@@ -87,11 +89,49 @@ export function approvalTarget(agents: Pane[], chat: string): Pane | { error: st
   return { error: 'No chat is waiting for approval.' }
 }
 const chatState = (pane: Pane) => approvalOf(pane) ? 'needs approval' : pane.needs ? `needs ${pane.needs.kind}` : pane.state.toLowerCase()
+const needsOf = (pane: Pane) => pane.needs?.text ?? (approvalOf(pane) ? shortText(approvalOf(pane)!.text, 140) : '')
+const waitingText = (ask: Waiting['ask']) => shortText(ask.next, 140)
 const wait = (ms: number) => new Promise<void>(resolve => setTimeout(resolve, ms))
+
+interface LiveAttention { asks: Waiting[]; count: number }
+interface FridayChats extends AgentChats {
+  waiting: { chat: string; kind: Waiting['ask']['kind']; text: string }[]
+  waiting_count: number
+}
+
+/** Prompt state: names of idle chats come from list_chats. */
+// eslint-disable-next-line react-refresh/only-export-components -- Test the same facts that Friday receives.
+export function chats(agents: Pane[], target: Pane | undefined, attention: LiveAttention): FridayChats {
+  const waitingIds = new Set(attention.asks.map(({ pane }) => pane.id))
+  const needs = agents.flatMap(pane => {
+    const text = needsOf(pane)
+    return text ? [{ chat: paneTitle(pane), needs: text }] : []
+  })
+  const waiting = attention.asks.filter(({ pane }) => !needsOf(pane))
+    .map(({ pane, ask }) => ({ chat: paneTitle(pane), kind: ask.kind, text: waitingText(ask) }))
+  const busy = agents.filter(pane => !needsOf(pane) && !waitingIds.has(pane.id) && chatState(pane) !== 'idle').map(paneTitle)
+  return { target: target ? paneTitle(target) : '', busy, needs, waiting, waiting_count: attention.count,
+    idle: agents.length - busy.length - needs.length - waiting.length }
+}
+
+/** Every chat, one short line each, with the sidebar's session name. */
+// eslint-disable-next-line react-refresh/only-export-components -- Test the tool result without starting a call.
+export function chatList(agents: Pane[], panes: Pane[], target: Pane | undefined, attention: LiveAttention, session?: string) {
+  const waiting = new Map(attention.asks.map(({ pane, ask }) => [pane.id, ask]))
+  return fridayChatList(agents.map(pane => {
+    const needs = needsOf(pane)
+    const ask = needs ? undefined : waiting.get(pane.id)
+    const text = ask ? waitingText(ask) : ''
+    const state = needs ? 'needs you' : ask ? `waiting on you (${ask.kind}${text ? `: ${text}` : ''})` : chatState(pane)
+    return { session: pane.tmux_session, chat: paneTitle(pane), agent: agentNames[pane.agent], state,
+      busy: !needs && !ask && state !== 'idle' }
+  }), groupSessions(panes), target ? paneTitle(target) : '', session)
+}
 
 interface LiveProps {
   api: Api
   panes: Pane[]
+  attention: LiveAttention
   selected?: Pane
   commands: Command[]
   acts: boolean
@@ -105,7 +145,7 @@ interface LiveProps {
   from?: DOMRect | null
 }
 
-export function Live({ api, panes, selected, commands, acts, onShowPane, onShowSession, onClose, onBacklog, onPage, reveal = 0, from = null }: LiveProps) {
+export function Live({ api, panes, attention, selected, commands, acts, onShowPane, onShowSession, onClose, onBacklog, onPage, reveal = 0, from = null }: LiveProps) {
   // The floating window refits on viewport resize; its minimum must fit the same viewport too.
   const viewport = window.visualViewport
   const { ref: attachWindow, mode, setMode, moving, bubble, windowStyle, bubbleStyle, move, resize, bubbleHandlers } = useFloatingWindow('tether.live-window.v1', { minW: Math.min(300, (viewport?.width ?? window.innerWidth) - 16), minH: Math.min(360, (viewport?.height ?? window.innerHeight) - 16), bubble: BUBBLE, initial: firstRect, initialMode: 'window' })
@@ -176,6 +216,8 @@ export function Live({ api, panes, selected, commands, acts, onShowPane, onShowS
   const [muted, setMuted] = useState(false)
   const [awake, setAwake] = useState(false)
   const [problem, setProblem] = useState('')
+  const [attempt, setAttempt] = useState(0)  // Start again after a start that gave up runs the start effect again
+  const [stopped, setStopped] = useState(false)
   const notes = useHeldNotes(api)
   const [shownDraft, setShownDraft] = useState<{ id: string; rev: number; at: number } | null>(null)
   const draftWatches = useRef<ReturnType<typeof createDraftWatch> | null>(null)
@@ -254,8 +296,9 @@ export function Live({ api, panes, selected, commands, acts, onShowPane, onShowS
   const queue = useRef<{ who: string; text: string }[]>([])
   const watches = useRef(new Map<string, Watch>())
   const announced = useRef(new Set<string>())
-  const live = useRef({ agents, panes, target, approval, commands, api, acts, onShowPane, onShowSession, onClose, onBacklog })
-  useLayoutEffect(() => { live.current = { agents, panes, target, approval, commands, api, acts, onShowPane, onShowSession, onClose, onBacklog } })
+  const chatFacts = chats(agents, target, attention)
+  const live = useRef({ agents, panes, target, attention, chatFacts, approval, commands, api, acts, onShowPane, onShowSession, onClose, onBacklog })
+  useLayoutEffect(() => { live.current = { agents, panes, target, attention, chatFacts, approval, commands, api, acts, onShowPane, onShowSession, onClose, onBacklog } })
   const go = (next: Phase) => { phaseNow.current = next; setPhase(next) }
 
   // Every step reads the latest panes and commands through `live`, so the voice callbacks never go stale.
@@ -408,7 +451,9 @@ export function Live({ api, panes, selected, commands, acts, onShowPane, onShowS
       const folder = fridayChatFolder(live.current.panes, live.current.target, project, FRIDAY_SESSION)
       if ('error' in folder) throw new Error(folder.error)
       const { api } = live.current
-      const clean = wanted.replace(/[^A-Za-z0-9 _-]+/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 40).replace(/[ ]+$/, '') || `${kind} ${new Date().toTimeString().slice(0, 5).replace(':', '')}`
+      const { hour, minute } = zoneParts(Date.now())
+      const stamp = `${String(hour).padStart(2, '0')}${String(minute).padStart(2, '0')}`
+      const clean = wanted.replace(/[^A-Za-z0-9 _-]+/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 40).replace(/[ ]+$/, '') || `${kind} ${stamp}`
       if (!SESSION_NAME.test(clean)) throw new Error('Use letters, numbers, spaces or hyphens for the chat name.')
       const { pane: id } = await fridayHomePane(api, FRIDAY_SESSION, folder.dir, wait)
       await api('pane-name', { pane: id, name: clean, keep_session: true })
@@ -440,7 +485,10 @@ export function Live({ api, panes, selected, commands, acts, onShowPane, onShowS
 
   // The tools Friday's brain calls. They run here, with the page's own sign-in, and reply in short facts.
   const tools = useRef<Record<string, ToolHandler>>({
-    list_chats: async ({ session }) => ({ ...chatList(typeof session === 'string' && session.trim() ? session : undefined) }),
+    list_chats: async ({ session }) => {
+      const { agents, panes, target, attention } = live.current
+      return { ...chatList(agents, panes, target, attention, typeof session === 'string' && session.trim() ? session : undefined) }
+    },
     send_to_chat: async ({ chat, prompt }) => {
       const choice = sessionChoice(live.current.agents, String(chat ?? ''))
       if (choice) return choice
@@ -579,26 +627,9 @@ export function Live({ api, panes, selected, commands, acts, onShowPane, onShowS
     const data = await live.current.api<{ text: string }>(BACKLOG_PATH)
     return parseBacklog(data.text).filter((row): row is Item => row.kind === 'item' && !row.done)
   }
-  /** The chats as Friday sees them: name, agent, state, and what each needs from you. */
-  function needsOf(pane: Pane) { return pane.needs?.text ?? (approvalOf(pane) ? shortText(approvalOf(pane)!.text, 140) : '') }
-  /** Prompt state: only what matters now. Names of idle chats come from list_chats. */
-  function chats(): AgentChats {
-    const { agents, target } = live.current
-    const needs = agents.filter(pane => needsOf(pane)).map(pane => ({ chat: paneTitle(pane), needs: needsOf(pane) }))
-    const busy = agents.filter(pane => !needsOf(pane) && chatState(pane) !== 'idle').map(pane => paneTitle(pane))
-    return { target: target ? paneTitle(target) : '', busy, needs, idle: agents.length - busy.length - needs.length }
-  }
-  /** Every chat, one short line each, with the sidebar's session name. */
-  function chatList(session?: string) {
-    const { agents, panes, target } = live.current
-    return fridayChatList(agents.map(pane => ({
-      session: pane.tmux_session, chat: paneTitle(pane), agent: agentNames[pane.agent],
-      state: needsOf(pane) ? 'needs you' : chatState(pane), busy: !needsOf(pane) && chatState(pane) !== 'idle',
-    })), groupSessions(panes), target ? paneTitle(target) : '', session)
-  }
-
   // Start: the Friday agent when its worker runs, else the phrase loop. Then a short briefing.
   useEffect(() => {
+    const { release: releaseReadAloud, ready: readAloudReady } = holdReadAloud()
     let gone = false
     const watches = createDraftWatch(live.current.api, (text, show) => {
       void held.current()
@@ -635,7 +666,17 @@ export function Live({ api, panes, selected, commands, acts, onShowPane, onShowS
       })
     }
     void agentReady().then(async ready => {
+      const readAloud = await readAloudReady
       if (gone) return
+      if (readAloud !== 'quiet') {
+        releaseReadAloud()
+        setProblem(readAloud === 'busy'
+          ? 'Another Tether tab is still playing audio. Stop it there, then press Start again.'
+          : 'Live could not check for audio in other Tether tabs. Press Start again.')
+        setStopped(true)
+        go('idle')
+        return
+      }
       if (!ready) { classic(); return }
       const friday = new FridayAgent({
         tools: tools.current,
@@ -666,7 +707,7 @@ export function Live({ api, panes, selected, commands, acts, onShowPane, onShowS
         await friday.open()
         if (gone) return
         // No spoken briefing: Friday has the chat state and answers when asked.
-        friday.state(chats())
+        friday.state(live.current.chatFacts)
         go('listening')
         // Mak, design Q10: ask once to close a thinking chat left open; otherwise it closes after 7 quiet days.
         void askToClose(live.current.api).then(open => {
@@ -689,12 +730,13 @@ export function Live({ api, panes, selected, commands, acts, onShowPane, onShowS
       window.removeEventListener('pagehide', stopDraftWatches)
       stopDraftWatches()
       agent.current?.close('ended'); agent.current = null; voice.current?.close(); voice.current = null
+      releaseReadAloud()
     }
-  }, [])
+  }, [attempt])
 
   // Friday hears the chat list whenever it changes, so it can answer "what's running" from facts.
-  const chatsKey = JSON.stringify([agents.map(pane => [pane.id, paneTitle(pane), pane.state, approvalOf(pane)?.id, pane.needs?.text]), target?.id])
-  useEffect(() => { if (agentOn) agent.current?.state(chats()) }, [agentOn, chatsKey])
+  const chatsKey = JSON.stringify(chatFacts)
+  useEffect(() => { if (agentOn) agent.current?.state(live.current.chatFacts) }, [agentOn, chatsKey])
 
   // Keep the screen on. The browser drops the lock when the page hides, so ask again when it shows.
   useEffect(() => {
@@ -886,6 +928,7 @@ export function Live({ api, panes, selected, commands, acts, onShowPane, onShowS
   }, [])
 
   function talk() {
+    if (stopped) { setStopped(false); setProblem(''); go('starting'); setAttempt(count => count + 1); return }
     if (agent.current) {  // Friday hears all the time: this only stops its reply. The mic button mutes.
       if (phase === 'speaking' || phase === 'thinking') agent.current.interrupt('tap', phase)
       // A tap while Friday thinks drops the answer it was about to give, so say so.
@@ -951,8 +994,8 @@ export function Live({ api, panes, selected, commands, acts, onShowPane, onShowS
   useEffect(() => { talkButton.current?.focus() }, [])
 
   const working = agents.filter(pane => pane.state === 'Working').length
-  const status = STATUS[phase]
-  const talkLabel = agentOn ? 'Interrupt' : phase === 'speaking' ? 'Interrupt' : phase === 'listening' ? 'Send now' : phase === 'paused' ? 'Resume' : 'Talk'
+  const status = stopped ? 'Not started' : STATUS[phase]
+  const talkLabel = stopped ? 'Start again' : agentOn ? 'Interrupt' : phase === 'speaking' ? 'Interrupt' : phase === 'listening' ? 'Send now' : phase === 'paused' ? 'Resume' : 'Talk'
   const picker = agents.map(pane => <button key={pane.id} type="button" role="menuitemradio" aria-checked={pane.id === targetId} className="live-pane" data-state={approvalOf(pane) ? 'asking' : pane.state === 'Working' ? 'working' : 'idle'} onClick={() => { setTargetId(pane.id); setMenu(false) }}>
     <i aria-hidden="true" /><span><b>{paneTitle(pane)}</b><small>{agentNames[pane.agent]}{approvalOf(pane) ? ' · needs your OK' : pane.state === 'Working' ? ' · working' : ''}</small></span><Check size={15} className="live-check" aria-hidden="true" />
   </button>)
@@ -1020,7 +1063,7 @@ export function Live({ api, panes, selected, commands, acts, onShowPane, onShowS
       </div>}
 
       <div className="live-controls">
-        <div className="live-ctl"><button type="button" className="live-round" aria-pressed={muted} aria-label={agentOn ? 'Mute microphone' : muted ? 'Resume listening' : 'Pause listening'} onClick={togglePause} disabled={phase === 'starting'}>{muted ? <MicOff size={22} aria-hidden="true" /> : <Mic size={22} aria-hidden="true" />}</button><span>{agentOn ? (muted ? 'Unmute' : 'Mute') : muted ? 'Paused' : 'Pause'}</span></div>
+        <div className="live-ctl"><button type="button" className="live-round" aria-pressed={muted} aria-label={agentOn ? 'Mute microphone' : muted ? 'Resume listening' : 'Pause listening'} onClick={togglePause} disabled={phase === 'starting' || stopped}>{muted ? <MicOff size={22} aria-hidden="true" /> : <Mic size={22} aria-hidden="true" />}</button><span>{agentOn ? (muted ? 'Unmute' : 'Mute') : muted ? 'Paused' : 'Pause'}</span></div>
         <div className="live-ctl live-talk"><button ref={talkButton} type="button" className="live-pill" aria-label={talkLabel} onClick={talk} disabled={agentOn ? !interruptable : phase === 'starting'}>
           {mode !== 'bubble' && <i ref={lit} className="live-lit" aria-hidden="true" />}
           {phase === 'speaking' || (agentOn && interruptable) ? <Square size={20} fill="currentColor" aria-hidden="true" /> : agentOn ? null : phase === 'listening' ? <ArrowUp size={24} aria-hidden="true" /> : phase === 'paused' ? <Mic size={22} aria-hidden="true" /> : <AudioLines size={24} aria-hidden="true" />}

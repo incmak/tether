@@ -10,6 +10,7 @@ import importlib.util
 import inspect
 import io
 import json
+import logging
 import math
 import os
 from pathlib import Path
@@ -35,6 +36,18 @@ try:
 except ImportError:
     import friday_agent as friday
     import push
+
+
+_asyncio_handler = logging.StreamHandler(sys.__stderr__)
+
+
+def setUpModule():
+    # B397: logging.lastResort follows the patched sys.stderr.
+    logging.getLogger('asyncio').addHandler(_asyncio_handler)
+
+
+def tearDownModule():
+    logging.getLogger('asyncio').removeHandler(_asyncio_handler)
 
 
 def saved_draft(*texts, skill=None, state='ready', error=None, chat='API Server'):
@@ -335,7 +348,7 @@ class CallLogTests(unittest.TestCase):
                  (120, 'user', 'Keep this "quote" and é.')]
         transcript, count = friday.format_call_transcript(turns)
         self.assertEqual(count, 1)
-        local_time = datetime.fromtimestamp(120).strftime('%H:%M')
+        local_time = datetime.fromtimestamp(120, friday.tether_zone.zone()).strftime('%H:%M')
         self.assertEqual(transcript, f'[2 earlier turns cut]\nVoice call transcript (1 turn, '
                          f'from {local_time} to {local_time}):\nUser: Keep this "quote" and é.')
         self.assertLessEqual(len(json.dumps(transcript)), 40000)
@@ -526,16 +539,42 @@ class FridayRulesTests(unittest.TestCase):
         readback = friday.send_readback(pending)
         args = {'topic': '  aUTh ', 'chat': 'aPi  SERver'}
         grant = dict(args, id='T1', rev=1, pane='%42', thread='api-thread')
-        for words in ('send', 'send it', 'yes', 'yes send it', 'go ahead'):
+        unclear = ('send', 'send it', 'please send it', 'you can send it', 'can you send it?', 'Yes?', 'Send it?')
+        for words in (*unclear, 'yes', 'Yes, please send it', 'go ahead'):
             with self.subTest(words=words):
-                accepted = words not in ('send', 'send it')
+                accepted = words not in unclear
                 self.assertEqual(friday.confirmed_args('send_prompt', args, words, readback, pending, 1),
                                  grant if accepted else args)
                 self.assertEqual(friday.check_tool('send_prompt', grant, 'speech', words, set(), readback, pending, 1),
                                  None if accepted else friday.READBACK_REQUIRED)
-        for words in ('no', 'stop', 'don’t'):
+        for words in ('no', 'stop', 'don’t', 'Yes, but stop.', 'Yes, don’t send it.',
+                      'No, I mean I have read it, you can send it'):
             self.assertEqual(friday.check_tool('send_prompt', args, 'speech', words, set(), readback, pending, 1),
                              'The user declined the send.')
+
+    def test_send_prompt_accepts_the_old_and_new_readback_endings(self):
+        for read_all in (False, True):
+            with self.subTest(read_all=read_all):
+                pending = draft_proposal(read_all=read_all)
+                readback = friday.send_readback(pending)
+                self.assertTrue(readback.endswith(' Say yes to send it, or no.'), readback)
+                old = readback.removesuffix(' Say yes to send it, or no.') + ' Yes or no?'
+                self.assertTrue(pending.follows(readback))
+                self.assertTrue(pending.follows(old))
+                self.assertFalse(pending.follows(old.replace('API Server', 'Docs')))
+
+    def test_send_prompt_cue_requires_a_live_heard_proposal_that_gave_it(self):
+        pending = draft_proposal()
+        cue = 'Not sent. Say yes to send it, or no.'
+        args = {'topic': 'Auth', 'id': 'T1', 'rev': 1, 'pane': '%42', 'thread': 'api-thread'}
+        self.assertEqual(friday.check_tool('send_prompt', args, 'speech', 'yes', set(), cue, pending, 2),
+                         friday.READBACK_REQUIRED)
+        pending = replace(pending, cue_given=True)
+        self.assertIsNone(friday.check_tool('send_prompt', args, 'speech', 'yes', set(), cue, pending, 2))
+        for previous, proposal, turn in ((cue, replace(pending, heard=False), 2),
+                                         (cue, pending, 3), (f'One moment. {cue}', pending, 2)):
+            self.assertEqual(friday.check_tool('send_prompt', args, 'speech', 'yes', set(), previous, proposal, turn),
+                             friday.READBACK_REQUIRED)
 
     def test_send_prompt_grant_requires_exact_target_and_current_heard_question(self):
         pending = draft_proposal()
@@ -2199,7 +2238,7 @@ class FridayRulesTests(unittest.TestCase):
         original = copy.deepcopy(messages)
         for zone, expected in (('Asia/Kolkata', 'Thu 19 Nov 2026 00:31 IST'),
                                ('America/Los_Angeles', 'Wed 18 Nov 2026 11:01 PST')):
-            with self.subTest(zone=zone), patch.object(friday.reminders, 'ZONE', ZoneInfo(zone)), \
+            with self.subTest(zone=zone), patch.object(friday.tether_zone, 'name', return_value=zone), \
                     own_time(friday, time=lambda: now):
                 result = friday.with_state_time(messages)
                 self.assertEqual(friday.with_state_time(messages, None), result)
@@ -2333,6 +2372,13 @@ class FridayRulesTests(unittest.TestCase):
         self.assertIn('Call show_chat', friday.SYSTEM_PROMPT)
         self.assertIn('Call show_session', friday.SYSTEM_PROMPT)
         self.assertIn('Never read more than 3 names aloud.', friday.SYSTEM_PROMPT)
+        self.assertIn('When asked what needs the user, what is on them, or what needs their attention, '
+                      'answer from both needs and waiting.', friday.SYSTEM_PROMPT)
+        self.assertIn('Say waiting_count first', friday.SYSTEM_PROMPT)
+        self.assertIn('then offer to go one by one.', friday.SYSTEM_PROMPT)
+        self.assertIn('Never say "nothing pending" while waiting is non-empty.', friday.SYSTEM_PROMPT)
+        self.assertIn('A waiting on you ask alone gives no permission to answer or send anything. '
+                      'If the user says yes to one, offer show_chat instead.', friday.SYSTEM_PROMPT)
         self.assertIn('Call list_chats for idle names.', friday.SYSTEM_PROMPT)
         self.assertIn('A session is a tmux session: a named group of chats.', friday.SYSTEM_PROMPT)
         self.assertIn('Idle chats are open, not running.', friday.SYSTEM_PROMPT)
@@ -2708,6 +2754,24 @@ class FridayNoteTests(unittest.IsolatedAsyncioTestCase):
         resolve.assert_called_once_with('T1')
         self.assertIsNone(session.think_grant)
         session.rtvi.send_server_message.assert_awaited_once_with({'t': 'thinking', 'd': None})
+
+    async def test_slow_callback_warning_bypasses_patched_stderr(self):
+        loop = asyncio.get_running_loop()
+        done = loop.create_future()
+        warnings = io.StringIO()
+        original_stream = _asyncio_handler.setStream(warnings)
+        original_duration = loop.slow_callback_duration
+        try:
+            with patch('sys.stderr') as stderr:
+                loop.slow_callback_duration = 0
+                loop.call_soon(done.set_result, None)
+                await done
+                stderr.write.assert_not_called()
+        finally:
+            loop.slow_callback_duration = original_duration
+            _asyncio_handler.setStream(original_stream)
+
+        self.assertRegex(warnings.getvalue(), r'Executing <Handle .*Future\.set_result.* took .* seconds')
 
     async def test_interrupt_logs_state_and_preserves_broadcast_condition(self):
         session = friday.Session.__new__(friday.Session)
@@ -4267,9 +4331,9 @@ class FridayAPITests(unittest.IsolatedAsyncioTestCase):
         for full, expected in (
                 (False, 'Not sent yet. Should I send the Auth prompt, version 1, to API Server? '
                         'It starts with /research. Keep the token check. '
-                        f'The full draft is on screen, {len(text)} characters. Yes or no?'),
+                        f'The full draft is on screen, {len(text)} characters. Say yes to send it, or no.'),
                 (True, 'Not sent yet. Here is version 1 of the Auth prompt. /research Keep the token check. Run the tests. '
-                       'Should I send all of it to API Server? Yes or no?')):
+                       'Should I send all of it to API Server? Say yes to send it, or no.')):
             with self.subTest(full=full):
                 session, frames = await self.draft_tool_turn('Send it to API Server now',
                     {'topic': 'auth', 'read_all': full, 'text': 'Invented by model'})
@@ -4289,7 +4353,51 @@ class FridayAPITests(unittest.IsolatedAsyncioTestCase):
         _, frames = await self.draft_tool_turn('Send it')
         self.assertEqual([frame.text for frame in frames if isinstance(frame, self.rt.TTSSpeakFrame)],
                          ['Not sent yet. Should I send the Auth prompt, version 1, to API Server? '
-                          'Keep the token check. The full draft is on screen, 21 characters. Yes or no?'])
+                          'Keep the token check. The full draft is on screen, 21 characters. Say yes to send it, or no.'])
+
+    async def test_send_prompt_cue_requires_speech(self):
+        self.mock_draft_source(saved_draft('Keep the token check.'))
+        pending = draft_proposal()
+        session, frames = await self.draft_tool_turn(friday.EVENT_PREFIX + 'Send it.', pending=pending)
+        self.assertNotIn(('dispatch', 'send_prompt'), frames)
+        self.assertFalse(any(isinstance(frame, self.rt.TTSSpeakFrame) and
+                             frame.text == 'Not sent. Say yes to send it, or no.' for frame in frames))
+        self.assertEqual(session.pending_proposal, pending)
+
+    async def test_heard_draft_passes_followup_requests_to_the_model(self):
+        from pipecat.processors.aggregators.llm_context import LLMContext
+
+        for words in ('Read all of it', 'Change the second line to say hello',
+                      'Send it to Billing instead', 'What does it say about tests?',
+                      'Send it to that chat', 'Send it to Go', 'Send it to this tab',
+                      'Read it all, then send it', 'Read it all and send it',
+                      'Read it then send it', 'Send all', 'Could you read it and send it',
+                      'Read it, you can send it', 'I have read it, could you read it? You can send it'):
+            with self.subTest(words=words):
+                pending = draft_proposal()
+                session = SimpleNamespace(pending_proposal=pending, prepare_messages=lambda messages: messages)
+                service = self.rt.FridayLLM(session, friday.brain_config({}))
+                service.push_frame = AsyncMock()
+                context = LLMContext([{'role': 'assistant', 'content': friday.send_readback(pending)},
+                                      {'role': 'user', 'content': words}])
+                try:
+                    with patch.object(self.rt.OpenAILLMService, '_process_context', AsyncMock()) as completion:
+                        await service._process_context(context)
+                    completion.assert_awaited_once_with(context)
+                    self.assertEqual(context.get_messages()[-1]['content'], words)
+                    service.push_frame.assert_not_awaited()
+                    self.assertEqual(session.pending_proposal, pending)
+                finally:
+                    await service._client.close()
+
+    async def test_expired_draft_cue_needs_a_new_readback(self):
+        self.mock_draft_source(saved_draft('Keep the token check.'))
+        pending = replace(draft_proposal(), turn=-2, cue_given=True)
+        session, frames = await self.draft_tool_turn('yes', pending=pending,
+                                                     previous='Not sent. Say yes to send it, or no.')
+        self.assertNotIn(('dispatch', 'send_prompt'), frames)
+        self.assertFalse(session.pending_proposal.heard)
+        self.assertGreater(session.pending_proposal.turn, pending.turn)
 
     async def test_send_prompt_rechecks_revision_and_both_destination_ids_before_dispatch(self):
         text = 'Keep the token check.'
@@ -4308,13 +4416,16 @@ class FridayAPITests(unittest.IsolatedAsyncioTestCase):
                     listing.return_value = {'topics': [saved_draft(text)]}
                 _, _, pane, thread, _ = target
                 destination.update(pane=pane, thread=thread, name='Docs' if change == 'chat' else 'API Server')
-                words = 'yes, to Docs' if change == 'chat' else 'yes'
-                session, frames = await self.draft_tool_turn(words, call_args, pending=pending, previous=previous)
-                self.assertNotIn(('dispatch', 'send_prompt'), frames)
-                self.assertEqual(session.pending_proposal.target, target)
-                self.assertFalse(session.pending_proposal.heard)
-                speech, = [frame.text for frame in frames if isinstance(frame, self.rt.TTSSpeakFrame)]
-                self.assertIn(expected, speech)
+                for after_cue in (False, True):
+                    with self.subTest(after_cue=after_cue):
+                        active = replace(pending, cue_given=True) if after_cue else pending
+                        last_reply = previous or ('Not sent. Say yes to send it, or no.' if after_cue else None)
+                        session, frames = await self.draft_tool_turn('yes', call_args, pending=active, previous=last_reply)
+                        self.assertNotIn(('dispatch', 'send_prompt'), frames)
+                        self.assertEqual(session.pending_proposal.target, target)
+                        self.assertFalse(session.pending_proposal.heard)
+                        speech, = [frame.text for frame in frames if isinstance(frame, self.rt.TTSSpeakFrame)]
+                        self.assertIn(expected, speech)
 
     async def test_send_prompt_consumes_grant_before_first_dispatch_even_when_send_fails(self):
         self.mock_draft_source(saved_draft('Keep the token check.'))
@@ -4791,7 +4902,7 @@ class FridayAPITests(unittest.IsolatedAsyncioTestCase):
         create = AsyncMock()
         try:
             with patch.object(llm._client.chat.completions, 'create', create), \
-                    patch.object(friday.reminders, 'ZONE', ZoneInfo('Asia/Kolkata')):
+                    patch.object(friday.tether_zone, 'name', return_value='Asia/Kolkata'):
                 for now, expected in ((epoch, 'Wed 18 Nov 2026 23:59 IST'),
                                       (epoch + 60, 'Thu 19 Nov 2026 00:00 IST')):
                     with own_time(friday, time=lambda: now):
@@ -6424,7 +6535,8 @@ class FridayAPITests(unittest.IsolatedAsyncioTestCase):
                          ['Please stop speaking'])
         self.assertFalse(session.bot_speaking)
 
-    async def readback_pipeline(self, tool, mode, scenario, *, boundary='natural', attach=False, draft=None):
+    async def readback_pipeline(self, tool, mode, scenario, *, boundary='natural', attach=False, draft=None,
+                                draft_answers=()):
         from pipecat.frames.frames import EndFrame, LLMMessagesAppendFrame, TTSAudioRawFrame
         from pipecat.pipeline.pipeline import Pipeline
         from pipecat.pipeline.worker import PipelineParams, PipelineWorker
@@ -6450,7 +6562,7 @@ class FridayAPITests(unittest.IsolatedAsyncioTestCase):
             expected = friday.send_readback(draft or friday.SendProposal(tool, chat, payload, 1, attach=attach))
             proposal_error = 'Not sent yet. Friday asked the user to confirm.'
         if draft:
-            initial = 'Read all of it and send it to API Server.'
+            initial = 'Read all of it and send it to API Server.' if draft.target[4] else 'Send the Auth draft.'
         cue = 'Let me finish, then say yes.'
         cap = 'I could not finish reading it back. Please say the whole request again.'
         started, output_paused, release_output = asyncio.Event(), asyncio.Event(), asyncio.Event()
@@ -6547,7 +6659,7 @@ class FridayAPITests(unittest.IsolatedAsyncioTestCase):
                         and friday.plain_yes(text))):
                 args[key] = 'approve' if approval else new_payload
             if draft:
-                args = {'topic': draft.topic, 'chat': draft.chat, 'read_all': True}
+                args = {'topic': draft.topic, 'chat': draft.chat, 'read_all': draft.target[4]}
 
             async def chunks():
                 if ((scenario == 'approval-no' and text == 'No.') or text == hold_words or (text == unrelated_words
@@ -6697,7 +6809,7 @@ class FridayAPITests(unittest.IsolatedAsyncioTestCase):
                 async with asyncio.timeout(6):
                     await started.wait()
                     early = scenario not in ('complete', 'preface', 'debt-cleared', 'heard-reset',
-                                             'approval-no', 'approval-no-call')
+                                             'approval-no', 'approval-no-call', 'draft-answers')
                     await speak(initial, hold=early)
                     self.assertEqual((await results.get())['error'], proposal_error)
                     heard = not early or scenario == 'blip'
@@ -6741,7 +6853,38 @@ class FridayAPITests(unittest.IsolatedAsyncioTestCase):
                     if scenario != 'debt':
                         self.assertEqual(session.pending_proposal.heard, heard)
 
-                    if approval:
+                    if scenario == 'draft-answers':
+                        pending = session.pending_proposal
+                        cue_reply = 'Not sent. Say yes to send it, or no.'
+                        await speak(draft_answers[0])
+                        if len(draft_answers) == 2:
+                            self.assertEqual(await replies.get(), cue_reply)
+                            await finish_device_voice()
+                            self.assertEqual(len(requests), 1)
+                            self.assertEqual(session.llm_calls, 1)
+                            self.assertEqual(speech, [expected, cue_reply])
+                            self.assertEqual(sends, [])
+                            self.assertEqual(session.pending_proposal, replace(pending, cue_given=True))
+                            await speak(draft_answers[1])
+                        answer = draft_answers[-1]
+                        result = await results.get()
+                        if answer in ('Yes', 'Yes, please send it'):
+                            self.assertEqual(result, {'ok': True})
+                            self.assertEqual(sends, [dict(topic=draft.topic, chat=draft.chat, read_all=draft.target[4],
+                                                         **dict(zip(friday.DRAFT_GRANT_FIELDS, draft.target[:4])))])
+                            self.assertIsNone(session.pending_proposal)
+                        elif answer in ('No', 'No, I mean I have read it, you can send it'):
+                            self.assertEqual(result, {'error': friday.DRAFT_SEND_DECLINED})
+                            self.assertEqual(sends, [])
+                            self.assertIsNone(session.pending_proposal)
+                        else:
+                            self.assertEqual(result, {'error': proposal_error})
+                            await complete()
+                            self.assertEqual(sends, [])
+                            self.assertFalse(session.pending_proposal.cue_given)
+                            self.assertGreater(session.pending_proposal.turn, pending.turn)
+                        self.assertEqual(speech.count(cue_reply), len(draft_answers) - 1)
+                    elif approval:
                         self.assertEqual(sends, [])
                         session.llm.readback_budget.offer(session.pending_proposal)
                         if scenario == 'approval-no':
@@ -6980,6 +7123,23 @@ class FridayAPITests(unittest.IsolatedAsyncioTestCase):
             for mode in ('server', 'client'):
                 with self.subTest(mode=mode):
                     await self.readback_pipeline('send_prompt', mode, 'replay', draft=draft)
+
+    async def test_heard_draft_cue_and_followup_use_the_same_proposal(self):
+        for mode, read_all, answers in (
+                ('server', False, ('You can send it', 'Yes')),
+                ('server', False, ('send it', 'Yes')),
+                ('server', False, ('Please send it', 'Yes')),
+                ('server', False, ('I have read it, you can send it', 'Yes')),
+                ('client', True, ('Send it?', 'Yes')),
+                ('client', False, ('You can send it', 'No')),
+                ('server', False, ('You can send it', 'send it')),
+                ('server', False, ('No, I mean I have read it, you can send it',)),
+                ('server', False, ('Yes, please send it',))):
+            with self.subTest(mode=mode, read_all=read_all, answers=answers):
+                draft = draft_proposal(read_all=read_all, heard=False)
+                with patch.object(friday, 'load_prompt_readback',
+                                  side_effect=lambda args, turn: replace(draft, turn=turn)):
+                    await self.readback_pipeline('send_prompt', mode, 'draft-answers', draft=draft, draft_answers=answers)
 
     async def test_readback_pipeline_reproposal_reaches_cap_and_restatement_starts_fresh(self):
         for tool in sorted(friday.SEND_TOOLS):

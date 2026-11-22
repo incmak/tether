@@ -145,13 +145,13 @@ To rotate the token, remove `~/.config/mobile-tmux/token` and restart the servic
 Treat the token like an SSH key. Shell commands run as the server user.
 Report security problems privately; see [SECURITY.md](SECURITY.md).
 
-Passkey approvals (Settings › Setup) guard requests that raise agent power, such as a higher autonomy level.
+Passkey approvals (Settings › Autonomy › Setup) guard requests that raise agent power, such as a higher autonomy level.
 They stop requests through the Tether API. They do not stop a process that runs as your user: agents run as that user, so they can change Tether's files directly.
 For the same reason, the first passkey needs no approval: no local check can tell you from an agent.
 When the first passkey is added, or the last passkey is removed, Tether sends a push notice and an urgent ping, when one is set up. The urgent ping goes out even when urgent pings are switched off.
 If you did not add that first passkey, Settings cannot remove it: removal needs a passkey you hold. Delete `~/.config/mobile-tmux/passkeys.json` on the Tether host, add your own passkey, and check your agents.
 
-Answers from Teams: when the urgent ping goes to the BriskBot 1:1 chat (Settings › Agents › Urgent pings in Teams, Send to: Direct chat), each card gets a reply box.
+Answers from Teams: when the urgent ping goes to the BriskBot 1:1 chat (Settings › Autonomy › Setup › Urgent pings in Teams, Send to: Direct chat), each card gets a reply box.
 Type the answer in the box and select **Send to the tab**, or quote-reply the card.
 Tether reads the answer back with `chat-replies.py` (next to `post-update.py`) and types it into the tab that asked, as `[Answer from Teams] …`.
 It sends the answer only when that tab still shows the same conversation, and not while the tab waits on an approval or a picker or has an unsent draft.
@@ -244,10 +244,19 @@ Set `MOBILE_TMUX_DEV_PREVIEW_PORTS` to change the pool (`7700-7704`), or to `off
 ## Commit gate
 
 Install the Git commit gate from the worktree with `python3 server/commit_gate.py install-hook`. It checks the final
-`Verified:` line for Claude, Codex and terminal commits, using the mode in Settings › Agents. If you already have your
+`Verified:` line for Claude, Codex and terminal commits, using the mode in Settings › Commit & merge. If you already have your
 own `commit-msg` hook, the installer gives you a line to add before the hook exits with status 0. Add
 `--uninstall` to remove the Tether hook. Both forms let the commit through if the gate takes more than 10 seconds.
 For the line in your own hook, the helper uses `python3` unless you set `TETHER_PYTHON`.
+
+## Review gate
+
+Install the review gate from the main checkout with `python3 server/review_gate.py install-hook`. It adds a marked
+block to the `pre-push` hook and keeps the rest of the hook. A tab with a live review link can then push to `main` or a
+tag, deploy with `deploy-ui.py`, or auto-merge only the commit that every reviewer approved. A `main` push and a deploy
+also accept a clean merge of remote `main` into that commit; a tag push and auto-merge need the exact hash. Branch
+pushes pass. Any lookup error refuses. Add `--uninstall` to remove the block.
+All agents run as one OS user, so `git push --no-verify` still bypasses the gate: it guards against mistakes and races.
 
 The gate compares possible cleanup results for `#` and any single configured comment character. If the results
 disagree, the gate lets the commit through and records `unknown` with reason `cleanup`. It also records `unknown`
@@ -265,11 +274,20 @@ message of each uncovered commit and logs one `hook-silent` row per worktree and
 
 Auto-merge checks a low-risk worker branch against `main` at the push URL for `origin` after a reviewer tab approves it.
 The available modes are **Observe** and **Off**. Tether starts in Observe and records what it would merge in
-Settings › Agents › Auto-merge. Off stops the checks. The Enforce engine is built and tested. It will become
+Settings › Commit & merge › Auto-merge. Off stops the checks. The Enforce engine is built and tested. It will become
 available when auto-merge has its own identity, so agents on the same OS account cannot change its trust or approve it.
 
 A branch passes the checks when all of this holds:
 
+- Tether checks the worktree that the review checked. That can be a worktree other than the tab's start folder, but
+  it must belong to the same repository as the tab's folder, and to the repository the review saw: Tether saves the
+  repository's Git folder when it sends the review request and checks it again at the approval and right before each
+  network command (the fetch, the look at the remote main, and the push). An approval saved before this rule names no
+  worktree or repository and waits. Each check sees one moment: a change while a Git command runs, or after the
+  last check, is not caught. Settings reads trust from a logged repository only while its path still holds the
+  repository of that decision, and checks that again before each network command. A decision logged before this
+  rule names no repository: Settings shows that repository again after its next decision, or while a tab is open
+  in it.
 - The reviewer approved the exact commit at the head of the branch. The worktree has no uncommitted or untracked files.
   Git itself answers (`git status`, with untracked files and submodules). A tree with a filter such as Git LFS
   waits: Tether does not run the filter's program.
