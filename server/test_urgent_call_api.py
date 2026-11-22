@@ -53,6 +53,7 @@ class Driver:
     def __init__(self):
         self.tests = 0
         self.refuse = None
+        self.active = None
 
     def test_call(self):
         if self.refuse:
@@ -147,6 +148,16 @@ class UrgentCallApiTest(unittest.TestCase):
         self.assertEqual(status, 409)
         self.assertIn('live', body['error'])
         self.assertEqual(self.driver.tests, 1)
+
+    def test_a_test_call_shows_as_live(self):
+        # The planner does not know about a test call; Settings must still disable Test call during it.
+        self.driver.active = object()
+        handler = Handler()
+        api.get(handler)
+        self.assertTrue(handler.sent[1]['state']['live'])
+        self.driver.active = None
+        api.get(handler)
+        self.assertFalse(handler.sent[1]['state']['live'])
 
     def test_refused_test_call_reports_the_refusal(self):
         # A test call that only the driver knows about is still running.

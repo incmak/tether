@@ -44,15 +44,17 @@ def handles(path):
 def state():
     if not _parts:
         raise Refused(503, 'Urgent calls are not set up on this server.')
-    planner = _parts['planner']
+    planner, driver = _parts['planner'], _parts['driver']
     status = planner.status() if planner is not None else None
+    # A test call runs only in the driver; the planner does not count it.
+    live = status is not None and (bool(status['live']) or getattr(driver, 'active', None) is not None)
     return {
         'settings': dict(_parts['settings'].load()),
         'pin': dict(_parts['pins'].status()),
-        'available': planner is not None and _parts['driver'] is not None,
+        'available': planner is not None and driver is not None,
         'state': None if status is None else {
             'dnd_until': status['dnd_until'], 'hold_until': status['hold_until'],
-            'calls_today': status['calls_today'], 'calls_max': DAY_MAX, 'live': bool(status['live'])},
+            'calls_today': status['calls_today'], 'calls_max': DAY_MAX, 'live': live},
     }
 
 
