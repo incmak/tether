@@ -60,9 +60,20 @@ class InterpretTest(unittest.TestCase):
             with self.subTest(fields=fields):
                 self.assertEqual(interpret('snooze', **fields).until, NOW + minutes * 60)
 
+    def test_worker_span_formats_work_for_snooze_and_dnd(self):
+        # call_worker allows minutes or a local ISO until for both actions ("no calls for 3 hours").
+        for action in ('snooze', 'dnd'):
+            with self.subTest(action=action):
+                self.assertEqual(interpret(action, minutes=180).until, NOW + 180 * 60)
+                self.assertEqual(interpret(action, until='2026-11-22T18:00').until, stamp('2026-11-22T18:00:00+05:30'))
+                self.assertEqual(interpret(action, until='2026-11-23T14:40:01').question, call_commands.UNTIL_QUESTION)
+                with self.assertRaises(call_commands.BrainDown):
+                    interpret(action, minutes=30, until='2026-11-22T18:00')
+        self.assertEqual(interpret('dnd').question, call_commands.UNTIL_QUESTION)
+
     def test_invalid_snooze_and_worker_schema_fail_privately(self):
         for value in (None, [], {'action': []}, {'action': 'private reply'}, {'action': 'unsure', 'question': []},
-                      *({'action': 'snooze', 'minutes': value} for value in (True, None, '90', 0, 1441, 1.5))):
+                      *({'action': action, 'minutes': value} for action in ('snooze', 'dnd') for value in (True, None, '90', 0, 1441, 1.5))):
             with self.subTest(value=value):
                 with self.assertRaisesRegex(call_commands.BrainDown, '^Command worker unavailable\\.$'):
                     call_commands.interpret('private reply', now=NOW, zone=KOLKATA, classify=lambda *_: value)
@@ -80,7 +91,6 @@ class InterpretTest(unittest.TestCase):
             with self.subTest(until=until):
                 command = interpret('dnd', until=until)
                 self.assertEqual((command.action, command.question), ('unsure', call_commands.UNTIL_QUESTION))
-        self.assertEqual(interpret('dnd', minutes=180).question, call_commands.UNTIL_QUESTION)
 
     def test_stop_today_uses_next_daytime_start(self):
         for now, expected in (('2026-11-22T06:25:00+05:30', '2026-11-22T08:00:00+05:30'),

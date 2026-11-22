@@ -79,26 +79,26 @@ def act(body):
     with _lock:
         if action == 'settings' and set(body) == {'action', 'mode', 'day_start', 'day_end'}:
             _parts['settings'].save({key: body[key] for key in ('mode', 'day_start', 'day_end')})
-            record('urgent_call.settings', f"Urgent calls: {body['mode']}, daytime {body['day_start']}–{body['day_end']}")
+            record('setting.urgent_calls', f"Urgent calls: {body['mode']}, daytime {body['day_start']}–{body['day_end']}")
         elif action == 'pin' and set(body) == {'action', 'pin'}:
             if not isinstance(body['pin'], str) or not PIN.fullmatch(body['pin']):
                 raise ValueError('The PIN must be 4 digits.')
             changed = _parts['pins'].is_set()
             _parts['pins'].set(body['pin'])
-            record('urgent_call.pin', 'Call PIN changed' if changed else 'Call PIN set')
+            record('setting.call_pin', 'Call PIN changed' if changed else 'Call PIN set')
         elif action == 'remove_pin' and set(body) == {'action'}:
             _parts['pins'].remove()
-            record('urgent_call.pin', 'Call PIN removed')
+            record('setting.call_pin', 'Call PIN removed')
         elif action == 'end_dnd' and set(body) == {'action'}:
             _need_calls().calls_back_on()
-            record('urgent_call.calls_on', 'Calls back on')
+            record('setting.urgent_calls_on', 'Calls back on')
         elif action == 'test_call' and set(body) == {'action'}:
             planner = _need_calls()
             if planner.status()['live']:
                 raise Refused(409, 'A call is live now. Try the test when it ends.')
             driver = _parts['driver']
             _parts['start'](driver.test_call)
-            record('urgent_call.test', 'Test call started')
+            record('setting.urgent_call_test', 'Test call started')
         else:
             raise ValueError('Choose settings, pin, remove_pin, end_dnd or test_call.')
     return state()

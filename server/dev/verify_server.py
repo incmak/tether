@@ -96,7 +96,7 @@ REFUSED = {
         'claude-advisor', 'codex-level', 'codex-provider', 'commit-gate', 'groups/context',
         'history', 'history/hidden', 'live', 'projects/advisor-entry', 'projects/advisor-log',
         'projects/note', 'search', 'side-shells', 'stream', 'subagent', 'subagent-task', 'subagent-tool', 'tool',
-        'task-tree/close-plan',
+        'task-tree/close-plan', 'urgent-calls',
     },
     # These can close a pane or session.
     'DELETE': {'session', 'tmux-sessions'},
@@ -123,6 +123,8 @@ REFUSED = {
         'dev-preview', 'dev-preview/release', 'dev-preview/stop', 'live/offer', 'login/cancel',
         'login/code', 'login/start', 'preview', 'push/level', 'push/settings', 'push/subscribe',
         'push/test', 'push/unsubscribe', 'transcribe', 'tts', 'update', 'upkeep/ops', 'upkeep/prune',
+        # Urgent calls can place a phone call and set the call PIN.
+        'urgent-calls',
         # These act on files, uploads, or generated assets with no fixture.
         'app-identity', 'app-identity/generate', 'app-identity/upload', 'backgrounds/delete',
         'backgrounds/generate', 'backgrounds/upload', 'file-check', 'files/copy', 'files/delete',

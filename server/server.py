@@ -163,7 +163,6 @@ TERMINAL_ASSETS = {'html': (ROOT / 'termius.html').read_text(), 'js': (ROOT / 't
 CONFIG = paths.private_file('default_conversation.json')
 TTYD_PORT = int(os.environ.get('MOBILE_TMUX_TTYD_PORT', '7682'))
 MAIN_PORT = int(os.environ.get('MOBILE_TMUX_PORT', '7683'))
-PLANNER = None  # The call driver supplies the shared planner when calls are configured.
 # Container response headers that act on the whole host or would let the container pick who frames it.
 LIVE_DROPPED_HEADERS = {'set-cookie', 'set-cookie2', 'clear-site-data', 'content-security-policy',
                         'content-security-policy-report-only', 'x-frame-options', 'access-control-allow-origin',
@@ -2000,7 +1999,11 @@ PLANNER.place = DRIVER.place
 
 def _start_calls():
     DRIVER.recover()
-    if not briskbot_calls.available():
+    calls = briskbot_calls.available()
+    # Settings › Urgent calls shows calls as unavailable while BriskBot is not set up.
+    urgent_call_api.configure(settings=CALL_SETTINGS, pins=PINS, planner=PLANNER if calls else None,
+                              driver=DRIVER if calls else None, record=lambda kind, summary: audit.record(kind, summary))
+    if not calls:
         return
 
     def tick():

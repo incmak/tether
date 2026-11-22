@@ -34,9 +34,9 @@ def _response(value):
     if not isinstance(value, dict) or value.get('action') not in ACTIONS:
         raise BrainDown('Invalid command response.')
     action = value['action']
-    if action == 'snooze':
-        minutes = value.get('minutes', 120)
-        if type(minutes) is not int or not 1 <= minutes <= 1440:
+    if action in ('snooze', 'dnd') and 'minutes' in value:
+        # The worker gives a span as minutes or an end as a local ISO time (call_worker.decision_schema).
+        if type(value['minutes']) is not int or not 1 <= value['minutes'] <= 1440 or 'until' in value:
             raise BrainDown('Invalid command response.')
     if action == 'unsure' and 'question' in value and not isinstance(value['question'], str):
         raise BrainDown('Invalid command response.')
@@ -91,10 +91,13 @@ def interpret(text, *, now, zone, classify):
         raise BrainDown('Command worker unavailable.') from None
 
     action = result['action']
-    if action == 'snooze':
-        return Command(action, until=now + result.get('minutes', 120) * 60, local_now=local)
-    if action == 'dnd':
-        until = _parse_until(result.get('until'), zone)
+    if action in ('snooze', 'dnd'):
+        if 'minutes' in result:
+            until = now + result['minutes'] * 60
+        elif action == 'snooze' and 'until' not in result:
+            until = now + 120 * 60
+        else:
+            until = _parse_until(result.get('until'), zone)
         if until is not None and now < until <= now + DND_MAX:
             return Command(action, until=until, local_now=local)
         return Command('unsure', question=UNTIL_QUESTION)

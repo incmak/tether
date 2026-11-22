@@ -1,3 +1,4 @@
+import unittest_isolated  # noqa: F401 (isolate before importing the server)
 import io
 import json
 import unittest
@@ -152,6 +153,17 @@ class UrgentCallApiTest(unittest.TestCase):
         for action in ('end_dnd', 'test_call'):
             self.assertEqual(self.post({'action': action})[0], 409)
         self.assertEqual(self.post({'action': 'pin', 'pin': '2468'})[0], 200)
+
+    def test_audit_kinds_are_registered(self):
+        import audit
+        kinds = []
+        api.configure(settings=self.settings, pins=self.pins, planner=self.planner, driver=self.driver,
+                      record=lambda kind, summary: kinds.append(kind), start=lambda fn: fn())
+        for body in ({'action': 'settings', 'mode': 'off', 'day_start': '08:00', 'day_end': '22:00'},
+                     {'action': 'pin', 'pin': '2468'}, {'action': 'remove_pin'}, {'action': 'end_dnd'}, {'action': 'test_call'}):
+            self.assertEqual(self.post(body)[0], 200)
+        self.assertEqual(len(kinds), 5)
+        self.assertTrue(set(kinds) <= set(audit.KINDS), set(kinds) - set(audit.KINDS))
 
     def test_bad_bodies(self):
         for raw in (b'', b'[]', b'{"x":1}', b'not json', b'{"action":"x"}', b'{' + b' ' * 2000 + b'}'):
