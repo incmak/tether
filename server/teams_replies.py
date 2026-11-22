@@ -7,8 +7,8 @@ post token: only this machine reads its own answers), sends each one to the tab 
 the key belongs to, through the same guarded path as a broadcast, and tells Teams the result.
 
 The result goes on the answered card itself (chat-reply-status.py): BriskBot changes that card in place, so a
-delivered answer adds no message to the chat. A separate plain message goes out only when the answer was not
-handled, or when the card could not show the result (an older BriskBot or tools folder).
+delivered answer adds no message to the chat. A question gets a new card with a reply box. A separate plain
+message goes out when a card cannot show the result or when the answer was not handled.
 
 State: paths.CACHE/teams-replies.json (mode 0600): the read cursor and the open keys.
 """
@@ -158,11 +158,11 @@ def _report(config, sequence, result, runner):
     argv = status_tool(config)
     if argv is None:
         return False
-    state = DELIVERED.get(result.get('result'), 'failed')
+    kind = result.get('result')
+    state = 'done' if kind in CARD_REPLIES else DELIVERED.get(kind, 'failed')
     # --name=value: a tab name or a reason that starts with "-" must not read as an option.
     argv += ['--sequence', str(sequence), '--state', state, '--tab=' + str(result.get('name') or result.get('pane') or '')[:120]]
-    if state == 'failed':
-        # BriskBot carries custom text in the reason of its non-delivery state.
+    if state in ('failed', 'done'):
         argv.append('--reason=' + str(result.get('reason') or 'the tab did not take it.')[:300])
     try:
         out = runner(argv, stdin=subprocess.DEVNULL, capture_output=True, timeout=60)
@@ -175,12 +175,28 @@ def _report(config, sequence, result, runner):
 def _confirm(config, pane, text, runner):
     """A plain dm message with the result. Uses the configured interpreter and post-update.py."""
     command = config.get('command') or []
-    argv = [command[0], command[1], 'Tether', text, '--space', 'dm', '--plain', '--force',
-            '--topic', f'tether-reply:{pane}', '--no-collab']
+    argv = [*command[:2], '--space', 'dm', '--plain', '--force', '--topic', f'tether-reply:{pane}',
+            '--no-collab', '--', 'Tether', text]
     try:
         runner(argv, stdin=subprocess.DEVNULL, capture_output=True, timeout=60)
     except (OSError, subprocess.SubprocessError) as exc:
         print(f'Teams replies: confirm failed ({type(exc).__name__})', file=sys.stderr)
+
+
+def _post_question(config, item, text, clock, runner):
+    """Post a fresh reply box bound to the original tab, conversation and ask."""
+    pane = item['pane']
+    try:
+        key = open_key(pane, item['thread'], ask_id=item.get('ask_id'), clock=clock)
+        if key is None:
+            return False
+        argv = [*config['command'][:2], 'Tether', 'Tether asked a question', '--space', 'dm', '--force',
+                '--topic', f'tether-reply:{pane}', '--no-collab', '--reply-key', key, '--line=Question|' + text]
+        out = runner(argv, stdin=subprocess.DEVNULL, capture_output=True, timeout=60)
+        return out.returncode == 0
+    except (OSError, ValueError, subprocess.SubprocessError) as exc:
+        print(f'Teams replies: question card failed ({type(exc).__name__})', file=sys.stderr)
+        return False
 
 
 def _wait(keys, now):
@@ -234,9 +250,14 @@ def poll_once(config, deliver, *, clock=time.time, runner=subprocess.run):
             except Exception as exc:  # report it in Teams and go on with the next answer
                 print(f'Teams replies: delivery failed ({type(exc).__name__})', file=sys.stderr)
                 result = {'pane': pane, 'result': 'failed', 'reason': 'Tether could not send it.'}
-            shown = _report(config, reply['sequence'], result, runner)
-            # A card that shows an answer, command or question needs no separate message.
             kind = result.get('result')
+            if kind == 'question':
+                if not _post_question(config, item, result['reason'], clock, runner):
+                    _confirm(config, pane, result['reason'], runner)
+                status = dict(result, pane=pane, reason='Tether asked a question below.')
+                _report(config, reply['sequence'], status, runner)
+                continue
+            shown = _report(config, reply['sequence'], result, runner)
             if not shown or (kind not in DELIVERED and kind not in CARD_REPLIES):
                 _confirm(config, pane, _outcome(result), runner)
         last = max(page['last'], after)

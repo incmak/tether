@@ -126,13 +126,12 @@ class Planner:
         start = tether_zone.day_start(local.date(), tz=local.tzinfo)
         return sum(call['counted'] and call['at'] >= start for call in self.state['calls'])
 
-    def _blocked(self, now):
+    def _mode_block(self, now):
         settings = self.settings()
         settings = settings if isinstance(settings, dict) else {}
         mode = settings.get('mode', DEFAULT_SETTINGS['mode'])
         if mode == 'off':
             return 'off'
-        local = datetime.fromtimestamp(now, self.zone())
         if mode == 'daytime':
             hours = []
             for key in ('day_start', 'day_end'):
@@ -140,15 +139,28 @@ class Planner:
                 hours.append(value if isinstance(value, str) and re.fullmatch(
                     r'(?:[01][0-9]|2[0-3]):[0-5][0-9]', value) else DEFAULT_SETTINGS[key])
             start, end = hours
-            at = local.strftime('%H:%M')
+            at = datetime.fromtimestamp(now, self.zone()).strftime('%H:%M')
             daytime = start <= at < end if start < end else at >= start or at < end
             if not daytime:
                 return 'night'
-        for rule in ('dnd', 'hold'):
-            if now < self.state[rule + '_until']:
-                return rule
+        return None
+
+    def _pause_block(self, now):
+        return next((rule for rule in ('dnd', 'hold') if now < self.state[rule + '_until']), None)
+
+    def may_ring(self, now, *, ignore_mode=False):
+        """Check pauses after placement preflight, with the call budget already reserved."""
+        with self.lock:
+            return (self._pause_block(now) is None
+                    and (ignore_mode or self._mode_block(now) is None))
+
+    def _blocked(self, now):
+        blocked = self._mode_block(now) or self._pause_block(now)
+        if blocked:
+            return blocked
         if sum(call['counted'] and call['at'] > now - WINDOW for call in self.state['calls']) >= WINDOW_MAX:
             return 'window'
+        local = datetime.fromtimestamp(now, self.zone())
         if self._today(local) >= DAY_MAX:
             return 'day'
         return None

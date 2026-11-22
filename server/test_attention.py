@@ -1861,6 +1861,7 @@ class AnswerEndpointTest(unittest.TestCase):
                     with self.subTest(result=result):
                         store.note_reply('%1', 't1', f'Pick a plan for {result}.\nNeeds you: yes', result)
                         self.assertEqual(len(store.waiting()), 1)
+                        item['ask_id'] = store.ask('%1', 't1')['id']
                         deliver.return_value = {'results': [{'pane': '%1', 'name': 'work', 'result': result}]}
                         self.assertEqual(self.server.teams_answer('[Answer from Teams] B', item, classify=classify)['result'], result)
                         self.assertEqual(len(store.waiting()), left)

@@ -7,6 +7,7 @@ import tempfile
 import unittest
 from unittest import mock
 
+import call_pin
 from call_pin import ALERT, PinStore, WINDOW
 
 
@@ -88,8 +89,30 @@ class PinTests(unittest.TestCase):
 
     def test_attempt_persistence_error_never_authorizes(self):
         self.store.set('5016')
-        with mock.patch('call_pin.write_private_json', side_effect=OSError):
+        with mock.patch('call_pin.write_private_json', side_effect=OSError), \
+             mock.patch('call_pin.hmac.compare_digest', wraps=call_pin.hmac.compare_digest) as compare:
             self.assertEqual(self.store.check('5016', 'call'), 'locked')
+            compare.assert_not_called()
         self.assertFalse(self.store.usable('call'))
+        self.assertEqual(self.open().status()['wrong_24h'], 0)
         self.store.set('5016')
         self.assertTrue(self.store.usable('call'))
+
+    def test_failed_cleanup_keeps_count_or_lockout_after_restart(self):
+        write = call_pin.write_private_json
+        for previous in (0, 4):
+            with self.subTest(previous=previous):
+                self.store.set('5016')
+                for call_id in ('a', 'a', 'b', 'b')[:previous]:
+                    self.assertEqual(self.store.check('0000', call_id), 'wrong')
+                with mock.patch('call_pin.write_private_json') as save:
+                    def write_first(path, state):
+                        if save.call_count == 2:
+                            raise OSError
+                        write(path, state)
+
+                    save.side_effect = write_first
+                    self.assertEqual(self.store.check('5016', 'c'), 'ok')
+                self.assertEqual(save.call_count, 2)
+                self.assertEqual(self.open().status(),
+                                 {'set': True, 'locked': previous == 4, 'wrong_24h': previous + 1})
