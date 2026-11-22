@@ -1,0 +1,123 @@
+"""HTTP routes for Settings › Notifications › Urgent calls (B350 step 5).
+
+  GET  /mobile/api/urgent-calls   settings, PIN state, planner state, whether calls can be placed
+  POST /mobile/api/urgent-calls   {action: settings, mode, day_start, day_end}
+                                  | {action: pin, pin}          set or change the 4-digit call PIN
+                                  | {action: remove_pin}
+                                  | {action: end_dnd}           end do-not-disturb and the decline hold
+                                  | {action: test_call}
+
+server.py checks sign-in, Origin and the X-Codex-Mobile header before it calls post(). server.py calls configure()
+once the planner, the driver and the PIN store exist. Logs and audit lines never hold a PIN.
+"""
+import json
+import re
+import threading
+
+PATH = '/mobile/api/urgent-calls'
+BODY_LIMIT = 1024
+DAY_MAX = 8
+PIN = re.compile(r'[0-9]{4}')
+
+_parts = {}
+_lock = threading.Lock()
+
+
+class Refused(Exception):
+    def __init__(self, status, text):
+        super().__init__(text)
+        self.status = status
+
+
+def configure(*, settings, pins, planner=None, driver=None, record=None, start=None):
+    """settings: module with load() and save(dict). pins: PinStore. planner and driver are None when BriskBot is not
+    set up; then the state shows calls as unavailable. record(kind, summary) writes the audit log. start(fn) runs fn in
+    the background (a thread by default; tests pass a direct call)."""
+    _parts.update(settings=settings, pins=pins, planner=planner, driver=driver, record=record or (lambda *a, **k: None),
+                  start=start or (lambda fn: threading.Thread(target=fn, name='urgent-test-call', daemon=True).start()))
+
+
+def handles(path):
+    return path.split('?', 1)[0] == PATH
+
+
+def state():
+    if not _parts:
+        raise Refused(503, 'Urgent calls are not set up on this server.')
+    planner = _parts['planner']
+    status = planner.status() if planner is not None else None
+    return {
+        'settings': dict(_parts['settings'].load()),
+        'pin': dict(_parts['pins'].status()),
+        'available': planner is not None and _parts['driver'] is not None,
+        'state': None if status is None else {
+            'dnd_until': status['dnd_until'], 'hold_until': status['hold_until'],
+            'calls_today': status['calls_today'], 'calls_max': DAY_MAX, 'live': bool(status['live'])},
+    }
+
+
+def _body(handler):
+    size = int(handler.headers.get('Content-Length', '0') or 0)
+    if not 0 < size <= BODY_LIMIT:
+        raise ValueError('Invalid request.')
+    body = json.loads(handler.rfile.read(size))
+    if not isinstance(body, dict) or not isinstance(body.get('action'), str):
+        raise ValueError('Invalid request.')
+    return body
+
+
+def _need_calls():
+    if _parts['planner'] is None or _parts['driver'] is None:
+        raise Refused(409, 'Urgent calls need BriskBot. Set it up in Settings › Agents › Setup.')
+    return _parts['planner']
+
+
+def act(body):
+    if not _parts:
+        raise Refused(503, 'Urgent calls are not set up on this server.')
+    action, record = body['action'], _parts['record']
+    with _lock:
+        if action == 'settings' and set(body) == {'action', 'mode', 'day_start', 'day_end'}:
+            _parts['settings'].save({key: body[key] for key in ('mode', 'day_start', 'day_end')})
+            record('urgent_call.settings', f"Urgent calls: {body['mode']}, daytime {body['day_start']}–{body['day_end']}")
+        elif action == 'pin' and set(body) == {'action', 'pin'}:
+            if not isinstance(body['pin'], str) or not PIN.fullmatch(body['pin']):
+                raise ValueError('The PIN must be 4 digits.')
+            changed = _parts['pins'].is_set()
+            _parts['pins'].set(body['pin'])
+            record('urgent_call.pin', 'Call PIN changed' if changed else 'Call PIN set')
+        elif action == 'remove_pin' and set(body) == {'action'}:
+            _parts['pins'].remove()
+            record('urgent_call.pin', 'Call PIN removed')
+        elif action == 'end_dnd' and set(body) == {'action'}:
+            _need_calls().calls_back_on()
+            record('urgent_call.calls_on', 'Calls back on')
+        elif action == 'test_call' and set(body) == {'action'}:
+            planner = _need_calls()
+            if planner.status()['live']:
+                raise Refused(409, 'A call is live now. Try the test when it ends.')
+            driver = _parts['driver']
+            _parts['start'](driver.test_call)
+            record('urgent_call.test', 'Test call started')
+        else:
+            raise ValueError('Choose settings, pin, remove_pin, end_dnd or test_call.')
+    return state()
+
+
+def _answer(handler, work):
+    try:
+        handler.respond(200, work())
+    except Refused as exc:
+        handler.respond(exc.status, {'error': str(exc)})
+    except (ValueError, UnicodeError) as exc:
+        handler.respond(400, {'error': str(exc) or 'Invalid request.'})
+    except OSError:
+        handler.respond(500, {'error': 'Tether could not read or write its files.'})
+
+
+def get(handler):
+    _answer(handler, state)
+
+
+def post(handler):
+    _answer(handler, lambda: act(_body(handler)))
