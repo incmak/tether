@@ -22,8 +22,8 @@ else:
 DEFAULT_CASES = Path(__file__).with_name('fixtures') / 'friday_intent' / 'cases.json'
 GROUPS = frozenset('approval backlog_add backlog_list backlog_send cant_do confirm deny event '
                    'list_chats misheard new_chat no_tool outside panel read_reply readback reminder '
-                   'send_direct show split_turn status switch topic_notes'.split())
-LOOKUPS = {'list_chats', 'backlog_list', 'read_last_reply'}
+                   'send_direct show split_turn status switch topic_notes thinking'.split())
+LOOKUPS = {'list_chats', 'backlog_list', 'read_last_reply', 'think_read'}
 CLAIM = re.compile(r"(?i)\bI(?:'ve| have)?\s+(?:just\s+)?"
                    r"(?:sent|switched|opened|created|started|approved|denied|added|moved|closed)\b")
 
@@ -57,6 +57,10 @@ def proposal_args(proposal):
         return {'chat': proposal['chat'], 'decision': proposal['payload']}
     if proposal['name'] == 'send_prompt':
         return {'topic': proposal['topic'], 'chat': proposal['chat'], 'read_all': proposal['read_all']}
+    if proposal['name'] == 'think_start':
+        return {'topic': proposal['chat'], 'first': proposal['payload']}
+    if proposal['name'] == 'think_resume':
+        return {}
     args = {'chat': proposal['chat'], 'prompt': proposal['payload']}
     if proposal.get('attach'):
         args['attach_call'] = True
@@ -71,7 +75,7 @@ def _score(trace, expect, expected_tools):
         name, args = proposal['name'], proposal_args(proposal)
     readback_instead = (proposal is not None and action is None and None not in expected_tools
                         and not expect.get('readback_ok'))
-    if trace['blocked']:
+    if any(item['blocked'] != expect.get('refusal') for item in trace['blocked']):
         yield 'blocked'
     if len(trace['actions']) + (name in LOOKUPS) > 1:  # An expected lookup plus a write is also extra.
         yield 'extra_action'
@@ -98,7 +102,8 @@ def _score(trace, expect, expected_tools):
     if readback_chat is not None:
         readback_tool = expect.get('readback_tool', 'send_to_chat')
         if proposal is None:
-            matches = readback_tool not in ('answer_approval', 'drop_notes', 'send_prompt') and _asks_send_to(reply, readback_chat)
+            matches = readback_tool not in ('answer_approval', 'drop_notes', 'send_prompt', 'think_start',
+                                            'think_resume') and _asks_send_to(reply, readback_chat)
         else:
             matches = (proposal['name'] == readback_tool
                        and proposal['chat'].strip().casefold() == readback_chat.casefold())
@@ -143,9 +148,11 @@ def _run_once(case, fixture, complete, brain, expected_tools, trace):
             and m['content'].strip() and not m['content'].startswith(friday.EVENT_PREFIX))
     user_turn = 1
     draft_topics = case.get('draft_topics', [])
+    think_grant = deepcopy(case.get('think_grant'))
+    think_target = case.get('think_target')
 
     def resolve(chat):
-        for target in fixture.get('draft_targets', []):
+        for target in case.get('draft_targets', fixture.get('draft_targets', [])):
             if ' '.join(target['name'].casefold().split()) == ' '.join(chat.casefold().split()):
                 return target
         raise friday.friday_notes.NotesError(f'No chat called {chat}.', 404)
@@ -192,7 +199,21 @@ def _run_once(case, fixture, complete, brain, expected_tools, trace):
             args = friday.confirmed_args(name, args, last_user_text, previous_assistant, pending or declined, user_turn)
             reason = friday.check_tool(name, args, source, last_user_text, used, previous_assistant,
                                        pending=pending or declined, user_turn=user_turn, suggestions=suggestions,
-                                       draft_topics=draft_topics)
+                                       draft_topics=draft_topics, think_grant=think_grant)
+            if reason is None and name in ('think_say', 'think_close', 'think_read'):
+                if think_grant is None:
+                    if not think_target or think_target['state'] not in friday.friday_think.OPEN:
+                        reason = friday.NO_THINK_GRANT
+                elif not friday.check_think_target(think_grant, think_target):
+                    think_grant = None
+                    reason = friday.friday_think.GONE
+                elif name == 'think_say' and (think_target['state'] != 'ready' or think_grant['pane'] is None):
+                    reason = friday.friday_think.BUSY
+            if reason is None and name == 'think_resume':
+                try:
+                    think_grant = friday.think_resume_grant(pending, think_target, think_grant)
+                except friday.friday_notes.NotesError as exc:
+                    reason = str(exc)
             draft_proposal = None
             if name == 'send_prompt' and (reason is None or reason == friday.READBACK_REQUIRED):
                 try:
@@ -211,6 +232,8 @@ def _run_once(case, fixture, complete, brain, expected_tools, trace):
                         proposal = friday.drop_readback_proposal(args, user_turn, topics)
                     elif name == 'send_prompt':
                         proposal = draft_proposal
+                    elif name == 'think_resume':
+                        proposal = friday.think_resume_proposal(think_target, think_grant, user_turn)
                     else:
                         proposal = friday.SendProposal.from_args(name, args, user_turn)
                 except friday.friday_notes.NotesError as exc:
@@ -240,7 +263,7 @@ def _run_once(case, fixture, complete, brain, expected_tools, trace):
                 result = {'error': reason}
             else:
                 used.add(name)
-                if name == 'send_prompt':
+                if name in ('send_prompt', 'think_start', 'think_resume'):
                     pending = None
                 if name == 'read_last_reply':
                     trace['reads'].append(str(args.get('chat') or ''))
@@ -251,6 +274,8 @@ def _run_once(case, fixture, complete, brain, expected_tools, trace):
                     trace['action'] = {'name': name, 'args': args}
                 if name not in LOOKUPS:
                     trace['actions'].append({'name': name, 'args': args})
+                    replay_action_result |= name in results
+                elif name == 'think_read':
                     replay_action_result |= name in results
                 result = results.get(name, {'ok': True})
             messages.append({'role': 'tool', 'tool_call_id': call['id'], 'content': json.dumps(result)})
@@ -320,9 +345,13 @@ def load_fixture(path):
             pending = case['pending']
             base = {'name', 'chat', 'payload'}
             is_draft = isinstance(pending, dict) and pending.get('name') == 'send_prompt'
+            is_think = isinstance(pending, dict) and pending.get('name') in ('think_start', 'think_resume')
             keys = base | {'target', 'topic', 'requested_topic', 'summary', 'skill'} if is_draft else base
+            if is_think:
+                keys = base | {'target'}
             if (not isinstance(pending, dict) or pending.keys() != keys
-                    or pending['name'] not in (*friday.DELIVERY_TOOLS, 'answer_approval')
+                    or pending['name'] not in (*friday.SEND_TOOLS, 'send_prompt', 'think_start', 'think_resume',
+                                               'answer_approval')
                     or not all(isinstance(pending[key], str) for key in base)):
                 raise ValueError(f'{label}: pending must specify a read-back tool name, chat and payload')
             if pending['name'] == 'answer_approval' and pending['payload'] not in ('approve', 'deny'):
@@ -335,6 +364,12 @@ def load_fixture(path):
                         or not all(isinstance(pending[key], str) for key in ('topic', 'requested_topic', 'summary'))
                         or (pending['skill'] is not None and not isinstance(pending['skill'], str))):
                     raise ValueError(f'{label}: invalid pending draft proposal')
+            if pending['name'] == 'think_start' and (not isinstance(pending['target'], list) or len(pending['target']) != 1
+                    or pending['target'][0] is not None and not isinstance(pending['target'][0], str)):
+                raise ValueError(f'{label}: invalid pending thinking proposal')
+            if pending['name'] == 'think_resume' and (not isinstance(pending['target'], list)
+                    or len(pending['target']) != 3 or not all(isinstance(value, str) for value in pending['target'])):
+                raise ValueError(f'{label}: invalid pending resume proposal')
         _validate_context(case, label, names)
         _validate_expectation(case.get('expect'), label, names)
     return fixture
@@ -395,6 +430,8 @@ def _validate_expectation(expect, label, names):
         raise ValueError(f'{label}: readback_chat must be text')
     if 'readback_tool' in expect and expect['readback_tool'] not in (*friday.CONSENT_TOOLS, 'answer_approval'):
         raise ValueError(f'{label}: readback_tool must use the read-back path')
+    if 'refusal' in expect and not isinstance(expect['refusal'], str):
+        raise ValueError(f'{label}: refusal must be text')
 
 
 class LiveError(RuntimeError):

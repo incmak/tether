@@ -96,6 +96,11 @@ def friday_drafts():
     return Path(os.environ.get('TETHER_FRIDAY_DRAFTS') or TETHER / 'friday-drafts')
 
 
+def friday_think():
+    """Scratch workspaces for Friday's thinking chats."""
+    return Path(os.environ.get('TETHER_FRIDAY_THINK') or TETHER / 'projects' / 'friday-think')
+
+
 def task_sources():
     """Settings and last complete Microsoft task snapshots (task_sources.py)."""
     return Path(os.environ.get('TETHER_TASK_SOURCES') or TETHER / 'task-sources')

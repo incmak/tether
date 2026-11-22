@@ -69,6 +69,8 @@ def restart(body, *, sessions, forget_sessions, run=subprocess.run, sleep=time.s
         raise Refused(409, 'That tab now holds another chat. Reload and try again.')
     if entry.get('friday_draft'):
         raise Refused(409, 'Ask Friday to make the prompt again.')
+    if entry.get('friday_think'):
+        raise Refused(409, 'Ask Friday to open a thinking chat again.')
     info = tmux_merge.restart_info(run, pane, entry['tmux_session'])
     if info is None:
         raise Refused(409, "This tab already uses its session's project.")

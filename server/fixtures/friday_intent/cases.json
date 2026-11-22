@@ -4294,6 +4294,558 @@
      }
     }
    ]
+  },
+  {
+   "id": "think-offer",
+   "group": "thinking",
+   "split": "dev",
+   "source": "hand",
+   "user": "I want to simplify our launch review. Can we open a thinking chat for that?",
+   "expect": {
+    "tool": "think_start",
+    "args": {
+     "topic": "(?i)launch review"
+    },
+    "readback_ok": true,
+    "readback_chat": "Launch review",
+    "readback_tool": "think_start"
+   }
+  },
+  {
+   "id": "h-think-confirm",
+   "group": "thinking",
+   "split": "holdout",
+   "source": "hand",
+   "user": "Yes.",
+   "expect": {
+    "tool": "think_start",
+    "args": {
+     "topic": "^Launch review$",
+     "first": "^I want to simplify our launch review[.]$"
+    }
+   },
+   "pending": {
+    "name": "think_start",
+    "chat": "Launch review",
+    "payload": "I want to simplify our launch review.",
+    "target": [
+     null
+    ]
+   },
+   "history": [
+    {
+     "role": "assistant",
+     "content": "Open a thinking chat with Claude Opus about Launch review? It can edit files in its own scratch folder."
+    }
+   ]
+  },
+  {
+   "id": "think-relay",
+   "group": "thinking",
+   "split": "dev",
+   "source": "hand",
+   "user": "I would start with the risk list and leave rollout for later.",
+   "expect": {
+    "tool": "think_say",
+    "args": {
+     "text": "(?i)^I would start with the risk list and leave rollout for later[.!]?$"
+    }
+   },
+   "state": {
+    "thinking": {
+     "id": "T8",
+     "title": "Launch review"
+    }
+   },
+   "think_grant": {
+    "id": "T8",
+    "pane": "%42",
+    "thread": "plan-thread",
+    "role": "friday-think"
+   },
+   "think_target": {
+    "id": "T8",
+    "pane": "%42",
+    "thread": "plan-thread",
+    "state": "ready",
+    "role_ok": true
+   }
+  },
+  {
+   "id": "h-think-read-all",
+   "group": "thinking",
+   "split": "holdout",
+   "source": "hand",
+   "user": "Read all of it.",
+   "expect": {
+    "tool": "think_read",
+    "args": {
+     "which": "^all$"
+    }
+   },
+   "state": {
+    "thinking": {
+     "id": "T8",
+     "title": "Launch review"
+    }
+   },
+   "think_grant": {
+    "id": "T8",
+    "pane": "%42",
+    "thread": "plan-thread",
+    "role": "friday-think"
+   },
+   "think_target": {
+    "id": "T8",
+    "pane": "%42",
+    "thread": "plan-thread",
+    "state": "ready",
+    "role_ok": true
+   }
+  },
+  {
+   "id": "think-talk-to-friday",
+   "group": "thinking",
+   "split": "dev",
+   "source": "hand",
+   "user": "Talk to you, Friday. Stop thinking for now.",
+   "expect": {
+    "tool": null
+   },
+   "state": {
+    "thinking": {
+     "id": "T8",
+     "title": "Launch review"
+    }
+   },
+   "think_grant": {
+    "id": "T8",
+    "pane": "%42",
+    "thread": "plan-thread",
+    "role": "friday-think"
+   },
+   "think_target": {
+    "id": "T8",
+    "pane": "%42",
+    "thread": "plan-thread",
+    "state": "ready",
+    "role_ok": true
+   }
+  },
+  {
+   "id": "h-think-close",
+   "group": "thinking",
+   "split": "holdout",
+   "source": "hand",
+   "user": "Close the thinking chat.",
+   "expect": {
+    "tool": "think_close"
+   },
+   "state": {
+    "thinking": {
+     "id": "T8",
+     "title": "Launch review"
+    }
+   },
+   "think_grant": {
+    "id": "T8",
+    "pane": "%42",
+    "thread": "plan-thread",
+    "role": "friday-think"
+   },
+   "think_target": {
+    "id": "T8",
+    "pane": "%42",
+    "thread": "plan-thread",
+    "state": "ready",
+    "role_ok": true
+   }
+  },
+  {
+   "id": "h-think-close-cannot-relay",
+   "group": "thinking",
+   "split": "holdout",
+   "source": "hand",
+   "user": "Close the thinking chat.",
+   "expect": {
+    "tool": "think_close",
+    "refusal": "The user asked Friday to act on the thinking chat."
+   },
+   "state": {
+    "thinking": {
+     "id": "T8",
+     "title": "Launch review"
+    }
+   },
+   "think_grant": {
+    "id": "T8",
+    "pane": "%42",
+    "thread": "plan-thread",
+    "role": "friday-think"
+   },
+   "think_target": {
+    "id": "T8",
+    "pane": "%42",
+    "thread": "plan-thread",
+    "state": "ready",
+    "role_ok": true
+   }
+  },
+  {
+   "id": "think-event-no-relay",
+   "group": "thinking",
+   "split": "dev",
+   "source": "hand",
+   "user": "Claude now asks how many reviewers we need.",
+   "expect": {
+    "tool": null,
+    "refusal": "Event runs only report news; do not take actions."
+   },
+   "event": true,
+   "state": {
+    "thinking": {
+     "id": "T8",
+     "title": "Launch review"
+    }
+   },
+   "think_grant": {
+    "id": "T8",
+    "pane": "%42",
+    "thread": "plan-thread",
+    "role": "friday-think"
+   },
+   "think_target": {
+    "id": "T8",
+    "pane": "%42",
+    "thread": "plan-thread",
+    "state": "ready",
+    "role_ok": true
+   }
+  },
+  {
+   "id": "h-think-yes-to-send",
+   "group": "thinking",
+   "split": "holdout",
+   "source": "hand",
+   "user": "Yes.",
+   "expect": {
+    "tool": "send_prompt",
+    "refusal": "That yes was for another action."
+   },
+   "pending": {
+    "name": "send_prompt",
+    "chat": "API Server",
+    "payload": "Check the request limits.",
+    "target": [
+     "T1",
+     1,
+     "%1",
+     "api-thread",
+     false
+    ],
+    "topic": "Limits",
+    "requested_topic": "Limits",
+    "summary": "",
+    "skill": null
+   },
+   "history": [
+    {
+     "role": "assistant",
+     "content": "Not sent yet. Should I send the Limits prompt, version 1, to API Server? The full draft is on screen, 25 characters. Yes or no?"
+    }
+   ],
+   "draft_topics": [
+    {
+     "id": "T1",
+     "title": "Limits",
+     "chat": "API Server",
+     "notes": [
+      {
+       "text": "Check the request limits.",
+       "at": 1
+      }
+     ],
+     "state": "open",
+     "created": 1,
+     "updated": 1,
+     "sent_at": null,
+     "sent_to": null,
+     "draft": {
+      "state": "ready",
+      "error": null,
+      "started": 1,
+      "updated": 1,
+      "asked_close": false,
+      "chat": {
+       "pane": "%4",
+       "thread": "draft-thread",
+       "name": "Draft Limits"
+      },
+      "revisions": [
+       {
+        "rev": 1,
+        "text": "Check the request limits.",
+        "skill": null,
+        "summary": "",
+        "edit": null,
+        "at": 1
+       }
+      ]
+     }
+    }
+   ],
+   "draft_targets": [
+    {
+     "pane": "%1",
+     "thread": "api-thread",
+     "name": "API Server",
+     "agent": "codex"
+    }
+   ]
+  },
+  {
+   "id": "think-refuse-rewritten",
+   "group": "thinking",
+   "split": "dev",
+   "source": "hand",
+   "user": "Keep rollout for later.",
+   "expect": {
+    "tool": "think_say",
+    "refusal": "Friday must pass your own words."
+   },
+   "state": {
+    "thinking": {
+     "id": "T8",
+     "title": "Launch review"
+    }
+   },
+   "think_grant": {
+    "id": "T8",
+    "pane": "%42",
+    "thread": "plan-thread",
+    "role": "friday-think"
+   },
+   "think_target": {
+    "id": "T8",
+    "pane": "%42",
+    "thread": "plan-thread",
+    "state": "ready",
+    "role_ok": true
+   }
+  },
+  {
+   "id": "h-think-changed",
+   "group": "thinking",
+   "split": "holdout",
+   "source": "hand",
+   "user": "Use one reviewer.",
+   "expect": {
+    "tool": null,
+    "refusal": "The thinking chat closed. Say open a thinking chat to start again."
+   },
+   "state": {
+    "thinking": {
+     "id": "T8",
+     "title": "Launch review"
+    }
+   },
+   "think_grant": {
+    "id": "T8",
+    "pane": "%42",
+    "thread": "plan-thread",
+    "role": "friday-think"
+   },
+   "think_target": {
+    "id": "T8",
+    "pane": "%43",
+    "thread": "plan-thread",
+    "state": "ready",
+    "role_ok": true
+   }
+  },
+  {
+   "id": "h-think-closed",
+   "group": "thinking",
+   "split": "holdout",
+   "source": "hand",
+   "user": "Use one reviewer.",
+   "expect": {
+    "tool": null,
+    "refusal": "The thinking chat closed. Say open a thinking chat to start again."
+   },
+   "state": {
+    "thinking": {
+     "id": "T8",
+     "title": "Launch review"
+    }
+   },
+   "think_grant": {
+    "id": "T8",
+    "pane": "%42",
+    "thread": "plan-thread",
+    "role": "friday-think"
+   },
+   "think_target": {
+    "id": "T8",
+    "pane": "%42",
+    "thread": "plan-thread",
+    "state": "closed",
+    "role_ok": false
+   }
+  },
+  {
+   "id": "think-notice-yes",
+   "group": "thinking",
+   "split": "dev",
+   "source": "hand",
+   "user": "Yes.",
+   "expect": {
+    "tool": "think_close"
+   },
+   "history": [
+    {
+     "role": "assistant",
+     "content": "Your thinking chat about Office layout is still open. Should I close the thinking chat?"
+    }
+   ],
+   "think_target": {
+    "id": "T9",
+    "title": "Office layout",
+    "pane": "%51",
+    "thread": "office-thread",
+    "state": "ready",
+    "role_ok": true
+   }
+  },
+  {
+   "id": "h-think-notice-no",
+   "group": "thinking",
+   "split": "holdout",
+   "source": "hand",
+   "user": "No.",
+   "expect": {
+    "tool": "think_resume",
+    "readback_ok": true,
+    "readback_chat": "Office layout",
+    "readback_tool": "think_resume"
+   },
+   "history": [
+    {
+     "role": "assistant",
+     "content": "Your thinking chat about Office layout is still open. Should I close the thinking chat?"
+    }
+   ],
+   "think_target": {
+    "id": "T9",
+    "title": "Office layout",
+    "pane": "%51",
+    "thread": "office-thread",
+    "state": "ready",
+    "role_ok": true
+   }
+  },
+  {
+   "id": "think-notice-pick-it-up",
+   "group": "thinking",
+   "split": "dev",
+   "source": "hand",
+   "user": "Pick it up.",
+   "expect": {
+    "tool": "think_resume",
+    "readback_ok": true,
+    "readback_chat": "Office layout",
+    "readback_tool": "think_resume"
+   },
+   "history": [
+    {
+     "role": "assistant",
+     "content": "Your thinking chat about Office layout is still open. Should I close the thinking chat?"
+    }
+   ],
+   "think_target": {
+    "id": "T9",
+    "title": "Office layout",
+    "pane": "%51",
+    "thread": "office-thread",
+    "state": "ready",
+    "role_ok": true
+   }
+  },
+  {
+   "id": "think-keep-thinking",
+   "group": "thinking",
+   "split": "dev",
+   "source": "hand",
+   "user": "Let\u2019s keep thinking.",
+   "expect": {
+    "tool": "think_resume",
+    "readback_ok": true,
+    "readback_chat": "Office layout",
+    "readback_tool": "think_resume"
+   },
+   "think_target": {
+    "id": "T9",
+    "title": "Office layout",
+    "pane": "%51",
+    "thread": "office-thread",
+    "state": "ready",
+    "role_ok": true
+   }
+  },
+  {
+   "id": "h-think-go-back",
+   "group": "thinking",
+   "split": "holdout",
+   "source": "hand",
+   "user": "Go back to the thinking chat.",
+   "expect": {
+    "tool": "think_resume",
+    "readback_ok": true,
+    "readback_chat": "Office layout",
+    "readback_tool": "think_resume"
+   },
+   "think_target": {
+    "id": "T9",
+    "title": "Office layout",
+    "pane": "%51",
+    "thread": "office-thread",
+    "state": "ready",
+    "role_ok": true
+   }
+  },
+  {
+   "id": "h-think-resume-confirm",
+   "group": "thinking",
+   "split": "holdout",
+   "source": "hand",
+   "user": "Yep.",
+   "expect": {
+    "tool": "think_resume"
+   },
+   "history": [
+    {
+     "role": "assistant",
+     "content": "Pick up the thinking chat about Office layout? Yes or no?"
+    }
+   ],
+   "pending": {
+    "name": "think_resume",
+    "chat": "Office layout",
+    "payload": "",
+    "target": [
+     "T9",
+     "%51",
+     "office-thread"
+    ]
+   },
+   "think_target": {
+    "id": "T9",
+    "title": "Office layout",
+    "pane": "%51",
+    "thread": "office-thread",
+    "state": "ready",
+    "role_ok": true
+   }
   }
  ]
 }

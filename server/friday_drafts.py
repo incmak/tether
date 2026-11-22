@@ -154,21 +154,34 @@ def _stamp(pane, run, error=GONE):
     return fields
 
 
-def _make_pane(cwd, entries, run, on_create):
+@dataclass(frozen=True)
+class LaunchProfile:
+    arguments: tuple
+    role: str
+    name: str
+
+
+def _pane_name(prefix, title):
+    return re.sub(r'\s+', ' ', re.sub(r'[^A-Za-z0-9 _-]+', ' ', f'{prefix} {title}')).strip()[:40].rstrip()
+
+
+def _make_pane(cwd, entries, run, on_create, *, profile, now):
     anchor = next((entry['id'] for entry in entries if notes.PANE.fullmatch(entry['id'])
                    and quick_tab.session_name(entry) == SESSION), None)
     if anchor is not None:
-        terminal_input.new_window_after(anchor, run, cwd=cwd, group='', by_user=True, on_create=on_create)
+        pane = terminal_input.new_window_after(anchor, run, cwd=cwd, group='', by_user=True, on_create=on_create)
     else:
-        on_create(terminal_input.create_session(SESSION, cwd, run))
+        pane = terminal_input.create_session(SESSION, cwd, run)
+        on_create(pane)
+    _name_pane(pane, profile, now, run)
 
 
-def _name_pane(pane, name, now, run):
+def _name_pane(pane, profile, now, run):
     option = ['set-option', '-p', '-t', pane]
-    run([paths.TMUX, *option, '@chat_name', name,
+    run([paths.TMUX, *option, '@chat_name', profile.name,
          ';', *option, '@chat_name_at', str(int(now * 1000)),
          ';', *option, auto_stacks.NAME_BY, 'user',
-         ';', *option, '@tether_role', agents.FRIDAY_DRAFT_ROLE],
+         ';', *option, '@tether_role', profile.role],
         check=True, capture_output=True, timeout=5)
 
 
@@ -208,10 +221,10 @@ def _close_target(chat, runtime, stamp_only):
     return None
 
 
-def _end(chat, runtime, *, stamp_only=False):
+def _end(chat, runtime, *, stamp_only=False, matches=None):
     def target():
         try:
-            return _close_target(chat, runtime, stamp_only)
+            return _close_target(chat, runtime, stamp_only) if matches is None or matches() else None
         except (OSError, RuntimeError, subprocess.SubprocessError) as exc:
             raise notes.NotesError(CLOSE_FAILED, 503) from exc
 
@@ -268,16 +281,16 @@ def _claude_trusts(folder):
     return False
 
 
-def _launch_folder(target, cwd):
+def _launch_folder(target, cwd, *, scratch=None):
     homes = {paths.HOME.resolve(), Path.home().resolve()}
     if target and target['agent'] in ('claude', 'codex') and cwd:
         folder = Path(cwd).resolve()
         if folder not in homes and folder.is_dir() and _claude_trusts(folder):
             return str(folder)
-    folder = paths.friday_drafts().resolve()
+    folder = paths.friday_drafts().resolve() if scratch is None else scratch
     if folder in homes:
         raise notes.NotesError(NO_START)
-    folder.mkdir(mode=0o700, parents=True, exist_ok=True)
+    folder.mkdir(mode=0o700, parents=True, exist_ok=scratch is None)
     return str(folder)
 
 
@@ -353,9 +366,9 @@ def _unique_object(pairs):
     return result
 
 
-def _check_prefix(prompt):
+def _check_prefix(prompt, *, error=COMMAND_PREFIX):
     if prompt.lstrip().startswith(('/', '!', '#', '@', '?', '$')):
-        raise notes.NotesError(COMMAND_PREFIX)
+        raise notes.NotesError(error)
 
 
 def _parse(reply, skills):
@@ -415,8 +428,8 @@ def _update_job(folder, topic_id, expected, runtime, **changes):
         return True
 
 
-def _launch(folder, topic_id, expected, launch_folder, runtime):
-    chat = expected['chat']
+def _launch(chat, launch_folder, runtime, *, profile, store_lock, still_wanted, save_thread):
+    """Launch under the caller's store lock, then bind the registered conversation."""
     pane, stamp = chat['pane'], chat['stamp']
     thread = str(uuid.uuid4())
     deadline = runtime.monotonic() + START_WAIT
@@ -435,13 +448,12 @@ def _launch(folder, topic_id, expected, launch_folder, runtime):
 
     if (entry := _poll(runtime, deadline, shell)) is None:
         raise notes.NotesError(NO_START)
-    with notes._locked(folder), runtime.lock:
-        _, current = _job_state(folder, topic_id, expected, runtime.clock())
-        if current is None:
+    with store_lock(), runtime.lock:
+        if not still_wanted():
             return None
         if _stamp(pane, runtime.run, NO_START) != stamp:
             raise notes.NotesError(NO_START)
-        terminal_input.start_agent(entry, 'claude', runtime.run, arguments=(*LAUNCH_ARGS, '--session-id', thread))
+        terminal_input.start_agent(entry, 'claude', runtime.run, arguments=(*profile.arguments, '--session-id', thread))
         runtime.invalidate()
 
     def registered():
@@ -460,7 +472,7 @@ def _launch(folder, topic_id, expected, launch_folder, runtime):
 
     if _poll(runtime, deadline, registered) is None:
         raise notes.NotesError(_start_timeout(launch_folder))
-    if not _update_job(folder, topic_id, expected, runtime, chat=dict(chat, thread=thread), updated=runtime.clock()):
+    if not save_thread(thread):
         return None
 
     def ready():
@@ -469,7 +481,7 @@ def _launch(folder, topic_id, expected, launch_folder, runtime):
 
     if _poll(runtime, deadline, ready) is None:
         raise notes.NotesError(_start_timeout(launch_folder))
-    return expected['chat']
+    return dict(chat, thread=thread)
 
 
 def _fail_job(folder, topic_id, expected, instruction, runtime, exc, failure):
@@ -500,13 +512,20 @@ def _fail_job(folder, topic_id, expected, instruction, runtime, exc, failure):
         print(f'Friday draft {topic_id}: {error} ({type(exc).__name__})', file=sys.stderr)
 
 
-def _job(folder, topic, expected, target, cwd, instruction, runtime, *, launch_folder=None, provision_error=None):
+def _job(folder, topic, expected, target, cwd, instruction, runtime, *, launch_folder=None,
+         profile=None, provision_error=None):
     topic_id = topic['id']
     failure = NO_START if instruction is None else GONE
     try:
         if provision_error is not None:
             raise provision_error
-        chat = _launch(folder, topic_id, expected, launch_folder, runtime) if instruction is None else expected['chat']
+        chat = expected['chat']
+        if instruction is None:
+            chat = _launch(
+                chat, launch_folder, runtime, profile=profile, store_lock=lambda: notes._locked(folder),
+                still_wanted=lambda: _job_state(folder, topic_id, expected, runtime.clock())[1] is not None,
+                save_thread=lambda thread: _update_job(folder, topic_id, expected, runtime,
+                                                       chat=dict(chat, thread=thread), updated=runtime.clock()))
         if chat is None:
             return
         skills = _skill_list(target, cwd)
@@ -562,7 +581,8 @@ def start(topic_id, now=None, *, runtime):
         if notes._open_chat(previous):
             close_chat(previous, now, runtime=runtime)
 
-        name = re.sub(r'\s+', ' ', re.sub(r'[^A-Za-z0-9 _-]+', ' ', 'Draft ' + topic['title'])).strip()[:40].rstrip()
+        name = _pane_name('Draft', topic['title'])
+        profile = LaunchProfile(LAUNCH_ARGS, agents.FRIDAY_DRAFT_ROLE, name)
         chat = target = target_cwd = launch_folder = provision_error = None
 
         def remember_pane(pane):
@@ -578,8 +598,7 @@ def start(topic_id, now=None, *, runtime):
                     target = matches[0]
                     target_cwd = runtime.folder(target)
                 launch_folder = _launch_folder(target, target_cwd)
-                _make_pane(launch_folder, entries, runtime.run, remember_pane)
-                _name_pane(chat['pane'], name, now, runtime.run)
+                _make_pane(launch_folder, entries, runtime.run, remember_pane, profile=profile, now=now)
                 runtime.invalidate()
         except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as exc:
             provision_error = exc
@@ -594,7 +613,7 @@ def start(topic_id, now=None, *, runtime):
             raise
     try:
         runtime.spawn(lambda: _job(folder, topic, expected, target, target_cwd, None, runtime,
-                                   launch_folder=launch_folder, provision_error=provision_error))
+                                   launch_folder=launch_folder, profile=profile, provision_error=provision_error))
     except RuntimeError as exc:
         _fail_job(folder, topic_id, expected, None, runtime, exc, NO_START)
     return {'state': 'drafting', 'chat': name}

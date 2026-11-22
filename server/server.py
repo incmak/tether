@@ -1,6 +1,7 @@
 """Mobile transcript and message bridge to one existing Codex CLI thread."""
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import nullcontext
+from contextlib import contextmanager, nullcontext
+from dataclasses import replace
 from datetime import datetime
 from functools import partial
 import gzip
@@ -77,6 +78,7 @@ import live_mode
 import attention
 import friday_notes
 import friday_drafts
+import friday_think
 import reminders
 import task_sources
 import suggest_groups
@@ -1719,8 +1721,12 @@ def draft_reply_reader(entry, prompt):
     def new_state():
         return {'replies': {}, 'draft': ''}
 
+    skill, _, words = prompt.partition(' ')
+
     def request_key(text):
-        return 'draft' if text == prompt else None
+        if text == prompt or (skill in friday_think.PLANNING_SKILLS and text == f'{skill} {words.strip()}'):
+            return 'draft'
+        return None
 
     cached = (dict(inode=initial.st_ino, offset=initial.st_size, index=0, state=new_state())
               if initial else None)
@@ -1745,6 +1751,28 @@ def friday_draft_runtime():
     return friday_drafts.Runtime(entries=fresh_sessions, folder=tab_folder, status=fresh_status,
                                  send=partial(send_text, held=True, exact=True), reply_reader=draft_reply_reader,
                                  lock=SEND_LOCK, invalidate=forget_sessions, run=subprocess.run)
+
+
+def _run_friday_sweeps(stop):
+    # Run the jobs on this thread so shutdown can wait for the active sweep.
+    runtime = replace(friday_draft_runtime(), spawn=lambda job: job())
+    while not stop.is_set():
+        friday_drafts.schedule_sweep(runtime=runtime)
+        friday_think.schedule_sweep(runtime=runtime)
+        if stop.wait(friday_drafts.SWEEP_INTERVAL):
+            return
+
+
+@contextmanager
+def friday_sweeps():
+    stop = threading.Event()
+    worker = threading.Thread(target=_run_friday_sweeps, args=(stop,), name='friday-chat-sweeps', daemon=True)
+    worker.start()
+    try:
+        yield
+    finally:
+        stop.set()
+        worker.join()
 
 
 def submit(message, config=None, *, user=False):
@@ -2541,6 +2569,9 @@ class Handler(BaseHTTPRequestHandler):
         if path == friday_notes.FRIDAY_TARGET:
             friday_notes.friday_target(self, draft_runtime=friday_draft_runtime)
             return
+        if path == friday_think.FRIDAY_GRANT:
+            friday_think.friday_grant(self, runtime_factory=friday_draft_runtime)
+            return
         if path not in ('/mobile/manifest.webmanifest', '/mobile/icon-192.png', '/mobile/icon-512.png', '/mobile/apple-touch-icon.png') and self.deny():
             return
         try:
@@ -2886,6 +2917,8 @@ class Handler(BaseHTTPRequestHandler):
                 reminders.get(self)
             elif friday_notes.handles(path):
                 friday_notes.get(self, draft_runtime=friday_draft_runtime())
+            elif friday_think.handles(path):
+                friday_think.get(self, runtime=friday_draft_runtime())
             elif path == task_sources.PREFIX:
                 task_sources.get(self)
             elif path == '/mobile/api/stream':
@@ -2984,7 +3017,7 @@ class Handler(BaseHTTPRequestHandler):
                     self.respond(403, {'error': 'Reload the page and try again.'})
             return
         if self.path not in task_tree_api.WRITES and not backgrounds.handles(self.path) and self.path not in (factory_history.PATH, '/mobile/api/update', '/mobile/api/history/hide', '/mobile/api/file-check', '/mobile/api/preview', '/mobile/api/dev-preview', '/mobile/api/dev-preview/release', '/mobile/api/dev-preview/stop', '/mobile/api/ask-hook', '/mobile/api/ask-answer', '/mobile/api/ask-engage', '/mobile/api/message', '/mobile/api/broadcast', '/mobile/api/approval', '/mobile/api/menu', '/mobile/api/pick', '/mobile/api/prompt-action', '/mobile/api/start', '/mobile/api/session', '/mobile/api/tmux-sessions', '/mobile/api/key', '/mobile/api/dialog', '/mobile/api/clear-draft', '/mobile/api/unqueue', '/mobile/api/mode', '/mobile/api/type',
-                         '/mobile/api/push/subscribe', '/mobile/api/push/unsubscribe', '/mobile/api/push/test', '/mobile/api/push/mute', '/mobile/api/push/level', '/mobile/api/push/settings', '/mobile/api/shortcuts', '/mobile/api/prefs', '/mobile/api/codex-provider', '/mobile/api/task-models', '/mobile/api/model-options', '/mobile/api/model', '/mobile/api/subagent-stop', '/mobile/api/rename', '/mobile/api/merge', suggest_groups.PATH, *quick_tab.PATHS, suggest_names.PATH, '/mobile/api/shell', '/mobile/api/upload', '/mobile/api/transcribe', '/mobile/api/split', '/mobile/api/fork', '/mobile/api/delegate', '/mobile/api/agent-tab', '/mobile/api/continue-preview', '/mobile/api/continue', '/mobile/api/review-stop', '/mobile/api/review-stalled', '/mobile/api/review-link', '/mobile/api/resume', '/mobile/api/restart-tab', '/mobile/api/auto-resume', '/mobile/api/pane-name', coordinator.ROLE_PATH, '/mobile/api/pane-icon', '/mobile/api/pane-icon/draw', tab_brief.PATH, '/mobile/api/stop-task', '/mobile/api/side-shell', '/mobile/api/side-shell/end', '/mobile/api/login/start', '/mobile/api/login/code', '/mobile/api/login/cancel', '/mobile/api/accounts/refresh', '/mobile/api/accounts/switch') and not browser_api.handles(self.path) and not projects_api.handles(self.path) and not work_api.handles(self.path) and not groups_api.handles(self.path) and not codex_level.handles(self.path) and not commit_gate.handles(self.path) and not claude_advisor.handles(self.path) and not auto_merge.handles(self.path) and not app_identity.handles(self.path) and not codex_trust.handles(self.path) and not autonomy.handles(self.path) and not approval.handles(self.path) and not custom_layouts.handles(self.path) and not tts.handles(self.path) and not voice_log.handles(self.path) and not friday_proxy.handles(self.path) and not live_mode.handles(self.path) and not attention.handles(self.path) and not reminders.handles(self.path) and not friday_notes.handles(self.path) and not task_sources.handles(self.path) and not activity_time.handles(self.path) and not ui_usage.handles(self.path) and not feedback.handles(self.path) and not undo_api.handles(self.path) and not upkeep_api.handles(self.path) and not command_history.handles(self.path) and self.path != coordinator.PATH:
+                         '/mobile/api/push/subscribe', '/mobile/api/push/unsubscribe', '/mobile/api/push/test', '/mobile/api/push/mute', '/mobile/api/push/level', '/mobile/api/push/settings', '/mobile/api/shortcuts', '/mobile/api/prefs', '/mobile/api/codex-provider', '/mobile/api/task-models', '/mobile/api/model-options', '/mobile/api/model', '/mobile/api/subagent-stop', '/mobile/api/rename', '/mobile/api/merge', suggest_groups.PATH, *quick_tab.PATHS, suggest_names.PATH, '/mobile/api/shell', '/mobile/api/upload', '/mobile/api/transcribe', '/mobile/api/split', '/mobile/api/fork', '/mobile/api/delegate', '/mobile/api/agent-tab', '/mobile/api/continue-preview', '/mobile/api/continue', '/mobile/api/review-stop', '/mobile/api/review-stalled', '/mobile/api/review-link', '/mobile/api/resume', '/mobile/api/restart-tab', '/mobile/api/auto-resume', '/mobile/api/pane-name', coordinator.ROLE_PATH, '/mobile/api/pane-icon', '/mobile/api/pane-icon/draw', tab_brief.PATH, '/mobile/api/stop-task', '/mobile/api/side-shell', '/mobile/api/side-shell/end', '/mobile/api/login/start', '/mobile/api/login/code', '/mobile/api/login/cancel', '/mobile/api/accounts/refresh', '/mobile/api/accounts/switch') and not browser_api.handles(self.path) and not projects_api.handles(self.path) and not work_api.handles(self.path) and not groups_api.handles(self.path) and not codex_level.handles(self.path) and not commit_gate.handles(self.path) and not claude_advisor.handles(self.path) and not auto_merge.handles(self.path) and not app_identity.handles(self.path) and not codex_trust.handles(self.path) and not autonomy.handles(self.path) and not approval.handles(self.path) and not custom_layouts.handles(self.path) and not tts.handles(self.path) and not voice_log.handles(self.path) and not friday_proxy.handles(self.path) and not live_mode.handles(self.path) and not attention.handles(self.path) and not reminders.handles(self.path) and not friday_think.handles(self.path) and not friday_notes.handles(self.path) and not task_sources.handles(self.path) and not activity_time.handles(self.path) and not ui_usage.handles(self.path) and not feedback.handles(self.path) and not undo_api.handles(self.path) and not upkeep_api.handles(self.path) and not command_history.handles(self.path) and self.path != coordinator.PATH:
             self.respond(404, {'error': 'Not found'})
             return
         # Reject unauthenticated and cross-origin submissions.
@@ -3203,6 +3236,9 @@ class Handler(BaseHTTPRequestHandler):
                 return
             if friday_notes.handles(self.path):
                 friday_notes.serve(self, body, draft_runtime=friday_draft_runtime())
+                return
+            if friday_think.handles(self.path):
+                friday_think.serve(self, body, runtime=friday_draft_runtime())
                 return
             if task_sources.handles(self.path):
                 task_sources.serve(self, body)
@@ -4155,4 +4191,5 @@ if __name__ == '__main__':
     for _, panel_browser in panel_browsers:
         start_browser_live_origin(host, panel_browser)
     start_dev_previews(host, port)
-    http.serve_forever()
+    with friday_sweeps():
+        http.serve_forever()

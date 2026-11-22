@@ -45,9 +45,9 @@ class NotesError(ValueError):
 
 
 @contextlib.contextmanager
-def _locked(folder):
+def _locked(folder, *, lock_name='.lock'):
     folder.mkdir(mode=0o700, parents=True, exist_ok=True)
-    handle = os.open(folder / '.lock', os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+    handle = os.open(folder / lock_name, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
     try:
         fcntl.flock(handle, fcntl.LOCK_EX)
         yield
@@ -132,8 +132,8 @@ def _visible(topic, now):
     return topic['state'] == 'open' or topic['sent_at'] >= now - SENT_AGE
 
 
-def _raw_topics(source):
-    """The exact JSON of each topic, including whitespace and escapes within the record."""
+def _raw_records(source, collection):
+    """The exact JSON of each record, including whitespace and escapes within it."""
     decoder = json.JSONDecoder()
     skip = re.compile(r'[ \t\r\n]*').match
     index = skip(source, skip(source).end() + 1).end()  # the file is a parsed object
@@ -141,14 +141,14 @@ def _raw_topics(source):
     while source[index] != '}':
         key, end = decoder.raw_decode(source, index)
         index = skip(source, skip(source, end).end() + 1).end()
-        if key == 'topics':
+        if key == collection:
             start = index
         _, end = decoder.raw_decode(source, index)
         index = skip(source, end).end()
         if source[index] == '}':
             break
         index = skip(source, index + 1).end()
-    index = skip(source, start + 1).end()  # the last "topics" value is the array the decoder used
+    index = skip(source, start + 1).end()  # the last value is the array the decoder used
     while source[index] != ']':
         _, end = decoder.raw_decode(source, index)
         yield source[index:end]
@@ -185,7 +185,7 @@ def _load(folder, now, *, strict=False, include_expired=False):
                     pass
             if not _valid(topic):
                 if raw_records is None:
-                    raw_records = list(_raw_topics(source))
+                    raw_records = list(_raw_records(source, 'topics'))
                 order.append(raw_records[index])
                 continue
             draft = topic['draft']
@@ -199,7 +199,11 @@ def _load(folder, now, *, strict=False, include_expired=False):
 
 
 def _save(folder, data):
-    remaining = {id(topic): topic for topic in data['topics']}
+    _save_records(folder, data, 'notes', 'topics')
+
+
+def _save_records(folder, data, filename, collection):
+    remaining = {id(record): record for record in data[collection]}
     records = []
     for record in data['order']:
         if isinstance(record, str):
@@ -207,15 +211,15 @@ def _save(folder, data):
         elif id(record) in remaining:
             records.append(remaining.pop(id(record)))
     records.extend(remaining.values())
-    fd, temp = tempfile.mkstemp(prefix='.notes-', dir=folder)
+    fd, temp = tempfile.mkstemp(prefix=f'.{filename}-', dir=folder)
     try:
         with os.fdopen(fd, 'w', encoding='utf-8') as stream:
-            stream.write(f'{{\n "version": 1,\n "next": {data["next"]},\n "topics": [')
+            stream.write(f'{{\n "version": 1,\n "next": {data["next"]},\n "{collection}": [')
             if records:
                 stream.write('\n  ' + ',\n  '.join(record if isinstance(record, str) else
                              json.dumps(record, indent=1).replace('\n', '\n  ') for record in records) + '\n ')
             stream.write(']\n}\n')
-        os.replace(temp, folder / 'notes.json')
+        os.replace(temp, folder / f'{filename}.json')
     finally:
         with contextlib.suppress(FileNotFoundError):
             os.unlink(temp)

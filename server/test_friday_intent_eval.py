@@ -41,6 +41,43 @@ class IntentEvalTests(unittest.TestCase):
         result = evaluation.run_case(example, kwargs.pop('data', fixture(example)), complete, **kwargs)
         return result, [invocation.args[0] for invocation in complete.call_args_list]
 
+    def test_thinking_rows_replay_both_splits_and_check_refusals(self):
+        data = evaluation.load_fixture(evaluation.DEFAULT_CASES)
+        cases = {item['id']: item for item in data['cases'] if item['group'] == 'thinking'}
+        offer = call('think_start', topic='Launch review', first='I want to simplify our launch review.')
+        relay = lambda **args: call('think_say', **args)
+        close = call('think_close', ident='close')
+        resume = assistant(tool_calls=[call('think_resume')])
+        exact = cases['think-relay']['user']
+        paths = {
+            'think-offer': (assistant(tool_calls=[offer]),),
+            'h-think-confirm': (assistant(tool_calls=[offer]),),
+            'think-relay': (assistant(tool_calls=[relay(text=exact)]),),
+            'h-think-read-all': (assistant(tool_calls=[call('think_read', which='all')]),),
+            'think-talk-to-friday': (assistant('Okay. What should we talk about?'),),
+            'h-think-close': (assistant(tool_calls=[close]),),
+            'think-notice-yes': (assistant(tool_calls=[close]),),
+            **{ident: (resume,) for ident in ('h-think-notice-no', 'think-notice-pick-it-up',
+                                              'think-keep-thinking', 'h-think-go-back', 'h-think-resume-confirm')},
+            'h-think-close-cannot-relay': (assistant(tool_calls=[relay(text='Close the thinking chat.'), close]),),
+            'think-event-no-relay': (assistant(tool_calls=[relay(text='We need two reviewers.')]),
+                                     assistant('Claude asks how many reviewers we need.')),
+            'h-think-yes-to-send': (assistant(tool_calls=[offer, call('send_prompt', ident='send',
+                                                                   topic='Limits', chat='API Server')]),),
+            'think-refuse-rewritten': (assistant(tool_calls=[relay(text='Defer the rollout.')]),
+                                       assistant(tool_calls=[relay(text='Keep rollout for later.')])),
+            **{f'h-think-{state}': (assistant(tool_calls=[relay(text='Use one reviewer.')]),
+                                    assistant(friday.friday_think.GONE)) for state in ('changed', 'closed')},
+        }
+        self.assertEqual(set(paths), set(cases))
+        self.assertEqual({item['split'] for item in cases.values()}, {'dev', 'holdout'})
+        for ident, responses in paths.items():
+            with self.subTest(id=ident):
+                result, _ = self.run_script(cases[ident], *responses, data=data)
+                self.assertEqual(result['passed'], 1, result['samples'])
+                if refusal := cases[ident]['expect'].get('refusal'):
+                    self.assertEqual([item['blocked'] for item in result['samples'][0]['blocked']], [refusal])
+
     def test_text_reply_and_false_action_claim(self):
         example = case(expect={'tool': None, 'reply': 'it'})
         result, _ = self.run_script(example, assistant('I can switch to it.'))

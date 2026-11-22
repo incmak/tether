@@ -64,6 +64,31 @@ def factory_fixture(_pane):
     return {'now': int(time.time()), 'tools': {}, 'deployed': [], 'commits': [], 'history': factory_history.history()}
 
 
+def thinking_fixture(pane):
+    now = int(time.time())
+
+    def turn(n, at, said, reply, short):
+        return dict(n=n, said=said, skill=None, at=at, reply=reply, short=short,
+                    short_cut=False, replied_at=at + 1)
+
+    def chat(n, title, turns, closed_at=None):
+        ident = f'T{n}'
+        return dict(id=ident, title=title, state='ready' if closed_at is None else 'closed', error=None,
+                    folder=f'/srv/user/.tether/projects/friday-think/{ident}', context=None,
+                    started=turns[0]['at'], updated=closed_at or turns[-1]['replied_at'], closed_at=closed_at,
+                    chat=dict(pane=pane if closed_at is None else '%99', thread=SESSION, name=f'Think {title}'),
+                    asked_close=closed_at is not None, turns=turns)
+
+    return {'open': 'T2', 'chats': [
+        chat(2, 'Weekly review', [
+            turn(1, now - 120, 'I want a shorter weekly review.', 'Start with the work that needs a decision.', 'Start with decisions.'),
+            turn(2, now - 60, 'What do I keep for later?', 'Keep a list of work you can defer.', 'List the work you can defer.'),
+        ]),
+        chat(1, 'Home office', [turn(1, now - 86500, 'Where should the desk go?', 'Put it near daylight.', 'Use daylight.')],
+             now - 86400),
+    ]}
+
+
 FIXTURES = {
     'codex-runs': lambda pane: {'pane': pane, 'running': 0, 'runs': []},
     'host': lambda _pane: {'name': 'Fixture', 'resources': False, 'terminal': False, 'office': False},
@@ -71,6 +96,7 @@ FIXTURES = {
     # No task app is connected in the fixture. A recipe stubs the listing to show tasks.
     'tasks': lambda _pane: {'sources': [], 'tasks': []},
     'factory': factory_fixture,
+    'friday-think': thinking_fixture,
 }
 # The UI calls these routes, but the fixture server leaves them off. This list
 # documents the decision for the source scan. The request gate stays default-deny.
@@ -80,7 +106,7 @@ REFUSED = {
         # These inspect host services, credentials, processes, or live account data.
         'accounts', 'browser/extension/devices', 'browser/extension/download',
         'browser/live', 'browser/snapshot', 'browser/stream', 'browser/tabs',
-        'dev-preview', 'foundry-spend', 'friday-notes', 'host-stats', 'live/agent', 'live/brief',
+        'dev-preview', 'foundry-spend', 'friday-notes', 'friday-think/friday-grant', 'host-stats', 'live/agent', 'live/brief',
         'login/state', 'passkeys', 'upkeep/ops', 'upkeep/ops/note', 'upkeep/prune', 'usage?live=1',
         # These browse or expose files outside the fixture chat transcript.
         'file', 'files', 'files/list', 'files/places', 'files/preview', 'files/raw',
@@ -136,6 +162,7 @@ REFUSED = {
         'codex-trust', 'commit-gate', 'feedback', 'friday-notes/hold', 'friday-notes/drop',
         'friday-notes/draft', 'friday-notes/draft-edit', 'friday-notes/draft-send',
         'friday-notes/draft-close', 'friday-notes/draft-asked',
+        'friday-think/start', 'friday-think/say', 'friday-think/close', 'friday-think/asked',
         'groups/arrange', 'groups/create', 'groups/move',
         'groups/remove', 'groups/rename', 'groups/reorder', 'groups/ungroup', 'history/hide', 'passkeys',
         'projects/backlog-add', 'projects/budget', 'projects/instructions', 'projects/note',
