@@ -565,7 +565,7 @@ class Attention:
             self.seen.setdefault(pane, {'thread': ask.get('thread')})['dismissed'] = ask['next']
         del self.asks[pane]
 
-    def act(self, pane, thread, action, ask_id=None, entry_id=None):
+    def act(self, pane, thread, action, ask_id=None, entry_id=None, *, seconds=None):
         """Return the updated ask, False for a stale target, or None if there is no ask and no id was given."""
         now = self.clock()
         with self.lock:
@@ -581,7 +581,9 @@ class Attention:
             if action == 'handled':
                 self._forget(pane, ask)
             elif action == 'snooze':
-                ask.update(snoozed_until=now + SNOOZE, later=None)
+                if seconds is not None and (type(seconds) not in (int, float) or not 60 <= seconds <= SNOOZE):
+                    raise ValueError('Snooze for between one minute and 24 hours.')
+                ask.update(snoozed_until=now + (SNOOZE if seconds is None else seconds), later=None)
             elif action == 'opened':
                 if ask.get('opened'):
                     return self.public(ask)
