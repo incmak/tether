@@ -14,6 +14,8 @@ import json
 import re
 import threading
 
+import call_driver
+
 PATH = '/mobile/api/urgent-calls'
 BODY_LIMIT = 1024
 DAY_MAX = 8
@@ -29,12 +31,10 @@ class Refused(Exception):
         self.status = status
 
 
-def configure(*, settings, pins, planner=None, driver=None, record=None, start=None):
+def configure(*, settings, pins, planner=None, driver=None, record=None):
     """settings: module with load() and save(dict). pins: PinStore. planner and driver are None when BriskBot is not
-    set up; then the state shows calls as unavailable. record(kind, summary) writes the audit log. start(fn) runs fn in
-    the background (a thread by default; tests pass a direct call)."""
-    _parts.update(settings=settings, pins=pins, planner=planner, driver=driver, record=record or (lambda *a, **k: None),
-                  start=start or (lambda fn: threading.Thread(target=fn, name='urgent-test-call', daemon=True).start()))
+    set up; then the state shows calls as unavailable. record(kind, summary) writes the audit log."""
+    _parts.update(settings=settings, pins=pins, planner=planner, driver=driver, record=record or (lambda *a, **k: None))
 
 
 def handles(path):
@@ -96,8 +96,12 @@ def act(body):
             planner = _need_calls()
             if planner.status()['live']:
                 raise Refused(409, 'A call is live now. Try the test when it ends.')
-            driver = _parts['driver']
-            _parts['start'](driver.test_call)
+            # The driver checks for a live call under its own lock and runs the speech checks before it rings, so the
+            # answer says whether the phone rings. The call itself runs on the driver's thread.
+            try:
+                _parts['driver'].test_call()
+            except call_driver.CallRefused as exc:
+                raise Refused(409, f'No test call: {exc}.') from None
             record('setting.urgent_call_test', 'Test call started')
         else:
             raise ValueError('Choose settings, pin, remove_pin, end_dnd or test_call.')

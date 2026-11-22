@@ -2,6 +2,7 @@ import unittest_isolated  # noqa: F401 (isolate before importing the server)
 import io
 import json
 import unittest
+import call_driver
 
 import urgent_call_api as api
 
@@ -51,8 +52,11 @@ class Planner:
 class Driver:
     def __init__(self):
         self.tests = 0
+        self.refuse = None
 
     def test_call(self):
+        if self.refuse:
+            raise call_driver.CallRefused(self.refuse)
         self.tests += 1
 
 
@@ -73,7 +77,7 @@ class UrgentCallApiTest(unittest.TestCase):
         self.settings, self.pins, self.planner, self.driver = Settings(), Pins(), Planner(), Driver()
         self.audit = []
         api.configure(settings=self.settings, pins=self.pins, planner=self.planner, driver=self.driver,
-                      record=lambda kind, summary: self.audit.append((kind, summary)), start=lambda fn: fn())
+                      record=lambda kind, summary: self.audit.append((kind, summary)))
 
     def tearDown(self):
         api._parts.clear()
@@ -144,6 +148,19 @@ class UrgentCallApiTest(unittest.TestCase):
         self.assertIn('live', body['error'])
         self.assertEqual(self.driver.tests, 1)
 
+    def test_refused_test_call_reports_the_refusal(self):
+        # A test call that only the driver knows about is still running.
+        self.driver.refuse = 'A call is already live'
+        self.audit.clear()
+        status, body = self.post({'action': 'test_call'})
+        self.assertEqual(status, 409)
+        self.assertIn('already live', body['error'])
+        self.assertEqual(self.audit, [])
+        self.driver.refuse = 'speech worker unavailable'
+        status, body = self.post({'action': 'test_call'})
+        self.assertEqual(status, 409)
+        self.assertIn('speech worker', body['error'])
+
     def test_without_briskbot_calls_are_unavailable(self):
         api.configure(settings=self.settings, pins=self.pins)
         handler = Handler()
@@ -158,7 +175,7 @@ class UrgentCallApiTest(unittest.TestCase):
         import audit
         kinds = []
         api.configure(settings=self.settings, pins=self.pins, planner=self.planner, driver=self.driver,
-                      record=lambda kind, summary: kinds.append(kind), start=lambda fn: fn())
+                      record=lambda kind, summary: kinds.append(kind))
         for body in ({'action': 'settings', 'mode': 'off', 'day_start': '08:00', 'day_end': '22:00'},
                      {'action': 'pin', 'pin': '2468'}, {'action': 'remove_pin'}, {'action': 'end_dnd'}, {'action': 'test_call'}):
             self.assertEqual(self.post(body)[0], 200)
