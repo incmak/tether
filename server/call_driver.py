@@ -20,6 +20,8 @@ GATE_SECONDS = 150
 GATE_REPEAT = 15
 PIN_SECONDS = 20
 APPROVAL_SECONDS = 30
+# Delayed keypad tones can pass approval until BriskBot supplies receive timestamps.
+PHONE_APPROVALS = False
 STOP_TONES = ['#', '1', '2', '3', '5', '9']
 RECORD = dict(maxSeconds=120, initialSilence=5, maxSilence=2, stopTones=STOP_TONES, playBeep=True)
 KEY_ACTION = {'1': 'next', '2': 'snooze', '3': 'repeat', '5': 'approve', '9': 'deny', '#': 'stop'}
@@ -145,6 +147,11 @@ class Driver:
                 raise CallRefused('speech worker unavailable') from None
             if not self.planner.may_ring(self.clock(), ignore_mode=test):
                 raise CallRefused('paused')
+            if not test:
+                reserved = {ask['id'] for ask in agenda}
+                if not any(ask['id'] in reserved and not (ask['opened'] or ask['snoozed'] or ask['later'])
+                           for ask in self.attention.call_candidates(self.clock())):
+                    raise CallRefused('asks gone')
             try:
                 call_id = self.bot.create()
             except BotError as exc:
@@ -450,9 +457,14 @@ class Session:
             self._utter('This one needs the tab.')
             return None
         self._utter(details)
-        self._fixed('approve')
+        if PHONE_APPROVALS:
+            self._fixed('approve')
+            keys = '59#'
+        else:
+            self._utter('To approve, use Tether. Press 9 to deny, or the hash key to go on.')
+            keys = '9#'
         approval_mark = self.last_tone
-        key = self._key('59#', self.driver.monotonic() + APPROVAL_SECONDS, after=approval_mark)
+        key = self._key(keys, self.driver.monotonic() + APPROVAL_SECONDS, after=approval_mark)
         if key in (None, '#'):
             return 'stop' if key == '#' else None
         action = 'reject'

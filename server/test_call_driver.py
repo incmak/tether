@@ -8,11 +8,13 @@ import unittest
 from unittest import mock
 
 import briskbot_calls
+import call_driver
 from call_audio import FIXED
 from call_driver import Driver, RECORD, Session, WorkerError, speech_parts
 import urgent_call
 
 FIXTURES = Path(__file__).parent / 'fixtures' / 'urgent_call_gate'
+DENY_ONLY_PROMPT = 'To approve, use Tether. Press 9 to deny, or the hash key to go on.'
 
 
 def fixture(name):
@@ -208,6 +210,7 @@ class DriverTests(unittest.TestCase):
                 self.assertNotIn('private transcript', str(self.log.call_args_list))
                 self.assertNotIn('Use the private queue name', str(self.log.call_args_list))
 
+    @mock.patch.object(call_driver, 'PHONE_APPROVALS', True)
     def test_spoken_approve_cannot_use_buffered_approval_tones(self):
         self.make()
         self.quick()
@@ -218,6 +221,7 @@ class DriverTests(unittest.TestCase):
         self.pins.check.assert_not_called()
         self.approve.assert_not_called()
 
+    @mock.patch.object(call_driver, 'PHONE_APPROVALS', True)
     def test_delayed_lower_tone_cannot_select_approval(self):
         self.make()
         self.bot.gate_tones = [tone(1, '1')]
@@ -230,6 +234,7 @@ class DriverTests(unittest.TestCase):
         self.approve.assert_not_called()
         self.log.assert_any_call('stale_tone', call_id='test-call-id')
 
+    @mock.patch.object(call_driver, 'PHONE_APPROVALS', True)
     def test_delayed_choice_before_approval_prompt_end_is_ignored(self):
         self.make()
         self.quick()
@@ -240,6 +245,7 @@ class DriverTests(unittest.TestCase):
         self.pins.usable.assert_not_called()
         self.approve.assert_not_called()
 
+    @mock.patch.object(call_driver, 'PHONE_APPROVALS', True)
     def test_delayed_pin_digit_cannot_replace_a_fresh_digit(self):
         self.make()
         self.quick()
@@ -258,6 +264,42 @@ class DriverTests(unittest.TestCase):
         self.assertIn('This one needs the tab.', self.run_session())
         self.approve.assert_not_called()
 
+    def test_phone_approvals_off_ignores_five_after_spoken_approve(self):
+        self.make()
+        self.quick()
+        self.decision(action='approve')
+        self.bot.records = ['approve this transcript', self.keypad('#', 30)]
+        for audio in (b'approve', DENY_ONLY_PROMPT.encode()):
+            self.bot.play_after[audio] = [(.6, tone(20, '5'))]
+        played = self.run_session()
+        self.approve.assert_not_called()
+        self.assertEqual(self.pins.mock_calls, [])
+        self.assertNotIn('pin', played)
+        self.assertNotIn('approve', played)
+        self.assertIn(DENY_ONLY_PROMPT, played)
+        self.assertEqual(self.bot.records, [])
+
+    def test_phone_approvals_off_nine_denies_after_spoken_approve(self):
+        self.make()
+        self.quick()
+        self.decision(action='approve')
+        self.bot.records = ['approve this transcript']
+        self.bot.play_after[DENY_ONLY_PROMPT.encode()] = [(.6, tone(20, '9'))]
+        self.assertIn('Denied.', self.run_session())
+        self.approve.assert_called_once_with('%2', 'thread-a', 'digest', 'reject')
+        self.assertEqual(self.pins.mock_calls, [])
+
+    def test_phone_approvals_off_hash_stops_the_call(self):
+        self.make()
+        self.quick()
+        self.bot.records = [self.keypad('5'), self.keypad('1', 30)]
+        self.bot.play_after[DENY_ONLY_PROMPT.encode()] = [(.6, tone(21, '#'))]
+        self.run_session()
+        self.assertEqual(self.bot.records, [self.keypad('1', 30)])
+        self.approve.assert_not_called()
+        self.assertEqual(self.pins.mock_calls, [])
+
+    @mock.patch.object(call_driver, 'PHONE_APPROVALS', True)
     def test_approval_requires_fresh_key_and_four_distinct_pin_tones(self):
         self.make()
         self.quick()
@@ -274,6 +316,7 @@ class DriverTests(unittest.TestCase):
         self.assertNotIn('Read private queue status', str(self.log.call_args_list))
         self.assertNotIn('approve this transcript', str(self.log.call_args_list))
 
+    @mock.patch.object(call_driver, 'PHONE_APPROVALS', True)
     def test_deny_needs_separate_key_but_no_pin(self):
         self.make()
         self.quick()
@@ -284,6 +327,7 @@ class DriverTests(unittest.TestCase):
         self.pins.usable.assert_not_called()
         self.pins.check.assert_not_called()
 
+    @mock.patch.object(call_driver, 'PHONE_APPROVALS', True)
     def test_changed_prompt_refuses_after_pin(self):
         self.make()
         self.quick()
@@ -295,6 +339,7 @@ class DriverTests(unittest.TestCase):
         self.assertEqual(self.session.counts['approved'], 0)
         self.assertNotIn('private exception', str(self.log.call_args_list))
 
+    @mock.patch.object(call_driver, 'PHONE_APPROVALS', True)
     def test_pin_timeout_discards_partial_digits(self):
         self.make()
         self.quick()
@@ -331,8 +376,38 @@ class DriverTests(unittest.TestCase):
             self.assertEqual(planner.status()['calls_today'], 0)
             self.log.assert_any_call('refused', call_id=mock.ANY, reason='paused')
 
+    def test_live_call_requires_a_reserved_ask_after_preflight(self):
+        other = dict(self.ask, id='ask-b', pane='%3')
+        snoozed = dict(self.ask, snoozed=True)
+        for change, agenda, candidates, rings in (
+            ('snoozed', [self.ask], [snoozed], False),
+            ('opened', [self.ask], [dict(self.ask, opened=True)], False),
+            ('parked', [self.ask], [dict(self.ask, later=True)], False),
+            ('gone', [self.ask], [], False),
+            ('replaced', [self.ask], [dict(self.ask, id='new-ask')], False),
+            ('one still due', [self.ask, other], [snoozed, other], True),
+        ):
+            with self.subTest(change=change):
+                self.make()
+                self.attention.call_candidates.return_value = agenda
+
+                def health():
+                    self.attention.call_candidates.return_value = candidates
+                    return True
+
+                self.worker.health.side_effect = health
+                with mock.patch.object(threading, 'Thread'):
+                    if rings:
+                        self.assertEqual(self.driver.place(agenda), 'test-call-id')
+                        self.assertEqual(self.bot.requests, [('create', None)])
+                    else:
+                        with self.assertRaisesRegex(urgent_call.CallRefused, '^asks gone$'):
+                            self.driver.place(agenda)
+                        self.assertEqual(self.bot.requests, [])
+
     def test_test_call_skips_mode_but_obeys_dnd_and_hold(self):
         self.make()
+        self.attention.call_candidates.return_value = []
         with tempfile.TemporaryDirectory() as folder:
             planner = urgent_call.Planner(Path(folder) / 'calls.json', clock=self.clock,
                                           settings=lambda: {'mode': 'off'}, place=lambda _: 'declined-call')
@@ -354,6 +429,7 @@ class DriverTests(unittest.TestCase):
                 with self.assertRaisesRegex(urgent_call.CallRefused, '^paused$'):
                     self.driver.test_call()
                 create.assert_called_once_with()
+        self.attention.call_candidates.assert_not_called()
 
     def test_placement_refusal_uses_status_only(self):
         self.make()

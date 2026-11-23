@@ -395,6 +395,33 @@ class TeamsAnswerTest(unittest.TestCase):
                 self.send.assert_not_called()
                 self.assertEqual(self.store.ask('%7', 'thread-a')['id'], newer['ask_id'])
 
+    def test_card_is_refused_if_the_ask_changes_during_classification(self):
+        for action, response in (
+            ('unsure', {'action': 'unsure', 'question': 'Which?'}),
+            ('busy', None),
+            ('dnd', {'action': 'dnd', 'minutes': 180}),
+            ('answer', {'action': 'answer'}),
+        ):
+            with self.subTest(action=action):
+                self.target = self.card_for('Pick a plan.', action + '-before')
+                newer = None
+
+                def classify(*args):
+                    nonlocal newer
+                    newer = self.card_for('Pick another plan.', action + '-after')
+                    return call_commands.classify(*args) if response is None else response
+
+                self.worker.side_effect = classify
+                error = HTTPError('http://worker/command', 503, '', {}, BytesIO(b'{"busy":true}'))
+                with mock.patch.object(call_commands, 'urlopen', side_effect=error):
+                    self.assertEqual(self.submit('No calls for three hours'), {
+                        'pane': '%7', 'result': 'failed', 'reason': 'This card is for an older question. Answer in Tether.',
+                    })
+                self.assertEqual(self.planner.mock_calls, [])
+                self.status.assert_not_called()
+                self.send.assert_not_called()
+                self.assertEqual(self.store.ask('%7', 'thread-a')['id'], newer['ask_id'])
+
     def test_empty_bypass_keeps_the_ask(self):
         self.assertEqual(self.submit('send:  ')['result'], 'failed')
         self.send.assert_not_called()

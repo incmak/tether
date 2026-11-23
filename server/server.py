@@ -1914,15 +1914,18 @@ def teams_answer(text, item, *, classify=call_commands.classify, clock=time.time
         try:
             command = call_commands.interpret(text[len(prefix):], now=clock(), zone=zone(), classify=classify)
         except call_commands.BrainBusy:
-            return {'result': 'question', 'reason': "Tether is busy on a call. Reply again in a minute, "
-                                                   "or 'send: <text>' to send it to the tab."}
+            with SEND_LOCK:
+                if not current_ask():
+                    return stale_result
+                return {'result': 'question', 'reason': "Tether is busy on a call. Reply again in a minute, "
+                                                       "or 'send: <text>' to send it to the tab."}
         except call_commands.BrainDown:
             print('commands: brain down', file=sys.stderr)
         else:
-            if command.action != 'answer':
-                with SEND_LOCK:
-                    if command.action != 'unsure' and not current_ask():
-                        return stale_result
+            with SEND_LOCK:
+                if not current_ask():
+                    return stale_result
+                if command.action != 'answer':
                     planner = PLANNER
                     settings = planner.settings() if planner is not None and command.action == 'stop_today' else {}
                     return {'pane': pane, **call_commands.execute(
