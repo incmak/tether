@@ -209,6 +209,17 @@ class ThinkingTests(unittest.TestCase):
         think.close('T1', PANE, THREAD, runtime=self.runtime)
         self.assertEqual(self.kills, [])
 
+    def test_say_after_close_is_refused_and_sends_nothing(self):
+        self.ready()
+        self.send.reset_mock()
+        turns = self.saved()['turns']
+        think.close('T1', PANE, THREAD, runtime=self.runtime)
+        self.assert_refused(409, think.GONE, self.say)
+        self.assertEqual(self.saved()['state'], 'closed')
+        self.assertEqual(self.saved()['turns'], turns)
+        self.assertFalse(self.jobs)
+        self.send.assert_not_called()
+
     def test_close_between_say_and_job_does_not_send_or_overwrite_archive(self):
         self.ready()
         self.send.reset_mock()

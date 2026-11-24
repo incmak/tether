@@ -61,6 +61,8 @@ def proposal_args(proposal):
         return {'topic': proposal['chat'], 'first': proposal['payload']}
     if proposal['name'] == 'think_resume':
         return {}
+    if proposal['name'] == 'backlog_send':
+        return {'chat': proposal['chat'], 'item': proposal['payload']}
     args = {'chat': proposal['chat'], 'prompt': proposal['payload']}
     if proposal.get('attach'):
         args['attach_call'] = True
