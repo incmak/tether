@@ -37,11 +37,11 @@
       "comment": "Find a terminal input or navigation hint."
     },
     "KEY_HINT_FOOTER": {
-      "regex": "(?=(?:.*\\s·\\s+)?(?:esc|enter)\\s)(?:(?:esc|enter|tab|space|ctrl\\+\\w+|shift\\+tab|tab/arrow keys|↑/↓|←/→)\\s+(?:to\\s+)?|(?-i:[a-z])\\s+to\\s+)(?:accept|adjust|amend|approve|back|cancel|change|choose|close|confirm|continue|copy|delete|deny|edit|exit|expand|explain|go|navigate|open|reject|retry|save|scroll|search|select|skip|submit|switch|toggle|use|view)(?:\\s+[a-z0-9][\\w\\'/+-]*)*(?:\\s+·\\s+(?:(?:esc|enter|tab|space|ctrl\\+\\w+|shift\\+tab|tab/arrow keys|↑/↓|←/→)\\s+(?:to\\s+)?|(?-i:[a-z])\\s+to\\s+)(?:accept|adjust|amend|approve|back|cancel|change|choose|close|confirm|continue|copy|delete|deny|edit|exit|expand|explain|go|navigate|open|reject|retry|save|scroll|search|select|skip|submit|switch|toggle|use|view)(?:\\s+[a-z0-9][\\w\\'/+-]*)*)+",
+      "regex": "(?:Esc to cancel · Tab to amend|s to use this session only · Enter to save · Esc to cancel|Enter to select · ↑/↓ to navigate · Esc to cancel|Enter to select · ↑/↓ to navigate · ctrl\\+g to edit in Vim · Esc to cancel|Enter to select · Tab/Arrow keys to navigate · Esc to cancel|Enter to select · Tab/Arrow keys to navigate · ctrl\\+g to edit in Vim · Esc to cancel|enter continue · esc skip|enter select · esc back)",
       "flags": [
         "IGNORECASE"
       ],
-      "comment": "Match a whole menu footer joined from its wrapped rows: segments split by \"·\", each a key and a known action verb (\"Tab to amend\", \"esc back\"); Esc or Enter is one key. An unknown verb refuses."
+      "comment": "A whole menu footer, joined from its wrapped rows, exactly as captured: Claude 2.1.329-2.1.332 permission, /model and question menus; Codex 0.170.0 update and effort menus. Add a footer only from a new capture."
     },
     "RULE_LINE": {
       "regex": "^[\\s─━│┃╭╮╰╯┌┐└┘├┤┬┴┼═║-]*$",

@@ -52,17 +52,21 @@ class NarrowMenuFooterTests(unittest.TestCase):
                 self.assertFalse(terminal_input.cursor_in_menu(lines[-30:], '❯'))
                 self.assertFalse(terminal_input.menu_open('claude', lines))
 
-    def test_other_key_hint_footers_wrap_the_same_way(self):
-        # Footers not in the captures: the rule reads key-hint segments, not a list of known footers.
+    def test_other_captured_footers_wrap_the_same_way(self):
+        # Footers from other captures (Claude 2.1.329-2.1.330 questions, Codex 0.170.0 effort menu), wrapped before "·".
         raw = capture('claude', '2.1.332', 'write-16')
         prefix = terminal_input.prompt_actions.plain(raw).rsplit('\n\n', 1)[0]
-        for footer in (' Esc to cancel · Tab to amend\n · ctrl+e to explain',
-                       ' Enter to select\n · ↑/↓ to navigate\n · Esc to cancel',
+        for footer in (' Enter to select\n · ↑/↓ to navigate\n · Esc to cancel',
+                       ' Enter to select · Tab/Arrow keys to navigate\n · ctrl+g to edit in Vim\n · Esc to cancel',
                        ' enter select\n · esc back'):
             with self.subTest(footer=footer):
                 lines = (prefix + '\n\n' + footer).splitlines()
                 self.assertTrue(terminal_input.cursor_in_menu(lines[-30:], '❯'))
-        for footer in (' Esc to cancel\n · Thinking… (esc to interrupt)',
+        # Only a whole footer seen in a capture counts. Clipped, unknown and chat rows refuse.
+        for footer in (' Esc to cancel · Tab to amend\n · ctrl+e to explain',  # not seen in a capture
+                       ' Enter to select · Tab/Arrow keys to navigate\n · ctrl+g to edit in',  # clipped
+                       ' s to use this session only\n · Enter to save',  # clipped, no Esc hint
+                       ' Esc to cancel\n · Thinking… (esc to interrupt)',
                        ' Tab to amend\n · ctrl+e to explain',  # no Esc or Enter key
                        ' Esc to cancel\n · Checking the tests',
                        ' Esc to cancel\n · Tab to',  # cut short
