@@ -146,7 +146,7 @@ async function removeEntry(op: string) {
 
 export async function writeOutbox<T>(api: Api, path: Path, body: Record<string, unknown>, label: string) {
   if (!paths.includes(path)) throw new Error('This action cannot be saved offline.')
-  const created = (performance.timeOrigin + performance.now()) / 1000
+  const created = Date.now() / 1000
   const op = crypto.randomUUID()
   const payload = path === 'reminders/add' ? { ...body, created } : body
   try {
@@ -226,7 +226,7 @@ async function replay(stillOwnsLock: () => Promise<boolean>) {
       continue
     }
     const signIn = error.status === 401 || error.status === 403
-    const expiredTime = error.code === 'time-passed' && (entry.path === 'reminders/edit' || entry.path === 'reminders/snooze')
+    const expiredTime = error.code === 'time-passed'
     const attempts = entry.attempts + (error.status >= 500 ? 1 : 0)
     const wait = signIn || (error.status >= 500 && attempts < 5)
     await storeEntry({

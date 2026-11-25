@@ -959,13 +959,16 @@ export function BacklogSheet({ api, onClose, panes, onOpenPane, page = false, qu
 /** The sidebar's way in: how many items are open, and how many agents added since you last looked. */
 export function BacklogButton({ api, onOpen }: { api: Api; onOpen: () => void }) {
   const { open, fresh } = useBacklogNews(api)
-  const waiting = useOutbox('projects').filter(entry => entry.state === 'pending').length
-  const label = ['Backlog', open && `${open} open`, fresh.length && `${fresh.length} new from agents`, waiting && `${waiting} waiting`].filter(Boolean).join(', ')
+  const entries = useOutbox('projects')
+  const waiting = entries.filter(entry => entry.state === 'pending').length
+  const failed = entries.length - waiting
+  const label = ['Backlog', open && `${open} open`, fresh.length && `${fresh.length} new from agents`, waiting && `${waiting} waiting`, failed && `${failed} not sent`].filter(Boolean).join(', ')
   return <button type="button" className="sidebar-backlog" aria-label={label} onClick={onOpen}>
     <ClipboardList size={16} aria-hidden="true" /><span>Backlog</span>
     {fresh.length > 0 && <span className="sidebar-backlog-new" title={`${fresh.length} new from agents`}>{fresh.length} new</span>}
     {open > 0 && <span className="sidebar-backlog-count">{open}</span>}
     {waiting > 0 && <span className="sidebar-backlog-count">+{waiting} waiting</span>}
+    {failed > 0 && <span className="sidebar-backlog-count">{failed} not sent</span>}
   </button>
 }
 

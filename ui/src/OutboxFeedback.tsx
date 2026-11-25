@@ -4,7 +4,9 @@ import { resolveFailed } from './outbox'
 import type { Entry } from './outbox'
 import './OutboxFeedback.css'
 
-export function OutboxFeedback({ entry, change }: { entry: Entry; change?: boolean }) {
+export function OutboxFeedback({ entry, change, discardOnly, focusOnDiscard }: {
+  entry: Entry; change?: boolean; discardOnly?: boolean; focusOnDiscard?: () => void
+}) {
   const [error, setError] = useState('')
   const [busy, setBusy] = useState(false)
   const status = useRef<HTMLParagraphElement>(null)
@@ -14,16 +16,17 @@ export function OutboxFeedback({ entry, change }: { entry: Entry; change?: boole
     setBusy(true)
     setError('')
     if (retry) status.current?.focus()
+    else if (focusOnDiscard) focusOnDiscard()
     else status.current?.closest('dialog')?.querySelector<HTMLElement>('.sheet-heading button')?.focus()
     try { await resolveFailed(entry.op, retry) } catch (error) { setError(errorText(error)) } finally { setBusy(false) }
   }
   return <>
-    <p className="outbox-status" ref={status} tabIndex={-1}>
+    <p className="outbox-status" ref={status} tabIndex={-1} role="status">
       {failed ? `Not sent: ${entry.error}` : change ? 'Change not sent yet' : 'Not sent yet'}
       {!failed && entry.error === 'Sign in to send' && <> · {entry.error}</>}
     </p>
     {failed && <div className="outbox-actions">
-      {!entry.expiredTime && <button type="button" className="secondary sm" aria-label={`Try again: ${entry.label}`} disabled={busy} onClick={() => void send(true)}>Try again</button>}
+      {!discardOnly && !entry.expiredTime && <button type="button" className="secondary sm" aria-label={`Try again: ${entry.label}`} disabled={busy} onClick={() => void send(true)}>Try again</button>}
       <button type="button" className="secondary sm danger-text" aria-label={`Discard: ${entry.label}`} disabled={busy} onClick={() => void send(false)}>Discard</button>
     </div>}
     {error && <p className="error" role="alert">{error}</p>}

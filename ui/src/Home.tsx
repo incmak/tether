@@ -18,6 +18,7 @@ import type { Waiting } from './attention'
 import type { DueReminders } from './Attention'
 import { act, fullLabel, whenLabel } from './reminders'
 import { useOutbox } from './outbox'
+import { OutboxFeedback } from './OutboxFeedback'
 import type { Reminder } from './reminders'
 import { errorText } from './api'
 import { age } from './needs'
@@ -152,6 +153,7 @@ function ReminderCard({ api, item, now, onOpen }: { api: Api; item: Reminder; no
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState('')
   const waiting = useOutbox('reminders').find(entry => entry.body.id === item.id)
+  const openButton = useRef<HTMLButtonElement>(null)
   const when = `${item.late ? 'Late, was due' : 'Due'} ${whenLabel(item.due, now)}`
   const run = async (action: 'done' | 'snooze', body: Record<string, unknown>) => {
     setBusy(true); setError('')
@@ -161,7 +163,7 @@ function ReminderCard({ api, item, now, onOpen }: { api: Api; item: Reminder; no
     } catch (failure) { setError(errorText(failure)); setBusy(false) }
   }
   return <li className="home-card asks home-reminder">
-    <button type="button" className="home-open" onClick={onOpen} aria-label={`Reminder: ${item.text}. ${when}. Open Reminders`}>
+    <button type="button" className="home-open" ref={openButton} onClick={onOpen} aria-label={`Reminder: ${item.text}. ${when}. Open Reminders`}>
       <span className="home-card-top">
         <span className="home-icon"><BellRing size={14} aria-hidden="true" /></span>
         <span className="home-source">Reminder</span>
@@ -169,7 +171,7 @@ function ReminderCard({ api, item, now, onOpen }: { api: Api; item: Reminder; no
       </span>
       <span className="home-status" title={item.text}>{item.text}</span>
     </button>
-    {waiting ? <p className="outbox-status" role="status">{waiting.state === 'failed' ? `Not sent: ${waiting.error}` : 'Change not sent yet'}</p>
+    {waiting ? <div className="home-outbox"><OutboxFeedback entry={waiting} change discardOnly focusOnDiscard={() => openButton.current?.focus()} /></div>
     : <div className="inbox-actions" role="group" aria-label={`Reminder: ${item.text}`}>
       <button type="button" className="inbox-yes" disabled={busy} onClick={() => void run('done', {})}>Done</button>
       <button type="button" disabled={busy} onClick={() => void run('snooze', { for: 3600 })}>Snooze 1 h</button>

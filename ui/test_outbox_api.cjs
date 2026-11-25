@@ -9,9 +9,9 @@ const source = ts.transpileModule(readFileSync(path.join(__dirname, 'src/api.ts'
   compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 },
 }).outputText
 
-function api(fetch, online = true) {
+function api(fetch, online = true, signal = AbortSignal) {
   const exports = {}
-  runInNewContext(source, { exports, require: () => ({}), console, fetch, navigator: { onLine: online }, AbortSignal,
+  runInNewContext(source, { exports, require: () => ({}), console, fetch, navigator: { onLine: online }, AbortSignal: signal,
     DOMException, Error, TypeError, SyntaxError, ReferenceError, RangeError, EvalError, URIError })
   return exports
 }
@@ -41,18 +41,37 @@ test('A received HTTP failure preserves its status even while offline', async ()
   }
 })
 
-test('An unreadable 2xx body does not confirm an outbox write or count as offline', async () => {
+test('A complete non-JSON 2xx body is an invalid reply', async () => {
   for (const response of [
     new Response('<html>Sign in</html>', { headers: { 'Content-Type': 'text/html' } }),
     new Response(null, { status: 204 }),
-    { status: 200, ok: true, headers: new Headers(), json: async () => {
-      throw new DOMException('Aborted', 'AbortError')
-    } },
   ]) {
     const client = api(async () => response)
     await assert.rejects(post(client), failure => !client.noResponse(failure) && failure.status === response.status
       && client.errorText(failure) === 'Tether did not return a valid response.')
   }
+})
+
+test('A body read interrupted after headers leaves the write outcome unknown', async () => {
+  for (const [status, error] of [
+    [200, new DOMException('Aborted', 'AbortError')],
+    [200, new TypeError('Connection closed')],
+    [503, new TypeError('Connection closed')],
+    [200, new Error('Body read failed')],
+  ]) {
+    const client = api(async () => ({ status, ok: status === 200, json: async () => { throw error } }))
+    await assert.rejects(post(client), failure => client.noResponse(failure)
+      && client.errorText(failure) === 'Tether cannot reach the server.')
+  }
+})
+
+test('A body after the deadline cannot confirm an outbox write', async () => {
+  const deadline = new AbortController()
+  const client = api(async () => ({ status: 200, ok: true, json: async () => {
+    deadline.abort(new DOMException('Timed out', 'TimeoutError'))
+    return { reminder: { id: 'R1' } }
+  } }), true, { timeout: () => deadline.signal })
+  await assert.rejects(post(client), failure => client.noResponse(failure) && failure.name === 'TimeoutError')
 })
 
 test('The first attempt sends its operation ID and write headers', async () => {

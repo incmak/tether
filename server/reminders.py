@@ -776,7 +776,7 @@ def serve(handler, body):
                 raise ReminderError('Not found', 404)
         except ReminderError as exc:
             error = {'error': str(exc)}
-            if with_op and action in ('edit', 'snooze') and exc.code:
+            if exc.code:
                 error['code'] = exc.code
             return exc.status, error
         except OSError as exc:

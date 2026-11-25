@@ -585,8 +585,9 @@ class WhenTests(unittest.TestCase):
 
 
 class HttpTests(Base):
-    def call(self, action, body):
+    def call(self, action, body, headers=None):
         handler = Handler(f'{reminders.PREFIX}/{action}')
+        handler.headers = headers or {}
         with mock.patch.object(reminders.time, 'time', return_value=NOW):
             reminders.serve(handler, body)
         return handler.sent
@@ -640,9 +641,26 @@ class HttpTests(Base):
         self.assertEqual(self.call('add', {'text': 'Call', 'when': 'later'}), (400, {
             'error': 'Cannot read the time "later". Use "2026-11-19 10:00", "tomorrow 10:00" or "in 2h".'}))
         self.assertEqual(self.call('add', {'text': 'Call', 'when': '2026-11-17 10:00'}),
-                         (400, {'error': 'Pick a time in the future.'}))
+                         (400, {'error': 'Pick a time in the future.', 'code': 'time-passed'}))
         self.assertEqual(self.call('add', {'text': 'Call', 'when': 17}), (400, {'error': 'Pick a time.'}))
         self.assertFalse((self.folder / 'reminders.json').exists())
+
+    def test_past_times_return_the_same_code_for_add_edit_and_snooze(self):
+        _, body = self.call('add', {'text': 'Call', 'due': NOW + 60})
+        record = body['reminder']
+        change = {'id': record['id'], 'occ': record['occ']}
+        created = NOW - 8 * 86400
+        headers = {'X-Tether-Op': '12345678-1234-4321-9876-0123456789ab'}
+        before = self.stored()
+        for action, body in (
+            ('add', {'text': 'Queued call', 'created': created, 'due': created + 600}),
+            ('edit', {**change, 'due': NOW - 60}),
+            ('snooze', {**change, 'until': NOW - 60}),
+        ):
+            with self.subTest(action=action):
+                self.assertEqual(self.call(action, body, headers),
+                                 (400, {'error': 'Pick a time in the future.', 'code': 'time-passed'}))
+                self.assertEqual(self.stored(), before)
 
     def test_restore_requires_an_id_from_recently_deleted(self):
         _, body = self.call('add', {'text': 'Call', 'due': NOW + 60})

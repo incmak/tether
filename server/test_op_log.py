@@ -101,7 +101,7 @@ class OutboxTests(unittest.TestCase):
                             (self.now - op_log.KEEP - 1, str(uuid4())), (self.now - 1, str(uuid4()))):
             with self.subTest(created=created, op=op):
                 result = self.post('reminders/add', {**self.body, 'created': created, 'due': self.now - 90}, op)
-                self.assertEqual(result, (400, {'error': 'Pick a time in the future.'}))
+                self.assertEqual(result, (400, {'error': 'Pick a time in the future.', 'code': 'time-passed'}))
 
     def test_backlog_add_replays_result_and_keeps_one_item(self):
         op = str(uuid4())

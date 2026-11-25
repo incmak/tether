@@ -313,12 +313,15 @@ export function RemindersSheet({ api, polled, panes, current, onOpenPane, onOpen
 
 /** The sidebar's way in, under Backlog: how many reminders are due now. */
 export function RemindersButton({ due, onOpen }: { due: number; onOpen: () => void }) {
-  const waiting = useOutbox('reminders').filter(entry => entry.state === 'pending').length
-  const label = ['Reminders', due && `${due} due`, waiting && `${waiting} waiting`].filter(Boolean).join(', ')
+  const entries = useOutbox('reminders')
+  const waiting = entries.filter(entry => entry.state === 'pending').length
+  const failed = entries.length - waiting
+  const label = ['Reminders', due && `${due} due`, waiting && `${waiting} waiting`, failed && `${failed} not sent`].filter(Boolean).join(', ')
   return <button type="button" className="sidebar-backlog sidebar-reminders" aria-label={label} onClick={onOpen}>
     <BellRing size={16} aria-hidden="true" /><span>Reminders</span>
     {due > 0 && <span className="sidebar-backlog-new">{due} due</span>}
     {waiting > 0 && <span className="sidebar-backlog-count">+{waiting} waiting</span>}
+    {failed > 0 && <span className="sidebar-backlog-count">{failed} not sent</span>}
   </button>
 }
 

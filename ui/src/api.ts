@@ -393,15 +393,22 @@ export async function request<T>(path: string, body?: unknown, signal?: AbortSig
     signal: signal ? AbortSignal.any([signal, AbortSignal.timeout(timeout)]) : AbortSignal.timeout(timeout),
   }
   if (priority) init.priority = priority  // browsers without Fetch priority ignore it
-  const response = await apiResponse(path, init, signal)
+  const response = await apiResponse(path, init, signal, !op)
   const data = await response.json().catch(error => {
-    // Failed body reads must reject so callers do not treat them as empty data.
-    // A successful outbox response must carry JSON before it can confirm the write.
-    if (response.ok && op) throw new ApiError(response.status, 'Tether did not return a valid response.')
+    // A cut or timed-out body leaves the outcome unknown. Replay with the same operation ID.
+    if (op) {
+      if (init.signal?.aborted) throw callerError(init.signal.reason, signal)
+      if (error?.name !== 'SyntaxError') throw callerError(new NetworkError(error), signal)
+      if (response.ok) throw new ApiError(response.status, 'Tether did not return a valid response.')
+    }
     if (response.ok && error?.name !== 'SyntaxError') throw callerError(error, signal)
     if (response.ok && path.split('?')[0] === 'footer') throw error
     return {}
   })
+  if (op) {
+    if (init.signal?.aborted) throw callerError(init.signal.reason, signal)
+    if (response.ok) announceApiSuccess()
+  }
   if (init.method !== 'GET') announceUndo(response, data)
   if (!response.ok) throw new ApiError(response.status, data?.error || `Request failed (${response.status}). Please try again.`,
     data?.draft === true, data?.approval === 'required', typeof data?.code === 'string' ? data.code : undefined)
@@ -456,7 +463,7 @@ export const SESSION_NAME_HELP = 'Use 1–64 letters, numbers, spaces, hyphens, 
 /** A chat the agent can copy with its history: Claude or Codex, after its first message. */
 export const canFork = (pane: Pane) => (pane.agent === 'claude' || pane.agent === 'codex') && !!pane.thread
 
-/** fetch() rejected: the browser could not reach Tether (offline, server down, connection dropped). */
+/** The browser could not reach Tether or receive its complete response. */
 export class NetworkError extends Error {
   readonly cause: unknown
   constructor(cause: unknown) {
@@ -486,20 +493,22 @@ class CallerAbort extends Error {
 const callerError = (error: unknown, caller?: AbortSignal) =>
   caller?.aborted ? new CallerAbort('The request was stopped.', { cause: error }) : error
 
-async function apiResponse(path: string, init: RequestInit, caller?: AbortSignal) {
+function announceApiSuccess() {
+  if (typeof window !== 'undefined') window.dispatchEvent(new Event(API_SUCCESS))
+}
+
+async function apiResponse(path: string, init: RequestInit, caller?: AbortSignal, announce = true) {
   let response: Response
   try {
     response = await reach(`/mobile/api/${path}`, init)
   } catch (error) {
     throw callerError(error, caller)
   }
-  if (response.ok || response.status === 304) {
-    if (typeof window !== 'undefined') window.dispatchEvent(new Event(API_SUCCESS))
-  }
+  if (announce && (response.ok || response.status === 304)) announceApiSuccess()
   return response
 }
 
-/** Only use this on a request failure. An HTTP status or an explicit cancellation takes precedence over offline. */
+/** Only use this on a request failure. A known outcome or an explicit cancellation takes precedence over offline. */
 export function noResponse(error: unknown) {
   if (error instanceof ApiError || error instanceof CallerAbort) return false
   const name = error instanceof Error ? error.name : ''
