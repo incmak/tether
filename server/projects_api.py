@@ -69,13 +69,21 @@ def get(handler, run=subprocess.run, home=None):
 def post(handler, home=None):
     name = handler.path.split('?', 1)[0][len(PREFIX):]
 
-    def work():
+    def read_body():
         size = int(handler.headers.get('Content-Length', '0') or 0)
         if not 0 < size <= (BACKLOG_BODY_LIMIT if name == 'backlog' else BODY_LIMIT):
             raise projects.ProjectError(413, 'Invalid request.')
         body = json.loads(handler.rfile.read(size))
         if not isinstance(body, dict):
             raise ValueError('Invalid request.')
+        return body
+
+    status, body = _result(read_body)
+    if status != 200:
+        handler.respond(status, body)
+        return
+
+    def work():
         if name == 'backlog':  # one list for the app, with no project id or revision
             return backlog.save(body.get('text'), body.get('version'))
         if name == 'backlog-add':  # Friday, or a selection in a chat: one item to the inbox, with no version to race on
@@ -112,6 +120,6 @@ def post(handler, home=None):
             projects.set_name(pid, body['session_name'])
         return projects.state(pid, home)
     if name == 'backlog-add':
-        op_log.respond(handler, lambda _: _result(work))
+        op_log.respond(handler, body, lambda _: _result(work))
     else:
         _answer(handler, work)

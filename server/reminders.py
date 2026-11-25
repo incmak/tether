@@ -68,9 +68,10 @@ STATES = ('scheduled', 'due', 'done')
 
 
 class ReminderError(ValueError):
-    def __init__(self, message, status=400):
+    def __init__(self, message, status=400, *, code=None):
         super().__init__(message)
         self.status = status
+        self.code = code
 
 
 def folder():
@@ -227,7 +228,7 @@ def _due(value, now, *, sourced=False, created=None):
     if type(value) not in (int, float) or not -inf < value < inf:
         raise ReminderError('Pick a time.')
     if value <= now and (created is None or value < created - 60):
-        raise ReminderError('Pick a time in the future.')
+        raise ReminderError('Pick a time in the future.', code='time-passed')
     if not sourced and value > now + MAX_AHEAD:
         raise ReminderError('Pick a time within five years.')
     return float(value)
@@ -774,13 +775,16 @@ def serve(handler, body):
             else:
                 raise ReminderError('Not found', 404)
         except ReminderError as exc:
-            return exc.status, {'error': str(exc)}
+            error = {'error': str(exc)}
+            if with_op and action in ('edit', 'snooze') and exc.code:
+                error['code'] = exc.code
+            return exc.status, error
         except OSError as exc:
             return 500, {'error': f'Cannot save reminders: {exc.strerror or exc}'}
         return 200, {'reminder': result}
 
     if action in ACTIONS:
-        op_log.respond(handler, work)
+        op_log.respond(handler, body, work)
     else:
         handler.respond(*work(False))
 

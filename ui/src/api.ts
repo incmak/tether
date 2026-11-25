@@ -371,7 +371,14 @@ export class ApiError extends Error {
   status: number
   draft: boolean  // the agent's own input box has text that blocks this action
   approval: boolean  // the action needs a passkey approval (approval.ts)
-  constructor(status: number, message: string, draft = false, approval = false) { super(message); this.status = status; this.draft = draft; this.approval = approval }
+  readonly code?: string
+  constructor(status: number, message: string, draft = false, approval = false, code?: string) {
+    super(message)
+    this.status = status
+    this.draft = draft
+    this.approval = approval
+    this.code = code
+  }
 }
 /** timeout: milliseconds before the request gives up (10 s). A broadcast types into many panes one after another, so it waits longer.
  *  priority: 'low' for background polls the current view does not wait on, so they do not compete with chat on a slow link (B67). */
@@ -389,13 +396,15 @@ export async function request<T>(path: string, body?: unknown, signal?: AbortSig
   const response = await apiResponse(path, init, signal)
   const data = await response.json().catch(error => {
     // Failed body reads must reject so callers do not treat them as empty data.
-    // An outbox write with a success status is already committed, even if the body was lost.
-    if (response.ok && !op && error?.name !== 'SyntaxError') throw callerError(error, signal)
+    // A successful outbox response must carry JSON before it can confirm the write.
+    if (response.ok && op) throw new ApiError(response.status, 'Tether did not return a valid response.')
+    if (response.ok && error?.name !== 'SyntaxError') throw callerError(error, signal)
     if (response.ok && path.split('?')[0] === 'footer') throw error
     return {}
   })
   if (init.method !== 'GET') announceUndo(response, data)
-  if (!response.ok) throw new ApiError(response.status, data?.error || `Request failed (${response.status}). Please try again.`, data?.draft === true, data?.approval === 'required')
+  if (!response.ok) throw new ApiError(response.status, data?.error || `Request failed (${response.status}). Please try again.`,
+    data?.draft === true, data?.approval === 'required', typeof data?.code === 'string' ? data.code : undefined)
   return data as T
 }
 

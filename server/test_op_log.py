@@ -3,7 +3,9 @@ import unittest_isolated  # noqa: F401
 from concurrent.futures import ThreadPoolExecutor
 from io import BytesIO
 import json
+import os
 from pathlib import Path
+import stat
 import tempfile
 from threading import Barrier
 import time
@@ -108,6 +110,113 @@ class OutboxTests(unittest.TestCase):
         self.assertEqual(first, (200, {'line': '- [ ] Check cache #B1', 'ref': 'B1'}))
         self.assertEqual(self.post('projects/backlog-add', body, op), first)
         self.assertEqual(backlog.read()['text'], '- [ ] Check cache #B1\n  - One send\n')
+
+    def test_reused_id_must_match_the_route_and_body(self):
+        op = str(uuid4())
+        first = self.post('reminders/add', self.body, op)
+        item = first[1]['reminder']
+        for route, body in (
+            ('reminders/delete', {'id': item['id']}),
+            ('reminders/add', {**self.body, 'text': 'A different reminder'}),
+            ('projects/backlog-add', {'text': 'A different backlog item'}),
+        ):
+            with self.subTest(route=route):
+                self.assertEqual(self.post(route, body, op)[0], 409)
+        self.assertEqual(self.post('reminders/add', dict(reversed(self.body.items())), op), first)
+        self.assertEqual(reminders.listing()['reminders'], [item])
+        self.assertEqual(backlog.read()['text'], '')
+
+        op = str(uuid4())
+        first = self.post('projects/backlog-add', {'text': 'Keep the first item'}, op)
+        self.assertEqual(first[0], 200)
+        self.assertEqual(self.post('projects/backlog-add', {'text': 'Another item'}, op)[0], 409)
+        self.assertEqual(backlog.read()['text'], '- [ ] Keep the first item #B1\n')
+
+    def test_legacy_receipt_can_still_dedupe(self):
+        op = str(uuid4())
+        first = self.post('reminders/add', self.body)
+        paths.CACHE.mkdir()
+        (paths.CACHE / 'outbox.json').write_text(json.dumps({
+            op: {'at': self.now, 'status': first[0], 'body': first[1]},
+        }))
+        self.assertEqual(self.post('reminders/add', self.body, op), first)
+        self.assertEqual(reminders.listing()['reminders'], [first[1]['reminder']])
+
+    def test_post_write_log_failure_returns_success_and_keeps_receipt(self):
+        for route, body in (
+            ('reminders/add', self.body),
+            ('projects/backlog-add', {'text': 'The write already succeeded'}),
+        ):
+            with self.subTest(route=route):
+                op = str(uuid4())
+                with patch.object(op_log, '_save', side_effect=OSError('disk full')), self.assertLogs('op_log', 'WARNING'):
+                    first = self.post(route, body, op)
+                    self.assertEqual(first[0], 200)
+                    self.assertEqual(self.post(route, body, op), first)
+                self.assertEqual(self.post(route, body, op), first)
+                self.assertIn(op, json.loads((paths.CACHE / 'outbox.json').read_text()))
+        self.assertEqual(len(reminders.listing()['reminders']), 1)
+        self.assertEqual(backlog.read()['text'], '- [ ] The write already succeeded #B1\n')
+
+    def test_unreadable_log_is_treated_as_empty_and_replaced(self):
+        paths.CACHE.mkdir()
+        log = paths.CACHE / 'outbox.json'
+        for content in (b'', b'[]', b'\xff'):
+            with self.subTest(content=content):
+                log.write_bytes(content)
+                op = str(uuid4())
+                with self.assertLogs('op_log', 'WARNING'):
+                    first = self.post('reminders/add', self.body, op)
+                self.assertEqual(first[0], 200)
+                self.assertEqual(self.post('reminders/add', self.body, op), first)
+                self.assertIn(op, json.loads(log.read_text()))
+        self.assertEqual(len(reminders.listing()['reminders']), 3)
+
+    def test_log_read_error_does_not_block_backlog_add(self):
+        log = paths.CACHE / 'outbox.json'
+        read_text = Path.read_text
+
+        def read(path, *args, **kwargs):
+            if path == log:
+                raise PermissionError('cannot read the old log')
+            return read_text(path, *args, **kwargs)
+
+        op, body = str(uuid4()), {'text': 'Save a backlog item'}
+        with patch.object(Path, 'read_text', read), self.assertLogs('op_log', 'WARNING'):
+            first = self.post('projects/backlog-add', body, op)
+        self.assertEqual(first[0], 200)
+        self.assertEqual(self.post('projects/backlog-add', body, op), first)
+        self.assertEqual(backlog.read()['text'], '- [ ] Save a backlog item #B1\n')
+
+    def test_invalid_record_does_not_hide_valid_receipt(self):
+        op = str(uuid4())
+        first = self.post('reminders/add', self.body, op)
+        log = paths.CACHE / 'outbox.json'
+        data = json.loads(log.read_text())
+        data[str(uuid4())] = {'body': {}}
+        log.write_text(json.dumps(data))
+        with self.assertLogs('op_log', 'WARNING'):
+            self.assertEqual(self.post('reminders/add', self.body, op), first)
+        self.assertEqual(reminders.listing()['reminders'], [first[1]['reminder']])
+
+    def test_log_syncs_file_before_replace_and_directory_after(self):
+        events = []
+        fsync, replace = os.fsync, os.replace
+
+        def sync(fd):
+            events.append('directory' if stat.S_ISDIR(os.fstat(fd).st_mode) else 'file')
+            return fsync(fd)
+
+        def swap(source, dest):
+            events.append('replace')
+            return replace(source, dest)
+
+        paths.CACHE.mkdir()
+        log = paths.CACHE / 'outbox.json'
+        with patch.object(os, 'fsync', side_effect=sync), patch.object(os, 'replace', side_effect=swap):
+            op_log._save(log, {'test': 1})
+        self.assertEqual(events, ['file', 'replace', 'directory'])
+        self.assertEqual(json.loads(log.read_text()), {'test': 1})
 
     def test_other_reminder_writes_are_idempotent(self):
         item = self.post('reminders/add', self.body)[1]['reminder']

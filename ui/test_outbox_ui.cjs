@@ -29,6 +29,10 @@ async function proxy(t, info) {
       response.writeHead(mode, { 'Content-Type': 'application/json' }).end(JSON.stringify({ error: 'Fixture response ' + mode }))
       return
     }
+    if (mode === 'html') {
+      response.writeHead(200, { 'Content-Type': 'text/html' }).end('<html>Sign in</html>')
+      return
+    }
     if (mode === 'hang') { request.resume(); return }
     if (/^\/mobile\/api\/(?:[a-z-]+\/)?stream$/.test(url.pathname)) { response.writeHead(204).end(); return }
     const upstream = http.request(url, { method: request.method, headers: request.headers }, reply => {
@@ -75,6 +79,35 @@ async function add(sheet, text) {
   await sheet.getByRole('textbox', { name: 'Remind me to' }).fill(text)
   await sheet.getByRole('textbox', { name: /^When/ }).fill('in 2 h')
   await sheet.getByRole('button', { name: 'Add reminder' }).click()
+}
+
+// Playwright 1.56 stops polling on a Promise, even if it resolves to false.
+// Observe writes on commit so waitForFunction can test real state synchronously.
+async function observeEntryCommits(page) {
+  await page.evaluate(() => {
+    window.outboxCommits = []
+    const put = IDBObjectStore.prototype.put
+    IDBObjectStore.prototype.put = function (value, ...args) {
+      if (this.transaction.db.name === 'tether-outbox' && this.name === 'entries') {
+        this.transaction.addEventListener('complete', () => window.outboxCommits.push(value), { once: true })
+      }
+      return put.call(this, value, ...args)
+    }
+  })
+}
+
+async function seedEntries(page, entries) {
+  await page.evaluate(entries => new Promise((resolve, reject) => {
+    const opening = indexedDB.open('tether-outbox', 1)
+    opening.onerror = () => reject(opening.error)
+    opening.onsuccess = () => {
+      const db = opening.result
+      const tx = db.transaction('entries', 'readwrite')
+      tx.onabort = () => { db.close(); reject(tx.error) }
+      tx.oncomplete = () => { db.close(); resolve() }
+      for (const entry of entries) tx.objectStore('entries').put(entry)
+    }
+  }), entries)
 }
 
 const wake = page => page.evaluate(() => window.dispatchEvent(new Event('online')))
@@ -193,10 +226,23 @@ test('Offline outbox through Tether', { timeout: 180_000 }, async t => {
     const seeded = await api(route, { body: { text, due: Date.now() / 1000 + 3600 } })
     assert.equal(seeded.status, 200)
     const { context, page } = await open(t, browser, origin, info, { worker: true })
-    await page.waitForFunction(async () => {
-      if (!navigator.serviceWorker.controller) return false
-      const key = (await caches.keys()).find(name => name.startsWith('tether-shell-'))
-      return key && !!await (await caches.open(key)).match('/chat/')
+    await page.waitForFunction(() => !!navigator.serviceWorker.controller)
+    await page.evaluate(async () => {
+      const hasShell = async () => {
+        for (const key of await caches.keys()) {
+          if (key.startsWith('tether-shell-') && await (await caches.open(key)).match('/chat/')) return true
+        }
+        return false
+      }
+      await new Promise((resolve, reject) => {
+        const timeout = setTimeout(() => reject(new Error('No complete shell in the cache')), 15_000)
+        const check = () => hasShell().then(ready => {
+          if (!ready) return requestAnimationFrame(check)
+          clearTimeout(timeout)
+          resolve()
+        }, reject)
+        check()
+      })
     })
     await page.close()
     offline(true)
@@ -234,22 +280,14 @@ test('Offline outbox through Tether', { timeout: 180_000 }, async t => {
     const text = 'Keep each attempt in the outbox'
     const start = Date.now()
     await page.clock.setFixedTime(new Date(start))
+    await observeEntryCommits(page)
     fault.set(route, 'reject')
     await add(sheet, text)
     await queued(sheet, text).waitFor()
-    const saved = (predicate, value) => page.waitForFunction(async ({ op, predicate, value }) => {
-      const entry = await new Promise((resolve, reject) => {
-        const open = indexedDB.open('tether-outbox', 1)
-        open.onerror = () => reject(open.error)
-        open.onsuccess = () => {
-          const db = open.result
-          const read = db.transaction('entries').objectStore('entries').get(op)
-          read.onerror = () => reject(read.error)
-          read.onsuccess = () => { db.close(); resolve(read.result) }
-        }
-      })
-      return entry?.[predicate] === value
-    }, { op: attempts[0].op, predicate, value })
+    const saved = fields => page.waitForFunction(({ op, fields }) => {
+      const last = window.outboxCommits.findLast(entry => entry.op === op)
+      return last && Object.entries(fields).every(([key, value]) => last[key] === value)
+    }, { op: attempts[0].op, fields })
     for (const status of [401, 403]) {
       fault.set(route, status)
       const refused = page.waitForResponse(response => response.url().endsWith('/' + route) && response.status() === status)
@@ -257,15 +295,16 @@ test('Offline outbox through Tether', { timeout: 180_000 }, async t => {
       await refused
       await sheet.getByText(/Sign in to send/).waitFor()
     }
-    await saved('attempts', 0)
+    await saved({ attempts: 0, error: 'Sign in to send', state: 'pending' })
     fault.set(route, 503)
     let now = start
     for (let count = 1; count <= 5; count++) {
+      const retryAt = count < 5 ? now + 30_000 * 2 ** (count - 1) : undefined
       await wake(page)
-      await saved('attempts', count)
+      await saved({ attempts: count, retryAt, state: count < 5 ? 'pending' : 'failed' })
+      assert.equal(attempts.filter(attempt => attempt.mode === 503).length, count)
       if (count < 5) {
-        now += 30_000 * 2 ** (count - 1)
-        await saved('retryAt', now)
+        now = retryAt
         await page.clock.setFixedTime(new Date(now))
       }
     }
@@ -273,6 +312,154 @@ test('Offline outbox through Tether', { timeout: 180_000 }, async t => {
     assert.equal((await reminders(text)).length, 0)
     assert.equal(attempts.filter(attempt => attempt.mode === 503).length, 5)
     assert.equal(new Set(attempts.map(attempt => attempt.op)).size, 1)
+  })
+
+  await t.test('Replay keeps a 2xx HTML response in the outbox until a JSON response arrives', async t => {
+    const { origin, fault, attempts } = await proxy(t, info)
+    const { page, sheet } = await open(t, browser, origin, info)
+    const text = 'Keep the change after an unexpected page'
+    fault.set(route, 'reject')
+    await add(sheet, text)
+    await queued(sheet, text).waitFor()
+    fault.set(route, 'html')
+    await wake(page)
+    await sheet.getByText('Not sent: Tether did not return a valid response.').waitFor()
+    assert.equal((await reminders(text)).length, 0)
+    fault.clear()
+    await sheet.getByRole('button', { name: 'Try again: ' + text }).click()
+    await sheet.getByRole('button', { name: 'Done: ' + text }).waitFor()
+    assert.equal((await reminders(text)).length, 1)
+    assert.equal(new Set(attempts.map(attempt => attempt.op)).size, 1)
+  })
+
+  await t.test('An overlapping view refresh cannot replay a stale pending row', async t => {
+    const { origin, fault, attempts } = await proxy(t, info)
+    const { page, sheet } = await open(t, browser, origin, info)
+    const text = 'Use the queue on disk for replay'
+    fault.set(route, 'reject')
+    await add(sheet, text)
+    await queued(sheet, text).waitFor()
+    const op = attempts[0].op
+    await seedEntries(page, [{
+      op, path: route, body: { text, due: Date.now() / 1000 + 3600 }, label: text,
+      created: Date.now() / 1000, attempts: 5, state: 'failed', error: 'Failed in another tab',
+    }])
+    fault.clear()
+    await page.evaluate(async () => {
+      const getAll = IDBObjectStore.prototype.getAll
+      IDBObjectStore.prototype.getAll = function (...args) {
+        if (this.transaction.db.name === 'tether-outbox' && this.name === 'entries') {
+          IDBObjectStore.prototype.getAll = getAll
+          queueMicrotask(() => window.dispatchEvent(new Event('online')))
+        }
+        return getAll.apply(this, args)
+      }
+      window.dispatchEvent(new Event('tether-api-success'))
+      // Wait for the pass that started above to release its lock.
+      await navigator.locks.request('tether-outbox', () => {})
+    })
+    await sheet.getByText('Not sent: Failed in another tab').waitFor()
+    assert.equal(attempts.filter(attempt => !attempt.mode).length, 0)
+    assert.equal((await reminders(text)).length, 0)
+  })
+
+  await t.test('Storage persistence is requested once across a reload even if refused', async t => {
+    const { origin, fault } = await proxy(t, info)
+    const { context, page, sheet } = await open(t, browser, origin, info)
+    await context.addInitScript(() => {
+      navigator.storage.persist = async () => {
+        localStorage.persistCalls = Number(localStorage.persistCalls || 0) + 1
+        return false
+      }
+    })
+    await page.goto(origin + '/chat/?go=reminders')
+    fault.set(route, 'reject')
+    await add(sheet, 'First device save')
+    await queued(sheet, 'First device save').waitFor()
+    await page.waitForFunction(() => localStorage.persistCalls === '1')
+    await page.reload()
+    await page.getByRole('button', { name: /^Reminders/ }).first().click()
+    await add(sheet, 'Second device save')
+    await queued(sheet, 'Second device save').waitFor()
+    assert.equal(await page.evaluate(() => localStorage.persistCalls), '1')
+  })
+
+  await t.test('Closed IndexedDB connections recover on close, version change and InvalidStateError', async t => {
+    const { origin, fault } = await proxy(t, info)
+    const { page, sheet } = await open(t, browser, origin, info)
+    await page.evaluate(() => {
+      const transaction = IDBDatabase.prototype.transaction
+      const open = IDBFactory.prototype.open
+      window.outboxOpens = 0
+      window.upgradeOutbox = () => new Promise((resolve, reject) => {
+        const request = open.call(indexedDB, 'tether-outbox', 2)
+        request.onblocked = () => reject(new Error('The old connection blocked the upgrade'))
+        request.onerror = () => reject(request.error)
+        request.onsuccess = () => { request.result.close(); resolve() }
+      })
+      IDBFactory.prototype.open = function (name, ...args) {
+        if (name === 'tether-outbox') window.outboxOpens++
+        return open.call(this, name, ...args)
+      }
+      IDBDatabase.prototype.transaction = function (...args) {
+        if (this.name === 'tether-outbox') window.outboxDB = this
+        return transaction.apply(this, args)
+      }
+    })
+    const close = mode => page.evaluate(async mode => {
+      const db = window.outboxDB
+      if (mode === 'versionchange') await window.upgradeOutbox()
+      else {
+        db.close()
+        if (mode) db.dispatchEvent(new Event(mode))
+      }
+      try { db.transaction('entries'); return false } catch (error) { return error.name === 'InvalidStateError' }
+    }, mode)
+    fault.set(route, 'reject')
+    await add(sheet, 'Before IndexedDB disconnects')
+    await queued(sheet, 'Before IndexedDB disconnects').waitFor()
+    for (const [index, mode] of ['close', 'versionchange', null].entries()) {
+      assert.equal(await close(mode), true)
+      const text = 'Save after ' + (mode ?? 'an unannounced close')
+      await add(sheet, text)
+      await queued(sheet, text).waitFor()
+      assert.equal(await page.evaluate(() => window.outboxOpens), index + 1)
+    }
+    fault.clear()
+    await wake(page)
+    await sheet.getByRole('button', { name: 'Done: Save after an unannounced close' }).waitFor()
+    for (const text of ['Before IndexedDB disconnects', 'Save after close', 'Save after versionchange', 'Save after an unannounced close']) {
+      assert.equal((await reminders(text)).length, 1)
+    }
+  })
+
+  await t.test('Expired edit and snooze times explain the failure and allow keyboard discard only', async t => {
+    const { origin } = await proxy(t, info)
+    const { randomUUID } = require('node:crypto')
+    const now = Date.now() / 1000
+    const entries = []
+    for (const action of ['edit', 'snooze']) {
+      const label = 'Expired ' + action
+      const created = now - 120
+      const { reminder } = await (await api(route, { body: { text: label, due: now + 3600 } })).json()
+      const time = now - 60
+      const body = action === 'edit' ? { id: reminder.id, due: time } : { id: reminder.id, occ: reminder.occ, until: time }
+      entries.push({ op: randomUUID(), path: 'reminders/' + action, body, label, created, attempts: 0, state: 'pending' })
+    }
+    const { page, sheet } = await open(t, browser, origin, info)
+    await seedEntries(page, entries)
+    await wake(page)
+    for (const { label } of entries) {
+      const row = sheet.getByRole('listitem').filter({ hasText: label }).first()
+      await row.getByText('Not sent: The new time passed before Tether could send it.').waitFor()
+      assert.equal(await row.getByRole('button', { name: /^Try again/ }).count(), 0)
+      const discard = row.getByRole('button', { name: 'Discard: ' + label })
+      page.once('dialog', dialog => dialog.accept())
+      await discard.focus()
+      await discard.press('Enter')
+      await discard.waitFor({ state: 'detached' })
+      assert.equal((await reminders(label))[0].due, now + 3600)
+    }
   })
 
   await t.test('Operation IDs never bypass the cookie, Origin or write header', async () => {

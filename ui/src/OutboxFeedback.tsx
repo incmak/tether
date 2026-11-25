@@ -23,7 +23,7 @@ export function OutboxFeedback({ entry, change }: { entry: Entry; change?: boole
       {!failed && entry.error === 'Sign in to send' && <> · {entry.error}</>}
     </p>
     {failed && <div className="outbox-actions">
-      <button type="button" className="secondary sm" aria-label={`Try again: ${entry.label}`} disabled={busy} onClick={() => void send(true)}>Try again</button>
+      {!entry.expiredTime && <button type="button" className="secondary sm" aria-label={`Try again: ${entry.label}`} disabled={busy} onClick={() => void send(true)}>Try again</button>}
       <button type="button" className="secondary sm danger-text" aria-label={`Discard: ${entry.label}`} disabled={busy} onClick={() => void send(false)}>Discard</button>
     </div>}
     {error && <p className="error" role="alert">{error}</p>}

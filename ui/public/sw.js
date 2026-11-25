@@ -30,8 +30,14 @@ async function recentShells() {
   return shells.filter(shell => shell.entry).sort((a, b) => b.at - a.at)
 }
 
-async function cachedEntry() {
-  return (await recentShells())[0]?.entry ?? Response.error()
+async function shellAssets(cache, url) {
+  const saved = await cache.match(ASSET_LIST)
+  if (saved) return new Set(await saved.json())
+  const response = await fetch(url)
+  if (!isAsset(response)) throw new Error('The shell asset list is unavailable.')
+  const urls = new Set(await response.clone().json())
+  await cache.put(ASSET_LIST, response)
+  return urls
 }
 
 function saveShell(response) {
@@ -46,30 +52,20 @@ function saveShell(response) {
       await cache.put(LAST_USED, new Response(String(Date.now())))
       return
     }
-    try {
-      const list = fetch(data.assets, { signal: AbortSignal.timeout(4000) }).then(async response => {
-        if (!isAsset(response)) throw new Error('The shell asset list is unavailable.')
-        const urls = await response.clone().json()
-        await cache.put(ASSET_LIST, response)
-        return new Set(urls)
-      })
-      const [urls, ...files] = await Promise.allSettled([list, ...data.boot.map(async url => {
-        const file = await asset(url, data)
-        if (!isAsset(file)) throw new Error('The shell asset is unavailable.')
-      })])
-      if (urls.status !== 'fulfilled' || files.some(file => file.status !== 'fulfilled')) throw new Error('The shell was not saved.')
-      await cache.put(ENTRY, response)
-      await cache.put(LAST_USED, new Response(String(Date.now())))
-      manifests.set(name, urls.value)
-      const keep = (await recentShells()).slice(0, 2).map(shell => shell.name)
-      for (const old of await shellNames()) {
-        if (keep.includes(old)) continue
-        await caches.delete(old)
-        manifests.delete(old)
-      }
-    } catch {
-      await caches.delete(name)
-      manifests.delete(name)
+    const [urls, ...files] = await Promise.allSettled([shellAssets(cache, data.assets), ...data.boot.map(async url => {
+      const file = await asset(url, data)
+      if (!isAsset(file)) throw new Error('The shell asset is unavailable.')
+    })])
+    // Leave successful downloads in place for the next warm. Publish the entry only after all files are saved.
+    if (urls.status !== 'fulfilled' || files.some(file => file.status !== 'fulfilled')) return
+    await cache.put(LAST_USED, new Response(String(Date.now())))
+    await cache.put(ENTRY, response)
+    manifests.set(name, urls.value)
+    const keep = (await recentShells()).slice(0, 2).map(shell => shell.name)
+    for (const old of await shellNames()) {
+      if (keep.includes(old)) continue
+      await caches.delete(old)
+      manifests.delete(old)
     }
   })
   return saving
@@ -102,14 +98,29 @@ async function asset(url, warming) {
     }
     return hit
   }
-  const response = await fetch(url, warming ? { signal: AbortSignal.timeout(4000) } : undefined)
+  const response = await fetch(url)
   if (target && isAsset(response)) {
     try { await (await caches.open(target)).put(url, response.clone()) } catch (error) { if (warming) throw error }
   }
   return response
 }
 
-const networkEntry = request => fetch(request, { cache: 'no-cache', signal: AbortSignal.timeout(4000) })
+// The worker can finish saving a new shell after the navigation has used the cached one.
+const networkEntry = request => fetch(request, { cache: 'no-cache', signal: new AbortController().signal })
+
+async function navigation(network) {
+  const cached = (await recentShells().catch(() => []))[0]?.entry
+  const live = network.then(
+    response => response.status >= 500 && !response.redirected ? cached ?? response : response,
+    () => cached ?? Response.error(),
+  )
+  if (!cached) return live
+  // Race only the arrival of headers. This timer neither cancels the fetch nor limits its body.
+  let timer
+  const fallback = new Promise(resolve => { timer = setTimeout(resolve, 4000, cached) })
+  return Promise.race([live, fallback]).finally(() => clearTimeout(timer))
+}
+
 self.addEventListener('install', event => {
   event.waitUntil(networkEntry(ENTRY).then(saveShell).catch(() => {}).then(() => self.skipWaiting()))
 })
@@ -121,13 +132,7 @@ self.addEventListener('fetch', event => {
     if (event.request.mode === 'navigate') {
       const network = networkEntry(event.request)
       event.waitUntil(network.then(response => saveShell(response.clone())).catch(() => {}))
-      event.respondWith(network.then(async response => {
-        if (response.status >= 500 && !response.redirected) {
-          const cached = await cachedEntry()
-          if (cached.type !== 'error') return cached
-        }
-        return response
-      }, () => cachedEntry()))
+      event.respondWith(navigation(network))
     } else if (hashedAsset(url.pathname)) {
       event.respondWith(asset(url.pathname).catch(() => fetch(event.request)))
     }

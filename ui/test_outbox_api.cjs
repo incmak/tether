@@ -41,11 +41,18 @@ test('A received HTTP failure preserves its status even while offline', async ()
   }
 })
 
-test('A received 2xx with a lost body confirms the outbox write', async () => {
-  const client = api(async () => ({ status: 200, ok: true, headers: new Headers(), json: async () => {
-    throw new DOMException('Aborted', 'AbortError')
-  } }))
-  assert.equal(JSON.stringify(await post(client)), '{}')
+test('An unreadable 2xx body does not confirm an outbox write or count as offline', async () => {
+  for (const response of [
+    new Response('<html>Sign in</html>', { headers: { 'Content-Type': 'text/html' } }),
+    new Response(null, { status: 204 }),
+    { status: 200, ok: true, headers: new Headers(), json: async () => {
+      throw new DOMException('Aborted', 'AbortError')
+    } },
+  ]) {
+    const client = api(async () => response)
+    await assert.rejects(post(client), failure => !client.noResponse(failure) && failure.status === response.status
+      && client.errorText(failure) === 'Tether did not return a valid response.')
+  }
 })
 
 test('The first attempt sends its operation ID and write headers', async () => {
