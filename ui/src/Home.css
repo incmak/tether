@@ -73,7 +73,7 @@
 .home-card.needs .home-status { margin-top: 3px; font-size: 12.5px; color: var(--text); white-space: normal; display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 3; overflow-wrap: anywhere; }
 .home-card.needs .home-status strong { font-weight: 600; color: var(--attention); }
 .home-card .inbox-actions { padding: 0 12px 11px; }
-.home-card .inbox-error { padding: 0 12px 11px; }
+.home-card :is(.inbox-error, .outbox-status) { padding: 0 12px 11px; }
 
 /* Waiting on you (Attention mode): the agent asked you something in its last reply. Same card shape as Needs you, with the hand mark and a two-line ask. */
 .home-group-head h2 svg, .home-asks-mark { flex: none; color: var(--attention); }

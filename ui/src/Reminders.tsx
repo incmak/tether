@@ -13,6 +13,8 @@ import type { Listing, Reminder, RepeatChoice, RepeatPick, RepeatRule, RepeatUni
 import { TodosPanel } from './Todos'
 import { useTasks } from './tasks'
 import { useTetherZone, zoneLabel } from './zone'
+import { OutboxFeedback } from './OutboxFeedback'
+import { useOutbox } from './outbox'
 import './Reminders.css'
 
 type Polled = ReturnType<typeof useReminders>
@@ -107,7 +109,7 @@ function Row({ item, now, zoneName, panes, api, onOpenPane, onOpenItem, onDelete
       if (text.trim() !== item.text) body.text = text.trim()
       if (at !== null) body.due = at
       if (repeatDraft !== null && !sameChoice(repeatDraft, choiceOf(item.repeat))) body.repeat = repeatBody(repeatDraft)
-      if (Object.keys(body).length === 1 || await run(() => act(api, 'edit', body))) setEditing(false)
+      if (Object.keys(body).length === 1 || await run(() => act(api, 'edit', body, text.trim()))) setEditing(false)
     }
     return <li className="reminder-row editing">
       <form onSubmit={save} aria-label={`Edit reminder: ${item.text}`}>
@@ -132,7 +134,7 @@ function Row({ item, now, zoneName, panes, api, onOpenPane, onOpenItem, onDelete
   const snooze = (value: string) => {
     const index = Number(value), pick = snoozePicks(nowSeconds())[index]
     // 10 min and 1 h count from the server's clock; "Tomorrow 10:00" is a fixed time.
-    if (pick) void run(() => act(api, 'snooze', { id: item.id, occ: item.occ, ...(index < 2 ? { for: index ? 3600 : 600 } : { until: pick.at }) }))
+    if (pick) void run(() => act(api, 'snooze', { id: item.id, occ: item.occ, ...(index < 2 ? { for: index ? 3600 : 600 } : { until: pick.at }) }, item.text))
   }
   const who = byLabel(item.by)
   const label = repeatLabel(item.repeat)
@@ -159,9 +161,9 @@ function Row({ item, now, zoneName, panes, api, onOpenPane, onOpenItem, onDelete
     </div>
     <div className="reminder-actions">
       {done
-        ? <button type="button" className="icon-button" aria-label={`Reopen: ${item.text}`} title="Reopen" disabled={busy} onClick={() => void run(() => act(api, 'reopen', { id: item.id }))}><RotateCcw size={16} /></button>
+        ? <button type="button" className="icon-button" aria-label={`Reopen: ${item.text}`} title="Reopen" disabled={busy} onClick={() => void run(() => act(api, 'reopen', { id: item.id }, item.text))}><RotateCcw size={16} /></button>
         : <>
-          <button type="button" className="icon-button reminder-done" aria-label={`Done: ${item.text}`} title="Done" disabled={busy} onClick={() => void run(() => act(api, 'done', { id: item.id, occ: item.occ }))}><Check size={17} /></button>
+          <button type="button" className="icon-button reminder-done" aria-label={`Done: ${item.text}`} title="Done" disabled={busy} onClick={() => void run(() => act(api, 'done', { id: item.id, occ: item.occ }, item.text))}><Check size={17} /></button>
           <SelectMenu value="" label="Snooze" triggerLabel="" triggerTitle={item.text} className="icon-button reminder-snooze" minWidth={180} disabled={busy}
             icon={<AlarmClock size={16} aria-hidden="true" />} onChange={snooze}
             options={snoozePicks(now).map((pick, index) => ({ value: String(index), label: pick.label, detail: whenLabel(pick.at, now) }))} />
@@ -207,6 +209,9 @@ export function RemindersSheet({ api, polled, panes, current, onOpenPane, onOpen
   const [linkTab, setLinkTab] = useState(false)
   const [saving, setSaving] = useState(false)
   const [problem, setProblem] = useState('')
+  const [notice, setNotice] = useState('')
+  const waiting = useOutbox('reminders')
+  const waitingIds = new Set(waiting.map(entry => entry.body.id))
   const [undo, setUndo] = useState<null | { label: string; back: () => Promise<unknown> }>(null)
   const textRef = useRef<HTMLTextAreaElement>(null)
   const ids = useId()
@@ -221,10 +226,11 @@ export function RemindersSheet({ api, polled, panes, current, onOpenPane, onOpen
   const add = async (event: FormEvent) => {
     event.preventDefault()
     if (!ready || saving) return
-    setSaving(true); setProblem('')
+    setSaving(true); setProblem(''); setNotice('')
     try {
       const link = linkTab && current ? { pane: current.id, thread: current.thread || undefined } : undefined
-      await act(api, 'add', { text: text.trim(), due: at, link, repeat: repeatBody(repeat) })
+      const result = await act(api, 'add', { text: text.trim(), due: at, link, repeat: repeatBody(repeat) }, text.trim())
+      if (result.queued) setNotice('Saved on this device. Tether sends it when the server answers. It cannot remind you until then.')
       setText(''); setWhen(EMPTY); setRepeat(NO_REPEAT); setLinkTab(false)
       textRef.current?.focus()
     } catch (error) { setProblem(errorText(error)) } finally { setSaving(false) }
@@ -232,13 +238,13 @@ export function RemindersSheet({ api, polled, panes, current, onOpenPane, onOpen
   const remove = async (item: Reminder) => {
     setProblem('')
     try {
-      await act(api, 'delete', { id: item.id })
-      setUndo({ label: 'Reminder deleted.', back: () => act(api, 'restore', { id: item.id }) })
+      const result = await act(api, 'delete', { id: item.id }, item.text)
+      if (!result.queued) setUndo({ label: 'Reminder deleted.', back: () => act(api, 'restore', { id: item.id }, item.text) })
     } catch (error) { setProblem(errorText(error)) }
   }
-  const restore = async (id: string) => {
+  const restore = async (item: Reminder) => {
     setProblem('')
-    try { await act(api, 'restore', { id }) } catch (error) { setProblem(errorText(error)) }
+    try { await act(api, 'restore', { id: item.id }, item.text) } catch (error) { setProblem(errorText(error)) }
   }
   const deleted = useMemo(() => [...(data?.deleted ?? [])].sort((a, b) => b.deleted_at - a.deleted_at), [data])
   const row = (item: Reminder) => <Row key={item.id} item={item} now={now} zoneName={zoneName} panes={panes} api={api} onDelete={item => void remove(item)} onError={setProblem}
@@ -276,18 +282,25 @@ export function RemindersSheet({ api, polled, panes, current, onOpenPane, onOpen
       <button type="submit" className="primary reminder-submit" disabled={!ready || saving}><BellRing size={15} aria-hidden="true" />{saving ? 'Adding…' : 'Add reminder'}</button>
     </form>
     {problem && <p className="error reminder-error" role="alert">{problem}</p>}
-    <div className="reminder-lists" aria-busy={loading && !list}>
+    <p className="reminder-stale outbox-notice" role="status">{notice}</p>
+    <div className="reminder-lists" aria-busy={loading && !list && !waiting.length}>
+      {waiting.length > 0 && <ul className="reminder-waiting" aria-label="Reminders saved on this device">{waiting.map(entry => <li className="reminder-row" key={entry.op}>
+        <div className="reminder-main">
+          <p className="reminder-text">{entry.label}</p>
+          <OutboxFeedback entry={entry} change={entry.path !== 'reminders/add'} />
+        </div>
+      </li>)}</ul>}
       {loading && !list && <ul className="reminder-skeleton" aria-label="Loading reminders">{[0, 1, 2].map(key => <li key={key}><Bone w="70%" h={14} /><Bone w="35%" h={12} /></li>)}</ul>}
       {error && !list && <div className="reminder-load-error" role="alert"><p>Cannot load reminders: {error}</p><button type="button" className="secondary" onClick={() => void refresh()}>Retry</button></div>}
       {error && list && <p className="reminder-stale" role="status">Not up to date: {error}</p>}
-      {list && !list.reminders.length && !deleted.length && <p className="reminder-empty">No reminders yet. Add one above, or ask an agent: “remind me tomorrow at 10 to check the deploy”.</p>}
-      <Section title="Due" items={groups.due}>{row}</Section>
-      <Section title="Upcoming" items={groups.upcoming}>{row}</Section>
-      <Section title="Done" items={groups.done} folded>{row}</Section>
-      <Section title="Recently deleted" items={deleted} folded note="Kept for 30 days.">{item => <li key={item.id} className="reminder-row deleted">
+      {list && !list.reminders.length && !deleted.length && !waiting.length && <p className="reminder-empty">No reminders yet. Add one above, or ask an agent: “remind me tomorrow at 10 to check the deploy”.</p>}
+      <Section title="Due" items={groups.due.filter(item => !waitingIds.has(item.id))}>{row}</Section>
+      <Section title="Upcoming" items={groups.upcoming.filter(item => !waitingIds.has(item.id))}>{row}</Section>
+      <Section title="Done" items={groups.done.filter(item => !waitingIds.has(item.id))} folded>{row}</Section>
+      <Section title="Recently deleted" items={deleted.filter(item => !waitingIds.has(item.id))} folded note="Kept for 30 days.">{item => <li key={item.id} className="reminder-row deleted">
         <div className="reminder-main"><p className="reminder-text">{item.text}</p>
           <p className="reminder-meta"><time dateTime={new Date(item.due * 1000).toISOString()} title={fullLabel(item.due)} aria-label={fullLabel(item.due)}>{whenLabel(item.due, now)}</time></p></div>
-        <div className="reminder-actions"><button type="button" className="icon-button" aria-label={`Restore: ${item.text}`} title="Restore" onClick={() => void restore(item.id)}><Undo2 size={16} /></button></div>
+        <div className="reminder-actions"><button type="button" className="icon-button" aria-label={`Restore: ${item.text}`} title="Restore" onClick={() => void restore(item)}><Undo2 size={16} /></button></div>
       </li>}</Section>
     </div>
     </>}
@@ -300,9 +313,12 @@ export function RemindersSheet({ api, polled, panes, current, onOpenPane, onOpen
 
 /** The sidebar's way in, under Backlog: how many reminders are due now. */
 export function RemindersButton({ due, onOpen }: { due: number; onOpen: () => void }) {
-  return <button type="button" className="sidebar-backlog sidebar-reminders" aria-label={due ? `Reminders, ${due} due` : 'Reminders'} onClick={onOpen}>
+  const waiting = useOutbox('reminders').filter(entry => entry.state === 'pending').length
+  const label = ['Reminders', due && `${due} due`, waiting && `${waiting} waiting`].filter(Boolean).join(', ')
+  return <button type="button" className="sidebar-backlog sidebar-reminders" aria-label={label} onClick={onOpen}>
     <BellRing size={16} aria-hidden="true" /><span>Reminders</span>
     {due > 0 && <span className="sidebar-backlog-new">{due} due</span>}
+    {waiting > 0 && <span className="sidebar-backlog-count">+{waiting} waiting</span>}
   </button>
 }
 

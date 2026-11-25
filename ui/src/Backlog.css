@@ -226,3 +226,6 @@ button.backlog-detail-back { display: inline-flex; align-items: center; gap: 2px
   .backlog:not(.with-detail) .backlog-main { flex: 0 0 auto; min-height: auto; }
   .backlog:not(.with-detail) .backlog-list { flex: 0 0 auto; overflow-y: visible; }
 }
+.backlog-row.backlog-waiting { grid-template-columns: minmax(0, 1fr); }
+.sidebar-backlog { flex-wrap: wrap; }
+.sidebar-backlog-count { flex: none; }

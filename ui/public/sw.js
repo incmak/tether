@@ -1,10 +1,138 @@
-// Tether service worker: notifications and files from Android's Share sheet.
+// Tether service worker: the offline app shell, notifications and Android Share.
 // The manifest share_target posts them to /chat/share; we keep them in a cache until the app attaches them.
 const INBOX = 'tether-share-inbox'
-self.addEventListener('install', () => self.skipWaiting())
+const SHELL = 'tether-shell-'
+const ENTRY = '/chat/'
+const LAST_USED = '/chat/.shell-active'
+const ASSET_LIST = '/chat/.shell-assets'
+const hashedAsset = path => /^\/chat\/assets\/[^/]+-[\w-]{8}\.[^/]+$/.test(path)
+let saving = Promise.resolve()
+const manifests = new Map()
+
+async function manifest(response) {
+  if (response?.status !== 200 || response.redirected || !response.headers.get('Content-Type')?.startsWith('text/html')) return
+  const html = await response.text()
+  const json = html.match(/<script type="application\/json" id="tether-shell">([^<]+)<\/script>/)?.[1]
+  if (!json) return
+  const data = JSON.parse(json)
+  if (/^[0-9a-f]{16}$/.test(data.version) && data.boot.length && data.boot.every(hashedAsset)
+      && data.assets === `/chat/assets/tether-shell-${data.version.slice(0, 8)}.json`) return data
+}
+
+const shellNames = async () => (await caches.keys()).filter(name => name.startsWith(SHELL)).reverse()
+
+async function recentShells() {
+  const shells = await Promise.all((await shellNames()).map(async name => {
+    const cache = await caches.open(name)
+    const [entry, used] = await Promise.all([cache.match(ENTRY), cache.match(LAST_USED)])
+    return { name, entry, at: Number(await used?.text()) || 0 }
+  }))
+  return shells.filter(shell => shell.entry).sort((a, b) => b.at - a.at)
+}
+
+async function cachedEntry() {
+  return (await recentShells())[0]?.entry ?? Response.error()
+}
+
+function saveShell(response) {
+  // A cache becomes usable only when the entry and all of its startup assets are present.
+  saving = saving.catch(() => {}).then(async () => {
+    const data = await manifest(response.clone())
+    if (!data) return
+    const name = SHELL + data.version
+    const cache = await caches.open(name)
+    if (await cache.match(ENTRY)) {
+      await cache.put(ENTRY, response)
+      await cache.put(LAST_USED, new Response(String(Date.now())))
+      return
+    }
+    try {
+      const list = fetch(data.assets, { signal: AbortSignal.timeout(4000) }).then(async response => {
+        if (!isAsset(response)) throw new Error('The shell asset list is unavailable.')
+        const urls = await response.clone().json()
+        await cache.put(ASSET_LIST, response)
+        return new Set(urls)
+      })
+      const [urls, ...files] = await Promise.allSettled([list, ...data.boot.map(async url => {
+        const file = await asset(url, data)
+        if (!isAsset(file)) throw new Error('The shell asset is unavailable.')
+      })])
+      if (urls.status !== 'fulfilled' || files.some(file => file.status !== 'fulfilled')) throw new Error('The shell was not saved.')
+      await cache.put(ENTRY, response)
+      await cache.put(LAST_USED, new Response(String(Date.now())))
+      manifests.set(name, urls.value)
+      const keep = (await recentShells()).slice(0, 2).map(shell => shell.name)
+      for (const old of await shellNames()) {
+        if (keep.includes(old)) continue
+        await caches.delete(old)
+        manifests.delete(old)
+      }
+    } catch {
+      await caches.delete(name)
+      manifests.delete(name)
+    }
+  })
+  return saving
+}
+
+const isAsset = response => response?.status === 200 && !response.redirected
+  && !response.headers.get('Content-Type')?.startsWith('text/html')
+
+async function asset(url, warming) {
+  const names = await shellNames()
+  let target = warming && SHELL + warming.version
+  let hit, source
+  for (const name of names) {
+    const cache = await caches.open(name)
+    if (!hit) {
+      hit = await cache.match(url)
+      if (hit) source = name
+    }
+    if (!target) {
+      if (!manifests.has(name)) {
+        const list = await cache.match(ASSET_LIST)
+        if (list) manifests.set(name, new Set(await list.json()))
+      }
+      if (manifests.get(name)?.has(url)) target = name
+    }
+  }
+  if (hit) {
+    if (target && source !== target) {
+      try { await (await caches.open(target)).put(url, hit.clone()) } catch (error) { if (warming) throw error }
+    }
+    return hit
+  }
+  const response = await fetch(url, warming ? { signal: AbortSignal.timeout(4000) } : undefined)
+  if (target && isAsset(response)) {
+    try { await (await caches.open(target)).put(url, response.clone()) } catch (error) { if (warming) throw error }
+  }
+  return response
+}
+
+const networkEntry = request => fetch(request, { cache: 'no-cache', signal: AbortSignal.timeout(4000) })
+self.addEventListener('install', event => {
+  event.waitUntil(networkEntry(ENTRY).then(saveShell).catch(() => {}).then(() => self.skipWaiting()))
+})
 self.addEventListener('activate', event => event.waitUntil(self.clients.claim()))
 self.addEventListener('fetch', event => {
   const url = new URL(event.request.url)
+  if (url.origin !== self.location.origin) return
+  if (event.request.method === 'GET' && url.pathname.startsWith(ENTRY)) {
+    if (event.request.mode === 'navigate') {
+      const network = networkEntry(event.request)
+      event.waitUntil(network.then(response => saveShell(response.clone())).catch(() => {}))
+      event.respondWith(network.then(async response => {
+        if (response.status >= 500 && !response.redirected) {
+          const cached = await cachedEntry()
+          if (cached.type !== 'error') return cached
+        }
+        return response
+      }, () => cachedEntry()))
+    } else if (hashedAsset(url.pathname)) {
+      event.respondWith(asset(url.pathname).catch(() => fetch(event.request)))
+    }
+    return
+  }
   if (event.request.method !== 'POST' || url.pathname !== '/chat/share') return
   event.respondWith((async () => {
     const form = await event.request.formData()

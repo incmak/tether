@@ -228,9 +228,9 @@ async function build(temp, signal) {
   }
 }
 
-function startServer(dist) {
+function startServer(dist, { outbox = false } = {}) {
   const { child, done, diagnostic } = managedChild('python3',
-    ['-u', path.join(REPO, 'server/dev/verify_server.py'), '--dist', dist, '--until-stdin-closes'],
+    ['-u', path.join(REPO, 'server/dev/verify_server.py'), '--dist', dist, '--until-stdin-closes', ...(outbox ? ['--outbox'] : [])],
     { stdio: ['pipe', 'pipe', 'pipe'] })
   const ready = new Promise((resolve, reject) => {
     let stdout = ''

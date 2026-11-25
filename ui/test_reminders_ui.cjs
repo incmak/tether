@@ -217,8 +217,14 @@ async function post(page, action, trigger, status = 200) {
   const request = response.request()
   assert.equal(request.method(), 'POST')
   assert.equal(request.headers()['x-codex-mobile'], '1')
+  assert.match(request.headers()['x-tether-op'], /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/)
   assert.equal(response.status(), status)
-  return request.postDataJSON()
+  const body = request.postDataJSON()
+  if (action !== 'add') return body
+  const { created, ...reminder } = body
+  const now = await page.evaluate(() => Date.now() / 1000)
+  assert.ok(Number.isFinite(created) && Math.abs(now - created) < 60)
+  return reminder
 }
 
 function fixtureWrite(page, action, body) {

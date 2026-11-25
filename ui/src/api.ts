@@ -375,26 +375,27 @@ export class ApiError extends Error {
 }
 /** timeout: milliseconds before the request gives up (10 s). A broadcast types into many panes one after another, so it waits longer.
  *  priority: 'low' for background polls the current view does not wait on, so they do not compete with chat on a slow link (B67). */
-export type Api = <T>(path: string, body?: unknown, signal?: AbortSignal, method?: 'DELETE', timeout?: number, priority?: RequestPriority) => Promise<T>
-export async function request<T>(path: string, body?: unknown, signal?: AbortSignal, method?: 'DELETE', timeout = 10000, priority?: RequestPriority): Promise<T> {
+export type Api = <T>(path: string, body?: unknown, signal?: AbortSignal, method?: 'DELETE', timeout?: number, priority?: RequestPriority, op?: string) => Promise<T>
+export async function request<T>(path: string, body?: unknown, signal?: AbortSignal, method?: 'DELETE', timeout = 10000, priority?: RequestPriority, op?: string): Promise<T> {
   const raw = typeof Blob !== 'undefined' && body instanceof Blob  // background uploads send the image bytes as is
   const init: RequestInit = {
     method: method ?? (body === undefined ? 'GET' : 'POST'),
     credentials: 'same-origin',
-    headers: body === undefined ? undefined : { 'Content-Type': raw ? body.type || 'application/octet-stream' : 'application/json', 'X-Codex-Mobile': '1', 'X-Tether-Client': 'web' },
+    headers: body === undefined ? undefined : { 'Content-Type': raw ? body.type || 'application/octet-stream' : 'application/json', 'X-Codex-Mobile': '1', 'X-Tether-Client': 'web', ...(op && { 'X-Tether-Op': op }) },
     body: body === undefined ? undefined : raw ? body : JSON.stringify(body),
     signal: signal ? AbortSignal.any([signal, AbortSignal.timeout(timeout)]) : AbortSignal.timeout(timeout),
   }
   if (priority) init.priority = priority  // browsers without Fetch priority ignore it
-  const response = await reach(`/mobile/api/${path}`, init)
+  const response = await apiResponse(path, init, signal)
   const data = await response.json().catch(error => {
     // Failed body reads must reject so callers do not treat them as empty data.
-    if (response.ok && error?.name !== 'SyntaxError') throw error
+    // An outbox write with a success status is already committed, even if the body was lost.
+    if (response.ok && !op && error?.name !== 'SyntaxError') throw callerError(error, signal)
     if (response.ok && path.split('?')[0] === 'footer') throw error
     return {}
   })
   if (init.method !== 'GET') announceUndo(response, data)
-  if (!response.ok) throw new ApiError(response.status, data.error || `Request failed (${response.status}). Please try again.`, data.draft === true, data.approval === 'required')
+  if (!response.ok) throw new ApiError(response.status, data?.error || `Request failed (${response.status}). Please try again.`, data?.draft === true, data?.approval === 'required')
   return data as T
 }
 
@@ -423,18 +424,18 @@ function announceUndo(response: Response, data: unknown) {
 /** A GET that the server can answer with 304 Not Modified. It sends the ETag of the last answer and returns the last
  *  data again when nothing changed, so a poll of an unchanged list moves no body bytes. `last` holds the state per caller. */
 export async function requestIfChanged<T>(path: string, last: { tag?: string; data?: T }, signal?: AbortSignal, timeout = 10000): Promise<T> {
-  const response = await reach(`/mobile/api/${path}`, {
+  const response = await apiResponse(path, {
     credentials: 'same-origin',
     cache: 'no-store',  // the browser's own cache must not answer; the tag below is the only cache
     headers: last.tag && last.data !== undefined ? { 'If-None-Match': last.tag } : undefined,
     signal: signal ? AbortSignal.any([signal, AbortSignal.timeout(timeout)]) : AbortSignal.timeout(timeout),
-  })
+  }, signal)
   if (response.status === 304 && last.data !== undefined) return last.data
   const data = await response.json().catch(error => {
-    if (response.ok) throw error
+    if (response.ok) throw callerError(error, signal)
     return {}
   })
-  if (!response.ok) throw new ApiError(response.status, data.error || `Request failed (${response.status}). Please try again.`)
+  if (!response.ok) throw new ApiError(response.status, data?.error || `Request failed (${response.status}). Please try again.`)
   last.tag = response.headers.get('ETag') ?? undefined
   last.data = data as T
   return data as T
@@ -467,15 +468,40 @@ export async function reach(input: RequestInfo | URL, init?: RequestInit) {
   }
 }
 
-/** A failure in words a person can act on. The browser's own texts ("signal timed out", "Failed to fetch") never show.
- *  Only a real network failure (NetworkError, or the browser is offline) says "cannot reach".
- *  A built-in code error (TypeError, ReferenceError, …) is a bug in Tether: it says so and goes to the console.
- *  An Error that Tether throws on purpose keeps its own message. */
+export const API_SUCCESS = 'tether-api-success'
+
+class CallerAbort extends Error {
+  name = 'AbortError'
+}
+
+const callerError = (error: unknown, caller?: AbortSignal) =>
+  caller?.aborted ? new CallerAbort('The request was stopped.', { cause: error }) : error
+
+async function apiResponse(path: string, init: RequestInit, caller?: AbortSignal) {
+  let response: Response
+  try {
+    response = await reach(`/mobile/api/${path}`, init)
+  } catch (error) {
+    throw callerError(error, caller)
+  }
+  if (response.ok || response.status === 304) {
+    if (typeof window !== 'undefined') window.dispatchEvent(new Event(API_SUCCESS))
+  }
+  return response
+}
+
+/** Only use this on a request failure. An HTTP status or an explicit cancellation takes precedence over offline. */
+export function noResponse(error: unknown) {
+  if (error instanceof ApiError || error instanceof CallerAbort) return false
+  const name = error instanceof Error ? error.name : ''
+  // WebKit can reject with AbortError even when the request's own deadline aborted it.
+  return name === 'NetworkError' || name === 'TimeoutError' || name === 'AbortError'
+    || (typeof navigator !== 'undefined' && navigator.onLine === false)
+}
+
+/** A failure in words a person can act on. Deliberate cancellations and HTTP errors keep their own text. */
 export function errorText(error: unknown) {
-  const name = error instanceof Error || (typeof DOMException !== 'undefined' && error instanceof DOMException) ? error.name : ''
-  if (name === 'TimeoutError') return 'Tether took too long to answer.'
-  if (name === 'AbortError') return 'The request was stopped.'
-  if (error instanceof NetworkError || (typeof navigator !== 'undefined' && navigator.onLine === false)) return 'Tether cannot reach the server. Check the connection.'
+  if (noResponse(error)) return 'Tether cannot reach the server.'
   const codeError = [TypeError, ReferenceError, RangeError, SyntaxError, EvalError, URIError].some(kind => error instanceof kind)
   if (!codeError && error instanceof Error && error.message) return error.message
   console.error('Tether app error:', error)

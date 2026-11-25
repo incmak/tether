@@ -159,13 +159,20 @@ def allowed_route(method, target):
     return path != API_PREFIX + 'usage' or '1' not in parse_qs(urlsplit(target).query).get('live', [])
 
 
-def fixture_handler(base, root, pane):
+def fixture_handler(base, root, pane, outbox=False):
+    # These writes use only the fixture home and cache. No production scheduler runs here.
+    import reminders
+    writes = {f'{reminders.PREFIX}/{action}' for action in reminders.ACTIONS} | {API_PREFIX + 'projects/backlog-add'}
+
     class VerifyHandler(base):
         def parse_request(self):
             # BaseHTTPRequestHandler dispatches every method only after this returns true.
             if not super().parse_request():
                 return False
             path = self.path.partition('?')[0]
+            if outbox and ((self.command == 'GET' and path == reminders.PREFIX)
+                           or (self.command == 'POST' and path in writes)):
+                return True
             if self.command == 'GET' and path.startswith(API_PREFIX):
                 fixture = FIXTURES.get(path[len(API_PREFIX):])
                 if fixture is not None:
@@ -614,7 +621,7 @@ def use_fixture_processes(pane_pid):
     procinfo.pids = lambda proc=None: list(table())
 
 
-def serve(root, dist):
+def serve(root, dist, outbox=False):
     errors = isolation_errors(root)
     if errors:
         raise SystemExit('verify_server: not isolated, so it did not start:\n  ' + '\n  '.join(errors))
@@ -637,7 +644,7 @@ def serve(root, dist):
             TCPServer.server_bind(self)
             self.server_name, self.server_port = self.server_address
 
-    with FixtureHTTPServer(('127.0.0.1', 0), fixture_handler(server.Handler, root, pane)) as http:
+    with FixtureHTTPServer(('127.0.0.1', 0), fixture_handler(server.Handler, root, pane, outbox=outbox)) as http:
         auth.token()
         print(json.dumps({'port': http.server_port, 'url': f'http://127.0.0.1:{http.server_port}/chat/', 'root': str(root),
                           'cookie': {'name': auth.COOKIE, 'value': auth.session_value()}, 'pane': pane, 'session': session,
@@ -695,6 +702,7 @@ def main():
     parser.add_argument('--dist', help='the built UI to serve at /chat/ (npm run build -- --outDir DIR)')
     parser.add_argument('--until-stdin-closes', action='store_true', help='stop when stdin closes')
     parser.add_argument('--root', type=Path, help='use a private fixture root and tmux server owned by the test watcher')
+    parser.add_argument('--outbox', action='store_true', help='serve real reminder and backlog add writes in fixture state')
     parser.add_argument('--serve', metavar='ROOT', help=argparse.SUPPRESS)
     args = parser.parse_args()
     dist = Path(args.dist or SERVER.parent / 'ui/dist')
@@ -703,7 +711,7 @@ def main():
         root = check_root(args.serve, os.environ.pop('TETHER_VERIFY_MARKER', ''))
         if os.environ.get('TMUX_CHAT_DIST') != str(dist):
             raise SystemExit('verify_server: --serve needs the launcher build path.')
-        return serve(root, dist)
+        return serve(root, dist, outbox=args.outbox)
 
     dist = check_dist(dist)
     tmux = shutil.which('tmux')
@@ -750,7 +758,7 @@ def main():
         if cancelled:
             return 0
         child = subprocess.Popen([sys.executable, '-u', str(Path(__file__).resolve()), '--serve', str(root),
-                                  '--dist', str(dist)], env={**env, 'TETHER_VERIFY_MARKER': marker}, cwd=SERVER,
+                                  '--dist', str(dist), *(['--outbox'] if args.outbox else [])], env={**env, 'TETHER_VERIFY_MARKER': marker}, cwd=SERVER,
                                  stdin=subprocess.DEVNULL, start_new_session=True)
         while child.poll() is None and not cancelled:
             if args.until_stdin_closes:

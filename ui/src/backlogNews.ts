@@ -5,6 +5,7 @@ import type { Api } from './api'
 import { parseBacklog } from './backlogItems'
 import type { Item } from './backlogItems'
 import { usePolling } from './hooks'
+import { BACKLOG_CHANGED } from './outbox'
 
 export const BACKLOG_PATH = 'projects/backlog'
 const KEY = 'tether.backlog.seen'
@@ -29,7 +30,12 @@ export function markSeen(highest: number) {
 /** Open items, and the open items that agents added after the person last looked. On the first visit nothing is new. */
 export function useBacklogNews(api: Api) {
   const fetcher = useCallback((signal: AbortSignal) => api<{ text: string }>(BACKLOG_PATH, undefined, signal, undefined, undefined, 'low'), [api])  // a badge: background
-  const { data } = usePolling(fetcher, POLL_MS)
+  const { data, refresh } = usePolling(fetcher, POLL_MS)
+  useEffect(() => {
+    const changed = () => void refresh()
+    window.addEventListener(BACKLOG_CHANGED, changed)
+    return () => window.removeEventListener(BACKLOG_CHANGED, changed)
+  }, [refresh])
   const [seen, setSeen] = useState(readSeen)
   useEffect(() => {
     const changed = () => setSeen(readSeen())

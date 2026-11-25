@@ -40,8 +40,9 @@ from math import inf
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 try:
-    from . import paths, tether_zone
+    from . import op_log, paths, tether_zone
 except ImportError:
+    import op_log
     import paths
     import tether_zone
 
@@ -222,10 +223,10 @@ def _text(text):
     return text
 
 
-def _due(value, now, *, sourced=False):
+def _due(value, now, *, sourced=False, created=None):
     if type(value) not in (int, float) or not -inf < value < inf:
         raise ReminderError('Pick a time.')
-    if value <= now:
+    if value <= now and (created is None or value < created - 60):
         raise ReminderError('Pick a time in the future.')
     if not sourced and value > now + MAX_AHEAD:
         raise ReminderError('Pick a time within five years.')
@@ -357,16 +358,18 @@ def next_due(rule, now):
         day += timedelta(days=step)
 
 
-def _new(text, due, by, link, now, repeat, source):
+def _new(text, due, by, link, now, repeat, source, *, created=None):
     text = _text(text)
     source = _clean_source(source)
-    due = _due(due, now, sourced=bool(source))
+    due = _due(due, now, sourced=bool(source), created=created)
     if source and repeat is not None:
         raise ReminderError('A linked reminder cannot repeat.')
     record = {'text': text, 'due': due, 'created': now, 'by': str(by or 'you')[:200],
               'state': 'scheduled', 'fired_at': None, 'late': False, 'snoozes': 0, 'done_at': None,
               'link': _clean_link(link), 'occ': 1, 'sent': [], 'tries': {}, 'retry_at': {}, 'sending': {}, 'failed': [],
               'repeat': _clean_repeat(repeat, due)}
+    if created is not None and due <= now:
+        record.update(state='due', fired_at=now, late=True)
     if source:
         record.update(source=source, source_at=due)
     return record
@@ -390,9 +393,9 @@ def _check_open_source(records, record):
             raise ReminderError('This task already has an open reminder.', 409)
 
 
-def add(text, due, by='you', link=None, now=None, repeat=None, *, source=None):
+def add(text, due, by='you', link=None, now=None, repeat=None, *, source=None, created=None):
     now = time.time() if now is None else now
-    record = _new(text, due, by, link, now, repeat, source)
+    record = _new(text, due, by, link, now, repeat, source, created=op_log.client_created(created, now))
     with _locked():
         data = _load(now)
         _check_open_source(data['reminders'], record)
@@ -754,27 +757,33 @@ def get(handler):
 def serve(handler, body):
     """POST /mobile/api/reminders/add {text, due or when, link?, repeat?}, or /{action} {id, ...}."""
     action = handler.path.split('?', 1)[0][len(PREFIX) + 1:]
-    try:
-        if action == 'add':
-            now = time.time()
-            due = body.get('due')
-            when = body.get('when')
-            if 'due' not in body and isinstance(when, str):
-                due = parse_when(when, now)
-            result = add(body.get('text'), due, 'you', body.get('link'), now=now, repeat=body.get('repeat'))
-        elif action == 'restore':
-            result = restore(body.get('id'))
-        elif action in ACTIONS:
-            result = change(body.get('id'), action, body)
-        else:
-            raise ReminderError('Not found', 404)
-    except ReminderError as exc:
-        handler.respond(exc.status, {'error': str(exc)})
-        return
-    except OSError as exc:
-        handler.respond(500, {'error': f'Cannot save reminders: {exc.strerror or exc}'})
-        return
-    handler.respond(200, {'reminder': result})
+    def work(with_op):
+        try:
+            if action == 'add':
+                now = time.time()
+                due = body.get('due')
+                when = body.get('when')
+                if 'due' not in body and isinstance(when, str):
+                    due = parse_when(when, now)
+                result = add(body.get('text'), due, 'you', body.get('link'), now=now, repeat=body.get('repeat'),
+                             created=body.get('created') if with_op else None)
+            elif action == 'restore':
+                result = restore(body.get('id'))
+            elif action in ACTIONS:
+                result = change(body.get('id'), action, body)
+            else:
+                raise ReminderError('Not found', 404)
+        except ReminderError as exc:
+            return exc.status, {'error': str(exc)}
+        except OSError as exc:
+            return 500, {'error': f'Cannot save reminders: {exc.strerror or exc}'}
+        return 200, {'reminder': result}
+
+    if action in ACTIONS:
+        op_log.respond(handler, work)
+    else:
+        handler.respond(*work(False))
+
 
 
 class Ticker:

@@ -17,6 +17,7 @@ import type { WaitSort } from './Attention'
 import type { Waiting } from './attention'
 import type { DueReminders } from './Attention'
 import { act, fullLabel, whenLabel } from './reminders'
+import { useOutbox } from './outbox'
 import type { Reminder } from './reminders'
 import { errorText } from './api'
 import { age } from './needs'
@@ -150,10 +151,14 @@ function ReminderCard({ api, item, now, onOpen }: { api: Api; item: Reminder; no
   useTetherZone()
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState('')
+  const waiting = useOutbox('reminders').find(entry => entry.body.id === item.id)
   const when = `${item.late ? 'Late, was due' : 'Due'} ${whenLabel(item.due, now)}`
   const run = async (action: 'done' | 'snooze', body: Record<string, unknown>) => {
     setBusy(true); setError('')
-    try { await act(api, action, { id: item.id, occ: item.occ, ...body }) } catch (failure) { setError(errorText(failure)); setBusy(false) }
+    try {
+      const result = await act(api, action, { id: item.id, occ: item.occ, ...body }, item.text)
+      if (result.queued) setBusy(false)
+    } catch (failure) { setError(errorText(failure)); setBusy(false) }
   }
   return <li className="home-card asks home-reminder">
     <button type="button" className="home-open" onClick={onOpen} aria-label={`Reminder: ${item.text}. ${when}. Open Reminders`}>
@@ -164,10 +169,11 @@ function ReminderCard({ api, item, now, onOpen }: { api: Api; item: Reminder; no
       </span>
       <span className="home-status" title={item.text}>{item.text}</span>
     </button>
-    <div className="inbox-actions" role="group" aria-label={`Reminder: ${item.text}`}>
+    {waiting ? <p className="outbox-status" role="status">{waiting.state === 'failed' ? `Not sent: ${waiting.error}` : 'Change not sent yet'}</p>
+    : <div className="inbox-actions" role="group" aria-label={`Reminder: ${item.text}`}>
       <button type="button" className="inbox-yes" disabled={busy} onClick={() => void run('done', {})}>Done</button>
       <button type="button" disabled={busy} onClick={() => void run('snooze', { for: 3600 })}>Snooze 1 h</button>
-    </div>
+    </div>}
     {error && <p className="inbox-error" role="alert">{error}</p>}
   </li>
 }

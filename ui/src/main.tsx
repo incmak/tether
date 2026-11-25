@@ -9,8 +9,10 @@ import { reloadOnStaleChunk } from './staleChunk'
 import { guardFileDrops } from './chatDrop'
 import { HostView } from './HostView'
 import { trackFocus } from './hooks'
+import { startOutbox } from './outbox'
 
 registerShareWorker()
+startOutbox()
 reloadOnStaleChunk()
 guardFileDrops()
 trackFocus()

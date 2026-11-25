@@ -31,7 +31,7 @@ function loadReminders(tetherZone = 'Asia/Kolkata') {
   const zone = loadSource('zone.ts')
   zone.setTetherZone(tetherZone)
   // The polling hook is not called. Load the real chrono-node package via its CJS exports.
-  return loadSource('reminders.ts', name => name === './zone' ? zone : name === './hooks' ? {} : require(name))
+  return loadSource('reminders.ts', name => name === './zone' ? zone : ['./hooks', './outbox'].includes(name) ? {} : require(name))
 }
 
 if (process.argv[2] === '--elapsed-across-device-dst') {
