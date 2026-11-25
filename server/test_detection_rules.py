@@ -27,6 +27,7 @@ ORIGINALS = [
     ('terminal_input', ('common', 'INPUT_HINT'), 'INPUT_HINT', (r'esc Close|↑/↓ Scroll|Enter to (?:select|confirm|continue)|↑/?↓ (?:to )?(?:navigate|select)|enter Select|Esc to cancel|press enter|press any key|'
                         r'\benter\s+\S+\s*[·•]\s*esc\b|'
                         r'Keyboard:|\(y/n\)|\[y/n\]|\(yes/no\)'), re.I),
+    ('terminal_input', ('common', 'KEY_HINT_FOOTER'), 'KEY_HINT_FOOTER', (r'(?=.*\b(?:esc|enter)\b)(?:esc|enter|tab|space|ctrl\+\w+|shift\+tab|tab/arrow keys|↑/↓|←/→|[a-z])\s+[^·]+?(?:\s+·\s+(?:esc|enter|tab|space|ctrl\+\w+|shift\+tab|tab/arrow keys|↑/↓|←/→|[a-z])\s+[^·]+?)+'), re.I),
     ('terminal_input', ('common', 'RULE_LINE'), 'RULE_LINE', (r'^[\s─━│┃╭╮╰╯┌┐└┘├┤┬┴┼═║-]*$'), 0),
     ('terminal_input', ('common', 'PICKER_CURSOR'), 'PICKER_CURSOR', (r'^\s*[❯›]\s+(\S.*)$'), 0),
     ('terminal_input', ('common', 'PICKER_MORE'), 'PICKER_MORE', (r'^\s*([↑↓])\s+(\d+)\s+more\s*$'), 0),

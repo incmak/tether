@@ -1,0 +1,50 @@
+
+[38;5;153m────────────────
+[39m [1m[38;5;153mBash command[0m
+ [1mTip: auto mode[0m
+ [1mhandles these[0m
+ [1mprompts for [0m
+ [1myou — choose [0m
+ [1m"switch to [0m
+ [1mauto mode" [0m
+ [1mbelow[0m
+ [38;5;246mCreate empty [39m
+ [38;5;246mfile made-by-b[39m
+ [38;5;246m462.txt[39m
+[38;5;239m╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌
+[39m touch made-by-
+ b462.txt
+[38;5;239m╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌
+[39m Do you want to
+ proceed?
+ [38;5;153m❯[39m [38;5;246m1. [38;5;153mYes[39m
+   [38;5;246m2. [39mYes, and
+      always
+      allow
+      access to
+      [1m/tmp/cla[0m
+      [1mude-1000/[0m
+      [1m-home-use[0m
+      [1mr-workspa[0m
+      [1mces/00000[0m
+      [1m000-0000-[0m
+      [1m0000-0000[0m
+      [1m-00000000[0m
+      [1m0000/scra[0m
+      [1mtchpad/b4[0m
+      [1m62/proj[0m
+      from this
+      project
+   [38;5;246m3. [39mYes, and
+      switch to
+      auto
+      mode[38;5;246m · [39m
+      [38;5;246mauto mode[39m
+      [38;5;246mhandles [39m
+      [38;5;246mthese [39m
+      [38;5;246mprompts [39m
+      [38;5;246mfor you[39m
+   [38;5;246m4. [39mNo
+
+ [38;5;246mEsc to cancel [39m
+ [38;5;246m· Tab to amend[39m

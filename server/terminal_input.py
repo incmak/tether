@@ -302,6 +302,29 @@ NUMBERED_ITEM = detection_rules.pattern('common', 'NUMBERED_ITEM')
 CURSOR_ITEM = detection_rules.pattern('common', 'CURSOR_ITEM')
 # Chat output that an open menu never has below its cursor row: an agent line (● Checking…), the working spinner, a tool result.
 CHAT_LINE = detection_rules.pattern('common', 'CHAT_LINE')
+KEY_HINT_FOOTER = detection_rules.pattern('common', 'KEY_HINT_FOOTER')
+
+
+def key_hint_footer(tail):
+    """Rows 2.. of the menu's key-hint footer when a narrow pane wraps it ("Esc to cancel" / "· Tab to amend").
+    Only the last paragraph counts, at one indent, with no numbered row, and only when its joined text is a whole
+    footer of key hints. Anything else returns no rows, so a "·" row stays chat."""
+    end = len(tail)
+    while end and not tail[end - 1].strip():
+        end -= 1
+    start = end
+    while start and tail[start - 1].strip():
+        start -= 1
+    if end - start < 2 or CHAT_LINE.match(tail[start]):
+        return set()
+    paragraph = tail[start:end]
+    indent = len(tail[start]) - len(tail[start].lstrip(' '))
+    if any(len(row) - len(row.lstrip(' ')) != indent or NUMBERED_ITEM.match(row) or CURSOR_ITEM.match(row)
+           for row in paragraph):
+        return set()
+    if not KEY_HINT_FOOTER.fullmatch(' '.join(joined_lines(paragraph).split())):
+        return set()
+    return set(range(start + 1, end))
 
 
 def cursor_in_menu(tail, marker):
@@ -311,11 +334,12 @@ def cursor_in_menu(tail, marker):
     rows = [i for i, line in enumerate(tail) if CURSOR_ITEM.match(line)]
     if not rows:
         return False
+    footer_rows = key_hint_footer(tail)
     # A long option wraps in a narrow pane, and a wrapped line can start with "·" ("· API usage billing"). It sits at
     # or right of the option text. Agent lines and the spinner start left of it.
     label = re.match(r'^\s*[>❯›]\s*\d+[.)]\s+', tail[rows[-1]]).end()
-    for line in tail[rows[-1] + 1:]:
-        if CHAT_LINE.match(line) and len(line) - len(line.lstrip()) < label:
+    for index, line in enumerate(tail[rows[-1] + 1:], rows[-1] + 1):
+        if index not in footer_rows and CHAT_LINE.match(line) and len(line) - len(line.lstrip()) < label:
             return False
         if marker and line.startswith(marker) and not NUMBERED_ITEM.match(line):
             return False  # the input box: "❯ " with or without typed text

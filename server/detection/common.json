@@ -36,6 +36,13 @@
       ],
       "comment": "Find a terminal input or navigation hint."
     },
+    "KEY_HINT_FOOTER": {
+      "regex": "(?=.*\\b(?:esc|enter)\\b)(?:esc|enter|tab|space|ctrl\\+\\w+|shift\\+tab|tab/arrow keys|↑/↓|←/→|[a-z])\\s+[^·]+?(?:\\s+·\\s+(?:esc|enter|tab|space|ctrl\\+\\w+|shift\\+tab|tab/arrow keys|↑/↓|←/→|[a-z])\\s+[^·]+?)+",
+      "flags": [
+        "IGNORECASE"
+      ],
+      "comment": "Match a whole menu footer joined from its wrapped rows: key-hint segments split by \"·\", one of them Esc or Enter."
+    },
     "RULE_LINE": {
       "regex": "^[\\s─━│┃╭╮╰╯┌┐└┘├┤┬┴┼═║-]*$",
       "flags": [],
