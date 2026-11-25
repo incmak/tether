@@ -227,11 +227,14 @@ async function replay(stillOwnsLock: () => Promise<boolean>) {
     }
     const signIn = error.status === 401 || error.status === 403
     const expiredTime = error.code === 'time-passed'
+    const expiredMessage = entry.path === 'reminders/add'
+      ? 'The time passed before Tether could send it.'
+      : 'The new time passed before Tether could send it.'
     const attempts = entry.attempts + (error.status >= 500 ? 1 : 0)
     const wait = signIn || (error.status >= 500 && attempts < 5)
     await storeEntry({
       ...entry, attempts, state: wait ? 'pending' : 'failed',
-      error: expiredTime ? 'The new time passed before Tether could send it.' : signIn ? 'Sign in to send' : errorText(error),
+      error: expiredTime ? expiredMessage : signIn ? 'Sign in to send' : errorText(error),
       expiredTime,
       retryAt: wait && !signIn ? Date.now() + INTERVAL * 2 ** (attempts - 1) : undefined,
     })

@@ -109,7 +109,8 @@ async function observeEntryCommits(page) {
 }
 
 async function seedEntries(page, entries) {
-  await page.evaluate(entries => new Promise((resolve, reject) => {
+  // A replay pass can still hold a row that the fixture replaces.
+  await page.evaluate(entries => navigator.locks.request('tether-outbox', () => new Promise((resolve, reject) => {
     const opening = indexedDB.open('tether-outbox', 1)
     opening.onerror = () => reject(opening.error)
     opening.onsuccess = () => {
@@ -119,7 +120,7 @@ async function seedEntries(page, entries) {
       tx.oncomplete = () => { db.close(); resolve() }
       for (const entry of entries) tx.objectStore('entries').put(entry)
     }
-  }), entries)
+  })), entries)
 }
 
 const wake = page => page.evaluate(() => window.dispatchEvent(new Event('online')))
@@ -573,7 +574,8 @@ test('Offline outbox through Tether', { timeout: 180_000 }, async t => {
     await wake(page)
     for (const { label, path } of entries) {
       const row = sheet.getByRole('listitem').filter({ hasText: label }).first()
-      await row.getByText('Not sent: The new time passed before Tether could send it.').waitFor()
+      const time = path === route ? 'The time' : 'The new time'
+      await row.getByText(`Not sent: ${time} passed before Tether could send it.`, { exact: true }).waitFor()
       assert.equal(await row.getByRole('button', { name: /^Try again/ }).count(), 0)
       const discard = row.getByRole('button', { name: 'Discard: ' + label })
       page.once('dialog', dialog => dialog.accept())
