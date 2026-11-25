@@ -37,7 +37,7 @@
       "comment": "Find a terminal input or navigation hint."
     },
     "KEY_HINT_FOOTER": {
-      "regex": "(?=.*\\b(?:esc|enter)\\b)(?:esc|enter|tab|space|ctrl\\+\\w+|shift\\+tab|tab/arrow keys|↑/↓|←/→|[a-z])\\s+[^·]+?(?:\\s+·\\s+(?:esc|enter|tab|space|ctrl\\+\\w+|shift\\+tab|tab/arrow keys|↑/↓|←/→|[a-z])\\s+[^·]+?)+",
+      "regex": "(?=(?:.*\\s·\\s+)?(?:esc|enter)\\s)(?:esc|enter|tab|space|ctrl\\+\\w+|shift\\+tab|tab/arrow keys|↑/↓|←/→|[a-z])\\s+(?:to\\s+[a-z0-9][\\w\\'/+-]*(?:\\s+[a-z0-9][\\w\\'/+-]*)*|(?!to\\b)[a-z0-9][\\w\\'/+-]*(?:\\s+[a-z0-9][\\w\\'/+-]*)*)(?:\\s+·\\s+(?:esc|enter|tab|space|ctrl\\+\\w+|shift\\+tab|tab/arrow keys|↑/↓|←/→|[a-z])\\s+(?:to\\s+[a-z0-9][\\w\\'/+-]*(?:\\s+[a-z0-9][\\w\\'/+-]*)*|(?!to\\b)[a-z0-9][\\w\\'/+-]*(?:\\s+[a-z0-9][\\w\\'/+-]*)*))+",
       "flags": [
         "IGNORECASE"
       ],

@@ -324,7 +324,7 @@ def key_hint_footer(tail):
         return set()
     if not KEY_HINT_FOOTER.fullmatch(' '.join(joined_lines(paragraph).split())):
         return set()
-    return set(range(start + 1, end))
+    return {i for i in range(start + 1, end) if tail[i].lstrip().startswith('· ')}
 
 
 def cursor_in_menu(tail, marker):

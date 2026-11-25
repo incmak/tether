@@ -64,7 +64,11 @@ class NarrowMenuFooterTests(unittest.TestCase):
                 self.assertTrue(terminal_input.cursor_in_menu(lines[-30:], '❯'))
         for footer in (' Esc to cancel\n · Thinking… (esc to interrupt)',
                        ' Tab to amend\n · ctrl+e to explain',  # no Esc or Enter key
-                       ' Esc to cancel\n · Checking the tests'):
+                       ' Esc to cancel\n · Checking the tests',
+                       ' Esc to cancel\n · Tab to',  # cut short
+                       ' Tab to enter\n · Space to pause',  # "enter" only as a word, not a key
+                       ' Esc to cancel\n · Tab to amend\n ● Checking…',
+                       ' Esc to cancel\n · Tab to amend\n ✶ Working…'):
             with self.subTest(footer=footer):
                 lines = (prefix + '\n\n' + footer).splitlines()
                 self.assertFalse(terminal_input.cursor_in_menu(lines[-30:], '❯'))
