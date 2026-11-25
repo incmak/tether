@@ -37,11 +37,11 @@
       "comment": "Find a terminal input or navigation hint."
     },
     "KEY_HINT_FOOTER": {
-      "regex": "(?=(?:.*\\s·\\s+)?(?:esc|enter)\\s)(?:esc|enter|tab|space|ctrl\\+\\w+|shift\\+tab|tab/arrow keys|↑/↓|←/→|[a-z])\\s+(?:to\\s+[a-z0-9][\\w\\'/+-]*(?:\\s+[a-z0-9][\\w\\'/+-]*)*|(?!to\\b)[a-z0-9][\\w\\'/+-]*(?:\\s+[a-z0-9][\\w\\'/+-]*)*)(?:\\s+·\\s+(?:esc|enter|tab|space|ctrl\\+\\w+|shift\\+tab|tab/arrow keys|↑/↓|←/→|[a-z])\\s+(?:to\\s+[a-z0-9][\\w\\'/+-]*(?:\\s+[a-z0-9][\\w\\'/+-]*)*|(?!to\\b)[a-z0-9][\\w\\'/+-]*(?:\\s+[a-z0-9][\\w\\'/+-]*)*))+",
+      "regex": "(?=(?:.*\\s·\\s+)?(?:esc|enter)\\s)(?:(?:esc|enter|tab|space|ctrl\\+\\w+|shift\\+tab|tab/arrow keys|↑/↓|←/→)\\s+(?:to\\s+)?|(?-i:[a-z])\\s+to\\s+)(?:accept|adjust|amend|approve|back|cancel|change|choose|close|confirm|continue|copy|delete|deny|edit|exit|expand|explain|go|navigate|open|reject|retry|save|scroll|search|select|skip|submit|switch|toggle|use|view)(?:\\s+[a-z0-9][\\w\\'/+-]*)*(?:\\s+·\\s+(?:(?:esc|enter|tab|space|ctrl\\+\\w+|shift\\+tab|tab/arrow keys|↑/↓|←/→)\\s+(?:to\\s+)?|(?-i:[a-z])\\s+to\\s+)(?:accept|adjust|amend|approve|back|cancel|change|choose|close|confirm|continue|copy|delete|deny|edit|exit|expand|explain|go|navigate|open|reject|retry|save|scroll|search|select|skip|submit|switch|toggle|use|view)(?:\\s+[a-z0-9][\\w\\'/+-]*)*)+",
       "flags": [
         "IGNORECASE"
       ],
-      "comment": "Match a whole menu footer joined from its wrapped rows: key-hint segments split by \"·\", one of them Esc or Enter."
+      "comment": "Match a whole menu footer joined from its wrapped rows: segments split by \"·\", each a key and a known action verb (\"Tab to amend\", \"esc back\"); Esc or Enter is one key. An unknown verb refuses."
     },
     "RULE_LINE": {
       "regex": "^[\\s─━│┃╭╮╰╯┌┐└┘├┤┬┴┼═║-]*$",
