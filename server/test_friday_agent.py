@@ -4958,8 +4958,7 @@ class FridayAPITests(unittest.IsolatedAsyncioTestCase):
 
         for full, expected in (
                 (False, 'Not sent yet. Should I send the Auth prompt, version 1, to API Server? '
-                        'It starts with /research. Keep the token check. '
-                        f'The full draft is on screen, {len(text)} characters. Say yes to send it, or no.'),
+                        'It starts with /research. Say yes to send it, or no.'),
                 (True, 'Not sent yet. Here is version 1 of the Auth prompt. /research Keep the token check. Run the tests. '
                        'Should I send all of it to API Server? Say yes to send it, or no.')):
             with self.subTest(full=full):
@@ -4995,7 +4994,7 @@ class FridayAPITests(unittest.IsolatedAsyncioTestCase):
                 session, frames = await self.draft_tool_turn('Send it', display=show)
                 speech, = [frame.text for frame in frames if isinstance(frame, self.rt.TTSSpeakFrame)]
                 self.assertEqual(speech, 'Not sent yet. Should I send the Auth prompt, version 1, to API Server? '
-                                 'Keep the token check. The draft has 21 characters. Say yes to send it, or no.')
+                                 'Say yes to send it, or no.')
                 self.assertTrue(session.pending_proposal.follows(speech))
                 self.assertFalse(session.pending_proposal.heard)
                 self.assertNotIn(('dispatch', 'send_prompt'), frames)
@@ -5044,6 +5043,22 @@ class FridayAPITests(unittest.IsolatedAsyncioTestCase):
                 self.assertFalse(session.pending_proposal.heard)
                 self.assertNotIn(('dispatch', 'send_prompt'), frames)
                 self.assertFalse(any(isinstance(frame, self.rt.TTSSpeakFrame) for frame in frames))
+
+    async def test_send_prompt_readback_omits_long_summary(self):
+        summary_sentence = 'Review the token check before changing the endpoint. '
+        summary = summary_sentence * 6
+        topic = saved_draft('Keep the token check.')
+        topic['draft']['revisions'][0]['summary'] = summary
+        self.mock_draft_source(topic)
+
+        session, frames = await self.draft_tool_turn('Send it')
+
+        readback, = [frame.text for frame in frames if isinstance(frame, self.rt.TTSSpeakFrame)]
+        self.assertNotIn(summary_sentence.strip(), readback)
+        self.assertLess(len(readback), 120)
+        self.assertTrue(readback.endswith(friday.PROMPT_READBACK_END))
+        self.assertEqual(session.pending_proposal.summary, summary)
+        self.assertTrue(session.pending_proposal.follows(readback))
 
     async def test_send_prompt_cue_requires_speech(self):
         self.mock_draft_source(saved_draft('Keep the token check.'))
