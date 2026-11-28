@@ -1102,14 +1102,20 @@ def open_claude_ask(entry):
                         namespace='claude-ask')['ask']
 
 
-def claude_model(thread):
-    """Claude's model name from its status-line JSON (claude_usage.py). Empty when no Tether status line ran."""
+def claude_metrics(thread):
+    """Claude's status-line JSON for this session (claude_usage.py)."""
     if not isinstance(thread, str) or not re.fullmatch(r'[a-zA-Z0-9-]+', thread):
-        return ''
+        return {}
     try:
-        model = json.loads((METRICS / (thread + '.json')).read_text()).get('model')
-    except (OSError, ValueError, AttributeError):
-        return ''
+        metrics = json.loads((METRICS / (thread + '.json')).read_text())
+    except (OSError, ValueError):
+        return {}
+    return metrics if isinstance(metrics, dict) else {}
+
+
+def claude_model(thread, *, metrics=None):
+    """Claude's model name. Empty when no Tether status line ran."""
+    model = (claude_metrics(thread) if metrics is None else metrics).get('model')
     return str(model.get('display_name') or model.get('id') or '') if isinstance(model, dict) else ''
 
 

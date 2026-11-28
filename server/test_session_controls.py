@@ -2091,8 +2091,8 @@ class ModelPickerTests(unittest.TestCase):
         import model_picker
         pressed = []
         cursor = model_picker.Cursor({'id': '%1'}, None, lambda s: None, {}, current=3, total=13)
-        cursor.look = lambda: None
-        with patch.object(model_picker, 'press', side_effect=lambda entry, *keys, run=None: pressed.append(keys[0])):
+        cursor.look = lambda _: None
+        with patch.object(model_picker, 'redraw', side_effect=lambda entry, key, run, sleep: pressed.append(key)):
             cursor.go(1)      # 3 -> 1 is two Ups
             self.assertEqual((cursor.at, pressed), (1, ['Up', 'Up']))
             pressed.clear()
@@ -2101,6 +2101,137 @@ class ModelPickerTests(unittest.TestCase):
             pressed.clear()
             cursor.go(2)      # 13 -> 2 wraps with two Downs
             self.assertEqual((cursor.at, pressed), (2, ['Down', 'Down']))
+
+    def test_claude_cursor_waits_one_poll_for_a_stable_redraw(self):
+        import model_picker
+        before = 'Select model\n❯ 1. First ✔\n  2. Second\nEsc to cancel\n'
+        after = before.replace('❯ 1.', '  1.').replace('  2.', '❯ 2.')
+        for redraw_delay in (0, 0.025):
+            with self.subTest(redraw_delay=redraw_delay):
+                now, pressed_at = 0, None
+
+                def sleep(seconds):
+                    nonlocal now
+                    now += seconds
+
+                def run(argv, **kwargs):
+                    nonlocal pressed_at
+                    if argv[1] == 'send-keys':
+                        self.assertEqual(argv[-1], 'Down')
+                        pressed_at = now
+                    ready = pressed_at is not None and now >= pressed_at + redraw_delay
+                    return subprocess.CompletedProcess(argv, 0, stdout=after if ready else before)
+
+                entry = {'id': '%1', 'agent': 'claude'}
+                with own_time(model_picker, monotonic=lambda: now):
+                    cursor, _ = model_picker.claude_start(entry, run, sleep)
+                    self.assertEqual(cursor.step('Down')['marked'], 2)
+                self.assertAlmostEqual(now, redraw_delay + 0.025)
+
+    def test_claude_options_and_apply_follow_the_pane(self):
+        import model_picker
+
+        for action, model_count in (('options', 1), ('options', 2), ('apply', 2)):
+            with self.subTest(action=action, model_count=model_count):
+                now, ready_at, phase = 0, 0, 'idle'
+                selected, effort = 1, 'medium'
+                keys = []
+                old = '⎿ Model set to First\n'
+
+                def sleep(seconds):
+                    nonlocal now
+                    now = round(now + seconds, 8)
+
+                def run(argv, **kwargs):
+                    nonlocal phase, ready_at, selected, effort
+                    if argv[1] == 'send-keys':
+                        key = argv[-1]
+                        keys.append(key)
+                        self.assertGreaterEqual(now, ready_at)
+                        if key == '/model':
+                            phase, ready_at = 'command', now + 0.05
+                        elif key == 'Enter':
+                            self.assertEqual(phase, 'command')
+                            phase = 'picker'
+                        elif key in ('Up', 'Down'):
+                            if model_count > 1:
+                                selected = 3 - selected
+                        elif key == 'Left':
+                            effort = 'low'
+                        elif key == 'Right':
+                            effort = 'medium'
+                        elif key == 's':
+                            phase, ready_at = 'applied', round(now + 0.05, 8)
+                        elif key == 'Escape':
+                            phase = 'idle'
+                        else:
+                            self.fail(f'Unexpected key {key}')
+                    text = old + '❯\n'
+                    if phase == 'command' and now >= ready_at:
+                        text = old + '❯ /model\n'
+                    elif phase == 'picker':
+                        mark = '❯' if selected == 1 else ' '
+                        text = old + f'Select model\n{mark} 1. First ✔\n'
+                        if model_count > 1:
+                            mark = '❯' if selected == 2 else ' '
+                            text += f'{mark} 2. Second\n'
+                        text += f'{effort} effort ←/→ to adjust\nEsc to cancel\n'
+                    elif phase == 'applied' and now >= ready_at:
+                        text = old + '⎿ Model set to Second\n❯\n'
+                    return subprocess.CompletedProcess(argv, 0, stdout=text)
+
+                entry = {'id': '%1', 'agent': 'claude'}
+                with patch.object(terminal, 'verify'), patch.object(terminal, 'empty_prompt'), \
+                        patch.object(terminal, 'live_status', return_value={'state': 'Idle'}), \
+                        own_time(model_picker, monotonic=lambda: now):
+                    if action == 'options':
+                        result = model_picker.options(entry, run=run, sleep=sleep)
+                        self.assertEqual([row['label'] for row in result['models']], ['First', 'Second'][:model_count])
+                        self.assertEqual((result['current_effort'], result['efforts']), ('medium', ['low', 'medium']))
+                        steps = ['Down', 'Down'] if model_count > 1 else []
+                        self.assertEqual(keys, ['/model', 'Enter', *steps, 'Left', 'Right', 'Right', 'Escape'])
+                        self.assertAlmostEqual(now, 1.675 + 0.025 * len(steps))  # medium is not always an end: the full redraw wait
+                    else:
+                        result = model_picker.apply(entry, '2', 'low', run=run, sleep=sleep)
+                        self.assertEqual(result, {'applied': True, 'message': 'Model set to Second'})
+                        self.assertEqual(keys, ['/model', 'Enter', 'Down', 'Left', 's'])
+                        self.assertAlmostEqual(now, 0.2)
+
+    def test_effort_probe_survives_a_slow_slider_redraw(self):
+        # Live, 28 Nov 2026: a Left from medium redrew after 0.25 s and the probe returned ['medium', 'low'].
+        import model_picker
+        levels = ['low', 'medium', 'high', 'xhigh', 'max']
+        now, at, shown, shown_at, keys = 0, 1, 1, 0, []
+
+        def sleep(seconds):
+            nonlocal now
+            now = round(now + seconds, 8)
+
+        def run(argv, **kwargs):
+            nonlocal at, shown, shown_at
+            if argv[1] == 'send-keys':
+                keys.append(argv[-1])
+                at = max(0, at - 1) if argv[-1] == 'Left' else min(len(levels) - 1, at + 1)
+                shown_at = now + 0.5
+            if now >= shown_at:
+                shown = at
+            return subprocess.CompletedProcess(argv, 0, stdout=f'Select model\n❯ 1. First ✔\n◐ {levels[shown].capitalize()} effort ←/→ to adjust\nEsc to cancel\n')
+
+        entry = {'id': '%1', 'agent': 'claude'}
+        with own_time(model_picker, monotonic=lambda: now):
+            self.assertEqual(model_picker.probe_levels(entry, 'medium', run, sleep), levels)
+        # No press at an end that is always an end: low and max.
+        self.assertEqual(keys, ['Left', 'Right', 'Right', 'Right', 'Right'])
+
+    def test_model_open_never_submits_a_stale_command_from_history(self):
+        import model_picker
+        run = Mock(return_value=subprocess.CompletedProcess([], 0, stdout='❯ /model\n❯\n'))
+        entry = {'id': '%1', 'agent': 'claude'}
+        with patch.object(terminal, 'verify'), patch.object(terminal, 'empty_prompt'), \
+                patch.object(terminal, 'live_status', return_value={'state': 'Idle'}):
+            with self.assertRaisesRegex(model_picker.PickerError, 'verify /model'):
+                model_picker.open_picker(entry, run=run, sleep=lambda _: None)
+        self.assertEqual([call.args[0][-1] for call in run.call_args_list if call.args[0][1] == 'send-keys'], ['/model'])
 
 
 def test_folder_note_is_given_once_per_cd(tmp_path, monkeypatch):

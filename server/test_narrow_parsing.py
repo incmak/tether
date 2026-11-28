@@ -265,7 +265,7 @@ class NarrowControlTests(unittest.TestCase):
                      [{'id': 'Model with a cut name', 'selected': True}, {'id': 'Model with a cut name', 'selected': False}]):
             with self.subTest(rows=rows), patch.object(model_picker, 'press') as press:
                 with self.assertRaises(model_picker.PickerError):
-                    model_picker.move_to(entry, rows[0]['id'], fetch=lambda: {'rows': rows})
+                    model_picker.move_to(entry, rows[0]['id'], screen={'rows': rows})
                 press.assert_not_called()
 
     def test_hidden_effort_cursor_is_unknown(self):

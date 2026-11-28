@@ -29,7 +29,9 @@ import { groupOf, groupPanes, placeName } from './groups'
 import { profileName } from './provider'
 import { FoundryTag } from './CodexProvider'
 import type { Session } from './Sidebar'
-import { ModelSheet, MuteItem, Tools, Usage } from './Sheets'
+import { MuteItem, Tools, Usage } from './Sheets'
+import { ModelPicker } from './ModelPicker'
+import { pillAnchor } from './modelOptions'
 import { AgentMap, AgentPill, useSubAgents } from './AgentMap'
 import { ImageViewer } from './ImageViewer'
 import { SentContent, sentContent, imagesOnly, uploadImageParts } from './SentImages'
@@ -1041,7 +1043,8 @@ export function Chat({ liveReplyPreview, headerSwipe = false, pane, session, api
   if (agentMapThread !== undefined && agentMapThread !== agentThread) setAgentMapThread(undefined)
   const subAgents = useSubAgents(api, activePane.id, agentThread, activePane.agent === 'claude' || activePane.agent === 'codex')
   const [planSheet, setPlanSheet] = useState(false)
-  const [modelSheet, setModelSheet] = useState(false)
+  // The model popover: open (true) or anchored at the pill (Anchor). A phone gets the bottom sheet.
+  const [modelSheet, setModelSheet] = useState<boolean | Anchor>(false)
   const [continueSheet, setContinueSheet] = useState(false)
   const [modeMenu, setModeMenu] = useState(false)
   const modeButton = useRef<HTMLButtonElement>(null)
@@ -1387,10 +1390,13 @@ export function Chat({ liveReplyPreview, headerSwipe = false, pane, session, api
     {agentMapThread === agentThread && <AgentMap api={api} session={activePane.id} list={subAgents.data} onClose={() => setAgentMapThread(undefined)} />}
     {planSheet && <PlanUsage api={api} onClose={() => setPlanSheet(false)} />}
     {continueSheet && <ContinueWith api={api} pane={activePane} thread={data?.thread ?? null} idle={state === 'Idle' || state === 'Stopped'} onClose={() => setContinueSheet(false)} onCreated={id => { setContinueSheet(false); onContinued(id) }} />}
-    {modelSheet && <ModelSheet onContinue={() => { setModelSheet(false); setContinueSheet(true) }} api={api} pane={activePane} thread={data?.thread ?? null} currentLabel={model} currentEffort={footer.effort} advisor={footer.advisor} onClose={() => setModelSheet(false)} onDone={message => { setModelSheet(false); setToast(message); readFooter.current() }} />}
+    {modelSheet && <ModelPicker key={`${activePane.id} ${data?.thread ?? ''}`} api={api} pane={activePane} thread={data?.thread ?? null} at={modelSheet === true ? undefined : modelSheet}
+      currentLabel={model} currentEffort={footer.effort} advisor={footer.advisor} onClose={() => setModelSheet(false)}
+      onApplied={(message, shown) => { if (!shown) setToast(message); readFooter.current() }}
+      onContinue={activePane.agent === 'claude' || activePane.agent === 'codex' ? () => { setModelSheet(false); setContinueSheet(true) } : undefined} />}
     {pane.id === task.id && <TaskNeeds api={api} task={task} children={children} onOpen={onOpenPane} onUpdate={onUpdate} />}
     <Composer onTerminalEscape={() => void sendKey('Escape')} options={activePane.agent === 'shell' ? undefined : <span className="composer-pills">
-      <button type="button" className="pill" aria-label={`Model and effort${advisorAlert ? `. Advisor ${footer.advisor?.name} is not attached` : ''}${tierLabel}`} disabled={!writable || state === 'Working'} onClick={() => setModelSheet(true)}>
+      <button type="button" className="pill" aria-label={`Model and effort${advisorAlert ? `. Advisor ${footer.advisor?.name} is not attached` : ''}${tierLabel}`} disabled={!writable || state === 'Working'} aria-haspopup="dialog" aria-expanded={!!modelSheet} onClick={event => setModelSheet(modelSheet ? false : pillAnchor(event.currentTarget))}>
         {advisorAlert && <TriangleAlert size={13} className="pill-warning" aria-hidden="true" />}
         <span className="pill-text">{model || 'Model'}</span>
         {footer.effort && <span className="pill-effort">· {footer.effort}</span>}

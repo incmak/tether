@@ -1,0 +1,164 @@
+// The model popover (ModelPicker.tsx): a choice applies at once, an effort pick always sends its level, the live
+// footer wins over a cached list, errors show in place, and a phone gets a bottom sheet.
+// Every API request stays in this page's fixtures; no terminal is touched.
+const http = require('node:http')
+const fs = require('node:fs/promises')
+const path = require('node:path')
+const { getBrowser, serveLocal, shotsDir } = require('./browser_test_helper.cjs')
+
+const DIST = path.resolve(process.env.DIST || path.join(__dirname, 'dist'))
+const SHOTS = shotsDir('model-picker')
+const owner = { id: '%1', tmux_session: '$1', label: 'project:0.1', pane_name: 'Model test', agent: 'claude', dir: '/srv/project', state: 'Idle', writable: true, thread: 't1', approval: null, ask: null }
+const OPTIONS = { agent: 'claude', efforts: ['low', 'medium', 'high', 'xhigh', 'max'], current_effort: 'medium',
+  models: [{ id: 'default', label: 'Default (recommended)', current: false }, { id: 'opus', label: 'Opus 5.5', current: true }, { id: 'sonnet', label: 'Sonnet 5.5', current: false }, { id: 'haiku', label: 'Haiku 5.5', current: false, effort: false }] }
+const fixture = {
+  sessions: { sessions: [owner], default_thread: 't1' },
+  chat: { messages: [], busy: false, thread: 't1', agent: 'claude', writable: true, session: '%1', earlier: 0, limit: 100, state: 'Idle', approval: null },
+  footer: { observed: true, model: 'Opus 5.5', effort: 'medium', mode: 'default', notices: [], advisor: null },
+  'model-options': OPTIONS,
+  subagents: { main: { model: null, context: null, title: null }, agents: [], tasks: [] },
+  prefs: { prefs: {}, version: 1 }, 'projects/marks': {}, 'projects/backlog': { text: '' }, 'side-shells': { shells: [] },
+  update: { current: '0.0.0', latest: '0.0.0', available: false }, host: { name: 'Test server', office: false },
+  catalog: { commands: [], plugins: [], mcp: [], note: '' }, stream: {}, 'codex-runs': { pane: '%1', running: 0, runs: [] },
+  'browser/agents': { enabled: false, available: false, reason: 'off', agents: [], asks: [] },
+  'browser/signed/access': { browser: 'signed', requests: [], grants: [], ended: [] }, usage: { claude: null, codex: null },
+  'work/board': { revision: 1, projects: [], items: [], stages: [] },
+}
+
+async function main() {
+  let browser, page, server, failed = 0
+  const pageErrors = [], applied = []
+  let optionReads = 0, nextApply = null
+  const check = (name, ok, why = '') => { if (ok) console.log(`ok ${name}`); else { failed++; console.log(`FAIL ${name} ${why}`) } }
+  try {
+    await fs.mkdir(SHOTS, { recursive: true })
+    server = http.createServer(async (req, res) => {
+      const url = new URL(req.url, 'http://127.0.0.1')
+      const file = url.pathname === '/chat/' ? path.join(DIST, 'index.html') : path.resolve(DIST, '.' + decodeURIComponent(url.pathname.slice('/chat'.length)))
+      if (!url.pathname.startsWith('/chat/') || url.pathname.endsWith('/sw.js') || !(file === path.join(DIST, 'index.html') || file.startsWith(DIST + path.sep))) { res.writeHead(404); res.end(); return }
+      try {
+        const mime = { '.html': 'text/html', '.js': 'text/javascript', '.css': 'text/css', '.svg': 'image/svg+xml', '.png': 'image/png', '.json': 'application/json', '.webmanifest': 'application/manifest+json' }
+        const bytes = await fs.readFile(file)
+        res.writeHead(200, { 'Content-Type': mime[path.extname(file)] || 'application/octet-stream', 'Cache-Control': 'no-store' }); res.end(bytes)
+      } catch { res.writeHead(404); res.end() }
+    })
+    await new Promise((resolve, reject) => { server.once('error', reject); server.listen(0, '127.0.0.1', resolve) })
+    const origin = `http://localhost:${server.address().port}`
+    browser = await getBrowser()
+    const context = browser.contexts()[0]
+    if (!context || context.pages().length >= 3) throw new Error('Shared browser has no context or already has three tabs')
+    page = await context.newPage()
+    page.setDefaultTimeout(10000)
+    page.on('pageerror', error => pageErrors.push(error.stack))
+    await page.routeWebSocket('**/*', socket => socket.close())
+    await page.route('**/*', async route => {
+      const url = new URL(route.request().url())
+      if (url.pathname.endsWith('/sw.js')) return route.fulfill({ status: 404, body: '' })
+      if (url.pathname.startsWith('/mobile/api/')) {
+        const endpoint = url.pathname.slice('/mobile/api/'.length)
+        if (endpoint === 'stream') return route.fulfill({ status: 204, body: '' })
+        if (endpoint.startsWith('chat')) return route.fulfill({ json: fixture.chat })
+        if (endpoint === 'model-options') optionReads++
+        if (endpoint === 'model') {
+          applied.push(route.request().postDataJSON())
+          const answer = nextApply ?? { json: { message: 'Model changed.' } }
+          nextApply = null
+          return route.fulfill(answer)
+        }
+        return fixture[endpoint] ? route.fulfill({ json: fixture[endpoint] }) : route.fulfill({ status: 404, json: { error: 'Not in this test.' } })
+      }
+      if (url.origin === origin && url.pathname.startsWith('/chat/')) return serveLocal(route)
+      return route.abort('blockedbyclient')
+    })
+    await page.addInitScript(() => {
+      if ('serviceWorker' in navigator) navigator.serviceWorker.register = () => Promise.reject(new Error('off'))
+      if (!sessionStorage.getItem('model-test-ready')) { localStorage.clear(); sessionStorage.setItem('model-test-ready', '1') }
+      localStorage.setItem('tmux-chat.prefs.synced', '1')
+      localStorage.setItem('tmux-chat.prefs.v1', JSON.stringify({ theme: 'system', voiceOff: true, voiceSound: false }))
+    })
+    const picker = page.locator('dialog.model-pop[open]')
+    const pill = page.locator('button.pill[aria-label^="Model and effort"]').first()
+    const effort = name => picker.locator('.model-effort-track').getByRole('button', { name, exact: true })
+    const row = name => picker.locator('.model-rows').getByRole('menuitemradio', { name })
+    const openPicker = async () => {
+      if (!(await pill.isVisible())) await page.locator('.composer textarea').first().click()
+      // The composer grows when it takes focus; anchor only after its top stops moving (two equal frames).
+      await page.waitForFunction(() => new Promise(done => { const top = () => document.querySelector('form.composer').getBoundingClientRect().top; const a = top(); requestAnimationFrame(() => requestAnimationFrame(() => done(top() === a && !document.getAnimations().some(item => item.playState === 'running')))) }))
+      await pill.filter({ hasText: 'Opus 5.5' }).click()
+      await picker.locator('.model-rows').waitFor()
+    }
+    const close = async () => { await page.keyboard.press('Escape'); await picker.waitFor({ state: 'detached' }) }
+
+    await page.setViewportSize({ width: 1280, height: 900 })
+    await page.goto(`${origin}/chat/?session=%251`, { waitUntil: 'load' })
+    await openPicker()
+    const box = await picker.boundingBox(), composer = await page.locator('form.composer').boundingBox()
+    check('1280: a popover, not a sheet', await picker.evaluate(node => node.classList.contains('popover')))
+    check('1280: opens above the message box', box && composer && box.y + box.height <= composer.y + 1, JSON.stringify({ box, composer }))
+    check('1280: current model checked', await row('Opus 5.5').getAttribute('aria-checked') === 'true')
+    check('1280: current effort pressed', await effort('Medium').getAttribute('aria-pressed') === 'true')
+    check('no Apply button', await picker.getByRole('button', { name: /^Apply/ }).count() === 0)
+    await page.screenshot({ path: path.join(SHOTS, 'model-1280.png') })
+
+    // An effort pick sends the level, even when it equals what the list said (the list can be stale).
+    nextApply = { json: { message: 'Set model to Opus 5.5 for this session only with xhigh effort' } }
+    await effort('Xhigh').click()
+    await picker.getByText('with xhigh effort').waitFor()
+    check('effort pick sends model and effort', JSON.stringify(applied.at(-1)) === JSON.stringify({ session: '%1', thread: 't1', model: 'opus', effort: 'xhigh' }), JSON.stringify(applied.at(-1)))
+    check('effort pick: Xhigh pressed, popover stays open', await effort('Xhigh').getAttribute('aria-pressed') === 'true' && await picker.count() === 1)
+    check('effort pick: no duplicate toast while open', await page.locator('.toast').filter({ hasText: 'with xhigh effort' }).count() === 0)
+
+    // A model pick sends no effort; the agent keeps its own level for that model.
+    nextApply = { json: { message: 'Set model to Sonnet 5.5 for this session only' } }
+    await row('Sonnet 5.5').click()
+    await picker.getByText('Set model to Sonnet 5.5').waitFor()
+    check('model pick sends no effort', applied.at(-1).model === 'sonnet' && applied.at(-1).effort === null, JSON.stringify(applied.at(-1)))
+    check('model pick moves the check', await row('Sonnet 5.5').getAttribute('aria-checked') === 'true' && await row('Opus 5.5').getAttribute('aria-checked') === 'false')
+
+    // An error shows in place and changes nothing.
+    nextApply = { status: 409, json: { error: 'The terminal is busy. Try again when Claude is idle.' } }
+    await row('Haiku 5.5').click()
+    await picker.getByRole('alert').filter({ hasText: 'The terminal is busy' }).waitFor()
+    check('error keeps the current model', await row('Sonnet 5.5').getAttribute('aria-checked') === 'true' && await row('Haiku 5.5').getAttribute('aria-checked') === 'false')
+    await close()
+
+    // Reopen: the cached list opens at once, and the live footer (not the cache) marks the model and effort.
+    const reads = optionReads
+    fixture.footer = { ...fixture.footer, model: 'Opus 5.5', effort: 'max' }
+    await page.goto(`${origin}/chat/?session=%251`, { waitUntil: 'load' })
+    await pill.filter({ hasText: 'max' }).waitFor({ state: 'attached' })
+    await openPicker()
+    check('cached list: no terminal read on reopen', optionReads === reads, `${optionReads} vs ${reads}`)
+    check('footer wins over the cache: Opus 5.5 checked', await row('Opus 5.5').getAttribute('aria-checked') === 'true')
+    check('footer wins over the cache: Max pressed', await effort('Max').getAttribute('aria-pressed') === 'true')
+    // A model with no effort hides the effort control.
+    nextApply = { json: { message: 'Set model to Haiku 5.5 for this session only' } }
+    await row('Haiku 5.5').click()
+    await picker.getByText('Set model to Haiku 5.5').waitFor()
+    check('no-effort model hides the effort control', await picker.locator('.model-effort').count() === 0)
+    await close()
+
+    await page.setViewportSize({ width: 320, height: 700 })
+    fixture.footer = { ...fixture.footer, model: 'Opus 5.5', effort: 'medium' }
+    await page.goto(`${origin}/chat/?session=%251`, { waitUntil: 'load' })
+    await openPicker()
+    check('320: a bottom sheet', !(await picker.evaluate(node => node.classList.contains('popover'))))
+    check('320: no sideways scroll', await picker.evaluate(node => node.scrollWidth <= node.clientWidth + 1) && await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth))
+    for (const name of ['Low', 'Medium', 'High', 'Xhigh', 'Max']) {
+      const size = await effort(name).boundingBox()
+      check(`320: ${name} is at least 24 px tall and inside the screen`, size && size.height >= 24 && size.x >= 0 && size.x + size.width <= 320, JSON.stringify(size))
+    }
+    await page.screenshot({ path: path.join(SHOTS, 'model-320.png') })
+    await picker.getByRole('button', { name: 'Close' }).click()
+    await picker.waitFor({ state: 'detached' })
+    check('no page errors', pageErrors.length === 0, pageErrors.join('\n'))
+  } catch (error) {
+    failed++; console.log(`FAIL ${error.stack}`)
+  } finally {
+    await page?.close().catch(() => {})
+    server?.close()
+  }
+  if (failed) { console.log(`${failed} failed`); process.exit(1) }
+  console.log('all passed')
+}
+main()

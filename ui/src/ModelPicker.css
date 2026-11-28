@@ -1,0 +1,67 @@
+/* The model and effort popover above the composer pill (ModelPicker.tsx). A bottom sheet on a phone. */
+
+.sheet.model-pop { display: grid; grid-template-columns: minmax(0, 1fr); gap: 2px; overflow-x: hidden; }
+.sheet.popover.model-pop { width: 300px; padding: 6px; border-radius: 14px; background: var(--surface);
+  box-shadow: 0 1px 0 #ffffff0d inset, 0 2px 6px #00000014, 0 18px 48px #0000002e; }
+.sheet.model-pop:not(.popover) { padding-top: 14px; }
+
+.model-pop-head { display: flex; align-items: center; gap: 2px; min-height: 32px; padding: 0 2px 0 8px; }
+.model-pop-head h2 { margin: 0 auto 0 0; font-family: inherit; font-size: 12px; font-weight: 600; letter-spacing: .02em; color: var(--muted); }
+.sheet.model-pop:not(.popover) .model-pop-head h2 { font-size: 17px; letter-spacing: -.01em; color: var(--text); }
+.model-pop-head .icon-button { width: var(--control-xs, 28px); height: var(--control-xs, 28px); color: var(--muted); }
+.model-pop-head .icon-button:hover:not(:disabled) { color: var(--text); }
+.model-pop-refresh .spinning { animation: spin .9s linear infinite; }
+
+.model-pop-skeleton { padding: 4px 8px; }
+
+/* Rows: a name and a check. The check, not a fill, marks the current model, so hover stays readable. */
+.model-rows { display: grid; gap: 1px; }
+.model-rows button { display: flex; align-items: center; gap: 10px; width: 100%; min-height: var(--control); padding: 0 10px;
+  border-radius: 8px; font-size: 13.5px; text-align: left; color: var(--text); }
+.model-rows button:hover:not([aria-disabled]) { background: var(--hover); }
+.model-rows button[aria-checked="true"] { font-weight: 600; }
+.model-rows button[aria-disabled] { cursor: progress; }
+.model-rows button[aria-disabled]:not([aria-checked="true"]) .model-row-name { opacity: .6; }
+.model-row-name { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.model-row-check { flex: none; color: var(--accent-ink); }
+.model-rows .spinner { flex: none; color: var(--muted); }
+
+/* Effort: one segmented track. The chosen level sits on a raised chip. */
+.model-effort { display: grid; gap: 6px; margin: 6px 0 0; padding: 10px 4px 2px; border-top: 1px solid var(--line); }
+.model-effort-label { padding: 0 4px; font-size: 12px; font-weight: 600; letter-spacing: .02em; color: var(--muted); }
+.model-effort-track { display: grid; grid-auto-columns: minmax(0, 1fr); grid-auto-flow: column; gap: 2px; padding: 3px; border-radius: 10px; background: var(--hover); }
+.model-effort-track button { display: inline-flex; align-items: center; justify-content: center; gap: 4px; min-width: 0; min-height: calc(var(--control) - 6px);
+  padding: 0 4px; border-radius: 7px; font-size: 12.5px; color: var(--muted); white-space: nowrap; transition: background-color .15s, color .15s, box-shadow .15s; }
+.model-effort-track button:hover:not([aria-disabled]):not([aria-pressed="true"]) { color: var(--text); }
+.model-effort-track button[aria-pressed="true"] { background: var(--surface); color: var(--text); font-weight: 600; box-shadow: 0 1px 2px #0000001f, 0 0 0 1px color-mix(in srgb, var(--line) 70%, transparent); }
+.model-effort-track button[aria-disabled] { cursor: progress; }
+.model-effort-track button.pending { color: var(--text); }
+.model-effort-track button:focus-visible, .model-rows button:focus-visible { outline: 2px solid var(--focus); outline-offset: -2px; }
+
+.model-pop-note { min-height: 1.4em; margin: 4px 8px 2px; font-size: 12px; line-height: 1.4; color: var(--muted); }
+.model-pop-note.error { color: var(--danger, #b3261e); }
+.model-pop-advisor { padding: 0 8px; font-size: 12.5px; }
+.model-pop-advisor .provider-warning { margin: 4px 0; }
+
+.model-pop-foot { display: grid; gap: 1px; margin-top: 4px; padding-top: 4px; border-top: 1px solid var(--line); }
+.model-pop-foot button { display: flex; align-items: center; gap: 10px; width: 100%; min-height: var(--control); padding: 0 10px; border-radius: 8px; font-size: 13px; color: var(--text); text-align: left; }
+.model-pop-foot button:hover:not(:disabled) { background: var(--hover); }
+.model-pop-foot button svg { flex: none; color: var(--muted); }
+.model-pop-foot-text { flex: 1; }
+
+/* Phone sheet: larger touch rows. */
+.sheet.model-pop:not(.popover) .model-rows button, .sheet.model-pop:not(.popover) .model-pop-foot button { min-height: 48px; font-size: 16px; }
+.sheet.model-pop:not(.popover) .model-effort-track button { min-height: 40px; font-size: 14px; }
+.sheet.model-pop:not(.popover) .model-pop-note { font-size: 13.5px; }
+
+@media (prefers-reduced-motion: reduce) {
+  .model-pop-refresh .spinning { animation-duration: 2s; }
+  .model-effort-track button { transition: none; }
+}
+
+/* Codex helper sub-view: the same settings as in Settings, a little wider. */
+.sheet.popover.model-pop.model-pop-wide { width: 360px; }
+.model-pop-back { padding-left: 0; }
+.model-pop-back h2 { margin-left: 4px; }
+.model-pop-codex { padding: 0 8px 6px; }
+.model-pop-codex .settings-group h3 { display: none; }
