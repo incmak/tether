@@ -3776,10 +3776,12 @@ class Handler(BaseHTTPRequestHandler):
                     if self.path == '/mobile/api/model-options':
                         result = model_picker.options(config)
                     else:
-                        model, effort = body.get('model'), body.get('effort')
-                        if not isinstance(model, str) or not model or not (effort is None or isinstance(effort, str)):
+                        model, effort, label = body.get('model'), body.get('effort'), body.get('label')
+                        if (not isinstance(model, str) or not model
+                                or (effort is not None and not isinstance(effort, str))
+                                or ('label' in body and not isinstance(label, str))):
                             raise ValueError('Choose a model first.')
-                        result = model_picker.apply(config, model, effort or None)
+                        result = model_picker.apply(config, model, effort or None, label=label)
                 self.respond(200, result)
                 return
             if self.path == '/mobile/api/mode':

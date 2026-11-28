@@ -136,7 +136,7 @@ async function main() {
     nextApply = { json: { message: 'Set model to Opus 5.5 for this session only with xhigh effort' } }
     await effort('Xhigh').click()
     await picker.getByText('with xhigh effort').waitFor()
-    check('effort pick sends model and effort', JSON.stringify(applied.at(-1)) === JSON.stringify({ session: '%1', thread: 't1', model: 'opus', effort: 'xhigh' }), JSON.stringify(applied.at(-1)))
+    check('effort pick sends model and effort', JSON.stringify(applied.at(-1)) === JSON.stringify({ session: '%1', thread: 't1', model: 'opus', label: 'Opus 5.5', effort: 'xhigh' }), JSON.stringify(applied.at(-1)))
     check('effort pick: Xhigh pressed, popover stays open', await effort('Xhigh').getAttribute('aria-pressed') === 'true' && await picker.count() === 1)
     check('effort pick: no duplicate toast while open', await page.locator('.toast').filter({ hasText: 'with xhigh effort' }).count() === 0)
 
@@ -144,7 +144,7 @@ async function main() {
     nextApply = { json: { message: 'Set model to Sonnet 5.5 for this session only' } }
     await row('Sonnet 5.5').click()
     await picker.getByText('Set model to Sonnet 5.5').waitFor()
-    check('model pick sends no effort', applied.at(-1).model === 'sonnet' && applied.at(-1).effort === null, JSON.stringify(applied.at(-1)))
+    check('model pick sends no effort', applied.at(-1).model === 'sonnet' && applied.at(-1).label === 'Sonnet 5.5' && applied.at(-1).effort === null, JSON.stringify(applied.at(-1)))
     check('model pick moves the check', await row('Sonnet 5.5').getAttribute('aria-current') === 'true' && await row('Opus 5.5').getAttribute('aria-current') !== 'true')
 
     // An error shows in place and changes nothing.
@@ -182,7 +182,7 @@ async function main() {
     nextApply = { json: { message: 'Set model to Fable 5.2 for this session only with low effort' } }
     await effort('Low').click()
     await picker.getByText('with low effort').waitFor()
-    check('stale cache: effort pick sends the live model', applied.at(-1).model === 'fable', JSON.stringify(applied.at(-1)))
+    check('stale cache: effort pick sends the live model', applied.at(-1).model === 'fable' && applied.at(-1).label === 'Fable 5.2', JSON.stringify(applied.at(-1)))
 
     // A refresh that finishes after the footer moved on: the newer footer marks the model.
     let release

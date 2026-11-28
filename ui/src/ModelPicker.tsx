@@ -70,10 +70,13 @@ export function ModelPicker({ api, pane, thread, at, currentLabel, currentEffort
   async function apply(next: Busy) {
     if (!data || locked) return
     const model = next.kind === 'model' ? next.value : current?.id
-    if (!model) { setNote({ text: 'Could not tell which model is current. Refresh the list, then try again.', error: true }); return }
+    // Row ids are positions in the agent's list, which change between versions. The label lets the server refuse
+    // when the row at that id is now another model.
+    const label = data.models.find(item => item.id === model)?.label
+    if (!model || !label) { setNote({ text: 'Could not tell which model is current. Refresh the list, then try again.', error: true }); return }
     setBusy(next); setNote(null)
     try {
-      const result = await api<{ message?: string }>('model', { session: pane.id, thread, model, effort: next.kind === 'effort' ? next.value : null })
+      const result = await api<{ message?: string }>('model', { session: pane.id, thread, model, label, effort: next.kind === 'effort' ? next.value : null })
       const message = result.message || 'Model changed.'
       // Open: the note shows the result. Closed during the switch: the caller shows a toast.
       onApplied(message, live.current)

@@ -45,7 +45,9 @@ CLAUDE_SAVE_HINT = 's to use this session only · enter to save · '
 CLAUDE_EXPAND_HINT = 'enter to expand · '
 RULE_LINE = detection_rules.pattern('common', 'RULE_LINE')
 CLAUDE_DIALOG_RULE = detection_rules.pattern('claude', 'DIALOG_RULE')
-CODEX_HINTS = ('enter select · esc back', 'enter default · s session · esc back')
+CODEX_SELECT_HINT = 'enter select · esc back'
+CODEX_EFFORT_HINT = 'enter default · s session · esc back'
+CODEX_HINTS = (CODEX_SELECT_HINT, CODEX_EFFORT_HINT)
 
 
 def picker_tail(text):
@@ -347,17 +349,17 @@ def codex_kind(text):
     else:
         return None
 
-    has_rows = False
+    row_lines = []
     while lines:
         line = lines[-1]
         if NUMBERED.match(line):
-            has_rows = True
+            row_lines.append(line)
         elif line.strip() not in ('', '↑', '↓'):
             # Wrapped descriptions stay indented. A rule starts a different panel.
             if not line.startswith('     ') or RULE_LINE.match(line):
                 break
         lines.pop()
-    if not has_rows:
+    if not row_lines:
         return None
     heading = ''
     for line in reversed(lines[-4:]):  # The heading can wrap in a narrow pane.
@@ -365,9 +367,13 @@ def codex_kind(text):
             break
         heading = ' '.join((line.strip() + ' ' + heading).split())
         if heading == 'Select Model and Effort':
-            return 'models'
+            return 'models' if hint == CODEX_SELECT_HINT else None
         if heading.startswith('Select Reasoning Level for '):
-            return 'effort'
+            row = selected_row(codex_effort_rows(reversed(row_lines)))
+            if row is None:
+                return None
+            expected_hint = CODEX_SELECT_HINT if row['label'] == 'More reasoning…' else CODEX_EFFORT_HINT
+            return 'effort' if hint == expected_hint else None
     return None
 
 
@@ -642,11 +648,24 @@ def claude_options(entry, run, sleep):
     return {'agent': 'claude', 'models': models, 'efforts': efforts, 'current_effort': view['effort']}
 
 
-def claude_apply(entry, model, effort, run, sleep):
+def normalized_label(label):
+    return ' '.join(label.casefold().split())
+
+
+def check_label(actual, label):
+    if label is not None and normalized_label(actual) != normalized_label(label):
+        raise PickerError('The model list changed. Refresh the list, then try again.')
+
+
+def claude_apply(entry, model, effort, run, sleep, *, label=None):
     cursor, _ = claude_start(entry, run, sleep)
     cursor.go(model)
     row = cursor.rows[str(cursor.at)]
     view = cursor.look()
+    live_label = view['rows'][row['id']]['label']
+    check_label(live_label, label)
+    if live_label != row['label']:
+        raise PickerError('The Claude model list or selection changed unexpectedly. Check the terminal view.')
     level = view['effort']
     if effort:
         if not level:
@@ -689,31 +708,35 @@ def options(entry, run=subprocess.run, sleep=time.sleep):
         close(entry, run, sleep)
 
 
-def codex_effort_step(entry, model, run, sleep, screen):
+def codex_effort_step(entry, model, run, sleep, screen, *, label=None):
     landed = move_to(entry, model, run, sleep, screen)
-    label = selected_row(landed['rows'])['label']
+    model_label = selected_row(landed['rows'])['label']
 
     def read(text):
         kind = codex_kind(text)
         if kind is None:
             return None
         row = selected_row(live_rows('codex', text, kind))
-        return (kind, row['id'], row['label']) if row else None
+        if row is None:
+            return None
+        if kind == 'models' and row['id'] == model:
+            check_label(row['label'], label)
+        return kind, row['id'], row['label']
 
-    frame = redraw(entry, 'Enter', run, sleep, read, ('models', model, label))
+    frame = redraw(entry, 'Enter', run, sleep, read, ('models', model, model_label))
     second = snapshot(entry, run, frame)
     if not second or second['kind'] != 'effort':
         raise PickerError('The reasoning-level step did not appear.')
-    if codex_effort_model(frame) != label:
+    if codex_effort_model(frame) != model_label:
         raise PickerError('The selected model changed before the reasoning-level step. Choose again.')
-    return label, second
+    return model_label, second
 
 
-def codex_apply(entry, model, effort, run, sleep):
+def codex_apply(entry, model, effort, run, sleep, *, label=None):
     screen = snapshot(entry, run)
     if not screen or screen['kind'] != 'models':
         raise PickerError('Could not read the model list. Use the terminal view.')
-    label, second = codex_effort_step(entry, model, run, sleep, screen)
+    model_label, second = codex_effort_step(entry, model, run, sleep, screen, label=label)
     landed = second
     if effort:
         wanted = next((row for row in second['rows'] if row['label'].lower() == effort.lower()), None)
@@ -723,26 +746,35 @@ def codex_apply(entry, model, effort, run, sleep):
     row = selected_row(landed['rows'])
     if row is None:
         raise PickerError('Could not see which effort is selected.')
-    return {'moved': True, 'id': row['id'], 'selected': row['label'], 'model_label': label}
+    return {'moved': True, 'id': row['id'], 'selected': row['label'], 'model_label': model_label}
 
 
-def antigravity_apply(entry, model, effort, run, sleep):
+def antigravity_apply(entry, model, effort, run, sleep, *, label=None):
     landed = move_to(entry, model, run, sleep)
+    row = selected_row(landed['rows'])
+    check_label(row['label'], label)
     level = landed['effort']
     if effort:
         if not level:
             raise PickerError('This model has no effort setting.')
-        level = set_effort(entry, effort, level, run, sleep, model_row=selected_row(landed['rows']))
+        level = set_effort(entry, effort, level, run, sleep, model_row=row)
         landed = snapshot(entry, run)
         if not landed or not any(row['id'] == model and row['selected'] for row in landed['rows']):
             raise PickerError('The selected model changed while setting its effort.')
-    return {'moved': True, 'id': model, 'selected': model, 'effort': level}
+    return {'moved': True, 'id': row['id'], 'selected': row['label'], 'effort': level}
 
 
 CONFIRMATION = detection_rules.pattern('common', 'MODEL_CONFIRMATION')
-CONFIRMED_MODEL = re.compile(r'^(?:set model to|model (?:set|changed) to|changed model to|kept model as)(?:\s+|$)(.*)', re.I)
+CONFIRMED_MODEL = re.compile(r'(?:set model to|model (?:set|changed) to|changed model to|kept model as)\s+(\S.*)', re.I)
+FAILED_CONFIRMATION = re.compile(r'^(?:could not|failed|error)\b', re.I)
+CLAUDE_RECEIPT_SCOPE = re.compile(r' (?:for this session only|and saved as your default(?: for new sessions)?)$')
 CODEX_RECEIPT_SCOPE = re.compile(r' (?:for this session only|and saved as your default)$')
-CODEX_RECEIPT_EFFORT = re.compile(r' (' + '|'.join([*ORDER, 'ultra']) + r')$')
+RECEIPT_LEVELS = '|'.join(ORDER)
+RECEIPT_EFFORT = {
+    'claude': re.compile(r' with (extra high|[a-z]+) effort$'),
+    'codex': re.compile(r' (' + RECEIPT_LEVELS + r'|ultra)$'),
+    'antigravity': re.compile(r' \((' + RECEIPT_LEVELS + r')\)$'),
+}
 
 
 APPLY = {'claude': claude_apply, 'codex': codex_apply, 'antigravity': antigravity_apply}
@@ -752,16 +784,21 @@ def confirmation_lines(screen):
     lines = screen.splitlines()
     messages = []
     for index, line in enumerate(lines):
-        if not CONFIRMATION.search(line):
-            continue
         message = line.lstrip('⎿•● ').strip()
+        if not (CONFIRMATION.search(message) or FAILED_CONFIRMATION.match(message)):
+            continue
         if line.lstrip().startswith(('⎿', '•', '●')):
-            # A narrow pane aligns continuation lines under the text of the receipt. A line that starts further right
-            # is a right-aligned notice (for example "◉ xhigh · /effort"), not part of the receipt.
+            # Exact alignment separates wrapped text from right-aligned notices.
+            # Codex history can also wrap at column zero.
             indent = ' ' * line.index(message)
+            codex_history = line.startswith('• ')
             for continuation in lines[index + 1:index + 4]:
                 text = continuation.strip()
-                if not text or not continuation.startswith(indent) or continuation[len(indent)] == ' ' or text.startswith(('⎿', '•', '●', '❯', '›', '>', '─')):
+                if not text or text.startswith(('⎿', '•', '●', '❯', '›', '>', '─')):
+                    break
+                aligned = continuation.startswith(indent) and continuation[len(indent)] != ' '
+                codex_wrap = codex_history and not continuation[0].isspace()
+                if not (aligned or codex_wrap):
                     break
                 message += ' ' + text
         messages.append(message)
@@ -769,29 +806,30 @@ def confirmation_lines(screen):
 
 
 def confirmation_matches(agent, message, expected, *, effort=None):
-    match = CONFIRMED_MODEL.match(message)
+    match = CONFIRMED_MODEL.fullmatch(message)
     if not match:
-        return True  # Some confirmations report an effort change without naming a model.
-    label = ' '.join(match[1].lower().split()).removesuffix('.')
-    expected = ' '.join(expected.lower().split())
+        return False
+    label = normalized_label(match[1]).removesuffix('.')
+    expected = normalized_label(expected)
+    if agent == 'codex':
+        label = CODEX_RECEIPT_SCOPE.sub('', label)
     if label == expected:
         return True
+    suffix = RECEIPT_EFFORT[agent].search(label)
+    if suffix:
+        label = label[:suffix.start()]
     if agent == 'claude':
-        label = re.split(r' for this session only| and saved as your default| · ', label, maxsplit=1)[0]
-        if expected.startswith('default (recommend') and label.endswith(' (default)'):
-            return True
-    elif agent == 'codex':
-        label = CODEX_RECEIPT_SCOPE.sub('', label)
-        if label != expected and (suffix := CODEX_RECEIPT_EFFORT.search(label)):
-            label = label[:suffix.start()]
-            if effort:
-                # The menu calls xhigh "Extra high".
-                confirmed = suffix[1].replace('extra high', 'xhigh')
-                requested = effort.lower().replace('extra high', 'xhigh')
-                return label == expected and confirmed == requested
-    else:
-        label = LEVEL_IN_NAME.sub('', label).rstrip()
-    return label == expected
+        label = CLAUDE_RECEIPT_SCOPE.sub('', label)
+        if expected == 'default (recommended)' and label.endswith(' (default)'):
+            label = expected
+    if label != expected:
+        return False
+    if suffix and effort:
+        # Codex calls xhigh "Extra high" in the menu.
+        confirmed = suffix[1].replace('extra high', 'xhigh')
+        requested = normalized_label(effort).replace('extra high', 'xhigh')
+        return confirmed == requested
+    return True
 
 
 def codex_effort_model(text):
@@ -839,19 +877,23 @@ def confirm_choice(entry, expected, effort, run, sleep):
     press(entry, 'Enter' if agent == 'antigravity' else 's', run=run)
     for screen in screen_reads(entry, run, sleep, COMMAND_TIMEOUT):
         if message := confirmation(screen):
+            if not CONFIRMED_MODEL.fullmatch(message):
+                raise PickerError(f'The terminal said: {message}')
             if not confirmation_matches(agent, message, model_label, effort=effort):
-                if agent == 'codex' and confirmation_matches(agent, message, model_label):
+                if confirmation_matches(agent, message, model_label):
                     raise PickerError('The terminal confirmed a different effort. Check the terminal view.')
                 raise PickerError('The terminal confirmed a different model. Check the terminal view.')
             return message
     raise PickerError('Could not confirm the model change. Check the terminal view.')
 
 
-def apply(entry, model, effort=None, confirm=True, run=subprocess.run, sleep=time.sleep):
+def apply(entry, model, effort=None, confirm=True, run=subprocess.run, sleep=time.sleep, *, label=None):
     """Choose a model (and effort) in the picker. With confirm=False the selection is moved and read, then cancelled."""
+    if label is not None and not isinstance(label, str):
+        raise ValueError('Choose a model first.')
     open_picker(entry, run, sleep)
     try:
-        result = APPLY[entry['agent']](entry, model, effort, run, sleep)
+        result = APPLY[entry['agent']](entry, model, effort, run, sleep, label=label)
         if not confirm:
             return {key: value for key, value in result.items() if key not in ('id', 'model_label')}
         return {'applied': True, 'message': confirm_choice(entry, result, effort, run, sleep)}

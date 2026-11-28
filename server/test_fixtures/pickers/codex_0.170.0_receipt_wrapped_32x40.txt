@@ -1,0 +1,40 @@
+╭───────────────────────────────
+──────────────────╮
+│ ✨ Update available! 0.170.0
+│
+│ -> 0.172.0
+│
+│ Run npm install -g @openai/
+│
+│ codex to update.
+│
+│
+│
+│ See full release notes:
+│
+│ https://github.com/openai/
+codex/releases/latest │
+╰───────────────────────────────
+──────────────────╯
+
+
+  >_ OpenAI Codex (v0.170.0)
+     ~/project
+
+• Model changed to gpt-6.2-sol
+high for this session only
+
+• Model changed to gpt-6.2-sol
+medium for this session only
+
+
+
+
+
+
+› Ask Codex to do anything
+
+  GPT-6.2-Sol medium · ~/
+  project · No changes · Approve
+  for me · Context 0% used ·…
+  ← for agents         ⚠ 4 · f2
