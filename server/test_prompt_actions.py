@@ -391,6 +391,7 @@ class IntegrationTests(unittest.TestCase):
     @unittest.skipUnless(shutil.which('tmux'), 'tmux is unavailable')
     def test_private_socket_page_keys_are_terminal_sequences(self):
         # The pane process has a 10-second timeout.
+        # It renames a finished file to 'keys', so the poll below never reads a part-written file.
         private = private_tmux(self, 'p1-')
         folder = private.folder
         output = Path(folder) / 'keys'
@@ -398,7 +399,7 @@ class IntegrationTests(unittest.TestCase):
         painted = '\x1b[?1049h\x1b[?25l\x1b[2J\x1b[H' + frame().rstrip('\n').replace('\n', '\r\n')
         script.write_text('import os,tty\nfrom pathlib import Path\ntty.setraw(0)\n'
                           + 'os.write(1, ' + repr(painted.encode()) + ')\n'
-                          + 'Path("ready").touch()\ndata=b""\nwhile len(data)<8:\n data+=os.read(0,8-len(data))\nPath("keys").write_bytes(data)\n')
+                          + 'Path("ready").touch()\ndata=b""\nwhile len(data)<8:\n data+=os.read(0,8-len(data))\nPath("keys.part").write_bytes(data)\nos.replace("keys.part", "keys")\n')
 
         def tmux(*args):
             result = private.tmux(*args)
