@@ -1,0 +1,40 @@
+ ▝▝   ▝▝   /tmp
+
+
+❯ /model
+  ⎿  Kept model as Haiku 5.5
+
+❯ /model
+  ⎿  Kept model as Haiku 5.5
+▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔
+  Select model
+  Your pick is the default for
+  new sessions. For other
+  models, use --model.
+
+    1.  Default (…  Opus 5.5
+    2.  Opus 5.5    For
+                    complex
+                    work and
+                    everyday
+                    tasks
+    3.  Fable 5.2   For your
+                    toughest
+                    challenges
+    4.  Sonnet 5.5  Most
+                    efficient
+                    for
+                    simpler
+                    tasks
+    5.  Haiku 5… ✔  Fastest
+                    for quick
+                    answers
+  ❯ ▸   More mode…
+
+
+
+
+
+  Enter to expand · Esc to
+  cancel
+

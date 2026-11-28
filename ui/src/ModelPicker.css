@@ -19,10 +19,13 @@
 .model-rows button { display: flex; align-items: center; gap: 10px; width: 100%; min-height: var(--control); padding: 0 10px;
   border-radius: 8px; font-size: 13.5px; text-align: left; color: var(--text); }
 .model-rows button:hover:not([aria-disabled]) { background: var(--hover); }
-.model-rows button[aria-checked="true"] { font-weight: 600; }
+.model-rows button[aria-current="true"] .model-row-name { font-weight: 600; }
 .model-rows button[aria-disabled] { cursor: progress; }
-.model-rows button[aria-disabled]:not([aria-checked="true"]) .model-row-name { opacity: .6; }
-.model-row-name { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.model-rows button[aria-disabled]:not([aria-current="true"]) .model-row-text { opacity: .6; }
+/* The name and, below it, any qualifier the agent puts in brackets (billing, context size). Both wrap, never clip:
+   a pick applies at once, so the whole label must be readable before the click. */
+.model-row-text { flex: 1; min-width: 0; display: grid; gap: 1px; padding: 7px 0; overflow-wrap: anywhere; }
+.model-row-note { font-size: 12px; line-height: 1.3; color: var(--muted); }
 .model-row-check { flex: none; color: var(--accent-ink); }
 .model-rows .spinner { flex: none; color: var(--muted); }
 
@@ -53,6 +56,7 @@
 .sheet.model-pop:not(.popover) .model-rows button, .sheet.model-pop:not(.popover) .model-pop-foot button { min-height: 48px; font-size: 16px; }
 .sheet.model-pop:not(.popover) .model-effort-track button { min-height: 40px; font-size: 14px; }
 .sheet.model-pop:not(.popover) .model-pop-note { font-size: 13.5px; }
+.sheet.model-pop:not(.popover) .model-row-note { font-size: 13.5px; }
 
 @media (prefers-reduced-motion: reduce) {
   .model-pop-refresh .spinning { animation-duration: 2s; }

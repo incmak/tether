@@ -10,7 +10,7 @@ const DIST = path.resolve(process.env.DIST || path.join(__dirname, 'dist'))
 const SHOTS = shotsDir('model-picker')
 const owner = { id: '%1', tmux_session: '$1', label: 'project:0.1', pane_name: 'Model test', agent: 'claude', dir: '/srv/project', state: 'Idle', writable: true, thread: 't1', approval: null, ask: null }
 const OPTIONS = { agent: 'claude', efforts: ['low', 'medium', 'high', 'xhigh', 'max'], current_effort: 'medium',
-  models: [{ id: 'default', label: 'Default (recommended)', current: false }, { id: 'opus', label: 'Opus 5.5', current: true }, { id: 'sonnet', label: 'Sonnet 5.5', current: false }, { id: 'haiku', label: 'Haiku 5.5', current: false, effort: false }] }
+  models: [{ id: 'default', label: 'Default (recommended)', current: false }, { id: 'opus', label: 'Opus 5.5', current: true }, { id: 'opus1m', label: 'Opus 5.5 with 1M context (billed as extra usage)', current: false }, { id: 'sonnet', label: 'Sonnet 5.5', current: false }, { id: 'haiku', label: 'Haiku 5.5', current: false, effort: false }] }
 const fixture = {
   sessions: { sessions: [owner], default_thread: 't1' },
   chat: { messages: [], busy: false, thread: 't1', agent: 'claude', writable: true, session: '%1', earlier: 0, limit: 100, state: 'Idle', approval: null },
@@ -28,7 +28,7 @@ const fixture = {
 async function main() {
   let browser, page, server, failed = 0
   const pageErrors = [], applied = []
-  let optionReads = 0, nextApply = null
+  let optionReads = 0, nextApply = null, holdOptions = null
   const check = (name, ok, why = '') => { if (ok) console.log(`ok ${name}`); else { failed++; console.log(`FAIL ${name} ${why}`) } }
   try {
     await fs.mkdir(SHOTS, { recursive: true })
@@ -58,7 +58,7 @@ async function main() {
         const endpoint = url.pathname.slice('/mobile/api/'.length)
         if (endpoint === 'stream') return route.fulfill({ status: 204, body: '' })
         if (endpoint.startsWith('chat')) return route.fulfill({ json: fixture.chat })
-        if (endpoint === 'model-options') optionReads++
+        if (endpoint === 'model-options') { optionReads++; if (holdOptions) await holdOptions }
         if (endpoint === 'model') {
           applied.push(route.request().postDataJSON())
           const answer = nextApply ?? { json: { message: 'Model changed.' } }
@@ -79,7 +79,7 @@ async function main() {
     const picker = page.locator('dialog.model-pop[open]')
     const pill = page.locator('button.pill[aria-label^="Model and effort"]').first()
     const effort = name => picker.locator('.model-effort-track').getByRole('button', { name, exact: true })
-    const row = name => picker.locator('.model-rows').getByRole('menuitemradio', { name })
+    const row = name => picker.locator('.model-rows').getByRole('button', { name, exact: true })
     const openPicker = async () => {
       if (!(await pill.isVisible())) await page.locator('.composer textarea').first().click()
       // The composer grows when it takes focus; anchor only after its top stops moving (two equal frames).
@@ -88,6 +88,11 @@ async function main() {
       await picker.locator('.model-rows').waitFor()
     }
     const close = async () => { await page.keyboard.press('Escape'); await picker.waitFor({ state: 'detached' }) }
+    // A pick applies at once, so the whole label, billing note included, must show: nothing clipped, nothing outside.
+    const noteShows = width => picker.locator('.model-row-note', { hasText: 'billed' }).evaluate((node, width) => {
+      const box = node.getBoundingClientRect(), pop = node.closest('dialog').getBoundingClientRect()
+      return node.textContent === 'billed as extra usage' && node.scrollWidth <= node.clientWidth + 1 && box.width > 0 && box.right <= Math.min(pop.right, width) + 1
+    }, width)
 
     await page.setViewportSize({ width: 1280, height: 900 })
     await page.goto(`${origin}/chat/?session=%251`, { waitUntil: 'load' })
@@ -95,9 +100,10 @@ async function main() {
     const box = await picker.boundingBox(), composer = await page.locator('form.composer').boundingBox()
     check('1280: a popover, not a sheet', await picker.evaluate(node => node.classList.contains('popover')))
     check('1280: opens above the message box', box && composer && box.y + box.height <= composer.y + 1, JSON.stringify({ box, composer }))
-    check('1280: current model checked', await row('Opus 5.5').getAttribute('aria-checked') === 'true')
+    check('1280: current model checked', await row('Opus 5.5').getAttribute('aria-current') === 'true')
     check('1280: current effort pressed', await effort('Medium').getAttribute('aria-pressed') === 'true')
     check('no Apply button', await picker.getByRole('button', { name: /^Apply/ }).count() === 0)
+    check('1280: billing note shows in full', await noteShows(1280))
     await page.screenshot({ path: path.join(SHOTS, 'model-1280.png') })
 
     // An effort pick sends the level, even when it equals what the list said (the list can be stale).
@@ -113,13 +119,13 @@ async function main() {
     await row('Sonnet 5.5').click()
     await picker.getByText('Set model to Sonnet 5.5').waitFor()
     check('model pick sends no effort', applied.at(-1).model === 'sonnet' && applied.at(-1).effort === null, JSON.stringify(applied.at(-1)))
-    check('model pick moves the check', await row('Sonnet 5.5').getAttribute('aria-checked') === 'true' && await row('Opus 5.5').getAttribute('aria-checked') === 'false')
+    check('model pick moves the check', await row('Sonnet 5.5').getAttribute('aria-current') === 'true' && await row('Opus 5.5').getAttribute('aria-current') !== 'true')
 
     // An error shows in place and changes nothing.
     nextApply = { status: 409, json: { error: 'The terminal is busy. Try again when Claude is idle.' } }
     await row('Haiku 5.5').click()
     await picker.getByRole('alert').filter({ hasText: 'The terminal is busy' }).waitFor()
-    check('error keeps the current model', await row('Sonnet 5.5').getAttribute('aria-checked') === 'true' && await row('Haiku 5.5').getAttribute('aria-checked') === 'false')
+    check('error keeps the current model', await row('Sonnet 5.5').getAttribute('aria-current') === 'true' && await row('Haiku 5.5').getAttribute('aria-current') !== 'true')
     await close()
 
     // Reopen: the cached list opens at once, and the live footer (not the cache) marks the model and effort.
@@ -129,7 +135,7 @@ async function main() {
     await pill.filter({ hasText: 'max' }).waitFor({ state: 'attached' })
     await openPicker()
     check('cached list: no terminal read on reopen', optionReads === reads, `${optionReads} vs ${reads}`)
-    check('footer wins over the cache: Opus 5.5 checked', await row('Opus 5.5').getAttribute('aria-checked') === 'true')
+    check('footer wins over the cache: Opus 5.5 checked', await row('Opus 5.5').getAttribute('aria-current') === 'true')
     check('footer wins over the cache: Max pressed', await effort('Max').getAttribute('aria-pressed') === 'true')
     // A model with no effort hides the effort control.
     nextApply = { json: { message: 'Set model to Haiku 5.5 for this session only' } }
@@ -138,11 +144,44 @@ async function main() {
     check('no-effort model hides the effort control', await picker.locator('.model-effort').count() === 0)
     await close()
 
+    // A live model that the cached list does not hold: read the list again; never send the cache's old "current" id.
+    fixture['model-options'] = { ...OPTIONS, models: [...OPTIONS.models.map(item => ({ ...item, current: false })), { id: 'fable', label: 'Fable 5.2', current: true }] }
+    fixture.footer = { ...fixture.footer, model: 'Fable 5.2', effort: 'high' }
+    await page.goto(`${origin}/chat/?session=%251`, { waitUntil: 'load' })
+    await pill.filter({ hasText: 'Fable 5.2' }).waitFor({ state: 'attached' })
+    const before = optionReads
+    await pill.filter({ hasText: 'Fable 5.2' }).click()
+    await row('Fable 5.2').waitFor()
+    check('stale cache: the list is read again', optionReads === before + 1, `${optionReads} vs ${before}`)
+    nextApply = { json: { message: 'Set model to Fable 5.2 for this session only with low effort' } }
+    await effort('Low').click()
+    await picker.getByText('with low effort').waitFor()
+    check('stale cache: effort pick sends the live model', applied.at(-1).model === 'fable', JSON.stringify(applied.at(-1)))
+
+    // A refresh that finishes after the footer moved on: the newer footer marks the model.
+    let release
+    holdOptions = new Promise(done => { release = done })
+    await picker.getByRole('button', { name: 'Refresh model list' }).click()
+    fixture.footer = { ...fixture.footer, model: 'Sonnet 5.5', effort: 'medium' }
+    await page.locator('button.pill', { hasText: 'Sonnet 5.5' }).first().waitFor({ state: 'attached', timeout: 15000 })
+    holdOptions = null; release()
+    await picker.locator('.model-rows button[aria-current="true"]').filter({ hasText: 'Sonnet 5.5' }).waitFor()
+    check('late refresh: newer footer wins', await row('Fable 5.2').getAttribute('aria-current') !== 'true')
+
+    // Back from the Codex helper puts focus on the control that opened it, not on the page.
+    await picker.getByRole('button', { name: 'Codex helper' }).click()
+    await picker.getByRole('button', { name: 'Back to model' }).click()
+    await row('Sonnet 5.5').waitFor()
+    check('back from Codex helper: focus on its button', await page.evaluate(() => document.activeElement?.textContent === 'Codex helper'))
+    await close()
+    fixture['model-options'] = OPTIONS
+
     await page.setViewportSize({ width: 320, height: 700 })
     fixture.footer = { ...fixture.footer, model: 'Opus 5.5', effort: 'medium' }
     await page.goto(`${origin}/chat/?session=%251`, { waitUntil: 'load' })
     await openPicker()
     check('320: a bottom sheet', !(await picker.evaluate(node => node.classList.contains('popover'))))
+    check('320: billing note shows in full', await noteShows(320))
     check('320: no sideways scroll', await picker.evaluate(node => node.scrollWidth <= node.clientWidth + 1) && await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth))
     for (const name of ['Low', 'Medium', 'High', 'Xhigh', 'Max']) {
       const size = await effort(name).boundingBox()

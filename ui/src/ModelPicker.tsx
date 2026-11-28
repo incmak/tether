@@ -7,7 +7,7 @@ import type { Anchor } from './hooks'
 import { TabAdvisor } from './ClaudeAdvisor'
 import { GlobalCodexLevel } from './CodexLevel'
 import { SkeletonRows, Spinner } from './Skeleton'
-import { cached, effortIn, markCurrent, store } from './modelOptions'
+import { cachedFor, effortIn, markCurrent, splitLabel, store } from './modelOptions'
 import './ModelPicker.css'
 
 const title = (level: string) => level[0].toUpperCase() + level.slice(1)
@@ -22,7 +22,7 @@ export function ModelPicker({ api, pane, thread, at, currentLabel, currentEffort
   api: Api; pane: Pane; thread: string | null; at?: Anchor; currentLabel?: string; currentEffort?: string; advisor?: Footer['advisor']
   onClose: () => void; onApplied: (message: string, shown: boolean) => void; onContinue?: () => void
 }) {
-  const [data, setData] = useState<ModelOptions | null>(() => { const list = cached(pane.agent); return list && markCurrent(list, currentLabel, currentEffort) })
+  const [data, setData] = useState<ModelOptions | null>(() => cachedFor(pane.agent, currentLabel, currentEffort))
   const [loading, setLoading] = useState(!data)
   const [busy, setBusy] = useState<Busy | null>(null)
   const [note, setNote] = useState<{ text: string; error?: boolean } | null>(null)
@@ -31,6 +31,12 @@ export function ModelPicker({ api, pane, thread, at, currentLabel, currentEffort
   const popover = usePopover(modal.ref, at, onClose)
   const live = useRef(true)
   useEffect(() => () => { live.current = false }, [])
+  // A list read can finish after the footer moved on: mark it with the newest footer values, not the ones at the start.
+  const footer = useRef({ currentLabel, currentEffort })
+  useEffect(() => { footer.current = { currentLabel, currentEffort } }, [currentLabel, currentEffort])
+  const helper = useRef<HTMLButtonElement>(null)
+  const back = useRef(false)
+  useEffect(() => { if (view === 'model' && back.current) { back.current = false; helper.current?.focus() } }, [view])
   // The footer polls the status line: follow a change made in the terminal while the popover is open.
   // React: adjust state when a prop changes. Not while a switch runs; the footer catches up after it.
   const [seen, setSeen] = useState({ currentLabel, currentEffort })
@@ -43,9 +49,9 @@ export function ModelPicker({ api, pane, thread, at, currentLabel, currentEffort
     api<ModelOptions>('model-options', { session: pane.id, thread }).then(result => {
       if (!live.current) return
       store(pane.agent, result)
-      setData(markCurrent(result, currentLabel, currentEffort)); setLoading(false)
+      setData(markCurrent(result, footer.current.currentLabel, footer.current.currentEffort)); setLoading(false)
     }, failure => { if (live.current) { setNote({ text: errorText(failure), error: true }); setLoading(false) } })
-  }, [api, pane.id, pane.agent, thread, currentLabel, currentEffort])
+  }, [api, pane.id, pane.agent, thread])
   const refresh = () => { setLoading(true); setNote(null); load() }
   useEffect(() => { if (!data) load() }, [])  // eslint-disable-line react-hooks/exhaustive-deps -- first open only
 
@@ -75,21 +81,21 @@ export function ModelPicker({ api, pane, thread, at, currentLabel, currentEffort
     }
   }
 
-  // Left and Right move between effort levels; Enter or Space chooses one.
-  function effortKeys(event: React.KeyboardEvent<HTMLDivElement>) {
-    if (event.key !== 'ArrowLeft' && event.key !== 'ArrowRight') return
-    const items = [...event.currentTarget.querySelectorAll<HTMLButtonElement>('button')]
+  // Arrow keys move focus in a group (Left/Right for effort, Up/Down for models); Enter or Space chooses.
+  const arrows = (back: string, next: string) => (event: React.KeyboardEvent<HTMLDivElement>) => {
+    if (event.key !== back && event.key !== next) return
+    const items = [...event.currentTarget.querySelectorAll<HTMLButtonElement>(':scope > button')]
     const index = items.indexOf(document.activeElement as HTMLButtonElement)
     if (index < 0) return
     event.preventDefault()
-    items[(index + (event.key === 'ArrowRight' ? 1 : items.length - 1)) % items.length].focus()
+    items[(index + (event.key === next ? 1 : items.length - 1)) % items.length].focus()
   }
 
   const blocked = busy ? 'Wait for the switch to finish.' : undefined
   const className = ['sheet', at && 'popover', 'model-pop', view === 'codex' && 'model-pop-wide'].filter(Boolean).join(' ')
   if (view === 'codex') return <dialog {...modal} {...popover} className={className} aria-labelledby="model-pop-title">
     <div className="model-pop-head model-pop-back">
-      <button type="button" className="icon-button" aria-label="Back to model" autoFocus onClick={() => setView('model')}><ArrowLeft size={16} /></button>
+      <button type="button" className="icon-button" aria-label="Back to model" autoFocus onClick={() => { back.current = true; setView('model') }}><ArrowLeft size={16} /></button>
       <h2 id="model-pop-title">Codex helper</h2>
       {!at && <button type="button" className="icon-button" aria-label="Close" onClick={onClose}><X /></button>}
     </div>
@@ -106,12 +112,12 @@ export function ModelPicker({ api, pane, thread, at, currentLabel, currentEffort
 
     {!data && loading && <SkeletonRows count={4} icon={false} meta={false} label="Reading the model list from the terminal…" className="model-pop-skeleton" />}
 
-    {data && <div className="action-list model-rows" role="group" aria-label="Model">
+    {data && <div className="action-list model-rows" role="group" aria-label="Model" onKeyDown={arrows('ArrowUp', 'ArrowDown')}>
       {data.models.map(item => {
-        const pending = busy?.kind === 'model' && busy.value === item.id
-        return <button key={item.id} type="button" role="menuitemradio" aria-checked={item.current} aria-disabled={locked || undefined} title={blocked}
+        const pending = busy?.kind === 'model' && busy.value === item.id, { name, note: extra } = splitLabel(item.label)
+        return <button key={item.id} type="button" aria-current={item.current || undefined} aria-disabled={locked || undefined} title={blocked}
           onClick={() => { if (!item.current) void apply({ kind: 'model', value: item.id }) }}>
-          <span className="model-row-name" title={item.label}>{item.label}</span>
+          <span className="model-row-text"><span className="model-row-name">{name}</span>{extra && <span className="model-row-note">{extra}</span>}</span>
           {pending ? <Spinner size={15} /> : item.current ? <Check size={16} className="model-row-check" aria-hidden="true" /> : null}
         </button>
       })}
@@ -119,7 +125,7 @@ export function ModelPicker({ api, pane, thread, at, currentLabel, currentEffort
 
     {showEffort && <div className="model-effort">
       <div className="model-effort-label" id="model-effort-label">Effort</div>
-      <div className="model-effort-track" role="group" aria-labelledby="model-effort-label" onKeyDown={effortKeys}>
+      <div className="model-effort-track" role="group" aria-labelledby="model-effort-label" onKeyDown={arrows('ArrowLeft', 'ArrowRight')}>
         {data.efforts.map(level => {
           const on = level === data.current_effort, pending = busy?.kind === 'effort' && busy.value === level
           return <button key={level} type="button" aria-pressed={on} aria-disabled={locked || undefined} title={blocked} className={pending ? 'pending' : undefined}
@@ -138,7 +144,7 @@ export function ModelPicker({ api, pane, thread, at, currentLabel, currentEffort
 
     {(onContinue || pane.agent === 'claude') && <div className="action-list model-pop-foot">
       {onContinue && <button type="button" disabled={!!busy} onClick={onContinue}><ArrowRightLeft size={15} /><span className="model-pop-foot-text">Continue in another model…</span></button>}
-      {pane.agent === 'claude' && <button type="button" disabled={!!busy} onClick={() => setView('codex')}><span className="model-pop-foot-text">Codex helper</span><ChevronRight size={15} /></button>}
+      {pane.agent === 'claude' && <button type="button" ref={helper} disabled={!!busy} onClick={() => setView('codex')}><span className="model-pop-foot-text">Codex helper</span><ChevronRight size={15} /></button>}
     </div>}
   </dialog>
 }

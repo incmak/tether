@@ -85,13 +85,16 @@ def update(state, data, now):
     event, agent = data['hook_event_name'], data.get('agent_id')
     update_tasks(state, data, now)
     # Subagent tool context must not replace the main session's mode or effort.
-    if not agent and now >= state.get('settings_at', 0):
-        if data.get('permission_mode') in MODES:
-            state['mode'] = MODES[data['permission_mode']]
+    if not agent:
+        if now >= state.get('settings_at', 0):
+            if data.get('permission_mode') in MODES:
+                state['mode'] = MODES[data['permission_mode']]
+            state['settings_at'] = now
         effort = data.get('effort')
-        if isinstance(effort, dict) and effort.get('level') in ('low', 'medium', 'high', 'xhigh', 'max'):
+        if (now >= state.get('effort_at', 0) and isinstance(effort, dict)
+                and effort.get('level') in ('low', 'medium', 'high', 'xhigh', 'max')):
             state['effort'] = effort['level']
-        state['settings_at'] = now
+            state['effort_at'] = now
     if event == 'Notification' and data.get('notification_type') not in ('permission_prompt', 'idle_prompt'):
         return
     # Settings changes cannot revive an old turn.
@@ -370,8 +373,8 @@ def with_effort(result, metrics, state=None):
     state = state or {}
     level = effort_level(metrics)
     reported = metrics.get('reported_at')
-    if level is not None and (not state or (
-            type(reported) in (int, float) and reported > state.get('settings_at', state.get('reported_at', 0)))):
+    effort_at = state.get('effort_at')  # An older state file has no timestamp for its stored effort.
+    if level is not None and (effort_at is None or (type(reported) in (int, float) and reported > effort_at)):
         return dict(result, effort=level)
     if 'effort' in state:
         return dict(result, effort=state['effort'])

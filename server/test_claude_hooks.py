@@ -325,6 +325,26 @@ class HookTests(unittest.TestCase):
         self.feed('UserPromptSubmit', 100)
         self.assertIsNone(self.read()['spinner'])
 
+    def test_effort_observations_are_ordered_independently_of_other_hooks(self):
+        self.feed('Stop', 100, effort={'level': 'medium'})
+        metrics = {'effort': {'level': 'xhigh'}, 'reported_at': 105}
+        self.feed('PermissionRequest', 110)
+        self.assertEqual(claude_hooks.overlay(self.config, self.screen, 110, metrics=metrics)['effort'], 'xhigh')
+        self.feed('PreToolUse', 111, effort={'level': 'unknown'})
+        self.assertEqual(claude_hooks.overlay(self.config, self.screen, 112, metrics=metrics)['effort'], 'xhigh')
+
+        self.feed('PostModelSwitch', 109, effort={'level': 'max'})
+        self.feed('PostModelSwitch', 108, effort={'level': 'low'})
+        self.assertEqual(claude_hooks.overlay(self.config, self.screen, 112, metrics=metrics)['effort'], 'max')
+        state = json.loads((self.cache / 'hooks/abc123.json').read_text())
+        self.assertEqual(state['effort_at'], 109)
+
+    def test_status_line_wins_over_legacy_effort_without_its_own_date(self):
+        state = {'effort': 'medium', 'settings_at': 110, 'reported_at': 110}
+        metrics = {'effort': {'level': 'xhigh'}, 'reported_at': 105}
+        self.assertEqual(claude_hooks.with_effort(self.screen, metrics, state)['effort'], 'xhigh')
+        self.assertEqual(claude_hooks.with_effort(self.screen, {}, state)['effort'], 'medium')
+
     def test_idle_settings_have_no_age_limit_but_require_live_identity(self):
         self.feed('Stop', permission_mode='acceptEdits', effort={'level': 'high'})
         result = self.read(86500)
