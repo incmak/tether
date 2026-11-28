@@ -10,14 +10,20 @@ function cached(agent: string): ModelOptions | null {
 export function store(agent: string, options: ModelOptions) {
   try { localStorage.setItem(cacheKey(agent), JSON.stringify(options)) } catch { /* private mode */ }
 }
-function find(options: ModelOptions, label?: string) {
-  const name = label?.toLowerCase()
-  return name ? options.models.find(item => item.label.toLowerCase() === name) ?? options.models.find(item => item.label.toLowerCase().includes(name)) : undefined
+// The footer names the live model. Match a row by its whole label, else by its name without the note
+// ("GPT-6-Sol (current)" → "GPT-6-Sol"). Never by a part of the name: "Opus 5.5" is not "Opus 5.5 with 1M context".
+export function find(options: ModelOptions, label?: string) {
+  const name = label?.trim().toLowerCase()
+  if (!name) return undefined
+  return options.models.find(item => item.label.toLowerCase() === name)
+    ?? options.models.find(item => splitLabel(item.label).name.toLowerCase() === name)
 }
-// The status line knows the live model and effort; a cached "current" flag can be old.
+// The status line knows the live model and effort; a cached "current" flag can be old. When the live model is not
+// in the list, no row is current: an effort pick then refuses instead of sending another model's id.
 export function markCurrent(options: ModelOptions, label?: string, effort?: string): ModelOptions {
   const match = find(options, label)
-  return { ...options, models: match ? options.models.map(item => ({ ...item, current: item.id === match.id })) : options.models, current_effort: effort || options.current_effort }
+  const models = label?.trim() ? options.models.map(item => ({ ...item, current: item.id === match?.id })) : options.models
+  return { ...options, models, current_effort: effort || options.current_effort }
 }
 // Use a cached list only when it holds the live model. Else its old "current" flag would send another model's id.
 export function cachedFor(agent: string, label?: string, effort?: string): ModelOptions | null {

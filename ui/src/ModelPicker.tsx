@@ -1,18 +1,20 @@
-import { useCallback, useEffect, useRef, useState } from 'react'
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react'
+import type { ReactNode } from 'react'
 import { ArrowLeft, ArrowRightLeft, Check, ChevronRight, RotateCw, X } from 'lucide-react'
 import { errorText } from './api'
 import type { Api, Footer, ModelOptions, Pane } from './api'
-import { useModal, usePopover } from './hooks'
+import { useModal } from './hooks'
 import type { Anchor } from './hooks'
 import { TabAdvisor } from './ClaudeAdvisor'
 import { GlobalCodexLevel } from './CodexLevel'
 import { SkeletonRows, Spinner } from './Skeleton'
-import { cachedFor, effortIn, markCurrent, splitLabel, store } from './modelOptions'
+import { cachedFor, effortIn, find, markCurrent, splitLabel, store } from './modelOptions'
 import './ModelPicker.css'
 
 const title = (level: string) => level[0].toUpperCase() + level.slice(1)
 
 type Busy = { kind: 'model' | 'effort'; value: string }
+type Frame = { className: string; label: string; busy?: boolean; onClose: () => void; onKeyDown: (event: React.KeyboardEvent<HTMLElement>) => void; children: ReactNode }
 
 /**
  * Model and effort for one tab. A popover above the composer pill on a wide screen, a bottom sheet on a phone.
@@ -27,8 +29,6 @@ export function ModelPicker({ api, pane, thread, at, currentLabel, currentEffort
   const [busy, setBusy] = useState<Busy | null>(null)
   const [note, setNote] = useState<{ text: string; error?: boolean } | null>(null)
   const [view, setView] = useState<'model' | 'codex'>('model')
-  const modal = useModal(true, () => onClose())
-  const popover = usePopover(modal.ref, at, onClose)
   const live = useRef(true)
   useEffect(() => () => { live.current = false }, [])
   // A list read can finish after the footer moved on: mark it with the newest footer values, not the ones at the start.
@@ -45,15 +45,23 @@ export function ModelPicker({ api, pane, thread, at, currentLabel, currentEffort
     setData(list => list && markCurrent(list, currentLabel, currentEffort))
   }
 
+  const reread = useRef<string | undefined>(undefined)
   const load = useCallback(() => {
     api<ModelOptions>('model-options', { session: pane.id, thread }).then(result => {
       if (!live.current) return
       store(pane.agent, result)
+      reread.current = footer.current.currentLabel  // this read already looked for the live model
       setData(markCurrent(result, footer.current.currentLabel, footer.current.currentEffort)); setLoading(false)
     }, failure => { if (live.current) { setNote({ text: errorText(failure), error: true }); setLoading(false) } })
   }, [api, pane.id, pane.agent, thread])
   const refresh = () => { setLoading(true); setNote(null); load() }
   useEffect(() => { if (!data) load() }, [])  // eslint-disable-line react-hooks/exhaustive-deps -- first open only
+  // The live model left the list (changed in the terminal): read the list once more for that model.
+  useEffect(() => {
+    if (!data || loading || busy || !currentLabel || find(data, currentLabel) || reread.current === currentLabel) return
+    reread.current = currentLabel
+    setLoading(true); setNote(null); load()
+  }, [data, loading, busy, currentLabel, load])
 
   const current = data?.models.find(item => item.current)
   const showEffort = !!data && data.efforts.length > 0 && current?.effort !== false
@@ -81,27 +89,32 @@ export function ModelPicker({ api, pane, thread, at, currentLabel, currentEffort
     }
   }
 
-  // Arrow keys move focus in a group (Left/Right for effort, Up/Down for models); Enter or Space chooses.
-  const arrows = (back: string, next: string) => (event: React.KeyboardEvent<HTMLDivElement>) => {
-    if (event.key !== back && event.key !== next) return
-    const items = [...event.currentTarget.querySelectorAll<HTMLButtonElement>(':scope > button')]
-    const index = items.indexOf(document.activeElement as HTMLButtonElement)
-    if (index < 0) return
+  // One key handler for the whole picker: Up/Down move through the rows and the footer actions, Left/Right through
+  // the effort levels. Enter or Space chooses.
+  const onKeyDown = (event: React.KeyboardEvent<HTMLElement>) => {
+    const effort = (event.target as HTMLElement).closest('.model-effort-track')
+    const keys = effort ? ['ArrowLeft', 'ArrowRight'] : ['ArrowUp', 'ArrowDown']
+    if (!keys.includes(event.key)) return
+    const items = [...(effort ?? event.currentTarget).querySelectorAll<HTMLButtonElement>(effort ? ':scope > button' : '.action-list > button:not(:disabled)')]
+    if (!items.length) return
     event.preventDefault()
-    items[(index + (event.key === next ? 1 : items.length - 1)) % items.length].focus()
+    const index = items.indexOf(document.activeElement as HTMLButtonElement)
+    const step = event.key === keys[1] ? 1 : items.length - 1
+    items[index < 0 ? (step === 1 ? 0 : items.length - 1) : (index + step) % items.length].focus()
   }
 
   const blocked = busy ? 'Wait for the switch to finish.' : undefined
-  const className = ['sheet', at && 'popover', 'model-pop', view === 'codex' && 'model-pop-wide'].filter(Boolean).join(' ')
-  if (view === 'codex') return <dialog {...modal} {...popover} className={className} aria-labelledby="model-pop-title">
+  const Shell = at ? PopoverFrame : SheetFrame
+  const frame = { className: ['model-pop', view === 'codex' && 'model-pop-wide'].filter(Boolean).join(' '), label: view === 'codex' ? 'Codex helper' : 'Model', onClose, onKeyDown }
+  if (view === 'codex') return <Shell {...frame} at={at}>
     <div className="model-pop-head model-pop-back">
       <button type="button" className="icon-button" aria-label="Back to model" autoFocus onClick={() => { back.current = true; setView('model') }}><ArrowLeft size={16} /></button>
       <h2 id="model-pop-title">Codex helper</h2>
       {!at && <button type="button" className="icon-button" aria-label="Close" onClick={onClose}><X /></button>}
     </div>
     <div className="model-pop-codex"><GlobalCodexLevel api={api} /></div>
-  </dialog>
-  return <dialog {...modal} {...popover} className={className} aria-labelledby="model-pop-title" aria-busy={locked || undefined}>
+  </Shell>
+  return <Shell {...frame} at={at} busy={locked}>
     <div className="model-pop-head">
       <h2 id="model-pop-title">Model</h2>
       <button type="button" className="icon-button model-pop-refresh" aria-label="Refresh model list" title="Read the list again from the terminal" disabled={locked} onClick={refresh}>
@@ -112,7 +125,7 @@ export function ModelPicker({ api, pane, thread, at, currentLabel, currentEffort
 
     {!data && loading && <SkeletonRows count={4} icon={false} meta={false} label="Reading the model list from the terminal…" className="model-pop-skeleton" />}
 
-    {data && <div className="action-list model-rows" role="group" aria-label="Model" onKeyDown={arrows('ArrowUp', 'ArrowDown')}>
+    {data && <div className="action-list model-rows" role="group" aria-label="Model">
       {data.models.map(item => {
         const pending = busy?.kind === 'model' && busy.value === item.id, { name, note: extra } = splitLabel(item.label)
         return <button key={item.id} type="button" aria-current={item.current || undefined} aria-disabled={locked || undefined} title={blocked}
@@ -125,7 +138,7 @@ export function ModelPicker({ api, pane, thread, at, currentLabel, currentEffort
 
     {showEffort && <div className="model-effort">
       <div className="model-effort-label" id="model-effort-label">Effort</div>
-      <div className="model-effort-track" role="group" aria-labelledby="model-effort-label" onKeyDown={arrows('ArrowLeft', 'ArrowRight')}>
+      <div className="model-effort-track" role="group" aria-labelledby="model-effort-label">
         {data.efforts.map(level => {
           const on = level === data.current_effort, pending = busy?.kind === 'effort' && busy.value === level
           return <button key={level} type="button" aria-pressed={on} aria-disabled={locked || undefined} title={blocked} className={pending ? 'pending' : undefined}
@@ -146,5 +159,51 @@ export function ModelPicker({ api, pane, thread, at, currentLabel, currentEffort
       {onContinue && <button type="button" disabled={!!busy} onClick={onContinue}><ArrowRightLeft size={15} /><span className="model-pop-foot-text">Continue in another model…</span></button>}
       {pane.agent === 'claude' && <button type="button" ref={helper} disabled={!!busy} onClick={() => setView('codex')}><span className="model-pop-foot-text">Codex helper</span><ChevronRight size={15} /></button>}
     </div>}
-  </dialog>
+  </Shell>
+}
+
+/** Phone: the app's modal bottom sheet. */
+function SheetFrame({ className, busy, onClose, onKeyDown, children }: Frame & { at?: Anchor }) {
+  const modal = useModal(true, () => onClose())
+  return <dialog {...modal} className={`sheet ${className}`} aria-labelledby="model-pop-title" aria-busy={busy || undefined} onKeyDown={onKeyDown}>{children}</dialog>
+}
+
+/**
+ * Wide screen: a non-modal popover in the browser's top layer (like the attach menu), so the chat stays usable and no
+ * chat overlay draws over it. It sits above the message box and scrolls when the space above is short.
+ * Escape, a click outside, or a window resize closes it; focus goes back to the control that opened it.
+ */
+function PopoverFrame({ at, className, label, busy, onClose, onKeyDown, children }: Frame & { at?: Anchor }) {
+  const ref = useRef<HTMLDivElement>(null)
+  const close = useRef(onClose)
+  useLayoutEffect(() => { close.current = onClose })
+  useLayoutEffect(() => {
+    const box = ref.current
+    if (!box || !at) return
+    const opener = document.activeElement instanceof HTMLElement && document.activeElement !== document.body ? document.activeElement : null
+    box.showPopover?.()
+    box.style.setProperty('--pop-left', `${Math.round(at.x)}px`)
+    box.style.setProperty('--pop-bottom', `${Math.round(innerHeight - at.y)}px`)
+    box.style.setProperty('--pop-room', `${Math.round(at.y - 8)}px`)
+    box.focus({ preventScroll: true })
+    const key = (event: KeyboardEvent) => { if (event.key === 'Escape' && !event.defaultPrevented) { event.preventDefault(); close.current() } }
+    // The pill that opened the popover toggles it itself.
+    const outside = (event: PointerEvent) => {
+      const target = event.target as Element | null
+      if (target && !box.contains(target) && !target.closest?.('[aria-haspopup="dialog"][aria-expanded="true"]')) close.current()
+    }
+    const resized = () => close.current()
+    document.addEventListener('keydown', key)
+    document.addEventListener('pointerdown', outside, true)
+    window.addEventListener('resize', resized)
+    return () => {
+      document.removeEventListener('keydown', key)
+      document.removeEventListener('pointerdown', outside, true)
+      window.removeEventListener('resize', resized)
+      const active = document.activeElement
+      if (opener?.isConnected && (!active || active === document.body || box.contains(active) || !active.isConnected)) opener.focus({ preventScroll: true })
+    }
+  }, [at])
+  return <div ref={ref} popover="manual" role="dialog" aria-label={label} aria-busy={busy || undefined} tabIndex={-1}
+    className={`sheet popover ${className}`} onKeyDown={onKeyDown}>{children}</div>
 }

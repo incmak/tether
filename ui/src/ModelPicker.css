@@ -4,6 +4,13 @@
 .sheet.popover.model-pop { width: 300px; padding: 6px; border-radius: 14px; background: var(--surface);
   box-shadow: 0 1px 0 #ffffff0d inset, 0 2px 6px #00000014, 0 18px 48px #0000002e; }
 .sheet.model-pop:not(.popover) { padding-top: 14px; }
+/* Wide screen: a non-modal [popover] in the top layer, above the message box. Its bottom edge sits 8 px above the box;
+   when the room above is short, it scrolls instead of covering what you type. */
+.sheet.popover.model-pop[popover] { position: fixed; inset: auto auto var(--pop-bottom, 72px) clamp(8px, var(--pop-left, 16px), calc(100vw - 308px));
+  max-height: max(120px, var(--pop-room, 400px)); color: var(--text); }
+.sheet.popover.model-pop.model-pop-wide[popover] { left: clamp(8px, var(--pop-left, 16px), calc(100vw - 368px)); }
+@starting-style { .sheet.popover.model-pop:popover-open { opacity: 0; scale: .96; } }
+.sheet.popover.model-pop[popover] { transform-origin: bottom left; }
 
 .model-pop-head { display: flex; align-items: center; gap: 2px; min-height: 32px; padding: 0 2px 0 8px; }
 .model-pop-head h2 { margin: 0 auto 0 0; font-family: inherit; font-size: 12px; font-weight: 600; letter-spacing: .02em; color: var(--muted); }
@@ -43,6 +50,9 @@
 
 .model-pop-note { min-height: 1.4em; margin: 4px 8px 2px; font-size: 12px; line-height: 1.4; color: var(--muted); }
 .model-pop-note.error { color: var(--danger, #b3261e); }
+/* The popover grows upward from the message box: keep two lines for the note so a wrapped result or error does not
+   move the rows under the pointer. */
+.sheet.popover.model-pop .model-pop-note { min-height: 2.8em; }
 .model-pop-advisor { padding: 0 8px; font-size: 12.5px; }
 .model-pop-advisor .provider-warning { margin: 4px 0; }
 

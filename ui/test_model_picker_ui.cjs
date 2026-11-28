@@ -76,7 +76,7 @@ async function main() {
       localStorage.setItem('tmux-chat.prefs.synced', '1')
       localStorage.setItem('tmux-chat.prefs.v1', JSON.stringify({ theme: 'system', voiceOff: true, voiceSound: false }))
     })
-    const picker = page.locator('dialog.model-pop[open]')
+    const picker = page.locator('dialog.model-pop[open], .model-pop[popover]:popover-open')
     const pill = page.locator('button.pill[aria-label^="Model and effort"]').first()
     const effort = name => picker.locator('.model-effort-track').getByRole('button', { name, exact: true })
     const row = name => picker.locator('.model-rows').getByRole('button', { name, exact: true })
@@ -90,7 +90,7 @@ async function main() {
     const close = async () => { await page.keyboard.press('Escape'); await picker.waitFor({ state: 'detached' }) }
     // A pick applies at once, so the whole label, billing note included, must show: nothing clipped, nothing outside.
     const noteShows = width => picker.locator('.model-row-note', { hasText: 'billed' }).evaluate((node, width) => {
-      const box = node.getBoundingClientRect(), pop = node.closest('dialog').getBoundingClientRect()
+      const box = node.getBoundingClientRect(), pop = node.closest('.model-pop').getBoundingClientRect()
       return node.textContent === 'billed as extra usage' && node.scrollWidth <= node.clientWidth + 1 && box.width > 0 && box.right <= Math.min(pop.right, width) + 1
     }, width)
 
@@ -105,6 +105,32 @@ async function main() {
     check('no Apply button', await picker.getByRole('button', { name: /^Apply/ }).count() === 0)
     check('1280: billing note shows in full', await noteShows(1280))
     await page.screenshot({ path: path.join(SHOTS, 'model-1280.png') })
+    // A popover, not a modal: the chat behind it stays usable and nothing else is inert.
+    check('1280: not modal', await picker.evaluate(node => !node.matches(':modal') && !document.querySelector('.composer textarea').closest('[inert]')))
+    // One Down press moves one row (a single key handler).
+    await picker.locator('.model-rows button').first().focus()
+    await page.keyboard.press('ArrowDown')
+    check('1280: one Down press moves one row', await page.evaluate(() => document.activeElement?.textContent?.trim() === 'Opus 5.5'), await page.evaluate(() => document.activeElement?.textContent))
+    await page.keyboard.press('ArrowUp')
+    check('1280: one Up press moves one row back', await page.evaluate(() => document.activeElement?.textContent?.startsWith('Default')))
+    // A click outside closes it; the pill toggles it.
+    await page.locator('form.composer textarea').first().click()
+    await picker.waitFor({ state: 'detached' })
+    check('1280: a click outside closes it', true)
+    await openPicker()
+    await pill.click()
+    await picker.waitFor({ state: 'detached' })
+    check('1280: the pill closes it again', await pill.getAttribute('aria-expanded') === 'false')
+    // Short window: the popover stays above the message box and scrolls.
+    await page.setViewportSize({ width: 1280, height: 500 })
+    await openPicker()
+    {
+      const pop = await picker.boundingBox(), form = await page.locator('form.composer').boundingBox()
+      check('1280x500: stays above the message box', pop && form && pop.y >= 7 && pop.y + pop.height <= form.y + 1, JSON.stringify({ pop, form }))
+    }
+    await close()
+    await page.setViewportSize({ width: 1280, height: 900 })
+    await openPicker()
 
     // An effort pick sends the level, even when it equals what the list said (the list can be stale).
     nextApply = { json: { message: 'Set model to Opus 5.5 for this session only with xhigh effort' } }
@@ -176,6 +202,22 @@ async function main() {
     await close()
     fixture['model-options'] = OPTIONS
 
+    // Plain "Opus 5.5" is not "Opus 5.5 with 1M context": a live model outside the list marks no row, and an effort
+    // pick refuses instead of sending another model's id.
+    fixture['model-options'] = { ...OPTIONS, models: OPTIONS.models.filter(item => item.id !== 'opus').map(item => ({ ...item, current: item.id === 'opus1m' })) }
+    fixture.footer = { ...fixture.footer, model: 'Opus 5.5', effort: 'medium' }
+    await page.evaluate(() => localStorage.removeItem('tether.models.claude'))
+    await page.goto(`${origin}/chat/?session=%251`, { waitUntil: 'load' })
+    await openPicker()
+    check('live model outside the list: no row checked', await picker.locator('.model-rows button[aria-current="true"]').count() === 0)
+    const posts = applied.length
+    await effort('High').click()
+    await picker.getByRole('alert').filter({ hasText: 'Could not tell which model is current' }).waitFor()
+    check('live model outside the list: effort pick sends nothing', applied.length === posts, JSON.stringify(applied.at(-1)))
+    await close()
+    fixture['model-options'] = OPTIONS
+    await page.evaluate(() => localStorage.removeItem('tether.models.claude'))
+
     await page.setViewportSize({ width: 320, height: 700 })
     fixture.footer = { ...fixture.footer, model: 'Opus 5.5', effort: 'medium' }
     await page.goto(`${origin}/chat/?session=%251`, { waitUntil: 'load' })
@@ -195,6 +237,8 @@ async function main() {
     failed++; console.log(`FAIL ${error.stack}`)
   } finally {
     await page?.close().catch(() => {})
+    // A shared (CDP) browser disconnects; a local one exits. Either way, no open socket keeps node alive.
+    await browser?.close().catch(() => {})
     server?.close()
   }
   if (failed) { console.log(`${failed} failed`); process.exit(1) }
