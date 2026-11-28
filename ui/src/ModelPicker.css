@@ -36,10 +36,11 @@
 .model-row-check { flex: none; color: var(--accent-ink); }
 .model-rows .spinner { flex: none; color: var(--muted); }
 
-/* Effort: one segmented track. The chosen level sits on a raised chip. */
+/* Effort: one segmented track. The chosen level sits on a raised chip. A column never shrinks below its word, so
+   Codex's six levels (Low to Ultra) stay whole in 300 px. */
 .model-effort { display: grid; gap: 6px; margin: 6px 0 0; padding: 10px 4px 2px; border-top: 1px solid var(--line); }
 .model-effort-label { padding: 0 4px; font-size: 12px; font-weight: 600; letter-spacing: .02em; color: var(--muted); }
-.model-effort-track { display: grid; grid-auto-columns: minmax(0, 1fr); grid-auto-flow: column; gap: 2px; padding: 3px; border-radius: 10px; background: var(--hover); }
+.model-effort-track { display: grid; grid-auto-columns: minmax(min-content, 1fr); grid-auto-flow: column; gap: 2px; padding: 3px; border-radius: 10px; background: var(--hover); }
 .model-effort-track button { display: inline-flex; align-items: center; justify-content: center; gap: 4px; min-width: 0; min-height: calc(var(--control) - 6px);
   padding: 0 4px; border-radius: 7px; font-size: 12.5px; color: var(--muted); white-space: nowrap; transition: background-color .15s, color .15s, box-shadow .15s; }
 .model-effort-track button:hover:not([aria-disabled]):not([aria-pressed="true"]) { color: var(--text); }

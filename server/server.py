@@ -3748,6 +3748,11 @@ class Handler(BaseHTTPRequestHandler):
                     return
                 self.respond(200, {'accepted': True})
                 return
+            if self.path == '/mobile/api/model':
+                # Row IDs are positions. Require a label before looking up the pane.
+                label = body.get('label')
+                if not isinstance(label, str) or not label.strip():
+                    raise ValueError('Refresh the page, then choose the model again.')
             config = choose(body.get('session'))
             if (self.path != '/mobile/api/subagent-stop' or 'thread' in body) and body.get('thread') != config.get('thread'):
                 self.respond(409, {'error': 'This session changed conversations. Reload its tab before sending.'})
@@ -3776,12 +3781,13 @@ class Handler(BaseHTTPRequestHandler):
                     if self.path == '/mobile/api/model-options':
                         result = model_picker.options(config)
                     else:
-                        model, effort, label = body.get('model'), body.get('effort'), body.get('label')
+                        model, effort = body.get('model'), body.get('effort')
+                        active = body.get('active', False)
                         if (not isinstance(model, str) or not model
                                 or (effort is not None and not isinstance(effort, str))
-                                or ('label' in body and not isinstance(label, str))):
+                                or not isinstance(active, bool)):
                             raise ValueError('Choose a model first.')
-                        result = model_picker.apply(config, model, effort or None, label=label)
+                        result = model_picker.apply(config, model, effort or None, label=body['label'], active=active)
                 self.respond(200, result)
                 return
             if self.path == '/mobile/api/mode':

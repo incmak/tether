@@ -136,7 +136,7 @@ async function main() {
     nextApply = { json: { message: 'Set model to Opus 5.5 for this session only with xhigh effort' } }
     await effort('Xhigh').click()
     await picker.getByText('with xhigh effort').waitFor()
-    check('effort pick sends model and effort', JSON.stringify(applied.at(-1)) === JSON.stringify({ session: '%1', thread: 't1', model: 'opus', label: 'Opus 5.5', effort: 'xhigh' }), JSON.stringify(applied.at(-1)))
+    check('effort pick sends model and effort', JSON.stringify(applied.at(-1)) === JSON.stringify({ session: '%1', thread: 't1', model: 'opus', label: 'Opus 5.5', active: true, effort: 'xhigh' }), JSON.stringify(applied.at(-1)))
     check('effort pick: Xhigh pressed, popover stays open', await effort('Xhigh').getAttribute('aria-pressed') === 'true' && await picker.count() === 1)
     check('effort pick: no duplicate toast while open', await page.locator('.toast').filter({ hasText: 'with xhigh effort' }).count() === 0)
 
@@ -232,6 +232,46 @@ async function main() {
     await page.screenshot({ path: path.join(SHOTS, 'model-320.png') })
     await picker.getByRole('button', { name: 'Close' }).click()
     await picker.waitFor({ state: 'detached' })
+
+    // Codex: six levels (Max and Ultra too) fit one track at both widths, and an Ultra pick reads its level from the
+    // Codex receipt ("… gpt-6.2-sol ultra for this session only").
+    owner.agent = 'codex'
+    // Codex reads its footer from the chat reply, not from the footer route.
+    fixture.chat = { ...fixture.chat, agent: 'codex', footer: { model: 'gpt-6.2-sol', effort: 'max' } }
+    fixture['model-options'] = { agent: 'codex', efforts: ['low', 'medium', 'high', 'xhigh', 'max', 'ultra'], current_effort: 'max',
+      models: [{ id: '1', label: 'gpt-6.2-sol', current: true }, { id: '2', label: 'gpt-6.2-mini', current: false }] }
+    for (const width of [320, 1280]) {
+      await page.setViewportSize({ width, height: 800 })
+      await page.goto(`${origin}/chat/?session=%251`, { waitUntil: 'load' })
+      if (!(await pill.isVisible())) await page.locator('.composer textarea').first().click()
+      await page.waitForFunction(() => new Promise(done => { const top = () => document.querySelector('form.composer').getBoundingClientRect().top; const a = top(); requestAnimationFrame(() => requestAnimationFrame(() => done(top() === a && !document.getAnimations().some(item => item.playState === 'running')))) }))
+      await pill.filter({ hasText: 'gpt-6.2-sol' }).click()
+      await picker.locator('.model-rows').waitFor()
+      check(`codex ${width}: Max pressed from the footer`, await effort('Max').getAttribute('aria-pressed') === 'true')
+      const pop = await picker.boundingBox()
+      for (const name of ['Low', 'Medium', 'High', 'Xhigh', 'Max', 'Ultra']) {
+        const chip = effort(name), size = await chip.boundingBox()
+        const whole = await chip.evaluate(node => node.scrollWidth <= node.clientWidth + 1)
+        check(`codex ${width}: ${name} whole, at least 24 px tall, inside the picker`, whole && size && pop && size.height >= 24 && size.x >= pop.x && size.x + size.width <= pop.x + pop.width + 1, JSON.stringify({ size, pop, whole }))
+      }
+      check(`codex ${width}: Ultra says it uses limits faster`, await effort('Ultra').getAttribute('title') === 'Uses usage limits faster')
+      await page.screenshot({ path: path.join(SHOTS, `model-codex-${width}.png`) })
+      if (width === 1280) {
+        nextApply = { json: { message: 'Model changed to gpt-6.2-sol ultra for this session only' } }
+        await effort('Ultra').click()
+        await picker.getByText('ultra for this session only').waitFor()
+        check('codex: Ultra pick sends the active model', JSON.stringify(applied.at(-1)) === JSON.stringify({ session: '%1', thread: 't1', model: '1', label: 'gpt-6.2-sol', active: true, effort: 'ultra' }), JSON.stringify(applied.at(-1)))
+        check('codex: the receipt presses Ultra', await effort('Ultra').getAttribute('aria-pressed') === 'true' && await effort('Max').getAttribute('aria-pressed') === 'false')
+        nextApply = { json: { message: 'Model changed to gpt-6.2-mini for this session only' } }
+        await row('gpt-6.2-mini').click()
+        await picker.getByText('gpt-6.2-mini for this session only').waitFor()
+        check('codex: a model pick is not marked active', applied.at(-1).active === false && applied.at(-1).effort === null, JSON.stringify(applied.at(-1)))
+        await close()
+      } else {
+        await picker.getByRole('button', { name: 'Close' }).click()
+        await picker.waitFor({ state: 'detached' })
+      }
+    }
     check('no page errors', pageErrors.length === 0, pageErrors.join('\n'))
   } catch (error) {
     failed++; console.log(`FAIL ${error.stack}`)

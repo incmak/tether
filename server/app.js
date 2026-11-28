@@ -860,7 +860,8 @@ async function openModelSheet() {
     const data = await modelRequest('/mobile/api/model-options', {session, thread: conversation});
     if (!modelSheet.open) return;
     const current = data.models.find(model => model.current) || data.models[0];
-    modelBase = {model: current?.id, effort: data.current_effort || null};
+    // Row ids are list positions. The label lets the server refuse when the row now holds another model.
+    modelBase = {model: current?.id, effort: data.current_effort || null, labels: new Map(data.models.map(model => [model.id, model.label]))};
     modelsWithoutEffort = new Set(data.models.filter(model => model.effort === false).map(model => model.id));
     modelChoice = modelBase.model; effortChoice = modelBase.effort;
     for (const model of data.models) {
@@ -887,7 +888,9 @@ msApply.addEventListener('click', async () => {
   const session = selected, conversation = thread;
   msApply.disabled = true; msNote.textContent = 'Applying… the agent is being switched.';
   try {
+    // active: an effort change for the current model must not switch to another model when the list is old.
     const data = await modelRequest('/mobile/api/model', {session, thread: conversation, model: modelChoice,
+      label: modelBase.labels.get(modelChoice), active: modelChoice === modelBase.model,
       effort: effortChoice && effortChoice !== modelBase.effort && !modelsWithoutEffort.has(modelChoice) ? effortChoice : null});
     modelSheet.close(); showNotice(data.message || 'Model changed.', true); refresh();
   } catch (error) { msNote.textContent = error.message; paintModelSheet(); }

@@ -12,6 +12,8 @@ import { cachedFor, effortIn, find, markCurrent, splitLabel, store } from './mod
 import './ModelPicker.css'
 
 const title = (level: string) => level[0].toUpperCase() + level.slice(1)
+// Codex puts these two behind its own warning: they use the plan's limits faster.
+const costly = new Set(['max', 'ultra'])
 
 type Busy = { kind: 'model' | 'effort'; value: string }
 type Frame = { className: string; label: string; busy?: boolean; onClose: () => void; onKeyDown: (event: React.KeyboardEvent<HTMLElement>) => void; children: ReactNode }
@@ -76,7 +78,8 @@ export function ModelPicker({ api, pane, thread, at, currentLabel, currentEffort
     if (!model || !label) { setNote({ text: 'Could not tell which model is current. Refresh the list, then try again.', error: true }); return }
     setBusy(next); setNote(null)
     try {
-      const result = await api<{ message?: string }>('model', { session: pane.id, thread, model, label, effort: next.kind === 'effort' ? next.value : null })
+      // active: an effort pick keeps the current model. The server refuses when that row is no longer current.
+      const result = await api<{ message?: string }>('model', { session: pane.id, thread, model, label, active: next.kind === 'effort', effort: next.kind === 'effort' ? next.value : null })
       const message = result.message || 'Model changed.'
       // Open: the note shows the result. Closed during the switch: the caller shows a toast.
       onApplied(message, live.current)
@@ -144,7 +147,7 @@ export function ModelPicker({ api, pane, thread, at, currentLabel, currentEffort
       <div className="model-effort-track" role="group" aria-labelledby="model-effort-label">
         {data.efforts.map(level => {
           const on = level === data.current_effort, pending = busy?.kind === 'effort' && busy.value === level
-          return <button key={level} type="button" aria-pressed={on} aria-disabled={locked || undefined} title={blocked} className={pending ? 'pending' : undefined}
+          return <button key={level} type="button" aria-pressed={on} aria-disabled={locked || undefined} title={blocked ?? (pane.agent === 'codex' && costly.has(level) ? 'Uses usage limits faster' : undefined)} className={pending ? 'pending' : undefined}
             onClick={() => { if (!on) void apply({ kind: 'effort', value: level }) }}>
             {pending ? <Spinner size={13} /> : null}{title(level)}
           </button>

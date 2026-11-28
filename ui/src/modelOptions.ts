@@ -36,9 +36,10 @@ export function splitLabel(label: string): { name: string; note?: string } {
   const found = /^(.+?)\s*(?:\(([^()]+)\)|·\s*(.+))$/.exec(label)
   return found ? { name: found[1], note: found[2] ?? found[3] } : { name: label }
 }
-// "Set model to Haiku 5.5 for this session only with high effort" → "high".
+// Claude: "Set model to Haiku 5.5 for this session only with high effort" → "high".
+// Codex: "Model changed to gpt-6.2-sol ultra for this session only" → "ultra"; it names Extra high "xhigh".
 export function effortIn(message: string, efforts: string[]): string | null {
-  const found = /\bwith ([\w ]+?) effort\b/i.exec(message)?.[1]?.toLowerCase()
+  const found = (/\bwith ([\w ]+?) effort\b/i.exec(message) ?? /\s(\w+) for this session only\b/i.exec(message))?.[1]?.toLowerCase()
   return found && efforts.includes(found) ? found : null
 }
 
