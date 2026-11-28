@@ -1876,11 +1876,12 @@ class SmallPanePromptTests(unittest.TestCase):
     def test_repair_reveals_prompt_and_preserves_existing_draft(self):
         for agent, marker in (('claude', '❯'), ('codex', '›'), ('antigravity', '>')):
             with self.subTest(agent=agent):
+                top = '────\n' if agent == 'antigravity' else ''
                 small_run, calls = self.run_pane()
                 repaired = False
                 def run(argv, **kwargs):
                     if repaired and argv[1] == 'capture-pane':
-                        return subprocess.CompletedProcess(argv, 0, marker + ' existing draft\n────\n')
+                        return subprocess.CompletedProcess(argv, 0, f'{top}{marker} existing draft\n────\n')
                     return small_run(argv, **kwargs)
                 def repair(received_run):
                     nonlocal repaired
@@ -1895,7 +1896,8 @@ class SmallPanePromptTests(unittest.TestCase):
     def test_visible_draft_in_a_short_pane_is_preserved_without_resizing(self):
         for agent, marker in (('claude', '❯'), ('codex', '›'), ('antigravity', '>')):
             with self.subTest(agent=agent):
-                run, calls = self.run_pane(screen=marker + ' existing draft\n────\n')
+                top = '────\n' if agent == 'antigravity' else ''
+                run, calls = self.run_pane(screen=f'{top}{marker} existing draft\n────\n')
                 self.assertEqual(terminal.prompt_draft({'id': '%1', 'agent': agent}, run), ['existing draft'])
                 self.assertEqual([argv[1] for argv in calls], ['capture-pane'])
 
@@ -1989,6 +1991,7 @@ class AntigravityPromptTests(unittest.TestCase):
     ENTRY = {'id': '%1', 'agent': 'antigravity'}
     HINT = 'Auto mode: edits & safe commands auto-approved (shift+tab to cycle)'
     RULE = '─' * 20
+    FIXTURES = Path(__file__).parent / 'test_fixtures' / 'pickers'
 
     def draft(self, plain_line, styled_line):
         plain = 'summary\n' + self.RULE + '\n' + plain_line + '\n' + self.RULE + '\n? for shortcuts\n'
@@ -2005,6 +2008,29 @@ class AntigravityPromptTests(unittest.TestCase):
 
     def test_typed_text_that_looks_like_the_hint_is_still_a_draft_when_not_in_hint_colour(self):
         self.assertEqual(self.draft('> ' + self.HINT, '\x1b[38;5;111m>\x1b[39m ' + self.HINT), [self.HINT])
+
+    def test_completion_cursor_does_not_count_as_prompt_text(self):
+        for width in (32, 120):
+            screen = (self.FIXTURES / f'agy_1.5.19_slash_menu_{width}x40.txt').read_text()
+            with self.subTest(width=width):
+                run = Mock(return_value=subprocess.CompletedProcess([], 0, stdout=screen))
+                self.assertEqual(terminal.prompt_draft(self.ENTRY, run), ['/model'])
+                with self.assertRaises(terminal.DraftError):
+                    terminal.empty_prompt(self.ENTRY, run)
+
+                empty = screen.replace('\n> /model\n', '\n>\n', 1)
+                run.return_value.stdout = empty
+                terminal.empty_prompt(self.ENTRY, run)
+                self.assertTrue(all(call.args[0][1] == 'capture-pane' for call in run.call_args_list))
+
+    def test_prompt_stays_blocked_while_model_picker_holds_focus(self):
+        for width in (32, 120):
+            screen = (self.FIXTURES / f'agy_1.5.19_models_{width}x40.txt').read_text()
+            with self.subTest(width=width):
+                run = Mock(return_value=subprocess.CompletedProcess([], 0, stdout=screen))
+                with self.assertRaisesRegex(RuntimeError, 'verify the Antigravity input box'):
+                    terminal.empty_prompt(self.ENTRY, run)
+                self.assertTrue(all(call.args[0][1] == 'capture-pane' for call in run.call_args_list))
 
 
 class PickerEnterTests(unittest.TestCase):
@@ -2572,6 +2598,192 @@ class ModelPickerTests(unittest.TestCase):
                          ['Gemini 4 Argon', 'Gemini 3.8 Flash', 'Claude Opus 5.5', 'Claude Sonnet 5.5', 'GPT-OSS 120B (Medium)'])
         self.assertEqual([row['label'] for row in parsed['rows'] if row['current']], ['Gemini 4 Argon'])
         self.assertEqual(parsed['effort'], 'medium')
+
+    def test_antigravity_1_5_19_wide_options(self):
+        import model_picker
+        entry = {'id': '%1', 'agent': 'antigravity'}
+        frame = self.screen('agy_1.5.19_models_120x40.txt')
+        parsed = model_picker.parse_antigravity(frame)
+        self.assertEqual(len(parsed['rows']), 8)
+        self.assertEqual([row['label'] for row in parsed['rows'] if row['current']], ['Gemini 4 Hydrogen'])
+        self.assertEqual(parsed['effort'], 'high')
+
+        run, keys = self.replay_picker(frame, frame.split('Switch Model', 1)[0])
+        with patch.object(model_picker, 'open_picker'), \
+                patch.object(model_picker, 'probe_levels', return_value=['low', 'medium', 'high', 'xhigh']):
+            options = model_picker.options(entry, run=run, sleep=lambda _: None)
+        self.assertEqual([row['id'] for row in options['models']], [row['id'] for row in parsed['rows']])
+        self.assertIn({'id': 'Gemini 4 Carbon', 'label': 'Gemini 4 Carbon', 'current': False, 'effort': True},
+                      options['models'])
+        self.assertEqual([row['label'] for row in options['models'] if row['current']], ['Gemini 4 Hydrogen'])
+        self.assertEqual(options['current_effort'], 'high')
+        self.assertEqual(keys, ['Escape'])
+
+    def test_antigravity_parses_locked_rows_with_full_and_wrapped_hints(self):
+        import model_picker
+        for width in (120, 32):
+            with self.subTest(width=width):
+                frame = self.screen(f'agy_1.5.19_paid_row_{width}x40.txt')
+                rows, pane_width, note = model_picker.antigravity_panel(frame)
+                self.assertEqual(pane_width, width)
+                self.assertEqual(len(rows), 8)
+                self.assertTrue(model_picker.picker_open('antigravity', frame))
+                parsed = model_picker.parse_antigravity(frame)
+                self.assertEqual(len(parsed['rows']), len(rows))
+                self.assertEqual(parsed['rows'][0]['label'], 'Gemini 4 Hydrogen')
+                self.assertEqual(model_picker.selected_row(parsed['rows'])['id'], 'Gemini 4 Carbon')
+                self.assertFalse(any('Paid Pro' in row['label'] for row in parsed['rows']))
+                self.assertIsNone(parsed['effort'])
+                self.assertEqual(parsed['lock_note'], note)
+                if width == 120:
+                    self.assertEqual(note, 'Paid Pro · Available on paid Google AI Pro and Ultra plans. '
+                                           'Not included with your current plan.')
+                else:
+                    clipped_hint = frame.replace('  esc Go Back', '  esc Go B')
+                    self.assertEqual(model_picker.parse_antigravity(clipped_hint), parsed)
+
+    def test_antigravity_requires_the_lock_note_and_hint_to_agree(self):
+        import model_picker
+        frame = self.screen('agy_1.5.19_paid_row_120x40.txt')
+        note = next(line for line in frame.splitlines() if line.startswith('  Paid Pro'))
+        for label, changed in (
+                ('missing note', frame.replace(note, '')),
+                ('selected note', frame.replace('> Gemini 4 Carbon', '  Gemini 4 Carbon').replace(note, '> ' + note.strip())),
+                ('note between rows', frame.replace(note, '').replace('  Gemini 4 Argon', note + '\n  Gemini 4 Argon')),
+                ('selection hint', frame.replace('Navigate  esc', 'Navigate  enter Select  esc'))):
+            with self.subTest(label=label):
+                self.assertIsNone(model_picker.antigravity_panel(changed))
+
+    def test_antigravity_refuses_plan_locked_targets_and_verifies_escape(self):
+        import model_picker
+        entry = {'id': '%1', 'agent': 'antigravity'}
+        hydrogen = self.screen('agy_1.5.19_models_120x40.txt')
+        plain = hydrogen.split('Switch Model', 1)[0]
+        # Reproduce each cursor stop in the order shown by the real picker.
+        unselected = hydrogen.replace('> Gemini 4 Hydrogen', '  Gemini 4 Hydrogen')
+        free_rows = ('Gemini 3.8 Flash', 'Claude Sonnet 4.6 (Thinking)', 'Claude Opus 4.6 (Thinking)',
+                     'GPT-OSS 120B (Medium)')
+        path = [hydrogen]
+        for label in free_rows:
+            frame = unselected.replace(f'  {label}\n', f'> {label}\n')
+            if label.startswith('GPT-OSS'):
+                frame = (frame[:frame.index('  Effort ')] + frame[frame.index('Keyboard:'):]
+                         ).replace('←/→ Effort  ', '')
+            path.append(frame)
+
+        detail = ' (Antigravity: Paid Pro · Available on paid Google AI Pro and Ultra plans.)'
+        for width, target, effort, explanation in ((120, 'Gemini 4 Argon', None, detail),
+                                                    (32, 'Gemini 4 Carbon', 'high', '')):
+            with self.subTest(width=width, target=target), patch.object(model_picker, 'open_picker'):
+                carbon = self.screen(f'agy_1.5.19_paid_row_{width}x40.txt')
+                locked_frames = [carbon]
+                if target != 'Gemini 4 Carbon':
+                    locked_frames.append(carbon.replace('> Gemini 4 Carbon', '  Gemini 4 Carbon')
+                                         .replace('  Gemini 4 Argon', '> Gemini 4 Argon'))
+                replay, keys = self.replay_picker(*path, *locked_frames, plain)
+                run = Mock(side_effect=replay)
+                with self.assertRaises(model_picker.PickerError) as caught:
+                    model_picker.apply(entry, target, effort, run=run, sleep=lambda _: None)
+                self.assertEqual(str(caught.exception), f'{target} is not in your plan{explanation}. Choose another model.')
+                self.assertEqual(keys, ['Down'] * (len(free_rows) + len(locked_frames)) + ['Escape'])
+                self.assertEqual([call.args[0][1] for call in run.call_args_list[-3:]],
+                                 ['send-keys', 'capture-pane', 'capture-pane'])
+
+    def test_antigravity_moves_past_a_locked_row_in_both_directions(self):
+        import model_picker
+        entry = {'id': '%1', 'agent': 'antigravity'}
+        hydrogen = self.screen('agy_1.5.19_models_120x40.txt')
+        carbon = self.screen('agy_1.5.19_paid_row_120x40.txt')
+        # Put a free model on each side of Carbon.
+        flash_row = '  Gemini 3.8 Flash\n'
+        row = '  Gemini 4 Carbon\n'
+        hydrogen = hydrogen.replace(row, '').replace(flash_row, row + flash_row)
+        selected = '> Gemini 4 Carbon\n'
+        carbon = carbon.replace(selected, '').replace(flash_row, selected + flash_row)
+        flash = hydrogen.replace('> Gemini 4 Hydrogen', '  Gemini 4 Hydrogen').replace(flash_row, '> Gemini 3.8 Flash\n')
+        for start, end, target, key in ((hydrogen, flash, 'Gemini 3.8 Flash', 'Down'),
+                                         (flash, hydrogen, 'Gemini 4 Hydrogen', 'Up')):
+            with self.subTest(key=key), patch.object(model_picker, 'open_picker'):
+                receipt = f'Model set to {target} (High)'
+                run, keys = self.replay_picker(start, carbon, end, f'  ⎿  {receipt}\n>\n')
+                self.assertEqual(model_picker.apply(entry, target, run=run, sleep=lambda _: None),
+                                 {'applied': True, 'message': receipt})
+                self.assertEqual(keys, [key, key, 'Enter'])
+
+    def test_antigravity_refusal_during_navigation_closes_the_picker(self):
+        import model_picker
+        entry = {'id': '%1', 'agent': 'antigravity'}
+        frame = self.screen('agy_1.5.19_models_120x40.txt')
+        for changed in (frame.replace('  Gemini 3.8 Flash', '> Gemini 3.8 Flash'),
+                        frame.replace('←/→ Effort  enter Select', 'Tab Preview')):
+            with patch.object(model_picker, 'open_picker'):
+                self.assertIsNone(model_picker.antigravity_panel(changed))
+                replay, keys = self.replay_picker(frame, changed, frame.split('Switch Model', 1)[0])
+                run = Mock(side_effect=replay)
+                with self.assertRaisesRegex(model_picker.PickerError, 'did not finish redrawing.*1.5.19'):
+                    model_picker.apply(entry, 'Gemini 3.8 Flash', run=run, sleep=lambda _: None)
+                self.assertEqual(keys, ['Down', 'Escape'])
+                self.assertEqual([call.args[0][1] for call in run.call_args_list[-3:]],
+                                 ['send-keys', 'capture-pane', 'capture-pane'])
+
+    def test_antigravity_checks_the_plan_again_before_enter(self):
+        import model_picker
+        entry = {'id': '%1', 'agent': 'antigravity'}
+        note = 'Paid Ultra · Requires Google AI Ultra.'
+        locked = self.screen('agy_1.5.19_paid_row_120x40.txt').replace(
+            'Paid Pro · Available on paid Google AI Pro and Ultra plans.', note)
+        frame = self.screen('agy_1.5.19_models_120x40.txt')
+        free = frame.replace('> Gemini 4 Hydrogen', '  Gemini 4 Hydrogen').replace('  Gemini 4 Carbon', '> Gemini 4 Carbon')
+        replay, keys = self.replay_picker(locked, frame.split('Switch Model', 1)[0])
+        first_read = True
+
+        def run(argv, **kwargs):
+            nonlocal first_read
+            if argv[1] == 'capture-pane' and (first_read or '-S' in argv):
+                first_read = False
+                return subprocess.CompletedProcess(argv, 0, stdout=free)
+            return replay(argv, **kwargs)
+
+        with patch.object(model_picker, 'open_picker'), self.assertRaises(model_picker.PickerError) as caught:
+            model_picker.apply(entry, 'Gemini 4 Carbon', run=run, sleep=lambda _: None)
+        self.assertEqual(str(caught.exception),
+                         f'Gemini 4 Carbon is not in your plan (Antigravity: {note}). Choose another model.')
+        self.assertEqual(keys, ['Escape'])
+
+    def test_antigravity_reports_when_escape_does_not_close_the_picker(self):
+        import model_picker
+        entry = {'id': '%1', 'agent': 'antigravity'}
+        locked = self.screen('agy_1.5.19_paid_row_120x40.txt')
+        run, keys = self.replay_picker(locked, locked)
+        with self.assertRaisesRegex(model_picker.PickerError, 'verify that the Antigravity model picker closed'):
+            model_picker.close(entry, run=run, sleep=lambda _: None)
+        self.assertEqual(keys, ['Escape'])
+
+    def test_antigravity_narrow_rows_refuse_before_any_picker_key_except_escape(self):
+        import model_picker
+        entry = {'id': '%1', 'agent': 'antigravity'}
+        message = 'The pane is too narrow to read the model names. Widen it, then try again.'
+        frame = self.screen('agy_1.5.19_models_32x40.txt')
+        full_current = frame.replace('            (\n', '  (current)\n', 1)
+        other_note_cut = full_current.replace('(Thinking)\n', '(Think\n', 1)
+        name_cut = full_current.replace('  Gemini 3.8 Flash', '  A model name clipped at the right edge'[:32], 1)
+        for case, narrow in (('current marker', frame), ('model note', other_note_cut), ('model name', name_cut)):
+            with self.subTest(case=case):
+                self.assertTrue(model_picker.picker_open('antigravity', narrow))
+                with self.assertRaises(model_picker.PickerError) as caught:
+                    model_picker.parse_antigravity(narrow)
+                self.assertEqual(str(caught.exception), message)
+
+        plain = frame.split('Switch Model', 1)[0]
+        typed = self.screen('agy_1.5.19_slash_menu_32x40.txt')
+        for action, args in ((model_picker.options, ()), (model_picker.apply, ('Gemini 4 Argon', 'medium'))):
+            with self.subTest(action=action.__name__), patch.object(terminal, 'verify'), \
+                    patch.object(terminal, 'live_status', return_value={'state': 'Idle'}):
+                run, keys = self.replay_picker(plain, typed, frame, plain)
+                with self.assertRaises(model_picker.PickerError) as caught:
+                    action(entry, *args, run=run, sleep=lambda _: None)
+                self.assertEqual(str(caught.exception), message)
+                self.assertEqual(keys, ['/model', 'Enter', 'Escape'])
 
     def test_a_newer_frame_in_the_scrollback_wins_over_a_stale_one(self):
         import model_picker
@@ -3198,6 +3410,39 @@ class ModelPickerTests(unittest.TestCase):
             with self.assertRaisesRegex(model_picker.PickerError, 'verify /model'):
                 model_picker.open_picker(entry, run=run, sleep=lambda _: None)
         self.assertEqual([call.args[0][-1] for call in run.call_args_list if call.args[0][1] == 'send-keys'], ['/model'])
+
+    def test_antigravity_model_picker_opens_from_a_framed_command(self):
+        import model_picker
+        entry = {'id': '%1', 'agent': 'antigravity'}
+        for width in (32, 120):
+            models = self.screen(f'agy_1.5.19_models_{width}x40.txt')
+            prompt = models.split('Switch Model', 1)[0]
+            command = self.screen(f'agy_1.5.19_slash_menu_{width}x40.txt')
+            with self.subTest(width=width), patch.object(terminal, 'verify'), \
+                    patch.object(terminal, 'live_status', return_value={'state': 'Idle'}):
+                run, keys = self.replay_picker(prompt, command, models)
+                model_picker.open_picker(entry, run=run, sleep=lambda _: None)
+                self.assertEqual(keys, ['/model', 'Enter'])
+
+    def test_antigravity_model_open_refuses_a_command_only_in_the_menu(self):
+        import model_picker
+        entry = {'id': '%1', 'agent': 'antigravity'}
+        prompt = self.screen('agy_1.5.19_models_120x40.txt').split('Switch Model', 1)[0]
+        command = self.screen('agy_1.5.19_slash_menu_120x40.txt').splitlines()
+        start = command.index('> /model')
+        command[start + 2] = '> /model'
+        for draft in ('>', '> /models', '>  /model', '> /model\n  another line', None):
+            with self.subTest(draft=draft), patch.object(terminal, 'verify'), \
+                    patch.object(terminal, 'live_status', return_value={'state': 'Idle'}):
+                typed = command.copy()
+                if draft is None:
+                    del typed[start - 1:start + 2]
+                else:
+                    typed[start] = draft
+                run, keys = self.replay_picker(prompt, '\n'.join(typed), 'unexpected Enter')
+                with self.assertRaisesRegex(model_picker.PickerError, 'verify /model'):
+                    model_picker.open_picker(entry, run=run, sleep=lambda _: None)
+                self.assertEqual(keys, ['/model'])
 
     def test_codex_model_picker_opens_from_the_ultra_prompt(self):
         import model_picker

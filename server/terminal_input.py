@@ -1619,6 +1619,28 @@ def codex_input_box(lines, start, end, *, slash_menu=False):
                         and not any(NUMBERED_ITEM.match(row) for row in rest[1:]))
 
 
+AGY_SCREEN_CHANGED = ' An Antigravity update may have changed the screen. Tether recognizes Antigravity CLI 1.5.19.'
+
+
+def antigravity_input_box(lines):
+    """Return the framed composer bounds when the composer can receive input."""
+    rules = [index for index, line in enumerate(lines) if re.fullmatch(r'─{3,}', line.rstrip())]
+    if len(rules) < 2:
+        return None
+    top, end = rules[-2:]
+    start = top + 1
+    if start >= end or lines[top].rstrip() != lines[end].rstrip() or not re.match(r'^>(?:\s|$)', lines[start]):
+        return None
+    below = [line for line in lines[end + 1:] if line.strip()]
+    # Slash completion belongs to the composer. A chooser can take focus
+    # while the composer is still visible above it.
+    completion = (below and below[0].startswith(('> /', '  /')) and below[-1].startswith('esc to cancel')
+                  and any(line.startswith('  ↑/↓ Navigate · enter Select') for line in below[1:-1]))
+    if not completion and (any(line.startswith('>') for line in below) or INPUT_HINT.search(joined_lines(below))):
+        return None
+    return start, end
+
+
 def _unverified_restart_prompt(entry):
     name = {'claude': 'Claude', 'codex': 'Codex', 'antigravity': 'Antigravity'}[entry['agent']]
     version = _agent_version(entry)
@@ -1633,12 +1655,13 @@ def prompt_draft(entry, run=subprocess.run, *, read_only=False, _size_retry=True
     screen = ANSI_SGR.sub('', styled)
     if approval(screen):
         raise RuntimeError('Respond to the pending approval before sending a message.')
-    if entry['agent'] == 'claude' and (picker := cursor_picker(screen)):
+    agent = entry['agent']
+    if agent == 'claude' and (picker := cursor_picker(screen)):
         raise RuntimeError(f'Claude has the {picker["title"]} picker open. Choose an item or press Esc in the card.')
-    markers = PROMPT_MARKERS[entry['agent']]
+    markers = PROMPT_MARKERS[agent]
     lines = screen.splitlines()
-    prompts = [i for i, line in enumerate(lines) if line.startswith(markers)]
-    if not prompts:
+    start = next((i for i in reversed(range(len(lines))) if lines[i].startswith(markers)), None)
+    if start is None:
         if not _size_retry:
             raise PaneTooSmall(SIZE_HELP)
         reason = small_pane_reason(entry, run)
@@ -1649,28 +1672,32 @@ def prompt_draft(entry, run=subprocess.run, *, read_only=False, _size_retry=True
             window_size.apply(run)
             time.sleep(.1)  # Let the agent redraw its input after SIGWINCH.
             return prompt_draft(entry, run, _size_retry=False)
-        name = {'claude': 'Claude', 'codex': 'Codex', 'antigravity': 'Antigravity'}[entry['agent']]
+        name = {'claude': 'Claude', 'codex': 'Codex', 'antigravity': 'Antigravity'}[agent]
         raise RuntimeError(f'Cannot find the {name} input box on screen. '
                            'Open the pane in Terminals to see what it shows.')
-    start = prompts[-1]
+    if agent == 'antigravity':
+        box = antigravity_input_box(lines)
+        if box is None:
+            if read_only:
+                raise _unverified_restart_prompt(entry)
+            raise RuntimeError('Cannot verify the Antigravity input box on screen. '
+                               'Open the pane in Terminals to see what it shows.' + AGY_SCREEN_CHANGED)
+        start, end = box
     marker = lines[start][0]
-    claude_box = entry['agent'] == 'claude' and claude_input_box(lines, start)
-    if (not claude_box
+    claude_box = agent == 'claude' and claude_input_box(lines, start)
+    if (agent != 'antigravity' and not claude_box
             and (re.match(r'\s*\d+[.)]\s', lines[start][1:]) and menu_question(lines[start:])
                  or re.match(r'^[>❯›»]\s+\S', lines[start]) and INPUT_HINT.search(joined_lines(lines[start + 1:])))):
         # Codex marks the chosen row of a menu ("› 1. Review hooks") the same way as its input line.
-        name = {'claude': 'Claude', 'codex': 'Codex', 'antigravity': 'Antigravity'}[entry['agent']]
+        name = {'claude': 'Claude', 'codex': 'Codex'}[agent]
         raise RuntimeError(f'{name} is asking you to pick an option. Answer it above, then send again.')
-    if read_only and entry['agent'] == 'claude' and not claude_box:
+    if read_only and agent == 'claude' and not claude_box:
         raise _unverified_restart_prompt(entry)
-    draft = [lines[start][1:].strip()]
-    end = start + 1
-    for line in lines[end:]:
-        if line.lstrip().startswith('─') or (entry['agent'] == 'codex' and not line.strip()):
-            break
-        draft.append(line.strip())
-        end += 1
-    colour = 109 if entry['agent'] == 'antigravity' else None
+    if agent != 'antigravity':
+        end = next((i for i in range(start + 1, len(lines))
+                    if lines[i].lstrip().startswith('─') or (agent == 'codex' and not lines[i].strip())), len(lines))
+    draft = [lines[start][1:].strip(), *(line.strip() for line in lines[start + 1:end])]
+    colour = 109 if agent == 'antigravity' else None
     has_text = any(draft)
     if read_only and entry['agent'] == 'codex' and not codex_input_box(lines, start, end):
         raise _unverified_restart_prompt(entry)

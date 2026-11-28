@@ -24,6 +24,9 @@ class PickerError(RuntimeError):
     """The picker could not be read or driven; the message is safe to show the user."""
 
 
+NARROW_MODELS = 'The pane is too narrow to read the model names. Widen it, then try again.'
+
+
 # ---- screen text -------------------------------------------------------------------------------------------------
 
 def capture(entry, run=subprocess.run, history=80):
@@ -188,49 +191,94 @@ def claude_effort(text):
 
 
 MODEL_CURRENT = detection_rules.pattern('antigravity', 'MODEL_CURRENT')
+AGY_KEY_HINTS = ('Keyboard: ↑/↓ Navigate ←/→ Effort enter Select esc Go Back',
+                 'Keyboard: ↑/↓ Navigate enter Select esc Go Back')
+AGY_LOCKED_HINT = 'Keyboard: ↑/↓ Navigate esc Go Back'
+AGY_LOCK_NOTE = re.compile(r'  \S.* · \S.*')
+AGY_PLAN_EXCLUSION = ' Not included with your current plan.'
 
 
-def antigravity_open(text):
-    """Require the heading, search field, rows and key hint in one panel."""
+def antigravity_picker_frame(text):
+    """Identify the visible picker for Escape even when the cursor or rows cannot be read."""
     lines = [line.rstrip() for line in text.splitlines() if line.strip()]
     # The right-aligned mode/model status can follow the key hint.
     if lines and lines[-1].startswith('   ') and ' · ' in lines[-1]:
         lines.pop()
-    if not lines or not lines[-1].startswith('Keyboard: ↑/↓'):
-        return False  # A narrow pane clips the rest of the hint.
-    heading = next((index for index in range(len(lines) - 2, -1, -1) if lines[index] == 'Switch Model'), None)
-    if heading is None:
-        return False
-    panel = lines[heading + 1:-1]
-    if not panel or not panel[0].startswith('  Search:'):
-        return False
-    rows = panel[1:]
+    heading = next((index for index in reversed(range(len(lines))) if lines[index] == 'Switch Model'), None)
+    if heading is None or heading + 1 == len(lines) or not lines[heading + 1].startswith('  Search:'):
+        return None
+    hint = next((index for index in range(heading + 2, len(lines)) if lines[index].startswith('Keyboard:')), None)
+    if hint is None:
+        return None
+    shown_keys = ' '.join(' '.join(lines[hint:]).split())
+    # For Escape, a changed key hint must be a single footer at the end of the panel.
+    escape_hint = hint == len(lines) - 1 and shown_keys.endswith(' esc Go Back')
+    if not escape_hint and not any(keys.startswith(shown_keys) for keys in (*AGY_KEY_HINTS, AGY_LOCKED_HINT)):
+        return None
+    rows = lines[heading + 2:hint]
     if rows and rows[0].startswith('  ') and RULE_LINE.match(rows[0]):
         rows = rows[1:]  # The search field can have its own underline.
-    return (sum(line.startswith('> ') for line in rows) == 1
-            and all(line.startswith(('  ', '> ')) and not RULE_LINE.match(line) for line in rows))
+    if not all(line.startswith(('  ', '> ')) for line in rows):
+        return None
+    # The unindented rule above the title spans the pane when the composer is visible.
+    rule = lines[heading - 1] if heading else ''
+    width = len(rule) if re.fullmatch(r'─{3,}', rule) else None
+    return rows, width, shown_keys
+
+
+def antigravity_panel(text):
+    """Read the model rows and the selected row's plan note from the active picker."""
+    frame = antigravity_picker_frame(text)
+    if frame is None:
+        return None
+    rows, width, shown_keys = frame
+    lock_note = None
+    if rows and AGY_LOCK_NOTE.fullmatch(rows[-1]):
+        if not AGY_LOCKED_HINT.startswith(shown_keys) or any(line.startswith('  Effort ') for line in rows[:-1]):
+            return None
+        lock_note = rows.pop().strip()
+    elif not any(keys.startswith(shown_keys) for keys in AGY_KEY_HINTS):
+        return None
+    if sum(line.startswith('> ') for line in rows) != 1 or any(RULE_LINE.match(line) or ' · ' in line for line in rows):
+        return None
+    return rows, width, lock_note
+
+
+def antigravity_open(text):
+    return antigravity_panel(text) is not None
 
 
 def parse_antigravity(text):
-    lines = region(text, 'Switch Model')
-    if not lines:
+    from terminal_input import _terminal_columns
+
+    panel = antigravity_panel(text)
+    if panel is None:
         return None
-    rows, active = [], False
-    for line in lines[1:]:
-        stripped = line.strip()
-        if stripped.startswith('Search:'):
-            active = True
-            continue
-        if stripped.startswith(('Effort', 'Keyboard')):
+    lines, width, lock_note = panel
+    rows = []
+    for line in lines:
+        if line.startswith('  Effort '):
             break
-        if not active or not stripped or set(stripped) <= set('─━ '):
-            continue
-        selected = stripped.startswith('>')
-        body = stripped[1:].strip() if selected else stripped
-        current = bool(MODEL_CURRENT.search(body))  # the marker is cut short on a narrow pane
-        label = re.sub(r'\s*\(curr\w*\)?\s*$', '', body).strip()
-        rows.append({'id': label, 'label': label, 'current': current, 'selected': selected})
-    return {'kind': 'models', 'rows': rows, 'effort': slider_level(lines)} if rows else None
+        body = line[2:].strip()
+        current = MODEL_CURRENT.search(body)
+        label = body[:current.start()].rstrip() if current else body
+        clipped = width is not None and _terminal_columns(line) >= width
+        if lock_note and clipped:
+            # The aligned current marker can be cut even when the model name is intact.
+            name, gap, marker = body.rpartition('  ')
+            if gap and marker and '(current)'.startswith(marker):
+                label, current, clipped = name.rstrip(), None, False
+        # A bare label that reaches the pane edge may have lost more text.
+        if (current and body[current.start():] != '(current)'
+                or re.search(r'\([^()]*$', label) or label.endswith(('…', '...'))
+                or not current and clipped):
+            raise PickerError(NARROW_MODELS)
+        rows.append({'id': label, 'label': label, 'current': bool(current), 'selected': line.startswith('> ')})
+    # The capture can also strip a space where the note reaches the pane edge.
+    note_clipped = (lock_note is not None and not lock_note.endswith(AGY_PLAN_EXCLUSION)
+                    and width is not None and _terminal_columns(lock_note) + 2 >= width - 1)
+    return {'kind': 'models', 'rows': rows, 'effort': None if lock_note else slider_level(lines),
+            'lock_note': lock_note, 'lock_note_clipped': note_clipped} if rows else None
 
 
 PARSERS = {'antigravity': parse_antigravity}
@@ -318,7 +366,11 @@ def redraw(entry, key, run, sleep, read, expected, *, unchanged_ok=False):
         previous = value
     if unchanged_ok and unchanged:
         return text
-    raise PickerError('The model picker did not finish redrawing. Check the terminal view.')
+    detail = ''
+    if agent == 'antigravity' and not antigravity_open(text):
+        from terminal_input import AGY_SCREEN_CHANGED
+        detail = AGY_SCREEN_CHANGED
+    raise PickerError('The model picker did not finish redrawing. Check the terminal view.' + detail)
 
 
 def snapshot(entry, run, on_screen=None):
@@ -523,6 +575,12 @@ def probe_levels(entry, previous, run, sleep, *, model_row):
 def close(entry, run=subprocess.run, sleep=time.sleep):
     """Cancel the picker, verifying each parent panel before sending another Escape."""
     agent = entry['agent']
+
+    def still_open(text):
+        if agent == 'antigravity':
+            return antigravity_picker_frame(text) is not None
+        return picker_open(agent, text)
+
     screen = visible(entry, run)
     if agent == 'codex':
         parents = {'advanced': 'effort', 'effort': 'models'}
@@ -535,14 +593,17 @@ def close(entry, run=subprocess.run, sleep=time.sleep):
                 return
         if kind != 'models':
             return
-    elif not picker_open(agent, screen):
+    elif not still_open(screen):
         return
     press(entry, 'Escape', run=run)
-    wait_screen(entry, lambda text: not picker_open(agent, text), run, sleep, REDRAW_TIMEOUT, stable=True)
+    closed = wait_screen(entry, lambda text: not still_open(text), run, sleep, REDRAW_TIMEOUT, stable=True)
+    if closed is None and agent == 'antigravity':
+        raise PickerError('Could not verify that the Antigravity model picker closed. Check the terminal view.')
 
 
 def open_picker(entry, run=subprocess.run, sleep=time.sleep):
-    from terminal_input import PROMPT_MARKERS, codex_composer_ready, codex_input_box, empty_prompt, live_status, verify
+    from terminal_input import (AGY_SCREEN_CHANGED, PROMPT_MARKERS, antigravity_input_box,
+                                codex_composer_ready, codex_input_box, empty_prompt, live_status, verify)
     verify(entry, run)
     close(entry, run, sleep)  # a picker left open by an earlier attempt would look like an unsent draft
     state = live_status(entry, run)['state']
@@ -556,19 +617,26 @@ def open_picker(entry, run=subprocess.run, sleep=time.sleep):
 
     def command_ready(text):
         lines = text.splitlines()
+        if agent == 'antigravity':
+            box = antigravity_input_box(lines)
+            if box is None:
+                return False
+            start, end = box
+            return end == start + 1 and lines[start].rstrip() == '> /model' and not picker_open(agent, text)
         start = next((index for index in range(len(lines) - 1, -1, -1) if lines[index].startswith(markers)), None)
         if start is None or lines[start][1:].strip() != '/model' or picker_open(agent, text):
             return False
         return agent != 'codex' or codex_input_box(lines, start, start + 1, slash_menu=True)
 
     press(entry, '-l', '/model', run=run)
+    detail = AGY_SCREEN_CHANGED if agent == 'antigravity' else ''
     if wait_screen(entry, command_ready, run, sleep, REDRAW_TIMEOUT, stable=True) is None:
-        raise PickerError('Could not verify /model in the input box. Check the terminal view.')
+        raise PickerError('Could not verify /model in the input box. Check the terminal view.' + detail)
     press(entry, 'Enter', run=run)  # exactly one Enter: a second would choose an item
     if wait_screen(entry, lambda text: picker_open(agent, text), run, sleep, COMMAND_TIMEOUT, stable=True) is not None:
         return
     close(entry, run, sleep)
-    raise PickerError('The model picker did not open. Check the terminal view.')
+    raise PickerError('The model picker did not open. Check the terminal view.' + detail)
 
 
 # ---- Claude: a list taller than the pane, with wrap-around ---------------------------------------------------------
@@ -590,7 +658,7 @@ def claude_view(entry, run, on_screen=None):
     rows.update((row['id'], row) for row in shown)
     has_more = rows.pop(CLAUDE_MORE_ID, None) is not None
     if any(row['label'].endswith('…') for row in rows.values()):
-        raise PickerError('The pane is too narrow to read the model names. Widen it, then try again.')
+        raise PickerError(NARROW_MODELS)
     selected = selected_row(shown)
     if not lines or not rows or not shown or (selected is None and any(row['selected'] for row in shown)):
         raise PickerError('Could not read the model list. Use the terminal view.')
@@ -818,10 +886,22 @@ def codex_apply(entry, model, effort, run, sleep, *, label=None, active=False):
     return {'moved': True, 'id': row['id'], 'selected': row['label'], 'model_label': model_label, 'kind': landed['kind']}
 
 
+def check_antigravity_plan(screen, row):
+    note = screen['lock_note']
+    if note is None:
+        return
+    detail = ''
+    if not screen['lock_note_clipped'] and note.endswith(('.', '!', '?')) and not note.endswith('...'):
+        note = note.removesuffix(AGY_PLAN_EXCLUSION)
+        detail = f' (Antigravity: {note})'
+    raise PickerError(f'{row["label"]} is not in your plan{detail}. Choose another model.')
+
+
 def antigravity_apply(entry, model, effort, run, sleep, *, label=None, active=False):
     landed = move_to(entry, model, run, sleep)
     row = selected_row(landed['rows'])
     check_model(row, label, active)
+    check_antigravity_plan(landed, row)
     level = landed['effort']
     if effort:
         if not level:
@@ -830,6 +910,7 @@ def antigravity_apply(entry, model, effort, run, sleep, *, label=None, active=Fa
         landed = snapshot(entry, run)
         if not landed or not any(row['id'] == model and row['selected'] for row in landed['rows']):
             raise PickerError('The selected model changed while setting its effort.')
+        check_antigravity_plan(landed, row)
     return {'moved': True, 'id': row['id'], 'selected': row['label'], 'effort': level}
 
 
@@ -922,9 +1003,12 @@ def confirm_choice(entry, expected, effort, run, sleep, *, active=False):
     if not picker_open(agent, before):
         raise PickerError('The model picker disappeared. Check the terminal view.')
     kind = expected.get('kind', 'effort') if agent == 'codex' else 'models'
-    row = selected_row(live_rows(agent, before, kind))
+    antigravity = parse_antigravity(before) if agent == 'antigravity' else None
+    row = selected_row(antigravity['rows'] if antigravity else live_rows(agent, before, kind))
     if not row or (row['id'], row['label']) != (expected['id'], expected['selected']):
         raise PickerError('The picker selection changed before confirmation. Choose again.')
+    if antigravity:
+        check_antigravity_plan(antigravity, row)
     model_label = expected.get('model_label', expected['selected'])
     if kind == 'effort' and (row['label'] == CODEX_MORE or codex_effort_model(before) != model_label):
         raise PickerError('The selected model changed before confirmation. Choose again.')

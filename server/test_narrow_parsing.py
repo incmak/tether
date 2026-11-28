@@ -65,7 +65,8 @@ class StyledInputTests(unittest.TestCase):
                 for hint in ('Ask about the current project and its tests', 'Another hint with no known wording'):
                     text = hint[:width - 2]
                     with self.subTest(agent=agent, width=width, text=text):
-                        run = Screen(f'\x1b[1m{marker}\x1b[0m \x1b[2m{text}\x1b[0m\n────\n', width)
+                        top = '────\n' if agent == 'antigravity' else ''
+                        run = Screen(f'{top}\x1b[1m{marker}\x1b[0m \x1b[2m{text}\x1b[0m\n────\n', width)
                         self.assertFalse(any(terminal.prompt_draft({'id': '%test', 'agent': agent}, run)))
 
     def test_typed_placeholder_words_are_still_a_draft(self):
@@ -74,20 +75,22 @@ class StyledInputTests(unittest.TestCase):
                 ('codex', '›', 'Ask Codex to do anything'),
                 ('antigravity', '>', 'Auto mode: edits & safe commands')):
             with self.subTest(agent=agent):
-                run = Screen(f'\x1b[1m{marker}\x1b[0m {hint}\n────\n')
+                top = '────\n' if agent == 'antigravity' else ''
+                run = Screen(f'{top}\x1b[1m{marker}\x1b[0m {hint}\n────\n')
                 self.assertEqual(terminal.prompt_draft({'id': '%test', 'agent': agent}, run), [hint])
 
     def test_antigravity_cut_hint_colour_needs_no_mode_words_or_ellipsis(self):
-        run = Screen('\x1b[38;5;111m>\x1b[39m \x1b[38;5;109mAuto mo\x1b[39m\n────\n', 20)
+        run = Screen('────\n\x1b[38;5;111m>\x1b[39m \x1b[38;5;109mAuto mo\x1b[39m\n────\n', 20)
         self.assertEqual(terminal.prompt_draft({'id': '%test', 'agent': 'antigravity'}, run), [])
 
     def test_wrapped_dim_input_and_mixed_typed_continuation(self):
         for agent, marker in (('claude', '❯'), ('codex', '›'), ('antigravity', '>')):
             entry = {'id': '%test', 'agent': agent}
             with self.subTest(agent=agent):
-                run = Screen(f'\x1b[2m{marker} a wrapped hint\n  with more words\x1b[0m\n────\n', 20)
+                top = '────\n' if agent == 'antigravity' else ''
+                run = Screen(f'{top}\x1b[2m{marker} a wrapped hint\n  with more words\x1b[0m\n────\n', 20)
                 self.assertFalse(any(terminal.prompt_draft(entry, run)))
-                run = Screen(f'{marker} \x1b[2ma hint\x1b[22m\n  typed continuation\n────\n', 20)
+                run = Screen(f'{top}{marker} \x1b[2ma hint\x1b[22m\n  typed continuation\n────\n', 20)
                 self.assertTrue(any(terminal.prompt_draft(entry, run)))
 
     def test_colour_parameters_do_not_change_faint_attribute(self):
@@ -190,7 +193,8 @@ class NarrowControlTests(unittest.TestCase):
         for agent, marker in (('claude', '❯'), ('codex', '›'), ('antigravity', '>')):
             with self.subTest(agent=agent), patch.object(terminal, 'verify'), \
                     patch.object(terminal, 'live_status', return_value={'state': 'Idle'}):
-                run = Screen(f'{marker} keep this draft\n────\n', 22)
+                top = '────\n' if agent == 'antigravity' else ''
+                run = Screen(f'{top}{marker} keep this draft\n────\n', 22)
                 with self.assertRaises(terminal.DraftError):
                     model_picker.open_picker({'id': '%test', 'agent': agent}, run=run, sleep=lambda _: None)
                 self.assertTrue(all(argv[1] == 'capture-pane' for argv in run.commands))
