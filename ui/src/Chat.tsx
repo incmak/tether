@@ -27,7 +27,7 @@ import { GroupBar } from './Groups'
 import type { GroupHooks } from './Groups'
 import { groupOf, groupPanes, placeName } from './groups'
 import { profileName } from './provider'
-import { FoundryTag } from './CodexProvider'
+import { ShellStartOptions } from './AntigravityProvider'
 import type { Session } from './Sidebar'
 import { MuteItem, Tools, Usage } from './Sheets'
 import { ModelPicker } from './ModelPicker'
@@ -1224,7 +1224,7 @@ export function Chat({ liveReplyPreview, headerSwipe = false, pane, session, api
       else await write('menu', { session: pane.id, thread: data?.thread ?? null, choice: option.id, label: option.text, revision: menuRevision })
     } finally { setActing(false) }
   }
-  async function start(agent: 'claude' | 'codex') {
+  async function start(agent: 'claude' | 'codex' | 'antigravity') {
     if (acting) return
     setActing(true)
     try { await write('start', { session: pane.id, thread: data?.thread ?? null, agent }) } finally { setActing(false) }
@@ -1296,7 +1296,7 @@ export function Chat({ liveReplyPreview, headerSwipe = false, pane, session, api
     {term && data?.attention?.askBridge && <AskBar agent={agentNames[activePane.agent]} disabled={!writable || acting} onOpen={() => setTerm(false)} onTerminal={() => askAnswer(data.attention!.askBridge!, null)} />}
     {term ? <LiveTerminal paneId={activePane.id} onChat={() => setTerm(false)} /> : <>
     {(offline || (error && data)) && <div className="reconnect-banner" role="status"><WifiOff size={15} /><span>{offline ? 'You are offline. Tether reconnects when the network is back.' : `Cannot reach ${host}. Reconnecting…`}</span><RetryButton label="Retry now" className="" onRetry={refresh} /></div>}
-    {data && activePane.agent === 'shell' && <div className="start-options"><button disabled={!writable || acting} onClick={() => void start('claude')}>Start Claude<ChevronRight size={16} /></button><button disabled={!writable || acting} onClick={() => void start('codex')}><span>Start Codex<FoundryTag api={api} /></span><ChevronRight size={16} /></button></div>}
+    {activePane.agent === 'shell' && <ShellStartOptions api={api} ready={!!data} disabled={!writable || acting} onStart={agent => void start(agent)} />}
     <div className="chat-pager" id={tabPanelId} role={session ? 'tabpanel' : undefined} aria-label={session ? chatTitle(pane, session) : undefined}><div className="chat-page" ref={page}>
     <ThreadPrimitive.Root className={opening ? 'thread opening' : 'thread'}><div className="chat-scroll" ref={viewport} onTouchStart={swipeStart} onTouchMove={event => { pullMove(event); swipeMove(event) }} onTouchEnd={swipeEnd} onTouchCancel={swipeCancel} onScroll={() => {
       const view = viewport.current
@@ -1408,6 +1408,7 @@ export function Chat({ liveReplyPreview, headerSwipe = false, pane, session, api
       onApplied={(message, shown) => { if (!shown) setToast(message); readFooter.current() }}
       onContinue={activePane.agent === 'claude' || activePane.agent === 'codex' ? () => { setModelSheet(false); setContinueSheet(true) } : undefined} />}
     {pane.id === task.id && <TaskNeeds api={api} task={task} children={children} onOpen={onOpenPane} onUpdate={onUpdate} />}
+    {activePane.agent === 'antigravity' && data?.usage?.billing === 'Gemini API key' && <p className="agy-billing">Gemini API key · usage in Google AI Studio</p>}
     <Composer onTerminalEscape={() => void sendKey('Escape')} options={activePane.agent === 'shell' ? undefined : <span className="composer-pills">
       <button type="button" className="pill" aria-label={`Model and effort${advisorAlert ? `. Advisor ${footer.advisor?.name} is not attached` : ''}${tierLabel}`} disabled={!writable || state === 'Working'} aria-haspopup="dialog" aria-expanded={!!modelSheet} onClick={event => setModelSheet(modelSheet ? false : pillAnchor(event.currentTarget))}>
         {advisorAlert && <TriangleAlert size={13} className="pill-warning" aria-hidden="true" />}

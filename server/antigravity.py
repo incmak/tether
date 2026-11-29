@@ -9,6 +9,7 @@ import threading
 import time
 
 from activity import merge as merge_activity, notice as notice_item, action as activity_action, group_actions
+from antigravity_provider import BILLING, GEMINI_KEY
 import paths
 import procinfo
 
@@ -316,14 +317,16 @@ def snapshot(entry, clean, read_records, normalize_usage):
     if not isinstance(metrics, dict):
         metrics = {}
     busy = current_report(entry, metrics=metrics).get('agent_state') in BUSY_STATES
-    if not metrics.get('quota'):  # an agy started without the status hook: the account quota still shows from its newest report
+    key_mode = entry.get('agy_credential') == GEMINI_KEY
+    if not key_mode and not metrics.get('quota'):  # without the status hook, use the latest account report
         metrics = dict(metrics, **account_quota())
     context = metrics.get('context_window', {})
     windows = []
     model = metrics.get('model', {})
     model_name = (str(model.get('id', '')) + ' ' + str(model.get('display_name', ''))).lower()
     bucket = bucket_for(model_name)
-    for name, quota in metrics.get('quota', {}).items():
+    quotas = {} if key_mode else metrics.get('quota', {})
+    for name, quota in quotas.items():
         if not isinstance(quota, dict):
             continue
         reset = quota.get('reset_time')
@@ -341,10 +344,12 @@ def snapshot(entry, clean, read_records, normalize_usage):
         timeline.append((position if position is not None else max(positions.values(), default=0) + 1, notice))
     timeline.extend(extras)
     timeline.sort(key=lambda item: item[0])
-    return {'messages': group_actions(merge_activity([message for _, message in timeline])), 'busy': busy,
-            'usage': dict(normalize_usage({'percent': context.get('used_percentage'), 'tokens': context.get('total_input_tokens'),
-                                           'limit': context.get('context_window_size')}, windows, metrics.get('reported_at')),
-                          model=model.get('display_name') or model.get('id') or ''),
+    usage = dict(normalize_usage({'percent': context.get('used_percentage'), 'tokens': context.get('total_input_tokens'),
+                                  'limit': context.get('context_window_size')}, windows, metrics.get('reported_at')),
+                 model=model.get('display_name') or model.get('id') or '')
+    if key_mode:
+        usage['billing'] = BILLING
+    return {'messages': group_actions(merge_activity([message for _, message in timeline])), 'busy': busy, 'usage': usage,
             'thread': entry['thread'], 'agent': 'antigravity', 'session': entry['id'], 'writable': entry['writable'],
             'messaging_note': ''}
 

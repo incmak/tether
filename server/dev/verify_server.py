@@ -78,7 +78,7 @@ FIXTURES = {
 REFUSED = {
     'GET': {
         # These inspect host services, credentials, processes, or live account data.
-        'accounts', 'browser/extension/devices', 'browser/extension/download',
+        'accounts', 'antigravity-provider', 'browser/extension/devices', 'browser/extension/download',
         'browser/live', 'browser/snapshot', 'browser/stream', 'browser/tabs',
         'dev-preview', 'foundry-spend', 'friday-notes', 'host-stats', 'live/agent', 'live/brief',
         'login/state', 'passkeys', 'upkeep/ops', 'upkeep/ops/note', 'upkeep/prune', 'usage?live=1',
@@ -116,7 +116,7 @@ REFUSED = {
         'suggest-groups', 'suggest-name', 'tab-brief', 'task-models', 'tmux-sessions', 'type', 'unqueue',
         'task-tree/answer', 'task-tree/close', 'task-tree/done', 'task-tree/move',
         # These access live browsers, host services, login flows, or external workers.
-        'accounts/refresh', 'accounts/switch', 'browser/ack', 'browser/agents', 'browser/agents/setup',
+        'accounts/refresh', 'accounts/switch', 'antigravity-provider', 'browser/ack', 'browser/agents', 'browser/agents/setup',
         'browser/ask/dismiss', 'browser/close', 'browser/device', 'browser/extension/pair',
         'browser/extension/revoke', 'browser/history', 'browser/input', 'browser/navigate',
         'browser/new', 'browser/show', 'browser/signed/allow', 'browser/signed/deny',
