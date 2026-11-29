@@ -1,0 +1,40 @@
+
+      ▄▀▀▄
+     ▀▀▀▀▀▀
+    ▀▀▀▀▀▀▀▀
+   ▄▀▀    ▀▀▄
+  ▄▀▀      ▀▀▄
+
+  Antigravity CLI 1.5.19
+  user@example.com (Antigra
+  Gemini 4 Hydrogen (High)
+  ~/project
+
+────────────────────────────────
+> /model
+────────────────────────────────
+> /model            Set a mo...
+  /domain-modeling  Build an...
+
+  ↑/↓ Navigate · enter Select ·
+esc to cancel
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+

@@ -1,0 +1,40 @@
+  user@example.com (Antigra
+  Gemini 4 Hydrogen (Medium)
+  ~/project
+
+> /model
+  ⎿  Exited /model command
+
+> /model
+  ⎿  Exited /model command
+
+> /model
+  ⎿  Exited /model command
+
+> /model
+  ⎿  Model set to Gemini 4
+     Hydrogen (Medium)
+
+────────────────────────────────
+>
+────────────────────────────────
+Switch Model
+
+  Search:
+          ────────────────────
+
+  Gemini 4 Hydrogen            (
+  Gemini 3.8 Flash
+  Claude Sonnet 4.6 (Thinking)
+  Claude Opus 4.6 (Thinking)
+  GPT-OSS 120B (Medium)
+> Gemini 4 Carbon
+  Gemini 4 Argon
+  Gemini 4 Neon
+
+  Paid Pro · Available on paid G
+
+Keyboard: ↑/↓ Navigate
+  esc Go Back
+
+      Gemini 4 Hydrogen · medium

@@ -869,7 +869,6 @@ dialog::backdrop { background: #11110e66; opacity: calc(1 - var(--sheet-progress
 .info-list div { display: grid; gap: 2px; }
 .info-list dt { font-size: 12px; color: var(--muted); }
 .info-list dd { margin: 0; overflow-wrap: anywhere; }
-.refresh-models { display: inline-flex; align-items: center; gap: 6px; min-height: 40px; color: var(--accent-ink); font-size: 14px; }
 .usage-account { margin: -4px 0 8px; font-size: 13px; color: var(--muted); overflow-wrap: anywhere; }
 
 /* Live parts of Claude's screen: spinner, running tool, Heads up card, goal and task chips. */
@@ -1303,7 +1302,6 @@ button.live-chip:active { background: var(--line); }
 .codex-run-options legend { font-size: 13px; margin-bottom: 4px; }
 .codex-run-options .project-size-row { margin: 8px 0; }
 .codex-run-options .project-size-row label { width: 80px; font-size: 13px; }
-.model-tabs { margin: 0 0 12px; }
 .model-sheet .settings-group { border: 0; padding: 0; background: none; }
 .settings-group .scheme-grid { grid-template-columns: repeat(auto-fill, minmax(88px, 1fr)); gap: 4px; }
 .settings-group .scheme { min-height: var(--control); gap: 5px; padding: 6px; font-size: 11px; }

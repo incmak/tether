@@ -2723,7 +2723,6 @@ class Handler(BaseHTTPRequestHandler):
                 screen_read_at = time.time()  # before capture: hooks during the read still win
                 screen = capture(config, styled=True) if config['agent'] == 'claude' else ''
                 result = footer.parse(screen) if config['agent'] == 'claude' else {}
-                result = claude_hooks.overlay(config, result, screen_read_at=screen_read_at)
                 if config['agent'] == 'codex' and not config.get('ambiguous'):
                     state = history.read(config['transcript'], codex_state, codex_consume, with_offset=True)
                     result = codex_footer(config, codex_metrics(config, state['usage'], state['model'], state.get('effort', ''),
@@ -2746,8 +2745,10 @@ class Handler(BaseHTTPRequestHandler):
                         if isinstance(started, (int, float)) and started <= now:
                             result['spinner'] = {'verb': 'Working…', 'detail': claude_hooks.elapsed(started, now)}
                 if config['agent'] == 'claude' and not config.get('ambiguous'):
+                    metrics = agents.claude_metrics(config.get('thread'))
+                    result = claude_hooks.overlay(config, result, screen_read_at=screen_read_at, metrics=metrics)
                     result['heads_up'] = footer.card_note(result.get('heads_up'), config.get('thread'), screen=screen)
-                    result['model'] = agents.claude_model(config.get('thread'))
+                    result['model'] = agents.claude_model(config.get('thread'), metrics=metrics)
                     result['advisor'] = claude_advisor.tab_state(claude_advisor.pane_mark(config.get('id')), result['model'])
                 self.respond(200, result)
             elif path == '/mobile/api/shell-output':
@@ -3808,6 +3809,11 @@ class Handler(BaseHTTPRequestHandler):
                     return
                 self.respond(200, {'accepted': True})
                 return
+            if self.path == '/mobile/api/model':
+                # Row IDs are positions. Require a label before looking up the pane.
+                label = body.get('label')
+                if not isinstance(label, str) or not label.strip():
+                    raise ValueError('Refresh the page, then choose the model again.')
             config = choose(body.get('session'))
             if (self.path != '/mobile/api/subagent-stop' or 'thread' in body) and body.get('thread') != config.get('thread'):
                 self.respond(409, {'error': 'This session changed conversations. Reload its tab before sending.'})
@@ -3837,9 +3843,12 @@ class Handler(BaseHTTPRequestHandler):
                         result = model_picker.options(config)
                     else:
                         model, effort = body.get('model'), body.get('effort')
-                        if not isinstance(model, str) or not model or not (effort is None or isinstance(effort, str)):
+                        active = body.get('active', False)
+                        if (not isinstance(model, str) or not model
+                                or (effort is not None and not isinstance(effort, str))
+                                or not isinstance(active, bool)):
                             raise ValueError('Choose a model first.')
-                        result = model_picker.apply(config, model, effort or None)
+                        result = model_picker.apply(config, model, effort or None, label=body['label'], active=active)
                 self.respond(200, result)
                 return
             if self.path == '/mobile/api/mode':

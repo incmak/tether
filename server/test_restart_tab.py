@@ -22,6 +22,7 @@ REQUEST = {'pane': '%7', 'thread': THREAD, 'project': PROJECT, 'session': 'Beta'
 REPLY = {'pane': '%7', 'thread': THREAD}
 ROUTE = '/mobile/api/restart-tab'
 FIXTURES = Path(__file__).with_name('fixtures')
+ANTIGRAVITY_RULE = '─' * 32
 
 
 class RestartTests(unittest.TestCase):
@@ -252,7 +253,7 @@ class RestartTests(unittest.TestCase):
         for agent, screen, name, changed in [
             ('claude', 'some line\n❯\n', 'Claude', 'Claude 2.1.330'),
             ('codex', '›\n\n', 'Codex', 'Codex 0.170.0'),
-            ('antigravity', '>\n', 'Antigravity', 'An Antigravity update'),
+            ('antigravity', f'{ANTIGRAVITY_RULE}\n>\n{ANTIGRAVITY_RULE}\n', 'Antigravity', 'An Antigravity update'),
         ]:
             fields = {'agent': agent, 'agent_version': '2.1.330' if agent == 'claude' else None}
             with self.subTest(agent=agent), patch.dict(self.entry, fields):
@@ -297,11 +298,28 @@ class RestartTests(unittest.TestCase):
 
     def test_antigravity_requires_a_styled_placeholder_for_empty_input(self):
         self.entry['agent'] = 'antigravity'
-        self.screen = '> \x1b[2mType a message\x1b[0m\n'
+        self.screen = f'{ANTIGRAVITY_RULE}\n> \x1b[2mType a message\x1b[0m\n{ANTIGRAVITY_RULE}\n'
         terminal_input.empty_prompt(self.entry, self.events.run, read_only=True)
-        self.screen = '> Type a message\n'
+        self.screen = f'{ANTIGRAVITY_RULE}\n> Type a message\n{ANTIGRAVITY_RULE}\n'
         with self.assertRaises(terminal_input.DraftError):
             terminal_input.empty_prompt(self.entry, self.events.run, read_only=True)
+
+    def test_antigravity_rejects_invalid_input_frames_in_both_modes(self):
+        self.entry['agent'] = 'antigravity'
+        refusals = [
+            (True, 'Tether cannot verify the Antigravity input box, so it did not restart the tab. '
+             'Open the tab to check. An Antigravity update may have changed its screen.'),
+            (False, 'Cannot verify the Antigravity input box on screen. Open the pane in Terminals to see what it shows. '
+             'An Antigravity update may have changed the screen. Tether recognizes Antigravity CLI 1.5.19.'),
+        ]
+        for screen in ['>\n', f'{ANTIGRAVITY_RULE}\n>\n{ANTIGRAVITY_RULE[:-1]}\n']:
+            self.screen = screen
+            for read_only, message in refusals:
+                with self.subTest(screen=screen, read_only=read_only):
+                    with self.assertRaises(RuntimeError) as raised:
+                        terminal_input.prompt_draft(self.entry, self.events.run, read_only=read_only)
+                    self.assertEqual(str(raised.exception), message)
+        self.assertEqual(self.writes(), [])
 
     def test_hidden_prompt_does_not_resize_or_dismiss_panels(self):
         self.screen = '/usage\n'

@@ -1,9 +1,9 @@
 import { TaskClose } from './TaskClose'
 import { canMoveInto, moveIntoTask, taskChildren } from './taskTree'
-import { Bone, Loading, Skeleton } from './Skeleton'
+import { Bone, Skeleton } from './Skeleton'
 import { useWords, count } from './words'
-import { useCallback, useEffect, useRef, useState } from 'react'
-import { FolderInput, Eye, Archive, ListChecks, ArchiveRestore, ArrowDown, BookMarked, ArrowUp, Bell, Check, Columns2, GitFork, LayoutDashboard, Merge, ArrowRightLeft, Plus, PanelBottom, PanelRight, Pencil, Pin, PinOff, Shapes, Sparkles, RotateCw, Rows2, Square, Trash2, Network, X } from 'lucide-react'
+import { useEffect, useState } from 'react'
+import { FolderInput, Eye, Archive, ListChecks, ArchiveRestore, ArrowDown, BookMarked, ArrowUp, Bell, Check, Columns2, GitFork, LayoutDashboard, Merge, ArrowRightLeft, Plus, PanelBottom, PanelRight, Pencil, Pin, PinOff, Shapes, Sparkles, Rows2, Square, Trash2, Network, X } from 'lucide-react'
 import { ColorRow, GroupPicker } from './Organize'
 import type { SessionGroup, TagColor } from './Organize'
 import { ReviewLinkPicker } from './ReviewLinks'
@@ -11,9 +11,8 @@ import { ListSearch } from './ListSearch'
 import { useListSearch } from './listSearch'
 import { CoordinatorPicker, canCoordinate, coordinatorLabel } from './Coordinator'
 import { SelectMenu } from './SelectMenu'
-import { TabAdvisor } from './ClaudeAdvisor'
 import { SESSION_NAME, SESSION_NAME_HELP, canFork, creditsLabel, errorText, usageLabel } from './api'
-import type { Api, Catalog, Footer, ModelOptions, Pane, PastChat } from './api'
+import type { Api, Catalog, Footer, Pane, PastChat } from './api'
 import { closeTab } from './tabSelection'
 import { loadCatalog } from './Suggest'
 import { chatSlug, resumeChat } from './ChatPicker'
@@ -23,12 +22,10 @@ import { AgentIcon, PANE_ICONS, agentNames, paneTitle, shownIndex } from './Side
 import type { Session } from './Sidebar'
 import { KeepChoice, keepNeeded } from './Project'
 import type { Keep, ProjectMarks } from './Project'
-import { GlobalCodexLevel } from './CodexLevel'
 import { CopyNames } from './CopyNames'
 import { NewGroup, SuggestStacks, TabGroupPicker } from './Groups'
 import type { MainModel } from './prefs'
 import { placeName } from './groups'
-import { wheelSideways } from './wheelSideways'
 import { fmtDateTime, useTetherZone } from './zone'
 
 type PaneLevel = 'all' | 'important' | 'urgent' | 'off'
@@ -422,75 +419,6 @@ export function Tools({ api, pane, onPick, onClose }: { api: Api; pane: Pane; on
       {groups.map(group => <details key={group.title} className="tools-group"><summary>{group.title} <span className="group-count">{group.items.length}</span></summary>
         <ul>{group.items.map(item => <li key={item.name}><button type="button" onClick={() => onPick(insert(item.name))}><strong>{item.name.startsWith('$') ? item.name : '/' + item.name}</strong>{item.description && <small>{item.description}</small>}</button></li>)}</ul>
       </details>)}
-    </>}
-  </dialog>
-}
-
-// Model and effort, read from the agent's own /model picker (it opens, is read and closes again: a few seconds).
-// The model list costs about 5 seconds (the terminal opens /model), so keep the last one per agent and refresh on request.
-const modelCacheKey = (agent: string) => `tether.models.${agent}`
-function cachedModels(agent: string): ModelOptions | null {
-  try { return JSON.parse(localStorage.getItem(modelCacheKey(agent)) ?? 'null') as ModelOptions | null } catch { return null }
-}
-// Mark the model the status line shows now; the cached "current" flag may be old.
-function markCurrent(options: ModelOptions, label?: string, effort?: string): ModelOptions {
-  const name = label?.toLowerCase()
-  const match = name ? options.models.find(item => item.label.toLowerCase() === name) ?? options.models.find(item => item.label.toLowerCase().includes(name)) : undefined
-  return { ...options, models: match ? options.models.map(item => ({ ...item, current: item.id === match.id })) : options.models, current_effort: effort ?? options.current_effort }
-}
-export function ModelSheet({ api, pane, thread, currentLabel, currentEffort, advisor, onClose, onDone, onContinue }: { advisor?: Footer['advisor']; onContinue?: () => void; api: Api; pane: Pane; thread: string | null; currentLabel?: string; currentEffort?: string; onClose: () => void; onDone: (message: string) => void }) {
-  const initial = cachedModels(pane.agent)
-  const [data, setData] = useState<ModelOptions | null>(initial && markCurrent(initial, currentLabel, currentEffort))
-  const [note, setNote] = useState('')
-  const [loading, setLoading] = useState(!initial)
-  const [model, setModel] = useState(() => data ? (data.models.find(item => item.current) ?? data.models[0])?.id ?? '' : '')
-  const [effort, setEffort] = useState(data?.current_effort ?? '')
-  const [busy, setBusy] = useState(false)
-  const modal = useModal(true, () => { if (!busy) onClose() })
-  const [view, setView] = useState<'model' | 'codex'>('model')
-  const live = useRef(true)
-  useEffect(() => () => { live.current = false }, [])
-  const fetchList = useCallback(() => {
-    api<ModelOptions>('model-options', { session: pane.id, thread }).then(result => {
-      if (!live.current) return
-      try { localStorage.setItem(modelCacheKey(pane.agent), JSON.stringify(result)) } catch { /* private mode */ }
-      setData(result); setLoading(false)
-      setModel((result.models.find(item => item.current) ?? result.models[0])?.id ?? '')
-      setEffort(result.current_effort ?? '')
-    }, failure => { if (live.current) { setNote(errorText(failure)); setLoading(false) } })
-  }, [api, pane.id, pane.agent, thread])
-  useEffect(() => { if (!initial) fetchList() }, [])  // eslint-disable-line react-hooks/exhaustive-deps -- first open only
-  const chosen = data?.models.find(item => item.id === model)
-  const current = data?.models.find(item => item.current)
-  const changed = !!data && (model !== current?.id || (effort || null) !== (data.current_effort ?? null))
-  async function apply() {
-    if (!data) return
-    setBusy(true); setNote('Applying… the agent is being switched.')
-    try {
-      const result = await api<{ message?: string }>('model', { session: pane.id, thread, model, effort: effort && effort !== data.current_effort && chosen?.effort !== false ? effort : null })
-      onDone(result.message || 'Model changed.')
-    } catch (failure) { setNote(errorText(failure)); setBusy(false) }
-  }
-  return <dialog {...modal} className="sheet model-sheet" aria-labelledby="model-title">
-    <div className="sheet-heading"><h2 id="model-title">Model</h2><button type="button" className="icon-button" aria-label="Close" disabled={busy} onClick={onClose}><X /></button></div>
-    {onContinue && (pane.agent === 'claude' || pane.agent === 'codex') && <button type="button" className="secondary create-button" disabled={busy || loading} onClick={onContinue}><ArrowRightLeft size={16} />Continue with…</button>}
-    {pane.agent === 'claude' && <div ref={wheelSideways} className="settings-tabs model-tabs" role="tablist" aria-label="Model or Codex">
-      {(['model', 'codex'] as const).map(item => <button type="button" role="tab" key={item} id={`model-tab-${item}`} aria-selected={view === item} aria-controls="model-panel" tabIndex={view === item ? 0 : -1} disabled={busy}
-        onClick={() => setView(item)} onKeyDown={event => { if (event.key === 'ArrowLeft' || event.key === 'ArrowRight') { event.preventDefault(); const next = item === 'model' ? 'codex' : 'model'; setView(next); document.getElementById(`model-tab-${next}`)?.focus() } }}>
-        {item === 'model' ? 'This session' : 'Codex helper'}</button>)}
-    </div>}
-    {view === 'codex' ? <div role="tabpanel" id="model-panel" aria-labelledby="model-tab-codex"><GlobalCodexLevel api={api} /></div> : <>
-    <p className="sheet-sub">{pane.agent === 'antigravity' ? 'Applies as soon as you choose.' : 'Applies to this session only.'}</p>
-    {pane.agent === 'claude' && <TabAdvisor advisor={advisor} />}
-    {data && <div className="model-list" role="radiogroup" aria-label="Model">{data.models.map(item => <button key={item.id} type="button" role="radio" aria-checked={item.id === model} disabled={busy} onClick={() => setModel(item.id)}>
-      <span>{item.label}</span>{item.current && <small>current</small>}{item.id === model && <Check size={18} />}</button>)}</div>}
-    {data && data.efforts.length > 0 && chosen?.effort !== false && <fieldset className="choice"><legend>Effort</legend><div className="segmented effort-levels">
-      {data.efforts.map(level => <label key={level}><input type="radio" name="effort" value={level} checked={effort === level} disabled={busy} onChange={() => setEffort(level)} /><span>{level[0].toUpperCase() + level.slice(1)}</span></label>)}
-    </div></fieldset>}
-    {loading && <Loading className="hint" label="Reading the model list from the terminal… about 5 seconds." />}
-    {note && <p className="hint" role="status">{note}</p>}
-    {!loading && <button type="button" className="link-button refresh-models" disabled={busy} onClick={() => { setLoading(true); setNote(''); fetchList() }}><RotateCw size={14} />{data ? 'Refresh model list' : 'Try again'}</button>}
-    {data && <button type="button" className="primary create-button" disabled={busy || !changed} onClick={() => void apply()}>{busy ? 'Applying…' : 'Apply'}</button>}
     </>}
   </dialog>
 }

@@ -712,12 +712,15 @@ def menu_choose(entry, choice, label=None, answer=None, run=subprocess.run, slee
     press('Enter')
 
 
+PROMPT_MARKERS = {'claude': ('❯',), 'codex': ('›', '»'), 'antigravity': ('>',)}
+
+
 def menu_open(agent, lines):
     """A numbered menu waits at the bottom of the screen: two numbered rows, the cursor in the menu, and for Claude
     not a ruled draft that only looks like one. read_picker() uses the same test. attention() also accepts a Claude question that choice_state.ask_current
     reads whole."""
     tail = lines[-30:]
-    marker = {'claude': '❯', 'codex': '›', 'antigravity': '>'}.get(agent)
+    marker = PROMPT_MARKERS.get(agent)
     cursor_row = next((i for i in reversed(range(len(lines))) if CURSOR_ITEM.match(lines[i])), -1)
     return (sum(1 for line in tail if NUMBERED_ITEM.match(line)) >= 2 and cursor_in_menu(tail, marker)
             and not (agent == 'claude' and claude_input_box(lines, cursor_row)))
@@ -1065,7 +1068,7 @@ def attention(entry, screen, working, now=None, login_screen=None, styled_screen
     now = time.monotonic() if now is None else now
     lines = screen.rstrip().splitlines()
     tail = lines[-30:]
-    marker = {'claude': '❯', 'codex': '›', 'antigravity': '>'}.get(entry['agent'])
+    marker = PROMPT_MARKERS.get(entry['agent'])
     reason = None
     picker = None
     current = None
@@ -1355,8 +1358,8 @@ CODEX_PLAN_MODE = re.compile(r'^  Plan mode(?: \([^)]*to cycle\))?(?=\s{2,}⚠|$
 
 
 def codex_composer_row(lines):
-    """Return the row of Codex's last prompt marker if the footer verifies it."""
-    start = next((i for i in range(len(lines) - 1, -1, -1) if lines[i].startswith('›')), None)
+    """Return the row of Codex's last prompt marker ("›", or "»" in Ultra mode) if the footer verifies it."""
+    start = next((i for i in range(len(lines) - 1, -1, -1) if lines[i].startswith(PROMPT_MARKERS['codex'])), None)
     if start is None:  # a menu ("› 1. Yes") has its own footer, so codex_input_box refuses it
         return None
     end = next((i for i in range(start + 1, len(lines)) if not lines[i].strip()), len(lines))
@@ -1366,7 +1369,7 @@ def codex_composer_row(lines):
         hint = CODEX_PLAN_MODE.sub(lambda m: '  ← for agents' if m.group().startswith('  ') else '', lines[last])
         lines = lines.copy()
         lines[last] = CODEX_QUEUE_HINT.sub('  ← for agents', hint)
-    return start if codex_input_box(lines, end) else None
+    return start if codex_input_box(lines, start, end) else None
 
 
 def codex_composer_ready(plain_screen):
@@ -1645,27 +1648,57 @@ def small_pane_reason(entry, run=subprocess.run):
 # model ("GPT-6.2-Sol max · ~/project ·") and wraps anywhere (a long folder path fills whole rows), then one hint row
 # ("← for agents · ? for shortcuts", with an optional "⚠ 4 warnings · f2 to view"). Every row must fit: a phrase
 # somewhere in the rows is not enough (R8). Codex indents every footer row by exactly two spaces, wrapped rows too.
-CODEX_STATUS_START = re.compile(r'^[A-Za-z][\w.-]*\d[\w.-]*(?:\s+(?:minimal|low|medium|high|xhigh|extra high|max))?'
+CODEX_STATUS_START = re.compile(r'^[A-Za-z][\w.-]*\d[\w.-]*(?:\s+(?:none|minimal|low|medium|high|xhigh|extra high|max|ultra))?'
                                 r'(?:\s+(?:fast|ultrafast))?\s+·(?:\s|$)', re.I)
 CODEX_FOOTER_INDENT = re.compile(r'^  \S')
 CODEX_HINT = r'(?:\?\s+for\s+shortcuts|←\s+for\s+agents)'
-CODEX_HINT_ROW = re.compile(rf'^{CODEX_HINT}(?:\s+·\s+{CODEX_HINT})*(?:\s{{2,}}⚠\s+\d+\s+warnings?\s+·\s+f2\s+to\s+view)?$')
+CODEX_HINT_ROW = re.compile(rf'^{CODEX_HINT}(?:\s+·\s+{CODEX_HINT})*'
+                            r'(?:\s{2,}⚠\s+\d+\s+(?:warnings?\s+·\s+f2\s+to\s+view|·\s+f2))?$')
 
 
-def codex_input_box(lines, end):
+def codex_input_box(lines, start, end, *, slash_menu=False):
     """True when the Codex input ends at a blank line and only Codex's own footer follows: an optional status block
-    that starts with the model row, and the hint row last. Every row has Codex's two-space indent: any other row is an
-    unknown screen and refuses."""
-    if end >= len(lines) or lines[end].strip():
+    that starts with the model row or the Ultra banner, and the hint row last. The slash menu can hide the hint."""
+    if end >= len(lines):
+        return slash_menu
+    if lines[end].strip():
         return False
     rows = [line.rstrip() for line in lines[end + 1:] if line.strip()]
+    if lines[start].startswith('»') and rows and rows[0].strip() == 'U L T R A':
+        rows = rows[1:]
     if not all(CODEX_FOOTER_INDENT.match(row) for row in rows):
         return False
     rest = [row.strip() for row in rows]
-    if not 0 < len(rest) <= 6 or not CODEX_HINT_ROW.match(rest[-1]):
+    if len(rest) > 6:
         return False
-    status = rest[:-1]
-    return not status or CODEX_STATUS_START.match(status[0]) is not None
+    if rest and CODEX_HINT_ROW.fullmatch(rest[-1]):
+        rest.pop()
+    elif not slash_menu:
+        return False
+    return not rest or (CODEX_STATUS_START.match(rest[0]) is not None
+                        and not any(NUMBERED_ITEM.match(row) for row in rest[1:]))
+
+
+AGY_SCREEN_CHANGED = ' An Antigravity update may have changed the screen. Tether recognizes Antigravity CLI 1.5.19.'
+
+
+def antigravity_input_box(lines):
+    """Return the framed composer bounds when the composer can receive input."""
+    rules = [index for index, line in enumerate(lines) if re.fullmatch(r'─{3,}', line.rstrip())]
+    if len(rules) < 2:
+        return None
+    top, end = rules[-2:]
+    start = top + 1
+    if start >= end or lines[top].rstrip() != lines[end].rstrip() or not re.match(r'^>(?:\s|$)', lines[start]):
+        return None
+    below = [line for line in lines[end + 1:] if line.strip()]
+    # Slash completion belongs to the composer. A chooser can take focus
+    # while the composer is still visible above it.
+    completion = (below and below[0].startswith(('> /', '  /')) and below[-1].startswith('esc to cancel')
+                  and any(line.startswith('  ↑/↓ Navigate · enter Select') for line in below[1:-1]))
+    if not completion and (any(line.startswith('>') for line in below) or INPUT_HINT.search(joined_lines(below))):
+        return None
+    return start, end
 
 
 def _unverified_restart_prompt(entry):
@@ -1682,12 +1715,13 @@ def prompt_draft(entry, run=subprocess.run, *, read_only=False, _size_retry=True
     screen = ANSI_SGR.sub('', styled)
     if approval(screen):
         raise RuntimeError('Respond to the pending approval before sending a message.')
-    if entry['agent'] == 'claude' and (picker := cursor_picker(screen)):
+    agent = entry['agent']
+    if agent == 'claude' and (picker := cursor_picker(screen)):
         raise RuntimeError(f'Claude has the {picker["title"]} picker open. Choose an item or press Esc in the card.')
-    marker = {'claude': '❯', 'codex': '›', 'antigravity': '>'}[entry['agent']]
+    markers = PROMPT_MARKERS[agent]
     lines = screen.splitlines()
-    prompts = [i for i, line in enumerate(lines) if line.startswith(marker)]
-    if not prompts:
+    start = next((i for i in reversed(range(len(lines))) if lines[i].startswith(markers)), None)
+    if start is None:
         if not _size_retry:
             raise PaneTooSmall(SIZE_HELP)
         reason = small_pane_reason(entry, run)
@@ -1698,29 +1732,34 @@ def prompt_draft(entry, run=subprocess.run, *, read_only=False, _size_retry=True
             window_size.apply(run)
             time.sleep(.1)  # Let the agent redraw its input after SIGWINCH.
             return prompt_draft(entry, run, _size_retry=False)
-        name = {'claude': 'Claude', 'codex': 'Codex', 'antigravity': 'Antigravity'}[entry['agent']]
+        name = {'claude': 'Claude', 'codex': 'Codex', 'antigravity': 'Antigravity'}[agent]
         raise RuntimeError(f'Cannot find the {name} input box on screen. '
                            'Open the pane in Terminals to see what it shows.')
-    start = prompts[-1]
-    claude_box = entry['agent'] == 'claude' and claude_input_box(lines, start)
-    if (not claude_box
+    if agent == 'antigravity':
+        box = antigravity_input_box(lines)
+        if box is None:
+            if read_only:
+                raise _unverified_restart_prompt(entry)
+            raise RuntimeError('Cannot verify the Antigravity input box on screen. '
+                               'Open the pane in Terminals to see what it shows.' + AGY_SCREEN_CHANGED)
+        start, end = box
+    marker = lines[start][0]
+    claude_box = agent == 'claude' and claude_input_box(lines, start)
+    if (agent != 'antigravity' and not claude_box
             and (re.match(r'\s*\d+[.)]\s', lines[start][1:]) and menu_question(lines[start:])
-                 or re.match(r'^[>❯›]\s+\S', lines[start]) and INPUT_HINT.search(joined_lines(lines[start + 1:])))):
+                 or re.match(r'^[>❯›»]\s+\S', lines[start]) and INPUT_HINT.search(joined_lines(lines[start + 1:])))):
         # Codex marks the chosen row of a menu ("› 1. Review hooks") the same way as its input line.
-        name = {'claude': 'Claude', 'codex': 'Codex', 'antigravity': 'Antigravity'}[entry['agent']]
+        name = {'claude': 'Claude', 'codex': 'Codex'}[agent]
         raise RuntimeError(f'{name} is asking you to pick an option. Answer it above, then send again.')
-    if read_only and entry['agent'] == 'claude' and not claude_box:
+    if read_only and agent == 'claude' and not claude_box:
         raise _unverified_restart_prompt(entry)
-    draft = [lines[start][1:].strip()]
-    end = start + 1
-    for line in lines[end:]:
-        if line.lstrip().startswith('─') or (entry['agent'] == 'codex' and not line.strip()):
-            break
-        draft.append(line.strip())
-        end += 1
-    colour = 109 if entry['agent'] == 'antigravity' else None
+    if agent != 'antigravity':
+        end = next((i for i in range(start + 1, len(lines))
+                    if lines[i].lstrip().startswith('─') or (agent == 'codex' and not lines[i].strip())), len(lines))
+    draft = [lines[start][1:].strip(), *(line.strip() for line in lines[start + 1:end])]
+    colour = 109 if agent == 'antigravity' else None
     has_text = any(draft)
-    if read_only and entry['agent'] == 'codex' and not codex_input_box(lines, end):
+    if read_only and entry['agent'] == 'codex' and not codex_input_box(lines, start, end):
         raise _unverified_restart_prompt(entry)
     if has_text and placeholder_text(styled, marker, start=start, end=end, colour=colour) is not None:
         return []
