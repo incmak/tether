@@ -196,6 +196,7 @@ AGY_KEY_HINTS = ('Keyboard: ↑/↓ Navigate ←/→ Effort enter Select esc Go 
 AGY_LOCKED_HINT = 'Keyboard: ↑/↓ Navigate esc Go Back'
 AGY_LOCK_NOTE = re.compile(r'  \S.* · \S.*')
 AGY_PLAN_EXCLUSION = ' Not included with your current plan.'
+AGY_CURRENT_CONTEXT = re.compile(r'(?<= )\(current · [1-9][0-9]*(?:K(?P<end>\))?)?$')
 
 
 def antigravity_picker_frame(text):
@@ -233,13 +234,15 @@ def antigravity_panel(text):
         return None
     rows, width, shown_keys = frame
     lock_note = None
-    if rows and AGY_LOCK_NOTE.fullmatch(rows[-1]):
+    if rows and AGY_LOCK_NOTE.fullmatch(rows[-1]) and not AGY_CURRENT_CONTEXT.search(rows[-1]):
         if not AGY_LOCKED_HINT.startswith(shown_keys) or any(line.startswith('  Effort ') for line in rows[:-1]):
             return None
         lock_note = rows.pop().strip()
     elif not any(keys.startswith(shown_keys) for keys in AGY_KEY_HINTS):
         return None
-    if sum(line.startswith('> ') for line in rows) != 1 or any(RULE_LINE.match(line) or ' · ' in line for line in rows):
+    if sum(line.startswith('> ') for line in rows) != 1 or any(
+            RULE_LINE.match(line) or (' · ' in line and not (line.count(' · ') == 1 and AGY_CURRENT_CONTEXT.search(line)))
+            for line in rows):
         return None
     return rows, width, lock_note
 
@@ -262,14 +265,19 @@ def parse_antigravity(text):
         body = line[2:].strip()
         current = MODEL_CURRENT.search(body)
         label = body[:current.start()].rstrip() if current else body
-        clipped = width is not None and _terminal_columns(line) >= width
+        columns = _terminal_columns(line)
+        clipped = width is not None and columns >= width
         if lock_note and clipped:
             # The aligned current marker can be cut even when the model name is intact.
             name, gap, marker = body.rpartition('  ')
             if gap and marker and '(current)'.startswith(marker):
                 label, current, clipped = name.rstrip(), None, False
         # A bare label that reaches the pane edge may have lost more text.
-        if (current and body[current.start():] != '(current)'
+        context = AGY_CURRENT_CONTEXT.fullmatch(body, current.start()) if current else None
+        # In 1.5.20 the current marker can carry a context size. If only the size
+        # is cut at the pane edge, the marker still proves that the name is complete.
+        context_verified = context and (context['end'] or columns == width)
+        if (current and body[current.start():] != '(current)' and not context_verified
                 or re.search(r'\([^()]*$', label) or label.endswith(('…', '...'))
                 or not current and clipped):
             raise PickerError(NARROW_MODELS)

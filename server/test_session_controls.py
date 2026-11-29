@@ -2619,6 +2619,31 @@ class ModelPickerTests(unittest.TestCase):
         self.assertEqual(options['current_effort'], 'high')
         self.assertEqual(keys, ['Escape'])
 
+    def test_antigravity_1_5_20_key_models_at_both_widths(self):
+        import model_picker
+        labels = ['Gemini 4 Neon', 'Gemini 4 Carbon', 'Gemini 4 Hydrogen', 'Gemini 4 Argon',
+                  'Gemini 3.8 Flash', 'Gemini 3.7 Flash', 'Gemini 3.6 Flash', 'Gemini 3.1 Pro']
+        for width, effort in ((120, 'high'), (32, None)):
+            with self.subTest(width=width):
+                frame = self.screen(f'agy_1.5.20_key_models_{width}x40.txt')
+                self.assertTrue(model_picker.picker_open('antigravity', frame))
+                parsed = model_picker.parse_antigravity(frame)
+                self.assertEqual([row['label'] for row in parsed['rows']], labels)
+                self.assertEqual([row['label'] for row in parsed['rows'] if row['current']], ['Gemini 4 Hydrogen'])
+                self.assertIsNone(parsed['lock_note'])
+                self.assertEqual(parsed['effort'], effort)
+
+    def test_antigravity_accepts_only_a_complete_or_edge_clipped_context_size(self):
+        import model_picker
+        frame = self.screen('agy_1.5.20_key_models_120x40.txt')
+        moved = frame.replace(' (current · 512K)', '').replace('  Gemini 3.1 Pro\n', '  Gemini 3.1 Pro (current · 256K)\n')
+        moved = (moved[:moved.index('  Effort ')] + moved[moved.index('Keyboard:'):]).replace('←/→ Effort  ', '')
+        parsed = model_picker.parse_antigravity(moved)
+        self.assertEqual([row['label'] for row in parsed['rows'] if row['current']], ['Gemini 3.1 Pro'])
+        with self.assertRaisesRegex(model_picker.PickerError, 'pane is too narrow'):
+            model_picker.parse_antigravity(moved.replace('256K)', '25'))
+        self.assertIsNone(model_picker.parse_antigravity(moved.replace('(current · 256K)', '· unknown text')))
+
     def test_antigravity_parses_locked_rows_with_full_and_wrapped_hints(self):
         import model_picker
         for width in (120, 32):

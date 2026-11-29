@@ -590,6 +590,9 @@ a { -webkit-touch-callout: default; }
 .chat-empty p { color: var(--muted); font-size: 15px; line-height: 1.6; margin-top: 14px; }
 .start-options { display: flex; flex-wrap: wrap; gap: 10px; margin-top: 28px; }
 .start-options button { display: flex; gap: 14px; align-items: center; border: 1px solid var(--line); border-radius: var(--radius); padding: 10px 14px; font-size: 14px; }
+.start-options .antigravity-start { gap: 6px; text-align: left; }
+.antigravity-start svg { flex: none; }
+.antigravity-start .provider-tag { white-space: nowrap; }
 .empty-note { color: var(--muted); font-size: 14px; }
 .inline-error { color: var(--error); font-size: 14px; line-height: 1.6; }
 .approval-banner { padding: 14px 22px; border-bottom: 1px solid var(--line); background: var(--sidebar); font-size: 13px; }
@@ -1587,6 +1590,7 @@ button.live-chip:active { background: var(--line); }
 .pill-warning { flex: none; color: var(--attention); }
 .provider-warning { margin: 8px 0 0; padding: 8px 10px; border-left: 3px solid var(--attention); background: var(--hover); border-radius: 0 var(--radius-sm) var(--radius-sm) 0; font-size: 13px; line-height: 1.5; color: var(--text); }
 .provider-tag { color: var(--attention); font-weight: 600; }
+.agy-billing { flex: none; align-self: center; max-width: 100%; margin: 0; padding: 0 14px; color: var(--muted); font-size: 12px; line-height: 1.5; text-align: center; }
 .provider-badge { flex: none; padding: 1px 6px; border: 1px solid var(--attention); border-radius: var(--radius-sm); color: var(--attention); font-size: 11px; font-weight: 600; }
 .codex-provider .segmented input:disabled + span { opacity: .5; }
 .codex-provider .segmented input:disabled { cursor: not-allowed; }

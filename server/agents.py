@@ -9,6 +9,7 @@ import time
 from datetime import datetime
 from antigravity import live_entry as antigravity_entry, process_start
 from quota_notices import error_message, merge as merge_quota_notices
+import antigravity_provider
 import codex_provider
 import tool_details
 import activity
@@ -696,6 +697,7 @@ def discover(config, run, *, repair_zoom=True):
                 entry.update(agent='codex', writable=True, cwd=cwd, owner_pid=owner, process_start=started)
             elif agent in ('agy', 'exe'):
                 entry['agent'] = 'antigravity'
+                entry['agy_credential'] = antigravity_provider.pane_credential(owner)
                 # The native binary can hold the conversation lock inside the agy wrapper.
                 pids = [owner] + sorted(p for p in descendants(owner, processes)
                                         if p != owner and processes[p][1] in ('agy', 'exe'))

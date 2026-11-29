@@ -15,6 +15,7 @@ import unicodedata
 import uuid
 
 from antigravity import process_start, ROOT as AGY_ROOT, CACHE as AGY_CACHE, capture_notices, current_report, BUSY_STATES
+import antigravity_provider
 from quota_notices import capture as capture_quota_notices
 from codex_provider import PROFILE_NAME
 import detection_rules
@@ -2262,7 +2263,7 @@ def idle_shell_prompt(entry, run=subprocess.run):
     return prompt if re.search(r'[$#>%❯➜]$', prompt) else None
 
 
-def start_agent(entry, agent, run=subprocess.run, profile=None, *, arguments=()):
+def start_agent(entry, agent, run=subprocess.run, profile=None, *, arguments=(), credential=None):
     """Type the agent's launch command at the pane's idle shell prompt. profile: a Codex profile (`codex -p foundry`); None = the plan."""
     command = LAUNCHERS.get(agent)
     if not command:
@@ -2271,6 +2272,11 @@ def start_agent(entry, agent, run=subprocess.run, profile=None, *, arguments=())
         if agent != 'codex' or not PROFILE_NAME.fullmatch(profile):
             raise ValueError('Choose a supported Codex provider.')
         command += ' -p ' + profile
+    if credential is not None:
+        if agent != 'antigravity' or credential != antigravity_provider.GEMINI_KEY:
+            raise ValueError('Choose a supported Antigravity credential.')
+        script = Path(__file__).with_name('agy_gemini.sh')
+        command = f'sh {shlex.quote(str(script))} {shlex.quote(str(antigravity_provider.KEY_FILE))}'
     if arguments:
         command += ' ' + shlex.join(arguments)
     prompt = idle_shell_prompt(entry, run)
