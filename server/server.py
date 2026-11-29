@@ -27,6 +27,7 @@ from agents import records
 import agents
 import audit
 import codex_messages
+import codex_queue
 import continuations
 import coordinator
 import injected_prompts
@@ -53,7 +54,7 @@ import saved_accounts
 import history
 import chat_hidden
 import live as live_state
-from terminal_input import resume_command, resume_session, rename_agent
+from terminal_input import resume_command, resume_session, rename_agent, codex_rollout_state, fresh_codex_screen
 from terminal_input import stash_quiet_draft, restore_check, clear_unsent, prompt_draft
 import model_picker
 import prompt_actions
@@ -732,28 +733,40 @@ def settings():
     return {'thread': saved.get('thread'), 'transcript': saved.get('transcript')}
 
 
-STATUS_CACHE = {}  # entry id -> (when, status)
+STATUS_CACHE = {}  # entry id -> (when, status, codex_fresh)
 STATUS_LOCK = threading.Lock()
 STATUS_PANE_LOCKS = {}
 
 
-def shared_status(entry, *, fresh=False):
-    """live_status for the session list and the monitor, which would otherwise each re-read the pane every few seconds."""
+def cached_status(entry, *, fresh=False):
+    """Share one pane read and cache the Codex banner separately from the status fields."""
     with STATUS_LOCK:
         pane_lock = STATUS_PANE_LOCKS.setdefault(entry['id'], threading.Lock())
     with pane_lock:
-        when, status = STATUS_CACHE.get(entry['id'], (0.0, None))
-        if fresh or time.monotonic() - when > 1:
+        when, status, codex_fresh = STATUS_CACHE.get(entry['id'], (0.0, None, False))
+        if status is None or fresh or time.monotonic() - when > 1:
+            codex_fresh = False
+
+            def observe_banner(screen):
+                nonlocal codex_fresh
+                codex_fresh = fresh_codex_screen(screen)
+
             try:
-                status = auto_resume.overlay(entry, live_status(entry))
+                sampled = live_status(entry, on_screen=observe_banner) if entry.get('agent') == 'codex' else live_status(entry)
+                status = auto_resume.overlay(entry, sampled)
             except (OSError, ValueError, KeyError, subprocess.SubprocessError):  # a pane that just closed must not fail the whole tab list
                 status = {'state': 'Unavailable', 'approval': None}
             if (status.get('attention') or {}).get('askBridge'):
                 STATUS_CACHE.pop(entry['id'], None)  # Keep question payloads in the bounded bridge store only.
             else:
-                STATUS_CACHE[entry['id']] = (time.monotonic(), status)
+                STATUS_CACHE[entry['id']] = (time.monotonic(), status, codex_fresh)
             track(entry['id'], status['state'])
-        return status
+        return status, codex_fresh
+
+
+def shared_status(entry, *, fresh=False):
+    """Cached pane status for callers that only need the status fields."""
+    return cached_status(entry, fresh=fresh)[0]
 
 
 def fresh_status(entry):
@@ -850,6 +863,15 @@ def forget_sessions():
         SESSIONS_GENERATION[0] += 1
 
 
+def add_restart_target(moved):
+    """Bind the restart offer to the moved pane's current chat."""
+    if moved.get('restart'):
+        forget_sessions()
+        entry = next((item for item in sessions() if item['id'] == moved['pane']), None)
+        moved['restart'].update(pane=moved['pane'],
+                                thread=entry.get('thread') if entry and not entry.get('pending_conversation') else None)
+
+
 def build_listing():
     entries = sessions()
     rows = session_rows(entries)
@@ -859,6 +881,10 @@ def build_listing():
     except Exception:  # a review-store read error must not hide the session list
         links = {}
         paused = {}
+    try:
+        grants = review_links.grantable({entry['id']: helper_tabs._thread(entry) for entry in entries})
+    except Exception:  # a review-store read error must not hide the session list
+        grants = {}
     try:
         escalations = review_links.escalated(entries)
     except Exception:  # a review-store read error must not hide the session list
@@ -873,6 +899,8 @@ def build_listing():
         if links.get(row['id']):
             row['reviewers'] = links[row['id']]
         row['reviewers_paused'] = paused.get(row['id'], [])
+        if row['id'] in grants:
+            row['review_grant'] = grants[row['id']]
         row.update(helper_fields.get(row['id'], {}))
         if row['id'] in escalations:
             row['escalated'] = True
@@ -923,12 +951,35 @@ def etag_matches(header, tag):
 SESSION_ROW_POOL = ThreadPoolExecutor(max_workers=6, thread_name_prefix='session-row')
 
 
+def session_context_percent(entry):
+    """Current context for a bound conversation, without a chat snapshot or a quota lookup."""
+    thread = entry.get('thread')
+    if not thread or entry.get('pending_conversation') or entry.get('ambiguous'):
+        return None
+    agent = entry.get('agent')
+    if agent == 'codex':
+        if entry.get('codex_binding') not in agents.BOUND:
+            return None
+        _, info = codex_rollout_state(entry.get('transcript'))
+        return codex_context(info)['percent'] if info else None
+    if agent == 'claude':
+        report = agents.claude_report(thread)
+    elif agent == 'antigravity':
+        report = antigravity.current_report(entry)
+    else:
+        return None
+    context = report.get('context_window')
+    percent = context.get('used_percentage') if isinstance(context, dict) else None
+    return min(100, percent) if type(percent) in (int, float) and 0 <= percent < math.inf else None
+
+
 def session_row(entry):
     """One pane in the session list. `needs` is a one-line summary when the pane waits on the user (the desktop "Needs you" list)."""
-    status = shared_status(entry)
+    status, codex_fresh = cached_status(entry)
+    context = None if codex_fresh else session_context_percent(entry)
     return dict({key: entry.get(key) for key in ('id', 'tmux_session', 'label', 'agent', 'thread', 'writable', 'pane_name', 'tmux_pane_name', 'pane_icon', 'agent_name', 'codex_profile', 'worktree', 'group', 'role')},
                 **({'coordinator': entry['coordinator']} if entry.get('coordinator') in coordinator.MODES else {}),
-                dir=home_path(tab_folder(entry)), **status, **timeline(entry['id']), needs=needs.summary(status),
+                dir=home_path(tab_folder(entry)), **status, **timeline(entry['id']), needs=needs.summary(status), context_percent=context,
                 ask=attention.STORE.ask(entry['id'], entry.get('thread')),
                 brief=tab_brief.public(tab_brief.STORE.get(entry.get('thread'))) if entry.get('thread') else None)
 
@@ -1080,6 +1131,14 @@ def codex_state():
             'usage': None, 'model': '', 'effort': '', 'tier': '', 'credits': None}
 
 
+def codex_context(info):
+    last = info.get('last_token_usage')
+    tokens = last.get('total_tokens') if isinstance(last, dict) else None
+    limit = info.get('model_context_window')
+    percent = min(tokens, limit) / limit * 100 if type(tokens) is int and tokens >= 0 and type(limit) is int and limit > 0 else None
+    return {'percent': percent, 'tokens': tokens, 'limit': limit, 'total_token_usage': info.get('total_token_usage')}
+
+
 def transcript_time(stamp, *, require_timezone=False):
     """Epoch seconds for an ISO transcript timestamp, or None when it does not parse."""
     if not isinstance(stamp, str):
@@ -1145,18 +1204,15 @@ def codex_consume(state, index, entry, *, offset=None):
                 messages.append({'id': str(index), 'role': 'assistant', 'kind': 'notice',
                                  'text': text, 'time': entry.get('timestamp')})
         if kind == 'token_count':
-            info = payload.get('info') or {}
-            tokens = (info.get('last_token_usage') or {}).get('total_tokens')
-            limit = info.get('model_context_window')
+            info = payload.get('info')
             rates = payload.get('rate_limits') or {}
             windows = [{'label': f"{value['window_minutes'] / 60:g}h", 'percent': value.get('used_percent'),
                         'resets_at': value.get('resets_at')}
                        for key in ('primary', 'secondary') if isinstance((value := rates.get(key)), dict)
                        and isinstance(value.get('window_minutes'), (int, float)) and value.get('used_percent') is not None]
             previous = state['usage'] or ({}, [], None)
-            context = {'percent': tokens / limit * 100 if tokens is not None and limit else None,
-                       'tokens': tokens, 'limit': limit, 'total_token_usage': info.get('total_token_usage')}
-            state['usage'] = (context if info else previous[0], windows if rates else previous[1], entry.get('timestamp'))
+            context = codex_context(info) if isinstance(info, dict) and info else previous[0]
+            state['usage'] = (context, windows if rates else previous[1], entry.get('timestamp'))
             if rates:
                 state['credits'] = rates.get('credits')
         if kind == 'task_started':
@@ -1404,14 +1460,6 @@ def epoch_of(value):
         return datetime.fromisoformat(str(value).replace('Z', '+00:00')).timestamp()
     except ValueError:
         return None
-
-
-def fresh_codex_screen(screen):
-    """True when the pane shows Codex's start banner and nothing said yet (a new session, or one just cleared with /clear)."""
-    lines = [line.strip() for line in screen.splitlines()]
-    if not any('OpenAI Codex' in line for line in lines):
-        return False
-    return not any(line.startswith('•') for line in lines) and sum(line.startswith('›') for line in lines) <= 1
 
 
 def codex_metrics(config, reported_usage, model='', effort='', credits=None, *, tier=''):
@@ -1977,8 +2025,14 @@ def chat_payload(config, shell_mode=False, limit=DEFAULT_WINDOW, preview=False):
     """One chat view: the latest `limit` messages plus how many older ones were left out."""
     before = change_signature(config) if preview else None
     shell = config['agent'] == 'shell' and shell_mode
+    read_codex_queue = config['agent'] == 'codex' and not shell_mode
     sampled = time.time() if config['agent'] == 'claude' else None
-    state = {'state': 'Shell', 'approval': None} if shell else auto_resume.overlay(config, live_status(config))
+    screens = []
+    if shell:
+        state = {'state': 'Shell', 'approval': None}
+    else:
+        status = live_status(config, on_screen=screens.append) if read_codex_queue else live_status(config)
+        state = auto_resume.overlay(config, status)
     data = shell_snapshot(config) if shell else marked_snapshot(config)
     if not shell and isinstance(data.get('messages'), list):
         data = dict(data, messages=shell_log.merge(config['id'], data['messages']))
@@ -2004,6 +2058,8 @@ def chat_payload(config, shell_mode=False, limit=DEFAULT_WINDOW, preview=False):
             stale = STALE_QUEUE.get(transcript, ()) if transcript else ()
             queued = [item for item in queued if item['id'] not in stale]
         data = dict(data, queued=queued[-50:])
+    elif read_codex_queue:
+        data = dict(data, queued=codex_queue.for_chat(config, screens[-1]) if screens else [])
     if not (config['agent'] == 'claude' and plan_menu(state.get('approval') or state.get('attention'))):
         data.pop('plan', None)
     ask = data.pop('ask', None) if isinstance(data, dict) else None
@@ -3041,7 +3097,7 @@ class Handler(BaseHTTPRequestHandler):
                     self.respond(403, {'error': 'Reload the page and try again.'})
             return
         if self.path not in task_tree_api.WRITES and not backgrounds.handles(self.path) and self.path not in (factory_history.PATH, '/mobile/api/update', '/mobile/api/history/hide', '/mobile/api/file-check', '/mobile/api/preview', '/mobile/api/dev-preview', '/mobile/api/dev-preview/release', '/mobile/api/dev-preview/stop', '/mobile/api/ask-hook', '/mobile/api/ask-answer', '/mobile/api/ask-engage', '/mobile/api/message', '/mobile/api/broadcast', '/mobile/api/approval', '/mobile/api/menu', '/mobile/api/pick', '/mobile/api/prompt-action', '/mobile/api/start', '/mobile/api/session', '/mobile/api/tmux-sessions', '/mobile/api/key', '/mobile/api/dialog', '/mobile/api/clear-draft', '/mobile/api/unqueue', '/mobile/api/mode', '/mobile/api/type',
-                         '/mobile/api/push/subscribe', '/mobile/api/push/unsubscribe', '/mobile/api/push/test', '/mobile/api/push/mute', '/mobile/api/push/level', '/mobile/api/push/settings', '/mobile/api/shortcuts', '/mobile/api/prefs', '/mobile/api/codex-provider', '/mobile/api/task-models', '/mobile/api/model-options', '/mobile/api/model', '/mobile/api/subagent-stop', '/mobile/api/rename', '/mobile/api/merge', suggest_groups.PATH, *quick_tab.PATHS, suggest_names.PATH, '/mobile/api/shell', '/mobile/api/upload', '/mobile/api/transcribe', '/mobile/api/split', '/mobile/api/fork', '/mobile/api/delegate', '/mobile/api/agent-tab', '/mobile/api/continue-preview', '/mobile/api/continue', '/mobile/api/review-stop', '/mobile/api/review-stalled', '/mobile/api/review-link', '/mobile/api/resume', '/mobile/api/restart-tab', '/mobile/api/auto-resume', '/mobile/api/pane-name', coordinator.ROLE_PATH, '/mobile/api/pane-icon', '/mobile/api/pane-icon/draw', tab_brief.PATH, '/mobile/api/stop-task', '/mobile/api/side-shell', '/mobile/api/side-shell/end', '/mobile/api/login/start', '/mobile/api/login/code', '/mobile/api/login/cancel', '/mobile/api/accounts/refresh', '/mobile/api/accounts/switch') and not browser_api.handles(self.path) and not projects_api.handles(self.path) and not work_api.handles(self.path) and not groups_api.handles(self.path) and not codex_level.handles(self.path) and not commit_gate.handles(self.path) and not claude_advisor.handles(self.path) and not auto_merge.handles(self.path) and not app_identity.handles(self.path) and not codex_trust.handles(self.path) and not autonomy.handles(self.path) and not approval.handles(self.path) and not custom_layouts.handles(self.path) and not tts.handles(self.path) and not voice_log.handles(self.path) and not friday_proxy.handles(self.path) and not live_mode.handles(self.path) and not attention.handles(self.path) and not reminders.handles(self.path) and not friday_notes.handles(self.path) and not task_sources.handles(self.path) and not activity_time.handles(self.path) and not ui_usage.handles(self.path) and not feedback.handles(self.path) and not undo_api.handles(self.path) and not upkeep_api.handles(self.path) and not command_history.handles(self.path) and self.path != coordinator.PATH:
+                         '/mobile/api/push/subscribe', '/mobile/api/push/unsubscribe', '/mobile/api/push/test', '/mobile/api/push/mute', '/mobile/api/push/level', '/mobile/api/push/settings', '/mobile/api/shortcuts', '/mobile/api/prefs', '/mobile/api/codex-provider', '/mobile/api/task-models', '/mobile/api/model-options', '/mobile/api/model', '/mobile/api/subagent-stop', '/mobile/api/rename', '/mobile/api/merge', suggest_groups.PATH, *quick_tab.PATHS, suggest_names.PATH, '/mobile/api/shell', '/mobile/api/upload', '/mobile/api/transcribe', '/mobile/api/split', '/mobile/api/fork', '/mobile/api/delegate', '/mobile/api/agent-tab', '/mobile/api/continue-preview', '/mobile/api/continue', '/mobile/api/review-stop', '/mobile/api/review-stalled', '/mobile/api/review-link', '/mobile/api/review-grant', '/mobile/api/resume', '/mobile/api/restart-tab', '/mobile/api/auto-resume', '/mobile/api/pane-name', coordinator.ROLE_PATH, '/mobile/api/pane-icon', '/mobile/api/pane-icon/draw', tab_brief.PATH, '/mobile/api/stop-task', '/mobile/api/side-shell', '/mobile/api/side-shell/end', '/mobile/api/login/start', '/mobile/api/login/code', '/mobile/api/login/cancel', '/mobile/api/accounts/refresh', '/mobile/api/accounts/switch') and not browser_api.handles(self.path) and not projects_api.handles(self.path) and not work_api.handles(self.path) and not groups_api.handles(self.path) and not codex_level.handles(self.path) and not commit_gate.handles(self.path) and not claude_advisor.handles(self.path) and not auto_merge.handles(self.path) and not app_identity.handles(self.path) and not codex_trust.handles(self.path) and not autonomy.handles(self.path) and not approval.handles(self.path) and not custom_layouts.handles(self.path) and not tts.handles(self.path) and not voice_log.handles(self.path) and not friday_proxy.handles(self.path) and not live_mode.handles(self.path) and not attention.handles(self.path) and not reminders.handles(self.path) and not friday_notes.handles(self.path) and not task_sources.handles(self.path) and not activity_time.handles(self.path) and not ui_usage.handles(self.path) and not feedback.handles(self.path) and not undo_api.handles(self.path) and not upkeep_api.handles(self.path) and not command_history.handles(self.path) and self.path != coordinator.PATH:
             self.respond(404, {'error': 'Not found'})
             return
         # Reject unauthenticated and cross-origin submissions.
@@ -3362,11 +3418,7 @@ class Handler(BaseHTTPRequestHandler):
                     noted = undo.record_merge(body.get('kind'), body.get('source'), body.get('target'))
                     moved = tmux_merge.merge(body.get('kind'), body.get('source'), body.get('target'), keep=body.get('keep'))
                     noted(moved)
-                    if moved.get('restart'):  # B326: what the toast's Restart button sends to restart-tab
-                        forget_sessions()
-                        entry = next((item for item in sessions() if item['id'] == moved['pane']), None)
-                        moved['restart'].update(pane=moved['pane'],
-                                                thread=entry.get('thread') if entry and not entry.get('pending_conversation') else None)
+                    add_restart_target(moved)
                 self.respond(200, moved)
                 return
             if self.path in ('/mobile/api/session', '/mobile/api/tmux-sessions'):
@@ -3549,6 +3601,13 @@ class Handler(BaseHTTPRequestHandler):
                     result = agent_tabs.link_pair(body, sessions(), last_reply, reset=True)
                 self.respond(200, result)
                 return
+            if self.path == '/mobile/api/review-grant':
+                worker, thread = body.get('worker'), body.get('thread')
+                entry = next((entry for entry in fresh_sessions() if entry['id'] == worker), None)
+                if entry is None or 'thread' not in body or helper_tabs._thread(entry) != thread:
+                    raise ValueError('The worker conversation changed. Reload and try again.')
+                self.respond(200, {'limit': review_links.grant(worker, thread, body.get('token'))})
+                return
             if self.path == '/mobile/api/review-stop':
                 worker, reviewer = agent_tabs.review_pair(body)
                 self.respond(200, {'stopped': review_links.remove(worker, reviewer)})
@@ -3611,7 +3670,9 @@ class Handler(BaseHTTPRequestHandler):
                     if self.path == quick_tab.START_PATH:
                         self.respond(201, QUICK_STARTER.start(body, sessions(), quick_groups(), agent_folder))
                     else:
-                        self.respond(200, QUICK_STARTER.move(body, sessions(), quick_groups()))
+                        moved = QUICK_STARTER.move(body, sessions(), quick_groups())
+                        add_restart_target(moved)
+                        self.respond(200, moved)
                 return
             if self.path == '/mobile/api/delegate':
                 entries = sessions()
@@ -3926,7 +3987,7 @@ class Handler(BaseHTTPRequestHandler):
         except undo.CloseInterrupted as exc:
             task_tree_api.interrupted_response(self, exc)
         except (ValueError, UnicodeError) as exc:
-            self.respond(400, {'error': str(exc) if self.path in (*quick_tab.PATHS, coordinator.PATH, '/mobile/api/history/hide', '/mobile/api/session', '/mobile/api/tmux-sessions', '/mobile/api/broadcast', '/mobile/api/merge', '/mobile/api/model', '/mobile/api/shell', '/mobile/api/split', '/mobile/api/fork', '/mobile/api/delegate', '/mobile/api/agent-tab', '/mobile/api/continue-preview', '/mobile/api/continue', '/mobile/api/review-stop', '/mobile/api/review-stalled', '/mobile/api/review-link', '/mobile/api/resume', '/mobile/api/restart-tab', '/mobile/api/auto-resume', '/mobile/api/pane-name', coordinator.ROLE_PATH, '/mobile/api/pane-icon', '/mobile/api/pane-icon/draw', tab_brief.PATH, '/mobile/api/mode', '/mobile/api/stop-task', '/mobile/api/side-shell', '/mobile/api/side-shell/end', '/mobile/api/menu', '/mobile/api/pick', '/mobile/api/push/mute', '/mobile/api/push/level', '/mobile/api/push/settings', '/mobile/api/login/start', '/mobile/api/login/code', '/mobile/api/login/cancel', '/mobile/api/accounts/refresh', '/mobile/api/accounts/switch') else 'Invalid message.'})
+            self.respond(400, {'error': str(exc) if self.path in (*quick_tab.PATHS, coordinator.PATH, '/mobile/api/history/hide', '/mobile/api/session', '/mobile/api/tmux-sessions', '/mobile/api/broadcast', '/mobile/api/merge', '/mobile/api/model', '/mobile/api/shell', '/mobile/api/split', '/mobile/api/fork', '/mobile/api/delegate', '/mobile/api/agent-tab', '/mobile/api/continue-preview', '/mobile/api/continue', '/mobile/api/review-stop', '/mobile/api/review-stalled', '/mobile/api/review-link', '/mobile/api/review-grant', '/mobile/api/resume', '/mobile/api/restart-tab', '/mobile/api/auto-resume', '/mobile/api/pane-name', coordinator.ROLE_PATH, '/mobile/api/pane-icon', '/mobile/api/pane-icon/draw', tab_brief.PATH, '/mobile/api/mode', '/mobile/api/stop-task', '/mobile/api/side-shell', '/mobile/api/side-shell/end', '/mobile/api/menu', '/mobile/api/pick', '/mobile/api/push/mute', '/mobile/api/push/level', '/mobile/api/push/settings', '/mobile/api/login/start', '/mobile/api/login/code', '/mobile/api/login/cancel', '/mobile/api/accounts/refresh', '/mobile/api/accounts/switch') else 'Invalid message.'})
         except (OSError, RuntimeError, subprocess.TimeoutExpired, subprocess.CalledProcessError) as exc:
             # The journal keeps why a send was refused; the access log shows only "503".
             print(f'{self.path} refused: {type(exc).__name__}: {str(exc)[:200]}', file=sys.stderr, flush=True)

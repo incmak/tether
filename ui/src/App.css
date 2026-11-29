@@ -132,7 +132,10 @@
 .list-search svg { flex: none; }
 .list-search input { flex: 1; min-width: 0; border: 0; outline: 0; background: transparent; color: var(--text); font: inherit; font-size: 16px; }
 .list-search:focus-within { outline: 2px solid var(--accent); outline-offset: -1px; }
-.via-menu .list-search { position: sticky; top: -6px; z-index: 1; margin: 2px 2px 6px; height: 34px; box-shadow: 0 0 0 6px var(--surface); }
+.list-search-none { overflow-wrap: anywhere; }
+.list-search-none > button.link-button { min-height: 24px; text-decoration: underline; }
+.via-menu .list-search-box { position: sticky; top: -6px; z-index: 1; }
+.via-menu .list-search { margin: 2px 2px 6px; height: 34px; box-shadow: 0 0 0 6px var(--surface); }
 .via-menu .via-pane { min-height: 44px !important; padding-block: 4px !important; }
 .via-menu .via-pane .broadcast-name small { margin: 0; font-size: 11.5px; }
 .broadcast-row { display: flex; align-items: center; gap: 10px; min-height: 44px; padding: 4px 12px; }
@@ -192,7 +195,10 @@ label.broadcast-row:hover { background: var(--hover); }
 .session-icon { display: flex; flex-shrink: 0; color: var(--muted); }
 .session-text { display: flex; flex-direction: column; min-width: 0; flex: 1; gap: 1px; }
 .session-title { display: flex; align-items: center; gap: 5px; font-size: 14px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.session-title-name { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
 .session-title svg { flex-shrink: 0; color: var(--muted); }
+.context-mark { display: inline-flex; flex: none; align-items: center; gap: 3px; color: color-mix(in srgb, var(--error) 80%, var(--text)); font-size: 12px; font-weight: 600; font-variant-numeric: tabular-nums; line-height: 1; white-space: nowrap; }
+.context-mark svg { color: inherit; }
 .session-folder { display: block; direction: rtl; text-align: left; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--muted); font-size: 12px; }
 .grip { display: flex; align-items: center; justify-content: center; width: 44px; height: 44px; color: var(--muted); touch-action: none; cursor: grab; }
 .reordering .session-main { pointer-events: none; }

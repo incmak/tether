@@ -217,6 +217,10 @@ def has_names(connection):
     return any(column[1] == 'name' for column in connection.execute('PRAGMA table_info(threads)'))
 
 
+def is_codex_daemon_command(arguments):
+    return b'app-server' in arguments and b'--listen' in arguments
+
+
 def daemon_threads(connection, processes, strict=False):
     """The threads that a Codex app-server holds loaded (their rollouts open), or None when no app-server runs.
     Plain `codex` 0.169 is a client of the shared daemon (`codex app-server --listen`): the daemon, not the client,
@@ -231,7 +235,7 @@ def daemon_threads(connection, processes, strict=False):
                 if strict:
                     raise
                 continue
-            if b'app-server' in arguments and b'--listen' in arguments:
+            if is_codex_daemon_command(arguments):
                 servers.append(pid)
     if not servers:
         return None
@@ -251,7 +255,7 @@ def daemon_threads(connection, processes, strict=False):
     return loaded
 
 
-def open_rollout(connection, pid):
+def open_rollout(connection, pid, *, strict=False):
     """The interactive thread whose rollout this process holds open. In-process Codex holds it; a client of the shared
     app-server daemon holds none, and several open rollouts say nothing."""
     try:
@@ -267,7 +271,8 @@ def open_rollout(connection, pid):
         if len(candidates) == 1:
             return candidates.pop()
     except OSError:
-        pass
+        if strict:
+            raise
     return None
 
 
@@ -1174,6 +1179,17 @@ def claude_queue(state, index, record):
                 break
 
 
+def claude_report(thread):
+    """Claude's saved status-line report for this conversation (claude_usage.py)."""
+    if not isinstance(thread, str) or not re.fullmatch(r'[a-zA-Z0-9-]+', thread):
+        return {}
+    try:
+        report = json.loads((METRICS / (thread + '.json')).read_text())
+    except (OSError, ValueError, RecursionError):
+        return {}
+    return report if isinstance(report, dict) else {}
+
+
 def claude_snapshot(entry, clean):
     def consume(state, index, record):
         claude_queue(state, index, record)
@@ -1205,11 +1221,7 @@ def claude_snapshot(entry, clean):
             display = tidy_user_text(clean(item['text']))
             if display.strip():
                 queued.append({'id': item['id'], 'text': display, 'time': item['time']})
-    metrics = {}
-    try:
-        metrics = json.loads((METRICS / (entry['thread'] + '.json')).read_text())
-    except (OSError, ValueError):
-        pass
+    metrics = claude_report(entry['thread'])
     context = metrics.get('context_window', {})
     rate_metrics = metrics
     inherited = False

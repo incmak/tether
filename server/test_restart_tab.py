@@ -44,6 +44,7 @@ class RestartTests(unittest.TestCase):
         self.events.cwd.return_value = str(self.folder)
         self.events.saved_tab.return_value = None
         self.events.launch_profile.return_value = None
+        self.terminals = self.enterContext(patch.object(restart_tab.codex_tasks, 'background_terminals', return_value=[]))
         self.enterContext(patch.object(restart_tab.procinfo, 'cwd', self.events.cwd))
         self.enterContext(patch.object(restart_tab.audit, 'record', self.events.audit))
         self.enterContext(patch.object(restart_tab.auto_resume, 'saved_tab', self.events.saved_tab))
@@ -153,6 +154,30 @@ class RestartTests(unittest.TestCase):
                                 ({'crons': [{'id': 'job'}]}, 'This tab has scheduled jobs. A restart ends them.')]:
             with self.subTest(fields=fields), patch.dict(self.status, fields):
                 self.assert_refused(message)
+        self.prompt.assert_not_called()
+
+    def test_busy_codex_tab_is_refused_before_checking_for_terminals(self):
+        self.entry['agent'] = 'codex'
+        self.status['state'] = 'Working'
+        self.assert_refused('Wait until the agent finishes its turn.')
+        self.terminals.assert_not_called()
+
+    def test_codex_background_terminals_refuse_restart(self):
+        self.entry['agent'] = 'codex'
+        self.terminals.return_value = [{'pid': 3472384, 'command': 'codex-linux-san'}]
+        self.assert_refused('Stop its background terminals first: a restart ends them. '
+                            'Type /stop in the tab, or /ps to see them.')
+        self.terminals.assert_called_once_with(self.entry)
+        self.prompt.assert_not_called()
+
+    def test_unchecked_codex_terminals_refuse_restart_with_the_chat_version(self):
+        self.entry['agent'] = 'codex'
+        self.terminals.side_effect = restart_tab.codex_tasks.Unchecked
+        for meta, version in (('{"type":"session_meta","payload":{"cli_version":"0.170.0"}}\n', '0.170.0'), ('', 'unknown')):
+            with self.subTest(version=version):
+                Path(self.entry['transcript']).write_text(meta)
+                self.assert_refused(f'Tether could not check this tab for Codex {version} background terminals, '
+                                    'so it did not restart it.')
         self.prompt.assert_not_called()
 
     def test_draft_is_preserved(self):
@@ -314,6 +339,7 @@ class RestartTests(unittest.TestCase):
     def test_claude_restarts_in_process_folder_then_confirms_start(self):
         self.probes = ['cat', 'sh', 'claude']
         self.assertEqual(self.restart(), dict(REPLY, agent='claude', started=True))
+        self.terminals.assert_not_called()
         self.assertEqual(self.writes(), [[paths.TMUX, 'respawn-pane', '-k', '-t', '%7', '-c', str(self.folder), '/bin/sh', '-l'],
                                         [paths.TMUX, 'send-keys', '-t', '%7', '-l', 'claude --resume ' + THREAD],
                                         [paths.TMUX, 'send-keys', '-t', '%7', 'Enter']])
@@ -435,6 +461,33 @@ class RestartRouteTests(unittest.TestCase):
                 patch.object(server, 'sessions') as listed:
             self.assertNotIn('restart', self.post(self.headers, body, '/mobile/api/merge')[1])
             listed.assert_not_called()
+
+    def test_quick_move_reply_binds_the_restart_offer_to_the_tab_chat(self):
+        body = {'pane': '%7', 'session': '$2', 'group': ''}
+        place = {'session': '$2', 'group': '', 'sessionName': 'Beta', 'groupName': ''}
+        offer = {'project': PROJECT, 'name': 'Beta site', 'session': 'Beta'}
+        before = [{'id': '%7', 'thread': 'old'}]
+
+        def move(request, entries, _groups):
+            self.assertTrue(server.SEND_LOCK.locked())
+            self.assertEqual((request, entries), (body, before))
+            return {'pane': '%7', 'place': place, 'restart': dict(offer)}
+
+        def forget():
+            self.assertTrue(server.SEND_LOCK.locked())
+
+        for pending, thread in [(False, THREAD), (True, None)]:
+            entry = {'id': '%7', 'thread': THREAD, 'pending_conversation': pending}
+            cache = Mock()
+            cache.sessions.side_effect = [before, [{'id': '%8', 'thread': 'other'}, entry]]
+            cache.forget.side_effect = forget
+            with self.subTest(pending=pending), patch.object(server.QUICK_STARTER, 'move', side_effect=move), \
+                    patch.object(server, 'quick_groups', return_value={}), \
+                    patch.object(server, 'forget_sessions', cache.forget), patch.object(server, 'sessions', cache.sessions):
+                status, reply = self.post(self.headers, body, '/mobile/api/quick-tab/move')[:2]
+                self.assertEqual(status, 200)
+                self.assertEqual(reply, {'pane': '%7', 'place': place, 'restart': dict(offer, pane='%7', thread=thread)})
+                self.assertEqual(cache.mock_calls, [call.sessions(), call.forget(), call.sessions()])
 
 
 @unittest.skipUnless(shutil.which('tmux'), 'tmux is required')
