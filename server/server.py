@@ -300,21 +300,24 @@ REVIEW_SOURCE_TAIL_BYTES = 8 * 1024 * 1024
 
 
 def review_turn_source(entry):
-    """Return the source and transcript times of the latest turn for the review watcher."""
+    """Return the latest turn's source and times. A deferral source also carries its prompt digest."""
     def classify(records, **options):
-        identify = partial(review_links.prompt_source, entry)
+        identify = partial(review_links.prompt_source, entry, identify_deferral=True)
         return notification_priority.turn_source(entry.get('agent'), records, identify=identify,
                                                  distinguish_missing=True, with_time=True, require_receipts=True,
                                                  **options)
 
     result = classify(notification_records(entry, with_offset=True, require_read=True))
     if entry.get('agent') == 'antigravity':
-        if result[0] in ('user', 'unknown', 'unknown-background'):
+        deferral = isinstance(result[0], tuple)
+        if deferral or result[0] in ('user', 'unknown', 'unknown-background'):
             # Exports rewrite old steps out of order, so a tail can bring back an older prompt.
             # Only the whole export shows which prompt is newest.
             records, whole = _transcript_tail_records(entry, REVIEW_SOURCE_TAIL_BYTES, whole=True, require_read=True)
             if whole:
                 result = classify(records, latest_turn=True)
+            elif deferral:
+                result = ('review-feedback', *result[1:])
             elif result[0] == 'user':
                 result = ('unknown', *result[1:])
     elif result[0] in ('unknown', 'unknown-background'):

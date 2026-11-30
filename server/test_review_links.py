@@ -6199,6 +6199,215 @@ class ReviewLinksTests(unittest.TestCase):
         self.assertIn(f'Commit under review: {self.NEXT}', self.send.call_args.args[1])
         self.assertNotIn('deferred', self.links()[0])
 
+    def write_deferral_worker_turn(self, prompt, reply, started_at, *, relay=True):
+        self.worker_reply = reply
+        if self.worker['agent'] == 'claude':
+            start = datetime.fromtimestamp(started_at, timezone.utc).isoformat()
+            end = datetime.fromtimestamp(started_at + 1, timezone.utc).isoformat()
+            records = lambda text: [claude('user', text, timestamp=start, uuid=str(uuid4())),
+                                    claude('assistant', reply, timestamp=end)]
+        elif self.worker['agent'] == 'codex':
+            records = lambda text: [codex('user', text), codex('assistant', reply)]
+        else:
+            records = lambda text: [
+                dict(type='USER_INPUT', step_index=1, content=f'<USER_REQUEST>{text}</USER_REQUEST>'),
+                dict(type='AGENT_RESPONSE', step_index=2, content=reply),
+            ]
+        with (injected_prompts.track_send(self.worker, prompt, 'review') if relay else nullcontext(prompt)) as text:
+            write_records(Path(self.worker['transcript']), records(text),
+                          mode='w' if self.worker['agent'] == 'antigravity' else 'a')
+
+    def defer_between_polls(self, agent, wait):
+        self.add()
+        self.bind()
+        Path(self.worker['transcript']).write_text('')
+        self.worker['agent'] = agent
+        self.worker_reply = 'Before the notice.'
+        self.reply.side_effect = lambda entry: self.worker_reply if entry is self.worker else self.anchored_reply or ''
+        self.turn_source = server.review_turn_source
+        self.work_mark = lambda entry: 'same work mark'
+        self.request_review()
+        if wait == 'change':
+            with own_time(review_links, time=Mock(return_value=time.time() - 3)) as wall:
+                self.finish_review(FINDINGS)
+                self.previous_feedback = self.send.call_args.args[1]
+                self.write_deferral_worker_turn(self.previous_feedback, 'Before the notice.', wall.return_value + 1)
+                self.request_review()
+        self.finish_review('DEFERRED: waiting for the work.')
+        self.anchored_reply = None
+        notice = self.send.call_args.args[1]
+        self.assertEqual(self.links()[0]['deferred']['wait'], wait)
+        self.notice_at = self.links()[0]['feedback_turn']['sent_at']
+        self.send.reset_mock()
+        self.commit = Mock(wraps=self.commit)
+        self.scope = Mock(wraps=self.scope)
+        return notice
+
+    def test_commit_in_a_deferral_notice_turn_between_polls_requests_once(self):
+        for agent in ('claude', 'codex'):
+            with self.subTest(agent=agent):
+                notice = self.defer_between_polls(agent, 'commit')
+                self.head = self.NEXT
+                self.write_deferral_worker_turn(notice, 'Committed.', self.notice_at + 1)
+                self.observe()
+                self.observe()
+                self.send.assert_called_once()
+                self.assertEqual(self.send.call_args.args[0], self.reviewer)
+                self.assertIn(f'Commit under review: {self.NEXT}', self.send.call_args.args[1])
+                self.scope.assert_called_once_with(dict(self.worker, review_folder='/work/my tree'))
+
+    def test_unchanged_deferral_notice_turn_between_polls_sends_nothing(self):
+        for agent, wait in product(('claude', 'codex'), ('commit', 'change')):
+            with self.subTest(agent=agent, wait=wait):
+                notice = self.defer_between_polls(agent, wait)
+                self.write_deferral_worker_turn(notice, 'Still waiting.', self.notice_at + 1)
+                self.observe()
+                self.observe()
+                self.send.assert_not_called()
+                self.assertNotIn('feedback_turn', self.links()[0])
+                if wait == 'commit':
+                    self.commit.assert_any_call(dict(self.worker, review_folder='/work/my tree'))
+                    self.scope.assert_not_called()
+                else:
+                    self.scope.assert_called_once()
+
+    def test_edit_in_a_change_notice_turn_between_polls_requests_once(self):
+        for agent in REVIEW_TRANSCRIPT_AGENTS:
+            with self.subTest(agent=agent):
+                notice = self.defer_between_polls(agent, 'change')
+                self.scope.return_value = dict(self.scope(self.worker), mark='edited file')
+                self.scope.reset_mock()
+                self.write_deferral_worker_turn(notice, 'Edited a file.', self.notice_at + 1)
+                self.observe()
+                self.observe()
+                self.send.assert_called_once()
+                self.assertEqual(self.send.call_args.args[0], self.reviewer)
+                self.assertIn(f'Commit under review: {self.HASH}', self.send.call_args.args[1])
+
+    def test_background_commit_after_the_notice_requests_while_worker_stays_idle(self):
+        for agent in ('claude', 'codex'):
+            with self.subTest(agent=agent):
+                notice = self.defer_between_polls(agent, 'commit')
+                self.write_deferral_worker_turn(notice, 'Still waiting.', self.notice_at + 1)
+                self.observe()
+                self.send.assert_not_called()
+                self.commit.side_effect = OSError('Git is unavailable')
+                self.observe()
+                self.send.assert_not_called()
+                self.scope.assert_not_called()
+                self.commit.side_effect = None
+                self.head = self.NEXT
+                self.observe()
+                self.observe()
+                self.send.assert_called_once()
+                self.assertIn(f'Commit under review: {self.NEXT}', self.send.call_args.args[1])
+
+    def test_idle_tick_before_the_notice_starts_preserves_its_later_trigger(self):
+        for agent, wait in product(('claude', 'codex'), ('commit', 'change')):
+            with self.subTest(agent=agent, wait=wait):
+                notice = self.defer_between_polls(agent, wait)
+                if wait == 'commit':
+                    self.head = self.NEXT
+                else:
+                    self.scope.return_value = dict(self.scope(self.worker), mark='edited file')
+                    self.scope.reset_mock()
+                self.observe()
+                self.send.assert_not_called()
+                self.commit.assert_not_called()
+                self.scope.assert_not_called()
+                self.assertIn('feedback_turn', self.links()[0])
+                self.write_deferral_worker_turn(notice, 'Read the notice.', self.notice_at + 1)
+                self.observe()
+                self.send.assert_called_once()
+                self.assertEqual(self.send.call_args.args[0], self.reviewer)
+
+    def test_other_feedback_cannot_complete_a_change_notice(self):
+        for agent in REVIEW_TRANSCRIPT_AGENTS:
+            with self.subTest(agent=agent):
+                notice = self.defer_between_polls(agent, 'change')
+                self.scope.return_value = dict(self.scope(self.worker), mark='edited file')
+                self.scope.reset_mock()
+                self.write_deferral_worker_turn(self.previous_feedback, 'Answered other feedback.', self.notice_at + 1)
+                self.observe()
+                self.send.assert_not_called()
+                self.scope.assert_not_called()
+                self.assertIn('feedback_turn', self.links()[0])
+                self.write_deferral_worker_turn(notice, 'Read the notice.', self.notice_at + 3)
+                self.observe()
+                self.send.assert_called_once()
+
+    def test_bound_untimed_notice_can_finish_with_the_same_reply(self):
+        for wait in ('commit', 'change'):
+            with self.subTest(wait=wait):
+                notice = self.defer_between_polls('codex', wait)
+                if wait == 'commit':
+                    self.head = self.NEXT
+                else:
+                    self.scope.return_value = dict(self.scope(self.worker), mark='edited file')
+                before = self.worker_reply
+                older = int((self.notice_at - review_links.SEND_GAP) * 1_000_000_000)
+                with own_time(injected_prompts, time_ns=lambda: older):
+                    self.write_deferral_worker_turn(notice, 'Earlier notice finished late.', self.notice_at - 1)
+                self.observe()
+                self.send.assert_not_called()
+                self.write_deferral_worker_turn(notice, before, self.notice_at + 1)
+                self.observe()
+                self.send.assert_called_once()
+                self.assertEqual(self.send.call_args.args[0], self.reviewer)
+
+    def test_antigravity_tail_cannot_match_an_older_deferral_turn(self):
+        notice = self.defer_between_polls('antigravity', 'change')
+        self.scope.return_value = dict(self.scope(self.worker), mark='edited file')
+        self.scope.reset_mock()
+        self.worker_reply = 'Answered a later turn.'
+        older = [dict(type='USER_INPUT', step_index=3, content=f'<USER_REQUEST>{notice}</USER_REQUEST>'),
+                 dict(type='AGENT_RESPONSE', step_index=4, content='Read the notice.')]
+        newer = [dict(type='USER_INPUT', step_index=5, content='<USER_REQUEST>Another prompt.</USER_REQUEST>'),
+                 dict(type='AGENT_RESPONSE', step_index=6, content=self.worker_reply)]
+        write_records(Path(self.worker['transcript']), newer + older)
+        with patch.object(server, 'notification_records', return_value=older):
+            self.observe()
+        self.send.assert_not_called()
+        self.scope.assert_not_called()
+
+    def test_request_note_and_deferral_wait_follow_the_request_scope(self):
+        for before, after, unchanged in (('tree:old-base', 'tree:new-base', True),
+                                         ('untracked:before', 'untracked-edit:before', False),
+                                         ('index:before', 'staged-edit:before', False),
+                                         (None, 'tree', False), ('tree', None, False)):
+            with self.subTest(before=before, after=after):
+                self.add()
+                self.bind(mark=before, dirty=True)
+                self.work_mark = lambda entry: 'same legacy mark'
+                self.turn_source = lambda entry: 'review-feedback'
+                self.request_review()
+                self.finish_review(FINDINGS)
+                self.bind(mark=after, dirty=True)
+                self.request_review()
+                self.assertEqual(EMPTY_REQUEST in self.send.call_args.args[1], unchanged)
+                self.finish_review('DEFERRED')
+                self.assertEqual(self.links()[0]['deferred']['wait'], 'change' if unchanged else 'commit')
+
+    def test_request_with_no_previous_scope_has_no_unchanged_note(self):
+        self.work_mark = lambda entry: 'same legacy mark'
+        self.request_review()
+        self.finish_review(FINDINGS)
+        self.bind()
+        self.turn_source = lambda entry: 'review-feedback'
+        self.request_review()
+        self.assertNotIn(EMPTY_REQUEST, self.send.call_args.args[1])
+        self.finish_review('DEFERRED')
+        self.assertEqual(self.links()[0]['deferred']['wait'], 'commit')
+
+    def test_request_scope_unchanged_flag_is_validated_on_read(self):
+        self.bind()
+        self.request_review()
+        rows = self.rows()
+        link = next(row for row in rows if row.get('reviewer') == '%12')
+        link['request_unchanged'] = 'true'
+        self.file.write_text(json.dumps(rows))
+        self.assertNotIn('request_unchanged', next(row for row in review_links._read() if row.get('reviewer') == '%12'))
+
     def test_empty_feedback_turn_defers_until_the_files_change(self):
         self.bind(mark='tree:base')
         self.work_mark = Mock(return_value='tree')
@@ -6245,7 +6454,7 @@ class ReviewLinksTests(unittest.TestCase):
         for old_mark, mark, dirty in ((None, 'tree', False), ('tree', None, False), ('tree', 'tree', True)):
             with self.subTest(old_mark=old_mark, mark=mark, dirty=dirty):
                 self.add()
-                self.bind(mark=old_mark)
+                self.bind(mark=old_mark or 'tree')
                 self.work_mark = Mock(return_value='same legacy mark')
                 self.turn_source = lambda entry: 'review-feedback'
                 self.request_review()
@@ -6253,6 +6462,11 @@ class ReviewLinksTests(unittest.TestCase):
                 self.request_review()
                 self.finish_review('DEFERRED')
                 self.assertEqual(self.links()[0]['deferred']['wait'], 'change')
+                if old_mark is None:
+                    # A stored wait from an earlier version can still have an unknown baseline.
+                    rows = self.rows()
+                    next(row for row in rows if row.get('reviewer') == '%12')['deferred']['mark'] = None
+                    self.file.write_text(json.dumps(rows))
                 self.bind(mark=mark, dirty=dirty)
                 self.send.reset_mock()
                 self.request_review()
@@ -6848,7 +7062,7 @@ class ReviewLinksTests(unittest.TestCase):
                 self.assertEqual(self.links()[0]['stale_rounds'], 1)
                 self.observe()
                 self.assertEqual(self.send.call_args.args[0], self.reviewer)
-                self.assertIn(note + DEFERRED_RULE + 'Its last reply:', self.send.call_args.args[1])
+                self.assertIn(note + EMPTY_REQUEST + DEFERRED_RULE + 'Its last reply:', self.send.call_args.args[1])
 
     def test_latest_reply_of_a_stalled_bound_review_needs_the_commit_and_is_never_commit_proof(self):
         # Review round 1, finding 3 and round 2, finding 2: "Send latest reply" has no transcript anchor. The reply
