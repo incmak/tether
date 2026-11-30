@@ -12,3 +12,8 @@ __pycache__/
 .release-work/
 .playwright-mcp/
 .claude/worktrees/
+# Local files of the shared main checkout (B547). Git must ignore them: Tether records a review approval only when
+# `git status` shows a clean tree. /.worktrees/ holds agent worktrees; DEPLOYED.md is the local deploy log
+# (scripts/verification.py and scripts/deploy-ui.py write it, server/factory.py reads it by path).
+/.worktrees/
+/DEPLOYED.md
