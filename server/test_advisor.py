@@ -211,8 +211,7 @@ class Rules(Base):
                 if level >= 4:
                     needles.append(autonomy.PRODUCT)
                 needles.append(autonomy.SAFETY)
-                if level >= 4:
-                    needles.append(autonomy.URGENT)
+                needles.append(autonomy.URGENT)
                 needles.append(autonomy.LAST)
                 positions = [text.index(needle) for needle in needles]
                 self.assertEqual(positions, sorted(positions))

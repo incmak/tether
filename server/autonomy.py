@@ -301,8 +301,7 @@ def rules(resolved, pid=None, agent='claude', prompt='', helper=False, tab_advis
     lines.extend(_learning_rules(pid, agent, prompt, helper))
     lines.append(VERIFIED)  # B189: every commit and deploy says how it was verified
     lines.append(SAFETY)
-    if level >= 4:
-        lines.append(URGENT)
+    lines.append(URGENT)  # every level: Tether reads the Needs you line to notify the user
     if level >= 3 and pid is not None:
         try:
             if decisions.entries(pid):
