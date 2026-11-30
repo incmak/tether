@@ -1,5 +1,4 @@
-/* Layouts (layouts.ts). App.tsx sets these attributes on main.app-shell. Classic sets none of them and no inline
-   style, so Classic keeps App.css exactly as it is.
+/* Layouts (layouts.ts). App.tsx sets these attributes on main.app-shell. Classic uses its flex layout from App.css.
    - data-grid: the wide chat screen with a layout. gridStyle() writes the columns and the area names
      (activity, sessions, chat, status, waiting, inbox).
    - data-gap: the panels float as cards, --l-gap apart, with --l-radius corners.
@@ -50,7 +49,7 @@
 .l-status-kind { flex: none; color: var(--attention); font-size: 11.5px; font-weight: 600; }
 .l-status-group.idle .l-status-row { color: var(--muted); }
 
-/* data-activity: the layout asks for an icon bar, so the rail is narrow and marks the open screen with a bar. */
+/* data-activity: the layout asks for an icon bar, so the rail is narrow (RAIL_NARROW in panelEdges.ts) and marks the open screen with a bar. */
 .app-shell[data-activity] > .app-rail { width: 48px; padding: 8px 0; }
 .app-shell[data-activity] .app-rail-button[aria-current="page"] { background: none; box-shadow: inset 2px 0 0 var(--accent); border-radius: 0; }
 

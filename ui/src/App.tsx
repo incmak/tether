@@ -1,5 +1,5 @@
 import { moveIntoTask, taskOf } from './taskTree'
-import { Suspense, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
+import { Suspense, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react'
 import type { CSSProperties } from 'react'
 import { flushSync } from 'react-dom'
 import { LayoutDashboard, SquareSplitHorizontal, SquareSplitVertical, Terminal } from 'lucide-react'
@@ -17,7 +17,7 @@ import { usePrefs } from './prefs'
 import { resumeBackground } from './backgrounds'
 import { applyPhoto, usePhotoStage } from './photoLook'
 import { applyScheme } from './schemes'
-import { DEFAULT_LOOK, PHOTO_URL, type Look, type PanelName, applyLayoutTheme, gridStyle, hasPanel as layoutHas, lookKey, lookLayout, themeMode, variantAttrs } from './layouts'
+import { DEFAULT_LOOK, PHOTO_URL, type Look, type PanelName, applyLayoutTheme, fitColumns, gridStyle, hasPanel as layoutHas, lookKey, lookLayout, themeMode, variantAttrs } from './layouts'
 import { StatusColumn, WaitingPanel } from './LayoutPanels'
 import './layouts.css'
 import './glass.css'
@@ -98,18 +98,23 @@ import './App.css'
 import './TabletChat.css'
 import './screens.css'
 import './TitleBar.css'
-import { useWindowControls } from './titlebar'
+import { useTitlebarRight, useWindowControls } from './titlebar'
 import { PanelHandles } from './PanelHandles'
 import { decisions as workDecisions, itemsByPane, useWork } from './work'
 import { DecisionsGroup, useDecisionAnswers } from './WorkItems'
 import { WorkSheet } from './WorkBoard'
 import type { WorkView } from './WorkBoard'
-import { sizeVars } from './panelEdges'
+import { RAIL_NARROW, RAIL_WIDTH, sizeVars } from './panelEdges'
 import { useActivityPing } from './activityPing'
 import { useUsageLog } from './uiUsage'
 import { useQuickCreate } from './QuickToast'
 
 const TABLET_WIDTH = '(min-width: 1024px)'
+const viewportWidth = () => document.documentElement.clientWidth
+function subscribeViewportWidth(notify: () => void) {
+  window.addEventListener('resize', notify)
+  return () => window.removeEventListener('resize', notify)
+}
 const TABLET_PANEL_KEY = 'tether.tablet.sessions-panel'
 
 // One tap turns notifications for this pane off or on. Hidden until this browser has notifications on.
@@ -1075,16 +1080,28 @@ function App() {
       groupHooks={groupHooks} onDropGroup={onDropGroup} askBar={ask && target.writable ? <AskChips api={api} pane={target} ask={ask} onDone={setNotice} onUpdate={() => void refresh()} /> : undefined} allPanes={panes} sidePin={sidePin} liveReplyPreview={prefs.liveReplyPreview} headerSwipe={prefs.headerSwipe} key={target.id} pane={target} session={owner} api={api} onMenu={() => setDrawer(true)} onUpdate={() => void refresh()} draft={prefs.drafts[target.id]?.text ?? ''} setDraft={text => setDraft(target.id, text)} onOpenPane={slot ? (next: Pane) => openInSlot(next, slot.index) : openPane} onSessionActions={at => { if (owner) { setMenuAt(view ? at : undefined); setActionsDelete(false); setActions(owner.id) } }} onPaneActions={(id, at) => { setMenuAt(view ? at : undefined); setPaneClose(false); setPaneActions(id) }} tabPick={tabPickControls} onSplit={direction => void split(direction, target)} onFork={() => void fork(target)} onContinued={id => void openNewPane(id).catch(error => setNotice(errorText(error)))} onReorder={ids => { if (owner) update(current => ({ paneOrder: { ...current.paneOrder, [owner.id]: reorderPanes(groupSessions(panes).find(item => item.id === owner.id)!.panes, current.paneOrder[owner.id], ids) } })) }} micOk={!prefs.voiceOff} chime={prefs.voiceSound} readAloud={prefs.readAloud} handsFree={prefs.handsFree} slot={slot} running={running} />
   }
   // Layouts (layouts.ts, layouts.css): the grid shows on the wide workspace screen only. Home, Files, Share and the
-  // phone keep today's arrangement and take only the colours and the Style. Classic adds no attribute and no style.
+  // phone keep today's arrangement and take only the colours and the Style. Classic uses the flex shell.
   const lookGrid = !lookKeep && lookShown.id !== 'classic' && !!view && !home && !files && !(wide && share)
   // Panel sizes and closed panels (PanelHandles.tsx), per layout on this device. Only the wide workspace uses them.
   const panelsOn = wide && !!view && !home && !files && !share
-  const panelSizes = panelsOn ? sizeVars(prefs.panelSizes[lookId]) : {}
+  const width = useSyncExternalStore(subscribeViewportWidth, viewportWidth)
+  const titlebarRight = useTitlebarRight()
+  const gap = lookGrid ? lookShown.style.gap : 0
+  const savedSizes = prefs.panelSizes[lookId]
   const panelsClosed = lookGrid ? (prefs.panelsClosed[lookId] ?? []).filter(name => layoutHas(lookShown, name as PanelName)) : []
+  const shown = { rail: wide, sessions: desk.sidebar && layoutHas(lookShown, 'sessions'), inbox: desk.inbox, closed: panelsClosed }
+  const caps = panelsOn ? fitColumns(lookShown, shown, {
+    width, gap, padding: gap, rail: lookGrid && layoutHas(lookShown, 'activity') ? RAIL_NARROW : RAIL_WIDTH, inbox: Math.min(320, Math.max(240, 0.22 * width)),
+    inboxMin: lookGrid || titlebarRight === null ? undefined : titlebarRight + 180,
+  }, savedSizes) : {}
+  const panelStyle = {
+    ...panelsOn ? sizeVars(savedSizes) : {},
+    ...Object.fromEntries(Object.entries(caps).map(([name, size]) => [`--fit-${name}`, `${size}px`])),
+  }
   const showPanel = (name: PanelName) => lookGrid && layoutHas(lookShown, name) && !panelsClosed.includes(name)
-  const lookStyle = lookKeep || lookShown.id === 'classic' ? (Object.keys(panelSizes).length ? panelSizes as CSSProperties : undefined) : {
-    '--l-radius': `${lookShown.style.radius}px`, '--l-gap': `${lookShown.style.gap}px`, ...lookShown.grid.chatWidth ? { '--l-chat': `${lookShown.grid.chatWidth}px` } : {}, ...panelSizes,
-    ...lookGrid ? gridStyle(lookShown, { rail: wide, sessions: desk.sidebar && layoutHas(lookShown, 'sessions'), inbox: desk.inbox, closed: panelsClosed }) : {},
+  const lookStyle = lookKeep || lookShown.id === 'classic' ? panelStyle as CSSProperties : {
+    '--l-radius': `${lookShown.style.radius}px`, '--l-gap': `${gap}px`, ...lookShown.grid.chatWidth ? { '--l-chat': `${lookShown.grid.chatWidth}px` } : {}, ...panelStyle,
+    ...lookGrid ? gridStyle(lookShown, shown) : {},
   } as CSSProperties
   // Glass options (Settings › Style): only safe values reach CSS. The photo URL must be one of Tether's own backgrounds.
   const glass = deviceLook.surface === 'glass'
@@ -1099,7 +1116,7 @@ function App() {
   const lookAttrs = {
     ...variantAttrs(lookKeep ? { ...lookShown, variants: undefined } : lookShown),
     'data-layout': lookShown.id === 'classic' || !wide ? undefined : lookId.startsWith('custom:') ? 'custom' : lookShown.id,
-    'data-grid': lookGrid ? '' : undefined, 'data-gap': lookGrid && lookShown.style.gap > 0 ? '' : undefined,
+    'data-grid': lookGrid ? '' : undefined, 'data-gap': gap > 0 ? '' : undefined,
     'data-tabs': lookGrid && !layoutHas(lookShown, 'agents') ? 'off' : undefined, 'data-centre': lookGrid && lookShown.grid.chatWidth ? '' : undefined,
     'data-activity': lookGrid && layoutHas(lookShown, 'activity') ? '' : undefined,
     'data-sessions': lookGrid && !layoutHas(lookShown, 'sessions') ? 'off' : undefined,

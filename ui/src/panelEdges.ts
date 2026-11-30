@@ -14,8 +14,32 @@ export interface Columns { columns: { top?: string; main: string; bottom?: strin
 export const PANELS: Record<string, string> = { sessions: '.sidebar', inbox: '.inbox', status: '.l-status', waiting: '.l-waiting' }
 export const WIDTH = { min: 180, max: 640 }
 export const HEIGHT = { min: 80 }
-/** A side panel never takes the chat below this width: its toolbar and composer need the room. */
+/** The rail's width in screens.css, and its width as a layout's icon bar (data-activity in layouts.css). */
+export const RAIL_WIDTH = 60
+export const RAIL_NARROW = 48
+/** The chat keeps this much room if the panel floors fit. Dragging cannot take room below it. */
 export const CHAT_MIN = 320
+
+/** Fit side columns and chat into the room left after the rail, gaps and padding. */
+export function fitPanelWidths(room: number, wanted: number[], chatMin = CHAT_MIN, floor = WIDTH.min): number[] {
+  const nonnegative = (value: number) => Number.isFinite(value) && value > 0 ? value : 0
+  const widths = wanted.map(nonnegative)
+  if (!Number.isFinite(room) || room <= 0) return widths.map(() => 0)
+  chatMin = nonnegative(chatMin)
+  floor = nonnegative(floor)
+  const total = widths.reduce((sum, width) => sum + width, 0)
+  if (total + chatMin <= room) return widths
+
+  const floors = widths.map(width => Math.min(floor, width))
+  const floorTotal = floors.reduce((sum, width) => sum + width, 0)
+  const available = room - chatMin
+  if (available < floorTotal) {
+    const share = room / (floorTotal + chatMin)
+    return floors.map(width => Math.floor(width * share))
+  }
+  const share = total === floorTotal ? 0 : (available - floorTotal) / (total - floorTotal)
+  return widths.map((width, index) => Math.floor(floors[index] + (width - floors[index]) * share))
+}
 
 const safe = (name: string) => name.replace(/[^a-z0-9-]/g, '')
 /** The saved size key: the panel name for a width, "top" or "bottom" for an edge row height. */

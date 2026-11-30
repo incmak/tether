@@ -14,7 +14,7 @@
   :root .app-rail { padding-top: max(12px, var(--titlebar-height)); }
   :root .sidebar-top { min-height: var(--wco-h, 0px); padding-left: max(16px, calc(var(--wco-l, 0px) + 8px)); padding-right: max(12px, calc(var(--wco-r, 0px) + 8px)); }
   :root .workspace-bar { min-height: max(40px, var(--wco-h, 0px)); padding-left: max(8px, calc(var(--wco-l, 0px) + 8px)); padding-right: calc(var(--wco-r, 0px) + 8px); }
-  :root .app-shell:not([data-grid]) > .inbox { width: max(var(--lw-inbox, clamp(240px, 22vw, 320px)), calc(var(--titlebar-right) + 180px)); }
+  :root .app-shell:not([data-grid]) > .inbox { width: min(max(var(--lw-inbox, clamp(240px, 22vw, 320px)), calc(var(--titlebar-right) + 180px)), var(--fit-inbox, 9999px)); }
   :root .inbox-head { min-height: max(40px, var(--wco-h, 0px)); padding-left: max(12px, calc(var(--wco-l, 0px) + 8px)); padding-right: calc(var(--wco-r, 0px) + 6px); }
   :root .inbox-head h2 { white-space: nowrap; }
   :root .inbox[data-wco] .inbox-next kbd { display: none; }

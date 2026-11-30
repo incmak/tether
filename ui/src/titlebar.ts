@@ -1,4 +1,4 @@
-import { useEffect } from 'react'
+import { useEffect, useSyncExternalStore } from 'react'
 import { themeColorHeld } from './schemes'
 
 // Installed desktop app with the title bar hidden: the window controls (close, minimise, the app menu) float over
@@ -57,10 +57,30 @@ function solid(colour: string) {
 }
 
 type Overlay = EventTarget & { visible: boolean; getTitlebarAreaRect: () => DOMRect }
+const windowControlsOverlay = () => (navigator as Navigator & { windowControlsOverlay?: Overlay }).windowControlsOverlay
+
+function subscribeTitlebar(notify: () => void) {
+  const overlay = windowControlsOverlay()
+  overlay?.addEventListener('geometrychange', notify)
+  window.addEventListener('resize', notify)
+  return () => {
+    overlay?.removeEventListener('geometrychange', notify)
+    window.removeEventListener('resize', notify)
+  }
+}
+
+function titlebarRight() {
+  const overlay = windowControlsOverlay()
+  if (!overlay?.visible) return null
+  const { x, width } = overlay.getTitlebarAreaRect()
+  return Math.max(0, document.documentElement.clientWidth - x - width)
+}
+
+export const useTitlebarRight = () => useSyncExternalStore(subscribeTitlebar, titlebarRight)
 
 export function useWindowControls(shown: boolean) {
   useEffect(() => {
-    const overlay = (navigator as Navigator & { windowControlsOverlay?: Overlay }).windowControlsOverlay
+    const overlay = windowControlsOverlay()
     const root = document.querySelector('.app-shell')
     if (!overlay || !shown || !root) return
     let frame = 0
