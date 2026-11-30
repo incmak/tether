@@ -2,11 +2,14 @@
 import unittest_isolated  # noqa: F401  (B290: isolate before fixtures)
 import contextlib
 import copy
+import errno
 import http.client
 import io
 import json
+import math
 import os
 from pathlib import Path
+import socket
 import subprocess
 import sys
 import tempfile
@@ -15,6 +18,7 @@ import time
 import unittest
 from http.server import ThreadingHTTPServer
 from unittest.mock import Mock, patch
+from urllib.error import URLError
 
 import ask_bridge as bridge
 import auth
@@ -38,6 +42,12 @@ ANSWERS = {'Which library?': 'React', 'Which features?': ['Search', 'Export'], '
 ENTRY = dict(id='%9', thread='session-1', agent='claude', writable=True, owner_pid=123, process_start='start-1')
 DATA = dict(hook_event_name='PreToolUse', tool_name='AskUserQuestion', tool_use_id='tool-1',
             session_id='session-1', tool_input={'questions': QUESTIONS, 'metadata': {'source': 'test'}})
+
+
+def closed_port():
+    with socket.socket() as sock:
+        sock.bind(('127.0.0.1', 0))
+        return sock.getsockname()[1]
 
 
 class StoreTests(unittest.TestCase):
@@ -415,9 +425,11 @@ class HookTests(unittest.TestCase):
     def test_no_wait_and_invalid_register_reply_never_poll_or_sleep(self):
         for reply in [{'wait': 0}, {'wait': True}, {'wait': '30'}, {}]:
             request, wait = Mock(return_value=reply), Mock()
-            self.assertIsNone(bridge.hook(DATA, request, wait=wait))
+            with own_time(bridge, sleep=Mock()) as sleep:
+                self.assertIsNone(bridge.hook(DATA, request, wait=wait))
             self.assertEqual(request.call_count, 1)
             wait.assert_not_called()
+            sleep.assert_not_called()
 
     def test_hook_uses_deadline_and_caps_untrusted_server_renewals(self):
         for seconds, cap in [(5, 5), (47, 47), (999, 590)]:
@@ -450,28 +462,66 @@ class HookTests(unittest.TestCase):
             return {'state': 'answered', 'answers': ANSWERS, 'expires': 30}
         self.assertIsNone(bridge.hook(DATA, request, clock=lambda: now[0], wall_clock=lambda: now[0]))
 
-    def test_server_down_subprocess_falls_through_fast_and_does_not_write(self):
+    def test_server_down_hook_makes_one_bounded_request_and_never_sleeps(self):
+        # Claude shows its own question after at most one request timeout (1 s).
+        # The subprocess test cannot prove this because a closed port refuses at once.
+        NO_TIMEOUT = object()
+
+        class FailingOpener:
+            def __init__(self, error):
+                self.error = error
+                self.calls = []
+
+            def open(self, req, data=None, timeout=NO_TIMEOUT):
+                self.calls.append((req.full_url, timeout))
+                raise self.error
+
+        with tempfile.TemporaryDirectory() as folder:
+            home = Path(folder)
+            token = home / 'token'
+            token.write_text('isolated-test-token')
+            state = home / 'install.json'
+            port = closed_port()
+            state.write_text(json.dumps({'options': {'ask_bridge': True, 'port': port}}))
+            before = {p.relative_to(home): p.read_bytes() for p in home.rglob('*') if p.is_file()}
+            cases = [('closed port', URLError(ConnectionRefusedError(errno.ECONNREFUSED, 'Connection refused'))),
+                     ('no response', TimeoutError('timed out'))]
+            with patch.dict(os.environ, TETHER_INSTALL_STATE=str(state)), patch.object(auth, 'TOKEN_FILE', token):
+                os.environ.pop('MOBILE_TMUX_PORT', None)
+                for case, error in cases:
+                    opener, wait = FailingOpener(error), Mock()
+                    with self.subTest(case=case), patch.object(bridge, 'build_opener', return_value=opener), \
+                            own_time(bridge, sleep=Mock()) as sleep:
+                        self.assertIsNone(bridge.hook(DATA, wait=wait))
+                        self.assertEqual(len(opener.calls), 1)
+                        url, timeout = opener.calls[0]
+                        self.assertEqual(url, f'http://127.0.0.1:{port}{bridge.HOOK_PATH}')
+                        self.assertIn(type(timeout), (int, float))
+                        self.assertTrue(math.isfinite(timeout))
+                        self.assertTrue(0 < timeout <= 1)
+                        wait.assert_not_called()
+                        sleep.assert_not_called()
+                        after = {p.relative_to(home): p.read_bytes() for p in home.rglob('*') if p.is_file()}
+                        self.assertEqual(before, after)
+
+    def test_server_down_subprocess_exits_zero_without_output_or_writes(self):
         with tempfile.TemporaryDirectory() as folder:
             home = Path(folder)
             config = home / 'config'
             config.mkdir()
             (config / 'token').write_text('isolated-test-token')
             state = home / 'install.json'
-            # A closed kernel-assigned port, never a production port.
-            import socket
-            with socket.socket() as sock:
-                sock.bind(('127.0.0.1', 0))
-                port = sock.getsockname()[1]
+            port = closed_port()
             state.write_text(json.dumps({'options': {'ask_bridge': True, 'port': port}}))
             env = dict(os.environ, HOME=folder, CLAUDE_CONFIG_DIR=str(home / 'claude'), CODEX_HOME=str(home / 'codex'),
                        MOBILE_TMUX_HOME=folder, MOBILE_TMUX_CONFIG=str(config), TETHER_INSTALL_STATE=str(state))
             env.pop('MOBILE_TMUX_PORT', None)
             env.pop('TMUX', None)  # the hook reads the client socket; keep it out of these tests
             before = {p.relative_to(home): p.read_bytes() for p in home.rglob('*') if p.is_file()}
-            start = time.monotonic()
+            # No wall-clock bound: interpreter startup depends on machine load (B499).
+            # test_server_down_hook_makes_one_bounded_request_and_never_sleeps bounds the hook's own wait.
             result = subprocess.run([sys.executable, str(Path(bridge.__file__))], input=json.dumps(DATA),
-                                    capture_output=True, text=True, env=env, timeout=5)
-            self.assertLess(time.monotonic() - start, 3)
+                                    capture_output=True, text=True, env=env)
             self.assertEqual((result.returncode, result.stdout, result.stderr), (0, '', ''))
             self.assertEqual(before, {p.relative_to(home): p.read_bytes() for p in home.rglob('*') if p.is_file()})
 
@@ -591,7 +641,7 @@ class HttpRoundtripTests(unittest.TestCase):
     def test_real_hook_process_registers_and_receives_route_answer(self):
         self.run_hook_process(watched=True)
 
-    def test_no_phone_hook_exits_under_300ms_without_polling_or_output(self):
+    def test_no_phone_hook_exits_without_polling_or_output(self):
         self.run_hook_process(watched=False)
 
     def run_hook_process(self, watched):
@@ -601,6 +651,16 @@ class HttpRoundtripTests(unittest.TestCase):
             token.write_text('isolated-test-token')
             state = home / 'install.json'
             store = bridge.Pending(watching=server.ask_watching)
+            registered = threading.Event()
+            replies = []
+            real_register = store.register
+
+            def record_register(entry, body):
+                reply = real_register(entry, body)
+                replies.append(reply)
+                registered.set()
+                return reply
+
             entry = dict(ENTRY, owner_pid=os.getpid(), process_start='mocked-owner')
             class QuietHandler(server.Handler):
                 def log_message(self, *_):
@@ -613,46 +673,36 @@ class HttpRoundtripTests(unittest.TestCase):
             env.pop('MOBILE_TMUX_PORT', None)
             env.pop('TMUX', None)  # verify_entry is mocked to the empty socket
             process = None
+            # An open phone stream (WATCHING) marks the pane as watched with no time window. A one-time WATCHED stamp
+            # ages out after WATCH_GRACE, and a slow hook start-up made the ask vanish (B499, CPUQuota=1%).
             with patch.object(bridge, 'pending', store), patch.object(bridge, 'enabled', return_value=True), \
                     patch.object(server, 'choose', return_value=entry), patch.object(bridge, 'verify_entry', return_value=''), \
                     patch.object(auth, 'TOKEN_FILE', token), patch.object(auth, 'MODE', 'token'), \
-                    patch.dict(server.WATCHED, {'%9': time.monotonic()} if watched else {}, clear=True), \
-                    patch.dict(server.WATCHING, clear=True), \
-                    patch.object(store, 'register', wraps=store.register) as register, \
+                    patch.dict(server.WATCHED, clear=True), \
+                    patch.dict(server.WATCHING, {'%9': 1} if watched else {}, clear=True), \
+                    patch.object(store, 'register', side_effect=record_register) as register, \
                     patch.object(store, 'poll', wraps=store.poll) as poll:
                 worker.start()
                 try:
-                    if not watched:
-                        # Python startup and imports slow down under full-suite load. Time them here and
-                        # bound only the hook's own work, so the check fails on a wait, not on CPU load.
-                        load = f'import sys; sys.path.insert(0, {str(Path(bridge.__file__).parent)!r}); import ask_bridge'
-                        startup = time.monotonic()
-                        subprocess.run([sys.executable, '-c', load], env=env, check=True, capture_output=True, timeout=3)
-                        startup = time.monotonic() - startup
-                    started = time.monotonic()
                     process = subprocess.Popen([sys.executable, str(Path(bridge.__file__))], stdin=subprocess.PIPE,
                                                stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=env)
                     process.stdin.write(json.dumps(DATA))
                     process.stdin.close()
                     process.stdin = None
                     if not watched:
-                        stdout, stderr = process.communicate(timeout=3)
-                        elapsed = time.monotonic() - started
-                        self.assertLess(elapsed - startup, .3)
+                        stdout, stderr = process.communicate()
                         self.assertEqual((process.returncode, stdout, stderr), (0, '', ''))
                         self.assertEqual(register.call_count, 1)
+                        self.assertEqual(replies, [{'wait': 0}])
                         poll.assert_not_called()
                         self.assertEqual(store.records, {})
                         self.assertEqual(set(p.name for p in home.iterdir()), {'token', 'install.json'})
                         return
-                    deadline = time.monotonic() + 5
-                    ask = None
-                    while time.monotonic() < deadline:
-                        ask = store.attention(entry)
-                        if ask:
-                            break
-                        time.sleep(.02)
-                    self.assertIsNotNone(ask)
+                    while not registered.wait(.02) and process.poll() is None:
+                        pass
+                    ask = store.attention(entry)
+                    # Exit code 0 and no ask: the hook fell through, for example a request hit its own 1 s timeout.
+                    self.assertIsNotNone(ask, f'no live ask; hook exit code {process.poll()}')
                     connection = http.client.HTTPConnection('127.0.0.1', httpd.server_port, timeout=3)
                     try:
                         url = f'http://127.0.0.1:{httpd.server_port}'
@@ -678,7 +728,8 @@ class HttpRoundtripTests(unittest.TestCase):
                         self.assertEqual(json.loads(response.read()), {'status': 'submitted'})
                     finally:
                         connection.close()
-                    stdout, stderr = process.communicate(timeout=5)
+                    # The hook exits on the answer or at its own deadline (see the deadline tests above).
+                    stdout, stderr = process.communicate()
                     self.assertEqual((process.returncode, stderr), (0, ''))
                     self.assertEqual(json.loads(stdout)['hookSpecificOutput']['updatedInput']['answers']['Which features?'], 'Search, Export')
                     self.assertIsNone(store.attention(entry))
