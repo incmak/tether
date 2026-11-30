@@ -84,7 +84,7 @@ import { HOLD_MS } from './gesture'
 import { foreignQueued } from './queueMatch'
 
 
-interface ChatProps { tablet?: boolean; liveReplyPreview: boolean; /** Desktop: a trackpad swipe over the stack row or tab strip scrolls it, not Back/Forward (Settings). */ headerSwipe?: boolean; pane: Pane; session: Session | undefined; api: Api; onMenu: () => void; onUpdate: () => void; draft: string; setDraft: (text: string) => void; onOpenPane: (pane: Pane) => void; onSessionActions: (at?: Anchor) => void; onPaneActions: (pane: string, at?: Anchor) => void; onSplit: (direction: 'right' | 'down') => void; onFork: () => void; onContinued: (id: string) => void; onReorder: (ids: string[]) => void; micOk: boolean; chime: boolean; readAloud: boolean; handsFree: boolean; slot?: SlotControls; running?: number; sidePin?: SidePinControls; allPanes: Pane[]; headerExtra?: ReactNode; statusChips?: ReactNode; askBar?: ReactNode; groupHooks?: GroupHooks; onDropGroup?: (pane: string, group: string) => void; onBacklogAdd?: (text: string, pane: Pane) => void; /** The × close and multi-select on the tab strip (tabSelection.ts). */ tabPick?: TabPickControls }
+interface ChatProps { inWorkspace: boolean; tablet?: boolean; liveReplyPreview: boolean; /** Desktop: a trackpad swipe over the stack row or tab strip scrolls it, not Back/Forward (Settings). */ headerSwipe?: boolean; pane: Pane; session: Session | undefined; api: Api; onMenu: () => void; onUpdate: () => void; draft: string; setDraft: (text: string) => void; onOpenPane: (pane: Pane) => void; onSessionActions: (at?: Anchor) => void; onPaneActions: (pane: string, at?: Anchor) => void; onSplit: (direction: 'right' | 'down') => void; onFork: () => void; onContinued: (id: string) => void; onReorder: (ids: string[]) => void; micOk: boolean; chime: boolean; readAloud: boolean; handsFree: boolean; slot?: SlotControls; running?: number; sidePin?: SidePinControls; allPanes: Pane[]; headerExtra?: ReactNode; statusChips?: ReactNode; askBar?: ReactNode; groupHooks?: GroupHooks; onDropGroup?: (pane: string, group: string) => void; onBacklogAdd?: (text: string, pane: Pane) => void; /** The × close and multi-select on the tab strip (tabSelection.ts). */ tabPick?: TabPickControls }
 /** Desktop workspace controls for a Chat shown in a slot next to other slots. */
 export interface SlotControls { index: number; zoomed: boolean; onZoom: () => void; onClose?: () => void; onPick?: () => void; onDragStart?: (event: React.DragEvent) => void; onSwapTo?: (to: number) => void }
 export interface SidePinControls { pinned: boolean; index: number; total: number; note: string; onToggle(): void; onNote(text: string): void; onStep(dir: 1 | -1): void }
@@ -286,7 +286,7 @@ function useSteadyPreview(text: string | undefined) {
   return text && preview.ready ? text : undefined
 }
 
-export function Chat({ tablet = false, liveReplyPreview, headerSwipe = false, pane, session, api, onMenu, onUpdate, draft, setDraft, onOpenPane, onSessionActions, onPaneActions, onSplit, onFork, onContinued, onReorder, micOk, chime, readAloud, handsFree, slot, running = 0, sidePin, allPanes, headerExtra, statusChips, askBar, groupHooks, onDropGroup, onBacklogAdd, tabPick }: ChatProps) {
+export function Chat({ inWorkspace, tablet = false, liveReplyPreview, headerSwipe = false, pane, session, api, onMenu, onUpdate, draft, setDraft, onOpenPane, onSessionActions, onPaneActions, onSplit, onFork, onContinued, onReorder, micOk, chime, readAloud, handsFree, slot, running = 0, sidePin, allPanes, headerExtra, statusChips, askBar, groupHooks, onDropGroup, onBacklogAdd, tabPick }: ChatProps) {
   useTetherZone()
   const agentBrowser = useAgentBrowser(api)
   const words = useWords()
@@ -831,7 +831,7 @@ export function Chat({ tablet = false, liveReplyPreview, headerSwipe = false, pa
   // the top layer (popover), under the … button and inside the window, and it moves when the window or slot resizes (B378).
   useLayoutEffect(() => {
     const keys = keysRef.current, menu = keys?.querySelector<HTMLElement>('.keys-menu'), panel = panelRef.current
-    if (!keysOpen || !keys || !menu || !panel?.closest('.workspace') || typeof menu.showPopover !== 'function') return
+    if (!keysOpen || !inWorkspace || !keys || !menu || !panel || typeof menu.showPopover !== 'function') return
     menu.popover = 'manual'
     menu.showPopover()
     const place = () => {
@@ -851,8 +851,14 @@ export function Chat({ tablet = false, liveReplyPreview, headerSwipe = false, pa
     const observer = new ResizeObserver(place)
     observer.observe(panel)
     window.addEventListener('resize', place)
-    return () => { observer.disconnect(); window.removeEventListener('resize', place); if (menu.matches(':popover-open')) menu.hidePopover() }
-  }, [keysOpen])
+    return () => {
+      observer.disconnect()
+      window.removeEventListener('resize', place)
+      if (menu.matches(':popover-open')) menu.hidePopover()
+      menu.removeAttribute('popover')
+      menu.removeAttribute('style')
+    }
+  }, [inWorkspace, keysOpen])
   // When a header or menu action hides the focused control (a menu item closes the menu, Back to chat folds the terminal
   // button, a pin folds), focus moves to the … button, not to the page (WCAG 2.4.3). Only while focus was in this header.
   // A resize can hide it too: a menu item or header button folds or unfolds at a container breakpoint.

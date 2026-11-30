@@ -25,7 +25,7 @@
   :root .chat-header:not(.workspace .chat-header) { padding-left: max(10px, var(--wco-l, var(--titlebar-left))); padding-right: calc(var(--wco-r, var(--titlebar-right)) + 16px); }
   /* A panel without one of the headers above (layout panels, panels added later) moves its content below the
      controls. The strip above stays free to move the window. */
-  :root .app-shell > [data-wco]:not(.app-rail):not(:has(:is(.sidebar-top, .workspace-bar, .inbox-head, .fx-tabs, .sh-head, .home-head, .chat-header))) {
+  :root .app-shell [data-wco]:not(.app-rail):not(:has(:is(.sidebar-top, .workspace-bar, .inbox-head, .fx-tabs, .sh-head, .home-head, .chat-header))) {
     padding-top: var(--wco-h);
   }
   :root .app-shell > [data-wco].l-panel { -webkit-app-region: drag; app-region: drag; }

@@ -69,6 +69,13 @@ const ANDROID = typeof navigator !== 'undefined' && /Android/i.test(navigator.us
 const FILES_ACCEPT = ANDROID ? 'application/*,text/*' : undefined
 type OpenPicker = (options: { multiple: boolean }) => Promise<{ getFile(): Promise<File> }[]>
 const openPicker = () => ANDROID ? (window as unknown as { showOpenFilePicker?: OpenPicker }).showOpenFilePicker : undefined
+
+function sizeMessageInput(input: HTMLTextAreaElement) {
+  input.style.height = 'auto'
+  // A long tab name in the placeholder must not enlarge an empty message box.
+  if (input.value) input.style.height = `${Math.min(input.scrollHeight, 180)}px`
+}
+
 export function Composer({ onTerminalEscape, api, pane, thread, disabled, onSend, error, errorAction, draft, setDraft, working, onStop, micOk, chime, options, onTools, hint, handsFree, listenRequest, sent = [] }: ComposerProps) {
   const host = useHost()
   const [menu, setMenu] = useState(false)
@@ -210,13 +217,22 @@ export function Composer({ onTerminalEscape, api, pane, thread, disabled, onSend
     return () => window.removeEventListener('tether-attach', take)
   }, [canAttach, disabled, pane.id, thread]) // eslint-disable-line react-hooks/exhaustive-deps
   useLayoutEffect(() => {
-    const input = textarea.current
-    if (input) {
-      input.style.height = 'auto'
-      // A long tab name in the placeholder must not enlarge an empty message box.
-      if (draft) input.style.height = `${Math.min(input.scrollHeight, 180)}px`
-    }
+    if (textarea.current) sizeMessageInput(textarea.current)
   }, [draft])
+  // A draft can wrap differently when the same chat moves between layouts.
+  useEffect(() => {
+    const input = textarea.current
+    if (!input) return
+    let width = input.offsetWidth
+    const observer = new ResizeObserver(() => {
+      const next = input.offsetWidth
+      if (next === width) return
+      width = next
+      if (width && input.value) sizeMessageInput(input)
+    })
+    observer.observe(input)
+    return () => observer.disconnect()
+  }, [])
   // Hands-free: a read-aloud reply asks for the mic (listenRequest). A pause after speech stops it and sends.
   const dictationRef = useRef(dictation)
   useLayoutEffect(() => { dictationRef.current = dictation })
