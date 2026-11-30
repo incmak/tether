@@ -511,6 +511,38 @@ def voice_name(env):
     return env.get('TETHER_FRIDAY_VOICE', 'lola')
 
 
+APPROVAL_BINDING_FIELDS = ('pane', 'ticket')
+
+
+def approval_target(approvals, chat):
+    """Resolve a named approval as Live.tsx's approvalTarget does."""
+    if approvals is None:
+        return 'This page is out of date. Reload Tether, then ask again.'
+
+    def spoken_form(text):
+        return ' '.join(''.join(c if c.isalnum() else ' ' for c in text.lower()).split())
+
+    full = spoken_form(chat)
+    stripped = re.sub(r' (pane|chat|tab|session)$', '', full.removeprefix('the '))
+    matches = [entry for entry in approvals if spoken_form(entry['chat']) in (full, stripped)]
+    if len(matches) == 1:
+        return tuple(matches[0][field] for field in APPROVAL_BINDING_FIELDS)
+    if matches:
+        names = ', '.join(entry['chat'] for entry in matches)
+        return f'Multiple chats are waiting for approval: {names}. Ask which one.'
+    waiting = ', '.join(entry['chat'] for entry in approvals) or 'none'
+    return f'No chat called {chat} is waiting for approval. Waiting: {waiting}.'
+
+
+def approval_binding(target):
+    return isinstance(target, tuple) and len(target) == 2 and all(isinstance(s, str) and s for s in target)
+
+
+def approval_tool_args(args):
+    """The approval binding comes from Friday, never from the model."""
+    return {key: value for key, value in args.items() if key not in APPROVAL_BINDING_FIELDS}
+
+
 @dataclass(frozen=True)
 class SendProposal:
     name: str
@@ -530,10 +562,10 @@ class SendProposal:
     cue_given: bool = False
 
     @classmethod
-    def from_args(cls, name, args, turn):
+    def from_args(cls, name, args, turn, *, target=()):
         key = {'send_to_chat': 'prompt', 'backlog_send': 'item', 'answer_approval': 'decision'}[name]
         return cls(name, str(args.get('chat') or ''), str(args.get(key) or ''), turn,
-                   attach=name == 'send_to_chat' and bool(args.get('attach_call')))
+                   attach=name == 'send_to_chat' and bool(args.get('attach_call')), target=target)
 
     @property
     def key(self):
@@ -946,7 +978,9 @@ def confirmed_args(name, args, last_user_text, previous_assistant, pending=None,
     if name == 'answer_approval':
         # Only a valid decision is rewritten; a malformed call stays malformed and check_tool refuses it.
         decision = args.get('decision')
-        return dict(args, decision=pending.payload) if isinstance(decision, str) and decision in APPROVAL_READBACK_START else args
+        if isinstance(decision, str) and decision in APPROVAL_READBACK_START and approval_binding(pending.target):
+            return dict(args, decision=pending.payload, **dict(zip(APPROVAL_BINDING_FIELDS, pending.target)))
+        return args
     if name == 'send_to_chat':
         # Keep a changed attachment visible to check_tool so either mismatch fails consent.
         if bool(args.get('attach_call')) != pending.attach:
@@ -1111,7 +1145,9 @@ def check_tool(name, args, source, last_user_text, used, previous_assistant='', 
             return APPROVAL_DECLINED
         bound = (live and pending.name == name and pending.heard and pending.follows(previous_assistant)
                  and str(args.get('chat') or '').strip() == pending.chat.strip()
-                 and decision == pending.payload and confirms(pending, last_user_text))
+                 and decision == pending.payload and confirms(pending, last_user_text)
+                 and approval_binding(pending.target)
+                 and tuple(args.get(field) for field in APPROVAL_BINDING_FIELDS) == pending.target)
         if not bound:
             if '?' in previous_assistant and SEND_WORDS.search(previous_assistant):
                 return 'The user answered a send question, not an approval.'
@@ -2314,6 +2350,12 @@ def runtime_types():
                 run.failed_action = True
                 reason = result.get('error') if isinstance(result, dict) else None
                 run.failed_reason = reason if isinstance(reason, str) else None
+            if (call.name == 'answer_approval' and run.proposal is not None
+                    and run.proposal.name == 'answer_approval' and run.proposal is self.session.pending_proposal):
+                # Retire the consent even if the user cuts off the browser refusal.
+                self.readback_budget.reset(run.proposal)
+                self.session.pending_proposal = None
+                self.session.readback_debt = False
             if not ack:
                 return None
             if call.name in SEND_TOOLS:
@@ -2322,11 +2364,6 @@ def runtime_types():
                         and run.proposal is self.session.pending_proposal):
                     self.session.readback_debt = False
                 self.session.pending_proposal = None
-            if (call.name == 'answer_approval' and run.proposal is not None
-                    and run.proposal.name == 'answer_approval' and run.proposal is self.session.pending_proposal):
-                self.readback_budget.reset(run.proposal)
-                self.session.pending_proposal = None
-                self.session.readback_debt = False
             if (call.response.turn == getattr(self.session, 'turn', None)
                     and frame.properties is None and frame.run_llm is None):
                 if call.response.call_count == 1:
@@ -2753,6 +2790,9 @@ def runtime_types():
             proposal = None
             if run and (run.declined or run.proposal is getattr(self.session, 'pending_proposal', None)):
                 proposal = run.proposal
+            name = params.function_name
+            if name == 'answer_approval':
+                params.arguments = approval_tool_args(params.arguments)
             if run:
                 params.arguments = confirmed_args(params.function_name, params.arguments, run.last_user_text,
                                                   run.previous_assistant, proposal, run.user_turn)
@@ -2764,7 +2804,6 @@ def runtime_types():
                 proposal, run.user_turn if run else 0, suggestions=run.suggestions if run else (),
                 readback_debt=readback_debt, drop_followup=getattr(run, 'drop_followup', False))
             response = self._active_response.get()
-            name = params.function_name
             draft_readback = None
             if name == 'send_prompt' and (reason is None or
                     (reason == READBACK_REQUIRED and not run.readback_spoken and run is self.tool_run)):
@@ -2812,6 +2851,14 @@ def runtime_types():
                                 return
                         elif name == 'send_prompt':
                             proposal = draft_readback
+                        elif name == 'answer_approval':
+                            chat = str(params.arguments['chat'])
+                            target = approval_target(getattr(self.session, 'approvals', None), chat)
+                            if isinstance(target, str):
+                                run.failed_reason = target
+                                await params.result_callback({'error': target})
+                                return
+                            proposal = SendProposal.from_args(name, params.arguments, run.user_turn, target=target)
                         else:
                             proposal = SendProposal.from_args(name, params.arguments, run.user_turn)
                         run.readback_spoken = True
@@ -3210,6 +3257,7 @@ class Session:
     _pending_metrics = None
     pending_proposal = None
     readback_debt = False
+    approvals = None
 
     def __init__(self, rt, models, connection, call_log=None):
         self.started = time.time()
@@ -3273,6 +3321,10 @@ class Session:
         self.close_task = None
         self.on_closed = None
 
+        async def declare_approval_binding(peer):
+            # The page sends approval tickets and accepts approval calls only after this declaration.
+            await self.rtvi.send_server_message({'t': 'approval_binding', 'd': {'peer': peer.pc_id}})
+
         @self.rtvi.event_handler('on_client_message')
         async def client_message(processor, message):
             await self.client_message(message.type, message.data)
@@ -3280,6 +3332,8 @@ class Session:
         @self.rtvi.event_handler('on_client_ready')
         async def client_ready(processor):
             self.wake.set()
+            # Again here: the data channel is open for certain once the client's ready message has arrived.
+            await declare_approval_binding(self.connection)
 
         @self.worker.event_handler('on_pipeline_started')
         async def pipeline_started(worker, frame):
@@ -3293,6 +3347,7 @@ class Session:
         async def connected(transport, peer):
             if self.loop_task is None and self.close_task is None:
                 self.loop_task = asyncio.create_task(measure_loop_lag(), name='friday-loop-lag')
+            await declare_approval_binding(peer)
 
         @transport.event_handler('on_client_disconnected')
         async def disconnected(transport, peer):
@@ -3430,7 +3485,17 @@ class Session:
             if stats:
                 print('Friday net ' + json.dumps(stats, separators=(',', ':')), file=sys.stderr, flush=True)
         elif kind == 'state':
-            self.state = json.loads(json.dumps(data))
+            state = json.loads(json.dumps(data))
+            self.approvals = None
+            if 'approvals' in state:
+                entries = state.pop('approvals')
+                keys = ('chat', *APPROVAL_BINDING_FIELDS)
+                self.approvals = [
+                    {key: entry[key] for key in keys} for entry in entries
+                    if isinstance(entry, dict) and all(isinstance(entry.get(key), str) and entry[key].strip()
+                                                      for key in keys)
+                ] if isinstance(entries, list) else []
+            self.state = state
         elif kind == 'note' and isinstance(data.get('text'), str):
             self.notes.append(data['text'])
             del self.notes[:-5]
