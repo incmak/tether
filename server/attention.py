@@ -44,8 +44,9 @@ AGENTS = ('claude', 'codex', 'antigravity')
 ENDED = ('Idle', 'Stopped')  # the turn is over, so the transcript's last reply is final
 PANE = re.compile(r'^%\d{1,6}$')
 ASK_ID = re.compile(r'[0-9a-f]{12}')
-NEXT = re.compile(r'^(?:[-•>]\s*)?Next:\s*(.+)$', re.I)
-URGENT = re.compile(r'^(?:[-•>]\s*)?\**Urgent:\**\s*(.+)$', re.I)
+LEAD = r'(?:(?:[-•>]|\d{1,2}[.)])\s*)?'  # a bullet, quote or list number before the label
+NEXT = re.compile(r'^' + LEAD + r'Next:\s*(.+)$', re.I)
+URGENT = re.compile(r'^' + LEAD + r'\**Urgent:\**\s*(.+)$', re.I)
 
 
 class AttentionError(Exception):

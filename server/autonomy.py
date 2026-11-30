@@ -87,14 +87,16 @@ VERIFIED = ('End each commit message you write with a "Verified:" line that says
             '"Verified: tests(server 412 ok, ui 91/93) screenshots(24) review(codex APPROVED)". When you did not check '
             'it, write "Verified: none (reason)". Each deploy record you write (such as a DEPLOYED.md line) ends with '
             'the same stamp.')
-URGENT = ('When you must ask, end the reply with "Needs you: yes". Just before it, list what you need under '
-          '"What I need from you:", one numbered item per decision or action. Give each decision its options (A, B, '
-          'C) with a one-line trade-off, recommended option first; give each action its exact command or click path. '
-          'End the list with a "Next:" line that gives the main question and an example answer, such as '
-          '"Next: hand off B491? Reply \\"1A\\"."; Tether shows that line in the notification. Add a line "Urgent: <the question in one sentence>" just '
-          'before "Needs you: yes" only when waiting costs something now: production is down or broken for users, a security issue, data or '
-          'money at risk, or a deadline today. A question that only pauses this task (a choice, a priority, a follow-up with '
-          'another person) is not urgent: write "Needs you: yes" without the Urgent line.')
+URGENT = ('When you ask the user or wait for the user (a question, a plan approval, a milestone stop), end the reply '
+          'with "Needs you: yes". Just before it, list what you need under "What I need from you:", one numbered item '
+          'per decision or action. Give each decision its options (A, B, C) with a one-line trade-off; put the '
+          'recommended option first and mark it "(recommended)". Give each action its exact command or click path. '
+          'After the list, add one short line that starts with "Next:" and gives the main question and an example '
+          'answer, such as: Next: hand off B491? Reply 1A. Tether shows this line in the notification. Add a line '
+          '"Urgent: <the question in one sentence>" directly before "Needs you: yes" only when waiting costs something '
+          'now: production is down or broken for users, a security issue, data or money at risk, or a deadline today; '
+          'the notification then shows the Urgent line. A question that only pauses this task (a choice, a priority, '
+          'a follow-up with another person) is not urgent: write "Needs you: yes" without the Urgent line.')
 DECISIONS = ('The user saved answers for this project in {path}. Reuse one only when it answers the same question; '
              'if in doubt, ask.')
 LAST = 'Do not change the level. The user sets it in Tether.'

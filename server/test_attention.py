@@ -82,6 +82,19 @@ class AttentionTest(unittest.TestCase):
     def tearDown(self):
         self.dir.cleanup()
 
+    def test_full_ask_shape_reads_the_next_and_urgent_lines(self):
+        head = 'Done.\n\nNext: run the tests first.\n\nWhat I need from you:\n1. Hand off B491?\n   A. Allow (recommended)\n'
+        for closing in ('Next: hand off B491? Reply 1A.', '2. Next: hand off B491? Reply 1A.',
+                        '2) **Next:** hand off B491? Reply 1A.'):
+            with self.subTest(closing=closing):
+                reply = f'{head}{closing}\n\nNeeds you: yes'
+                self.assertEqual(attention.reply_ask(reply), ('yes', 'hand off B491? Reply 1A.'))
+                self.assertIsNone(attention.call_text(reply))
+                urgent = f'{head}{closing}\nUrgent: deploy is blocked\nNeeds you: yes'
+                self.assertEqual(attention.reply_ask(urgent), ('yes', 'hand off B491? Reply 1A.'))
+                self.assertEqual(attention.call_text(urgent), 'deploy is blocked')
+        self.assertEqual(attention.call_text(f'{head}3. Urgent: deploy is blocked\nNeeds you: yes'), 'deploy is blocked')
+
     def test_reply_needs_you_yes_starts_an_ask_with_the_next_line(self):
         self.world.turn('%1', 'Built it.\n\nNext: **approve** the deploy to staging.\n\nNeeds you: yes', 10)
         self.world.observe(entry())

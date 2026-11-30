@@ -135,6 +135,8 @@ class Rules(Base):
                 self.assertIn('Needs you: yes', text)
                 self.assertIn('Urgent: <the question in one sentence>', text)
                 self.assertIn('What I need from you:', text)
+                self.assertIn('a plan approval, a milestone stop', text)
+                self.assertNotIn('\\"', text)
                 self.assertIn('not urgent', text)
                 self.assertNotIn('Before you ask the user, read', text)
                 self.assertEqual(text.splitlines()[-1], 'Do not change the level. The user sets it in Tether.')
