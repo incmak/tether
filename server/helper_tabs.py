@@ -223,12 +223,13 @@ class PaneOptions:
     done: str = ''
     reopened: str = ''
     done_at: str = ''
+    done_by: str = ''
 
 
 def read_panes(run):
     """Read placement and marks together for all panes on this tmux server."""
     names = ('pane_id', '@group_by', '@tether_role', OPTION, 'session_id',
-             '@tether_done', '@tether_reopened', '@tether_done_at')
+             '@tether_done', '@tether_reopened', '@tether_done_at', '@tether_done_by')
     fmt = '\t'.join('#{' + name + '}' for name in names)
     command = [paths.TMUX, 'list-panes', '-a', '-F', fmt]
     result = run(command, capture_output=True, text=True, timeout=5)
@@ -239,8 +240,8 @@ def read_panes(run):
         parts = line.split('\t')
         if len(parts) != len(names) or not PANE.fullmatch(parts[0]):
             continue
-        pane, group_by, role, raw, session, done, reopened, done_at = parts
-        panes[pane] = PaneOptions(_record(raw), raw, role, group_by, session, done, reopened, done_at)
+        pane, group_by, role, raw, session, done, reopened, done_at, done_by = parts
+        panes[pane] = PaneOptions(_record(raw), raw, role, group_by, session, done, reopened, done_at, done_by)
     return panes
 
 

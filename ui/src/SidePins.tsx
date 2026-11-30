@@ -11,6 +11,7 @@ import './SidePins.css'
 
 type PinnedChat = { pin: SidePin; pane: Pane; session: Session }
 interface Props {
+  chip?: boolean
   api: Api
   pins: SidePin[]
   sessions: Session[]
@@ -56,7 +57,7 @@ function PinnedRow({ pin, pane, session, seen, selected, onOpen, api, expanded, 
   </li>
 }
 
-export function SidePins({ api, pins, sessions, seen, selected, onOpen, onPin, onUnpin, onNote, onMove, onUpdate }: Props) {
+export function SidePins({ api, pins, sessions, seen, selected, onOpen, onPin, onUnpin, onNote, onMove, onUpdate, chip = false }: Props) {
   const [view, setView] = useState<'list' | 'picker' | 'edit'>('list')
   const [reply, setReply] = useState<{ pane: string; focus: boolean } | null>(null)
   const [announcement, setAnnouncement] = useState('')
@@ -73,7 +74,7 @@ export function SidePins({ api, pins, sessions, seen, selected, onOpen, onPin, o
     }
     back()
     return true
-  })
+  }, chip)
   const chats = sessions.flatMap(session => session.panes.filter(pane => pane.agent !== 'shell').map(pane => ({ pane, session })))
   const live: PinnedChat[] = pins.flatMap(pin => { const chat = chats.find(item => item.pane.id === pin.pane); return chat ? [{ ...chat, pin }] : [] })
   const waiting = live.filter(item => needsYou(item.pane.state)).length
@@ -130,16 +131,21 @@ export function SidePins({ api, pins, sessions, seen, selected, onOpen, onPin, o
     if (event.currentTarget.hasPointerCapture(event.pointerId)) event.currentTarget.releasePointerCapture(event.pointerId)
   }
 
-  return <>
-    <button ref={button} type="button" className={`agent-bubble side-pin-bubble ${waiting ? 'attention' : unreadCount ? 'unread' : ''} ${place.side} ${docked ? 'docked' : ''} ${dragging ? 'dragging' : ''} ${open ? 'open' : ''}`} style={shape}
+  const resetList = () => {
+    setView('list'); setQuery(''); setAnnouncement('')
+    const first = live.find(({ pane }) => pane.writable !== false && needsYou(pane.state))
+    setReply(first ? { pane: first.pane.id, focus: false } : null)
+  }
+
+  const content = <>
+    {chip ? <button ref={button} type="button" className="tablet-status-chip pins-status-chip"
+      aria-label={label} title={label} aria-haspopup="dialog" aria-expanded={open} onClick={event => click(event, resetList)}>
+      <Pin size={15} aria-hidden="true" /><span aria-hidden="true">{live.length}</span>
+    </button> : <button ref={button} type="button" className={`agent-bubble side-pin-bubble ${waiting ? 'attention' : unreadCount ? 'unread' : ''} ${place.side} ${docked ? 'docked' : ''} ${dragging ? 'dragging' : ''} ${open ? 'open' : ''}`} style={shape}
       aria-label={label} title={label} aria-haspopup="dialog" aria-expanded={open}
-      onPointerDown={down} onPointerMove={move} onPointerUp={up} onPointerCancel={up} onClick={event => click(event, () => {
-        setView('list'); setQuery(''); setAnnouncement('')
-        const first = live.find(({ pane }) => pane.writable !== false && needsYou(pane.state))
-        setReply(first ? { pane: first.pane.id, focus: false } : null)
-      })}>
+      onPointerDown={down} onPointerMove={move} onPointerUp={up} onPointerCancel={up} onClick={event => click(event, resetList)}>
       <span key={docked ? 'tab' : 'bubble'} className="side-pin-count" aria-hidden="true"><Pin size={docked ? 13 : 16} /><span>{waiting || live.length}</span></span>
-    </button>
+    </button>}
     {open && <div ref={pop} className={`agent-pop side-pin-pop ${closing ? 'closing' : ''}`} style={popStyle} role="dialog" aria-label="Pinned chats" tabIndex={-1}>
       <header className="agent-pop-head side-pin-head">
         {view === 'picker' && <button type="button" className="icon-button" aria-label="Back" onClick={() => { back(); pop.current?.focus() }}><ArrowLeft size={18} /></button>}
@@ -179,4 +185,5 @@ export function SidePins({ api, pins, sessions, seen, selected, onOpen, onPin, o
       <div className="side-pin-announcement" aria-live="polite" aria-atomic="true">{announcement}</div>
     </div>}
   </>
+  return chip ? <div className="tablet-status-anchor">{content}</div> : content
 }

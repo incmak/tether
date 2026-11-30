@@ -1,0 +1,103 @@
+"""Prove the caller pane of a loopback hook request.
+
+The gate stops a tab from naming another pane through the API. A hostile process
+running as the same user can still use ``tmux send-keys``.
+"""
+import os
+import re
+import subprocess
+import time
+
+import paths
+import procinfo
+
+PANE = re.compile(r'%\d+')
+MISMATCH_MESSAGE = (
+    'This command did not come from tab {claimed}. Run it in that tab, not from a detached background process.')
+UNKNOWN_MESSAGE = 'Tether could not check which tab sent this command. Try again.'
+
+
+class Mismatch(Exception):
+    """The claim is invalid or the socket holder is outside the claimed pane."""
+
+
+class Unknown(Exception):
+    """The socket origin could not be established."""
+
+
+def _pane_list(timeout):
+    return subprocess.check_output([paths.TMUX, 'list-panes', '-a', '-F', '#{pane_id} #{pane_pid}'],
+                                   text=True, timeout=timeout)
+
+
+def _panes(output):
+    panes, pids = {}, {}
+    for line in output.splitlines():
+        pane, raw_pid = line.split()
+        pid = int(raw_pid)
+        if not PANE.fullmatch(pane) or pid <= 0 or pids.get(pane, pid) != pid or panes.get(pid, pane) != pane:
+            raise ValueError('Invalid tmux pane list')
+        panes[pid], pids[pane] = pane, pid
+    return panes, pids
+
+
+def verify(handler, claimed, *, pane_reader=_pane_list, clock=time.monotonic, proc=procinfo.ROOT,
+           read_text=procinfo.read_text, list_dir=procinfo.list_dir, read_link=procinfo.read_link,
+           uid_of=procinfo.uid_of, uid=None):
+    """Verify a pane claim against the socket holder and fresh process ancestry."""
+    if not isinstance(claimed, str) or not PANE.fullmatch(claimed):
+        raise Mismatch
+    deadline = clock() + 2
+
+    def remaining():
+        left = deadline - clock()
+        if left <= 0:
+            raise Unknown
+        return left
+
+    try:
+        peer, peer_port = handler.client_address[:2]
+        local, local_port = handler.connection.getsockname()[:2]
+        addresses = (peer, local)
+        uid = os.getuid() if uid is None else uid
+        if procinfo.DARWIN:
+            pid = procinfo.socket_owner(peer_port, local_port, uid, addresses=addresses, timeout=min(1, remaining()))
+            if pid is None:
+                raise Unknown
+            panes, _ = _panes(pane_reader(min(1, remaining())))
+            parents = procinfo.darwin_parents(min(1, remaining()))
+            actual = procinfo.pane_for_pid(pid, panes, parents.__getitem__, remaining)
+        else:
+            proc = os.fspath(proc)
+            inode = procinfo.tcp_socket_inode(peer_port, local_port, uid, proc, read=read_text,
+                                             check=remaining, addresses=addresses)
+            if not inode or inode == '0':
+                raise Unknown
+            panes, _ = _panes(pane_reader(min(1, remaining())))
+
+            def parent(pid):
+                return procinfo.stat_parent(read_text(f'{proc}/{pid}/stat'))
+
+            # The client is almost always the newest process, so scan from the last pid the kernel gave out, downward,
+            # then wrap. When all holders are in one pane, the order changes only the cost.
+            # A holder in another pane requires code to run in that pane.
+            remaining()
+            try:
+                last = int(read_text(f'{proc}/sys/kernel/ns_last_pid'))
+            except (OSError, ValueError):
+                last = float('inf')
+            newest_first = sorted((int(name) for name in list_dir(proc) if name.isdigit()),
+                                  key=lambda pid: (pid > last, -pid))
+            pid = procinfo.pid_with_socket(inode, uid, proc, candidates=newest_first, ls=list_dir, link=read_link,
+                                           owner=uid_of, check=remaining)
+            if pid is None:
+                raise Unknown
+            actual = procinfo.pane_for_pid(pid, panes, parent, remaining)
+            if procinfo.pid_with_socket(inode, uid, proc, candidates=(pid,), ls=list_dir, link=read_link,
+                                       owner=uid_of, check=remaining) is None:
+                raise Unknown
+        remaining()
+    except (OSError, ValueError, IndexError, KeyError, subprocess.SubprocessError) as exc:
+        raise Unknown from exc
+    if actual != claimed:
+        raise Mismatch

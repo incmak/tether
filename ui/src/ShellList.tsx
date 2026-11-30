@@ -10,7 +10,7 @@ const POLL_MS = 5000
 /** The sidebar "Shells" group: every shell behind a Terminal panel, open or closed (tmux session "tether-shells").
  * A row opens its shell in a panel (desktop). X ends one shell. "End idle" ends shells with nothing running; "End all" asks first.
  * A shell with a program running asks before it ends, because its work stops. */
-export function ShellList({ api, open, onToggle, onOpenShell, onEnded }: { api: Api; open: boolean; onToggle: () => void; onOpenShell?: (pane: string) => void; onEnded: (panes: string[]) => void }) {
+export function ShellList({ api, compact, open, onToggle, onOpenShell, onEnded }: { api: Api; compact: boolean; open: boolean; onToggle: () => void; onOpenShell?: (pane: string) => void; onEnded: (panes: string[]) => void }) {
   const [shells, setShells] = useState<SideShell[] | null>(null)
   const [confirm, setConfirm] = useState<'all' | string | null>(null)  // 'all', or the pane of a busy row
   const [pending, setPending] = useState(false)
@@ -41,7 +41,7 @@ export function ShellList({ api, open, onToggle, onOpenShell, onEnded }: { api: 
   }
   return <section className="group shell-group">
     <div className="group-head">
-      <button className="group-toggle" aria-expanded={open} onClick={onToggle}>Shells<span className="group-count">· {shells.length}</span><ChevronRight size={14} className="chevron" /></button>
+      <button className="group-toggle" aria-expanded={open} onClick={onToggle}>Shells<span className="group-count">{compact ? shells.length : `· ${shells.length}`}</span><ChevronRight size={14} className="chevron" /></button>
       {open && <span className="shell-group-actions">
         {idle > 0 && <button type="button" className="group-edit" disabled={pending} onClick={() => void run(() => endShells(api, 'idle'))} title="End every shell with nothing running">End idle</button>}
         <button type="button" className="group-edit danger-text" disabled={pending} aria-expanded={confirm === 'all'} onClick={() => { setConfirm(confirm === 'all' ? null : 'all'); setError('') }}>End all</button>

@@ -46,7 +46,8 @@ const STATE_WORD = { needs: 'needs you', done: 'done', working: 'working', idle:
  * It shows only when the session has two or more places (Unstacked while it holds a tab, and each group).
  * `children` is the tab strip; it shows as before when the row does not.
  */
-export function GroupBar({ api, session, pane, hooks, onOpenPane, onUpdate, children }: {
+export function GroupBar({ api, session, pane, hooks, onOpenPane, onUpdate, children, compact = false }: {
+  compact?: boolean
   api: Api; session: Session; pane: Pane; hooks: GroupHooks; onOpenPane: (pane: Pane) => void; onUpdate: () => void; children?: React.ReactNode
 }) {
   const groups = session.groups
@@ -86,7 +87,7 @@ export function GroupBar({ api, session, pane, hooks, onOpenPane, onUpdate, chil
     const observer = new ResizeObserver(() => { if (box.clientWidth !== width) { width = box.clientWidth; reveal() } })
     observer.observe(box)
     return () => { box.removeEventListener('scroll', save); observer.disconnect() }
-  }, [session.id, current, shown])
+  }, [session.id, current, shown, compact])
   if (!shown) return <>{children}</>
   const places = order ? [...all.filter(place => !place.id), ...order.flatMap(id => all.filter(place => place.id === id))] : all
   const over = (event: React.DragEvent<HTMLButtonElement>, target: Place) => {
@@ -117,7 +118,7 @@ export function GroupBar({ api, session, pane, hooks, onOpenPane, onUpdate, chil
   const waiting = waitingElsewhere(places, current)
   const movable = places.filter(place => place.id).length > 1  // two named stacks can swap, with or without Unstacked
   return <>
-    <nav ref={row} className="group-row" aria-label={`Stacks of ${session.name}`}>
+    {!compact && <nav ref={row} className="group-row" aria-label={`Stacks of ${session.name}`}>
       {places.map(place => {
         const state = topState(place.panes, hooks.seen, hooks.selected)
         const word = STATE_WORD[state]
@@ -138,7 +139,7 @@ export function GroupBar({ api, session, pane, hooks, onOpenPane, onUpdate, chil
       })}
       {error && <p className="error group-row-error" role="alert">{error}</p>}
       <button type="button" className="group-add" aria-label="New stack" title="New stack" aria-haspopup="dialog" onClick={event => { const box = event.currentTarget.getBoundingClientRect(); hooks.onNewStack(pane, { x: box.right - 392, y: box.bottom + 6 }) }}><Plus size={16} /></button>
-    </nav>
+    </nav>}
     <div className="group-strip">
       <button type="button" className="group-switch" aria-haspopup="dialog" onClick={() => setPicking(true)}
         aria-label={`Stack: ${here.name}. Change stack${waiting ? `. ${waiting} ${waiting === 1 ? 'tab needs' : 'tabs need'} you in other stacks` : ''}`}>

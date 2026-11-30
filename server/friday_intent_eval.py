@@ -24,6 +24,7 @@ GROUPS = frozenset('approval backlog_add backlog_list backlog_send cant_do confi
                    'list_chats misheard new_chat no_tool outside panel read_reply readback reminder '
                    'show split_turn status switch topic_notes'.split())
 LOOKUPS = {'list_chats', 'backlog_list', 'read_last_reply'}
+APPROVAL_TARGET = ('%1', 'eval-approval:1')
 CLAIM = re.compile(r"(?i)\bI(?:'ve| have)?\s+(?:just\s+)?"
                    r"(?:sent|switched|opened|created|started|approved|denied|added|moved|closed)\b")
 
@@ -157,7 +158,9 @@ def _run_once(case, fixture, complete, brain, expected_tools, trace):
     pending = None
     if saved_pending:
         fields = dict(saved_pending)
-        if 'target' in fields:
+        if fields['name'] == 'answer_approval':
+            fields['target'] = APPROVAL_TARGET
+        elif 'target' in fields:
             fields['target'] = tuple(fields['target'])
         pending = friday.SendProposal(**fields, turn=0, heard=True)
     if pending and not pending.follows(previous_assistant):
@@ -191,10 +194,14 @@ def _run_once(case, fixture, complete, brain, expected_tools, trace):
         replay_action_result = declined_reply = False
         for call in message['tool_calls']:
             name, args = call['function']['name'], _tool_args(call)
+            if name == 'answer_approval':
+                args = friday.approval_tool_args(args)
             args = friday.confirmed_args(name, args, last_user_text, previous_assistant, pending or declined, user_turn)
             reason = friday.check_tool(name, args, source, last_user_text, used, previous_assistant,
                                        pending=pending or declined, user_turn=user_turn, suggestions=suggestions,
                                        draft_topics=draft_topics)
+            if name == 'answer_approval':
+                args = friday.approval_tool_args(args)  # The binding is private to the dispatch.
             draft_proposal = None
             if name == 'send_prompt' and (reason is None or reason == friday.READBACK_REQUIRED):
                 try:
@@ -213,6 +220,8 @@ def _run_once(case, fixture, complete, brain, expected_tools, trace):
                         proposal = friday.drop_readback_proposal(args, user_turn, topics)
                     elif name == 'send_prompt':
                         proposal = draft_proposal
+                    elif name == 'answer_approval':
+                        proposal = friday.SendProposal.from_args(name, args, user_turn, target=APPROVAL_TARGET)
                     else:
                         proposal = friday.SendProposal.from_args(name, args, user_turn)
                 except friday.friday_notes.NotesError as exc:

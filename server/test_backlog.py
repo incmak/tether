@@ -335,6 +335,25 @@ class BacklogTests(unittest.TestCase):
         projects_api.post(added)
         self.assertEqual(added.status, 413)
 
+    def test_backlog_save_accepts_a_body_between_one_and_two_mib(self):
+        path = '/mobile/api/projects/backlog'
+        item = '- [ ] ' + '語' * 330000  # Handler escapes each character as six ASCII bytes.
+        saved = Handler(path, {'text': item + '\n', 'version': backlog.read()['version']})
+        size = len(saved.rfile.getbuffer())
+        self.assertGreater(size, 1 << 20)
+        self.assertLessEqual(size, 2 << 20)
+        projects_api.post(saved)
+        self.assertEqual(saved.status, 200)
+        self.assertEqual(self.text(), item + ' #B1\n')
+
+        payload = {'text': '', 'version': saved.body['version']}
+        empty_size = len(Handler(path, payload).rfile.getbuffer())
+        payload['text'] = 'x' * (projects_api.BACKLOG_BODY_LIMIT + 1 - empty_size)
+        oversized = Handler(path, payload)
+        self.assertEqual(len(oversized.rfile.getbuffer()), projects_api.BACKLOG_BODY_LIMIT + 1)
+        projects_api.post(oversized)
+        self.assertEqual(oversized.status, 413)
+
     def test_friday_adds_and_starts_without_a_version(self):
         added = Handler('/mobile/api/projects/backlog-add', {'text': 'Try the dark theme'})
         projects_api.post(added)
