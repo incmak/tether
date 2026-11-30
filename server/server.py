@@ -3296,7 +3296,7 @@ class Handler(BaseHTTPRequestHandler):
             if self.path == agent_tabs.PATH:
                 agent_tabs.serve(self, body, sessions=sessions, fresh=fresh_sessions, folder=agent_folder, snapshot=marked_snapshot,
                                  last_reply=last_reply, run=subprocess.run, lock=SEND_LOCK,
-                                 status=shared_status, send=partial(review_send, held=True), timeline=timeline)
+                                 status=shared_status, send=partial(review_send, held=True), timeline=timeline, task_tree=live_task_tree)
                 return
             if self.path == '/mobile/api/dev-preview':
                 # Forward a dev server on this machine (http://localhost:5173/) on a preview port: dev_previews.py.

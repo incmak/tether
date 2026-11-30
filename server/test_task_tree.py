@@ -272,13 +272,34 @@ class Routes(unittest.TestCase):
         with patch.object(server, 'terminal_submit'), patch.object(server.subprocess, 'run', self.run), \
                 patch.dict(server.TASK_USER_AT, clear=True), patch.dict(server.TASK_SEND_AT, clear=True):
             server.submit_locked('Revisit this', self.root, user=True)
-        self.assertEqual(status().done, '')
+        self.assertEqual((status().done, status().done_by), ('', ''))
         self.assertFalse(task_tree.is_done(root, idle, [], status(), {'B446'}))
         root['thread'] = chat(99)['thread']
         self.assertTrue(task_tree.is_done(root, idle, [], status(), {'B446'}))
         self.assertEqual(self.request('done', dict(body, done=True))[0], 409)
         task_tree_close.clear_obsolete_marks(self.tree(), self.lock, lambda _: 0)
         self.assertEqual(status().reopened, '')
+
+    def test_done_write_records_user_or_agent_and_audits_reopen(self):
+        body = {'pane': '%1', 'thread': self.root['thread'], 'done': True}
+        for by in ('user', 'agent'):
+            with self.subTest(by=by):
+                self.audit.reset_mock()
+                result = (self.request('done', body) if by == 'user'
+                          else (200, task_tree_api.done(body, self.tree(), by=by)))
+                self.assertEqual(result, (200, {'ok': True}))
+                mark = self.tree().options['%1']
+                self.assertEqual(mark.done, self.root['thread'])
+                self.assertTrue(mark.done_at)
+                self.assertEqual(mark.done_by, by)
+                self.audit.assert_called_once_with('tab.done', 'Marked tab B446 Task done', pane='%1')
+
+                self.audit.reset_mock()
+                self.assertEqual(self.request('done', dict(body, done=False)), (200, {'ok': True}))
+                mark = self.tree().options['%1']
+                self.assertEqual((mark.done, mark.done_at, mark.done_by), ('', '', ''))
+                self.assertEqual(mark.reopened, self.root['thread'])
+                self.audit.assert_called_once_with('tab.done', 'Reopened tab B446 Task', pane='%1')
 
     def close_request(self, also=()):
         plan = task_tree_api.close_plan('%1', self.tree())
@@ -845,6 +866,55 @@ class Routes(unittest.TestCase):
 
 
 class DoneRuleTests(unittest.TestCase):
+    def test_clearing_done_unsets_its_author_last_unless_explicit(self):
+        run = FakeTmux([chat(1)])
+        task_tree.set_marks('%1', run, done=None, done_at=None, reopened=chat(1)['thread'])
+        self.assertEqual(run.writes[-1][-7:], [';', 'set-option', '-p', '-t', '%1', '-u', '@tether_done_by'])
+
+        task_tree.set_marks('%1', run, done=None, done_by='agent')
+        self.assertEqual(run.rows['%1']['@tether_done_by'], 'agent')
+
+    def test_an_explicit_author_clear_still_comes_after_done(self):
+        run = FakeTmux([chat(1)])
+        task_tree.set_marks('%1', run, done_by=None, done=None)
+        command = run.writes[-1]
+        self.assertLess(command.index('@tether_done'), command.index('@tether_done_by'))
+
+    def test_marking_done_writes_its_author_first(self):
+        run = FakeTmux([chat(1)])
+        task_tree.set_marks('%1', run, done=chat(1)['thread'], done_at=1, done_by='agent')
+        self.assertEqual(run.writes[-1][0:6], ['set-option', '-p', '-t', '%1', '@tether_done_by', 'agent'])
+
+    def test_listing_attributes_only_manual_done_marks(self):
+        root = chat(1, pane_name='B446 Task')
+        for author, expected in (('agent', 'agent'), ('user', 'user'), ('', 'user'), ('other', 'user')):
+            with self.subTest(author=author):
+                run = FakeTmux([root])
+                run.rows['%1'].update({'@tether_done': root['thread'], '@tether_done_by': author})
+                row = {'id': '%1', 'state': 'Idle'}
+                with patch.object(task_tree, 'done_items', return_value=set()):
+                    task_tree.annotate_done([row], {'%1': root}, helper_tabs.read_panes(run))
+                self.assertEqual((row['done'], row['done_mark'], row['done_by']), (True, True, expected))
+
+        row = {'id': '%1', 'state': 'Idle'}
+        with patch.object(task_tree, 'done_items', return_value={'B446'}):
+            task_tree.annotate_done([row], {'%1': root}, {})
+        self.assertTrue(row['done'])
+        self.assertNotIn('done_by', row)
+
+    def test_a_later_user_prompt_invalidates_agent_and_user_done_marks(self):
+        with tempfile.TemporaryDirectory() as folder:
+            for agent, author in (('claude', 'agent'), ('codex', 'agent'), ('codex', 'user')):
+                with self.subTest(agent=agent, author=author):
+                    root = chat(1, agent=agent, registry='verified', transcript=Path(folder) / f'{agent}-{author}.jsonl')
+                    root['transcript'].touch()
+                    run = FakeTmux([root])
+                    task_tree.set_marks('%1', run, done=root['thread'], done_at=1795219260, done_by=author)
+                    mark = helper_tabs.read_panes(run)['%1']
+                    self.assertTrue(task_tree.manual_mark(root, mark, server.task_user_prompt_at))
+                    append_prompt(root)
+                    self.assertFalse(task_tree.manual_mark(root, mark, server.task_user_prompt_at))
+
     def test_latest_task_user_prompt_propagates_receipt_and_transcript_read_errors(self):
         with tempfile.TemporaryDirectory() as folder:
             for agent in ('claude', 'codex'):
