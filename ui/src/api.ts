@@ -378,7 +378,14 @@ export class ApiError extends Error {
   status: number
   draft: boolean  // the agent's own input box has text that blocks this action
   approval: boolean  // the action needs a passkey approval (approval.ts)
-  constructor(status: number, message: string, draft = false, approval = false) { super(message); this.status = status; this.draft = draft; this.approval = approval }
+  readonly data?: unknown
+  constructor(status: number, message: string, draft = false, approval = false, data?: unknown) {
+    super(message)
+    this.status = status
+    this.draft = draft
+    this.approval = approval
+    this.data = data
+  }
 }
 /** timeout: milliseconds before the request gives up (10 s). A broadcast types into many panes one after another, so it waits longer.
  *  priority: 'low' for background polls the current view does not wait on, so they do not compete with chat on a slow link (B67). */
@@ -401,7 +408,7 @@ export async function request<T>(path: string, body?: unknown, signal?: AbortSig
     return {}
   })
   if (init.method !== 'GET') announceUndo(response, data)
-  if (!response.ok) throw new ApiError(response.status, data.error || `Request failed (${response.status}). Please try again.`, data.draft === true, data.approval === 'required')
+  if (!response.ok) throw new ApiError(response.status, data.error || `Request failed (${response.status}). Please try again.`, data.draft === true, data.approval === 'required', data)
   return data as T
 }
 

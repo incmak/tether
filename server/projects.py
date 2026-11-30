@@ -37,9 +37,10 @@ EXCERPT = 600
 
 
 class ProjectError(Exception):
-    def __init__(self, status, message):
+    def __init__(self, status, message, *, code=None):
         super().__init__(message)
         self.status = status
+        self.code = code
 
 
 def invalid(message):
@@ -58,22 +59,24 @@ def bundle(pid):
 
 # ---- the session option ----
 
-def session_project(session_id, run=subprocess.run):
-    """The @project id of a tmux session ($N). A session without one gets a new id."""
+def session_project(session_id, run=subprocess.run, *, create=True):
+    """The @project id of a tmux session ($N). A session without one can get a new id."""
     if not isinstance(session_id, str) or not re.fullmatch(r'\$[0-9]+', session_id):
         raise invalid('Choose a session.')
     shown = run([paths.TMUX, 'display-message', '-p', '-t', session_id + ':', '#{session_id}\t#{session_name}\t#{@project}'],
                 capture_output=True, text=True, timeout=5)
-    fields = shown.stdout.rstrip('\n').split('\t')
-    if shown.returncode or len(fields) != 3 or fields[0] != session_id:
+    found, _, rest = shown.stdout.rstrip('\n').partition('\t')
+    name, separator, pid = rest.rpartition('\t')
+    if shown.returncode or not separator or found != session_id:
         raise ProjectError(404, 'That session is gone. Refresh the list and try again.')
-    pid = fields[2]
     if not ID.fullmatch(pid):
+        if not create:
+            return '', name
         pid = secrets.token_hex(6)
         set_ = run([paths.TMUX, 'set-option', '-t', session_id, '@project', pid], capture_output=True, text=True, timeout=5)
         if set_.returncode:
             raise ProjectError(500, set_.stderr.strip() or 'Could not give the session a project.')
-    return pid, fields[1]
+    return pid, name
 
 
 # ---- files on disk ----
@@ -411,8 +414,7 @@ def _fit_levels(levels, tail, room):
     reading_order = [''] * len(levels)
     guidance_fits = True
     for left, index in enumerate(sorted(range(len(levels)), key=sizes.__getitem__)):
-        identity, guidance, name = levels[index]
-        cut = f'\n[Cut to fit. Full text is in the {name} folder.]\n'
+        identity, guidance, cut = levels[index]
         fitted = ''.join(_fit(guidance, room // (len(levels) - left), cut=cut))
         reading_order[index] = identity + fitted
         room -= len(fitted)
@@ -421,18 +423,19 @@ def _fit_levels(levels, tail, room):
     return ''.join(reading_order), _fit(tail, room) if guidance_fits else [''] * len(tail)
 
 
-def render(pid, agent='claude', home=None, group=None, backlog_project=None, area=None):
+def render(pid, agent='claude', home=None, group=None, backlog_project=None, area=None, *, reserve=0):
     """The text an agent gets. Reading never makes the bundle folder.
     area and group are {'pid', 'name'} for a sidebar group and a stack, respectively.
-    Tether's rules are always whole. The budget goes to identity, then user instructions and pins,
+    The budget goes to identity, then user instructions and pins,
     then the open backlog, then the newest excerpts across levels, then older note titles.
+    reserve: characters the caller will append inside the same hard limit.
     backlog_project: the agent's repository name (backlog.project_name). With it, the open backlog items for the inbox
     and that project are listed. The project preview has no tab, so it passes none."""
-    prompt, _ = _render(pid, meta(pid), home, group, backlog_project, area)
+    prompt, _ = _render(pid, meta(pid), home, group, backlog_project, area, reserve=reserve)
     return prompt
 
 
-def _render(pid, data, home, group=None, backlog_project=None, area=None):
+def _render(pid, data, home, group=None, backlog_project=None, area=None, *, reserve=0):
     """Build the prompt and count the characters that do not use the project budget."""
     text = instructions(pid).strip()
     pinned = pins(pid, home)
@@ -507,27 +510,37 @@ def _render(pid, data, home, group=None, backlog_project=None, area=None):
     project_notes = _note_parts(pid, 'Project')
     rules = ''.join(fixed)
     fixed_chars = len(heading) + len(intro) + len(rules) + len(tools)
-    limit = min(data['budget'], BUDGET_MAX - fixed_chars)
-    tail = waiting + area_notes + project_notes + stack_notes
+    identity_chars = len(title) + len(precedence) + len(area_identity) + len(stack_identity)
+    hard_limit = max(0, BUDGET_MAX - reserve)
+    hard_room = hard_limit - fixed_chars - identity_chars
+    if hard_room < 0:
+        # With very long paths, even the reserved text can overflow. Cut at a line end so paths stay intact.
+        reserved = [heading + title + intro, precedence, area_identity, stack_identity, *fixed, tools]
+        prompt = ''.join(_fit([((1, 0), part) for part in reserved], hard_limit,
+                              cut='\n[Cut to fit the start text limit.]\n'))
+        return prompt, len(prompt)
+
+    levels = []
     if area_identity:
-        levels = [(area_identity, area_guidance, 'group'), ('', session_guidance, 'project')]
-        if stack_identity:
-            levels.append((stack_identity, stack_guidance, 'stack'))
-        identity_chars = len(title) + len(precedence) + len(area_identity) + len(stack_identity)
-        # An identity stays whole even if install paths make it exceed the selected content budget.
-        fixed_chars += max(0, identity_chars - limit)
-        main, fitted_tail = _fit_levels(levels, tail, max(0, limit - identity_chars))
-        main = precedence + main
-    else:
-        content = [((1, 0), title), ((1, 0), precedence), *session_guidance,
-                   ((1, 0), stack_identity), *stack_guidance]
-        fitted = _fit(content + tail, limit)
-        title = fitted[0]
-        main = ''.join(fitted[1:len(content)])
-        fitted_tail = fitted[len(content):]
+        # Apply the group's own cap before deciding how much session space it can use.
+        group_cut = '\n[Cut to fit. Full text is in the group folder.]\n'
+        parts = area_guidance + area_notes
+        fitted = _fit(parts, meta(area['pid'])['budget'], cut=group_cut)
+        capped = [(priority, part) for (priority, _), part in zip(parts, fitted)]
+        levels.append((area_identity, capped[:len(area_guidance)], group_cut))
+        area_notes = capped[len(area_guidance):]
+    project_cut = '\n[Cut to fit. Full text is in the project folder.]\n' if area_identity else None
+    levels.append(('', session_guidance, project_cut))
+    if stack_identity:
+        levels.append((stack_identity, stack_guidance, '\n[Cut to fit. Full text is in the stack folder.]\n'))
+    # Identity can use more than the selected budget, but still counts toward the hard limit.
+    fixed_chars += max(0, identity_chars - data['budget'])
+    room = min(max(0, data['budget'] - identity_chars), hard_room)
+    tail = waiting + area_notes + project_notes + stack_notes
+    main, fitted_tail = _fit_levels(levels, tail, room)
     open_items = ''.join(fitted_tail[:len(waiting)])
     extra = ''.join(fitted_tail[len(waiting):])
-    prompt = heading + title + intro + main + rules + open_items + tools + extra
+    prompt = heading + title + intro + precedence + main + rules + open_items + tools + extra
     return prompt, fixed_chars
 
 
@@ -615,6 +628,10 @@ def marks(run=subprocess.run, home=None):
     return out
 
 
+def was_archived(pid):
+    return any((root() / '.archive').glob(f'{pid}-*'))
+
+
 def unarchive(pid):
     """Move the newest archived bundle of pid back (an undo of the step that archived it). False when there is none
     or a live bundle has that id."""
@@ -630,8 +647,10 @@ def unarchive(pid):
 
 def archive(pid):
     """Move a bundle to projects/.archive/ (merge keeps the other one). It can be moved back."""
+    import groups
     folder = bundle(pid)
-    if folder.exists():
-        target = root() / '.archive' / f'{pid}-{time.strftime("%Y%m%d-%H%M%S")}'
-        target.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-        shutil.move(str(folder), str(target))
+    with groups.LOCK():  # the same cross-process lock as Context writes
+        if folder.exists():
+            target = root() / '.archive' / f'{pid}-{time.strftime("%Y%m%d-%H%M%S")}'
+            target.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+            shutil.move(str(folder), str(target))

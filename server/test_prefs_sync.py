@@ -1,4 +1,5 @@
 import unittest_isolated  # noqa: F401  (B290: isolate before fixtures)
+import io
 import json
 import tempfile
 import time
@@ -9,6 +10,7 @@ from unittest import mock
 import areas
 import prefs_sync
 import projects
+import server
 
 
 class PrefsSyncTests(unittest.TestCase):
@@ -150,6 +152,59 @@ class PrefsSyncTests(unittest.TestCase):
         good = [{'id': str(index).ljust(40, 'a'), 'name': '  ' + 'n' * 40 + '  '} for index in range(21)]
         self.assertEqual(prefs_sync.save({'groups': bad + good})['prefs']['groups'],
                          [{'id': item['id'], 'name': 'n' * 40} for item in good[:20]])
+
+    def _prefs_api(self, changes=None, **extra):
+        handler = object.__new__(server.Handler)
+        handler.path = '/mobile/api/prefs'
+        handler.deny = mock.Mock(return_value=False)
+        handler.respond = mock.Mock()
+        if changes is None:
+            handler.do_GET()
+        else:
+            handler.command = 'POST'
+            body = json.dumps({'changes': changes, **extra}).encode()
+            handler.rfile = io.BytesIO(body)
+            handler.headers = {'Host': 'local', 'Origin': 'http://local', 'Content-Length': str(len(body)),
+                               'X-Codex-Mobile': '1'}
+            handler.do_POST()
+        handler.respond.assert_called_once()
+        return handler.respond.call_args.args
+
+    def test_prefs_api_refuses_stale_group_renames_and_returns_the_current_list(self):
+        one, two = {'id': 'one', 'name': 'One'}, {'id': 'two', 'name': 'Two'}
+        renamed_one, renamed_two = dict(one, name='First'), dict(two, name='Second')
+        prefs_sync.save({'groups': [one, two], 'groupBy': 'custom'})
+        _, first_read = self._prefs_api()
+        _, second_read = self._prefs_api()
+        status, saved = self._prefs_api({'groups': [renamed_one, two]}, groupsRev=first_read.get('groupsRev'))
+        self.assertEqual(status, 200)
+        status, conflict = self._prefs_api({'groups': [one, renamed_two], 'theme': 'dark'},
+                                          groupsRev=second_read.get('groupsRev'))
+        self.assertEqual(status, 409)
+        self.assertEqual({key: conflict[key] for key in saved}, saved)
+        self.assertNotEqual(first_read['groupsRev'], conflict['groupsRev'])
+        self.assertEqual(self._prefs_api(), (200, saved))
+        status, rebased = self._prefs_api({'groups': [renamed_one, renamed_two]}, groupsRev=conflict['groupsRev'])
+        self.assertEqual(status, 200)
+        self.assertEqual(rebased['prefs']['groups'], [renamed_one, renamed_two])
+
+    def test_prefs_api_group_revision_tracks_group_mode_and_rejects_unversioned_lists(self):
+        one, two = {'id': 'one', 'name': 'One'}, {'id': 'two', 'name': 'Two'}
+        prefs_sync.save({'groups': [one, two], 'groupBy': 'custom'})
+        _, initial = self._prefs_api()
+        status, unchanged = self._prefs_api({'theme': 'dark'})
+        self.assertEqual(status, 200)
+        self.assertEqual(unchanged.get('groupsRev'), initial.get('groupsRev'))
+        status, updated = self._prefs_api({'groupBy': 'folder'})
+        self.assertEqual(status, 200)
+        for revision in ({'groupsRev': initial.get('groupsRev')}, {}):
+            with self.subTest(revision=revision):
+                status, conflict = self._prefs_api({'groups': [two, one], 'groupBy': 'custom'}, **revision)
+                self.assertEqual(status, 409)
+                self.assertEqual(conflict['prefs'], updated['prefs'])
+                self.assertEqual(conflict['groupsRev'], updated['groupsRev'])
+        self.assertNotEqual(updated['groupsRev'], initial['groupsRev'])
+        self.assertEqual(self._prefs_api(), (200, updated))
 
     def test_stale_group_saves_preserve_context(self):
         guides = {'id': 'guides', 'name': 'Guides'}

@@ -136,12 +136,64 @@ class AreaTests(Bundles):
         pid = areas.context('work')
         projects.set_instructions(pid, 'Kept.', 0)
         run = mock.Mock(return_value=subprocess.CompletedProcess([], 1, '', 'no server running on /tmp/x'))
-        with mock.patch.object(projects, 'archive', side_effect=OSError('busy')):
+
+        def fail_archive(project):
+            self.assertEqual(project, pid)
+            stored = prefs_sync.load()
+            self.assertEqual(stored['prefs']['groups'], [])
+            self.assertEqual(stored['groupProjects'], {})
+            raise OSError('busy')
+
+        with mock.patch.object(projects, 'archive', side_effect=fail_archive):
             handler = Handler(areas_api.REMOVE, {'group': 'work', 'members': []})
             areas_api.post(handler, run)
-        self.assertEqual((handler.status, handler.body), (200, {'ok': True, 'failed': []}))
+        self.assertEqual((handler.status, handler.body), (200, {
+            'ok': False, 'error': 'archive_failed', 'path': str(projects.bundle(pid)),
+        }))
+        self.assertEqual(prefs_sync.load()['prefs']['groups'], [])
         self.assertEqual(prefs_sync.load()['groupProjects'], {})
         self.assertEqual(projects.instructions(pid), 'Kept.\n')
+
+    def test_removed_group_rejects_every_bundle_write(self):
+        pid = areas.context('work')
+        run = mock.Mock(return_value=subprocess.CompletedProcess([], 1, '', 'no sessions'))
+        areas_api.post(Handler(areas_api.REMOVE, {'group': 'work', 'members': []}), run)
+        for endpoint, fields in (
+            ('note', {'name': 'fact.md', 'text': 'New fact'}),
+            ('instructions', {'text': 'New instruction'}),
+            ('budget', {'chars': 1000}), ('pin', {'path': '/missing', 'mode': 'link'}),
+            ('unpin', {'name': 'missing'}), ('note-delete', {'name': 'fact.md'}), ('seen', {}),
+        ):
+            with self.subTest(endpoint=endpoint):
+                handler = Handler(projects_api.PREFIX + endpoint, dict(project=pid, area='work', revision=0, **fields))
+                projects_api.post(handler, self.home)
+                self.assertEqual(handler.status, 409)
+                self.assertEqual(handler.body['error'], 'This group was removed. Close and reopen the sheet.')
+                self.assertFalse(projects.bundle(pid).exists())
+
+    def test_group_write_requires_current_link_even_when_the_folder_exists(self):
+        pid = areas.context('work')
+        projects.set_instructions(pid, 'Kept.', 0)
+        run = mock.Mock(return_value=subprocess.CompletedProcess([], 1, '', 'no sessions'))
+        removed = Handler(areas_api.REMOVE, {'group': 'work', 'members': []})
+        with mock.patch.object(projects, 'archive', side_effect=PermissionError):
+            areas_api.post(removed, run)
+        self.assertEqual(removed.body, {'ok': False, 'error': 'archive_failed', 'path': str(projects.bundle(pid))})
+        prefs_sync.save({'groups': [self.group]})
+        new = areas.context('work')
+        self.assertNotEqual(new, pid)
+        for area, status in (('work', 409), (None, 409)):
+            fields = {'area': area} if area else {}
+            handler = Handler(projects_api.PREFIX + 'instructions', {'project': pid, 'revision': 1,
+                              'text': 'Wrong folder.', **fields})
+            projects_api.post(handler, self.home)
+            self.assertEqual(handler.status, status)
+        self.assertEqual(projects.instructions(pid), 'Kept.\n')
+        handler = Handler(projects_api.PREFIX + 'instructions', {'project': new, 'area': 'work',
+                          'revision': 0, 'text': 'First save.'})
+        projects_api.post(handler, self.home)
+        self.assertEqual(handler.status, 200)
+        self.assertEqual(projects.instructions(new), 'First save.\n')
 
     @unittest.skipUnless(shutil.which(paths.TMUX), 'tmux is not installed')
     def test_remove_clears_listed_and_unlisted_members_and_archives_context(self):
@@ -264,12 +316,12 @@ class AreaTests(Bundles):
 
         with mock.patch.dict(project_launch.os.environ, {'TMUX': '1', 'TMUX_PANE': '%4'}), \
                 mock.patch.object(project_launch, '_tmux') as tmux:
-            project_launch.record_revision(PID, stack, area)
+            project_launch.claude_args(PID, [], stack, area)
             self.assertEqual(tmux.call_args.args[-1], started)
             self.assertEqual(projects.marks(run, self.home)['$3']['stale'], [])
             projects.set_instructions(pid, 'Group rule.', 0)
             self.assertEqual(projects.marks(run, self.home)['$3']['stale'], ['%4'])
-            project_launch.record_revision(PID, stack, area)
+            project_launch.claude_args(PID, [], stack, area)
             started += f'+a:{pid}:1'
             self.assertEqual(tmux.call_args.args[-1], started)
             self.assertEqual(projects.marks(run, self.home)['$3']['stale'], [])

@@ -24,7 +24,7 @@ import './glass.css'
 import { PlanUsage, Sidebar, groupSessions, isArchived, isDone, needsYou, paneTitle, runningPanes, shownIndex, sortByPrefs, toggleArchive } from './Sidebar'
 import type { Session } from './Sidebar'
 import { withColor } from './Organize'
-import { GroupActions } from './GroupActions'
+import { GroupActions, GroupArchiveFailure } from './GroupActions'
 import { assignSessionGroup, confirmedGroupOf, groupOfSession } from './areas'
 import { PaneActions, ResumeChat, SessionActions, Settings } from './Sheets'
 import { NO_SELECTION, choose, keepLive, stamp } from './tabSelection'
@@ -158,6 +158,7 @@ function App() {
   const [newStack, setNewStack] = useState<{ pane: Pane; at?: Anchor } | null>(null)
   const [actions, setActions] = useState<string | null>(null)
   const [groupActions, setGroupActions] = useState<{ id: string; at?: Anchor; opener: HTMLElement } | null>(null)
+  const [groupArchivePath, setGroupArchivePath] = useState('')
   const [actionsDelete, setActionsDelete] = useState(false)
   const [paneActions, setPaneActions] = useState<string | null>(null)
   // The stack menu opened from a sidebar stack heading (session id, stack id).
@@ -1228,7 +1229,8 @@ function App() {
       }}
       onMove={step => move(actionSession.id, step)} onProject={opener => openProject({ session: actionSession.id, opener })} onClose={() => setActions(null)} onDone={(newPane, direction) => { setActions(null); if (newPane) void openNewPane(newPane, direction); else void refresh() }} />}
     {groupActions && menuGroup && <GroupActions key={menuGroup.id} group={menuGroup} prefs={prefs} sessions={allSessions} saveGroups={saveGroups} removeGroup={removeGroup} refresh={refresh} at={groupActions.at}
-      onContext={opener => openProject({ area: menuGroup.id, opener })} onClose={() => setGroupActions(null)} />}
+      onContext={opener => openProject({ area: menuGroup.id, opener })} onArchiveFailure={setGroupArchivePath} onClose={() => setGroupActions(null)} />}
+    {groupArchivePath && <GroupArchiveFailure path={groupArchivePath} onClose={() => setGroupArchivePath('')} />}
     {stackMenuView}
     {/* eslint-disable-next-line react-hooks/refs -- onFork and onDone run on a user action in PaneActions, not during render. */}
     {paneActions && panes.find(item => item.id === paneActions) && (() => { const target = panes.find(item => item.id === paneActions)!; const shown = sessions.find(item => item.id === target.tmux_session); const archived = isTabArchived(target, prefs.archivedTabs) || (!!shown && shown.panes.length <= 1 && isArchived(shown, prefs.archived)); return <PaneActions key={`${target.id}-${paneClose}`} startClose={paneClose} onSelect={() => { setTabPick(stamp({ ids: [target.id], anchor: target.id }, paneThreads)); setChoosing(true) }} api={api} mainModel={prefs.mainModel} panes={panes} tabCount={panes.filter(item => item.tmux_session === target.tmux_session).length} archived={archived} onArchive={() => archived ? restoreTab(target) : archiveTab(target)} pane={target} color={prefs.colors?.[target.id]} onColor={color => update(current => ({ colors: withColor(current.colors, target.id, color) }))} at={menuAt} place={placeFor(target.id)} session={sessions.find(item => item.id === target.tmux_session)} targets={moveTargets} onClose={() => setPaneActions(null)} onFork={() => { setPaneActions(null); void fork(target) }} onDone={(newPane, direction) => { setPaneActions(null); if (newPane) void openNewPane(newPane, direction); else void refresh() }} /> })()}

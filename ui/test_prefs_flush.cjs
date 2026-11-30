@@ -129,8 +129,8 @@ async function testFlush(error, newer, expected, retries, warns) {
   if (warns) assert.deepEqual(warnings[0].slice(1), [error.status, error.message])
 }
 
-function prefsHarness(initial, get, post, localStorage = storage()) {
-  localStorage.setItem('tmux-chat.prefs.synced', '1')
+function prefsHarness(initial, get, post, localStorage = storage(), synced = true) {
+  if (synced) localStorage.setItem('tmux-chat.prefs.synced', '1')
   if (initial) localStorage.setItem(prefsKey, JSON.stringify(initial))
   const slots = []
   let slot = 0
@@ -154,7 +154,7 @@ function prefsHarness(initial, get, post, localStorage = storage()) {
   const { usePrefs } = load('prefs', { ...imports, react, './api': {
     ...api, request: async (path, body) => {
       assert.equal(path, 'prefs')
-      return body ? post(plain(body.changes)) : typeof get === 'function' ? get() : get
+      return body ? post(plain(body.changes), body.groupsRev) : typeof get === 'function' ? get() : get
     },
   } }, {
     Object, localStorage, document: { addEventListener() {} },  // Mock API bodies come from this realm.
@@ -197,14 +197,14 @@ test('group writes wait for the preference batch and use the latest server group
   const remote = { id: 'research', name: 'Research' }
   const created = { id: 'docs', name: 'Docs' }
   const choice = 'Pacific/Auckland'
-  let stored = { prefs: { groups: [previous] }, version: 1, zone: 'UTC' }
+  let stored = { prefs: { groups: [previous] }, version: 1, zone: 'UTC', groupsRev: 'previous' }
   const calls = []
   let confirm
   const confirmation = new Promise(resolve => { confirm = resolve })
-  const prefs = prefsHarness(undefined, () => { calls.push('GET'); return stored }, async changes => {
-    calls.push(changes)
+  const prefs = prefsHarness(undefined, () => { calls.push('GET'); return stored }, async (changes, groupsRev) => {
+    calls.push(groupsRev ? { changes, groupsRev } : changes)
     if (changes.timeZone) await confirmation
-    stored = { prefs: { ...stored.prefs, ...changes }, version: stored.version + 1, zone: changes.timeZone ?? stored.zone }
+    stored = { ...stored, prefs: { ...stored.prefs, ...changes }, version: stored.version + 1, zone: changes.timeZone ?? stored.zone }
     return stored
   })
   const [, update, saveGroups] = await prefs.pull()
@@ -213,11 +213,11 @@ test('group writes wait for the preference batch and use the latest server group
   const saving = saveGroups(current => ({ groups: [...current.groups, created] }))
   await Promise.resolve()
   assert.deepEqual(calls, ['GET', { timeZone: choice }])
-  stored = { ...stored, prefs: { groups: [previous, remote] }, version: 2 }
+  stored = { ...stored, prefs: { groups: [previous, remote] }, version: 2, groupsRev: 'latest' }
   confirm()
   await flushing
   assert.deepEqual(plain(await saving), [previous, remote, created])
-  assert.deepEqual(calls, ['GET', { timeZone: choice }, 'GET', { groups: [previous, remote, created] }])
+  assert.deepEqual(calls, ['GET', { timeZone: choice }, 'GET', { changes: { groups: [previous, remote, created] }, groupsRev: 'latest' }])
   assert.equal(prefs.render()[0].timeZone, choice)
   assert.equal(zone.tetherZone(), choice)
   assert.equal(prefs.queued(), null)
@@ -226,7 +226,7 @@ test('group writes wait for the preference batch and use the latest server group
 test('group creation rejects a malformed preference response before assigning a group', async () => {
   const previous = { id: 'release', name: 'Release' }
   const created = { id: 'docs', name: 'Docs' }
-  const stored = { prefs: { groups: [previous] }, version: 1 }
+  const stored = { prefs: { groups: [previous] }, version: 1, groupsRev: 'previous' }
   let get = stored
   let posts = 0
   const prefs = prefsHarness(undefined, () => get, () => { posts++; return { ok: true } })
@@ -241,6 +241,102 @@ test('group creation rejects a malformed preference response before assigning a 
   await assert.rejects(saveGroups(change), /Invalid preferences response/)
   assert.equal(posts, 1)
   assert.deepEqual(plain(prefs.render()[0].groups), [previous])
+  assert.equal(prefs.queued(), null)
+})
+
+test('group rename reapplies the edit by id to the list in the conflict response', async () => {
+  const one = { id: 'one', name: 'One' }
+  const two = { id: 'two', name: 'Two' }
+  const renamedOne = { ...one, name: 'First' }
+  const renamedTwo = { ...two, name: 'Second' }
+  let reads = 0
+  const original = { prefs: { groups: [one, two] }, version: 1, groupsRev: 'original' }
+  const concurrent = { prefs: { groups: [renamedOne, two] }, version: 2, groupsRev: 'concurrent' }
+  const posts = []
+  const prefs = prefsHarness(undefined, () => { reads++; return original }, (changes, revision) => {
+    posts.push({ changes, revision })
+    if (posts.length === 1) throw new api.ApiError(409, 'Groups changed.', false, false, concurrent)
+    return { prefs: changes, version: 3, groupsRev: 'rebased' }
+  })
+  const [, , saveGroups] = await prefs.pull()
+  const saved = await saveGroups(current => ({ groups: current.groups.map(group => group.id === two.id ? renamedTwo : group) }))
+  assert.equal(reads, 2, 'the original pull and the group edit read; the retry reads the conflict body')
+  assert.deepEqual(posts, [
+    { changes: { groups: [one, renamedTwo] }, revision: 'original' },
+    { changes: { groups: [renamedOne, renamedTwo] }, revision: 'concurrent' },
+  ])
+  assert.deepEqual(plain(saved), [renamedOne, renamedTwo])
+})
+
+test('group reorder applies the newest list and surfaces a second conflict', async () => {
+  const one = { id: 'one', name: 'One' }
+  const two = { id: 'two', name: 'Two' }
+  const three = { id: 'three', name: 'Three' }
+  const original = { prefs: { groups: [one, two] }, version: 1, groupsRev: 'original' }
+  const concurrent = { prefs: { groups: [one, three, two] }, version: 2, groupsRev: 'concurrent' }
+  const latest = { prefs: { groups: [one, three] }, version: 3, groupsRev: 'latest' }
+  const posts = []
+  const prefs = prefsHarness(undefined, original, (changes, revision) => {
+    posts.push({ changes, revision })
+    throw new api.ApiError(409, 'Groups changed.', false, false, posts.length === 1 ? concurrent : latest)
+  })
+  const [, , saveGroups] = await prefs.pull()
+  await assert.rejects(saveGroups(current => ({ groups: [current.groups.find(group => group.id === two.id), ...current.groups.filter(group => group.id !== two.id)] })), /Groups changed\./)
+  assert.deepEqual(posts, [
+    { changes: { groups: [two, one] }, revision: 'original' },
+    { changes: { groups: [two, one, three] }, revision: 'concurrent' },
+  ])
+  assert.deepEqual(prefs.saved().groups, [one, three])
+})
+
+test('first sync writes local groups against the revision it read', async () => {
+  const groups = [{ id: 'local', name: 'Local' }]
+  const calls = []
+  const prefs = prefsHarness({ groups }, { prefs: {}, version: 0, groupsRev: 'empty' }, (changes, revision) => {
+    calls.push({ groups: changes.groups, revision })
+    assert.equal(JSON.parse(prefs.queued()).groupsRev, 'empty')
+    return { prefs: changes, version: 1, groupsRev: 'saved' }
+  }, storage(), false)
+  await prefs.pull()
+  assert.deepEqual(calls, [{ groups, revision: 'empty' }])
+  assert.equal(prefs.queued(), null)
+})
+
+test('a first-sync conflict keeps unrelated preferences and the stored groups', async () => {
+  const groups = [{ id: 'local', name: 'Local' }]
+  const remote = [{ id: 'remote', name: 'Remote' }]
+  const calls = []
+  const concurrent = { prefs: { groups: remote, groupBy: 'agent' }, version: 1, groupsRev: 'updated' }
+  const prefs = prefsHarness({ groups, groupBy: 'custom', groupOf: { $1: 'local' }, theme: 'dark' },
+    { prefs: {}, version: 0, groupsRev: 'empty' }, (changes, revision) => {
+      calls.push({ changes, revision })
+      if (calls.length === 1) throw new api.ApiError(409, 'Groups changed.', false, false, concurrent)
+      return { prefs: { ...concurrent.prefs, ...changes }, version: 2, groupsRev: 'updated' }
+    }, storage(), false)
+  await prefs.pull()
+  await prefs.flush()
+  assert.equal(calls.length, 2)
+  assert.equal(calls[0].revision, 'empty')
+  assert.equal(calls[1].revision, undefined)
+  for (const key of ['groups', 'groupOf', 'groupBy']) assert.equal(key in calls[1].changes, false)
+  assert.equal(calls[1].changes.theme, 'dark')
+  assert.deepEqual(plain(prefs.render()[0].groups), remote)
+  assert.equal(prefs.queued(), null)
+})
+
+test('a legacy pending group snapshot cannot overwrite the server during replay', async () => {
+  const groups = [{ id: 'old', name: 'Old' }]
+  const remote = [{ id: 'remote', name: 'Remote' }]
+  const localStorage = storage()
+  localStorage.setItem(pendingKey, JSON.stringify({ groups, groupBy: 'custom', groupOf: { $1: 'old' }, theme: 'dark' }))
+  const calls = []
+  const prefs = prefsHarness({ groups }, undefined, (changes, revision) => {
+    calls.push({ changes, revision })
+    return { prefs: { ...changes, groups: remote, groupBy: 'agent' }, version: 2, groupsRev: 'remote' }
+  }, localStorage)
+  await prefs.pull()
+  assert.deepEqual(calls, [{ changes: { theme: 'dark' }, revision: undefined }])
+  assert.deepEqual(plain(prefs.render()[0].groups), remote)
   assert.equal(prefs.queued(), null)
 })
 

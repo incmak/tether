@@ -3,6 +3,7 @@ import re
 import secrets
 import subprocess
 
+import groups as stacks
 import paths
 import prefs_sync
 import projects
@@ -10,6 +11,7 @@ import projects
 SESSION = re.compile(r'\$[0-9]+')
 GONE = 'That session is gone. Refresh the list and try again.'
 RENAMED = 'The session name changed. Refresh the list and try again.'
+REMOVED = 'This group was removed. Close and reopen the sheet.'
 
 
 def normalize(value):
@@ -89,7 +91,7 @@ def remove(group_id, members, run=subprocess.run):
         except (OSError, subprocess.SubprocessError):
             failed.append({'session': session_id, 'error': 'Could not remove the session from the group.'})
 
-    with prefs_sync.LOCK:
+    with stacks.LOCK(), prefs_sync.LOCK:
         stored = prefs_sync.load()
         groups = stored['prefs'].get('groups', [])
         if not find(group_id, groups):
@@ -117,16 +119,17 @@ def remove(group_id, members, run=subprocess.run):
         pid = stored['groupProjects'].pop(group_id, '')
         # Unlink first, then archive: a crash between the two leaves an unlinked bundle, never a link to an archived pid.
         prefs_sync._write(stored)
-        if pid and projects.bundle(pid).exists():
+        if pid:
+            folder = projects.bundle(pid)
             try:
                 projects.archive(pid)
             except OSError:
-                pass  # the group is gone; its bundle stays in place, unlinked, and keeps its files
+                return {'ok': False, 'error': 'archive_failed', 'path': str(folder)}
         return {'ok': True, 'failed': []}
 
 
 def context(group_id):
-    with prefs_sync.LOCK:
+    with stacks.LOCK(), prefs_sync.LOCK:
         stored = prefs_sync.load()
         group = find(group_id, stored['prefs'].get('groups', []))
         if group is None:
@@ -135,7 +138,10 @@ def context(group_id):
         if not pid:
             pid = stored['groupProjects'][group_id] = secrets.token_hex(6)
             prefs_sync._write(stored)
-        (projects.bundle(pid) / 'notes').mkdir(mode=0o700, parents=True, exist_ok=True)
+        folder = projects.bundle(pid)
+        if not folder.is_dir() and projects.was_archived(pid):
+            raise projects.ProjectError(409, REMOVED, code='context_removed')
+        (folder / 'notes').mkdir(mode=0o700, parents=True, exist_ok=True)
         projects.set_name(pid, group['name'])
         return pid
 

@@ -94,16 +94,24 @@ def current_area():
         return None
 
 
-def record_revision(pid, group=None, area=None):
-    """The pane remembers which project revision its agent started with, so Tether can say "restart to apply".
-    The optional stack and area parts are "pid:rev+gpid:grev+a:apid:arev" (projects.marks)."""
+def _revision_folders(mark):
+    return tuple(part.rpartition(':')[0] for part in mark.split('+'))
+
+
+def record_revision(pid, group=None, area_suffix='', *, refresh=False):
+    """Write the launch mark (pid:rev+gpid:grev+a:apid:arev), or refresh it for the same folders only."""
     import projects
     pane = os.environ.get('TMUX_PANE', '')
     if os.environ.get('TMUX') and re.fullmatch(r'%[0-9]+', pane):
         mark = f'{pid}:{projects.meta(pid)["revision"]}'
         if group:
             mark += f'+{group["pid"]}:{projects.meta(group["pid"])["revision"]}'
-        mark += projects.area_revision(area)
+        mark += area_suffix
+        if refresh:
+            # A hook can refresh guidance, but only launch grants access to its folders.
+            started = _tmux('display-message', '-p', '-t', pane, '#{@project_rev}')
+            if started.returncode or _revision_folders(started.stdout.strip()) != _revision_folders(mark):
+                return
         _tmux('set-option', '-p', '-t', pane, '@project_rev', mark)
 
 
@@ -127,7 +135,6 @@ def claude_args(pid, args, group=None, area=None):
     settings = {'hooks': {'SessionStart': [{'matcher': 'startup|resume|clear|compact',
                                             'hooks': [{'type': 'command', 'command': hook, 'timeout': 10}]}]}}
     advisor = advisor_settings(pid)
-    record_revision(pid, group, area)
     # The project folders go in as settings, not --add-dir: from Claude Code 2.1.326, --add-dir stops a new tab on a
     # trust prompt for each folder not yet trusted (changelog 2.1.326; B188). additionalDirectories gives the same
     # file access without the prompt (code.claude.com/docs/en/permissions#working-directories). The bundle has no
@@ -135,11 +142,14 @@ def claude_args(pid, args, group=None, area=None):
     directories = [str(folder)]
     if group:
         directories.append(str(projects.bundle(group['pid'])))
-    if area and projects.has_context(area['pid']):
+    area_suffix = projects.area_revision(area)
+    if area_suffix:
         directories.append(str(projects.bundle(area['pid'])))
     settings['permissions'] = {'additionalDirectories': directories}
     settings.update(advisor)
-    return ['--settings', json.dumps(settings), *args]
+    settings_json = json.dumps(settings)
+    record_revision(pid, group, area_suffix)
+    return ['--settings', settings_json, *args]
 
 
 def advisor_settings(pid):
@@ -764,7 +774,7 @@ def codex_args(pid, args, group=None, cwd=None, *, area=None):
         import backlog
         import projects
         parts.append(projects.render(pid, 'codex', group=group, backlog_project=backlog.project_name(), area=area))
-        record_revision(pid, group, area)
+        record_revision(pid, group, projects.area_revision(area))
     browser_args = []
     if os.environ.get('TETHER_CDP_URL'):
         from agent_browser_cli import note
@@ -866,16 +876,15 @@ def hook(pid):
         live = live_project(pid)
         group = current_group()
         area = current_area()
-        text = projects.render(live, 'claude', group=group, backlog_project=backlog.project_name(), area=area)
+        notice = '\n\n' + MOVED_NOTE if live != pid else ''
+        text = projects.render(live, 'claude', group=group, backlog_project=backlog.project_name(), area=area,
+                               reserve=len(notice))
         if live == pid:
-            record_revision(pid, group, area)
-        elif text:
-            # The stale mark stays (projects.marks): file access still holds the old project folder until a restart.
-            text += '\n\n' + MOVED_NOTE
+            record_revision(pid, group, projects.area_revision(area), refresh=True)
     except Exception:  # noqa: BLE001 - a hook must never stop a session
         return
     if text:
-        print(json.dumps({'hookSpecificOutput': {'hookEventName': 'SessionStart', 'additionalContext': text}}))
+        print(json.dumps({'hookSpecificOutput': {'hookEventName': 'SessionStart', 'additionalContext': text + notice}}))
 
 
 if __name__ == '__main__':

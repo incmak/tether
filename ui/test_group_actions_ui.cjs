@@ -13,6 +13,7 @@ const legacy = { $3: 'tether', $9: 'tether' }
 let prefs = { groups: [{ id: 'tether', name: 'Tether' }, { id: 'work', name: 'Work' }], groupBy: 'custom', groupOf: legacy }
 let version = 1
 let rejectBeta = false
+let archiveFailure = ''
 const writes = []
 const reads = []
 const fixture = {
@@ -46,12 +47,14 @@ async function main() {
       if (endpoint) {
         if (endpoint === 'stream') return route.fulfill({ status: 204 })
         if (endpoint === 'prefs') {
+          const groupsRev = () => JSON.stringify([prefs.groups, prefs.groupBy])
           if (request.method() === 'POST') {
-            const { changes } = request.postDataJSON()
+            const { changes, groupsRev: readRev } = request.postDataJSON()
+            if (changes.groups) assert.equal(readRev, groupsRev())
             writes.push({ endpoint, changes })
             prefs = { ...prefs, ...changes }; version++
           } else reads.push(endpoint)
-          return route.fulfill({ json: { prefs, version } })
+          return route.fulfill({ json: { prefs, version, groupsRev: groupsRev() } })
         }
         if (endpoint === 'sessions') {
           reads.push(endpoint)
@@ -80,6 +83,7 @@ async function main() {
           }
           if (failed.length) return route.fulfill({ json: { ok: false, failed } })
           prefs = { ...prefs, groups: prefs.groups.filter(group => group.id !== body.group) }; version++
+          if (archiveFailure) return route.fulfill({ json: { ok: false, error: 'archive_failed', path: archiveFailure } })
           return route.fulfill({ json: { ok: true, failed } })
         }
         return route.fulfill({ json: endpoint.startsWith('chat') ? fixture.chat : fixture[endpoint] || {} })
@@ -101,7 +105,7 @@ async function main() {
     await page.goto(`${origin}/chat/?session=%251`)
     const sidebar = page.locator('.sidebar:visible')
     const open = name => sidebar.getByRole('button', { name: `Group actions: ${name}`, exact: true })
-    const menu = page.locator('dialog.group-actions-sheet[open]')
+    const menu = page.locator('dialog.group-actions-sheet[open]').filter({ has: page.locator('#group-actions-title') })
     const action = name => menu.getByRole('button', { name, exact: true })
     const heading = id => sidebar.locator(`.group-head[data-session-group="${id}"]`)
     const assignments = () => writes.filter(write => write.endpoint === 'areas/assign').map(({ endpoint, ...rest }) => rest)
@@ -198,10 +202,21 @@ async function main() {
     assert.deepEqual(assignments(), [{ session: '$1', name: 'Alpha', group: 'work' }, { session: '$2', name: 'Beta', group: 'work' }, { session: '$4', name: 'Delta', group: newId }])
     console.log('ok suggestions save groups first, reuse a case-insensitive match, and assign by session name')
 
+    archiveFailure = `/fixture/${'long-folder/'.repeat(22)}projects/abcdef123456`
     await open('New group').click()
     await action('Remove group').click()
     await action('Remove group').click()
     await gone()
+    await heading(newId).waitFor({ state: 'detached' })
+    const archiveAlert = page.getByRole('alertdialog', { name: 'Context folder' })
+    await archiveAlert.getByText(`Group removed, but its context folder could not be archived. It is still at ${archiveFailure}.`, { exact: true }).waitFor()
+    const closeArchive = archiveAlert.getByRole('button', { name: 'Close' })
+    await closeArchive.and(page.locator(':focus')).waitFor()
+    await closeArchive.press('Enter')
+    await archiveAlert.waitFor({ state: 'detached' })
+    assert.equal(panes[3].area, '-')
+    archiveFailure = ''
+    console.log('ok a failed archive shows the retained path after the removed group menu closes')
     await suggest()
     assert.match(prefs.groups[1].id, /^new-group-[0-9a-f]{6}$/)
     assert.notEqual(prefs.groups[1].id, newId)

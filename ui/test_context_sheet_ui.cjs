@@ -23,13 +23,14 @@ async function main() {
   let page
   try {
     page = await browser.contexts()[0].newPage()
-    const errors = [], assignments = [], saves = []
+    const errors = [], assignments = [], saves = [], budgets = []
     let preferences = { prefs: { groupBy: 'custom', groups: [area, unrelated], groupOf: { $2: area.id, $3: area.id, $4: area.id } }, version: 1 }
     const panes = [
       pane(1, 'ship', area.id, { group: stack.id }), pane(2, 'legacy-a', ''), pane(3, 'legacy-b', ''), pane(4, 'explicit-none', '-'),
       pane(5, 'ship:0.1', area.id, { tmux_session: '$1' }),
     ]
     let unblock, failedLoad = true, failSecond = true
+    let removed = false
     const pendingLoad = new Promise(resolve => { unblock = resolve })
     await page.setViewportSize({ width: 1280, height: 800 })
     await page.emulateMedia({ reducedMotion: 'reduce' })
@@ -69,13 +70,19 @@ async function main() {
         if (endpoint === 'projects/instructions') {
           const body = request.postDataJSON()
           saves.push(body)
+          if (removed) return json({ code: 'context_removed', error: 'This group was removed. Close and reopen the sheet.' }, 409)
           return json({ ...state(body.project, body.session_name), instructions: body.text, revision: 2 })
+        }
+        if (endpoint === 'projects/budget') {
+          const body = request.postDataJSON()
+          budgets.push(body)
+          return json({ ...state(body.project, body.session_name), instructions: saves[0].text, budget: body.chars, revision: 3 })
         }
         if (endpoint === 'projects/advisor-log') return json({ entries: [], keep: 200 })
         if (['codex-level', 'commit-gate', 'claude-advisor', 'autonomy'].includes(endpoint)) return json({ error: 'Test fixture' }, 503)
         if (request.method() !== 'GET' && endpoint !== 'ui-usage') throw new Error(`Unexpected write: ${endpoint}`)
         const fixture = {
-          'projects/backlog': { text: '' }, 'projects/marks': {},
+          'projects/backlog': { text: '' }, 'projects/marks': { $1: { project: sessionParent.pid, revision: 2, context: true, stale: ['%1'] } },
           footer: { observed: true, model: 'Opus', mode: 'default', notices: [] }, 'side-shells': { shells: [] },
           'work/board': { revision: 1, projects: [], items: [], stages: [] }, reminders: { reminders: [], deleted: [] },
           'autonomy/review': { due: false, groups: [] }, 'browser/agents': { enabled: false, asks: [], agents: [] },
@@ -144,7 +151,12 @@ async function main() {
     await groupSheet.getByRole('button', { name: 'Save', exact: true }).click()
     await groupSheet.getByRole('button', { name: 'Save', exact: true }).waitFor()
     await groupSheet.getByText('This group has no context yet.', { exact: false }).waitFor({ state: 'detached' })
-    assert.deepEqual(saves[0], { project: groupParent.pid, revision: 1, session_name: area.name, text: 'Ship safely.' })
+    assert.deepEqual(saves[0], { project: groupParent.pid, revision: 1, area: area.id, session_name: area.name, text: 'Ship safely.' })
+    await groupSheet.getByText('This limit applies to the group’s instructions, pinned files, and notes in each member session.', { exact: false }).waitFor()
+    await groupSheet.getByRole('button', { name: 'Content limit: 4,000 characters' }).press('Enter')
+    await page.getByRole('option', { name: '2,000 characters', exact: true }).click()
+    await groupSheet.getByRole('button', { name: 'Content limit: 2,000 characters' }).waitFor()
+    assert.deepEqual(budgets, [{ project: groupParent.pid, revision: 2, area: area.id, session_name: area.name, chars: 2000 }])
     await page.keyboard.press('Escape')
     await groupSheet.waitFor({ state: 'detached' })
     await waitForFocus(groupItem)
@@ -164,8 +176,11 @@ async function main() {
     await instruction(stackSheet, 'stack').fill('Check the release.')
     await stackSheet.getByRole('button', { name: 'Save', exact: true }).click()
     await stackSheet.getByText('Add instructions to give agents in this stack more context.').waitFor({ state: 'detached' })
+    assert.deepEqual(saves[1], { project: stack.project, revision: 1, session_name: stack.name, session: '$1', stack: stack.id, text: 'Check the release.' })
     await sessionLink.press('Enter')
     const sessionSheet = page.getByRole('dialog', { name: 'Session context' })
+    await sessionSheet.getByRole('status').filter({ hasText: 'Restart it to apply the change.' }).waitFor()
+    assert.equal(await sessionSheet.locator('.project-stale').getByText('/clear', { exact: true }).count(), 0)
     const groupLink = sessionSheet.getByRole('button', { name: 'Inherits from group Release' })
     await groupLink.press('Enter')
     await groupSheet.waitFor()
@@ -182,6 +197,12 @@ async function main() {
     console.log('ok stack and session inheritance links keep their place and survive writes')
 
     await openGroup()
+    await instruction(groupSheet, 'group').fill('Draft after remote removal.')
+    removed = true
+    await groupSheet.getByRole('button', { name: 'Save', exact: true }).click()
+    await groupSheet.getByRole('alert').getByText('This group was removed. Close and reopen the sheet.').waitFor()
+    assert.equal(await groupSheet.getByRole('button', { name: 'Reload', exact: true }).count(), 0)
+    assert.equal(await instruction(groupSheet, 'group').inputValue(), 'Draft after remote removal.')
     preferences = { prefs: { ...preferences.prefs, groups: [unrelated] }, version: 2 }
     await page.evaluate(() => window.dispatchEvent(new Event('tether-prefs-pull')))
     await groupSheet.waitFor({ state: 'detached' })

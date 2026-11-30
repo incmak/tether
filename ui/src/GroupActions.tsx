@@ -2,15 +2,16 @@ import { useEffect, useRef, useState } from 'react'
 import { ArrowDown, ArrowUp, BookMarked, Pencil, Trash2, X } from 'lucide-react'
 import { errorText } from './api'
 import { confirmedGroupOf, groupOfSession } from './areas'
+import { useModal } from './hooks'
 import type { Anchor } from './hooks'
 import type { SaveGroups, SessionGroup } from './Organize'
 import type { Prefs, RemoveGroup } from './prefs'
 import { useActionsDialog } from './Sheets'
 import type { Session } from './Sidebar'
 
-export function GroupActions({ group, prefs, sessions, saveGroups, removeGroup, refresh, at, onContext, onClose }: {
+export function GroupActions({ group, prefs, sessions, saveGroups, removeGroup, refresh, at, onContext, onArchiveFailure, onClose }: {
   group: SessionGroup; prefs: Prefs; sessions: Session[]; saveGroups: SaveGroups; removeGroup: RemoveGroup; refresh: () => Promise<unknown>
-  at?: Anchor; onContext: (opener: HTMLButtonElement) => void; onClose: () => void
+  at?: Anchor; onContext: (opener: HTMLButtonElement) => void; onArchiveFailure: (path: string) => void; onClose: () => void
 }) {
   const [mode, setMode] = useState<'menu' | 'rename' | 'remove'>('menu')
   const [name, setName] = useState(group.name)
@@ -76,7 +77,9 @@ export function GroupActions({ group, prefs, sessions, saveGroups, removeGroup, 
     void run(async () => {
       try {
         const result = await removeGroup(group.id, members.map(({ id, name }) => ({ session: id, name })))
-        if (!result.ok) {
+        if ('error' in result) {
+          onArchiveFailure(result.path)
+        } else if (!result.ok) {
           throw new Error(result.failed.map(({ session, error }) => {
             const name = sessions.find(item => item.id === session)?.name ?? session
             return `${name}: ${error}`
@@ -110,5 +113,16 @@ export function GroupActions({ group, prefs, sessions, saveGroups, removeGroup, 
       <button type="button" ref={removeTrigger} className="danger-item" disabled={pending} onClick={() => { setError(''); setMode('remove') }}><Trash2 size={18} />Remove group</button>
     </div>}
     {error && <p className="error" role="alert">{error}</p>}
+  </dialog>
+}
+
+export function GroupArchiveFailure({ path, onClose }: { path: string; onClose: () => void }) {
+  const modal = useModal(true, onClose)
+  return <dialog {...modal} className="sheet group-actions-sheet" role="alertdialog" aria-labelledby="group-archive-title" aria-describedby="group-archive-message">
+    <div className="sheet-heading"><h2 id="group-archive-title">Context folder</h2></div>
+    <div className="confirm-box">
+      <p id="group-archive-message">Group removed, but its context folder could not be archived. It is still at <code>{path}</code>.</p>
+      <div className="sheet-buttons"><button type="button" className="primary" autoFocus onClick={onClose}>Close</button></div>
+    </div>
   </dialog>
 }

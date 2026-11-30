@@ -56,16 +56,20 @@ async function main() {
         if (endpoint === 'stream') return route.fulfill({ status: 204 })
         if (endpoint === 'sessions') return route.fulfill({ json: { sessions: [pane], default_thread: pane.thread } })
         if (endpoint === 'prefs') {
+          const groupsRev = () => JSON.stringify([prefs.groups, prefs.groupBy])
           if (request.method() === 'POST') {
-            const { changes } = request.postDataJSON()
+            const { changes, groupsRev: readRev } = request.postDataJSON()
             if (changes.groups) {
               requests.push({ endpoint, changes })
               await saveGate
+              if (readRev !== groupsRev()) {
+                return route.fulfill({ status: 409, json: { error: 'Groups changed.', prefs, version, groupsRev: groupsRev() } })
+              }
             }
             Object.assign(prefs, changes)
             version++
           }
-          return route.fulfill({ json: { prefs, version } })
+          return route.fulfill({ json: { prefs, version, groupsRev: groupsRev() } })
         }
         if (endpoint === 'areas/assign') {
           const body = request.postDataJSON()
@@ -147,13 +151,17 @@ async function main() {
     await menu.getByRole('button', { name: 'Add', exact: true }).click()
     await saving
     assert.equal(requests.some(item => item.endpoint === 'areas/assign'), false)
+    prefs.groups = [...prefs.groups, { id: 'between', name: 'Between reads' }]
+    version++
     finishSave()
     saveGate = undefined
     await menu.waitFor({ state: 'hidden' })
-    const [saved, assigned] = requests.splice(0)
+    const [stale, saved, assigned] = requests.splice(0)
+    assert.equal(stale.changes.groups.some(group => group.id === 'between'), false)
     const created = saved.changes.groups.find(group => group.name === 'Release prep')
     assert.match(created.id, /^release-prep-[a-f0-9]{6}$/)
     assert.ok(saved.changes.groups.some(group => group.id === 'other-device'))
+    assert.ok(saved.changes.groups.some(group => group.id === 'between'))
     assert.deepEqual(assigned, { endpoint: 'areas/assign', body: { session: '$1', name: 'Build', group: created.id } })
     assert.deepEqual(prefs.groupOf, { $1: 'legacy' })
 

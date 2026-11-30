@@ -395,6 +395,89 @@ class ProjectTests(unittest.TestCase):
                 for level, pid in (('group', area['pid']), ('stack', stack['pid'])):
                     self.assertIn(f'Save {level} notes in {projects.bundle(pid)}/notes/', text)
 
+    def test_oversized_session_keeps_short_stack_guidance_without_a_sidebar_group(self):
+        # Both orderings matter: guidance fits by level, even if the first part is too big.
+        for large, short, short_heading in ((PID, STACK['pid'], '### Stack instructions'),
+                                            (STACK['pid'], PID, '## Instructions')):
+            projects.set_instructions(large, 'Long instruction.\n' * 700, projects.meta(large)['revision'])
+            projects.set_instructions(short, 'Short rule.', projects.meta(short)['revision'])
+            for budget in (projects.BUDGET_MIN, projects.BUDGET):
+                with self.subTest(large=large, budget=budget):
+                    projects.set_budget(PID, budget, projects.meta(PID)['revision'])
+                    text, used = self._content(STACK)
+                    self.assertIn(f'{short_heading}\nShort rule.\n', text)
+                    self.assertIn('## Stack: Docs\n', text)
+                    self.assertIn(f'Stack folder: {projects.bundle(STACK["pid"])}\n', text)
+                    self.assertIn(f'{projects.bundle(STACK["pid"])}/notes/', text)
+                    self.assertIn('Cut to fit', text)
+                    self.assertLessEqual(used, budget)
+
+    def test_oversized_session_keeps_a_short_stack_pin_without_a_sidebar_group(self):
+        (self.home / 'spec.md').write_text('Spec')
+        projects.pin(STACK['pid'], '~/spec.md', 'link', 0, self.home)
+        projects.set_instructions(PID, 'Long instruction.\n' * 700, 0)
+        projects.set_budget(PID, projects.BUDGET_MIN, 1)
+        prompt = projects.render(PID, home=self.home, group=STACK)
+        self.assertIn('### Stack pinned files\n', prompt)
+        self.assertIn('- spec.md: ~/spec.md\n', prompt)
+        self.assertIn('Cut to fit', prompt)
+
+    def test_sidebar_group_with_long_install_paths_never_exceeds_the_hook_limit(self):
+        area = {'pid': 'c1b2c3d4e5f6', 'name': 'Work'}
+        for length in (350, 760):
+            parts = ['long-' + 'x' * (length // 4 - 5)] * 4
+            tether = paths.TETHER.joinpath(*parts)
+            checkout = Path('/srv').joinpath(*parts)
+            executable = Path('/usr').joinpath(*parts, 'python3')
+            with (mock.patch.object(paths, 'TETHER', tether),
+                  mock.patch.object(projects, '__file__', str(checkout / 'server/projects.py')),
+                  mock.patch.object(sys, 'executable', str(executable))):
+                for pid in (PID, area['pid'], STACK['pid']):
+                    projects.set_instructions(pid, 'Long instruction.\n' * 700, 0)
+                for budget in (1000, 2000, 4000, 6000, 8000, 10000):
+                    with self.subTest(path_chars=length, budget=budget):
+                        projects.set_budget(PID, budget, projects.meta(PID)['revision'])
+                        prompt, fixed = projects._render(PID, projects.meta(PID), self.home, STACK, area=area)
+                        self.assertLessEqual(len(prompt), projects.BUDGET_MAX)
+                        self.assertLessEqual(len(prompt) - fixed, budget)
+                        self.assertGreaterEqual(len(prompt) - fixed, 0)
+                        for scope, pid in (('Project', PID), ('Group', area['pid']), ('Stack', STACK['pid'])):
+                            self.assertIn(f'{scope} folder: {projects.bundle(pid)}\n', prompt)
+                            self.assertIn(f'{projects.bundle(pid)}/notes/', prompt)
+
+    def test_member_session_uses_the_sidebar_group_budget_for_guidance_and_notes(self):
+        area = {'pid': 'c1b2c3d4e5f6', 'name': 'Work'}
+        projects.set_budget(PID, projects.BUDGET_MAX, 0)
+        projects.set_instructions(PID, 'Session rule.', 1)
+        projects.write_note(PID, 'session.md', '# Session title\nSession fact.')
+        for count in range(4):
+            name = f'group{count}.md'
+            projects.write_note(area['pid'], name, f'# Group title {count}\n' + 'Group fact.\n' * 65)
+            mtime = 1700000000 + count
+            os.utime(projects.bundle(area['pid']) / 'notes' / name, (mtime, mtime))
+
+        for guidance in ('Extra group guidance.\n' * 65, ''):
+            with self.subTest(group_instructions=bool(guidance)):
+                pid = area['pid']
+                projects.set_instructions(pid, guidance, projects.meta(pid)['revision'])
+                projects.set_budget(pid, projects.BUDGET, projects.meta(pid)['revision'])
+                full = projects.render(PID, home=self.home, area=area)
+                projects.set_budget(pid, projects.BUDGET_MIN, projects.meta(pid)['revision'])
+                reduced = projects.render(PID, home=self.home, area=area)
+                self.assertLess(len(reduced), len(full))
+                self.assertIn('#### group0.md\n', full)
+                self.assertNotIn('#### group0.md\n', reduced)
+                self.assertIn('## Group: Work\n', reduced)
+                self.assertIn(f'Group folder: {projects.bundle(pid)}\n', reduced)
+                group_guidance = reduced.split(f'Save group notes in {projects.bundle(pid)}/notes/\n', 1)[1]
+                group_guidance = group_guidance.split('\n## Instructions\n', 1)[0]
+                group_notes = reduced.partition('\n### Group notes\n')
+                group_notes = group_notes[1] + group_notes[2].split('\n### Project notes\n', 1)[0]
+                self.assertLessEqual(len(group_guidance) + len(group_notes), projects.BUDGET_MIN)
+                for text in (full, reduced):
+                    self.assertIn('\n## Instructions\nSession rule.\n', text)
+                    self.assertIn('\n#### session.md\n# Session title\nSession fact.\n', text)
+
     def test_notes_list_new_badge_and_soft_delete(self):
         projects.write_note(PID, 'MEMORY.md', '- [Build](build.md)\n')
         projects.write_note(PID, 'build.md', '---\nname: build\ndescription: How to build\n---\nRun make.\n')
@@ -519,12 +602,16 @@ class ProjectTests(unittest.TestCase):
         projects_api.get(handler, run, self.home)
         self.assertEqual(handler.status, 200, handler.body)
         pid = handler.body['id']
-        save = Handler('/mobile/api/projects/instructions', {'project': pid, 'text': 'Hi', 'revision': 0, 'session_name': 'web'})
-        projects_api.post(save, self.home)
+        self.assertTrue(handler.body['new_bundle'])
+        self.assertFalse(projects.bundle(pid).exists())
+        save = Handler('/mobile/api/projects/instructions', {'project': pid, 'text': 'Hi', 'revision': 0,
+                       'session': '$3', 'session_name': 'web', 'new_bundle': True})
+        projects_api.post(save, self.home, run)
         self.assertEqual((save.status, save.body['revision'], save.body['chars'] > 0), (200, 1, True))
-        stale = Handler('/mobile/api/projects/instructions', {'project': pid, 'text': 'Bye', 'revision': 0})
-        projects_api.post(stale, self.home)
+        stale = Handler('/mobile/api/projects/instructions', {'project': pid, 'text': 'Bye', 'revision': 0, 'session': '$3'})
+        projects_api.post(stale, self.home, run)
         self.assertEqual(stale.status, 409)
+        self.assertNotIn('code', stale.body)
         bad = Handler('/mobile/api/projects/instructions', {'project': '../../etc', 'text': 'x', 'revision': 1})
         projects_api.post(bad, self.home)
         self.assertEqual(bad.status, 400)
@@ -532,6 +619,23 @@ class ProjectTests(unittest.TestCase):
         projects_api.post(missing, self.home)
         self.assertEqual(missing.status, 404)
         self.assertEqual(json.loads((projects.bundle(pid) / 'project.json').read_text())['name'], 'web')
+
+    def test_session_first_note_refuses_archived_or_mismatched_pid(self):
+        run = Run(PID)
+        prefix = projects_api.PREFIX
+        opened = Handler(prefix + 'project?session=%243')
+        projects_api.get(opened, run, self.home)
+        self.assertTrue(opened.body['new_bundle'])
+        body = {'project': PID, 'name': 'fact.md', 'text': 'First note.', 'session': '$3', 'new_bundle': True}
+        for pid, status in ((STACK['pid'], 409), (PID, 200)):
+            handler = Handler(prefix + 'note', {**body, 'project': pid})
+            projects_api.post(handler, self.home, run)
+            self.assertEqual(handler.status, status)
+        projects.archive(PID)
+        handler = Handler(prefix + 'note', body)
+        projects_api.post(handler, self.home, run)
+        self.assertEqual((handler.status, handler.body['code']), (409, 'context_removed'))
+        self.assertFalse(projects.bundle(PID).exists())
 
 
     def test_advisor_log_routes_merge_older_lines_and_check_ids(self):

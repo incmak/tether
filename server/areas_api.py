@@ -4,6 +4,7 @@ import json
 import subprocess
 
 import areas
+import groups
 import projects
 
 PREFIX = '/mobile/api/areas/'
@@ -39,7 +40,7 @@ def post(handler, run=subprocess.run, home=None, *, lock=None):
             result.update(group_name=result['name'])
         else:
             raise projects.ProjectError(404, 'Not found')
-    except projects.ProjectError as exc:
+    except (groups.GroupError, projects.ProjectError) as exc:
         handler.respond(exc.status, {'error': str(exc)})
     except ValueError as exc:
         handler.respond(400, {'error': str(exc) or 'Invalid request.'})

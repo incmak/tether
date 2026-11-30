@@ -1,4 +1,5 @@
 import unittest_isolated  # noqa: F401  (B290: isolate before fixtures)
+import io
 import json
 import os
 import shlex
@@ -6,7 +7,6 @@ import shutil
 import subprocess
 import sys
 import tempfile
-import time
 import tomllib
 import unittest
 from pathlib import Path
@@ -16,6 +16,7 @@ import paths
 import backlog
 import autonomy
 import codex_level
+import prefs_sync
 import project_launch
 import projects
 from agent_browser_cli import note
@@ -466,7 +467,7 @@ class UnitTests(unittest.TestCase):
                 overrides = self.standing_instructions(argv)
                 self.assertEqual(overrides['developer_instructions'],
                                  '\n\n'.join((expected, project_text, note(), self.block(PID))))
-                record_revision.assert_called_once_with(PID, None, None)
+                record_revision.assert_called_once_with(PID, None, '')
                 folders = ['--add-dir', str(backlog.folder()), '--add-dir', str(paths.items()),
                            '--add-dir', str(paths.reminders())]
                 self.assertIn(folders, [argv[i:i+len(folders)] for i in range(len(argv))])
@@ -894,6 +895,18 @@ class UnitTests(unittest.TestCase):
         self.assertEqual(data['hookEventName'], 'SessionStart')
         self.assertIn('Use pnpm.', data['additionalContext'])
 
+    def test_moved_hook_keeps_notice_inside_the_start_text_limit(self):
+        other = 'a1a1a1a1a1a1'
+        projects.set_instructions(other, 'Other project instruction.\n' * 700, 0)
+        projects.set_budget(other, projects.BUDGET_MAX, 1)
+        with mock.patch.object(project_launch, 'current_project', return_value=other), \
+                mock.patch('sys.stdin', io.StringIO('{}')), mock.patch('sys.stdout', io.StringIO()) as output:
+            project_launch.hook(PID)
+        text = json.loads(output.getvalue())['hookSpecificOutput']['additionalContext']
+        self.assertIn('Other project instruction.', text)
+        self.assertTrue(text.endswith(project_launch.MOVED_NOTE))
+        self.assertLessEqual(len(text), projects.BUDGET_MAX)
+
     def test_codex_browser_note_with_and_without_project(self):
         for pid in (None, PID):
             for enabled in (False, True):
@@ -988,6 +1001,7 @@ class WrapperTests(unittest.TestCase):
                             f'open({str(self.temp / "argv")!r}, "a").write(json.dumps([sys.argv[0]] + sys.argv[1:] + [os.environ.get("TETHER_LAUNCH", "")]) + "\\n")\n')
             fake.chmod(0o755)
         env = dict(PATH=f'{bin_dir}:{os.environ["PATH"]}', TETHER_HOME=str(self.temp / 'tether'),
+                   MOBILE_TMUX_CACHE=str(self.temp / 'cache'),
                    CODEX_HOME=str(self.temp / 'codex'), SHELL='/bin/sh', MOBILE_TMUX_CONFIG=str(self.temp / 'config'),
                    TETHER_LAUNCH=None, INVOCATION_ID=None, TETHER_CDP_URL=None,  # the panes inherit the server env
                    MOBILE_TMUX_TMUX=str(bin_dir / 'private-tmux'))  # written below, once the socket is known
@@ -1012,12 +1026,10 @@ class WrapperTests(unittest.TestCase):
         target.unlink(missing_ok=True)
         self.tmux('send-keys', '-t', 'proj',
                   f'{command}; env -u TMUX -u TMUX_PANE tmux -N -S {self.socket} -f /dev/null wait-for -S done', 'Enter')
-        self.tmux('wait-for', 'done')
-        for _ in range(50):
-            if target.exists():
-                return [json.loads(line) for line in target.read_text().splitlines()][-1]
-            time.sleep(0.1)
-        self.fail(f'no run for {command}: {self.tmux("capture-pane", "-p", "-t", "proj").stdout}')
+        self.tmux('wait-for', 'done').check_returncode()
+        if not target.exists():
+            self.fail(f'no run for {command}: {self.tmux("capture-pane", "-p", "-t", "proj").stdout}')
+        return json.loads(target.read_text().splitlines()[-1])
 
     def project(self):
         return self.tmux('show-options', '-t', 'proj', '-v', '@project').stdout.strip()
@@ -1056,13 +1068,63 @@ class WrapperTests(unittest.TestCase):
         out.unlink(missing_ok=True)
         self.tmux('send-keys', '-t', pane, f'{sys.executable} {HERE / "project_launch.py"} hook {pid} </dev/null >{out}; '
                   f'env -u TMUX -u TMUX_PANE tmux -N -S {self.socket} -f /dev/null wait-for -S hooked', 'Enter')
-        self.tmux('wait-for', 'hooked')
+        self.tmux('wait-for', 'hooked').check_returncode()
         text = out.read_text()
         return json.loads(text)['hookSpecificOutput']['additionalContext'] if text else ''
 
     def stale(self, pane):
         with mock.patch.object(paths, 'TETHER', self.temp / 'tether'), mock.patch.object(paths, 'TMUX', str(self.temp / 'bin/private-tmux')):
             return [session for session, mark in projects.marks().items() if pane in mark['stale']]
+
+    def test_hook_after_a_sidebar_group_change_keeps_launch_folder_until_restart(self):
+        launcher = f'{sys.executable} {HERE / "project_launch.py"} claude'
+        work, other = 'a1a1a1a1a1a1', 'b2b2b2b2b2b2'
+        prefs_file = self.temp / 'cache/prefs.json'
+        prefs_file.parent.mkdir()
+        prefs_file.write_text(json.dumps({
+            'prefs': {'groups': [{'id': 'work', 'name': 'Work'}, {'id': 'other', 'name': 'Other'}]},
+            'groupProjects': {'work': work, 'other': other},
+        }))
+        with mock.patch.object(paths, 'TETHER', self.temp / 'tether'):
+            projects.set_instructions(work, 'Work rules.', 0)
+            projects.set_instructions(other, 'Other rules.', 0)
+        pane = self.tmux('display-message', '-p', '-t', 'proj', '#{pane_id}').stdout.strip()
+
+        def mark():
+            return self.tmux('display-message', '-p', '-t', pane, '#{@project_rev}').stdout.strip()
+
+        def folders():
+            settings = json.loads(self.run_in_pane(launcher)[2])
+            return settings['permissions']['additionalDirectories']
+
+        with mock.patch.object(prefs_sync, 'FILE', prefs_file):
+            for before, target, active, rules in (('-', 'work', work, 'Work rules.'),
+                                                   ('work', 'other', other, 'Other rules.'),
+                                                   ('other', '-', None, None)):
+                with self.subTest(before=before, target=target):
+                    self.tmux('set-option', '-t', 'proj', '@area', before).check_returncode()
+                    folders()
+                    pid = self.project()
+                    launched = mark()
+                    self.assertEqual(self.stale(pane), [])
+                    self.tmux('set-option', '-t', 'proj', '@area', target).check_returncode()
+                    self.assertEqual(len(self.stale(pane)), 1)
+                    text = self.hook_in(pane, pid)
+                    if rules:
+                        self.assertIn(rules, text)
+                    self.assertEqual(mark(), launched)
+                    self.assertEqual(len(self.stale(pane)), 1)
+                    expected = [str(self.temp / 'tether/projects' / item) for item in (pid, active) if item]
+                    self.assertEqual(folders(), expected)
+                    self.assertEqual(self.stale(pane), [])
+
+            self.tmux('set-option', '-t', 'proj', '@area', 'work').check_returncode()
+            folders()
+            with mock.patch.object(paths, 'TETHER', self.temp / 'tether'):
+                projects.set_instructions(work, 'Updated work rules.', 1)
+            self.assertEqual(len(self.stale(pane)), 1)
+            self.assertIn('Updated work rules.', self.hook_in(pane, self.project()))
+            self.assertEqual(self.stale(pane), [])  # The same folder is already accessible.
 
     def test_hook_after_a_move_loads_the_new_project_and_keeps_the_stale_mark(self):
         alpha, beta = 'a1a1a1a1a1a1', 'b2b2b2b2b2b2'

@@ -27,7 +27,7 @@ export interface ContextParent { kind: 'group' | 'session'; id: string; name: st
 export interface ProjectState {
   id: string; name: string; revision: number; budget: number; budget_min: number; budget_max: number; usable_budget_max: number
   instructions: string; pins: Pinned[]; notes: Note[]; preview: string; chars: number; fixed_chars: number; folder: string; session_name?: string
-  inherits?: ContextParent[]
+  inherits?: ContextParent[]; new_bundle?: boolean
 }
 /** One session in GET projects/marks: context, stale panes and which of them started in another project. */
 export interface ProjectMark { project: string; revision: number; context: boolean; stale: string[]; moved?: string[] }
@@ -180,13 +180,16 @@ export function ProjectSheet(props: ProjectTarget & {
     if (!project) return null
     setPending(true); setError(''); setRetry(null)
     try {
-      const next = await api<ProjectState>(`projects/${path}`, { project: project.id, revision: project.revision, session_name: name, ...body })
+      const target = areaId ? { area: areaId }
+        : groupId ? { session: sessionId, stack: groupId }
+        : { session: sessionId, new_bundle: project.new_bundle }
+      const next = await api<ProjectState>(`projects/${path}`, { project: project.id, revision: project.revision, session_name: name, ...target, ...body })
       setProject(current => ({ ...next, inherits: next.inherits ?? current?.inherits }))
       if (!keepText) setText(next.instructions.replace(/\n$/, ''))
       onChanged()
       return next
     } catch (failure) {
-      if (failure instanceof ApiError && failure.status === 409) setRetry('stale')
+      if (failure instanceof ApiError && failure.status === 409 && (failure.data as { code?: string } | undefined)?.code !== 'context_removed') setRetry('stale')
       setError(errorText(failure))
       return null
     } finally { setPending(false) }
@@ -246,7 +249,7 @@ export function ProjectSheet(props: ProjectTarget & {
 
     : project && <>
       {(olderCount > 0 || movedCount > 0) && <p className="project-stale" role="status">
-        {olderCount > 0 && <>{olderCount === 1 ? '1 agent' : `${olderCount} agents`} in this {kind} started with an older version. Restart {olderCount === 1 ? 'it' : 'them'} to apply the change. In Claude, <code>/clear</code> also applies it.</>}
+        {olderCount > 0 && <>{olderCount === 1 ? '1 agent' : `${olderCount} agents`} in this {kind} started with older context. Restart {olderCount === 1 ? 'it' : 'them'} to apply the change.</>}
         {olderCount > 0 && movedCount > 0 && ' '}
         {movedCount > 0 && <>{movedCount === 1 ? '1 agent' : `${movedCount} agents`} in this {kind} moved here from another project. Restart {movedCount === 1 ? 'it' : 'them'} to get access to this project's folder. <code>/clear</code> does not give that access.</>}
       </p>}
@@ -315,6 +318,7 @@ export function ProjectSheet(props: ProjectTarget & {
           <SelectMenu id={`${id}-budget`} label="Content limit" value={String(contentLimit)} disabled={pending} onChange={size => void post('budget', { chars: Number(size) })} options={budgetSizes.map(size => ({ value: String(size), label: `${size.toLocaleString()} characters` }))} />
           <button type="button" className="secondary" disabled={!project.preview} aria-expanded={preview} onClick={() => setPreview(!preview)}>{preview ? <EyeOff size={16} /> : <Eye size={16} />}{preview ? 'Hide' : 'Preview'}</button>
         </div>
+        {area && <p className="setting-note">This limit applies to the group’s instructions, pinned files, and notes in each member session. The session’s limit can reduce them further.</p>}
         <p className="setting-note">Tether adds {project.fixed_chars.toLocaleString()} characters of built-in guidance. The full preview has a {project.budget_max.toLocaleString()}-character limit.</p>
         {preview && project.preview && <pre className="project-preview" tabIndex={0} aria-label="What agents get">{project.preview}</pre>}
       </section>

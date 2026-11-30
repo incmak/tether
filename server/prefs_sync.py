@@ -8,6 +8,7 @@ cleared draft, kept for two days so an old copy on another device cannot bring i
 'timeZone' is the shared IANA time zone for Tether's clocks and schedules.
 'files.pinned' ([~/folder, ...]) is the Files explorer's pinned places; the newest list wins. Device-only choices (open pane, text size) never come here.
 """
+import hashlib
 import json
 import os
 import re
@@ -63,6 +64,12 @@ def load():
 
 def group_project(group_id, stored):
     return stored['groupProjects'].get(group_id, '')
+
+
+def groups_rev(prefs):
+    """Track the group list, its order and its display mode independently of other preferences."""
+    fields = [prefs.get('groups', []), prefs.get('groupBy', 'agent')]
+    return hashlib.sha256(json.dumps(fields, sort_keys=True).encode()).hexdigest()
 
 
 def _write(stored):

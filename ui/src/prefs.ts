@@ -126,6 +126,7 @@ function load(): Prefs {
 const SYNCED = ['pinned', 'sidePins', 'order', 'paneOrder', 'sort', 'colors', 'groups', 'groupOf', 'groupBy', 'seen', 'collapsed', 'showPaths', 'tmuxWords', 'liveReplyPreview', 'voiceOff', 'fridayActs', 'voiceSound', 'theme', 'scheme', 'drafts', 'archived', 'archivedTabs', 'hideHelpers', 'shownHelpers', 'hosts', 'layout', 'autoResume', 'attention', 'waitingOrder', 'imagePromptTuned', 'mainModel', 'activity', 'activityAgents', 'uiUsage', 'timeZone'] as const
 type SharedKey = typeof SYNCED[number]
 type Shared = Partial<Pick<Prefs, SharedKey>>
+type Pending = Shared & { groupsRev?: string }
 // User text and arrangements stay local after rejection; all other synced keys are settings.
 const USER_CONTENT = new Set<SharedKey>(['pinned', 'sidePins', 'order', 'paneOrder', 'groups', 'groupOf', 'drafts', 'hosts', 'layout'])
 const PENDING_KEY = 'tmux-chat.prefs.pending'
@@ -154,37 +155,59 @@ function saveRejections({ keys, zone }: Rejections) {
   } catch { /* private mode: keep it for this visit only */ }
 }
 
-export function loadPending(): Shared {
+export function loadPending(): Pending {
   try {
     const pending: unknown = JSON.parse(localStorage.getItem(PENDING_KEY) ?? '{}')
     if (!pending || typeof pending !== 'object' || Array.isArray(pending)) return {}
-    return Object.fromEntries(Object.entries(pending).filter(([key]) => SYNCED.some(synced => synced === key))) as Shared
+    const kept: Pending = Object.fromEntries(Object.entries(pending).filter(([key]) => SYNCED.some(synced => synced === key)))
+    if ('groups' in kept) {
+      if ('groupsRev' in pending && typeof pending.groupsRev === 'string' && pending.groupsRev) kept.groupsRev = pending.groupsRev
+      else {
+        // A full list queued by an older client has no base revision to compare.
+        delete kept.groups
+        delete kept.groupBy
+        delete kept.groupOf
+      }
+    }
+    return kept
   } catch { return {} }
 }
 
-export function savePending(pending: Shared): void {
+export function savePending(pending: Pending): void {
   try {
     const kept = Object.fromEntries(Object.entries(pending).filter(([key]) => SYNCED.some(synced => synced === key)))
+    if (pending.groups && pending.groupsRev) kept.groupsRev = pending.groupsRev
     if (Object.keys(kept).length) localStorage.setItem(PENDING_KEY, JSON.stringify(kept))
     else localStorage.removeItem(PENDING_KEY)
   } catch { /* private mode: keep it for this visit only */ }
 }
 
-interface Stored { prefs: Shared; version: number; zone?: string }
+interface Stored { prefs: Shared; version: number; zone?: string; groupsRev?: string }
 interface GroupMember { session: string; name: string }
-interface RemoveGroupResult { ok: boolean; failed: { session: string; error: string }[] }
+type RemoveGroupResult = { ok: boolean; failed: { session: string; error: string }[] }
+  | { ok: false; error: 'archive_failed'; path: string }
 export type RemoveGroup = (group: string, members: GroupMember[]) => Promise<RemoveGroupResult>
 
 function isPlainObject(value: unknown) {
   return value !== null && typeof value === 'object' && Object.getPrototypeOf(value) === Object.prototype
 }
 
-async function requestStored(body?: { changes: Shared }): Promise<Stored> {
-  const stored = await request<Stored>('prefs', body)
-  if (!isPlainObject(stored) || !isPlainObject(stored.prefs) || !Number.isFinite(stored.version)
-    || ('zone' in stored && typeof stored.zone !== 'string')) {
-    throw new Error('Invalid preferences response.')
-  }
+function isStored(value: unknown): value is Stored {
+  if (!isPlainObject(value)) return false
+  const stored = value as Stored
+  return isPlainObject(stored.prefs) && Number.isFinite(stored.version)
+    && (!('zone' in stored) || typeof stored.zone === 'string')
+    && (!('groupsRev' in stored) || typeof stored.groupsRev === 'string' && !!stored.groupsRev)
+}
+
+function groupConflict(error: unknown) {
+  if (error instanceof ApiError && error.status === 409 && isStored(error.data) && error.data.groupsRev) return error.data
+}
+
+async function requestStored(body?: { changes: Shared; groupsRev?: string }): Promise<Stored> {
+  if (body && 'groups' in body.changes && !body.groupsRev) throw new Error('Refresh the page to save group changes.')
+  const stored = await request<unknown>('prefs', body)
+  if (!isStored(stored)) throw new Error('Invalid preferences response.')
   return stored
 }
 const PULL_MS = 20000
@@ -230,9 +253,9 @@ export function usePrefs({ syncZone = true } = {}) {
   }, [syncZone])
   const latest = useRef(prefs)
   const lastStored = useRef<Stored>(undefined)
-  const pending = useRef<Shared>(loadPending())  // changed here, not saved yet
+  const pending = useRef<Pending>(loadPending())  // changed here, not saved yet
   const busy = useRef(false)
-  const sending = useRef<Shared>({})  // sent, no answer yet; kept on disk until the server takes it
+  const sending = useRef<Pending>({})  // sent, no answer yet; kept on disk until the server takes it
   const persist = useCallback(() => savePending({ ...sending.current, ...pending.current }), [])
   const timer = useRef(0)
   const flushRef = useRef<() => Promise<void>>(async () => {})
@@ -261,6 +284,7 @@ export function usePrefs({ syncZone = true } = {}) {
 
   const apply = useCallback((stored: Stored, fromPull = false) => {
     lastStored.current = stored
+    if (stored.groupsRev) forgetRejections(['groups'])
     const rejected = localRejections.current.keys
     const restoredKeys = fromPull ? [...rejected].filter(key => !USER_CONTENT.has(key) && !(key in pending.current)) : []
     const incoming = Object.fromEntries(SYNCED.flatMap(key => {
@@ -268,6 +292,7 @@ export function usePrefs({ syncZone = true } = {}) {
       if (rejected.has(key)) {
         return restoredKeys.includes(key) ? [[key, stored.prefs[key] ?? DEFAULTS[key]]] : []
       }
+      if (stored.groupsRev && (key === 'groups' || key === 'groupBy')) return [[key, stored.prefs[key] ?? DEFAULTS[key]]]
       // A missing time zone override means the server uses its default.
       return key === 'timeZone' || key in stored.prefs ? [[key, stored.prefs[key]]] : []
     })) as Shared
@@ -313,16 +338,16 @@ export function usePrefs({ syncZone = true } = {}) {
   const flushBatch = useCallback(async function flush() {
     if (busy.current || !Object.keys(pending.current).length) return
     busy.current = true
-    const changes = pending.current
+    const { groupsRev, ...changes } = pending.current
+    sending.current = pending.current
     pending.current = {}
-    sending.current = changes
     if ('timeZone' in changes) {
       forgetRejections(['timeZone'])
       setZoneRejection(undefined)
     }
-    if (changes.drafts) changes.drafts = keptDrafts(changes.drafts)
+    if (changes.drafts) sending.current.drafts = changes.drafts = keptDrafts(changes.drafts)
     try {
-      const stored = await requestStored({ changes })
+      const stored = await requestStored({ changes, ...('groups' in changes && groupsRev ? { groupsRev } : {}) })
       forgetRejections(SYNCED.filter(key => key in changes))
       rememberZone(stored)
       apply(stored)
@@ -330,10 +355,21 @@ export function usePrefs({ syncZone = true } = {}) {
       persist()
     } catch (error) {
       sending.current = {}
-      const rejected = rejectedKeep(changes, error)
-      pending.current = { ...(rejected ?? changes), ...pending.current }
+      const conflict = 'groups' in changes ? groupConflict(error) : undefined
+      const rejected = conflict ? undefined : rejectedKeep(changes, error)
+      if (conflict) {
+        // The first-sync list is a snapshot, so it has no per-group edit to reapply.
+        delete changes.groups
+        delete changes.groupBy
+        delete changes.groupOf
+      }
+      const retry = rejected ?? changes
+      pending.current = { ...retry, ...('groups' in retry && groupsRev ? { groupsRev } : {}), ...pending.current }
       persist()
-      if (rejected !== null) {
+      if (conflict) {
+        rememberZone(conflict)
+        apply(conflict)
+      } else if (rejected !== null) {
         if (error instanceof ApiError) console.warn('Preference save rejected:', error.status, error.message)
         await restoreRejected(changes)
       }
@@ -366,6 +402,10 @@ export function usePrefs({ syncZone = true } = {}) {
         lastStored.current = stored
         pending.current = stored.version === 0 ? pick(latest.current) : joined(stored.prefs, latest.current)
         for (const key of rejected) delete pending.current[key]
+        if ('groups' in pending.current) {
+          if (stored.groupsRev) pending.current.groupsRev = stored.groupsRev
+          else delete pending.current.groups
+        }
         persist()
         if (needsRestore) apply(stored, true)
         try { localStorage.setItem(SYNCED_KEY, '1') } catch { /* private mode: merge again next visit, which is harmless */ }
@@ -420,27 +460,40 @@ export function usePrefs({ syncZone = true } = {}) {
   }, [flush])
 
   const saveGroups = useCallback((change: (current: Prefs) => Pick<Partial<Prefs>, 'groups' | 'groupBy'>) => writeGroups(async () => {
-    // Group edits replace the server's list. Read it first so unrelated groups from another device stay.
-    const stored = await requestStored()
-    rememberZone(stored)
-    apply(stored)
-    const changes = change(latest.current)
-    if (!Object.keys(changes).length) return latest.current.groups
-    const queued = { ...pending.current }
-    const saved = await requestStored({ changes })
-    for (const key of ['groups', 'groupBy'] as const) {
-      if (key in changes && pending.current[key] === queued[key]) delete pending.current[key]
+    function show(stored: Stored) {
+      rememberZone(stored)
+      apply(stored)
+      return stored
     }
-    persist()
-    forgetRejections(SYNCED.filter(key => key in changes))
-    rememberZone(saved)
-    apply(saved)
-    return saved.prefs.groups ?? latest.current.groups
+    async function save(stored: Stored, canRebase: boolean): Promise<SessionGroup[]> {
+      const groups = stored.prefs.groups ?? DEFAULTS.groups
+      const changes = change({ ...latest.current, groups, groupBy: stored.prefs.groupBy ?? DEFAULTS.groupBy })
+      if (!Object.keys(changes).length) return groups
+      const queued = { ...pending.current }
+      try {
+        const saved = await requestStored({ changes, ...('groups' in changes ? { groupsRev: stored.groupsRev } : {}) })
+        for (const key of ['groups', 'groupBy'] as const) {
+          if (key in changes && pending.current[key] === queued[key]) delete pending.current[key]
+        }
+        if (!('groups' in pending.current)) delete pending.current.groupsRev
+        persist()
+        forgetRejections(SYNCED.filter(key => key in changes))
+        return show(saved).prefs.groups ?? groups
+      } catch (error) {
+        const conflict = groupConflict(error)
+        if (conflict) {
+          show(conflict)
+          if (canRebase) return save(conflict, false)
+        }
+        throw error
+      }
+    }
+    return save(show(await requestStored()), true)
   }), [apply, forgetRejections, persist, rememberZone, writeGroups])
 
   const removeGroup = useCallback<RemoveGroup>((group, members) => writeGroups(async () => {
     const result = await request<RemoveGroupResult>('areas/remove', { group, members })
-    if (result.ok && pending.current.groups) {
+    if ((result.ok || 'error' in result) && pending.current.groups) {
       pending.current.groups = pending.current.groups.filter(item => item.id !== group)
       persist()
     }

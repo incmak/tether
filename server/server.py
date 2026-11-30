@@ -2181,6 +2181,12 @@ def accepts_gzip(header, coding='gzip'):
     return 0 < encodings.get(coding, encodings.get('*', 0)) <= 1
 
 
+def prefs_response(stored):
+    prefs = {'task_auto_close': False, **stored['prefs']}
+    return {'prefs': prefs, 'version': stored['version'], 'zone': tether_zone.name(),
+            'groupsRev': prefs_sync.groups_rev(prefs)}
+
+
 class Handler(BaseHTTPRequestHandler):
     timeout = 60  # a client that stalls mid-request must not hold a thread forever
 
@@ -2677,10 +2683,7 @@ class Handler(BaseHTTPRequestHandler):
                 self.respond(200, {'shortcuts': shortcuts.load()})
             elif path == '/mobile/api/prefs':
                 with prefs_sync.LOCK:
-                    saved = prefs_sync.load()
-                    saved['zone'] = tether_zone.name()
-                    saved.pop('groupProjects', None)
-                saved['prefs'].setdefault('task_auto_close', False)
+                    saved = prefs_response(prefs_sync.load())
                 self.respond(200, saved)
             elif path == task_tree_api.PLAN:
                 pane = parse_qs(urlsplit(self.path).query).get('pane', [None])[0]
@@ -3361,18 +3364,26 @@ class Handler(BaseHTTPRequestHandler):
                 return
             if self.path == '/mobile/api/prefs':
                 try:
+                    changes = body.get('changes')
                     with prefs_sync.LOCK:  # the read before, the save and the record are one step for an undo (undo.run)
-                        before = prefs_sync.load()['prefs']
-                        saved = prefs_sync.save(body.get('changes'))
-                        saved['zone'] = tether_zone.name()
-                        saved.pop('groupProjects', None)
-                        for key in ('order', 'paneOrder'):  # a drag that reorders sessions or tabs
-                            if isinstance(body.get('changes'), dict) and key in body['changes']:
-                                undo.record_order(key, before.get(key), saved['prefs'].get(key))
-                    if before.get('task_auto_close', False) != saved['prefs'].get('task_auto_close', False):
+                        current = prefs_sync.load()
+                        before = current['prefs']
+                        groups_rev = body.get('groupsRev')
+                        if (isinstance(changes, dict) and isinstance(changes.get('groups'), list)
+                                and groups_rev != prefs_sync.groups_rev(before)):
+                            status = 409
+                            saved = prefs_response(current)
+                            saved['error'] = ('Groups changed on another device. Try the change again.' if groups_rev
+                                              else 'Refresh the page to save group changes.')
+                        else:
+                            status = 200
+                            saved = prefs_response(prefs_sync.save(changes))
+                            for key in ('order', 'paneOrder'):  # a drag that reorders sessions or tabs
+                                if key in changes:
+                                    undo.record_order(key, before.get(key), saved['prefs'].get(key))
+                    if status == 200 and before.get('task_auto_close', False) != saved['prefs']['task_auto_close']:
                         TASK_CLOSER.reset()
-                    saved['prefs'].setdefault('task_auto_close', False)
-                    self.respond(200, saved)
+                    self.respond(status, saved)
                 except ValueError as exc:
                     self.respond(400, {'error': str(exc)})
                 return

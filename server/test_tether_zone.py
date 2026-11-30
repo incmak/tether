@@ -72,13 +72,14 @@ class TetherZoneTests(unittest.TestCase):
         with mock.patch.dict(os.environ, {'TETHER_REMINDER_ZONE': 'Pacific/Auckland'}):
             handler.do_GET()
             handler.respond.assert_called_once_with(
-                200, {'prefs': {'task_auto_close': False}, 'version': 0, 'zone': 'Pacific/Auckland'})
+                200, {'prefs': {'task_auto_close': False}, 'version': 0, 'zone': 'Pacific/Auckland',
+                      'groupsRev': prefs_sync.groups_rev({})})
             prefs_sync.save({'timeZone': 'America/New_York', 'theme': 'dark'})
             handler.respond.reset_mock()
             handler.do_GET()
             handler.respond.assert_called_once_with(
                 200, {'prefs': {'task_auto_close': False, 'timeZone': 'America/New_York', 'theme': 'dark'},
-                      'version': 1, 'zone': 'America/New_York'})
+                      'version': 1, 'zone': 'America/New_York', 'groupsRev': prefs_sync.groups_rev({})})
 
     def test_stamp_round_trip_across_dst_and_current_zone_rule(self):
         prefs_sync.save({'timeZone': 'America/New_York'})
@@ -108,7 +109,8 @@ class TetherZoneTests(unittest.TestCase):
                                    'X-Codex-Mobile': '1'}
                 handler.do_POST()
                 handler.respond.assert_called_once_with(
-                    200, {'prefs': {'task_auto_close': False, 'timeZone': chosen}, 'version': version, 'zone': chosen})
+                    200, {'prefs': {'task_auto_close': False, 'timeZone': chosen}, 'version': version, 'zone': chosen,
+                          'groupsRev': prefs_sync.groups_rev({})})
 
     def test_repeated_hour_stamp_reads_as_the_later_occurrence(self):
         prefs_sync.save({'timeZone': 'America/New_York'})

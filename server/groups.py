@@ -693,10 +693,13 @@ def context(session_id, group_id, run=subprocess.run):
         if not group['project']:
             group['project'] = secrets.token_hex(6)
             write(session_id, groups, run)
-    pid = group['project']
-    (projects.bundle(pid) / 'notes').mkdir(mode=0o700, parents=True, exist_ok=True)
-    projects.set_name(pid, group['name'])
-    return pid
+        pid = group['project']
+        folder = projects.bundle(pid)
+        if not folder.is_dir() and projects.was_archived(pid):
+            raise GroupError(409, GONE_GROUP)
+        (folder / 'notes').mkdir(mode=0o700, parents=True, exist_ok=True)
+        projects.set_name(pid, group['name'])
+        return pid
 
 
 def merged(target, source):
