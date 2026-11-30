@@ -2051,12 +2051,60 @@ class FridayRulesTests(unittest.TestCase):
             'speech', 'tell it to take B7', set(), suggestions=('B12',)), friday.READBACK_REQUIRED)
 
     def test_false_success(self):
-        for text in ('I have sent that.', 'Switched to Docs.', 'Done!', 'Showing api-server.', 'I opened it.'):
-            self.assertTrue(friday.false_success(text), text)
+        for text in ('I have sent that.', 'Switched to Docs.', 'Done!', 'Showing api-server.', 'I opened it.',
+                     'Noted.', 'Noted for Auth.', 'Saved.', 'Dropped the note.', 'Deleted.', 'Removed it.',
+                     'Cleared the topic.', 'Queued for Docs. It is busy.', 'Closed the draft chat.',
+                     'Set 1 reminder for 10:00.', "You're all set.",
+                     'Drafting the prompt for Auth. It takes about a minute.',
+                     'Changing the prompt. It takes about a minute.', 'Noted for Auth. Not sent yet.',
+                     "Saved. I won't send it yet.", 'Noted. Anything else?', 'Noted. Anything else？',
+                     'Kept for Auth.', 'Held for Auth.', 'Stored under Auth.', 'Recorded for Auth.', 'Remembered.'):
+            with self.subTest(text=text):
+                self.assertTrue(friday.false_success(text))
         for text in ('It was not sent.', "It wasn't sent.", 'It wasn’t approved.',
                      'Shall I send it?', 'Was it sent?', 'The sender is ready.',
-                     'I could not show it.', "I haven't opened it."):
-            self.assertFalse(friday.false_success(text), text)
+                     'I could not show it.', "I haven't opened it.",
+                     'It was not saved.', "I couldn't delete it.", 'Not deleted yet.', 'Was it noted?',
+                     'Should I delete it？', 'The note was not dropped, and it was not removed.'):
+            with self.subTest(text=text):
+                self.assertFalse(friday.false_success(text))
+
+    def test_false_success_catches_every_action_ack(self):
+        cases = (
+            ('send_to_chat', {}, {'chat': 'Docs', 'delivery': 'sent'}, 0),
+            ('send_to_chat', {}, {'chat': 'Docs', 'delivery': 'sent'}, 2),
+            ('send_to_chat', {}, {'chat': 'Docs', 'delivery': 'queued'}, 0),
+            ('send_to_chat', {}, {'chat': 'Docs', 'delivery': 'queued'}, 2),
+            ('backlog_send', {}, {'chat': 'Docs', 'item': 'B12', 'delivery': 'sent'}, 0),
+            ('backlog_send', {}, {'chat': 'Docs', 'item': 'B12', 'delivery': 'queued'}, 0),
+            ('send_prompt', {}, {'chat': 'Docs', 'ask_close': False}, 0),
+            ('send_prompt', {}, {'chat': 'Docs', 'ask_close': True}, 0),
+            ('drop_notes', {}, {'topic': 'Auth', 'dropped': 'note'}, 0),
+            ('drop_notes', {}, {'topic': 'Auth', 'dropped': 'topic'}, 0),
+            ('answer_approval', {}, {'chat': 'Docs', 'decision': 'approve'}, 0),
+            ('answer_approval', {}, {'chat': 'Docs', 'decision': 'deny'}, 0),
+            ('new_chat', {}, {'chat': 'Docs'}, 0),
+            ('switch_chat', {}, {'chat': 'Docs'}, 0),
+            ('show_chat', {}, {'chat': 'Docs'}, 0),
+            ('show_session', {}, {'session': 'Backend'}, 0),
+            ('backlog_add', {}, {'id': 'B12'}, 0),
+            ('open_panel', {'open': True}, {}, 0),
+            ('open_panel', {'open': False}, {}, 0),
+            ('reminder_add', {}, {'set': [{'when': '10:00'}]}, 0),
+            ('reminder_add', {}, {'set': [{'when': '10:00'}, {'when': '11:00'}]}, 0),
+            ('hold_note', {}, {'topic': 'Auth', 'added': 1}, 0),
+            ('hold_note', {}, {'topic': 'Auth', 'added': 2}, 0),
+            ('make_prompt', {}, {'topic': 'Auth'}, 0),
+            ('edit_prompt', {}, {}, 0),
+            ('close_draft', {}, {}, 0),
+        )
+        covered = {name for name, _, _, _ in cases}
+        self.assertEqual(covered, set(friday.ACTION_TOOLS))
+        for name, args, result, call_turn_count in cases:
+            ack = friday.action_ack(name, args, {'ok': True, **result}, call_turn_count=call_turn_count)
+            with self.subTest(name=name, ack=ack):
+                self.assertTrue(ack)
+                self.assertTrue(friday.false_success(ack))
 
     def test_spoken_failure_normalizes_and_bounds_the_reason(self):
         for reason, suffix in (
@@ -4140,6 +4188,30 @@ class FridayAPITests(unittest.IsolatedAsyncioTestCase):
             ('', 1, [failed_send]), (['The prompt was sent', ' to neither chat, not even Docs.'], 1, [])], proposal)
         self.assertEqual([f.text for f in frames if isinstance(f, self.rt.LLMTextFrame)],
                          ['The prompt was sent', ' to neither chat, not even Docs.'])
+
+    async def test_false_success_replaces_note_claims_after_failed_actions(self):
+        error = {'error': 'Saved topic notes could not be read.'}
+        proposal = friday.SendProposal('drop_notes', 'Auth', 'Rotate the key.', 0, heard=True,
+                                       target=('T8', 2, 'Rotate the key.'))
+        confirmation = [{'role': 'assistant', 'content': friday.send_readback(proposal)},
+                        {'role': 'user', 'content': 'yes'}]
+        cases = (
+            ('Keep this for Auth: Rotate the key.', None, 'hold_note',
+             {'topic': 'Auth', 'notes': ['Rotate the key.']}, 'Noted for Auth. Not sent yet.'),
+            (confirmation, proposal, 'drop_notes', {'topic': 'Auth', 'note': 2}, 'Dropped the note.'),
+        )
+        for user, pending, name, args, claim in cases:
+            with self.subTest(name=name), patch('sys.stderr') as stderr:
+                _, frames = await self.tool_flow(user, [('', 1, [(name, args, error)]), (claim, 1, [])], pending)
+                self.assertIn(('dispatch', name), frames)
+                with self.subTest(check='speech'):
+                    self.assertEqual([f.text for f in frames if isinstance(f, self.rt.TTSSpeakFrame)],
+                                     ['That did not go through. Saved topic notes could not be read.'])
+                with self.subTest(check='claim'):
+                    self.assertEqual([f.text for f in frames if isinstance(f, self.rt.LLMTextFrame)], [])
+                with self.subTest(check='stderr'):
+                    self.assertIn('Friday corrected false success',
+                                  ''.join(c.args[0] for c in stderr.write.call_args_list))
 
     async def test_failed_show_tools_replace_false_success_and_keep_the_error_reply(self):
         error = {'error': 'Friday can act in Tether is off in Settings.'}

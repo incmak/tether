@@ -743,8 +743,25 @@ def draft_bypass(prompt, topics=None):
 
 
 def false_success(text):
-    return (bool(re.search(r'\b(?:sent|done|approved|denied|switched|started|added|showing|opened)\b', text, re.I))
-            and not re.search(r'\bnot\b|n[’\']t|\?', text, re.I))
+    """Split after periods, exclamation marks, semicolons, newlines and question marks, keeping the end mark.
+
+    Return True if any sentence has a claim word and has neither a question mark nor a negation.
+    A word list misses other wordings ("I will hold that"); B481 replaces it with a rule on tool results.
+    """
+    claim = re.compile(r'\b(?:sent|done|approved|denied|switched|started|added|showing|opened|queued|closed|set|'
+                       r'noted|dropped|drafting|changing|saved|deleted|removed|cleared|'
+                       r'kept|held|stored|recorded|remembered)\b', re.I)
+    negation = re.compile(r"\bnot\b|n['’]t\b", re.I)
+    start = 0
+    for end, char in enumerate(text + '\n', 1):
+        question = QUESTION_MARK.search(char)
+        if not question and char not in '.!;\n':
+            continue
+        sentence = text[start:end]
+        if not question and claim.search(sentence) and not negation.search(sentence):
+            return True
+        start = end
+    return False
 
 
 def spoken_failure(reason):
