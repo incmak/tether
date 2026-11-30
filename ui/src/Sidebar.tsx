@@ -2,7 +2,7 @@ import { DoneTasks, TaskBranch } from './TaskFold'
 import { helperLabel, TaskDot, TaskFrom } from './TaskChips'
 import { needsMak } from './helperTabs'
 import { canMoveInto, doneByLabel, taskChildren, taskRole, taskState, taskStateLabel } from './taskTree'
-import { MoreHorizontal } from 'lucide-react'
+import { Inbox, MoreHorizontal } from 'lucide-react'
 import { BacklogButton } from './Backlog'
 import { RemindersButton } from './Reminders'
 import { WorkButton, WorkMark } from './WorkBoard'
@@ -12,7 +12,7 @@ import { Bone, SkeletonRows, Spinner } from './Skeleton'
 import { RetryButton } from './Retry'
 import { rememberCount, rememberedCount } from './skeletonCounts'
 import { needsYou, isDone } from './paneState'
-import { placesOf, tabFor, topState } from './groups'
+import { groupOf, placesOf, tabFor, topState } from './groups'
 import { Suspense, lazy, useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import type { CSSProperties } from 'react'
 import { Archive, CalendarClock, ArchiveRestore, ListFilter, History, Asterisk, BarChart3, BookMarked, BookOpen, Bug, Cpu, Database, FileText, FlaskConical, GitBranch, Globe, LayoutDashboard, MessageSquare, MessagesSquare, Mic, Palette, Rocket, Server, Shield, Sparkles, Wrench, Zap, ChevronRight, ChevronsDownUp, ChevronsUpDown, Code2, GripVertical, Layers, Network, Pin, PinOff, Plus, RefreshCw, RotateCw, Search, Settings, SlidersHorizontal, Terminal, Trash2, X, Factory } from 'lucide-react'
@@ -287,6 +287,7 @@ interface Props {
   onActions: (session: Session, remove?: boolean, at?: Anchor) => void
   onPaneActions: (pane: Pane, at?: Anchor) => void
   onTaskMove: (pane: Pane, target: Pane) => void
+  onDropStack?: (session: string, pane: string, group: string) => void
   /** The actions of one stack (rename, close all, remove). Phones reach the stack menu only here inside a task tree. */
   onStackActions?: (session: Session, stack: string, at?: Anchor) => void
   /** The × close and multi-select on chat rows (tabSelection.ts). */
@@ -330,7 +331,7 @@ interface Props {
 // The drawer unmounts on close; the wide sidebar keeps its own scroll.
 let drawerScrollTop = 0
 
-export function Sidebar({ onDeck, now: appNow, review, reminder, reminders, api, sessions, selected, prefs, update, loaded, error, onRetry, onReload, onOpen, onNew, onActions, onPaneActions, onTaskMove, onStackActions, onPastChat, onSettings, onSharedUsage, compact = false, onUndoHistory, onBacklog, work, onClose, slots, drag, onDropPane, onDropSession, onDropChat, onCommandMenu, onMessageAll, onFactory, marks, onMarks, onOpenShell, onShellsEnded, onAddPane, archivedTabs, onRestoreTab, stacks, tabPick }: Props) {
+export function Sidebar({ onDeck, now: appNow, review, reminder, reminders, api, sessions, selected, prefs, update, loaded, error, onRetry, onReload, onOpen, onNew, onActions, onPaneActions, onTaskMove, onDropStack, onStackActions, onPastChat, onSettings, onSharedUsage, compact = false, onUndoHistory, onBacklog, work, onClose, slots, drag, onDropPane, onDropSession, onDropChat, onCommandMenu, onMessageAll, onFactory, marks, onMarks, onOpenShell, onShellsEnded, onAddPane, archivedTabs, onRestoreTab, stacks, tabPick }: Props) {
   const host = useHost()
   const [query, setQuery] = useState('')
   const [reorder, setReorder] = useState<Section | null>(null)
@@ -590,7 +591,10 @@ export function Sidebar({ onDeck, now: appNow, review, reminder, reminders, api,
     {work && <WorkButton links={work} />}</>}
     {!search && <div className="side-modes">
       <div className="side-mode-switch" role="group" aria-label="Sidebar view">
-        <button type="button" aria-pressed={catchUp} onClick={() => update(() => ({ sideMode: 'catchup' }))}>Catch up{loaded && waitingTotal > 0 && <span className="side-mode-count"><span className="visually-hidden">, </span>{waitingTotal}<span className="visually-hidden"> need you</span></span>}</button>
+        <button type="button" aria-pressed={catchUp} onClick={() => update(() => ({ sideMode: 'catchup' }))}>
+          {compact ? <><Inbox className="side-mode-icon" size={14} aria-hidden="true" /><span className="side-mode-label">Catch up</span></> : 'Catch up'}
+          {loaded && waitingTotal > 0 && <span className="side-mode-count"><span className="visually-hidden">, </span>{waitingTotal}<span className="visually-hidden"> need you</span></span>}
+        </button>
         <button type="button" aria-pressed={!catchUp} onClick={() => update(() => ({ sideMode: 'sessions' }))}>Sessions</button>
       </div>
       {(compact || (!catchUp && foldable.length > 0)) && <button type="button" className="side-fold" data-slot-hidden={compact && (catchUp || !foldable.length) ? '' : undefined} aria-label={anyOpen ? 'Collapse all sessions' : 'Expand all sessions'} title={anyOpen ? 'Collapse all' : 'Expand all'} onClick={() => foldAll(!anyOpen)}>{anyOpen ? <ChevronsDownUp size={16} aria-hidden="true" /> : <ChevronsUpDown size={16} aria-hidden="true" />}</button>}
@@ -616,7 +620,7 @@ export function Sidebar({ onDeck, now: appNow, review, reminder, reminders, api,
           {compact && waits > 0 && <span className="rollup" id={`tablet-group-${group.key}-waiting`}>{waits} need you</span>}
         </div>
         {isOpen(group.key) && group.key === 'archived' && !group.items.length ? null : isOpen(group.key) && (group.items.length
-          ? <SessionList compact={compact} workMarks={work?.marks} items={items} now={now} activeOnly={foldQuiet(group.key)} reorder={reorder === group.key} selected={selected} prefs={prefs} update={update} onOpen={onOpen} onActions={onActions} onPaneActions={onPaneActions} onTaskMove={onTaskMove} onStackActions={onStackActions} onMove={ids => moveWithin(group.items, ids)} pinned={group.key === 'pinned'} slots={slots ?? []} canDrag={!!drag} swipe={!drawer} api={api} carry={carry} onCarry={startCarry} onDrop={dropOn} onHold={holdStart} touchOver={touchOver} renaming={renameRow} onRenamed={renamed} marks={marks} onAddPane={onAddPane} matches={matches} tabPick={tabPick} />
+          ? <SessionList compact={compact} workMarks={work?.marks} items={items} now={now} activeOnly={foldQuiet(group.key)} reorder={reorder === group.key} selected={selected} prefs={prefs} update={update} onOpen={onOpen} onActions={onActions} onPaneActions={onPaneActions} onTaskMove={onTaskMove} onDropStack={onDropStack} onStackActions={onStackActions} onMove={ids => moveWithin(group.items, ids)} pinned={group.key === 'pinned'} slots={slots ?? []} canDrag={!!drag} swipe={!drawer} api={api} carry={carry} onCarry={startCarry} onDrop={dropOn} onHold={holdStart} touchOver={touchOver} renaming={renameRow} onRenamed={renamed} marks={marks} onAddPane={onAddPane} matches={matches} tabPick={tabPick} />
           : !loaded ? !error && <SkeletonRows count={rememberedCount(`sidebar.${group.key}`, 2, 6)} label="Finding sessions…" className="sidebar-skeleton" meta={false} />
           : <p className="group-empty">{search ? 'No sessions or tabs match.' : group.key === 'terminals' ? 'No plain terminals. Create one with New session.' : 'Nothing here yet.'}</p>)}
         {isOpen(group.key) && quiet.length > 0 && <button type="button" className="quiet-more" aria-expanded={showQuiet} onClick={() => setQuietOpen(list => showQuiet ? list.filter(key => key !== group.key) : [...list, group.key])}>{showQuiet ? 'Fold' : 'Show'} {quiet.length} quiet {quiet.length === 1 ? 'session' : 'sessions'}</button>}
@@ -667,7 +671,7 @@ function projectMark(mark: ProjectMark | undefined) {
 // The stack state dot, as in the chat header's stack row (Groups.tsx).
 const STACK_DOT = { needs: 'approval', done: 'done', working: 'working', idle: 'idle' } as const
 
-function SessionList({ compact, now, activeOnly, matches, workMarks, items, reorder, selected, prefs, update, onOpen, onActions, onPaneActions, onTaskMove, onStackActions, onMove, pinned, slots, canDrag, swipe, api, carry, onCarry, onDrop, onHold, touchOver, renaming, onRenamed, marks, onAddPane, tabPick }: { compact: boolean; tabPick?: TabPickControls; now: number; activeOnly: boolean; workMarks?: WorkLinks['marks']; onAddPane?: Props['onAddPane']; marks?: ProjectMarks; onHold: (event: React.TouchEvent, carried: Carry | null, label: string, menu: () => void) => void; touchOver: string | null; items: Session[]; reorder: boolean; selected: string | undefined; prefs: Prefs; update: Props['update']; onOpen: Props['onOpen']; onActions: Props['onActions']; onPaneActions: Props['onPaneActions']; onTaskMove: Props['onTaskMove']; onStackActions?: Props['onStackActions']; onMove: (ids: string[]) => void; pinned: boolean; slots: string[]; canDrag: boolean; swipe: boolean; api: Api; carry: Carry | null; onCarry: (carry: Carry | null) => void; onDrop: (target: Session) => void; renaming: Moved | null; onRenamed: () => void; matches?: Map<string, SessionMatch> | null }) {
+function SessionList({ compact, now, activeOnly, matches, workMarks, items, reorder, selected, prefs, update, onOpen, onActions, onPaneActions, onTaskMove, onDropStack, onStackActions, onMove, pinned, slots, canDrag, swipe, api, carry, onCarry, onDrop, onHold, touchOver, renaming, onRenamed, marks, onAddPane, tabPick }: { compact: boolean; tabPick?: TabPickControls; now: number; activeOnly: boolean; workMarks?: WorkLinks['marks']; onAddPane?: Props['onAddPane']; marks?: ProjectMarks; onHold: (event: React.TouchEvent, carried: Carry | null, label: string, menu: () => void) => void; touchOver: string | null; items: Session[]; reorder: boolean; selected: string | undefined; prefs: Prefs; update: Props['update']; onOpen: Props['onOpen']; onActions: Props['onActions']; onPaneActions: Props['onPaneActions']; onTaskMove: Props['onTaskMove']; onDropStack?: Props['onDropStack']; onStackActions?: Props['onStackActions']; onMove: (ids: string[]) => void; pinned: boolean; slots: string[]; canDrag: boolean; swipe: boolean; api: Api; carry: Carry | null; onCarry: (carry: Carry | null) => void; onDrop: (target: Session) => void; renaming: Moved | null; onRenamed: () => void; matches?: Map<string, SessionMatch> | null }) {
   const stackListId = useId()
   // A row with focus unmounts when its stack folds again (the selection moved out of it). Focus then goes to that stack's fold button.
   // Only a removed row counts: a blur while the row is still in the page clears the record, so focus the user moved stays put.
@@ -737,8 +741,8 @@ function SessionList({ compact, now, activeOnly, matches, workMarks, items, reor
   const togglePin = (id: string) => update(current => ({ pinned: current.pinned.includes(id) ? current.pinned.filter(other => other !== id) : [...current.pinned, id] }))
   // In the desktop workspace, a pane on screen shows its slot key.
   // The same drag drops into a workspace slot (the data) or onto another session row (the carry).
-  const dragAs = (type: string, value: string, carried: Carry) => canDrag && !reorder ? { draggable: true, onDragStart: (event: React.DragEvent) => { event.dataTransfer.setData(type, value); event.dataTransfer.effectAllowed = 'copyMove'; onCarry(carried) }, onDragEnd: () => onCarry(null) } : {}
   const [over, setOver] = useState<string | null>(null)
+  const dragAs = (type: string, value: string, carried: Carry) => canDrag && !reorder ? { draggable: true, onDragStart: (event: React.DragEvent) => { event.dataTransfer.setData(type, value); event.dataTransfer.effectAllowed = 'copyMove'; onCarry(carried) }, onDragEnd: () => { setOver(null); onCarry(null) } } : {}
   const dropTarget = (session: Session) => carry && carry.session !== session.id && !reorder ? {
     onDragOver: (event: React.DragEvent) => { event.preventDefault(); event.dataTransfer.dropEffect = 'move'; setOver(session.id) },
     onDragLeave: (event: React.DragEvent) => { if (!event.currentTarget.contains(event.relatedTarget as Node | null)) setOver(null) },
@@ -839,6 +843,7 @@ function SessionList({ compact, now, activeOnly, matches, workMarks, items, reor
         </>
       }
       const stacked = !only && session.groups?.length ? placesOf(tabs, session.groups).filter(place => place.panes.some(visibleTab)) : null
+      const draggedTab = carry?.session === session.id ? carry.taskSource : undefined
       return <li key={session.id} data-id={session.id} className={`${dragging.current === session.id ? 'dragging' : ''} ${dropping ? 'drop-over' : ''} ${carry && !carry.pane && carry.session === session.id ? 'carried' : ''}`} {...dropTarget(session)}>
         <div className={`swipe-row ${swiped === session.id ? 'swiped' : ''}`}
           onPointerDownCapture={() => { suppressClick.current = false }}
@@ -947,6 +952,8 @@ function SessionList({ compact, now, activeOnly, matches, workMarks, items, reor
               const key = `${session.id}:${placeKey}`
               const stackOpen = containsSelected || (prefs.expanded[key] ?? true)
               const tabsId = `${stackListId}-${sessionIndex}-${placeIndex}`
+              // The task owns its stack. Its helpers follow it when it moves.
+              const dropTab = onDropStack && draggedTab && !draggedTab.task && groupOf(draggedTab, session.groups) !== place.id ? draggedTab : null
               const foldLabel = containsSelected ? `Tabs of stack ${place.name} stay shown while one of them is open`
                 : `${stackOpen ? 'Fold' : 'Show'} tabs of stack ${place.name}`
               const fold = <button type="button" className="pane-stack-fold" aria-expanded={stackOpen} aria-controls={tabsId}
@@ -957,7 +964,23 @@ function SessionList({ compact, now, activeOnly, matches, workMarks, items, reor
               const stackActions = compact && place.id && onStackActions ? (at?: Anchor) => onStackActions(session, place.id, at) : undefined
               return <li key={placeKey} className="pane-stack" onFocus={event => { focusedRow.current = { stack: event.currentTarget, row: event.target } }}
                 onBlur={event => { const row = event.target; queueMicrotask(() => { if (row.isConnected && focusedRow.current?.row === row) focusedRow.current = null }) }}>
-                <div className="pane-stack-row">
+                <div className="pane-stack-row" data-stack-drop={dropTab && over === key ? '' : undefined}
+                  onDragOver={dropTab ? event => {
+                    if (!event.dataTransfer.types.includes(DRAG_PANE)) return
+                    event.preventDefault()
+                    event.dataTransfer.dropEffect = 'move'
+                    setOver(key)
+                  } : undefined}
+                  onDragLeave={dropTab ? event => {
+                    if (!(event.relatedTarget instanceof Node && event.currentTarget.contains(event.relatedTarget))) setOver(null)
+                  } : undefined}
+                  onDrop={dropTab ? event => {
+                    if (event.dataTransfer.getData(DRAG_PANE) !== dropTab.id) return
+                    event.preventDefault()
+                    setOver(null)
+                    onCarry(null)
+                    onDropStack?.(session.id, dropTab.id, place.id)
+                  } : undefined}>
                   {compact && fold}
                   <button type="button"
                     onTouchStart={stackActions && (event => onHold(event, null, place.name, stackActions))}

@@ -342,15 +342,15 @@ test('Reminders in Chromium', async t => {
       await deletedFold.waitFor({ state: 'hidden' })
     })
 
-    await t.test(`${width}px opens from the sidebar and counts both due reminders in Catch up`, async t => {
+    await t.test(`${width}px opens from the ${width === 360 ? 'drawer' : 'rail'} and counts both due reminders in Catch up`, async t => {
       const { page, sheet } = await open(t, browser, origin, viewport, { records: [late, due], go: false })
       const side = width === 360 ? page.getByRole('dialog', { name: 'Sessions' }) : page.locator('aside.sidebar')
       const showSidebar = async () => {
         if (width === 360) await page.getByRole('button', { name: /^Open sessions/ }).click()
       }
       await showSidebar()
-      const entry = button(side, 'Reminders, 2 due')
-      await entry.getByText('2 due', { exact: true }).waitFor()
+      const entry = button(width === 360 ? side : page.locator('.app-rail'), 'Reminders, 2 due')
+      await entry.getByText(width === 360 ? '2 due' : '2', { exact: true }).waitFor()
       await entry.click()
       await sheet.waitFor()
       await button(sheet, 'Close').click()

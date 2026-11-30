@@ -1,11 +1,18 @@
-.recent-tabs {
+.recent-tabs-row {
   flex: none;
   display: flex;
   align-items: center;
-  gap: 2px;
-  height: 34px;
-  padding: 0 8px;
+  height: 30px;
   border-bottom: 1px solid var(--line);
+}
+.recent-tabs-row > .recent-toggle { flex: none; width: 30px; height: 26px; min-height: 0; margin-right: 4px; }
+.recent-tabs {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  padding: 0 8px;
   overflow-x: auto;
   scrollbar-width: none;
 }

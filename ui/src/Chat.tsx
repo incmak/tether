@@ -84,10 +84,12 @@ import { HOLD_MS } from './gesture'
 import { foreignQueued } from './queueMatch'
 
 
-interface ChatProps { tablet?: boolean; liveReplyPreview: boolean; /** Desktop: a trackpad swipe over the stack row or tab strip scrolls it, not Back/Forward (Settings). */ headerSwipe?: boolean; pane: Pane; session: Session | undefined; api: Api; onMenu: () => void; onUpdate: () => void; draft: string; setDraft: (text: string) => void; onOpenPane: (pane: Pane) => void; onSessionActions: (at?: Anchor) => void; onPaneActions: (pane: string, at?: Anchor) => void; onSplit: (direction: 'right' | 'down') => void; onFork: () => void; onContinued: (id: string) => void; onReorder: (ids: string[]) => void; micOk: boolean; chime: boolean; readAloud: boolean; handsFree: boolean; slot?: SlotControls; running?: number; sidePin?: SidePinControls; allPanes: Pane[]; headerExtra?: ReactNode; statusChips?: ReactNode; askBar?: ReactNode; groupHooks?: GroupHooks; onDropGroup?: (pane: string, group: string) => void; onBacklogAdd?: (text: string, pane: Pane) => void; /** The × close and multi-select on the tab strip (tabSelection.ts). */ tabPick?: TabPickControls }
+interface ChatProps { compactChrome?: boolean; tablet?: boolean; showTabs?: boolean; liveReplyPreview: boolean; /** Desktop: a trackpad swipe over the stack row or tab strip scrolls it, not Back/Forward (Settings). */ headerSwipe?: boolean; pane: Pane; session: Session | undefined; api: Api; onMenu: () => void; onUpdate: () => void; draft: string; setDraft: (text: string) => void; onOpenPane: (pane: Pane) => void; onSessionActions: (at?: Anchor) => void; onPaneActions: (pane: string, at?: Anchor) => void; onSplit: (direction: 'right' | 'down') => void; onFork: () => void; onContinued: (id: string) => void; onReorder: (ids: string[]) => void; micOk: boolean; chime: boolean; readAloud: boolean; handsFree: boolean; slot?: SlotControls; running?: number; sidePin?: SidePinControls; allPanes: Pane[]; headerExtra?: ReactNode; statusChips?: ReactNode; askBar?: ReactNode; groupHooks?: GroupHooks; onDropGroup?: (pane: string, group: string) => void; onBacklogAdd?: (text: string, pane: Pane) => void; /** The × close and multi-select on the tab strip (tabSelection.ts). */ tabPick?: TabPickControls }
 /** Desktop workspace controls for a Chat shown in a slot next to other slots. */
 export interface SlotControls { index: number; zoomed: boolean; onZoom: () => void; onClose?: () => void; onPick?: () => void; onDragStart?: (event: React.DragEvent) => void; onSwapTo?: (to: number) => void }
 export interface SidePinControls { pinned: boolean; index: number; total: number; note: string; onToggle(): void; onNote(text: string): void; onStep(dir: 1 | -1): void }
+
+const headerControl = 'button, a, input, select, textarea, [role="button"], dialog, [popover], [role="menu"]'
 
 // A pinned chat says so in the header line: its place in the set and its note. A side swipe on the header steps (phone).
 function PinMark({ pin }: { pin: SidePinControls }) {
@@ -286,8 +288,9 @@ function useSteadyPreview(text: string | undefined) {
   return text && preview.ready ? text : undefined
 }
 
-export function Chat({ tablet = false, liveReplyPreview, headerSwipe = false, pane, session, api, onMenu, onUpdate, draft, setDraft, onOpenPane, onSessionActions, onPaneActions, onSplit, onFork, onContinued, onReorder, micOk, chime, readAloud, handsFree, slot, running = 0, sidePin, allPanes, headerExtra, statusChips, askBar, groupHooks, onDropGroup, onBacklogAdd, tabPick }: ChatProps) {
+export function Chat({ compactChrome = false, tablet = false, showTabs = true, liveReplyPreview, headerSwipe = false, pane, session, api, onMenu, onUpdate, draft, setDraft, onOpenPane, onSessionActions, onPaneActions, onSplit, onFork, onContinued, onReorder, micOk, chime, readAloud, handsFree, slot, running = 0, sidePin, allPanes, headerExtra, statusChips, askBar, groupHooks, onDropGroup, onBacklogAdd, tabPick }: ChatProps) {
   useTetherZone()
+  const desktopCompact = compactChrome && !tablet
   const agentBrowser = useAgentBrowser(api)
   const words = useWords()
   const tabPanelId = useId()
@@ -299,6 +302,7 @@ export function Chat({ tablet = false, liveReplyPreview, headerSwipe = false, pa
   const headerLeaving = useRef<ReturnType<typeof setTimeout> | null>(null)
   const headerDragged = useRef(false)
   const headerFromTouch = useRef(false)
+  const headerFromControl = useRef(false)
   const [limit, setLimit] = useState(() => scrollByPane.get(pane.id)?.limit ?? 40)
   const chatQuery = `session=${encodeURIComponent(pane.id)}&limit=${limit}&preview=${liveReplyPreview ? 1 : 0}${pane.agent === 'shell' ? '&mode=shell' : ''}`
   const fetchChat = useCallback(async (signal: AbortSignal) => {
@@ -537,7 +541,13 @@ export function Chat({ tablet = false, liveReplyPreview, headerSwipe = false, pa
       const target = event.target as Element | null
       if (!desk.matches || target?.closest(SKIP)) return
       const strips = [...panel.querySelectorAll<HTMLElement>(STRIPS)].filter(strip => strip.offsetHeight > 0)
-      const plan = decide(event, dx => ({ strips: strips.map(boxOf), native: scrollsItself(target, panel, dx) }))
+      const plan = decide(event, dx => ({
+        strips: strips.map(strip => {
+          const box = boxOf(strip), bar = strip.closest('.chat-header-tabs')
+          return bar ? { ...box, left: bar.getBoundingClientRect().left } : box
+        }),
+        native: scrollsItself(target, panel, dx),
+      }))
       if (plan.do === 'pass' || !event.cancelable) return
       event.preventDefault()
       const strip = plan.do === 'scroll' ? strips[plan.strip] : undefined
@@ -592,7 +602,7 @@ export function Chat({ tablet = false, liveReplyPreview, headerSwipe = false, pa
       end()
       if (event.touches.length !== 1) return
       const target = event.target as Element
-      if (target.closest('button:not(.chat-title), .icon-button, [role="button"], a, input, select, textarea, [role="menu"]')) return
+      if (target.closest(headerControl)) return
       const source = header.closest<HTMLElement>('.slot[data-slot]')
       if (!source) return
       const touch = event.touches[0]
@@ -603,7 +613,7 @@ export function Chat({ tablet = false, liveReplyPreview, headerSwipe = false, pa
         const ghost = document.createElement('div'), label = document.createElement('span')
         ghost.className = 'touch-ghost'; ghost.setAttribute('aria-hidden', 'true')
         ghost.style.transform = `translate3d(${held.lastX}px, ${held.lastY}px, 0)`
-        label.textContent = headerTitle.current?.querySelector('h1')?.textContent ?? ''
+        label.textContent = header.querySelector('h1')?.textContent ?? ''
         ghost.append(label); document.body.append(ghost); headerGhost.current = ghost
         source.setAttribute('data-carried', '')
       }, HOLD_MS) }
@@ -647,7 +657,7 @@ export function Chat({ tablet = false, liveReplyPreview, headerSwipe = false, pa
   }, [canCarryHeader, pane.id, slot?.index])
   const headerStart = (event: React.TouchEvent) => {
     headerTouch.current = null
-    if (tablet && (event.target as Element).closest('.chat-header-tabs, .tablet-status-anchor, dialog')) return
+    if (tablet && (event.target as Element).closest('.chat-header-tabs, .compact-status-anchor, dialog')) return
     if (!sidePin?.pinned || sidePin.total <= 1 || event.touches.length !== 1 || !headerTitle.current) return
     const touch = event.touches[0], width = event.currentTarget.clientWidth || window.innerWidth
     const x = new DOMMatrix(getComputedStyle(headerTitle.current).transform).m41
@@ -1274,45 +1284,114 @@ export function Chat({ tablet = false, liveReplyPreview, headerSwipe = false, pa
   useLayoutEffect(() => { tellRef.current = (text, thread) => thread !== data?.thread || !writable || ownAnswer || data?.approval ? Promise.resolve(false) : send(text) })
   const tell = useCallback((text: string, thread: string) => tellRef.current(text, thread), [])
   const feedback = useReplyFeedback(api, activePane.agent === 'shell' ? null : data?.thread, writable ? tell : undefined)
+  const renderTabs = (source: Session, onStackDrag?: (over: HTMLElement | null) => void) =>
+    <PaneTabs ref={tabs} panelId={term ? undefined : tabPanelId} session={source} pane={task} onOpenPane={onOpenPane} onPaneActions={onPaneActions}
+      onSplit={onSplit} onReorder={onReorder} onDropGroup={onDropGroup} onStackDrag={onStackDrag} fixedAdd={desktopCompact}
+      pick={tabPick} api={api} onUpdate={onUpdate} micOk={micOk} chime={chime} onNotice={setToast} />
   const tabStrip = session && view && (grouped && groupHooks
-      ? <GroupBar compact={tablet} api={api} session={session} pane={pane} hooks={groupHooks} onOpenPane={onOpenPane} onUpdate={onUpdate}>
-          <PaneTabs ref={tabs} panelId={term ? undefined : tabPanelId} session={view} pane={task} onOpenPane={onOpenPane} onPaneActions={onPaneActions} onSplit={onSplit} onReorder={onReorder} onDropGroup={onDropGroup} pick={tabPick} api={api} onUpdate={onUpdate} micOk={micOk} chime={chime} onNotice={setToast} />
+      ? <GroupBar compact={compactChrome} desktop={desktopCompact} api={api} session={session} pane={pane} hooks={groupHooks} onOpenPane={onOpenPane} onUpdate={onUpdate}>
+          {onStackDrag => showTabs && renderTabs(view, onStackDrag)}
         </GroupBar>
-      : <PaneTabs ref={tabs} panelId={term ? undefined : tabPanelId} session={session} pane={task} onOpenPane={onOpenPane} onPaneActions={onPaneActions} onSplit={onSplit} onReorder={onReorder} onDropGroup={onDropGroup} pick={tabPick} api={api} onUpdate={onUpdate} micOk={micOk} chime={chime} onNotice={setToast} />)
+      : showTabs && renderTabs(session))
   const location = typeof activePane.worktree === 'string' && activePane.worktree
     || (typeof activePane.dir === 'string' && activePane.dir ? activePane.dir.split('/').filter(Boolean).pop() || '/' : '')
-  const HeaderTools = tablet ? 'div' : Fragment
-  const tabletTitle = chatTitle(pane, session)
-  const tabletDetails = [!tabStrip && tabletTitle, agentNames[activePane.agent], state, context && `${context}%`, location].filter(Boolean).join(' · ')
-  return <AssistantRuntimeProvider runtime={runtime}><MediaOpener.Provider value={openMedia}><TabOpener.Provider value={tabOpener}><FilePane.Provider value={activePane.id}><PreviewOpener.Provider value={previewActions}><ReplyFeedbackProvider value={feedback}><section ref={panelRef} className={`chat-panel${activePane.agent === 'shell' && !term ? ' shell-page' : ''}${tablet ? ' tablet-chat' : ''}`} aria-label={`Chat with ${pane.label}`} data-ui="Chat" data-pane={activePane.id} data-task-tree={children.length ? '' : undefined} {...fileDrop}>
+  const HeaderTools = compactChrome ? 'div' : Fragment
+  const compactTitle = chatTitle(pane, session)
+  const compactDetails = [(!showTabs || !tabStrip) && compactTitle, agentNames[activePane.agent], state, context && `${context}%`, location].filter(Boolean).join(' · ')
+  const foldTools = desktopCompact || !!data
+  const slotBadge = slot && <kbd className="slot-badge" draggable={!!slot.onDragStart}
+    title={`Focus this slot: Alt+${slot.index + 1}`}>⌥{slot.index + 1}</kbd>
+  return <AssistantRuntimeProvider runtime={runtime}><MediaOpener.Provider value={openMedia}><TabOpener.Provider value={tabOpener}><FilePane.Provider value={activePane.id}><PreviewOpener.Provider value={previewActions}><ReplyFeedbackProvider value={feedback}><section ref={panelRef} className={`chat-panel${activePane.agent === 'shell' && !term ? ' shell-page' : ''}${compactChrome ? ' compact-chat' : ''}`} aria-label={`Chat with ${pane.label}`} data-ui="Chat" data-pane={activePane.id} data-task-tree={children.length ? '' : undefined} {...fileDrop}>
     <div className="visually-hidden" role="status">{newestNote ? `${commandOf(newestNote.text)} ran in the terminal. It left no chat output.` : ''}</div>
     {dropping !== null && <div className={dropping ? 'chat-drop refused' : 'chat-drop'} aria-hidden="true">{dropping ? <><Ban size={22} />{dropping}</> : <><Paperclip size={22} />Drop to attach to {chatTitle(pane, session)}</>}</div>}
-    <header ref={headerRef} className="chat-header" onFocus={event => { headerFocus.current = event.target }} onBlur={event => { if (event.relatedTarget && !event.currentTarget.contains(event.relatedTarget as Node)) headerFocus.current = null }} draggable={!!slot?.onDragStart} onPointerDown={event => { headerFromTouch.current = event.pointerType === 'touch'; headerDragged.current = false }} onDragStart={event => { if (headerFromTouch.current || headerTouch.current) event.preventDefault(); else slot?.onDragStart?.(event) }} onTouchStart={headerStart} onTouchMove={headerMove} onTouchEnd={headerEnd} onTouchCancel={event => headerEnd(event, true)} onClickCapture={event => { if (headerDragged.current && event.detail !== 0) { event.preventDefault(); event.stopPropagation() } }}><button className="icon-button mobile-menu" onClick={onMenu} aria-label={running ? `Open sessions. ${running} agents running or waiting` : 'Open sessions'}><Menu />{running > 0 && <span className="menu-count" aria-hidden="true">{running}</span>}</button>{slot && <kbd className="slot-badge" title={`Focus this slot: Alt+${slot.index + 1}`}>⌥{slot.index + 1}</kbd>}{tablet && tabStrip && <div className="chat-header-tabs">{tabStrip}</div>}
-      <HeaderTools {...tablet ? { className: 'chat-header-tools' } : {}}>
-      {tablet ? <>
-        <h1 className="visually-hidden">{tabletTitle}</h1>
-        <button ref={headerTitle} type="button" className="chat-title" aria-label={`Session details: ${tabletDetails}`}
-          title={tabletDetails} onClick={() => setInfo(true)}><span>{tabletDetails}</span></button>
+    <header ref={headerRef} className="chat-header" draggable={!!slot?.onDragStart}
+      onFocus={event => { headerFocus.current = event.target }}
+      onBlur={event => { if (event.relatedTarget && !event.currentTarget.contains(event.relatedTarget as Node)) headerFocus.current = null }}
+      onPointerDown={event => {
+        headerFromTouch.current = event.pointerType === 'touch'
+        headerFromControl.current = (event.target as Element).closest(headerControl) !== null
+        headerDragged.current = false
+      }}
+      onDragStart={event => {
+        // A drag started by a child keeps its own payload. A button can also start a native drag on its ancestor.
+        if (event.target !== event.currentTarget && !(event.target as Element).matches('.slot-badge')) return
+        if (headerFromControl.current || headerFromTouch.current || headerTouch.current) event.preventDefault()
+        else slot?.onDragStart?.(event)
+      }}
+      onTouchStart={headerStart} onTouchMove={headerMove} onTouchEnd={headerEnd} onTouchCancel={event => headerEnd(event, true)}
+      onClickCapture={event => { if (headerDragged.current && event.detail !== 0) { event.preventDefault(); event.stopPropagation() } }}>
+      <button className="icon-button mobile-menu" onClick={onMenu} aria-label={running ? `Open sessions. ${running} agents running or waiting` : 'Open sessions'}><Menu />{running > 0 && <span className="menu-count" aria-hidden="true">{running}</span>}</button>
+      {!compactChrome && slotBadge}
+      {compactChrome && (tabStrip || slotBadge) && <div className="chat-header-tabs">{slotBadge}{tabStrip}</div>}
+      <HeaderTools {...compactChrome ? { className: 'chat-header-tools' } : {}}>
+      {compactChrome ? <>
+        <h1 className="visually-hidden">{compactTitle}</h1>
+        <button ref={headerTitle} type="button" className="chat-title" aria-label={`Session details: ${compactDetails}`}
+          title={compactDetails} onClick={() => setInfo(true)}>{desktopCompact && <Info className="chat-details-icon" size={16} aria-hidden="true" />}<span>{compactDetails}</span></button>
       </> : <button ref={headerTitle} type="button" className="chat-title" aria-label="Session details" onClick={() => setInfo(true)}><span className="task-phone-stack">{groupName}</span><h1><span className="task-desktop-title">{chatTitle(pane, session)}</span><span className="task-phone-title">{chatTitle(task, session)}</span></h1><div>{grouped && session && <><bdi className="group-crumb" title={`${session.name} › ${groupName}`}>{session.name} › {groupName}</bdi><span className="header-separator">·</span></>}<AgentIcon agent={activePane.agent} icon={activePane.pane_icon} /><span className="agent-word">{agentNames[activePane.agent]}</span>{activePane.agent === 'codex' && pane.codex_profile && <span className="provider-badge" title={`Runs on codex -p ${pane.codex_profile}`}>{profileName(pane.codex_profile)}</span>}<span className="header-separator agent-word">·</span><State state={state} />{context && <><span className="header-separator">·</span><span className={Number(context) >= 80 ? 'context-high' : ''}>{context}%<span className="context-word"> context</span></span></>}{activePane.worktree && <><span className="header-separator">·</span><WorktreeMark branch={activePane.worktree} /></>}{activePane.dir && !activePane.worktree && <><span className="header-separator">·</span><bdi className="header-folder" dir="ltr" title={activePane.dir} aria-label={`Directory: ${activePane.dir}`}>{activePane.dir.split('/').filter(Boolean).pop() || '/'}</bdi></>}{started && <span className="header-started" title={`Chat started ${started}`} aria-label={`Started ${started}`}><Clock3 size={12} aria-hidden="true" />{started}</span>}{sidePin?.pinned && <PinMark pin={sidePin} />}</div></button>}
       {headerExtra}
       <ReviewLinks api={api} pane={pane} panes={allPanes} onOpen={onOpenPane} onChanged={onUpdate} onToast={setToast} />
-      {sidePin && activePane.agent !== 'shell' && <button type="button" className={data ? 'icon-button side-pin-toggle foldable' : 'icon-button side-pin-toggle'} aria-pressed={sidePin.pinned} aria-label={sidePin.pinned ? 'Unpin from side tab' : 'Pin to side tab'} title={sidePin.pinned ? 'Unpin from side tab' : 'Pin to side tab'} onClick={sidePin.onToggle}>{sidePin.pinned ? <PinOff size={20} /> : <Pin size={20} />}</button>}
+      {sidePin && activePane.agent !== 'shell' && <button type="button" className={foldTools ? 'icon-button side-pin-toggle foldable' : 'icon-button side-pin-toggle'}
+        aria-pressed={sidePin.pinned} aria-label={sidePin.pinned ? 'Unpin from side tab' : 'Pin to side tab'}
+        title={sidePin.pinned ? 'Unpin from side tab' : 'Pin to side tab'} onClick={sidePin.onToggle}>{sidePin.pinned ? <PinOff size={20} /> : <Pin size={20} />}</button>}
       {statusChips}
-      <button type="button" className={data ? 'icon-button search-toggle foldable' : 'icon-button search-toggle'} aria-label="Search this chat" title="Search this chat" disabled={!data} onClick={() => setSearching(true)}><Search size={20} /></button>
-      <button type="button" className={`icon-button terminal-toggle${term ? ' active' : ''}${data ? ' foldable' : ''}`} aria-label={term ? 'Back to chat' : 'Open terminal'} aria-pressed={term} title={term ? 'Back to chat' : 'Open terminal'} onClick={() => setTerm(!term)}>{term ? <MessageSquare size={20} /> : <SquareTerminal size={20} />}</button><div className="keys-container" ref={keysRef} onKeyDown={event => { if (event.key === 'Escape') { setKeysOpen(false); keysRef.current?.querySelector('button')?.focus() } }} onBlur={event => { if (event.relatedTarget && !event.currentTarget.contains(event.relatedTarget as Node)) setKeysOpen(false) }}><button className="icon-button" aria-label={`Session, ${words.pane} and keys`} aria-expanded={keysOpen} disabled={!data} onClick={() => setKeysOpen(!keysOpen)}><MoreHorizontal /></button>{keysOpen && <div className="keys-menu" aria-label="Session and keys">{/* A narrow workspace pane hides these header buttons (App.css, B378); the menu keeps them in reach. */}<button className="keys-fold" onClick={() => { setKeysOpen(false); focusKeys(); setSearching(true) }}><Search size={16} />Search this chat</button><button className="keys-fold" onClick={() => { setKeysOpen(false); if (term) { focusKeys(); setTerm(false) } else openTerminal() }}>{term ? <MessageSquare size={16} /> : <SquareTerminal size={16} />}{term ? 'Back to chat' : 'Open terminal'}</button>{slot?.onPick && <button className="keys-fold-slot" onClick={() => { setKeysOpen(false); focusKeys(); slot.onPick?.() }}><ArrowLeftRight size={16} />Show another pane here</button>}{slot && <button className="keys-fold-slot" onClick={() => { setKeysOpen(false); focusKeys(); slot.onZoom() }}>{slot.zoomed ? <Minimize2 size={16} /> : <Maximize2 size={16} />}{slot.zoomed ? 'Show all slots' : 'Zoom this slot'}<kbd>Alt+Z</kbd></button>}<button onClick={() => { setKeysOpen(false); onSessionActions(menuAnchor()) }}><Settings2 size={16} />Session options</button><button onClick={() => { setKeysOpen(false); onPaneActions(activePane.id, menuAnchor()) }}><PanelTop size={16} />{words.Pane} options</button><MuteItem api={api} pane={activePane.id} />{undoNext.undo && <button className="keys-step" onClick={() => { setKeysOpen(false); requestUndo('undo') }}><Undo2 size={16} aria-hidden="true" /><span>Undo: {undoNext.undo}</span></button>}{undoNext.redo && <button className="keys-step" onClick={() => { setKeysOpen(false); requestUndo('redo') }}><Redo2 size={16} aria-hidden="true" /><span>Redo: {undoNext.redo}</span></button>}{sidePin && activePane.agent !== 'shell' && <button onClick={() => { setKeysOpen(false); sidePin.onToggle() }}>{sidePin.pinned ? <PinOff size={16} /> : <Pin size={16} />}{sidePin.pinned ? 'Unpin from side tab' : 'Pin to side tab'}</button>}{activePane.agent === 'claude' && data && data.claude_name === null && claudeName && <button disabled={!writable || acting} onClick={() => { setKeysOpen(false); void send(`/rename ${claudeName}`) }}><Pencil size={16} />Name Claude “{claudeName}”</button>}{activePane.agent !== 'shell' && <button onClick={() => { setKeysOpen(false); setTools(true) }}><Blocks size={16} />Skills, plugins, MCP</button>}<button onClick={() => { setKeysOpen(false); keysRef.current?.querySelector('button')?.focus(); setPreviewPage(devServersTarget()) }}><Server size={16} />Dev servers</button><button onClick={() => { setKeysOpen(false); onSplit('right') }}><Columns2 size={16} />{words.newRight}{words.tmux && <kbd>%</kbd>}</button><button onClick={() => { setKeysOpen(false); onSplit('down') }}><Rows2 size={16} />{words.newBelow}{words.tmux && <kbd>"</kbd>}</button>{canFork(activePane) && <button onClick={() => { setKeysOpen(false); onFork() }}><GitFork size={16} />New chat from this</button>}<span>Send a key</span>{['Escape', 'C-c', 'Enter', 'Up', 'Down', 'Tab', 'y', 'n'].map(key => <button key={key} disabled={!writable || acting} onClick={() => void sendKey(key)}>{key === 'Escape' ? 'Esc' : key === 'C-c' ? 'Ctrl+C' : key}<kbd>{key === 'Up' ? '↑' : key === 'Down' ? '↓' : key === 'Enter' ? '↵' : key === 'Tab' ? '⇥' : key === 'C-c' ? '^C' : key === 'Escape' ? 'esc' : key}</kbd></button>)}</div>}</div>
+      <button type="button" className={foldTools ? 'icon-button search-toggle foldable' : 'icon-button search-toggle'}
+        aria-label="Search this chat" title="Search this chat" disabled={!data} onClick={() => setSearching(true)}><Search size={20} /></button>
+      <button type="button" className={`icon-button terminal-toggle${term ? ' active' : ''}${foldTools ? ' foldable' : ''}`}
+        aria-label={term ? 'Back to chat' : 'Open terminal'} aria-pressed={term} title={term ? 'Back to chat' : 'Open terminal'}
+        onClick={() => setTerm(!term)}>{term ? <MessageSquare size={20} /> : <SquareTerminal size={20} />}</button>
+      <div className="keys-container" ref={keysRef}
+        onKeyDown={event => { if (event.key === 'Escape') { setKeysOpen(false); focusKeys() } }}
+        onBlur={event => { if (event.relatedTarget && !event.currentTarget.contains(event.relatedTarget as Node)) setKeysOpen(false) }}>
+        <button className="icon-button" aria-label={`Session, ${words.pane} and keys`} aria-expanded={keysOpen} disabled={!foldTools}
+          onClick={() => setKeysOpen(!keysOpen)}><MoreHorizontal /></button>
+        {keysOpen && <div className="keys-menu" aria-label="Session and keys">
+          {slot && <span className="keys-fold-slot">Slot {slot.index + 1}<kbd>Alt+{slot.index + 1}</kbd></span>}
+          <button className="keys-fold" disabled={!data} onClick={() => { setKeysOpen(false); focusKeys(); setSearching(true) }}><Search size={16} />Search this chat</button>
+          <button className="keys-fold" onClick={() => { setKeysOpen(false); if (term) { focusKeys(); setTerm(false) } else openTerminal() }}>
+            {term ? <MessageSquare size={16} /> : <SquareTerminal size={16} />}{term ? 'Back to chat' : 'Open terminal'}
+          </button>
+          {slot?.onPick && <button className="keys-fold-slot" onClick={() => { setKeysOpen(false); focusKeys(); slot.onPick?.() }}><ArrowLeftRight size={16} />Show another pane here</button>}
+          {slot && <button className="keys-fold-slot" onClick={() => { setKeysOpen(false); focusKeys(); slot.onZoom() }}>
+            {slot.zoomed ? <Minimize2 size={16} /> : <Maximize2 size={16} />}{slot.zoomed ? 'Show all slots' : 'Zoom this slot'}<kbd>Alt+Z</kbd>
+          </button>}
+          <button onClick={() => { setKeysOpen(false); onSessionActions(menuAnchor()) }}><Settings2 size={16} />Session options</button>
+          <button onClick={() => { setKeysOpen(false); onPaneActions(activePane.id, menuAnchor()) }}><PanelTop size={16} />{words.Pane} options</button>
+          <MuteItem api={api} pane={activePane.id} />
+          {undoNext.undo && <button className="keys-step" onClick={() => { setKeysOpen(false); requestUndo('undo') }}><Undo2 size={16} aria-hidden="true" /><span>Undo: {undoNext.undo}</span></button>}
+          {undoNext.redo && <button className="keys-step" onClick={() => { setKeysOpen(false); requestUndo('redo') }}><Redo2 size={16} aria-hidden="true" /><span>Redo: {undoNext.redo}</span></button>}
+          {sidePin && activePane.agent !== 'shell' && <button onClick={() => { setKeysOpen(false); sidePin.onToggle() }}>
+            {sidePin.pinned ? <PinOff size={16} /> : <Pin size={16} />}{sidePin.pinned ? 'Unpin from side tab' : 'Pin to side tab'}
+          </button>}
+          {activePane.agent === 'claude' && data && data.claude_name === null && claudeName && <button disabled={!writable || acting}
+            onClick={() => { setKeysOpen(false); void send(`/rename ${claudeName}`) }}><Pencil size={16} />Name Claude “{claudeName}”</button>}
+          {activePane.agent !== 'shell' && <button onClick={() => { setKeysOpen(false); setTools(true) }}><Blocks size={16} />Skills, plugins, MCP</button>}
+          <button onClick={() => { setKeysOpen(false); focusKeys(); setPreviewPage(devServersTarget()) }}><Server size={16} />Dev servers</button>
+          <button onClick={() => { setKeysOpen(false); onSplit('right') }}><Columns2 size={16} />{words.newRight}{words.tmux && <kbd>%</kbd>}</button>
+          <button onClick={() => { setKeysOpen(false); onSplit('down') }}><Rows2 size={16} />{words.newBelow}{words.tmux && <kbd>"</kbd>}</button>
+          {canFork(activePane) && <button onClick={() => { setKeysOpen(false); onFork() }}><GitFork size={16} />New chat from this</button>}
+          <span>Send a key</span>
+          {['Escape', 'C-c', 'Enter', 'Up', 'Down', 'Tab', 'y', 'n'].map(key => <button key={key} disabled={!writable || acting} onClick={() => void sendKey(key)}>
+            {key === 'Escape' ? 'Esc' : key === 'C-c' ? 'Ctrl+C' : key}<kbd>{key === 'Up' ? '↑' : key === 'Down' ? '↓' : key === 'Enter' ? '↵' : key === 'Tab' ? '⇥' : key === 'C-c' ? '^C' : key === 'Escape' ? 'esc' : key}</kbd>
+          </button>)}
+        </div>}
+      </div>
+      {slot?.onPick && <button type="button" className="icon-button slot-button slot-pick" aria-label={`Change what slot ${slot.index + 1} shows`}
+        title="Show another pane or session here" onClick={slot.onPick}><ArrowLeftRight size={16} /></button>}
+      {slot && <button type="button" className="icon-button slot-button slot-zoom" aria-label={slot.zoomed ? 'Show all slots (Alt+Z)' : 'Zoom this slot (Alt+Z)'}
+        title={slot.zoomed ? 'Show all slots (Alt+Z)' : 'Zoom this slot (Alt+Z)'} onClick={slot.onZoom}>{slot.zoomed ? <Minimize2 size={16} /> : <Maximize2 size={16} />}</button>}
+      {slot?.onClose && <button type="button" className="icon-button slot-button" aria-label="Close this slot (Alt+X)" title="Close this slot (Alt+X)"
+        onClick={slot.onClose}><X size={16} /></button>}
       </HeaderTools>
-      {slot?.onPick && <button type="button" className="icon-button slot-button slot-pick" aria-label={`Change what slot ${slot.index + 1} shows`} title="Show another pane or session here" onClick={slot.onPick}><ArrowLeftRight size={16} /></button>}
-      {slot && <button type="button" className="icon-button slot-button slot-zoom" aria-label={slot.zoomed ? 'Show all slots (Alt+Z)' : 'Zoom this slot (Alt+Z)'} title={slot.zoomed ? 'Show all slots (Alt+Z)' : 'Zoom this slot (Alt+Z)'} onClick={slot.onZoom}>{slot.zoomed ? <Minimize2 size={16} /> : <Maximize2 size={16} />}</button>}
-      {slot?.onClose && <button type="button" className="icon-button slot-button" aria-label="Close this slot (Alt+X)" title="Close this slot (Alt+X)" onClick={slot.onClose}><X size={16} /></button>}
     </header>
-    {!tablet && tabStrip}
+    {!compactChrome && tabStrip}
     {children.length > 0 && <TaskChips panelId={term ? undefined : tabPanelId} task={task} children={children} pane={pane} onOpen={onOpenPane} onActions={onPaneActions} />}
     {!pane.task && <OpenedBy pane={pane} panes={allPanes} onOpen={onOpenPane} />}
     {term && data?.attention?.askBridge && <AskBar agent={agentNames[activePane.agent]} disabled={!writable || acting} onOpen={() => setTerm(false)} onTerminal={() => askAnswer(data.attention!.askBridge!, null)} />}
     {term ? <LiveTerminal paneId={activePane.id} onChat={() => setTerm(false)} /> : <>
     {(offline || (error && data)) && <div className="reconnect-banner" role="status"><WifiOff size={15} /><span>{offline ? 'You are offline. Tether reconnects when the network is back.' : `Cannot reach ${host}. Reconnecting…`}</span><RetryButton label="Retry now" className="" onRetry={refresh} /></div>}
     {activePane.agent === 'shell' && <ShellStartOptions api={api} ready={!!data} disabled={!writable || acting} onStart={agent => void start(agent)} />}
-    <div className="chat-pager" id={tabPanelId} role={session ? 'tabpanel' : undefined} aria-label={session ? chatTitle(pane, session) : undefined}><div className="chat-page" ref={page}>
+    <div className="chat-pager" id={tabPanelId} role={session && showTabs ? 'tabpanel' : undefined} aria-label={session && showTabs ? chatTitle(pane, session) : undefined}><div className="chat-page" ref={page}>
     <ThreadPrimitive.Root className={opening ? 'thread opening' : 'thread'}><div className="chat-scroll" ref={viewport} onTouchStart={swipeStart} onTouchMove={event => { pullMove(event); swipeMove(event) }} onTouchEnd={swipeEnd} onTouchCancel={swipeCancel} onScroll={() => {
       const view = viewport.current
       if (view && hold.current && Date.now() < hold.current.until && Math.abs(view.scrollTop - hold.current.top) > 2) return
@@ -1424,7 +1503,7 @@ export function Chat({ tablet = false, liveReplyPreview, headerSwipe = false, pa
       onContinue={activePane.agent === 'claude' || activePane.agent === 'codex' ? () => { setModelSheet(false); setContinueSheet(true) } : undefined} />}
     {pane.id === task.id && <TaskNeeds api={api} task={task} children={children} onOpen={onOpenPane} onUpdate={onUpdate} />}
     {activePane.agent === 'antigravity' && data?.usage?.billing === 'Gemini API key' && <p className="agy-billing">Gemini API key · usage in Google AI Studio</p>}
-    <Composer onTerminalEscape={() => void sendKey('Escape')} options={activePane.agent === 'shell' ? undefined : <span className="composer-pills">
+    <Composer desktopCompact={desktopCompact} onTerminalEscape={() => void sendKey('Escape')} options={activePane.agent === 'shell' ? undefined : <span className="composer-pills">
       <button type="button" className="pill" aria-label={`Model and effort${advisorAlert ? `. Advisor ${footer.advisor?.name} is not attached` : ''}${tierLabel}`} disabled={!writable || state === 'Working'} aria-haspopup="dialog" aria-expanded={!!modelSheet} onClick={event => setModelSheet(modelSheet ? false : pillAnchor(event.currentTarget))}>
         {advisorAlert && <TriangleAlert size={13} className="pill-warning" aria-hidden="true" />}
         <span className="pill-text">{model || 'Model'}</span>

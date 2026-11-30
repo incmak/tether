@@ -91,21 +91,26 @@ export function useWindowControls(shown: boolean) {
     if (!overlay || !shown || !root) return
     let frame = 0
     const panels = () => Array.from(document.querySelectorAll<HTMLElement>('.app-shell > *'))
+    const regions = () => [...panels(), ...root.querySelectorAll<HTMLElement>('.workspace :is(.slot, .panel-column)')]
     const measure = () => {
       frame = 0
       const visible = overlay.visible
       const area = overlay.getTitlebarAreaRect()
       let under: HTMLElement | null = null
-      for (const panel of panels()) {
-        const inset = visible ? controlInsets(panel.getBoundingClientRect(), { x: area.x, width: area.width, height: area.height }, window.innerWidth) : null
+      for (const panel of regions()) {
+        const box = panel.getBoundingClientRect()
+        const inset = visible ? controlInsets(box, { x: area.x, width: area.width, height: area.height }, window.innerWidth) : null
         if (!inset || (!inset.left && !inset.right)) {
           if (panel.hasAttribute('data-wco')) { panel.removeAttribute('data-wco'); for (const name of ['--wco-l', '--wco-r', '--wco-h']) panel.style.removeProperty(name) }
+          panel.removeAttribute('data-wco-below')
           continue
         }
         panel.setAttribute('data-wco', (inset.left ? 'l' : '') + (inset.right ? 'r' : ''))
         panel.style.setProperty('--wco-l', `${inset.left}px`)
         panel.style.setProperty('--wco-r', `${inset.right}px`)
         panel.style.setProperty('--wco-h', `${inset.height}px`)
+        // A sliver beside the controls is too small for even the folded bar.
+        if (panel.classList.contains('slot')) panel.toggleAttribute('data-wco-below', box.width - inset.left - inset.right < 180)
       }
       if (visible && area.height > 0) {
         // The panel that shows under the right-hand controls (overlays such as resize handles let clicks through).
@@ -121,7 +126,16 @@ export function useWindowControls(shown: boolean) {
     }
     const later = () => { if (!frame) frame = requestAnimationFrame(measure) }
     const sizes = new ResizeObserver(later)
-    const watch = () => { sizes.disconnect(); for (const panel of panels()) sizes.observe(panel); later() }
+    const slotChanges = new MutationObserver(() => watch())
+    const watch = () => {
+      sizes.disconnect()
+      slotChanges.disconnect()
+      for (const panel of regions()) sizes.observe(panel)
+      for (const container of root.querySelectorAll('.workspace :is(.workspace-body, .slots)')) {
+        slotChanges.observe(container, { childList: true })
+      }
+      later()
+    }
     // Panels come and go (inbox, layout panels), and a layout change moves them without a resize of the window.
     const changes = new MutationObserver(watch)
     changes.observe(root, { childList: true, attributes: true, attributeFilter: ['style', 'class', 'data-grid', 'data-layout', 'data-gap', 'data-backdrop', 'data-fill'] })
@@ -135,6 +149,6 @@ export function useWindowControls(shown: boolean) {
     overlay.addEventListener('geometrychange', later)
     window.addEventListener('resize', later)
     watch()
-    return () => { cancelAnimationFrame(frame); sizes.disconnect(); changes.disconnect(); themes.disconnect(); mode.disconnect(); dark.removeEventListener('change', later); overlay.removeEventListener('geometrychange', later); window.removeEventListener('resize', later) }
+    return () => { cancelAnimationFrame(frame); sizes.disconnect(); changes.disconnect(); slotChanges.disconnect(); themes.disconnect(); mode.disconnect(); dark.removeEventListener('change', later); overlay.removeEventListener('geometrychange', later); window.removeEventListener('resize', later) }
   }, [shown])
 }

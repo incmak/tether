@@ -2,6 +2,7 @@ import { RetryButton } from './Retry'
 import { Bone, Loading, Skeleton } from './Skeleton'
 // Share: your own file store in Tether. Library grid by day, a preview pane, an upload queue and a "From agents" strip.
 import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import type { ReactNode } from 'react'
 import { ArrowLeft, Bot, Check, ChevronsRight, Download, ExternalLink, File, FileText, Film, Image as ImageIcon, MessageSquarePlus, Music, Pencil, Plus, RotateCcw, Search, Trash2, TriangleAlert, Upload, X } from 'lucide-react'
 import { errorText } from './api'
 import { useNow } from './attention'
@@ -9,7 +10,6 @@ import { ImageViewer, type Media } from './ImageViewer'
 import { backfillThumb, cancelUpload, CHUNK, inspect, listShare, listUploads, putThumb, rawUrl, renameShare, restoreShare, sameFile, shareToChat, textPreview, thumbUrl, trashShare, uploadResumable, uploadShare, type ShareFile, type ShareFilter, type ShareKind, type ShareUpload, type ShareUsage, type Wait } from './shareApi'
 import './Share.css'
 import { wheelSideways } from './wheelSideways'
-import { HistoryButtons } from './HistoryButtons'
 import { fmtDate, useTetherZone, zonedTime, zoneParts } from './zone'
 
 const PdfView = lazy(() => import('./SharePdfView').then(m => ({ default: m.PdfView })))
@@ -184,7 +184,7 @@ function drops(files: ShareFile[]) {
   return out.slice(0, 2)
 }
 
-export function Share({ wide, onAddToMessage }: { wide: boolean; onAddToMessage?: (paths: string[]) => void }) {
+export function Share({ wide, headerStart, onAddToMessage }: { wide: boolean; headerStart?: ReactNode; onAddToMessage?: (paths: string[]) => void }) {
   const zone = useTetherZone()
   const [view, setView] = useState<View>('all')
   const [query, setQuery] = useState('')
@@ -370,7 +370,7 @@ export function Share({ wide, onAddToMessage }: { wide: boolean; onAddToMessage?
   return <section className={['share', wide ? 'wide' : 'narrow', selecting && 'selecting', current && wide && 'with-pane'].filter(Boolean).join(' ')} aria-label="Share" {...drop}>
     <div className="sh-main">
       <header className="sh-head">
-        {wide && <HistoryButtons />}
+        {headerStart}
         <h1>Share</h1>
         {quota && <span className="sh-usage" title="Storage used">{quota}</span>}
         <label className="text-field sh-search"><Search aria-hidden="true" /><input type="search" placeholder="Search Share" aria-label="Search Share" value={query} onChange={e => setQuery(e.target.value)} /></label>
