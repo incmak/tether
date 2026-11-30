@@ -4,6 +4,7 @@ import { errorText } from './api'
 import type { AntigravityProvider, Api } from './api'
 import { FoundryTag } from './CodexProvider'
 import { useHost } from './host'
+import './AntigravityProvider.css'
 
 const CHANGED = 'tether:antigravity-provider'
 const PROVIDERS = { google: 'Google sign-in', gemini: 'Gemini API key' } as const
@@ -47,6 +48,7 @@ export function ShellStartOptions({ api, ready, disabled, onStart }: {
 
 type Change = { provider: AntigravityProvider['provider'] } | { key: string } | { clear: true }
 
+// The switch in Plan usage, beside the Claude and Codex accounts.
 export function AntigravityProviderSwitch({ api }: { api: Api }) {
   const host = useHost()
   const { data, loadError, retry } = useAntigravityProvider(api)
@@ -94,7 +96,6 @@ export function AntigravityProviderSwitch({ api }: { api: Api }) {
   }
 
   return <div className="antigravity-provider">
-    <h4>Antigravity sign-in</h4>
     {data ? <>
       <fieldset className="choice" aria-busy={pending}>
         <legend>Sign-in for new Antigravity tabs</legend>
@@ -106,19 +107,19 @@ export function AntigravityProviderSwitch({ api }: { api: Api }) {
             <span>{PROVIDERS[provider]}</span>
           </label>
         )}</div>
-        <p className="setting-note">{data.provider === 'gemini'
+        <p className="hint">{data.provider === 'gemini'
           ? `New Antigravity tabs on ${host} use the Gemini API key. Google bills the key's project. Running tabs keep their sign-in.`
           : 'New Antigravity tabs use your Google sign-in. Running tabs keep their credential.'}</p>
       </fieldset>
       {data.key_set && <div className="agy-key-saved">
-        <p className="setting-note" role="status">A key is saved on this server.</p>
+        <p className="hint" role="status">A key is saved on this server.</p>
         <div className="agy-key-actions">
           <button type="button" className="secondary" ref={replace} disabled={pending || editing || removing} onClick={() => edit(true)}>Replace</button>
           <button type="button" className="secondary" ref={remove} disabled={pending || editing} aria-expanded={removing}
             onClick={() => { setRemoving(!removing); setError('') }}>Remove key</button>
         </div>
         {removing && <div className="agy-key-confirm" role="group" aria-label="Confirm key removal">
-          <p className="setting-note">Remove the saved key and use Google sign-in for new tabs?</p>
+          <p className="hint">Remove the saved key and use Google sign-in for new tabs?</p>
           <div className="agy-key-actions">
             <button type="button" className="danger" aria-disabled={pending || undefined} onClick={() => void change({ clear: true })}>Confirm removal</button>
             <button type="button" className="secondary" disabled={pending} onClick={() => {
@@ -143,10 +144,10 @@ export function AntigravityProviderSwitch({ api }: { api: Api }) {
         </div>
       </form>}
       <a className="link-button agy-key-link" href="https://aistudio.google.com/apikey" target="_blank" rel="noopener">Get a key in Google AI Studio<span className="visually-hidden"> (opens in a new tab)</span></a>
-      <p className="setting-note agy-key-status" role="status">{pending ? 'Saving…' : data.hint}</p>
+      <p className="hint agy-key-status" role="status">{pending ? 'Saving…' : data.hint}</p>
     </> : loadError
       ? <><p className="error" role="alert">{loadError}</p><button type="button" className="secondary" onClick={retry}>Try again</button></>
-      : <p className="setting-note" role="status">Loading setting…</p>}
+      : <p className="hint" role="status">Loading setting…</p>}
     {error && <p className="error" id={errorId} role="alert">{error}</p>}
   </div>
 }

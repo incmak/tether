@@ -28,6 +28,7 @@ import { useBrand } from './brand'
 import { orderAround, pickMode } from './tabSelection'
 import type { TabPickControls } from './tabSelection'
 import { CodexProviderSwitch } from './CodexProvider'
+import { AntigravityProviderSwitch } from './AntigravityProvider'
 import type { Prefs } from './prefs'
 import { DRAG_CHAT, DRAG_PANE, DRAG_SESSION } from './workspace'
 import { resumeChat, resumeInNewSession, useChatHistory, useRemovedChat } from './ChatPicker'
@@ -1110,6 +1111,7 @@ function UsageSheet({ data, api, onDone, onClose }: { data: UsageData; api: Api;
     {section('Claude', data.claude, <>No report yet. In a Claude chat, send <code>! bash ~/apps/tmux-chat/tools/enable-claude-usage.sh</code> once. The meter fills in after the next Claude reply.</>, 'claude')}
     {section('Codex', data.codex, 'No report yet. The meter fills in after the next Codex reply.', 'codex')}
     <p className="hint">For Codex's full panel, send <code>/status</code> in a Codex chat. It opens in the terminal.</p>
+    <section className="usage-detail"><h3>Antigravity</h3><AntigravityProviderSwitch api={api} /></section>
   </dialog>
 }
 

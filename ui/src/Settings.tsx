@@ -13,7 +13,6 @@ import { GlobalCommitGate } from './CommitGate'
 import { GlobalClaudeAdvisor } from './ClaudeAdvisor'
 import { AutoMergeSettings } from './AutoMerge'
 import { GlobalAutonomy } from './Autonomy'
-import { AntigravityProviderSwitch } from './AntigravityProvider'
 import { LevelUndoProvider } from './LevelUndo'
 import { HelperSettings } from './Helpers'
 import { LearningSettings } from './Learning'
@@ -132,7 +131,6 @@ export function Settings({ api, prefs, update, rejectedZone, onReload, onClose, 
     item('notifications', 'notifications', 'Push notifications', 'alerts permissions approvals urgent important background delivery sound silent test', <section className="preferences-nested"><Notifications api={api} /></section>),
     item('autonomy', 'agents', 'Autonomy level', 'automation autopilot full auto ask questions check-in guided trusted level urgent', <Field scope="This server"><GlobalAutonomy api={api} /></Field>),
     item('autonomy-setup', 'agents', 'Setup', 'setup install hook teams briskbot urgent ping notification approve', <Field scope="This server"><AutonomySetup api={api} /></Field>),
-    item('antigravity-provider', 'agents', 'Antigravity sign-in', 'gemini api key google sign-in antigravity agy ai studio', <Field scope="This server"><AntigravityProviderSwitch api={api} /></Field>),
     item('task-auto-close', 'agents', TASK_AUTO_CLOSE, 'done tasks auto close 24 hours tabs untouched', <TaskAutoClose api={api} />),
     item('main-model', 'helpers', 'Main AI model', 'main model ai claude codex haiku local suggest groups helper tab name description brief', <Field scope="All devices"><Choice legend="Main AI model" name="main-model" value={prefs.mainModel} options={[["auto", "Automatic"], ["claude", "Claude"], ["codex", "Codex"], ["none", "Local only"]]} onChange={mainModel => update(() => ({ mainModel }))} /><p className="setting-note">{prefs.mainModel === 'auto' ? 'Suggest groups uses the first installed agent: Claude, then Codex. It sends session, folder and tab names to that agent. With no agent, it uses the local model.' : prefs.mainModel === 'claude' ? 'Suggest groups uses Claude Haiku. It sends session, folder and tab names to Claude.' : prefs.mainModel === 'codex' ? 'Suggest groups uses Codex at low effort. It sends session, folder and tab names to Codex.' : 'Suggest groups uses the local model on this server, then folders.'} {prefs.mainModel === 'none' ? 'AI tab names and descriptions are off.' : 'AI tab names and descriptions use the tab’s own agent: Claude Haiku, or Codex at low effort. They send the first prompts and replies of that tab.'}</p></Field>),
     item('advisor', 'helpers', 'Advisor and reviewers', 'advisor reviewers review reviewer second opinion consult never guess decide critical normal light latest model effort claude codex fable opus gpt', <Field scope="This server"><HelperSettings api={api} /></Field>),
