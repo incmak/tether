@@ -847,8 +847,11 @@ DROP_YES_WORDS = YES_WORDS - {'send'}
 # "Yes, send it to docs", "Yes to hold off" and "Yes, the Good chat" all get a fresh read-back (fail-safe).
 SEND_YES_ALLOWED = YES_WORDS | (YES_FILLER - {'to', 'the', 'chat', 'session', 'tab'})
 PROMPT_YES_WORDS = YES_WORDS - {'send'}
-DROP_YES_ALLOWED = DROP_YES_WORDS | (YES_FILLER - {'to', 'chat', 'session', 'tab'}) | frozenset(
-    'delete drop remove clear them'.split())
+# A delete needs a finished yes. "So", "and", "then", "just", "uh", "um" and a last "the" mean the user has more to
+# say, and turn detection can cut the turn there: "okay so" and "yes and" get a fresh read-back (fail-safe).
+DROP_YES_ALLOWED = DROP_YES_WORDS | (
+    YES_FILLER - {'to', 'chat', 'session', 'tab', 'so', 'and', 'then', 'just', 'uh', 'um', 'the'}
+) | frozenset('delete drop remove clear them'.split())
 
 
 def drop_yes(text):

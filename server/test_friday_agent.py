@@ -1043,15 +1043,19 @@ class FridayRulesTests(unittest.TestCase):
                                        target=('T8', 2, 'Rotate the key'))
         readback = friday.send_readback(proposal)
         args = {'topic': 'auth', 'note': 2}
-        for words in ('yes', 'Yes, delete it.', 'okay, drop it', 'yeah go ahead', 'Correct.', 'yes please, thank you'):
+        for words in ('yes', 'Yes, delete it.', 'okay, drop it', 'yeah go ahead', 'Correct.', 'yes please, thank you',
+                      'yes, delete them all', 'yes do it now', 'okay, delete them', "yes that's right"):
             with self.subTest(words=words):
                 self.assertTrue(friday.drop_yes(words))
                 confirmed = friday.confirmed_args('drop_notes', args, words, readback, proposal, 2)
                 self.assertIsNone(friday.check_tool('drop_notes', confirmed, 'speech', words, set(), readback,
                                                     proposal, 2))
         # B496: "Correct yes to okay" corrects a word; it must not delete. Nor may any yes with other words.
+        # B506: nor an unfinished yes, where a connective or hesitation shows the user has more to say.
         for words in ('Correct yes to okay', 'yes, send it', 'yes, delete note 3', 'yes, but not that one',
-                      'yes?', 'sure, in the auth chat', 'okay delete the other topic'):
+                      'yes?', 'sure, in the auth chat', 'okay delete the other topic',
+                      'okay so', 'Okay, so, and then just', 'yes and', 'yeah um', 'sure just', 'so okay',
+                      'okay so delete it', 'and then just yes', 'okay then', 'uh yes', 'yes, delete the'):
             with self.subTest(words=words):
                 self.assertFalse(friday.drop_yes(words))
                 self.assertEqual(friday.confirmed_args('drop_notes', args, words, readback, proposal, 2), args)
