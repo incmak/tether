@@ -76,6 +76,38 @@ function sizeMessageInput(input: HTMLTextAreaElement) {
   if (input.value) input.style.height = `${Math.min(input.scrollHeight, 180)}px`
 }
 
+function showMessageCaret(input: HTMLTextAreaElement) {
+  if (input.scrollHeight <= input.clientHeight) return
+  const style = getComputedStyle(input)
+  const caret = input.selectionDirection === 'backward' ? input.selectionStart : input.selectionEnd
+  const width = input.offsetWidth
+  const borders = parseFloat(style.borderLeftWidth) + parseFloat(style.borderRightWidth)
+  // A classic scrollbar reduces the wrapping width, even though the measuring box hides overflow.
+  const gutter = style.scrollbarGutter === 'auto' && width - input.clientWidth > borders ? 'stable' : style.scrollbarGutter
+  const measure = document.createElement('textarea')
+  measure.setAttribute('aria-hidden', 'true')
+  measure.tabIndex = -1
+  Object.assign(measure.style, {
+    width: `${width}px`, height: '0', minHeight: '0', maxHeight: 'none',
+    position: 'absolute', top: '0', left: '0', visibility: 'hidden', overflow: 'hidden',
+    font: style.font, fontFamily: style.fontFamily, fontSize: style.fontSize, fontStyle: style.fontStyle,
+    fontWeight: style.fontWeight, fontStretch: style.fontStretch, lineHeight: style.lineHeight, letterSpacing: style.letterSpacing,
+    wordSpacing: style.wordSpacing, textTransform: style.textTransform, textIndent: style.textIndent,
+    padding: style.padding, borderWidth: style.borderWidth, borderStyle: style.borderStyle, boxSizing: style.boxSizing,
+    whiteSpace: style.whiteSpace, overflowWrap: style.overflowWrap, wordBreak: style.wordBreak, tabSize: style.tabSize,
+    scrollbarGutter: gutter, scrollbarWidth: style.scrollbarWidth,
+  })
+  measure.value = input.value.slice(0, caret)
+  document.body.append(measure)
+  const bottom = measure.scrollHeight - parseFloat(style.paddingBottom)
+  measure.remove()
+
+  // `line-height: normal` has no pixel value; browsers draw it at about 1.2 times the font size.
+  const top = bottom - (parseFloat(style.lineHeight) || parseFloat(style.fontSize) * 1.2)
+  if (bottom > input.scrollTop + input.clientHeight) input.scrollTop = bottom - input.clientHeight
+  else if (top < input.scrollTop) input.scrollTop = top
+}
+
 export function Composer({ onTerminalEscape, api, pane, thread, disabled, onSend, error, errorAction, draft, setDraft, working, onStop, micOk, chime, options, onTools, hint, handsFree, listenRequest, sent = [] }: ComposerProps) {
   const host = useHost()
   const [menu, setMenu] = useState(false)
@@ -228,7 +260,10 @@ export function Composer({ onTerminalEscape, api, pane, thread, disabled, onSend
       const next = input.offsetWidth
       if (next === width) return
       width = next
-      if (width && input.value) sizeMessageInput(input)
+      if (width && input.value) {
+        sizeMessageInput(input)
+        if (document.activeElement === input) showMessageCaret(input)
+      }
     })
     observer.observe(input)
     return () => observer.disconnect()

@@ -695,14 +695,39 @@ export function Chat({ inWorkspace, tablet = false, liveReplyPreview, headerSwip
   const restore = useRef(scrollByPane.get(pane.id) ?? null)
   const sticky = useRef(scrollByPane.get(pane.id)?.bottom ?? true)
   const anchor = useRef<{ height: number; top: number } | null>(null)
+  const reading = useRef<{ width: number; row: { id: string; offset: number } | null; restoredTop: number | null }>({
+    width: 0, row: null, restoredTop: null,
+  })
+  const readingFrame = useRef<number | null>(null)
   // The chat stands still while text in it is selected: a scroll under the finger would move the selection.
   const frozen = useRef(false)
   const followBottom = useCallback(() => {
     if (!sticky.current || anchor.current) return false
     const selection = window.getSelection()
     frozen.current = !!selection && !selection.isCollapsed && !!viewport.current?.contains(selection.anchorNode)
+    if (!frozen.current) {
+      reading.current.row = null
+      reading.current.restoredTop = null
+    }
     return !frozen.current
   }, [])
+  const rememberReadingPosition = useCallback(() => {
+    if (readingFrame.current !== null) return
+    readingFrame.current = requestAnimationFrame(() => {
+      readingFrame.current = null
+      const view = viewport.current, position = reading.current
+      if (!view || !position.width || view.clientWidth !== position.width || view.scrollTop === position.restoredTop || followBottom()) return
+      const top = view.getBoundingClientRect().top
+      position.row = null
+      for (const row of view.querySelectorAll<HTMLElement>('[data-msg-id]')) {
+        const rect = row.getBoundingClientRect()
+        if (rect.height && rect.bottom > top) {
+          position.row = { id: row.getAttribute('data-msg-id')!, offset: rect.top - top }
+          break
+        }
+      }
+    })
+  }, [followBottom])
   const keysRef = useRef<HTMLDivElement>(null)
   // Menus opened from ⋯ hang below it, right-aligned (a popover is 288px wide).
   const menuAnchor = (): Anchor | undefined => { const box = keysRef.current?.getBoundingClientRect(); return box && { x: box.right - 288, y: box.bottom + 4 } }
@@ -921,14 +946,45 @@ export function Chat({ inWorkspace, tablet = false, liveReplyPreview, headerSwip
     return () => document.removeEventListener('selectionchange', caughtUp)
   }, [followBottom])
   useEffect(() => {
+    const view = viewport.current, list = content.current
+    if (!view || !list) return
+    const position = reading.current
+    position.width = view.clientWidth
     const observer = new ResizeObserver(() => {
-      if (hold.current && viewport.current && Date.now() < hold.current.until) viewport.current.scrollTop = hold.current.top
-      else if (viewport.current && followBottom()) viewport.current.scrollTop = viewport.current.scrollHeight
+      const width = view.clientWidth
+      const widthChanged = width > 0 && width !== position.width
+      if (hold.current && Date.now() < hold.current.until) {
+        view.scrollTop = hold.current.top
+        if (widthChanged) {
+          position.restoredTop = null
+          rememberReadingPosition()
+        }
+      } else if (followBottom()) {
+        view.scrollTop = view.scrollHeight
+      } else if (widthChanged && position.row) {
+        const row = view.querySelector<HTMLElement>(`[data-msg-id="${CSS.escape(position.row.id)}"]`)
+        if (row?.getClientRects().length) {
+          view.scrollTop += row.getBoundingClientRect().top - view.getBoundingClientRect().top - position.row.offset
+          // A resize scroll can clamp at either end. Keep the anchor until the reader moves again.
+          position.restoredTop = view.scrollTop
+        } else {
+          position.row = null
+          position.restoredTop = null
+          rememberReadingPosition()
+        }
+      }
+      if (widthChanged) position.width = width
     })
-    if (content.current) observer.observe(content.current)
-    if (viewport.current) observer.observe(viewport.current)
-    return () => observer.disconnect()
-  }, [followBottom, term])
+    observer.observe(list)
+    observer.observe(view)
+    return () => {
+      observer.disconnect()
+      if (readingFrame.current !== null) cancelAnimationFrame(readingFrame.current)
+      readingFrame.current = null
+      position.row = null
+      position.restoredTop = null
+    }
+  }, [followBottom, rememberReadingPosition, term])
   const lastFailure = useRef<unknown>(null)
   const cardError = useRef(false)
   async function write(path: string, body: object) {
@@ -1321,8 +1377,18 @@ export function Chat({ inWorkspace, tablet = false, liveReplyPreview, headerSwip
     <div className="chat-pager" id={tabPanelId} role={session ? 'tabpanel' : undefined} aria-label={session ? chatTitle(pane, session) : undefined}><div className="chat-page" ref={page}>
     <ThreadPrimitive.Root className={opening ? 'thread opening' : 'thread'}><div className="chat-scroll" ref={viewport} onTouchStart={swipeStart} onTouchMove={event => { pullMove(event); swipeMove(event) }} onTouchEnd={swipeEnd} onTouchCancel={swipeCancel} onScroll={() => {
       const view = viewport.current
-      if (view && hold.current && Date.now() < hold.current.until && Math.abs(view.scrollTop - hold.current.top) > 2) return
-      if (view) { hold.current = null; sticky.current = view.scrollHeight - view.scrollTop - view.clientHeight < 90; setJump(!sticky.current); scrollByPane.set(pane.id, { top: view.scrollTop, limit, bottom: sticky.current }) }
+      if (!view) return
+      if (hold.current && Date.now() < hold.current.until && Math.abs(view.scrollTop - hold.current.top) > 2) return
+      const position = reading.current
+      if (!hold.current && position.row && view.clientWidth !== position.width) return
+      if (hold.current || sticky.current || view.scrollTop !== position.restoredTop) {
+        hold.current = null
+        position.restoredTop = null
+        sticky.current = view.scrollHeight - view.scrollTop - view.clientHeight < 90
+        setJump(!sticky.current)
+        rememberReadingPosition()
+      }
+      scrollByPane.set(pane.id, { top: view.scrollTop, limit, bottom: sticky.current })
     }}><div className="messages" ref={content}>
       {error && !data && <div className="inline-error" role="alert">{error}<RetryButton label="Retry" className="" onRetry={refresh} /></div>}
       {loading && <Skeleton label="Loading conversation…" className="sk-chat">

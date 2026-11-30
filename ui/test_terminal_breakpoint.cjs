@@ -174,6 +174,99 @@ function assertBare({ wraps, fillsShell }) {
   assert.ok(fillsShell, 'At 800px without a rail or sidebar the chat fills the shell width')
 }
 
+async function measureWhenReady(page, measure, expected) {
+  try {
+    const result = await page.waitForFunction(measure, { selector: selectedChat, expected })
+    return await result.jsonValue()
+  } catch (error) {
+    if (error.name !== 'TimeoutError') throw error
+    // Report the rendered state in the assertion if it never reached the expected state.
+    return page.evaluate(measure, { selector: selectedChat })
+  }
+}
+
+function readingState({ selector, expected }) {
+  const view = document.querySelector(`${selector} .chat-page .chat-scroll`)
+  if (!view) return null
+  const top = view.getBoundingClientRect().top
+  const row = Array.from(view.querySelectorAll('[data-msg-id]')).find(element => {
+    const rect = element.getBoundingClientRect()
+    return rect.height > 0 && rect.bottom > top
+  })
+  const state = { width: innerWidth, viewWidth: view.clientWidth, id: row?.dataset.msgId ?? null,
+    offset: row ? row.getBoundingClientRect().top - top : null,
+    bottomGap: view.scrollHeight - view.clientHeight - view.scrollTop }
+  const ready = !expected || (state.width === expected.width && state.id === expected.id
+    && Math.abs(state.offset - expected.offset) <= 2 && (expected.previousWidth === undefined
+      ? state.bottomGap >= 90 && !!view.parentElement.querySelector('.jump-button')
+      : state.viewWidth !== expected.previousWidth))
+  return ready ? state : null
+}
+
+async function assertReadingPosition(page, chat, id, widths) {
+  const row = chat.locator(`.chat-page [data-msg-id="${id}"]`)
+  const offset = -12
+  const width = await row.evaluate((element, offset) => {
+    const view = element.closest('.chat-scroll')
+    view.scrollTop += element.getBoundingClientRect().top - view.getBoundingClientRect().top - offset
+    return innerWidth
+  }, offset)
+  const saved = await measureWhenReady(page, readingState, { width, id, offset })
+  assert.ok(saved?.bottomGap >= 90, `Reading fixture starts above the bottom: ${JSON.stringify(saved)}`)
+  assert.ok(saved.id === id && saved.offset !== 0 && Math.abs(saved.offset - offset) <= 2,
+    `Reading fixture starts at ${id} with a non-zero offset: ${JSON.stringify(saved)}`)
+  let previousWidth = saved.viewWidth
+  for (const width of widths) {
+    await cross(page, width)
+    const state = await measureWhenReady(page, readingState, { width, id, offset: saved.offset, previousWidth })
+    assert.ok(state?.width === width && state.viewWidth !== previousWidth && state.id === id && Math.abs(state.offset - saved.offset) <= 2,
+      `At ${width}px expected ${id} at offset ${saved.offset}px: ${JSON.stringify(state)}`)
+    previousWidth = state.viewWidth
+  }
+  console.log(`  ${[width, ...widths].join(' → ')}: ${id} stayed first, within 2px of offset ${saved.offset}px`)
+}
+
+function caretState({ selector, expected }) {
+  const input = document.querySelector(`${selector} .composer textarea`)
+  if (!input) return null
+  const style = getComputedStyle(input)
+  const state = { width: innerWidth, inputWidth: input.offsetWidth, height: input.offsetHeight,
+    clientHeight: input.clientHeight, scrollHeight: input.scrollHeight, scrollTop: input.scrollTop,
+    lineHeight: parseFloat(style.lineHeight), focused: document.activeElement === input,
+    selection: [input.selectionStart, input.selectionEnd] }
+  const ready = !expected || (state.width === expected.width && state.inputWidth !== expected.previousWidth
+    && state.height === 180 && (expected.end
+      ? state.scrollTop + state.clientHeight >= state.scrollHeight - 2
+      : state.scrollTop <= state.lineHeight))
+  return ready ? state : null
+}
+
+async function assertCaretPosition(page, input) {
+  const draft = 'A long draft for the caret check. '.repeat(100)
+  await input.fill(draft)
+  await input.evaluate(element => element.setSelectionRange(element.value.length, element.value.length))
+  const wide = await page.evaluate(caretState, { selector: selectedChat })
+  assert.ok(wide?.width === 1280 && wide.focused && wide.selection.every(at => at === draft.length),
+    `Start at 1280px with focus and the caret at the end: ${JSON.stringify(wide)}`)
+  await cross(page, 560)
+  const end = await measureWhenReady(page, caretState, { width: 560, previousWidth: wide.inputWidth, end: true })
+  assert.ok(end?.width === 560 && end.inputWidth !== wide.inputWidth && end.height === 180 && end.focused
+    && end.selection.every(at => at === draft.length) && end.scrollTop + end.clientHeight >= end.scrollHeight - 2,
+    `At 560px the capped draft shows the caret at the end: ${JSON.stringify(end)}`)
+
+  await input.evaluate(element => { element.setSelectionRange(0, 0); element.scrollTop = element.scrollHeight })
+  const beforeStart = await page.evaluate(caretState, { selector: selectedChat })
+  assert.ok(beforeStart?.focused && beforeStart.selection.every(at => at === 0) && beforeStart.scrollTop > beforeStart.lineHeight,
+    `Before widening, the caret is at the start and out of view: ${JSON.stringify(beforeStart)}`)
+  await cross(page, 800)
+  const start = await measureWhenReady(page, caretState, { width: 800, previousWidth: beforeStart.inputWidth, end: false })
+  assert.ok(start?.width === 800 && start.inputWidth !== beforeStart.inputWidth && start.height === 180 && start.focused
+    && start.selection.every(at => at === 0) && start.scrollTop <= start.lineHeight,
+    `At 800px the capped draft shows the caret at the start: ${JSON.stringify(start)}`)
+  await cross(page, 1280)
+  console.log('  1280 → 560 → 800: the capped draft scrolled down to the end and up to the start')
+}
+
 async function singlePane(browser) {
   await fixture(browser, async ({ page, chat, frameLoads }) => {
     // Opening a pane with an unseen finished turn still marks that turn as seen.
@@ -224,6 +317,8 @@ async function chatState(browser) {
     assert.deepEqual(states, [800, 1280].map(width => ({ width, sameMessages: true, focused: true, value: draft, selection: [caret, caret] })))
     console.log('  1280 → 800 → 1280: same message list, at bottom, draft and focus kept, caret at 12')
 
+    await assertReadingPosition(page, chat, 'message-19', [800, 560, 1100, 1280])
+
     await input.fill('A long draft needs more lines when the composer gets narrower. '.repeat(4).trim())
     const wideHeight = await input.evaluate(element => element.clientHeight)
     const inputHeight = async (width, narrow) => {
@@ -237,6 +332,8 @@ async function chatState(browser) {
     await inputHeight(560, true)
     await inputHeight(1280, false)
     console.log('  A long draft rewrapped as the composer narrowed and widened')
+
+    await assertCaretPosition(page, input)
 
     const menu = chat.locator('.keys-menu')
     await chat.locator('.keys-container > button').click()
@@ -277,7 +374,11 @@ async function splitDesk(browser) {
       'The crossings send and queue no prefs key except seen')
     assert.deepEqual(after.desk, desk, 'The saved desk stays the same')
     console.log('  1280 → 800 → 1280: 1 frame load for Alpha, both markers survived, slot 1 restored, desk not written')
-  }, { deskPanes: [beta, alpha] })
+
+    await chat.getByRole('button', { name: 'Back to chat', exact: true }).click()
+    await cross(page, 900)
+    await assertReadingPosition(page, page.locator(`${selectedSlot} ${selectedChat}`), 'message-25', [899, 900, 800, 1280])
+  }, { deskPanes: [beta, alpha], transcript: messages })
 }
 
 async function windowControls(browser) {
