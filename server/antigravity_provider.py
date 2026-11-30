@@ -19,7 +19,7 @@ KEY_FILE = paths.CONFIG / 'gemini-api-key'
 CHOICES = ('google', 'gemini')
 GEMINI_KEY = 'gemini-key'
 BILLING = 'Gemini API key'
-MISSING_KEY = 'The Gemini API key is missing. Save it in Settings › Autonomy, or choose Google sign-in.'
+MISSING_KEY = 'The Gemini API key is missing. Save it in Plan usage › Antigravity, or choose Google sign-in.'
 UNCHECKED = 'Saved, but Google could not check it now.'
 REFUSED = 'Google did not accept this key. Check it in Google AI Studio.'
 MODELS_URL = 'https://generativelanguage.googleapis.com/v1beta/models?pageSize=1'
