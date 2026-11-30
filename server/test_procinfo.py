@@ -95,6 +95,17 @@ class ProcinfoTests(unittest.TestCase):
         self.assertIsNone(procinfo.pid_with_socket('987', os.getuid() + 1, self.proc))
         self.assertIsNone(procinfo.pid_with_socket('missing', os.getuid(), self.proc))
 
+    def test_ipv4_mapped_peer_matches_the_ipv4_socket_table(self):
+        row = f'0: 0100007F:1234 0100007F:5678 01 0 0 0 {os.getuid()} 0 987\n'
+        (self.proc / 'net/tcp').write_text('header\n' + row)
+        self.assertEqual(procinfo.tcp_socket_inode(0x1234, 0x5678, os.getuid(), self.proc,
+                                                  addresses=('::ffff:127.0.0.1', '127.0.0.1')), '987')
+
+    def test_stat_parent_tolerates_non_utf8_process_names(self):
+        stat = self.pid / 'stat'
+        stat.write_bytes(b'42 (name with \xff and )) S 7 0 0\n')
+        self.assertEqual(procinfo.stat_parent(procinfo.read_text(stat)), 7)
+
     def test_errors_propagate(self):
         for read in (procinfo.stat_fields, procinfo.comm, procinfo.argv, procinfo.environ,
                      procinfo.uid, procinfo.fd_targets, procinfo.cwd):

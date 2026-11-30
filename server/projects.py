@@ -433,11 +433,11 @@ def _render(pid, data, home, group=None, backlog_project=None):
     fixed = ['\n## Tab icon\nOnce the task is clear, run `tmux set-option -p -t "$TMUX_PANE" @chat_icon NAME`. NAME: a lucide.dev '
              f'icon name, or svg-X after you write a 24x24 stroke SVG to {paths.TETHER}/icons/X.svg. Skip it if @chat_icon_by is "user" or "tether".\n']
     fixed.append('\n## Naming tabs\nIn replies, write the visible name of a tab in backticks, like `B69 review`: Tether links it. Never write a pane id like %71 unless the user must type it.\n')
-    fixed.append('\n## Claims of absence\nBefore you say that something does not exist, cannot work, or has no fix, read the primary source for the exact version in use: '
-                 'source code, official docs, or the real config. A failed search on guessed names, or a page that did not load, is not evidence of absence. '
-                 'If you did not read the primary source, write "not checked", name what you did not read, and keep looking when the answer can change what the user does.\n')
-    fixed.append('\n## Watchers\nTo watch for events (messages, CI, logs), use Monitor: a script prints one line per new event, no message bodies. '
-                 'Re-arm it when it expires. Use CronCreate only for work due at a set time, never to poll.\n')
+    fixed.append('\n## Claims of absence\nRead the exact version’s source, official docs or config before you say something is absent, cannot work or has no fix. '
+                 'A failed search for guessed names or a page that did not load is not evidence of absence. '
+                 'If you skipped the primary source, write "not checked" and name what you skipped. Keep looking if the answer affects what the user does.\n')
+    fixed.append('\n## Watchers\nFor messages, CI and logs, use Monitor. Print one line per new event and omit message bodies. '
+                 'Re-arm it when it expires. Use CronCreate for scheduled work only. Never use it to poll.\n')
     cli = Path(__file__).resolve().with_name('agent_tab_cli.py')
     fixed.append(f'\n## New tabs and reviewers\nUse your own subagents for searches, research and side work. '
                  'Give separate user tasks to worker tabs. Send a full spec, use `--worktree` for code, then `wait`. '
@@ -457,6 +457,9 @@ def _render(pid, data, home, group=None, backlog_project=None):
                  'When a tab you started or review is done, save a note in notes/ (what it did, outcome, findings), '
                  'then run `close --pane %N`. Busy tabs stay open. '
                  'Asked to close this tab: run `close --self` (exit 0 = it closes after your reply). '
+                 "When this tab's task is finished and verified and your reply ends Needs you: no, run "
+                 '`done --self`: the tab moves to Done (marked by agent; a new user prompt reopens it). '
+                 'Helper and reviewer tabs skip this. '
                  'To coordinate this session\'s tabs: `agent_coordinator_cli.py claim` (same folder).\n')
     backlog = f'{sys.executable} {Path(__file__).resolve().with_name("agent_backlog_cli.py")}'
     fixed.append(f'\n## Backlog\nOne backlog serves all sessions. Change it only with `{backlog}`, never edit its file. '
@@ -471,8 +474,8 @@ def _render(pid, data, home, group=None, backlog_project=None):
                  'Then leave the item and report the new tab name. Hand off one item, then stop.\n')
     reminder = shlex.join((sys.executable, str(Path(__file__).resolve().with_name('agent_reminder_cli.py'))))
     tools = ('\n## Tether tools\n'
-             'If a Tether tool can do what the user asks, use it first. Use outside apps (Outlook, Microsoft To Do, '
-             'calendar events, cron, or CronCreate) only if the user names them.\n'
+             'Use Tether tools first. Use outside apps (Outlook, Microsoft To Do, calendar events, cron or CronCreate) '
+             'only if the user names them.\n'
              f'- Reminders ("remind me", "set a reminder", "follow up on <day>"): `{reminder} add "text" --at "YYYY-MM-DD HH:MM"` (Tether time zone).\n'
              '- Times like `in 2h`, `tomorrow 10:00`, and `10:00` also work. Use `list`, `done R3`, `snooze R3 --until "in 2h"`, or `--help` for repeats.\n'
              '- `tether tools` lists every Tether agent command with its full path and purpose.\n')

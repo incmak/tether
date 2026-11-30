@@ -43,8 +43,9 @@ export function useBacklogNews(api: Api) {
     window.addEventListener('storage', changed)
     return () => { window.removeEventListener(EVENT, changed); window.removeEventListener('storage', changed) }
   }, [])
-  const items = data ? parseBacklog(data.text).filter((row): row is Item => row.kind === 'item' && !row.done) : []
-  useEffect(() => { if (data && seen === null) markSeen(highestRef(items)) })
+  const text = data?.text
+  const items = typeof text === 'string' ? parseBacklog(text).filter((row): row is Item => row.kind === 'item' && !row.done) : []
+  useEffect(() => { if (typeof text === 'string' && seen === null) markSeen(highestRef(items)) })
   const fresh = seen === null ? [] : items.filter(item => item.source && number(item) > seen)
   return { open: items.length, fresh }
 }

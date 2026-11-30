@@ -144,7 +144,7 @@ def move(body, tree):
     return {'ok': True}
 
 
-def done(body, tree):
+def done(body, tree, by='user'):
     pane = body.get('pane')
     entry = tree.bound(pane, body.get('thread'))
     tree.root(pane)
@@ -153,9 +153,12 @@ def done(body, tree):
         raise ValueError('Choose Mark done or Reopen.')
     thread = helper_tabs.verified_thread(entry)
     if mark:
-        task_tree.set_marks(pane, tree.run, done=thread, done_at=time.time())
+        task_tree.set_marks(pane, tree.run, done=thread, done_at=time.time(), done_by=by)
+        summary = f'Marked tab {name(entry)} done'
     else:
         task_tree.set_marks(pane, tree.run, done=None, done_at=None, reopened=thread)
+        summary = f'Reopened tab {name(entry)}'
+    audit.record('tab.done', summary, pane=pane)
     return {'ok': True}
 
 

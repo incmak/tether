@@ -113,6 +113,7 @@ export interface Pane {
   from?: { pane: string; name: string; live: boolean }
   done?: true
   done_mark?: true
+  done_by?: 'user' | 'agent'  // who set the manual Done mark (server/task_tree.py annotate_done)
   moved_by?: 'user'
   escalated?: boolean  // its owner sent a paused review to you (agent_tab_cli.py escalate)
   brief?: TabBrief | null  // the AI name and description of this conversation (server/tab_brief.py)

@@ -124,7 +124,10 @@ class ProjectTests(unittest.TestCase):
             'Exit: 0 finished, 3 timeout (still working), 4 gone, 5 needs_input (with prompt), 6 no_turn (none in 60 s; message may be lost). '
             'When a tab you started or review is done, save a note in notes/ (what it did, outcome, findings), '
             'then run `close --pane %N`. Busy tabs stay open.', text)
-        self.assertIn('Asked to close this tab: run `close --self`', text)
+        self.assertIn('Asked to close this tab: run `close --self` (exit 0 = it closes after your reply). '
+                      "When this tab's task is finished and verified and your reply ends Needs you: no, run "
+                      '`done --self`: the tab moves to Done (marked by agent; a new user prompt reopens it). '
+                      'Helper and reviewer tabs skip this.', text)
         self.assertFalse(projects.has_context(PID, self.home))
         state = projects.state(PID, self.home)
         self.assertEqual((state['chars'], state['fixed_chars'], state['revision']), (0, len(text), 0))

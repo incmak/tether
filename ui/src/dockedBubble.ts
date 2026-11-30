@@ -40,10 +40,10 @@ const tabShape = (place: Place, point: Point): Shape => {
 const freeShape = (point: Point): Shape => ({ translate: translate(point), width: SIZE, height: SIZE, borderRadius: SIZE / 2 })
 const toPoint = (place: Place) => { const b = bounds(); return { x: place.side === 'left' ? b.left : b.right, y: b.top + place.y * (b.bottom - b.top) } }
 
-export function useDockedBubble(storageKey: string, fallback: Place, onEscape?: () => boolean) {
-  const [place, setPlace] = useState(() => loadPlace(storageKey, fallback))
+export function useDockedBubble(storageKey: string, fallback: Place, onEscape?: () => boolean, anchored = false) {
+  const [place, setPlace] = useState(() => anchored ? fallback : loadPlace(storageKey, fallback))
   const settled = useRef(place)
-  const [point, setPoint] = useState(() => toPoint(place))
+  const [point, setPoint] = useState(() => anchored ? { x: 0, y: 0 } : toPoint(place))
   const [dragging, setDragging] = useState(false)
   const [open, setOpen] = useState(false)
   const [closing, setClosing] = useState(false)
@@ -62,6 +62,7 @@ export function useDockedBubble(storageKey: string, fallback: Place, onEscape?: 
   const docked = !dragging
 
   useEffect(() => {
+    if (anchored) return
     const fit = () => {
       if (flight.current) window.clearTimeout(flight.current)
       flight.current = 0
@@ -76,7 +77,7 @@ export function useDockedBubble(storageKey: string, fallback: Place, onEscape?: 
     fit()
     window.addEventListener('resize', fit)
     return () => window.removeEventListener('resize', fit)
-  }, [])
+  }, [anchored])
 
   const close = useCallback((focus = true) => {
     if (!open || closing) return
@@ -189,7 +190,7 @@ export function useDockedBubble(storageKey: string, fallback: Place, onEscape?: 
     maxHeight: above ? point.y - 10 - EDGE : window.innerHeight - point.y - SIZE - 10 - EDGE,
     transformOrigin: `${place.side === 'left' ? 'left' : 'right'} ${above ? 'bottom' : 'top'}`,
   }
-  const shape = docked ? tabShape(place, point) : freeShape(point)
+  const shape = anchored ? undefined : docked ? tabShape(place, point) : freeShape(point)
   useLayoutEffect(() => {
     // Keep React's shape changes from resetting an active drag or release.
     const el = button.current, shape = visual.current
@@ -222,7 +223,7 @@ export function useDockedBubble(storageKey: string, fallback: Place, onEscape?: 
   const tabTop = point.y + (SIZE - TAB_H) / 2
   useEffect(() => {
     const el = button.current, shell = el?.parentElement
-    if (!el || !shell || !docked) return
+    if (anchored || !el || !shell || !docked) return
     let frame = 0
     // Text changes can make a card taller without a mutation the observer below sees; the sizes catch that.
     const sizes = new ResizeObserver(() => queue()), sized = new Set<HTMLElement>()
@@ -247,9 +248,9 @@ export function useDockedBubble(storageKey: string, fallback: Place, onEscape?: 
     watch.observe(shell, { subtree: true, childList: true, attributes: true, attributeFilter: ['class', 'hidden', 'style', 'open'] })
     window.addEventListener('resize', queue)
     return () => { cancelAnimationFrame(frame); watch.disconnect(); sizes.disconnect(); window.removeEventListener('resize', queue) }
-  }, [docked, tabTop])
+  }, [anchored, docked, tabTop])
 
-  return { point, place, docked, dragging, open, closing, button, pop, shape, popStyle, close, down, move, up, click }
+  return { point, place, docked, dragging, open, closing, button, pop, shape, popStyle: anchored ? undefined : popStyle, close, down, move, up, click }
 }
 
 const FOOT = '.chat-panel:not(.shell-page) :is(.notice-stack, .heads-up, .choice-dock, .working-line, .status-stack, .composer-area)'

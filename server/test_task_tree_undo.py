@@ -78,7 +78,7 @@ class TaskTreeUndoTests(unittest.TestCase):
             if command[-1] == '#{pane_id}':
                 return CompletedProcess(command, 0, stdout='\n'.join(self.entries))
             lines = ['\t'.join((pane, '', '', json.dumps(self.records[pane]) if self.records[pane] else '',
-                                entry['tmux_session'], '', '', ''))
+                                entry['tmux_session'], '', '', '', ''))
                      for pane, entry in self.entries.items()]
             return CompletedProcess(command, 0, stdout='\n'.join(lines))
         if command[1:4] == ['set-option', '-p', '-t']:

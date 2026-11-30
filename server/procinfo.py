@@ -1,6 +1,7 @@
 """Platform process information and the raw readers used by injectable process scans."""
 import ctypes
 import errno
+import ipaddress
 import os
 from pathlib import Path
 import struct
@@ -28,9 +29,14 @@ def _parse_ps(text):
     return result
 
 
-def _darwin_ps():
+def _darwin_ps(timeout=1):
     return subprocess.run(['ps', '-ax', '-o', 'pid=,ppid=,pgid=,tpgid=,stat=,uid='],
-                          check=True, capture_output=True, text=True, timeout=1).stdout
+                          check=True, capture_output=True, text=True, timeout=timeout).stdout
+
+
+def darwin_parents(timeout):
+    """Read fresh parent links for a caller check, outside the shared snapshot lock."""
+    return {pid: row['ppid'] for pid, row in _parse_ps(_darwin_ps(timeout)).items()}
 
 
 def _darwin_snapshot(pid=None, fresh=False):
@@ -128,9 +134,12 @@ def _darwin_lsof(pid):
     return _parse_lsof(result.stdout)
 
 
-def _parse_socket_owner(text, local_port, remote_port):
+def _parse_socket_owner(text, local_port, remote_port, addresses=None):
     names = {'127.0.0.1:%d->127.0.0.1:%d' % (local_port, remote_port),
              '[::1]:%d->[::1]:%d' % (local_port, remote_port)}
+    if addresses is not None:
+        local, remote = (f'[{host}]' if ':' in host else host for host in addresses)
+        names = {f'{local}:{local_port}->{remote}:{remote_port}'}
     pid = None
     for line in text.splitlines():
         if line.startswith('p'):
@@ -141,7 +150,7 @@ def _parse_socket_owner(text, local_port, remote_port):
 
 
 def read_text(path):
-    return Path(path).read_text()
+    return Path(path).read_text(errors='surrogateescape')
 
 
 def read_bytes(path):
@@ -292,32 +301,80 @@ def cwd(pid, proc=Path('/proc'), *, readlink=None):
     return (os.readlink if readlink is None else readlink)(proc / str(pid) / 'cwd')
 
 
-def tcp_socket_inode(local_port, remote_port, uid, proc=Path('/proc')):
+def _tcp_addresses(addresses, table):
+    ips = [ipaddress.ip_address(host) for host in addresses]
+    if table == 'tcp':
+        ips = [getattr(ip, 'ipv4_mapped', None) or ip for ip in ips]
+        if any(ip.version != 4 for ip in ips):
+            return None
+    else:
+        ips = [ipaddress.IPv6Address(f'::ffff:{ip}') if ip.version == 4 else ip for ip in ips]
+    return tuple(''.join(f'{word:08X}' for (word,) in struct.iter_unpack('=I', ip.packed)) for ip in ips)
+
+
+def tcp_socket_inode(local_port, remote_port, uid, proc=Path('/proc'), *, read=read_text,
+                     check=lambda: None, addresses=None):
     for table in ('tcp', 'tcp6'):
+        check()
+        pair = _tcp_addresses(addresses, table) if addresses is not None else None
+        if addresses is not None and pair is None:
+            continue
         try:
-            rows = (proc / 'net' / table).read_text().splitlines()[1:]
+            rows = read(f'{proc}/net/{table}').splitlines()[1:]
         except OSError:
             continue
         for row in rows:
+            check()
             fields = row.split()
             if len(fields) > 9 and fields[3] == '01':
-                local = int(fields[1].rsplit(':', 1)[1], 16)
-                remote = int(fields[2].rsplit(':', 1)[1], 16)
-                if local == local_port and remote == remote_port and int(fields[7]) == uid:
+                local_host, local = fields[1].rsplit(':', 1)
+                remote_host, remote = fields[2].rsplit(':', 1)
+                if (int(local, 16) == local_port and int(remote, 16) == remote_port and int(fields[7]) == uid
+                        and (pair is None or pair == (local_host, remote_host))):
                     return fields[9]
     return None
 
 
-def pid_with_socket(inode, uid, proc=Path('/proc')):
-    for pid in pids(proc):
+def pid_with_socket(inode, uid, proc=Path('/proc'), *, candidates=None, ls=list_dir, link=read_link,
+                    owner=uid_of, check=lambda: None):
+    if candidates is None:
+        check()
+        candidates = (int(name) for name in ls(os.fspath(proc)) if name.isdigit())
+    target = f'socket:[{inode}]'
+    for pid in candidates:
+        check()
+        folder = f'{proc}/{pid}'
         try:
-            if uid_of(proc / str(pid)) != uid:
+            if owner(folder) != uid:
                 continue
-            for _, target in fd_targets(pid, proc):
-                if target == 'socket:[%s]' % inode:
-                    return pid
+            fds = ls(folder + '/fd')
         except OSError:
             continue
+        for fd in fds:
+            check()
+            try:
+                if link(f'{folder}/fd/{fd}') == target:
+                    return pid
+            except OSError:
+                continue
+    return None
+
+
+def stat_parent(text):
+    # comm may contain spaces or parentheses. State and ppid follow the final ')'.
+    return int(text.rsplit(')', 1)[1].split()[1])
+
+
+def pane_for_pid(pid, panes, parent_of, check):
+    visited = set()
+    while pid > 0:
+        check()
+        if pid in panes:
+            return panes[pid]
+        if pid in visited:
+            raise ValueError('Process parent cycle')
+        visited.add(pid)
+        pid = parent_of(pid)
     return None
 
 
@@ -329,12 +386,14 @@ def foreground_differs(pid, proc=Path('/proc')):
     return fields[2] != fields[5]
 
 
-def socket_owner(local_port, remote_port, uid):
+def socket_owner(local_port, remote_port, uid, *, timeout=1, addresses=None):
     if DARWIN:
         result = subprocess.run(['lsof', '-nP', '-a', '-u', str(uid), '-iTCP:%d' % local_port,
                                  '-sTCP:ESTABLISHED', '-F', 'pn'],
-                                capture_output=True, text=True, timeout=1)
-        return _parse_socket_owner(result.stdout, local_port, remote_port)
+                                capture_output=True, text=True, timeout=timeout)
+        if addresses is not None and result.returncode:
+            return None
+        return _parse_socket_owner(result.stdout, local_port, remote_port, addresses)
     inode = tcp_socket_inode(local_port, remote_port, uid)
     return pid_with_socket(inode, uid) if inode is not None else None
 
