@@ -351,6 +351,7 @@ COMPUTED_ROUTES = {
     ('work.ts', 'GET', 'api', 'BOARD_PATH'): ('work/board',),
     # Forwarding helpers. Their call sites supply the route and are scanned separately.
     ('App.tsx', 'POST', 'request', 'path'): (),
+    ('BrowserPopout.tsx', 'POST', 'request', 'path'): (),
     ('BrowserPanel.tsx', 'POST', 'baseApi', "body === undefined ? `${path}${path.includes('?') ? '&' : '?'}browser=${which}` : path"): (),
     ('BrowserPanel.tsx', 'POST', 'api', 'path'): (),
     ('Chat.tsx', 'POST', 'api', 'path'): (),
