@@ -66,12 +66,14 @@ LOSS_TICKS = 30
 START_WAIT = 300
 AGENT_PROMPT_TTL = 600  # an agent prompt that started no turn in 10 minutes no longer blocks Mak's restart
 SEND_GAP = 6
+DEFER_PROBE_GAP = 10
 TRANSCRIPT_TAIL_BYTES = 256 * 1024
 PENDING_IDLE_TICKS = 150  # about five minutes of Idle polls with an incomplete reply
 REPLY_PENDING = object()  # the request reached the transcript and its turn has yet to end
 UUID = re.compile(r'[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}')
 _lock = threading.Lock()
 _last_sent = {}
+_last_defer_probe = {}
 _feedback_in_flight = {}
 
 
@@ -128,11 +130,6 @@ def _clean_reviewer_counts(values):
 
 def _is_time(value):
     return type(value) is int or type(value) is float and math.isfinite(value)
-
-
-def _is_deferral_notice(value):
-    return (isinstance(value, dict) and _is_time(value.get('sent_at'))
-            and all(isinstance(value.get(key), str) for key in ('prompt', 'before')))
 
 
 def _sanitize(row):
@@ -238,10 +235,6 @@ def _sanitize(row):
     if (not isinstance(feedback, dict) or type(feedback.get('sent_at')) not in (int, float)
             or feedback.get('phase') not in ('queued', 'pending', 'working')):
         row.pop('feedback_turn', None)
-    elif 'deferral' in feedback and not _is_deferral_notice(feedback['deferral']):
-        row['feedback_turn'] = {key: value for key, value in feedback.items() if key != 'deferral'}
-    if 'deferral_notice' in row and not _is_deferral_notice(row['deferral_notice']):
-        row.pop('deferral_notice')
     return row
 
 
@@ -401,6 +394,10 @@ def _write(rows, *, adopt=()):
             json.dump(retained, stream)
         _backup_legacy_store()
         os.replace(temporary, FILE)
+        if _last_defer_probe:
+            waiting = {_link_id(row) for row in retained if _is_link(row) and row.get('deferred')}
+            for key in _last_defer_probe.keys() - waiting:
+                _last_defer_probe.pop(key, None)
     finally:
         if temporary and os.path.exists(temporary):
             os.unlink(temporary)
@@ -1258,6 +1255,30 @@ def _review_entry(worker, folder):
     return dict(worker, review_folder=folder) if isinstance(folder, str) and folder else worker
 
 
+def _probe_deferred(link, worker, scope, commit, folder):
+    """Return the changed worktree for a commit wait, or its full scope for a change wait."""
+    key = _link_id(link)
+    now = time.monotonic()
+    if now - _last_defer_probe.get(key, float('-inf')) < DEFER_PROBE_GAP:
+        return None, None
+    _last_defer_probe[key] = now
+    deferred = link['deferred']
+    if deferred['wait'] == 'commit':
+        current = _call(folder, worker)
+        if isinstance(current, str) and current:
+            head = _call(commit, _review_entry(worker, current))
+            if isinstance(head, str) and head and (current != deferred['folder'] or head != deferred['commit']):
+                return current, None
+    else:
+        target = _call(scope, worker)
+        if (isinstance(target, dict) and isinstance(target.get('commit'), str) and target['commit']
+                and isinstance(target.get('folder'), str) and target['folder']
+                and type(target.get('dirty')) is bool and isinstance(target.get('mark'), str)
+                and not _same_scope(deferred, target)):
+            return None, target
+    return None, None
+
+
 def _verdict_state(link, worker, scope, commit=None, verified_folder=None):
     """Read the verdict's worktree before delivery can start another worker turn. When the scope read fails, keep the
     approved commit and the worktree that the HEAD read just verified, so a later commit there is still a change."""
@@ -1364,25 +1385,8 @@ def _prompt_kind(marker):
     return marker if isinstance(marker, str) else marker[0]  # old stores have no send time
 
 
-def _deferral_notice_finished(notice, turn_read, reply_digest):
+def _idle_source(link, cap, turn_read):
     source, started_at, finished_at = turn_read
-    if not isinstance(source, tuple) or source[:2] != ('review-feedback', notice['prompt']):
-        return False
-    sent_at = notice['sent_at']
-    receipt_at = source[2]
-    if (started_at is not None and started_at < sent_at
-            or type(receipt_at) is int and receipt_at < int(sent_at * 1000)):
-        return False
-    if finished_at is not None:
-        return finished_at >= sent_at
-    # A fresh bound receipt can prove the turn when the transcript has no time and repeats the last reply.
-    return type(receipt_at) is int or reply_digest() != notice['before']
-
-
-def _idle_source(link, cap, turn_read, reply_digest):
-    source, started_at, finished_at = turn_read
-    if isinstance(source, tuple):
-        source = source[0]  # A deferral carries its prompt digest, but it is still review feedback.
     pending = cap.get('review_prompts', [])
     feedback = cap.get('feedback_turn')
     observed = ('restart' in cap or link['seen_working'] or
@@ -1420,9 +1424,7 @@ def _idle_source(link, cap, turn_read, reply_digest):
         sent_at = feedback['sent_at']
         after_send = ((turn_at is None or turn_at >= sent_at) and
                       (finished_at is None or finished_at >= sent_at))
-        notice = feedback.get('deferral')
-        if (_deferral_notice_finished(notice, turn_read, reply_digest) if notice else
-                after_send and source in ('review-feedback', 'review-summary', 'review-correction', 'review-grant')):
+        if after_send and source in ('review-feedback', 'review-summary', 'review-correction', 'review-grant'):
             cap.pop('feedback_turn')
         elif feedback['phase'] == 'queued':
             # An idle tick can be the end of the turn that was already running when we queued feedback.
@@ -1468,11 +1470,10 @@ def _parent_options(worker):
 
 
 DEFERRAL_END = 'Continue the work your instructions give. If nothing is left to do before that, stop and wait.'
-DEFERRAL_HEAD = re.compile(r'^\[Tether review\] The reviewer tab \(%[0-9]+\) deferred this review:\n\n')
 FEEDBACK = (
     (re.compile(r'^\[Tether review\] Feedback from the reviewer tab \(%[0-9]+\):\n\n'),
      '\n\nFix what it raises, then stop and wait.'),
-    (DEFERRAL_HEAD, DEFERRAL_END),
+    (re.compile(r'^\[Tether review\] The reviewer tab \(%[0-9]+\) deferred this review:\n\n'), DEFERRAL_END),
     (re.compile(r'^\[Tether review\] Stopped after [0-9]+ review rounds: the reviewer tab \(%[0-9]+\) '
                 r'still finds blocking problems\. Do not fix them in this turn\. Mak decides the next step\.'),
      'then end with "Needs you: yes".'),
@@ -1493,21 +1494,20 @@ GRANT_PROMPT = re.compile(
     r'(?: No reviewer tab is linked: start one with python3 [^\r\n]+/agent_tab_cli\.py start --reviews-me\.)?')
 
 
-def prompt_source(entry, record, text, *, identify_deferral=False):
+def prompt_source(entry, record, text):
     """Classify a native prompt for callers that decide who started a turn."""
     receipt = injected_prompts.bound_receipt(entry, record)
     if receipt is not None:
-        return (_relay_source(text, identify_deferral=identify_deferral, receipt_at=receipt.get('at'))
-                if receipt['metadata']['prompt'] == 'review' else None) or 'tether'
+        return (_relay_source(text) if receipt['metadata']['prompt'] == 'review' else None) or 'tether'
     if injected_prompts.has_delivery_id(text):
         return injected_prompts.UNKNOWN_RECEIPT
     if injected_prompts.keeps_receipts(entry) and not injected_prompts.is_legacy(
             record.get('timestamp'), injected_prompts.cutover_ms()):
         return None
-    return _relay_source(text, identify_deferral=identify_deferral)
+    return _relay_source(text)
 
 
-def _relay_source(text, *, identify_deferral=False, receipt_at=None):
+def _relay_source(text):
     text = injected_prompts.strip_delivery_id(shell_log.strip_folder_note(continuations.unwrap(text)))
     if text.startswith(PARENT_SUMMARY) and text.rstrip().endswith(PARENT_SUMMARY_END):
         return 'review-summary'
@@ -1519,11 +1519,8 @@ def _relay_source(text, *, identify_deferral=False, receipt_at=None):
     if text.startswith(CORRECTION_HEAD) and any(text.rstrip().endswith(f'{CORRECTION_ACTION} {end}')
             for end in (CORRECTION_PAUSED, CORRECTION_REQUESTED, CORRECTION_WAIT)):
         return 'review-correction'
-    for head, tail in FEEDBACK:
-        if head.match(text) and text.rstrip().endswith(tail):
-            if identify_deferral and head is DEFERRAL_HEAD:
-                return 'review-feedback', _digest(' '.join(text.split())), receipt_at
-            return 'review-feedback'
+    if any(head.match(text) and text.rstrip().endswith(tail) for head, tail in FEEDBACK):
+        return 'review-feedback'
     return None
 
 
@@ -1718,8 +1715,6 @@ def _step(link, cap, snapshot, entries, status, send, last_reply, awaiting, clea
           work_mark, review_reply, stalled_replies, turn_source, turn_reads, sources, level, parent, reply_effect,
           scope=None, commit=None, fresh=None, folder=None):
     key = _cap_key(link)
-    if key in turn_reads and turn_reads[key] is None:
-        raise injected_prompts.ReceiptsUnreadable('Review turn source unavailable this tick')
     worker = entries.get(link['worker'])
     reviewer = entries.get(link['reviewer'])
     if link['reviewer_thread'] is None:
@@ -1744,24 +1739,33 @@ def _step(link, cap, snapshot, entries, status, send, last_reply, awaiting, clea
     link.pop('lost_ticks', None)
     link.pop('lost_reason', None)
     state = status(worker)['state']
+    deferred = link.get('deferred')
+    probe_idle = (state == 'Idle' and deferred and not link.get('awaiting')
+                  and not (link['seen_working'] or link.get('approved_turn')))
+    if key in turn_reads and turn_reads[key] is None and not probe_idle:
+        raise injected_prompts.ReceiptsUnreadable('Review turn source unavailable this tick')
     turn = key, cap.get('cap_reset')
     # Only the correction's own pending turn is not a work turn. A marker left by another turn must not block reviews.
     correction_turn = ((feedback := cap.get('feedback_turn')) is not None
                        and ['review-correction', feedback['sent_at']] in cap.get('review_prompts', ()))
-    def reply_digest():
-        return _digest(last_reply(worker))
-
     source = started_at = finished_at = None
     clipped = False
     upgrade_paused = cap.get('paused') == UPGRADE_PAUSE
     between_ticks = state == 'Idle' and upgrade_paused and 'restart' not in cap
-    if state == 'Idle' and (between_ticks or 'restart' in cap or link['seen_working'] or link.get('approved_turn')
-                            or cap.get('review_prompts') or cap.get('feedback_turn') or link.get('deferral_notice')
-                            or turn in sources):
-        if key not in turn_reads:
-            turn_reads[key] = None  # Defer every link for this cap if the read fails.
+    read_turn = state == 'Idle' and (between_ticks or 'restart' in cap or link['seen_working']
+                                    or link.get('approved_turn') or cap.get('review_prompts')
+                                    or cap.get('feedback_turn') or turn in sources)
+    if read_turn and key not in turn_reads:
+        turn_reads[key] = None
+        try:
             read = turn_source(worker) if turn_source is not None else (None if between_ticks else 'user')
+        except injected_prompts.ReceiptsUnreadable:
+            # A state probe can still run. Leave the cap's turn markers for the next readable tick.
+            if not probe_idle:
+                raise
+        else:
             turn_reads[key] = read if isinstance(read, tuple) else (read, None, None)
+    if read_turn and turn_reads[key] is not None:
         if upgrade_paused:
             # A parent stamps the cap before it sends the prompt. The store has it once its turn is readable.
             with _lock:
@@ -1783,10 +1787,10 @@ def _step(link, cap, snapshot, entries, status, send, last_reply, awaiting, clea
                 cap['restart'] = _restart_state(cap)
         else:
             if turn not in sources:
-                sources[turn] = _idle_source(link, cap, turn_reads[key], reply_digest)
+                sources[turn] = _idle_source(link, cap, turn_reads[key])
             source, started_at, finished_at, clipped = sources[turn]
     summary = source == 'review-summary'
-    if state == 'Idle' and 'restart' in cap:
+    if state == 'Idle' and 'restart' in cap and turn_reads[key] is not None:
         start = cap.pop('restart')
         start = start if isinstance(start, dict) else {}
         if upgrade_paused:
@@ -2035,18 +2039,12 @@ def _step(link, cap, snapshot, entries, status, send, last_reply, awaiting, clea
                                 f'{_bounded_reply(reply, reviewer)}\n\nNo review round was counted. '
                                 f'Tether asks the reviewer again {again}. {DEFERRAL_END}')
                         requested = link.get('request_scope')
-                        before = reply_digest() if requested is not None else None
                         if not _send_worker(link, cap, snapshot, worker, text, state, send, clear,
                                             entries, delivery, blocking=True):
                             return link
                         link['deferrals'] = link.get('deferrals', 0) + 1
                         if requested is not None:
                             link['deferred'] = dict(requested, wait=wait)
-                            notice = dict(sent_at=cap['feedback_turn']['sent_at'],
-                                          prompt=_digest(' '.join(text.split())), before=before)
-                            cap['feedback_turn']['deferral'] = notice
-                            if wait == 'change':
-                                link['deferral_notice'] = notice
                         link.pop('empty_turn', None)
                     link['awaiting'] = False
                 else:
@@ -2106,32 +2104,20 @@ def _step(link, cap, snapshot, entries, status, send, last_reply, awaiting, clea
                         'retries', 'request_id', 'send_reply', 'verify_ticks'):
                 link.pop(key, None)
         return link
-    if state == 'Idle' and source == injected_prompts.UNKNOWN_RECEIPT:
+    if state == 'Idle' and source == injected_prompts.UNKNOWN_RECEIPT and not probe_idle:
         # This completion cannot start a review. A later turn can still do so.
         link['seen_working'] = False
         return link
-    deferred = link.get('deferred')
-    probe_commit = False
-    if state == 'Idle' and deferred:
-        if notice := link.get('deferral_notice'):
-            if _deferral_notice_finished(notice, turn_reads[key], reply_digest):
-                link.pop('deferral_notice')
-                link['seen_working'] = True  # Keep the completion if the request cannot be delivered this tick.
-            elif source == 'user' and started_at is not None and started_at > notice['sent_at']:
-                link.pop('deferral_notice')  # The latest user turn has passed this notice.
-        if (deferred['wait'] == 'commit' and 'feedback_turn' not in cap
-                and not (link['seen_working'] or link.get('approved_turn') or source == 'review-grant')):
-            # A commit can land while the pane stays Idle. Read the full scope only when HEAD moves.
-            head = _call(commit, _review_entry(worker, deferred['folder']))
-            probe_commit = isinstance(head, str) and bool(head) and head != deferred['commit']
+    probe_folder, target = None, None
+    if probe_idle and source != 'review-grant':
+        probe_folder, target = _probe_deferred(link, worker, scope, commit, folder)
     if state == 'Working':
         if link['worker'] not in awaiting and not correction_turn:
             link['seen_working'] = True
     elif state == 'Idle' and (link['seen_working'] or link.get('approved_turn') or source == 'review-grant'
-                              or probe_commit):
+                              or probe_folder or target is not None):
         if source == 'review-grant':
             link['seen_working'] = True  # This turn can start and end between polls.
-        target = None
         if link.get('approved_turn'):
             approved = link.get('approved_state') or {}
             at = approved.get('at', feedback['sent_at'] if feedback is not None else None)
@@ -2199,16 +2185,17 @@ def _step(link, cap, snapshot, entries, status, send, last_reply, awaiting, clea
             return link
         delivered = False
         if reviewer.get('writable'):
-            was_bound = 'review_commit' in link or 'follow_up_folder' in link
+            was_bound = probe_folder is not None or 'review_commit' in link or 'follow_up_folder' in link
             if was_bound and 'scope_retry_at' in link:
                 now = time.time()
                 # A clock rollback can put the saved retry farther away than any backoff we set.
                 if now < link['scope_retry_at'] <= now + SCOPE_BACKOFF[-1]:
                     return link
             if target is None:
-                target = _call(scope, _review_entry(worker, deferred['folder'] if probe_commit
-                                                   else link.get('follow_up_folder')))
+                target = _call(scope, _review_entry(worker, probe_folder or link.get('follow_up_folder')))
             target = target if isinstance(target, dict) and isinstance(target.get('commit'), str) else None
+            if probe_folder and target is not None and (not target['commit'] or target.get('folder') != probe_folder):
+                target = None
             if deferred and _same_scope(deferred, target, commit_only=deferred['wait'] == 'commit'):
                 for key in SCOPE_RETRY_FIELDS:
                     link.pop(key, None)
@@ -2306,7 +2293,6 @@ def _step(link, cap, snapshot, entries, status, send, last_reply, awaiting, clea
                 pass
         if delivered:
             link.pop('deferred', None)
-            link.pop('deferral_notice', None)
             link.pop('request_scope', None)
             link['request_unchanged'] = unchanged
             link.pop('stalled', None)
