@@ -163,6 +163,14 @@ A delivered answer clears the tab's "waiting on you" state in Tether, like an an
 A card takes answers for one day; after that, answer in Tether.
 The reply keys are kept in the owner-only `~/.cache/mobile-tmux/teams-replies.json`.
 
+Full auto sends a daily follow-up for unanswered questions in the BriskBot 1:1 chat. After an ask waits 24 hours,
+it can join the next digest at the Attention digest hour in the Tether time zone. The digest links to up to eight
+tabs, oldest first. Opening a tab still leaves its question eligible. Snoozing restarts the wait.
+After BriskBot accepts the digest, the stale ask rule can move the included asks to Later. Use Undo to bring one
+back to Attention. During Do Not Disturb, while Teams delivery is off, or when delivery cannot be confirmed,
+the ask stays in Attention.
+To turn off this digest separately, set `"ask_digest_enabled": false` in `~/.config/mobile-tmux/urgent-ping.json`.
+
 Attachments use random names in the owner-only `~/.cache/mobile-tmux/uploads/` folder and expire after a week.
 The agent receives the file path. It may request permission to read that folder.
 The upload endpoint does not serve files back; authenticated file previews use separate checks for paths, types, and secrets.

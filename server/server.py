@@ -478,6 +478,32 @@ def review_level(entry):
         return 0
 
 
+def blocking_ask_owner(entry):
+    """True for a personal Full-auto tab, False for other tabs, None if context cannot be confirmed."""
+    if entry.get('role') == 'advisor' or entry.get('helper') == 'reviewer' or entry.get('friday_draft'):
+        return False
+    if not helper_tabs.verified_thread(entry):
+        return None
+    try:
+        shown = codex_level._tmux('display-message', '-p', '-t', entry['id'],
+                                 '#{pane_id}\t#{session_id}\t#{@project}\t#{@tether_helper}')
+        fields = shown.stdout.rstrip('\n').split('\t', 3)
+        if shown.returncode or len(fields) != 4 or fields[:2] != [entry['id'], entry.get('tmux_session')]:
+            return None
+        pid, raw = fields[2:]
+        if pid and not autonomy.PROJECT_ID.fullmatch(pid):
+            return None
+        if raw:
+            record = helper_tabs._record(raw)
+            if record is None:
+                return None
+            if helper_tabs.placement_owner(record)[0] is not None:
+                return False
+        return autonomy.resolve(pid or None)['level'] == 5
+    except (OSError, subprocess.SubprocessError):
+        return None
+
+
 def review_parent(entry, entries):
     try:
         exists, record = helper_tabs.load(entry['id'], subprocess.run)
@@ -644,7 +670,8 @@ def monitor_notices():
             print(f'auto-merge observe failed: {exc!r}', file=sys.stderr)
         try:
             attention.STORE.observe(entries, shared_status, notification_reply_turn,
-                                    lambda entry: timeline(entry['id'])['finished'], notification_version)
+                                    lambda entry: timeline(entry['id'])['finished'], notification_version,
+                                    followup_for=blocking_ask_owner)
             digest = attention.STORE.digest_due()
             if digest:
                 notify(digest, False)

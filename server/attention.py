@@ -5,6 +5,7 @@ An ask starts when a turn ends with "Needs you: yes", or when the pane shows an 
 "Needs you: yes". A prompt ask also clears when it leaves the screen. A reply ask follows its conversation
 when the conversation returns to a live pane. Opening the tab only marks it opened.
 Urgent asks get a three-minute grace period before an unopened ask can send a Teams ping.
+Full-auto blocking replies can get one daily Teams follow-up before the stale rule moves them to Later.
 The state lives in one JSON file (paths.ATTENTION), written atomically, so asks survive a restart.
 """
 from datetime import datetime
@@ -37,6 +38,8 @@ RETENTION = 30 * 86400
 TURN_REFRESH_INTERVAL = 86400
 TURN_HISTORY_LIMIT = 50
 URGENT_GRACE = 180
+FOLLOWUP_LIMIT = 8
+FOLLOWUP_RETRY = 3600
 LIMIT = 160
 CALL_LIMIT = 300
 QUIET = 8  # seconds after you answer a prompt in which the same prompt, still on screen, does not start a new ask
@@ -47,6 +50,9 @@ ASK_ID = re.compile(r'[0-9a-f]{12}')
 LEAD = r'(?:(?:[-•>]|\d{1,2}[.)])\s*)?'  # a bullet, quote or list number before the label
 NEXT = re.compile(r'^' + LEAD + r'Next:\s*(.+)$', re.I)
 URGENT = re.compile(r'^' + LEAD + r'\**Urgent:\**\s*(.+)$', re.I)
+BLOCKING_HEADING = 'what i need from you:'
+ORDERED_ITEM = re.compile(r'^\d+[.)]\s+\S')
+FENCE = re.compile(r'^ {0,3}(`{3,}|~{3,})(.*)$')
 
 
 class AttentionError(Exception):
@@ -72,6 +78,28 @@ def reply_ask(reply):
     plain = [line for line in plain if line]
     found = next((match[1] for match in map(NEXT.match, reversed(plain)) if match), None)
     return status, _clip(found if found is not None else (plain[-1] if plain else ''))
+
+
+def blocking_reply(reply):
+    """Recognize the numbered action or decision section at the end of a non-urgent reply."""
+    status, lines = status_line(reply)
+    if status != 'yes' or urgent_text(reply):
+        return False
+    footer = []
+    fence = ''
+    for line in lines:
+        if match := FENCE.match(line):
+            if not fence:
+                fence = match[1]
+            elif match[1].startswith(fence) and not match[2].strip():
+                fence = ''
+        elif not fence and (plain := re.sub(r'[*`]', '', line).strip()):
+            footer.append(plain)
+    if fence or len(footer) < 3 or not NEXT.fullmatch(footer[-1]):
+        return False
+    heading = next((i for i in range(len(footer) - 2, -1, -1)
+                    if footer[i].lstrip('# ').lower() == BLOCKING_HEADING), None)
+    return heading is not None and bool(ORDERED_ITEM.match(footer[heading + 1]))
 
 
 def urgent_text(reply):
@@ -120,6 +148,7 @@ class Attention:
         self.path, self.clock = Path(path or paths.ATTENTION), clock
         self.on_urgent, self.log = on_urgent, log
         self.lock = threading.Lock()
+        self._followup_running = False
         self._failed_moves, self._failed_undos = {}, {}
         self.checked, self.latest, self.quiet = {}, {}, {}
         self._legacy_needs_save = False
@@ -128,6 +157,7 @@ class Attention:
         self.turns, self.parked = data['turns'], data['parked']
         self.legacy, self.rules = data['legacy'], data['rules']
         self.undos = data['undos']
+        self.followup = data['followup']
 
     def _load(self):
         try:
@@ -179,6 +209,8 @@ class Attention:
         stale = rules.get('stale') if isinstance(rules, dict) else None
         digest = data.get('digest') if isinstance(data.get('digest'), dict) else {}
         hour = digest.get('hour')
+        followup = data.get('followup') if isinstance(data.get('followup'), dict) else {}
+        day, retry = followup.get('day'), followup.get('retry_at')
         saved_undos = data.get('undos')
         if not isinstance(saved_undos, dict):
             saved_undos = {}
@@ -188,6 +220,8 @@ class Attention:
                  and all(isinstance(item.get(key), str) for key in ('pane', 'thread', 'ask'))
                  and isinstance(item.get('actor'), dict)}
         return {'asks': asks, 'seen': seen, 'turns': turns, 'parked': parked, 'legacy': legacy, 'undos': undos,
+                'followup': {'day': day if isinstance(day, str) and re.fullmatch(r'\d{4}-\d{2}-\d{2}', day) else '',
+                             'retry_at': retry if type(retry) in (int, float) and 0 < retry < float('inf') else 0},
                 'rules': {'stale': stale if isinstance(stale, bool) else True},
                 'digest': {'enabled': digest.get('enabled') is True,
                            'hour': hour if isinstance(hour, int) and 0 <= hour <= 23 else 9,
@@ -217,7 +251,7 @@ class Attention:
             with os.fdopen(fd, 'w') as stream:
                 json.dump({'version': 1, 'asks': self.asks, 'seen': self.seen, 'digest': self.digest,
                            'turns': self.turns, 'parked': self.parked, 'legacy': self.legacy,
-                           'rules': self.rules, 'undos': self.undos}, stream)
+                           'rules': self.rules, 'undos': self.undos, 'followup': self.followup}, stream)
             os.replace(temp, self.path)
             self._legacy_needs_save = False
         except OSError:
@@ -290,7 +324,8 @@ class Attention:
             return True
         return False
 
-    def observe(self, entries, status_of, reply_of, finished_of=lambda entry: None, version_of=lambda entry: None):
+    def observe(self, entries, status_of, reply_of, finished_of=lambda entry: None, version_of=lambda entry: None,
+                *, followup_for=lambda entry: None):
         """Start and clear asks from the live session list. Read (reply, turn id) from reply_of(entry) once the
         conversation is idle or stopped. Retry empty reads. After a successful read, read again only when the
         conversation, the live turn end finished_of(entry) or the transcript version version_of(entry) changes, so a
@@ -299,7 +334,7 @@ class Attention:
         """
         now = self.clock()
         live = {}
-        moved = False
+        moved, followups = False, []
         for entry in entries:
             pane = entry['id']
             if entry.get('agent') in AGENTS and PANE.fullmatch(pane) and not entry.get('ambiguous'):
@@ -378,18 +413,39 @@ class Attention:
                     self.latest[pane] = (marker, occurrence)
                     if reply:
                         self.checked[pane] = marker
-            moved = self._stale(pane, entry, marker, now) or moved
+                        ask = self.asks.get(pane)
+                        if (occurrence is not None and ask and ask['kind'] == 'reply' and not ask.get('later')
+                                and 'blocking' not in ask and (ask.get('thread') or None) == thread
+                                and ask.get('occ', ask.get('turn')) == occurrence):
+                            ask['blocking'] = blocking_reply(reply)
+                            changed = True
+            with self.lock:
+                ask = self._aged_reply(pane, marker, now)
+                ask_id = ask['id'] if ask else None
+                blocking = ask and ask.get('blocking')
+                delivery = ask.get('followup') if blocking else None
+            if ask_id is None or delivery == 'pending':
+                continue
+            if blocking and delivery != 'sent':
+                scope = followup_for(entry)
+                if scope is True and status.get('state') == 'Idle':
+                    followups.append((entry, marker, ask_id))
+                if scope is not False:
+                    continue
+            moved = self._stale(pane, entry, marker, now, ask_id) or moved
         if changed:
             with self.lock:
                 self._save(now)
         self.due_pings(now)
+        if followups:
+            self._start_followup(followups, now)
         return changed or moved
 
-    def _stale_candidate(self, pane, marker, now):
-        """Return the eligible ask with the state lock held."""
+    def _aged_reply(self, pane, marker, now):
+        """Return the latest live reply ask after its waiting period. The caller holds the lock."""
         thread = marker[0]
         ask = self.asks.get(pane)
-        if (not self.rules['stale'] or not ask or ask['kind'] != 'reply' or (ask.get('thread') or None) != thread
+        if (not ask or ask['kind'] != 'reply' or (ask.get('thread') or None) != thread
                 or ask.get('later') or ask.get('stay') or ask.get('urgent') or (ask.get('snoozed_until') or 0) > now
                 or self.checked.get(pane) != marker):
             return None
@@ -403,12 +459,12 @@ class Attention:
             return ask
         return None
 
-    def _stale(self, pane, entry, marker, now):
+    def _stale(self, pane, entry, marker, now, ask_id):
         with self.lock:
-            ask = self._stale_candidate(pane, marker, now)
-            if not ask:
+            ask = self._aged_reply(pane, marker, now)
+            if not self.rules['stale'] or not ask or ask['id'] != ask_id or ask.get('followup') == 'pending':
                 return False
-            ask_id, asked_at = ask['id'], ask['asked_at']
+            asked_at = ask['asked_at']
             retry_at = self._failed_moves.get(ask_id)
             if retry_at is not None and now < retry_at:
                 return False
@@ -439,6 +495,79 @@ class Attention:
                 print(f'Attention: could not {operation} the move to Later for ask {ask_id}.', file=sys.stderr)
             self._failed_moves[ask_id] = now + STALE_RETRY
             return False
+
+    def _start_followup(self, candidates, now):
+        with self.lock:
+            local = tether_zone.now(now)
+            day = local.date().isoformat()
+            if self._followup_running or day <= self.followup['day'] or now < self.followup['retry_at']:
+                return
+            wall = local.replace(hour=self.digest['hour'], minute=0, second=0, microsecond=0, tzinfo=None)
+            slot = tether_zone.wall_times(wall, local.tzinfo)[0]
+            if now < slot:
+                return
+            rows = []
+            for entry, marker, ask_id in candidates:
+                ask = self._aged_reply(entry['id'], marker, slot)
+                if ask and ask['id'] == ask_id and not ask.get('followup'):
+                    name = entry.get('pane_name') or entry.get('agent_name') or entry.get('label') or entry['id']
+                    rows.append((ask, marker, dict(pane=entry['id'], name=_clip(name), next=ask['next'])))
+            rows.sort(key=lambda row: (row[0]['asked_at'], row[0]['id']))
+            rows = rows[:FOLLOWUP_LIMIT]
+            if not rows or not (argv := urgent_ping.ask_digest_argv([row for _, _, row in rows], now)):
+                return
+            before = self.followup.copy()
+            self.followup.update(day=day, retry_at=0)
+            for ask, _, _ in rows:
+                ask['followup'] = 'pending'
+            try:
+                self._save_user(now)
+            except AttentionError:
+                self.followup = before
+                for ask, _, _ in rows:
+                    del ask['followup']
+                return
+            self._followup_running = True
+        reserved = [(row['pane'], marker, ask['id']) for ask, marker, row in rows]
+        try:
+            threading.Thread(target=self._send_followup, args=(argv, reserved, before), daemon=True).start()
+        except RuntimeError:
+            self._finish_followup({item[2] for item in reserved}, before, False)
+
+    def _send_followup(self, argv, reserved, before):
+        ids = {item[2] for item in reserved}
+        with self.lock:
+            now = self.clock()
+            current = all((ask := self._aged_reply(pane, marker, now)) and ask['id'] == ask_id
+                          for pane, marker, ask_id in reserved)
+        if not current:
+            self._finish_followup(ids, before, False, paced=False)
+            return
+        result = None
+        try:
+            result = urgent_ping.send_ask_digest(argv)
+        finally:
+            self._finish_followup(ids, before, result)
+
+    def _finish_followup(self, ids, before, result, *, paced=True):
+        with self.lock:
+            self._followup_running = False
+            if result is None:
+                return  # The command may have sent. Keep the asks visible and suppress an automatic resend.
+            now = self.clock()
+            asks = [ask for ask in (*self.asks.values(), *self.parked.values()) if ask['id'] in ids]
+            reserved = self.followup.copy()
+            if result is False:
+                self.followup.update(day=before['day'], retry_at=now + FOLLOWUP_RETRY if paced else before['retry_at'])
+            for ask in asks:
+                if result is True:
+                    ask['followup'] = 'sent'
+                else:
+                    del ask['followup']
+            if not self._save(now):
+                self.followup = reserved
+                for ask in asks:
+                    ask['followup'] = 'pending'
 
     def note_reply(self, pane, thread, reply, turn_id, now=None, *, finished=None):
         """Apply a finished turn once per conversation, even if its pane changes."""
@@ -472,7 +601,9 @@ class Attention:
                 elif new_occurrence:
                     ask.update(id=secrets.token_hex(6), asked_at=now, later=None, stay=False, back_at=None)
                     ask.pop('moved', None)
-                ask.update(kind='reply', next=urgent or text, urgent=bool(urgent), opened=False, turn=turn_id, occ=occurrence)
+                    ask.pop('followup', None)
+                ask.update(kind='reply', next=urgent or text, urgent=bool(urgent), opened=False, turn=turn_id,
+                           occ=occurrence, blocking=blocking_reply(reply))
                 call = call_text(reply)
                 if call is None:
                     ask.pop('call', None)

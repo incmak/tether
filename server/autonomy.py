@@ -55,8 +55,9 @@ RULES = (
     'the turn, each with the default you used.',
     'Do not ask about normal decisions. Decide from the evidence, list each decision in the final reply, and continue '
     'until the work is done and verified. Ask only when you need new authority or a decision that only the user can make.',
-    'Work alone until the task is done and verified. Do not ask about normal decisions; list each decision in the '
-    'final reply. Split large work with your own subagents and start reviewers with agent_tab_cli.py. When the task '
+    'Work alone until the task is done and verified. Decide normal questions and list each decision in the final reply. '
+    'When the evidence supports an in-scope, reversible option, use it and continue. This includes routine taste and '
+    'placement choices. Split large work with your own subagents and start reviewers with agent_tab_cli.py. When the task '
     'is done, hand the next open backlog item of this project to a new tab (see Backlog): skip items marked doing, items in the Inbox, and items '
     'that need a product, business or safety decision from the user. Take the oldest item that is left. If none is left, '
     'stop. Ask only when you are blocked: the task cannot continue without the user, or a critical bug needs a decision.',
@@ -75,6 +76,12 @@ ADVISOR = ('When the evidence, your own research and your own subagents do not s
 NO_ADVISOR = 'The user turned the advisor off. When the evidence does not settle a material decision, ask the user.'
 ASK_USER = ('Ask the user, not the advisor, about taste or brand choices that no evidence settles, business, pricing '
             'or legal choices, facts only the user knows, new authority, and the items in the safety rule.')
+FULL_AUTO_ASK_USER = (
+    'Honor explicit requests for approval. Ask the user about choices they reserved, taste or brand choices with no '
+    'supported reversible option, business, pricing or legal choices, facts only the user knows, new authority, '
+    'and the items in the safety rule. If a finished spec or prototype needs approval before work can start, '
+    'add it to the backlog when it has no item yet.'
+)
 PRODUCT = ('Own the product decisions in this task. Decide what the product and its users need: check how comparable '
            'products and the market solve it (web search when it changes the decision) and choose the best user '
            'experience, not the quickest change. Meet the standards in full: accessibility (WCAG 2.2 AA), layouts '
@@ -295,7 +302,7 @@ def rules(resolved, pid=None, agent='claude', prompt='', helper=False, tab_advis
                 instruction = instruction.replace('; a second advisor ({second}) then answers too.',
                                                   '; a second advisor is off.')
             lines.append(instruction.format(who=who, second=second_label, cli=HERE / 'agent_advisor_cli.py'))
-        lines.append(ASK_USER)
+        lines.append(FULL_AUTO_ASK_USER if level == 5 else ASK_USER)
     if agent == 'claude' and tab_advisor:
         lines.append(claude_advisor.rule(tab_advisor))
     if level >= 4:
@@ -391,6 +398,7 @@ def codex_standing_rules(resolved, codex_resolved):
     codex = codex_resolved['level']
     return '\n'.join([
         f'Autonomy level {level} ({LEVELS[level][0]}). Codex level {codex} ({codex_level.LEVELS[codex][0]}).',
+        *(['Proceed on a known reversible choice.'] if level == 5 else []),
         SAFETY,
         VERIFIED,
         ' '.join((REVIEWER_HEADING, *REVIEWER_CHOICES)),

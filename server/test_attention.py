@@ -63,10 +63,10 @@ class World:
         self.status[pane], self.reply[pane], self.finished[pane] = {'state': 'Idle'}, reply, at
         self.turn_ids[pane] = f'{pane}:{at}' if turn_id is ... else turn_id
 
-    def observe(self, *entries):
+    def observe(self, *entries, **options):
         return self.store.observe(entries, lambda e: self.status.get(e['id'], {'state': 'Working'}),
                                   lambda e: (self.reply.get(e['id']), self.turn_ids.get(e['id'])),
-                                  lambda e: self.finished.get(e['id']))
+                                  lambda e: self.finished.get(e['id']), **options)
 
 
 class AttentionTest(unittest.TestCase):
@@ -861,6 +861,220 @@ class Handler:
 
     def respond(self, status, payload):
         self.sent = (status, payload)
+
+
+def blocking_footer(question):
+    return f'**What I need from you:**\n\n1. {question}\n\nNext: {question}\n\nNeeds you: yes'
+
+
+class BlockingFollowupTest(unittest.TestCase):
+    def setUp(self):
+        folder = self.enterContext(tempfile.TemporaryDirectory())
+        self.path = Path(folder) / 'attention.json'
+        self.clock = Clock(datetime(2026, 10, 5, 9, tzinfo=timezone.utc).timestamp())
+        self.log = FakeLog(self.clock)
+        self.world = World(None)
+        self.restart()
+        self.enterContext(mock.patch.object(tether_zone, 'zone', return_value=timezone.utc))
+        self.prepare = self.enterContext(mock.patch.object(attention.urgent_ping, 'ask_digest_argv', return_value=['post']))
+        self.send = self.enterContext(mock.patch.object(attention.urgent_ping, 'send_ask_digest', return_value=True))
+        self.thread = self.enterContext(mock.patch.object(attention.threading, 'Thread'))
+        self.thread.side_effect = lambda *, target, args, daemon: mock.Mock(start=lambda: target(*args))
+
+    def restart(self):
+        self.store = self.world.store = attention.Attention(self.path, self.clock, log=self.log, on_urgent=mock.Mock())
+
+    def observe(self, *panes):
+        self.world.observe(*panes, followup_for=lambda e: e.get('personal', True))
+
+    def test_unanswered_ask_in_another_project_gets_one_named_followup(self):
+        tab = entry('%82', 't82', 'codex', pane_name='Ledger import', label='Finance')
+        idle = entry('%83', 't83', label='Docs')
+        question = 'Confirm the source ledger before import.'
+        self.world.turn('%82', blocking_footer(question), 1)
+        self.world.turn('%83', 'Finished the guide.\nNeeds you: no', 1)
+        self.observe(tab, idle)
+        self.store.act('%82', 't82', 'opened')
+        self.clock.now += attention.STALE - 1
+        self.observe(tab, idle)
+        self.send.assert_not_called()
+        self.clock.now += 1
+        self.observe(tab, idle)
+        self.prepare.assert_called_once_with([{'pane': '%82', 'name': 'Ledger import', 'next': question}], self.clock.now)
+        self.send.assert_called_once_with(['post'])
+        self.assertEqual([ask['pane'] for ask in self.store.waiting()], ['%82'])
+        self.restart()
+        self.observe(tab, idle)
+        self.send.assert_called_once()
+        [ask] = self.store.later_asks()
+        self.assertEqual(ask['pane'], '%82')
+        self.assertEqual(self.log.entries[0]['detail']['tab'], 'Ledger import')
+        self.store.act('%82', 't82', 'back', ask_id=ask['id'], entry_id=ask['later']['entry'])
+        self.clock.now += attention.STALE
+        self.observe(tab, idle)
+        self.send.assert_called_once()
+        self.assertEqual([ask['pane'] for ask in self.store.waiting()], ['%82'])
+
+    def test_invitation_to_keep_working_is_not_a_structured_blocker(self):
+        for reply in ('Next: Follow up if you want.\nNeeds you: yes',
+                      'What I need from you:\nA. Choose.\nNext: Choose.\nNeeds you: yes',
+                      'What I need from you:\n1. Choose.\nNeeds you: yes',
+                      'What I need from you:\n1. Choose.\nNext: Choose.\nNeeds you: no',
+                      '```md\n' + blocking_footer('Demo only'),
+                      blocking_footer('Choose.').replace('Needs you:', 'Urgent: Production is down.\nNeeds you:')):
+            with self.subTest(reply=reply):
+                self.assertFalse(attention.blocking_reply(reply))
+        self.assertTrue(attention.blocking_reply(blocking_footer('Give the reference.')))
+        self.assertTrue(attention.blocking_reply(
+            'What I need from you:\n1. Run the import.\n   ```\n   ledger verify\n   ```\n'
+            'Next: Run the import.\nNeeds you: yes'))
+
+    def test_known_nonpersonal_replies_follow_legacy_rule_and_uncertain_ownership_waits(self):
+        tabs = [entry('%1', 't1', personal=False), entry('%2', 't2', personal=None)]
+        for tab in tabs:
+            self.world.turn(tab['id'], blocking_footer('Pick the service.'), 1)
+        self.observe(*tabs)
+        self.clock.now += attention.STALE
+        self.observe(*tabs)
+        self.send.assert_not_called()
+        self.assertEqual([ask['pane'] for ask in self.store.later_asks()], ['%1'])
+        self.assertEqual([ask['pane'] for ask in self.store.waiting()], ['%2'])
+
+    def test_definite_failure_retries_and_unknown_delivery_stays_visible_across_restart(self):
+        tab = entry()
+        self.world.turn('%1', blocking_footer('Provide the reference.'), 1)
+        self.observe(tab)
+        self.clock.now += attention.STALE
+        self.send.side_effect = [False, None]
+        self.observe(tab)
+        self.restart()
+        self.clock.now += attention.FOLLOWUP_RETRY - 1
+        self.observe(tab)
+        self.send.assert_called_once()
+        self.clock.now += 1
+        self.observe(tab)
+        self.assertEqual(self.send.call_count, 2)
+        self.restart()
+        self.clock.now += attention.STALE * 2
+        self.observe(tab)
+        self.assertEqual(self.send.call_count, 2)
+        self.assertEqual(len(self.store.waiting()), 1)
+        self.log.record.assert_not_called()
+
+    def test_deferral_and_answer_during_delivery_do_not_move_an_ask(self):
+        tab = entry()
+        self.world.turn('%1', blocking_footer('Approve a budget.'), 1)
+        self.observe(tab)
+        self.clock.now += attention.STALE
+        self.prepare.return_value = None
+        self.observe(tab)
+        self.send.assert_not_called()
+        self.assertEqual(len(self.store.waiting()), 1)
+        self.prepare.return_value = ['post']
+        self.send.side_effect = lambda argv: self.store.clear('%1', 't1')
+        self.observe(tab)
+        self.observe(tab)
+        self.send.assert_called_once()
+        self.assertEqual(self.store.waiting(), [])
+        self.log.record.assert_not_called()
+
+    def test_save_failure_prevents_delivery_and_preserves_attention(self):
+        tab = entry()
+        self.world.turn('%1', blocking_footer('Confirm the account.'), 1)
+        self.observe(tab)
+        self.clock.now += attention.STALE
+        with mock.patch.object(self.store, '_save', return_value=False):
+            self.observe(tab)
+        self.send.assert_not_called()
+        self.assertEqual(len(self.store.waiting()), 1)
+        self.observe(tab)
+        self.send.assert_called_once()
+
+    def test_answers_before_dispatch_cancel_the_reserved_batch(self):
+        tab = entry()
+        self.world.turn('%1', blocking_footer('Confirm the account.'), 1)
+        self.observe(tab)
+        worker = mock.Mock()
+        self.thread.side_effect = None
+        self.thread.return_value = worker
+        self.clock.now += attention.STALE
+        self.observe(tab)
+        worker.start.assert_called_once()
+        self.store.clear('%1', 't1')
+        call = self.thread.call_args.kwargs
+        call['target'](*call['args'])
+        self.send.assert_not_called()
+        self.assertFalse(self.store.followup['day'])
+
+    def test_question_that_crosses_24_hours_after_the_slot_waits_for_the_next_slot(self):
+        self.store.set_digest(False, 10)
+        tab = entry()
+        self.clock.now += 2 * 3600
+        self.world.turn('%1', blocking_footer('Approve the account.'), 1)
+        self.observe(tab)
+        self.clock.now += attention.STALE
+        self.observe(tab)
+        self.send.assert_not_called()
+        self.clock.now += attention.STALE - 3600
+        self.observe(tab)
+        self.send.assert_called_once()
+
+    def test_snooze_restarts_wait_and_stale_off_still_allows_a_digest(self):
+        tab = entry()
+        self.world.turn('%1', blocking_footer('Provide the report.'), 1)
+        self.observe(tab)
+        self.store.act('%1', 't1', 'snooze')
+        self.store.set_rules(False)
+        self.clock.now += attention.STALE
+        self.observe(tab)
+        self.send.assert_not_called()
+        self.clock.now += attention.STALE
+        self.observe(tab)
+        self.send.assert_called_once()
+        self.observe(tab)
+        self.assertEqual(len(self.store.waiting()), 1)
+        self.log.record.reset_mock()
+        self.clock.now += attention.STALE
+        self.observe(tab)
+        self.send.assert_called_once()
+        self.log.record.assert_not_called()
+
+    def test_batches_oldest_first_and_carries_overflow_to_next_day(self):
+        tabs = [entry(f'%{i}', f't{i}') for i in range(1, attention.FOLLOWUP_LIMIT + 2)]
+        self.clock.now -= 60
+        for index, tab in enumerate(tabs):
+            self.world.turn(tab['id'], blocking_footer('Approve the document.'), 1)
+            self.observe(*tabs[:index + 1])
+            self.clock.now += 1
+        self.clock.now += attention.STALE + 60
+        self.observe(*reversed(tabs))
+        first = self.prepare.call_args.args[0]
+        self.assertEqual([row['pane'] for row in first], [tab['id'] for tab in tabs[:-1]])
+        self.observe(*tabs)
+        self.send.assert_called_once()
+        self.assertEqual([ask['pane'] for ask in self.store.waiting()], [tabs[-1]['id']])
+        self.clock.now += attention.STALE
+        self.observe(*tabs)
+        self.assertEqual([row['pane'] for row in self.prepare.call_args.args[0]], [tabs[-1]['id']])
+        self.assertEqual(self.send.call_count, 2)
+
+    def test_restart_reads_a_legacy_reply_and_leaves_existing_later_asks_in_place(self):
+        waiting, later = entry(), entry('%2', 't2')
+        for tab in (waiting, later):
+            self.world.turn(tab['id'], blocking_footer('Confirm the handover.'), 1)
+        self.observe(waiting, later)
+        self.store.act('%2', 't2', 'later')
+        saved = json.loads(self.path.read_text())
+        for ask in saved['asks'].values():
+            del ask['blocking']
+            ask['moved'] = []
+        self.path.write_text(json.dumps(saved))
+        self.restart()
+        self.clock.now += attention.STALE
+        self.observe(waiting, later)
+        self.assertEqual([row['pane'] for row in self.prepare.call_args.args[0]], ['%1'])
+        after = json.loads(self.path.read_text())
+        self.assertEqual(after['asks']['%2'], saved['asks']['%2'])
 
 
 class StaleAskTest(unittest.TestCase):

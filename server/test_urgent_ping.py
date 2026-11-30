@@ -53,6 +53,55 @@ class UrgentPingTest(unittest.TestCase):
         config = {'command': ['ping-tool', '{title}', '{question}', '{url}', '{pane}']} if config is None else config
         (self.config / 'urgent-ping.json').write_text(json.dumps(config))
 
+    def test_ask_digest_uses_the_private_route_and_in_scope_links(self):
+        config = {'preset': 'briskbot', 'fields': {'space': 'dm'}, 'base_url': 'https://tether.test/',
+                  'command': ['python3', '/test/post-update.py', '--space', 'dm', '--urgent', '--tone', 'attention']}
+        asks = [{'pane': '%41', 'name': 'Ledger [import]', 'next': 'Confirm the ledger.'},
+                {'pane': '%42', 'name': 'Runbook', 'next': 'Approve [another link](https://elsewhere.test) @person'}]
+        self.write_config(config)
+        argv = urgent_ping.ask_digest_argv(asks, self.now)
+        self.assertEqual(argv[:7], ['python3', '/test/post-update.py', 'Tether: Waiting on you',
+                                   'These tabs need your answer', '--space', 'dm', '--plain'])
+        self.assertNotIn('--urgent', argv)
+        self.assertNotIn('--tone', argv)
+        first = urgent_ping._url(config['base_url'], '%41')
+        self.assertIn(rf'Next|[Ledger \[import\]]({first}) — Confirm the ledger\.', argv)
+        self.assertIn(urgent_ping._url(config['base_url'], '%42'), argv[-1])
+        self.assertIn(r'\[another link\]\(', argv[-1])
+        self.assertIn('&#64;person', argv[-1])
+        for change in ({'enabled': False}, {'ask_digest_enabled': False}, {'fields': {'space': 'team'}},
+                       {'command': ['python3', '/test/post-update.py', '--space', 'team']},
+                       {'base_url': 'data:text/html,test'}, {'base_url': 'https://user:pass@tether.test/'}):
+            self.write_config(dict(config, **change))
+            self.assertIsNone(urgent_ping.ask_digest_argv(asks, self.now))
+
+    def test_ask_digest_waits_for_dnd_and_hold(self):
+        self.write_config({'preset': 'briskbot', 'fields': {'space': 'dm'}, 'base_url': 'https://tether.test',
+                           'command': ['python3', '/test/post-update.py', '--space', 'dm']})
+        self.enterContext(mock.patch.object(paths, 'URGENT_CALLS', self.config / 'urgent-calls.json'))
+        planner = urgent_ping.urgent_call.Planner(clock=lambda: self.now)
+        planner.set_dnd(self.now + 60)
+        asks = [{'pane': '%1', 'name': 'Build', 'next': 'Choose the account'}]
+        self.assertIsNone(urgent_ping.ask_digest_argv(asks, self.now))
+        self.assertIsNotNone(urgent_ping.ask_digest_argv(asks, self.now + 60))
+        planner.state['hold_until'] = self.now + 120
+        planner._save()
+        self.assertIsNone(urgent_ping.ask_digest_argv(asks, self.now + 60))
+        self.assertIsNotNone(urgent_ping.ask_digest_argv(asks, self.now + 120))
+        planner.path.write_text('broken')
+        self.assertIsNone(urgent_ping.ask_digest_argv(asks, self.now + 120))
+
+    def test_ask_digest_distinguishes_a_refusal_from_an_unknown_delivery(self):
+        for code, status, expected in ((0, b'200', True), (1, b'429', False),
+                                       (1, b'000', None), (1, b'502', None), (-15, b'', None)):
+            with self.subTest(status=status):
+                self.runner.return_value = SimpleNamespace(returncode=code, stdout=status, stderr=b'')
+                self.assertIs(urgent_ping.send_ask_digest(['post'], runner=self.runner), expected)
+        self.runner.side_effect = subprocess.TimeoutExpired('post', 60)
+        self.assertIsNone(urgent_ping.send_ask_digest(['post'], runner=self.runner))
+        self.runner.side_effect = FileNotFoundError()
+        self.assertIs(urgent_ping.send_ask_digest(['post'], runner=self.runner), False)
+
     def send(self, pane='%1', **extra):
         result = urgent_ping.send(dict(pane=pane, next='Choose?', **extra), clock=lambda: self.now, runner=self.runner)
         self.join_workers()

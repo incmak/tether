@@ -11,10 +11,11 @@ import subprocess
 import sys
 import threading
 import time
-from urllib.parse import quote
+from urllib.parse import quote, urlsplit
 
 import paths
 import teams_replies
+import urgent_call
 
 _LOCK = threading.Lock()
 _PANES = {}
@@ -170,6 +171,67 @@ def remind(reminder, *, clock=time.monotonic, runner=subprocess.run):
             with _LOCK:
                 if slot in _REMINDERS:
                     _REMINDERS.remove(slot)
+
+
+def _teams_text(value):
+    plain = ''.join(char if char.isprintable() else ' ' for char in value)
+    # Teams parses extended Markdown. Only the Tether URL we supply should make a link.
+    return re.sub(r'([\\`*_\[\]()<>.!|~:&])', r'\\\1', plain).replace('@', '&#64;')
+
+
+def ask_digest_argv(asks, now):
+    """Build a plain message to the configured BriskBot 1:1 chat, or defer it."""
+    config = _config()
+    fields, command, base = (config.get(key) for key in ('fields', 'command', 'base_url'))
+    if (config.get('enabled') is False or config.get('ask_digest_enabled') is False
+            or config.get('preset') != 'briskbot' or not isinstance(fields, dict) or fields.get('space') != 'dm'
+            or not isinstance(command, list) or len(command) < 2
+            or any(not isinstance(arg, str) or '\0' in arg for arg in command)
+            or not command[0] or os.path.basename(command[1]) != 'post-update.py'
+            or command.count('--space') != 1 or command[command.index('--space') + 1:][:1] != ['dm']
+            or not isinstance(base, str) or any(not char.isprintable() or char.isspace() or char in '\\<>()' for char in base)):
+        return None
+    try:
+        url = urlsplit(base)
+        if url.scheme not in ('http', 'https') or not url.hostname or url.username is not None or '?' in base or '#' in base:
+            return None
+        url.port  # Reject malformed ports.
+    except ValueError:
+        return None
+    planner = urgent_call.Planner()
+    blocks = planner.status(now)
+    if planner.broken or blocks['dnd_until'] or blocks['hold_until']:
+        return None
+    argv = [*command[:2], 'Tether: Waiting on you', 'These tabs need your answer', '--space', 'dm', '--plain',
+            '--topic', 'tether-blocking-asks']
+    for ask in asks:
+        link = _url(base, ask['pane'])
+        argv += ['--line', f"Next|[{_teams_text(ask['name'])}]({link}) — {_teams_text(ask['next'])}"]
+    return argv
+
+
+def send_ask_digest(argv, *, runner=subprocess.run):
+    """True for acceptance, False for a definite refusal, None for an unknown result."""
+    try:
+        result = runner(argv, stdin=subprocess.DEVNULL, capture_output=True, timeout=60)
+    except (OSError, ValueError):
+        print('Teams ask digest could not start. Will retry.', file=sys.stderr)
+        return False
+    except subprocess.SubprocessError:
+        print('Teams ask digest delivery is unknown.', file=sys.stderr)
+        return None
+    if result.returncode == 0:
+        return True
+    # BriskBot prints the HTTP status. A timeout or lost response (including 000) may follow a successful post.
+    code = result.stdout.strip().splitlines()[-1:] if result.stdout else []
+    if code and code[0] in (b'400', b'401', b'403', b'404', b'413', b'429'):
+        print('Teams ask digest was refused. Will retry.', file=sys.stderr)
+        return False
+    if result.stderr.startswith((b'teams_refused: ', b'rate-limited: ')):
+        print('Teams ask digest was refused. Will retry.', file=sys.stderr)
+        return False
+    print('Teams ask digest delivery is unknown.', file=sys.stderr)
+    return None
 
 
 def run_test():
