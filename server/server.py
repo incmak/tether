@@ -4194,6 +4194,10 @@ class Handler(BaseHTTPRequestHandler):
             self._get_without_share()
 
     def do_POST(self):
+        if self.path in (agent_tabs.PATH, coordinator.PATH):
+            # These routes set the audit actor and open an undo step only after verifying the caller pane.
+            self._post_without_share()
+            return
         import share_api
         actor = audit.actor_from_request(getattr(self, 'headers', {}))
         with audit.acting(**actor), undo_store.acting('user'), undo_store.step():
