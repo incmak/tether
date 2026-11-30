@@ -1,7 +1,7 @@
 import { DoneTasks, TaskBranch } from './TaskFold'
 import { helperLabel, TaskDot, TaskFrom } from './TaskChips'
 import { needsMak } from './helperTabs'
-import { canMoveInto, taskChildren, taskRole, taskState, taskStateLabel } from './taskTree'
+import { canMoveInto, doneByLabel, taskChildren, taskRole, taskState, taskStateLabel } from './taskTree'
 import { MoreHorizontal } from 'lucide-react'
 import { BacklogButton } from './Backlog'
 import { RemindersButton } from './Reminders'
@@ -770,7 +770,8 @@ function SessionList({ now, activeOnly, matches, workMarks, items, reorder, sele
         const name = [paneTitle(pane), shownIndex(pane)].filter(Boolean).join(' ')
         const picked = !!tabPick?.picked.has(pane.id)
         const from = pane.from ? `, from ${pane.from.name}` : ''
-        const label = pane.task ? helperLabel(pane) : `${name}${from}, Task, ${taskStateLabel[state]}`
+        const doneBy = state === 'done' ? doneByLabel(pane) : ''
+        const label = pane.task ? helperLabel(pane) : `${name}${from}, Task, ${doneBy || taskStateLabel[state]}`
         const context = contextWarning(pane)
         const named = [label, pane.coordinator && 'Coordinator', context?.label, picked && 'selected'].filter(Boolean).join(', ')
         const source = carry?.taskSource
@@ -786,7 +787,7 @@ function SessionList({ now, activeOnly, matches, workMarks, items, reorder, sele
             onMouseEnter={clipTitle} onTouchStart={event => onHold(event, { session: session.id, pane: pane.id }, name, () => onPaneActions(pane))}
             onClick={event => pickOr(event, pane.id, () => onOpen(pane))}
             onContextMenu={event => { event.preventDefault(); actions(event) }}>
-            <TaskDot state={state} /><span className="task-row-text"><span className="pane-child-name">{name}</span><TaskFrom pane={pane} /></span>
+            <TaskDot state={state} title={doneBy || undefined} /><span className="task-row-text"><span className="pane-child-name">{name}</span><TaskFrom pane={pane} /></span>
             {pane.task && <span className="task-role">{taskRole(pane)}</span>}{pane.coordinator && <Network size={13} className="side-coordinator" aria-hidden="true" />}
             <WorkMark mark={workMarks?.[pane.id]} /><CronMark pane={pane} />{tagDot(prefs.colors?.[pane.id])}
             <ContextMark warning={context} />{slotKey(pane.id)}

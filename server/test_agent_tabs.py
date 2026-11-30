@@ -341,6 +341,75 @@ class AgentTabsTests(unittest.TestCase):
             self.assertEqual(entries[kind]['summary'], summary)
             self.assertEqual(entries[kind]['actor'], {'source': 'agent-cli', 'pane': '%12', 'tab': 'Source'})
 
+    def done_rows(self, owners=None, *, session='$1'):
+        owners = owners or {}
+        for entry in self.entries:
+            entry['tmux_session'] = '$1'
+        lines = []
+        for entry in self.entries:
+            pane = entry['id']
+            raw = json.dumps({'owner_pane': owners[pane], 'kind': 'helper', 'sent_at': 1}) if pane in owners else ''
+            lines.append('\t'.join((pane, '', '', raw, session, '', '', '', '')))
+        self.run.return_value = subprocess.CompletedProcess([], 0, stdout='\n'.join(lines))
+
+    def test_done_marks_only_the_callers_verified_conversation_and_audits_both_sources(self):
+        self.entries[1]['thread'] = '1f8fad5b-d9cb-469f-a165-70867728950e'
+        self.done_rows()
+        with patch.object(audit.paths, 'CONFIG', self.root), patch.object(audit, '_tab_name', return_value=(None, None)):
+            for entry, name in zip(self.entries, ('Source', 'Reviewer')):
+                pane = entry['id']
+                with self.subTest(pane=pane):
+                    other = '%13' if pane == '%12' else '%12'
+                    headers = {'X-Tether-Client': 'agent-cli', 'X-Tether-Pane': pane}
+                    self.assertEqual(self.request(dict(action='done', session=pane, self=True, pane=other,
+                                                       thread='claimed thread'), headers),
+                                     (200, {'done': True, 'pane': pane, 'by': 'agent'}))
+                    command = self.run.call_args.args[0]
+                    self.assertEqual(command[1:7], ['set-option', '-p', '-t', pane, '@tether_done_by', 'agent'])
+                    self.assertEqual(command[8:14], ['set-option', '-p', '-t', pane, '@tether_done', entry['thread']])
+                    self.assertIn(('Marked tab ' + name + ' done', pane, 'agent-cli'),
+                                  [(row['summary'], row['detail']['pane'], row['actor']['source'])
+                                   for row in audit.query(kinds=['tab.done'])['entries']])
+
+            self.assertEqual(self.request({'pane': '%12', 'thread': THREAD, 'done': False},
+                                          {'X-Tether-Client': 'web'}, path='/mobile/api/task-tree/done'),
+                             (200, {'ok': True}))
+            rows = audit.query(kinds=['tab.done'])['entries']
+        self.assertEqual(len(rows), 3)
+        self.assertIn(('Reopened tab Source', '%12', 'ui'),
+                      [(row['summary'], row['detail']['pane'], row['actor']['source']) for row in rows])
+
+    def test_done_refuses_missing_self_unverified_conversations_and_shells(self):
+        self.entries[2]['thread'] = THREAD  # Claude still needs a registry binding.
+        self.entries.append(dict(id='%15', agent='shell', thread=THREAD))
+        self.done_rows()
+        for payload, error in (
+                ({}, 'Run `done --self`: a tab marks only itself done.'),
+                ({'self': 1}, 'Run `done --self`: a tab marks only itself done.'),
+                ({'self': True, 'session': '%14'}, 'This tab has no verified conversation yet.'),
+                ({'self': True, 'session': '%99'}, 'This tab has no verified conversation yet.'),
+                ({'self': True, 'session': '%15'}, 'Choose a tab with a running chat.')):
+            with self.subTest(payload=payload):
+                self.assertEqual(self.request(dict(action='done', **payload)), (400, {'error': error}))
+        self.assertFalse(any(call.args[0][1] == 'set-option' for call in self.run.call_args_list))
+
+    def test_done_refuses_helpers_including_a_placement_cycle(self):
+        for owners in ({'%12': '%13'}, {'%12': '%13', '%13': '%12'}):
+            with self.subTest(owners=owners):
+                self.done_rows(owners)
+                self.assertEqual(self.request({'action': 'done', 'self': True}),
+                                 (400, {'error': 'This is a helper tab. Its owner tab decides when the task is done.'}))
+        self.assertFalse(any(call.args[0][1] == 'set-option' for call in self.run.call_args_list))
+
+    def test_done_returns_conflict_for_a_stale_pane_and_unavailable_without_a_tree(self):
+        self.done_rows(session='$2')
+        payload = {'action': 'done', 'self': True}
+        self.assertEqual(self.request(payload),
+                         (409, {'error': 'That tab moved or closed. Reload the task tree.'}))
+        with patch.object(server, 'live_task_tree', None):
+            self.assertEqual(self.request(payload)[0], 503)
+        self.assertFalse(any(call.args[0][1] == 'set-option' for call in self.run.call_args_list))
+
     def test_audit_records_one_link_and_stop_with_request_actor(self):
         headers = {'X-Tether-Client': 'web', 'User-Agent': 'Firefox/1 (Linux)'}
         with patch.object(audit.paths, 'CONFIG', self.root):
@@ -750,6 +819,14 @@ class AgentTabsTests(unittest.TestCase):
 
 
 class CLITests(unittest.TestCase):
+    def test_done_requires_self_and_uses_the_default_timeout(self):
+        self.assertEqual(cli.arguments(['done', '--self']), {'action': 'done', 'self': True})
+        with self.assertRaisesRegex(ValueError, r'arguments are required: --self'):
+            cli.arguments(['done'])
+        self.assertEqual(cli.main(['done', '--self']), 0)
+        self.assertEqual(self.payload(), {'action': 'done', 'self': True, 'session': '%12'})
+        self.assertEqual(self.opener.open.call_args.kwargs, {'timeout': 30})
+
     def test_start_passes_placement_owner(self):
         for owner in ('self', '%13'):
             with self.subTest(owner=owner):

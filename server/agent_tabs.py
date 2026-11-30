@@ -19,6 +19,7 @@ import procinfo
 import review_links
 import self_close
 import task_tree
+import task_tree_api
 import undo
 import undo_store
 import worktrees
@@ -211,19 +212,40 @@ def _pick_group(body, caller, home, run):
     return session_id, current['id'], named or current['name']
 
 
-def serve(handler, body, **kwargs):
+def serve(handler, body, *, task_tree=None, **kwargs):
     """The agent's own steps (start, close) go in the undo history under its tab name; a failed start records
     nothing (undo_store.step)."""
     caller = next((entry for entry in kwargs['sessions']() if entry['id'] == body.get('session')), None) \
         if body.get('action') in ('start', 'close') else None
     if caller is None:
-        return _serve(handler, body, **kwargs)
+        return _serve(handler, body, task_tree=task_tree, **kwargs)
     name = caller.get('pane_name') or caller.get('agent_name') or caller.get('label') or ''
     with undo_store.acting('agent', name), undo_store.step():
-        return _serve(handler, body, **kwargs)
+        return _serve(handler, body, task_tree=task_tree, **kwargs)
 
 
-def _serve(handler, body, *, sessions, folder, snapshot, last_reply, run, lock, status, send, timeline, fresh=None):
+def _mark_done(body, tree_factory):
+    if body.get('self') is not True:
+        raise ValueError('Run `done --self`: a tab marks only itself done.')
+    if tree_factory is None:
+        return 503, {'error': 'Tether could not read the task tree. Try again.'}
+    try:
+        tree = tree_factory()
+        pane = body.get('session')
+        entry = tree.entries.get(pane) if isinstance(pane, str) else None
+        thread = helper_tabs.verified_thread(entry)
+        if not thread:
+            raise ValueError('This tab has no verified conversation yet.')
+        if pane in tree.fields or task_tree.placement(pane, tree.options, tree.entries):
+            raise ValueError('This is a helper tab. Its owner tab decides when the task is done.')
+        task_tree_api.done({'pane': pane, 'thread': thread, 'done': True}, tree, by='agent')
+    except helper_tabs.Stale as exc:
+        return 409, {'error': str(exc)}
+    return 200, {'done': True, 'pane': pane, 'by': 'agent'}
+
+
+def _serve(handler, body, *, sessions, folder, snapshot, last_reply, run, lock, status, send, timeline, fresh=None,
+           task_tree=None):
     credential = handler.headers.get('X-Tether-Hook', '')
     if (not auth.is_loopback(handler.client_address[0]) or not credential
             or not hmac.compare_digest(credential.encode(), auth.session_value().encode())):
@@ -283,13 +305,16 @@ def _serve(handler, body, *, sessions, folder, snapshot, last_reply, run, lock, 
         handler.respond(201, {'pane': pane, 'name': name, 'worktree': made})
         return
     with lock:
-        # Closing is final: the caller's and the target's conversations come from uncached discovery.
-        entries = (fresh or sessions)() if body.get('action') == 'close' else sessions()
-        caller = next((entry for entry in entries if entry['id'] == body.get('session')), None)
-        if caller is None:
-            raise ValueError('That session has ended. Select another tab.')
         action = body.get('action')
-        if action == 'start':
+        if action != 'done':
+            # Closing is final: the caller's and the target's conversations come from uncached discovery.
+            entries = (fresh or sessions)() if action == 'close' else sessions()
+            caller = next((entry for entry in entries if entry['id'] == body.get('session')), None)
+            if caller is None:
+                raise ValueError('That session has ended. Select another tab.')
+        if action == 'done':
+            result = _mark_done(body, task_tree)
+        elif action == 'start':
             request = dict(body, thread=caller.get('thread'))
             request.setdefault('agent', caller['agent'] if caller.get('agent') in ('claude', 'codex') else 'claude')
             delegate.validate(request, entries)

@@ -45,7 +45,7 @@ class ListingParentsTests(unittest.TestCase):
     def tmux_rows(self, rows, returncode=0, *, roles=None, grouping=None):
         roles, grouping = roles or {}, grouping or {}
         self.run.return_value = subprocess.CompletedProcess(
-            [], returncode, stdout=''.join(f'{pane}\t{grouping.get(pane, "")}\t{roles.get(pane, "")}\t{raw}\t$1\t\t\t\n'
+            [], returncode, stdout=''.join(f'{pane}\t{grouping.get(pane, "")}\t{roles.get(pane, "")}\t{raw}\t$1\t\t\t\t\n'
                                           for pane, raw in rows))
 
     def test_valid_parent_records_use_one_tmux_call(self):
@@ -56,7 +56,7 @@ class ListingParentsTests(unittest.TestCase):
         self.assertEqual(rows['%1']['reviewers'], ['%5'])
         self.assertNotIn('parent', rows['%1'])
         self.run.assert_called_once_with(
-            [paths.TMUX, 'list-panes', '-a', '-F', '#{pane_id}\t#{@group_by}\t#{@tether_role}\t#{@tether_helper}\t#{session_id}\t#{@tether_done}\t#{@tether_reopened}\t#{@tether_done_at}'],
+            [paths.TMUX, 'list-panes', '-a', '-F', '#{pane_id}\t#{@group_by}\t#{@tether_role}\t#{@tether_helper}\t#{session_id}\t#{@tether_done}\t#{@tether_reopened}\t#{@tether_done_at}\t#{@tether_done_by}'],
             capture_output=True, text=True, timeout=5)
 
     def test_saved_review_grant_is_listed_for_current_conversation_only(self):

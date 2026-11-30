@@ -34,6 +34,17 @@ UNCONFIRMED_HELPER = "Tether cannot confirm that helper's conversation right now
 UNCONFIRMED_OWNER = "Tether cannot confirm this tab's conversation right now. Try again in a moment."
 
 
+class PaneOptionsTests(unittest.TestCase):
+    def test_read_panes_preserves_done_author_and_existing_columns(self):
+        rows = f'%12\tuser\treviewer\t\t$1\t{OWNER}\t{HELPER}\t123\tagent\n%13\t\t\t\t$1\t\t\t\t\n'
+        run = Mock(return_value=subprocess.CompletedProcess([], 0, stdout=rows))
+        marked, unmarked = helpers.read_panes(run).values()
+        self.assertEqual((marked.group_by, marked.role, marked.session), ('user', 'reviewer', '$1'))
+        self.assertEqual((marked.done, marked.reopened, marked.done_at, marked.done_by), (OWNER, HELPER, '123', 'agent'))
+        self.assertEqual(unmarked.done_by, '')
+        self.assertTrue(run.call_args.args[0][-1].endswith('\t#{@tether_done_by}'))
+
+
 class Tmux:
     def __init__(self):
         self.options = {}

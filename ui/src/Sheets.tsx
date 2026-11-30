@@ -1,5 +1,5 @@
 import { TaskClose } from './TaskClose'
-import { canMoveInto, moveIntoTask, taskChildren } from './taskTree'
+import { canMoveInto, doneByLabel, moveIntoTask, taskChildren } from './taskTree'
 import { Bone, Skeleton } from './Skeleton'
 import { useWords, count } from './words'
 import { useEffect, useState } from 'react'
@@ -303,7 +303,7 @@ export function PaneActions({ api, session, tabCount, archived, pane, panes, at,
           {!pane.task && pane.agent !== 'shell' && <button disabled={pending || !initialPane.thread} onClick={() => void run(async () => {
             await api('task-tree/done', { pane: initialPane.id, thread: initialPane.thread, done: !(initialPane.done || initialPane.done_mark) })
             return undefined
-          })}><Check size={18} />{initialPane.done || initialPane.done_mark ? 'Reopen' : 'Mark done'}</button>}
+          })}><Check size={18} />{initialPane.done || initialPane.done_mark ? <>Reopen<small>{doneByLabel(initialPane)}</small></> : 'Mark done'}</button>}
           <button disabled={pending} onClick={() => setMode('move')}><ArrowRightLeft size={18} />Move to session…</button>
           {session && <button disabled={pending} onClick={() => setMode('group')}><FolderInput size={18} />Move to stack…{!!session.groups?.length && <small>{placeName(pane.group ?? '', session.groups)}</small>}</button>}
           {(pane.agent === 'claude' || pane.agent === 'codex') && <button disabled={pending} onClick={() => setMode('review')}><Eye size={18} />Link a review…</button>}
