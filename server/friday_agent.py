@@ -747,6 +747,7 @@ def false_success(text):
 
     Return True if any sentence has a claim word and has neither a question mark nor a negation.
     A word list misses other wordings ("I will hold that"); B481 replaces it with a rule on tool results.
+    A negation anywhere in a sentence exempts it, so "Noted for Auth, not sent yet." also passes.
     """
     claim = re.compile(r'\b(?:sent|done|approved|denied|switched|started|added|showing|opened|queued|closed|set|'
                        r'noted|dropped|drafting|changing|saved|deleted|removed|cleared|'
@@ -858,17 +859,29 @@ def plain_yes(text, affirmatives=YES_WORDS, allowed=YES_WORDS | YES_FILLER):
 
 
 # A delete needs a short, closed yes. "to" is left out: "Correct yes to okay" corrects a word (B496).
-# "send" is left out: it never confirms a delete. "Yes, delete it" confirms; any other word gets a fresh read-back.
+# "send" never confirms a delete.
 DROP_YES_WORDS = YES_WORDS - {'send'}
 # A yes to a send never names a destination. A chat title is free text ("Hold Off", "Good", "All"), so
 # "Yes, send it to docs", "Yes to hold off" and "Yes, the Good chat" all get a fresh read-back (fail-safe).
 SEND_YES_ALLOWED = YES_WORDS | (YES_FILLER - {'to', 'the', 'chat', 'session', 'tab'})
 PROMPT_YES_WORDS = YES_WORDS - {'send'}
-# A delete needs a finished yes. "So", "and", "then", "just", "uh", "um" and a last "the" mean the user has more to
-# say, and turn detection can cut the turn there: "okay so" and "yes and" get a fresh read-back (fail-safe).
-DROP_YES_ALLOWED = DROP_YES_WORDS | (
-    YES_FILLER - {'to', 'chat', 'session', 'tab', 'so', 'and', 'then', 'just', 'uh', 'um', 'the'}
-) | frozenset('delete drop remove clear them'.split())
+# A delete needs a yes made of complete phrases: "yes that's" and "yes sounds" are pieces of longer ones. A final
+# connective or hesitation can mean turn detection cut the user off, so ask again. "That's okay", "that's all
+# right" and "it's fine" are not phrases here: they often mean no. A verb needs its object: "yes delete" can go on.
+DROP_YES_FILLER = frozenset(('so', 'and', 'then', 'just', 'uh', 'um'))
+DROP_YES_PHRASES = (
+    {(word,) for word in (DROP_YES_WORDS - {'ahead'}) | DROP_YES_FILLER}
+    | {('go', 'ahead'), ('go', 'right', 'ahead'), ('do', 'it'), ('do', 'that'), ('do', 'this'), ('do', 'it', 'all')}
+    | {(verb, *target) for verb in ('delete', 'drop', 'remove', 'clear')
+       for target in (('it',), ('them',), ('that',), ('this',), ('all',), ('them', 'all'), ('it', 'all'))}
+    | {tuple(phrase.split()) for phrase in (
+        'please', 'thanks', 'good', 'great', 'perfect', 'fine', 'right', 'now', 'right now', 'all good', 'all right',
+        'that s right', 'that s correct', 'that s it', 'that s fine', 'that s good', 'that s great', 'that s perfect',
+        'sounds good', 'sounds great', 'sounds fine', 'sounds perfect', 'sounds right',
+        'that sounds good', 'that sounds great', 'that sounds fine', 'that sounds perfect', 'that sounds right',
+    )}
+)
+DROP_YES_MAX_PHRASE_LENGTH = max(map(len, DROP_YES_PHRASES))
 
 
 def drop_yes(text):
@@ -876,10 +889,21 @@ def drop_yes(text):
         return False
     if re.search(r"\bcorrect\s+(?:%s)\b" % '|'.join(sorted(CORRECTION_OBJECTS)), text, re.I):
         return False
-    words = f' {norm(text)} '.replace(' thank you ', ' thanks ').split()
+    words = tuple(f' {norm(text)} '.replace(' thank you ', ' thanks ').split())
     if any(word == 'ahead' and 'go' not in words[max(0, i - 2):i] for i, word in enumerate(words)):
         return False
-    return any(word in DROP_YES_WORDS for word in words) and all(word in DROP_YES_ALLOWED for word in words)
+    if not any(word in DROP_YES_WORDS for word in words) or words[-1] in DROP_YES_FILLER:
+        return False
+
+    # Record every complete prefix so overlapping phrases can both be tried.
+    reachable = [True] + [False] * len(words)
+    for start in range(len(words)):
+        if reachable[start]:
+            last_end = min(start + DROP_YES_MAX_PHRASE_LENGTH, len(words))
+            for end in range(start + 1, last_end + 1):
+                if words[start:end] in DROP_YES_PHRASES:
+                    reachable[end] = True
+    return reachable[-1]
 
 
 def drop_note_matches(args, proposed_note):

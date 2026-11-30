@@ -1044,18 +1044,31 @@ class FridayRulesTests(unittest.TestCase):
         readback = friday.send_readback(proposal)
         args = {'topic': 'auth', 'note': 2}
         for words in ('yes', 'Yes, delete it.', 'okay, drop it', 'yeah go ahead', 'Correct.', 'yes please, thank you',
-                      'yes, delete them all', 'yes do it now', 'okay, delete them', "yes that's right"):
+                      'yes, delete them all', 'yes do it now', 'okay, delete them', "yes that's right",
+                      'yes just delete it', 'yes and thank you', 'so okay', 'uh yes', 'and then just yes',
+                      'okay so delete it', "yes that's fine", 'sure, sounds good', 'yes um delete it',
+                      'yes, all good', 'yes right now', "yes that's it", 'okay, do that', "That's correct.",
+                      'yes, all right', 'yes, that sounds good', 'okay that sounds great', 'yes, go right ahead',
+                      'okay, do it all', 'okay, that sounds right'):
             with self.subTest(words=words):
                 self.assertTrue(friday.drop_yes(words))
                 confirmed = friday.confirmed_args('drop_notes', args, words, readback, proposal, 2)
                 self.assertIsNone(friday.check_tool('drop_notes', confirmed, 'speech', words, set(), readback,
                                                     proposal, 2))
         # B496: "Correct yes to okay" corrects a word; it must not delete. Nor may any yes with other words.
-        # B506: nor an unfinished yes, where a connective or hesitation shows the user has more to say.
+        # B506: nor a piece of a longer phrase ("yes that's", "yes sounds"). Three kinds of complete answer also
+        # get a fresh read-back, because the same words often start or mean something else:
+        # 1. A last connective or hesitation: "okay then", "go ahead then" ("okay then delete the other one").
+        # 2. A verb without its object: "yes delete", "yes do", "yes please go" ("yes delete the other topic").
+        # 3. "That's okay", "that's all right", "it's okay", "it's fine": these often mean no.
         for words in ('Correct yes to okay', 'yes, send it', 'yes, delete note 3', 'yes, but not that one',
                       'yes?', 'sure, in the auth chat', 'okay delete the other topic',
-                      'okay so', 'Okay, so, and then just', 'yes and', 'yeah um', 'sure just', 'so okay',
-                      'okay so delete it', 'and then just yes', 'okay then', 'uh yes', 'yes, delete the'):
+                      "yes that's", 'yes sounds', 'okay so', 'Okay, so, and then just', 'yes and', 'yeah um',
+                      'sure just', 'okay then', 'yes, delete the', 'yes it', 'yes that', 'yes do', 'okay delete',
+                      'yes thank', 'yes go', "yes it's", 'yes please the', 'yes delete', 'yes all',
+                      'sure the delete it', 'yes please do', 'go ahead then', "That's okay.", "It's okay.",
+                      "That's alright.", 'okay, delete it then', 'alright then', 'yes please go', "yes it's fine",
+                      "yes, it's all good", "yes that's all right"):
             with self.subTest(words=words):
                 self.assertFalse(friday.drop_yes(words))
                 self.assertEqual(friday.confirmed_args('drop_notes', args, words, readback, proposal, 2), args)
