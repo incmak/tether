@@ -1,4 +1,4 @@
-"""Serialize outbox writes and recover backlog adds from their reserved IDs."""
+"""Serialize outbox writes and check operation receipts across routes."""
 from contextlib import suppress
 from dataclasses import dataclass
 import fcntl
@@ -7,6 +7,7 @@ import json
 import logging
 import os
 import re
+import stat
 import tempfile
 import time
 
@@ -19,9 +20,10 @@ KEEP = 7 * 86400
 LIMIT = 2000
 UUID = re.compile(r'[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}', re.I | re.ASCII)
 LOG = logging.getLogger(__name__)
-# A write can succeed even if the receipt cannot reach disk. Keep those receipts until the log recovers.
-_unrecorded = {}
 CONFLICT = 409, {'error': 'This outbox operation ID already belongs to a different request.'}
+UNKNOWN_OUTCOME = 409, {'error': 'Tether cannot confirm that this item was saved. Check the backlog, then discard this row.',
+                        'code': 'unknown-outcome'}
+BACKLOG_ADD = '/mobile/api/projects/backlog-add'
 
 
 def client_created(value, now):
@@ -40,34 +42,29 @@ class Operation:
         # Old receipts lack these fields. Honor them until they expire.
         return entry.get('path', self.path) == self.path and entry.get('sha256', self.sha256) == self.sha256
 
-    def entry(self, body, status=None):
-        entry = {'at': time.time(), 'body': body, 'path': self.path, 'sha256': self.sha256}
-        if status is not None:
-            entry['status'] = status
-        return entry
+    def entry(self, body, status):
+        return {'at': time.time(), 'body': body, 'path': self.path, 'sha256': self.sha256, 'status': status}
 
     def reply(self, entry):
         return (entry['status'], entry['body']) if self.matches(entry) else CONFLICT
 
 
-def _valid(key, entry, *, log=False):
-    if (not UUID.fullmatch(key) or not isinstance(entry, dict) or type(entry.get('at')) not in (int, float)
-            or not entry['at'] < float('inf') or not isinstance(entry.get('body'), dict)):
-        return False
-    identity = isinstance(entry.get('path'), str) and isinstance(entry.get('sha256'), str)
+def valid_record(key, entry, *, legacy=False):
+    return (UUID.fullmatch(key) and isinstance(entry, dict) and type(entry.get('at')) in (int, float)
+            and -float('inf') < entry['at'] < float('inf') and isinstance(entry.get('body'), dict)
+            and (legacy or isinstance(entry.get('path'), str) and isinstance(entry.get('sha256'), str)))
+
+
+def _success(entry):
     status = entry.get('status')
-    if type(status) is int and 200 <= status < 300:
-        return log or identity
-    body = entry['body']
-    return (log and identity and 'status' not in entry and entry['path'] == '/mobile/api/projects/backlog-add'
-            and isinstance(body.get('line'), str) and isinstance(body.get('ref'), str)
-            and re.fullmatch(r'B[0-9]+', body['ref']))
+    return type(status) is int and 200 <= status < 300
 
 
 def receipts(data, now):
     if not isinstance(data, dict):
         return {}
-    return {key: entry for key, entry in data.items() if _valid(key, entry) and entry['at'] >= now - KEEP}
+    return {key: entry for key, entry in data.items()
+            if valid_record(key, entry) and _success(entry) and entry['at'] >= now - KEEP}
 
 
 def limited(data, *, reserve=None):
@@ -79,9 +76,18 @@ def limited(data, *, reserve=None):
     return {key: data[key] for key in keys[-LIMIT:]}
 
 
+def read_regular(path):
+    """Read a store without waiting. A sandbox can write in these folders, so refuse links, pipes and folders."""
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    with os.fdopen(fd, 'rb') as source:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise OSError(f'{path.name} is not a regular file.')
+        return source.read().decode('utf-8')
+
+
 def _load(path, now):
     try:
-        data = json.loads(path.read_text(encoding='utf-8'))
+        data = json.loads(read_regular(path))
         if not isinstance(data, dict):
             raise ValueError('The log is not an object.')
     except FileNotFoundError:
@@ -92,16 +98,24 @@ def _load(path, now):
     records = {}
     invalid = 0
     for key, entry in data.items():
-        if not _valid(key, entry, log=True):
+        if not valid_record(key, entry, legacy=True):
             invalid += 1
-        elif entry['at'] >= now - KEEP:
+            continue
+        if not _success(entry):
+            if ('status' in entry or entry.get('path') != BACKLOG_ADD or not isinstance(entry.get('sha256'), str)):
+                invalid += 1
+                continue
+            # An unfinished intent from the old log has no pre- or post-write hash.
+            status, body = UNKNOWN_OUTCOME
+            entry = dict(entry, status=status, body=body)
+        if entry['at'] >= now - KEEP:
             records[key] = entry
     if invalid:
         LOG.warning('Ignoring %d invalid outbox operation log records.', invalid)
     return records
 
 
-def _save(path, data):
+def save(path, data):
     fd, temp = tempfile.mkstemp(prefix='.outbox-', dir=path.parent)
     try:
         with os.fdopen(fd, 'w', encoding='utf-8') as stream:
@@ -119,29 +133,14 @@ def _save(path, data):
             os.unlink(temp)
 
 
-def _record(path, data, pending):
-    if pending:
-        kept = limited(data)
-        try:
-            _save(path, kept)
-        except (OSError, ValueError, TypeError) as exc:
-            LOG.warning('Could not record an applied outbox operation (%s).', type(exc).__name__)
-            _unrecorded[path] = {key: pending[key] for key in kept if key in pending}
-            return
-    _unrecorded.pop(path, None)
-
-
-def respond(handler, request, work, *, lookup=None, has_id=None):
-    """Reminders save their own receipt. Backlog work must reserve an ID before it writes."""
+def apply(handler, request, work, *, lookup):
+    """Under the outbox lock, check the legacy log and the other route's store before work."""
     key = getattr(handler, 'headers', {}).get('X-Tether-Op')
     if key is None:
-        handler.respond(*work(None, None))
-        return
+        return work(None)
     if not UUID.fullmatch(key):
-        handler.respond(400, {'error': 'Invalid outbox operation ID.'})
-        return
+        return 400, {'error': 'Invalid outbox operation ID.'}
     route = handler.path.split('?', 1)[0]
-    result = 500, {'error': 'Cannot save the outbox operation.'}
     try:
         payload = json.dumps(request, sort_keys=True, separators=(',', ':')).encode('utf-8')
         op = Operation(key.lower(), route, hashlib.sha256(payload).hexdigest())
@@ -149,31 +148,12 @@ def respond(handler, request, work, *, lookup=None, has_id=None):
         with (paths.CACHE / 'outbox.lock').open('a') as lock:
             fcntl.flock(lock, fcntl.LOCK_EX)
             now = time.time()
-            path = paths.CACHE / 'outbox.json'
-            data = _load(path, now)
-            pending = {key: entry for key, entry in _unrecorded.get(path, {}).items() if entry['at'] >= now - KEEP}
-            data.update(pending)
-            record = data.get(op.key)
-            if record and not op.matches(record):
-                result = CONFLICT
-            elif record and 'status' in record:
-                result = op.reply(record)
-            elif record and has_id(record['body']['ref']):
-                result = 200, record['body']
-                data[op.key] = pending[op.key] = op.entry(result[1], result[0])
-            elif lookup is not None and (receipt := lookup(op.key, now)) is not None:
-                result = op.reply(receipt)
-            else:
-                def reserve(body):
-                    data[op.key] = op.entry(body)
-                    # Let failure stop the write. After an exit, only this ID can confirm it.
-                    _save(path, limited(data, reserve=op.key))
-
-                result = work(op, reserve if has_id is not None else None)
-                status, body = result
-                if has_id is not None and 200 <= status < 300:
-                    data[op.key] = pending[op.key] = op.entry(body, status)
-            _record(path, data, pending)
+            record = _load(paths.CACHE / 'outbox.json', now).get(op.key)
+            if record is not None:
+                return op.reply(record)
+            if lookup(op.key, now) is not None:
+                return CONFLICT
+            return work(op)
     except (OSError, ValueError, TypeError) as exc:
         LOG.warning('Could not use the outbox operation log (%s).', type(exc).__name__)
-    handler.respond(*result)
+        return 500, {'error': 'Cannot save the outbox operation.'}

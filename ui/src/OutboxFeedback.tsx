@@ -11,6 +11,7 @@ export function OutboxFeedback({ entry, change, discardOnly, focusOnDiscard }: {
   const [busy, setBusy] = useState(false)
   const status = useRef<HTMLParagraphElement>(null)
   const failed = entry.state === 'failed'
+  const message = entry.discardOnly ? entry.error : `Not sent: ${entry.error}`
   const send = async (retry: boolean) => {
     if (!retry && !window.confirm(`Discard the saved change for “${entry.label}”?`)) return
     setBusy(true)
@@ -22,11 +23,11 @@ export function OutboxFeedback({ entry, change, discardOnly, focusOnDiscard }: {
   }
   return <>
     <p className="outbox-status" ref={status} tabIndex={-1} role="status">
-      {failed ? `Not sent: ${entry.error}` : change ? 'Change not sent yet' : 'Not sent yet'}
+      {failed ? message : change ? 'Change not sent yet' : 'Not sent yet'}
       {!failed && entry.error === 'Sign in to send' && <> · {entry.error}</>}
     </p>
     {failed && <div className="outbox-actions">
-      {!discardOnly && !entry.expiredTime && <button type="button" className="secondary sm" aria-label={`Try again: ${entry.label}`} disabled={busy} onClick={() => void send(true)}>Try again</button>}
+      {!discardOnly && !entry.expiredTime && !entry.discardOnly && <button type="button" className="secondary sm" aria-label={`Try again: ${entry.label}`} disabled={busy} onClick={() => void send(true)}>Try again</button>}
       <button type="button" className="secondary sm danger-text" aria-label={`Discard: ${entry.label}`} disabled={busy} onClick={() => void send(false)}>Discard</button>
     </div>}
     {error && <p className="error" role="alert">{error}</p>}

@@ -199,8 +199,13 @@ def _load(now, *, prune_deleted=True):
 
 
 def op_receipt(key, now):
-    # os.replace publishes a complete snapshot. The caller holds the shared outbox lock.
-    return _load(now)['ops'].get(key)
+    # This is a cross-route check. The reminder list can be broken while its receipts are still readable.
+    try:
+        data = json.loads(op_log.read_regular(_path()))
+    except (OSError, ValueError, RecursionError):
+        return None
+    if isinstance(data, dict):
+        return op_log.receipts(data.get('ops'), now).get(key)
 
 
 def _save(data, restored_id=None):
@@ -785,7 +790,7 @@ def serve(handler, body):
             raise ReminderError('Not found', 404)
         return 200, {'reminder': result}
 
-    def work(op, _reserve):
+    def work(op):
         now = time.time()
         try:
             if op is None:
@@ -818,9 +823,10 @@ def serve(handler, body):
             return 500, {'error': f'Cannot save reminders: {exc.strerror or exc}'}
 
     if action in ACTIONS:
-        op_log.respond(handler, body, work)
+        import backlog
+        handler.respond(*op_log.apply(handler, body, work, lookup=backlog.op_receipt))
     else:
-        handler.respond(*work(None, None))
+        handler.respond(*work(None))
 
 
 

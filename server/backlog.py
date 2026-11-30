@@ -6,6 +6,7 @@ paths.TETHER/backlog/
   versions/    the last copies, so a bad overwrite can be undone by hand
   last-id      the highest ID ever saved, so no ID is given twice
   DONE.md      finished items moved out of BACKLOG.md when it grows near its limit, in file order, under their section
+  ops.json     outbox intents and receipts, read and written under .lock
 
 Codex's sandbox gets write access to this folder only, so it holds nothing else. Agents change the list through
 agent_backlog_cli.py. A saved version check catches anything that edits the file another way.
@@ -19,6 +20,7 @@ from collections import Counter, defaultdict
 import fcntl
 import hashlib
 import json
+import logging
 import os
 import re
 import stat
@@ -27,6 +29,7 @@ import time
 from pathlib import Path
 
 import audit
+import op_log
 import paths
 import tether_zone
 from projects import ProjectError, _read, _write, invalid
@@ -55,6 +58,9 @@ _observed_files = None
 _READ = object()  # _catch_up reads DONE.md itself
 _busy_since = None
 BUSY_LIMIT = 30.0
+LOG = logging.getLogger(__name__)
+SHA256 = re.compile(r'[0-9a-f]{64}')
+MISSING_REF = 'Tether could not confirm the backlog item reference.'
 
 
 def folder():
@@ -127,6 +133,111 @@ def _try_locked():
             yield True
     finally:
         os.close(handle)
+
+
+def _ops_path():
+    return folder() / 'ops.json'
+
+
+def _add_ref(line):
+    found = ID.search(line) if isinstance(line, str) else None
+    return f'B{found[1]}' if found else None
+
+
+def valid_add_reply(body):
+    ref = _add_ref(body.get('line'))
+    return ref is not None and ref == body.get('ref')
+
+
+def _valid_op(key, record):
+    if (not op_log.valid_record(key, record) or record['path'] != op_log.BACKLOG_ADD
+            or not SHA256.fullmatch(record['sha256'])):
+        return False
+    status, body = record.get('status'), record['body']
+    if type(status) is not int:
+        return False
+    if status == 200:
+        if not valid_add_reply(body):
+            return False
+    elif (status, body) != op_log.UNKNOWN_OUTCOME:
+        return False
+    if not {'pre', 'post', 'pre_file'} & record.keys():
+        return True
+    identity = record.get('pre_file', False)
+    return (status == 200 and all(isinstance(record.get(key), str) and SHA256.fullmatch(record[key])
+                                  for key in ('pre', 'post'))
+            and (identity is None or isinstance(identity, list) and len(identity) == 4
+                 and all(type(part) is int for part in identity)))
+
+
+def _load_ops(*, strict=False):
+    try:
+        raw = _read_file(_ops_path(), missing=None)
+        if raw is None:
+            return {}
+        data = json.loads(raw)
+        records = data.get('ops') if isinstance(data, dict) else None
+        if not isinstance(records, dict) or not all(_valid_op(key, record) for key, record in records.items()):
+            raise ValueError('Invalid backlog journal.')
+        return records
+    except (OSError, ValueError, RecursionError) as exc:
+        LOG.warning('Cannot read the backlog operation journal (%s).', type(exc).__name__)
+        if strict:
+            raise ProjectError(500, 'Tether cannot read the backlog operation journal.') from exc
+        return {}
+
+
+def _save_ops(records):
+    op_log.save(_ops_path(), {'ops': records})
+
+
+def _disk_hash():
+    return hashlib.sha256(_read_file(_path())).hexdigest()
+
+
+def _disk_identity():
+    """What a rewrite of the file changes, even one that puts the same bytes back. None: there is no file."""
+    try:
+        found = os.lstat(_path())
+    except FileNotFoundError:
+        return None
+    return [found.st_ino, found.st_size, found.st_mtime_ns, found.st_ctime_ns]
+
+
+def _settle_ops(*, strict=False):
+    """Resolve intents with the backlog lock held, before the next Tether write can change the evidence."""
+    records = _load_ops(strict=strict)
+    pending = [key for key, record in records.items() if 'pre' in record]
+    now = time.time()
+    if pending:
+        current, identity = _disk_hash(), _disk_identity()
+        for key in pending:
+            record = records[key]
+            pre, post, pre_file = record.pop('pre'), record.pop('post'), record.pop('pre_file')
+            if current == post:
+                record['at'] = now
+            elif current == pre and identity == pre_file:
+                # The same bytes in the same untouched file: the write never happened.
+                del records[key]
+            else:
+                # A direct edit changed the file, or put the old bytes back after the write. Do not guess.
+                record['at'] = now
+                record['status'], record['body'] = op_log.UNKNOWN_OUTCOME
+    kept = op_log.limited({key: record for key, record in records.items() if record['at'] >= now - op_log.KEEP})
+    if pending or (strict and len(kept) < len(records)):
+        _save_ops(kept)
+    return kept
+
+
+def op_receipt(key, now):
+    """Look up a cross-route conflict. The caller holds the outbox lock, so this must not wait for the backlog lock:
+    a slow backlog write would then stop every reminder write. os.replace publishes the journal as a whole."""
+    try:
+        record = _load_ops().get(key)
+    except (OSError, ProjectError):
+        return None
+    if record and ('pre' in record or record['at'] >= now - op_log.KEEP):
+        return record
 
 
 def _keep(text):
@@ -220,7 +331,10 @@ def _archive(text, everything=False):
     return '\n'.join(line for at, line in enumerate(lines) if at not in drop)
 
 
-def _replace(current, text, everything=False, audit_before=None, before_write=None):
+def _replace(current, text, everything=False, audit_before=None, before_write=None, intent=None):
+    # Every Tether writer holds the backlog lock and passes here. Queued adds already settled before checking for replay.
+    if intent is None:
+        _settle_ops()
     with contextlib.ExitStack() as stack:
         audited = _audit_writable()
         if audited:
@@ -228,10 +342,10 @@ def _replace(current, text, everything=False, audit_before=None, before_write=No
                 stack.enter_context(_audit_lock())
             except OSError:
                 audited = False
-        return _replace_audited(current, text, everything, audit_before, before_write, audited)
+        return _replace_audited(current, text, everything, audit_before, before_write, audited, intent)
 
 
-def _replace_audited(current, text, everything, audit_before, before_write, audited):
+def _replace_audited(current, text, everything, audit_before, before_write, audited, intent):
     # Catch up before _archive adds this write's items to DONE.md. Use the file on disk: the caller read `current`
     # before it held the audit lock, and a worker can replace the backlog lock.
     on_disk = _disk_text() if audited else None
@@ -246,7 +360,22 @@ def _replace_audited(current, text, everything, audit_before, before_write, audi
     _keep(current)  # an agent may have edited the file directly since the last copy
     if before_write:
         before_write()
-    _write(_path(), text)
+    if intent is None:
+        _write(_path(), text)
+    else:
+        op, response, records = intent
+        receipt = op.entry(response, 200)
+        records[op.key] = dict(receipt, pre=_disk_hash(), pre_file=_disk_identity(),
+                               post=hashlib.sha256(text.encode('utf-8')).hexdigest())
+        records = op_log.limited(records, reserve=op.key)
+        _save_ops(records)
+        _write(_path(), text, durable=True)
+        records[op.key] = receipt
+        try:
+            _save_ops(records)
+        except OSError as exc:
+            # On disk, the intent still proves this write. The next writer must settle it before changing the file.
+            LOG.warning('Could not record an applied backlog operation (%s).', type(exc).__name__)
     _keep(text)
     if audited:
         recorded = audit_before is None or _audit_changes(audit_before, edited)
@@ -342,12 +471,12 @@ def _disk_text():
     return text if len(text) <= LIMIT else None
 
 
-def _read_file(path, limit=-1):
+def _read_file(path, limit=-1, *, missing=b''):
     # The sandbox can write in this folder. Refuse links and do not wait on pipes.
     try:
         fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
     except FileNotFoundError:
-        return b''
+        return missing
     with os.fdopen(fd, 'rb') as source:
         if not stat.S_ISREG(os.fstat(fd).st_mode):
             raise OSError(f'{path.name} is not a regular file.')
@@ -512,41 +641,66 @@ def _insert_at_end(lines, start, end, new):
         lines.insert(after, '')
 
 
-def _change(change, audit_action=True, before_write=None):
+def _change(change, audit_action=True):
     with _locked():
         current = read()['text']
         lines = _lines(current)
         result = change(lines)
-        _replace(current, with_ids('\n'.join(lines) + '\n', current), audit_before=current if audit_action else None,
-                 before_write=(lambda: before_write(result)) if before_write else None)
+        _replace(current, with_ids('\n'.join(lines) + '\n', current), audit_before=current if audit_action else None)
     return result
 
 
-def add(item, source='', project='', details=(), *, literal=False, before_write=None):
-    """Add to a project or the inbox. before_write records the reserved item ID before the atomic save."""
+def add_reply(line):
+    ref = _add_ref(line)
+    if ref is None:
+        raise ProjectError(500, MISSING_REF)
+    return {'line': line, 'ref': ref}
+
+
+def _add_locked(item, source, project, details, *, literal=False, before_write=None, op=None, records=None):
     item = _one_line(item)
     if not item:
         raise invalid('Write the item text.')
     below = [f'  - {text}' for text in map(_one_line, details) if text]
-    def change(lines):
-        title = f'- [ ] {item}{f" ({source})" if source else ""}'
-        # External titles are data. A trailing #B12 in one cannot pick the item's ID.
-        if literal and ID.search(title):
-            suffix = with_ids('\n'.join([*lines, '- [ ] New item'])).split('\n')[-1]
-            line = title + ID.search(suffix)[0]
-        else:
-            line = with_ids('\n'.join([*lines, title])).split('\n')[-1]
-        start, end = _section(lines, project)
-        if start is None:
-            lines.extend([''] * bool(lines) + [f'## {project}', line, *below])
-        else:
-            _insert_at_end(lines, start, end, [line, *below])
-        return line
-    return _change(change, before_write=before_write)
+    current = read()['text']
+    lines = _lines(current)
+    title = f'- [ ] {item}{f" ({source})" if source else ""}'
+    # Task-source titles are data. A trailing #B12 in one cannot pick the item's ID.
+    if literal and ID.search(title):
+        suffix = with_ids('\n'.join([*lines, '- [ ] New item'])).split('\n')[-1]
+        line = title + ID.search(suffix)[0]
+    else:
+        line = with_ids('\n'.join([*lines, title])).split('\n')[-1]
+    start, end = _section(lines, project)
+    if start is None:
+        lines.extend([''] * bool(lines) + [f'## {project}', line, *below])
+    else:
+        _insert_at_end(lines, start, end, [line, *below])
+    response = add_reply(line) if op else None
+    _replace(current, with_ids('\n'.join(lines) + '\n', current), audit_before=current,
+             before_write=(lambda: before_write(line)) if before_write else None,
+             intent=(op, response, records) if op else None)
+    return response if op else line
+
+
+def add(item, source='', project='', details=(), *, literal=False, before_write=None):
+    """Add to a project or the inbox."""
+    with _locked():
+        return _add_locked(item, source, project, details, literal=literal, before_write=before_write)
+
+
+def add_queued(op, prepare):
+    """Check for replay before validating and applying a new queued add."""
+    with _locked():
+        records = _settle_ops(strict=True)
+        if op.key in records:
+            return op.reply(records[op.key])
+        item, source, details = prepare()
+        return 200, _add_locked(item, source, '', details, op=op, records=records)
 
 
 def has_id(ref):
-    """Read a reserved ID without changing the backlog, including items that moved to the archive."""
+    """Check a task-source copy by ID, including items that moved to the archive."""
     number = int(ref[1:])
     with _locked():
         return number in _ids(read()['text']) or number in _ids(_read(folder() / 'DONE.md'))

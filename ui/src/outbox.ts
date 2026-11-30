@@ -9,17 +9,23 @@ const paths = [
 type Path = typeof paths[number]
 
 const object = (data: unknown): data is Record<string, unknown> => !!data && typeof data === 'object' && !Array.isArray(data)
-const reminderReply = (data: unknown) => object(data) && object(data.reminder) && typeof data.reminder.id === 'string'
-const validReply: Record<Path, (data: unknown) => boolean> = {
-  'reminders/add': reminderReply,
-  'reminders/edit': reminderReply,
-  'reminders/done': reminderReply,
-  'reminders/reopen': reminderReply,
-  'reminders/snooze': reminderReply,
-  'reminders/delete': data => object(data) && data.reminder === null,
-  'reminders/restore': reminderReply,
-  'projects/backlog-add': data => object(data) && typeof data.line === 'string' && typeof data.ref === 'string',
+const reminderId = /^R\p{Decimal_Number}{1,9}$/u  // reminders.ID
+// Match backlog.ID. Python's \s also includes U+001C through U+001F.
+const backlogSpace = '[\\p{White_Space}\\u001c-\\u001f]'
+const backlogId = new RegExp('(?<!' + backlogSpace + ')' + backlogSpace + '+#(B[0-9]+)' + backlogSpace + '*$', 'u')
+
+function validReply(entry: Pick<Entry, 'path' | 'body'>, data: unknown) {
+  if (!object(data)) return false
+  if (entry.path === 'projects/backlog-add') {
+    return typeof data.line === 'string' && typeof data.ref === 'string' && backlogId.exec(data.line)?.[1] === data.ref
+  }
+  if (entry.path === 'reminders/delete') return data.reminder === null
+  if (!object(data.reminder) || typeof data.reminder.id !== 'string' || !reminderId.test(data.reminder.id)) return false
+  // Add allocates a new ID. The other actions address an existing reminder.
+  const id = entry.body.id
+  return entry.path === 'reminders/add' || (typeof id === 'string' && data.reminder.id === id.toUpperCase())
 }
+
 const UNCONFIRMED = 'Tether did not confirm this change.'
 const unconfirmed = (error: unknown) => error instanceof ApiError && error.status >= 200 && error.status < 300
 
@@ -34,6 +40,7 @@ export interface Entry {
   error?: string
   retryAt?: number
   expiredTime?: boolean
+  discardOnly?: boolean
 }
 
 export const REMINDERS_CHANGED = 'tether-reminders-changed'
@@ -43,6 +50,7 @@ const ENTRIES = 'entries'
 const LOCK = 'replay'
 const PERSIST_REQUESTED = 'persist-requested'
 const INTERVAL = 30_000
+const MAX_REPLAY_AGE_SECONDS = 6 * 86400 // One day below the server's op_log.KEEP.
 const LEASE_MS = 60_000 // Longer than a request's deadline. A closed tab's lease expires.
 let database: Promise<IDBDatabase> | undefined
 
@@ -166,7 +174,7 @@ export async function writeOutbox<T>(api: Api, path: Path, body: Record<string, 
   const payload = path === 'reminders/add' ? { ...body, created } : body
   try {
     const data = await api<T>(path, payload, undefined, undefined, undefined, undefined, op)
-    if (validReply[path](data)) {
+    if (validReply({ path, body: payload }, data)) {
       acknowledge(path)
       return { queued: false as const, data }
     }
@@ -192,7 +200,9 @@ export async function resolveFailed(op: string, retry: boolean) {
       const current: Entry | undefined = get.result
       if (current?.state !== 'failed') return
       if (retry) {
-        if (!current.expiredTime) store.put({ ...current, state: 'pending', attempts: 0, error: undefined, retryAt: undefined })
+        if (!current.expiredTime && !current.discardOnly) {
+          store.put({ ...current, state: 'pending', attempts: 0, error: undefined, retryAt: undefined })
+        }
       }
       else store.delete(op)
     }
@@ -224,14 +234,22 @@ async function lease(owner: string, take: boolean, first = false) {
 async function replay(stillOwnsLock: () => Promise<boolean>) {
   for (const entry of await readEntries()) {
     if (entry.state !== 'pending') continue
-    if (entry.retryAt && entry.retryAt > Date.now()) break
     if (!await stillOwnsLock()) break
+    if (Date.now() / 1000 - entry.created > MAX_REPLAY_AGE_SECONDS) {
+      await storeEntry({
+        ...entry, state: 'failed', discardOnly: true,
+        error: 'This change waited too long to send safely. Check whether it was saved, then discard this row.',
+      })
+      notify()
+      continue
+    }
+    if (entry.retryAt && entry.retryAt > Date.now()) break
     let error: ApiError | undefined
     try {
       // Recheck the allowlist even for entries read back from disk.
       if (!paths.includes(entry.path)) throw new ApiError(400, 'This action cannot be sent from the outbox.')
       const data = await request(entry.path, entry.body, undefined, undefined, undefined, undefined, entry.op)
-      if (!validReply[entry.path](data)) throw new ApiError(200, UNCONFIRMED)
+      if (!validReply(entry, data)) throw new ApiError(200, UNCONFIRMED)
     } catch (failure) {
       if (noResponse(failure)) break
       if (!(failure instanceof ApiError)) throw failure
@@ -256,6 +274,7 @@ async function replay(stillOwnsLock: () => Promise<boolean>) {
       ...entry, attempts, state: wait ? 'pending' : 'failed',
       error: expiredTime ? expiredMessage : signIn ? 'Sign in to send' : unknown ? UNCONFIRMED : errorText(error),
       expiredTime,
+      discardOnly: error.status === 409 && error.code === 'unknown-outcome',
       retryAt: wait && !signIn ? Date.now() + INTERVAL * 2 ** (attempts - 1) : undefined,
     })
     notify()

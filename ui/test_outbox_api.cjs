@@ -65,35 +65,53 @@ test('A body read interrupted after headers leaves the write outcome unknown', a
   }
 })
 
-test('Cut 401, 409 and 404 bodies preserve the known rejection', async () => {
-  for (const status of [401, 409, 404]) {
-    const deadline = new AbortController()
-    const client = api(async () => ({ status, ok: false, json: async () => {
-      if (status === 404) deadline.abort(new DOMException('Timed out', 'TimeoutError'))
-      throw new TypeError('Connection closed')
-    } }), false, { timeout: () => deadline.signal })
-    await assert.rejects(post(client), failure => failure instanceof client.ApiError && failure.status === status
-      && !client.noResponse(failure) && client.errorText(failure) === `Request failed (${status}). Please try again.`)
-  }
-})
-
-test('Caller abort takes precedence over a cut 409 response', async () => {
-  const caller = new AbortController()
-  const client = api(async () => ({ status: 409, ok: false, json: async () => {
-    caller.abort()
-    throw new DOMException('Aborted', 'AbortError')
-  } }))
-  await assert.rejects(post(client, caller.signal), failure => !client.noResponse(failure)
-    && client.errorText(failure) === 'The request was stopped.')
-})
-
-test('A body after the deadline cannot confirm an outbox write', async () => {
+function timedReply(status, phase, caller) {
   const deadline = new AbortController()
-  const client = api(async () => ({ status: 200, ok: true, json: async () => {
-    deadline.abort(new DOMException('Timed out', 'TimeoutError'))
-    return { reminder: { id: 'R1' } }
-  } }), true, { timeout: () => deadline.signal })
-  await assert.rejects(post(client), failure => client.noResponse(failure) && failure.name === 'TimeoutError')
+  const parsed = { error: 'Tether answered', code: 'fixture-rejection' }
+  const expire = () => deadline.abort(new DOMException('Timed out', 'TimeoutError'))
+  const client = api(async () => ({ status, ok: status === 200, json: async () => {
+    caller?.abort()
+    if (phase === 'cut body') throw new TypeError('Connection closed')
+    if (phase === 'deadline during read') {
+      expire()
+      throw deadline.signal.reason
+    }
+    if (phase === 'malformed JSON') {
+      expire()
+      throw new SyntaxError('Invalid JSON')
+    }
+    expire()
+    return parsed
+  } }), true, { timeout: () => deadline.signal, any: signals => AbortSignal.any(signals) })
+  return { client, parsed }
+}
+
+const bodyPhases = ['cut body', 'deadline during read', 'deadline after parse', 'malformed JSON']
+for (const status of [401, 409, 404]) {
+  for (const phase of bodyPhases) {
+    test(`A received ${status} survives ${phase} unless the caller aborts`, async () => {
+      const caller = new AbortController()
+      const cancelled = timedReply(status, phase, caller).client
+      await assert.rejects(post(cancelled, caller.signal), failure => !cancelled.noResponse(failure)
+        && cancelled.errorText(failure) === 'The request was stopped.')
+
+      const { client, parsed } = timedReply(status, phase)
+      const complete = phase === 'deadline after parse'
+      await assert.rejects(post(client), failure => failure instanceof client.ApiError && failure.status === status
+        && !client.noResponse(failure) && failure.code === (complete ? parsed.code : undefined)
+        && client.errorText(failure) === (complete ? parsed.error : `Request failed (${status}). Please try again.`))
+    })
+  }
+}
+
+test('Cut or late 2xx and 5xx bodies keep the write outcome unknown', async () => {
+  for (const status of [200, 503]) {
+    for (const phase of bodyPhases) {
+      const { client } = timedReply(status, phase)
+      await assert.rejects(post(client), failure => client.noResponse(failure)
+        && client.errorText(failure) === 'Tether cannot reach the server.')
+    }
+  }
 })
 
 test('The first attempt sends its operation ID and write headers', async () => {

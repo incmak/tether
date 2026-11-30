@@ -84,23 +84,35 @@ def post(handler, home=None):
         handler.respond(status, body)
         return
 
-    def work(reserve=None):
-        if name == 'backlog':  # one list for the app, with no project id or revision
-            return backlog.save(body.get('text'), body.get('version'))
-        if name == 'backlog-add':  # Friday, or a selection in a chat: one item to the inbox, with no version to race on
+    if name == 'backlog-add':
+        def prepare():
             source, details = body.get('source', ''), body.get('details', [])
             if not isinstance(source, str) or source and not SOURCE.fullmatch(source):
                 raise ValueError('Invalid source.')
             if not isinstance(details, list) or len(details) > 20 or not all(isinstance(text, str) for text in details):
                 raise ValueError('Invalid details.')
-            def added(line):
-                found = backlog.ID.search(line)
-                return {'line': line, 'ref': f'B{found[1]}' if found else ''}
+            return body.get('text'), source, details
 
-            # A queued title cannot pick an ID that belongs to an older item.
-            before_write = (lambda line: reserve(added(line))) if reserve is not None else None
-            return added(backlog.add(body.get('text'), source, details=details,
-                                     literal=reserve is not None, before_write=before_write))
+        def add():
+            item, source, details = prepare()
+            return backlog.add_reply(backlog.add(item, source, details=details))
+
+        def write(op):
+            if op is None:
+                return _result(add)
+            status, result = _result(lambda: backlog.add_queued(op, prepare))
+            return result if status == 200 else (status, result)
+
+        status, result = op_log.apply(handler, body, write, lookup=reminders.op_receipt)
+        # Legacy receipts passed through the old add route, which allowed an empty reference.
+        if status == 200 and not backlog.valid_add_reply(result):
+            status, result = 500, {'error': backlog.MISSING_REF}
+        handler.respond(status, result)
+        return
+
+    def work():
+        if name == 'backlog':  # one list for the app, with no project id or revision
+            return backlog.save(body.get('text'), body.get('version'))
         if name == 'backlog-start':  # Friday sent an item to a chat: mark who works on it
             return {'line': backlog.start(body.get('item'), body.get('who'))}
         pid = body.get('project')
@@ -125,8 +137,4 @@ def post(handler, home=None):
         if isinstance(body.get('session_name'), str) and len(body['session_name']) <= 64:  # for archives
             projects.set_name(pid, body['session_name'])
         return projects.state(pid, home)
-    if name == 'backlog-add':
-        op_log.respond(handler, body, lambda _op, reserve: _result(lambda: work(reserve)),
-                       lookup=reminders.op_receipt, has_id=backlog.has_id)
-    else:
-        _answer(handler, work)
+    _answer(handler, work)

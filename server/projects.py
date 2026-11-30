@@ -78,14 +78,23 @@ def session_project(session_id, run=subprocess.run):
 
 # ---- files on disk ----
 
-def _write(path, text):
-    """Write a file in one step: a reader sees the old file or the new one."""
+def _write(path, text, *, durable=False):
+    """Replace the file atomically. A durable write syncs the file and its directory."""
     path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     temp = path.with_name(f'.{path.name}.{secrets.token_hex(4)}.tmp')
     try:
-        with open(temp, 'x', encoding='utf-8') as out:
+        with open(temp, 'x', encoding='utf-8', newline='') as out:
             out.write(text)
+            if durable:
+                out.flush()
+                os.fsync(out.fileno())
         os.replace(temp, path)
+        if durable:
+            directory = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY)
+            try:
+                os.fsync(directory)
+            finally:
+                os.close(directory)
     finally:
         temp.unlink(missing_ok=True)
 
