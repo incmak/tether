@@ -64,6 +64,8 @@ def arguments(argv):
     which = close.add_mutually_exclusive_group(required=True)
     which.add_argument('--pane')
     which.add_argument('--self', action='store_true', help='close this tab after its reply ends; only when the user asks')
+    done = actions.add_parser('done')
+    done.add_argument('--self', required=True, action='store_true', help='mark this tab Done when its task is finished and verified')
     wait = actions.add_parser('wait')
     wait.add_argument('--pane', required=True)
     wait.add_argument('--timeout', type=int, default=600)
@@ -92,6 +94,8 @@ def arguments(argv):
         body.update(pane=args.pane, message=message)
     elif args.action == 'close':
         body.update({'self': True} if args.self else {'pane': args.pane})
+    elif args.action == 'done':
+        body['self'] = True
     elif args.action == 'wait':
         if not 1 <= args.timeout <= 600:
             parser.error('timeout must be 1 to 600 seconds')

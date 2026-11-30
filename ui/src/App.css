@@ -481,7 +481,7 @@ button.stop-button:not(:disabled):hover { background: var(--muted); }
 kbd { font-size: 12px; color: var(--muted); }
 .thread { overflow: clip; display: flex; flex: 1; min-height: 0; position: relative; }
 .chat-scroll { overflow-y: auto; overscroll-behavior-y: contain; width: 100%; }
-.messages { max-width: 780px; margin: 0 auto; padding: 28px 20px 14px; overflow-wrap: anywhere; }
+.messages { max-width: var(--chat-column, 780px); margin: 0 auto; padding: 28px 20px 14px; overflow-wrap: anywhere; }
 .messages a { color: var(--accent-ink); text-decoration: underline; text-underline-offset: 2px; }
 .user-message { width: fit-content; max-width: 90%; margin: 16px 0 28px auto; padding: 12px 18px; border-radius: 18px 18px 5px 18px; background: var(--bubble); white-space: pre-wrap; line-height: 1.55; font-size: calc(var(--chat-text) - 1px); }
 /* An answer given in Teams: the same bubble, with a quiet line that says where it came from. Mixed from --text: --muted on --bubble is under 4.5:1 in the light theme. */
@@ -533,7 +533,7 @@ a { -webkit-touch-callout: default; }
 .load-earlier { display: block; margin: 0 auto 22px; font-size: 13px; color: var(--muted); border: 1px solid var(--line); border-radius: var(--radius-xl); padding: 7px 18px; }
 .working-line { display: flex; gap: 9px; align-items: center; color: var(--muted); font-size: 13px; padding: 4px 0; }
 .jump-button { position: absolute; bottom: 14px; left: calc(50% - 22px); border: 1px solid var(--line); background: var(--surface); border-radius: 50%; box-shadow: 0 2px 10px #00000010; }
-.composer-area { flex-shrink: 0; width: 100%; max-width: 808px; margin: 0 auto; padding: 8px max(14px, env(safe-area-inset-right)) max(14px, env(safe-area-inset-bottom)) max(14px, env(safe-area-inset-left)); }
+.composer-area { flex-shrink: 0; width: 100%; max-width: var(--composer-width, 808px); margin: 0 auto; padding: 8px max(14px, env(safe-area-inset-right)) max(14px, env(safe-area-inset-bottom)) max(14px, env(safe-area-inset-left)); }
 .composer { border: 1px solid var(--line); border-radius: var(--radius-xl); background: var(--surface); padding: 15px 14px 10px; }
 .composer:focus-within { border-color: var(--muted); box-shadow: 0 0 0 1px var(--muted); }
 .composer textarea { resize: none; display: block; width: 100%; border: 0; padding: 0 3px; font-size: 16px; line-height: 1.5; background: transparent; max-height: 180px; min-height: 28px; }
@@ -1439,14 +1439,14 @@ button.live-chip:active { background: var(--line); }
 /* Bars above the composer line up with the message column and the composer on wide screens. */
 /* A docked agent or pin tab (26px) that overlaps the chat foot (dockedBubble.ts sets data-gutter) owns a 32px column at its screen edge. The cards and the composer stop before it,
    so a tab never covers a card's scrollbar, text, or controls. */
-.app-shell:has(> .agent-bubble.left[data-gutter]) { --tab-gutter-left: 32px; }
-.app-shell:has(> .agent-bubble.right[data-gutter]) { --tab-gutter-right: 32px; }
+.app-shell:not(.tablet-shell):has(> .agent-bubble.left[data-gutter]) { --tab-gutter-left: 32px; }
+.app-shell:not(.tablet-shell):has(> .agent-bubble.right[data-gutter]) { --tab-gutter-right: 32px; }
 .notice-stack, .heads-up, .choice-dock, .working-line, .status-stack { max-width: 780px; margin-left: max(12px, (100% - 780px) / 2, var(--tab-gutter-left, 0px)); margin-right: max(12px, (100% - 780px) / 2, var(--tab-gutter-right, 0px)); }
 /* The notice tray tucks under the message box, 14px in from its sides. */
 .notice-stack { max-width: 752px; margin-left: max(26px, (100% - 752px) / 2, var(--tab-gutter-left, 0px) + 14px); margin-right: max(26px, (100% - 752px) / 2, var(--tab-gutter-right, 0px) + 14px); }
 /* The composer area is centred at 808px with 14px padding; its padding takes up the rest of the tab column. */
-.app-shell:has(> .agent-bubble.left[data-gutter]) .chat-panel:not(.shell-page) .composer-area { padding-left: max(14px, env(safe-area-inset-left), var(--tab-gutter-left) - max(0px, (100% - 808px) / 2)); }
-.app-shell:has(> .agent-bubble.right[data-gutter]) .chat-panel:not(.shell-page) .composer-area { padding-right: max(14px, env(safe-area-inset-right), var(--tab-gutter-right) - max(0px, (100% - 808px) / 2)); }
+.app-shell:not(.tablet-shell):has(> .agent-bubble.left[data-gutter]) .chat-panel:not(.shell-page) .composer-area { padding-left: max(14px, env(safe-area-inset-left), var(--tab-gutter-left) - max(0px, (100% - var(--composer-width, 808px)) / 2)); }
+.app-shell:not(.tablet-shell):has(> .agent-bubble.right[data-gutter]) .chat-panel:not(.shell-page) .composer-area { padding-right: max(14px, env(safe-area-inset-right), var(--tab-gutter-right) - max(0px, (100% - var(--composer-width, 808px)) / 2)); }
 .search-key { display: none; }
 @media (hover: hover) and (pointer: fine) { .sidebar-search:not(:focus-within) .search-key { display: inline-flex; } }
 .sidebar-search input:not(:placeholder-shown) + .search-key { display: none; }

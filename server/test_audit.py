@@ -81,6 +81,9 @@ class AuditTests(unittest.TestCase):
         self.assertEqual(first['actor'], {'source': 'ui', 'device': 'Chrome on Mac'})
         self.assertIs(first['undo'], True)
 
+    def test_done_is_a_tab_activity_kind(self):
+        self.assertEqual(audit.KINDS.get('tab.done'), 'tabs')
+
     def test_explicit_and_lazy_prune_at_most_once_per_day(self):
         self.folder.mkdir()
         stale = self.folder / f'{TODAY - timedelta(days=91)}.jsonl'

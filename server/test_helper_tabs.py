@@ -19,6 +19,7 @@ import agent_tab_cli as cli
 from own_time import own_time
 import agent_tabs
 import auth
+import caller_pane
 import delegate
 import helper_tabs as helpers
 import paths
@@ -32,6 +33,17 @@ OTHER = '2f8fad5b-d9cb-469f-a165-70867728950e'
 REVIEW_SEND = server.review_send
 UNCONFIRMED_HELPER = "Tether cannot confirm that helper's conversation right now. Try again in a moment."
 UNCONFIRMED_OWNER = "Tether cannot confirm this tab's conversation right now. Try again in a moment."
+
+
+class PaneOptionsTests(unittest.TestCase):
+    def test_read_panes_preserves_done_author_and_existing_columns(self):
+        rows = f'%12\tuser\treviewer\t\t$1\t{OWNER}\t{HELPER}\t123\tagent\n%13\t\t\t\t$1\t\t\t\t\n'
+        run = Mock(return_value=subprocess.CompletedProcess([], 0, stdout=rows))
+        marked, unmarked = helpers.read_panes(run).values()
+        self.assertEqual((marked.group_by, marked.role, marked.session), ('user', 'reviewer', '$1'))
+        self.assertEqual((marked.done, marked.reopened, marked.done_at, marked.done_by), (OWNER, HELPER, '123', 'agent'))
+        self.assertEqual(unmarked.done_by, '')
+        self.assertTrue(run.call_args.args[0][-1].endswith('\t#{@tether_done_by}'))
 
 
 class Tmux:
@@ -105,6 +117,7 @@ class HelperTests(unittest.TestCase):
         self.enterContext(patch.object(server, 'sessions', return_value=self.entries))
         self.enterContext(patch.object(server, 'fresh_sessions', return_value=self.entries))
         self.enterContext(patch.object(auth, 'session_value', return_value='test-credential'))
+        self.enterContext(patch.object(caller_pane, 'verify'))
         self.status = self.enterContext(patch.object(server, 'shared_status', return_value={'state': 'Idle'}))
         self.reply = self.enterContext(patch.object(server, 'last_reply', return_value='Old reply'))
         self.timeline = self.enterContext(patch.object(server, 'timeline', return_value={}))

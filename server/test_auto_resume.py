@@ -419,6 +419,23 @@ class AutoResumeTests(unittest.TestCase):
             [paths.TMUX, 'send-keys', '-t', pane, 'Enter'],
         ])
 
+    def test_restart_preserves_done_author_and_accepts_older_saved_marks(self):
+        older = self.add(2, position='1.0')
+        marks = {'@tether_done': THREAD, '@tether_done_at': '900', '@tether_done_by': 'agent'}
+        old_marks = {'@tether_done': older['thread'], '@tether_done_at': '800'}
+        self.tmux.panes['%1'].update(marks)
+        self.tmux.panes['%2'].update(old_marks)
+        self.tick()
+        self.assertEqual(self.saved()['tabs'][THREAD]['options'], marks)
+        self.assertEqual(self.saved()['tabs'][older['thread']]['options'], old_marks)
+
+        self.restart()
+        for thread, expected in ((THREAD, marks), (older['thread'], old_marks)):
+            with self.subTest(thread=thread):
+                pane = self.saved()['tabs'][thread]['pane']
+                self.assertEqual({key: value for key, value in self.tmux.panes[pane].items()
+                                  if key.startswith('@tether_done')}, expected)
+
     def test_existing_session_options_are_set_before_keys_and_name_before_rename(self):
         self.tmux.panes['%1']['@project'] = 'project-1'
         self.tmux.panes['%1']['@chat_icon'] = 'star'
