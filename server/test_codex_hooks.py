@@ -1,4 +1,5 @@
 """Codex hooks use isolated cache/config files and mocked terminal reads."""
+import unittest_isolated  # noqa: F401  (B290: isolate before fixtures)
 from datetime import datetime, timezone
 import contextlib
 import io
@@ -19,6 +20,9 @@ import paths
 import server
 import terminal_input as terminal
 from own_time import own_time
+
+
+WORKING_FIXTURES = Path(__file__).parent / 'fixtures/codex_0.170.0_working'
 
 
 class CodexHooksTests(unittest.TestCase):
@@ -148,7 +152,7 @@ class CodexHooksTests(unittest.TestCase):
         self.feed('Stop')
         with own_time(hooks, time=Mock(return_value=110)), \
                 patch.object(terminal, 'transcript_busy', side_effect=AssertionError('hooks must win')):
-            self.assertEqual(self.status('Working (8s)\n› ')['state'], 'Idle')
+            self.assertEqual(self.status((WORKING_FIXTURES / 'working_tool.ansi').read_text())['state'], 'Idle')
 
     def test_waiting_without_screen_options_shows_read_only_card(self):
         self.tool()
@@ -166,8 +170,12 @@ class CodexHooksTests(unittest.TestCase):
     def test_working_screen_after_approval_overrides_waiting(self):
         self.tool()
         self.permission()
+        screen = (WORKING_FIXTURES / 'working_after_approval.ansi').read_text()
         with own_time(hooks, time=Mock(return_value=110)):
-            self.assertEqual(self.status('Working (8s • esc to interrupt)\n› ')['state'], 'Working')
+            # A verified composer closes the card; the rollout decides busy (B559).
+            self.assertEqual(self.status(screen)['state'], 'Idle')
+            self.transcript.write_text(self.rollout('task_started', 99))
+            self.assertEqual(self.status(screen)['state'], 'Working')
 
     def test_claude_mode_ignores_interrupt(self):
         hooks.capture({'session_id': 'abc-1', 'hook_event_name': 'Interrupt'}, 100)
@@ -179,29 +187,45 @@ class CodexHooksTests(unittest.TestCase):
                 patch.object(hooks, 'codex_live', side_effect=AssertionError('screen options win')):
             self.assertEqual(self.status('approval screen')['approval'], pending)
 
-    def test_no_hooks_preserves_screen_and_transcript_fallback(self):
-        self.assertEqual(self.status('Working (8s)\n› ')['state'], 'Working')
-        self.assertEqual(self.status('› ')['state'], 'Idle')
+    def test_no_hooks_uses_transcript_fallback(self):
+        screen = (WORKING_FIXTURES / 'working_tool.ansi').read_text()
+        idle = (WORKING_FIXTURES / 'idle_reply_is_status_line.ansi').read_text()
+        self.assertEqual(self.status(screen)['state'], 'Idle')
+        self.assertEqual(self.status(idle)['state'], 'Idle')
         self.transcript.write_text(self.rollout('task_started'))
-        self.assertEqual(self.status('› ')['state'], 'Working')
+        self.assertEqual(self.status(idle)['state'], 'Working')
 
-    def footer(self):
+    def test_consume_tracks_turn_start_until_complete_or_aborted(self):
+        state = server.codex_state()
+        self.assertIsNone(state['busy_since'])
+        for index, (event, stamp, expected) in enumerate((
+                ('task_started', 100, 100),
+                ('task_started', 150, 150),
+                ('task_complete', 160, None),
+                ('task_started', 200, 200),
+                ('turn_aborted', 210, None))):
+            with self.subTest(event=event, stamp=stamp):
+                server.codex_consume(state, index, json.loads(self.rollout(event, stamp)))
+                self.assertEqual(state['busy_since'], expected)
+                self.assertEqual(state['busy'], expected is not None)
+
+    def footer(self, now=170):
         handler = server.Handler.__new__(server.Handler)
         handler.path = '/mobile/api/footer?session=%25fixture'
         handler.deny = lambda: False
         replies = []
         handler.respond = lambda status, data: replies.append((status, data))
         with patch.object(server, 'choose', return_value=self.entry), \
-                patch.object(server.history, 'read', return_value={'usage': {}, 'model': 'test'}), \
                 patch.object(server, 'codex_metrics', return_value={}), \
                 patch.object(server.footer, 'codex', return_value={'context': {'percent': 10}}), \
-                own_time(server, time=Mock(return_value=170)):
+                own_time(server, time=Mock(return_value=now)), own_time(hooks, time=Mock(return_value=now)):
             handler.do_GET()
         self.assertEqual(replies[0][0], 200)
         return replies[0][1]
 
     def test_footer_tools_waiting_idle_and_fallback(self):
         self.assertEqual(self.footer(), {'context': {'percent': 10}})
+        self.transcript.write_text(self.rollout('task_started', timestamp=None))
         self.feed('UserPromptSubmit')
         self.tool()
         result = self.footer()
@@ -211,6 +235,42 @@ class CodexHooksTests(unittest.TestCase):
             self.feed(event, 102)
             self.assertIsNone(self.footer()['spinner'])
             self.assertIsNone(self.footer()['running'])
+
+    def test_footer_uses_rollout_start_after_mid_turn_prompt(self):
+        now = 4000
+        self.transcript.write_text(self.rollout('task_started', now - 51 * 60))
+        self.feed('UserPromptSubmit', now - 29)
+        self.assertEqual(self.footer(now)['spinner'], {'verb': 'Working…', 'detail': '51m 0s'})
+        self.permission(now - 10)
+        self.assertIsNone(self.footer(now)['spinner'])
+
+    def test_footer_uses_rollout_start_without_live_hooks(self):
+        now = 4000
+        self.transcript.write_text(self.rollout('task_started', 100))
+        for expired_hook in (False, True):
+            with self.subTest(expired_hook=expired_hook):
+                if expired_hook:
+                    self.feed('UserPromptSubmit', 100)
+                self.assertIsNone(self.live(now))
+                result = self.footer(now)
+                self.assertEqual(result['spinner'], {'verb': 'Working…', 'detail': '65m 0s'})
+                self.assertIsNone(result.get('running'))
+        with self.transcript.open('a') as stream:
+            stream.write(self.rollout('task_complete', now))
+        self.assertIsNone(self.footer(now).get('spinner'))
+
+    def test_footer_uses_hook_start_before_the_rollout_starts_the_turn(self):
+        # The hook fires before Codex writes task_started; the last finished turn's start must not leak in.
+        self.transcript.write_text(self.rollout('task_started', 20) + self.rollout('task_complete', 30))
+        self.feed('UserPromptSubmit')
+        self.assertTrue(self.live()['busy'])
+        self.assertEqual(self.footer()['spinner'], {'verb': 'Working…', 'detail': '1m 10s'})
+        self.permission(150)
+        self.assertIsNone(self.footer()['spinner'])
+
+    def test_footer_rejects_a_future_rollout_start(self):
+        self.transcript.write_text(self.rollout('task_started', 180))
+        self.assertIsNone(self.footer().get('spinner'))
 
     def test_installer_preserves_groups_mode_and_one_backup(self):
         path = paths.CODEX_HOOKS

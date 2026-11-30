@@ -10,7 +10,7 @@ const pane = { id: '%1', tmux_session: '$1', label: 'Build:0.0', area: '', agent
 const legacy = { id: 'legacy', name: 'Legacy group' }
 const longName = 'W'.repeat(40)
 const groups = [legacy, { id: 'research', name: 'Research' }, { id: 'long', name: longName }]
-const state = { id: '123456789abc', name: 'Research', revision: 1, budget: 4000, instructions: '', pins: [], notes: [], preview: '', chars: 0, folder: '/srv/research' }
+const state = { id: '123456789abc', name: 'Research', revision: 1, budget: 4000, budget_min: 1000, budget_max: 10000, usable_budget_max: 9000, instructions: '', pins: [], notes: [], preview: '', chars: 0, fixed_chars: 1000, folder: '/srv/research' }
 const fixture = {
   'browser/agents': { enabled: false, agents: [], asks: [] },
   'browser/signed/access': { browser: 'signed', requests: [], grants: [], ended: [] },
@@ -112,7 +112,7 @@ async function main() {
     const pollName = async name => {
       pane.label = `${name}:0.0`
       await page.evaluate(() => document.dispatchEvent(new Event('visibilitychange')))
-      await page.locator('.chat-title h1').getByText(name, { exact: true }).waitFor()
+      await page.locator('.chat-title h1').getByText(name, { exact: true }).and(page.locator(':visible')).waitFor()
     }
     await pollName('Another session')
     await menu.getByRole('heading', { name: 'Build', exact: true }).waitFor()
@@ -137,7 +137,8 @@ async function main() {
 
     assignResult = null
     // Simulate another device creating a group since the most recent poll.
-    prefs.groups = [...prefs.groups, { id: 'other-device', name: 'Other device' }]
+    prefs.groups = [...prefs.groups, { id: 'other-device', name: 'Other device' },
+      ...['Ideas', 'Work', 'Home', 'Archive'].map(name => ({ id: name.toLowerCase(), name }))]
     version++
     await menu.getByRole('textbox', { name: 'New group name' }).fill('Release prep')
     let finishSave
@@ -164,6 +165,18 @@ async function main() {
     await sheet.getByRole('button', { name: 'Close', exact: true }).click()
     await context.and(page.locator(':focus')).waitFor()
     await groupButton('Release prep').click()
+    const search = menu.getByRole('searchbox', { name: 'Find a group' })
+    await search.fill('prep release')
+    await choose('Release prep').waitFor()
+    assert.equal(await choose('Research').count(), 0)
+    await search.press('ArrowDown')
+    await choose('Release prep').and(page.locator(':focus')).waitFor()
+    await choose('Release prep').press('Escape')
+    await search.and(page.locator(':focus')).waitFor()
+    assert.equal(await search.inputValue(), '')
+    await search.fill('research')
+    await choose('Research').waitFor()
+    assert.equal(await choose('Release prep').count(), 0)
     await choose('No group').click()
     await menu.waitFor({ state: 'hidden' })
     await openActions()
@@ -177,7 +190,7 @@ async function main() {
     await page.getByRole('button', { name: 'Pin to Build session context', exact: true }).click()
     await page.getByRole('dialog', { name: 'Session context' }).getByText('Pin readme.txt?').waitFor()
     assert.deepEqual(pageErrors, [])
-    console.log('Session actions: labels, keyboard, pending controls, 409 and 503, save before assign, refresh, No group and focus return pass at 320 px')
+    console.log('Session actions: labels, long picker search, keyboard, pending controls, 409 and 503, save before assign, refresh, No group and focus return pass at 320 px')
     console.log('Files: Pin to Build session context opens the session context sheet')
   } finally {
     await browser.close()

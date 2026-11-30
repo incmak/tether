@@ -1,17 +1,18 @@
-// UI usage (Settings › About & system › UI usage, src/uiUsage.ts, server/ui_usage.py) against an existing build: the
-// page logs clicks, opened dialogs and seen controls without tab names or paths, the report renders at 320 px and
-// 1280 px, the switch saves the pref, and Clear asks first. Every API request stays in this page's fixtures.
+// UI usage (Settings › Usage tracking › UI usage, src/uiUsage.ts, server/ui_usage.py) against an existing build: the
+// page logs clicks, opened dialogs and seen controls without names or paths, the report renders at 320 px and 1280 px,
+// the switch saves the pref, and Clear asks first. Every API request stays in this page's fixtures.
 // Run: cd ui && npm run test:ui (or node test_ui_usage_ui.cjs against an existing build).
 const http = require('node:http')
 const fs = require('node:fs/promises')
 const path = require('node:path')
-const { getBrowser } = require('./browser_test_helper.cjs')
+const { getBrowser, shotsDir } = require('./browser_test_helper.cjs')
 
 const DIST = path.resolve(process.env.DIST || path.join(__dirname, 'dist'))
-const SHOTS = process.env.SHOTS || path.resolve(__dirname, '../.release-work/2026-11-15/ui-usage/shots')
+const SHOTS = shotsDir('ui-usage')
 const sizes = [[320, 720], [1280, 900]]
-const paneA = { id: '%1', tmux_session: '$1', label: 'project:0.0', pane_name: 'Fix login', agent: 'claude', dir: '/srv/project', state: 'Idle', writable: true, thread: 't1', approval: null }
-const paneB = { id: '%2', tmux_session: '$1', label: 'project:0.1', pane_name: 'Docs pass', agent: 'codex', dir: '/srv/docs', state: 'Idle', writable: true, thread: 't2', approval: null }
+const paneA = { id: '%1', tmux_session: '$1', label: 'acme-site:0.0', pane_name: 'Fix login', agent: 'claude', dir: '/srv/project', state: 'Idle', writable: true, thread: 't1', approval: null }
+const paneB = { id: '%2', tmux_session: '$1', label: 'acme-site:0.1', pane_name: 'Docs pass', agent: 'codex', dir: '/srv/docs', state: 'Idle', writable: true, thread: 't2', approval: null }
+const nameLeaks = events => events.filter(event => /Fix login|Docs pass|acme-site|\/srv\//.test(JSON.stringify(event)))
 const fixture = {
   sessions: { sessions: [paneA, paneB], default_thread: 't1' },
   chat: { messages: [], busy: false, thread: 't1', agent: 'claude', writable: true, session: '%1', earlier: 0, limit: 100, state: 'Idle', approval: null },
@@ -39,6 +40,12 @@ const report = {
 async function main() {
   let browser, page, server, failed = 0
   const posts = [], pageErrors = []
+  // Answered ui-usage POSTs per page document (X-Usage-Doc, set by the init script). Each answer wakes the waiters, so
+  // a test can wait until every POST the current document sent is recorded. A late POST from an earlier document
+  // (the pagehide flush on navigation) counts for that document only.
+  const usageAnswered = new Map()
+  let usageWaiters = []
+  const nextUsageAnswer = () => new Promise(resolve => usageWaiters.push(resolve))
   const check = (name, ok, why = '') => { if (ok) console.log(`ok ${name}`); else { failed++; console.log(`FAIL ${name} ${why}`) } }
   try {
     await fs.mkdir(SHOTS, { recursive: true })
@@ -70,12 +77,17 @@ async function main() {
       if (url.pathname.includes('/api/')) {
         const endpoint = url.pathname.split('/api/')[1]
         if (request.method() !== 'GET') {
-          const body = request.postDataJSON(); posts.push({ endpoint, body })
+          const body = request.postDataJSON(), doc = request.headers()['x-usage-doc']; posts.push({ endpoint, body, doc })
           if (endpoint === 'prefs') {
             prefs = { ...prefs, ...body.changes }; version++
             return route.fulfill({ json: { prefs, version } })
           }
-          if (endpoint === 'ui-usage') return route.fulfill({ json: { kept: body.events.length, enabled: true, gen: '1' } })
+          if (endpoint === 'ui-usage') {
+            await route.fulfill({ json: { kept: body.events.length, enabled: true, gen: '1' } })
+            usageAnswered.set(doc, (usageAnswered.get(doc) ?? 0) + 1)
+            for (const wake of usageWaiters.splice(0)) wake()
+            return
+          }
           if (endpoint === 'ui-usage/clear') return route.fulfill({ json: { cleared: true, gen: '2' } })
           return route.fulfill({ json: { ok: true } })
         }
@@ -97,9 +109,16 @@ async function main() {
     await page.addInitScript(() => {
       if ('serviceWorker' in navigator) navigator.serviceWorker.register = () => Promise.reject(new Error('off'))
       window.usagePosts = 0
+      window.usageDoc = Math.random().toString(36).slice(2)
       const fetchPage = window.fetch
       window.fetch = (input, init) => {
-        if (input === '/mobile/api/ui-usage' && init?.method === 'POST') window.usagePosts++
+        // Tag every API write with this document, so the test reads only what the current page sent.
+        if (typeof input === 'string' && input.startsWith('/mobile/api/') && init?.method && init.method !== 'GET') {
+          if (input === '/mobile/api/ui-usage') window.usagePosts++
+          const headers = new Headers(init.headers)
+          headers.set('X-Usage-Doc', window.usageDoc)
+          init = { ...init, headers }
+        }
         return fetchPage(input, init)
       }
       localStorage.clear()
@@ -107,38 +126,92 @@ async function main() {
       localStorage.setItem('tmux-chat.prefs.v1', JSON.stringify({ theme: 'light', voiceOff: true, voiceSound: false, selected: '%1' }))
     })
     const overflow = () => page.evaluate(() => document.documentElement.scrollWidth > innerWidth)
-    const usage = () => posts.filter(post => post.endpoint === 'ui-usage').flatMap(post => post.body.events)
+    // The document the checks read. Each page load gets a new id (window.usageDoc); a late POST from an earlier
+    // document (held, or the pagehide flush on navigation) keeps its own id, so no read below sees it.
+    let doc = null
+    const oldDocs = new Set()
+    const usage = () => posts.filter(post => post.endpoint === 'ui-usage' && post.doc === doc).flatMap(post => post.body.events)
     const waitForPost = (endpoint, match) => page.waitForResponse(response => {
       const request = response.request()
       return new URL(response.url()).pathname === '/mobile/api/' + endpoint && request.method() === 'POST'
-        && match(request.postDataJSON())
+        && match(request.postDataJSON(), request.headers()['x-usage-doc'])
     })
     const flush = () => page.evaluate(() => window.dispatchEvent(new Event('pagehide')))
-    const scanVisible = async (control, label) => {
-      const matches = event => event.k === 'seen' && event.r === 'Settings' && event.l === label
-      await control.scrollIntoViewIfNeeded()
-      if (usage().some(matches)) return
-      const sent = waitForPost('ui-usage', body => body.events.some(matches))
-      // Start an input scan at this scroll position with a key that has no Settings action.
+    // Wait until the current document has sent an event that matches and every ui-usage POST it has sent so far is
+    // answered and recorded. The page counts POSTs when it calls fetch, so a held or slow POST keeps this waiting.
+    // Same 10 s deadline as the page's other waits; the error says what was missing.
+    const recorded = async (matches, what) => {
+      const deadline = Date.now() + 10_000
+      let state = ''
+      for (;;) {
+        const answered = nextUsageAnswer()
+        const { current, sent } = await page.evaluate(() => ({ current: window.usageDoc, sent: window.usagePosts }))
+        if (current !== doc) throw new Error(`The page reloaded: document ${current}, the checks read ${doc}`)
+        const done = usageAnswered.get(doc) ?? 0
+        const found = usage().some(matches)
+        if (done >= sent && found) return
+        state = `${found ? 'found' : 'no'} ${what}; ${done} of ${sent} ui-usage POSTs answered`
+        const left = deadline - Date.now()
+        if (left <= 0) throw new Error(`Timed out waiting for the usage log: ${state}`)
+        let timer
+        await Promise.race([answered, new Promise(resolve => { timer = setTimeout(resolve, left) })])
+        clearTimeout(timer)
+      }
+    }
+    // Force a scan of what is on screen now, then wait for its events. One scan logs every control on screen in one
+    // pass, and the flush sends them all at once, so `marker` (a control there in every build) marks the whole scan.
+    const scan = async (marker, what) => {
       await page.keyboard.press('Shift')
       await page.clock.runFor(1800) // 800 ms input debounce and the 1000 ms idle deadline, in virtual time.
       await flush()
-      await sent
+      await recorded(marker, what)
+    }
+    const scanVisible = async (control, label) => {
+      const matches = event => event.k === 'seen' && event.r === 'Settings' && event.l === label
+      await control.scrollIntoViewIfNeeded()
+      if (!usage().some(matches)) await scan(matches, `seen ${label}`)
     }
     for (const [width, height] of sizes) {
       const at = `${width}px`
       prefs = { selected: '%1' }; version++
-      posts.length = 0
+      if (doc) oldDocs.add(doc)
       await page.setViewportSize({ width, height })
-      const generation = waitForPost('ui-usage', body => body.events.length === 0)
+      // The new page's first (empty) ui-usage POST; an earlier document's late POST does not match.
+      const generation = waitForPost('ui-usage', (body, from) => body.events.length === 0 && !!from && !oldDocs.has(from))
       await page.goto(`${origin}/chat/`, { waitUntil: 'load' })
-      await generation
+      const firstFrom = (await generation).request().headers()['x-usage-doc']
+      doc = await page.evaluate(() => window.usageDoc)
+      if (firstFrom !== doc) throw new Error(`${at}: the first ui-usage POST came from document ${firstFrom}, the page is ${doc}`)
       const chat = page.locator('.chat-panel[data-pane="%1"]').first()
       await chat.waitFor()
+      const mainSeen = event => event.k === 'seen' && event.d === 0
+      await scan(event => mainSeen(event) && event.c === 'tab', 'seen tab on the main screen')
+      const strip = chat.locator('.pane-tabs')
+      const stripVisible = await strip.isVisible()
+      const mainEvents = usage().filter(mainSeen)
+      if (stripVisible) check(`${at} logs Session tabs on the main screen`, mainEvents.some(event => event.c === 'tab' && event.r === 'Session tabs'))
+      if (await strip.locator('.tab-close.current').isVisible()) {
+        check(`${at} logs Close tab on the main screen`, mainEvents.some(event => event.l === 'Close tab'))
+      } else {
+        check(`${at} tab strip has no visible close button`, !stripVisible || (await strip.locator('.tab-close').count()) === 0)
+      }
       // Open Settings by clicks, then UI usage.
-      if (width < 800) await page.getByRole('button', { name: /menu|sessions|open the list/i }).first().click().catch(() => {})
+      if (width === 320) {
+        await chat.getByRole('button', { name: /^Open sessions/ }).click()
+        const drawer = page.getByRole('dialog', { name: 'Sessions', exact: true })
+        // The drawer opens on Catch up; the tab rows are in the Sessions view.
+        await drawer.getByRole('group', { name: 'Sidebar view' }).getByRole('button', { name: 'Sessions', exact: true }).click()
+        await drawer.locator('.row-close').first().waitFor()
+        const drawerSeen = event => event.k === 'seen' && event.d === 1 && event.r === 'Sessions'
+        // A task row of the Sessions view: Catch up has none, and every build logs it.
+        await scan(event => drawerSeen(event) && event.c === 'button' && /, Task, idle$/.test(event.l), 'seen task row in the Sessions drawer')
+        const seen = usage().filter(drawerSeen)
+        check(`${at} logs redacted sidebar close and tab rows`, seen.some(event => event.l === 'Close …') && seen.some(event => event.l === '…, Task, idle'))
+        const leaks = nameLeaks(seen)
+        check(`${at} sidebar scan has no tab or session names or paths`, !leaks.length, JSON.stringify(leaks))
+      }
       await page.getByRole('button', { name: 'Settings' }).first().click()
-      await page.getByRole('button', { name: /About & system/ }).first().click()
+      await page.getByRole('navigation', { name: 'Settings categories' }).getByRole('button', { name: /^Usage tracking/ }).click()
       const toggle = page.getByRole('switch', { name: /Log UI usage/ })
       await toggle.waitFor()
       check(`${at} on by default`, await toggle.isChecked())
@@ -157,20 +230,20 @@ async function main() {
       const clicks = events.filter(event => event.k === 'click')
       // Phone: Settings sits in the sessions drawer (a layer), one click from the page.
       check(`${at} logs the Settings click`, clicks.some(event => event.l === 'Settings' && (width < 800 ? event.d === 1 && event.n === 2 : event.d === 0 && event.n === 1)), JSON.stringify(clicks))
-      check(`${at} logs the click in Settings at depth 1`, clicks.some(event => /About/.test(event.l) && event.d === 1 && event.n >= 2), JSON.stringify(clicks))
+      check(`${at} logs the click in Settings at depth 1`, clicks.some(event => event.l === 'Usage tracking' && event.d === 1 && event.n >= 2), JSON.stringify(clicks))
       check(`${at} logs Settings opening`, events.some(event => event.k === 'open' && event.l === 'Settings' && event.n >= 1), JSON.stringify(events.filter(event => event.k === 'open')))
       const seen = events.filter(event => event.k === 'seen' && event.r === 'Settings').map(event => event.l)
       check(`${at} logs seen controls`, seen.includes('Log UI usage') && seen.includes('Clear the log'), JSON.stringify(seen))
       check(`${at} device`, events.every(event => event.w === (width < 800 ? 'phone' : 'wide')), JSON.stringify([...new Set(events.map(event => event.w))]))
-      const text = JSON.stringify(events)
-      check(`${at} no tab names or paths`, !/Fix login|Docs pass|\/srv\//.test(text), text.match(/.{40}(Fix login|Docs pass|\/srv\/).{40}/)?.[0])
+      const leaks = nameLeaks(events)
+      check(`${at} no tab or session names or paths`, !leaks.length, JSON.stringify(leaks))
       // Clear asks first.
       await clear.click()
       await page.getByRole('button', { name: 'Remove' }).click()
       await page.getByText('The UI usage log is empty now.').waitFor()
-      check(`${at} clear posts`, posts.some(post => post.endpoint === 'ui-usage/clear'))
+      check(`${at} clear posts`, posts.some(post => post.endpoint === 'ui-usage/clear' && post.doc === doc))
       // Turning the switch off saves the pref and stops the log.
-      const saveOff = waitForPost('prefs', body => body.changes.uiUsage === false)
+      const saveOff = waitForPost('prefs', (body, from) => from === doc && body.changes.uiUsage === false)
       await toggle.click()
       check(`${at} pref saved`, (await saveOff).ok())
       const before = await page.evaluate(() => window.usagePosts)

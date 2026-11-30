@@ -18,17 +18,17 @@ import socket
 import threading
 import time
 from urllib.parse import urlsplit
+from uuid import uuid4
 
 import browser_container
 import paths
 import procinfo
-from browser_display import VirtualDisplay
 
 IDLE_SECONDS = 15 * 60
 CALL_TIMEOUT = 15
 MAX_TABS = 12
 PROFILE = paths.CACHE / 'browser' / 'profile'  # both folders are mode 700
-SIGNED_PROFILE = paths.CACHE / 'signed-browser' / 'profile'
+SIGNED_UNAVAILABLE = 'The signed-in browser needs Docker and the pinned Chromium image.'
 MODES = ('private', 'saved')
 DESKTOP = (1280, 800)
 # JPEG quality of streamed frames. At 60, text on a 2x screen showed blocks. Desktop tabs render at 2x (PRESETS) for the same reason;
@@ -56,13 +56,25 @@ AGENT_EMULATION = {
     'Emulation.setTouchEmulationEnabled': 'touch',
     'Emulation.setEmitTouchEventsForMouse': 'mouse',
     'Emulation.setUserAgentOverride': 'ua',
+    'Emulation.setScrollbarsHidden': 'scrollbars',
 }
 AGENT_DEFAULTS = {
     'metrics': ('Emulation.clearDeviceMetricsOverride', {}),
     'touch': ('Emulation.setTouchEmulationEnabled', {'enabled': False}),
     'mouse': ('Emulation.setEmitTouchEventsForMouse', {'enabled': False}),
     'ua': ('Emulation.setUserAgentOverride', {'userAgent': ''}),
+    'scrollbars': ('Emulation.setScrollbarsHidden', {'hidden': False}),
 }
+# The Test browser's live output may be HiDPI. Keep the historical 1x default on agent pages so
+# screenshots, including client-specified clips, use the same pixel dimensions as before.
+LIVE_AGENT_METRICS = ('Emulation.setDeviceMetricsOverride',
+                      {'width': 0, 'height': 0, 'deviceScaleFactor': 1, 'mobile': False})
+
+
+def reset_live_agent_metrics(conn, session, timeout=CALL_TIMEOUT):
+    # Zero dimensions leave a previous viewport size in place. Clear it before setting the default DPR.
+    conn.call('Emulation.clearDeviceMetricsOverride', session=session, timeout=timeout)
+    return conn.call(*LIVE_AGENT_METRICS, session=session, timeout=timeout)
 
 
 class BrowserError(RuntimeError):
@@ -92,17 +104,6 @@ def find_chrome():
     builds = sorted(builds,
                     key=lambda path: int(re.search(r'chromium-(\d+)', path).group(1)), reverse=True)
     return next((path for path in builds if os.access(path, os.X_OK)), None)
-
-
-def find_signed_chrome():
-    """The signed-in browser always uses branded Chrome, never the agent's override."""
-    if procinfo.DARWIN:
-        for root in ('/Applications', paths.HOME / 'Applications'):
-            path = str(Path(root) / 'Google Chrome.app/Contents/MacOS/Google Chrome')
-            if os.access(path, os.X_OK):
-                return path
-        return None
-    return '/usr/bin/google-chrome' if os.access('/usr/bin/google-chrome', os.X_OK) else None
 
 
 def needs_no_sandbox():
@@ -294,26 +295,35 @@ def _channel():
     return _high_fd(one.detach()), _high_fd(other.detach())
 
 
-def launch(chrome, profile, extra=(), *, headed=False, env=None):
-    """Start Chromium in its own process group with the DevTools pipe on fds 3 and 4. Returns (pid, read_fd, write_fd)."""
+def launch(chrome, profile, extra=()):
+    """Start Chromium in its own process group with DevTools on fds 3 and 4.
+
+    Return (pid, read_fd, write_fd). TETHER_CHROME_STDERR sets the directory for per-launch logs.
+    """
     profile.mkdir(parents=True, exist_ok=True, mode=0o700)
     for folder in (profile.parent, profile):  # mkdir's mode does not apply to folders that already exist
         folder.chmod(0o700)
-    args = [chrome, *(['--disable-blink-features=AutomationControlled', '--window-position=0,0'] if headed else ['--headless=new']),
+    args = [chrome, '--headless=new',
             '--remote-debugging-pipe', '--user-data-dir=' + str(profile),
             '--no-first-run', '--no-default-browser-check', '--disable-sync', '--mute-audio', '--password-store=basic',
             '--window-size=%d,%d' % DESKTOP, '--force-device-scale-factor=2', *extra, 'about:blank']
     if needs_no_sandbox():
         args.insert(2, '--no-sandbox')
+    stderr = (os.POSIX_SPAWN_OPEN, 2, os.devnull, os.O_WRONLY, 0)
+    if log_dir := os.environ.get('TETHER_CHROME_STDERR'):
+        folder = Path(log_dir)
+        folder.mkdir(parents=True, exist_ok=True)
+        log = folder / f'chrome-{uuid4().hex}.log'
+        stderr = (os.POSIX_SPAWN_OPEN, 2, str(log), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
     to_child_r, to_child_w = _channel()
     from_child_r, from_child_w = _channel()
     actions = [(os.POSIX_SPAWN_OPEN, 0, os.devnull, os.O_RDONLY, 0),
                (os.POSIX_SPAWN_OPEN, 1, os.devnull, os.O_WRONLY, 0),
-               (os.POSIX_SPAWN_OPEN, 2, os.devnull, os.O_WRONLY, 0),
+               stderr,
                (os.POSIX_SPAWN_DUP2, to_child_r, 3),
                (os.POSIX_SPAWN_DUP2, from_child_w, 4)]
     try:
-        pid = os.posix_spawn(chrome, args, dict(os.environ, **(env or {})), file_actions=actions, setsid=True)
+        pid = os.posix_spawn(chrome, args, os.environ, file_actions=actions, setsid=True)
     except OSError:
         os.close(from_child_r)
         os.close(to_child_w)
@@ -335,6 +345,8 @@ class Tab:
         self.url, self.title = 'about:blank', ''
         self.preset = 'desktop'
         self.size = DESKTOP
+        self.fullscreen_viewport = None  # CDP override for a live window larger than its output
+        self.live_fit_epoch = 0
         self.frame = None  # (seq, metadata, base64 jpeg)
         self.seq = 0
         self.acked = 0
@@ -342,6 +354,7 @@ class Tab:
         self.casting = None  # (max width, max height) while a screencast runs
         self.viewer_sizes = []
         self.last_input = 0.0
+        self.watched = 0.0  # last time Mak's panel showed this tab; the live view never registers viewers
         self.changed = threading.Condition()
         self.healed = 0.0  # when the emulation was last applied again (see Browser.heal)
         self.parked = False  # the tab's window is minimized because nobody watches it
@@ -363,13 +376,13 @@ class Browser:
     """One panel browser. Public methods start it when needed and are safe to call from any thread."""
 
     def __init__(self, launcher=launch, chrome_finder=None, profile=None, clock=time.monotonic,
-                 *, signed=False, display=None, container=None):
+                 *, signed=False, container=None):
         self.container = None  # browser_container.Container: Chromium runs there and Selkies streams it
         self.launcher, self.clock = launcher, clock
-        self.chrome_finder = chrome_finder or (find_signed_chrome if signed else find_chrome)
-        self.profile = profile if profile is not None else (SIGNED_PROFILE if signed else PROFILE)
+        self.chrome_finder = chrome_finder or ((lambda: None) if signed else find_chrome)
+        self.profile = profile if profile is not None or signed else PROFILE
         self.signed = signed
-        self.display = (display or VirtualDisplay()) if signed else None
+        self.window_view = False
         self.default_mode = 'saved' if signed else 'private'
         self.lock = threading.RLock()
         self.conn = None
@@ -413,14 +426,10 @@ class Browser:
             self._reset()
             chrome = self.chrome_finder()
             if not chrome:
-                raise BrowserError('Google Chrome is not installed.' if self.signed else
+                raise BrowserError(SIGNED_UNAVAILABLE if self.signed else
                                    'No Chromium found. Install one or set MOBILE_TMUX_CHROME.')
             try:
-                if self.signed:
-                    env = self.display.start()
-                    pid, read_fd, write_fd = self.launcher(chrome, self.profile, headed=True, env=env)
-                else:
-                    pid, read_fd, write_fd = self.launcher(chrome, self.profile)
+                pid, read_fd, write_fd = self.launcher(chrome, self.profile)
                 self.pid = pid
                 self.conn = Connection(read_fd, write_fd, self._event, self._closed)
                 version = self.conn.call('Browser.getVersion', timeout=30)
@@ -448,22 +457,24 @@ class Browser:
                 self.agent_proxy.browser_stopped()
             conn, pid = self.conn, self.pid
             self.conn = self.pid = None
-            if conn and not conn.closed and self.container is None:  # the container's watchdog would restart it
+            if conn and not conn.closed and (self.container is None or self.container.persistent):
                 try:
                     conn.call('Browser.close', timeout=3)
                 except BrowserError:
                     pass
+                if self.container is not None:
+                    # Wait for Chromium to flush the signed-in profile before stopping its container.
+                    conn.reader.join(timeout=5)
             if pid:
                 _reap(pid)
             if conn:
                 conn._shut()
-            if self.display:
-                self.display.stop()
             if self.container is not None:
                 self.container.stop()
             self._reset()
 
     def _reset(self):
+        self.window_view = False
         for tab in self.tabs.values():
             with tab.changed:
                 tab.changed.notify_all()
@@ -482,8 +493,6 @@ class Browser:
                 if pid:
                     _reap(pid)
                 self.idle_stop.set()
-                if self.display:
-                    self.display.stop()
                 self._reset()
 
     def _watch(self, stopped):
@@ -515,7 +524,10 @@ class Browser:
         self.order.append(target)
         self.conn.call('Page.enable', session=session)
         if self.container is not None:
-            self._fullscreen(tab)
+            try:
+                self._set_window_bounds(tab, self.window_view)
+            except BrowserError:
+                pass  # an agent target may have no window, or the tab closed during adoption
         self._apply_preset(tab, 'desktop')
         if mode == 'agent':
             self._agent_size(tab)
@@ -542,24 +554,63 @@ class Browser:
             self._navigate(tab, url)
         return tab
 
-    def _fullscreen(self, tab):
-        """Each private context opens its own window; fullscreen hides that window's toolbar (--kiosk covers only the
-        first window). Tether's tab bar and address bar replace Chrome's."""
-        try:
-            window = self.conn.call('Browser.getWindowForTarget', {'targetId': tab.target})['windowId']
-            self.conn.call('Browser.setWindowBounds', {'windowId': window, 'bounds': {'windowState': 'fullscreen'}})
-        except (BrowserError, KeyError, TypeError):
-            pass  # a tab that closed meanwhile
+    def _set_window_bounds(self, tab, window_view):
+        """Fullscreen hides Chromium's toolbar. The whole-window view reveals it without moving the page."""
+        window = self.conn.call('Browser.getWindowForTarget', {'targetId': tab.target})
+        if 'windowId' not in window:
+            raise BrowserError('That tab has no browser window.')
+        current = window.get('bounds', {}).get('windowState')
+        wanted = 'maximized' if window_view else 'fullscreen'
+        if current == wanted:
+            return
+        if window_view and current != 'normal':
+            # Chromium requires a fullscreen or minimized window to return to normal before maximizing.
+            self.conn.call('Browser.setWindowBounds', {'windowId': window['windowId'], 'bounds': {'windowState': 'normal'}})
+        self.conn.call('Browser.setWindowBounds', {'windowId': window['windowId'], 'bounds': {'windowState': wanted}})
+
+    def set_window_view(self, target, enabled):
+        if not self.signed or self.container is None:
+            raise ValueError('The whole-window view is only for the signed-in browser.')
+        if type(enabled) is not bool:
+            raise ValueError('Choose whether to show the whole window.')
+        self.ensure()
+        with self.lock:
+            tab = self.tab(target)
+            try:
+                if not enabled:
+                    self.conn.call('Target.activateTarget', {'targetId': tab.target})
+                self._set_window_bounds(tab, enabled)
+                if tab.preset != 'desktop' or tab.fullscreen_viewport is not None:
+                    self._apply_preset(tab, tab.preset, window_view=enabled)
+            except BrowserError:
+                try:
+                    self._set_window_bounds(tab, self.window_view)
+                    if tab.preset != 'desktop':
+                        self._apply_preset(tab, tab.preset)
+                except BrowserError:
+                    pass  # the window may have closed
+                raise
+            self.window_view = enabled
+            self._bump()
+            return {'window_view': enabled}
 
     def show(self, target):
         """Bring a tab's window to the front of the streamed screen (Selkies shows whatever is on top)."""
         self.ensure()
         with self.lock:
             tab = self.tab(target)
+            if self.signed and self.container is not None:
+                self._set_window_bounds(tab, self.window_view)
+                if tab.preset != 'desktop' or (self.window_view and tab.fullscreen_viewport is not None):
+                    self._apply_preset(tab, tab.preset)
             self.conn.call('Target.activateTarget', {'targetId': tab.target})
             self.conn.call('Page.bringToFront', session=tab.session)
-            tab.last_input = self.clock()
+            tab.last_input = tab.watched = self.clock()
         return {'ok': True}
+
+    def mark_watched(self, tab):
+        """Mak's panel shows this tab now (the live view polls it every 2 s while it is open)."""
+        tab.watched = self.clock()
 
     def tab(self, target):
         tab = self.tabs.get(target)
@@ -570,12 +621,14 @@ class Browser:
     def state(self):
         with self.lock:
             state = {'running': self.running(), 'version': self.version,
-                     **({'live': browser_container.LIVE_PREFIX, 'live_port': browser_container.LIVE_PORT, 'live_run': getattr(self.container, 'run_id', None)}
+                     **({'live': browser_container.LIVE_PREFIX, 'live_port': self.container.live_port, 'live_run': self.container.run_id}
                         if self.container is not None else {}),
                     'tabs': [self.tabs[target].row() for target in self.order if target in self.tabs],
                     'presets': [{'id': key, 'label': value['label'], 'width': value['width'], 'height': value['height'],
                                  'touch': value['mobile']} for key, value in PRESETS.items()]}
             if self.signed:
+                if self.container is not None:
+                    state['window_view'] = self.window_view
                 state.update(getattr(self.agent_proxy, 'panel_state', self.agent_proxy.state)()
                              if self.agent_proxy else {'requests': [], 'grants': []})
             return state
@@ -655,7 +708,7 @@ class Browser:
             self.conn.call('Page.navigateToHistoryEntry', {'entryId': entries[index]['id']}, tab.session)
         return tab.row()
 
-    def refresh(self, tab):
+    def refresh(self, tab, *, live_size=None):
         """Read the tab's title and URL again. After a navigation that swaps the renderer (about:blank to a site),
         Chromium 147 sends no targetInfoChanged for later title changes, so the stream asks about once a second."""
         try:
@@ -665,6 +718,60 @@ class Browser:
         if info.get('targetId') == tab.target and tab.target in self.tabs and (tab.url, tab.title) != (info.get('url') or tab.url, info.get('title') or ''):
             tab.url, tab.title = info.get('url') or tab.url, info.get('title') or ''
             self._bump()
+        if self.container is not None:
+            # Wait for Chromium's display to catch up, or reread after a concurrent fit.
+            deadline = time.monotonic() + 1
+            while self._fit_live_desktop(tab, live_size) is False:
+                if time.monotonic() >= deadline:
+                    break
+                time.sleep(0.05)
+
+    def _fit_live_desktop(self, tab, live_size=None):
+        """Fit Chromium's minimum fullscreen window. Return False if geometry needs another read."""
+        with self.lock:
+            if (self.conn is None or self.tabs.get(tab.target) is not tab or self.window_view
+                    or tab.controller != 'user' or tab.preset != 'desktop'):
+                return
+            conn, version, fit_epoch = self.conn, self.version, tab.live_fit_epoch
+        try:
+            outputs = conn.call('Emulation.getScreenInfos', session=tab.session, timeout=5).get('screenInfos', [])
+            screen = next((output for output in outputs if output.get('isPrimary')), None)
+            if not screen or not screen.get('width') or not screen.get('height'):
+                return
+            width, height = screen['width'], screen['height']
+            scale = screen.get('devicePixelRatio') or 1
+            # CDP reports CSS pixels, with rounding at fractional output scales.
+            if live_size and any(abs(css * scale - pixels) > max(2, scale)
+                                 for css, pixels in zip((width, height), live_size)):
+                return False
+            bounds = conn.call('Browser.getWindowForTarget', {'targetId': tab.target}, timeout=5).get('bounds', {})
+            if bounds.get('windowState') != 'fullscreen':
+                return
+            viewport = (width, height) if bounds.get('width', 0) > width or bounds.get('height', 0) > height else None
+            # The poll reads geometry without blocking control changes. Serialize the occasional write with
+            # preset, window mode and control changes, and discard results from before any such change.
+            with self.lock:
+                if (self.conn is not conn or self.version != version
+                        or self.tabs.get(tab.target) is not tab or self.window_view
+                        or tab.controller != 'user' or tab.preset != 'desktop'):
+                    return
+                # A concurrent fit can have newer geometry even if it did not need to write metrics.
+                # Request order can differ from CDP read order, so take a fresh sample on overlap.
+                if tab.live_fit_epoch != fit_epoch:
+                    return False
+                tab.live_fit_epoch += 1
+                if viewport == tab.fullscreen_viewport:
+                    return
+                if viewport:
+                    scale = LIVE_AGENT_METRICS[1]['deviceScaleFactor'] if self._uses_live_agent_metrics(tab) else 0
+                    conn.call('Emulation.setDeviceMetricsOverride',
+                              {'width': width, 'height': height, 'deviceScaleFactor': scale, 'mobile': False},
+                              tab.session, timeout=5)
+                else:
+                    self._clear_live_desktop_metrics(tab, timeout=5)
+                tab.fullscreen_viewport = viewport
+        except BrowserError:
+            pass  # the window can close while the live view refreshes
 
     def nav_state(self, target):
         tab = self.tab(target)
@@ -688,8 +795,12 @@ class Browser:
                     saved = tab.agent_client.emulation.get(target, {}) if tab.agent_client else {}
                     for slot, default in AGENT_DEFAULTS.items():
                         method, params = saved.get(slot, default)
-                        self.conn.call(method, params, tab.session)
+                        if method == 'Emulation.clearDeviceMetricsOverride' and self._uses_live_agent_metrics(tab):
+                            reset_live_agent_metrics(self.conn, tab.session)
+                        else:
+                            self.conn.call(method, params, tab.session)
                     tab.controller, tab.preset = 'agent', 'desktop'
+                    tab.fullscreen_viewport = None
                     self._agent_size(tab)
             else:
                 tab.controller = 'user'
@@ -700,17 +811,31 @@ class Browser:
             self._bump()
             return tab.row()
 
-    def _apply_preset(self, tab, preset, width=None, height=None):
+    def _uses_live_agent_metrics(self, tab):
+        return self.container is not None and not self.signed and tab.mode == 'agent'
+
+    def _clear_live_desktop_metrics(self, tab, timeout=CALL_TIMEOUT):
+        if self._uses_live_agent_metrics(tab):
+            reset_live_agent_metrics(self.conn, tab.session, timeout=timeout)
+        else:
+            self.conn.call('Emulation.clearDeviceMetricsOverride', session=tab.session, timeout=timeout)
+
+    def _apply_preset(self, tab, preset, width=None, height=None, *, window_view=None):
         if tab.controller == 'agent':
             return
         spec = PRESETS[preset]
         session = tab.session
+        window_view = self.window_view if window_view is None else window_view
+        desktop_view = preset == 'desktop' or window_view
+        # Chromium picks up the scrollbar setting when the metrics change triggers layout.
+        self.conn.call('Emulation.setScrollbarsHidden', {'hidden': not desktop_view}, session)
         if preset == 'desktop':
             width = _clamp(width, 320, 2560, DESKTOP[0])
             height = _clamp(height, 240, 1600, DESKTOP[1])
             tab.size = (width, height)
+        if desktop_view:
             if self.container is not None:  # the page fills its fullscreen window; Selkies sizes the screen to the panel
-                self.conn.call('Emulation.clearDeviceMetricsOverride', session=session)
+                self._clear_live_desktop_metrics(tab)
             else:
                 self.conn.call('Emulation.setDeviceMetricsOverride',
                                {'width': width, 'height': height, 'deviceScaleFactor': spec['scale'], 'mobile': False}, session)
@@ -719,16 +844,19 @@ class Browser:
             # An empty override restores the native UA, including on relayed tabs without a cached desktop UA.
             self.conn.call('Emulation.setUserAgentOverride', {'userAgent': '' if self.signed else self.user_agent}, session)
         else:
+            # The Selkies display already has the preset's shape. Setting CDP mobile here makes pages without
+            # a viewport meta tag lay out at about 980px. Keep the exact layout width and emulate the touch and UA.
             self.conn.call('Emulation.setDeviceMetricsOverride',
                            {'width': spec['width'], 'height': spec['height'], 'deviceScaleFactor': spec['scale'],
-                            'mobile': True, 'screenWidth': spec['width'], 'screenHeight': spec['height']}, session)
+                            'mobile': self.container is None, 'screenWidth': spec['width'], 'screenHeight': spec['height']}, session)
             self.conn.call('Emulation.setTouchEmulationEnabled', {'enabled': True, 'maxTouchPoints': 5}, session)
-            # Not setEmitTouchEventsForMouse: under it, headless Chromium 147 never answers Input.dispatchMouseEvent.
-            # Browser.input sends touch events for phone and tablet tabs instead.
-            self.conn.call('Emulation.setEmitTouchEventsForMouse', {'enabled': False}, session)
+            # Selkies sends native mouse input. Headless Chromium uses explicit touch events in Browser.input.
+            mouse_touch = {'enabled': True, 'configuration': 'mobile'} if self.container is not None else {'enabled': False}
+            self.conn.call('Emulation.setEmitTouchEventsForMouse', mouse_touch, session)
             agent = mobile_android_ua(self.user_agent) if spec['ua'] == 'android' else spec['ua']
             self.conn.call('Emulation.setUserAgentOverride', {'userAgent': agent}, session)
         tab.preset = preset
+        tab.fullscreen_viewport = None
 
     # input -----------------------------------------------------------------------------------------------------
     def input(self, target, events):
@@ -749,38 +877,23 @@ class Browser:
         return {'ok': True}
 
     # screencast ------------------------------------------------------------------------------------------------
-    def window_watch(self, width, height):
-        if not self.signed:
-            raise BrowserError('The whole-window view is only for the signed-in browser.')
+    def capture_page(self, target):
+        """Take one screenshot for Notes in the live view."""
+        if self.container is None:
+            raise ValueError('This browser does not use the live view.')
         with self.lock:
             self.ensure()
-            try:
-                return self.display.watch(width, height)
-            except RuntimeError as exc:
-                raise BrowserError(str(exc)) from exc
-
-    def window_unwatch(self):
-        if not self.signed:
-            raise BrowserError('The whole-window view is only for the signed-in browser.')
-        with self.lock:  # no ensure(): a closing stream must never start Chrome again
-            try:
-                return self.display.unwatch()
-            except RuntimeError as exc:
-                raise BrowserError(str(exc)) from exc
-
-    def window_input(self, events):
-        if not self.signed:
-            raise BrowserError('The whole-window view is only for the signed-in browser.')
-        with self.lock:
-            self.ensure()
-            self.touch()
-            try:
-                return self.display.input(events)
-            except RuntimeError as exc:
-                raise BrowserError(str(exc)) from exc
+            if self.window_view:
+                raise ValueError('Notes are available in page view.')
+            shot = self._capture_jpeg(self.tab(target))
+            if not shot:
+                raise BrowserError('Could not take a picture of the page.')
+            return {'jpeg': shot}
 
     def watch(self, target, max_width, max_height, css_size=None):
         """Register a viewer; start the screencast when it is the first. Returns the Tab."""
+        if self.container is not None:
+            raise BrowserError('This browser uses the live view.')
         self.ensure()
         with self.lock:
             tab = self.tab(target)
@@ -797,7 +910,7 @@ class Browser:
                 if tab.viewers == 1:
                     with tab.changed:
                         tab.frame = None  # a previous viewing interval cannot supply this viewer's first frame
-                if self.signed or self.container:  # headed Chrome paints only the front tab
+                if self.signed:  # Your Chrome paints only the front tab
                     self.conn.call('Page.bringToFront', session=tab.session)
                 size = self._cast_size(tab)
                 if tab.casting != size:
@@ -838,7 +951,7 @@ class Browser:
         """Minimize the window of a user tab that nobody watches. Headless Chrome treats every tab as visible, so a
         page with endless CSS animations kept the software compositor drawing full 2x frames: two Tether chat tabs
         used 87% CPU, and 7% when minimized. Agent tabs stay visible: Playwright waits on requestAnimationFrame,
-        which a hidden page does not run. The headed signed browser paints only its front tab already."""
+        which a hidden page does not run. The headed browsers paint only their front tab already."""
         if (tab.parked or tab.viewers or tab.mode == 'agent' or self.signed or self.container or not self.running()
                 or self.tabs.get(tab.target) is not tab):
             return
@@ -946,13 +1059,16 @@ class Browser:
     def _snapshot(self, tab):
         seq = tab.seq
         row = tab.row()  # the emulated viewport; layout metrics can report the window size under phone emulation
-        shot = self.conn.call('Page.captureScreenshot', {'format': 'jpeg', 'quality': QUALITY}, tab.session).get('data') or ''
+        shot = self._capture_jpeg(tab)
         with tab.changed:
             if tab.seq == seq and shot:
                 tab.seq += 1
                 tab.frame = (tab.seq, {'deviceWidth': row['width'], 'deviceHeight': row['height'], 'offsetTop': 0}, shot, 0)
                 tab.changed.notify_all()
             return tab.frame
+
+    def _capture_jpeg(self, tab):
+        return self.conn.call('Page.captureScreenshot', {'format': 'jpeg', 'quality': QUALITY}, tab.session).get('data') or ''
 
     def _event(self, method, params, session):
         if self.agent_proxy and not session:
@@ -1146,7 +1262,7 @@ def frame_event(frame, browser_id='test'):
 
 
 BROWSER = Browser()  # the server's start gives it browser_container.default('test')
-SIGNED_BROWSER = Browser(chrome_finder=find_signed_chrome, profile=SIGNED_PROFILE, signed=True)
+SIGNED_BROWSER = Browser(signed=True)
 
 
 def stop_all():

@@ -85,13 +85,16 @@ def update(state, data, now):
     event, agent = data['hook_event_name'], data.get('agent_id')
     update_tasks(state, data, now)
     # Subagent tool context must not replace the main session's mode or effort.
-    if not agent and now >= state.get('settings_at', 0):
-        if data.get('permission_mode') in MODES:
-            state['mode'] = MODES[data['permission_mode']]
+    if not agent:
+        if now >= state.get('settings_at', 0):
+            if data.get('permission_mode') in MODES:
+                state['mode'] = MODES[data['permission_mode']]
+            state['settings_at'] = now
         effort = data.get('effort')
-        if isinstance(effort, dict) and effort.get('level') in ('low', 'medium', 'high', 'xhigh', 'max'):
+        if (now >= state.get('effort_at', 0) and isinstance(effort, dict)
+                and effort.get('level') in ('low', 'medium', 'high', 'xhigh', 'max')):
             state['effort'] = effort['level']
-        state['settings_at'] = now
+            state['effort_at'] = now
     if event == 'Notification' and data.get('notification_type') not in ('permission_prompt', 'idle_prompt'):
         return
     # Settings changes cannot revive an old turn.
@@ -237,8 +240,9 @@ def transcript_newer(path, reported):
         for line in stream:
             try:
                 record = json.loads(line)
-                if record.get('isSidechain') or record.get('isMeta'):
-                    continue
+                if (record.get('isSidechain') or record.get('isMeta') or record.get('isCompactSummary')
+                        or record.get('isAutoCompactSummary')):
+                    continue  # a compact summary continues the running turn
                 message = record.get('message') or {}
                 content = message.get('content')
                 prompt = record.get('type') == 'user' and (isinstance(content, str) or
@@ -362,7 +366,22 @@ def install_codex():
     return added
 
 
-def overlay(config, result, now=None, screen_read_at=None):
+def with_effort(result, metrics, state=None):
+    """Prefer the newer settings observation, then fall back to the screen."""
+    from claude_usage import effort_level  # Only the server calls this. The standalone hook can run with python -I.
+
+    state = state or {}
+    level = effort_level(metrics)
+    reported = metrics.get('reported_at')
+    effort_at = state.get('effort_at')  # An older state file has no timestamp for its stored effort.
+    if level is not None and (effort_at is None or (type(reported) in (int, float) and reported > effort_at)):
+        return dict(result, effort=level)
+    if 'effort' in state:
+        return dict(result, effort=state['effort'])
+    return result
+
+
+def overlay(config, result, now=None, screen_read_at=None, *, metrics=None):
     """Keep the existing footer schema and screen fields outside hook coverage."""
     if config.get('agent') != 'claude' or config.get('ambiguous') or not valid_session(config.get('thread')):
         return result
@@ -371,14 +390,15 @@ def overlay(config, result, now=None, screen_read_at=None):
     if bridge_waiting:
         result = dict(result, spinner=None, running=None)
     import paths
+    metrics = metrics or {}
     now = time.time() if now is None else now
     try:
         state = json.loads((paths.CACHE / 'hooks' / (config['thread'] + '.json')).read_text())
         reported = state['reported_at']
         age = now - reported
         if state['session_id'] != config['thread'] or state.get('ended') or age < 0:
-            return result
-        merged = dict(result)
+            return with_effort(result, metrics)
+        merged = with_effort(dict(result), metrics, state)
         denied = state.get('denied')
         if (denied and denied['at'] > state.get('prompt_at', 0)
                 and 0 <= now - denied['at'] <= TURN_MAX_AGE):
@@ -399,9 +419,8 @@ def overlay(config, result, now=None, screen_read_at=None):
                 'command': denied.get('command', ''),
                 'reason': re.sub(r'^Auto mode:\s*', '', denied['reason']).replace('[', '').replace(']', '').strip(),
                 'at': denied['at']}
-        for key in ('mode', 'effort'):
-            if key in state:
-                merged[key] = state[key]
+        if 'mode' in state:
+            merged['mode'] = state['mode']
         # Shift+Tab has no hook. Only a later, explicitly parsed mode line wins;
         # an empty mode may mean a dialog or a clipped footer, not default mode.
         if ('mode' in state and result.get('mode') and screen_read_at is not None
@@ -455,7 +474,7 @@ def overlay(config, result, now=None, screen_read_at=None):
                 merged['agents'].append({'name': agent['name'], 'task': '', 'detail': elapsed(agent['started'], now), 'main': False})
         return merged
     except (OSError, ValueError, TypeError, KeyError, AttributeError):
-        return result
+        return with_effort(result, metrics)
 
 
 def crons(config, now=None):

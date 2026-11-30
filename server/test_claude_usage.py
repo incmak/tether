@@ -1,4 +1,5 @@
 """Run the status-line recorder with isolated homes and caches."""
+import unittest_isolated  # noqa: F401  (B290: isolate before fixtures)
 import json
 import os
 from pathlib import Path
@@ -42,6 +43,19 @@ class ClaudeUsageTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(result.stdout, b'')
         self.assertTrue((self.cache / 'usage/s-1.json').exists())
+
+    def test_captures_only_valid_effort_levels(self):
+        for effort, expected in (({'level': 'xhigh'}, {'level': 'xhigh'}),
+                                 ({'level': 'low'}, {'level': 'low'}),
+                                 ({'level': 'turbo'}, None), (['high'], None),
+                                 ({'level': ['max']}, None)):
+            with self.subTest(effort=effort):
+                raw = json.dumps({'session_id': 's-1', 'effort': effort}).encode()
+                result = self.run_recorder(raw)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                saved = json.loads((self.cache / 'usage/s-1.json').read_text())
+                self.assertEqual(saved.get('effort'), expected)
+                self.assertEqual('effort' in saved, expected is not None)
 
 
 if __name__ == '__main__':

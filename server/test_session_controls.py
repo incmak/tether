@@ -1,3 +1,5 @@
+import unittest_isolated  # noqa: F401  (B290: isolate before fixtures)
+import io
 import json
 """Checks for session creation, shell input, and pre-conversation trust dialogs."""
 import os
@@ -5,6 +7,7 @@ import subprocess
 import tempfile
 import time
 from pathlib import Path
+from textwrap import fill
 import unittest
 from unittest.mock import Mock, patch
 
@@ -14,6 +17,7 @@ import server
 import terminal_input as terminal
 import terminal_input
 from own_time import own_time
+from test_tmux_isolation import private_tmux
 
 
 class ReviewDraftTests(unittest.TestCase):
@@ -158,7 +162,7 @@ class ReviewDraftTests(unittest.TestCase):
                 patch.object(server, 'send_text', return_value='queued') as send, \
                 patch.object(server, 'restore_check', side_effect=restore):
             self.assertEqual(server.review_send(self.entry, self.message, 'Working'), 'queued')
-        send.assert_called_once_with(dict(self.entry, _review=True), self.message, 'Working')
+        send.assert_called_once_with(dict(self.entry, _review=True), self.message, 'Working', held=False)
         self.run.assert_not_called()
 
     def test_every_review_send_marks_config_without_mutating_the_caller(self):
@@ -168,7 +172,7 @@ class ReviewDraftTests(unittest.TestCase):
                     patch.object(server, 'send_text') as send:
                 entry = dict(self.entry, agent=agent)
                 server.review_send(entry, self.message)
-                send.assert_called_once_with(dict(entry, _review=True), self.message, None)
+                send.assert_called_once_with(dict(entry, _review=True), self.message, None, held=False)
                 self.assertNotIn('_review', entry)
 
     def test_failed_submit_clears_our_placeholder_or_folder_note_directly(self):
@@ -245,7 +249,7 @@ class ReviewDraftTests(unittest.TestCase):
             return subprocess.CompletedProcess(argv, 0, stdout='')
         self.run.side_effect = run
         with patch.object(server, 'stash_quiet_draft', side_effect=lambda entry: self.stash()), \
-                patch.object(server, 'send_text', side_effect=lambda entry, text, state: terminal.submit(entry, text, self.run)), \
+                patch.object(server, 'send_text', side_effect=lambda entry, text, state, **_: terminal.submit(entry, text, self.run)), \
                 patch.object(server, 'restore_check', side_effect=lambda entry, text: terminal.restore_check(entry, text, self.run, Mock())), \
                 patch.object(terminal, 'leave_scrollback'):
             server.review_send(self.entry, self.message, 'Working')
@@ -416,64 +420,53 @@ class SessionControlTests(unittest.TestCase):
             time.sleep(.05)
 
     def test_real_tmux_session_creation_and_no_agent_commands(self):
-        with tempfile.TemporaryDirectory() as folder:
-            folder = Path(folder)
-            socket = str(folder / 'tmux.sock')
-            (folder / 'child').mkdir()
-            subprocess.run(['tmux', '-S', socket, '-f', '/dev/null', 'new-session', '-d', '-s', 'seed',
-                            'bash', '--noprofile', '--norc'], check=True)
-            def run(argv, **kwargs):
-                return subprocess.run(['tmux', '-S', socket, *argv[1:]], **kwargs)
-            try:
-                # create_session uses the server's default command; keep this fixture independent of the user's shell.
-                run([paths.TMUX, 'set-option', '-g', 'default-command',
-                     'env "PS1=test$ " bash --noprofile --norc'], check=True)
-                pane = terminal.create_session('work', str(folder), run=run)
-                pid = int(run([paths.TMUX, 'display-message', '-p', '-t', pane, '#{pane_pid}'], capture_output=True, text=True).stdout)
-                entry = {'id': pane, 'agent': 'shell', 'pane_pid': pid, 'pane_start': terminal.process_start(pid)}
-                with self.assertRaises(RuntimeError):
-                    terminal.create_session('work', str(folder), run=run)
-                self.wait_until(lambda: terminal.shell_prompt(entry, run).endswith('$'))
-                terminal.shell_submit(entry, 'cd child', run=run)
-                current = lambda: run([paths.TMUX, 'display-message', '-p', '-t', pane, '#{pane_current_path}'], capture_output=True, text=True).stdout.strip()
-                self.wait_until(lambda: current() == str(folder / 'child'))
-                self.assertEqual(current(), str(folder / 'child'))
-                self.wait_until(lambda: terminal.shell_prompt(entry, run).endswith('$'))
-                terminal.shell_submit(entry, 'printf shell-command-ok > result.txt', run=run)
-                self.wait_until(lambda: (folder / 'child/result.txt').exists())
-                self.wait_until(lambda: terminal.shell_prompt(entry, run).endswith('$'))
-                self.assertEqual((folder / 'child/result.txt').read_text(), 'shell-command-ok')
-                run([paths.TMUX, 'send-keys', '-t', pane, '-l', 'keep this draft'], check=True)
-                time.sleep(.1)
-                with self.assertRaises(RuntimeError):
-                    terminal.shell_submit(entry, 'replacement', run=run)
-            finally:
-                subprocess.run(['tmux', '-S', socket, 'kill-server'], check=False)
-
+        private = private_tmux(self, 'tsession-')
+        folder = Path(private.folder)
+        run = private.run
+        (folder / 'child').mkdir()
+        private.tmux('new-session', '-d', '-s', 'seed', 'bash', '--noprofile', '--norc').check_returncode()
+        # create_session uses the server's default command; keep this fixture independent of the user's shell.
+        run([paths.TMUX, 'set-option', '-g', 'default-command',
+             'env "PS1=test$ " bash --noprofile --norc'], check=True)
+        pane = terminal.create_session('work', str(folder), run=run)
+        pid = int(run([paths.TMUX, 'display-message', '-p', '-t', pane, '#{pane_pid}'], capture_output=True, text=True).stdout)
+        entry = {'id': pane, 'agent': 'shell', 'pane_pid': pid, 'pane_start': terminal.process_start(pid)}
+        with self.assertRaises(RuntimeError):
+            terminal.create_session('work', str(folder), run=run)
+        self.wait_until(lambda: terminal.shell_prompt(entry, run).endswith('$'))
+        terminal.shell_submit(entry, 'cd child', run=run)
+        current = lambda: run([paths.TMUX, 'display-message', '-p', '-t', pane, '#{pane_current_path}'], capture_output=True, text=True).stdout.strip()
+        self.wait_until(lambda: current() == str(folder / 'child'))
+        self.assertEqual(current(), str(folder / 'child'))
+        self.wait_until(lambda: terminal.shell_prompt(entry, run).endswith('$'))
+        terminal.shell_submit(entry, 'printf shell-command-ok > result.txt', run=run)
+        self.wait_until(lambda: (folder / 'child/result.txt').exists())
+        self.wait_until(lambda: terminal.shell_prompt(entry, run).endswith('$'))
+        self.assertEqual((folder / 'child/result.txt').read_text(), 'shell-command-ok')
+        run([paths.TMUX, 'send-keys', '-t', pane, '-l', 'keep this draft'], check=True)
+        time.sleep(.1)
+        with self.assertRaises(RuntimeError):
+            terminal.shell_submit(entry, 'replacement', run=run)
 
     def test_prompt_that_fills_the_row_still_takes_a_command(self):
         # A 20-column pane and a 20-character prompt: the cursor wraps to an empty row below the prompt.
-        with tempfile.TemporaryDirectory() as folder:
-            folder = Path(folder)
-            socket = str(folder / 'tmux.sock')
-            subprocess.run(['tmux', '-S', socket, 'new-session', '-d', '-x', '20', '-y', '6', '-s', 'wrap', '-c', str(folder),
-                            'env', 'PS1=abcdefghijklmnopqr$ ', 'bash', '--noprofile', '--norc'], check=True)
-            def run(argv, **kwargs):
-                return subprocess.run(['tmux', '-S', socket, *argv[1:]], **kwargs)
-            try:
-                pane = run([paths.TMUX, 'display-message', '-p', '-t', 'wrap', '#{pane_id}'], capture_output=True, text=True).stdout.strip()
-                pid = int(run([paths.TMUX, 'display-message', '-p', '-t', pane, '#{pane_pid}'], capture_output=True, text=True).stdout)
-                entry = {'id': pane, 'agent': 'shell', 'pane_pid': pid, 'pane_start': terminal.process_start(pid)}
-                self.wait_until(lambda: terminal.shell_prompt(entry, run).endswith('$'))
-                self.assertEqual(run([paths.TMUX, 'display-message', '-p', '-t', pane, '#{cursor_x}'], capture_output=True, text=True).stdout.strip(), '0')
-                terminal.shell_submit(entry, 'printf ok > r.txt', run=run)
-                self.wait_until(lambda: (folder / 'r.txt').exists())
-                run([paths.TMUX, 'send-keys', '-t', pane, '-l', 'draft'], check=True)
-                time.sleep(.2)
-                with self.assertRaises(RuntimeError):
-                    terminal.shell_submit(entry, 'replacement', run=run)
-            finally:
-                subprocess.run(['tmux', '-S', socket, 'kill-server'], check=False)
+        private = private_tmux(self, 'twrap-')
+        folder = Path(private.folder)
+        run = private.run
+        private.tmux('new-session', '-d', '-x', '20', '-y', '6', '-s', 'wrap', '-c', str(folder),
+                     'env', 'PS1=abcdefghijklmnopqr$ ', 'bash', '--noprofile', '--norc').check_returncode()
+        pane = run([paths.TMUX, 'display-message', '-p', '-t', 'wrap', '#{pane_id}'], capture_output=True, text=True).stdout.strip()
+        pid = int(run([paths.TMUX, 'display-message', '-p', '-t', pane, '#{pane_pid}'], capture_output=True, text=True).stdout)
+        entry = {'id': pane, 'agent': 'shell', 'pane_pid': pid, 'pane_start': terminal.process_start(pid)}
+        self.wait_until(lambda: terminal.shell_prompt(entry, run).endswith('$'))
+        self.assertEqual(run([paths.TMUX, 'display-message', '-p', '-t', pane, '#{cursor_x}'], capture_output=True, text=True).stdout.strip(), '0')
+        terminal.shell_submit(entry, 'printf ok > r.txt', run=run)
+        self.wait_until(lambda: (folder / 'r.txt').exists())
+        run([paths.TMUX, 'send-keys', '-t', pane, '-l', 'draft'], check=True)
+        time.sleep(.2)
+        with self.assertRaises(RuntimeError):
+            terminal.shell_submit(entry, 'replacement', run=run)
+
 
 class ShellPromptTests(unittest.TestCase):
     def setUp(self):
@@ -926,7 +919,8 @@ class FakePicker:
             if index == 3:
                 rows.append('\u2500' * 20)
             rows.append(f"{'\u276f' if index == self.at else ' '} {index + 1}. {label}")
-        return 'What should I do?\n\n' + '\n'.join(rows) + '\n\nEnter to select \u00b7 \u2191/\u2193 to navigate \u00b7 Esc to cancel\n'
+        return ('────────────────────\n ☐ Action\n\nWhat should I do?\n\n' + '\n'.join(rows)
+                + '\n\nEnter to select \u00b7 \u2191/\u2193 to navigate \u00b7 Esc to cancel\n')
 
     def run(self, command, **kwargs):
         if 'capture-pane' in command:
@@ -979,7 +973,9 @@ class MenuChooseTests(unittest.TestCase):
         self.assertTrue(menu['question'].endswith('word119'))
 
     def choose(self, picker, *args, **kwargs):
-        with patch.object(terminal, 'verify'), patch.object(terminal, 'capture', lambda entry, run: picker.screen()):
+        ask = {'id': 'tool-ask', 'questions': [{'header': 'Action', 'question': 'What should I do?', 'multi': False,
+            'options': [{'label': label, 'description': ''} for label in picker.ROWS[:2]]}]}
+        with patch.object(terminal, 'verify'), patch('agents.open_claude_ask', return_value=ask):
             terminal.menu_choose(self.ENTRY, *args, run=picker.run, sleep=lambda _: None, **kwargs)
 
     def test_own_answer_row_is_marked_free(self):
@@ -1058,12 +1054,12 @@ class AttentionTests(unittest.TestCase):
         self.assertEqual(found['reason'], 'menu')
         self.assertIn('Type something.', found['text'])
 
-    def test_menu_is_split_into_question_and_options(self):
+    def test_unverified_menu_keeps_only_the_question(self):
         terminal.attention(self.CLAUDE, self.MENU, False, now=0)
         found = terminal.attention(self.CLAUDE, self.MENU, False, now=4)
         self.assertEqual(found['question'], 'Which look should every plate match?')
-        self.assertEqual([option['id'] for option in found['options']], [1, 2, 3])
-        self.assertEqual(found['options'][1]['text'], 'New style')
+        self.assertIs(found['menu_verified'], False)
+        self.assertNotIn('options', found)
 
     def test_moving_the_cursor_does_not_restart_the_delay(self):
         terminal.attention(self.CLAUDE, self.MENU, False, now=0)
@@ -1230,7 +1226,8 @@ class StatusTests(unittest.TestCase):
         folder = tempfile.mkdtemp()
         self.addCleanup(lambda: __import__('shutil').rmtree(folder, ignore_errors=True))
         path = Path(folder) / 'r.jsonl'
-        path.write_text('\n'.join(__import__('json').dumps({'type': 'event_msg', 'payload': {'type': kind}}) for kind in events))
+        path.write_text(''.join(__import__('json').dumps({'type': 'event_msg', 'payload': {'type': kind}}) + '\n'
+                                for kind in events))
         return str(path)
 
     def test_transcript_busy_follows_the_last_lifecycle_event(self):
@@ -1879,11 +1876,12 @@ class SmallPanePromptTests(unittest.TestCase):
     def test_repair_reveals_prompt_and_preserves_existing_draft(self):
         for agent, marker in (('claude', '❯'), ('codex', '›'), ('antigravity', '>')):
             with self.subTest(agent=agent):
+                top = '────\n' if agent == 'antigravity' else ''
                 small_run, calls = self.run_pane()
                 repaired = False
                 def run(argv, **kwargs):
                     if repaired and argv[1] == 'capture-pane':
-                        return subprocess.CompletedProcess(argv, 0, marker + ' existing draft\n────\n')
+                        return subprocess.CompletedProcess(argv, 0, f'{top}{marker} existing draft\n────\n')
                     return small_run(argv, **kwargs)
                 def repair(received_run):
                     nonlocal repaired
@@ -1898,7 +1896,8 @@ class SmallPanePromptTests(unittest.TestCase):
     def test_visible_draft_in_a_short_pane_is_preserved_without_resizing(self):
         for agent, marker in (('claude', '❯'), ('codex', '›'), ('antigravity', '>')):
             with self.subTest(agent=agent):
-                run, calls = self.run_pane(screen=marker + ' existing draft\n────\n')
+                top = '────\n' if agent == 'antigravity' else ''
+                run, calls = self.run_pane(screen=f'{top}{marker} existing draft\n────\n')
                 self.assertEqual(terminal.prompt_draft({'id': '%1', 'agent': agent}, run), ['existing draft'])
                 self.assertEqual([argv[1] for argv in calls], ['capture-pane'])
 
@@ -1978,19 +1977,13 @@ class SmallPanePromptTests(unittest.TestCase):
         self.assertEqual(commands[-1], 'delete-buffer')
 
     def test_real_tmux_short_pane_on_private_socket(self):
-        with tempfile.TemporaryDirectory(prefix='tsp-') as folder:
-            socket = str(Path(folder) / 'tmux.sock')
-            def run(argv, **kwargs):
-                return subprocess.run([paths.TMUX, '-S', socket, '-f', '/dev/null', *argv[1:]], **kwargs)
-            try:
-                result = run([paths.TMUX, 'new-session', '-d', '-x', '100', '-y', '5', '-s', 'small',
+        private = private_tmux(self, 'tsp-')
+        result = private.tmux('new-session', '-d', '-x', '100', '-y', '5', '-s', 'small',
                               '-n', 'Bugs', '-P', '-F', '#{pane_id}',
-                              "printf 'output without a prompt\\n'; exec sleep 60"],
-                             check=True, capture_output=True, text=True, timeout=5)
-                reason = terminal.small_pane_reason({'id': result.stdout.strip(), 'agent': 'claude'}, run)
-                self.assertEqual(reason, terminal.SIZE_HELP)
-            finally:
-                run([paths.TMUX, 'kill-server'], capture_output=True, timeout=5)
+                              "printf 'output without a prompt\n'; exec sleep 60")
+        result.check_returncode()
+        reason = terminal.small_pane_reason({'id': result.stdout.strip(), 'agent': 'claude'}, private.run)
+        self.assertEqual(reason, terminal.SIZE_HELP)
 
 
 class AntigravityPromptTests(unittest.TestCase):
@@ -1998,6 +1991,7 @@ class AntigravityPromptTests(unittest.TestCase):
     ENTRY = {'id': '%1', 'agent': 'antigravity'}
     HINT = 'Auto mode: edits & safe commands auto-approved (shift+tab to cycle)'
     RULE = '─' * 20
+    FIXTURES = Path(__file__).parent / 'test_fixtures' / 'pickers'
 
     def draft(self, plain_line, styled_line):
         plain = 'summary\n' + self.RULE + '\n' + plain_line + '\n' + self.RULE + '\n? for shortcuts\n'
@@ -2014,6 +2008,29 @@ class AntigravityPromptTests(unittest.TestCase):
 
     def test_typed_text_that_looks_like_the_hint_is_still_a_draft_when_not_in_hint_colour(self):
         self.assertEqual(self.draft('> ' + self.HINT, '\x1b[38;5;111m>\x1b[39m ' + self.HINT), [self.HINT])
+
+    def test_completion_cursor_does_not_count_as_prompt_text(self):
+        for width in (32, 120):
+            screen = (self.FIXTURES / f'agy_1.5.19_slash_menu_{width}x40.txt').read_text()
+            with self.subTest(width=width):
+                run = Mock(return_value=subprocess.CompletedProcess([], 0, stdout=screen))
+                self.assertEqual(terminal.prompt_draft(self.ENTRY, run), ['/model'])
+                with self.assertRaises(terminal.DraftError):
+                    terminal.empty_prompt(self.ENTRY, run)
+
+                empty = screen.replace('\n> /model\n', '\n>\n', 1)
+                run.return_value.stdout = empty
+                terminal.empty_prompt(self.ENTRY, run)
+                self.assertTrue(all(call.args[0][1] == 'capture-pane' for call in run.call_args_list))
+
+    def test_prompt_stays_blocked_while_model_picker_holds_focus(self):
+        for width in (32, 120):
+            screen = (self.FIXTURES / f'agy_1.5.19_models_{width}x40.txt').read_text()
+            with self.subTest(width=width):
+                run = Mock(return_value=subprocess.CompletedProcess([], 0, stdout=screen))
+                with self.assertRaisesRegex(RuntimeError, 'verify the Antigravity input box'):
+                    terminal.empty_prompt(self.ENTRY, run)
+                self.assertTrue(all(call.args[0][1] == 'capture-pane' for call in run.call_args_list))
 
 
 class PickerEnterTests(unittest.TestCase):
@@ -2051,8 +2068,67 @@ class PickerEnterTests(unittest.TestCase):
 
 
 class ModelPickerTests(unittest.TestCase):
+    def test_narrow_pane_keeps_the_cut_more_row_and_refuses_cut_names(self):
+        import model_picker
+        folder = Path(__file__).parent / 'test_fixtures/pickers'
+        more = (folder / 'claude_2.1.332_more_models_selected_32x40.txt').read_text()
+        self.assertTrue(model_picker.picker_open('claude', more))  # close() must still press Escape here
+        self.assertEqual(model_picker.live_row_id('claude', more), model_picker.CLAUDE_MORE_ID)
+        self.assertEqual(model_picker.confirmation_lines(more), ['Kept model as Haiku 5.5'] * 2)
+        self.assertIsNone(model_picker.more_row('    ▸   More options'))
+        wide = (folder / 'claude_2.1.332_model_row_60x40.txt').read_text()  # hint and descriptions wrap, names do not
+        view = model_picker.claude_view({'agent': 'claude', 'id': '%1'}, lambda *a, **k: subprocess.CompletedProcess(a, 0, wide, ''), wide)
+        self.assertEqual((view['model_count'], view['total'], view['marked'], view['effort']), (5, 6, 5, 'medium'))
+        self.assertEqual(view['rows']['5']['label'], 'Haiku 5.5')
+        screen = (folder / 'claude_2.1.332_model_row_32x40.txt').read_text()
+        self.assertEqual(model_picker.confirmation_lines(screen), [])
+        run = lambda *args, **kwargs: subprocess.CompletedProcess(args, 0, screen, '')
+        with self.assertRaisesRegex(model_picker.PickerError, 'too narrow'):
+            model_picker.claude_view({'agent': 'claude', 'id': '%1'}, run, screen)
+
+    def test_receipt_above_blank_rows_counts_as_recent(self):
+        import model_picker
+        screen = (Path(__file__).parent / 'test_fixtures/pickers/claude_2.1.332_receipt_after_picker_60x40.txt').read_text()
+        self.assertEqual(model_picker.confirmation_lines(model_picker.recent(screen))[-1],
+                         'Set model to Haiku 5.5 for this session only with high effort')
+
+    def test_confirmation_drops_a_right_aligned_notice(self):
+        import model_picker
+        screen = '  ⎿  Set model to Haiku 5.5 for this session only with xhigh effort\n' + ' ' * 60 + '◉ xhigh · /effort\n'
+        self.assertEqual(model_picker.confirmation_lines(screen), ['Set model to Haiku 5.5 for this session only with xhigh effort'])
+
+    def test_apply_finds_receipt_separated_from_an_aligned_status_by_a_blank_row(self):
+        import model_picker
+        entry = {'id': '%1', 'agent': 'claude'}
+        before = self.screen(self.CLAUDE_MODEL)
+        receipt = 'Set model to Haiku 5.5'
+        for blank in ('', '   '):
+            with self.subTest(blank=blank):
+                after = f'  ⎿  {receipt}\n{blank}\n     Auto mode on\n❯\n'
+                keys = []
+
+                def run(argv, **kwargs):
+                    if argv[1] == 'send-keys':
+                        keys.append(argv[-1])
+                    return subprocess.CompletedProcess(argv, 0, stdout=after if keys else before)
+
+                with patch.object(model_picker, 'open_picker'):
+                    self.assertEqual(model_picker.apply(entry, '5', run=run, sleep=lambda _: None),
+                                     {'applied': True, 'message': receipt})
+                self.assertEqual(model_picker.confirmation_lines(model_picker.recent(after)), [receipt])
+                self.assertEqual(keys, ['s'])
+
     """The parsers read screens captured from the three real agents (test_fixtures/pickers)."""
     FIXTURES = Path(__file__).parent / 'test_fixtures' / 'pickers'
+    CLAUDE_HINT = 'Enter to set as default · s to use this session only · Esc to cancel\n'
+    CLAUDE_MODEL = 'claude_2.1.332_model_row_120x40.txt'
+    CLAUDE_MORE = 'claude_2.1.332_more_models_selected_120x40.txt'
+    CODEX_MENUS = Path(__file__).parent / 'fixtures' / 'codex_0.170.0_menus'
+    CODEX_EFFORT_AT_MAX = 'codex_0.170.0_effort_current_120x40.txt'
+    CODEX_ADVANCED_MAX = 'codex_0.170.0_advanced_max_120x40.txt'
+    CODEX_ADVANCED_MAX_NARROW = 'codex_0.170.0_advanced_max_32x40.txt'
+    CODEX_ADVANCED_ULTRA = 'codex_0.170.0_advanced_ultra_120x40.txt'
+    CODEX_WRAPPED_RECEIPT = 'codex_0.170.0_receipt_wrapped_32x40.txt'
 
     def screen(self, name):
         return (self.FIXTURES / name).read_text()
@@ -2065,24 +2141,674 @@ class ModelPickerTests(unittest.TestCase):
         self.assertEqual(current, ['Sonnet 5.5'])
         self.assertEqual(parsed['effort'], 'medium')
 
+    def test_claude_v2332_reads_model_and_more_models_selections(self):
+        import model_picker
+        history = self.screen(self.CLAUDE_MODEL)
+        for name, selected, effort in ((self.CLAUDE_MODEL, 'Haiku 5.5', 'medium'),
+                                       (self.CLAUDE_MORE, 'More models', None)):
+            with self.subTest(name=name):
+                frame = self.screen(name)
+                self.assertTrue(model_picker.picker_open('claude', frame))
+                for parsed in (model_picker.parse_claude(frame), model_picker.parse_claude(history, frame)):
+                    self.assertEqual([row['label'] for row in parsed['rows'] if row['selected']], [selected])
+                    self.assertEqual(parsed['effort'], effort)
+
     def test_codex_models_then_reasoning_levels(self):
         import model_picker
-        models = model_picker.parse({'agent': 'codex'}, self.screen('codex_models.txt'))
+        model_screen, effort_screen = self.screen('codex_models.txt'), self.screen('codex_effort.txt')
+        self.assertTrue(model_picker.picker_open('codex', model_screen))
+        self.assertTrue(model_picker.picker_open('codex', effort_screen))
+        models = model_picker.parse({'agent': 'codex'}, model_screen)
         self.assertEqual(models['kind'], 'models')
         self.assertEqual([row['label'] for row in models['rows']][:3], ['GPT-6.1-Sol', 'GPT-6-Astra', 'GPT-6-Sol'])
         self.assertEqual([row['id'] for row in models['rows'] if row['selected']], ['3'])
-        effort = model_picker.parse({'agent': 'codex'}, self.screen('codex_effort.txt'))
+        effort = model_picker.parse({'agent': 'codex'}, effort_screen)
         self.assertEqual(effort['kind'], 'effort')
         self.assertEqual([row['label'] for row in effort['rows']], ['Low', 'Medium', 'High', 'Extra high'])  # no "More reasoning…"
         self.assertEqual([row['label'] for row in effort['rows'] if row['current']], ['Medium'])
+        # Codex 0.170.0 can show the same footer in both steps.
+        for name, kind in (('model-wide.ansi', 'models'), ('effort-44.ansi', 'effort'), ('effort-120.ansi', 'effort')):
+            with self.subTest(name=name):
+                frame = terminal.ANSI_SGR.sub('', (self.CODEX_MENUS / name).read_text())
+                self.assertEqual(model_picker.codex_kind(frame), kind)
+
+    def replay_picker(self, *frames):
+        keys = []
+
+        def run(argv, **kwargs):
+            if argv[1] == 'send-keys':
+                keys.append(argv[-1])
+                self.assertLess(len(keys), len(frames), f'Unexpected keys: {keys}')
+            return subprocess.CompletedProcess(argv, 0, stdout=frames[len(keys)])
+
+        return run, keys
+
+    def model_request(self, **fields):
+        handler = object.__new__(server.Handler)
+        handler.path = '/mobile/api/model'
+        body = json.dumps({'session': '%1', 'model': '3', 'effort': 'low', **fields}).encode()
+        handler.headers = {'Host': 'phone.test', 'Origin': 'https://phone.test', 'X-Codex-Mobile': '1',
+                           'Content-Length': str(len(body))}
+        handler.rfile = io.BytesIO(body)
+        handler.respond, handler.deny = Mock(), Mock(return_value=False)
+        handler.do_POST()
+        return handler.respond.call_args.args
+
+    def test_model_route_forwards_the_required_label_and_active_flag(self):
+        import model_picker
+        entry = {'id': '%1', 'agent': 'claude', 'writable': True}
+        applied = {'applied': True}
+        label = 'Sonnet 5.5'
+        with patch.object(server, 'choose', return_value=entry), patch.object(model_picker, 'apply', return_value=applied) as apply:
+            for fields, active in (({'active': True}, True), ({'active': False}, False), ({}, False)):
+                with self.subTest(fields=fields):
+                    self.assertEqual(self.model_request(label=label, **fields), (200, applied))
+                    apply.assert_called_once_with(entry, '3', 'low', label=label, active=active)
+                    apply.reset_mock()
+            for active in (1, 0, None, 'true', []):
+                with self.subTest(active=active):
+                    self.assertEqual(self.model_request(label=label, active=active), (400, {'error': 'Choose a model first.'}))
+                    apply.assert_not_called()
+
+    def test_model_route_rejects_invalid_labels_before_terminal_work(self):
+        import model_picker
+        entry = {'id': '%1', 'agent': 'claude', 'writable': True}
+        for fields in ({}, {'label': ''}, {'label': ' \t'}, {'label': 3}, {'label': None}, {'label': ['Sonnet 5.5']}):
+            with (self.subTest(fields=fields), patch.object(server, 'choose', return_value=entry) as choose,
+                  patch.object(server, 'SEND_LOCK') as lock, patch.object(model_picker, 'apply') as apply):
+                self.assertEqual(self.model_request(**fields), (400, {'error': 'Refresh the page, then choose the model again.'}))
+                choose.assert_not_called()
+                self.assertEqual(lock.mock_calls, [])
+                apply.assert_not_called()
+
+    def test_claude_apply_checks_the_label_before_the_slider(self):
+        import model_picker
+        entry = {'id': '%1', 'agent': 'claude'}
+        models = self.screen(self.CLAUDE_MODEL)
+        unmarked = models.replace('❯ 5.', '  5.')
+        sonnet = unmarked.replace('   4.', ' ❯ 4.')
+        fable = unmarked.replace('   3.', ' ❯ 3.')
+        low = fable.replace('Medium effort', 'Low effort')
+        receipt = 'Set model to Fable 5.2 for this session only with low effort'
+        for label, matches in (('Sonnet 5.5', False), ('Fable', False), ('  fABLE\t5.2  ', True)):
+            with self.subTest(label=label), patch.object(model_picker, 'open_picker'):
+                if matches:
+                    run, keys = self.replay_picker(models, sonnet, fable, low, f'⎿ {receipt}\n❯\n')
+                    result = model_picker.apply(entry, '3', 'low', label=label, run=run, sleep=lambda _: None)
+                    self.assertEqual(result, {'applied': True, 'message': receipt})
+                    self.assertEqual(keys, ['Up', 'Up', 'Left', 's'])
+                else:
+                    run, keys = self.replay_picker(models, sonnet, fable, '❯\n')
+                    with self.assertRaisesRegex(model_picker.PickerError, r'^The model list changed\. Refresh the list, then try again\.$'):
+                        model_picker.apply(entry, '3', 'low', label=label, run=run, sleep=lambda _: None)
+                    self.assertEqual(keys, ['Up', 'Up', 'Escape'])
+
+    def test_codex_apply_rejects_a_stale_label_before_enter(self):
+        import model_picker
+        models = self.screen('codex_models.txt')
+        stale = models.replace('GPT-6-Sol (current)', 'GPT-6-Astra (current)')
+        entry = {'id': '%1', 'agent': 'codex'}
+        for captured_history in (models, stale):
+            with self.subTest(stale_history=captured_history == stale), patch.object(model_picker, 'open_picker'):
+                replay, keys = self.replay_picker(models, '›\n')
+
+                def run(argv, **kwargs):
+                    if '-S' in argv:
+                        return subprocess.CompletedProcess(argv, 0, stdout=captured_history)
+                    return replay(argv, **kwargs)
+
+                with self.assertRaisesRegex(model_picker.PickerError, 'The model list changed'):
+                    model_picker.apply(entry, '3', label='GPT-6-Astra', run=run, sleep=lambda _: None)
+                self.assertEqual(keys, ['Escape'])
+
+    def test_antigravity_apply_rejects_a_stale_label_before_the_slider(self):
+        import model_picker
+        run, keys = self.replay_picker(self.screen('agy_models.txt'), '>\n')
+        with patch.object(model_picker, 'open_picker'), self.assertRaisesRegex(model_picker.PickerError, 'The model list changed'):
+            model_picker.apply({'id': '%1', 'agent': 'antigravity'}, 'Gemini 4 Argon', 'low', label='Gemini 3.8 Flash',
+                               run=run, sleep=lambda _: None)
+        self.assertEqual(keys, ['Escape'])
+
+    def test_claude_active_effort_requires_the_current_model(self):
+        import model_picker
+        entry = {'id': '%1', 'agent': 'claude'}
+        models = self.screen(self.CLAUDE_MODEL)
+        sonnet = models.replace('❯ 5.', '  5.').replace('   4.', ' ❯ 4.')
+        message = 'Set model to Haiku 5.5 for this session only with low effort'
+        with patch.object(model_picker, 'open_picker'):
+            run, keys = self.replay_picker(models, sonnet, '❯\n')
+            with self.assertRaisesRegex(model_picker.PickerError, 'The active model changed'):
+                model_picker.apply(entry, '4', 'low', label='Sonnet 5.5', active=True, run=run, sleep=lambda _: None)
+            self.assertEqual(keys, ['Up', 'Escape'])
+
+            low = models.replace('Medium effort', 'Low effort')
+            run, keys = self.replay_picker(models, low, f'⎿ {message}\n❯\n')
+            result = model_picker.apply(entry, '5', 'low', label='Haiku 5.5', active=True, run=run, sleep=lambda _: None)
+            self.assertEqual(result, {'applied': True, 'message': message})
+            self.assertEqual(keys, ['Left', 's'])
+
+    def test_codex_active_effort_uses_the_live_current_marker_before_enter(self):
+        import model_picker
+        entry = {'id': '%1', 'agent': 'codex'}
+        models = self.screen('codex_models.txt')
+        astra = models.replace('› 3.', '  3.').replace('  2.', '› 2.')
+        stale = astra.replace('GPT-6-Sol (current)', 'GPT-6-Sol').replace('GPT-6-Astra', 'GPT-6-Astra (current)')
+        for history in (astra, stale):
+            with self.subTest(stale_history=history == stale), patch.object(model_picker, 'open_picker'):
+                replay, keys = self.replay_picker(models, astra, '›\n')
+
+                def run(argv, **kwargs):
+                    if '-S' in argv and keys:
+                        return subprocess.CompletedProcess(argv, 0, stdout=history)
+                    return replay(argv, **kwargs)
+
+                with self.assertRaisesRegex(model_picker.PickerError, 'The active model changed'):
+                    model_picker.apply(entry, '2', 'medium', label='GPT-6-Astra', active=True, run=run, sleep=lambda _: None)
+                self.assertEqual(keys, ['Up', 'Escape'])
+
+        message = 'Model changed to gpt-6-sol medium for this session only'
+        with patch.object(model_picker, 'open_picker'):
+            run, keys = self.replay_picker(models, self.screen('codex_effort.txt'), f'• {message}\n›\n')
+            result = model_picker.apply(entry, '3', 'medium', label='GPT-6-Sol', active=True, run=run, sleep=lambda _: None)
+        self.assertEqual(result, {'applied': True, 'message': message})
+        self.assertEqual(keys, ['Enter', 's'])
+
+    def test_antigravity_active_effort_requires_the_current_model(self):
+        import model_picker
+        entry = {'id': '%1', 'agent': 'antigravity'}
+        models = self.screen('agy_models.txt')
+        flash = models.replace('> Gemini 4', '  Gemini 4').replace('  Gemini 3.8', '> Gemini 3.8')
+        message = 'Model set to Gemini 4 Argon (High)'
+        with patch.object(model_picker, 'open_picker'):
+            run, keys = self.replay_picker(models, flash, '>\n')
+            with self.assertRaisesRegex(model_picker.PickerError, 'The active model changed'):
+                model_picker.apply(entry, 'Gemini 3.8 Flash', 'high', label='Gemini 3.8 Flash', active=True,
+                                   run=run, sleep=lambda _: None)
+            self.assertEqual(keys, ['Down', 'Escape'])
+
+            high = models.replace('●━━━━━━━━━━━━━━◉──────────────○', '●━━━━━━━━━━━━━━●━━━━━━━━━━━━━━◉')
+            run, keys = self.replay_picker(models, high, f'⎿ {message}\n>\n')
+            result = model_picker.apply(entry, 'Gemini 4 Argon', 'high', label='Gemini 4 Argon', active=True,
+                                        run=run, sleep=lambda _: None)
+            self.assertEqual(result, {'applied': True, 'message': message})
+            self.assertEqual(keys, ['Right', 'Enter'])
+
+    def test_codex_heading_and_hint_must_agree_before_any_key(self):
+        import model_picker
+        entry = {'id': '%1', 'agent': 'codex'}
+        models = self.screen('codex_models.txt')
+        effort = self.screen('codex_effort.txt')
+        more = self.screen(self.CODEX_EFFORT_AT_MAX)
+        select_hint = 'enter select · esc back'
+        effort_hint = 'enter default · s session ·\n  esc back'
+        for case, frame in (('model list with effort keys', models.replace(select_hint, effort_hint)),
+                            ('effort row with model keys', effort.replace(effort_hint, select_hint)),
+                            ('more reasoning with effort keys', more.replace(select_hint, effort_hint))):
+            with self.subTest(case=case), patch.object(model_picker, 'open_picker'):
+                run, keys = self.replay_picker(frame)
+                for operation, args in ((model_picker.options, ()), (model_picker.apply, ('3',))):
+                    with self.assertRaisesRegex(model_picker.PickerError, 'Could not read the model list'):
+                        operation(entry, *args, run=run, sleep=lambda _: None)
+                model_picker.close(entry, run, lambda _: None)
+                self.assertIsNone(model_picker.codex_kind(frame))
+                self.assertEqual(keys, [])
+
+    def test_codex_advanced_rows_at_both_widths(self):
+        import model_picker
+        entry = {'id': '%1', 'agent': 'codex'}
+        narrow = self.screen(self.CODEX_ADVANCED_MAX_NARROW)
+        wrapped_heading = narrow.replace('Advanced Reasoning', 'Advanced\n  Reasoning')
+        for frame, current in ((self.screen(self.CODEX_ADVANCED_MAX), 'Max'), (narrow, 'Max'),
+                               (wrapped_heading, 'Max'), (self.screen(self.CODEX_ADVANCED_ULTRA), 'Ultra')):
+            with self.subTest(current=current, frame=frame[-120:]):
+                self.assertEqual(model_picker.codex_kind(frame), 'advanced')
+                result = model_picker.parse(entry, frame)
+                self.assertEqual(result['kind'], 'advanced')
+                self.assertEqual([(row['id'], row['label'], row['current'], row['selected']) for row in result['rows']],
+                                 [('1', 'Max', current == 'Max', current == 'Max'),
+                                  ('2', 'Ultra', current == 'Ultra', current == 'Ultra')])
+
+    def test_codex_advanced_with_mismatched_heading_or_hint_never_sends_a_key(self):
+        import model_picker
+        entry = {'id': '%1', 'agent': 'codex'}
+        advanced = self.screen(self.CODEX_ADVANCED_ULTRA)
+        hint = 'enter apply · s session · esc back'
+        for frame in (advanced.replace(hint, 'enter select · esc back'),
+                      advanced.replace(hint, 'enter apply · esc back'),
+                      advanced.replace('Advanced Reasoning', 'Advanced Reasoning Settings'),
+                      advanced.replace('1. Max', 'Max').replace('2. Ultra', 'Ultra')):
+            with self.subTest(frame=frame[-80:]), patch.object(model_picker, 'open_picker'):
+                run, keys = self.replay_picker(frame)
+                self.assertIsNone(model_picker.codex_kind(frame))
+                with self.assertRaises(model_picker.PickerError):
+                    model_picker.apply(entry, '1', 'ultra', run=run, sleep=lambda _: None)
+                self.assertEqual(keys, [])
+
+    def test_codex_options_read_and_close_advanced_reasoning(self):
+        import model_picker
+        entry = {'id': '%1', 'agent': 'codex'}
+        models = terminal.ANSI_SGR.sub('', (self.CODEX_MENUS / 'model-wide.ansi').read_text())
+        more = self.screen(self.CODEX_EFFORT_AT_MAX)
+        more_from_xhigh = more.replace('(current)', '').replace('  4. Extra high', '  4. Extra high (current)')
+        xhigh = more_from_xhigh.replace('› 5.', '  5.').replace('  4. Extra high', '› 4. Extra high')
+        xhigh = xhigh.replace('enter select · esc back', 'enter default · s session · esc back')
+        for effort, more_selected, captured, current_effort in (
+                (more, more, self.CODEX_ADVANCED_MAX_NARROW, 'max'),
+                (more, more, self.CODEX_ADVANCED_ULTRA, 'ultra'),
+                (xhigh, more_from_xhigh, self.CODEX_ADVANCED_MAX, 'xhigh')):
+            with self.subTest(current_effort=current_effort), patch.object(model_picker, 'open_picker'):
+                advanced = self.screen(captured)
+                move_frames, move_keys = ([more_selected], ['Down']) if effort != more_selected else ([], [])
+                run, keys = self.replay_picker(models, effort, *move_frames, advanced, more_selected, models, '›\n')
+                result = model_picker.options(entry, run=run, sleep=lambda _: None)
+                self.assertEqual(result['efforts'], ['low', 'medium', 'high', 'xhigh', 'max', 'ultra'])
+                self.assertEqual(result['current_effort'], current_effort)
+                self.assertEqual(keys, ['Enter', *move_keys, 'Enter', 'Escape', 'Escape', 'Escape'])
+
+    def test_codex_options_include_minimal_and_none_when_shown(self):
+        import model_picker
+        entry = {'id': '%1', 'agent': 'codex'}
+        models = self.screen('codex_models.txt')
+        effort = self.screen('codex_effort.txt').replace('1. Low', '1. None').replace('4. Extra high', '4. Minimal')
+        effort = effort.replace('  5. More reasoning…\n', '')
+        run, keys = self.replay_picker(models, effort, models, '›\n')
+        with patch.object(model_picker, 'open_picker'):
+            result = model_picker.options(entry, run=run, sleep=lambda _: None)
+        self.assertEqual(result['efforts'], ['none', 'medium', 'high', 'minimal'])
+        self.assertEqual(result['current_effort'], 'medium')
+        self.assertEqual(keys, ['Enter', 'Escape', 'Escape'])
+
+    def test_codex_apply_moves_up_from_more_reasoning(self):
+        import model_picker
+        entry = {'id': '%1', 'agent': 'codex'}
+        models = terminal.ANSI_SGR.sub('', (self.CODEX_MENUS / 'model-wide.ansi').read_text())
+        effort = self.screen(self.CODEX_EFFORT_AT_MAX)
+        visible = effort.replace('› 5.', '  5.').replace('enter select · esc back', 'enter default · s session · esc back')
+        for level, target in (('xhigh', 4), ('extra high', 4), ('high', 3), ('medium', 2), ('low', 1)):
+            with self.subTest(level=level):
+                moves = [visible.replace(f'\n  {row}.', f'\n› {row}.') for row in range(4, target - 1, -1)]
+                receipt = 'Model changed to gpt-6.2-sol ' + ('xhigh' if target == 4 else level)
+                run, keys = self.replay_picker(models, effort, *moves, f'• {receipt}\n›\n')
+
+                with patch.object(model_picker, 'open_picker'):
+                    result = model_picker.apply(entry, '1', level, run=run, sleep=lambda _: None)
+
+                self.assertEqual(result, {'applied': True, 'message': receipt})
+                self.assertEqual(keys, ['Enter'] + ['Up'] * len(moves) + ['s'])
+
+    def test_codex_apply_advanced_efforts_uses_only_session_key(self):
+        import model_picker
+        entry = {'id': '%1', 'agent': 'codex'}
+        wide_models = terminal.ANSI_SGR.sub('', (self.CODEX_MENUS / 'model-wide.ansi').read_text())
+        narrow_models = self.screen('codex_models.txt').replace('GPT-6-Sol', 'GPT-6.2-Sol')
+        narrow_effort = self.screen('codex_effort.txt').replace('GPT-6-Sol', 'GPT-6.2-Sol')
+        narrow_effort = narrow_effort.replace('› 2. Medium (default) (current)', '  2. Medium (default)')
+        narrow_effort = narrow_effort.replace('  5. More reasoning…', '› 5. More reasoning… (current)')
+        narrow_effort = narrow_effort.replace('enter default · s session ·\n  esc back', 'enter select · esc back')
+        for model, models, effort, captured, level, direction, width in (
+                ('1', wide_models, self.screen(self.CODEX_EFFORT_AT_MAX), self.CODEX_ADVANCED_ULTRA, 'max', 'Up', 120),
+                ('3', narrow_models, narrow_effort, self.CODEX_ADVANCED_MAX_NARROW, 'ultra', 'Down', 32)):
+            with self.subTest(level=level, width=width), patch.object(model_picker, 'open_picker'):
+                advanced = self.screen(captured)
+                row = '1' if level == 'max' else '2'
+                selected = advanced.replace('\n› ', '\n  ').replace(f'\n  {row}.', f'\n› {row}.')
+                receipt = self.screen(f'codex_0.170.0_receipt_ultra_{width}x40.txt')
+                if level == 'max':
+                    receipt = receipt.replace('sol ultra', 'sol max')
+                run, keys = self.replay_picker(models, effort, advanced, selected, receipt)
+                result = model_picker.apply(entry, model, level, active=True, run=run, sleep=lambda _: None)
+                self.assertEqual(result, {'applied': True, 'message': f'Model changed to gpt-6.2-sol {level} for this session only'})
+                self.assertEqual(keys, ['Enter', 'Enter', direction, 's'])
+
+    def test_codex_does_not_act_on_advanced_reasoning_if_the_hint_changes(self):
+        import model_picker
+        entry = {'id': '%1', 'agent': 'codex'}
+        models = terminal.ANSI_SGR.sub('', (self.CODEX_MENUS / 'model-wide.ansi').read_text())
+        effort = self.screen(self.CODEX_EFFORT_AT_MAX)
+        advanced = self.screen(self.CODEX_ADVANCED_MAX_NARROW)
+        bad = advanced.replace('enter default · s session ·', 'enter default ·')
+        with patch.object(model_picker, 'open_picker'):
+            run, keys = self.replay_picker(models, effort, bad)
+            with self.assertRaises(model_picker.PickerError):
+                model_picker.apply(entry, '1', 'ultra', run=run, sleep=lambda _: None)
+            self.assertEqual(keys, ['Enter', 'Enter'])
+
+    def test_codex_advanced_receipt_must_name_the_chosen_effort(self):
+        import model_picker
+        entry = {'id': '%1', 'agent': 'codex'}
+        models = terminal.ANSI_SGR.sub('', (self.CODEX_MENUS / 'model-wide.ansi').read_text())
+        effort = self.screen(self.CODEX_EFFORT_AT_MAX)
+        advanced = self.screen(self.CODEX_ADVANCED_ULTRA)
+        screen = self.screen('codex_0.170.0_receipt_ultra_120x40.txt')
+        history, message, tail = screen.rpartition('• Model changed to gpt-6.2-sol ultra for this session only')
+        for wanted, level in (('ultra', 'ultra'), (None, 'ultra'), ('ultra', ''), ('ultra', 'max')):
+            with self.subTest(wanted=wanted, level=level), patch.object(model_picker, 'open_picker'):
+                newest = message.replace('sol ultra', f'sol {level}'.rstrip())
+                receipt = f'{history}{message}\n\n{newest}{tail}'
+                run, keys = self.replay_picker(models, effort, advanced, receipt)
+                if level == 'ultra':
+                    self.assertTrue(model_picker.apply(entry, '1', wanted, run=run, sleep=lambda _: None)['applied'])
+                else:
+                    with self.assertRaisesRegex(model_picker.PickerError, 'different effort'):
+                        model_picker.apply(entry, '1', wanted, run=run, sleep=lambda _: None)
+                self.assertEqual(keys, ['Enter', 'Enter', 's'])
+
+    def test_codex_apply_checks_the_newest_receipt(self):
+        import model_picker
+        entry = {'id': '%1', 'agent': 'codex'}
+        models = terminal.ANSI_SGR.sub('', (self.CODEX_MENUS / 'model-wide.ansi').read_text())
+        effort = self.screen(self.CODEX_EFFORT_AT_MAX).replace('\n› 5.', '\n  5.')
+        effort = effort.replace('enter select · esc back', 'enter default · s session · esc back')
+        screen = self.screen('codex_0.170.0_receipt_120x40.txt')
+        newest = '• Model changed to gpt-6.2-sol medium for this session only'
+        history, found, tail = screen.rpartition(newest)
+        self.assertEqual(found, newest)
+        for wanted, row, label, error in (
+                ('medium', 2, 'gpt-6.2-sol medium for this session only', None),
+                ('medium', 2, 'gpt-6.2-sol medium and saved as your default', None),
+                ('medium', 2, 'gpt-6.2-sol', None),
+                ('medium', 2, 'gpt-6.2-astra medium for this session only', 'different model'),
+                ('medium', 2, 'gpt-6.2-sol high', 'different effort'),
+                ('medium', 2, 'gpt-6.2-sol extra high for this session only', 'different effort'),
+                ('medium', 2, 'gpt-6.2-sol ultra for this session only', 'different effort'),
+                ('extra high', 4, 'gpt-6.2-sol xhigh for this session only', None),
+                (None, 2, 'gpt-6.2-sol high for this session only', None)):
+            with self.subTest(wanted=wanted, label=label), patch.object(model_picker, 'open_picker'):
+                receipt = f'Model changed to {label}'
+                selected = effort.replace(f'\n  {row}.', f'\n› {row}.')
+                wrapped = fill(receipt, 32, initial_indent='• ', subsequent_indent='  ')
+                run, keys = self.replay_picker(models, selected, f'{history}{wrapped}{tail}')
+                if error:
+                    with self.assertRaisesRegex(model_picker.PickerError, error):
+                        model_picker.apply(entry, '1', wanted, run=run, sleep=lambda _: None)
+                else:
+                    result = model_picker.apply(entry, '1', wanted, run=run, sleep=lambda _: None)
+                    self.assertEqual(result, {'applied': True, 'message': receipt})
+                self.assertEqual(keys, ['Enter', 's'])
+
+    def test_codex_column_zero_receipts_keep_their_effort(self):
+        import model_picker
+        screen = self.screen(self.CODEX_WRAPPED_RECEIPT)
+        older, newest = model_picker.confirmation_lines(screen)
+        for message, confirmed, other in ((newest, 'medium', 'high'), (older, 'high', 'medium')):
+            with self.subTest(confirmed=confirmed):
+                self.assertEqual(message, f'Model changed to gpt-6.2-sol {confirmed} for this session only')
+                self.assertTrue(model_picker.confirmation_matches('codex', message, 'GPT-6.2-Sol', effort=confirmed))
+                self.assertFalse(model_picker.confirmation_matches('codex', message, 'GPT-6.2-Sol', effort=other))
+
+    def test_codex_confirm_choice_checks_effort_in_a_column_zero_receipt(self):
+        import model_picker
+        entry = {'id': '%1', 'agent': 'codex'}
+        screen = self.screen(self.CODEX_WRAPPED_RECEIPT)
+        effort = self.screen(self.CODEX_EFFORT_AT_MAX).replace('\n› 5.', '\n  5.')
+        effort = effort.replace('enter select · esc back', 'enter default · s session · esc back')
+        for wanted, row in (('medium', '2'), ('high', '3')):
+            with self.subTest(wanted=wanted):
+                selected = effort.replace(f'\n  {row}.', f'\n› {row}.')
+                run, keys = self.replay_picker(selected, screen)
+                expected = {'id': row, 'selected': wanted.title(), 'model_label': 'GPT-6.2-Sol'}
+                if wanted == 'medium':
+                    self.assertEqual(model_picker.confirm_choice(entry, expected, wanted, run, lambda _: None),
+                                     'Model changed to gpt-6.2-sol medium for this session only')
+                else:
+                    with self.assertRaisesRegex(model_picker.PickerError, r'^The terminal confirmed a different effort\.'):
+                        model_picker.confirm_choice(entry, expected, wanted, run, lambda _: None)
+                self.assertEqual(keys, ['s'])
+
+    def test_codex_column_zero_receipt_stops_at_terminal_boundaries(self):
+        import model_picker
+        receipt = 'Model changed to gpt-6.2-sol'
+        expected = [f'{receipt} medium for this session only']
+        for boundary in ('', '   ', '   Status', '\tStatus', '⎿', '•', '●', '❯', '›', '»', '>', '─'):
+            with self.subTest(boundary=boundary):
+                screen = f'• {receipt}\nmedium for this session only\n{boundary}\nOther output'
+                self.assertEqual(model_picker.confirmation_lines(screen), expected)
+        screen = f'• {receipt}\nmedium\nfor this\nsession only\nOther output'
+        self.assertEqual(model_picker.confirmation_lines(screen), expected)
+
+    def test_codex_close_from_more_reasoning_row(self):
+        import model_picker
+        models = terminal.ANSI_SGR.sub('', (self.CODEX_MENUS / 'model-wide.ansi').read_text())
+        effort = self.screen(self.CODEX_EFFORT_AT_MAX)
+        run, keys = self.replay_picker(effort, models, '›\n')
+
+        model_picker.close({'id': '%1', 'agent': 'codex'}, run, lambda _: None)
+
+        self.assertEqual(keys, ['Escape', 'Escape'])
+
+    def test_codex_effort_step_refuses_advanced_reasoning(self):
+        import model_picker
+        entry = {'id': '%1', 'agent': 'codex'}
+        models = terminal.ANSI_SGR.sub('', (self.CODEX_MENUS / 'model-wide.ansi').read_text())
+        advanced = self.screen('codex_0.170.0_more_current_120x40.txt')
+        run, keys = self.replay_picker(models, advanced, self.screen(self.CODEX_EFFORT_AT_MAX), models, '›\n')
+
+        with patch.object(model_picker, 'open_picker'):
+            with self.assertRaisesRegex(model_picker.PickerError, 'reasoning-level step did not appear'):
+                model_picker.options(entry, run=run, sleep=lambda _: None)
+
+        self.assertEqual(keys, ['Enter', 'Escape', 'Escape', 'Escape'])
 
     def test_antigravity_list_and_slider_level(self):
         import model_picker
-        parsed = model_picker.parse({'agent': 'antigravity'}, self.screen('agy_models.txt'))
+        frame = self.screen('agy_models.txt')
+        self.assertTrue(model_picker.picker_open('antigravity', frame))
+        parsed = model_picker.parse({'agent': 'antigravity'}, frame)
         self.assertEqual([row['label'] for row in parsed['rows']],
                          ['Gemini 4 Argon', 'Gemini 3.8 Flash', 'Claude Opus 5.5', 'Claude Sonnet 5.5', 'GPT-OSS 120B (Medium)'])
         self.assertEqual([row['label'] for row in parsed['rows'] if row['current']], ['Gemini 4 Argon'])
         self.assertEqual(parsed['effort'], 'medium')
+
+    def test_antigravity_1_5_19_wide_options(self):
+        import model_picker
+        entry = {'id': '%1', 'agent': 'antigravity'}
+        frame = self.screen('agy_1.5.19_models_120x40.txt')
+        parsed = model_picker.parse_antigravity(frame)
+        self.assertEqual(len(parsed['rows']), 8)
+        self.assertEqual([row['label'] for row in parsed['rows'] if row['current']], ['Gemini 4 Hydrogen'])
+        self.assertEqual(parsed['effort'], 'high')
+
+        run, keys = self.replay_picker(frame, frame.split('Switch Model', 1)[0])
+        with patch.object(model_picker, 'open_picker'), \
+                patch.object(model_picker, 'probe_levels', return_value=['low', 'medium', 'high', 'xhigh']):
+            options = model_picker.options(entry, run=run, sleep=lambda _: None)
+        self.assertEqual([row['id'] for row in options['models']], [row['id'] for row in parsed['rows']])
+        self.assertIn({'id': 'Gemini 4 Carbon', 'label': 'Gemini 4 Carbon', 'current': False, 'effort': True},
+                      options['models'])
+        self.assertEqual([row['label'] for row in options['models'] if row['current']], ['Gemini 4 Hydrogen'])
+        self.assertEqual(options['current_effort'], 'high')
+        self.assertEqual(keys, ['Escape'])
+
+    def test_antigravity_1_5_20_key_models_at_both_widths(self):
+        import model_picker
+        labels = ['Gemini 4 Neon', 'Gemini 4 Carbon', 'Gemini 4 Hydrogen', 'Gemini 4 Argon',
+                  'Gemini 3.8 Flash', 'Gemini 3.7 Flash', 'Gemini 3.6 Flash', 'Gemini 3.1 Pro']
+        for width, effort in ((120, 'high'), (32, None)):
+            with self.subTest(width=width):
+                frame = self.screen(f'agy_1.5.20_key_models_{width}x40.txt')
+                self.assertTrue(model_picker.picker_open('antigravity', frame))
+                parsed = model_picker.parse_antigravity(frame)
+                self.assertEqual([row['label'] for row in parsed['rows']], labels)
+                self.assertEqual([row['label'] for row in parsed['rows'] if row['current']], ['Gemini 4 Hydrogen'])
+                self.assertIsNone(parsed['lock_note'])
+                self.assertEqual(parsed['effort'], effort)
+
+    def test_antigravity_accepts_only_a_complete_or_edge_clipped_context_size(self):
+        import model_picker
+        frame = self.screen('agy_1.5.20_key_models_120x40.txt')
+        moved = frame.replace(' (current · 512K)', '').replace('  Gemini 3.1 Pro\n', '  Gemini 3.1 Pro (current · 256K)\n')
+        moved = (moved[:moved.index('  Effort ')] + moved[moved.index('Keyboard:'):]).replace('←/→ Effort  ', '')
+        parsed = model_picker.parse_antigravity(moved)
+        self.assertEqual([row['label'] for row in parsed['rows'] if row['current']], ['Gemini 3.1 Pro'])
+        with self.assertRaisesRegex(model_picker.PickerError, 'pane is too narrow'):
+            model_picker.parse_antigravity(moved.replace('256K)', '25'))
+        self.assertIsNone(model_picker.parse_antigravity(moved.replace('(current · 256K)', '· unknown text')))
+
+    def test_antigravity_parses_locked_rows_with_full_and_wrapped_hints(self):
+        import model_picker
+        for width in (120, 32):
+            with self.subTest(width=width):
+                frame = self.screen(f'agy_1.5.19_paid_row_{width}x40.txt')
+                rows, pane_width, note = model_picker.antigravity_panel(frame)
+                self.assertEqual(pane_width, width)
+                self.assertEqual(len(rows), 8)
+                self.assertTrue(model_picker.picker_open('antigravity', frame))
+                parsed = model_picker.parse_antigravity(frame)
+                self.assertEqual(len(parsed['rows']), len(rows))
+                self.assertEqual(parsed['rows'][0]['label'], 'Gemini 4 Hydrogen')
+                self.assertEqual(model_picker.selected_row(parsed['rows'])['id'], 'Gemini 4 Carbon')
+                self.assertFalse(any('Paid Pro' in row['label'] for row in parsed['rows']))
+                self.assertIsNone(parsed['effort'])
+                self.assertEqual(parsed['lock_note'], note)
+                if width == 120:
+                    self.assertEqual(note, 'Paid Pro · Available on paid Google AI Pro and Ultra plans. '
+                                           'Not included with your current plan.')
+                else:
+                    clipped_hint = frame.replace('  esc Go Back', '  esc Go B')
+                    self.assertEqual(model_picker.parse_antigravity(clipped_hint), parsed)
+
+    def test_antigravity_requires_the_lock_note_and_hint_to_agree(self):
+        import model_picker
+        frame = self.screen('agy_1.5.19_paid_row_120x40.txt')
+        note = next(line for line in frame.splitlines() if line.startswith('  Paid Pro'))
+        for label, changed in (
+                ('missing note', frame.replace(note, '')),
+                ('selected note', frame.replace('> Gemini 4 Carbon', '  Gemini 4 Carbon').replace(note, '> ' + note.strip())),
+                ('note between rows', frame.replace(note, '').replace('  Gemini 4 Argon', note + '\n  Gemini 4 Argon')),
+                ('selection hint', frame.replace('Navigate  esc', 'Navigate  enter Select  esc'))):
+            with self.subTest(label=label):
+                self.assertIsNone(model_picker.antigravity_panel(changed))
+
+    def test_antigravity_refuses_plan_locked_targets_and_verifies_escape(self):
+        import model_picker
+        entry = {'id': '%1', 'agent': 'antigravity'}
+        hydrogen = self.screen('agy_1.5.19_models_120x40.txt')
+        plain = hydrogen.split('Switch Model', 1)[0]
+        # Reproduce each cursor stop in the order shown by the real picker.
+        unselected = hydrogen.replace('> Gemini 4 Hydrogen', '  Gemini 4 Hydrogen')
+        free_rows = ('Gemini 3.8 Flash', 'Claude Sonnet 4.6 (Thinking)', 'Claude Opus 4.6 (Thinking)',
+                     'GPT-OSS 120B (Medium)')
+        path = [hydrogen]
+        for label in free_rows:
+            frame = unselected.replace(f'  {label}\n', f'> {label}\n')
+            if label.startswith('GPT-OSS'):
+                frame = (frame[:frame.index('  Effort ')] + frame[frame.index('Keyboard:'):]
+                         ).replace('←/→ Effort  ', '')
+            path.append(frame)
+
+        detail = ' (Antigravity: Paid Pro · Available on paid Google AI Pro and Ultra plans.)'
+        for width, target, effort, explanation in ((120, 'Gemini 4 Argon', None, detail),
+                                                    (32, 'Gemini 4 Carbon', 'high', '')):
+            with self.subTest(width=width, target=target), patch.object(model_picker, 'open_picker'):
+                carbon = self.screen(f'agy_1.5.19_paid_row_{width}x40.txt')
+                locked_frames = [carbon]
+                if target != 'Gemini 4 Carbon':
+                    locked_frames.append(carbon.replace('> Gemini 4 Carbon', '  Gemini 4 Carbon')
+                                         .replace('  Gemini 4 Argon', '> Gemini 4 Argon'))
+                replay, keys = self.replay_picker(*path, *locked_frames, plain)
+                run = Mock(side_effect=replay)
+                with self.assertRaises(model_picker.PickerError) as caught:
+                    model_picker.apply(entry, target, effort, run=run, sleep=lambda _: None)
+                self.assertEqual(str(caught.exception), f'{target} is not in your plan{explanation}. Choose another model.')
+                self.assertEqual(keys, ['Down'] * (len(free_rows) + len(locked_frames)) + ['Escape'])
+                self.assertEqual([call.args[0][1] for call in run.call_args_list[-3:]],
+                                 ['send-keys', 'capture-pane', 'capture-pane'])
+
+    def test_antigravity_moves_past_a_locked_row_in_both_directions(self):
+        import model_picker
+        entry = {'id': '%1', 'agent': 'antigravity'}
+        hydrogen = self.screen('agy_1.5.19_models_120x40.txt')
+        carbon = self.screen('agy_1.5.19_paid_row_120x40.txt')
+        # Put a free model on each side of Carbon.
+        flash_row = '  Gemini 3.8 Flash\n'
+        row = '  Gemini 4 Carbon\n'
+        hydrogen = hydrogen.replace(row, '').replace(flash_row, row + flash_row)
+        selected = '> Gemini 4 Carbon\n'
+        carbon = carbon.replace(selected, '').replace(flash_row, selected + flash_row)
+        flash = hydrogen.replace('> Gemini 4 Hydrogen', '  Gemini 4 Hydrogen').replace(flash_row, '> Gemini 3.8 Flash\n')
+        for start, end, target, key in ((hydrogen, flash, 'Gemini 3.8 Flash', 'Down'),
+                                         (flash, hydrogen, 'Gemini 4 Hydrogen', 'Up')):
+            with self.subTest(key=key), patch.object(model_picker, 'open_picker'):
+                receipt = f'Model set to {target} (High)'
+                run, keys = self.replay_picker(start, carbon, end, f'  ⎿  {receipt}\n>\n')
+                self.assertEqual(model_picker.apply(entry, target, run=run, sleep=lambda _: None),
+                                 {'applied': True, 'message': receipt})
+                self.assertEqual(keys, [key, key, 'Enter'])
+
+    def test_antigravity_refusal_during_navigation_closes_the_picker(self):
+        import model_picker
+        entry = {'id': '%1', 'agent': 'antigravity'}
+        frame = self.screen('agy_1.5.19_models_120x40.txt')
+        for changed in (frame.replace('  Gemini 3.8 Flash', '> Gemini 3.8 Flash'),
+                        frame.replace('←/→ Effort  enter Select', 'Tab Preview')):
+            with patch.object(model_picker, 'open_picker'):
+                self.assertIsNone(model_picker.antigravity_panel(changed))
+                replay, keys = self.replay_picker(frame, changed, frame.split('Switch Model', 1)[0])
+                run = Mock(side_effect=replay)
+                with self.assertRaisesRegex(model_picker.PickerError, 'did not finish redrawing.*1.5.19'):
+                    model_picker.apply(entry, 'Gemini 3.8 Flash', run=run, sleep=lambda _: None)
+                self.assertEqual(keys, ['Down', 'Escape'])
+                self.assertEqual([call.args[0][1] for call in run.call_args_list[-3:]],
+                                 ['send-keys', 'capture-pane', 'capture-pane'])
+
+    def test_antigravity_checks_the_plan_again_before_enter(self):
+        import model_picker
+        entry = {'id': '%1', 'agent': 'antigravity'}
+        note = 'Paid Ultra · Requires Google AI Ultra.'
+        locked = self.screen('agy_1.5.19_paid_row_120x40.txt').replace(
+            'Paid Pro · Available on paid Google AI Pro and Ultra plans.', note)
+        frame = self.screen('agy_1.5.19_models_120x40.txt')
+        free = frame.replace('> Gemini 4 Hydrogen', '  Gemini 4 Hydrogen').replace('  Gemini 4 Carbon', '> Gemini 4 Carbon')
+        replay, keys = self.replay_picker(locked, frame.split('Switch Model', 1)[0])
+        first_read = True
+
+        def run(argv, **kwargs):
+            nonlocal first_read
+            if argv[1] == 'capture-pane' and (first_read or '-S' in argv):
+                first_read = False
+                return subprocess.CompletedProcess(argv, 0, stdout=free)
+            return replay(argv, **kwargs)
+
+        with patch.object(model_picker, 'open_picker'), self.assertRaises(model_picker.PickerError) as caught:
+            model_picker.apply(entry, 'Gemini 4 Carbon', run=run, sleep=lambda _: None)
+        self.assertEqual(str(caught.exception),
+                         f'Gemini 4 Carbon is not in your plan (Antigravity: {note}). Choose another model.')
+        self.assertEqual(keys, ['Escape'])
+
+    def test_antigravity_reports_when_escape_does_not_close_the_picker(self):
+        import model_picker
+        entry = {'id': '%1', 'agent': 'antigravity'}
+        locked = self.screen('agy_1.5.19_paid_row_120x40.txt')
+        run, keys = self.replay_picker(locked, locked)
+        with self.assertRaisesRegex(model_picker.PickerError, 'verify that the Antigravity model picker closed'):
+            model_picker.close(entry, run=run, sleep=lambda _: None)
+        self.assertEqual(keys, ['Escape'])
+
+    def test_antigravity_narrow_rows_refuse_before_any_picker_key_except_escape(self):
+        import model_picker
+        entry = {'id': '%1', 'agent': 'antigravity'}
+        message = 'The pane is too narrow to read the model names. Widen it, then try again.'
+        frame = self.screen('agy_1.5.19_models_32x40.txt')
+        full_current = frame.replace('            (\n', '  (current)\n', 1)
+        other_note_cut = full_current.replace('(Thinking)\n', '(Think\n', 1)
+        name_cut = full_current.replace('  Gemini 3.8 Flash', '  A model name clipped at the right edge'[:32], 1)
+        for case, narrow in (('current marker', frame), ('model note', other_note_cut), ('model name', name_cut)):
+            with self.subTest(case=case):
+                self.assertTrue(model_picker.picker_open('antigravity', narrow))
+                with self.assertRaises(model_picker.PickerError) as caught:
+                    model_picker.parse_antigravity(narrow)
+                self.assertEqual(str(caught.exception), message)
+
+        plain = frame.split('Switch Model', 1)[0]
+        typed = self.screen('agy_1.5.19_slash_menu_32x40.txt')
+        for action, args in ((model_picker.options, ()), (model_picker.apply, ('Gemini 4 Argon', 'medium'))):
+            with self.subTest(action=action.__name__), patch.object(terminal, 'verify'), \
+                    patch.object(terminal, 'live_status', return_value={'state': 'Idle'}):
+                run, keys = self.replay_picker(plain, typed, frame, plain)
+                with self.assertRaises(model_picker.PickerError) as caught:
+                    action(entry, *args, run=run, sleep=lambda _: None)
+                self.assertEqual(str(caught.exception), message)
+                self.assertEqual(keys, ['/model', 'Enter', 'Escape'])
 
     def test_a_newer_frame_in_the_scrollback_wins_over_a_stale_one(self):
         import model_picker
@@ -2098,12 +2824,110 @@ class ModelPickerTests(unittest.TestCase):
             with self.assertRaises(model_picker.PickerError):
                 model_picker.open_picker(entry, run=lambda *a, **k: subprocess.CompletedProcess(a, 0, stdout=''), sleep=lambda s: None)
 
+    def test_close_leaves_other_claude_dialogs_open(self):
+        import model_picker
+        entry = {'id': '%1', 'agent': 'claude'}
+        model_menu = self.screen('claude_models.txt')
+        self.assertTrue(model_picker.picker_open('claude', model_menu))
+        self.assertTrue(model_picker.picker_open('claude', '\n'.join(model_menu.splitlines()[-10:])))
+        for name in ('claude_rewind_150x39.txt', 'claude_2.1.325_external_imports_60x40.txt'):
+            with self.subTest(dialog=name):
+                dialog = self.screen(name)
+                # An earlier model-picker footer can still be visible above the current dialog.
+                dialog = self.CLAUDE_HINT + dialog
+                run = Mock(return_value=subprocess.CompletedProcess([], 0, stdout=dialog))
+                model_picker.close(entry, run, lambda _: None)
+                self.assertEqual([call.args[0][1] for call in run.call_args_list], ['capture-pane'])
+
+    def test_claude_save_hint_needs_the_active_model_heading(self):
+        import model_picker
+        hint = 's to use this session only · Enter to save · Esc to cancel\n'
+        picker = 'Select model\n❯ 1. Sonnet 5.5 ✔\n' + hint
+        effort_dialog = '──────────────\nAdjust effort\n' + hint
+        self.assertTrue(model_picker.picker_open('claude', picker))
+        self.assertFalse(model_picker.picker_open('claude', picker + effort_dialog))
+
+    def test_claude_expand_hint_needs_the_active_model_heading(self):
+        import model_picker
+        picker = self.screen(self.CLAUDE_MORE)
+        other_panel = picker.replace('Select model', 'Other panel')
+        self.assertFalse(model_picker.picker_open('claude', other_panel))
+        self.assertFalse(model_picker.picker_open('claude', picker + other_panel))
+        rewind = self.screen('claude_rewind_150x39.txt').replace('Enter to continue', 'Enter to expand')
+        self.assertFalse(model_picker.picker_open('claude', picker + rewind))
+
+    def test_close_rechecks_the_picker_before_another_escape(self):
+        import model_picker
+        entry = {'id': '%1', 'agent': 'claude'}
+        rewind = self.screen('claude_rewind_150x39.txt')
+        for name in ('claude_models.txt', self.CLAUDE_MORE):
+            with self.subTest(name=name):
+                model_menu = self.screen(name)
+                keys, reads = [], []
+
+                def run(argv, **kwargs):
+                    if argv[1] == 'send-keys':
+                        keys.append(argv[-1])
+                    screen = rewind if keys else model_menu
+                    if argv[1] == 'capture-pane':
+                        reads.append(screen)
+                    return subprocess.CompletedProcess(argv, 0, stdout=screen)
+
+                model_picker.close(entry, run, lambda _: None)
+                self.assertEqual(keys, ['Escape'])
+                self.assertEqual(reads, [model_menu, rewind, rewind])
+
+    def test_close_leaves_non_model_panels_with_generic_hints_open(self):
+        import model_picker
+        for agent, name, heading, prompt in (('codex', 'codex_models.txt', 'Select Model and Effort', '› keep this draft'),
+                                             ('antigravity', 'agy_models.txt', 'Switch Model', '> keep this draft')):
+            picker = self.screen(name)
+            other_panel = picker[picker.index(heading):].replace(heading, 'Other panel')
+            for case, frame in (('other panel', other_panel), ('old heading', picker + '\n' + other_panel),
+                                ('draft', picker + '\n────\n' + prompt)):
+                with self.subTest(agent=agent, case=case):
+                    run = Mock(return_value=subprocess.CompletedProcess([], 0, stdout=frame))
+                    model_picker.close({'id': '%1', 'agent': agent}, run, lambda _: None)
+                    self.assertEqual([call.args[0][-1] for call in run.call_args_list if call.args[0][1] == 'send-keys'], [])
+
+    def test_codex_close_waits_for_the_previous_step_before_a_second_escape(self):
+        import model_picker
+        models, effort = self.screen('codex_models.txt'), self.screen('codex_effort.txt')
+        for delay in (0.5, None):
+            with self.subTest(delay=delay):
+                now, keys = 0, []
+
+                def sleep(seconds):
+                    nonlocal now
+                    now = round(now + seconds, 8)
+
+                def run(argv, **kwargs):
+                    if argv[1] == 'send-keys':
+                        keys.append((argv[-1], now))
+                    if len(keys) > 1:
+                        frame = '›\n'
+                    elif keys and delay is not None and now >= delay:
+                        frame = models
+                    else:
+                        frame = ('Updated status\n' if keys else '') + effort
+                    return subprocess.CompletedProcess(argv, 0, stdout=frame)
+
+                with own_time(model_picker, monotonic=lambda: now):
+                    model_picker.close({'id': '%1', 'agent': 'codex'}, run, sleep)
+                self.assertEqual(keys[:1], [('Escape', 0)])
+                if delay is None:
+                    self.assertEqual(len(keys), 1)
+                else:
+                    self.assertEqual(len(keys), 2)
+                    self.assertEqual(keys[1][0], 'Escape')
+                    self.assertGreaterEqual(keys[1][1], delay)
+
     def test_claude_cursor_wraps_and_takes_the_short_way(self):
         import model_picker
         pressed = []
-        cursor = model_picker.Cursor({'id': '%1'}, None, lambda s: None, {}, current=3, total=13)
-        cursor.look = lambda: None
-        with patch.object(model_picker, 'press', side_effect=lambda entry, *keys, run=None: pressed.append(keys[0])):
+        cursor = model_picker.Cursor({'id': '%1'}, None, lambda s: None, {}, current=3, total=13, model_count=13)
+        cursor.look = lambda _: None
+        with patch.object(model_picker, 'redraw', side_effect=lambda entry, key, *args: pressed.append(key)):
             cursor.go(1)      # 3 -> 1 is two Ups
             self.assertEqual((cursor.at, pressed), (1, ['Up', 'Up']))
             pressed.clear()
@@ -2112,6 +2936,565 @@ class ModelPickerTests(unittest.TestCase):
             pressed.clear()
             cursor.go(2)      # 13 -> 2 wraps with two Downs
             self.assertEqual((cursor.at, pressed), (2, ['Down', 'Down']))
+
+    def test_claude_cursor_waits_one_poll_for_a_stable_redraw(self):
+        import model_picker
+        before = 'Select model\n❯ 1. First ✔\n  2. Second\n' + self.CLAUDE_HINT
+        after = before.replace('❯ 1.', '  1.').replace('  2.', '❯ 2.')
+        for redraw_delay, status_changes in ((0, False), (0.025, False), (0.5, True)):
+            with self.subTest(redraw_delay=redraw_delay, status_changes=status_changes):
+                now, pressed_at = 0, None
+
+                def sleep(seconds):
+                    nonlocal now
+                    now = round(now + seconds, 8)
+
+                def run(argv, **kwargs):
+                    nonlocal pressed_at
+                    if argv[1] == 'send-keys':
+                        self.assertEqual(argv[-1], 'Down')
+                        pressed_at = now
+                    ready = pressed_at is not None and now >= pressed_at + redraw_delay
+                    status = 'Updated status\n' if status_changes and pressed_at is not None else ''
+                    return subprocess.CompletedProcess(argv, 0, stdout=status + (after if ready else before))
+
+                entry = {'id': '%1', 'agent': 'claude'}
+                with own_time(model_picker, monotonic=lambda: now):
+                    cursor, _ = model_picker.claude_start(entry, run, sleep)
+                    self.assertEqual(cursor.step('Down')['marked'], 2)
+                self.assertAlmostEqual(now, redraw_delay + 0.025)
+
+    def test_move_to_waits_for_the_codex_row_after_a_status_redraw(self):
+        import model_picker
+        now, keys = 0, []
+
+        def sleep(seconds):
+            nonlocal now
+            now = round(now + seconds, 8)
+
+        def run(argv, **kwargs):
+            if argv[1] == 'send-keys':
+                keys.append(argv[-1])
+            status = 'Updated status\n' if keys else ''
+            rows = '  1. First\n› 2. Second' if keys and now >= 0.5 else '› 1. First\n  2. Second'
+            return subprocess.CompletedProcess(argv, 0, stdout=f'{status}Select Model and Effort\n{rows}\nenter select · esc back\n')
+
+        with own_time(model_picker, monotonic=lambda: now):
+            result = model_picker.move_to({'id': '%1', 'agent': 'codex'}, '2', run, sleep)
+        self.assertEqual([row['id'] for row in result['rows'] if row['selected']], ['2'])
+        self.assertEqual(keys, ['Down'])
+
+    def test_move_to_can_leave_the_claude_more_models_row(self):
+        import model_picker
+        entry = {'id': '%1', 'agent': 'claude'}
+        before, after = self.screen(self.CLAUDE_MORE), self.screen(self.CLAUDE_MODEL)
+        keys = []
+
+        def run(argv, **kwargs):
+            if argv[1] == 'send-keys':
+                keys.append(argv[-1])
+            return subprocess.CompletedProcess(argv, 0, stdout=after if keys else before)
+
+        result = model_picker.move_to(entry, '5', run, lambda _: None)
+        self.assertEqual([row['id'] for row in result['rows'] if row['selected']], ['5'])
+        self.assertEqual(keys, ['Up'])
+
+    def test_claude_traversal_refuses_a_cycle_or_an_oversized_list(self):
+        import model_picker
+        entry = {'id': '%1', 'agent': 'claude'}
+        for reported, actual, presses in ((2, 2, 2), (13, 13, 13), (13, 2, 2), (31, 2, 0)):
+            with self.subTest(reported=reported, actual=actual):
+                keys, selected = [], 1
+
+                def run(argv, **kwargs):
+                    nonlocal selected
+                    if argv[1] == 'send-keys':
+                        keys.append(argv[-1])
+                        selected = selected % actual + 1
+                    last = max(2, selected)
+                    rows = ''.join(f'{"❯" if row == selected else " "} {row}. Model {row}\n' for row in (last - 1, last))
+                    heading = '… +35 models\nSelect model\n' if '-S' in argv or last == 2 else ''
+                    overflow = f'… +{reported - last} models\n' if last < reported else ''
+                    text = heading + rows + overflow + self.CLAUDE_HINT
+                    return subprocess.CompletedProcess(argv, 0, stdout=text)
+
+                if reported == actual:
+                    result = model_picker.claude_options(entry, run, lambda _: None)
+                    self.assertEqual([row['id'] for row in result['models']], [str(i) for i in range(1, actual + 1)])
+                    self.assertEqual(selected, 1)
+                else:
+                    with self.assertRaises(model_picker.PickerError):
+                        model_picker.claude_options(entry, run, lambda _: None)
+                self.assertEqual(keys, ['Down'] * presses)
+
+    def test_claude_options_walks_the_more_models_row_and_probes_from_the_start_model(self):
+        import model_picker
+        entry = {'id': '%1', 'agent': 'claude'}
+        levels = ['low', 'medium', 'high', 'xhigh', 'max']
+        for model_count, start in ((5, 5), (2, 1), (2, 3)):
+            with self.subTest(model_count=model_count, start=start):
+                more = model_count + 1
+                probe_model = model_count if start == more else start
+                selected, effort, keys = start, 1, []
+
+                def run(argv, **kwargs):
+                    nonlocal selected, effort
+                    if argv[1] == 'send-keys':
+                        key = argv[-1]
+                        keys.append(key)
+                        if key == 'Down':
+                            selected = selected % more + 1
+                        elif key == 'Up':
+                            selected = (selected - 2) % more + 1
+                        elif key in ('Left', 'Right'):
+                            self.assertEqual(selected, probe_model)
+                            effort += 1 if key == 'Right' else -1
+                        elif key == 'Escape':
+                            selected = None
+                        else:
+                            self.fail(f'Unexpected key {key}')
+                    text = '❯\n'
+                    if selected is not None:
+                        rows = ''.join(f'  {"❯" if row == selected else " "} {row}.  Model {row}'
+                                       f'{" ✔" if row == model_count else ""}\n'
+                                       for row in range(1, more))
+                        mark = '❯' if selected == more else ' '
+                        text = f'Select model\n{rows}  {mark} ▸   More models\n'
+                        if selected == more:
+                            text += '\nEnter to expand · Esc to cancel\n'
+                        else:
+                            text += f'\n◐ {levels[effort]} effort ←/→ to adjust\n'
+                            text += 's to use this session only · Enter to save · Esc to cancel\n'
+                    return subprocess.CompletedProcess(argv, 0, stdout=text)
+
+                with patch.object(model_picker, 'open_picker'):
+                    result = model_picker.options(entry, run=run, sleep=lambda _: None)
+                self.assertEqual([row['id'] for row in result['models']], [str(row) for row in range(1, more)])
+                self.assertEqual(result['efforts'], levels)
+                self.assertEqual(result['current_effort'], None if start == more else 'medium')
+                back_to_model = ['Up'] if start == more else []
+                self.assertEqual(keys, ['Down'] * more + back_to_model + ['Left'] + ['Right'] * 4 + ['Escape'])
+
+    def test_claude_apply_refuses_the_more_models_position(self):
+        import model_picker
+        entry = {'id': '%1', 'agent': 'claude'}
+        frame = self.screen(self.CLAUDE_MODEL)
+        for target in ('6', 'more-models'):
+            with self.subTest(target=target):
+                keys = []
+
+                def run(argv, **kwargs):
+                    if argv[1] == 'send-keys':
+                        keys.append(argv[-1])
+                    return subprocess.CompletedProcess(argv, 0, stdout='❯\n' if keys else frame)
+
+                with patch.object(model_picker, 'open_picker'):
+                    with self.assertRaisesRegex(model_picker.PickerError, 'That choice is not in the list'):
+                        model_picker.apply(entry, target, run=run, sleep=lambda _: None)
+                self.assertEqual(keys, ['Escape'])
+
+    def test_claude_options_and_apply_follow_the_pane(self):
+        import model_picker
+
+        for action, model_count in (('options', 1), ('options', 2), ('apply', 2)):
+            with self.subTest(action=action, model_count=model_count):
+                now, ready_at, phase = 0, 0, 'idle'
+                selected, effort = 1, 'medium'
+                keys = []
+                old = '⎿ Model set to First\n'
+
+                def sleep(seconds):
+                    nonlocal now
+                    now = round(now + seconds, 8)
+
+                def run(argv, **kwargs):
+                    nonlocal phase, ready_at, selected, effort
+                    if argv[1] == 'send-keys':
+                        key = argv[-1]
+                        keys.append(key)
+                        self.assertGreaterEqual(now, ready_at)
+                        if key == '/model':
+                            phase, ready_at = 'command', now + 0.05
+                        elif key == 'Enter':
+                            self.assertEqual(phase, 'command')
+                            phase = 'picker'
+                        elif key in ('Up', 'Down'):
+                            if model_count > 1:
+                                selected = 3 - selected
+                        elif key == 'Left':
+                            effort = 'low'
+                        elif key == 'Right':
+                            effort = 'medium'
+                        elif key == 's':
+                            phase, ready_at = 'applied', round(now + 0.05, 8)
+                        elif key == 'Escape':
+                            phase = 'idle'
+                        else:
+                            self.fail(f'Unexpected key {key}')
+                    text = old + '❯\n'
+                    if phase == 'command' and now >= ready_at:
+                        text = old + '❯ /model\n'
+                    elif phase == 'picker':
+                        mark = '❯' if selected == 1 else ' '
+                        text = old + f'Select model\n{mark} 1. First ✔\n'
+                        if model_count > 1:
+                            mark = '❯' if selected == 2 else ' '
+                            text += f'{mark} 2. Second\n'
+                        text += f'{effort} effort ←/→ to adjust\n' + self.CLAUDE_HINT
+                    elif phase == 'applied' and now >= ready_at:
+                        text = old + '⎿ Model set to Second\n❯\n'
+                    return subprocess.CompletedProcess(argv, 0, stdout=text)
+
+                entry = {'id': '%1', 'agent': 'claude'}
+                with patch.object(terminal, 'verify'), patch.object(terminal, 'empty_prompt'), \
+                        patch.object(terminal, 'live_status', return_value={'state': 'Idle'}), \
+                        own_time(model_picker, monotonic=lambda: now):
+                    if action == 'options':
+                        result = model_picker.options(entry, run=run, sleep=sleep)
+                        self.assertEqual([row['label'] for row in result['models']], ['First', 'Second'][:model_count])
+                        self.assertEqual((result['current_effort'], result['efforts']), ('medium', ['low', 'medium']))
+                        steps = ['Down', 'Down'] if model_count > 1 else []
+                        self.assertEqual(keys, ['/model', 'Enter', *steps, 'Left', 'Right', 'Right', 'Escape'])
+                        self.assertAlmostEqual(now, 1.675 + 0.025 * len(steps))  # medium is not always an end: the full redraw wait
+                    else:
+                        result = model_picker.apply(entry, '2', 'low', run=run, sleep=sleep)
+                        self.assertEqual(result, {'applied': True, 'message': 'Model set to Second'})
+                        self.assertEqual(keys, ['/model', 'Enter', 'Down', 'Left', 's'])
+                        self.assertAlmostEqual(now, 0.2)
+
+    def test_effort_probe_survives_a_slow_slider_redraw(self):
+        import model_picker
+        levels = ['low', 'medium', 'high', 'xhigh', 'max']
+        entry = {'id': '%1', 'agent': 'claude'}
+        for status_changes in (False, True):
+            with self.subTest(status_changes=status_changes):
+                now, at, shown, shown_at, keys = 0, 1, 1, 0, []
+
+                def sleep(seconds):
+                    nonlocal now
+                    now = round(now + seconds, 8)
+
+                def run(argv, **kwargs):
+                    nonlocal at, shown, shown_at
+                    if argv[1] == 'send-keys':
+                        keys.append(argv[-1])
+                        at = max(0, at - 1) if argv[-1] == 'Left' else min(len(levels) - 1, at + 1)
+                        shown_at = now + 0.5
+                    if now >= shown_at:
+                        shown = at
+                    status = f'Status update {len(keys)}\n' if status_changes else ''
+                    text = f'{status}Select model\n❯ 1. First ✔\n◐ {levels[shown].capitalize()} effort ←/→ to adjust\n'
+                    return subprocess.CompletedProcess(argv, 0, stdout=text + self.CLAUDE_HINT)
+
+                with own_time(model_picker, monotonic=lambda: now):
+                    row = {'id': '1', 'label': 'First'}
+                    self.assertEqual(model_picker.probe_levels(entry, 'medium', run, sleep, model_row=row), levels)
+                # No press at an end that is always an end: low and max.
+                self.assertEqual(keys, ['Left', 'Right', 'Right', 'Right', 'Right'])
+
+    def test_claude_effort_apply_checks_the_live_model_and_level_before_left(self):
+        import model_picker
+        entry = {'id': '%1', 'agent': 'claude'}
+        before = self.screen(self.CLAUDE_MODEL)
+        unmarked = before.replace('❯ 5.', '  5.')
+        changed_label = before.replace('Haiku 5.5 ✔', 'Another model ✔')
+        for case, frame, stable_reads in (('missing marker', unmarked, 2),
+                                          ('different row', unmarked.replace('  4.', '❯ 4.'), 2),
+                                          ('different label after landing', changed_label, 1),
+                                          ('different label before the slider', changed_label, 2),
+                                          ('unknown effort', before.replace('Medium effort', 'Unknown effort'), 2)):
+            with self.subTest(case=case):
+                reads, keys = 0, []
+
+                def run(argv, **kwargs):
+                    nonlocal reads
+                    if argv[1] == 'send-keys':
+                        keys.append(argv[-1])
+                    elif '-S' not in argv:
+                        reads += 1
+                    return subprocess.CompletedProcess(argv, 0, stdout=before if reads <= stable_reads else frame)
+
+                with self.assertRaises(model_picker.PickerError):
+                    model_picker.claude_apply(entry, '5', 'low', run, lambda _: None)
+                self.assertEqual(keys, [])
+
+    def test_claude_effort_probe_rechecks_the_row_before_next_key(self):
+        import model_picker
+        entry = {'id': '%1', 'agent': 'claude'}
+        before = 'Select model\n❯ 1. First ✔\nMedium effort ←/→ to adjust\n' + self.CLAUDE_HINT
+        low = before.replace('Medium effort', 'Low effort')
+        wrong_model = low.replace('First ✔', 'Second ✔')
+        reads, keys = 0, []
+
+        def run(argv, **kwargs):
+            nonlocal reads
+            if argv[1] == 'send-keys':
+                keys.append(argv[-1])
+            elif keys:
+                reads += 1
+            frame = before
+            if keys:
+                frame = low if reads <= 2 else wrong_model
+            return subprocess.CompletedProcess(argv, 0, stdout=frame)
+
+        with self.assertRaises(model_picker.PickerError):
+            model_picker.claude_options(entry, run, lambda _: None)
+        self.assertEqual(keys, ['Left'])
+
+    def test_claude_apply_rechecks_the_model_and_requested_effort_before_s(self):
+        import model_picker
+        entry = {'id': '%1', 'agent': 'claude'}
+        for changed_row, changed_effort in ((4, 'medium'), (3, 'high')):
+            with self.subTest(row=changed_row, effort=changed_effort):
+                selected, effort, keys = 3, 'medium', []
+
+                def run(argv, **kwargs):
+                    if argv[1] == 'send-keys':
+                        keys.append(argv[-1])
+                    text = '❯\n'
+                    if not keys:
+                        rows = '\n'.join(f'{"❯" if row == selected else " "} {row}. Model {row}' for row in range(1, 5))
+                        text = f'Select model\n{rows}\n{effort} effort ←/→ to adjust\n' + self.CLAUDE_HINT
+                    return subprocess.CompletedProcess(argv, 0, stdout=text)
+
+                def apply_then_change_selection(*args, **kwargs):
+                    nonlocal selected, effort
+                    result = model_picker.claude_apply(*args, **kwargs)
+                    selected, effort = changed_row, changed_effort
+                    return result
+
+                with patch.object(model_picker, 'open_picker'), \
+                        patch.dict(model_picker.APPLY, claude=apply_then_change_selection):
+                    with self.assertRaises(model_picker.PickerError):
+                        model_picker.apply(entry, '3', 'medium', run=run, sleep=lambda _: None)
+                self.assertEqual(keys, ['Escape'])
+
+    def test_claude_apply_checks_the_model_named_in_the_confirmation(self):
+        import model_picker
+        entry = {'id': '%1', 'agent': 'claude'}
+        model_menu = 'Select model\n❯ 1. Sonnet 5.5 ✔\n  2. Opus 5.5\n' + self.CLAUDE_HINT
+        for receipt, matches in (('Sonnet 5.5 for this session only with medium effort', True),
+                                 ('Sonnet\n  5.5 for this session only', True),
+                                 ('Opus 5.5 for this session only', False),
+                                 ('\n  Opus 5.5 for this session only', False)):
+            with self.subTest(receipt=receipt):
+                keys = []
+
+                def run(argv, **kwargs):
+                    if argv[1] == 'send-keys':
+                        keys.append(argv[-1])
+                    text = f'⎿ Set model to {receipt}\n❯\n' if keys else model_menu
+                    return subprocess.CompletedProcess(argv, 0, stdout=text)
+
+                with patch.object(model_picker, 'open_picker'):
+                    if matches:
+                        self.assertTrue(model_picker.apply(entry, '1', run=run, sleep=lambda _: None)['applied'])
+                    else:
+                        with self.assertRaises(model_picker.PickerError):
+                            model_picker.apply(entry, '1', run=run, sleep=lambda _: None)
+                self.assertEqual(keys, ['s'])
+
+    def test_claude_apply_rejects_failure_and_unknown_receipts(self):
+        import model_picker
+        entry = {'id': '%1', 'agent': 'claude'}
+        for message in ('Could not set model to Haiku 5.5. Try again.', 'Failed to apply the setting.',
+                        'Error: picker is locked.', 'Effort changed to medium'):
+            with self.subTest(message=message), patch.object(model_picker, 'open_picker'):
+                receipt = fill(message, 32, initial_indent='  ⎿  ', subsequent_indent='     ')
+                run, keys = self.replay_picker(self.screen(self.CLAUDE_MODEL), f'{receipt}\n❯\n')
+                with self.assertRaises(model_picker.PickerError) as error:
+                    model_picker.apply(entry, '5', run=run, sleep=lambda _: None)
+                self.assertEqual(str(error.exception), f'The terminal said: {message}')
+                self.assertEqual(keys, ['s'])
+
+    def test_claude_apply_checks_the_effort_named_in_the_receipt(self):
+        import model_picker
+        entry = {'id': '%1', 'agent': 'claude'}
+        for wanted, confirmed in (('medium', 'low'), ('medium', 'medium'), (None, 'low')):
+            with self.subTest(wanted=wanted, confirmed=confirmed), patch.object(model_picker, 'open_picker'):
+                message = f'Set model to Haiku 5.5 for this session only with {confirmed} effort'
+                receipt = fill(message, 32, initial_indent='  ⎿  ', subsequent_indent='     ')
+                run, keys = self.replay_picker(self.screen(self.CLAUDE_MODEL), f'{receipt}\n❯\n')
+                if wanted and wanted != confirmed:
+                    with self.assertRaisesRegex(model_picker.PickerError, 'different effort'):
+                        model_picker.apply(entry, '5', wanted, run=run, sleep=lambda _: None)
+                else:
+                    self.assertEqual(model_picker.apply(entry, '5', wanted, run=run, sleep=lambda _: None),
+                                     {'applied': True, 'message': message})
+                self.assertEqual(keys, ['s'])
+
+    def test_codex_apply_verifies_the_effort_step_and_confirmation(self):
+        import model_picker
+        entry = {'id': '%1', 'agent': 'codex'}
+        models, effort = self.screen('codex_models.txt'), self.screen('codex_effort.txt')
+        for model_changes in (False, True):
+            with self.subTest(model_changes=model_changes):
+                screen, keys = models, []
+
+                def run(argv, **kwargs):
+                    nonlocal screen
+                    if argv[1] == 'send-keys':
+                        key = argv[-1]
+                        keys.append(key)
+                        if key == 'Enter':
+                            screen = effort
+                        elif key == 'Down':
+                            screen = screen.replace('› 2. Medium', '  2. Medium').replace('  3. High', '› 3. High')
+                        elif key == 's':
+                            screen = '• Model changed to gpt-6-sol high\n›\n'
+                        elif key == 'Escape':
+                            screen = models if screen != models else '›\n'
+                    return subprocess.CompletedProcess(argv, 0, stdout=screen)
+
+                def apply_then_change_model(*args, **kwargs):
+                    nonlocal screen
+                    result = model_picker.codex_apply(*args, **kwargs)
+                    if model_changes:
+                        screen = screen.replace('for\n  GPT-6-Sol', 'for\n  GPT-6-Astra')
+                    return result
+
+                with patch.object(model_picker, 'open_picker'), patch.dict(model_picker.APPLY, codex=apply_then_change_model):
+                    if model_changes:
+                        with self.assertRaisesRegex(model_picker.PickerError, 'selected model changed'):
+                            model_picker.apply(entry, '3', 'high', run=run, sleep=lambda _: None)
+                        self.assertEqual(keys, ['Enter', 'Down', 'Escape', 'Escape'])
+                    else:
+                        self.assertTrue(model_picker.apply(entry, '3', 'high', run=run, sleep=lambda _: None)['applied'])
+                        self.assertEqual(keys, ['Enter', 'Down', 's'])
+
+    def test_antigravity_confirms_the_named_model_with_its_effort_suffix(self):
+        import model_picker
+        pane = self.screen('agy_models.txt')
+        high = pane.replace('●━━━━━━━━━━━━━━◉──────────────○', '●━━━━━━━━━━━━━━●━━━━━━━━━━━━━━◉')
+        old_receipt = '⎿ Model set to Gemini 4 Argon (Medium)\n'
+        entry = {'id': '%1', 'agent': 'antigravity'}
+        for wanted, confirmed, frame in (('Medium', 'Medium', pane), ('High', 'High', high),
+                                         ('High', 'Medium', high), (None, 'Low', pane)):
+            with self.subTest(wanted=wanted, confirmed=confirmed):
+                message = f'Model set to Gemini 4 Argon ({confirmed})'
+                receipt = fill(message, 32, initial_indent='  ⎿  ', subsequent_indent='     ')
+                keys = []
+
+                def run(argv, **kwargs):
+                    if argv[1] == 'send-keys':
+                        keys.append(argv[-1])
+                    if 'Enter' in keys:
+                        # Medium repeats the receipt already in the real pane's chat history.
+                        screen = f'{old_receipt}{receipt}\n>\n'
+                    else:
+                        screen = frame if keys else pane
+                    return subprocess.CompletedProcess(argv, 0, stdout=screen)
+
+                with patch.object(model_picker, 'open_picker'):
+                    if wanted and wanted != confirmed:
+                        with self.assertRaisesRegex(model_picker.PickerError, 'different effort'):
+                            model_picker.apply(entry, 'Gemini 4 Argon', wanted, run=run, sleep=lambda _: None)
+                    else:
+                        result = model_picker.apply(entry, 'Gemini 4 Argon', wanted, run=run, sleep=lambda _: None)
+                        self.assertEqual(result, {'applied': True, 'message': message})
+                self.assertEqual(keys, ['Right', 'Enter'] if wanted == 'High' else ['Enter'])
+
+    def test_apply_refuses_a_blank_or_receiptless_replacement(self):
+        import model_picker
+        for agent, name, model, confirm_key, prompt in (
+                ('claude', self.CLAUDE_MODEL, '5', 's', '❯'),
+                ('codex', 'codex_models.txt', '3', 's', '›'),
+                ('antigravity', 'agy_models.txt', 'Gemini 4 Argon', 'Enter', '>')):
+            entry = {'id': '%1', 'agent': agent}
+            before = self.screen(name)
+            replacements = ['\n   \n', 'Unknown screen\n', prompt + '\n']
+            if agent == 'antigravity':
+                replacements.append(before.split('Switch Model', 1)[0])  # An earlier receipt is still on screen.
+            for replacement in replacements:
+                with self.subTest(agent=agent, replacement=replacement):
+                    frame, keys = before, []
+
+                    def run(argv, **kwargs):
+                        nonlocal frame
+                        if argv[1] == 'send-keys':
+                            key = argv[-1]
+                            keys.append(key)
+                            if key == confirm_key:
+                                frame = replacement
+                            elif agent == 'codex' and key == 'Enter':
+                                frame = self.screen('codex_effort.txt')
+                        return subprocess.CompletedProcess(argv, 0, stdout=frame)
+
+                    with patch.object(model_picker, 'open_picker'):
+                        with self.assertRaisesRegex(model_picker.PickerError,
+                                                    r'^Could not confirm the model change\. Check the terminal view\.$'):
+                            model_picker.apply(entry, model, run=run, sleep=lambda _: None)
+                    self.assertEqual(keys, ['Enter', 's'] if agent == 'codex' else [confirm_key])
+
+    def test_model_open_never_submits_a_stale_command_from_history(self):
+        import model_picker
+        run = Mock(return_value=subprocess.CompletedProcess([], 0, stdout='❯ /model\n❯\n'))
+        entry = {'id': '%1', 'agent': 'claude'}
+        with patch.object(terminal, 'verify'), patch.object(terminal, 'empty_prompt'), \
+                patch.object(terminal, 'live_status', return_value={'state': 'Idle'}):
+            with self.assertRaisesRegex(model_picker.PickerError, 'verify /model'):
+                model_picker.open_picker(entry, run=run, sleep=lambda _: None)
+        self.assertEqual([call.args[0][-1] for call in run.call_args_list if call.args[0][1] == 'send-keys'], ['/model'])
+
+    def test_antigravity_model_picker_opens_from_a_framed_command(self):
+        import model_picker
+        entry = {'id': '%1', 'agent': 'antigravity'}
+        for width in (32, 120):
+            models = self.screen(f'agy_1.5.19_models_{width}x40.txt')
+            prompt = models.split('Switch Model', 1)[0]
+            command = self.screen(f'agy_1.5.19_slash_menu_{width}x40.txt')
+            with self.subTest(width=width), patch.object(terminal, 'verify'), \
+                    patch.object(terminal, 'live_status', return_value={'state': 'Idle'}):
+                run, keys = self.replay_picker(prompt, command, models)
+                model_picker.open_picker(entry, run=run, sleep=lambda _: None)
+                self.assertEqual(keys, ['/model', 'Enter'])
+
+    def test_antigravity_model_open_refuses_a_command_only_in_the_menu(self):
+        import model_picker
+        entry = {'id': '%1', 'agent': 'antigravity'}
+        prompt = self.screen('agy_1.5.19_models_120x40.txt').split('Switch Model', 1)[0]
+        command = self.screen('agy_1.5.19_slash_menu_120x40.txt').splitlines()
+        start = command.index('> /model')
+        command[start + 2] = '> /model'
+        for draft in ('>', '> /models', '>  /model', '> /model\n  another line', None):
+            with self.subTest(draft=draft), patch.object(terminal, 'verify'), \
+                    patch.object(terminal, 'live_status', return_value={'state': 'Idle'}):
+                typed = command.copy()
+                if draft is None:
+                    del typed[start - 1:start + 2]
+                else:
+                    typed[start] = draft
+                run, keys = self.replay_picker(prompt, '\n'.join(typed), 'unexpected Enter')
+                with self.assertRaisesRegex(model_picker.PickerError, 'verify /model'):
+                    model_picker.open_picker(entry, run=run, sleep=lambda _: None)
+                self.assertEqual(keys, ['/model'])
+
+    def test_codex_model_picker_opens_from_the_ultra_prompt(self):
+        import model_picker
+        entry = {'id': '%1', 'agent': 'codex'}
+        models = self.screen('codex_models.txt')
+        for width in (32, 120):
+            prompt = self.screen(f'codex_0.170.0_receipt_ultra_{width}x40.txt')
+            command = prompt.replace('» Ask Codex to do anything', '» /model')
+            with self.subTest(width=width), patch.object(terminal, 'verify'), \
+                    patch.object(terminal, 'live_status', return_value={'state': 'Idle'}):
+                for typed in (command, command.split('  ← for agents', 1)[0]):
+                    run, keys = self.replay_picker(prompt, typed, models)
+                    model_picker.open_picker(entry, run=run, sleep=lambda _: None)
+                    self.assertEqual(keys, ['/model', 'Enter'])
+
+                unknown_panel = '\n\n  Advanced Reasoning\n\n  1. Max\n  2. Ultra\n\n  enter apply · s tabs · esc back\n'
+                status = command.split('» /model', 1)[0] + '» /model\n\n  GPT-6.2-Sol ultra · ~/project'
+                for wrong in ('› /model\n' + prompt, status + unknown_panel):
+                    run, keys = self.replay_picker(prompt, wrong)
+                    with self.assertRaisesRegex(model_picker.PickerError, 'verify /model'):
+                        model_picker.open_picker(entry, run=run, sleep=lambda _: None)
+                    self.assertEqual(keys, ['/model'])
+
+                run, keys = self.replay_picker(prompt + unknown_panel)
+                with self.assertRaisesRegex(model_picker.PickerError, 'verify the Codex input box'):
+                    model_picker.open_picker(entry, run=run, sleep=lambda _: None)
+                self.assertEqual(keys, [])
 
 
 def test_folder_note_is_given_once_per_cd(tmp_path, monkeypatch):

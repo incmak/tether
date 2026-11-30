@@ -6,6 +6,7 @@ question renderer at 318764000, checkbox glyph table at 289538072.
 Claude resume renderer at 324513007; qE filter at 301747028 (⌕ prefix).
 Fixtures use public dummy labels. Every width is a physical terminal layout.
 """
+import unittest_isolated  # noqa: F401  (B290: isolate before fixtures)
 import json
 from pathlib import Path
 import subprocess
@@ -14,6 +15,8 @@ import textwrap
 import unittest
 from unittest.mock import Mock, patch
 
+import agents
+import antigravity
 import choice_state
 import terminal_input as terminal
 from own_time import own_time
@@ -98,8 +101,9 @@ class ChoiceStateTests(unittest.TestCase):
                 self.assertEqual(result['focus'], 0)
                 found = self.attention(screen, 'claude')
                 self.assertEqual(found['reason'], 'menu')
-                self.assertEqual([i['id'] for i in found['options']], [1, 2, 3])
-                self.assertEqual(found['choice'], result)
+                self.assertFalse(found['menu_verified'])
+                self.assertNotIn('options', found)
+                self.assertNotIn('choice', found)
 
     def test_claude_resume_uses_the_source_filter_and_footer(self):
         for width in (23, 40, 80):
@@ -113,12 +117,15 @@ class ChoiceStateTests(unittest.TestCase):
                 self.assertEqual(result['filter'], 'release')
                 self.assertEqual(result['focus'], 0)
                 self.assertEqual(len(result['items']), 2)
-                self.assertEqual(self.attention(screen, 'claude')['choice'], result)
+                found = self.attention(screen, 'claude')
+                self.assertFalse(found['menu_verified'])
+                self.assertNotIn('choice', found)
 
     def test_numbered_menu_over_nine_keeps_ids_and_existing_fields(self):
         screen = frame(80, [styled('› 1. One')] + [f'  {i}. Option {i}' for i in range(2, 13)],
-                       'Enter to select · Esc to cancel')
+                       'enter select · esc back', [styled('Select Model and Effort', '1'), ''])
         found = self.attention(screen, 'codex')
+        self.assertTrue(found['menu_verified'])
         self.assertEqual([i['id'] for i in found['options']], list(range(1, 13)))
         self.assertEqual([i['id'] for i in found['choice']['items']], list(range(1, 13)))
         self.assertEqual(found['options'][0]['text'], 'One')
@@ -266,14 +273,77 @@ class ChoiceStateTests(unittest.TestCase):
     def test_antigravity_unmatched_confirmation_stays_read_only(self):
         for width in (23, 40, 80):
             with self.subTest(width=width), tempfile.TemporaryDirectory() as folder:
-                Path(folder, 'thread.json').write_text(json.dumps({'tool_confirmation_pending': True}))
-                entry = {'id': '%agy', 'agent': 'antigravity', 'thread': 'thread'}
+                Path(folder, 'thread.json').write_text(json.dumps({
+                    'conversation_id': 'thread', 'reported_at': 125, 'tool_confirmation_pending': True,
+                }))
+                entry = {'id': '%agy', 'agent': 'antigravity', 'thread': 'thread', 'process_start': '1234'}
                 screen = frame(width, [styled('> Alpha'), '  Beta'])
-                with patch.object(terminal, 'AGY_CACHE', Path(folder)), patch.object(terminal, 'capture_notices'):
+                with patch.object(antigravity, 'CACHE', Path(folder)), \
+                        patch.object(antigravity.procinfo, 'start_ms', return_value=125_000):
                     result = terminal._live_status(entry, None, terminal.ANSI_SGR.sub('', screen), styled_screen=screen)
                 self.assertEqual(result['state'], 'Approval')
                 self.assertEqual(result['approval']['actionable'], False)
                 self.assertNotIn('attention', result)
+
+
+class AntigravityWorkingStatusTests(unittest.TestCase):
+    def setUp(self):
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        cache = Path(folder.name)
+        self.report = cache / 'thread.json'
+        self.entry = {'id': '%agy-working', 'agent': 'antigravity', 'thread': 'thread',
+                      'process_start': '1234', 'transcript': 'unused', 'writable': True}
+        self.run_for_status = Mock(side_effect=AssertionError('status must not touch tmux'))
+        for context in (patch.object(antigravity, 'CACHE', cache),
+                        patch.object(antigravity.procinfo, 'start_ms', return_value=125_000)):
+            context.start()
+            self.addCleanup(context.stop)
+
+    def assert_status(self, state):
+        screen = 'The reply quotes Working (12s) and esc to interrupt.\n\n> Ask a question\n'
+        status = terminal._live_status(self.entry, self.run_for_status, screen)
+        self.assertEqual(status['state'], state)
+        self.assertIsNone(status['approval'])
+        snapshot = antigravity.snapshot(self.entry, lambda text: text, lambda _: (), agents.usage)
+        self.assertIs(snapshot['busy'], state == 'Working')
+        return snapshot
+
+    def write_report(self, **overrides):
+        self.report.write_text(json.dumps({
+            'conversation_id': 'thread', 'reported_at': 125, 'agent_state': 'working', **overrides,
+        }))
+
+    def test_no_report_or_invalid_report_is_idle(self):
+        self.assert_status('Idle')
+        for contents in ('{', '[]'):
+            with self.subTest(contents=contents):
+                self.report.write_text(contents)
+                self.assert_status('Idle')
+
+    def test_current_busy_states(self):
+        for state in ('thinking', 'working', 'tool_use', 'running'):
+            with self.subTest(state=state):
+                self.write_report(agent_state=state)
+                self.assert_status('Working')
+
+    def test_report_before_process_start_cannot_set_busy_or_approval(self):
+        self.write_report(reported_at=124, tool_confirmation_pending=True,
+                          context_window={'used_percentage': 10}, model={'display_name': 'Gemini'},
+                          quota={'gemini-weekly': {'remaining_fraction': 0.75}})
+        usage = self.assert_status('Idle')['usage']
+        self.assertEqual(usage['context']['percent'], 10)
+        self.assertEqual(usage['weekly']['percent'], 25)
+        self.assertEqual(usage['model'], 'Gemini')
+
+    def test_report_from_another_conversation_cannot_set_busy_or_approval(self):
+        self.write_report(conversation_id='another-thread', tool_confirmation_pending=True)
+        self.assert_status('Idle')
+
+    def test_unreadable_process_start_cannot_set_busy_or_approval(self):
+        self.write_report(tool_confirmation_pending=True)
+        with patch.object(antigravity.procinfo, 'start_ms', side_effect=OSError):
+            self.assert_status('Idle')
 
 
 if __name__ == '__main__':

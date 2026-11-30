@@ -1,0 +1,40 @@
+
+ ▐▛███▛█   Claude Code v2.1.332
+▝▜██████▀  Haiku 5.5 with high effort · Claude Ultra
+ ▝▝   ▝▝   /tmp
+
+
+❯ /model
+  ⎿  Kept model as Haiku 5.5
+
+❯ /model
+  ⎿  Set model to Haiku 5.5 for this session only with xhigh
+     effort
+
+❯ /model
+  ⎿  Set model to Haiku 5.5 for this session only with
+     medium effort
+
+❯ /model
+  ⎿  Set model to Haiku 5.5 for this session only with high
+     effort
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+                                          ● high · /effort
+────────────────────────────────────────────────────────────
+❯ 
+────────────────────────────────────────────────────────────
+  Haiku 5.5 | ctx 0% (0k/1000k) | 5h 19% | 7d 52% | tmp
+  ⏵⏵ auto mode on (shift+tab to cycle)

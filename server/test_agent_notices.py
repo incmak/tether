@@ -1,4 +1,5 @@
 """Regression checks for native quota notices and fresh-session allowance reports."""
+import unittest_isolated  # noqa: F401  (B290: isolate before fixtures)
 import json
 from pathlib import Path
 import tempfile
@@ -137,6 +138,7 @@ class AgentNoticeTests(unittest.TestCase):
             def inspect(item):
                 quota_notices.capture(item, "⎿ You're out of extra usage · resets tomorrow\n")
             with patch.object(server, 'sessions', return_value=[entry]), patch.object(server, 'live_status', side_effect=inspect), \
+                    patch.object(server.helper_tabs, 'listing_fields', return_value={}), \
                     patch.object(server.review_links, 'observe'), \
                     own_time(server, sleep=Mock(side_effect=StopIteration)):
                 with self.assertRaises(StopIteration):
@@ -268,11 +270,11 @@ class NarrowPickerTests(unittest.TestCase):
 Keyboard: ↑/↓ Navigate  ←/→ Eff
 """
 
-    def test_agy_picker_is_recognised_and_current_model_read_when_cut_short(self):
+    def test_agy_picker_is_recognised_but_refuses_a_cut_current_marker(self):
         import model_picker
         self.assertTrue(model_picker.picker_open('antigravity', self.SCREEN))
-        rows = model_picker.parse_antigravity(self.SCREEN)['rows']
-        self.assertEqual([(row['id'], row['current']) for row in rows], [('Gemini 4 Argon', True), ('Gemini 3.8 Flash', False)])
+        with self.assertRaisesRegex(model_picker.PickerError, 'too narrow'):
+            model_picker.parse_antigravity(self.SCREEN)
 
 
 class AntigravityPromptTests(unittest.TestCase):

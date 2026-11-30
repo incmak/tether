@@ -1,4 +1,5 @@
 """Agent CDP contract tests. Terminal writes and browser transport use isolated fakes."""
+import unittest_isolated  # noqa: F401  (B290: isolate before fixtures)
 import io
 import errno
 import json
@@ -216,6 +217,59 @@ class TransportTests(unittest.TestCase):
             self.transport.send(1, payload)
             self.assertFalse(self.transport.closed)
             self.receive(cdp.frame(1, payload))
+
+    def test_large_devanagari_reply_and_event_stay_connected(self):
+        block = 'अ' * 1_000_000
+        prefix = b'{"id": 1, "result": {"value": "'
+        suffix = b'"}}'
+        event = {'method': 'Runtime.consoleAPICalled', 'params': {}}
+        self.transport.message({'id': 1, 'result': {'value': block * 12}})
+        self.transport.message(event)
+        self.assertFalse(self.transport.closed)
+        encoded = block.encode()
+        length = len(prefix) + 12 * len(encoded) + len(suffix)
+        with self.peer.makefile('rb') as stream:
+            self.assertEqual(stream.read(10), struct.pack('!BBQ', 0x81, 127, length))
+            self.assertEqual(stream.read(len(prefix)), prefix)
+            for _ in range(12):
+                self.assertEqual(stream.read(len(encoded)), encoded)
+            self.assertEqual(stream.read(len(suffix)), suffix)
+            expected = cdp.frame(1, json.dumps(event).encode())
+            self.assertEqual(stream.read(len(expected)), expected)
+
+    def test_64_mib_reply_with_32_mib_of_queued_events_stays_connected(self):
+        block = b'A' * (1024 * 1024)
+        prefix = b'{"id": 1, "result": {"data": "'
+        suffix = b'"}}'
+        length = 64 * len(block) - 10
+        self.transport.message({'id': 1, 'result': {'data': 'A' * (length - len(prefix) - len(suffix))}})
+        event_prefix = b'{"method": "Runtime.consoleAPICalled", "params": {"value": "'
+        event_length = len(block) - 10 - len(event_prefix) - len(suffix)
+        event = {'method': 'Runtime.consoleAPICalled', 'params': {'value': 'A' * event_length}}
+        for _ in range(32):
+            self.transport.message(event)
+        self.assertFalse(self.transport.closed)
+        with self.peer.makefile('rb') as stream:
+            self.assertEqual(stream.read(10), struct.pack('!BBQ', 0x81, 127, length))
+            self.assertEqual(stream.read(len(prefix)), prefix)
+            for _ in range(63):
+                self.assertEqual(stream.read(len(block)), block)
+            remaining = length - 63 * len(block) - len(prefix) - len(suffix)
+            self.assertEqual(stream.read(remaining), block[:remaining])
+            self.assertEqual(stream.read(len(suffix)), suffix)
+            expected = cdp.frame(1, event_prefix + block[:event_length] + suffix)
+            for _ in range(32):
+                self.assertEqual(stream.read(len(expected)), expected)
+
+    def test_message_with_lone_surrogate_is_valid_json_text(self):
+        reply = {'id': 1, 'result': {'value': 'अ\ud800'}}
+        self.transport.message(reply)
+        with self.peer.makefile('rb') as stream:
+            opcode, size = stream.read(2)
+            self.assertEqual(opcode, 0x81)
+            payload = stream.read(size).decode('utf-8')
+        self.assertIn(r'\ud800', payload)
+        self.assertEqual(json.loads(payload), reply)
 
 
 class ConfigTests(unittest.TestCase):
@@ -503,6 +557,35 @@ class ProxyTests(unittest.TestCase):
         self.browser.set_device(tab.target, 'agent')
         self.assertEqual(self.fake.sent('Emulation.setDeviceMetricsOverride')[-1]['params'], params)
 
+    def test_live_agent_screenshots_keep_the_css_pixel_default_and_explicit_density(self):
+        tab, session = self.adopted()
+        with patch.object(self.browser, 'container', object()):
+            self.assertNotIn('error', self.request('Page.captureScreenshot', session=session))
+            default = {'width': 0, 'height': 0, 'deviceScaleFactor': 1, 'mobile': False}
+            metrics = self.fake.sent('Emulation.setDeviceMetricsOverride')[-1]
+            self.assertEqual((metrics['sessionId'], metrics['params']), (session, default))
+            self.assertLess(metrics['id'], self.fake.sent('Page.captureScreenshot')[-1]['id'])
+
+            clip = {'x': 13, 'y': 19, 'width': 125, 'height': 80, 'scale': 0.75}
+            self.assertNotIn('error', self.request('Page.captureScreenshot', {'clip': clip}, session))
+            self.assertEqual(self.fake.sent('Page.captureScreenshot')[-1]['params'], {'clip': clip})
+            self.assertEqual(self.fake.sent('Emulation.setDeviceMetricsOverride')[-1], metrics)
+
+            custom = {'width': 430, 'height': 350, 'deviceScaleFactor': 2, 'mobile': False}
+            self.assertNotIn('error', self.request('Emulation.setDeviceMetricsOverride', custom, session))
+            self.assertEqual(self.fake.sent('Emulation.setDeviceMetricsOverride')[-1]['params'], custom)
+            self.assertNotIn('error', self.request('Emulation.clearDeviceMetricsOverride', session=session))
+            restored = self.fake.sent('Emulation.setDeviceMetricsOverride')[-1]
+            clear = self.fake.sent('Emulation.clearDeviceMetricsOverride')[-1]
+            self.assertEqual((clear['sessionId'], restored['params']), (session, default))
+            self.assertLess(clear['id'], restored['id'])
+
+            self.browser.set_device(tab.target, 'phone')
+            self.browser.set_device(tab.target, 'desktop')
+            self.assertEqual(self.fake.sent('Emulation.setDeviceMetricsOverride')[-1]['params'], default)
+            self.browser.set_device(tab.target, 'agent')
+            self.assertEqual(self.fake.sent('Emulation.setDeviceMetricsOverride')[-1]['params'], default)
+
     def test_agent_tabs_do_not_use_user_tab_limit(self):
         self.request('Target.createTarget')
         with patch.object(browser, 'MAX_TABS', 2):
@@ -708,6 +791,30 @@ class HTTPTests(unittest.TestCase):
             handler.rfile = io.BytesIO(body)
             handler.do_POST()
             proxy.ask.assert_called_once_with('Click sign in.', expected)
+
+    def test_signed_ask_verifies_only_the_socket_pane(self):
+        access = Mock()
+        access.ask.return_value = {'ok': True}
+        proxy = SimpleNamespace(config={'port': 47123, 'token': 'secret'}, pane_finder=Mock(), signed_access=access)
+        for found in ('%12', None):
+            with self.subTest(found=found):
+                proxy.pane_finder.return_value = found
+                handler = self.handler('/ask-signed/secret', proxy=proxy)
+                handler.connection = Mock()
+                handler.client_address = ('127.0.0.1', 55001)
+                body = json.dumps({'text': 'Read the account', 'pane': '%13', 'verified': True,
+                                   'browser': 'server'}).encode()
+                handler.headers['Content-Length'] = str(len(body))
+                handler.rfile = io.BytesIO(body)
+                handler.do_POST()
+                access.ask.assert_called_with('Read the account', found or '%13', 15, None,
+                                              browser='server', verified=bool(found))
+                handler.respond.assert_called_once_with(200, {'ok': True})
+
+    def test_signed_policy_is_not_an_agent_proxy_route(self):
+        handler = self.handler('/signed/secret/policy')
+        handler.do_POST()
+        handler.respond.assert_called_once_with(404, {})
 
 
 class PeerTests(unittest.TestCase):

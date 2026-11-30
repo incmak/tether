@@ -13,22 +13,24 @@ import { ProjectCodexLevel } from './CodexLevel'
 import { ProjectCommitGate } from './CommitGate'
 import { ProjectClaudeAdvisor } from './ClaudeAdvisor'
 import { ProjectAutonomy } from './Autonomy'
+import { LevelUndoProvider } from './LevelUndo'
 import type { Session } from './Sidebar'
 import { AdvisorDecision, AdvisorLog, useAdvisorLog } from './AdvisorLog'
 import type { AdvisorRow } from './AdvisorLog'
+import { fmtDateTime, useTetherZone } from './zone'
 
 // The session's project (server: projects.py). Agents that start in the session get its text: Claude through a
-// SessionStart hook, Codex through developer_instructions. An empty project gives them only the short Notes part.
+// SessionStart hook, Codex through developer_instructions. All projects include the built-in guidance.
 interface Pinned { name: string; kind: 'copy' | 'link'; path: string; size: number | null; missing: boolean }
 interface Note { name: string; title: string; size: number; mtime: number; new: boolean }
 export interface ContextParent { kind: 'group' | 'session'; id: string; name: string; pid: string }
 export interface ProjectState {
-  id: string; name: string; revision: number; budget: number; budget_min: number; budget_max: number
-  instructions: string; pins: Pinned[]; notes: Note[]; preview: string; chars: number; folder: string; session_name?: string
+  id: string; name: string; revision: number; budget: number; budget_min: number; budget_max: number; usable_budget_max: number
+  instructions: string; pins: Pinned[]; notes: Note[]; preview: string; chars: number; fixed_chars: number; folder: string; session_name?: string
   inherits?: ContextParent[]
 }
-/** One session in GET projects/marks: does it give agents context, and which panes started with an older version. */
-export interface ProjectMark { project: string; revision: number; context: boolean; stale: string[] }
+/** One session in GET projects/marks: context, stale panes and which of them started in another project. */
+export interface ProjectMark { project: string; revision: number; context: boolean; stale: string[]; moved?: string[] }
 export type ProjectMarks = Record<string, ProjectMark>
 
 const SIZES = [1000, 2000, 4000, 6000, 8000, 10000]
@@ -122,6 +124,7 @@ export function ProjectSheet(props: ProjectTarget & {
 }) {
   const { api, session, group, area, mark, pin, onChanged, onClose, onInherit } = props
   const id = useId()
+  useTetherZone()
   const [project, setProject] = useState<ProjectState | null>(null)
   const [text, setText] = useState('')
   const [noteVoiceBusy, setNoteVoiceBusy] = useState(false)
@@ -198,20 +201,29 @@ export function ProjectSheet(props: ProjectTarget & {
 
   const dirty = !!project && text.trim() !== project.instructions.trim()
   const fresh = project?.notes.filter(item => item.new).length ?? 0
-  const level = project ? project.chars / project.budget : 0
+  const contentLimit = project ? Math.min(project.budget, project.usable_budget_max) : 0
+  const budgetSizes = project
+    ? [...new Set([...SIZES.filter(size => size <= project.usable_budget_max), contentLimit, project.usable_budget_max])].sort((a, b) => a - b)
+    : []
+  const level = project && contentLimit > 0 ? project.chars / contentLimit : 0
+  const contentSize = project && `${project.chars.toLocaleString()} / ${contentLimit.toLocaleString()} characters`
   // The session mark lists stale tabs by pane. A group sheet counts only the tabs in its group.
-  const staleCount = !mark || !project ? 0
-    : group ? mark.stale.filter(id => session?.panes.some(item => item.id === id && item.group === group.id)).length
-    : mark.project === project.id ? mark.stale.length : 0
+  const countMarked = (ids: string[] = []) => area || !mark || !project ? 0
+    : group ? ids.filter(id => session?.panes.some(item => item.id === id && item.group === group.id)).length
+    : mark.project === project.id ? ids.length : 0
+  const staleCount = countMarked(mark?.stale)
+  const movedCount = countMarked(mark?.moved)
+  const olderCount = staleCount - movedCount
   const pinName = pinPath?.split('/').pop()
 
   return <dialog {...modal} className="sheet settings-sheet project-sheet" aria-labelledby={`${id}-title`}>
+    <LevelUndoProvider>
     <div className="sheet-heading">
       <h2 id={`${id}-title`}>{note ? note.name : decision ? 'Advisor decision' : area ? 'Group context' : group ? 'Stack context' : 'Session context'}</h2>
       <button type="button" className="icon-button" aria-label="Close" disabled={pending} onClick={onClose}><X /></button>
     </div>
     {area && <p className="sheet-sub sheet-note">Every session in this group gets this text before its own session context.</p>}
-    <p className={area ? 'sheet-sub sheet-note' : 'sheet-sub'}>{group ? `${session?.name} › ${group.name}` : name}{project && ` · ${project.chars.toLocaleString()} / ${project.budget.toLocaleString()} characters`}</p>
+    <p className={area ? 'sheet-sub sheet-note' : 'sheet-sub'}>{group ? `${session?.name} › ${group.name}` : name}</p>
     {!project && !error && <Skeleton label={`Loading ${kind} context`}><div aria-hidden="true">{['Instructions', 'Pinned files', 'Notes from agents'].map((name, index) => <section key={name} className="settings-group"><h3>{name}</h3>{index ? <p className="hint"><Bone w={index === 1 ? '72%' : '54%'} /></p> : <Bone h={128} className="project-text" />}</section>)}</div></Skeleton>}
     {error && <p className="error" role="alert">{error}{retry && <> <button type="button" className="link-button" disabled={pending} onClick={() => void reload()}>{retry === 'stale' ? 'Reload' : 'Retry'}</button></>}</p>}
 
@@ -233,7 +245,11 @@ export function ProjectSheet(props: ProjectTarget & {
     : project && decision ? <AdvisorDecision api={api} project={project.id} row={decision} onBack={() => { setDecisionFocus(decision.id); setDecision(null) }} />
 
     : project && <>
-      {staleCount > 0 && <p className="project-stale" role="status">{staleCount === 1 ? '1 agent' : `${staleCount} agents`} in this {group ? 'stack' : 'session'} started with an older version. Restart them to apply the change. In Claude, <code>/clear</code> also applies it.</p>}
+      {(olderCount > 0 || movedCount > 0) && <p className="project-stale" role="status">
+        {olderCount > 0 && <>{olderCount === 1 ? '1 agent' : `${olderCount} agents`} in this {kind} started with an older version. Restart {olderCount === 1 ? 'it' : 'them'} to apply the change. In Claude, <code>/clear</code> also applies it.</>}
+        {olderCount > 0 && movedCount > 0 && ' '}
+        {movedCount > 0 && <>{movedCount === 1 ? '1 agent' : `${movedCount} agents`} in this {kind} moved here from another project. Restart {movedCount === 1 ? 'it' : 'them'} to get access to this project's folder. <code>/clear</code> does not give that access.</>}
+      </p>}
       {pinPath && <div className="confirm-box project-pin" role="alertdialog" aria-labelledby={`${id}-pin-title`}>
         <p id={`${id}-pin-title`}><strong>Pin {pinName}?</strong> A link always shows the current file. A copy keeps this version (1 MB at most).</p>
         <div className="sheet-buttons"><button type="button" className="secondary" disabled={pending} onClick={() => setPinPath(undefined)}>Cancel</button>
@@ -273,7 +289,7 @@ export function ProjectSheet(props: ProjectTarget & {
       <section className="settings-group" aria-labelledby={`${id}-notes`}><h3 id={`${id}-notes`}>Notes from agents{fresh > 0 && <span className="project-new">{fresh} new</span>}</h3>
         {project.notes.length ? <ul className="project-list">{project.notes.map(item => <li key={item.name}>
           <button type="button" className="project-open" disabled={pending} onClick={() => void openNote(item.name)}>
-            <span className="project-item"><strong>{item.title}{item.new && <span className="project-dot" aria-label="New" />}</strong><small>{item.name} · {new Date(item.mtime).toLocaleString()}</small></span>
+            <span className="project-item"><strong>{item.title}{item.new && <span className="project-dot" aria-label="New" />}</strong><small>{item.name} · {fmtDateTime(item.mtime)}</small></span>
           </button>
         </li>)}</ul> : <p className="hint">No notes yet. Agents save project facts here, and you review them.</p>}
         {fresh > 0 && <div className="sheet-buttons project-row-end"><button type="button" className="secondary" disabled={pending} onClick={() => void post('seen', {})}>Mark all as read</button></div>}
@@ -291,16 +307,18 @@ export function ProjectSheet(props: ProjectTarget & {
         <ProjectCommitGate api={api} project={project.id} />
       </>}
 
-      <section className="settings-group" aria-labelledby={`${id}-size`}><h3 id={`${id}-size`}>Size</h3>
-        <div className={`meter-bar ${level > .95 ? 'high' : level > .8 ? 'warn' : ''}`} role="meter" aria-label="Context text size" aria-valuenow={project.chars} aria-valuemin={0} aria-valuemax={project.budget}><span style={{ width: `${Math.min(100, level * 100)}%` }} /></div>
+      <section className="settings-group" aria-labelledby={`${id}-size`}><h3 id={`${id}-size`}>Project content</h3>
+        <p className="setting-note">{contentSize}</p>
+        <div className={`meter-bar ${level > .95 ? 'high' : level > .8 ? 'warn' : ''}`} role="meter" aria-label="Project content size" aria-valuetext={contentSize || undefined} aria-valuenow={project.chars} aria-valuemin={0} aria-valuemax={contentLimit}><span style={{ width: `${Math.min(100, level * 100)}%` }} /></div>
         <div className="project-size-row">
           <label htmlFor={`${id}-budget`}>Limit</label>
-          <SelectMenu id={`${id}-budget`} value={String(project.budget)} disabled={pending} onChange={size => void post('budget', { chars: Number(size) })} options={[...new Set([...SIZES, project.budget])].sort((a, b) => a - b).map(size => ({ value: String(size), label: `${size.toLocaleString()} characters` }))} />
+          <SelectMenu id={`${id}-budget`} label="Content limit" value={String(contentLimit)} disabled={pending} onChange={size => void post('budget', { chars: Number(size) })} options={budgetSizes.map(size => ({ value: String(size), label: `${size.toLocaleString()} characters` }))} />
           <button type="button" className="secondary" disabled={!project.preview} aria-expanded={preview} onClick={() => setPreview(!preview)}>{preview ? <EyeOff size={16} /> : <Eye size={16} />}{preview ? 'Hide' : 'Preview'}</button>
         </div>
-        <p className="setting-note">Agents get this text when they start, resume, clear or compact. A smaller limit keeps more room for the chat.</p>
+        <p className="setting-note">Tether adds {project.fixed_chars.toLocaleString()} characters of built-in guidance. The full preview has a {project.budget_max.toLocaleString()}-character limit.</p>
         {preview && project.preview && <pre className="project-preview" tabIndex={0} aria-label="What agents get">{project.preview}</pre>}
       </section>
     </>}
+    </LevelUndoProvider>
   </dialog>
 }

@@ -7,6 +7,8 @@ import { assignSessionGroups } from './areas'
 import type { Anchor } from './hooks'
 import type { Prefs } from './prefs'
 import { Choice } from './SettingsControls'
+import { ListSearch } from './ListSearch'
+import { useListSearch } from './listSearch'
 import { useActionsDialog } from './Sheets'
 import type { Session } from './Sidebar'
 
@@ -55,6 +57,8 @@ export function ColorRow({ value, disabled, onChange }: { value?: string; disabl
 /** Choose the group of one session, or make a new one. */
 export function GroupPicker({ groups, value, pending, onPick, onBack }: { groups: SessionGroup[]; value?: string; pending?: boolean; onPick: (group: SessionGroup | null, created?: SessionGroup) => void; onBack: () => void }) {
   const [name, setName] = useState('')
+  const search = useListSearch(groups, group => [group.name])
+  const { shown, query, setQuery, input, setList, listKeys } = search
   const add = (event: React.FormEvent) => {
     event.preventDefault()
     const clean = name.trim().slice(0, 40)
@@ -65,15 +69,17 @@ export function GroupPicker({ groups, value, pending, onPick, onBack }: { groups
     onPick(created, created)
   }
   return <div className="group-picker" aria-busy={pending}>
-    <div className="action-list" role="radiogroup" aria-label="Group">
-      {groups.map(group => <button key={group.id} type="button" role="radio" aria-checked={value === group.id} autoFocus={value === group.id} disabled={pending} onClick={() => onPick(group)}>{value === group.id ? <Check size={18} /> : <span className="picker-space" />}<span className="action-detail">{group.name}</span></button>)}
-      <button type="button" role="radio" aria-checked={!value} autoFocus={!value} disabled={pending} onClick={() => onPick(null)}>{!value ? <Check size={18} /> : <span className="picker-space" />}No group</button>
+    <ListSearch search={search} label="Find a group" noun="groups" pick />
+    {!!groups.length && !shown.length && <p className="hint list-search-none">No group matches “{query.trim()}”. <button type="button" className="link-button" onClick={() => { setQuery(''); input?.focus() }}>Clear search</button></p>}
+    <div ref={setList} className="action-list" role="radiogroup" aria-label="Group" onKeyDown={listKeys}>
+      {shown.map(group => <button key={group.id} type="button" role="radio" aria-checked={value === group.id} autoFocus={value === group.id} disabled={pending} onClick={() => onPick(group)}>{value === group.id ? <Check size={18} /> : <span className="picker-space" />}<span className="action-detail">{group.name}</span></button>)}
+      <button type="button" role="radio" aria-checked={!value} autoFocus={!value} disabled={pending} data-search-skip onClick={() => onPick(null)}>{!value ? <Check size={18} /> : <span className="picker-space" />}No group</button>
     </div>
     {groups.length < GROUP_LIMIT && <form className="group-new" onSubmit={add}>
       <input aria-label="New group name" placeholder="New group" maxLength={40} disabled={pending} value={name} autoComplete="off" onChange={event => setName(event.target.value)} />
       <button type="submit" className="secondary" disabled={pending || !name.trim()}><FolderPlus size={16} />Add</button>
     </form>}
-    <div className="sheet-buttons"><button type="button" className="secondary" disabled={pending} onClick={onBack}>Back</button></div>
+    <div className="sheet-buttons"><button type="button" className="secondary" disabled={pending} data-search-skip onClick={onBack}>Back</button></div>
   </div>
 }
 

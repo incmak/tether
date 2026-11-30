@@ -9,12 +9,28 @@ import threading
 import time
 
 from activity import merge as merge_activity, notice as notice_item, action as activity_action, group_actions
+from antigravity_provider import BILLING, GEMINI_KEY
 import paths
 import procinfo
 
 ROOT = paths.ANTIGRAVITY
 CACHE = paths.CACHE / 'antigravity'
 NOTICES_LOCK = threading.Lock()
+BUSY_STATES = ('thinking', 'working', 'tool_use', 'running')
+
+
+def current_report(entry, *, metrics=None):
+    """Return the status report only if it belongs to this conversation and process."""
+    try:
+        thread = entry['thread']
+        if metrics is None:
+            metrics = json.loads((CACHE / (thread + '.json')).read_text())
+        if not isinstance(metrics, dict) or metrics.get('conversation_id') != thread:
+            return {}
+        began = procinfo.start_ms(entry['process_start']) / 1000
+        return metrics if metrics['reported_at'] >= began else {}
+    except (OSError, ValueError, TypeError, KeyError, OverflowError, RecursionError):
+        return {}
 
 
 def saved_notices(thread):
@@ -163,14 +179,61 @@ def live_entry(pids, cwd=None):
 
 
 
+def _agy_tool_parts(call):
+    args = call.get('args') if isinstance(call, dict) and isinstance(call.get('args'), dict) else {}
+
+    def value(key):
+        raw = args.get(key, '')
+        if isinstance(raw, str) and raw.startswith('"') and raw.endswith('"'):
+            try:
+                decoded = json.loads(raw, strict=False)
+            except json.JSONDecodeError:
+                pass
+            else:
+                if isinstance(decoded, str):
+                    return decoded.strip()
+        return str(raw).strip().strip('"')
+
+    name = call.get('name', 'tool') if isinstance(call, dict) else 'tool'
+    command = value('CommandLine')
+    first_line = command.split('\n', 1)[0] if command else None
+    return name, first_line, value('toolAction') or value('toolSummary'), value('AbsolutePath') or value('Path')
+
+
 def agy_tool_line(call):
     """A short description of one Antigravity tool call."""
-    args = call.get('args') if isinstance(call, dict) and isinstance(call.get('args'), dict) else {}
-    value = lambda key: str(args.get(key, '')).strip().strip('"')
-    name = call.get('name', 'tool') if isinstance(call, dict) else 'tool'
-    if value('CommandLine'):
-        return 'Ran ' + value('CommandLine').split('\n')[0]
-    return value('toolAction') or value('toolSummary') or name
+    name, command, action, _ = _agy_tool_parts(call)
+    return 'Ran ' + command if command is not None else action or name
+
+
+def factory_state():
+    steps = {}
+
+    def messages():
+        # Factory consumes the full tail before it reads messages.
+        for position in sorted(steps):
+            yield from steps[position]
+
+    return {'steps': steps, 'messages': messages()}
+
+
+def factory_consume(state, index, record):
+    calls = record.get('tool_calls')
+    if record.get('type') != 'PLANNER_RESPONSE' or not isinstance(calls, list):
+        return
+    step = record.get('step_index')
+    # A numbered step is rewritten by its number; an unnumbered record is its own step at its row. Keep the two apart.
+    key = (step, 0) if isinstance(step, int) else (index, 1)
+    messages = []
+    for call in calls:
+        if not isinstance(call, dict):
+            continue
+        name, command, action, path = _agy_tool_parts(call)
+        if not isinstance(name, str):
+            continue
+        messages.append({'tool': {'name': name or 'tool', 'title': command if command is not None else action or path,
+                                  'started': record.get('created_at'), 'status': 'pending', 'is_error': False}})
+    state['steps'][key] = messages
 
 
 def bucket_for(model_name):
@@ -251,14 +314,19 @@ def snapshot(entry, clean, read_records, normalize_usage):
         metrics = json.loads((CACHE / (entry['thread'] + '.json')).read_text())
     except (OSError, ValueError):
         pass
-    if not metrics.get('quota'):  # an agy started without the status hook: the account quota still shows from its newest report
+    if not isinstance(metrics, dict):
+        metrics = {}
+    busy = current_report(entry, metrics=metrics).get('agent_state') in BUSY_STATES
+    key_mode = entry.get('agy_credential') == GEMINI_KEY
+    if not key_mode and not metrics.get('quota'):  # without the status hook, use the latest account report
         metrics = dict(metrics, **account_quota())
     context = metrics.get('context_window', {})
     windows = []
     model = metrics.get('model', {})
     model_name = (str(model.get('id', '')) + ' ' + str(model.get('display_name', ''))).lower()
     bucket = bucket_for(model_name)
-    for name, quota in metrics.get('quota', {}).items():
+    quotas = {} if key_mode else metrics.get('quota', {})
+    for name, quota in quotas.items():
         if not isinstance(quota, dict):
             continue
         reset = quota.get('reset_time')
@@ -276,10 +344,12 @@ def snapshot(entry, clean, read_records, normalize_usage):
         timeline.append((position if position is not None else max(positions.values(), default=0) + 1, notice))
     timeline.extend(extras)
     timeline.sort(key=lambda item: item[0])
-    return {'messages': group_actions(merge_activity([message for _, message in timeline])), 'busy': metrics.get('agent_state') in ('thinking', 'working', 'tool_use'),
-            'usage': dict(normalize_usage({'percent': context.get('used_percentage'), 'tokens': context.get('total_input_tokens'),
-                                           'limit': context.get('context_window_size')}, windows, metrics.get('reported_at')),
-                          model=model.get('display_name') or model.get('id') or ''),
+    usage = dict(normalize_usage({'percent': context.get('used_percentage'), 'tokens': context.get('total_input_tokens'),
+                                  'limit': context.get('context_window_size')}, windows, metrics.get('reported_at')),
+                 model=model.get('display_name') or model.get('id') or '')
+    if key_mode:
+        usage['billing'] = BILLING
+    return {'messages': group_actions(merge_activity([message for _, message in timeline])), 'busy': busy, 'usage': usage,
             'thread': entry['thread'], 'agent': 'antigravity', 'session': entry['id'], 'writable': entry['writable'],
             'messaging_note': ''}
 

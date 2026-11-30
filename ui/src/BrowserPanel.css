@@ -3,7 +3,7 @@
 .browser-switch:hover { background: var(--hover, #0000000a); }
 .browser-switch:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
 .browser-switch > svg:last-child { color: var(--muted); }
-.browser-menu button:disabled { opacity: .55; cursor: not-allowed; }
+.browser-menu button:is(:disabled, [aria-disabled="true"]) { opacity: .55; cursor: not-allowed; }
 .browser-signed .browser-saved { flex-wrap: wrap; }
 .browser-signed .browser-saved > svg { flex: none; }
 .browser-signed .browser-saved > span { flex: 1 1 220px; min-width: 0; overflow-wrap: anywhere; }
@@ -37,6 +37,20 @@
 .mac-dot { flex: none; width: 8px; height: 8px; border-radius: 50%; background: var(--line); }
 .mac-dot.on { background: #2f9e5b; }
 .mac-pairing-steps li + li { margin-top: 4px; }
+/* The download is a real link (it works without script), drawn as a secondary button inside step 1. */
+.mac-pairing-download { display: flex; width: fit-content; align-items: center; gap: 6px; min-height: 40px; margin: 6px 0 2px; padding: 0 14px; border: 1px solid var(--line); border-radius: var(--radius); color: var(--text); font-size: 13px; font-weight: 600; text-decoration: none; }
+.mac-pairing-download:hover { background: var(--hover, #0000000a); }
+.mac-pairing-download:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+.mac-pairing-download[aria-busy] { cursor: progress; opacity: .7; }
+.mac-pairing-download > svg { flex: none; }
+.mac-pairing-download-note, .mac-pairing-download-error { display: block; font-size: 12.5px; line-height: 1.45; }
+.mac-pairing-download-note { color: var(--muted); }
+.mac-pairing-download-error { color: var(--error); }
+.mac-pairing :is(.mac-pairing-steps, .mac-pairing-update) code { white-space: nowrap; }
+.mac-pairing-update { margin-top: 4px; font-size: 12.5px; line-height: 1.5; color: var(--muted); text-align: left; text-wrap: pretty; }
+.mac-pairing-update p { margin: 0; }
+.mac-pairing-update .mac-pairing-download { margin: 6px 0; }
+.mac-pairing-update code { font-size: 12px; }
 .mac-pairing-devices .browser-text-button { font-size: 13px; font-weight: 500; }
 
 /* Tab titles scroll inside their own strip. A menu must not expose the tabs that the strip clips. */
@@ -45,9 +59,23 @@
 .browser-panel .browser-menu { min-width: min(220px, calc(100cqw - 12px)); width: max-content; max-height: min(360px, calc(100dvh - 180px)); overflow: auto; }
 .browser-menu button > span { min-width: 0; overflow-wrap: anywhere; }
 .browser-menu button > svg { flex: none; }
+.browser-menu-separator { margin: 4px; border: 0; border-top: 1px solid var(--line); }
+.browser-menu-heading { padding: 4px 10px 2px; color: var(--muted); font-size: 12px; font-weight: 600; }
 .browser-bar { position: relative; flex: none; }
 .browser-bar .browser-menu-anchor { position: static; }
 .browser-bar .browser-menu.end { right: 6px; }
+.browser-panel .browser-menu.browser-bookmarks { width: min(320px, calc(100cqw - 12px)); }
+.browser-bookmarks button[aria-disabled="true"] { opacity: .55; cursor: not-allowed; }
+.browser-bookmarks-note { margin: 0; padding: 6px 10px; font-size: 13px; color: var(--muted); overflow-wrap: anywhere; }
+.browser-bookmarks-note p { margin: 0; color: var(--error); }
+.browser-bookmark { display: flex; align-items: center; }
+.browser-bookmark > button:first-child { flex: 1; min-width: 0; }
+.browser-bookmark > button > span > :is(span, small) { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.browser-bookmark > button.browser-bookmark-remove { flex: none; justify-content: center; width: 34px; padding: 0; }
+@media (pointer: coarse) {
+  .browser-panel .browser-bookmarks button { min-height: 44px; }
+  .browser-bookmark > button.browser-bookmark-remove { width: 44px; height: 44px; }
+}
 .browser-panel :is(.browser-empty, .browser-saved, .mac-pairing) { overflow-wrap: anywhere; }
 .browser-saved > svg { flex: none; }
 
@@ -63,3 +91,7 @@
 /* The legacy panel reset must not remove text buttons' hit areas. */
 .browser-panel .browser-text-button { min-height: var(--control); }
 .browser-panel .mac-pairing > button { min-height: 40px; }
+
+.browser-live.browser-live-preset { inset: 50% auto auto 50%; }
+.browser-empty.browser-live-error { max-width: 100%; max-height: 100%; overflow: auto; color: var(--text); }
+.browser-live-error p { margin: 0; }

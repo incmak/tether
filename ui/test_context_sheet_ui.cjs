@@ -10,8 +10,8 @@ const unrelated = { id: 'docs', name: 'Docs' }
 const stack = { id: 'g00000001', name: 'Checks', project: '111111111111' }
 const groupParent = { ...area, kind: 'group', pid: '222222222222' }
 const sessionParent = { id: '$1', name: 'ship', kind: 'session', pid: '333333333333' }
-const state = (id, name, inherits) => ({ id, name, revision: 1, budget: 4000, budget_min: 1000, budget_max: 10000,
-  instructions: '', pins: [], notes: [], preview: '', chars: 0, folder: '/fixture/context', inherits })
+const state = (id, name, inherits) => ({ id, name, revision: 1, budget: 4000, budget_min: 1000, budget_max: 10000, usable_budget_max: 9000,
+  instructions: '', pins: [], notes: [], preview: '', chars: 0, fixed_chars: 1000, folder: '/fixture/context', inherits })
 const pane = (n, label, area, extra = {}) => ({
   id: `%${n}`, label, tmux_session: `$${n}`, area, pane_name: label, agent: 'claude', dir: '/fixture',
   state: 'Idle', writable: true, thread: `t${n}`, ...extra,
@@ -116,6 +116,10 @@ async function main() {
     await groupSheet.getByRole('button', { name: 'Retry' }).click()
     await groupSheet.getByText('This group has no context yet.', { exact: false }).waitFor()
     await groupSheet.getByText('Every session in this group gets this text before its own session context.').waitFor()
+    const meter = groupSheet.getByRole('meter', { name: 'Project content size' })
+    assert.equal(await meter.getAttribute('aria-valuemax'), '4000')
+    assert.match(await meter.getAttribute('aria-valuetext'), /4,000 characters/)
+    await groupSheet.getByText('Tether adds 1,000 characters of built-in guidance.', { exact: false }).waitFor()
     assert.equal(await groupSheet.getByRole('heading', { name: sessionOnly }).count(), 0)
     assert.deepEqual(await groupSheet.getByRole('listitem').allTextContents(), ['ship', 'legacy-a', 'legacy-b'])
     console.log('ok group loading, retry, empty state, confirmed and legacy lists')

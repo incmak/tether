@@ -1,4 +1,5 @@
 """Subagent reads use isolated transcripts and never write to real terminals."""
+import unittest_isolated  # noqa: F401  (B290: isolate before fixtures)
 from datetime import datetime, timezone
 import json
 import os
@@ -11,6 +12,21 @@ import server
 import subagents
 import tool_details
 from own_time import own_time
+
+
+CLAUDE_332_TASK_RECORDS = Path(__file__).with_name('fixtures') / 'claude_2.1.332_task_records'
+
+
+def shell_completion_record(output, tool_id, status, timestamp, *, summary='Background command ended', as_user=False):
+    notice = (f'<task-notification>\n<task-id>{output.stem}</task-id>\n'
+              f'<tool-use-id>{tool_id}</tool-use-id>\n<output-file>{output}</output-file>\n'
+              f'<status>{status}</status>\n<summary>{summary}</summary>\n</task-notification>')
+    origin = {'kind': 'task-notification', 'producer': 'session-task'}
+    if as_user:
+        return {'type': 'user', 'timestamp': timestamp, 'origin': origin, 'rowSource': 'recorded',
+                'message': {'role': 'user', 'content': notice}}
+    return {'type': 'attachment', 'timestamp': timestamp, 'attachment': {
+        'type': 'queued_command', 'commandMode': 'task-notification', 'origin': origin, 'prompt': notice}}
 
 
 class SubagentTests(unittest.TestCase):
@@ -569,6 +585,10 @@ class ProcessTasksTests(unittest.TestCase):
         os.utime(path, (self.now + seconds, self.now + seconds))
         return path
 
+    def shell_completion(self, identifier, status='completed', **fields):
+        return shell_completion_record(self.tasks / f'{identifier}.output', f'tool-{identifier}',
+                                       status, self.stamp(-10), **fields)
+
     def listed_tasks(self):
         return {item['id']: item for item in subagents.listing(self.config)['tasks']}
 
@@ -616,6 +636,37 @@ class ProcessTasksTests(unittest.TestCase):
             task = self.listed_tasks()['monitor1']
         self.assertEqual((task['state'], task['summary']), ('stopped', 'Stopped from Tether.'))
 
+    def test_waiting_agent_uses_the_full_monitor_command_for_liveness(self):
+        command = 'printf %s ' + 'x' * 2000 + ' end'
+        self.agent(meta={'finished': True}, records=[
+            self.record('user', 'Wait for the monitor', seconds=-125),
+            *self.task_start('monitor1', name='Monitor', command=command),
+        ])
+        self.process_children.return_value = [321]
+        process = subagents.task_process
+        self.enterContext(patch.multiple(process, _child_of=Mock(return_value=True),
+                                         _group_leader=Mock(return_value=True)))
+        self.enterContext(patch.object(process.procinfo, 'start_ticks', return_value='monitor-start'))
+        self.start_ms.side_effect = lambda ticks: (self.now - (100 if ticks == 'monitor-start' else 300)) * 1000
+        argv = self.enterContext(patch.object(process.procinfo, 'argv'))
+
+        for has_output in (False, True):
+            if has_output:
+                self.output('monitor1')
+            for live_command in (command, command + '-other'):
+                with self.subTest(has_output=has_output, matches=live_command == command):
+                    argv.return_value = [b'zsh', b'-c', f'eval {process.quoted(live_command)}'.encode()]
+                    listed = subagents.listing(self.config)
+                    agent, = listed['agents']
+                    task, = listed['tasks']
+                    self.assertEqual(task['command'], command[:2000])
+                    if live_command == command:
+                        self.assertEqual((agent['state'], task['state']), ('running', 'running'))
+                        self.assertEqual(agent['waiting'], {'shell': 0, 'monitor': 1})
+                    else:
+                        self.assertEqual(agent['state'], 'finished')
+                        self.assertNotIn('waiting', agent)
+
     def test_monitor_from_dead_process_is_stopped_without_a_process_scan(self):
         self.write(self.main, self.task_start('monitor1', name='Monitor', command='tail -f log', seconds=-400))
         with patch.object(subagents.task_process, 'running') as running:
@@ -624,12 +675,18 @@ class ProcessTasksTests(unittest.TestCase):
         self.assertEqual(task['state'], 'stopped')
 
     def test_shell_killed_by_tether_reads_stopped_not_failed(self):
-        self.output('shell01', 'out\n[exited with code 143]')
-        self.write(self.main, self.task_start('shell01'))
+        self.output('shell01', 'out')
+        self.write(self.main, self.task_start('shell01') + [self.shell_completion('shell01', 'failed')])
         self.assertEqual(self.listed_tasks()['shell01']['state'], 'failed')
         subagents.task_process.record(subagents.task_process.key(self.tasks.resolve(), 'shell01'))
         task = self.listed_tasks()['shell01']
         self.assertEqual((task['state'], task['summary']), ('stopped', 'Stopped from Tether.'))
+
+    def test_legacy_signal_attempt_is_not_a_confirmed_exit(self):
+        self.output('shell01')
+        self.write(self.main, self.task_start('shell01'))
+        subagents.task_process.record(subagents.task_process.key(self.tasks.resolve(), 'shell01'))
+        self.assertEqual(self.listed_tasks()['shell01']['state'], 'running')
 
     def test_link_to_new_session_before_any_write_finds_middle_session_lines(self):
         # Seen live: /clear points the link at the new session at once; the agent's lines stay in the
@@ -704,36 +761,270 @@ class ProcessTasksTests(unittest.TestCase):
         (self.tasks / 'escape.output').symlink_to(outside)
         self.assertEqual(subagents.listing(self.config)['agents'], [])
 
-    def test_task_footers_and_live_owner(self):
+    def test_shell_completion_records_and_live_owner(self):
         records = []
-        cases = [('shell00', '[exited with code 0]', 'finished'),
-                 ('shell02', '[exited with code 2]', 'failed'),
-                 ('shell03', '[killed]', 'stopped'), ('shell04', '', 'running')]
-        for identifier, footer, _ in cases:
+        cases = [('shell00', 'completed', 'finished'), ('shell02', 'failed', 'failed'),
+                 ('shell03', 'killed', 'stopped'), ('shell04', None, 'running')]
+        for identifier, status, _ in cases:
             records.extend(self.task_start(identifier))
-            self.output(identifier, 'output\n' + footer + '\n')
+            self.output(identifier, 'output\n')
+            if status is not None:
+                records.append(self.shell_completion(identifier, status, summary='Result &amp; details',
+                                                     as_user=status == 'failed'))
         self.write(self.main, records)
         tasks = self.listed_tasks()
-        for identifier, footer, state in cases:
+        for identifier, status, state in cases:
             self.assertEqual(tasks[identifier]['state'], state)
-            self.assertEqual(tasks[identifier]['seconds'], 80 if footer else 100)
-            self.assertEqual(tasks[identifier]['ended'], self.stamp(-20) if footer else None)
-            self.assertEqual(tasks[identifier]['summary'], footer if state in ('failed', 'stopped') else None)
+            self.assertEqual(tasks[identifier]['seconds'], 90 if status else 100)
+            self.assertEqual(tasks[identifier]['ended'], self.stamp(-10) if status else None)
+            self.assertEqual(tasks[identifier]['summary'], 'Result & details' if state in ('failed', 'stopped') else None)
         self.owner_start.return_value = 'dead'
         self.assertEqual(self.listed_tasks(), {})
         self.assertIsNone(subagents._tasks_dir(self.config))
 
-    def test_footer_precedes_notification_and_notification_is_secondary(self):
+    def test_shell_output_stays_running_until_its_own_completion_arrives(self):
         self.output('shell01', '[killed]')
-        self.output('shell02', '')
-        self.write(self.main, self.task_start('shell01') + self.task_start('shell02') + [
-            self.record('user', self.notification('shell01', 'completed')),
-            self.record('user', self.notification('shell02', 'failed', 'Notification failure'))])
+        self.output('shell02', '[exited with code 2]')
+        self.write(self.main, self.task_start('shell01') + self.task_start('shell02'))
         tasks = self.listed_tasks()
-        self.assertEqual(tasks['shell01']['state'], 'stopped')
-        self.assertEqual(tasks['shell01']['summary'], '[killed]')
-        self.assertEqual(tasks['shell02']['state'], 'failed')
-        self.assertEqual(tasks['shell02']['summary'], 'Notification failure')
+        self.assertEqual(set(tasks), {'shell01', 'shell02'})
+        for identifier, task in tasks.items():
+            with self.subTest(identifier=identifier):
+                self.assertEqual((task['state'], task['ended'], task['summary']), ('running', None, None))
+        with self.main.open('a') as stream:
+            stream.write(json.dumps(self.shell_completion('shell01')) + '\n')
+        tasks = self.listed_tasks()
+        self.assertEqual(tasks['shell01']['state'], 'finished')
+        self.assertEqual(tasks['shell02']['state'], 'running')
+        self.assertEqual(subagents.task(self.config, 'shell02')['output'], '[exited with code 2]')
+
+    def test_shell_completion_requires_native_origin_and_matching_tool_and_output(self):
+        output = self.output('shell01')
+        attachment = self.shell_completion('shell01')
+        attachment['attachment']['origin'].pop('producer')
+        wrong_origin = self.shell_completion('shell01')
+        wrong_origin['attachment']['origin']['kind'] = 'human'
+        wrong_mode = self.shell_completion('shell01')
+        wrong_mode['attachment']['commandMode'] = 'prompt'
+        notice = attachment['attachment']['prompt']
+        self.write(self.main, self.task_start('shell01') + [
+            self.record('user', notice),
+            {'type': 'queue-operation', 'operation': 'enqueue', 'content': notice},
+            attachment, wrong_origin, wrong_mode,
+            shell_completion_record(output, 'tool-other01', 'completed', self.stamp(-10)),
+            shell_completion_record(self.root / output.name, 'tool-shell01', 'completed', self.stamp(-10)),
+        ])
+        tasks = self.listed_tasks()
+        self.assertEqual(tasks['shell01']['state'], 'running')
+
+    def test_task_stop_result_releases_waiting_parent_and_leaves_other_shell_running(self):
+        self.agent(meta={'finished': True}, records=self.task_start('b00000002'))
+        self.output('b00000002', '[killed]')
+        self.output('b00000003', 'working')
+        self.write(self.main, self.task_start('b00000003'))
+        parent, = subagents.listing(self.config)['agents']
+        self.assertEqual(parent['waiting'], {'shell': 1, 'monitor': 0})
+        with self.main.open('a') as stream:
+            stream.write((CLAUDE_332_TASK_RECORDS / 'task-stop.jsonl').read_text())
+        listed = subagents.listing(self.config)
+        self.assertEqual(listed['agents'][0]['state'], 'finished')
+        tasks = {task['id']: task for task in listed['tasks']}
+        self.assertEqual((tasks['b00000002']['state'], tasks['b00000002']['ended']),
+                         ('stopped', self.stamp(-10)))
+        self.assertEqual(tasks['b00000003']['state'], 'running')
+
+    def test_task_stop_requires_success_for_the_requested_shell(self):
+        for wrong_field in ('tool', 'request', 'tool use', 'task type', 'extra result', 'result', 'error', 'command', 'start time'):
+            with self.subTest(wrong_field=wrong_field):
+                self.setUp()
+                identifier = 'b00000002'
+                self.output(identifier)
+                call, result = map(json.loads, (CLAUDE_332_TASK_RECORDS / 'task-stop.jsonl').read_text().splitlines())
+                use = call['message']['content'][0]
+                tool_result = result['toolUseResult']
+                if wrong_field == 'tool':
+                    use['name'] = 'TaskOutput'
+                elif wrong_field == 'request':
+                    use['input']['task_id'] = 'b00000003'
+                elif wrong_field == 'tool use':
+                    result['message']['content'][0]['tool_use_id'] = 'toolu_other'
+                elif wrong_field == 'task type':
+                    tool_result['task_type'] = 'local_agent'
+                elif wrong_field == 'extra result':
+                    result['message']['content'].append({'type': 'tool_result', 'tool_use_id': 'toolu_other'})
+                elif wrong_field == 'result':
+                    tool_result['message'] = f'Task {identifier} may still be running.'
+                elif wrong_field == 'error':
+                    result['message']['content'][0]['is_error'] = True
+                elif wrong_field == 'command':
+                    tool_result['command'] = 'sleep 601'
+                else:
+                    result['timestamp'] = self.stamp(-150)
+                self.write(self.main, self.task_start(identifier) + [call, result])
+                self.assertEqual(self.listed_tasks()[identifier]['state'], 'running')
+
+    def test_session_exit_without_a_completion_record_does_not_confirm_the_shell(self):
+        self.write(self.main, self.task_start('shell01'))
+        self.output('shell01', '[killed]')
+        self.assertEqual(self.listed_tasks()['shell01']['state'], 'running')
+        self.owner_start.return_value = 'exited'
+        self.assertEqual(self.listed_tasks(), {})
+
+    def test_finished_agent_waits_until_its_running_children_finish(self):
+        self.enterContext(patch.object(subagents.task_process, 'running', return_value=True))
+        self.agent(meta={'finished': True, 'requestShape': 'background'}, records=[
+            self.record('user', 'Wait for the children', seconds=-125),
+            *self.task_start('shell01'),
+            *self.task_start('shell02'),
+            *self.task_start('monitor1', name='Monitor', command='sleep 599'),
+            self.record('assistant', 'Waiting on my own work', seconds=-90),
+        ])
+        for identifier in ('shell01', 'shell02', 'monitor1'):
+            self.output(identifier)
+        self.write(self.main, [self.record('user', self.notification(
+            'abc', 'completed', 'Agent is waiting on its own background work'))])
+
+        for listing in (subagents.listing, lambda cfg: subagents._listing(cfg, include_finished=True)):
+            with self.subTest(listing=listing):
+                agent, = listing(self.config)['agents']
+                self.assertEqual(agent['state'], 'running')
+                self.assertIsNone(agent['ended'])
+                self.assertEqual(agent['seconds'], 125)
+                self.assertEqual(agent['waiting'], {'shell': 2, 'monitor': 1})
+        self.assertIsNone(subagents.detail(self.config, 'abc')['report'])
+
+        for identifier in ('shell01', 'shell02'):
+            with self.main.open('a') as stream:
+                stream.write(json.dumps(self.shell_completion(identifier)) + '\n')
+        agent, = subagents.listing(self.config)['agents']
+        self.assertEqual(agent['waiting'], {'shell': 0, 'monitor': 1})
+        self.output('monitor1', '[exited with code 0]')
+        agent, = subagents.listing(self.config)['agents']
+        self.assertEqual(agent['state'], 'finished')
+        self.assertNotIn('waiting', agent)
+        self.assertEqual(subagents.detail(self.config, 'abc')['report'], 'Waiting on my own work')
+
+    def test_running_child_only_reopens_its_finished_parent(self):
+        self.agent('stopping', meta={'finished': True, 'stoppedByUser': True},
+                   records=self.task_start('shell01'))
+        self.agent('failed', records=self.task_start('shell02'))
+        self.agent('other', meta={'finished': True})
+        self.output('shell01')
+        self.output('shell02')
+        self.write(self.main, [self.record('user', self.notification('failed', 'failed'))])
+        listed = subagents.listing(self.config)
+        self.assertEqual({task['parent'] for task in listed['tasks'] if task['state'] == 'running'},
+                         {'stopping', 'failed'})
+        self.assertEqual({agent['id']: agent['state'] for agent in listed['agents']},
+                         {'stopping': 'stopped', 'failed': 'failed', 'other': 'finished'})
+        self.assertTrue(all('waiting' not in agent for agent in listed['agents']))
+
+    def test_waiting_parent_counts_child_older_than_public_task_limit(self):
+        self.agent(meta={'finished': True}, records=self.task_start('shell01', seconds=-200))
+        self.output('shell01')
+        records = []
+        for index in range(42):
+            identifier = f'task{index:03}'
+            records.extend(self.task_start(identifier, seconds=-100 + index))
+            self.output(identifier)
+            records.append(self.shell_completion(identifier))
+        self.write(self.main, records)
+        listed = subagents.listing(self.config)
+        self.assertEqual(len(listed['tasks']), 40)
+        self.assertNotIn('shell01', {item['id'] for item in listed['tasks']})
+        agent, = listed['agents']
+        self.assertEqual((agent['state'], agent['waiting']), ('running', {'shell': 1, 'monitor': 0}))
+
+    def test_running_shell_keeps_parent_running_without_an_open_output_file(self):
+        self.agent(meta={'finished': True}, records=self.task_start('shell01'))
+        self.output('shell01')
+        with patch.object(subagents.task_process, 'find', return_value=None):
+            listed = subagents.listing(self.config)
+        task, = listed['tasks']
+        self.assertEqual(task['state'], 'running')
+        agent, = listed['agents']
+        self.assertEqual(agent['state'], 'running')
+        self.assertEqual(agent['waiting'], {'shell': 1, 'monitor': 0})
+
+    def test_unfinished_child_output_from_before_restart_cannot_reopen_parent(self):
+        self.agent(meta={'finished': True}, records=self.task_start('shell01', seconds=-400), age=400)
+        self.output('shell01', '[killed]')
+        agent, = subagents.listing(self.config)['agents']
+        self.assertEqual(agent['state'], 'finished')
+        self.assertNotIn('waiting', agent)
+
+    def test_waiting_agent_survives_clear_until_its_children_finish(self):
+        path = self.old_agent(meta={'finished': True, 'requestShape': 'background'})
+        link = self.tasks / 'abc.output'
+        link.unlink()
+        link.symlink_to(self.folder / path.name)
+        for kind, tool, identifier in (('shell', 'Bash', 'shell01'), ('monitor', 'Monitor', 'monitor1')):
+            with self.subTest(kind=kind):
+                self.write(path, self.task_start(identifier, name=tool))
+                if kind == 'shell':
+                    self.output(identifier)
+                with patch.object(subagents.task_process, 'running', return_value=True):
+                    listed = subagents.listing(self.config)
+                agent, = listed['agents']
+                self.assertEqual(agent['state'], 'running')
+                self.assertEqual(agent['waiting'][kind], 1)
+                self.assertEqual([(task['id'], task['parent']) for task in listed['tasks']], [(identifier, 'abc')])
+                if kind == 'shell':
+                    self.write(self.main, [self.shell_completion(identifier)])
+                else:
+                    self.output(identifier, '[exited with code 0]')
+                self.assertEqual(subagents.listing(self.config)['agents'], [])
+
+    def test_bar_candidates_keep_metadata_only_agents_across_clears(self):
+        middle = self.project / '33333333-3333-3333-3333-333333333333' / 'subagents'
+        foreign = self.project / '44444444-4444-4444-4444-444444444444' / 'subagents'
+        middle.mkdir(parents=True)
+        foreign.mkdir(parents=True)
+        for folder, identifier, name in (
+                (self.old_folder, 'old', 'First chat'),
+                (middle, 'middle', 'Middle chat'),
+                (self.folder, 'middle', 'Middle chat'),
+                (self.folder, 'new', 'Current chat'),
+                (foreign, 'foreign', 'Another process')):
+            (folder / f'agent-{identifier}.meta.json').write_text(json.dumps({
+                'description': name, 'agentType': 'Explore', 'finished': True, 'stoppedByUser': True,
+            }))
+        (self.tasks / 'middle.output').symlink_to(self.folder / 'agent-middle.jsonl')
+        self.assertEqual(subagents.listing(self.config, limit=False)['agents'], [])
+        with patch.object(subagents, '_tasks') as tasks:
+            records = subagents.bar_candidates(self.config)
+        tasks.assert_not_called()
+        self.assertCountEqual(records, [
+            {'id': 'old', 'type': 'Explore', 'description': 'First chat'},
+            {'id': 'middle', 'type': 'Explore', 'description': 'Middle chat'},
+            {'id': 'new', 'type': 'Explore', 'description': 'Current chat'},
+        ])
+
+    def test_bar_candidates_refuse_a_known_agent_without_metadata(self):
+        for identifier in ('target', 'other'):
+            (self.folder / f'agent-{identifier}.jsonl').write_text('')
+            (self.tasks / f'{identifier}.output').symlink_to(self.folder / f'agent-{identifier}.jsonl')
+        (self.folder / 'agent-target.meta.json').write_text(json.dumps({
+            'description': 'Same name', 'agentType': 'general-purpose', 'finished': True}))
+        with self.assertRaises(ValueError):
+            subagents.bar_candidates(self.config)
+        (self.folder / 'agent-other.meta.json').write_text(json.dumps({
+            'description': 'Same name', 'agentType': 'general-purpose', 'finished': True}))
+        self.assertCountEqual([record['id'] for record in subagents.bar_candidates(self.config)],
+                              ['target', 'other'])
+        # A shell's output file is not an agent.
+        (self.tasks / 'b41ojwqa8.output').write_text('')
+        self.assertEqual(len(subagents.bar_candidates(self.config)), 2)
+        # Claude makes the agent's task output (a link, or a regular file when
+        # the link fails) before the transcript or metadata exists.
+        early = self.tasks / 'ae2e85248a8f6c453.output'
+        early.symlink_to(self.folder / 'agent-ae2e85248a8f6c453.jsonl')
+        with self.assertRaises(ValueError):
+            subagents.bar_candidates(self.config)
+        early.unlink()
+        early.write_text('')
+        with self.assertRaises(ValueError):
+            subagents.bar_candidates(self.config)
 
     def test_monitor_in_old_running_agent_has_parent_and_kind(self):
         old = self.old_agent()
@@ -760,8 +1051,8 @@ class ProcessTasksTests(unittest.TestCase):
         self.assertEqual(task['parent'], 'abc')
 
     def test_earlier_chat_keeps_only_running_tasks_and_skips_foreground_files(self):
-        self.write(self.first, self.task_start('older01') + self.task_start('older02'))
-        self.output('older01', '[exited with code 0]')
+        self.write(self.first, self.task_start('older01') + self.task_start('older02') + [self.shell_completion('older01')])
+        self.output('older01')
         self.output('older02')
         # Output files with no start record are foreground Bash calls, not background tasks.
         self.output('unknown1')

@@ -17,6 +17,11 @@ import signed_access as signed
 
 PREFIX = '/mobile/api/browser/extension/'
 ORIGIN = re.compile(r'chrome-extension://[a-p]{32}')
+CHUNK_BYTES = 1_000_000
+MAX_REPLY = 64 * 1024 * 1024
+# A chunk can end up to three bytes early to keep a UTF-8 character whole.
+MAX_CHUNKS = (MAX_REPLY + CHUNK_BYTES - 4) // (CHUNK_BYTES - 3)
+MAX_ASSEMBLY = MAX_REPLY + 1024 * 1024
 PAGE_ALLOWED = (signed.PAGE_ALLOWED - {'Network.getCookies', 'DOM.setFileInputFiles'}) | {
     'Page.startScreencast', 'Page.stopScreencast', 'Page.screencastFrameAck'}
 # Passive event domains share the extension's single debugger attachment. Fetch has
@@ -160,6 +165,8 @@ class Device:
         self.epoch = secrets.token_urlsafe(16)
         self.lock = threading.RLock()
         self.waiters = {}
+        self.assemblies = {}
+        self.assembly_bytes = 0
         self.ended = set()
         self.closed = False
 
@@ -170,24 +177,78 @@ class Device:
 
     def request(self, message, timeout=15):
         ident = message.get('id') or secrets.token_urlsafe(16)
-        slot = {'event': threading.Event(), 'reply': None, 'grant': message.get('grant', ident)}
+        now = time.monotonic()
+        event = threading.Event()
+        slot = {'event': event, 'reply': None, 'grant': message.get('grant', ident), 'timeout': timeout,
+                'deadline': now + timeout, 'hard_deadline': now + max(timeout, 120)}
         with self.lock:
             if len(self.waiters) >= 128:
                 raise browser.BrowserError('Too many Chrome commands.')
             self.waiters[ident] = slot
         try:
             self.send(dict(message, id=ident))
-            if not slot['event'].wait(timeout):
-                # Uncertain delivery must never leave authority available for a retry.
-                self.close()
-                raise browser.BrowserError('Chrome command timed out. Ask again.')
+            while not event.is_set():
+                with self.lock:
+                    left = slot['deadline'] - time.monotonic()
+                    if event.is_set():
+                        break
+                if left <= 0:
+                    # Uncertain delivery must never leave authority available for a retry.
+                    self.close()
+                    raise browser.BrowserError('Chrome command timed out. Ask again.')
+                event.wait(left)
             reply = slot['reply']
+            if reply and reply.get('type') == 'error' and reply.get('code') == 'TOO_LARGE':
+                raise browser.BrowserError(str(reply.get('message') or 'Chrome reply is too large.')[:200])
             if not reply or reply.get('type') in ('error', 'ended'):
                 raise browser.BrowserError('Chrome command refused or grant ended.')
             return reply
         finally:
             with self.lock:
                 self.waiters.pop(ident, None)
+                self._drop_assembly(ident)
+
+    def _drop_assembly(self, ident):
+        assembly = self.assemblies.pop(ident, None)
+        if assembly:
+            self.assembly_bytes -= assembly['bytes']
+
+    def _chunk(self, message):
+        # Called with Device.lock held, including delivery of the completed reply.
+        ident = message.get('id')
+        if not isinstance(ident, str):
+            raise ValueError('Invalid chunk id.')
+        slot = self.waiters.get(ident)
+        now = time.monotonic()
+        if not slot or slot['event'].is_set() or now >= slot['deadline']:
+            return None
+        seq, total, data = message.get('seq'), message.get('total'), message.get('data')
+        if (type(seq) is not int or type(total) is not int or not 1 < total <= MAX_CHUNKS
+                or not isinstance(data, str)):
+            raise ValueError('Invalid reply chunk.')
+        size = len(data.encode('utf-8'))
+        if size > CHUNK_BYTES:
+            raise ValueError('Invalid reply chunk.')
+        assembly = self.assemblies.get(ident)
+        if assembly is None:
+            assembly = {'total': total, 'parts': [], 'bytes': 0}
+        if total != assembly['total'] or seq != len(assembly['parts']):
+            raise ValueError('Out-of-order reply chunk.')
+        if self.assembly_bytes + size > MAX_ASSEMBLY:
+            raise ValueError('Reply assembly exceeds the byte limit.')
+        self.assemblies[ident] = assembly
+        assembly['parts'].append(data)
+        assembly['bytes'] += size
+        self.assembly_bytes += size
+        slot['deadline'] = min(slot['hard_deadline'], max(slot['deadline'], now + slot['timeout']))
+        if seq + 1 < total:
+            return None
+        reply = json.loads(''.join(assembly['parts']))
+        self._drop_assembly(ident)
+        if (not isinstance(reply, dict) or reply.get('type') != 'result'
+                or reply.get('id') != ident or reply.get('epoch') != self.epoch):
+            raise ValueError('Invalid assembled reply.')
+        return reply
 
     def cancel_grant(self, ident):
         with self.lock:
@@ -206,8 +267,12 @@ class Device:
                 if self.ident in self.broker.load():
                     self.broker.devices[self.ident]['lastSeen'] = self.broker.clock()
             self.send({'type': 'pong'})
-        elif kind in ('result', 'granted', 'error', 'ended'):
+        elif kind in ('result', 'granted', 'error', 'ended', 'chunk'):
             with self.lock:
+                if kind == 'chunk':
+                    message = self._chunk(message)
+                    if message is None:
+                        return
                 if kind == 'ended':
                     self.cancel_grant(message.get('id'))
                 slot = self.waiters.get(message.get('id'))
@@ -233,6 +298,8 @@ class Device:
             if self.closed:
                 return
             self.closed = True
+            self.assemblies.clear()
+            self.assembly_bytes = 0
             for slot in self.waiters.values():
                 slot['event'].set()
         self.transport.abort()
@@ -523,7 +590,7 @@ class MacAccess(signed.Access):
                 if duration > slot['row']['minutes']:
                     raise ValueError('Allow may shorten the requested time only.')
                 if self.grants or self.reserved:
-                    raise ValueError('End the active Chrome grant first.')
+                    raise signed.GrantLimit('End the active Chrome grant first.')
                 device = slot['binding']
                 if device.closed:
                     raise browser.BrowserError('Your Chrome disconnected. Ask again.')
@@ -536,14 +603,14 @@ class MacAccess(signed.Access):
                         or not re.fullmatch(r'[A-Za-z0-9_-]{1,128}', reply['target'])):
                     raise browser.BrowserError('Invalid Chrome tab.')
                 target = reply['target']  # Playwright requires root target id == the main frame id.
-                grant = signed.Grant(slot['row'], target, duration, self.clock())
-                grant.row['browser'] = 'chrome'
+                grant = signed.Grant(slot['row'], target, duration, self.clock(), auto=slot['auto'])
                 grant.row['expires'] = min(grant.row['expires'], reply.get('expires', 0) / 1000)
                 grant.device, grant.tab_id = device, reply['tab']
-                with self.lock:
+                with self.lock, self.history.lock:
                     if (slot['event'].is_set() or time.monotonic() >= slot['deadline'] or self.stopped or device.closed
                             or ident in device.ended or grant.row['expires'] <= self.clock()):
                         raise browser.BrowserError('That Chrome request has ended.')
+                    self._check_hold(slot)
                     session = secrets.token_urlsafe(12)
                     tab = browser.Tab(target, session, mode='agent')
                     tab.url = slot['row']['url'] or tab.url
@@ -556,15 +623,13 @@ class MacAccess(signed.Access):
                     grant.timer = threading.Timer(max(0, grant.row['expires'] - self.clock()), self.end, args=(ident, 'expired'))
                     grant.timer.daemon = True
                     grant.timer.start()
-                    self._watch(grant, slot['identity'])
-                    self._answer(slot, {'ok': True, 'browser': 'chrome', 'cdp': self.url(grant), 'tab': target,
-                                        'expires': grant.row['expires']})
+                    self._grant_answer(slot, grant)
                 self.browser.refresh(tab)  # a CDP round trip: never under the access lock
             except Exception:
                 if not device.closed:
                     device.send({'type': 'end', 'id': ident})
                 with self.lock:
-                    if not slot['event'].is_set():
+                    if not slot['auto'] and not slot['event'].is_set():
                         self._answer(slot, {'ok': False, 'reason': 'denied'})
                 raise
             finally:
@@ -634,17 +699,46 @@ class RoutedAccess:
             access.request_lock, access.request_peers = request_lock, [server, mac]
         mac.history = server.history
 
-    def ask(self, reason, pane, duration=15, url=None, browser='auto'):
+    def ask(self, reason, pane, duration=15, url=None, browser='auto', verified=False):
         browser = 'chrome' if browser == 'mac' else browser
         if browser not in ('auto', 'chrome', 'server'):
             raise ValueError('Choose auto, chrome, or server.')
         access = self.mac if browser == 'chrome' or browser == 'auto' and self.mac.broker.connected() else self.server
+        if verified and self.server.auto():
+            with self.allow_lock:
+                identity = self.server._identity(pane)
+                key = signed.process_key(pane, identity)
+                if key is not None and not self.server.history.is_held(key):
+                    # Serialize lookup and creation so simultaneous asks from one chat share the grant.
+                    for owner in (self.server, self.mac):
+                        with owner.lock:
+                            for grant in owner.grants.values():
+                                if (grant.row['pane'] == pane and owner.valid(grant) and grant.identity is not None
+                                        and signed.same_chat(grant.identity, identity)):
+                                    return owner.grant_result(grant)
+                    slot = access._request_slot(reason, pane, duration, url, auto=True, identity=identity)
+                    return self._allow_automatically(access, slot)
         return access.ask(reason, pane, duration, url)
+
+    def _allow_automatically(self, access, slot):
+        try:
+            if not access._queue_request(slot):
+                raise browser.BrowserError('Signed access stopped.')
+            self.allow(slot['row']['id'])
+        except Exception as exc:
+            message = ' '.join(str(exc).split())
+            # Browser and OS errors can contain local paths or capability URLs.
+            if not message or re.search(r'[/\\]|[A-Za-z0-9_-]{22,}', message):
+                message = 'The signed-in browser could not open a tab.'
+            reason = 'busy' if isinstance(exc, signed.GrantLimit) else 'failed'
+            with access.lock:
+                access._answer(slot, {'ok': False, 'reason': reason, 'error': message[:180]})
+        return slot['result']
 
     def state(self):
         states = [self.server.state(), self.mac.state()]
         return {**{key: [row for state in states for row in state[key]] for key in ('requests', 'grants')},
-                'ended': self.server.history.state()}
+                'ended': self.server.history.state(), 'auto': states[0]['auto']}
 
     def dismiss(self, ident):
         self.mac.dismiss(ident)  # MacBrowser._bump also wakes the server panel stream.
@@ -659,7 +753,7 @@ class RoutedAccess:
     def allow(self, ident, duration=None):
         with self.allow_lock:
             if len(self.server.grants) + len(self.mac.grants) >= 2:
-                raise ValueError('End a grant first (the limit is 2).')
+                raise signed.GrantLimit('End a grant first (the limit is 2).')
             self._owner(ident).allow(ident, duration)
         return self.state()
 
@@ -713,7 +807,7 @@ def upgrade(handler, broker=None):
             raise ValueError('Authenticate first.')
         ident = broker.authenticate(hello.get('token'), origin)
         device = broker.register(ident, transport, hello.get('chrome', ''))
-        device.send({'type': 'ready'})
+        device.send({'type': 'ready', 'chunks': True})
         handler.connection.settimeout(30)
         for raw in messages:
             device.handle(json.loads(raw))

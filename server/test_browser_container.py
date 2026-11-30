@@ -1,4 +1,6 @@
+import unittest_isolated  # noqa: F401  (B290: isolate before fixtures)
 import base64
+import concurrent.futures
 import socket
 import tempfile
 import threading
@@ -50,6 +52,7 @@ class ContainerTests(unittest.TestCase):
         joined = ' '.join(args)
         self.assertNotIn('-p', args)
         self.assertNotIn('--publish', joined)
+        self.assertNotIn('--cpu-shares', joined)
         self.assertNotIn('--privileged', joined)
         self.assertNotIn('SYS_ADMIN', joined)
         self.assertIn('seccomp=' + str(browser_container.FILES / 'seccomp-chromium.json'), args)
@@ -60,6 +63,17 @@ class ContainerTests(unittest.TestCase):
         self.assertEqual(args[-1], browser_container.IMAGE)
         self.assertNotIn('FRAME_ANCESTORS', joined)  # Tether sets frame-ancestors on the live origin itself
         self.assertIn('@sha256:', browser_container.IMAGE)  # pinned, not :latest
+
+    def test_both_browsers_start_with_sharp_text_and_allow_picture_changes(self):
+        for persistent in (False, True):
+            with self.subTest(persistent=persistent):
+                runner = Runner()
+                container = browser_container.Container('t', root=self.container.root, persistent=persistent, runner=runner)
+                container.start()
+                args = runner.ran('run')[0]
+                self.assertIn('SELKIES_VIDEO_FULLCOLOR=true', args)
+                self.assertIn('SELKIES_FRAMERATE=60,8-240', args)
+                self.assertIn('SELKIES_VIDEO_BITRATE=8000,100-1000000', args)
 
     def test_selkies_listens_only_on_its_socket_with_login_and_origin_checks(self):
         # B89: the image turns Selkies' login off, allows any Origin and puts it on TCP 8082 behind nginx.
@@ -140,6 +154,21 @@ class ContainerTests(unittest.TestCase):
             self.container.start()
         self.assertIsNone(self.container.web_auth())
 
+    def test_start_waits_for_docker_to_release_the_container_name(self):
+        def removing(args, timeout):
+            if args[:2] == ['docker', 'run'] and not self.runner.ran('run'):
+                self.runner.calls.append(args)
+                return SimpleNamespace(returncode=125, stderr=(
+                    f'Conflict. The container name "/{self.container.name}" is already in use'))
+            return self.runner(args, timeout=timeout)
+
+        self.container.runner = removing
+        with mock.patch.object(browser_container.time, 'sleep'):
+            self.container.start()
+        first, second = self.runner.ran('run')
+        self.assertEqual(first, second)
+        self.assertIsNotNone(self.container.web_auth())
+
     def test_persistent_container_mounts_its_profile(self):
         container = browser_container.Container('s', root=Path(self.tmp.name) / 's', runner=self.runner, persistent=True)
         container.start()
@@ -184,6 +213,27 @@ class ContainerTests(unittest.TestCase):
         with mock.patch.object(browser_container, 'docker_path', return_value=None):
             self.assertIsNone(browser_container.default('test'))
 
+    def test_signed_default_has_its_own_port_and_private_persistent_config(self):
+        root = Path(self.tmp.name)
+        with mock.patch.object(browser_container.paths, 'CACHE', root), \
+                mock.patch.object(browser_container, '_run', self.runner), \
+                mock.patch.dict('os.environ', MOBILE_TMUX_BROWSER_SELKIES='1'):
+            signed = browser_container.default('signed')
+            test = browser_container.default('test')
+        self.assertNotEqual(signed.live_port, test.live_port)
+        self.assertEqual(signed.live_port, browser_container.SIGNED_LIVE_PORT)
+        self.assertEqual(test.live_port, browser_container.LIVE_PORT)
+        signed.runner = test.runner = self.runner
+        test.start()
+        signed.start()
+        config = root / 'selkies' / 'signed' / 'config'
+        self.assertEqual(config.stat().st_mode & 0o777, 0o700)
+        test_args, signed_args = self.runner.ran('run')
+        self.assertIn('--cpu-shares=16384', test_args)
+        self.assertIn('--cpu-shares=16384', signed_args)
+        self.assertIn(f'{config}:/config', signed_args)
+        self.assertFalse(any(arg.endswith(':/config') for arg in test_args))
+
 
     def test_import_starts_no_process_and_the_server_start_picks_the_container(self):
         # The UI fixture servers import server.py under an audit hook that forbids subprocesses (test_cold_load.cjs).
@@ -213,15 +263,38 @@ class ContainerTests(unittest.TestCase):
         chrome.pid = None
 
 class WindowChrome(FakeChrome):
+    window_state = 'normal'
+    screen_size = None
+    window_size = None
+
     def answer(self, message):
         if message['method'] == 'Browser.getWindowForTarget':
-            return {'windowId': 7}
+            bounds = {'windowState': self.window_state}
+            if self.window_size:
+                bounds.update(zip(('width', 'height'), self.window_size))
+            return {'windowId': 7, 'bounds': bounds}
+        if message['method'] == 'Emulation.getScreenInfos' and self.screen_size:
+            width, height = self.screen_size
+            return {'screenInfos': [{'isPrimary': True, 'width': width, 'height': height, 'devicePixelRatio': 2}]}
+        if message['method'] == 'Browser.setWindowBounds':
+            self.window_state = message['params']['bounds']['windowState']
+        if message['method'] == 'Page.captureScreenshot':
+            return {'data': 'jpeg'}
         return super().answer(message)
+
+    def emit(self, message):
+        super().emit(message)
+        last = self.commands[-1] if self.commands else {}
+        if last.get('method') == 'Browser.close' and last['id'] == message.get('id'):
+            self.close()
 
 
 class FakeContainer:
-    def __init__(self, fake):
+    def __init__(self, fake, *, persistent=False):
         self.fake, self.stopped = fake, 0
+        self.live_port = browser_container.LIVE_PORT
+        self.run_id = 'fixture-run'
+        self.persistent = persistent
 
     def launch(self, *_args, **_kwargs):
         return self.fake.launcher(None, None)
@@ -249,11 +322,162 @@ class BrowserInContainerTests(unittest.TestCase):
         self.assertTrue(self.fake.sent('Emulation.clearDeviceMetricsOverride'))
         self.assertFalse([c for c in self.fake.sent('Emulation.setDeviceMetricsOverride') if not c['params'].get('mobile')])
 
-    def test_phone_preset_still_emulates(self):
+    def test_live_presets_keep_exact_layout_width_and_emulate_touch(self):
         self.browser.list_tabs()
         target = self.browser.order[-1]
-        self.browser.set_device(target, 'phone')
-        self.assertTrue([c for c in self.fake.sent('Emulation.setDeviceMetricsOverride') if c['params'].get('mobile')])
+        for preset, width, height, dpr in (('phone', 412, 915, 2.625), ('iphone', 393, 852, 3), ('tablet', 820, 1180, 2)):
+            with self.subTest(preset=preset):
+                row = self.browser.set_device(target, preset)
+                self.assertEqual((row['width'], row['height'], row['touch']), (width, height, True))
+                metrics = self.fake.sent('Emulation.setDeviceMetricsOverride')[-1]
+                self.assertEqual(metrics['params'], {
+                    'width': width, 'height': height, 'deviceScaleFactor': dpr, 'mobile': False,
+                    'screenWidth': width, 'screenHeight': height})
+                self.assertEqual(self.fake.sent('Emulation.setEmitTouchEventsForMouse')[-1]['params'],
+                                 {'enabled': True, 'configuration': 'mobile'})
+                scrollbar = self.fake.sent('Emulation.setScrollbarsHidden')[-1]
+                self.assertEqual(scrollbar['params'], {'hidden': True})
+                self.assertLess(scrollbar['id'], metrics['id'])
+        self.browser.set_device(target, 'desktop')
+        clears = self.fake.sent('Emulation.clearDeviceMetricsOverride')
+        self.assertEqual(len(clears), 2)
+        self.assertEqual(self.fake.sent('Emulation.setEmitTouchEventsForMouse')[-1]['params'], {'enabled': False})
+        scrollbar = self.fake.sent('Emulation.setScrollbarsHidden')[-1]
+        self.assertEqual(scrollbar['params'], {'hidden': False})
+        self.assertLess(scrollbar['id'], clears[-1]['id'])
+
+    def test_desktop_fit_tracks_the_real_screen_when_chromium_clamps_the_window(self):
+        self.browser.list_tabs()
+        tab = self.browser.tab(self.browser.order[-1])
+        self.fake.screen_size = (470, 1260)
+        self.fake.window_size = (500, 1260)
+        self.browser.refresh(tab)
+        self.browser.refresh(tab)
+        self.fake.screen_size = (320, 560)
+        self.fake.window_size = (500, 560)
+        self.browser.refresh(tab)
+        self.assertEqual([call['params'] for call in self.fake.sent('Emulation.setDeviceMetricsOverride')], [
+            {'width': 470, 'height': 1260, 'deviceScaleFactor': 0, 'mobile': False},
+            {'width': 320, 'height': 560, 'deviceScaleFactor': 0, 'mobile': False},
+        ])
+        self.fake.screen_size = self.fake.window_size = (640, 560)
+        self.browser.refresh(tab)
+        self.assertEqual(len(self.fake.sent('Emulation.clearDeviceMetricsOverride')), 2)
+
+    def test_desktop_fit_waits_for_chromiums_display_after_selkies_resizes(self):
+        self.browser.list_tabs()
+        tab = self.browser.tab(self.browser.order[-1])
+        self.fake.screen_size = (470, 572)
+        self.fake.window_size = (500, 572)
+        self.browser.refresh(tab)
+        self.assertEqual(tab.fullscreen_viewport, (470, 572))
+
+        self.fake.window_size = (1190, 614)
+        self.assertIs(self.browser._fit_live_desktop(tab, (2380, 1228)), False)
+        self.assertEqual(tab.fullscreen_viewport, (470, 572))
+
+        self.fake.screen_size = (1190, 614)
+        self.browser.refresh(tab, live_size=(2380, 1228))
+        self.assertIsNone(tab.fullscreen_viewport)
+        self.assertEqual(len(self.fake.sent('Emulation.clearDeviceMetricsOverride')), 2)
+
+        self.fake.screen_size = (470, 1260)
+        self.fake.window_size = (500, 1260)
+        self.browser.refresh(tab, live_size=(940, 2520))
+        self.assertEqual(tab.fullscreen_viewport, (470, 1260))
+
+    def test_resize_observation_supersedes_an_older_poll_even_without_a_metrics_write(self):
+        tab = self.browser.tab(self.browser.list_tabs()['tabs'][0]['id'])
+        for screen, window, viewport in (
+            ((1190, 614), (1190, 614), None),
+            ((320, 560), (500, 560), (320, 560)),
+        ):
+            with self.subTest(screen=screen):
+                self.fake.screen_size, self.fake.window_size = screen, window
+                self.browser.refresh(tab)
+                self.assertEqual(tab.fullscreen_viewport, viewport)
+
+                self.fake.screen_size = (470, 572)
+                self.fake.window_size = (500, 572)
+                read = threading.Event()
+                resume = threading.Event()
+                call = self.browser.conn.call
+
+                def pause_poll(method, *args, **kwargs):
+                    result = call(method, *args, **kwargs)
+                    if method == 'Browser.getWindowForTarget' and not read.is_set():
+                        read.set()
+                        if not resume.wait(3):
+                            raise AssertionError('The resize waited for the poll geometry read.')
+                    return result
+
+                with mock.patch.object(self.browser.conn, 'call', side_effect=pause_poll):
+                    with concurrent.futures.ThreadPoolExecutor(max_workers=1) as executor:
+                        poll = executor.submit(self.browser.refresh, tab)
+                        try:
+                            self.assertTrue(read.wait(3))
+                            self.fake.screen_size, self.fake.window_size = screen, window
+                            self.browser.refresh(tab, live_size=(screen[0] * 2, screen[1] * 2))
+                        finally:
+                            resume.set()
+                        poll.result(timeout=3)
+                self.assertEqual(tab.fullscreen_viewport, viewport)
+
+    def test_fit_rechecks_geometry_when_requests_read_it_out_of_start_order(self):
+        tab = self.browser.tab(self.browser.list_tabs()['tabs'][0]['id'])
+        self.fake.screen_size = (470, 572)
+        self.fake.window_size = (500, 572)
+        resize_started, poll_read = threading.Event(), threading.Event()
+        read_resize, finish_poll = threading.Event(), threading.Event()
+        call = self.browser.conn.call
+
+        def pause_reads(method, *args, **kwargs):
+            if method == 'Emulation.getScreenInfos' and not resize_started.is_set():
+                resize_started.set()
+                if not read_resize.wait(3):
+                    raise AssertionError('The poll waited for the resize geometry read.')
+            result = call(method, *args, **kwargs)
+            if method == 'Browser.getWindowForTarget' and not poll_read.is_set():
+                poll_read.set()
+                if not finish_poll.wait(3):
+                    raise AssertionError('The resize waited for the poll geometry read.')
+            return result
+
+        with mock.patch.object(self.browser.conn, 'call', side_effect=pause_reads):
+            with concurrent.futures.ThreadPoolExecutor(max_workers=2) as executor:
+                resize = executor.submit(self.browser.refresh, tab, live_size=(2380, 1228))
+                try:
+                    self.assertTrue(resize_started.wait(3))
+                    poll = executor.submit(self.browser.refresh, tab)
+                    self.assertTrue(poll_read.wait(3))
+                    self.fake.screen_size = self.fake.window_size = (1190, 614)
+                    read_resize.set()
+                    resize.result(timeout=3)
+                finally:
+                    read_resize.set()
+                    finish_poll.set()
+                poll.result(timeout=3)
+        self.assertIsNone(tab.fullscreen_viewport)
+        self.assertFalse(self.fake.sent('Emulation.setDeviceMetricsOverride'))
+
+    def test_signed_container_reports_its_port_and_uses_saved_tabs(self):
+        fake = WindowChrome()
+        self.addCleanup(fake.close)
+        container = FakeContainer(fake, persistent=True)
+        container.live_port = browser_container.SIGNED_LIVE_PORT
+        container.run_id = 'signed-run'
+        signed = browser.Browser(signed=True, container=container)
+        state = signed.list_tabs()
+        try:
+            self.assertEqual((state['live_port'], state['live_run']), (browser_container.SIGNED_LIVE_PORT, 'signed-run'))
+            test = self.browser.list_tabs()
+            self.assertEqual((test['live_port'], test['live_run']), (browser_container.LIVE_PORT, 'fixture-run'))
+            self.assertEqual(state['tabs'][0]['mode'], 'saved')
+            self.assertFalse(fake.sent('Target.createBrowserContext'))
+            self.assertEqual(fake.sent('Browser.setDownloadBehavior')[0]['params'], {'behavior': 'deny'})
+        finally:
+            signed.stop()
+        self.assertTrue(fake.sent('Browser.close'))
 
     def test_show_brings_the_tab_to_the_front(self):
         self.browser.list_tabs()
@@ -263,6 +487,59 @@ class BrowserInContainerTests(unittest.TestCase):
         self.assertTrue(self.fake.sent('Page.bringToFront'))
         with self.assertRaises(browser.BrowserError):
             self.browser.show('gone')
+
+    def test_show_clears_fit_only_in_whole_window_view(self):
+        signed = browser.Browser(signed=True, container=self.container)
+        self.addCleanup(signed.stop)
+        first = signed.list_tabs()['tabs'][0]['id']
+        second = signed.new_tab()['id']
+        self.fake.screen_size = (470, 1260)
+        self.fake.window_size = (500, 1260)
+        for target in (first, second):
+            signed.show(target)
+            signed.refresh(signed.tab(target))
+        signed.show(first)
+        self.assertEqual(signed.tab(first).fullscreen_viewport, (470, 1260))
+        self.assertEqual(signed.tab(second).fullscreen_viewport, (470, 1260))
+        signed.set_window_view(first, True)
+        self.assertIsNone(signed.tab(first).fullscreen_viewport)
+        signed.show(second)
+        self.assertIsNone(signed.tab(second).fullscreen_viewport)
+        self.assertEqual(self.fake.sent('Emulation.clearDeviceMetricsOverride')[-1]['sessionId'],
+                         signed.tab(second).session)
+
+    def test_fit_drops_stale_geometry_after_a_window_view_round_trip(self):
+        signed = browser.Browser(signed=True, container=self.container)
+        self.addCleanup(signed.stop)
+        tab = signed.tab(signed.list_tabs()['tabs'][0]['id'])
+        self.fake.screen_size = (470, 1260)
+        self.fake.window_size = (500, 1260)
+        read = threading.Event()
+        changed = threading.Event()
+        call = signed.conn.call
+
+        def pause_read(method, *args, **kwargs):
+            result = call(method, *args, **kwargs)
+            if method == 'Emulation.getScreenInfos':
+                read.set()
+                if not changed.wait(3):
+                    raise AssertionError('The mode change waited for the geometry read.')
+            return result
+
+        with mock.patch.object(signed.conn, 'call', side_effect=pause_read):
+            with concurrent.futures.ThreadPoolExecutor(max_workers=1) as executor:
+                fit = executor.submit(signed.refresh, tab)
+                try:
+                    self.assertTrue(read.wait(3))
+                    signed.set_window_view(tab.target, True)
+                    signed.set_window_view(tab.target, False)
+                finally:
+                    changed.set()
+                fit.result(timeout=3)
+        self.assertIsNone(tab.fullscreen_viewport)
+        self.assertFalse(self.fake.sent('Emulation.setDeviceMetricsOverride'))
+        signed.refresh(tab)
+        self.assertEqual(tab.fullscreen_viewport, (470, 1260))
 
     def test_tabs_are_never_minimized(self):
         self.browser.list_tabs()

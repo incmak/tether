@@ -1,8 +1,8 @@
+import unittest_isolated  # noqa: F401  (B290: isolate before fixtures)
 import io
 import json
 import shutil
 import subprocess
-import tempfile
 import threading
 import unittest
 from unittest import mock
@@ -19,6 +19,7 @@ import projects
 import projects_api
 import server
 from test_groups import Bundles, Handler, PID
+from test_tmux_isolation import private_tmux
 
 STACK = 'b1b2c3d4e5f6'
 
@@ -144,16 +145,11 @@ class AreaTests(Bundles):
 
     @unittest.skipUnless(shutil.which(paths.TMUX), 'tmux is not installed')
     def test_remove_clears_listed_and_unlisted_members_and_archives_context(self):
-        folder = self.enterContext(tempfile.TemporaryDirectory(dir='/tmp', prefix='area-tmux-'))
-        socket = folder + '/socket'
+        run = private_tmux(self, 'area-tmux-').run
 
-        def run(args, **kwargs):
-            return subprocess.run([args[0], '-S', socket, '-f', '/dev/null', *args[1:]], **kwargs)
+        def tmux(*args):
+            return run([paths.TMUX, *args], check=True, capture_output=True, text=True, timeout=5).stdout.strip()
 
-        def tmux(*args, check=True):
-            return run([paths.TMUX, *args], check=check, capture_output=True, text=True, timeout=5).stdout.strip()
-
-        self.addCleanup(lambda: tmux('kill-server', check=False))
         alpha = tmux('new-session', '-dP', '-F', '#{session_id}', '-s', 'alpha')
         hidden = tmux('new-session', '-dP', '-F', '#{session_id}', '-s', 'hidden')
         moved = tmux('new-session', '-dP', '-F', '#{session_id}', '-s', 'moved')
@@ -229,7 +225,7 @@ class AreaTests(Bundles):
 
     def test_sessions_get_reports_raw_area(self):
         shells = ('work', '-', '', '../bad', 'missing')
-        rows = [f'%{i}\t${i}\tname{i}\t0.0\t1\t{area}\t{self.home}\t\t\t\t\t\t\tadvisor'
+        rows = [f'%{i}\t${i}\tname{i}\t0.0\t1\t{area}\t{self.home}\t\t\t\t\t\t\tadvisor\t0'
                 for i, area in enumerate(shells, 1)]
         def run(args, **kwargs):
             self.assertIn('#{@area}', args[-1])
@@ -237,7 +233,7 @@ class AreaTests(Bundles):
 
         with mock.patch.object(agents.pane_view, 'zoom_repair_all'), mock.patch.object(agents.procinfo, 'table', return_value={}), \
                 mock.patch.object(agents, 'claude_registries', return_value=[]), mock.patch.object(agents, 'codex_database'), \
-                mock.patch.object(agents, 'bind_codex'):
+                mock.patch.object(agents, 'bind_codex'), mock.patch.object(agents, 'process_start', return_value=1):
             entries = agents.discover({}, run)
         handler = object.__new__(server.Handler)
         handler.path, handler.headers, handler.command = '/mobile/api/sessions', {}, 'GET'
@@ -247,7 +243,7 @@ class AreaTests(Bundles):
                 mock.patch.object(server, 'LISTING_CACHE', {'generation': None}), \
                 mock.patch.object(server.groups, 'all_groups', return_value={}), \
                 mock.patch.object(server.auto_resume, 'notice', return_value={'failed': 0}), \
-                mock.patch.object(server, 'shared_status', return_value={}), \
+                mock.patch.object(server, 'cached_status', return_value=({}, False)), \
                 mock.patch.object(server, 'timeline', return_value={}):
             handler.do_GET()
         status, body = handler.respond.call_args.args
@@ -289,8 +285,9 @@ class AreaTests(Bundles):
         with mock.patch.dict(project_launch.os.environ, {'TMUX': '1', 'TMUX_PANE': '%4', 'TETHER_CDP_URL': ''}), \
                 mock.patch.object(project_launch, '_tmux', return_value=subprocess.CompletedProcess([], 0, '$3\n', '')), \
                 mock.patch.object(areas, 'resolve', side_effect=lambda sid: resolve(sid, self.run)), \
+                mock.patch.object(project_launch, 'current_project', return_value=PID), \
                 mock.patch.object(project_launch, 'current_group', return_value=None), \
-                mock.patch.object(project_launch, 'codex_has_own_instructions', return_value=False), \
+                mock.patch.object(project_launch, '_instruction_config', return_value={}), \
                 mock.patch.object(project_launch, 'codex_folders', return_value=[]), \
                 mock.patch('sys.stdin', io.StringIO('{}')), mock.patch('sys.stdout', output):
             area = project_launch.current_area()

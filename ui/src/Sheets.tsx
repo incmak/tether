@@ -1,14 +1,18 @@
-import { Bone, Loading, Skeleton } from './Skeleton'
+import { TaskClose } from './TaskClose'
+import { canMoveInto, moveIntoTask, taskChildren } from './taskTree'
+import { Bone, Skeleton } from './Skeleton'
 import { useWords, count } from './words'
-import { useCallback, useEffect, useRef, useState } from 'react'
-import { FolderInput, Eye, Archive, ListChecks, ArchiveRestore, ArrowDown, BookMarked, ArrowUp, Bell, Check, Columns2, GitFork, LayoutDashboard, Merge, ArrowRightLeft, Plus, PanelBottom, PanelRight, Pencil, Pin, PinOff, Shapes, Sparkles, RotateCw, Rows2, Square, Trash2, X } from 'lucide-react'
+import { useEffect, useRef, useState } from 'react'
+import { FolderInput, Eye, Archive, ListChecks, ArchiveRestore, ArrowDown, BookMarked, ArrowUp, Bell, Check, Columns2, GitFork, LayoutDashboard, Merge, ArrowRightLeft, Plus, PanelBottom, PanelRight, Pencil, Pin, PinOff, Shapes, Sparkles, Rows2, Square, Trash2, Network, X } from 'lucide-react'
 import { ColorRow, GroupPicker } from './Organize'
 import type { SessionGroup, TagColor } from './Organize'
 import { ReviewLinkPicker } from './ReviewLinks'
+import { ListSearch } from './ListSearch'
+import { useListSearch } from './listSearch'
+import { CoordinatorPicker, canCoordinate, coordinatorLabel } from './Coordinator'
 import { SelectMenu } from './SelectMenu'
-import { TabAdvisor } from './ClaudeAdvisor'
 import { SESSION_NAME, SESSION_NAME_HELP, canFork, creditsLabel, errorText, usageLabel } from './api'
-import type { Api, Catalog, Footer, ModelOptions, Pane, PastChat } from './api'
+import type { Api, Catalog, Footer, Pane, PastChat } from './api'
 import { closeTab } from './tabSelection'
 import { loadCatalog } from './Suggest'
 import { chatSlug, resumeChat } from './ChatPicker'
@@ -18,12 +22,11 @@ import { AgentIcon, PANE_ICONS, agentNames, paneTitle, shownIndex } from './Side
 import type { Session } from './Sidebar'
 import { KeepChoice, keepNeeded } from './Project'
 import type { Keep, ProjectMarks } from './Project'
-import { GlobalCodexLevel } from './CodexLevel'
 import { CopyNames } from './CopyNames'
 import { NewGroup, SuggestStacks, TabGroupPicker } from './Groups'
 import type { MainModel } from './prefs'
 import { placeName } from './groups'
-import { wheelSideways } from './wheelSideways'
+import { fmtDateTime, useTetherZone } from './zone'
 
 type PaneLevel = 'all' | 'important' | 'urgent' | 'off'
 type Delivery = 'sound' | 'silent' | 'off'
@@ -61,6 +64,7 @@ export function MuteItem({ api, pane, disabled = false }: { api: Api; pane: stri
 
 
 export function Usage({ footer, onClose }: { footer: Footer; onClose: () => void }) {
+  useTetherZone()
   const modal = useModal(true, onClose)
   const context = footer.context
   const credits = creditsLabel(footer.credits)
@@ -72,7 +76,7 @@ export function Usage({ footer, onClose }: { footer: Footer; onClose: () => void
         {context.tokens != null && context.limit != null && <small>{context.tokens.toLocaleString()} / {context.limit.toLocaleString()} tokens</small>}</div>}
       {footer.windows?.map(window => <div className="usage-row" key={window.label}><div><strong>{usageLabel(window.label)}</strong><span>{window.percent}% used</span></div>
         <div className="meter-bar" role="meter" aria-label={`${usageLabel(window.label)} used`} aria-valuenow={window.percent} aria-valuemin={0} aria-valuemax={100}><span style={{ width: `${Math.max(0, Math.min(100, window.percent))}%` }} /></div>
-        {window.resets_at != null && <small>Resets {new Date(window.resets_at * 1000).toLocaleString()}</small>}</div>)}
+        {window.resets_at != null && <small>Resets {fmtDateTime(window.resets_at * 1000)}</small>}</div>)}
       {credits && <dl className="info-list"><div><dt>Credits</dt><dd>{credits}</dd></div></dl>}
     </div>
   </dialog>
@@ -97,14 +101,35 @@ function PlaceItems({ place, pending, onClose }: { place: Place | undefined; pen
 
 /** The keyboard path for drag to merge: a list of the other sessions to choose from. */
 function SessionPicker({ label, targets, pending, extra, onPick, onCancel }: { label: string; targets: Session[]; pending: boolean; extra?: React.ReactNode; onPick: (target: Session) => void; onCancel: () => void }) {
-  return <div className="action-list" role="group" aria-label={label}>
+  const search = useListSearch(targets, target => [target.name, target.dir, ...target.panes.map(paneTitle)])
+  const { shown, query, setQuery, input, setList, listKeys, searchable } = search
+  return <div role="group" aria-label={label}>
     <p className="action-label">{label}</p>
-    {targets.map((target, at) => <button key={target.id} autoFocus={at === 0} disabled={pending} onClick={() => onPick(target)}>{target.name}<small>{target.panes.length === 1 ? '1 pane' : `${target.panes.length} panes`}</small></button>)}
+    <ListSearch search={search} label="Find a session" noun="sessions" pick />
     {!targets.length && !extra && <p className="hint">There is no other session.</p>}
-    {extra}
-    <hr />
-    <button disabled={pending} onClick={onCancel}>Cancel</button>
+    {!!targets.length && !shown.length && <p className="hint list-search-none">No session matches “{query.trim()}”. <button type="button" className="link-button" onClick={() => { setQuery(''); input?.focus() }}>Clear search</button></p>}
+    <div ref={setList} className="action-list" onKeyDown={listKeys}>
+      {shown.map((target, at) => <button key={target.id} autoFocus={!searchable && at === 0} disabled={pending} onClick={() => onPick(target)}>{target.name}<small>{target.panes.length === 1 ? '1 pane' : `${target.panes.length} panes`}</small></button>)}
+      {extra}
+      <hr />
+      <button data-search-skip disabled={pending} onClick={onCancel}>Cancel</button>
+    </div>
   </div>
+}
+
+function TaskMovePicker({ pane, targets, pending, onPick, onBack }: { pane: Pane; targets: Pane[]; pending: boolean; onPick: (target: Pane) => void; onBack: () => void }) {
+  const search = useListSearch(targets, target => [paneTitle(target), target.label, target.dir])
+  const { shown, query, setQuery, input, setList, listKeys } = search
+  return <>
+    <p className="hint">Move {paneTitle(pane)} into a task in this stack.</p>
+    <ListSearch search={search} label="Find a task" noun="tasks" pick />
+    {!targets.length ? <p className="hint">There are no other tasks in this stack.</p>
+      : !shown.length && <p className="hint list-search-none">No task matches “{query.trim()}”. <button type="button" className="link-button" onClick={() => { setQuery(''); input?.focus() }}>Clear search</button></p>}
+    <div ref={setList} className="action-list" onKeyDown={listKeys}>
+      {shown.map(target => <button key={target.id} type="button" disabled={pending} onClick={() => onPick(target)}><FolderInput size={18} aria-hidden="true" />{paneTitle(target)}</button>)}
+      <div className="sheet-buttons"><button type="button" className="secondary" data-search-skip disabled={pending} onClick={onBack}>Back</button></div>
+    </div>
+  </>
 }
 
 /** A sheet on the phone; a popover at `at` on the desktop. The popover closes on Esc or a click outside it. */
@@ -216,11 +241,19 @@ export function PaneActions({ api, session, tabCount, archived, pane, panes, at,
   api: Api; session: Session | undefined; tabCount: number; archived: boolean; pane: Pane; panes: Pane[]; at?: Anchor; place?: Place; targets: Session[]; onArchive: () => void; onFork?: () => void; onDone: (newPane?: string, direction?: 'right' | 'down') => void; onClose: () => void
 }) {
   const words = useWords()
-  const [mode, setMode] = useState<'menu' | 'rename' | 'icon' | 'close' | 'move' | 'review' | 'group' | 'new-group'>(startClose ? 'close' : 'menu')
+  const [mode, setMode] = useState<'menu' | 'rename' | 'icon' | 'close' | 'move' | 'review' | 'coordinator' | 'group' | 'new-group' | 'task-move'>(startClose ? 'close' : 'menu')
+  // The chat the Coordinator picker opened for, and the menu item that gets focus back after Back.
+  const [coordinatorThread, setCoordinatorThread] = useState<string | null>(null)
+  const [backFrom, setBackFrom] = useState<'coordinator' | null>(null)
   const [name, setName] = useState(pane.pane_name ?? '')
   const [pending, setPending] = useState(false)
   const [error, setError] = useState('')
   const dialog = useActionsDialog(at, () => { if (!pending) onClose() })
+  const [initialPane] = useState(pane)
+  const [hadChildren] = useState(() => taskChildren(pane, panes).length > 0)
+  const closeTree = !initialPane.task && (hadChildren || taskChildren(pane, panes).length > 0)
+  const cancelClose = () => startClose ? onClose() : setMode('menu')
+  const moveTask = (target: Pane | null) => void run(async () => { await moveIntoTask(api, initialPane, target); return undefined })
   const last = tabCount <= 1
   async function run(action: () => Promise<string | undefined>, direction?: 'right' | 'down') {
     setPending(true); setError('')
@@ -234,13 +267,18 @@ export function PaneActions({ api, session, tabCount, archived, pane, panes, at,
   }
   const split = (direction: 'right' | 'down') => run(async () => (await api<{ pane: string }>('split', { session: pane.id, direction })).pane, direction)
   const title = [paneTitle(pane), shownIndex(pane)].filter(Boolean).join(' · ')
-  return <dialog {...dialog} aria-labelledby="pane-title">
-    <div className="sheet-heading"><h2 id="pane-title">{title}</h2>{!at && <button type="button" className="icon-button" aria-label="Close" disabled={pending} onClick={onClose}><X /></button>}</div>
-    <p className="sheet-sub">{words.Pane} in {session?.name ?? pane.label} · {pane.dir}</p>
-    {mode === 'move'
+  const closingTask = mode === 'close' && closeTree
+  return <dialog {...dialog} className={closingTask ? `${dialog.className} task-close-sheet` : dialog.className} aria-labelledby={closingTask ? 'task-close-title' : 'pane-title'}>
+    {!closingTask && <>
+      <div className="sheet-heading"><h2 id="pane-title">{title}</h2>{!at && <button type="button" className="icon-button" aria-label="Close" disabled={pending} onClick={onClose}><X /></button>}</div>
+      <p className="sheet-sub">{words.Pane} in {session?.name ?? pane.label} · {pane.dir}</p>
+    </>}
+    {mode === 'task-move'
+      ? <TaskMovePicker pane={initialPane} targets={panes.filter(target => canMoveInto(pane, target, panes, session?.groups))} pending={pending} onPick={moveTask} onBack={() => setMode('menu')} />
+      : mode === 'move'
       ? <SessionPicker label={`Move this ${words.pane} to`} targets={targets.filter(target => target.id !== pane.tmux_session)} pending={pending} onCancel={() => setMode('menu')}
           onPick={target => void run(async () => { await api('merge', { kind: 'pane', source: pane.id, target: target.id }); return undefined })}
-          extra={!last && <button disabled={pending} onClick={() => void run(async () => { await api('merge', { kind: 'break', source: pane.id }); return undefined })}><Plus size={18} />New session</button>} />
+          extra={!last && <button data-search-skip disabled={pending} onClick={() => void run(async () => { await api('merge', { kind: 'break', source: pane.id }); return undefined })}><Plus size={18} />New session</button>} />
       : mode === 'rename'
       ? <form className="rename-form" onSubmit={event => { event.preventDefault(); void rename() }}>
           <label htmlFor="pane-name-input">{words.Pane} name</label>
@@ -254,21 +292,32 @@ export function PaneActions({ api, session, tabCount, archived, pane, panes, at,
       ? <NewGroup api={api} session={session} panes={[pane]} mainModel={mainModel} onClose={() => setMode('group')} onDone={() => onDone(undefined)} />
       : mode === 'review'
       ? <ReviewLinkPicker pane={pane} panes={panes} pending={pending} onBack={() => setMode('menu')} onPick={(worker, reviewer) => void run(async () => { await api('review-link', { worker, reviewer }); return undefined })} />
+      : mode === 'coordinator'
+      ? <CoordinatorPicker pane={pane} panes={panes} thread={coordinatorThread} pending={pending} error={error} onBack={() => { setError(''); setBackFrom('coordinator'); setMode('menu') }} onPick={(choice, take) => void run(async () => { await api('coordinator-role', { pane: pane.id, thread: coordinatorThread, mode: choice, take }); return undefined })} />
       : mode === 'icon'
       ? <IconPicker api={api} pane={pane} pending={pending} run={run} onBack={() => setMode('menu')} />
+      : closingTask
+      ? <TaskClose api={api} pane={initialPane} pending={pending} run={run} onCancel={cancelClose} />
       : mode === 'close'
       ? <div className="confirm-box" role="alertdialog" aria-labelledby="close-pane-title">
           <p id="close-pane-title"><strong>Close this {words.pane}?</strong> {last ? `It is the last ${words.pane}, so this also ends the session ${session?.name ?? ''}.` : 'This stops anything running in it.'} You cannot undo this.</p>
-          <div className="sheet-buttons"><button type="button" className="secondary" disabled={pending} onClick={() => startClose ? onClose() : setMode('menu')}>Cancel</button><button type="button" className="danger" disabled={pending} onClick={() => void run(async () => { await closeTab(api, pane); return undefined })}>{pending ? 'Closing…' : `Close ${words.pane}`}</button></div>
+          <div className="sheet-buttons"><button type="button" className="secondary" disabled={pending} onClick={cancelClose}>Cancel</button><button type="button" className="danger" disabled={pending} onClick={() => void run(async () => { await closeTab(api, initialPane); return undefined })}>{pending ? 'Closing…' : `Close ${words.pane}`}</button></div>
         </div>
       : <div className="action-list">
           {onColor && <ColorRow value={color} disabled={pending} onChange={onColor} />}
           <button disabled={pending} onClick={() => setMode('rename')}><Pencil size={18} />Rename {words.pane}</button>
           <CopyNames pane={pane} disabled={pending} onCopied={onClose} />
           <button disabled={pending} onClick={() => setMode('icon')}><Shapes size={18} />Change icon</button>
+          {pane.task && <button disabled={pending} onClick={() => moveTask(null)}><ArrowRightLeft size={18} />Move out of task</button>}
+          {pane.agent !== 'shell' && !taskChildren(pane, panes).length && !pane.coordinator && <button disabled={pending} onClick={() => setMode('task-move')}><FolderInput size={18} />Move into task…</button>}
+          {!pane.task && pane.agent !== 'shell' && <button disabled={pending || !initialPane.thread} onClick={() => void run(async () => {
+            await api('task-tree/done', { pane: initialPane.id, thread: initialPane.thread, done: !(initialPane.done || initialPane.done_mark) })
+            return undefined
+          })}><Check size={18} />{initialPane.done || initialPane.done_mark ? 'Reopen' : 'Mark done'}</button>}
           <button disabled={pending} onClick={() => setMode('move')}><ArrowRightLeft size={18} />Move to session…</button>
           {session && <button disabled={pending} onClick={() => setMode('group')}><FolderInput size={18} />Move to stack…{!!session.groups?.length && <small>{placeName(pane.group ?? '', session.groups)}</small>}</button>}
           {(pane.agent === 'claude' || pane.agent === 'codex') && <button disabled={pending} onClick={() => setMode('review')}><Eye size={18} />Link a review…</button>}
+          {canCoordinate(pane) && <button disabled={pending} autoFocus={backFrom === 'coordinator'} onClick={() => { setError(''); setCoordinatorThread(pane.thread); setMode('coordinator') }}><Network size={18} />Coordinator…{pane.coordinator && <small>{coordinatorLabel(pane.coordinator)}</small>}</button>}
           <hr />
           <PlaceItems place={place} pending={pending} onClose={onClose} />
           <button disabled={pending} onClick={() => void split('right')}><Columns2 size={18} />{words.newRight}{words.tmux && <kbd>Ctrl-b %</kbd>}</button>
@@ -279,7 +328,7 @@ export function PaneActions({ api, session, tabCount, archived, pane, panes, at,
           <button disabled={pending} onClick={() => { onArchive(); onClose() }}>{archived ? <ArchiveRestore size={18} /> : <Archive size={18} />}{archived ? 'Restore' : 'Archive'} {words.pane}</button>
           <button className="danger-item" disabled={pending} onClick={() => setMode('close')}><Trash2 size={18} />Close {words.pane}{words.tmux && <kbd>Ctrl-b x</kbd>}</button>
         </div>}
-    {error && <p className="error" role="alert">{error}</p>}
+    {error && mode !== 'coordinator' && <p className="error" role="alert">{error}</p>}
   </dialog>
 }
 
@@ -338,7 +387,7 @@ export function ResumeChat({ api, chat, sessions, onClose, onOpened }: { api: Ap
   return <dialog {...modal} className="sheet" aria-labelledby="resume-title">
     <form onSubmit={resume}>
       <div className="sheet-heading"><h2 id="resume-title">Resume chat</h2><button type="button" className="icon-button" aria-label="Close" disabled={pending} onClick={onClose}><X /></button></div>
-      <p className="sheet-sub"><AgentIcon agent={chat.agent} size={14} />{chat.title || 'Untitled chat'}</p>
+      <p className="sheet-sub"><AgentIcon agent={chat.agent} size={14} /><span className="sheet-sub-text">{chat.title || 'Untitled chat'}</span></p>
       <p className="hint">Runs <code>{chat.agent === 'codex' ? 'codex resume' : 'claude --resume'}</code> in {chat.dir ?? 'your home folder'}.</p>
       <label htmlFor="resume-place">Open in</label>
       <SelectMenu id="resume-place" className="sm-field resume-place" value={place} disabled={pending} onChange={setPlace} options={[{ value: '', label: 'New session' }, ...sessions.map(session => ({ value: session.id, label: `New tab in ${session.name}` }))]} />
@@ -380,75 +429,6 @@ export function Tools({ api, pane, onPick, onClose }: { api: Api; pane: Pane; on
       {groups.map(group => <details key={group.title} className="tools-group"><summary>{group.title} <span className="group-count">{group.items.length}</span></summary>
         <ul>{group.items.map(item => <li key={item.name}><button type="button" onClick={() => onPick(insert(item.name))}><strong>{item.name.startsWith('$') ? item.name : '/' + item.name}</strong>{item.description && <small>{item.description}</small>}</button></li>)}</ul>
       </details>)}
-    </>}
-  </dialog>
-}
-
-// Model and effort, read from the agent's own /model picker (it opens, is read and closes again: a few seconds).
-// The model list costs about 5 seconds (the terminal opens /model), so keep the last one per agent and refresh on request.
-const modelCacheKey = (agent: string) => `tether.models.${agent}`
-function cachedModels(agent: string): ModelOptions | null {
-  try { return JSON.parse(localStorage.getItem(modelCacheKey(agent)) ?? 'null') as ModelOptions | null } catch { return null }
-}
-// Mark the model the status line shows now; the cached "current" flag may be old.
-function markCurrent(options: ModelOptions, label?: string, effort?: string): ModelOptions {
-  const name = label?.toLowerCase()
-  const match = name ? options.models.find(item => item.label.toLowerCase() === name) ?? options.models.find(item => item.label.toLowerCase().includes(name)) : undefined
-  return { ...options, models: match ? options.models.map(item => ({ ...item, current: item.id === match.id })) : options.models, current_effort: effort ?? options.current_effort }
-}
-export function ModelSheet({ api, pane, thread, currentLabel, currentEffort, advisor, onClose, onDone, onContinue }: { advisor?: Footer['advisor']; onContinue?: () => void; api: Api; pane: Pane; thread: string | null; currentLabel?: string; currentEffort?: string; onClose: () => void; onDone: (message: string) => void }) {
-  const initial = cachedModels(pane.agent)
-  const [data, setData] = useState<ModelOptions | null>(initial && markCurrent(initial, currentLabel, currentEffort))
-  const [note, setNote] = useState('')
-  const [loading, setLoading] = useState(!initial)
-  const [model, setModel] = useState(() => data ? (data.models.find(item => item.current) ?? data.models[0])?.id ?? '' : '')
-  const [effort, setEffort] = useState(data?.current_effort ?? '')
-  const [busy, setBusy] = useState(false)
-  const modal = useModal(true, () => { if (!busy) onClose() })
-  const [view, setView] = useState<'model' | 'codex'>('model')
-  const live = useRef(true)
-  useEffect(() => () => { live.current = false }, [])
-  const fetchList = useCallback(() => {
-    api<ModelOptions>('model-options', { session: pane.id, thread }).then(result => {
-      if (!live.current) return
-      try { localStorage.setItem(modelCacheKey(pane.agent), JSON.stringify(result)) } catch { /* private mode */ }
-      setData(result); setLoading(false)
-      setModel((result.models.find(item => item.current) ?? result.models[0])?.id ?? '')
-      setEffort(result.current_effort ?? '')
-    }, failure => { if (live.current) { setNote(errorText(failure)); setLoading(false) } })
-  }, [api, pane.id, pane.agent, thread])
-  useEffect(() => { if (!initial) fetchList() }, [])  // eslint-disable-line react-hooks/exhaustive-deps -- first open only
-  const chosen = data?.models.find(item => item.id === model)
-  const current = data?.models.find(item => item.current)
-  const changed = !!data && (model !== current?.id || (effort || null) !== (data.current_effort ?? null))
-  async function apply() {
-    if (!data) return
-    setBusy(true); setNote('Applying… the agent is being switched.')
-    try {
-      const result = await api<{ message?: string }>('model', { session: pane.id, thread, model, effort: effort && effort !== data.current_effort && chosen?.effort !== false ? effort : null })
-      onDone(result.message || 'Model changed.')
-    } catch (failure) { setNote(errorText(failure)); setBusy(false) }
-  }
-  return <dialog {...modal} className="sheet model-sheet" aria-labelledby="model-title">
-    <div className="sheet-heading"><h2 id="model-title">Model</h2><button type="button" className="icon-button" aria-label="Close" disabled={busy} onClick={onClose}><X /></button></div>
-    {onContinue && (pane.agent === 'claude' || pane.agent === 'codex') && <button type="button" className="secondary create-button" disabled={busy || loading} onClick={onContinue}><ArrowRightLeft size={16} />Continue with…</button>}
-    {pane.agent === 'claude' && <div ref={wheelSideways} className="settings-tabs model-tabs" role="tablist" aria-label="Model or Codex">
-      {(['model', 'codex'] as const).map(item => <button type="button" role="tab" key={item} id={`model-tab-${item}`} aria-selected={view === item} aria-controls="model-panel" tabIndex={view === item ? 0 : -1} disabled={busy}
-        onClick={() => setView(item)} onKeyDown={event => { if (event.key === 'ArrowLeft' || event.key === 'ArrowRight') { event.preventDefault(); const next = item === 'model' ? 'codex' : 'model'; setView(next); document.getElementById(`model-tab-${next}`)?.focus() } }}>
-        {item === 'model' ? 'This session' : 'Codex helper'}</button>)}
-    </div>}
-    {view === 'codex' ? <div role="tabpanel" id="model-panel" aria-labelledby="model-tab-codex"><GlobalCodexLevel api={api} /></div> : <>
-    <p className="sheet-sub">{pane.agent === 'antigravity' ? 'Applies as soon as you choose.' : 'Applies to this session only.'}</p>
-    {pane.agent === 'claude' && <TabAdvisor advisor={advisor} />}
-    {data && <div className="model-list" role="radiogroup" aria-label="Model">{data.models.map(item => <button key={item.id} type="button" role="radio" aria-checked={item.id === model} disabled={busy} onClick={() => setModel(item.id)}>
-      <span>{item.label}</span>{item.current && <small>current</small>}{item.id === model && <Check size={18} />}</button>)}</div>}
-    {data && data.efforts.length > 0 && chosen?.effort !== false && <fieldset className="choice"><legend>Effort</legend><div className="segmented effort-levels">
-      {data.efforts.map(level => <label key={level}><input type="radio" name="effort" value={level} checked={effort === level} disabled={busy} onChange={() => setEffort(level)} /><span>{level[0].toUpperCase() + level.slice(1)}</span></label>)}
-    </div></fieldset>}
-    {loading && <Loading className="hint" label="Reading the model list from the terminal… about 5 seconds." />}
-    {note && <p className="hint" role="status">{note}</p>}
-    {!loading && <button type="button" className="link-button refresh-models" disabled={busy} onClick={() => { setLoading(true); setNote(''); fetchList() }}><RotateCw size={14} />{data ? 'Refresh model list' : 'Try again'}</button>}
-    {data && <button type="button" className="primary create-button" disabled={busy || !changed} onClick={() => void apply()}>{busy ? 'Applying…' : 'Apply'}</button>}
     </>}
   </dialog>
 }
