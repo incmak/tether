@@ -139,10 +139,11 @@ export function useActionsDialog(at: Anchor | undefined, close: () => void) {
   return { ...modal, ...popover, className: at ? 'sheet popover' : 'sheet' }
 }
 
-export function SessionActions({ api, session, tabCount, pane, pinned, archived, canMoveUp, canMoveDown, startDelete = false, at, place, targets, marks, onMarks, onPin, onArchive, onMove, onProject, onDone, onClose, color, onColor, groups = [], group, onGroup, mainModel }: {
+export function SessionActions({ api, session, tabCount, pane, pinned, archived, canMoveUp, canMoveDown, startDelete = false, at, place, targets, marks, onMarks, onPin, onArchive, onMove, onProject, onDone, onClose, color, onColor, groups = [], group, onGroup, mainModel, onNewTab, onTabActions }: {
   mainModel?: MainModel
   color?: string; onColor?: (color: TagColor | null) => void; groups?: SessionGroup[]; group?: string; onGroup?: (group: SessionGroup | null, created?: SessionGroup) => void
   api: Api; session: Session; tabCount: number; pane: string; pinned: boolean; archived: boolean; canMoveUp: boolean; canMoveDown: boolean; startDelete?: boolean; at?: Anchor; place?: Place; targets: Session[]; marks?: ProjectMarks; onMarks?: () => void
+  onNewTab?: (at: Anchor) => void; onTabActions?: () => void
   onPin: () => void; onArchive: () => void; onMove: (step: -1 | 1) => void; onProject: () => void; onDone: (newPane?: string, direction?: 'right' | 'down') => void; onClose: () => void
 }) {
   const words = useWords()
@@ -201,6 +202,11 @@ export function SessionActions({ api, session, tabCount, pane, pinned, archived,
           <div className="sheet-buttons"><button type="button" className="secondary" disabled={pending} onClick={() => setRenaming(false)}>Cancel</button><button className="primary" disabled={pending}>{pending ? 'Renaming…' : 'Rename'}</button></div>
         </form>
       : <div className="action-list">
+          {onNewTab && <button disabled={pending} onClick={event => {
+            const box = event.currentTarget.getBoundingClientRect()
+            onNewTab({ x: box.left, y: box.bottom + 6 })
+          }}><Plus size={18} />{words.newRight}…</button>}
+          {onTabActions && <button disabled={pending} onClick={onTabActions}><Square size={18} />{words.Pane} actions…</button>}
           {onColor && <ColorRow value={color} disabled={pending} onChange={onColor} />}
           <button disabled={pending} onClick={() => { onPin(); onClose() }}>{pinned ? <PinOff size={18} /> : <Pin size={18} />}{pinned ? 'Unpin' : 'Pin to top'}</button>
           <button disabled={pending} onClick={() => { onArchive(); onClose() }}>{archived ? <ArchiveRestore size={18} /> : <Archive size={18} />}{archived ? 'Restore from archive' : 'Archive'}</button>

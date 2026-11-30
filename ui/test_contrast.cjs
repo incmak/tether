@@ -16,6 +16,10 @@ const schemes = load('src/schemes.ts', name => { assert.equal(name, './tones'); 
 const { contrast, mix, luminance, accentFill, accentInk, HOVER_SHARE, TINT_SHARE } = tones
 const SURFACES = ['bg', 'sidebar', 'surface', 'bubble', 'hover']
 const warningShare = Number(readFileSync('src/App.css', 'utf8').match(/\.context-mark \{[^}]+var\(--error\) (\d+)%/)[1]) / 100
+const tabletUsageShare = Number(readFileSync('src/TabletRail.css', 'utf8').match(/\.tablet-rail-attention \{[^}]+var\(--attention\) (\d+)%/)[1]) / 100
+const compactRollups = readFileSync('src/SidebarCompact.css', 'utf8').match(/:is\(\.side-mode-count, \.rollup\) \{([^}]*)\}/)[1]
+const compactPillFill = Number(compactRollups.match(/var\(--attention\) (\d+)%, transparent/)[1]) / 100
+const compactPillInk = Number(compactRollups.match(/var\(--attention\) (\d+)%, var\(--text\)/)[1]) / 100
 
 // One palette: { bg, sidebar, surface, bubble, hover, muted, accent, accentText, fill, ink }.
 function check(name, p) {
@@ -24,6 +28,12 @@ function check(name, p) {
   at('text on a hovered filled control', p.accentText, mix(p.fill, '#000000', HOVER_SHARE), 4.5)
   const warning = mix(p.error ?? (luminance(p.bg) < 0.2 ? darkSet.error : light.error), p.text, warningShare)
   for (const key of ['sidebar', 'hover']) at(`context warning on ${key}`, warning, p[key], 4.5)
+  const attention = p.attention ?? (luminance(p.bg) < 0.2 ? darkSet.attention : light.attention)
+  const usage = mix(attention, p.text, tabletUsageShare)
+  at('tablet plan usage on sidebar', usage, p.sidebar, 4.5)
+  for (const surface of ['sidebar', 'hover', 'surface']) {
+    at(`tablet count pill on ${surface}`, mix(attention, p.text, compactPillInk), mix(attention, p[surface], compactPillFill), 4.5)
+  }
   for (const key of SURFACES) {
     at(`accent text on ${key}`, p.ink, p[key], 4.5)
     at(`accent text on an accent tint of ${key}`, p.ink, mix(p.accent, p[key], TINT_SHARE), 4.5)

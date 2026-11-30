@@ -21,7 +21,7 @@ import { FolderMenu } from './SelectMenu'
 import type { Keep, ProjectMark, ProjectMarks } from './Project'
 import type { Agent, Api, ChatAgent, GroupInfo, Pane, PastChat, UsageData, UsageReport, UsageWindow } from './api'
 import { SESSION_NAME, SESSION_NAME_HELP, cronSummary, errorText } from './api'
-import { anchorOf, clipTitle, useModal, usePolling } from './hooks'
+import { anchorOf, clipTitle, useModal } from './hooks'
 import type { Anchor } from './hooks'
 import { AccountLogin } from './AccountLogin'
 import { useBrand } from './brand'
@@ -33,7 +33,7 @@ import type { Prefs } from './prefs'
 import { DRAG_CHAT, DRAG_PANE, DRAG_SESSION } from './workspace'
 import { resumeChat, resumeInNewSession, useChatHistory, useRemovedChat } from './ChatPicker'
 import type { ResumeTarget } from './ChatPicker'
-import { contextWarning, shareUsage } from './usage'
+import { contextWarning, usePlanUsage, useSharedUsage } from './usage'
 import { useHost } from './host'
 import { HostMenu } from './HostMenu'
 import { UpdateBanner } from './UpdateBanner'
@@ -49,6 +49,7 @@ import { HOLD_MS } from './gesture'
 import { exactField, field, matchSessions, searchWords } from './search'
 import type { SearchEntry, SessionMatch } from './search'
 import { fmtDateTime, useTetherZone } from './zone'
+import './SidebarCompact.css'
 
 // The avatars layout variant (layouts.css) shows a round avatar per session and tab: up to two initials, a colour from the name.
 const initials = (name: string) => (name.match(/[\p{L}\p{N}]+/gu) ?? ['?']).slice(0, 2).map(word => [...word][0]).join('').toUpperCase()
@@ -295,6 +296,8 @@ interface Props {
   onRestoreTab: (pane: Pane) => void
   onPastChat: (chat: PastChat) => void
   onSettings: () => void
+  onSharedUsage?: () => void
+  compact?: boolean
   /** Opens the undo history (Undo.tsx). */
   onUndoHistory?: () => void
   onBacklog: () => void
@@ -327,7 +330,7 @@ interface Props {
 // The drawer unmounts on close; the wide sidebar keeps its own scroll.
 let drawerScrollTop = 0
 
-export function Sidebar({ onDeck, now: appNow, review, reminder, reminders, api, sessions, selected, prefs, update, loaded, error, onRetry, onReload, onOpen, onNew, onActions, onPaneActions, onTaskMove, onStackActions, onPastChat, onSettings, onUndoHistory, onBacklog, work, onClose, slots, drag, onDropPane, onDropSession, onDropChat, onCommandMenu, onMessageAll, onFactory, marks, onMarks, onOpenShell, onShellsEnded, onAddPane, archivedTabs, onRestoreTab, stacks, tabPick }: Props) {
+export function Sidebar({ onDeck, now: appNow, review, reminder, reminders, api, sessions, selected, prefs, update, loaded, error, onRetry, onReload, onOpen, onNew, onActions, onPaneActions, onTaskMove, onStackActions, onPastChat, onSettings, onSharedUsage, compact = false, onUndoHistory, onBacklog, work, onClose, slots, drag, onDropPane, onDropSession, onDropChat, onCommandMenu, onMessageAll, onFactory, marks, onMarks, onOpenShell, onShellsEnded, onAddPane, archivedTabs, onRestoreTab, stacks, tabPick }: Props) {
   const host = useHost()
   const [query, setQuery] = useState('')
   const [reorder, setReorder] = useState<Section | null>(null)
@@ -366,7 +369,7 @@ export function Sidebar({ onDeck, now: appNow, review, reminder, reminders, api,
   const startCarry = (next: Carry | null) => { if (next) setRenaming(null); setCarry(next) }
   // Touch lifts a row at every width. A hold released on the spot still opens the menu.
   const root = useRef<HTMLDivElement>(null)
-  const hold = useRef<{ timer: number; x: number; y: number; lastX: number; lastY: number; lastAt: number; vx: number; vy: number; carried: Carry; label: string; menu: () => void; active: boolean; moved: boolean } | null>(null)
+  const hold = useRef<{ timer: number; x: number; y: number; lastX: number; lastY: number; lastAt: number; vx: number; vy: number; carried: Carry | null; label: string; menu: () => void; active: boolean; moved: boolean } | null>(null)
   const ghostRef = useRef<HTMLDivElement>(null)
   const ghostTimer = useRef(0)
   const [ghost, setGhost] = useState<{ x: number; y: number; label: string } | null>(null)
@@ -377,7 +380,7 @@ export function Sidebar({ onDeck, now: appNow, review, reminder, reminders, api,
     const edge = x < 118 ? 118 : x > window.innerWidth - 118 ? window.innerWidth - 118 : x
     return edge + (x - edge) * .25
   }
-  const holdStart = (event: React.TouchEvent, carried: Carry, label: string, menu: () => void) => {
+  const holdStart = (event: React.TouchEvent, carried: Carry | null, label: string, menu: () => void) => {
     if (reorder || event.touches.length !== 1) return
     const { clientX: x, clientY: y } = event.touches[0]
     if (hold.current) window.clearTimeout(hold.current.timer)
@@ -389,6 +392,7 @@ export function Sidebar({ onDeck, now: appNow, review, reminder, reminders, api,
       held.active = true
       held.lastAt = performance.now()
       navigator.vibrate?.(12)
+      if (!held.carried) return
       startCarry(held.carried)
       setGhost({ x: ghostX(held.x), y: held.y, label: held.label })
     }, HOLD_MS) }
@@ -417,7 +421,7 @@ export function Sidebar({ onDeck, now: appNow, review, reminder, reminders, api,
       if (!held || !touch) return
       if (event.touches.length !== 1) { cancel(); return }
       const far = Math.hypot(touch.clientX - held.x, touch.clientY - held.y) > 10
-      if (!held.active) { if (far) end(); return }  // a scroll or a swipe, not a hold
+      if (!held.active || !held.carried) { if (far) end(); return }  // a scroll or a swipe, not a hold
       event.preventDefault()
       held.moved ||= far
       const now = performance.now()
@@ -441,30 +445,32 @@ export function Sidebar({ onDeck, now: appNow, review, reminder, reminders, api,
       if (!held) return
       if (!held.active) { end(); return }
       event.preventDefault()  // no click after a hold
+      const carried = held.carried
+      if (!carried) { end(); held.menu(); return }
       const touch = event.changedTouches[0]
       const spot = touch ? spotAt(touch.clientX, touch.clientY) : null
       const { dropOn, merge, openChat, sessions, onDropPane, onDropSession, onDropChat } = latest.current
       const speed = matchMedia('(prefers-reduced-motion: reduce)').matches || performance.now() - held.lastAt > 100 ? 0 : Math.hypot(held.vx, held.vy)
       held.moved ||= speed > .4
-      const source = sessions.find(session => session.id === held.carried.session)
+      const source = sessions.find(session => session.id === carried.session)
       const slot = spot?.matches('.slot[data-slot]') ? Number(spot.dataset.slot) : NaN
       const target = sessions.find(session => session.id === spot?.dataset.id)
-      const committed = held.moved && !!(Number.isInteger(slot) && onDropPane || spot?.classList.contains('new-session-drop') && (held.carried.pane || held.carried.chat) || target && target.id !== held.carried.session)
+      const committed = held.moved && !!(Number.isInteger(slot) && onDropPane || spot?.classList.contains('new-session-drop') && (carried.pane || carried.chat) || target && target.id !== carried.session)
       const box = committed ? spot?.getBoundingClientRect() : null
       finishGhost(box ? ghostX(box.left + box.width / 2) : ghostX(held.x), box ? box.top + box.height / 2 : held.y, committed, speed)
       end()
       if (!held.moved) { setCarry(null); held.menu(); return }
       if (Number.isInteger(slot) && onDropPane) {
         setCarry(null)
-        if (held.carried.chat) onDropChat?.(JSON.stringify({ id: held.carried.chat.id, agent: held.carried.chat.agent }), slot, null)
-        else if (held.carried.pane) onDropPane(held.carried.pane, slot, null)
+        if (carried.chat) onDropChat?.(JSON.stringify({ id: carried.chat.id, agent: carried.chat.agent }), slot, null)
+        else if (carried.pane) onDropPane(carried.pane, slot, null)
         else if (source?.panes.length === 1) onDropPane(source.panes[0].id, slot, null)
         else if (source) onDropSession?.(source.id)
         return
       }
-      if (spot?.classList.contains('new-session-drop') && held.carried.chat) { openChat(held.carried.chat, null); return }
-      if (spot?.classList.contains('new-session-drop') && held.carried.pane) { merge('break', held.carried.pane); return }
-      if (target && target.id !== held.carried.session) dropOn(target)
+      if (spot?.classList.contains('new-session-drop') && carried.chat) { openChat(carried.chat, null); return }
+      if (spot?.classList.contains('new-session-drop') && carried.pane) { merge('break', carried.pane); return }
+      if (target && target.id !== carried.session) dropOn(target)
       else setCarry(null)
     }
     const cancel = () => { const held = hold.current; if (held?.active) { finishGhost(ghostX(held.x), held.y, false, 0); setCarry(null) } end() }
@@ -567,25 +573,28 @@ export function Sidebar({ onDeck, now: appNow, review, reminder, reminders, api,
     else if (event.key === 'Escape' && query) { event.preventDefault(); event.stopPropagation(); setQuery('') }
   }
   const brand = useBrand()
-  return <div className={`sidebar-inner ${ghost ? 'touch-carrying' : ''}`} ref={root}>
-    <div className="sidebar-top">
+  const newSession = <button className="icon-button" aria-label="New session" title="New session" aria-haspopup="dialog" onClick={event => { const box = event.currentTarget.getBoundingClientRect(); onNew(matchMedia('(hover: hover)').matches ? { x: box.left, y: box.bottom + 6 } : undefined) }}><Plus size={20} /></button>
+  const factory = onFactory && <button className="icon-button" aria-label="Factory view" title="Factory view" aria-haspopup="dialog" onClick={onFactory}><Factory size={19} /></button>
+  const messageAll = onMessageAll && <button className="icon-button" aria-label="Message all sessions" title="Message all sessions" onClick={onMessageAll}><MessagesSquare size={19} /></button>
+  return <div className={`sidebar-inner${compact ? ' sidebar-compact' : ''} ${ghost ? 'touch-carrying' : ''}`} ref={root}>
+    {!compact && <div className="sidebar-top">
       <div className="sidebar-brand"><img src={brand.icon} alt="" width="22" height="22" /><span title={brand.name}>{brand.name}</span></div>
-      <span className="sidebar-top-actions">{onFactory && <button className="icon-button" aria-label="Factory view" title="Factory view" aria-haspopup="dialog" onClick={onFactory}><Factory size={19} /></button>}{onMessageAll && <button className="icon-button" aria-label="Message all sessions" title="Message all sessions" onClick={onMessageAll}><MessagesSquare size={19} /></button>}<button className="icon-button" aria-label="New session" title="New session" aria-haspopup="dialog" onClick={event => { const box = event.currentTarget.getBoundingClientRect(); onNew(matchMedia('(hover: hover)').matches ? { x: box.left, y: box.bottom + 6 } : undefined) }}><Plus size={20} /></button>
+      <span className="sidebar-top-actions">{factory}{messageAll}{newSession}
       {onClose && <button className="icon-button" aria-label="Close sessions" onClick={onClose}><X size={20} /></button>}</span>
-    </div>
+    </div>}
     <div className="sidebar-search-row"><label className="sidebar-search"><Search size={16} aria-hidden="true" /><input type="search" placeholder="Search" aria-label="Search sessions" aria-keyshortcuts={onCommandMenu ? undefined : 'Control+K Meta+K'} value={query} onChange={event => setQuery(event.target.value)} onKeyDown={searchKeys} />{onCommandMenu
       ? <button type="button" className="search-key" aria-label="Command menu" aria-keyshortcuts="Control+K Meta+K" title="Go to a pane or run a command" onClick={onCommandMenu}>{shortcutLabel}</button>
-      : <kbd className="search-key" aria-hidden="true">{shortcutLabel}</kbd>}</label><button type="button" className="icon-button organize-button" aria-label="Organize sessions" title="Group and sort" aria-haspopup="dialog" onClick={event => setOrganizing({ at: matchMedia('(hover: hover)').matches ? anchorOf(event) : undefined })}><SlidersHorizontal size={17} /></button></div>
-    <BacklogButton api={api} onOpen={onBacklog} />
+      : <kbd className="search-key" aria-hidden="true">{shortcutLabel}</kbd>}</label><button type="button" className="icon-button organize-button" aria-label="Organize sessions" title="Group and sort" aria-haspopup="dialog" onClick={event => setOrganizing({ at: matchMedia('(hover: hover)').matches ? anchorOf(event) : undefined })}><SlidersHorizontal size={17} /></button>{compact && newSession}</div>
+    {!compact && <><BacklogButton api={api} onOpen={onBacklog} />
     {reminders && <RemindersButton due={reminders.due} onOpen={reminders.onOpen} />}
-    {work && <WorkButton links={work} />}
+    {work && <WorkButton links={work} />}</>}
     {!search && <div className="side-modes">
       <div className="side-mode-switch" role="group" aria-label="Sidebar view">
         <button type="button" aria-pressed={catchUp} onClick={() => update(() => ({ sideMode: 'catchup' }))}>Catch up{loaded && waitingTotal > 0 && <span className="side-mode-count"><span className="visually-hidden">, </span>{waitingTotal}<span className="visually-hidden"> need you</span></span>}</button>
         <button type="button" aria-pressed={!catchUp} onClick={() => update(() => ({ sideMode: 'sessions' }))}>Sessions</button>
       </div>
-      {!catchUp && foldable.length > 0 && <button type="button" className="side-fold" aria-label={anyOpen ? 'Collapse all sessions' : 'Expand all sessions'} title={anyOpen ? 'Collapse all' : 'Expand all'} onClick={() => foldAll(!anyOpen)}>{anyOpen ? <ChevronsDownUp size={16} aria-hidden="true" /> : <ChevronsUpDown size={16} aria-hidden="true" />}</button>}
-      {!catchUp && <button type="button" className="side-active" aria-pressed={prefs.activeOnly} title={prefs.activeOnly ? 'Show quiet sessions and tabs' : 'Fold sessions and tabs with nothing new'} aria-label="Active only" onClick={() => update(current => ({ activeOnly: !current.activeOnly }))}><ListFilter size={16} aria-hidden="true" /></button>}
+      {(compact || (!catchUp && foldable.length > 0)) && <button type="button" className="side-fold" data-slot-hidden={compact && (catchUp || !foldable.length) ? '' : undefined} aria-label={anyOpen ? 'Collapse all sessions' : 'Expand all sessions'} title={anyOpen ? 'Collapse all' : 'Expand all'} onClick={() => foldAll(!anyOpen)}>{anyOpen ? <ChevronsDownUp size={16} aria-hidden="true" /> : <ChevronsUpDown size={16} aria-hidden="true" />}</button>}
+      {(compact || !catchUp) && <button type="button" className="side-active" data-slot-hidden={compact && catchUp ? '' : undefined} aria-pressed={prefs.activeOnly} title={prefs.activeOnly ? 'Show quiet sessions and tabs' : 'Fold sessions and tabs with nothing new'} aria-label="Active only" onClick={() => update(current => ({ activeOnly: !current.activeOnly }))}><ListFilter size={16} aria-hidden="true" /></button>}
     </div>}
     {organizing && <OrganizeMenu api={api} sessions={sessions.filter(session => !isArchived(session, prefs.archived))} prefs={prefs} update={update} at={organizing.at} onClose={() => setOrganizing(null)} />}
     <nav className="session-groups" aria-label="Sessions" data-select-scope="">
@@ -596,13 +605,18 @@ export function Sidebar({ onDeck, now: appNow, review, reminder, reminders, api,
       {groups.map(group => { const waits = group.key === 'archived' ? 0 : waitCount(group.items.flatMap(session => session.panes), now, prefs.attention)
         const quiet = foldQuiet(group.key) ? group.items.filter(quietSession) : [], showQuiet = quietOpen.includes(group.key)
         const items = showQuiet || !quiet.length ? group.items : group.items.filter(session => !quiet.includes(session))
+        const total = group.items.length + (group.key === 'archived' ? hiddenTabs.length : 0)
+        const count = loaded ? <span className="group-count">{compact ? total : `· ${total}`}</span> : !error && <span className="group-count" aria-hidden="true"><Bone w="1.4em" /></span>
         return <section key={group.key} className="group">
         <div className="group-head">
-          <button className="group-toggle" aria-expanded={isOpen(group.key)} onClick={() => toggle(group.key)}><span className="side-group-name" title={group.title}>{group.title}</span>{loaded ? <span className="group-count">· {group.items.length + (group.key === 'archived' ? hiddenTabs.length : 0)}</span> : !error && <span className="group-count" aria-hidden="true"><Bone w="1.4em" /></span>}{waits > 0 && <span className="rollup">{waits}<span className="visually-hidden"> need you</span></span>}{group.key === 'archived' && !isOpen('archived') && [...group.items.map(session => session.panes), ...hiddenTabs.map(pane => [pane])].some(list => status(list, prefs.seen, selected).kind === 'approval') && <span className="state-dot approval" role="img" aria-label="An archived session needs you" />}<ChevronRight size={14} className="chevron" /></button>
+          <button className="group-toggle" aria-expanded={isOpen(group.key)}
+            aria-describedby={compact && waits > 0 ? `tablet-group-${group.key}-waiting` : undefined}
+            onClick={() => toggle(group.key)}><span className="side-group-name" title={group.title}>{group.title}</span>{count}{!compact && waits > 0 && <span className="rollup">{waits}<span className="visually-hidden"> need you</span></span>}{group.key === 'archived' && !isOpen('archived') && [...group.items.map(session => session.panes), ...hiddenTabs.map(pane => [pane])].some(list => status(list, prefs.seen, selected).kind === 'approval') && <span className="state-dot approval" role="img" aria-label="An archived session needs you" />}<ChevronRight size={14} className="chevron" /></button>
           {isOpen(group.key) && group.items.length > 1 && !search && manual && group.key !== 'archived' && <button className="group-edit" onClick={() => setReorder(reorder === group.key ? null : group.key)}>{reorder === group.key ? 'Done' : 'Reorder'}</button>}
+          {compact && waits > 0 && <span className="rollup" id={`tablet-group-${group.key}-waiting`}>{waits} need you</span>}
         </div>
         {isOpen(group.key) && group.key === 'archived' && !group.items.length ? null : isOpen(group.key) && (group.items.length
-          ? <SessionList workMarks={work?.marks} items={items} now={now} activeOnly={foldQuiet(group.key)} reorder={reorder === group.key} selected={selected} prefs={prefs} update={update} onOpen={onOpen} onActions={onActions} onPaneActions={onPaneActions} onTaskMove={onTaskMove} onStackActions={onStackActions} onMove={ids => moveWithin(group.items, ids)} pinned={group.key === 'pinned'} slots={slots ?? []} canDrag={!!drag} swipe={!drawer} api={api} carry={carry} onCarry={startCarry} onDrop={dropOn} onHold={holdStart} touchOver={touchOver} renaming={renameRow} onRenamed={renamed} marks={marks} onAddPane={onAddPane} matches={matches} tabPick={tabPick} />
+          ? <SessionList compact={compact} workMarks={work?.marks} items={items} now={now} activeOnly={foldQuiet(group.key)} reorder={reorder === group.key} selected={selected} prefs={prefs} update={update} onOpen={onOpen} onActions={onActions} onPaneActions={onPaneActions} onTaskMove={onTaskMove} onStackActions={onStackActions} onMove={ids => moveWithin(group.items, ids)} pinned={group.key === 'pinned'} slots={slots ?? []} canDrag={!!drag} swipe={!drawer} api={api} carry={carry} onCarry={startCarry} onDrop={dropOn} onHold={holdStart} touchOver={touchOver} renaming={renameRow} onRenamed={renamed} marks={marks} onAddPane={onAddPane} matches={matches} tabPick={tabPick} />
           : !loaded ? !error && <SkeletonRows count={rememberedCount(`sidebar.${group.key}`, 2, 6)} label="Finding sessions…" className="sidebar-skeleton" meta={false} />
           : <p className="group-empty">{search ? 'No sessions or tabs match.' : group.key === 'terminals' ? 'No plain terminals. Create one with New session.' : 'Nothing here yet.'}</p>)}
         {isOpen(group.key) && quiet.length > 0 && <button type="button" className="quiet-more" aria-expanded={showQuiet} onClick={() => setQuietOpen(list => showQuiet ? list.filter(key => key !== group.key) : [...list, group.key])}>{showQuiet ? 'Fold' : 'Show'} {quiet.length} quiet {quiet.length === 1 ? 'session' : 'sessions'}</button>}
@@ -611,7 +625,7 @@ export function Sidebar({ onDeck, now: appNow, review, reminder, reminders, api,
           <button type="button" className="icon-button archived-tab-restore" aria-label={`Restore ${paneTitle(pane)}`} title="Restore" onClick={() => onRestoreTab(pane)}><ArchiveRestore size={16} /></button>
         </li>)}</ul>}
       </section> })}
-      <ShellList api={api} open={isOpen('shells')} onToggle={() => toggle('shells')} onOpenShell={onOpenShell} onEnded={panes => onShellsEnded?.(panes)} />
+      <ShellList api={api} compact={compact} open={isOpen('shells')} onToggle={() => toggle('shells')} onOpenShell={onOpenShell} onEnded={panes => onShellsEnded?.(panes)} />
       {(carry?.pane || carry?.chat) && <div className={`new-session-drop ${overNew ? 'over' : ''}`} onDragOver={event => { event.preventDefault(); event.dataTransfer.dropEffect = 'move'; setOverNew(true) }} onDragLeave={() => setOverNew(false)} onDrop={event => { event.preventDefault(); if (carry.chat) openChat(carry.chat, null); else merge('break', carry.pane!) }}><Plus size={14} aria-hidden="true" />New session</div>}
       <section className="group">
         <div className="group-head"><button className="group-toggle" aria-expanded={isOpen('past')} onClick={() => toggle('past')}>Past chats<ChevronRight size={14} className="chevron" /></button></div>
@@ -622,10 +636,16 @@ export function Sidebar({ onDeck, now: appNow, review, reminder, reminders, api,
     {ghost && <div ref={ghostRef} className="touch-ghost" aria-hidden="true" style={{ transform: `translate3d(${ghost.x}px, ${ghost.y}px, 0)` }}><span>{ghost.label}</span></div>}
     {confirming && <MergeConfirm {...confirming} marks={marks} onMerge={keep => merge('session', confirming.source.id, confirming.target.id, keep)} onCancel={() => setConfirming(null)} />}
     <footer className="sidebar-footer">
-      <RunningNow sessions={sessions} selected={selected} onOpen={onOpen} />
+      {!compact && <RunningNow sessions={sessions} selected={selected} onOpen={onOpen} />}
       <UpdateBanner />
-      <Usage api={api} />
-      <div className="footer-row"><HostMenu host={host} hosts={prefs.hosts ?? []} onChange={hosts => update(() => ({ hosts }))} /><ReloadButton onReload={onReload} />{onUndoHistory && <button type="button" className="icon-button" aria-label="Undo history" title="Undo history" onClick={onUndoHistory}><History size={18} /></button>}<button className="icon-button" aria-label="Settings" title="Settings" onClick={onSettings}><Settings size={18} /></button></div>
+      {!compact && (onSharedUsage ? <SharedUsage onOpen={onSharedUsage} /> : <Usage api={api} />)}
+      <div className="footer-row">
+        <HostMenu host={host} hosts={prefs.hosts ?? []} onChange={hosts => update(() => ({ hosts }))} />
+        {compact && <>{factory}{messageAll}</>}
+        <ReloadButton onReload={onReload} />
+        {onUndoHistory && <button type="button" className="icon-button" aria-label="Undo history" title="Undo history" onClick={onUndoHistory}><History size={18} /></button>}
+        {!compact && <button className="icon-button" aria-label="Settings" title="Settings" onClick={onSettings}><Settings size={18} /></button>}
+      </div>
     </footer>
   </div>
 }
@@ -647,7 +667,7 @@ function projectMark(mark: ProjectMark | undefined) {
 // The stack state dot, as in the chat header's stack row (Groups.tsx).
 const STACK_DOT = { needs: 'approval', done: 'done', working: 'working', idle: 'idle' } as const
 
-function SessionList({ now, activeOnly, matches, workMarks, items, reorder, selected, prefs, update, onOpen, onActions, onPaneActions, onTaskMove, onStackActions, onMove, pinned, slots, canDrag, swipe, api, carry, onCarry, onDrop, onHold, touchOver, renaming, onRenamed, marks, onAddPane, tabPick }: { tabPick?: TabPickControls; now: number; activeOnly: boolean; workMarks?: WorkLinks['marks']; onAddPane?: Props['onAddPane']; marks?: ProjectMarks; onHold: (event: React.TouchEvent, carried: Carry, label: string, menu: () => void) => void; touchOver: string | null; items: Session[]; reorder: boolean; selected: string | undefined; prefs: Prefs; update: Props['update']; onOpen: Props['onOpen']; onActions: Props['onActions']; onPaneActions: Props['onPaneActions']; onTaskMove: Props['onTaskMove']; onStackActions?: Props['onStackActions']; onMove: (ids: string[]) => void; pinned: boolean; slots: string[]; canDrag: boolean; swipe: boolean; api: Api; carry: Carry | null; onCarry: (carry: Carry | null) => void; onDrop: (target: Session) => void; renaming: Moved | null; onRenamed: () => void; matches?: Map<string, SessionMatch> | null }) {
+function SessionList({ compact, now, activeOnly, matches, workMarks, items, reorder, selected, prefs, update, onOpen, onActions, onPaneActions, onTaskMove, onStackActions, onMove, pinned, slots, canDrag, swipe, api, carry, onCarry, onDrop, onHold, touchOver, renaming, onRenamed, marks, onAddPane, tabPick }: { compact: boolean; tabPick?: TabPickControls; now: number; activeOnly: boolean; workMarks?: WorkLinks['marks']; onAddPane?: Props['onAddPane']; marks?: ProjectMarks; onHold: (event: React.TouchEvent, carried: Carry | null, label: string, menu: () => void) => void; touchOver: string | null; items: Session[]; reorder: boolean; selected: string | undefined; prefs: Prefs; update: Props['update']; onOpen: Props['onOpen']; onActions: Props['onActions']; onPaneActions: Props['onPaneActions']; onTaskMove: Props['onTaskMove']; onStackActions?: Props['onStackActions']; onMove: (ids: string[]) => void; pinned: boolean; slots: string[]; canDrag: boolean; swipe: boolean; api: Api; carry: Carry | null; onCarry: (carry: Carry | null) => void; onDrop: (target: Session) => void; renaming: Moved | null; onRenamed: () => void; matches?: Map<string, SessionMatch> | null }) {
   const stackListId = useId()
   // A row with focus unmounts when its stack folds again (the selection moved out of it). Focus then goes to that stack's fold button.
   // Only a removed row counts: a blur while the row is still in the page clears the record, so focus the user moved stays put.
@@ -753,6 +773,8 @@ function SessionList({ now, activeOnly, matches, workMarks, items, reorder, sele
       // Until you open or fold it, a session opens only when a tab waits on you or is the open tab.
       const waits = waitCount(session.panes, now, prefs.attention)
       const open = !multi || filtered || (prefs.expanded[session.id] ?? (waits > 0 || active))
+      const foldedCount = compact && multi && !open && renaming?.session !== session.id
+      const countId = foldedCount ? `${stackListId}-session-${sessionIndex}` : undefined
       const toggleOpen = () => update(current => ({ expanded: { ...current.expanded, [session.id]: !open } }))
       const quietTabs = new Set(activeOnly && multi && !only
         ? tabs.filter(pane => isQuiet(pane, prefs.seen, selected, now, prefs.attention)).map(pane => pane.id) : [])
@@ -787,8 +809,12 @@ function SessionList({ now, activeOnly, matches, workMarks, items, reorder, sele
             onMouseEnter={clipTitle} onTouchStart={event => onHold(event, { session: session.id, pane: pane.id }, name, () => onPaneActions(pane))}
             onClick={event => pickOr(event, pane.id, () => onOpen(pane))}
             onContextMenu={event => { event.preventDefault(); actions(event) }}>
-            <TaskDot state={state} title={doneBy || undefined} /><span className="task-row-text"><span className="pane-child-name">{name}</span><TaskFrom pane={pane} /></span>
-            {pane.task && <span className="task-role">{taskRole(pane)}</span>}{pane.coordinator && <Network size={13} className="side-coordinator" aria-hidden="true" />}
+            <TaskDot state={state} title={doneBy || undefined} /><span className="task-row-text">
+              {compact && pane.task ? <span className="compact-helper-name"><span className="pane-child-name">{name}</span><span className="task-role"> · {taskRole(pane)}</span></span>
+                : <span className="pane-child-name">{name}</span>}
+              <TaskFrom pane={pane} />
+            </span>
+            {!compact && pane.task && <span className="task-role">{taskRole(pane)}</span>}{pane.coordinator && <Network size={13} className="side-coordinator" aria-hidden="true" />}
             <WorkMark mark={workMarks?.[pane.id]} /><CronMark pane={pane} />{tagDot(prefs.colors?.[pane.id])}
             <ContextMark warning={context} />{slotKey(pane.id)}
           </button>
@@ -884,11 +910,11 @@ function SessionList({ now, activeOnly, matches, workMarks, items, reorder, sele
           <button type="button" tabIndex={swiped === session.id ? 0 : -1} onClick={() => { update(toggleArchive(session)); setSwiped(null) }}>{archived ? <ArchiveRestore size={18} /> : <Archive size={18} />}{archived ? 'Restore' : 'Archive'}</button>
           <button type="button" className="swipe-delete" tabIndex={swiped === session.id ? 0 : -1} onClick={() => { setSwiped(null); onActions(session, true) }}><Trash2 size={18} />Delete</button>
         </span>
-        <div className={`session-row ${active && !multi ? 'selected' : ''} ${multi ? 'session-head' : ''}`}>
-          {renaming?.session === session.id ? <RenameRow key={renaming.pane} api={api} moved={renaming} onDone={onRenamed} /> : <button className={!multi && tabPick?.picked.has(session.panes[0].id) ? 'session-main picked' : 'session-main'} {...dragAs(multi ? DRAG_SESSION : DRAG_PANE, multi ? session.id : session.panes[0].id, { session: session.id })} data-select-pane={multi ? undefined : session.panes[0].id} aria-current={active && !multi ? 'page' : undefined} aria-expanded={multi && !filtered ? open : undefined} onMouseEnter={clipTitle} onTouchStart={event => onHold(event, { session: session.id }, session.name, () => onActions(session))} onClick={event => { if (swiped) { setSwiped(null); return } if (multi && !filtered) toggleOpen(); else if (multi) onOpen(target); else pickOr(event, target.id, () => onOpen(target)) }} onContextMenu={event => { event.preventDefault(); onActions(session, false, anchorOf(event)) }}>
+        <div data-panel-active={compact && active ? true : undefined} className={`session-row ${active && !multi ? 'selected' : ''} ${multi ? 'session-head' : ''}`}>
+          {renaming?.session === session.id ? <RenameRow key={renaming.pane} api={api} moved={renaming} onDone={onRenamed} /> : <button className={!multi && tabPick?.picked.has(session.panes[0].id) ? 'session-main picked' : 'session-main'} {...dragAs(multi ? DRAG_SESSION : DRAG_PANE, multi ? session.id : session.panes[0].id, { session: session.id })} data-select-pane={multi ? undefined : session.panes[0].id} aria-current={active && !multi ? 'page' : undefined} aria-expanded={multi && !filtered ? open : undefined} aria-describedby={countId} onMouseEnter={clipTitle} onTouchStart={event => onHold(event, { session: session.id }, session.name, () => onActions(session))} onClick={event => { if (swiped) { setSwiped(null); return } if (multi && !filtered) toggleOpen(); else if (multi) onOpen(target); else pickOr(event, target.id, () => onOpen(target)) }} onContextMenu={event => { event.preventDefault(); onActions(session, false, anchorOf(event)) }}>
             {multi && !filtered && <ChevronRight size={14} className="chevron" aria-hidden="true" />}
-            {!multi && dot(state)}
-            {!multi && avatar(session.name)}
+            {(!multi || compact) && dot(state)}
+            {!compact && !multi && avatar(session.name)}
             <span className="session-text">
               <span className="session-title"><span className="session-title-name">{session.name}</span>{tag}
                 {pinned ? null : prefs.pinned.includes(session.id) && <Pin size={11} aria-label="Pinned" />}{projectMark(marks?.[session.id])}
@@ -900,7 +926,7 @@ function SessionList({ now, activeOnly, matches, workMarks, items, reorder, sele
               {prefs.showPaths && <span className="session-folder"><bdi dir="ltr">{session.dir}</bdi></span>}
             </span>
             {!multi && slotKey(session.panes[0].id)}
-            {multi && (waits > 0 ? <span className="rollup">{waits}<span className="visually-hidden"> need you</span></span> : !open && state.kind !== 'idle' && dot(state))}
+            {!compact && multi && (waits > 0 ? <span className="rollup">{waits}<span className="visually-hidden"> need you</span></span> : !open && state.kind !== 'idle' && dot(state))}
             {!multi && tabPick?.picked.has(session.panes[0].id) && <span className="visually-hidden">, selected</span>}
           </button>}
           {onAddPane && !reorder && !dropping && renaming?.session !== session.id && <button type="button" className="session-add" aria-label={`${words.newRight} in ${session.name}`} title={words.newRight} aria-haspopup="dialog" onClick={event => { const box = event.currentTarget.getBoundingClientRect(); onAddPane(session, { x: box.left, y: box.bottom + 6 }) }}><Plus size={15} aria-hidden="true" /></button>}
@@ -908,6 +934,9 @@ function SessionList({ now, activeOnly, matches, workMarks, items, reorder, sele
           {tabPick && !multi && !reorder && !dropping && renaming?.session !== session.id && <button type="button" className="row-close" aria-label={`Close ${session.name}`} title={`Close ${words.pane}`} onClick={event => tabPick.onCloseTab(session.panes[0].id, anchorOf(event))}><X size={14} aria-hidden="true" /></button>}
           {dropping && <span className="merge-hint" aria-hidden="true">{carry.pane ? 'Move here' : carry.chat ? 'Open here' : 'Merge here'}</span>}
           {reorder && <span className="grip" aria-label={`Drag to move ${session.name}`} onPointerDown={event => { dragging.current = session.id; order.current = null; event.currentTarget.setPointerCapture(event.pointerId) }} onPointerMove={drag} onPointerUp={() => { if (order.current) onMove(order.current); dragging.current = null; order.current = null; setPreview(null) }} onPointerCancel={() => { dragging.current = null; order.current = null; setPreview(null) }}><GripVertical size={18} /></span>}
+          {foldedCount && <span id={countId} className={waits > 0 ? 'rollup' : 'group-count'}>
+            {waits > 0 ? `${waits} need you` : <>{session.panes.length}<span className="visually-hidden"> tabs</span></>}
+          </span>}
         </div>
         </div>
         {multi && open && !reorder && <ul className="pane-children">{stacked
@@ -920,23 +949,30 @@ function SessionList({ now, activeOnly, matches, workMarks, items, reorder, sele
               const tabsId = `${stackListId}-${sessionIndex}-${placeIndex}`
               const foldLabel = containsSelected ? `Tabs of stack ${place.name} stay shown while one of them is open`
                 : `${stackOpen ? 'Fold' : 'Show'} tabs of stack ${place.name}`
+              const fold = <button type="button" className="pane-stack-fold" aria-expanded={stackOpen} aria-controls={tabsId}
+                aria-disabled={containsSelected || undefined} aria-label={foldLabel} title={foldLabel}
+                onClick={() => { if (!containsSelected) update(current => ({ expanded: { ...current.expanded, [key]: !stackOpen } })) }}>
+                <ChevronRight size={14} className="chevron" aria-hidden="true" />
+              </button>
+              const stackActions = compact && place.id && onStackActions ? (at?: Anchor) => onStackActions(session, place.id, at) : undefined
               return <li key={placeKey} className="pane-stack" onFocus={event => { focusedRow.current = { stack: event.currentTarget, row: event.target } }}
                 onBlur={event => { const row = event.target; queueMicrotask(() => { if (row.isConnected && focusedRow.current?.row === row) focusedRow.current = null }) }}>
                 <div className="pane-stack-row">
-                  <button type="button" className={`pane-stack-head${containsSelected ? ' current' : ''}`}
+                  {compact && fold}
+                  <button type="button"
+                    onTouchStart={stackActions && (event => onHold(event, null, place.name, stackActions))}
+                    onContextMenu={stackActions && (event => { event.preventDefault(); stackActions(anchorOf(event)) })}
+                    className={`pane-stack-head${containsSelected ? ' current' : ''}`}
                     aria-label={`Stack ${place.name}, ${place.panes.length} ${place.panes.length === 1 ? 'tab' : 'tabs'}${placeWaits ? `, ${placeWaits} need you` : ''}. Open it`}
                     onClick={() => { const pane = tabFor(session.id, place); if (pane) onOpen(pane) }}>
                     <span className={`state-dot ${placeWaits ? STACK_DOT.needs : STACK_DOT[topState(place.panes, prefs.seen, selected)]}`} aria-hidden="true" />
-                    <span className="pane-child-name">{place.name}</span><span className="group-count" aria-hidden="true">{place.panes.length}</span>
+                    <span className="pane-child-name">{place.name}</span>{!compact && <span className="group-count" aria-hidden="true">{place.panes.length}</span>}
                   </button>
-                  <button type="button" className="pane-stack-fold" aria-expanded={stackOpen} aria-controls={tabsId}
-                    aria-disabled={containsSelected || undefined} aria-label={foldLabel} title={foldLabel}
-                    onClick={() => { if (!containsSelected) update(current => ({ expanded: { ...current.expanded, [key]: !stackOpen } })) }}>
-                    <ChevronRight size={14} className="chevron" aria-hidden="true" />
-                  </button>
+                  {!compact && fold}
                   {place.id && onStackActions && <button type="button" className="pane-stack-actions" aria-haspopup="dialog"
                     aria-label={`Actions for stack ${place.name}`} title={`Actions for stack ${place.name}`}
                     onClick={event => onStackActions(session, place.id, anchorOf(event))}><MoreHorizontal size={14} aria-hidden="true" /></button>}
+                  {compact && !stackOpen && <span className="group-count" aria-hidden="true">{place.panes.length}</span>}
                 </div>
                 {/* The folded list stays as an empty hidden node, so aria-controls always names an element. */}
                 <ul id={tabsId} className="pane-stack-tabs" hidden={!stackOpen}>{stackOpen && rows(place.panes)}</ul>
@@ -971,7 +1007,7 @@ function RenameRow({ api, moved, onDone }: { api: Api; moved: Moved; onDone: () 
 
 const PAST_SOURCES = [['all', 'All'], ['claude', 'Claude'], ['codex', 'Codex']] as const
 // Claude and Codex chats, newest first. A row drags into a workspace slot or onto a session; a chat that is open now moves as its pane.
-function PastChats({ api, search, showPaths, onPick, sessions, drag, onCarry, onHold }: { api: Api; search: string; showPaths: boolean; onPick: (chat: PastChat) => void; sessions: Session[]; drag: boolean; onCarry: (carried: Carry | null) => void; onHold: (event: React.TouchEvent, carried: Carry, label: string, menu: () => void) => void }) {
+function PastChats({ api, search, showPaths, onPick, sessions, drag, onCarry, onHold }: { api: Api; search: string; showPaths: boolean; onPick: (chat: PastChat) => void; sessions: Session[]; drag: boolean; onCarry: (carried: Carry | null) => void; onHold: (event: React.TouchEvent, carried: Carry | null, label: string, menu: () => void) => void }) {
   const [text, setText] = useState('')
   const [agent, setAgent] = useState<'all' | ChatAgent>('all')
   const [dir, setDir] = useState('')
@@ -1039,22 +1075,28 @@ function Meter({ name, window }: { name: string; window: UsageWindow }) {
   </li>
 }
 
-// Plan limits for Claude and Codex. Both are account-wide, so one report covers every session.
-function Usage({ api }: { api: Api }) {
-  const fetcher = useCallback((signal: AbortSignal) => api<UsageData>('usage', undefined, signal), [api])
-  const { data, refresh } = usePolling(fetcher, 60000)
-  const [details, setDetails] = useState(false)
-  useEffect(() => shareUsage(data), [data])
-  if (!data) return null
+function UsageMeters({ data, onOpen }: { data: UsageData; onOpen: () => void }) {
   const rows = [['Claude', data.claude], ['Codex', data.codex]] as const
+  return <button type="button" className="usage-button" aria-label="Plan usage. Show details" onClick={onOpen}>
+    <ul className="usage">
+      {rows.map(([name, report]) => report?.windows.length
+        ? report.windows.map(window => <Meter key={name + window.label} name={name} window={window} />)
+        : <li key={name} className="meter empty"><span className="meter-name">{name}</span><span className="meter-none">No usage report yet</span></li>)}
+    </ul>
+  </button>
+}
+
+function SharedUsage({ onOpen }: { onOpen: () => void }) {
+  const data = useSharedUsage()
+  return data ? <UsageMeters data={data} onOpen={onOpen} /> : null
+}
+
+function Usage({ api }: { api: Api }) {
+  const { data, refresh } = usePlanUsage(api)
+  const [details, setDetails] = useState(false)
+  if (!data) return null
   return <>
-    <button type="button" className="usage-button" aria-label="Plan usage. Show details" onClick={() => { void refresh(); setDetails(true) }}>
-      <ul className="usage">
-        {rows.map(([name, report]) => report?.windows.length
-          ? report.windows.map(window => <Meter key={name + window.label} name={name} window={window} />)
-          : <li key={name} className="meter empty"><span className="meter-name">{name}</span><span className="meter-none">No usage report yet</span></li>)}
-      </ul>
-    </button>
+    <UsageMeters data={data} onOpen={() => { void refresh(); setDetails(true) }} />
     {details && <UsageSheet data={data} api={api} onDone={refresh} onClose={() => setDetails(false)} />}
   </>
 }
@@ -1090,7 +1132,7 @@ function reportedAgo(value: string | number | null) {
   return Number.isFinite(time) ? ago(new Date(time).toISOString()) : ''
 }
 
-function UsageSheet({ data, api, onDone, onClose }: { data: UsageData; api: Api; onDone: () => Promise<void> | void; onClose: () => void }) {
+export function UsageSheet({ data, api, onDone, onClose, error, pending }: { data: UsageData; api: Api; onDone: () => Promise<void> | void; onClose: () => void; error?: string; pending?: boolean }) {
   useTetherZone()
   const modal = useModal(true, onClose)
   const [loading, setLoading] = useState(false)
@@ -1115,6 +1157,8 @@ function UsageSheet({ data, api, onDone, onClose }: { data: UsageData; api: Api;
   return <dialog {...modal} className="sheet" aria-labelledby="usage-title">
     <div className="sheet-heading"><h2 id="usage-title">Plan usage</h2><button type="button" className="icon-button usage-refresh" aria-label="Refresh" aria-busy={loading} disabled={loading} onClick={reload}><RefreshCw className={loading ? 'spin' : undefined} /></button><button type="button" className="icon-button" aria-label="Close" onClick={onClose}><X /></button></div>
     <p className="sheet-sub sheet-note">Limits are for your whole account, not one session.</p>
+    {error && <p className="hint" role="alert">{error}</p>}
+    {pending && <p className="hint" role="status">Loading usage…</p>}
     {section('Claude', data.claude, <>No report yet. In a Claude chat, send <code>! bash ~/apps/tmux-chat/tools/enable-claude-usage.sh</code> once. The meter fills in after the next Claude reply.</>, 'claude')}
     {section('Codex', data.codex, 'No report yet. The meter fills in after the next Codex reply.', 'codex')}
     <p className="hint">For Codex's full panel, send <code>/status</code> in a Codex chat. It opens in the terminal.</p>

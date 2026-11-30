@@ -11,6 +11,13 @@ assert.deepEqual(parseArgs(['--surface', 'settings,backlog', '--surface', 'chat'
 assert.deepEqual(parseArgs([]).widths, [320, 1280], 'both widths by default')
 assert.deepEqual(parseArgs(['--widths', '320,768,1280']).widths, [320, 768, 1280])
 assert.equal(parseArgs(['--local']).local, true)
+assert.equal(parseArgs(['--touch']).touch, true)
+assert.equal(parseArgs(['--touch']).local, true, 'touch uses a local browser context')
+assert.equal(parseArgs(['--height', '768']).height, 768)
+assert.equal(parseArgs([]).height, undefined, 'default heights still depend on the width')
+for (const bad of [['--height'], ['--height', '0'], ['--height', '420.5'], ['--height', 'short']]) {
+  assert.throws(() => parseArgs(bad), /--height/)
+}
 for (const bad of [['--widths', '200'], ['--widths', 'wide'], ['--widths', ''], ['--name', '../up'], ['--name', 'a b'], ['--surface'], ['--frobnicate']]) {
   assert.throws(() => parseArgs(bad), Error, `refuses ${bad.join(' ')}`)
 }

@@ -352,7 +352,8 @@ async function main() {
       await inspect(`backlog-detail-${w}`,'.backlog-page')
       await open(w,h,{},'work')
       await inspect(`home-${w}`,'.home')
-      if(w>=900) await inspect(`rail-${w}`,'.app-rail')
+      if(process.env.COARSE && w>=1024) await inspect(`rail-${w}`,'.tablet-shell > .tablet-rail')
+      else if(w>=900) await inspect(`rail-${w}`,'.app-rail')
     })
     if(!process.env.EXTENDED) for (const width of [180,210,248]) await run(`narrow-${width}`,async()=> {
       await open(1440,900,{sideMode:'sessions'})
