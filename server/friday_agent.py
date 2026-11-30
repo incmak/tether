@@ -3321,6 +3321,10 @@ class Session:
         self.close_task = None
         self.on_closed = None
 
+        async def declare_approval_binding(peer):
+            # The page sends approval tickets and accepts approval calls only after this declaration.
+            await self.rtvi.send_server_message({'t': 'approval_binding', 'd': {'peer': peer.pc_id}})
+
         @self.rtvi.event_handler('on_client_message')
         async def client_message(processor, message):
             await self.client_message(message.type, message.data)
@@ -3328,6 +3332,8 @@ class Session:
         @self.rtvi.event_handler('on_client_ready')
         async def client_ready(processor):
             self.wake.set()
+            # Again here: the data channel is open for certain once the client's ready message has arrived.
+            await declare_approval_binding(self.connection)
 
         @self.worker.event_handler('on_pipeline_started')
         async def pipeline_started(worker, frame):
@@ -3341,6 +3347,7 @@ class Session:
         async def connected(transport, peer):
             if self.loop_task is None and self.close_task is None:
                 self.loop_task = asyncio.create_task(measure_loop_lag(), name='friday-loop-lag')
+            await declare_approval_binding(peer)
 
         @transport.event_handler('on_client_disconnected')
         async def disconnected(transport, peer):

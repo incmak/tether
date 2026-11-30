@@ -21,6 +21,7 @@ function withTimeout<T>(work: Promise<T>, ms: number, message: string): Promise<
 export type AgentTurn = 'listening' | 'thinking' | 'speaking'
 export type ToolResult = Record<string, unknown>
 export type ToolHandler = (args: Record<string, unknown>) => Promise<ToolResult>
+export const UNBOUND_APPROVAL = 'Friday could not check which request you meant. Nothing was decided.'
 export interface AgentMetrics { turn: number; stop_to_first_audio: number; stt: number; llm_ttft: number; tts_ttfb: number }
 export interface AgentEvent { id: string; chat: string; kind: 'approval' | 'question' | 'plan' | 'done' | 'error'; text: string; priority: 'now' | 'idle' }
 // Kept small: the state goes into the LLM prompt on most turns (about 7 ms per token on this CPU).
@@ -33,6 +34,7 @@ export interface AgentChats {
 }
 export interface AgentChatList { target: string; chats: string[]; sessions: string[] }
 export interface AgentShowDraft { id: string; rev: number }
+type PeerChannel = { pc_id?: string | null; dc?: RTCDataChannel | null }
 
 export interface AgentEvents {
   onTurn: (turn: AgentTurn) => void
@@ -42,6 +44,7 @@ export interface AgentEvents {
   onMetrics?: (metrics: AgentMetrics) => void
   onVoice?: (kind: VoiceKind | null) => void
   onShowDraft?: (draft: AgentShowDraft) => void
+  onApprovalBinding?: () => void
   onClosed: (reason: string) => void
   tools: Record<string, ToolHandler>
 }
@@ -69,6 +72,8 @@ export class FridayAgent {
   private botSegments = new Map<number | string, string>()
   private events: AgentEvents
   private voice: DeviceVoice
+  private transport: PeerChannel | null = null
+  private approvalConnection: { peer: string; channel: RTCDataChannel } | null = null
   private peers = new Set<RTCPeerConnection>()
   private lastStats = new Map<RTCPeerConnection, { id: string; values: Record<string, number> }>()
   private statsTimer: ReturnType<typeof setInterval> | null = null
@@ -131,8 +136,14 @@ export class FridayAgent {
     })
     if (this.closed) return
     const headers = new Headers({ 'X-Codex-Mobile': '1' })
+    // SmallWebRTCTransport 1.11 can replace its peer and data channel without a transport-state callback.
+    const transport = new SmallWebRTCTransport({
+      webrtcRequestParams: { endpoint: '/mobile/api/live/offer', headers, timeout: 15000 },
+    }) as InstanceType<typeof SmallWebRTCTransport> & PeerChannel
+    this.transport = transport
+    this.approvalConnection = null
     const client = new PipecatClient({
-      transport: new SmallWebRTCTransport({ webrtcRequestParams: { endpoint: '/mobile/api/live/offer', headers, timeout: 15000 } }),
+      transport,
       enableMic: !this.isMuted,
       enableCam: false,
       callbacks: {
@@ -161,6 +172,14 @@ export class FridayAgent {
         onServerMessage: (message: { t?: string; d?: unknown }) => {
           if (message?.t === 'metrics') this.events.onMetrics?.(message.d as AgentMetrics)
           else if (message?.t === 'show_draft') this.events.onShowDraft?.(message.d as AgentShowDraft)
+          else if (message?.t === 'approval_binding') {
+            const peer = (message.d as { peer?: unknown } | null)?.peer
+            const channel = transport.dc
+            if (!this.closed && this.transport === transport && typeof peer === 'string' && peer === transport.pc_id && channel?.readyState === 'open') {
+              this.approvalConnection = { peer, channel }
+              this.events.onApprovalBinding?.()
+            }
+          }
           else if (message?.t === 'ready') { if (this.voice.kind) this.mode(this.voice.kind) }
           else if (message?.t === 'say') { const d = message.d as { turn: number; seq: number; text: string }; this.bot = d.seq ? `${this.bot} ${d.text}` : d.text; this.events.onBotText(this.bot, !d.seq); this.voice.say(d.turn, d.seq, d.text) }
           else if (message?.t === 'say_end') { const d = message.d as { turn: number; count: number }; this.voice.end(d.turn, d.count) }
@@ -168,7 +187,7 @@ export class FridayAgent {
           // The server heard no words (noise, echo, or a short overlap): no reply comes, so stop showing thinking.
           else if (message?.t === 'idle') { if (this.turn === 'thinking') this.setTurn('listening') }
         },
-        onDisconnected: () => { void this.stopStats(); if (!this.closed) this.events.onClosed('Friday hung up.') },
+        onDisconnected: () => { this.approvalConnection = null; void this.stopStats(); if (!this.closed) this.events.onClosed('Friday hung up.') },
         onError: message => { if (!this.closed) this.events.onClosed(String((message.data as { message?: string })?.message ?? 'Friday stopped.')) },
       },
     })
@@ -176,6 +195,7 @@ export class FridayAgent {
     window.addEventListener('pagehide', this.onPageHide)
     for (const [name, handler] of Object.entries(this.events.tools)) {
       client.registerFunctionCallHandler(name, async call => {
+        if (name === 'answer_approval' && !this.hasApprovalBinding()) return { error: UNBOUND_APPROVAL }
         try { return await handler(call.arguments ?? {}) } catch (failure) { return { error: failure instanceof Error ? failure.message : String(failure) } }
       })
     }
@@ -269,7 +289,15 @@ export class FridayAgent {
   send(t: 'state' | 'event' | 'say' | 'note' | 'voice' | 'spoken' | 'interrupt' | 'stats' | 'bye', d: unknown) {
     try { this.client?.sendClientMessage(t, d) } catch { /* not connected yet */ }
   }
-  state(chats: AgentChats) { this.send('state', chats) }
+  private hasApprovalBinding() {
+    const connection = this.approvalConnection
+    return !this.closed && !!connection && connection.peer === this.transport?.pc_id &&
+      connection.channel === this.transport?.dc && connection.channel.readyState === 'open'
+  }
+  state(chats: AgentChats) {
+    const { approvals, ...state } = chats
+    this.send('state', this.hasApprovalBinding() ? { ...state, approvals } : state)
+  }
   event(event: AgentEvent) { this.send('event', event) }
   say(text: string) { this.send('say', { text }) }
   note(text: string) { this.send('note', { text }) }

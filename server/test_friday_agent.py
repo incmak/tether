@@ -2807,6 +2807,47 @@ class FridayAPITests(unittest.IsolatedAsyncioTestCase):
     def setUpClass(cls):
         cls.rt = friday.runtime_types()
 
+    async def test_approval_binding_is_declared_on_each_connection_before_state(self):
+        from pipecat.transports.smallwebrtc.connection import SmallWebRTCConnection
+        from pipecat.transports.smallwebrtc.transport import SmallWebRTCTransport
+        connection = SmallWebRTCConnection(ice_servers=[])
+        models = Mock(brain=friday.brain_config({}), smart_turn=None)
+        models.tts.sample_rate = 24000
+        rt = Mock(wraps=self.rt)
+        rt.SharedVAD.return_value = None
+        transports = []
+
+        def capture_transport(*args, **kwargs):
+            transport = SmallWebRTCTransport(*args, **kwargs)
+            transports.append(transport)
+            return transport
+
+        with patch('pipecat.transports.smallwebrtc.transport.SmallWebRTCTransport', side_effect=capture_transport):
+            session = friday.Session(rt, models, connection)
+        session.rtvi.send_server_message = AsyncMock()
+        transport, = transports
+        try:
+            for peer in (connection, SimpleNamespace(pc_id='replacement-peer')):
+                with self.subTest(peer=peer.pc_id):
+                    session.rtvi.send_server_message.reset_mock()
+                    await transport._call_event_handler('on_client_connected', peer)
+                    await asyncio.gather(*(task for _, task in transport._event_tasks))
+                    session.rtvi.send_server_message.assert_awaited_once_with(
+                        {'t': 'approval_binding', 'd': {'peer': peer.pc_id}})
+                    self.assertIsNone(session.state)
+            # The client's ready message proves an open data channel: the declaration goes out again.
+            session.rtvi.send_server_message.reset_mock()
+            await session.rtvi._call_event_handler('on_client_ready')
+            await asyncio.gather(*(task for _, task in session.rtvi._event_tasks))
+            session.rtvi.send_server_message.assert_awaited_once_with(
+                {'t': 'approval_binding', 'd': {'peer': connection.pc_id}})
+        finally:
+            if session.loop_task is not None:
+                session.loop_task.cancel()
+                await asyncio.gather(session.loop_task, return_exceptions=True)
+            await connection.disconnect()
+            await session.llm._client.close()
+
     async def approval_conversation(self, exercise):
         session = friday.Session.__new__(friday.Session)
         session.turn = 1

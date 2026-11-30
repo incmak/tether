@@ -24,7 +24,7 @@ const needs = load('needs.ts', { './Sidebar': sidebar, './paneState': paneState 
 const { homeGroups } = load('homeGroups.ts', { './needs': needs, './paneState': paneState })
 const { approvalEpochs, approvalTarget, boundApproval, chats, chatList } = load('Live.tsx', {
   './Sidebar': sidebar, './fridayNames': names, './fridaySessions': load('fridaySessions.ts'),
-  './speech': load('speech.ts'),
+  './speech': load('speech.ts'), './fridayAgent': load('fridayAgent.ts'),
 })
 
 const plain = value => JSON.parse(JSON.stringify(value))
@@ -39,7 +39,7 @@ const ask = (id, fields = {}) => ({
 })
 const question = pane('%1', 'Map', { state: 'Input needed', needs: { kind: 'question', text: 'Which route?' } })
 const prompt = pane('%2', 'Catalog', {
-  state: 'Approval', approval: { id: 'proof', options: [{ id: 1, text: 'Yes' }], text: 'Publish the proof?' },
+  state: 'Approval', thread: 'catalog-thread', approval: { id: 'proof', options: [{ id: 1, text: 'Yes' }], text: 'Publish the proof?' },
 })
 const palette = pane('%3', 'Palette', { ask: ask('%3') })
 const fixture = [question, prompt, palette,
@@ -260,14 +260,22 @@ test('Friday state includes each pane ticket and sends an empty list after reque
 test('approval epochs count changed ids and observed gaps', () => {
   const initial = currentEpochs([prompt])
   const epoch = epochs => plain(epochs.get(prompt.id))
-  assert.deepEqual(epoch(initial), { id: 'proof', n: 1 })
-  assert.deepEqual(epoch(approvalEpochs(initial, [{ ...prompt }])), { id: 'proof', n: 1 })
+  assert.deepEqual(epoch(initial), { id: 'proof', thread: prompt.thread, n: 1 })
+  assert.deepEqual(epoch(approvalEpochs(initial, [{ ...prompt }])), { id: 'proof', thread: prompt.thread, n: 1 })
   const gap = approvalEpochs(initial, [withoutPrompt])
-  assert.deepEqual(epoch(gap), { id: null, n: 2 })
-  assert.deepEqual(epoch(approvalEpochs(gap, [prompt])), { id: 'proof', n: 3 })
-  assert.deepEqual(epoch(approvalEpochs(initial, [newPrompt])), { id: 'revised-proof', n: 2 })
-  assert.deepEqual(epoch(approvalEpochs(approvalEpochs(initial, []), [prompt])), { id: 'proof', n: 3 })
-  assert.deepEqual(epoch(initial), { id: 'proof', n: 1 })
+  assert.deepEqual(epoch(gap), { id: null, thread: prompt.thread, n: 2 })
+  assert.deepEqual(epoch(approvalEpochs(gap, [prompt])), { id: 'proof', thread: prompt.thread, n: 3 })
+  assert.deepEqual(epoch(approvalEpochs(initial, [newPrompt])), { id: 'revised-proof', thread: prompt.thread, n: 2 })
+  assert.deepEqual(epoch(approvalEpochs(approvalEpochs(initial, []), [prompt])), { id: 'proof', thread: prompt.thread, n: 3 })
+  assert.deepEqual(epoch(initial), { id: 'proof', thread: prompt.thread, n: 1 })
+})
+
+test('a changed conversation invalidates the same approval id and binds the new thread', () => {
+  const changed = { ...prompt, thread: 'another-thread' }
+  const epochs = approvalEpochs(currentEpochs([prompt]), [changed])
+  assert.equal(epochs.get(prompt.id).n, 2)
+  assert.equal(boundApproval([changed], epochs, prompt.id, 'proof:1', 'Catalog').error, changedRequest)
+  assert.equal(boundApproval([changed], epochs, prompt.id, 'proof:2', 'Catalog').thread, changed.thread)
 })
 
 test('bound approval returns the checked request only in the named pane id', () => {

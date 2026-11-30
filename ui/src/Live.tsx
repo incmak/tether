@@ -3,7 +3,7 @@ import { ArrowDown, ArrowUp, AudioLines, Check, ChevronDown, GripHorizontal, Max
 import { chatMessages, errorText, SESSION_NAME, type Api, type Approval, type ChatData, type Choice, type Pane, type SessionsData } from './api'
 import type { Command } from './CommandMenu'
 import { agentNames, groupSessions, paneTitle, type Session } from './Sidebar'
-import { agentReady, FridayAgent, type AgentChats, type AgentEvent, type ToolHandler } from './fridayAgent'
+import { agentReady, FridayAgent, UNBOUND_APPROVAL, type AgentChats, type AgentEvent, type ToolHandler } from './fridayAgent'
 import type { Waiting } from './attention'
 import { findPane, findSession, fridayHomePane, sessionChoice, sessionPanes, spokenForm, spokenName } from './fridayNames'
 import { fridayChatList } from './fridaySessions'
@@ -87,37 +87,44 @@ export function approvalTarget(agents: Pane[], chat: string): Pane | { error: st
   return { error: 'No chat is waiting for approval.' }
 }
 
-type ApprovalEpochs = ReadonlyMap<string, { id: string | null; n: number }>
+type ApprovalEpoch = { id: string | null; thread: Pane['thread']; n: number }
+type ApprovalEpochs = ReadonlyMap<string, ApprovalEpoch>
 
 // eslint-disable-next-line react-refresh/only-export-components -- Test approval identity across pane updates.
 export function approvalEpochs(previous: ApprovalEpochs, agents: Pane[]): ApprovalEpochs {
-  const next = new Map<string, { id: string | null; n: number }>()
+  const next = new Map<string, ApprovalEpoch>()
   for (const pane of agents) {
     const epoch = previous.get(pane.id)
     const id = approvalOf(pane)?.id ?? null
-    next.set(pane.id, epoch && epoch.id === id ? epoch : { id, n: (epoch?.n ?? 0) + 1 })
+    const thread = pane.thread ?? null
+    next.set(pane.id, epoch && epoch.id === id && epoch.thread === thread ? epoch : { id, thread, n: (epoch?.n ?? 0) + 1 })
   }
   // A removed pane also lost its request. Keep its counter in case its id returns.
   for (const [pane, epoch] of previous) {
-    if (!next.has(pane)) next.set(pane, epoch.id === null ? epoch : { id: null, n: epoch.n + 1 })
+    if (!next.has(pane)) next.set(pane, epoch.id === null ? epoch : { ...epoch, id: null, n: epoch.n + 1 })
   }
   return next
 }
 
-const approvalTicket = (epochs: ApprovalEpochs, pane: Pane, approval: Approval) => {
+const approvalBinding = (epochs: ApprovalEpochs, pane: Pane, id: string) => {
   const epoch = epochs.get(pane.id)
-  return epoch?.id === approval.id ? `${approval.id}:${epoch.n}` : null
+  return epoch?.id === id && epoch.thread === (pane.thread ?? null)
+    ? { ticket: `${id}:${epoch.n}`, thread: epoch.thread } : null
 }
 
 // eslint-disable-next-line react-refresh/only-export-components -- Test the guard before Friday writes.
 export function boundApproval(agents: Pane[], epochs: ApprovalEpochs, paneId: unknown, ticket: unknown, chat: string):
-  { pane: Pane; approval: Approval } | { error: string } {
+  { pane: Pane; approval: Approval; id: string; thread: Pane['thread'] } | { error: string } {
   if (typeof paneId !== 'string' || !paneId || typeof ticket !== 'string' || !ticket) {
-    return { error: 'Friday could not check which request you meant. Nothing was decided.' }
+    return { error: UNBOUND_APPROVAL }
   }
   const pane = agents.find(pane => pane.id === paneId)
   const approval = pane && approvalOf(pane)
-  if (pane && approval && approvalTicket(epochs, pane, approval) === ticket) return { pane, approval }
+  const id = approval?.id
+  if (pane && approval && id) {
+    const bound = approvalBinding(epochs, pane, id)
+    if (bound?.ticket === ticket) return { pane, approval, id, thread: bound.thread }
+  }
   return { error: `The request in ${pane ? paneTitle(pane) : chat} changed after I asked. Nothing was decided.` }
 }
 const chatState = (pane: Pane) => approvalOf(pane) ? 'needs approval' : pane.needs ? `needs ${pane.needs.kind}` : pane.state.toLowerCase()
@@ -152,9 +159,9 @@ export function chats(agents: Pane[], target: Pane | undefined, attention: LiveA
   })
   const busy = available.filter(pane => !doneIds.has(pane.id) && chatState(pane) !== 'idle').map(paneTitle)
   const approvals = agents.flatMap(pane => {
-    const approval = approvalOf(pane)
-    const ticket = approval && approvalTicket(epochs, pane, approval)
-    return ticket ? [{ chat: paneTitle(pane), pane: pane.id, ticket }] : []
+    const id = approvalOf(pane)?.id
+    const bound = id && approvalBinding(epochs, pane, id)
+    return bound ? [{ chat: paneTitle(pane), pane: pane.id, ticket: bound.ticket }] : []
   })
   return { target: target ? paneTitle(target) : '', busy, needs, approvals, waiting, waiting_count: attention.count,
     done, done_count: done.length, idle: agents.length - busy.length - needs.length - waiting.length - done.length }
@@ -465,15 +472,15 @@ export function Live({ api, panes, attention, selected, commands, acts, onShowPa
     },
     /** After a send: keep the floor open for the next command while the agent works. */
     listenOrWork() { flow.current.rest() },
-    async answer(pane: Pane, approval: Approval, option: Choice) {
-      await live.current.api('approval', { session: pane.id, thread: pane.thread ?? null, approval: approval.id, choice: option.id })
+    async answer(pane: Pane, thread: Pane['thread'], approvalId: Approval['id'], option: Choice) {
+      await live.current.api('approval', { session: pane.id, thread, approval: approvalId, choice: option.id })
       if (!watches.current.has(pane.id)) watches.current.set(pane.id, { lastId: null, since: Date.now(), name: paneTitle(pane) })
       setWatching(watches.current.size)
     },
     async choose(pane: Pane, approval: Approval, option: Choice, spoken: string) {
       go('sending')
       try {
-        await flow.current.answer(pane, approval, option)
+        await flow.current.answer(pane, pane.thread ?? null, approval.id, option)
         if (agent.current) { agent.current.note(`You ${spoken === 'Approved.' ? 'approved' : 'denied'} the request in ${paneTitle(pane)}.`); flow.current.listen(); return }
         await flow.current.say(ASSISTANT, spoken)
       } catch (failure) { await flow.current.say(ASSISTANT, `That did not go through. ${errorText(failure)}`) }
@@ -554,8 +561,8 @@ export function Live({ api, panes, attention, selected, commands, acts, onShowPa
     answer_approval: async ({ chat, decision, pane: paneId, ticket }) => {
       const bound = boundApproval(live.current.agents, epochs.current, paneId, ticket, String(chat ?? ''))
       if ('error' in bound) return bound
-      const { pane, approval } = bound
-      await flow.current.answer(pane, approval, decision === 'approve' ? yesOption(approval) : noOption(approval))
+      const { pane, approval, id, thread } = bound
+      await flow.current.answer(pane, thread, id, decision === 'approve' ? yesOption(approval) : noOption(approval))
       return { ok: true, chat: paneTitle(pane), decision: decision === 'approve' ? 'approve' : 'deny' }
     },
     read_last_reply: async ({ chat, offset, reply_id }) => {
@@ -725,6 +732,9 @@ export function Live({ api, panes, attention, selected, commands, acts, onShowPa
         onMetrics: metrics => console.debug('Friday turn', metrics),
         onVoice: kind => { if (!gone) setVoiceKind(kind) },
         onShowDraft: show => { if (!gone && agent.current === friday) setShownDraft({ ...show, at: Date.now() }) },
+        onApprovalBinding: () => {
+          if (!gone && agent.current === friday && live.current.chatFacts) friday.state(live.current.chatFacts)
+        },
         onClosed: reason => {
           reportVoice({ kind: 'friday', event: 'closed', detail: String(reason) })
           if (gone || agent.current !== friday) return
