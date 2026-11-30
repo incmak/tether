@@ -44,6 +44,7 @@ async function main() {
     const page = await browser.contexts()[0].newPage()
     page.setDefaultTimeout(4000)
     const errors = []
+    const answers = []
     page.on('pageerror', error => errors.push(error.message))
     await page.routeWebSocket('**/*', socket => socket.close())
     await page.route('**/*', async route => {
@@ -51,9 +52,14 @@ async function main() {
       if (url.origin !== origin) return route.abort('blockedbyclient')
       if (url.pathname.startsWith('/mobile/api/')) {
         const endpoint = url.pathname.slice('/mobile/api/'.length)
+        if (endpoint === 'ask-answer') {
+          answers.push(request.postDataJSON())
+          state.attention = null
+          return route.fulfill({ json: { status: 'submitted' } })
+        }
         if (request.method() !== 'GET') return route.fulfill({ json: { accepted: true, delivery: 'queued' } })  // never a real write
         if (endpoint === 'sessions') return route.fulfill({ json: { sessions: [pane], default_thread: pane.thread } })
-        if (endpoint === 'chat') return route.fulfill({ json: { ...pane, session: pane.id, messages: state.messages, busy: state.busy, earlier: 0 } })
+        if (endpoint === 'chat') return route.fulfill({ json: { ...pane, session: pane.id, messages: state.messages, busy: state.busy, earlier: 0, attention: state.attention, holdEpoch: state.holdEpoch } })
         return route.fulfill({ json: {} })
       }
       if (url.pathname === '/mobile/chat/') return route.fulfill({ contentType: 'text/html', body: await fs.readFile(path.join(server, 'index.html')) })
@@ -131,6 +137,36 @@ async function main() {
       assert.equal(place.row, 'chat', `"${example}" in a message: the working row stays a chat row`)
       assert.match(place.after, /Review message from Tether/, `"${example}" in a message: the working row sits under that prompt`)
       assert.ok(await page.locator('#working button').isVisible(), `"${example}" in a message: Stop stays visible`)
+    }
+    state.busy = false
+    for (const [kind, choice, label, expected] of [
+      ['permission', 'deny', 'Deny', 'Deny sent. Tell Claude what to do instead.'],
+      ['plan', 'revise', 'Keep planning', 'Sent. Tell Claude what to change in the plan.'],
+    ]) {
+      const askBridge = { id: kind, nonce: 'fixture-' + kind, agent: null, kind, plan: 'Write a plan.',
+        detail: { command: 'printf fixture' }, choices: [{ id: choice, label, tone: 'default' }] }
+      state.attention = { id: kind, reason: 'prompt', askBridge }
+      await page.goto(`${origin}/mobile/chat/?session=%2521`)
+      const message = page.locator('#message')
+      await message.fill('Existing draft.')
+      await page.locator('#hook-card').getByRole('button', { name: label, exact: true }).click()
+      await settle(page, expected => document.querySelector('#notice')?.textContent === expected, expected)
+      await settle(page, () => document.activeElement?.id === 'message')
+      assert.equal(await message.inputValue(), 'Existing draft.')
+      assert.equal(await page.locator('#hook-card').isVisible(), false)
+      assert.equal(answers.at(-1).choice, choice)
+      const revision = 'a'.repeat(64)
+      state.holdEpoch = 'legacy:' + kind
+      state.attention = { id: 'screen-' + kind, reason: 'menu', question: 'Which color?', text: 'Which color?',
+        menu_verified: revision, options: [{ id: 1, text: 'Blue' }, { id: 2, text: 'Red' }] }
+      const answer = page.locator('#attention-card').getByRole('button', { name: '1 Blue' })
+      await answer.waitFor()
+      assert.equal(await page.locator('#notice').textContent(), '')
+      const posted = page.waitForRequest(request => request.url().endsWith('/mobile/api/menu'))
+      await answer.click()
+      const write = (await posted).postDataJSON()
+      assert.deepEqual(write, { session: pane.id, thread: pane.thread, holdEpoch: state.holdEpoch,
+        choice: 1, label: 'Blue', revision })
     }
     assert.deepEqual(errors, [])
     console.log('Legacy chat: Tether prompts fold to labeled rows (also when the receipt binds late, and for inherited-name kinds); your own and pasted prompts stay user bubbles at 320, 360 and 1280 px; a Tether echo never confirms your send; the working row follows the newest prompt.')

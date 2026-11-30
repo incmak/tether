@@ -1,0 +1,17 @@
+{
+  "session_id": "f6a538e7-c913-43ae-96e4-1a7e7310806f",
+  "transcript_path": "/srv/project/.claude/projects/project/f6a538e7-c913-43ae-96e4-1a7e7310806f.jsonl",
+  "cwd": "/srv/project",
+  "scratchpad_dir": "/srv/project/scratchpad",
+  "prompt_id": "4790f010-87a6-4f5f-ae5d-2c49876e0698",
+  "permission_mode": "plan",
+  "effort": {
+    "level": "medium"
+  },
+  "hook_event_name": "PermissionRequest",
+  "tool_name": "ExitPlanMode",
+  "tool_input": {
+    "plan": "1. Create `bye.txt` in the working directory with the single line `bye`.\n2. Check it with `cat bye.txt`.\n",
+    "planFilePath": "/srv/project/.claude/plans/plan-how-to-add-tingly-bonbon-of-f6a538e7-c913-43ae-96e4-1a7e7310806f.md"
+  }
+}

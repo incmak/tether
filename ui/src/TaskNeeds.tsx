@@ -1,5 +1,5 @@
 import { useId, useRef, useState } from 'react'
-import { errorText } from './api'
+import { ASK_NO_LONGER_WAITING, askAnswerError, bridgePromptText, errorText, postAskAnswer } from './api'
 import type { Api, Approval, Pane } from './api'
 import { paneTitle } from './Sidebar'
 import { needsMak } from './helperTabs'
@@ -22,29 +22,32 @@ function TaskAnswer({ api, task, child, onOpen, onUpdate }: {
   const [draft, setDraft] = useState<{ text: string; prompt?: string }>({ text: '' })
   const [busy, setBusy] = useState(false)
   const [sent, setSent] = useState<string | null>(null)
-  const [error, setError] = useState('')
+  const [failure, setFailure] = useState<{ prompt: string; message: string } | null>(null)
   const writing = useRef(false)
   const nativeRequest = useRef<{ key: string; id: string } | null>(null)
   const name = paneTitle(child)
-  const approval = child.approval as Approval | null
-  const menu = child.attention?.reason === 'menu' && child.answer_digest ? child.attention : null
   const bridge = child.attention?.askBridge
-  const native = bridge?.questions.length === 1 && !bridge.questions[0].multiSelect ? bridge.questions[0] : undefined
+  const approval = bridge ? null : child.approval as Approval | null
+  const menu = !bridge && child.attention?.reason === 'menu' && child.answer_digest ? child.attention : null
+  const native = bridge?.kind === 'ask' && bridge.questions.length === 1 && !bridge.questions[0].multiSelect ? bridge.questions[0] : undefined
   const choicePrompt = child.state === 'Approval' && approval?.actionable && approval.id ? approval : menu
   const options = (choicePrompt?.options ?? []).filter(option => !option.free && option.text !== 'Chat about this')
-  const question = approval?.text || native?.question || menu?.question || child.ask?.next || child.needs?.text || child.attention?.question || 'Open the helper to review its request.'
-  const prompt = approval?.id || (native && bridge?.nonce) || child.answer_digest
+  const question = bridge ? bridgePromptText(bridge) : approval?.text || menu?.question || child.ask?.next || child.needs?.text || child.attention?.question || 'Open the helper to review its request.'
+  const promptId = bridge?.id ?? approval?.id ?? child.answer_digest
+  const prompt = promptId ? JSON.stringify([child.id, child.thread, promptId, bridge?.nonce]) : undefined
+  if (sent && sent !== prompt) setSent(null)
   const answered = !!prompt && sent === prompt
   const draftPrompt = native ? JSON.stringify([bridge?.id, bridge?.nonce, native.question]) : child.answer_digest
   const staleDraft = !!draft.text.trim() && draft.prompt !== draftPrompt
-  const canType = !!native || (!!child.answer_digest && (!menu || !!menu.options?.some(option => option.free)))
-  const disabled = !child.writable || !child.thread || busy || answered
+  const canType = !!native || (!bridge && !!child.answer_digest && (!menu || !!menu.options?.some(option => option.free)))
+  const error = failure?.prompt === prompt ? failure?.message : undefined
+  const disabled = !child.writable || !child.thread || busy || answered || error === ASK_NO_LONGER_WAITING
   const answerLabel = `Answer ${name}`
   async function send(answer: { text: string } | { choice: number } | { nativeChoice: string }) {
-    if (disabled || writing.current || !prompt) return
+    if (disabled || writing.current || !prompt || !child.thread || (bridge && !native)) return
     writing.current = true
     setBusy(true)
-    setError('')
+    setFailure(null)
     try {
       if (bridge && native && ('text' in answer || 'nativeChoice' in answer)) {
         const value = 'text' in answer ? answer.text : answer.nativeChoice
@@ -52,26 +55,28 @@ function TaskAnswer({ api, task, child, onOpen, onUpdate }: {
         if (nativeRequest.current?.key !== key) {
           nativeRequest.current = { key, id: crypto.randomUUID?.() ?? `${Date.now()}-${Math.random().toString(36).slice(2)}` }
         }
-        await api('ask-answer', { session: child.id, id: bridge.id, nonce: bridge.nonce,
-          answers: { [native.question]: value }, requestId: nativeRequest.current.id })
+        await postAskAnswer(api, child.id, child.thread, bridge,
+          { choice: 'answer', answers: { [native.question]: value } }, nativeRequest.current.id)
       } else if ('choice' in answer && approval && choicePrompt === approval) {
-        await api('approval', { session: child.id, thread: child.thread, approval: approval.id, choice: answer.choice })
+        await api('approval', { session: child.id, thread: child.thread, holdEpoch: child.holdEpoch, approval: approval.id, choice: answer.choice })
       } else {
-        await api('task-tree/answer', { pane: child.id, thread: child.thread, digest: child.answer_digest, ...answer })
+        await api('task-tree/answer', { pane: child.id, thread: child.thread, holdEpoch: child.holdEpoch, digest: child.answer_digest, ...answer })
       }
       setSent(prompt)
       setDraft({ text: '' })
       onUpdate()
-    } catch (failure) {
-      setError(errorText(failure))
-      onUpdate()
+    } catch (error) {
+      const message = bridge ? askAnswerError(error) : errorText(error)
+      setFailure({ prompt, message })
+      if (message !== ASK_NO_LONGER_WAITING) onUpdate()
     } finally {
       writing.current = false
       setBusy(false)
     }
   }
   return <section className="task-answer" aria-label={`${name} needs you`}>
-    <p className="task-question"><strong>{name}</strong> needs you: {question}</p>
+    <p className="task-question"><strong>{name}</strong>{bridge ? ' · ' : ' needs you: '}{question}</p>
+    {native && <p className="task-question">{native.question}</p>}
     {(canType || !!draft.text) && <form className="task-answer-field" onSubmit={event => {
       event.preventDefault()
       if (!canType || disabled || !draft.text.trim()) return
@@ -90,7 +95,7 @@ function TaskAnswer({ api, task, child, onOpen, onUpdate }: {
       {options.map((option, index) => <button type="button" key={option.id} className={index ? 'secondary' : 'primary'} disabled={disabled}
         aria-describedby={`${id}-destination`} onClick={() => void send({ choice: option.id })}>{option.text}</button>)}
       <button type="button" className="secondary" aria-label={`Open ${name}`} onClick={onOpen}>Open</button>
-      <span id={`${id}-destination`} className="task-destination">Goes to the helper {name}, not to {paneTitle(task)}.</span>
+      {(!bridge || native) && <span id={`${id}-destination`} className="task-destination">Goes to the helper {name}, not to {paneTitle(task)}.</span>}
     </div>
     {answered && <p role="status">Sent to {name}.</p>}
     {error && <p className="error" role="alert">{error}</p>}

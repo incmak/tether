@@ -330,7 +330,7 @@ async function main() {
           options: kind === 'menu' ? [{ id: 1, text: LONG, detail: ALT, selected: true }, { id: 2, text: ALT, detail: LONG }] : undefined,
           choice: { selection: 'multi', focus: 0, filter: LONG, tabs: [{ label: LONG, active: true }], items: [{ id: 1, text: LONG, detail: ALT, selected: true, checked: true }], more_above: 123, more_below: 99, hints: [] } }
         if (kind === 'menu') fixture.chat.attention.menu_verified = 'a'.repeat(64)
-        if (kind === 'bridge') fixture.chat.attention.askBridge = { id: 'live-ask', nonce: 'fixture', expires: Math.floor(Date.now() / 1000) + 3600, questions: [{ header: LONG, question: ALT, options: [{ label: LONG, description: ALT }, { label: ALT, description: LONG }] }] }
+        if (kind === 'bridge') fixture.chat.attention.askBridge = { id: 'live-ask', nonce: 'fixture', kind: 'ask', waiting: 1, agent: null, tool: 'AskUserQuestion', choices: [], questions: [{ header: LONG, question: ALT, options: [{ label: LONG, description: ALT }, { label: ALT, description: LONG }] }] }
         await open(w, h)
         await page.locator('.status-content:not([hidden]) .choice-dock').waitFor()
         if (kind === 'menu') check(`${w}: live menu shows verified controls`, await page.getByRole('button', { name: 'Done (Enter)', exact: true }).isVisible())
@@ -466,9 +466,9 @@ async function main() {
           await page.goto(`${origin}/fixture?surface=${surface}&state=${state}&word=界`)
           await page.waitForTimeout(250)
           if (surface === 'toast') { await page.locator('[data-fixture-action="toast-tab"]').click(); if (state === 'suggested') await page.locator('.quick-toast-actions button', { hasText: 'Move to' }).waitFor() }
-          if (surface === 'ask' && state === 'error') { await page.locator('.ask-form-option').first().click(); await page.getByRole('button', { name: 'Send answer', exact: true }).click(); await page.locator('.ask-form [role=alert]').waitFor() }
+          if (surface === 'ask' && state === 'error') { await page.locator('.ask-form-option').first().click(); await page.getByRole('button', { name: 'Send answer', exact: true }).click(); await page.locator('.bridge-dock [role=alert]').waitFor() }
           if (surface === 'deck' && state !== 'empty') await page.getByRole('button', { name: 'Handled', exact: true }).click()
-          const selector = { choice: '.choice-dock', ask: '.ask-form', deck: '.action-deck', preview: '.preview-drawer', image: '.image-viewer', toast: '.quick-toast' }[surface]
+          const selector = { choice: '.choice-dock', ask: '.bridge-dock', deck: '.action-deck', preview: '.preview-drawer', image: '.image-viewer', toast: '.quick-toast' }[surface]
           await audit(`${w}: ${surface} ${state} fits with second input`, selector, { bounds: !['choice', 'ask'].includes(surface) })
           if (surface === 'toast' && state === 'error') { await page.getByRole('button', { name: 'Dismiss', exact: true }).scrollIntoViewIfNeeded(); await controls(`${w}: toast error controls reachable`, '.quick-toast-actions') }
           await shot(`${w}-${surface}-${state}`)

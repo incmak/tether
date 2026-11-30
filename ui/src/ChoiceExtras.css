@@ -32,7 +32,6 @@
 .ask-form-other { display: flex; flex-direction: column; gap: 4px; font-size: 12.5px; color: var(--muted); }
 .ask-form-other input { min-height: 44px; padding: 0 12px; border: 1px solid var(--line); border-radius: var(--radius); background: var(--bg); color: var(--text); font-size: 16px; }
 .ask-form-other input:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
-.ask-form-time { margin: 0; color: var(--muted); font-size: 12.5px; font-variant-numeric: tabular-nums; }
 .ask-form-actions { display: flex; flex-wrap: wrap; gap: 8px; }
 .ask-form-actions button { min-height: var(--control-lg); padding: 0 16px; border: 1px solid var(--line); border-radius: var(--radius); background: none; color: var(--text); font-size: 14px; }
 .ask-form-actions button.primary { border-color: var(--accent-fill); background: var(--accent-fill); color: var(--accent-text); font-weight: 500; }
@@ -56,3 +55,28 @@
 .pick-list .pick-busy { margin-left: auto; color: var(--muted); }
 .choice-more { display: flex; flex-wrap: wrap; gap: 8px; margin: 6px 16px 0; }
 .choice-more button { min-height: var(--control-lg); }
+
+.choice-dock.bridge-dock .bridge-head { display: grid; grid-template-columns: auto minmax(0, 1fr) auto; align-items: start; gap: 4px 10px; padding-block: 12px; }
+.bridge-head .choice-mark { margin-top: .45em; }
+.bridge-head small { color: var(--muted); font-size: 12.5px; font-weight: 400; white-space: nowrap; }
+.bridge-dock:focus-visible, .bridge-preview:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
+.bridge-tool, .bridge-description, .bridge-path, .bridge-note { margin: 0 16px 8px; overflow-wrap: anywhere; }
+.bridge-tool { font-size: 13px; font-weight: 600; }
+.bridge-description, .bridge-path { font-size: 14px; }
+.bridge-preview { max-height: 40dvh; overflow: auto; }
+.bridge-flags { margin: 0 16px 8px; padding-inline-start: 20px; font-size: 14px; overflow-wrap: anywhere; }
+.bridge-flags .danger-text { color: var(--error); font-weight: 600; }
+.bridge-note { margin-bottom: 12px; color: var(--muted); font-size: 12.5px; }
+.bridge-note.info-error { color: var(--error); }
+.bridge-dock > .bridge-actions { margin: 4px 16px 12px; }
+.bridge-actions button { max-width: 100%; padding-block: 8px; overflow-wrap: anywhere; text-align: left; }
+.bridge-actions button.danger { color: var(--error); }
+.bridge-feedback { display: grid; gap: 6px; margin: 0 16px 12px; color: var(--muted); font-size: 13px; }
+.bridge-feedback input { min-width: 0; min-height: 44px; padding: 0 12px; border: 1px solid var(--line); border-radius: var(--radius); background: var(--bg); color: var(--text); font-size: 16px; }
+.bridge-feedback input:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+.choice-dock.bridge-dock .plan-text { max-height: 40dvh; overflow: auto; overscroll-behavior: contain; margin: 0 0 8px; padding: 4px 16px 8px; overflow-wrap: anywhere; }
+.bridge-dock .plan-text > :first-child { margin-top: 0; }
+@media (max-width: 600px) {
+  .bridge-head small { grid-column: 2 / -1; }
+  .bridge-dock .ask-form-actions button { width: 100%; text-align: left; }
+}

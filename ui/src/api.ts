@@ -73,6 +73,7 @@ export interface BrowserTabs extends BrowserSelection {
 export type BrowserStreamTabs = Omit<BrowserTabs, 'browsers'>
 export interface BrowserFrame extends BrowserSelection { seq: number; width: number; height: number; top: number; jpeg: string }
 export interface Pane {
+  holdEpoch?: string
   id: string
   tmux_session: string
   label: string
@@ -275,6 +276,7 @@ export const cleanChat = <T extends { messages?: unknown }>(data: T | undefined)
   return messages === data.messages ? data : { ...data, messages }
 }
 export interface ChatData {
+  holdEpoch?: string
   /** A hash of this payload. The chat stream takes it as `have` and skips sending the same payload again (B63). */
   version?: string
   login_result?: { phase: 'done' | 'failed' | 'unknown'; message: string }
@@ -309,10 +311,56 @@ export interface AskCurrent { index: number; total: number; header: string; ques
 export interface AskQuestion { question: string; header: string; multi: boolean; options: { label: string; description: string }[] }
 /** Original hook questions use Claude's multiSelect field, unlike transcript AskQuestion. */
 export interface AskBridgeQuestion { question: string; header: string; multiSelect?: boolean; options: { label: string; description?: string; preview?: string }[] }
-// expires: unix seconds, the current deadline. Each ask-engage call moves it to now + idle (capped by the server).
-export interface AskBridge { id: string; nonce: string; questions: AskBridgeQuestion[]; expires: number; idle?: number }
-/** null hands the question back to the native terminal. A retry must reuse the exact request. */
-export interface AskAnswerRequest { session: string; id: string; nonce: string; answers: Record<string, string | string[]> | null; requestId: string }
+interface AskBridgeBase {
+  id: string; nonce: string; waiting: number; agent: { type: string | null } | null; tool: string
+  choices: { id: string; label: string; tone: 'primary' | 'default' | 'danger' }[]
+}
+export type AskBridge = AskBridgeBase & (
+  | { kind: 'ask'; questions: AskBridgeQuestion[] }
+  | { kind: 'plan'; plan: string }
+  | { kind: 'permission'; detail: {
+      title: string; description?: string; command?: string; path?: string; preview?: string; truncated: boolean
+      flags?: { text: string; tone?: 'danger' }[]
+    } }
+)
+export interface AskAnswer { choice: string; answers?: Record<string, string | string[]>; message?: string }
+export const ASK_NO_LONGER_WAITING = 'This request is no longer waiting.'
+
+export function bridgePromptText(ask: AskBridge) {
+  if (ask.kind === 'ask') return 'Claude has questions for you.'
+  if (ask.kind === 'plan') return 'Claude has a plan for you to review.'
+  return `Claude needs your permission: ${ask.detail.title}.`
+}
+
+export function bridgeReplyNotice(ask: AskBridge, answer: AskAnswer) {
+  if (ask.kind === 'permission' && ask.agent === null && answer.choice === 'deny') return 'Deny sent. Tell Claude what to do instead.'
+  if (ask.kind === 'plan' && answer.choice === 'revise') return 'Sent. Tell Claude what to change in the plan.'
+  return ''
+}
+
+export interface BridgeNotice {
+  id: string; nonce: string; thread: string | null; text: string
+}
+
+export function bridgeNoticeMatches(notice: BridgeNotice, data: ChatData) {
+  if (notice.thread !== (data.thread ?? null)) return false
+  const ask = data.attention?.askBridge
+  return ask ? ask.id === notice.id && ask.nonce === notice.nonce
+    : !data.approval && !data.plan && !data.attention
+}
+
+export async function postAskAnswer(api: Api, session: string, thread: string | null, ask: AskBridge, answer: AskAnswer,
+  requestId: string = crypto.randomUUID?.() ?? `${Date.now()}-${Math.random().toString(36).slice(2)}`) {
+  const body: AskAnswerRequest = { session, thread, id: ask.id, nonce: ask.nonce, requestId, ...answer }
+  const result = await api<AskAnswerResult>('ask-answer', body)
+  if (result?.status !== (answer.choice === 'handoff' ? 'handoff' : 'submitted')) throw new Error('Could not send the answer.')
+  return result
+}
+
+export function askAnswerError(failure: unknown) {
+  return failure instanceof ApiError && failure.status === 409 ? ASK_NO_LONGER_WAITING : errorText(failure)
+}
+interface AskAnswerRequest extends AskAnswer { session: string; thread: string | null; id: string; nonce: string; requestId: string }
 export interface AskAnswerResult { status: 'submitted' | 'handoff' }
 /** ask: Claude's open question from the transcript, when the pane is too short to show all of it. */
 export interface PickerItem { text: string; selected: boolean }
@@ -496,7 +544,7 @@ export interface FooterTask { id: string; type?: string; status?: string; descri
 export const usageLabel = (label: string) => ({ '5h': '5-hour', '168h': 'Weekly', '7d': 'Weekly' })[label] ?? label
 export const creditsLabel = (credits?: Footer['credits']) => credits?.unlimited ? 'Unlimited' : credits?.balance != null ? String(credits.balance) : ''
 // The strip under Claude's input box: its suggested next prompt, notices, mode, status line and background agents.
-export interface Footer { observed?: boolean; suggestion?: string; notices?: string[]; effort?: string; tier?: string; mode?: string; status?: string; agents?: FooterAgent[]; update?: string
+export interface Footer { holdEpoch?: string; observed?: boolean; suggestion?: string; notices?: string[]; effort?: string; tier?: string; mode?: string; status?: string; agents?: FooterAgent[]; update?: string
   model?: string; advisor?: { model: string; name: string; source: 'tether' | 'claude'; problems: { code: string; text: string }[] } | null; context?: { percent: number; tokens?: number | null; limit?: number | null }; windows?: UsageWindow[]
   credits?: { balance?: string | number | null; unlimited?: boolean; has_credits?: boolean }
   goal?: string; goal_status?: string; tasks?: string[]; task_details?: FooterTask[]; ide?: string; crons?: FooterCron[]

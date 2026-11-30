@@ -310,3 +310,21 @@ test('bound approval refuses missing and non-string binding fields', () => {
       'Friday could not check which request you meant. Nothing was decided.')
   }
 })
+
+test('Friday rejects an old ticket when only the Claude hold epoch changes', () => {
+  const old = { ...prompt, agent: 'claude', holdEpoch: 'fixture:0' }
+  const epochs = currentEpochs([old])
+  const attention = { asks: [], count: 0, done: [] }
+  const oldTicket = chats([old], old, attention, epochs).approvals[0].ticket
+  assert.equal(boundApproval([old], epochs, old.id, oldTicket, '').holdEpoch, old.holdEpoch)
+
+  for (const holdEpoch of ['fixture:3', 'restarted:0']) {
+    const next = { ...old, holdEpoch }
+    const updated = approvalEpochs(epochs, [next])
+    assert.ok(boundApproval([next], updated, next.id, oldTicket, '').error)
+    assert.ok(boundApproval([next], currentEpochs([next]), next.id, oldTicket, '').error)
+    const freshTicket = chats([next], next, attention, updated).approvals[0].ticket
+    assert.notEqual(freshTicket, oldTicket)
+    assert.equal(boundApproval([next], updated, next.id, freshTicket, '').holdEpoch, holdEpoch)
+  }
+})

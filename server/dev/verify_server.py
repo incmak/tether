@@ -104,7 +104,7 @@ REFUSED = {
     'PATCH': {'live/offer'},
     'POST': {
         # These can type into, start, stop, or reconfigure a terminal or agent.
-        'approval', 'ask-answer', 'ask-engage', 'attention/back', 'attention/digest', 'attention/handled',
+        'approval', 'ask-answer', 'attention/back', 'attention/digest', 'attention/handled',
         'attention/later', 'attention/opened', 'attention/rules', 'attention/snooze', 'auto-resume', 'broadcast', 'clear-draft',
         'continue', 'continue-preview', 'coordinator-role', 'delegate', 'dialog', 'fork', 'groups/close', 'key',
         'live/summary',

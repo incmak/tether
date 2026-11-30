@@ -11,11 +11,14 @@ import hashlib
 import hmac
 import ipaddress
 import json
+import math
 import os
+import re
 import secrets
 import subprocess
 import threading
 import time
+from collections import OrderedDict
 
 import paths
 
@@ -31,6 +34,12 @@ TRUST_FORWARDED = os.environ.get('MOBILE_TMUX_TRUST_FORWARDED') == '1'  # off by
 _failures = {}
 _token = [None, '']
 _lock = threading.Lock()
+HOOK_WINDOW = 30
+HOOK_CHALLENGE = re.compile(r'[a-zA-Z0-9_-]{32}')
+# 32 held hooks at two polls per second use about 3,840 entries across the window and clock skew.
+MAX_HOOK_CHALLENGES = 8192
+_hook_challenges = OrderedDict()
+_hook_lock = threading.Lock()
 
 
 def is_loopback(host):
@@ -89,6 +98,53 @@ def tailscale_signed_in(login, peer):
 
 def session_value(secret=None):
     return hmac.new((secret or token()).encode(), b'mobile-tmux-session', hashlib.sha256).hexdigest()
+
+
+def hook_keys(secret):
+    return tuple(hmac.digest(secret.encode(), purpose, 'sha256')
+                 for purpose in (b'tether-hook-request', b'tether-hook-reply'))
+
+
+def mac_matches(actual, expected):
+    return (isinstance(actual, str) and re.fullmatch(r'[0-9a-f]{64}', actual) is not None
+            and hmac.compare_digest(actual, expected))
+
+
+def authenticate_hook(peer, mac, stream, length, limit):
+    """Authenticate the exact request bytes before using the JSON."""
+    if not is_loopback(peer) or not isinstance(mac, str) or not re.fullmatch(r'[0-9a-f]{64}', mac):
+        return None
+    try:
+        size = int(length)
+        if not 0 < size <= limit:
+            return None
+        secret = TOKEN_FILE.read_text().strip()
+        if not secret:
+            return None
+        request_key, reply_key = hook_keys(secret)
+        raw = stream.read(size)
+        if len(raw) != size or not mac_matches(mac, hmac.digest(request_key, raw, 'sha256').hex()):
+            return None
+        body = json.loads(raw)
+        if not isinstance(body, dict):
+            return None
+        stamp, challenge = body.get('ts'), body.get('challenge')
+        if (type(stamp) not in (int, float) or not math.isfinite(stamp)
+                or not isinstance(challenge, str) or not HOOK_CHALLENGE.fullmatch(challenge)):
+            return None
+        with _hook_lock:
+            now = time.monotonic()
+            if abs(time.time() - stamp) > HOOK_WINDOW:
+                return None
+            while _hook_challenges and next(iter(_hook_challenges.values())) < now:
+                _hook_challenges.popitem(last=False)
+            if challenge in _hook_challenges or len(_hook_challenges) >= MAX_HOOK_CHALLENGES:
+                return None
+            _hook_challenges[challenge] = now + 2 * HOOK_WINDOW
+        return body, reply_key
+    except (OSError, TypeError, ValueError, OverflowError, RecursionError):
+        pass
+    return None
 
 
 def cookie_header(secure):

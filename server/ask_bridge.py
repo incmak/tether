@@ -1,12 +1,10 @@
-"""Opt-in AskUserQuestion bridge. Payloads live only in this server's memory.
-
-The command hook prints nothing unless a person supplies a complete answer.
-Exit 0 with empty stdout leaves Claude's native permission flow unchanged.
-"""
+"""Opt-in Claude PermissionRequest bridge. Request payloads stay in memory."""
+from contextlib import contextmanager
+from contextvars import ContextVar
 import hashlib
 import hmac
 import json
-import math
+from http.client import HTTPConnection, HTTPException
 import os
 from pathlib import Path
 import re
@@ -15,25 +13,32 @@ import subprocess
 import sys
 import threading
 import time
-from urllib.request import Request, build_opener, ProxyHandler
+import unicodedata
 
 import auth
+import claude_hooks
 import paths
 import procinfo
 
 HOOK_PATH = '/mobile/api/ask-hook'
 ANSWER_PATH = '/mobile/api/ask-answer'
-ENGAGE_PATH = '/mobile/api/ask-engage'
-WAIT_SECONDS = 30
-MAX_NOTICE_SECONDS = 120
-IDLE = 60
-MAX_WAIT = 590
-WATCH_WINDOW = 60
-WATCH_GRACE = 10
+HOOK_TIMEOUT = 43200
+MAX_WAIT = HOOK_TIMEOUT - 60
 LEASE_SECONDS = 5
+POLL_INTERVAL = .5
+POLL_RETRY_SECONDS = 4
+LIFECYCLE_MAX_AGE = 900
+MAX_PER_PANE = 8
 MAX_PENDING = 32
-MAX_PAYLOAD = 32768
+MAX_PAYLOAD = 262144
+MAX_SUGGESTIONS = 65536
+MAX_REGISTER = MAX_PAYLOAD + MAX_SUGGESTIONS + 4096
 MAX_ANSWER = 16384
+MAX_MESSAGE = 2000
+PLAN_MODES = {'auto': 'auto mode', 'default': 'ask before edits', 'acceptEdits': 'accept edits'}
+DENIED = 'The user denied this in Tether.'
+SUBAGENT_FEEDBACK = 'The user denied this in Tether and wrote: '
+TOKEN = re.compile(r'[a-zA-Z0-9_-]{20,100}')
 
 
 def install_settings():
@@ -46,13 +51,15 @@ def install_settings():
         return {}
 
 
-def enabled():
-    return install_settings().get('ask_bridge') is True
+def enabled(settings=None):
+    if settings is None:
+        settings = install_settings()
+    return settings.get('ask_bridge') is True
 
 
-def wait_seconds():
-    value = install_settings().get('ask_bridge_wait', WAIT_SECONDS)
-    return max(5, min(MAX_NOTICE_SECONDS, value)) if type(value) is int else WAIT_SECONDS
+def reply_mac(key, challenge, action, result):
+    message = b'\n'.join((b'reply', challenge.encode(), action.encode(), claude_hooks.canonical_input(result)))
+    return hmac.digest(key, message, 'sha256').hex()
 
 
 def identity(entry):
@@ -93,7 +100,7 @@ def verify_entry(entry):
     """
     from agents import process_start
     pid = entry['owner_pid']
-    if (process_start(pid) != entry['process_start'] or procinfo.comm(pid) != 'claude'
+    if (not entry['process_start'] or process_start(pid) != entry['process_start'] or procinfo.comm(pid) != 'claude'
             or entry.get('pending_conversation')):
         raise Conflict()
     registry = json.loads(Path(entry['registry']).read_text())
@@ -113,15 +120,17 @@ def verify_entry(entry):
 
 
 def questions_input(tool):
-    # Pilot only the ordinary choice schema; extended/gated forms use the terminal.
-    if not isinstance(tool, dict) or len(json.dumps(tool).encode()) > MAX_PAYLOAD:
+    # Extended forms can need controls or constraints the question card cannot represent.
+    if (not isinstance(tool, dict) or not tool.keys() <= {'questions', 'metadata'}
+            or len(claude_hooks.canonical_input(tool)) > MAX_PAYLOAD):
         raise ValueError('Invalid question payload.')
     questions = tool.get('questions')
     if not isinstance(questions, list) or not 1 <= len(questions) <= 4:
         raise ValueError('Invalid questions.')
     texts = set()
     for question in questions:
-        if not isinstance(question, dict) or question.get('kind', 'choice') != 'choice':
+        if (not isinstance(question, dict) or question.get('kind', 'choice') != 'choice'
+                or not question.keys() <= {'kind', 'question', 'header', 'options', 'multiSelect'}):
             raise ValueError('Unsupported question kind.')
         text = question.get('question')
         options = question.get('options')
@@ -133,7 +142,8 @@ def questions_input(tool):
         texts.add(text)
         labels = []
         for option in options:
-            if (not isinstance(option, dict) or not isinstance(option.get('label'), str)
+            if (not isinstance(option, dict) or not option.keys() <= {'label', 'description', 'preview'}
+                    or not isinstance(option.get('label'), str)
                     or not option['label'].strip()
                     or not isinstance(option.get('description', ''), str)
                     or not isinstance(option.get('preview', ''), str)):
@@ -170,262 +180,747 @@ def answer_input(questions, answers):
     return result
 
 
+def bounded_text(value, limit):
+    return (isinstance(value, str) and 0 < len(value) <= limit and value.strip()
+            and not any(unicodedata.category(char) in ('Cc', 'Cf', 'Cs') for char in value))
+
+
+def mode_permission(mode):
+    return {'type': 'setMode', 'mode': mode, 'destination': 'session'}
+
+
+def suggestion_choices(raw):
+    if not isinstance(raw, list) or len(json.dumps(raw).encode()) > MAX_SUGGESTIONS:
+        return []
+    result = []
+    for suggestion in raw:
+        if not isinstance(suggestion, dict):
+            continue
+        kind, destination = suggestion.get('type'), suggestion.get('destination')
+        if destination not in ('session', 'localSettings'):
+            continue
+        scope = 'this session' if destination == 'session' else 'this project'
+        if kind == 'addRules' and suggestion.get('behavior') == 'allow':
+            rules = suggestion.get('rules')
+            if not isinstance(rules, list) or not 1 <= len(rules) <= 8 or not all(
+                isinstance(rule, dict) and {'toolName'} <= rule.keys() <= {'toolName', 'ruleContent'}
+                and bounded_text(rule['toolName'], 200)
+                and ('ruleContent' not in rule or bounded_text(rule['ruleContent'], 4000))
+                for rule in rules
+            ) or set(suggestion) != {'type', 'behavior', 'destination', 'rules'}:
+                continue
+            targets = ', '.join(
+                f"{rule['toolName']}({rule['ruleContent']})" if 'ruleContent' in rule else rule['toolName']
+                for rule in rules)
+            label = f"Allow, and don't ask again for {targets} in {scope}"
+            if any(rule['toolName'] == 'Bash' for rule in rules):
+                label += ', also outside the sandbox'
+        elif kind == 'addDirectories':
+            directories = suggestion.get('directories')
+            if (not isinstance(directories, list) or not 1 <= len(directories) <= 8
+                    or not all(bounded_text(path, 4096) and os.path.isabs(path) for path in directories)
+                    or set(suggestion) != {'type', 'destination', 'directories'}):
+                continue
+            label = f"Allow, and allow access to {', '.join(directories)} in {scope}"
+        elif suggestion == mode_permission('acceptEdits'):
+            label = 'Allow, and accept edits for this session'
+        else:
+            continue
+        result.append((suggestion, label))
+    return result
+
+
+def shortened(value):
+    if isinstance(value, str):
+        return value[:4000]
+    if isinstance(value, dict):
+        return {key: shortened(item) for key, item in value.items()}
+    if isinstance(value, list):
+        return [shortened(item) for item in value]
+    return value
+
+
+def request_kind(tool, tool_input):
+    if tool == 'AskUserQuestion':
+        questions_input(tool_input)
+        return 'ask'
+    if tool == 'ExitPlanMode' and isinstance(tool_input.get('plan'), str):
+        return 'plan'
+    return 'permission'
+
+
+def permission_flags(tool, data, shown):
+    flags = []
+    shortened = False
+    if tool == 'Bash' and data.get('dangerouslyDisableSandbox') is True:
+        flags.append({'text': 'Runs outside the sandbox.', 'tone': 'danger'})
+        shown.add('dangerouslyDisableSandbox')
+    for key, value in data.items():
+        if key in shown:
+            continue
+        if tool == 'Bash' and key == 'run_in_background' and value is True:
+            text = 'Runs in the background.'
+        elif tool == 'Bash' and key == 'timeout' and type(value) is int and 0 <= value <= 2**53:
+            # Claude's Bash tool specifies its timeout in milliseconds.
+            seconds, milliseconds = divmod(value, 1000)
+            duration = f'{seconds}.{milliseconds:03d}'.rstrip('0').rstrip('.')
+            text = f'Timeout: {duration} s'
+        else:
+            value = value if isinstance(value, str) else json.dumps(value)
+            shortened |= len(value) > 300
+            text = f'{key}: {value[:300]}'
+        flags.append({'text': text})
+    return flags, shortened
+
+
+def permission_detail(tool, data, truncated, mcp_server=None):
+    detail = {'title': tool, 'truncated': truncated}
+    shown = set()
+    if tool.startswith('mcp__') and mcp_server:
+        detail['title'] = f"{tool} ({mcp_server})"
+    if tool == 'Bash':
+        for key in ('description', 'command'):
+            if isinstance(data.get(key), str):
+                detail[key] = data[key]
+                shown.add(key)
+    elif tool in ('Write', 'Edit', 'MultiEdit', 'NotebookEdit'):
+        key = 'file_path' if 'file_path' in data else 'notebook_path'
+        path = data.get(key)
+        if isinstance(path, str):
+            detail['path'] = path
+            shown.add(key)
+        if tool == 'Write':
+            preview = data.get('content')
+            if isinstance(preview, str):
+                shown.add('content')
+            else:
+                preview = ''
+        else:
+            if tool == 'MultiEdit':
+                edits = data.get('edits')
+                if isinstance(edits, list) and all(isinstance(edit, dict) for edit in edits):
+                    shown.add('edits')
+            else:
+                edits = [data]
+                shown.update(key for key in ('old_string', 'new_string', 'new_source') if isinstance(data.get(key), str))
+            preview = '\n'.join(
+                prefix + line for edit in (edits if isinstance(edits, list) else [])
+                if isinstance(edit, dict)
+                for key, prefix in [('old_string', '- '), ('new_string', '+ '), ('new_source', '+ ')]
+                if isinstance(edit.get(key), str) for line in edit[key].splitlines())
+        lines = preview.splitlines()
+        detail['preview'] = '\n'.join(lines[:60])
+        detail['truncated'] |= len(lines) > 60
+    else:
+        return generic_detail(detail, data)
+    flags, shortened = permission_flags(tool, data, shown)
+    if tool == 'MultiEdit' and 'edits' in shown:
+        for index, edit in enumerate(data['edits'], 1):
+            displayed = {key for key in ('old_string', 'new_string', 'new_source') if isinstance(edit.get(key), str)}
+            extra, clipped = permission_flags(tool, edit, displayed)
+            flags.extend({'text': f"Edit {index} · {flag['text']}"} for flag in extra)
+            shortened |= clipped
+    if flags:
+        detail['flags'] = flags
+    detail['truncated'] |= shortened
+    return detail
+
+
+def generic_detail(detail, data):
+    values = [(key, value if isinstance(value, str) else json.dumps(value))
+              for key, value in list(data.items())[:20]]
+    detail['preview'] = '\n'.join(f'{key}: {value[:300]}' for key, value in values)
+    detail['truncated'] |= len(data) > 20 or any(len(value) > 300 for _, value in values)
+    return detail
+
+
+def choices(item):
+    def choice(id, label, tone='default'):
+        return dict(id=id, label=label, tone=tone)
+
+    if item['kind'] == 'ask':
+        return [choice('answer', 'Send answers', 'primary'), choice('deny', 'Chat about this'),
+                choice('handoff', 'Answer in the terminal')]
+    if item['kind'] == 'plan':
+        return [choice(f'approve:{mode}', f'Approve · {label}', 'primary' if mode == 'auto' else 'default')
+                for mode, label in PLAN_MODES.items()] + ([] if item['agent'] else [choice('revise', 'Keep planning')])
+    return [choice('allow', 'Allow once', 'primary'),
+            *(choice(f'allow:{index}', label) for index, (_, label) in enumerate(item['suggestions'])),
+            choice('deny', 'Deny', 'danger')]
+
+
+def message_input(value):
+    if not isinstance(value, str) or len(value.strip()) > MAX_MESSAGE:
+        raise ValueError('Invalid feedback.')
+    return value.strip()
+
+
+def build_decision(item, body):
+    choice = body.get('choice')
+    kind = item['kind']
+    if (choice == 'handoff' or kind == 'ask' and choice == 'deny'
+            or kind == 'permission' and choice == 'allow'):
+        if 'answers' in body or 'message' in body:
+            raise ValueError('Unexpected answer or feedback.')
+        if choice == 'handoff':
+            return None
+        if choice == 'deny':
+            message = DENIED if item['agent'] else 'The user wants to discuss this in chat instead of answering.'
+            return dict(behavior='deny', message=message)
+        return dict(behavior='allow')
+    if kind == 'ask' and choice == 'answer' and 'message' not in body:
+        return dict(behavior='allow', answers=answer_input(item['display']['questions'], body.get('answers')))
+    if 'answers' not in body and kind == 'permission' and choice == 'deny':
+        if item['agent'] is not None:
+            message = message_input(body.get('message', ''))
+            return dict(behavior='deny', message=SUBAGENT_FEEDBACK + message if message else DENIED)
+        if 'message' not in body:
+            return dict(behavior='deny', interrupt=True, message=DENIED)
+    if kind == 'plan' and choice == 'revise' and item['agent'] is None and not {'answers', 'message'} & body.keys():
+        return dict(behavior='deny', interrupt=True, message='The user wants changes to this plan.')
+    if not isinstance(choice, str) or 'answers' in body or 'message' in body:
+        raise ValueError('Invalid choice.')
+    if kind == 'plan' and choice.startswith('approve:') and choice[8:] in PLAN_MODES:
+        return dict(behavior='allow', updatedPermissions=[mode_permission(choice[8:])])
+    if kind == 'permission' and re.fullmatch(r'allow:(0|[1-9][0-9]{0,4})', choice):
+        index = int(choice[6:])
+        if index < len(item['suggestions']):
+            return dict(behavior='allow', updatedPermissions=[item['suggestions'][index][0]])
+    raise ValueError('Invalid choice.')
+
+
 class Conflict(Exception):
     """A stale, consumed, disconnected, or expired invocation."""
 
 
+class ScreenReplyBlocked(RuntimeError):
+    def __init__(self):
+        super().__init__('Answer on the Tether card or in the terminal.')
+
+
+class HoldEpochChanged(RuntimeError):
+    def __init__(self):
+        super().__init__('A permission request was answered after this screen was shown. Review the screen and try again.')
+
+
 class Pending:
-    def __init__(self, clock=time.time, monotonic=time.monotonic, watching=lambda pane, window: False):
+    def __init__(self, clock=time.time, monotonic=time.monotonic, lifecycle=claude_hooks.prompt_resolution):
         self.clock = clock
         self.monotonic = monotonic
-        self.watching = watching
+        self.lifecycle = lifecycle
         self.lock = threading.Lock()
         self.records = {}
+        self.receipts = {}
+        self.screen_actions = set()
+        self.boot = secrets.token_urlsafe(12)
+        self.hold_counts = {}
 
-    def prune(self):
-        now = self.clock()
+    def epoch(self, pane):
+        with self.lock:
+            return f'{self.boot}:{self.hold_counts.get(pane, 0)}'
+
+    def held(self, pane):
+        with self.lock:
+            return self.hold_counts.get(pane, 0) > 0
+
+    def check_epoch(self, pane, body):
+        with self.lock:
+            count = self.hold_counts.get(pane, 0)
+            if body.get('holdEpoch') == f'{self.boot}:{count}' or count == 0 and 'holdEpoch' not in body:
+                return
+        raise HoldEpochChanged()
+
+    def advance_hold(self, item):
+        # Use the same main-agent rule as screen_reply. The caller holds the record lock.
+        if item['agent'] is None:
+            pane = item['identity'][0]
+            self.hold_counts[pane] = self.hold_counts.get(pane, 0) + 1
+
+    def mark_retired(self, item):
+        if item['state'] == 'retired':
+            return
+        now = self.monotonic()
+        self.advance_hold(item)
+        receipt = item.get('receipt')
+        if receipt:
+            self.receipts[item['nonce']] = (now + 60, receipt)
+        bound_identity, nonce = item['identity'], item['nonce']
+        item.clear()
+        item.update(identity=bound_identity, nonce=nonce, state='retired', expires=now + 60)
+
+    def dead_processes(self, entry=None):
+        pane = entry['id'] if entry is not None else None
+        with self.lock:
+            candidates = [(key, item, item['pid'], item['started']) for key, item in self.records.items()
+                          if item['state'] != 'retired' and (pane is None or item['identity'][0] == pane)]
+        return {key: item for key, item, pid, started in candidates if not process_alive(pid, started)}
+
+    def prune(self, dead):
+        now = self.monotonic()
+        retired = []
         for key, item in list(self.records.items()):
-            if item['expires'] <= now or (item['state'] in ('pending', 'answered') and
-                    (item['lease'] <= now or not process_alive(item['pid'], item['started']) or
-                     not self.watching(item['identity'][0], WATCH_GRACE))):
+            if item['expires'] <= now:
+                if item['state'] != 'retired':
+                    self.advance_hold(item)
                 self.records.pop(key)
+                continue
+            if item['state'] != 'retired' and (item['lease'] <= now or dead.get(key) is item):
+                self.mark_retired(item)
+            if item['state'] == 'retired':
+                retired.append(key)
+        for key in retired[:-MAX_PENDING]:
+            self.records.pop(key)
+        for nonce, (expires, _) in list(self.receipts.items()):
+            if expires <= now:
+                self.receipts.pop(nonce)
+        for nonce in list(self.receipts)[:-MAX_PENDING]:
+            self.receipts.pop(nonce)
 
     def register(self, entry, body):
-        nonce, tool_id = body.get('nonce'), body.get('tool_use_id')
-        if (not isinstance(nonce, str) or not re.fullmatch(r'[a-zA-Z0-9_-]{20,100}', nonce)
-                or not isinstance(tool_id, str) or not 1 <= len(tool_id) <= 200
-                or body.get('session_id') != entry.get('thread')):
+        nonce, tool, data = (body.get(key) for key in ('nonce', 'tool_name', 'tool_input'))
+        agent_id, agent_type = body.get('agent_id'), body.get('agent_type')
+        truncated = body.get('truncated', False)
+        if (not isinstance(nonce, str) or not TOKEN.fullmatch(nonce)
+                or body.get('session_id') != entry.get('thread') or not claude_hooks.valid_session(body.get('session_id'))
+                or not bounded_text(tool, 300) or not isinstance(data, dict) or type(truncated) is not bool
+                or agent_id is not None and not bounded_text(agent_id, 200)
+                or agent_type is not None and not bounded_text(agent_type, 200)
+                or agent_id is None and agent_type is not None):
             raise ValueError('Invalid invocation.')
-        questions = questions_input(body.get('tool_input'))
+        encoded = claude_hooks.canonical_input(data)
+        if len(encoded) > MAX_PAYLOAD or truncated and tool == 'AskUserQuestion':
+            raise ValueError('Invalid input size.')
+        digest = body.get('input_digest') if truncated else hashlib.sha256(encoded).hexdigest()
+        if not isinstance(digest, str) or not re.fullmatch(r'[a-f0-9]{64}', digest):
+            raise ValueError('Invalid input digest.')
+        kind = request_kind(tool, data)
+        suggestions = suggestion_choices(body.get('permission_suggestions'))
+        mcp_server = body.get('mcp_server', data.get('mcp_server'))
+        dead = self.dead_processes()
+        # A pending permission fires no lifecycle event. The config proves the hooks can retire a long, quiet hold.
+        if not claude_hooks.completion_hooks_configured(paths.CLAUDE / 'settings.json', Path(claude_hooks.__file__).resolve()):
+            raise Conflict()
+        _, _, seen = self.lifecycle(entry)
+        started = hook_process(body.get('pid'), entry['owner_pid'])
+        if not started:
+            raise Conflict()
+        identifier = secrets.token_urlsafe(18)
         with self.lock:
-            self.prune()
-            if not self.watching(entry['id'], WATCH_WINDOW):
-                return {'wait': 0}
-            started = hook_process(body.get('pid'), entry['owner_pid'])
-            if (len(self.records) >= MAX_PENDING or any(item['nonce'] == nonce or
-                    item['identity'][0] == entry['id'] and item['state'] == 'pending'
-                    for item in self.records.values())):
+            self.prune(dead)
+            registered = self.clock()
+            # A slow PreToolUse hook (600 s default timeout) can delay PermissionRequest for the same call.
+            if seen is None or not 0 <= registered - seen <= LIFECYCLE_MAX_AGE:
                 raise Conflict()
-            identifier = secrets.token_urlsafe(18)
-            now = self.clock()
-            seconds = wait_seconds()
-            self.records[identifier] = dict(identity=identity(entry), nonce=nonce,
-                tool_use_id=tool_id, questions=json.loads(json.dumps(questions)),
-                pid=body['pid'], started=started, registered=now, expires=now + seconds,
-                engaged=float('-inf'),  # Monotonic time of the last accepted form activity.
-                lease=now + LEASE_SECONDS, state='pending')
-            return dict(id=identifier, nonce=nonce, expires=now + seconds, wait=seconds)
+            active = [item for item in self.records.values() if item['state'] != 'retired']
+            if (entry['id'] in self.screen_actions or len(active) >= MAX_PENDING
+                    or sum(item['identity'][0] == entry['id'] for item in active) >= MAX_PER_PANE
+                    or nonce in self.receipts
+                    or any(item['nonce'] == nonce for item in self.records.values())):
+                raise Conflict()
+            if identifier in self.records:
+                raise Conflict()
+            now = self.monotonic()
+            self.records[identifier] = dict(identity=identity(entry), nonce=nonce, kind=kind,
+                tool=tool, display=data, truncated=truncated, suggestions=suggestions,
+                mcp_server=mcp_server if bounded_text(mcp_server, 300) else None,
+                agent={'id': agent_id, 'type': agent_type} if agent_id else None, input_digest=digest,
+                pid=body['pid'], started=started, registered=registered, registered_mono=now,
+                expires=now + MAX_WAIT, lease=now + LEASE_SECONDS, state='pending')
+            self.advance_hold(self.records[identifier])
+            return dict(id=identifier, nonce=nonce)
 
     def lookup(self, entry, body):
         if not isinstance(body.get('id'), str) or not isinstance(body.get('nonce'), str):
             raise ValueError('Invalid invocation identity.')
-        self.prune()
-        item = self.records.get(body.get('id'))
-        if not item or item['identity'] != identity(entry) or item['nonce'] != body.get('nonce'):
+        item = self.records.get(body['id'])
+        if not item or item['identity'] != identity(entry) or item['nonce'] != body['nonce']:
             raise Conflict()
         return item
 
-    def poll(self, entry, body):
-        with self.lock:
-            item = self.lookup(entry, body)
-            if item['state'] == 'pending':
-                item['lease'] = self.clock() + LEASE_SECONDS
-                return {'state': 'pending', 'expires': item['expires']}
-            if item['state'] == 'answered' and process_alive(item['pid'], item['started']):
-                answers = item.pop('answers')
-                item['state'] = 'delivered'
-                item.pop('questions', None)
-                return {'state': 'answered', 'answers': answers, 'expires': item['expires']}
-            raise Conflict()
+    def resolve(self, entry, lifecycle, *, spinner=None, screen_at=None):
+        active = [item for item in self.records.values() if item['identity'] == identity(entry)
+                  and item['state'] in ('pending', 'answered')]
+        if not active:
+            return
+        resolved, turn_at, _ = lifecycle
+        for item in active:
+            agent = item['agent']['id'] if item['agent'] else None
+            if (agent is None and turn_at >= item['registered'] or any(
+                    event['at'] >= item['registered'] and event['tool'] == item['tool']
+                    and event['agent'] == agent
+                    # Claude changes the input of a finished plan (to {}) and question (adds answers).
+                    and (item['kind'] != 'permission' or event['digest'] == item['input_digest']) for event in resolved)):
+                self.mark_retired(item)
+                continue
+            if agent is not None or screen_at is None or screen_at < item['registered_mono'] + 2:
+                continue
+            first, last = item.get('spinner', (None, -1))
+            if screen_at <= last:
+                continue  # a concurrent status read can finish out of order
+            if spinner is True and first is not None and screen_at >= first + 1:
+                self.mark_retired(item)
+            else:
+                item['spinner'] = ((screen_at if first is None else first) if spinner is True else None, screen_at)
 
-    def engage(self, entry, body):
+    def poll(self, entry, body):
+        dead, lifecycle = self.dead_processes(entry), self.lifecycle(entry)
         with self.lock:
+            self.prune(dead)
             item = self.lookup(entry, body)
-            if item['state'] != 'pending':
-                raise Conflict()
-            now = self.monotonic()
-            if now - item['engaged'] >= 1:
-                item['expires'] = min(item['registered'] + MAX_WAIT,
-                                      max(item['expires'], self.clock() + IDLE))
-                item['engaged'] = now
-            return {'expires': item['expires']}
+            self.resolve(entry, lifecycle)
+            state = item['state']
+            if state != 'retired':
+                item['lease'] = self.monotonic() + LEASE_SECONDS
+            if state == 'answered':
+                return {'state': state, 'decision': item['decision']}
+            return {'state': state}
 
     def retire(self, entry, body):
+        dead, lifecycle = self.dead_processes(entry), self.lifecycle(entry)
         with self.lock:
+            self.prune(dead)
             item = self.lookup(entry, body)
-            item.update(state='retired', expires=min(item['expires'], self.clock() + 60))
-            item.pop('questions', None)
-            item.pop('answers', None)
+            self.resolve(entry, lifecycle)
+            if item['state'] == 'retired':
+                if not item.get('hook_retired'):
+                    raise Conflict()
+            else:
+                self.mark_retired(item)
+                item['hook_retired'] = True
             return {'state': 'retired'}
 
     def answer(self, entry, body):
         request_id = body.get('requestId')
-        if 'answers' not in body or not isinstance(request_id, str) or not 1 <= len(request_id) <= 128:
+        if not isinstance(request_id, str) or not 1 <= len(request_id) <= 128:
             raise ValueError('A requestId is required.')
+        if not body.keys() <= {'session', 'thread', 'id', 'nonce', 'requestId', 'choice', 'answers', 'message'}:
+            raise ValueError('Unexpected answer fields.')
         digest = hashlib.sha256(json.dumps(body, sort_keys=True).encode()).hexdigest()
+        dead, lifecycle = self.dead_processes(entry), self.lifecycle(entry)
         with self.lock:
+            self.prune(dead)
             item = self.lookup(entry, body)
-            if item.get('requestId') == request_id:
-                if item['digest'] != digest:
+            receipt = item.get('receipt') or self.receipts.get(item['nonce'], (None, None))[1]
+            if receipt and receipt[0] == request_id:
+                if receipt[1] != digest:
                     raise Conflict()
-                return item['result']
-            if item['state'] != 'pending':
+                return receipt[2]
+            self.resolve(entry, lifecycle)
+            if item['state'] != 'pending' or entry['id'] in self.screen_actions:
                 raise Conflict()
-            answers = body.get('answers')
-            result = {'status': 'submitted' if answers is not None else 'handoff'}
-            if answers is not None:
-                item['answers'] = answer_input(item['questions'], answers)
-            item.update(state='answered' if answers is not None else 'retired',
-                        requestId=request_id, digest=digest, result=result)
-            if answers is None:
-                item.pop('questions', None)
+            decision = build_decision(item, body)
+            result = {'status': 'submitted' if decision is not None else 'handoff'}
+            item['receipt'] = (request_id, digest, result)
+            if decision is None:
+                self.mark_retired(item)
+            else:
+                item.pop('display')
+                item.pop('suggestions')
+                item.update(state='answered', decision=decision)
+                self.advance_hold(item)
             return result
 
-    def attention(self, entry):
+    def attention(self, entry, *, spinner=None, screen_at=None):
+        dead, lifecycle = self.dead_processes(entry), self.lifecycle(entry)
         with self.lock:
-            self.prune()
-            for item_id, item in self.records.items():
-                if item['identity'] == identity(entry) and item['state'] == 'pending':
-                    return dict(id=item_id, nonce=item['nonce'],
-                                questions=json.loads(json.dumps(item['questions'])), expires=item['expires'], idle=IDLE)
-        return None
+            self.prune(dead)
+            self.resolve(entry, lifecycle, spinner=spinner, screen_at=screen_at)
+            matching = [(key, item) for key, item in self.records.items()
+                        if item['identity'] == identity(entry) and item['state'] == 'pending']
+            if not matching:
+                return None
+            key, item = matching[0]  # Insertions are serialized in registration order.
+            item = item.copy()
+        kind, display = item['kind'], item['display']
+        result = dict(id=key, nonce=item['nonce'], kind=kind, waiting=len(matching), tool=item['tool'],
+                      agent={'type': item['agent']['type']} if item['agent'] else None, choices=choices(item))
+        if kind == 'ask':
+            result['questions'] = display['questions']
+        elif kind == 'plan':
+            result['plan'] = display['plan']
+            if item['truncated']:
+                result['plan'] += '\n\n**Shortened. View the full plan in the terminal.**'
+        else:
+            result['detail'] = permission_detail(item['tool'], display, item['truncated'], item['mcp_server'])
+        return json.loads(json.dumps(result))
 
 
 pending = Pending()
 
 
-def overlay(entry, status):
+@contextmanager
+def screen_reply(entry):
+    """Reserve this pane during a screen write without holding the record lock."""
+    if entry.get('agent') != 'claude':
+        yield
+        return
+    store, pane = pending, entry['id']
+    dead = store.dead_processes(entry)
+    with store.lock:
+        store.prune(dead)
+        if pane in store.screen_actions or any(
+                item['state'] != 'retired' and item['identity'][0] == pane and item['agent'] is None
+                for item in store.records.values()):
+            raise ScreenReplyBlocked()
+        store.screen_actions.add(pane)
+    try:
+        yield
+    finally:
+        with store.lock:
+            store.screen_actions.remove(pane)
+
+
+_screen_sample = ContextVar('ask_bridge_screen_sample', default=None)
+
+
+@contextmanager
+def status_sample(entry):
+    """Pair a parsed screen with the epoch and clock from before tmux capture."""
+    sample = [entry, pending.monotonic(), None]
+    token = _screen_sample.set(sample)
+
+    def observe(screen):
+        sample[2] = screen
+
+    try:
+        yield pending.epoch(entry['id']), observe
+    finally:
+        _screen_sample.reset(token)
+
+
+def overlay(entry, status, *, spinner=None, screen_at=None):
     if not enabled():
         with pending.lock:
+            for item in pending.records.values():
+                if item['state'] != 'retired':
+                    pending.advance_hold(item)
             pending.records.clear()
+            pending.receipts.clear()
         return status
-    ask = pending.attention(entry)
+    sample = _screen_sample.get()
+    if sample and sample[0] is entry and sample[2] is not None:
+        from terminal_input import claude_screen_working
+        screen_at = sample[1]
+        spinner = (status['state'] == 'Working' and not status.get('attention')
+                   and claude_screen_working(sample[2]) is True)
+    ask = pending.attention(entry, spinner=spinner, screen_at=screen_at)
     if not ask:
         return status
+    text = {'ask': 'Claude has questions for you.', 'plan': 'Claude has a plan for you to review.'}
     return dict(status, state='Input needed', approval=None, attention={
-        'id': ask['id'], 'reason': 'prompt', 'text': 'Claude has questions for you.', 'askBridge': ask})
+        'id': ask['id'], 'reason': 'prompt',
+        'text': text.get(ask['kind']) or f"Claude needs your permission: {ask['detail']['title']}.", 'askBridge': ask})
 
 
-def handles(path):
-    return path in (HOOK_PATH, ANSWER_PATH, ENGAGE_PATH)
-
-
-def serve(handler, body, choose):
-    """Called after the normal cookie, Origin, and write-header checks."""
+def serve(handler, body, choose, *, reply_key=None):
+    """Called after browser or hook request authentication."""
     if not enabled():
         handler.respond(409, {'error': 'Ask bridge is off.'})
         return
     try:
-        if handler.path == HOOK_PATH:
-            # Proxy auth alone cannot authorize local hook calls. Use the same
-            # owner-only token and derived session credential as token login.
-            if (not auth.is_loopback(handler.client_address[0]) or not handler.headers.get('X-Tether-Hook') or not hmac.compare_digest(
-                    handler.headers.get('X-Tether-Hook', ''), auth.session_value())):
-                handler.respond(403, {'error': 'Local hook authentication required.'})
-                return
+        if reply_key is not None:
+            challenge = body.get('challenge')
+            if not isinstance(challenge, str) or not auth.HOOK_CHALLENGE.fullmatch(challenge):
+                raise ValueError('Invalid hook challenge.')
         entry = choose(body.get('session')) if isinstance(body.get('session'), str) else None
         if not entry or entry.get('agent') != 'claude' or not entry.get('writable') or entry.get('ambiguous'):
             raise Conflict()
         socket = verify_entry(entry)
-        if handler.path == ANSWER_PATH:
+        if reply_key is None:
+            if body.get('thread', entry['thread']) != entry['thread']:
+                raise Conflict()
             result = pending.answer(entry, body)
-        elif handler.path == ENGAGE_PATH:
-            result = pending.engage(entry, body)
         else:
             action = body.get('action')
-            operation = {'register': pending.register, 'poll': pending.poll, 'retire': pending.retire}.get(action)
+            operations = {'register': pending.register, 'poll': pending.poll, 'retire': pending.retire}
+            operation = operations.get(action) if isinstance(action, str) else None
             if not operation:
                 raise ValueError('Invalid hook operation.')
-            if action == 'register' and body.get('socket') != socket:
+            if action == 'register' and (not socket or body.get('socket') != socket):
                 raise Conflict()
             result = operation(entry, body)
+            result = dict(result, mac=reply_mac(reply_key, challenge, action, result))
         handler.respond(200, result)
-    except ValueError:
+    except (ValueError, TypeError, RecursionError):
         handler.respond(400, {'error': 'Invalid ask request.'})
     except (Conflict, RuntimeError, OSError, KeyError, subprocess.SubprocessError):
         handler.respond(409, {'error': 'The ask is no longer available.'})
 
 
-def hook(data, request=None, wait=time.sleep, clock=time.monotonic, wall_clock=time.time):
-    """Return a decision only after an answer; all other paths return None."""
-    if (not isinstance(data, dict) or data.get('hook_event_name') != 'PreToolUse'
-            or data.get('tool_name') != 'AskUserQuestion' or data.get('agent_id')):
-        return None
+class Transient(Exception):
+    """The transport failed before the peer or reply could be verified."""
+
+
+def hook_request(settings, wall_clock=time.time):
+    port = int(os.environ.get('MOBILE_TMUX_PORT') or settings['port'])
+    if not 1 <= port <= 65535:
+        raise ValueError('Invalid port.')
+    # Read only. A hook must never create or replace an auth token.
+    secret = auth.TOKEN_FILE.read_text().strip()
+    if not secret:
+        raise ValueError('Missing credential.')
+    request_key, reply_key = auth.hook_keys(secret)
+    listener_failed = False
+
+    def request(body):
+        nonlocal listener_failed
+        if listener_failed:
+            raise ValueError('Unauthenticated hook listener.')
+        challenge = secrets.token_urlsafe(24)
+        connection = HTTPConnection('127.0.0.1', port, timeout=2)
+        try:
+            # A local relay can read, delay or drop plaintext. MACs and one-time challenges prevent forgery,
+            # alteration and replay, and the relay receives no reusable credential.
+            payload = claude_hooks.canonical_input(dict(body, challenge=challenge, ts=wall_clock()))
+            connection.request('POST', HOOK_PATH, payload, headers={
+                'Content-Type': 'application/json',
+                'X-Tether-Hook-Mac': hmac.digest(request_key, payload, 'sha256').hex(),
+            })
+            response = connection.getresponse()
+            if response.status != 200:
+                raise ValueError('Hook request refused.')
+            length = response.getheader('Content-Length')
+            if length is not None:
+                length = int(length)
+                if not 0 <= length <= MAX_REGISTER:
+                    raise ValueError('Invalid hook reply length.')
+            raw = response.read(MAX_REGISTER + 1)
+            if len(raw) > MAX_REGISTER:
+                raise ValueError('Hook reply too large.')
+            if not raw or length is not None and len(raw) != length:
+                raise Transient()
+            try:
+                result = json.loads(raw)
+            except (UnicodeError, json.JSONDecodeError) as exc:
+                raise Transient() from exc
+            mac = result.pop('mac', None) if isinstance(result, dict) else None
+            if not isinstance(result, dict) or not auth.mac_matches(mac, reply_mac(reply_key, challenge, body['action'], result)):
+                raise ValueError('Unauthenticated hook reply.')
+            return result
+        except Transient:
+            raise
+        except (OSError, HTTPException) as exc:
+            raise Transient() from exc
+        except Exception:
+            listener_failed = True
+            raise
+        finally:
+            connection.close()
+    return request
+
+
+def final_request(request, body, action):
+    payload = dict(body, action=action)
     try:
-        questions = questions_input(data.get('tool_input'))
+        return request(payload)
+    except Transient:
+        return request(payload)
+
+
+def hook_decision(decision, kind, tool, data, suggestions, agent_id=None):
+    if not isinstance(decision, dict):
+        raise ValueError('Missing decision.')
+    behavior = decision.get('behavior')
+    if behavior == 'deny':
+        message = decision.get('message')
+        limit = MAX_MESSAGE
+        if agent_id and isinstance(message, str) and message.startswith(SUBAGENT_FEEDBACK):
+            limit += len(SUBAGENT_FEEDBACK)
+        if (not {'behavior', 'message'} <= decision.keys() <= {'behavior', 'message', 'interrupt'}
+                or not isinstance(message, str) or not message.strip() or len(message) > limit
+                or 'interrupt' in decision and type(decision['interrupt']) is not bool
+                or agent_id and (decision.get('interrupt') or kind == 'plan')):
+            raise ValueError('Invalid denial.')
+        return decision
+    if behavior != 'allow':
+        raise ValueError('Invalid decision.')
+    if kind == 'ask':
+        if set(decision) != {'behavior', 'answers'}:
+            raise ValueError('Missing answers.')
+        return dict(behavior='allow', updatedInput=dict(data, answers=answer_input(data['questions'], decision['answers'])))
+    if not decision.keys() <= {'behavior', 'updatedPermissions'}:
+        raise ValueError('Unexpected decision data.')
+    if 'updatedPermissions' in decision:
+        changes = decision['updatedPermissions']
+        allowed = ([mode_permission(mode) for mode in PLAN_MODES] if kind == 'plan'
+                   else [value for value, _ in suggestions])
+        if not isinstance(changes, list) or len(changes) != 1 or changes[0] not in allowed:
+            raise ValueError('Invalid permission updates.')
+    elif kind == 'plan':
+        raise ValueError('Missing plan mode.')
+    return dict(decision, updatedInput=data) if tool == 'ExitPlanMode' else decision
+
+
+def hook(data, request=None, wait=time.sleep, clock=time.monotonic):
+    """Return a validated decision only after the server confirms retirement."""
+    try:
+        if not isinstance(data, dict) or data.get('hook_event_name') != 'PermissionRequest':
+            return None
+        tool, original = data.get('tool_name'), data.get('tool_input')
+        if not bounded_text(tool, 300) or not isinstance(original, dict):
+            return None
+        kind = request_kind(tool, original)
+        encoded = claude_hooks.canonical_input(original)
+        truncated = len(encoded) > MAX_PAYLOAD
+        display = shortened(original) if truncated else original
+        if truncated and len(claude_hooks.canonical_input(display)) > MAX_PAYLOAD:
+            return None
+        raw_suggestions = data.get('permission_suggestions')
+        suggestions = suggestion_choices(raw_suggestions)
         if request is None:
             settings = install_settings()
-            if settings.get('ask_bridge') is not True:
+            if not enabled(settings):
                 return None
-            port = int(os.environ.get('MOBILE_TMUX_PORT') or settings['port'])
-            if not 1 <= port <= 65535:
-                return None
-            url = f'http://127.0.0.1:{port}'
-            # Read only. A hook must never create or replace an auth token.
-            secret = auth.TOKEN_FILE.read_text().strip()
-            if not secret:
-                return None
-            credential = auth.session_value(secret)
-            opener = build_opener(ProxyHandler({}))
-
-            def request(body):
-                req = Request(url + HOOK_PATH, json.dumps(body).encode(), headers={
-                    'Content-Type': 'application/json', 'Origin': url,
-                    'X-Codex-Mobile': '1', 'X-Tether-Hook': credential,
-                    'Cookie': auth.COOKIE + '=' + credential})
-                with opener.open(req, timeout=1) as response:
-                    return json.loads(response.read(65536))
+            request = hook_request(settings)
+        nonce = secrets.token_urlsafe(24)
         body = dict(session=os.environ.get('TMUX_PANE'), session_id=data.get('session_id'),
-                    socket=os.environ.get('TMUX', '').split(',')[0],
-                    nonce=secrets.token_urlsafe(24), tool_use_id=data.get('tool_use_id'),
-                    pid=os.getpid(), tool_input=data['tool_input'])
-        started = clock()
+                    socket=os.environ.get('TMUX', '').split(',')[0], nonce=nonce, pid=os.getpid(),
+                    tool_name=tool, tool_input=display, permission_suggestions=[value for value, _ in suggestions],
+                    agent_id=data.get('agent_id'), agent_type=data.get('agent_type'),
+                    **({'mcp_server': data['mcp_server']} if bounded_text(data.get('mcp_server'), 300) else {}),
+                    truncated=truncated, input_digest=hashlib.sha256(encoded).hexdigest())
+        deadline = clock() + MAX_WAIT
         registered = request(dict(body, action='register'))
-        seconds = registered.get('wait')
-        if type(seconds) is not int or seconds <= 0:
+        identifier = registered.get('id')
+        if not isinstance(identifier, str) or not TOKEN.fullmatch(identifier):
             return None
-        hard_deadline = started + MAX_WAIT
-
-        def current_deadline(reply):
-            expires = reply.get('expires')
-            if type(expires) not in (int, float) or not math.isfinite(expires):
-                raise ValueError('Invalid ask expiry.')
-            return min(hard_deadline, clock() + expires - wall_clock())
-
-        body = {key: body[key] for key in ('session', 'nonce')}
-        body['id'] = registered['id']
+        body = dict(session=body['session'], nonce=nonce, id=identifier)
+        decision = None
         try:
-            deadline = min(started + min(seconds, MAX_NOTICE_SECONDS), current_deadline(registered))
-            while clock() < deadline:
-                result = request(dict(body, action='poll'))
-                deadline = current_deadline(result)
-                if clock() >= deadline:
-                    return None
-                if result.get('state') == 'answered':
-                    answers = answer_input(questions, result['answers'])
-                    if clock() >= deadline:
-                        return None
-                    return {'hookSpecificOutput': {'hookEventName': 'PreToolUse',
-                            'permissionDecision': 'allow', 'updatedInput': dict(data['tool_input'], answers=answers)}}
-                if result.get('state') != 'pending':
-                    return None
-                wait(min(.5, max(0, deadline - clock())))
+            if registered == {'id': identifier, 'nonce': nonce}:
+                poll_deadline = min(deadline, clock() + POLL_RETRY_SECONDS)
+                while clock() < poll_deadline:
+                    try:
+                        result = request(dict(body, action='poll'))
+                    except Transient:
+                        pass
+                    else:
+                        now = clock()
+                        if now >= poll_deadline:
+                            break
+                        if result.get('state') == 'answered' and set(result) == {'state', 'decision'}:
+                            decision = hook_decision(result['decision'], kind, tool, original, suggestions, data.get('agent_id'))
+                            break
+                        if result != {'state': 'pending'}:
+                            break
+                        poll_deadline = min(deadline, now + POLL_RETRY_SECONDS)
+                    delay = min(POLL_INTERVAL, poll_deadline - clock())
+                    if delay > 0:
+                        wait(delay)
         finally:
-            try:
-                request(dict(body, action='retire'))
-            except Exception:
-                pass
+            retired = final_request(request, body, 'retire')
+        if decision is not None and retired == {'state': 'retired'} and clock() < deadline:
+            return {'hookSpecificOutput': {'hookEventName': 'PermissionRequest', 'decision': decision}}
     except (Exception, KeyboardInterrupt):
-        pass  # No question bodies, answers, credentials, or errors in logs.
+        pass  # No tool bodies, answers, credentials, or errors in logs.
     return None
 
 
 def main():
     try:
-        data = json.loads(sys.stdin.read(MAX_PAYLOAD + 1))
-        output = hook(data)
-        if output is not None:
-            print(json.dumps(output))
+        result = hook(json.load(sys.stdin))
+        if result is not None:
+            print(json.dumps(result, allow_nan=False), flush=True)
     except (Exception, KeyboardInterrupt):
         pass
 

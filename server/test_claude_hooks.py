@@ -1,5 +1,6 @@
 """Hook capture uses isolated cache files; footer reads never touch tmux."""
 import unittest_isolated  # noqa: F401  (B290: isolate before fixtures)
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -40,6 +41,39 @@ class HookTests(unittest.TestCase):
 
     def read(self, now=110):
         return claude_hooks.overlay(self.config, self.screen, now)
+
+    def test_resolution_keeps_only_last_32_digests_and_tracks_main_turns(self):
+        for index in range(33):
+            event = claude_hooks.RESOLVING_EVENTS[index % 3]
+            self.feed(event, now=100 + index, tool_name='Bash', tool_input={'z': index, 'a': 'content'},
+                      agent_id='child' if index % 2 else None)
+        for index, event in enumerate(claude_hooks.TURN_EVENTS):
+            self.feed(event, now=200 + index)
+        self.feed('Stop', now=300, agent_id='child')
+        self.feed('UserPromptSubmit', now=180)
+        resolved, turn_at, seen_at = claude_hooks.prompt_resolution(self.config)
+        self.assertEqual(turn_at, 204)
+        self.assertEqual(seen_at, 300)
+        self.assertEqual([item['at'] for item in resolved], list(range(101, 133)))
+        self.assertEqual(resolved[0], dict(tool='Bash', agent='child', at=101,
+                         digest=hashlib.sha256(b'{"a":"content","z":1}').hexdigest()))
+        self.assertEqual(set(resolved[0]), {'tool', 'agent', 'at', 'digest'})
+        (self.cache / 'hooks' / 'abc123.json').write_text('{"session_id":"wrong"}')
+        self.assertEqual(claude_hooks.prompt_resolution(self.config), ((), float('-inf'), None))
+
+    def test_every_claude_event_updates_seen_at_even_when_it_returns_early(self):
+        target = self.cache / 'hooks' / 'abc123.json'
+        for index, event in enumerate(claude_hooks.EVENTS, 100):
+            with self.subTest(event=event):
+                self.feed(event, index, agent_id='child')
+                self.assertEqual(json.loads(target.read_text())['seen_at'], index)
+        self.feed('Notification', 90)
+        self.assertEqual(json.loads(target.read_text())['seen_at'], index)
+        self.feed('SessionEnd', index + 1)
+        self.assertEqual(json.loads(target.read_text())['seen_at'], index + 1)
+        self.assertEqual(claude_hooks.prompt_resolution(self.config), ([], index + 1, None))
+        claude_hooks.capture(dict(session_id='codex-123', hook_event_name='PreToolUse'), index, agent='codex')
+        self.assertNotIn('seen_at', json.loads((target.parent / 'codex-123.json').read_text()))
 
     def test_turn_tool_and_mode_contract(self):
         self.screen.update(spinner=None, running=None)

@@ -27,6 +27,7 @@ const REDIRECTS = new Set([301, 302, 303, 307, 308])
 // and exposed. ctx: { width, phone, pane, thread, url }.
 const SURFACES = {
   ...displaySurfaces(),
+  ...require('./bridge_surfaces.cjs'),
   chat: {
     about: 'The fixture chat and the composer',
     open: async () => {},
