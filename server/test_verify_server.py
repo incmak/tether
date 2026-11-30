@@ -248,7 +248,7 @@ BLOCKED_REQUESTS = [
 
 UI_SRC = HERE.parent / 'ui/src'
 CALL = re.compile(
-    r'\b(?<!function )(?<!wakeLock\.)(api|baseApi|request|requestIfChanged|withApproval|usePoll|'
+    r'\b(?<!function )(?<!wakeLock\.)(?<!locks\.)(api|baseApi|request|requestIfChanged|withApproval|usePoll|'
     r'fetch|reach|EventSource|openLive|xhr\.open|usePolling|write|act)\s*(?:<(?:[^\n]*?|[^()]*?)>\s*)?\('
 )
 JS_TOKEN = re.compile(r"""'(?:\\.|[^'\\])*'|"(?:\\.|[^"\\])*"|\x60|//[^\n]*|/\*.*?\*/|[()[\]{},]""", re.S)
@@ -273,7 +273,7 @@ COMPUTED_ROUTES = {
         'projects/note', 'projects/note-delete', 'projects/pin', 'projects/unpin',
         'projects/instructions', 'projects/seen', 'projects/budget'),
     ('attention.ts', 'POST', 'api', '`attention/${action}`'): ('attention/handled', 'attention/snooze', 'attention/opened'),
-    ('reminders.ts', 'POST', 'api', '`${PATH}/${action}`'): (
+    ('outbox.ts', 'POST', 'request', 'entry.path'): (
         'reminders/add', 'reminders/edit', 'reminders/done', 'reminders/reopen', 'reminders/snooze',
         'reminders/delete', 'reminders/restore'),
     # These variables or functions supply the path and possibly its query.
@@ -358,6 +358,7 @@ COMPUTED_ROUTES = {
     ('Factory.tsx', 'GET', 'api', 'path'): (),
     ('QuickReply.tsx', 'POST', 'api', 'path'): (),
     ('api.ts', 'GET', 'reach', '`/mobile/api/${path}`'): (),
+    ('outbox.ts', 'POST', 'api', 'path'): (),
     ('api.ts', 'GET', 'fetch', 'input'): (),
     ('approval.ts', 'POST', 'api', 'path'): (),
     ('hooks.ts', 'GET', 'EventSource', "`/mobile/api/${typeof streamPath === 'function' ? streamPath(shown.current) : streamPath}`"): (),

@@ -1,0 +1,4 @@
+.outbox-status { color: var(--muted); font-size: 12.5px; line-height: 1.45; margin: 3px 0 0; overflow-wrap: anywhere; }
+.outbox-actions { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 6px; }
+.outbox-actions button { min-height: 28px; }
+.outbox-notice:empty { margin: 0; }

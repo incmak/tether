@@ -110,8 +110,8 @@ function App() {
   const [unauthorized, setUnauthorized] = useState(false)
   useKeyboardState()
   useWindowControls(!unauthorized)
-  const api: Api = useCallback(async (path, body, signal, method, timeout, priority) => {
-    try { return await request(path, body, signal, method, timeout, priority) } catch (error) {
+  const api: Api = useCallback(async (path, body, signal, method, timeout, priority, op) => {
+    try { return await request(path, body, signal, method, timeout, priority, op) } catch (error) {
       if (error instanceof ApiError && error.status === 401) setUnauthorized(true)
       throw error
     }
