@@ -1044,11 +1044,16 @@ class FridayRulesTests(unittest.TestCase):
             'yes, delete them all', 'yes do it now', 'okay, delete them', "yes that's right",
             'yes just delete it', 'yes and thank you', 'so okay', 'uh yes', 'and then just yes',
             'okay so delete it', "yes that's fine", 'sure, sounds good', 'yes um delete it',
-            'yes, all good', 'yes right now', "yes that's it", 'okay, do that', "That's correct.",
+            'yes, all good', "yes that's it", "That's correct.",
             'yes, all right', 'yes, that sounds good', 'okay that sounds great', 'yes, go right ahead',
             'okay, do it all', 'okay, that sounds right', "That's absolutely correct", 'Yes, do them all',
-            'sure the delete it', "yes, that's right, delete it", 'okay, go ahead, delete them',
+            "yes, that's right, delete it", 'okay, go ahead, delete them',
             'Yes!!', 'yes. ', 'Yes, do them all.',
+            'yeah do that please', 'yes, delete this now', 'Yes, clear all please',
+            'yes, do it right now please', 'Yes！', 'Yes。', 'Yes．', 'Yes﹗', 'Yes‼', 'Okay｡', 'yes thanks',
+            'Okay, then go ahead and thank you!', 'yes, delete it, and thank you', 'yes, delete that, please',
+            'yes, that’s it', 'okay, delete them, all, yes', 'yes, yes',
+            'go ahead now', 'yes, delete that right now', 'yes, delete them now, thanks',
         )
         refused = (
             # The final mark signals a cut-off answer.
@@ -1063,6 +1068,24 @@ class FridayRulesTests(unittest.TestCase):
             # These phrases often mean no.
             "That's okay.", "It's okay.", "That's alright.", "yes it's fine", "yes, it's all good",
             "yes that's all right",
+            # "The" has no noun.
+            'Yes, delete the right', 'Yes, remove the correct', 'Yes, delete the right please',
+            'yes, delete the good please', 'sure the delete it', 'yes the, delete it', 'Yes, drop the exact',
+            # The opener has no end.
+            'Yes, delete that right', 'Yes, remove this', 'ok, drop that', 'okay, do that',
+            'yes, delete all', 'Yes, delete that right please', 'yes do this okay',
+            # A closer follows an unfinished ending.
+            'Yes, delete it right please', 'yes, remove them correct thanks', 'yes, delete them all right thanks',
+            # These marks still signal a cut-off after normalisation. Only the trailing marks are normalised,
+            # so a symbol that NFKC turns into letters still refuses.
+            'Yes…', 'Yes—', 'Yes❗', 'Yes。。', 'Yes™', 'Yes, delete it №',
+            # "now" closes only an action: "okay, now" can start "okay, now delete the other one".
+            'okay, now', 'alright, now', 'yes now', 'yes right now', 'yes please now',
+            # A mark inside a two-word closer breaks it, so the word before the mark ends the answer.
+            'Okay, then go ahead and, thank you!', 'Yup, delete them and, thanks', 'yes, delete it right, now',
+            'yes, do that right, now',
+            # A mark inside a phrase that completes a verb breaks it: "all" can start "all but the first".
+            'okay, delete them, all', 'yes, delete, it', 'yes, go, ahead', 'Yes, remove it, all',
         )
         other_refusals = (
             # B496: "Correct yes to okay" corrects a word.
@@ -1070,6 +1093,7 @@ class FridayRulesTests(unittest.TestCase):
             'yes?', 'sure, in the auth chat', 'okay delete the other topic',
             # A complete ending still needs a yes word.
             'all right', "that's right",
+            'Yes, delete the right one', 'Yes, the right notes', 'Ｙｅｓ', 'はい。', 'Yes;',
         )
         texts = ('Rotate the key', 'Keep the old key for a day')
         proposals = (
@@ -1103,11 +1127,43 @@ class FridayRulesTests(unittest.TestCase):
                                                            proposal, 2))
 
     def test_drop_yes_endings_cover_the_word_set(self):
-        self.assertEqual(friday.DROP_YES_ENDINGS.keys(), friday.DROP_YES_ALLOWED)
-        for word, rule in friday.DROP_YES_ENDINGS.items():
-            if isinstance(rule, bool):
+        endings = friday.DROP_YES_ENDINGS
+        vocabulary = friday.DROP_YES_ALLOWED
+        self.assertEqual(endings.keys(), vocabulary)
+        for word, predecessors in endings.items():
+            with self.subTest(word=word):
+                self.assertIsInstance(predecessors, frozenset)
+                for predecessor in predecessors:
+                    self.assertIsInstance(predecessor, tuple)
+                    self.assertTrue(set(predecessor) <= vocabulary | {''})
+        closers = friday.DROP_YES_CLOSERS
+        closer_words = {word for (word,) in (closer for closer in closers if len(closer) == 1)}
+        for word, predecessors in endings.items():
+            if not predecessors and word not in closer_words:
                 with self.subTest(word=word):
-                    self.assertEqual(friday.drop_yes('yes ' + word), rule)
+                    self.assertFalse(friday.drop_yes('yes ' + word))
+
+        def check(words):
+            answer = ' '.join(words)
+            if not friday.drop_yes(answer):
+                return
+            while words:
+                for closer in sorted(closers, key=len, reverse=True):
+                    if words[-len(closer):] == closer:
+                        words = words[:-len(closer)]
+                        break
+                else:
+                    break
+            with self.subTest(answer=answer):
+                self.assertTrue(words)
+                padded = ('', *words)
+                self.assertTrue(any(padded[-len(prefix) - 1:-1] == prefix for prefix in endings[words[-1]]))
+
+        for word in sorted(vocabulary):
+            check(('yes', word))
+            for predecessor in sorted(vocabulary):
+                check(('yes', predecessor, word))
+                check((predecessor, word))
 
     def test_drop_readback_names_the_topic_and_note_count_or_the_first_40_words(self):
         for count, words in ((1, 'its note'), (2, 'all 2 of its notes')):
@@ -2104,7 +2160,8 @@ class FridayRulesTests(unittest.TestCase):
                      'Drafting the prompt for Auth. It takes about a minute.',
                      'Changing the prompt. It takes about a minute.', 'Noted for Auth. Not sent yet.',
                      "Saved. I won't send it yet.", 'Saved under Auth v2.1.', 'Saved under v2.1. It is not sent yet.',
-                     'Kept for Auth.', 'Held for Auth.', 'Stored under Auth.', 'Recorded for Auth.', 'Remembered.'):
+                     'Kept for Auth.', 'Held for Auth.', 'Stored under Auth.', 'Recorded for Auth.', 'Remembered.',
+                     'Done. Anything else？', 'Sent。 Anything else？'):
             with self.subTest(text=text):
                 self.assertTrue(friday.false_success(text))
         for text in ('It was not sent.', "It wasn't sent.", 'It wasn’t approved.',
@@ -2114,13 +2171,35 @@ class FridayRulesTests(unittest.TestCase):
                      'Should I delete it？', 'The note was not dropped, and it was not removed.',
                      "I couldn't save it under v2.1.", 'Saved under v2.1 but not sent.',
                      'Noted for Auth, not sent yet.',
-                     # A question exempts the whole reply, even when a previous sentence claims success.
-                     'Noted. Anything else?', 'Noted. Anything else？',
+                     'Noted. Anything else?',
+                     # An ASCII question exempts the whole reply as on main. B481 replaces the word list.
+                     'Saved. Anything else?',
                      'Did you mean the notes saved under Auth v2.1 or Auth v3.1?',
                      'Did you mean the notes saved under Release . Staging or Release . Production?',
-                     'You have notes saved under Auth v2.1 and v3.1. Which one?'):
+                     'You have notes saved under Auth v2.1 and v3.1. Which one?',
+                     # After main's rule, a question mark of any script exempts the reply, as on main.
+                     'Did you mean the notes saved under Auth v2.1 or Auth v3.1？',
+                     'You have notes saved under Auth v2.1 and v3.1. Which one？',
+                     'Noted. Anything else？', 'Noted！ What next？', 'Saved the note "Why？" under Auth.'):
             with self.subTest(text=text):
                 self.assertFalse(friday.false_success(text))
+
+    def test_false_success_replaces_every_reply_main_replaces(self):
+        main_claim = re.compile(r'\b(?:sent|done|approved|denied|switched|started|added|showing|opened)\b', re.I)
+        main_exemption = re.compile(r'\bnot\b|n[’\']t|\?', re.I)
+        claims = ('sent done approved denied switched started added showing opened queued closed set '
+                  'noted dropped drafting changing saved deleted removed cleared kept held stored recorded remembered')
+        marks = ('.', '!', '?', '？', '؟', '‽', '﹖', '。', '！', '')
+        prefixes = ('', 'It was not ', "It wasn't ")
+        suffixes = ('', *(f' Anything else{mark}' for mark in marks))
+        for claim in claims.split():
+            for mark in marks:
+                for prefix in prefixes:
+                    for suffix in suffixes:
+                        reply = f'{prefix}{claim}{mark}{suffix}'
+                        if main_claim.search(reply) and not main_exemption.search(reply):
+                            with self.subTest(reply=reply):
+                                self.assertTrue(friday.false_success(reply))
 
     def test_false_success_catches_every_action_ack(self):
         cases = (
@@ -3959,6 +4038,14 @@ class FridayAPITests(unittest.IsolatedAsyncioTestCase):
             saved = notes.hold('Auth', ['Keep the route.', 'Rotate the key!'])
             note = ('drop_notes', {'topic': 'auth', 'note': 2}, {'dropped': 'note', 'topic': 'Auth', 'left': 1})
             topic = ('drop_notes', {'topic': 'auth'}, {'dropped': 'topic', 'topic': 'Auth'})
+            shared_answers = {
+                'Yes！': True, 'Yes。': True, 'yeah do that please': True,
+                'Yes, delete the right': False, 'Yes, remove the correct': False,
+                'Yes, delete the right please': False, 'Yes, delete that right': False, 'Yes, remove this': False,
+                'Yes…': False, 'Yes—': False, 'Okay, then go ahead and, thank you!': False,
+                'Yup, delete them and, thanks': False, 'okay, delete them, all': False, 'okay, now': False,
+                'Yes™': False,
+            }
             for call, ask, answers in (
                     (note, 'Drop note 2 from auth', {'Yes, delete it…': False, 'Yes, delete it right—': False,
                                                      'yes, delete it,': False, 'Yes, delete it.': True}),
@@ -3968,8 +4055,8 @@ class FridayAPITests(unittest.IsolatedAsyncioTestCase):
                 readback, = [f.text for f in frames if isinstance(f, self.rt.TTSSpeakFrame)]
                 session.llm.mark_readback_heard(session.pending_proposal)
                 heard = replace(session.pending_proposal, turn=0)
-                for answer, confirms in answers.items():
-                    with self.subTest(answer=answer):
+                for answer, confirms in {**answers, **shared_answers}.items():
+                    with self.subTest(ask=ask, answer=answer):
                         messages = [{'role': 'assistant', 'content': readback}, {'role': 'user', 'content': answer}]
                         answered, frames = await self.tool_flow(messages, [('', 1, [call])], heard)
                         if confirms:

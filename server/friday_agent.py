@@ -743,14 +743,17 @@ def draft_bypass(prompt, topics=None):
 
 
 def false_success(text):
-    """A question mark anywhere exempts the reply. A negation exempts only its own sentence.
+    """Apply main's rule first, so every reply that main replaces is replaced here too.
 
-    A newline ends a sentence. A period, exclamation mark or semicolon does so only before whitespace
-    or at the end of the reply. Return True if a sentence has a claim word and no negation.
-    "Noted. Anything else?", "Noted for Auth, not sent yet." and
-    "Sent the prompt to Docs. Should I close the draft chat?" all pass after a failed action.
-    B481 replaces the word list with a rule on tool results.
+    Then a question mark of any script exempts the reply: the user must hear a question to answer it.
+    Then check each sentence for a claim word without a negation. A newline ends a sentence.
+    A period, exclamation mark or semicolon also ends it before whitespace or at the end of the reply.
+    "Done. Anything else？" is replaced, as on main. "Saved. Anything else?" and "Noted. Anything else？"
+    are spoken, as on main. B481 replaces the word list with a rule on tool results.
     """
+    if (bool(re.search(r'\b(?:sent|done|approved|denied|switched|started|added|showing|opened)\b', text, re.I))
+            and not re.search(r'\bnot\b|n[’\']t|\?', text, re.I)):
+        return True
     if QUESTION_MARK.search(text):
         return False
     claim = re.compile(r'\b(?:sent|done|approved|denied|switched|started|added|showing|opened|queued|closed|set|'
@@ -863,28 +866,48 @@ SEND_YES_ALLOWED = YES_WORDS | (YES_FILLER - {'to', 'the', 'chat', 'session', 't
 PROMPT_YES_WORDS = YES_WORDS - {'send'}
 DROP_YES_ALLOWED = DROP_YES_WORDS | (YES_FILLER - {'to', 'chat', 'session', 'tab'}) | frozenset(
     'delete drop remove clear them'.split())
-# B506: a yes made of these words still gets a fresh read-back when it ends unfinished, ends in a cut-off mark, or
-# holds words that often mean no. Turn detection cuts the user off at the end, so only the end is checked: in
-# "sure the delete it" the user went on talking. DROP_YES_ENDINGS gives each word as the last word: True (complete),
-# False (unfinished), or (result, predecessors): the result when a predecessor comes just before it, else the opposite.
-_DROP_YES_OBJECT_PREDECESSORS = tuple((word,) for word in ('do', 'delete', 'drop', 'remove', 'clear'))
-_DROP_YES_RIGHT_PREDECESSORS = ('it', 'them', 'that', 'this', 'do', 'delete', 'drop', 'remove', 'clear', 'go')
+# Keep main's word set. An answer passes only when it ends in a listed complete phrase.
+# An unlisted ending gets a fresh read-back.
+# Refuse "the" anywhere. An opener after a verb needs "s", "sounds", or a closer.
+# Strip trailing closers before checking the ending. "now" and "right now" are closers only after a phrase that
+# completes a verb (it, them, that, this, all, ahead): "okay, now" can start "okay, now delete the other one".
+# A mark inside a closer or such a phrase breaks it: in "go ahead and, thank you" the user stopped after "and",
+# and in "delete them, all" the word "all" starts a new phrase. Refuse idioms that often mean no.
+_DROP_YES_INTERJ = ('yes', 'yeah', 'yep', 'yup', 'ok', 'okay', 'sure', 'alright', 'absolutely', 'correct')
+_DROP_YES_PRAISE = ('good', 'great', 'perfect', 'fine')
+_DROP_YES_FILLERS = ('and', 'so', 'then', 'just', 'uh', 'um')
+_DROP_YES_VERBS = ('do', 'delete', 'drop', 'remove', 'clear')
+_DROP_YES_CLOSER_WORDS = ('please', 'thanks', 'now')
+_DROP_YES_COMMON = ('', *_DROP_YES_INTERJ, *_DROP_YES_FILLERS, *_DROP_YES_CLOSER_WORDS)
+_DROP_YES_YES_PREDECESSORS = (*_DROP_YES_COMMON, *_DROP_YES_PRAISE, 'it', 'them', 'all', 'ahead')
+DROP_YES_CLOSERS = (('right', 'now'), ('and', 'thanks'), ('please',), ('thanks',), ('now',))
+DROP_YES_PHRASE_ENDS = frozenset(('it', 'them', 'that', 'this', 'all', 'ahead'))
+DROP_YES_ACTION_CLOSERS = (('right', 'now'), ('now',))
 DROP_YES_ENDINGS = {
-    **dict.fromkeys(
-        'absolutely alright correct ok okay sure yeah yep yes yup please thanks now good great perfect fine'.split(),
-        True),
-    **dict.fromkeys('so and then just uh um the s sounds thank do go delete drop remove clear'.split(), False),
-    'it': (True, (*_DROP_YES_OBJECT_PREDECESSORS, ('that', 's'))),
-    **dict.fromkeys(('them', 'that', 'this'), (True, _DROP_YES_OBJECT_PREDECESSORS)),
-    'all': (True, tuple((word,) for word in ('them', 'it', 'delete', 'drop', 'remove', 'clear'))),
-    'ahead': (True, (('go',), ('go', 'right'))),
-    'right': (False, tuple((word,) for word in _DROP_YES_RIGHT_PREDECESSORS)
-              + tuple((word, 'all') for word in _DROP_YES_RIGHT_PREDECESSORS)),
+    **dict.fromkeys(('yes', 'yeah', 'yep', 'yup', 'sure', 'absolutely'),
+                    frozenset((word,) for word in (*_DROP_YES_YES_PREDECESSORS, 'right'))),
+    **dict.fromkeys(('ok', 'okay', 'alright'),
+                    frozenset((word,) for word in (*_DROP_YES_YES_PREDECESSORS, 'right', 'sounds'))),
+    'correct': frozenset((word,) for word in (*_DROP_YES_COMMON, 's', 'sounds')),
+    **dict.fromkeys(_DROP_YES_PRAISE, frozenset((word,) for word in (*_DROP_YES_YES_PREDECESSORS, 's', 'sounds'))),
+    'right': (frozenset((word,) for word in (*_DROP_YES_INTERJ, 's', 'sounds'))
+              | frozenset((word, 'all') for word in _DROP_YES_COMMON)),
+    'ahead': frozenset({('go',), ('go', 'right')}),
+    'it': frozenset((word,) for word in _DROP_YES_VERBS) | {('that', 's')},
+    **dict.fromkeys(('them', 'that', 'this'), frozenset((word,) for word in _DROP_YES_VERBS)),
+    'all': frozenset((word,) for word in (*_DROP_YES_VERBS, 'it', 'them')),
+    **dict.fromkeys((*_DROP_YES_FILLERS, 'the', 's', 'sounds', 'thank', 'go', *_DROP_YES_VERBS,
+                     *_DROP_YES_CLOSER_WORDS), frozenset()),
 }
 DROP_YES_NO_IDIOMS = (
     'that s okay', 'that s ok', 'that s alright', 'that s all right',
     'it s okay', 'it s ok', 'it s alright', 'it s all right', 'it s fine', 'it s all good',
 )
+_DROP_YES_SENTENCE_MARKS = str.maketrans(dict.fromkeys('。۔।።', '.'))
+
+
+def _drop_yes_sentence_marks(text):
+    return unicodedata.normalize('NFKC', text).translate(_DROP_YES_SENTENCE_MARKS)
 
 
 def drop_yes_words(text):
@@ -895,25 +918,74 @@ def drop_yes_words(text):
     return ()
 
 
+def _drop_yes_breaks(text, words):
+    """Return, for each of the words, True when a mark (not a space or an apostrophe) comes just before it.
+
+    Return None when the text does not split into the same words, so the caller refuses.
+    """
+    tokens = []
+    for gap, word in re.findall(r'([\W_]*)([^\W_]+)', text.casefold()):
+        broken = bool(re.sub(r"[\s'’]+", '', gap))
+        if word == 'you' and not broken and tokens and tokens[-1][0] == 'thank':
+            tokens[-1] = ('thanks', tokens[-1][1])
+        else:
+            tokens.append((word, broken))
+    if tuple(word for word, _ in tokens) != words:
+        return None
+    return tuple(broken for _, broken in tokens)
+
+
+def _drop_yes_closer_at(words, breaks, start, end):
+    """Return True when words[start:end] is a closer with no mark inside it.
+
+    An action closer also needs a phrase that completes a verb just before it.
+    """
+    if words[start:end] not in DROP_YES_CLOSERS or any(breaks[start + 1:end]):
+        return False
+    return words[start:end] not in DROP_YES_ACTION_CLOSERS or (start > 0 and words[start - 1] in DROP_YES_PHRASE_ENDS)
+
+
 def drop_yes(text):
-    if QUESTION_MARK.search(text):
+    marked_text = _drop_yes_sentence_marks(text)
+    if QUESTION_MARK.search(text) or QUESTION_MARK.search(marked_text):
         return False
     if re.search(r"\bcorrect\s+(?:%s)\b" % '|'.join(sorted(CORRECTION_OBJECTS)), text, re.I):
         return False
     # The answer ends in a letter or digit, then one period or only exclamation marks. Any other ending is a
-    # cut-off mark: "right—", "delete it,", "yes…" and "right—." all refuse.
-    tail = re.sub(r'\s+', '', re.search(r'[\W_]*$', text).group())
+    # cut-off mark: "right—", "delete it,", "yes…" and "right—." all refuse. Only the raw trailing marks are
+    # normalised, so a symbol that NFKC turns into letters ("™" to "TM") still refuses.
+    tail = re.sub(r'\s+', '', _drop_yes_sentence_marks(re.search(r'[\W_]*$', text).group()))
     if tail not in ('', '.') and set(tail) != {'!'}:
         return False
     words = drop_yes_words(text)
     if not words or any(word == 'ahead' and 'go' not in words[max(0, i - 2):i] for i, word in enumerate(words)):
         return False
-    complete = DROP_YES_ENDINGS[words[-1]]
-    if not isinstance(complete, bool):
-        complete_on_match, predecessors = complete
-        complete = any(words[-1 - len(prefix):-1] == prefix for prefix in predecessors) == complete_on_match
+    breaks = _drop_yes_breaks(text, words)
+    if breaks is None or 'the' in words:
+        return False
+    for i, word in enumerate(words[1:], 1):
+        if word in ('that', 'this', 'all') and words[i - 1] in _DROP_YES_VERBS:
+            if words[i + 1:i + 2] not in (('s',), ('sounds',)) and not any(
+                    _drop_yes_closer_at(words, breaks, i + 1, i + 1 + len(closer)) for closer in DROP_YES_CLOSERS):
+                return False
+    end = len(words)
+    while end:
+        for closer in DROP_YES_CLOSERS:
+            if _drop_yes_closer_at(words, breaks, end - len(closer), end):
+                end -= len(closer)
+                break
+        else:
+            break
+    ending = words[:end]
+    if not ending:
+        return False
+    padded = ('', *ending)
+    if not any(padded[-len(prefix) - 1:-1] == prefix
+               and not (ending[-1] in DROP_YES_PHRASE_ENDS and any(breaks[end - len(prefix):end]))
+               for prefix in DROP_YES_ENDINGS[ending[-1]]):
+        return False
     normalized = f" {' '.join(words)} "
-    return complete and not any(f' {idiom} ' in normalized for idiom in DROP_YES_NO_IDIOMS)
+    return not any(f' {idiom} ' in normalized for idiom in DROP_YES_NO_IDIOMS)
 
 
 def drop_note_matches(args, proposed_note):
