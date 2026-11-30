@@ -46,7 +46,7 @@ import { isQuiet, waitCount } from './catchUp'
 import type { DueReminders, ReviewEntry } from './Attention'
 import { useNow } from './attention'
 import { HOLD_MS } from './gesture'
-import { field, matchSessions, searchWords } from './search'
+import { exactField, field, matchSessions, searchWords } from './search'
 import type { SearchEntry, SessionMatch } from './search'
 import { fmtDateTime, useTetherZone } from './zone'
 
@@ -132,7 +132,8 @@ export function searchIndex(sessions: Session[], archivedTabs: Pane[], prefs: Pi
   const tabFields = (pane: Pane) => {
     const fields = [field(2, paneTitle(pane), shownIndex(pane), pane.tmux_pane_name), field(1, pane.agent_name, agentNames[pane.agent], stacksOf.get(pane.tmux_session)?.get(pane.group ?? ''), pane.worktree)]
     const texts = linked?.get(pane.id)
-    if (texts) fields.push(field(1, ...texts))
+    // Substrings only: a typo match on an item title would show unrelated tabs.
+    if (texts) fields.push(exactField(1, ...texts))
     return fields
   }
   const sessionFields = (id: string, name: string, dir: string) => [field(2, name), field(1, dir, groupNames.get(prefs.groupOf[id] ?? ''))]

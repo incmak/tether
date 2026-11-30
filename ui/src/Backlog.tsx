@@ -155,7 +155,7 @@ function ItemRow({ item, actions, links, sending, locked, editing, setEditing, t
       {(item.ref || item.source) && <span className="backlog-meta">
         {item.ref && <span className="backlog-ref" title="The ID agents use for this item">{item.ref}</span>}
         {/* The Doing tag below already names the same chat. */}
-        {item.source && !(item.status?.kind === 'doing' && item.status.source?.chat && item.status.source.chat === item.source.chat) && <SourceTag source={item.source} links={links} />}
+        {item.source && !(!item.done && item.status?.kind === 'doing' && item.status.source?.chat && item.status.source.chat === item.source.chat) && <SourceTag source={item.source} links={links} />}
       </span>}
       {item.status && (item.status.kind === 'done' ? item.done : !item.done) && <StatusLine status={item.status} links={links} />}
       {notes.length > 0 && <button type="button" className="backlog-done-toggle backlog-notes-toggle" aria-expanded={notesOpen} disabled={matchedNote} onClick={() => setShowNotes(!showNotes)}>

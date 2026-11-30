@@ -66,6 +66,8 @@ test('the tab search index matches the linked ID and title but leaves out the de
     assert.equal(search.matchSessions(plain, words).size, 0, query)
   }
   assert.equal(search.matchSessions(linked, ['snowflake']).size, 0)
+  // Linked texts match as substrings only, not with a typo.
+  assert.equal(search.matchSessions(linked, ['tuoch']).size, 0)
 })
 
 test('the tab on a reopened item’s Done line does not take a link by name', () => {

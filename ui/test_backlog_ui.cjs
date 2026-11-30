@@ -389,6 +389,8 @@ async function main() {
       '- [ ] Fix touch input backlog (claude · pane %165 · chat resumed-chat) #B606',
       '  - Doing: claude · tmux $9 · pane %165 · chat resumed-chat',
       '- [ ] Added from the resumed chat (claude · pane %165 · chat resumed-chat) #B608',
+      '- [x] Checked from the resumed chat (claude · pane %165 · chat resumed-chat) #B609',
+      '  - Doing: claude · tmux $9 · pane %165 · chat resumed-chat',
       '- [ ] Closed old run #B607',
       '  - Doing: claude · pane %165 · chat deadbeef-closed',
       ...Array.from({ length: 50 }, (_, index) => `- [ ] Backlog fixture #B${700 + index}`),
@@ -414,6 +416,11 @@ async function main() {
     await closedTag.click()
     await page.waitForFunction(() => document.querySelector('button.backlog-tag-closed')?.textContent === 'Copied')
     check('closed tag copies the full chat ID', await page.evaluate(() => window.copiedChat) === 'deadbeef-closed')
+    await linkedBacklog.getByRole('button', { name: /^Done/ }).first().click()
+    const checked = linkedBacklog.locator('li, .backlog-item').filter({ hasText: 'Checked from the resumed chat' }).first()
+    await checked.waitFor()
+    check('a checked item with a Doing line keeps its Added-by tag', await checked.getByRole('button', { name: 'Added by claude · Tether Bugs · Tether: open tab' }).count() === 1)
+    await linkedBacklog.getByRole('button', { name: /^Open/ }).first().click()
     await openTag.click()
     await linkedBacklog.waitFor({ state: 'detached' })
     const chat = id => page.locator(`.chat-panel[data-pane="${id}"]`).first()
@@ -452,6 +459,8 @@ async function main() {
     check('Ctrl+] wraps to the next visible filter', await filter('All').getAttribute('aria-pressed') === 'true')
     await search.press('Control+[')
     check('Ctrl+[ wraps to the previous visible filter', await filter('Backlog').getAttribute('aria-pressed') === 'true')
+    await search.press('Control+Alt+]')
+    check('AltGr+] (Ctrl+Alt) does not change the filter', await filter('Backlog').getAttribute('aria-pressed') === 'true')
     await search.fill('qzzzz')
     check('active zero-hit filter stays visible with the empty message', await filterCount('Backlog') === '0' &&
       await filters.getByRole('button').count() === 1 && await menu.getByText('Nothing matches “qzzzz”.').isVisible())

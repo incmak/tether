@@ -231,7 +231,7 @@ export function CommandMenu({ sessions, seen, selected, slots, commands, onPane,
         aria-label={placeholder} placeholder={placeholder} value={query} autoComplete="off" spellCheck={false}
         onChange={event => { setQuery(event.target.value); setActiveId(null); if (!event.target.value.trim()) setFilter('all') }}
         onKeyDown={event => {
-          if (shownFilters.length && event.ctrlKey && (event.key === ']' || event.key === '[')) {
+          if (shownFilters.length && event.ctrlKey && !event.altKey && !event.metaKey && (event.key === ']' || event.key === '[')) {
             event.preventDefault()
             const next = shownFilters.indexOf(filter) + (event.key === ']' ? 1 : -1)
             selectFilter(shownFilters[(next + shownFilters.length) % shownFilters.length])
