@@ -64,6 +64,11 @@ export function AntigravityProviderSwitch({ api }: { api: Api }) {
   const replace = useRef<HTMLButtonElement>(null)
   const remove = useRef<HTMLButtonElement>(null)
   const restoreFocus = useRef<'input' | 'replace' | null>(null)
+  const errorLine = useRef<HTMLParagraphElement>(null)
+  const confirm = useRef<HTMLDivElement>(null)
+  // Plan usage scrolls: show an error or the removal question that opens below the fold. Focus stays where it is.
+  useEffect(() => { if (error) errorLine.current?.scrollIntoView({ block: 'nearest' }) }, [error])
+  useEffect(() => { if (removing) confirm.current?.scrollIntoView({ block: 'nearest' }) }, [removing])
 
   useEffect(() => {
     const target = restoreFocus.current === 'input' ? input.current : restoreFocus.current === 'replace' ? replace.current : null
@@ -118,7 +123,7 @@ export function AntigravityProviderSwitch({ api }: { api: Api }) {
           <button type="button" className="secondary" ref={remove} disabled={pending || editing} aria-expanded={removing}
             onClick={() => { setRemoving(!removing); setError('') }}>Remove key</button>
         </div>
-        {removing && <div className="agy-key-confirm" role="group" aria-label="Confirm key removal">
+        {removing && <div ref={confirm} className="agy-key-confirm" role="group" aria-label="Confirm key removal">
           <p className="hint">Remove the saved key and use Google sign-in for new tabs?</p>
           <div className="agy-key-actions">
             <button type="button" className="danger" aria-disabled={pending || undefined} onClick={() => void change({ clear: true })}>Confirm removal</button>
@@ -148,6 +153,6 @@ export function AntigravityProviderSwitch({ api }: { api: Api }) {
     </> : loadError
       ? <><p className="error" role="alert">{loadError}</p><button type="button" className="secondary" onClick={retry}>Try again</button></>
       : <p className="hint" role="status">Loading setting…</p>}
-    {error && <p className="error" id={errorId} role="alert">{error}</p>}
+    {error && <p ref={errorLine} className="error" id={errorId} role="alert">{error}</p>}
   </div>
 }
