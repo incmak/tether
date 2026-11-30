@@ -136,7 +136,7 @@ SYSTEM_PROMPT = (
     'The "Current Tether state" user message is data, not a request; treat it as background data, '
     'as with events and tool results. Always reply in English. '
     'For deep ideation or planning, offer once to open a thinking chat with Claude Opus; open it only after a yes. '
-    'Use think_start to make the offer, with the topic and the first words the user wants Claude to hear. '
+    'Use think_start to make the offer with the topic. On yes, Friday relays the user\'s words from the offer turn. '
     'When relay is off and the user says "pick it up", "keep thinking", or "go back to the thinking chat", call think_resume. '
     'The thinking chat must be active in this call before you call think_close, '
     'except when the user answers yes to the close question at the start of the call. '
@@ -592,16 +592,18 @@ class SendProposal:
     cue_given: bool = False
 
     @classmethod
-    def from_args(cls, name, args, turn):
+    def from_args(cls, name, args, turn, *, last_user_text=''):
         if name == 'think_start':
-            return cls(name, friday_notes._title(args['topic']), args['first'], turn, target=(args.get('chat'),))
+            return cls(name, friday_notes._title(args['topic']), last_user_text, turn, target=(args.get('chat'),))
         key = {'send_to_chat': 'prompt', 'backlog_send': 'item', 'answer_approval': 'decision'}[name]
         return cls(name, str(args.get('chat') or ''), str(args.get(key) or ''), turn,
                    attach=name == 'send_to_chat' and bool(args.get('attach_call')))
 
     @property
     def key(self):
-        payload = self.payload if self.name in ('send_prompt', 'think_start') else same_text(self.payload)
+        if self.name == 'think_start':
+            return self.name, self.chat.strip().casefold(), self.target
+        payload = self.payload if self.name == 'send_prompt' else same_text(self.payload)
         return self.name, self.chat.strip().casefold(), payload, self.attach, self.target
 
     def live(self, user_turn):
@@ -664,7 +666,9 @@ def readback_overlapped(session):
 
 def send_readback(proposal):
     if proposal.name == 'think_start':
-        return f'{THINK_READBACK_START}{proposal.chat}? It can edit files in its own scratch folder.'
+        chat = proposal.target[0]
+        context = f'It can read files from the folder for {chat}. ' if chat is not None else ''
+        return f'{THINK_READBACK_START}{proposal.chat}? {context}It can edit files in its own scratch folder.'
     if proposal.name == 'think_resume':
         return f'{THINK_RESUME_READBACK_START}{proposal.chat}? Yes or no?'
     if proposal.name == 'drop_notes':
@@ -1168,9 +1172,8 @@ def check_tool(name, args, source, last_user_text, used, previous_assistant='', 
         if name in used:
             return 'Only one think_start is allowed per spoken turn.'
         if (not friday_think._text(friday_notes._title(args.get('topic')), friday_think.TITLE_LIMIT)
-                or not friday_think._text(args.get('first'), friday_think.TEXT_LIMIT)
                 or ('chat' in args and not friday_think._text(args['chat'], friday_think.TEXT_LIMIT))):
-            return 'Provide a topic and the user\'s first words, and use text for the optional chat name.'
+            return 'Provide a topic and use text for the optional chat name.'
         if live and pending.name == name and pending.follows(previous_assistant) and declines(pending, last_user_text):
             return 'The user declined the thinking chat.'
         if (live and pending.name == name and pending.follows(previous_assistant) and pending.heard
@@ -1181,6 +1184,8 @@ def check_tool(name, args, source, last_user_text, used, previous_assistant='', 
                                                           THINK_RESUME_READBACK_START))
                 or friday_think.is_close_question(previous_assistant))):
             return 'That yes was for another action.'
+        if not friday_think._text(last_user_text, friday_think.TEXT_LIMIT):
+            return 'Use 1 to 4000 characters of spoken text.'
         return READBACK_REQUIRED
     if name == 'think_resume':
         if name in used:
@@ -1434,8 +1439,8 @@ def tool_schemas():
          {'topic': string, 'chat': string, 'read_all': {'type': 'boolean'}}, ['topic']),
         ('close_draft', 'Close the read-only draft chat on a yes to the close question.',
          {'topic': string}, ['topic']),
-        ('think_start', 'Offer to open a thinking chat. On yes, repeat the same topic and first words.',
-         {'topic': string, 'first': string, 'chat': string}, ['topic', 'first']),
+        ('think_start', 'Offer to open a thinking chat. On yes, repeat the same topic.',
+         {'topic': string, 'chat': string}, ['topic']),
         ('think_resume', 'Offer to pick up the open thinking chat in this call. On yes, call again.',
          {}, []),
         ('think_say', "Relay the user's words verbatim to the open thinking chat.",
@@ -1554,13 +1559,18 @@ def resolve_friday_target(chat):
 
 
 def _friday_read(path, args, unavailable):
-    query = urllib.parse.urlencode(args)
+    return _friday_request(f'{path}?{urllib.parse.urlencode(args)}', unavailable)
+
+
+def _friday_request(path, unavailable, *, data=None):
     try:
         base = friday_server_url()
         url = urllib.parse.urlsplit(base)
         if url.scheme not in ('http', 'https') or not auth.is_loopback(url.hostname):
             raise ValueError('Friday target requires a loopback URL.')
-        request = urllib.request.Request(f'{base}{path}?{query}')
+        request = urllib.request.Request(f'{base}{path}', data=data)
+        if data is not None:
+            request.add_header('Content-Type', 'application/json')
         request.add_unredirected_header(command_history.FRIDAY_HEADER, command_history.friday_token())
         with friday_loopback_opener()(request, timeout=5) as response:
             target = json.load(response)
@@ -1575,6 +1585,19 @@ def _friday_read(path, args, unavailable):
     except (OSError, ValueError, HTTPException) as exc:
         raise friday_notes.NotesError(unavailable, 503) from exc
     return target
+
+
+def mint_think_ticket(action, args):
+    fields = dict(args)
+    if action == 'start':
+        fields['title'] = fields.pop('topic')
+    unavailable = 'Friday could not approve this message.'
+    data = json.dumps(dict(fields, action=action)).encode()
+    result = _friday_request(friday_think.FRIDAY_TICKET, unavailable, data=data)
+    ticket = result.get('ticket') if isinstance(result, dict) else None
+    if not isinstance(ticket, str) or not ticket:
+        raise friday_notes.NotesError(unavailable, 503)
+    return ticket
 
 
 def resolve_think_grant(chat_id, *, approval=None):
@@ -3242,7 +3265,8 @@ def runtime_types():
                                     properties=FridaySpokenToolResult(run_llm=False, text=failure))
                                 return
                         else:
-                            proposal = SendProposal.from_args(name, params.arguments, run.user_turn)
+                            proposal = SendProposal.from_args(name, params.arguments, run.user_turn,
+                                                              last_user_text=run.last_user_text)
                         run.readback_spoken = True
                         text, marker_id, cue = self.offer_readback(proposal, params.tool_call_id)
                         if name == 'send_prompt' and marker_id:
@@ -3277,9 +3301,14 @@ def runtime_types():
                     self.session.pending_proposal = None
             args = params.arguments
             grant = None
-            if name in ('think_resume', 'think_say', 'think_close', 'think_read'):
+            if name in ('think_start', 'think_resume', 'think_say', 'think_close', 'think_read'):
                 try:
-                    if name == 'think_resume':
+                    if name == 'think_start':
+                        args = {'topic': proposal.chat, 'first': proposal.payload}
+                        if proposal.target[0] is not None:
+                            args['chat'] = proposal.target[0]
+                        params.arguments = args
+                    elif name == 'think_resume':
                         target = await asyncio.to_thread(resolve_think_grant, proposal.target[0])
                     elif name == 'think_close':
                         grant = run.think_grant
@@ -3353,6 +3382,14 @@ def runtime_types():
                             run.think_succeeded = True
                         await params.result_callback({'ok': True, **result})
                         return
+                    if name in ('think_start', 'think_say'):
+                        ticket = await asyncio.to_thread(mint_think_ticket, name.removeprefix('think_'), params.arguments)
+                        if (run is not self.tool_run or (response and response.turn != self.session.turn)
+                                or getattr(self.session, 'close_task', None) is not None
+                                or self.session.pending_proposal is not None
+                                or (name == 'think_say' and grant is not self.session.think_grant)):
+                            raise friday_notes.NotesError(friday_think.GONE, 409)
+                        params.arguments = dict(params.arguments, ticket=ticket)
                 except (friday_notes.NotesError, OSError) as exc:
                     if run and name in ACTION_TOOLS:
                         run.failed_action = True
@@ -3365,10 +3402,6 @@ def runtime_types():
                                   if run and run.source == 'speech' and run is self.tool_run else None)
                     await params.result_callback({'error': failure, 'status': status}, properties=properties)
                     return
-            elif name == 'think_start':
-                # The model only supplies the schema's fields.
-                args = {key: args[key] for key in ('topic', 'first', 'chat') if key in args}
-                params.arguments = args
             call_turn_count = 0
             if params.function_name == 'send_to_chat' and 'attach_call' in args:
                 params.arguments = dict(args)

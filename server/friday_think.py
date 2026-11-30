@@ -2,6 +2,7 @@
 import json
 import logging
 import re
+import secrets
 import subprocess
 import sys
 import threading
@@ -21,6 +22,7 @@ except ImportError:
 
 PREFIX = '/mobile/api/friday-think'
 FRIDAY_GRANT = f'{PREFIX}/friday-grant'
+FRIDAY_TICKET = f'{PREFIX}/friday-ticket'
 ACTIONS = ('start', 'say', 'close', 'asked')
 CHAT_ID = re.compile(r'T[0-9]+')
 APPROVAL_ID = re.compile(r'[0-9a-f]{64}')
@@ -43,6 +45,10 @@ BUSY = 'Claude is still thinking about the last point.'
 NO_REPLY = ('Claude did not answer in 10 minutes. If it shows a question on screen, '
             'Tether does not answer it.')
 STORE_ERROR = 'Saved thinking chats could not be read.'
+TICKET_REFUSED = 'Friday did not approve this message.'
+TICKET_TTL = 120
+_tickets = {}
+_ticket_lock = threading.Lock()
 THINK_RULES = """You are Mak's thinking partner. Mak talks by voice through Friday, a voice assistant; each user turn is Mak's words
 as heard by speech-to-text, so expect transcription errors and ask when a word is unclear. Answer like a sharp
 colleague: short paragraphs, one question at a time when you interview. Use the planning skills when they fit:
@@ -214,6 +220,22 @@ def _check_text(text, skill):
     if skill is not None and (skill not in PLANNING_SKILLS
                              or not (paths.HOME / '.claude' / 'skills' / skill[1:] / 'SKILL.md').is_file()):
         raise notes.NotesError('Choose an installed planning skill.')
+
+
+def _start_title(title):
+    title = notes._title(title)
+    if not _text(title, TITLE_LIMIT):
+        raise notes.NotesError('Use a topic name of 1 to 80 characters.')
+    return title
+
+
+def _bound_chat(folder, now, chat_id, pane, thread):
+    data = _load(folder, now, strict=True)
+    chat = _find(data['chats'], chat_id)
+    identity = chat and chat['chat']
+    if not identity or (pane, thread) != (identity['pane'], identity['thread']) or chat['state'] not in OPEN:
+        raise notes.NotesError(GONE, 409)
+    return data, chat
 
 
 def _entry(identity, runtime):
@@ -397,9 +419,7 @@ def _spawn(folder, expected, runtime, *, profile=None, context=None):
 
 
 def start(title, first, chat=None, skill=None, now=None, *, runtime):
-    title = notes._title(title)
-    if not _text(title, TITLE_LIMIT):
-        raise notes.NotesError('Use a topic name of 1 to 80 characters.')
+    title = _start_title(title)
     _check_text(first, skill)
     now, folder = drafts._clock(now, runtime), paths.friday_notes()
     with _locked(folder):
@@ -458,11 +478,8 @@ def say(chat_id, pane, thread, text, skill=None, now=None, *, runtime):
     _check_text(text, skill)
     now, folder = drafts._clock(now, runtime), paths.friday_notes()
     with _locked(folder), runtime.lock:
-        data = _load(folder, now, strict=True)
-        chat = _find(data['chats'], chat_id)
-        identity = chat and chat['chat']
-        if not identity or (pane, thread) != (identity['pane'], identity['thread']) or chat['state'] not in OPEN:
-            raise notes.NotesError(GONE, 409)
+        data, chat = _bound_chat(folder, now, chat_id, pane, thread)
+        identity = chat['chat']
         try:
             _entry(identity, runtime)
         except notes.NotesError:
@@ -637,6 +654,85 @@ def _identifier(value):
     return value
 
 
+def _check_pane_thread(pane, thread, *, closing=False):
+    if closing and (pane, thread) == ('', ''):
+        return
+    if (not isinstance(pane, str) or not notes.PANE.fullmatch(pane)
+            or not isinstance(thread, str) or not (thread.strip() or closing and thread == '')):
+        raise notes.NotesError('Use a pane and conversation id.')
+
+
+def _ticket_fields(action, body):
+    if action == 'start':
+        # The tool names the field topic. The store and page call it title.
+        return body.get('title', body.get('topic')), body.get('first'), body.get('chat'), body.get('skill')
+    return body.get('id'), body.get('pane'), body.get('thread'), body.get('text'), body.get('skill')
+
+
+def _prune_tickets(now):
+    for ticket in [key for key, entry in _tickets.items() if entry[2] <= now]:
+        del _tickets[ticket]
+
+
+def _mint_ticket(action, fields, runtime):
+    with _ticket_lock:
+        now = runtime.clock()
+        _prune_tickets(now)
+        ticket = secrets.token_urlsafe(32)
+        _tickets[ticket] = action, fields, now + TICKET_TTL
+    return ticket
+
+
+def _consume_ticket(ticket, action, fields, runtime):
+    with _ticket_lock:
+        _prune_tickets(runtime.clock())
+        entry = _tickets.pop(ticket, None) if isinstance(ticket, str) else None
+    if entry is None or entry[:2] != (action, fields):
+        raise notes.NotesError(TICKET_REFUSED, 403)
+
+
+def friday_ticket(handler, *, runtime_factory):
+    try:
+        if not command_history.friday_authorized(handler):
+            handler.respond(403, {'error': 'Friday access refused.'})
+            return
+        size = int(handler.headers.get('Content-Length', '0'))
+        # JSON escaping can use twelve bytes per character in both first and chat.
+        if not 0 < size <= 128 * 1024:
+            raise notes.NotesError('Message is too large.', 413)
+        raw = handler.rfile.read(size)
+        if len(raw) != size:
+            raise ValueError('Incomplete request.')
+        body = json.loads(raw)
+        if not isinstance(body, dict) or (action := body.get('action')) not in ('start', 'say'):
+            raise ValueError('Use a start or say action.')
+        fields = _ticket_fields(action, body)
+        runtime = runtime_factory()
+        if action == 'start':
+            title, first, chat, skill = fields
+            _start_title(title)
+            _check_text(first, skill)
+            if chat is not None and not _text(chat, TEXT_LIMIT):
+                raise notes.NotesError('Use a chat name.')
+            ticket = _mint_ticket(action, fields, runtime)
+        else:
+            ident, pane, thread, text, skill = fields
+            _identifier(ident)
+            _check_pane_thread(pane, thread)
+            _check_text(text, skill)
+            folder = paths.friday_notes()
+            with _locked(folder):
+                _bound_chat(folder, runtime.clock(), ident, pane, thread)
+                ticket = _mint_ticket(action, fields, runtime)
+        handler.respond(200, {'ticket': ticket})
+    except notes.NotesError as exc:
+        handler.respond(exc.status, {'error': str(exc)})
+    except (ValueError, RecursionError):
+        handler.respond(400, {'error': 'Invalid ticket request.'})
+    except OSError:
+        handler.respond(503, {'error': 'The thinking chat could not be checked.'})
+
+
 def friday_grant(handler, *, runtime_factory):
     try:
         if not command_history.friday_authorized(handler):
@@ -678,24 +774,19 @@ def serve(handler, body, *, runtime):
     try:
         if not isinstance(body, dict):
             raise notes.NotesError('Use a JSON object.')
-        if action == 'start':
-            # The tool names the field topic. The store and page call it title.
-            result = start(body.get('title', body.get('topic')), body.get('first'), body.get('chat'),
-                           body.get('skill'), runtime=runtime)
-        elif action in ('say', 'close', 'asked'):
+        if action in ('start', 'say'):
+            fields = _ticket_fields(action, body)
+            _consume_ticket(body.get('ticket'), action, fields, runtime)
+            write = start if action == 'start' else say
+            result = write(*fields, runtime=runtime)
+        elif action in ('close', 'asked'):
             ident = _identifier(body.get('id'))
             if action == 'asked':
                 result = mark_asked(ident, friday_proxy.call_started(), runtime.clock())
             else:
                 pane, thread = body.get('pane'), body.get('thread')
-                if (not (action == 'close' and (pane, thread) == ('', ''))
-                        and (not isinstance(pane, str) or not notes.PANE.fullmatch(pane)
-                             or not isinstance(thread, str) or not (thread.strip() or action == 'close' and thread == ''))):
-                    raise notes.NotesError('Use a pane and conversation id.')
-                if action == 'say':
-                    result = say(ident, pane, thread, body.get('text'), body.get('skill'), runtime=runtime)
-                else:
-                    result = close(ident, pane, thread, runtime=runtime)
+                _check_pane_thread(pane, thread, closing=True)
+                result = close(ident, pane, thread, runtime=runtime)
         else:
             raise notes.NotesError('Not found', 404)
         handler.respond(200, result)

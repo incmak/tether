@@ -36,24 +36,29 @@ const settle = () => new Promise(resolve => realTimeout(resolve, 20))
   const watched = [], watchedFrom = []
   let api = async (url, body) => { calls.push({ url, body }); return { id: 'T3', state: 'starting', chat: '%9' } }
   assert.ok((await think.thinkStart(api, { topic: ' ', first: 'x' }, id => watched.push(id))).error)
-  const started = await think.thinkStart(api, { topic: ' Weekly review ', first: ' Shorter. ', chat: 'API Server' }, id => watched.push(id))
-  assert.deepStrictEqual(calls.pop(), { url: 'friday-think/start', body: { title: 'Weekly review', first: 'Shorter.', chat: 'API Server' } })
+  assert.deepStrictEqual(await think.thinkStart(api, { topic: 'Review', first: 'Shorter.' }, () => undefined),
+    { error: 'Friday did not approve this message.' })
+  assert.strictEqual(calls.length, 0)
+  const started = await think.thinkStart(api, { topic: ' Weekly review ', first: ' Shorter. ', chat: 'API Server', ticket: 'start-ticket' }, id => watched.push(id))
+  assert.deepStrictEqual(calls.pop(), { url: 'friday-think/start', body: { title: 'Weekly review', first: ' Shorter. ', chat: 'API Server', ticket: 'start-ticket' } })
   assert.strictEqual(started.ok, true)
   assert.deepStrictEqual(watched, ['T3'])
-  await think.thinkStart(api, { topic: 'A', first: 'B' }, () => undefined)
-  assert.deepStrictEqual(calls.pop().body, { title: 'A', first: 'B' })
+  await think.thinkStart(api, { topic: 'A', first: 'B', ticket: 'other-ticket' }, () => undefined)
+  assert.deepStrictEqual(calls.pop().body, { title: 'A', first: 'B', ticket: 'other-ticket' })
 
   // think_say: without the server's grant (id, pane, thread) nothing is sent.
   assert.deepStrictEqual(await think.thinkSay(api, { text: 'hi' }, () => undefined), { error: 'No thinking chat is open.' })
+  assert.deepStrictEqual(await think.thinkSay(api, { id: 'T1', pane: '%5', thread: 'th', text: 'hi' }, () => undefined),
+    { error: 'Friday did not approve this message.' })
   assert.strictEqual(calls.length, 0)
   api = async (url, body) => { calls.push({ url, body }); return { id: 'T1', n: 2, state: 'thinking' } }
-  const said = await think.thinkSay(api, { id: 'T1', pane: '%5', thread: 'th', text: ' Keep rollout for later. ', skill: 'grilling' }, (id, from) => { watched.push(id); watchedFrom.push([id, from]) })
-  assert.deepStrictEqual(calls.pop(), { url: 'friday-think/say', body: { id: 'T1', pane: '%5', thread: 'th', text: 'Keep rollout for later.', skill: 'grilling' } })
+  const said = await think.thinkSay(api, { id: 'T1', pane: '%5', thread: 'th', text: ' Keep rollout for later. ', skill: '/grilling', ticket: 'say-ticket' }, (id, from) => { watched.push(id); watchedFrom.push([id, from]) })
+  assert.deepStrictEqual(calls.pop(), { url: 'friday-think/say', body: { id: 'T1', pane: '%5', thread: 'th', text: ' Keep rollout for later. ', skill: '/grilling', ticket: 'say-ticket' } })
   assert.strictEqual(said.ok, true)
   assert.strictEqual(watched.at(-1), 'T1')
   assert.deepStrictEqual(watchedFrom.at(-1), ['T1', 2], 'the watch starts at the turn just sent')
   api = async () => { throw new Error('The thinking chat closed.') }
-  assert.deepStrictEqual(await think.thinkSay(api, { id: 'T1', pane: '%5', thread: 'th', text: 'x' }, () => undefined), { error: 'The thinking chat closed.' })
+  assert.deepStrictEqual(await think.thinkSay(api, { id: 'T1', pane: '%5', thread: 'th', text: 'x', ticket: 'other-say-ticket' }, () => undefined), { error: 'The thinking chat closed.' })
 
   // think_close: closes exactly the chat the server resolved, never whichever chat is open now.
   let list = { open: 'T2', chats: [chat({ id: 'T2', chat: { pane: '%7', thread: 'other', name: 'x' } })] }

@@ -3040,6 +3040,9 @@ class Handler(BaseHTTPRequestHandler):
         if self.path == command_history.FRIDAY_PATH:
             command_history.friday_post(self)
             return
+        if self.path == friday_think.FRIDAY_TICKET:
+            friday_think.friday_ticket(self, runtime_factory=friday_draft_runtime)
+            return
         if self.path == '/mobile/login':
             self.do_login()
             return

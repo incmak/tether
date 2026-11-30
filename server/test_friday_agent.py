@@ -2131,15 +2131,19 @@ class FridayRulesTests(unittest.TestCase):
             self.assertEqual(''.join(parts), reply)
 
     def test_thinking_start_consent_binds_the_heard_offer_and_keeps_other_yeses_separate(self):
-        args = dict(topic='Launch review', first='Keep my original words.', chat='Docs')
-        pending = replace(friday.SendProposal.from_args('think_start', args, 0), heard=True)
+        args = dict(topic='Launch review', chat='Docs')
+        words = 'Keep my original words.'
+        pending = replace(friday.SendProposal.from_args('think_start', args, 0, last_user_text=words), heard=True)
         question = friday.send_readback(pending)
         self.assertEqual(question, 'Open a thinking chat with Claude Opus about Launch review? '
+                                   'It can read files from the folder for Docs. '
                                    'It can edit files in its own scratch folder.')
         self.assertEqual(friday.check_tool('think_start', args, 'speech', 'Yes.', set()), friday.READBACK_REQUIRED)
         changed = dict(args, first='Rewrite the first words.', chat='Different Chat')
         tied = friday.confirmed_args('think_start', changed, 'Yes.', question, pending, 1)
-        self.assertEqual(tied, args)
+        self.assertEqual(tied, dict(args, first=words))
+        self.assertIsNone(friday.check_tool('think_start', dict(args, first=42), 'speech', 'Yes.', set(), question,
+                                            pending, 1))
         self.assertIsNone(friday.check_tool('think_start', tied, 'speech', 'Yes.', set(), question, pending, 1))
         for previous, proposal, turn in ((question, replace(pending, heard=False), 1),
                                          ('Should I open it?', pending, 1), (question, pending, 3)):
@@ -3577,12 +3581,79 @@ class FridayAPITests(unittest.IsolatedAsyncioTestCase):
         self.assertIn(friday.send_readback(proposal), [frame.text for frame in frames if isinstance(frame, self.rt.TTSSpeakFrame)])
         history = [{'role': 'assistant', 'content': friday.send_readback(proposal)},
                    {'role': 'user', 'content': 'Yes.'}]
-        session, frames = await self.tool_flow(history, [('', 1, [action])], replace(proposal, heard=True, turn=0))
+        with patch.object(friday, 'mint_think_ticket', return_value='test-ticket'):
+            session, frames = await self.tool_flow(history, [('', 1, [action])], replace(proposal, heard=True, turn=0))
         self.assertEqual(session.think_grant, dict(id='T1', pane=None, thread=None, role=friday.THINK_ROLE))
         self.assertIn(('page', {'t': 'thinking', 'd': {'id': 'T1', 'title': 'Office'}}), frames)
         self.assertIn(('dispatch', 'think_start'), frames)
         self.assertIn('Opening a thinking chat with Claude about Office. It takes about a minute.',
                       [frame.text for frame in frames if isinstance(frame, self.rt.TTSSpeakFrame)])
+
+    async def test_thinking_start_ticket_binds_proposal_words_and_named_context(self):
+        result = {'ok': True, 'id': 'T1', 'state': 'starting', 'chat': 'Think Office'}
+        words = 'For the office, keep  the north window!'
+        offer = dict(topic='Office', first='Rewrite the offer.', chat='Layout', ticket='model-offer')
+        yes = dict(offer, first='Use the south window.', chat='Other', ticket='model-yes')
+        # The browser gets the server's ticket and the exact fields the ticket was minted for.
+        opener = Mock(side_effect=lambda *a, **k: io.BytesIO(b'{"ticket": "server-start"}'))
+        with patch.object(friday, 'friday_loopback_opener', return_value=opener), patch.object(
+                friday.command_history, 'friday_token', return_value='test-friday'):
+            session, frames = await self.tool_flow(words, [('', 1, [('think_start', offer, result)])])
+            proposal = session.pending_proposal
+            opener.assert_not_called()
+            self.assertNotIn(('dispatch', 'think_start'), frames)
+            readback = friday.send_readback(proposal)
+            self.assertEqual(readback, 'Open a thinking chat with Claude Opus about Office? '
+                                       'It can read files from the folder for Layout. '
+                                       'It can edit files in its own scratch folder.')
+            self.assertIn(readback, [f.text for f in frames if isinstance(f, self.rt.TTSSpeakFrame)])
+            history = [{'role': 'assistant', 'content': readback}, {'role': 'user', 'content': 'Yes.'}]
+            session, frames = await self.tool_flow(history, [('', 1, [('think_start', yes, result)])],
+                                                   replace(proposal, heard=True, turn=0))
+        opener.assert_called_once()
+        request = opener.call_args.args[0]
+        self.assertEqual((request.get_method(), request.full_url),
+                         ('POST', friday.friday_server_url() + '/mobile/api/friday-think/friday-ticket'))
+        self.assertEqual(request.get_header(friday.command_history.FRIDAY_HEADER.capitalize()), 'test-friday')
+        self.assertEqual(json.loads(request.data), dict(action='start', title='Office', first=words, chat='Layout'))
+        self.assertIn(('dispatch', 'think_start'), frames)
+        self.assertEqual(session.last_dispatch, dict(topic='Office', first=words, chat='Layout', ticket='server-start'))
+
+    async def test_thinking_say_ticket_binds_verified_identity_and_spoken_words(self):
+        grant = dict(id='T1', pane=None, thread=None, role=friday.THINK_ROLE)
+        live = dict(id='T1', pane='%12', thread='actual-thread', state='ready', role_ok=True)
+        args = dict(id='T4', pane='%10', thread='wrong', text='Discuss the switch.', skill='/grilling',
+                    ticket='model-say', chat='Other')
+        expected = dict(id='T1', pane='%12', thread='actual-thread', text='Discuss the SWITCH!', skill='/grilling')
+        opener = Mock(side_effect=lambda *a, **k: io.BytesIO(b'{"ticket": "server-say"}'))
+        result = dict(ok=True, id='T1', n=2, state='thinking')
+        with patch.object(friday, 'resolve_think_grant', return_value=live), patch.object(
+                friday, 'friday_loopback_opener', return_value=opener), patch.object(
+                friday.command_history, 'friday_token', return_value='test-friday'):
+            session, frames = await self.tool_flow(expected['text'], [('', 1, [('think_say', args, result)])],
+                                                   think_grant=grant)
+        opener.assert_called_once()
+        self.assertEqual(json.loads(opener.call_args.args[0].data), dict(expected, action='say'))
+        self.assertIn(('dispatch', 'think_say'), frames)
+        self.assertEqual(session.last_dispatch, dict(expected, ticket='server-say'))
+
+    async def test_thinking_ticket_failure_is_spoken_without_browser_dispatch(self):
+        proposal = friday.SendProposal('think_start', 'Office', 'Keep the north window.', 0, heard=True, target=(None,))
+        history = [{'role': 'assistant', 'content': friday.send_readback(proposal)}, {'role': 'user', 'content': 'Yes.'}]
+        grant = dict(id='T1', pane='%12', thread='actual-thread', role=friday.THINK_ROLE)
+        live = dict(grant, state='ready', role_ok=True)
+        for name, args, user, pending, active in (
+                ('think_start', {'topic': 'Office'}, history, proposal, None),
+                ('think_say', {'text': 'Keep the desk.'}, 'Keep the desk.', None, grant)):
+            error = 'The ticket request failed.'
+            url = friday.friday_server_url() + '/mobile/api/friday-think/friday-ticket'
+            with self.subTest(name=name), patch.object(friday, 'resolve_think_grant', return_value=live), patch.object(
+                    friday, 'friday_loopback_opener', return_value=Mock(side_effect=HTTPError(
+                        url, 503, error, {}, io.BytesIO(json.dumps({'error': error}).encode())))), patch.object(
+                    friday.command_history, 'friday_token', return_value='test-friday'):
+                _, frames = await self.tool_flow(user, [('', 1, [(name, args, None)])], pending, think_grant=active)
+            self.assertNotIn(('dispatch', name), frames)
+            self.assertIn(error, [f.text for f in frames if isinstance(f, self.rt.TTSSpeakFrame)])
 
     async def test_thinking_close_notice_without_grant_refuses_and_no_or_pick_it_up_offers_resume(self):
         target = dict(id='T1', title='Office', pane='%12', thread='actual-thread', state='ready', role_ok=True)
@@ -3844,6 +3915,7 @@ class FridayAPITests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(' '.join(text.strip() for text in speech), expected)
 
     async def test_thinking_chat_gate_uses_last_title_and_keeps_closure_reserved(self):
+        self.enterContext(patch.object(friday, 'mint_think_ticket', return_value='test-ticket'))
         think = friday.friday_think
         target = dict(id='T1', pane='%12', thread='actual-thread', title='Rollout', state='ready', role_ok=True)
         grant = dict(id='T1', pane='%12', thread='actual-thread', role=friday.THINK_ROLE)
@@ -3976,6 +4048,7 @@ class FridayAPITests(unittest.IsolatedAsyncioTestCase):
                 self.assertNotIn(('page', {'t': 'thinking', 'd': None}), frames)
 
     async def test_thinking_relay_calls_loopback_and_forwards_speech_and_verified_ids(self):
+        self.enterContext(patch.object(friday, 'mint_think_ticket', return_value='test-ticket'))
         grant = dict(id='T1', pane=None, thread=None, role=friday.THINK_ROLE)
         live = dict(id='T1', pane='%12', thread='actual-thread', state='ready', role_ok=True)
         args = dict(id='T4', pane='%10', thread='wrong', text='Try a standing desk!', skill='/grilling')
@@ -3986,7 +4059,7 @@ class FridayAPITests(unittest.IsolatedAsyncioTestCase):
         resolve.assert_called_once_with('T1')
         self.assertEqual(frames.count(('dispatch', 'think_say')), 1)
         self.assertEqual(session.last_dispatch, dict(id='T1', pane='%12', thread='actual-thread',
-                                                    text='Try a STANDING desk.', skill='/grilling'))
+                                                    text='Try a STANDING desk.', skill='/grilling', ticket='test-ticket'))
         with patch.object(friday, 'resolve_think_grant', return_value=dict(live, pane='%99')):
             session, frames = await self.tool_flow('Try a STANDING desk.', [('', 1, [action])], think_grant=grant)
         self.assertNotIn(('dispatch', 'think_say'), frames)

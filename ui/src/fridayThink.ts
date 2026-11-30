@@ -7,6 +7,7 @@ import { replyPart } from './fridayReply'
 import { speakable } from './speech'
 
 const PATH = 'friday-think'
+const APPROVAL_REQUIRED = 'Friday did not approve this message.'
 const POLL_MS = 3000
 // The server waits 10 minutes for a reply; the watch stops a little after it.
 const WATCH_MS = 11 * 60 * 1000
@@ -51,12 +52,14 @@ async function openChat(api: Api) {
 type Watch = (id: string, from?: number) => void
 
 export async function thinkStart(api: Api, args: Record<string, unknown>, watch: Watch) {
+  const { first, chat, skill, ticket } = args
   const title = text(args.topic)
-  const first = text(args.first)
-  const chat = text(args.chat)
-  if (!title || !first) return { error: 'Give a topic and your first words.' }
+  if (!title || typeof first !== 'string' || !first.trim()) return { error: 'Give a topic and your first words.' }
+  if (typeof ticket !== 'string' || !ticket) return { error: APPROVAL_REQUIRED }
   try {
-    const started = await api<{ id: string; state: ThinkState; chat: string }>(`${PATH}/start`, { title, first, ...(chat && { chat }) })
+    const started = await api<{ id: string; state: ThinkState; chat: string }>(`${PATH}/start`, {
+      title, first, ...(text(chat) && { chat }), ...(text(skill) && { skill }), ticket,
+    })
     watch(started.id)
     return { ok: true, topic: title, ...started }
   } catch (error) {
@@ -66,13 +69,14 @@ export async function thinkStart(api: Api, args: Record<string, unknown>, watch:
 
 /** think_say: the server fills id, pane and thread from its grant and checks the words are the user's own. */
 export async function thinkSay(api: Api, args: Record<string, unknown>, watch: Watch) {
-  const { id, pane, thread } = args
+  const { id, pane, thread, text: said, skill, ticket } = args
   if (typeof id !== 'string' || typeof pane !== 'string' || typeof thread !== 'string') return { error: 'No thinking chat is open.' }
-  const said = text(args.text)
-  const skill = text(args.skill)
-  if (!said) return { error: 'There is nothing to pass on.' }
+  if (typeof said !== 'string' || !said.trim()) return { error: 'There is nothing to pass on.' }
+  if (typeof ticket !== 'string' || !ticket) return { error: APPROVAL_REQUIRED }
   try {
-    const result = await api<{ id: string; n: number; state: ThinkState }>(`${PATH}/say`, { id, pane, thread, text: said, ...(skill && { skill }) })
+    const result = await api<{ id: string; n: number; state: ThinkState }>(`${PATH}/say`, {
+      id, pane, thread, text: said, ...(text(skill) && { skill }), ticket,
+    })
     watch(id, result.n)
     return { ok: true, ...result }
   } catch (error) {

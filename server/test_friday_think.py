@@ -558,8 +558,7 @@ class ThinkingTests(unittest.TestCase):
                               (dict(write=False), 403)):
             for action in think.ACTIONS:
                 self.assertEqual(self.request('POST', '/' + action, {}, **headers)[0], code)
-        for action, data in (('start', {'title': 9, 'first': 'Idea.'}), ('say', {'id': 'T1', 'pane': '12', 'thread': THREAD}),
-                             ('close', {'id': 'T1', 'pane': PANE, 'thread': False}), ('asked', {'id': 'T-1'})):
+        for action, data in (('close', {'id': 'T1', 'pane': PANE, 'thread': False}), ('asked', {'id': 'T-1'})):
             self.assertEqual(self.request('POST', '/' + action, data)[0], 400)
         self.assertEqual(self.request('GET', '', cookie=False)[0], 401)
         self.assertEqual(self.request('GET', ''), (200, {'open': None, 'chats': []}))
@@ -620,14 +619,110 @@ class ThinkingTests(unittest.TestCase):
         self.assertEqual(self.send.call_count, 1)
 
     def test_http_lifecycle(self):
-        self.assertEqual(self.request('POST', '/start', dict(topic='Office', first='Keep the window.'))[0], 200)
+        start = dict(title='Office', first='  Keep the window.\nAdd a shelf.  ')
+        self.assertEqual(self.request('POST', '/start', dict(start, ticket=self.mint('start', start)))[0], 200)
         self.jobs.pop(0)()
+        self.assertEqual(self.saved()['turns'][0]['said'], start['first'])
         target = dict(id='T1', pane=PANE, thread=THREAD)
-        self.assertEqual(self.request('POST', '/say', dict(target, text='Add a lamp.'))[0], 200)
+        say = dict(target, text='Add a lamp.')
+        self.assertEqual(self.request('POST', '/say', dict(say, ticket=self.mint('say', say)))[0], 200)
         self.jobs.pop(0)()
         self.assertEqual(self.request('POST', '/asked', target), (200, {'ask_close': True}))
         self.assertEqual(self.request('POST', '/close', target), (200, {'state': 'closed'}))
         self.assertEqual(self.request('GET', '')[1]['open'], None)
+
+    def ticket(self, action, fields, *, token='test-friday', **options):
+        headers = {} if token is None else {server.command_history.FRIDAY_HEADER: token}
+        options = {'cookie': False, 'origin': None, 'write': False, **options}
+        with patch.object(server.command_history, 'friday_token', return_value='test-friday'):
+            return self.request('POST', '/friday-ticket', dict(fields, action=action), headers=headers, **options)
+
+    def mint(self, action, fields):
+        status, body = self.ticket(action, fields)
+        self.assertEqual(status, 200, body)
+        return body['ticket']
+
+    def test_ticket_mint_requires_friday_and_valid_fields_and_chat_identity(self):
+        self.ready()
+        say = dict(id='T1', pane=PANE, thread=THREAD, text='Add a lamp.')
+        for options in ({'token': None}, {'token': 'wrong'}, {'cookie': True},
+                        {'origin': 'https://phone.test'}, {'peer': '192.0.2.7'}):
+            with self.subTest(options=options):
+                self.assertEqual(self.ticket('say', say, **options)[0], 403)
+        for action, fields in (('start', dict(title=9, first='Idea.')),
+                               ('start', dict(title='Office', first='/clear')),
+                               ('say', dict(say, id='invalid')), ('say', dict(say, pane='12')),
+                               ('say', dict(say, thread='')), ('say', dict(say, text='')),
+                               ('say', dict(say, skill='/model'))):
+            with self.subTest(action=action, fields=fields):
+                self.assertEqual(self.ticket(action, fields)[0], 400)
+        for fields in (dict(say, id='T2'), dict(say, pane='%99'), dict(say, thread='old')):
+            self.assertEqual(self.ticket('say', fields), (409, {'error': think.GONE}))
+        self.assertEqual(self.request('POST', '/close', say)[0], 200)
+        self.assertEqual(self.ticket('say', say), (409, {'error': think.GONE}))
+        self.assertEqual(self.send.call_count, 1)
+
+    def assert_ticket_refused(self, action, body):
+        self.assertEqual(self.request('POST', '/' + action, body),
+                         (403, {'error': 'Friday did not approve this message.'}))
+
+    def test_start_ticket_binds_all_fields_and_is_single_use_with_expiry(self):
+        fields = dict(title='Office', first='Keep the window.')
+        self.assert_ticket_refused('start', fields)
+        self.assert_ticket_refused('start', dict(fields, ticket='unknown'))
+        expired = self.mint('start', fields)
+        self.advance(120)
+        self.assert_ticket_refused('start', dict(fields, ticket=expired))
+        for changed in (dict(title='Review'), dict(first='Add a lamp.'), dict(chat='Docs'),
+                        dict(skill='/grilling')):
+            with self.subTest(changed=changed):
+                approved = dict(fields, ticket=self.mint('start', fields))
+                self.assert_ticket_refused('start', dict(approved, **changed))
+                self.assert_ticket_refused('start', approved)
+        self.run.assert_not_called()
+        self.send.assert_not_called()
+        self.assertEqual(self.jobs, [])
+        approved = dict(fields, ticket=self.mint('start', fields))
+        self.advance(119)
+        self.assertEqual(self.request('POST', '/start', approved)[0], 200)
+        self.assert_ticket_refused('start', approved)
+        self.assertEqual(len(self.jobs), 1)
+        blocked = dict(fields, ticket=self.mint('start', fields))
+        self.assertEqual(self.request('POST', '/start', blocked)[0], 409)
+        self.assert_ticket_refused('start', blocked)
+        self.assertEqual(len(self.jobs), 1)
+
+    def test_say_ticket_binds_all_fields_and_is_single_use_with_expiry(self):
+        self.ready()
+        fields = dict(id='T1', pane=PANE, thread=THREAD, text='Add a lamp.')
+        self.assert_ticket_refused('say', fields)
+        self.assert_ticket_refused('say', dict(fields, ticket='unknown'))
+        expired = self.mint('say', fields)
+        self.advance(120)
+        self.assert_ticket_refused('say', dict(fields, ticket=expired))
+        start = dict(title='Office', first='Keep the window.')
+        wrong_action = self.mint('start', start)
+        self.assert_ticket_refused('say', dict(fields, ticket=wrong_action))
+        self.assert_ticket_refused('start', dict(start, ticket=wrong_action))
+        for changed in (dict(id='T2'), dict(pane='%99'), dict(thread='old'), dict(text='Add a lamp. '),
+                        dict(skill='/grilling')):
+            with self.subTest(changed=changed):
+                approved = dict(fields, ticket=self.mint('say', fields))
+                self.assert_ticket_refused('say', dict(approved, **changed))
+                self.assert_ticket_refused('say', approved)
+        self.assertEqual(self.send.call_count, 1)
+        self.assertEqual(self.jobs, [])
+        approved = dict(fields, ticket=self.mint('say', fields))
+        self.assertEqual(self.request('POST', '/say', approved)[0], 200)
+        self.jobs.pop(0)()
+        self.assert_ticket_refused('say', approved)
+        self.assertEqual(self.send.call_count, 2)
+        self.assertEqual(self.jobs, [])
+        blocked = dict(fields, ticket=self.mint('say', fields))
+        self.assertEqual(self.request('POST', '/close', fields)[0], 200)
+        self.assertEqual(self.request('POST', '/say', blocked), (409, {'error': think.GONE}))
+        self.assert_ticket_refused('say', blocked)
+        self.assertEqual(self.send.call_count, 2)
 
     def test_discovered_role_blocks_restart_and_auto_resume(self):
         listed = "%12\t$3\tFriday chats\t0.0\t112\t/srv/user\t\tThink Office\t\t\t\t\tfriday-think\t0\n"
