@@ -35,6 +35,16 @@ async function proxy(t, info) {
       response.writeHead(200, { 'Content-Type': 'text/html' }).end('<html>Sign in</html>')
       return
     }
+    if (mode?.cutStatus) {
+      attempt.cut = () => response.destroy()
+      response.writeHead(mode.cutStatus, { 'Content-Type': 'application/json', 'Content-Length': 30 })
+      response.write('{"error":')
+      return
+    }
+    if (mode && typeof mode === 'object' && 'reply' in mode) {
+      response.writeHead(200, { 'Content-Type': 'application/json' }).end(JSON.stringify(mode.reply))
+      return
+    }
     if (mode === 'hang') { request.resume(); return }
     if (/^\/mobile\/api\/(?:[a-z-]+\/)?stream$/.test(url.pathname)) { response.writeHead(204).end(); return }
     const upstream = http.request(url, { method: request.method, headers: request.headers }, reply => {
@@ -107,6 +117,11 @@ async function observeEntryCommits(page) {
     }
   })
 }
+
+const savedEntry = (page, op, fields) => page.waitForFunction(({ op, fields }) => {
+  const last = window.outboxCommits.findLast(entry => entry.op === op)
+  return last && Object.entries(fields).every(([key, value]) => last[key] === value)
+}, { op, fields })
 
 async function seedEntries(page, entries) {
   // A replay pass can still hold a row that the fixture replaces.
@@ -257,9 +272,12 @@ test('Offline outbox through Tether', { timeout: 180_000 }, async t => {
     assert.equal(new Set(attempts.map(attempt => attempt.op)).size, 1)
   })
 
-  await t.test('Backlog add saves with the server down and replays once', async t => {
-    const { origin, attempts, offline } = await proxy(t, info)
+  await t.test('An ok-only backlog add response queues and replays the same operation', async t => {
+    const { origin, attempts, fault } = await proxy(t, info)
     const { page } = await open(t, browser, origin, info, { chat: true })
+    const start = Date.now()
+    await page.clock.setFixedTime(new Date(start))
+    await observeEntryCommits(page)
     const text = 'Save the backlog item locally'
     await page.getByText(selectionText, { exact: true }).evaluate(node => {
       const range = document.createRange()
@@ -271,14 +289,21 @@ test('Offline outbox through Tether', { timeout: 180_000 }, async t => {
     const addSheet = page.getByRole('dialog', { name: 'Add to backlog' })
     await addSheet.getByRole('textbox', { name: 'Item' }).fill(text)
     await addSheet.getByRole('textbox', { name: /Details/ }).fill('Keep this detail')
-    offline(true)
+    const backlogRoute = 'projects/backlog-add'
+    fault.set(backlogRoute, { reply: { ok: true } })
     await addSheet.getByRole('button', { name: 'Add', exact: true }).click()
     await addSheet.waitFor({ state: 'detached' })
     await page.getByRole('status').filter({ hasText: 'Saved on this device. Tether adds it to the backlog when the server answers.' }).waitFor()
     await page.getByRole('button', { name: /^Backlog.*1 waiting/ }).first().click()
     const backlog = page.getByRole('dialog', { name: 'Backlog', exact: true })
     await queued(backlog, text).waitFor()
-    offline(false)
+    await replayIdle(page)
+    await wake(page)
+    await savedEntry(page, attempts[0].op, { attempts: 1, state: 'pending', retryAt: start + 30_000 })
+    assert.ok(await queued(backlog, text).isVisible())
+    await replayIdle(page)
+    fault.delete(backlogRoute)
+    await page.clock.setFixedTime(new Date(start + 30_000))
     await wake(page)
     await queued(backlog, text).waitFor({ state: 'detached' })
     await backlog.getByText(text, { exact: true }).waitFor()
@@ -405,10 +430,7 @@ test('Offline outbox through Tether', { timeout: 180_000 }, async t => {
     fault.set(route, 'reject')
     await add(sheet, text)
     await queued(sheet, text).waitFor()
-    const saved = fields => page.waitForFunction(({ op, fields }) => {
-      const last = window.outboxCommits.findLast(entry => entry.op === op)
-      return last && Object.entries(fields).every(([key, value]) => last[key] === value)
-    }, { op: attempts[0].op, fields })
+    const saved = fields => savedEntry(page, attempts[0].op, fields)
     for (const status of [401, 403]) {
       fault.set(route, status)
       const refused = page.waitForResponse(response => response.url().endsWith('/' + route) && response.status() === status)
@@ -435,22 +457,83 @@ test('Offline outbox through Tether', { timeout: 180_000 }, async t => {
     assert.equal(new Set(attempts.map(attempt => attempt.op)).size, 1)
   })
 
-  await t.test('Replay keeps a 2xx HTML response in the outbox until a JSON response arrives', async t => {
+  await t.test('Wrong reminder acknowledgements back off, fail, and clear only on a valid retry', async t => {
     const { origin, fault, attempts } = await proxy(t, info)
     const { page, sheet } = await open(t, browser, origin, info)
-    const text = 'Keep the change after an unexpected page'
-    fault.set(route, 'reject')
+    await page.setViewportSize({ width: 320, height: 800 })
+    let now = Date.now()
+    await page.clock.setFixedTime(new Date(now))
+    await observeEntryCommits(page)
+    const text = 'Keep the change after an unconfirmed reply'
+    fault.set(route, { reply: null })
     await add(sheet, text)
     await queued(sheet, text).waitFor()
-    fault.set(route, 'html')
-    await wake(page)
-    await sheet.getByText('Not sent: Tether did not return a valid response.').waitFor()
+    const replies = [{ reply: null }, { reply: { reminder: {} } }, { reply: [] }, 'html', { reply: null }]
+    for (const [index, mode] of replies.entries()) {
+      await replayIdle(page)
+      const count = index + 1
+      const retryAt = count < replies.length ? now + 30_000 * 2 ** index : undefined
+      fault.set(route, mode)
+      await page.clock.setFixedTime(new Date(now))
+      await wake(page)
+      await savedEntry(page, attempts[0].op, { attempts: count, retryAt, state: retryAt ? 'pending' : 'failed' })
+      if (retryAt) {
+        assert.ok(await queued(sheet, text).isVisible())
+        now = retryAt
+      }
+    }
+    const message = sheet.getByText('Not sent: Tether did not confirm this change.')
+    await message.waitFor()
+    assert.ok(await message.evaluate(node => node.scrollWidth <= node.clientWidth))
+    assert.ok(await sheet.getByRole('button', { name: 'Discard: ' + text }).isVisible())
     assert.equal((await reminders(text)).length, 0)
+    await replayIdle(page)
     fault.clear()
-    await sheet.getByRole('button', { name: 'Try again: ' + text }).click()
+    await sheet.getByRole('button', { name: 'Try again: ' + text }).press('Enter')
     await sheet.getByRole('button', { name: 'Done: ' + text }).waitFor()
     assert.equal((await reminders(text)).length, 1)
     assert.equal(new Set(attempts.map(attempt => attempt.op)).size, 1)
+  })
+
+  await t.test('Cut 4xx replies reject first sends and still block or fail replays', async t => {
+    const { origin, fault, attempts } = await proxy(t, info)
+    const { page, sheet } = await open(t, browser, origin, info)
+    await observeEntryCommits(page)
+    const text = 'Keep the known rejection'
+    const isAdd = request => request.url().endsWith('/' + route) && request.method() === 'POST'
+    const cut = async (status, send) => {
+      const mode = { cutStatus: status }
+      fault.set(route, mode)
+      const headers = page.waitForResponse(response => isAdd(response.request()) && response.status() === status)
+      await send()
+      await headers
+      const failedRead = page.waitForEvent('requestfailed', { predicate: isAdd })
+      attempts.find(attempt => attempt.mode === mode).cut()
+      await failedRead
+    }
+    const message = status => `Request failed (${status}). Please try again.`
+    for (const status of [409, 404]) {
+      await cut(status, () => add(sheet, text))
+      await sheet.getByRole('alert').filter({ hasText: message(status) }).waitFor()
+      assert.equal(await page.evaluate(() => window.outboxCommits.length), 0)
+    }
+    await cut(401, () => add(sheet, text))
+    await page.getByRole('heading', { name: 'Sign in', exact: true }).waitFor()
+    assert.equal(await page.evaluate(() => window.outboxCommits.length), 0)
+    const query = new URLSearchParams({ session: info.pane, go: 'reminders' })
+    await page.goto(origin + '/chat/?' + query)
+    await sheet.waitFor()
+    fault.set(route, 'reject')
+    await add(sheet, text)
+    await queued(sheet, text).waitFor()
+    await replayIdle(page)
+    await cut(401, () => wake(page))
+    await sheet.getByText(/Sign in to send/).waitFor()
+    await replayIdle(page)
+    await cut(409, () => wake(page))
+    await sheet.getByText('Not sent: ' + message(409), { exact: true }).waitFor()
+    await sheet.getByRole('button', { name: 'Try again: ' + text }).waitFor()
+    assert.equal(new Set(attempts.slice(3).map(attempt => attempt.op)).size, 1)
   })
 
   await t.test('An overlapping view refresh cannot replay a stale pending row', async t => {

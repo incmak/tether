@@ -8,6 +8,21 @@ const paths = [
 ] as const
 type Path = typeof paths[number]
 
+const object = (data: unknown): data is Record<string, unknown> => !!data && typeof data === 'object' && !Array.isArray(data)
+const reminderReply = (data: unknown) => object(data) && object(data.reminder) && typeof data.reminder.id === 'string'
+const validReply: Record<Path, (data: unknown) => boolean> = {
+  'reminders/add': reminderReply,
+  'reminders/edit': reminderReply,
+  'reminders/done': reminderReply,
+  'reminders/reopen': reminderReply,
+  'reminders/snooze': reminderReply,
+  'reminders/delete': data => object(data) && data.reminder === null,
+  'reminders/restore': reminderReply,
+  'projects/backlog-add': data => object(data) && typeof data.line === 'string' && typeof data.ref === 'string',
+}
+const UNCONFIRMED = 'Tether did not confirm this change.'
+const unconfirmed = (error: unknown) => error instanceof ApiError && error.status >= 200 && error.status < 300
+
 export interface Entry {
   op: string
   path: Path
@@ -151,19 +166,21 @@ export async function writeOutbox<T>(api: Api, path: Path, body: Record<string, 
   const payload = path === 'reminders/add' ? { ...body, created } : body
   try {
     const data = await api<T>(path, payload, undefined, undefined, undefined, undefined, op)
-    acknowledge(path)
-    return { queued: false as const, data }
-  } catch (error) {
-    if (!noResponse(error)) throw error
-    try {
-      await queueEntry({ op, path, body: payload, label, created, attempts: 0, state: 'pending' })
-    } catch {
-      throw new Error('Tether could not save this change on this device.')
+    if (validReply[path](data)) {
+      acknowledge(path)
+      return { queued: false as const, data }
     }
-    notify()
-    await refresh().catch(console.error)
-    return { queued: true as const }
+  } catch (error) {
+    if (!noResponse(error) && !unconfirmed(error)) throw error
   }
+  try {
+    await queueEntry({ op, path, body: payload, label, created, attempts: 0, state: 'pending' })
+  } catch {
+    throw new Error('Tether could not save this change on this device.')
+  }
+  notify()
+  await refresh().catch(console.error)
+  return { queued: true as const }
 }
 
 export async function resolveFailed(op: string, retry: boolean) {
@@ -213,7 +230,8 @@ async function replay(stillOwnsLock: () => Promise<boolean>) {
     try {
       // Recheck the allowlist even for entries read back from disk.
       if (!paths.includes(entry.path)) throw new ApiError(400, 'This action cannot be sent from the outbox.')
-      await request(entry.path, entry.body, undefined, undefined, undefined, undefined, entry.op)
+      const data = await request(entry.path, entry.body, undefined, undefined, undefined, undefined, entry.op)
+      if (!validReply[entry.path](data)) throw new ApiError(200, UNCONFIRMED)
     } catch (failure) {
       if (noResponse(failure)) break
       if (!(failure instanceof ApiError)) throw failure
@@ -230,11 +248,13 @@ async function replay(stillOwnsLock: () => Promise<boolean>) {
     const expiredMessage = entry.path === 'reminders/add'
       ? 'The time passed before Tether could send it.'
       : 'The new time passed before Tether could send it.'
-    const attempts = entry.attempts + (error.status >= 500 ? 1 : 0)
-    const wait = signIn || (error.status >= 500 && attempts < 5)
+    const unknown = unconfirmed(error)
+    const retryable = unknown || error.status >= 500
+    const attempts = entry.attempts + (retryable ? 1 : 0)
+    const wait = signIn || (retryable && attempts < 5)
     await storeEntry({
       ...entry, attempts, state: wait ? 'pending' : 'failed',
-      error: expiredTime ? expiredMessage : signIn ? 'Sign in to send' : errorText(error),
+      error: expiredTime ? expiredMessage : signIn ? 'Sign in to send' : unknown ? UNCONFIRMED : errorText(error),
       expiredTime,
       retryAt: wait && !signIn ? Date.now() + INTERVAL * 2 ** (attempts - 1) : undefined,
     })

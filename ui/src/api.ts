@@ -400,9 +400,14 @@ export async function request<T>(path: string, body?: unknown, signal?: AbortSig
   }
   if (priority) init.priority = priority  // browsers without Fetch priority ignore it
   const response = await apiResponse(path, init, signal, !op)
+  const failed = `Request failed (${response.status}). Please try again.`
   const data = await response.json().catch(error => {
-    // A cut or timed-out body leaves the outcome unknown. Replay with the same operation ID.
     if (op) {
+      if (signal?.aborted) throw callerError(signal.reason, signal)
+      // The rejection is known as soon as the 4xx headers arrive, even if the body times out.
+      if (error?.name !== 'SyntaxError' && response.status >= 400 && response.status < 500) {
+        throw new ApiError(response.status, failed)
+      }
       if (init.signal?.aborted) throw callerError(init.signal.reason, signal)
       if (error?.name !== 'SyntaxError') throw callerError(new NetworkError(error), signal)
       if (response.ok) throw new ApiError(response.status, 'Tether did not return a valid response.')
@@ -416,7 +421,7 @@ export async function request<T>(path: string, body?: unknown, signal?: AbortSig
     if (response.ok) announceApiSuccess()
   }
   if (init.method !== 'GET') announceUndo(response, data)
-  if (!response.ok) throw new ApiError(response.status, data?.error || `Request failed (${response.status}). Please try again.`,
+  if (!response.ok) throw new ApiError(response.status, data?.error || failed,
     data?.draft === true, data?.approval === 'required', typeof data?.code === 'string' ? data.code : undefined)
   return data as T
 }

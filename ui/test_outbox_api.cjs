@@ -65,6 +65,28 @@ test('A body read interrupted after headers leaves the write outcome unknown', a
   }
 })
 
+test('Cut 401, 409 and 404 bodies preserve the known rejection', async () => {
+  for (const status of [401, 409, 404]) {
+    const deadline = new AbortController()
+    const client = api(async () => ({ status, ok: false, json: async () => {
+      if (status === 404) deadline.abort(new DOMException('Timed out', 'TimeoutError'))
+      throw new TypeError('Connection closed')
+    } }), false, { timeout: () => deadline.signal })
+    await assert.rejects(post(client), failure => failure instanceof client.ApiError && failure.status === status
+      && !client.noResponse(failure) && client.errorText(failure) === `Request failed (${status}). Please try again.`)
+  }
+})
+
+test('Caller abort takes precedence over a cut 409 response', async () => {
+  const caller = new AbortController()
+  const client = api(async () => ({ status: 409, ok: false, json: async () => {
+    caller.abort()
+    throw new DOMException('Aborted', 'AbortError')
+  } }))
+  await assert.rejects(post(client, caller.signal), failure => !client.noResponse(failure)
+    && client.errorText(failure) === 'The request was stopped.')
+})
+
 test('A body after the deadline cannot confirm an outbox write', async () => {
   const deadline = new AbortController()
   const client = api(async () => ({ status: 200, ok: true, json: async () => {

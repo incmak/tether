@@ -194,7 +194,13 @@ def _load(now, *, prune_deleted=True):
         elif repeat.get('interval') == 1:
             repeat.pop('interval')
     nxt = data.get('next') if isinstance(data.get('next'), int) and data.get('next') > top else top + 1
-    return {'version': 2, 'next': nxt, 'reminders': items, 'deleted': deleted}
+    return {'version': 2, 'next': nxt, 'reminders': items, 'deleted': deleted,
+            'ops': op_log.receipts(data.get('ops'), now)}
+
+
+def op_receipt(key, now):
+    # os.replace publishes a complete snapshot. The caller holds the shared outbox lock.
+    return _load(now)['ops'].get(key)
 
 
 def _save(data, restored_id=None):
@@ -203,6 +209,7 @@ def _save(data, restored_id=None):
                   key=lambda r: (r['id'] == restored_id, r.get('done_at') or 0))
     drop = {r['id'] for r in done[:-DONE_KEPT]} if len(done) > DONE_KEPT else set()
     data['reminders'] = [r for r in data['reminders'] if r['id'] not in drop]
+    data['ops'] = op_log.limited(data['ops'])
     fd, temp = tempfile.mkstemp(prefix='.reminders-', dir=folder())
     try:
         with os.fdopen(fd, 'w', encoding='utf-8') as stream:
@@ -394,14 +401,19 @@ def _check_open_source(records, record):
             raise ReminderError('This task already has an open reminder.', 409)
 
 
-def add(text, due, by='you', link=None, now=None, repeat=None, *, source=None, created=None):
+@contextlib.contextmanager
+def _store(now):
+    with _locked():
+        yield _load(now), _save
+
+
+def add(text, due, by='you', link=None, now=None, repeat=None, *, source=None, created=None, store=_store):
     now = time.time() if now is None else now
     record = _new(text, due, by, link, now, repeat, source, created=op_log.client_created(created, now))
-    with _locked():
-        data = _load(now)
+    with store(now) as (data, save):
         _check_open_source(data['reminders'], record)
         _append(data, record)
-        _save(data)
+        save(data)
     return public(record)
 
 
@@ -461,7 +473,7 @@ def sync_source(label, account, links, present, now):
     return links
 
 
-def change(rid, action, body=None, now=None, *, by_id=False):
+def change(rid, action, body=None, now=None, *, by_id=False, store=_store):
     """Edit, mark done, reopen, snooze by time or duration, or delete (returns None after delete)."""
     now = time.time() if now is None else now
     body = body or {}
@@ -470,9 +482,8 @@ def change(rid, action, body=None, now=None, *, by_id=False):
         occ = body.get('occ')
         if type(occ) is not int:
             raise ReminderError('Include the reminder occurrence (occ) as an integer.')
-    with _locked():
-        rid = _id(rid)
-        data = _load(now)
+    rid = _id(rid)
+    with store(now) as (data, save):
         record = _find(data['reminders'], rid)
         if record is None:
             raise ReminderError(f'No reminder {rid}. It may have been deleted.', 404)
@@ -540,20 +551,19 @@ def change(rid, action, body=None, now=None, *, by_id=False):
             data['reminders'].remove(record)
             record['deleted_at'] = now
             data['deleted'] = _recently_deleted([record, *data['deleted']], now)
-            _save(data)
+            save(data)
             return None
         else:
             raise ReminderError('Unknown action.', 404)
-        _save(data)
+        save(data)
         return public(record)
 
 
-def restore(rid, now=None):
+def restore(rid, now=None, *, store=_store):
     """Restore the schedule and delivery state. Return 409 if this would open a second reminder for the task."""
     now = time.time() if now is None else now
     rid = _id(rid)
-    with _locked():
-        data = _load(now)
+    with store(now) as (data, save):
         existing = _find(data['reminders'], rid)
         if existing is not None:
             return public(existing)
@@ -565,7 +575,7 @@ def restore(rid, now=None):
         data['deleted'].remove(record)
         del record['deleted_at']
         data['reminders'].append(record)
-        _save(data, restored_id=rid)
+        save(data, restored_id=rid)
     return public(record)
 
 
@@ -758,22 +768,47 @@ def get(handler):
 def serve(handler, body):
     """POST /mobile/api/reminders/add {text, due or when, link?, repeat?}, or /{action} {id, ...}."""
     action = handler.path.split('?', 1)[0][len(PREFIX) + 1:]
-    def work(with_op):
+
+    def apply(now, op, store):
+        if action == 'add':
+            due = body.get('due')
+            when = body.get('when')
+            if 'due' not in body and isinstance(when, str):
+                due = parse_when(when, now)
+            result = add(body.get('text'), due, 'you', body.get('link'), now=now, repeat=body.get('repeat'),
+                         created=body.get('created') if op else None, store=store)
+        elif action == 'restore':
+            result = restore(body.get('id'), now, store=store)
+        elif action in ACTIONS:
+            result = change(body.get('id'), action, body, now, store=store)
+        else:
+            raise ReminderError('Not found', 404)
+        return 200, {'reminder': result}
+
+    def work(op, _reserve):
+        now = time.time()
         try:
-            if action == 'add':
-                now = time.time()
-                due = body.get('due')
-                when = body.get('when')
-                if 'due' not in body and isinstance(when, str):
-                    due = parse_when(when, now)
-                result = add(body.get('text'), due, 'you', body.get('link'), now=now, repeat=body.get('repeat'),
-                             created=body.get('created') if with_op else None)
-            elif action == 'restore':
-                result = restore(body.get('id'))
-            elif action in ACTIONS:
-                result = change(body.get('id'), action, body)
-            else:
-                raise ReminderError('Not found', 404)
+            if op is None:
+                return apply(now, op, _store)
+            with _locked():
+                data = _load(now)
+                if op.key in data['ops']:
+                    return op.reply(data['ops'][op.key])
+                saved_restore = None
+
+                def stage_save(_data, restored_id=None):
+                    nonlocal saved_restore
+                    saved_restore = restored_id
+
+                def store(_now):
+                    # The action uses this snapshot. Save it after the success body is known.
+                    return contextlib.nullcontext((data, stage_save))
+
+                status, response = apply(now, op, store)
+                data['ops'][op.key] = op.entry(response, status)
+                data['ops'] = op_log.limited(data['ops'], reserve=op.key)
+                _save(data, restored_id=saved_restore)
+                return status, response
         except ReminderError as exc:
             error = {'error': str(exc)}
             if exc.code:
@@ -781,12 +816,11 @@ def serve(handler, body):
             return exc.status, error
         except OSError as exc:
             return 500, {'error': f'Cannot save reminders: {exc.strerror or exc}'}
-        return 200, {'reminder': result}
 
     if action in ACTIONS:
         op_log.respond(handler, body, work)
     else:
-        handler.respond(*work(False))
+        handler.respond(*work(None, None))
 
 
 

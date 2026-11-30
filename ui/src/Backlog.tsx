@@ -363,6 +363,7 @@ export function Backlog({ api, guard: guardRef, active = true, panes = [], onOpe
   const queue = useRef<Change[]>([])
   const working = useRef(false)
   const saves = useRef(0)  // a load that started before a save has old text
+  const loads = useRef(0)
   const current = useRef<Saved | null>(null)
   const latest = useRef({ draft, conflict, failed })
   useEffect(() => { latest.current = { draft, conflict, failed } })
@@ -417,17 +418,18 @@ export function Backlog({ api, guard: guardRef, active = true, panes = [], onOpe
 
   const load = useCallback(async (signal: AbortSignal) => {
     const started = saves.current
+    const sequence = ++loads.current
     try {
       const next = await fetchLatest(signal)
       const now = latest.current
-      if (signal.aborted || started !== saves.current || working.current || now.conflict) return
+      if (signal.aborted || sequence !== loads.current || started !== saves.current || working.current || now.conflict) return
       if (now.failed) { void work(); return }
       if (!current.current) { setError(''); remember(next); return }
       if (next.version === current.current.version) return
       if (now.draft === null) remember(next)
       else if (now.draft === current.current.text) { remember(next); setDraft(next.text) }
     } catch (failure) {
-      if (!signal.aborted && !current.current) setError(errorText(failure))
+      if (!signal.aborted && sequence === loads.current && !current.current) setError(errorText(failure))
     }
   }, [fetchLatest, remember, work])
   usePanelPoll(load, POLL_MS, active)
