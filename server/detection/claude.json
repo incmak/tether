@@ -34,7 +34,17 @@
     "MODEL_MORE": {
       "regex": "…\\s*\\+(\\d+)\\s+models",
       "flags": [],
-      "comment": "Read the number of hidden Claude model rows."
+      "comment": "Read the legacy count of hidden numbered models."
+    },
+    "MODEL_MORE_ABOVE": {
+      "regex": "^\\s*↑\\s+(\\d+)\\s+more\\s*$",
+      "flags": [],
+      "comment": "Read the number of hidden picker rows above the window."
+    },
+    "MODEL_MORE_BELOW": {
+      "regex": "^\\s*↓\\s+(\\d+)\\s+more\\s*$",
+      "flags": [],
+      "comment": "Read the number of hidden picker rows below the window."
     },
     "MODEL_EFFORT": {
       "regex": "(?P<level>extra\\s+high|[A-Za-z]+)\\s+effort(?:\\s+\\(default\\))?\\s+←/→",

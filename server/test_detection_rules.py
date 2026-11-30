@@ -46,6 +46,8 @@ ORIGINALS = [
     ('model_picker', ('common', 'MODEL_LEVEL_IN_NAME'), 'LEVEL_IN_NAME', (r'\((?:minimal|low|medium|high|xhigh)\)\s*$'), re.I),
     ('model_picker', ('common', 'MODEL_CONFIRMATION'), 'CONFIRMATION', (r'\b(set model|kept model|model (set|changed)|changed model|model to|effort (set|changed))\b'), re.I),
     ('model_picker', ('claude', 'MODEL_MORE'), 'MORE', (r'…\s*\+(\d+)\s+models'), 0),
+    ('model_picker', ('claude', 'MODEL_MORE_ABOVE'), 'MORE_ABOVE', (r'^\s*↑\s+(\d+)\s+more\s*$'), 0),
+    ('model_picker', ('claude', 'MODEL_MORE_BELOW'), 'MORE_BELOW', (r'^\s*↓\s+(\d+)\s+more\s*$'), 0),
     ('model_picker', ('claude', 'MODEL_EFFORT'), 'MODEL_EFFORT', (r'(?P<level>extra\s+high|[A-Za-z]+)\s+effort(?:\s+\(default\))?\s+←/→'), re.I),
     ('model_picker', ('antigravity', 'MODEL_CURRENT'), 'MODEL_CURRENT', (r'\(curr'), 0),
     ('permissions_dialog', ('claude', 'PERMISSIONS_TAB_ROW'), 'TAB_ROW', (r'^\s*Permissions\s{2,}(Recently blocked|Allow)\b'), 0),
