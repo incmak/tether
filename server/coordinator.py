@@ -364,7 +364,7 @@ def serve(handler, body, *, sessions, fresh, lock, run, status, fresh_status, se
     except caller_pane.Unknown:
         handler.respond(503, {'error': caller_pane.UNKNOWN_MESSAGE})
         return
-    actor = audit.actor_from_request(handler.headers, pane=claimed)
+    actor = {'source': 'agent-cli', 'pane': claimed}
     with audit.acting(**actor), undo_store.acting('user'), undo_store.step():
         entries = sessions()
         caller = next((entry for entry in entries if entry['id'] == claimed), None)

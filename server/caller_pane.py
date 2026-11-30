@@ -1,4 +1,8 @@
-"""Prove the caller pane of a loopback hook request."""
+"""Prove the caller pane of a loopback hook request.
+
+The gate stops a tab from naming another pane through the API. A hostile process
+running as the same user can still use ``tmux send-keys``.
+"""
 import os
 import re
 import subprocess
@@ -75,7 +79,8 @@ def verify(handler, claimed, *, pane_reader=_pane_list, clock=time.monotonic, pr
                 return procinfo.stat_parent(read_text(f'{proc}/{pid}/stat'))
 
             # The client is almost always the newest process, so scan from the last pid the kernel gave out, downward,
-            # then wrap. The order changes only the cost: the holder's ancestry decides the result.
+            # then wrap. When all holders are in one pane, the order changes only the cost.
+            # A holder in another pane requires code to run in that pane.
             remaining()
             try:
                 last = int(read_text(f'{proc}/sys/kernel/ns_last_pid'))
@@ -88,6 +93,9 @@ def verify(handler, claimed, *, pane_reader=_pane_list, clock=time.monotonic, pr
             if pid is None:
                 raise Unknown
             actual = procinfo.pane_for_pid(pid, panes, parent, remaining)
+            if procinfo.pid_with_socket(inode, uid, proc, candidates=(pid,), ls=list_dir, link=read_link,
+                                       owner=uid_of, check=remaining) is None:
+                raise Unknown
         remaining()
     except (OSError, ValueError, IndexError, KeyError, subprocess.SubprocessError) as exc:
         raise Unknown from exc

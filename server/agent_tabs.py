@@ -230,7 +230,7 @@ def serve(handler, body, *, task_tree=None, **kwargs):
     except caller_pane.Unknown:
         handler.respond(503, {'error': caller_pane.UNKNOWN_MESSAGE})
         return
-    actor = audit.actor_from_request(handler.headers, pane=claimed)
+    actor = {'source': 'agent-cli', 'pane': claimed}
     with audit.acting(**actor), undo_store.acting('user'), undo_store.step():
         caller = next((entry for entry in kwargs['sessions']() if entry['id'] == claimed), None) \
             if body.get('action') in ('start', 'close') else None

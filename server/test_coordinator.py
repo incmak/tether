@@ -18,6 +18,7 @@ import unittest
 from unittest.mock import Mock, patch
 
 import agent_coordinator_cli as cli
+import audit
 import caller_pane
 import coordinator
 import helper_tabs
@@ -1718,14 +1719,14 @@ class HookRouteTests(unittest.TestCase):
         self.enterContext(patch.object(server.auth, 'session_value', return_value='test-credential'))
         self.verify = self.enterContext(patch.object(caller_pane, 'verify'))
 
-    def request(self, action, *, session='%1', credential='test-credential', peer='127.0.0.1'):
+    def request(self, action, *, session='%1', credential='test-credential', peer='127.0.0.1', headers=None):
         handler = object.__new__(self.server.Handler)
         body = json.dumps({'action': action, 'session': session, 'pane': '%2', 'message': 'Status?'}).encode()
         handler.command, handler.path = 'POST', coordinator.PATH
         handler.headers = {'Host': 'localhost', 'Origin': 'http://localhost', 'Content-Length': str(len(body)),
                            'X-Codex-Mobile': '1', 'X-Tether-Hook': credential,
                            'X-Tether-Client': 'agent-cli', 'X-Tether-Pane': '%9',
-                           'Cookie': f'{self.server.auth.COOKIE}=test-credential'}
+                           'Cookie': f'{self.server.auth.COOKIE}=test-credential', **(headers or {})}
         handler.client_address = (peer, 1234)
         handler.rfile = io.BytesIO(body)
         with patch.object(handler, 'respond') as respond:
@@ -1770,6 +1771,26 @@ class HookRouteTests(unittest.TestCase):
             status, body = self.request('tabs')
         self.assertEqual(status, 200, body)
         self.assertEqual({entry['pane'] for entry in body['tabs']}, {'%2', '%3'})
+
+    def test_send_records_the_verified_actor(self):
+        def send(entry, message, state, *, held):
+            audit.record('test.send', 'Sent a coordinator message', pane=entry['id'])
+            return self.world.send(entry, message, state)
+
+        with tempfile.TemporaryDirectory() as config, patch.object(audit.paths, 'CONFIG', Path(config)), \
+                patch.dict(audit.KINDS, {'test.send': 'tabs'}), \
+                patch.object(audit, '_tab_name', return_value=(None, None)), \
+                patch.object(self.server, 'sessions', self.world.fresh), \
+                patch.object(self.server, 'fresh_sessions', self.world.fresh), \
+                patch.object(self.server, 'shared_status', self.world.status), \
+                patch.object(self.server, 'fresh_status', self.world.fresh_status), \
+                patch.object(self.server, 'SEND_LOCK', self.world.lock), \
+                patch.object(self.server, 'send_text', send):
+            status, body = self.request('send', headers={'X-Tether-Client': 'web'})
+            self.assertEqual(status, 200, body)
+            entries = audit.query()['entries']
+        self.assertEqual([(entry['kind'], entry['actor']) for entry in entries],
+                         [('test.send', {'source': 'agent-cli', 'pane': '%1'})])
 
 
 class BrowserRoleRoute(unittest.TestCase):

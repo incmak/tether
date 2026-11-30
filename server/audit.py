@@ -89,11 +89,9 @@ def device_name(ua):
     return f'{browser} on Computer'
 
 
-def actor_from_request(headers, *, pane=None):
-    """Use the verified pane when the route has one."""
+def actor_from_request(headers):
     client = headers.get('X-Tether-Client')
-    if pane is None:
-        pane = headers.get('X-Tether-Pane') or ''
+    pane = headers.get('X-Tether-Pane') or ''
     ua = headers.get('User-Agent') or ''
     if client == 'agent-cli' and _PANE.fullmatch(pane):
         return {'source': 'agent-cli', 'pane': pane}

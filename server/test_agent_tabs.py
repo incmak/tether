@@ -371,6 +371,20 @@ class AgentTabsTests(unittest.TestCase):
             self.assertEqual(entries[kind]['summary'], summary)
             self.assertEqual(entries[kind]['actor'], {'source': 'agent-cli', 'pane': '%12', 'tab': 'Source'})
 
+    def test_start_audit_actor_comes_from_the_verified_pane(self):
+        safari = ('Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15 '
+                  '(KHTML, like Gecko) Version/18.0 Mobile/15E148 Safari/604.1')
+        for name, headers in (('web', {'X-Tether-Client': 'web', 'X-Tether-Pane': '%14', 'User-Agent': safari}),
+                              ('no client header', {})):
+            with self.subTest(headers=name), tempfile.TemporaryDirectory(dir=self.root) as config, \
+                    patch.object(audit.paths, 'CONFIG', Path(config)), \
+                    patch.object(audit, '_tab_name', return_value=(None, None)), \
+                    patch.object(delegate, 'start', return_value=('%15', 'Audit Log')):
+                self.assertEqual(self.request({'action': 'start', 'agent': 'claude', 'message': 'Task'}, headers)[0], 201)
+                entries = audit.query()['entries']
+                self.assertEqual([(entry['kind'], entry['actor']) for entry in entries],
+                                 [('tab.start', {'source': 'agent-cli', 'pane': '%12'})])
+
     def done_rows(self, owners=None, *, session='$1'):
         owners = owners or {}
         for entry in self.entries:
@@ -440,17 +454,20 @@ class AgentTabsTests(unittest.TestCase):
             self.assertEqual(self.request(payload)[0], 503)
         self.assertFalse(any(call.args[0][1] == 'set-option' for call in self.run.call_args_list))
 
-    def test_audit_records_one_link_and_stop_with_request_actor(self):
+    def test_audit_records_the_browser_link_and_verified_cli_stop(self):
         headers = {'X-Tether-Client': 'web', 'User-Agent': 'Firefox/1 (Linux)'}
-        with patch.object(audit.paths, 'CONFIG', self.root):
+        with patch.object(audit.paths, 'CONFIG', self.root), \
+                patch.object(audit, '_tab_name', return_value=(None, None)):
             pair = {'worker': '%12', 'reviewer': '%13'}
             self.assertEqual(self.request(pair, headers, path='/mobile/api/review-link')[0], 200)
             self.assertEqual(self.request({'action': 'stop', **pair}, headers)[0], 200)
             self.assertEqual(self.request({'action': 'stop', **pair}, headers)[1], {'stopped': False})
             entries = audit.query()['entries']
         self.assertCountEqual([entry['kind'] for entry in entries], ['review.link', 'review.stop'])
+        actors = {'review.link': {'source': 'ui', 'device': 'Firefox on Linux'},
+                  'review.stop': {'source': 'agent-cli', 'pane': '%12'}}
         for entry in entries:
-            self.assertEqual(entry['actor'], {'source': 'ui', 'device': 'Firefox on Linux'})
+            self.assertEqual(entry['actor'], actors[entry['kind']])
             self.assertEqual(entry['detail'], pair)
 
     def test_agent_override_shell_default_and_large_body(self):

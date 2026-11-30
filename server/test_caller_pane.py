@@ -57,8 +57,8 @@ class LinuxProcTests(unittest.TestCase):
         self.process(12, 11, holder=True, name='command (with ) parentheses)')
         directories = Mock(side_effect=procinfo.list_dir)
         self.verify(list_dir=directories)
-        fd_dirs = {str(self.proc / str(pid) / 'fd') for pid in (20, 12)}  # stops at the holder
-        self.assertEqual({args[0] for args, _ in directories.call_args_list if args[0].endswith('/fd')}, fd_dirs)
+        fd_dirs = [str(self.proc / str(pid) / 'fd') for pid in (20, 12, 12)]  # stops at the holder and rechecks it
+        self.assertEqual([args[0] for args, _ in directories.call_args_list if args[0].endswith('/fd')], fd_dirs)
 
     def test_scan_order_wraps_at_the_last_pid_the_kernel_gave_out(self):
         self.process(12, 10, holder=True)
@@ -67,7 +67,7 @@ class LinuxProcTests(unittest.TestCase):
         directories = Mock(side_effect=procinfo.list_dir)
         self.verify(list_dir=directories)
         self.assertEqual([args[0] for args, _ in directories.call_args_list if args[0].endswith('/fd')],
-                         [str(self.proc / '12/fd')])
+                         [str(self.proc / '12/fd')] * 2)
 
     def test_accepts_the_pane_process_itself(self):
         self.process(10, 1, holder=True)
@@ -93,6 +93,31 @@ class LinuxProcTests(unittest.TestCase):
         with self.assertRaises(caller_pane.Mismatch):
             self.verify(read_link=link)
 
+    def test_unknown_when_holder_loses_the_socket_during_ancestry_walk(self):
+        for target in (None, 'socket:[54321]'):
+            with self.subTest(target=target):
+                self.process(12, 10, holder=True)
+                fd = self.proc / '12/fd/5'
+
+                def read(path):
+                    if path == str(self.proc / '12/stat'):
+                        fd.unlink()
+                        if target is not None:
+                            fd.symlink_to(target)
+                    return procinfo.read_text(path)
+
+                with self.assertRaises(caller_pane.Unknown):
+                    self.verify(read_text=read)
+                fd.unlink(missing_ok=True)
+
+    def test_unknown_when_process_ancestry_cycles(self):
+        self.process(12, 13, holder=True)
+        self.process(13, 12)
+        with patch.object(procinfo, 'stat_parent', side_effect=(13, 12)), \
+                self.assertRaises(caller_pane.Unknown) as error:
+            self.verify()
+        self.assertIsInstance(error.exception.__cause__, ValueError)
+
     def test_unknown_socket_row_absent_wrong_uid_or_wrong_address(self):
         self.process(10, 1, holder=True)
         rows = ('', self.socket_row(UID + 1), self.socket_row(UID, hosts=('0200007F', '0100007F')))
@@ -101,6 +126,13 @@ class LinuxProcTests(unittest.TestCase):
                 self.tcp.write_text('header\n' + row)
                 with self.assertRaises(caller_pane.Unknown):
                     self.verify()
+
+    def test_unknown_when_socket_inode_is_zero_even_with_matching_fd(self):
+        self.process(10, 1)
+        (self.proc / '10/fd/5').symlink_to('socket:[0]')
+        self.tcp.write_text('header\n' + self.socket_row(UID, inode=0))
+        with self.assertRaises(caller_pane.Unknown):
+            self.verify()
 
     def test_accepts_ipv6_and_matches_the_server_address_and_port(self):
         ipv6 = '00000000000000000000000001000000'
@@ -132,6 +164,13 @@ class LinuxProcTests(unittest.TestCase):
             with self.subTest(reader=read), self.assertRaises(caller_pane.Unknown):
                 self.verify(pane_reader=read)
 
+    def test_unknown_when_pane_list_contains_an_invalid_or_conflicting_row(self):
+        self.process(10, 1, holder=True)
+        for output in (PANES + 'not-a-pane 30\n', PANES + '%3 0\n', PANES + '%3 -1\n',
+                       '%3 10\n' + PANES, PANES + '%1 30\n'):
+            with self.subTest(output=output), self.assertRaises(caller_pane.Unknown):
+                self.verify(pane_reader=lambda _: output)
+
     def test_default_pane_reader_uses_configured_tmux_with_a_short_timeout(self):
         self.process(10, 1, holder=True)
         with patch.object(caller_pane.subprocess, 'check_output', return_value=PANES) as run:
@@ -154,12 +193,13 @@ class LinuxProcTests(unittest.TestCase):
 
 class DarwinTests(unittest.TestCase):
     def test_lsof_owner_is_checked_against_fresh_parent_links(self):
-        output = 'p32\nn127.0.0.2:55001->127.0.0.1:47123\np12\nn127.0.0.1:55001->127.0.0.1:47123\n'
+        output = 'p32\nn[::1]:55001->[::1]:47123\np12\nn127.0.0.1:55001->127.0.0.1:47123\n'
         for parent, error in ((10, None), (20, caller_pane.Mismatch), (1, caller_pane.Mismatch)):
             with self.subTest(parent=parent), patch.object(procinfo, 'DARWIN', True), \
                     patch.object(procinfo.subprocess, 'run', side_effect=[
                         subprocess.CompletedProcess([], 0, stdout=output),
-                        subprocess.CompletedProcess([], 0, stdout=f'12 {parent} 0 -1 S {UID}\n1 0 0 -1 S 0\n'),
+                        subprocess.CompletedProcess([], 0, stdout=f'32 10 0 -1 S {UID}\n12 {parent} 0 -1 S {UID}\n'
+                                                                  '1 0 0 -1 S 0\n'),
                     ]) as run:
                 options = dict(pane_reader=lambda remaining: PANES, clock=lambda: 0)
                 if error is None:
@@ -169,6 +209,22 @@ class DarwinTests(unittest.TestCase):
                         caller_pane.verify(handler(), '%1', **options)
                 self.assertEqual([call.args[0][0] for call in run.call_args_list], ['lsof', 'ps'])
                 self.assertEqual([call.kwargs['timeout'] for call in run.call_args_list], [1, 1])
+
+    def test_deadline_expired_after_ancestry_walk(self):
+        now = 0
+        walk = procinfo.pane_for_pid
+
+        def walk_then_expire(*args):
+            nonlocal now
+            pane = walk(*args)
+            now = 2
+            return pane
+
+        with patch.object(procinfo, 'DARWIN', True), patch.object(procinfo, 'socket_owner', return_value=12), \
+                patch.object(procinfo, 'darwin_parents', return_value={12: 10}), \
+                patch.object(procinfo, 'pane_for_pid', side_effect=walk_then_expire), \
+                self.assertRaises(caller_pane.Unknown):
+            caller_pane.verify(handler(), '%1', pane_reader=lambda _: PANES, clock=lambda: now)
 
     def test_unavailable_lsof_is_unknown(self):
         with patch.object(procinfo, 'DARWIN', True), \
