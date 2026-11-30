@@ -27,6 +27,7 @@ ORIGINALS = [
     ('terminal_input', ('common', 'INPUT_HINT'), 'INPUT_HINT', (r'esc Close|↑/↓ Scroll|Enter to (?:select|confirm|continue)|↑/?↓ (?:to )?(?:navigate|select)|enter Select|Esc to cancel|press enter|press any key|'
                         r'\benter\s+\S+\s*[·•]\s*esc\b|'
                         r'Keyboard:|\(y/n\)|\[y/n\]|\(yes/no\)'), re.I),
+    ('terminal_input', ('common', 'KEY_HINT_FOOTER'), 'KEY_HINT_FOOTER', (r'(?:Esc to cancel · Tab to amend|s to use this session only · Enter to save · Esc to cancel|Enter to select · ↑/↓ to navigate · Esc to cancel|Enter to select · ↑/↓ to navigate · ctrl\+g to edit in Vim · Esc to cancel|Enter to select · Tab/Arrow keys to navigate · Esc to cancel|Enter to select · Tab/Arrow keys to navigate · ctrl\+g to edit in Vim · Esc to cancel|enter continue · esc skip|enter select · esc back)'), re.I),
     ('terminal_input', ('common', 'RULE_LINE'), 'RULE_LINE', (r'^[\s─━│┃╭╮╰╯┌┐└┘├┤┬┴┼═║-]*$'), 0),
     ('terminal_input', ('common', 'PICKER_CURSOR'), 'PICKER_CURSOR', (r'^\s*[❯›]\s+(\S.*)$'), 0),
     ('terminal_input', ('common', 'PICKER_MORE'), 'PICKER_MORE', (r'^\s*([↑↓])\s+(\d+)\s+more\s*$'), 0),

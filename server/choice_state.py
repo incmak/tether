@@ -294,7 +294,7 @@ def parse(frame, agent):
 
 
 def ask_current(frame):
-    """Claude's native question, only when its complete surface is visible.
+    """Claude's native question from a structurally complete frame.
 
     This is display state, not write authority. Never fill gaps from a
     transcript: checkbox chips mean answered, background means active, the
@@ -328,7 +328,7 @@ def ask_current(frame):
     bare_tab = not text.lstrip().startswith('←')
     for match in re.finditer(r'([☐☒])\s+([^☐☒]+?)(?=\s+[☐☒]|$)', chip[1]):
         label = match[2].strip()
-        if not label or ('…' in label and label != '…') or '...' in label:
+        if not label:
             return None
         start, end = chip.start(1) + match.start(), chip.start(1) + match.end()
         tabs.append({'label': label, 'active': bare_tab or _emphasis(styles[start:end]),
@@ -352,8 +352,8 @@ def ask_current(frame):
                                    for text, styles in block):
         lines = [text[1:].strip() for text, _ in block]
     question = ' '.join(line for line in lines if line)
-    if not question or '…' in question or '...' in question or any(RULE.fullmatch(text) or CHAT.match(text)
-                                            for text, _ in rows[top + 1:first] if text.strip()):
+    if not question or any(RULE.fullmatch(text) or CHAT.match(text)
+                           for text, _ in rows[top + 1:first] if text.strip()):
         return None
     options, divider, control = [], False, None
     for text, styles in rows[first:stop]:
@@ -392,16 +392,17 @@ def ask_current(frame):
     if any(('checked' in o) != multi for o in options[:-1]):
         return None
     options[-2]['kind'], options[-1]['kind'] = 'free', 'chat'
-    if any('…' in value or '...' in value for option in options[:-2]
-           for value in (option['label'], option['description'])):
-        return None
     index = active[0]
     if control and (not multi or bare_tab or control['kind'] != ('next' if index + 1 < len(tabs) else 'submit')):
         return None
     if any(tab['label'] == '…' for tab in tabs) and not (len(tabs) == 1 and control):
         return None  # Claude 2.1.330 at 22 columns clips the sole chip. Writes still require the full question.
+    # Only the transcript can distinguish a literal ellipsis from clipped text.
+    visible_text = [question, *(tab['label'] for tab in tabs)]
+    visible_text.extend(option[field] for option in options[:-2] for field in ('label', 'description'))
     return {'index': index, 'total': len(tabs), 'header': tabs[index]['label'],
             'question': question, 'multi': multi, 'options': options, 'tabs': tabs, 'control': control,
+            'ellipsis': any('…' in value or '...' in value for value in visible_text),
             'keys': [str(o['id']) for o in options[:-2]] +
                     ['Up', 'Down', 'Left', 'Right', 'Tab', 'Enter', 'Escape']}
 

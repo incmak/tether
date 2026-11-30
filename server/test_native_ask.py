@@ -4,6 +4,7 @@ import io
 import json
 from pathlib import Path
 import subprocess
+import tempfile
 import unittest
 from unittest.mock import Mock, patch
 
@@ -23,6 +24,7 @@ class NativeAskTests(unittest.TestCase):
         found = choice_state.ask_current(self.frame('single'))
         self.assertEqual((found['index'], found['total'], found['header'], found['question']),
                          (0, 3, 'Library', 'Which library?'))
+        self.assertFalse(found['ellipsis'])
         self.assertEqual([option['label'] for option in found['options']],
                          ['React', 'Vue', 'Svelte', 'Type something.', 'Chat about this'])
         self.assertFalse(found['multi'])
@@ -51,7 +53,6 @@ class NativeAskTests(unittest.TestCase):
         for index, frame in enumerate((self.frame('clipped'), terminal.ANSI_SGR.sub('', single),
                       single.replace('Esc to cancel', 'Esc to'),
                       single + '\n● Answered\n──────────\n❯ \n──────────\n',
-                      single.replace('Library', 'Lib…'),
                       single.replace('❯', ' '),
                       single.replace('2.', '8.'),
                       single.replace('3.', '❯ 3.'),
@@ -126,16 +127,11 @@ class NativeAskKeyRouteTests(unittest.TestCase):
             run.assert_not_called()
 
 
-if __name__ == '__main__':
-    unittest.main()
-
-
 class GutterAskTests(unittest.TestCase):
     """Claude 2.1.330 draws a dim "│" gutter left of a question that wraps (live captures at 120 and 44 columns)."""
     DIR = Path(__file__).parent / 'fixtures/claude_2.1.330_ask_gutter'
 
     def setUp(self):
-        import tempfile
         self.temp = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)
         self.asks = json.loads((self.DIR / 'asks.json').read_text())
@@ -183,3 +179,81 @@ class GutterAskTests(unittest.TestCase):
             with self.subTest(name=name):
                 self.assertNotEqual(frame, long)
                 self.assertIsNone(terminal.verified_numbered_menu(self.entry('long'), frame))
+
+
+class EllipsisAskTests(unittest.TestCase):
+    """Claude 2.1.332, captured with tmux capture-pane -e at 120 by 40."""
+    DIR = Path(__file__).parent / 'fixtures/claude_2.1.332_ask_ellipsis'
+
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.frame = (self.DIR / 'screen.ansi').read_text()
+        self.ask = json.loads((self.DIR / 'asks.json').read_text())['ellipsis']
+        self.question = self.ask['questions'][0]
+
+    def entry(self, name='ellipsis'):
+        transcript = Path(self.temp.name) / f'{name}.jsonl'
+        record = {'type': 'assistant', 'message': {'role': 'assistant', 'content': [
+            {'type': 'tool_use', 'id': f'tool-{name}', 'name': 'AskUserQuestion', 'input': self.ask}]}}
+        transcript.write_text(json.dumps(record) + '\n')
+        return {'id': '%ellipsis', 'agent': 'claude', 'transcript': str(transcript)}
+
+    def attention(self, entry):
+        plain = terminal.ANSI_SGR.sub('', self.frame)
+        with patch.dict(terminal._attention_seen, clear=True):
+            terminal.attention(entry, plain, False, now=0, styled_screen=self.frame)
+            return terminal.attention(entry, plain, False, now=4, styled_screen=self.frame)
+
+    def test_captured_question_with_ellipsis_verifies(self):
+        entry = self.entry()
+        menu = terminal.verified_numbered_menu(entry, self.frame)
+        self.assertIsNotNone(menu)
+        self.assertEqual(menu['question'], self.question['question'])
+        self.assertEqual([item['text'] for item in menu['options'][:-2]],
+                         [item['label'] for item in self.question['options']])
+        revision = terminal.menu_digest(menu)
+        self.assertTrue(revision)
+        found = self.attention(entry)
+        self.assertEqual(found['menu_verified'], revision)
+        self.assertTrue(found['ask_current']['ellipsis'])
+
+    def test_options_and_header_with_ellipses_require_exact_matches(self):
+        frame = self.frame.replace('relocation…', 'relocation')
+        self.question['question'] = self.question['question'].replace('relocation…', 'relocation')
+        option = self.question['options'][1]
+        original = self.entry()
+        for row, field, prefix, suffix, ellipsis in (
+                (option, 'label', '', '', '...'),
+                (option, 'description', '', '', '…'),
+                (self.question, 'header', '☐ ', ' ', '…')):
+            with self.subTest(field=field):
+                value = row[field]
+                variant = frame.replace(prefix + value + suffix, prefix + value + ellipsis + suffix)
+                with patch.dict(row, {field: value + ellipsis}):
+                    entry = self.entry(field)
+                self.assertNotEqual(variant, frame)
+                current = choice_state.ask_current(variant)
+                self.assertIsNotNone(current)
+                self.assertTrue(current['ellipsis'])
+                self.assertIsNotNone(terminal.verified_numbered_menu(entry, variant))
+                self.assertIsNone(terminal.verified_numbered_menu(original, variant))
+
+    def test_clipped_question_has_no_verified_menu_or_current_display(self):
+        self.question['question'] = self.question['question'].replace('relocation…', 'relocation of the root')
+        entry = self.entry()
+        self.assertIsNone(terminal.verified_numbered_menu(entry, self.frame))
+        found = self.attention(entry)
+        self.assertEqual(found['reason'], 'menu')
+        self.assertFalse(found['menu_verified'])
+        self.assertNotIn('ask_current', found)
+
+    def test_parser_flags_ellipsis_and_keeps_question_text(self):
+        current = choice_state.ask_current(self.frame)
+        self.assertIsNotNone(current)
+        self.assertTrue(current['ellipsis'])
+        self.assertEqual(current['question'], self.question['question'])
+
+
+if __name__ == '__main__':
+    unittest.main()
