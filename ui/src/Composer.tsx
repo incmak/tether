@@ -80,32 +80,53 @@ function showMessageCaret(input: HTMLTextAreaElement) {
   if (input.scrollHeight <= input.clientHeight) return
   const style = getComputedStyle(input)
   const caret = input.selectionDirection === 'backward' ? input.selectionStart : input.selectionEnd
-  const width = input.offsetWidth
+  const paddingTop = parseFloat(style.paddingTop), paddingBottom = parseFloat(style.paddingBottom)
+  const paddingLeft = parseFloat(style.paddingLeft), paddingRight = parseFloat(style.paddingRight)
   const borders = parseFloat(style.borderLeftWidth) + parseFloat(style.borderRightWidth)
-  // A classic scrollbar reduces the wrapping width, even though the measuring box hides overflow.
-  const gutter = style.scrollbarGutter === 'auto' && width - input.clientWidth > borders ? 'stable' : style.scrollbarGutter
-  const measure = document.createElement('textarea')
-  measure.setAttribute('aria-hidden', 'true')
-  measure.tabIndex = -1
-  Object.assign(measure.style, {
-    width: `${width}px`, height: '0', minHeight: '0', maxHeight: 'none',
-    position: 'absolute', top: '0', left: '0', visibility: 'hidden', overflow: 'hidden',
-    font: style.font, fontFamily: style.fontFamily, fontSize: style.fontSize, fontStyle: style.fontStyle,
-    fontWeight: style.fontWeight, fontStretch: style.fontStretch, lineHeight: style.lineHeight, letterSpacing: style.letterSpacing,
-    wordSpacing: style.wordSpacing, textTransform: style.textTransform, textIndent: style.textIndent,
-    padding: style.padding, borderWidth: style.borderWidth, borderStyle: style.borderStyle, boxSizing: style.boxSizing,
-    whiteSpace: style.whiteSpace, overflowWrap: style.overflowWrap, wordBreak: style.wordBreak, tabSize: style.tabSize,
-    scrollbarGutter: gutter, scrollbarWidth: style.scrollbarWidth,
+  // A split desk slot can make the input 368.5 px wide. clientWidth rounds that to 369, and a line then fits one more word
+  // than in the input. Use the fractional used width, less the scrollbar (whole pixels).
+  const scrollbar = Math.max(0, Math.round(input.offsetWidth - input.clientWidth - borders))
+  const width = style.boxSizing === 'border-box'
+    ? parseFloat(style.width) - borders - scrollbar - paddingLeft - paddingRight
+    : input.clientWidth - paddingLeft - paddingRight
+  const mirror = document.createElement('div')
+  mirror.setAttribute('aria-hidden', 'true')
+  Object.assign(mirror.style, {
+    position: 'absolute', top: '0', left: '0', visibility: 'hidden', pointerEvents: 'none', overflow: 'hidden',
+    height: 'auto', boxSizing: 'content-box', border: '0', width: `${width}px`,
   })
-  measure.value = input.value.slice(0, caret)
-  document.body.append(measure)
-  const bottom = measure.scrollHeight - parseFloat(style.paddingBottom)
-  measure.remove()
+  const layoutProperties = [
+    'padding-top', 'padding-right', 'padding-bottom', 'padding-left', 'line-height', 'letter-spacing', 'word-spacing',
+    'text-transform', 'text-indent', 'text-align', 'direction', 'unicode-bidi', 'white-space', 'white-space-collapse',
+    'text-wrap-mode', 'text-wrap-style', 'overflow-wrap', 'word-break', 'line-break', 'hyphens', 'tab-size', 'text-rendering',
+  ]
+  for (let index = 0; index < style.length; index++) {
+    const property = style.item(index)
+    if (property.startsWith('font-')) mirror.style.setProperty(property, style.getPropertyValue(property))
+  }
+  for (const property of layoutProperties) mirror.style.setProperty(property, style.getPropertyValue(property))
+  const language = input.closest('[lang]')?.getAttribute('lang') ?? ''
+  const bodyLanguage = document.body.closest('[lang]')?.getAttribute('lang') ?? ''
+  if (language !== bodyLanguage) mirror.lang = language
 
-  // `line-height: normal` has no pixel value; browsers draw it at about 1.2 times the font size.
-  const top = bottom - (parseFloat(style.lineHeight) || parseFloat(style.fontSize) * 1.2)
-  if (bottom > input.scrollTop + input.clientHeight) input.scrollTop = bottom - input.clientHeight
-  else if (top < input.scrollTop) input.scrollTop = top
+  const tail = document.createElement('span')
+  // Keep the text after the caret in the same wrapping context.
+  tail.textContent = input.value.slice(caret) || '\u200b'
+  mirror.append(document.createTextNode(input.value.slice(0, caret)), tail)
+  let top: number, bottom: number
+  try {
+    document.body.append(mirror)
+    const rect = tail.getClientRects()[0]
+    if (!rect) return
+    const center = (rect.top + rect.bottom) / 2 - mirror.getBoundingClientRect().top
+    const lineHeight = style.lineHeight === 'normal' ? rect.height : parseFloat(style.lineHeight)
+    top = center - lineHeight / 2
+    bottom = center + lineHeight / 2
+  } finally {
+    mirror.remove()
+  }
+  if (bottom > input.scrollTop + input.clientHeight) input.scrollTop = bottom + paddingBottom - input.clientHeight
+  else if (top < input.scrollTop) input.scrollTop = top - paddingTop
 }
 
 export function Composer({ onTerminalEscape, api, pane, thread, disabled, onSend, error, errorAction, draft, setDraft, working, onStop, micOk, chime, options, onTools, hint, handsFree, listenRequest, sent = [] }: ComposerProps) {

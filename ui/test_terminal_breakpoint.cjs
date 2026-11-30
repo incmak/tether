@@ -21,6 +21,15 @@ const messages = Array.from({ length: 40 }, (_, index) => ({
   id: `message-${index}`, role: index % 2 ? 'assistant' : 'user',
   text: `Message ${index + 1}. ${'The selected chat stays in place when the workspace changes size. '.repeat(7)}`,
 }))
+const longReplies = messages.map(message => {
+  if (message.id === 'message-25') return { ...message, text: Array.from({ length: 60 }, (_, index) =>
+    `Paragraph ${index + 1}. ${'The selected chat keeps this paragraph in view when the workspace changes width. '.repeat(6).trim()}`,
+  ).join('\n\n') }
+  if (message.id === 'message-27') return { ...message, text: Array.from({ length: 200 }, (_, index) =>
+    `Line ${index + 1} of one long paragraph keeps the reader in place **mark-${index + 1}**.`,
+  ).join(' ') }
+  return message
+})
 
 async function layoutAt(page, width) {
   const wide = width >= 900
@@ -48,6 +57,36 @@ async function fixture(browser, run, { deskPanes = [alpha], startWidth = 1280, g
     }
     const store = prefsStore()
     const frameLoads = [], prefsWrites = [], errors = []
+    let holdingChat = false, checkChatHold
+    const heldChat = new Map()
+    async function holdChat() {
+      holdingChat = true
+      let deadline
+      try {
+        await new Promise((resolve, reject) => {
+          deadline = setTimeout(() => reject(new Error(`No live Chat poll for ${alpha.id} with limit >= 40 was held within 8 seconds`)), 8000)
+          checkChatHold = () => {
+            if ([...heldChat.values()].some(({ limit }) => limit >= 40)) resolve()
+          }
+          checkChatHold()
+        })
+      } finally {
+        clearTimeout(deadline)
+        checkChatHold = undefined
+      }
+    }
+    async function releaseChat() {
+      holdingChat = false
+      const requests = [...heldChat.values()]
+      heldChat.clear()
+      await Promise.all(requests.map(({ finish }) => finish(true)))
+    }
+    page.on('requestfailed', request => {
+      const held = heldChat.get(request)
+      if (!held) return
+      heldChat.delete(request)
+      void held.finish(false)
+    })
     page.on('pageerror', error => errors.push(error.message))
     page.on('request', request => {
       const url = new URL(request.url())
@@ -84,6 +123,22 @@ async function fixture(browser, run, { deskPanes = [alpha], startWidth = 1280, g
           'browser/agents': { enabled: false, available: false, agents: [], asks: [] },
           'browser/signed/access': { browser: 'signed', requests: [], grants: [], ended: [] },
         }
+        if (holdingChat && endpoint === 'chat' && url.searchParams.get('session') === alpha.id) {
+          if (request.failure()) return route.abort('aborted').catch(() => {})
+          return new Promise(resolve => {
+            heldChat.set(request, {
+              limit: Number(url.searchParams.get('limit')),
+              finish(reply) {
+                const handled = reply ? route.fulfill({ json: responses.chat }) : route.abort('aborted')
+                // The app can abort the request before Playwright handles the route.
+                const settled = handled.catch(() => {})
+                resolve(settled)
+                return settled
+              },
+            })
+            checkChatHold?.()
+          })
+        }
         return route.fulfill({ json: responses[endpoint] ?? {} })
       }
       if (!url.pathname.startsWith('/chat/') || request.method() !== 'GET' || url.pathname.endsWith('/sw.js')) return route.fulfill({ status: 404 })
@@ -111,7 +166,11 @@ async function fixture(browser, run, { deskPanes = [alpha], startWidth = 1280, g
     await layoutAt(page, startWidth)
     const chat = page.locator(selectedChat)
     await chat.waitFor()
-    await run({ page, chat, frameLoads, prefsWrites, desk })
+    try {
+      await run({ page, chat, frameLoads, prefsWrites, desk, holdChat, releaseChat })
+    } finally {
+      await releaseChat()
+    }
     assert.deepEqual(errors, [], 'No uncaught browser exceptions')
   } finally {
     await context.close()
@@ -174,14 +233,15 @@ function assertBare({ wraps, fillsShell }) {
   assert.ok(fillsShell, 'At 800px without a rail or sidebar the chat fills the shell width')
 }
 
-async function measureWhenReady(page, measure, expected) {
+async function measureWhenReady(page, measure, expected, options = {}) {
+  const args = { selector: selectedChat, ...options }
   try {
-    const result = await page.waitForFunction(measure, { selector: selectedChat, expected })
+    const result = await page.waitForFunction(measure, { ...args, expected })
     return await result.jsonValue()
   } catch (error) {
     if (error.name !== 'TimeoutError') throw error
     // Report the rendered state in the assertion if it never reached the expected state.
-    return page.evaluate(measure, { selector: selectedChat })
+    return page.evaluate(measure, args)
   }
 }
 
@@ -203,15 +263,30 @@ function readingState({ selector, expected }) {
   return ready ? state : null
 }
 
-async function assertReadingPosition(page, chat, id, widths) {
-  const row = chat.locator(`.chat-page [data-msg-id="${id}"]`)
-  const offset = -12
-  const width = await row.evaluate((element, offset) => {
+// Chat records the reading position in an animation frame after the scroll event, and only while the width is unchanged
+// (Chat.tsx rememberReadingPosition). Wait for that frame, so the next resize cannot land in the same frame as the scroll.
+async function scrollToReadingTarget(target, offset) {
+  const width = await target.evaluate((element, offset) => {
     const view = element.closest('.chat-scroll')
+    const before = view.scrollTop
+    window.__b505Scrolled = false
+    // React added its scroll listener at mount, so its frame callback is queued before this one.
+    view.addEventListener('scroll', () => requestAnimationFrame(() => { window.__b505Scrolled = true }), { once: true })
     view.scrollTop += element.getBoundingClientRect().top - view.getBoundingClientRect().top - offset
+    if (view.scrollTop === before) throw new Error(`The reading target is already at ${offset}px, so no scroll event follows`)
     return innerWidth
   }, offset)
+  await target.page().waitForFunction(() => window.__b505Scrolled)
+  return width
+}
+
+async function assertReadingPosition({ page, holdChat, releaseChat }, chat, id, widths) {
+  const row = chat.locator(`.chat-page [data-msg-id="${id}"]`)
+  const offset = -12
+  await holdChat()
+  const width = await scrollToReadingTarget(row, offset)
   const saved = await measureWhenReady(page, readingState, { width, id, offset })
+  await releaseChat()
   assert.ok(saved?.bottomGap >= 90, `Reading fixture starts above the bottom: ${JSON.stringify(saved)}`)
   assert.ok(saved.id === id && saved.offset !== 0 && Math.abs(saved.offset - offset) <= 2,
     `Reading fixture starts at ${id} with a non-zero offset: ${JSON.stringify(saved)}`)
@@ -224,6 +299,76 @@ async function assertReadingPosition(page, chat, id, widths) {
     previousWidth = state.viewWidth
   }
   console.log(`  ${[width, ...widths].join(' → ')}: ${id} stayed first, within 2px of offset ${saved.offset}px`)
+}
+
+function longReplyState({ selector, id, paragraph, marker, offset, expected }) {
+  const view = document.querySelector(`${selector} .chat-page .chat-scroll`)
+  if (!view) return null
+  const top = view.getBoundingClientRect().top
+  const firstRow = [...view.querySelectorAll('[data-msg-id]')].find(element => {
+    const rect = element.getBoundingClientRect()
+    return rect.height > 0 && rect.bottom > top
+  })
+  const row = view.querySelector(`[data-msg-id="${id}"]`)
+  const paragraphs = [...(row?.querySelectorAll('p') ?? [])]
+  const firstParagraph = paragraphs.findIndex(element => element.getBoundingClientRect().bottom > top)
+  const target = marker
+    ? [...(paragraphs[0]?.querySelectorAll('strong') ?? [])].find(element => element.textContent === marker)
+    : paragraphs[firstParagraph]
+  const lineHeight = paragraphs[0] ? parseFloat(getComputedStyle(paragraphs[0]).lineHeight) : null
+  const state = {
+    width: innerWidth, viewWidth: view.clientWidth, id: firstRow?.dataset.msgId ?? null, paragraph: firstParagraph + 1,
+    offset: target ? target.getBoundingClientRect().top - top : null, lineHeight,
+    bottomGap: view.scrollHeight - view.scrollTop - view.clientHeight,
+    jump: !!view.parentElement.querySelector('.jump-button'),
+  }
+  state.inPlace = state.offset !== null && state.offset >= offset - 2 && (marker
+    ? state.lineHeight !== null && state.offset <= offset + state.lineHeight + 2
+    : state.id === id && state.paragraph === paragraph && state.offset <= offset + 2)
+  state.readyToResize = state.inPlace && Math.abs(state.offset - offset) <= 2 && state.bottomGap >= 90 && state.jump
+  const ready = !expected || (state.width === expected.width && (expected.previousWidth === undefined
+    ? state.readyToResize : state.inPlace && state.viewWidth !== expected.previousWidth))
+  return ready ? state : null
+}
+
+async function assertLongReadingPosition({ page, holdChat, releaseChat }, target, options) {
+  await holdChat()
+  const width = await scrollToReadingTarget(target, options.offset)
+  const saved = await measureWhenReady(page, longReplyState, { width }, options)
+  await releaseChat()
+  const label = options.marker ?? `${options.id} paragraph ${options.paragraph}`
+  assert.ok(saved?.width === width && saved.readyToResize,
+    `Reading fixture starts at ${label}, offset ${options.offset}px, with a bottom gap of at least 90px and the jump button: ${JSON.stringify(saved)}`)
+  let previousWidth = saved.viewWidth
+  const widths = [899, 900, 800, 1280]
+  for (const width of widths) {
+    await cross(page, width)
+    const state = await measureWhenReady(page, longReplyState, { width, previousWidth }, options)
+    assert.ok(state?.width === width && state.viewWidth !== previousWidth && state.inPlace,
+      `At ${width}px expected ${label} at offset ${options.offset}px (tolerance 2px${options.marker ? ' plus one line below' : ''}): ${JSON.stringify(state)}`)
+    previousWidth = state.viewWidth
+  }
+  console.log(`  ${[width, ...widths].join(' → ')}: ${label} kept the reading position`)
+}
+
+async function longReply(browser) {
+  await fixture(browser, async controls => {
+    const { page } = controls
+    // .chat-peek holds a swipe preview of the neighbor tab with the same messages; only .chat-page is the open chat.
+    const focused = page.locator(`.workspace .slot.focused[data-slot="1"] ${selectedChat} .chat-page`)
+    const paragraphs = focused.locator('[data-msg-id="message-25"] p')
+    const longParagraph = focused.locator('[data-msg-id="message-27"] p')
+    await longParagraph.getByText('mark-200', { exact: true }).waitFor({ state: 'attached' })
+    const rendered = { paragraphs: await paragraphs.count(), longParagraph: await longParagraph.count(),
+      markers: await longParagraph.locator('strong').count() }
+    assert.deepEqual(rendered, { paragraphs: 60, longParagraph: 1, markers: 200 },
+      `Expected 60 paragraphs in message-25 and one paragraph with 200 bold markers in message-27: ${JSON.stringify(rendered)}`)
+
+    await assertLongReadingPosition(controls, paragraphs.nth(39), { id: 'message-25', paragraph: 40, offset: -6 })
+    await cross(page, 900)
+    const marker = longParagraph.getByText('mark-150', { exact: true })
+    await assertLongReadingPosition(controls, marker, { id: 'message-27', marker: 'mark-150', offset: -4 })
+  }, { deskPanes: [beta, alpha], startWidth: 900, transcript: longReplies })
 }
 
 function caretState({ selector, expected }) {
@@ -267,6 +412,87 @@ async function assertCaretPosition(page, input) {
   console.log('  1280 → 560 → 800: the capped draft scrolled down to the end and up to the start')
 }
 
+async function assertWrappedCaret(page, input) {
+  const draft = 'A long draft for the caret check. '.repeat(60) + 'internationalization '.repeat(16) + 'end of the line\n\nlast line'
+  const positions = [...draft.matchAll(/internationalization/g)].map(({ index }) => ({ position: index + 2, kind: 'word' }))
+  const hardBreak = draft.indexOf('\n')
+  positions.push({ position: hardBreak, kind: 'before hard break' }, { position: hardBreak + 1, kind: 'empty line' })
+  await assertCaretInView(page, input, { draft, positions, narrow: 560, label: 'Wrapped caret' })
+}
+
+// A split desk slot can make the input 368.5px wide. Its integer clientWidth (369) fits one more word on some line.
+async function assertFractionalCaret(page, input) {
+  let seed = 11
+  const random = () => (seed = seed * 16807 % 2147483647) / 2147483647
+  const words = ['a', 'an', 'the', 'layout', 'is', 'wide', 'narrow', 'chat', 'window', 'keeps', 'its', 'place', 'when', 'text',
+    'wraps', 'to', 'new', 'lines', 'of', 'different', 'lengths', 'and', 'widths', 'internationalization', 'ok']
+  const draft = Array.from({ length: 400 }, () => words[Math.floor(random() * words.length)]).join(' ')
+  const positions = [...draft.matchAll(/\S+/g)].slice(-12).map(({ index }) => ({ position: index + 1, kind: 'word' }))
+  await assertCaretInView(page, input, { draft, positions, narrow: 925, label: 'Caret at a fractional input width',
+    // Precondition: the input width is fractional, and this draft wraps to a different height at the rounded clientWidth.
+    // Without both, the check cannot tell the two widths apart.
+    check: element => {
+      const style = getComputedStyle(element)
+      const width = parseFloat(style.width)
+      const rounded = document.createElement('div')
+      for (const property of ['font-family', 'font-size', 'font-style', 'font-weight', 'font-stretch', 'font-variant',
+        'font-feature-settings', 'font-kerning', 'line-height', 'letter-spacing', 'word-spacing', 'white-space',
+        'overflow-wrap', 'word-break', 'tab-size', 'text-rendering', 'padding-top', 'padding-bottom'])
+        rounded.style.setProperty(property, style.getPropertyValue(property))
+      Object.assign(rounded.style, { position: 'absolute', top: '0', left: '0', visibility: 'hidden', boxSizing: 'content-box',
+        border: '0', paddingLeft: '0', paddingRight: '0',
+        width: `${element.clientWidth - parseFloat(style.paddingLeft) - parseFloat(style.paddingRight)}px` })
+      rounded.textContent = element.value
+      document.body.append(rounded)
+      const roundedHeight = rounded.offsetHeight
+      rounded.remove()
+      const lineHeight = parseFloat(style.lineHeight)
+      return { width, clientWidth: element.clientWidth, scrollHeight: element.scrollHeight, roundedHeight, lineHeight,
+        exercised: width !== Math.round(width) && Math.abs(roundedHeight - element.scrollHeight) >= lineHeight / 2 }
+    } })
+}
+
+async function assertCaretInView(page, input, { draft, positions, narrow, label, check }) {
+  await input.fill(draft)
+  const failures = []
+  for (const { position, kind } of positions) {
+    const wide = await input.evaluate((element, position) => {
+      element.focus()
+      element.setSelectionRange(position, position)
+      element.scrollTop = element.scrollHeight
+      const width = element.offsetWidth
+      window.__b505CaretResized = false
+      // The app's observer was created first and updates the caret before this observer runs.
+      const observer = new ResizeObserver(() => {
+        if (element.offsetWidth === width) return
+        window.__b505CaretResized = true
+        observer.disconnect()
+      })
+      observer.observe(element)
+      return width
+    }, position)
+    await cross(page, narrow)
+    await page.waitForFunction(() => window.__b505CaretResized)
+    if (check) {
+      const state = await input.evaluate(check)
+      assert.ok(state.exercised, `At ${narrow}px the precondition of this check does not hold: ${JSON.stringify(state)}`)
+    }
+    const before = await input.evaluate(element => element.scrollTop)
+    const empty = kind === 'empty line'
+    if (empty) await page.keyboard.type('x')
+    else await page.keyboard.press(kind === 'word' ? 'ArrowRight' : 'ArrowLeft')
+    const after = await input.evaluate(element => element.scrollTop)
+    await page.keyboard.press(empty ? 'Backspace' : kind === 'word' ? 'ArrowLeft' : 'ArrowRight')
+    const draftRestored = !empty || await input.inputValue() === draft
+    if (Math.abs(after - before) > 1 || !draftRestored) failures.push({ position, kind, before, after, draftRestored })
+    await cross(page, 1280)
+    await page.waitForFunction(({ selector, width }) =>
+      document.querySelector(`${selector} .chat-page .composer textarea`)?.offsetWidth === width, { selector: selectedChat, width: wide })
+  }
+  console.log(`  ${label} (1280 → ${narrow}): ${positions.length} positions checked, ${failures.length} failed`)
+  assert.deepEqual(failures, [], `Expected at most 1px of scroll after moving the caret and the original draft after Backspace: ${JSON.stringify(failures)}`)
+}
+
 async function singlePane(browser) {
   await fixture(browser, async ({ page, chat, frameLoads }) => {
     // Opening a pane with an unseen finished turn still marks that turn as seen.
@@ -286,7 +512,8 @@ async function singlePane(browser) {
 }
 
 async function chatState(browser) {
-  await fixture(browser, async ({ page, chat }) => {
+  await fixture(browser, async controls => {
+    const { page, chat } = controls
     const messageList = chat.locator('.chat-page .chat-scroll > .messages')
     await messageList.getByText(/^Message 40\./).waitFor({ state: 'attached' })
     const input = chat.locator('.composer textarea')
@@ -317,7 +544,7 @@ async function chatState(browser) {
     assert.deepEqual(states, [800, 1280].map(width => ({ width, sameMessages: true, focused: true, value: draft, selection: [caret, caret] })))
     console.log('  1280 → 800 → 1280: same message list, at bottom, draft and focus kept, caret at 12')
 
-    await assertReadingPosition(page, chat, 'message-19', [800, 560, 1100, 1280])
+    await assertReadingPosition(controls, chat, 'message-19', [800, 560, 1100, 1280])
 
     await input.fill('A long draft needs more lines when the composer gets narrower. '.repeat(4).trim())
     const wideHeight = await input.evaluate(element => element.clientHeight)
@@ -334,6 +561,7 @@ async function chatState(browser) {
     console.log('  A long draft rewrapped as the composer narrowed and widened')
 
     await assertCaretPosition(page, input)
+    await assertWrappedCaret(page, input)
 
     const menu = chat.locator('.keys-menu')
     await chat.locator('.keys-container > button').click()
@@ -349,7 +577,8 @@ async function chatState(browser) {
 }
 
 async function splitDesk(browser) {
-  await fixture(browser, async ({ page, chat, frameLoads, prefsWrites, desk }) => {
+  await fixture(browser, async controls => {
+    const { page, chat, frameLoads, prefsWrites, desk } = controls
     const selectedSlot = '.workspace .slot.focused[data-slot="1"]'
     await page.locator(`${selectedSlot} ${selectedChat}`).waitFor()
     assert.deepEqual(await page.locator('.slot .chat-panel').evaluateAll(panels => panels.map(panel => panel.dataset.pane)), [beta.id, alpha.id])
@@ -377,7 +606,8 @@ async function splitDesk(browser) {
 
     await chat.getByRole('button', { name: 'Back to chat', exact: true }).click()
     await cross(page, 900)
-    await assertReadingPosition(page, page.locator(`${selectedSlot} ${selectedChat}`), 'message-25', [899, 900, 800, 1280])
+    await assertReadingPosition(controls, page.locator(`${selectedSlot} ${selectedChat}`), 'message-25', [899, 900, 800, 1280])
+    await assertFractionalCaret(page, page.locator(`${selectedSlot} ${selectedChat} .chat-page .composer textarea`))
   }, { deskPanes: [beta, alpha], transcript: messages })
 }
 
@@ -419,6 +649,7 @@ async function main() {
     ['Single pane terminal', singlePane],
     ['Chat draft, focus, caret and scroll', chatState],
     ['Selected terminal in slot index 1 of a split desk', splitDesk],
+    ['Reading position in two long replies', longReply],
     ['Window Controls Overlay through the bare wrappers', windowControls],
   ]
   let passed = 0

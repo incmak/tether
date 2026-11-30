@@ -82,6 +82,8 @@ import { CodexTrustCard } from './CodexTrust'
 import { useCodexTrust } from './codexTrustState'
 import { HOLD_MS } from './gesture'
 import { foreignQueued } from './queueMatch'
+import { restoreReadingAnchor, takeReadingAnchor } from './readingAnchor'
+import type { ReadingAnchor } from './readingAnchor'
 
 
 interface ChatProps { inWorkspace: boolean; tablet?: boolean; liveReplyPreview: boolean; /** Desktop: a trackpad swipe over the stack row or tab strip scrolls it, not Back/Forward (Settings). */ headerSwipe?: boolean; pane: Pane; session: Session | undefined; api: Api; onMenu: () => void; onUpdate: () => void; draft: string; setDraft: (text: string) => void; onOpenPane: (pane: Pane) => void; onSessionActions: (at?: Anchor) => void; onPaneActions: (pane: string, at?: Anchor) => void; onSplit: (direction: 'right' | 'down') => void; onFork: () => void; onContinued: (id: string) => void; onReorder: (ids: string[]) => void; micOk: boolean; chime: boolean; readAloud: boolean; handsFree: boolean; slot?: SlotControls; running?: number; sidePin?: SidePinControls; allPanes: Pane[]; headerExtra?: ReactNode; statusChips?: ReactNode; askBar?: ReactNode; groupHooks?: GroupHooks; onDropGroup?: (pane: string, group: string) => void; onBacklogAdd?: (text: string, pane: Pane) => void; /** The × close and multi-select on the tab strip (tabSelection.ts). */ tabPick?: TabPickControls }
@@ -695,8 +697,8 @@ export function Chat({ inWorkspace, tablet = false, liveReplyPreview, headerSwip
   const restore = useRef(scrollByPane.get(pane.id) ?? null)
   const sticky = useRef(scrollByPane.get(pane.id)?.bottom ?? true)
   const anchor = useRef<{ height: number; top: number } | null>(null)
-  const reading = useRef<{ width: number; row: { id: string; offset: number } | null; restoredTop: number | null }>({
-    width: 0, row: null, restoredTop: null,
+  const reading = useRef<{ width: number; anchor: ReadingAnchor | null; restoredTop: number | null }>({
+    width: 0, anchor: null, restoredTop: null,
   })
   const readingFrame = useRef<number | null>(null)
   // The chat stands still while text in it is selected: a scroll under the finger would move the selection.
@@ -706,7 +708,7 @@ export function Chat({ inWorkspace, tablet = false, liveReplyPreview, headerSwip
     const selection = window.getSelection()
     frozen.current = !!selection && !selection.isCollapsed && !!viewport.current?.contains(selection.anchorNode)
     if (!frozen.current) {
-      reading.current.row = null
+      reading.current.anchor = null
       reading.current.restoredTop = null
     }
     return !frozen.current
@@ -717,15 +719,7 @@ export function Chat({ inWorkspace, tablet = false, liveReplyPreview, headerSwip
       readingFrame.current = null
       const view = viewport.current, position = reading.current
       if (!view || !position.width || view.clientWidth !== position.width || view.scrollTop === position.restoredTop || followBottom()) return
-      const top = view.getBoundingClientRect().top
-      position.row = null
-      for (const row of view.querySelectorAll<HTMLElement>('[data-msg-id]')) {
-        const rect = row.getBoundingClientRect()
-        if (rect.height && rect.bottom > top) {
-          position.row = { id: row.getAttribute('data-msg-id')!, offset: rect.top - top }
-          break
-        }
-      }
+      position.anchor = takeReadingAnchor(view)
     })
   }, [followBottom])
   const keysRef = useRef<HTMLDivElement>(null)
@@ -961,14 +955,12 @@ export function Chat({ inWorkspace, tablet = false, liveReplyPreview, headerSwip
         }
       } else if (followBottom()) {
         view.scrollTop = view.scrollHeight
-      } else if (widthChanged && position.row) {
-        const row = view.querySelector<HTMLElement>(`[data-msg-id="${CSS.escape(position.row.id)}"]`)
-        if (row?.getClientRects().length) {
-          view.scrollTop += row.getBoundingClientRect().top - view.getBoundingClientRect().top - position.row.offset
+      } else if (widthChanged && position.anchor) {
+        if (restoreReadingAnchor(view, position.anchor)) {
           // A resize scroll can clamp at either end. Keep the anchor until the reader moves again.
           position.restoredTop = view.scrollTop
         } else {
-          position.row = null
+          position.anchor = null
           position.restoredTop = null
           rememberReadingPosition()
         }
@@ -981,7 +973,7 @@ export function Chat({ inWorkspace, tablet = false, liveReplyPreview, headerSwip
       observer.disconnect()
       if (readingFrame.current !== null) cancelAnimationFrame(readingFrame.current)
       readingFrame.current = null
-      position.row = null
+      position.anchor = null
       position.restoredTop = null
     }
   }, [followBottom, rememberReadingPosition, term])
@@ -1380,7 +1372,7 @@ export function Chat({ inWorkspace, tablet = false, liveReplyPreview, headerSwip
       if (!view) return
       if (hold.current && Date.now() < hold.current.until && Math.abs(view.scrollTop - hold.current.top) > 2) return
       const position = reading.current
-      if (!hold.current && position.row && view.clientWidth !== position.width) return
+      if (!hold.current && position.anchor && view.clientWidth !== position.width) return
       if (hold.current || sticky.current || view.scrollTop !== position.restoredTop) {
         hold.current = null
         position.restoredTop = null
