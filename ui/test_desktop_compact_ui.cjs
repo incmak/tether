@@ -1000,3 +1000,88 @@ test('desktop looks keep the compact chrome, tab variants and reachable rail men
     }
   }
 })
+
+test('Zed tab strip centres fitting tabs and reaches both ends in one and two slots', async t => {
+  const server = await serverForTest()
+  t.after(() => server.close())
+  const browser = await getBrowser()
+  t.after(() => browser.close())
+  const fourth = makePane(6, 'Read the deployment checklist', { group: 'release' })
+  for (const { slots, tabs, sessions, fits } of [
+    { slots: 1, tabs: 3, sessions: BASE },
+    { slots: 2, tabs: 4, sessions: [...BASE, fourth] },
+    { slots: 1, tabs: 2, sessions: BASE.filter(pane => pane.id !== '%3'), fits: true },
+  ]) {
+    await t.test(`${slots} slot(s), ${tabs} tabs`, async test => {
+      const context = await browser.newContext({ viewport: { width: 1280, height: 800 }, reducedMotion: 'reduce', serviceWorkers: 'block' })
+      test.after(() => context.close())
+      const { page, errors } = await fixture(context, server, { sessions, preferences: {
+        look: { layout: 'zed', surface: 'flat', backdrop: 'ember' },
+        layout: { desktop: { count: slots, panes: ['%1', '%2'].slice(0, slots), sidebar: true, inbox: false } },
+      } })
+      const workspace = page.locator('.app-shell[data-layout="zed"][data-grid] .workspace')
+      const slot = workspace.locator('.slot[data-slot="0"]')
+      const strip = slot.locator('.chat-header-tabs .pane-tabs')
+      await visible(slot.locator('.chat-pager > .chat-page').getByText('The build passed.', { exact: true }))
+      await visible(strip)
+      assert.equal(await workspace.locator('.slots > .slot').count(), slots)
+      const items = strip.getByRole('tab')
+      assert.equal(await items.count(), tabs)
+      const first = items.first()
+      const last = items.last()
+
+      const bounds = () => strip.evaluate(list => {
+        const { left, right } = list.getBoundingClientRect()
+        const items = list.querySelectorAll('[role="tab"]')
+        const first = items[0].getBoundingClientRect()
+        const last = items[items.length - 1].getBoundingClientRect()
+        const pill = list.querySelector('.pane-tab-pill').getBoundingClientRect()
+        return {
+          startGap: first.left - left,
+          endGap: right - last.right,
+          scrollLeft: list.scrollLeft,
+          overflow: list.scrollWidth - list.clientWidth,
+          pillOffset: pill.left - first.left,
+          pillWidthDelta: pill.width - first.width,
+        }
+      })
+
+      if (fits) {
+        // Give the naturally sized strip extra room so start alignment cannot pass this check.
+        await slot.locator('.chat-tab-strip').evaluate(strip => { strip.style.flexGrow = '1' })
+        await page.waitForFunction(list => {
+          const pill = list.querySelector('.pane-tab-pill').getBoundingClientRect()
+          const active = list.querySelector('[aria-selected="true"]').getBoundingClientRect()
+          return Math.abs(pill.left - active.left) <= 1
+        }, await strip.elementHandle())
+      }
+      await page.evaluate(() => document.fonts.ready)
+      const start = await bounds()
+      test.diagnostic(JSON.stringify(start))
+      assert.ok(Math.abs(start.pillOffset) <= 1 && Math.abs(start.pillWidthDelta) <= 1, 'the pill covers the active tab')
+      if (fits) {
+        assert.equal(start.overflow, 0)
+        assert.ok(start.startGap > 1, 'the fitting tabs have space on both sides')
+        assert.ok(Math.abs(start.startGap - start.endGap) <= 1, 'fitting tabs stay centred')
+      } else {
+        assert.ok(start.overflow > 0, 'the tabs overflow the strip')
+        assert.equal(start.scrollLeft, 0)
+        assert.ok(start.startGap >= -0.5, 'the first tab is inside the start edge')
+
+        const { x, y, width, height } = await strip.boundingBox()
+        await page.mouse.move(x + width / 2, y + height / 2)
+        await page.mouse.wheel(0, start.overflow + 1)
+        await page.waitForFunction(list => list.scrollLeft >= list.scrollWidth - list.clientWidth - 1, await strip.elementHandle())
+        const end = await bounds()
+        test.diagnostic('Scrolled to end ' + JSON.stringify(end))
+        assert.ok(end.scrollLeft > 0 && end.endGap >= -1, 'the last tab scrolls fully into view')
+
+        await first.press('End')
+        assert.ok(await last.evaluate(tab => document.activeElement === tab), 'End focuses the last tab')
+        await last.press('Home')
+        assert.ok(await first.evaluate(tab => document.activeElement === tab), 'Home focuses the first tab')
+      }
+      assert.deepEqual(errors, [])
+    })
+  }
+})

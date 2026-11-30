@@ -57,7 +57,7 @@
 
 /* Zed: no lines under the header or the tabs, centred tabs. */
 .app-shell[data-layout="zed"][data-grid] :is(.chat-header, .pane-tabs, .recent-tabs-row) { border-bottom-color: transparent; }
-.app-shell[data-layout="zed"][data-grid] .pane-tabs { justify-content: center; }
+.app-shell[data-layout="zed"][data-grid] .pane-tabs { justify-content: safe center; }
 .app-shell[data-layout="zed"][data-grid] .composer { border-radius: var(--l-radius); }
 
 /* Islands: glass cards on a night stage with two neon arcs. The layout theme sets every other colour. */
