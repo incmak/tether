@@ -678,13 +678,14 @@ def drop_readback_proposal(args, turn, topics):
     if 'note' not in args:
         count = len(topic['notes'])
         # The texts bind the delete to the notes as they were read back, not only to their number.
-        return SendProposal('drop_notes', topic['title'], f"{count} notes", turn,
+        return SendProposal('drop_notes', topic['title'], f"{count} notes", turn, requested_topic=name,
                             target=(topic['id'], None, count, tuple(note['text'] for note in topic['notes'])))
     note = args['note']
     if type(note) is not int or not 1 <= note <= len(topic['notes']):
         raise friday_notes.NotesError('Choose one of the note numbers in that topic.')
     text = topic['notes'][note - 1]['text']
-    return SendProposal('drop_notes', topic['title'], text, turn, target=(topic['id'], note, text))
+    return SendProposal('drop_notes', topic['title'], text, turn, requested_topic=name,
+                        target=(topic['id'], note, text))
 
 
 def prompt_readback_proposal(args, turn, topics, resolve):
@@ -748,6 +749,7 @@ def false_success(text):
     Then a question mark of any script exempts the reply: the user must hear a question to answer it.
     Then check each sentence for a claim word without a negation. A newline ends a sentence.
     A period, exclamation mark or semicolon also ends it before whitespace or at the end of the reply.
+    Marks are folded first, as for a delete yes: "！" and "。" end a sentence, and "wasn＇t" is a negation.
     "Done. Anything else？" is replaced, as on main. "Saved. Anything else?" and "Noted. Anything else？"
     are spoken, as on main. B481 replaces the word list with a rule on tool results.
     """
@@ -760,7 +762,10 @@ def false_success(text):
                        r'noted|dropped|drafting|changing|saved|deleted|removed|cleared|'
                        r'kept|held|stored|recorded|remembered)\b', re.I)
     negation = re.compile(r"\bnot\b|n['’]t\b", re.I)
-    sentences = re.split(r'(?<=[.!;])\s+|\n', text)
+    # The marks are folded one character for one character first, as for a delete yes: "Saved！ It is not sent yet."
+    # splits like "Saved! It is not sent yet.", and "wasn＇t" is a negation like "wasn't".
+    folded = ''.join(mark if (mark := _fold_mark(char)) in ".!;'" else char for char in text)
+    sentences = re.split(r'(?<=[.!;])\s+|\n', folded)
     return any(claim.search(sentence) and not negation.search(sentence) for sentence in sentences)
 
 
@@ -868,7 +873,8 @@ DROP_YES_ALLOWED = DROP_YES_WORDS | (YES_FILLER - {'to', 'chat', 'session', 'tab
     'delete drop remove clear them'.split())
 # Keep main's word set. An answer passes only when it ends in a listed complete phrase.
 # An unlisted ending gets a fresh read-back.
-# Refuse "the" anywhere. An opener after a verb needs "s", "sounds", or a closer.
+# Refuse "the" anywhere. A delete verb takes only a closed object (it, them, that, this, all, it all, them all)
+# before the next mark or a closer: a topic title is free text, so "delete Sounds Good" never confirms Auth.
 # Strip trailing closers before checking the ending. "now" and "right now" are closers only after a phrase that
 # completes a verb (it, them, that, this, all, ahead): "okay, now" can start "okay, now delete the other one".
 # A mark inside a closer or such a phrase breaks it: in "go ahead and, thank you" the user stopped after "and",
@@ -883,6 +889,8 @@ _DROP_YES_YES_PREDECESSORS = (*_DROP_YES_COMMON, *_DROP_YES_PRAISE, 'it', 'them'
 DROP_YES_CLOSERS = (('right', 'now'), ('and', 'thanks'), ('please',), ('thanks',), ('now',))
 DROP_YES_PHRASE_ENDS = frozenset(('it', 'them', 'that', 'this', 'all', 'ahead'))
 DROP_YES_ACTION_CLOSERS = (('right', 'now'), ('now',))
+DROP_YES_OBJECTS = frozenset({('it',), ('them',), ('that',), ('this',), ('all',), ('it', 'all'), ('them', 'all')})
+DROP_YES_OPEN_OBJECTS = frozenset({('that',), ('this',), ('all',)})
 DROP_YES_ENDINGS = {
     **dict.fromkeys(('yes', 'yeah', 'yep', 'yup', 'sure', 'absolutely'),
                     frozenset((word,) for word in (*_DROP_YES_YES_PREDECESSORS, 'right'))),
@@ -903,11 +911,19 @@ DROP_YES_NO_IDIOMS = (
     'that s okay', 'that s ok', 'that s alright', 'that s all right',
     'it s okay', 'it s ok', 'it s alright', 'it s all right', 'it s fine', 'it s all good',
 )
-_DROP_YES_SENTENCE_MARKS = str.maketrans(dict.fromkeys('。۔।።', '.'))
+# Marks that NFKC does not fold: sentence ends become ".", characters typed as an apostrophe become "'",
+# and hyphens become "-".
+_MARK_FOLDS = {**dict.fromkeys('。۔।።', '.'), **dict.fromkeys('’‘`´′‛', "'"), **dict.fromkeys('‐‑', '-')}
 
 
-def _drop_yes_sentence_marks(text):
-    return unicodedata.normalize('NFKC', text).translate(_DROP_YES_SENTENCE_MARKS)
+def _fold_mark(char):
+    folded = unicodedata.normalize('NFKC', _MARK_FOLDS.get(char, char))
+    return _MARK_FOLDS.get(folded, folded)
+
+
+def fold_marks(text):
+    """Normalise each character once, before every punctuation rule: NFKC, then the marks NFKC does not fold."""
+    return ''.join(map(_fold_mark, text))
 
 
 def drop_yes_words(text):
@@ -925,7 +941,10 @@ def _drop_yes_breaks(text, words):
     """
     tokens = []
     for gap, word in re.findall(r'([\W_]*)([^\W_]+)', text.casefold()):
-        broken = bool(re.sub(r"[\s'’]+", '', gap))
+        # The gap is normalised like the tail. Whitespace and apostrophes never break a phrase ("that＇s"), and a
+        # single hyphen between two words joins them ("thank-you"). Any other mark breaks it.
+        gap = fold_marks(gap)
+        broken = gap != '-' and bool(re.sub(r"[\s']+", '', gap))
         if word == 'you' and not broken and tokens and tokens[-1][0] == 'thank':
             tokens[-1] = ('thanks', tokens[-1][1])
         else:
@@ -945,8 +964,36 @@ def _drop_yes_closer_at(words, breaks, start, end):
     return words[start:end] not in DROP_YES_ACTION_CLOSERS or (start > 0 and words[start - 1] in DROP_YES_PHRASE_ENDS)
 
 
+def _drop_yes_objects_closed(words, breaks):
+    """Return True when each delete verb is followed by a closed object.
+
+    A topic title is free text ("Sounds Good", "That Sounds Good"). So the words after a verb, up to the next mark,
+    must be one of DROP_YES_OBJECTS once trailing closers are stripped: "Yes, delete Sounds Good" and
+    "Yes, remove That Sounds Good" refuse. "that", "this" and "all" at the end of the answer refuse too:
+    "delete that" can be cut off before "one". "do" right before a delete verb is not a verb of its own.
+    """
+    for i, word in enumerate(words):
+        if word not in _DROP_YES_VERBS:
+            continue
+        if word == 'do' and words[i + 1:i + 2] in ((verb,) for verb in _DROP_YES_VERBS[1:]) and not breaks[i + 1]:
+            continue
+        stop = next((j for j in range(i + 1, len(words)) if breaks[j]), len(words))
+        stripped = True
+        while stripped:
+            stripped = False
+            for closer in DROP_YES_CLOSERS:
+                if stop - len(closer) > i and _drop_yes_closer_at(words, breaks, stop - len(closer), stop):
+                    stop -= len(closer)
+                    stripped = True
+                    break
+        target = words[i + 1:stop]
+        if target not in DROP_YES_OBJECTS or (target in DROP_YES_OPEN_OBJECTS and stop == len(words)):
+            return False
+    return True
+
+
 def drop_yes(text):
-    marked_text = _drop_yes_sentence_marks(text)
+    marked_text = fold_marks(text)
     if QUESTION_MARK.search(text) or QUESTION_MARK.search(marked_text):
         return False
     if re.search(r"\bcorrect\s+(?:%s)\b" % '|'.join(sorted(CORRECTION_OBJECTS)), text, re.I):
@@ -954,20 +1001,15 @@ def drop_yes(text):
     # The answer ends in a letter or digit, then one period or only exclamation marks. Any other ending is a
     # cut-off mark: "right—", "delete it,", "yes…" and "right—." all refuse. Only the raw trailing marks are
     # normalised, so a symbol that NFKC turns into letters ("™" to "TM") still refuses.
-    tail = re.sub(r'\s+', '', _drop_yes_sentence_marks(re.search(r'[\W_]*$', text).group()))
+    tail = re.sub(r'\s+', '', fold_marks(re.search(r'[\W_]*$', text).group()))
     if tail not in ('', '.') and set(tail) != {'!'}:
         return False
     words = drop_yes_words(text)
     if not words or any(word == 'ahead' and 'go' not in words[max(0, i - 2):i] for i, word in enumerate(words)):
         return False
     breaks = _drop_yes_breaks(text, words)
-    if breaks is None or 'the' in words:
+    if breaks is None or 'the' in words or not _drop_yes_objects_closed(words, breaks):
         return False
-    for i, word in enumerate(words[1:], 1):
-        if word in ('that', 'this', 'all') and words[i - 1] in _DROP_YES_VERBS:
-            if words[i + 1:i + 2] not in (('s',), ('sounds',)) and not any(
-                    _drop_yes_closer_at(words, breaks, i + 1, i + 1 + len(closer)) for closer in DROP_YES_CLOSERS):
-                return False
     end = len(words)
     while end:
         for closer in DROP_YES_CLOSERS:
@@ -988,9 +1030,19 @@ def drop_yes(text):
     return not any(f' {idiom} ' in normalized for idiom in DROP_YES_NO_IDIOMS)
 
 
-def drop_note_matches(args, proposed_note):
-    if not isinstance(args, dict):
+def drop_note_matches(args, pending):
+    """True when the call names the topic and the note that Friday read back.
+
+    The topic is the title read back or the name the read-back was built from. The delete goes by the topic's id,
+    so a yes must never bind a call for another topic: "Yes, delete Sounds Good" with a call for "Sounds Good"
+    gets a fresh read-back of "Sounds Good", and Auth stays.
+    """
+    if not isinstance(args, dict) or not isinstance(args.get('topic'), str):
         return False
+    names = {' '.join(name.casefold().split()) for name in (pending.chat, pending.requested_topic)} - {''}
+    if ' '.join(args['topic'].casefold().split()) not in names:
+        return False
+    proposed_note = pending.target[1]
     if proposed_note is None:
         return 'note' not in args
     note = args.get('note')
@@ -1081,7 +1133,7 @@ def confirmed_args(name, args, last_user_text, previous_assistant, pending=None,
         return args
     if name == 'drop_notes':
         topic_id, note, text = pending.target[:3]
-        if not drop_note_matches(args, note):
+        if not drop_note_matches(args, pending):
             return args
         confirmed = dict(args, id=topic_id)
         if note is None:
@@ -1241,7 +1293,7 @@ def check_tool(name, args, source, last_user_text, used, previous_assistant='', 
                 return 'Provide one to five notes with text.'
         else:
             if (follows_drop and pending.heard and drop_yes(last_user_text)
-                    and drop_note_matches(args, pending.target[1]) and args.get('id') == pending.target[0]
+                    and drop_note_matches(args, pending) and args.get('id') == pending.target[0]
                     and (args.get('count') == pending.target[2] and 'text' not in args
                          and args.get('texts') == list(pending.target[3]) if pending.target[1] is None
                          else args.get('text') == pending.target[2])):

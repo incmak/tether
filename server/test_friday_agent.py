@@ -1054,6 +1054,10 @@ class FridayRulesTests(unittest.TestCase):
             'Okay, then go ahead and thank you!', 'yes, delete it, and thank you', 'yes, delete that, please',
             'yes, that’s it', 'okay, delete them, all, yes', 'yes, yes',
             'go ahead now', 'yes, delete that right now', 'yes, delete them now, thanks',
+            # Gaps are normalised like the tail: an apostrophe or a hyphen inside a word is not a mark.
+            "Yes, that＇s it", "yes, that‘s it", "yes that`s it", "yes that´s it", 'Yes, thank-you',
+            # "do" right before a delete verb is not a verb of its own. A mark ends the object.
+            'Yes, do delete it', 'Yes, delete that, sounds good', 'yes, delete it, that’s it',
         )
         refused = (
             # The final mark signals a cut-off answer.
@@ -1086,6 +1090,10 @@ class FridayRulesTests(unittest.TestCase):
             'yes, do that right, now',
             # A mark inside a phrase that completes a verb breaks it: "all" can start "all but the first".
             'okay, delete them, all', 'yes, delete, it', 'yes, go, ahead', 'Yes, remove it, all',
+            # A delete verb takes only a closed object. A topic title is free text, so these can name a topic.
+            'Yes, delete Sounds Good', 'Yes, remove That Sounds Good', 'yes delete it sounds good',
+            "Yes, do that's it", 'yes delete that sounds good', 'Yes, delete Good', 'yes do go ahead',
+            'yes delete now', 'yes delete it delete it', 'Yes, clear All Good',
         )
         other_refusals = (
             # B496: "Correct yes to okay" corrects a word.
@@ -1093,6 +1101,7 @@ class FridayRulesTests(unittest.TestCase):
             'yes?', 'sure, in the auth chat', 'okay delete the other topic',
             # A complete ending still needs a yes word.
             'all right', "that's right",
+            # Main refuses these too, so accepting them would be a new accept. They stay refused (B698).
             'Yes, delete the right one', 'Yes, the right notes', 'Ｙｅｓ', 'はい。', 'Yes;',
         )
         texts = ('Rotate the key', 'Keep the old key for a day')
@@ -1125,6 +1134,31 @@ class FridayRulesTests(unittest.TestCase):
                     self.assertEqual(friday.confirmed_args('drop_notes', args, words, readback, proposal, 2), args)
                     self.assertIsNotNone(friday.check_tool('drop_notes', forged, 'speech', words, set(), readback,
                                                            proposal, 2))
+
+    def test_drop_yes_binds_only_a_call_for_the_topic_read_back(self):
+        # B506: the delete goes by the topic id. A yes binds only a call that names the topic read back: its title
+        # or the name the read-back was built from. A call for any other topic gets a fresh read-back.
+        texts = ('Rotate the key', 'Keep the old key for a day')
+        for args, payload, target, grant in (
+                ({'note': 2}, texts[0], ('T8', 2, texts[0]), {'id': 'T8', 'text': texts[0]}),
+                ({}, '2 notes', ('T8', None, 2, texts), {'id': 'T8', 'count': 2, 'texts': list(texts)})):
+            proposal = friday.SendProposal('drop_notes', 'Auth v2', payload, 1, heard=True, requested_topic='auth',
+                                           target=target)
+            readback = friday.send_readback(proposal)
+            for topic in ('auth', 'Auth v2', ' AUTH   v2 ', 'Auth'):
+                with self.subTest(target=target, topic=topic):
+                    call = dict(args, topic=topic)
+                    confirmed = friday.confirmed_args('drop_notes', call, 'yes', readback, proposal, 2)
+                    self.assertEqual(confirmed, dict(call, **grant))
+                    self.assertIsNone(friday.check_tool('drop_notes', confirmed, 'speech', 'yes', set(), readback,
+                                                        proposal, 2))
+            for topic in ('Sounds Good', 'That Sounds Good', 'auth v3', 'Auth v2.1', '', '   ', 7, None):
+                for words in ('yes', 'Yes, delete it.', 'Yes, delete Sounds Good'):
+                    with self.subTest(target=target, topic=topic, words=words):
+                        call = dict(args) if topic is None else dict(args, topic=topic)
+                        self.assertEqual(friday.confirmed_args('drop_notes', call, words, readback, proposal, 2), call)
+                        self.assertEqual(friday.check_tool('drop_notes', dict(call, **grant), 'speech', words, set(),
+                                                           readback, proposal, 2), friday.READBACK_REQUIRED)
 
     def test_drop_yes_endings_cover_the_word_set(self):
         endings = friday.DROP_YES_ENDINGS
@@ -2161,7 +2195,9 @@ class FridayRulesTests(unittest.TestCase):
                      'Changing the prompt. It takes about a minute.', 'Noted for Auth. Not sent yet.',
                      "Saved. I won't send it yet.", 'Saved under Auth v2.1.', 'Saved under v2.1. It is not sent yet.',
                      'Kept for Auth.', 'Held for Auth.', 'Stored under Auth.', 'Recorded for Auth.', 'Remembered.',
-                     'Done. Anything else？', 'Sent。 Anything else？'):
+                     'Done. Anything else？', 'Sent。 Anything else？',
+                     # Marks are folded before the split, as for a delete yes.
+                     'Saved！ It is not sent yet.', 'Noted． Not sent yet.', 'Saved； It is not sent yet.'):
             with self.subTest(text=text):
                 self.assertTrue(friday.false_success(text))
         for text in ('It was not sent.', "It wasn't sent.", 'It wasn’t approved.',
@@ -2180,7 +2216,9 @@ class FridayRulesTests(unittest.TestCase):
                      # After main's rule, a question mark of any script exempts the reply, as on main.
                      'Did you mean the notes saved under Auth v2.1 or Auth v3.1？',
                      'You have notes saved under Auth v2.1 and v3.1. Which one？',
-                     'Noted. Anything else？', 'Noted！ What next？', 'Saved the note "Why？" under Auth.'):
+                     'Noted. Anything else？', 'Noted！ What next？', 'Saved the note "Why？" under Auth.',
+                     # A folded apostrophe is a negation, as on main for "wasn't".
+                     'It wasn＇t saved.', 'It wasn´t saved.'):
             with self.subTest(text=text):
                 self.assertFalse(friday.false_success(text))
 
@@ -4068,6 +4106,47 @@ class FridayAPITests(unittest.IsolatedAsyncioTestCase):
                         self.assertEqual(result.result, {'error': 'Not deleted yet. Friday asked the user to confirm.'})
                         self.assertIs(result.properties.run_llm, False)
                         self.assertEqual([f.text for f in frames if isinstance(f, self.rt.TTSSpeakFrame)], [readback])
+
+    async def test_drop_consent_never_deletes_the_topic_read_back_for_another_topic(self):
+        # B506: a topic title is free text. With an Auth read-back pending, a yes that names another topic, or a
+        # call for another topic, never deletes Auth. The user hears a read-back of the topic the call names.
+        notes = friday.friday_notes
+        for other in ('Sounds Good', 'That Sounds Good'):
+            with TemporaryDirectory() as root, patch.object(notes.paths, 'friday_notes', return_value=Path(root)), \
+                    patch('sys.stderr'):
+                auth = notes.hold('Auth', ['Keep the route.', 'Rotate the key!'])
+                notes.hold(other, ['Ship it.', 'Tell the team.'])
+                for ask, args in (('Drop note 2 from auth', {'topic': 'auth', 'note': 2}),
+                                  ('Drop the auth notes', {'topic': 'auth'})):
+                    session, frames = await self.tool_flow(ask, [('', 1, [('drop_notes', args, {})])])
+                    readback, = [f.text for f in frames if isinstance(f, self.rt.TTSSpeakFrame)]
+                    session.llm.mark_readback_heard(session.pending_proposal)
+                    heard = replace(session.pending_proposal, turn=0)
+                    for answer, topic, deletes in (
+                            (f'Yes, delete {other}', other, False), (f'Yes, delete {other}', 'auth', False),
+                            (f'Yes, remove {other}', other, False), (f'Yes, remove {other}', 'auth', False),
+                            ('yes', other, False), ('Yes, delete it.', other, False),
+                            ('yes', ' AUTH ', True), ('Yes, delete it.', 'Auth', True)):
+                        with self.subTest(other=other, ask=ask, answer=answer, topic=topic):
+                            call = ('drop_notes', dict(args, topic=topic), {'dropped': 'note', 'topic': 'Auth'})
+                            messages = [{'role': 'assistant', 'content': readback},
+                                        {'role': 'user', 'content': answer}]
+                            answered, frames = await self.tool_flow(messages, [('', 1, [call])], heard)
+                            if deletes:
+                                self.assertIn(('dispatch', 'drop_notes'), frames)
+                                self.assertEqual(answered.last_dispatch['id'], auth['id'])
+                                continue
+                            self.assertNotIn(('dispatch', 'drop_notes'), frames)
+                            result, = [f for f in frames if isinstance(f, self.rt.FunctionCallResultFrame)]
+                            self.assertEqual(result.result,
+                                             {'error': 'Not deleted yet. Friday asked the user to confirm.'})
+                            spoken, = [f.text for f in frames if isinstance(f, self.rt.TTSSpeakFrame)]
+                            if topic == 'auth':
+                                self.assertEqual(spoken, readback)
+                            else:
+                                self.assertIn(f'delete {other} and' if 'note' not in args else f'from {other}:',
+                                              spoken)
+                                self.assertNotIn('Auth', spoken)
 
     async def test_drop_readback_refuses_missing_ambiguous_invalid_or_unreadable_targets(self):
         notes = friday.friday_notes
