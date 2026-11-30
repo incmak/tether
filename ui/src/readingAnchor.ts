@@ -1,11 +1,14 @@
+type TextTarget = { kind: 'text'; text: Text; index: number; offset: number }
+type BoxTarget = { kind: 'box'; element: Element; offset: number; ratio: number | null }
+
 export type ReadingAnchor = {
   id: string
   rowOffset: number
   rowRatio: number | null
-  text: Text | null
-  index: number
-  offset: number
+  target: TextTarget | BoxTarget | null
 }
+
+const replacedElements = new Set(['img', 'svg', 'video', 'canvas', 'iframe', 'object', 'embed'])
 
 function characterRect(range: Range, text: Text, index: number): DOMRect | null {
   // A collapsed character uses the next character that takes up space.
@@ -33,31 +36,42 @@ function textEndsAbove(range: Range, text: Text, viewTop: number) {
   return !Array.from(range.getClientRects()).some(rect => rect.bottom > viewTop)
 }
 
-function readingLine(row: HTMLElement, viewTop: number) {
+// Anchor to the first visible line or replaced element. With no visible leaf, use the row.
+function readingTarget(row: HTMLElement, viewTop: number, viewBottom: number): ReadingAnchor['target'] {
+  let boxRect!: DOMRect
   const walker = row.ownerDocument.createTreeWalker(row, NodeFilter.SHOW_ELEMENT | NodeFilter.SHOW_TEXT, node => {
     if (node.nodeType === Node.TEXT_NODE) {
       return (node as Text).data.trim() ? NodeFilter.FILTER_ACCEPT : NodeFilter.FILTER_REJECT
     }
     const element = node as Element
-    // Most elements the walk meets end above the view; rule those out before the style lookup. An element without a box
-    // (display: contents or none) has an empty rect at 0,0 and is not ruled out: its children decide.
+    // Skip subtrees above the view before looking up styles. For boxless wrappers, check the children.
     const rect = element.getBoundingClientRect()
     if ((rect.width || rect.height) && rect.bottom <= viewTop) return NodeFilter.FILTER_REJECT
+    if (replacedElements.has(element.localName)) {
+      if (rect.width <= 0 || rect.height <= 0) return NodeFilter.FILTER_REJECT
+      boxRect = rect
+      return NodeFilter.FILTER_ACCEPT
+    }
     const { position } = getComputedStyle(element)
     return position === 'absolute' || position === 'fixed' ? NodeFilter.FILTER_REJECT : NodeFilter.FILTER_SKIP
   })
   const range = row.ownerDocument.createRange()
   for (let node = walker.nextNode(); node; node = walker.nextNode()) {
+    if (node.nodeType === Node.ELEMENT_NODE) {
+      if (boxRect.top >= viewBottom) return null
+      const offset = boxRect.top - viewTop
+      return { kind: 'box', element: node as Element, offset, ratio: offset < 0 ? -offset / boxRect.height : null }
+    }
     const text = node as Text
     if (textEndsAbove(range, text, viewTop)) continue
 
     let low = 0, high = text.length
-    let line: { text: Text; index: number; offset: number } | null = null
+    let line: TextTarget | null = null
     while (low < high) {
       const index = Math.floor((low + high) / 2)
       const rect = characterRect(range, text, index)
       if (rect && rect.bottom > viewTop) {
-        line = { text, index, offset: rect.top - viewTop }
+        line = rect.top < viewBottom ? { kind: 'text', text, index, offset: rect.top - viewTop } : null
         high = index
       } else {
         low = index + 1
@@ -70,24 +84,34 @@ function readingLine(row: HTMLElement, viewTop: number) {
 
 export function takeReadingAnchor(view: HTMLElement): ReadingAnchor | null {
   const viewTop = view.getBoundingClientRect().top
+  const viewBottom = viewTop + view.clientHeight
   for (const row of view.querySelectorAll<HTMLElement>('[data-msg-id]')) {
     const rect = row.getBoundingClientRect()
     if (rect.height <= 0 || rect.bottom <= viewTop) continue
     const rowOffset = rect.top - viewTop
     const rowRatio = rowOffset < 0 ? -rowOffset / rect.height : null
-    const line = readingLine(row, viewTop)
-    return { id: row.getAttribute('data-msg-id')!, rowOffset, rowRatio, ...(line ?? { text: null, index: 0, offset: 0 }) }
+    return { id: row.getAttribute('data-msg-id')!, rowOffset, rowRatio, target: readingTarget(row, viewTop, viewBottom) }
   }
   return null
 }
 
 export function restoreReadingAnchor(view: HTMLElement, anchor: ReadingAnchor): boolean {
   const viewTop = view.getBoundingClientRect().top
-  const { text, index } = anchor
-  if (text?.isConnected && view.contains(text) && index < text.length) {
-    const rect = characterRect(view.ownerDocument.createRange(), text, index)
-    if (rect) {
-      view.scrollTop += rect.top - viewTop - anchor.offset
+  const { target } = anchor
+  if (target?.kind === 'text') {
+    const { text, index, offset } = target
+    if (text.isConnected && view.contains(text) && index < text.length) {
+      const rect = characterRect(view.ownerDocument.createRange(), text, index)
+      if (rect) {
+        view.scrollTop += rect.top - viewTop - offset
+        return true
+      }
+    }
+  } else if (target?.kind === 'box' && target.element.isConnected && view.contains(target.element)) {
+    const { element, offset, ratio } = target
+    const rect = element.getBoundingClientRect()
+    if (rect.height > 0) {
+      view.scrollTop += rect.top - viewTop + (ratio === null ? -offset : ratio * rect.height)
       return true
     }
   }

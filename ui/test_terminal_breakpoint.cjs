@@ -16,6 +16,7 @@ const [alpha, beta] = panes
 const alreadySeen = { [alpha.id]: 110, [beta.id]: 110 }
 const selectedChat = `.chat-panel[data-pane="${alpha.id}"]`
 const livePath = '/terminal/live/'
+const tallImagePath = '/fixture/b505-tall.svg'
 const terminalTitle = 'Fixture terminal'
 const messages = Array.from({ length: 40 }, (_, index) => ({
   id: `message-${index}`, role: index % 2 ? 'assistant' : 'user',
@@ -30,6 +31,10 @@ const longReplies = messages.map(message => {
   ).join(' ') }
   return message
 })
+const tallImageReply = messages.map(message => message.id === 'message-25' ? {
+  ...message,
+  text: `![Tall fixture image](${tallImagePath})\n\nThis caption follows the image. It starts below the visible chat. The image keeps its place when the chat changes width.`,
+} : message)
 
 async function layoutAt(page, width) {
   const wide = width >= 900
@@ -105,6 +110,10 @@ async function fixture(browser, run, { deskPanes = [alpha], startWidth = 1280, g
     await page.route('**/*', async route => {
       const request = route.request(), url = new URL(request.url())
       if (url.origin !== origin) return route.abort('blockedbyclient')
+      if (url.pathname === tallImagePath) return route.fulfill({
+        contentType: 'image/svg+xml',
+        body: '<svg xmlns="http://www.w3.org/2000/svg" width="1000" height="3000" viewBox="0 0 1000 3000"><rect width="1000" height="3000" fill="#888"/></svg>',
+      })
       if (url.pathname === livePath) return route.fulfill({ contentType: 'text/html', body: `<!doctype html><title>${terminalTitle}</title>` })
       if (url.pathname.startsWith('/mobile/api/')) {
         const endpoint = url.pathname.slice('/mobile/api/'.length)
@@ -371,6 +380,60 @@ async function longReply(browser) {
   }, { deskPanes: [beta, alpha], startWidth: 900, transcript: longReplies })
 }
 
+function tallImageState({ selector, expected }) {
+  const view = document.querySelector(`${selector} .chat-page .chat-scroll`)
+  const row = view?.querySelector('[data-msg-id="message-25"]')
+  const image = row?.querySelector('img')
+  const caption = row && [...row.querySelectorAll('p')].at(-1)
+  if (!image || !caption) return null
+  const top = view.getBoundingClientRect().top
+  const rect = image.getBoundingClientRect()
+  const state = {
+    width: innerWidth, viewWidth: view.clientWidth, imageTop: rect.top - top, imageHeight: rect.height,
+    captionTop: caption.getBoundingClientRect().top - top, viewHeight: view.clientHeight,
+    bottomGap: view.scrollHeight - view.clientHeight - view.scrollTop,
+    jump: !!view.parentElement.querySelector('.jump-button'),
+  }
+  const ready = !expected || (state.width === expected.width && (expected.previousWidth === undefined
+    ? Math.abs(state.imageTop + 150) <= 2 && state.captionTop >= state.viewHeight && state.bottomGap >= 90 && state.jump
+    : state.viewWidth !== expected.previousWidth && Math.abs(state.imageTop + 150 * state.imageHeight / expected.startHeight) <= 2))
+  return ready ? state : null
+}
+
+async function tallImage(browser) {
+  await fixture(browser, async ({ page, holdChat, releaseChat }) => {
+    const selector = `${selectedChat} .chat-page [data-msg-id="message-25"] img`
+    const image = page.locator(selector)
+    await page.waitForFunction(selector => {
+      const image = document.querySelector(selector)
+      return image?.complete && image.naturalHeight === 3000
+    }, selector)
+    assert.equal(await image.getAttribute('src'), tallImagePath)
+
+    await holdChat()
+    const width = await scrollToReadingTarget(image, -150)
+    const start = await measureWhenReady(page, tallImageState, { width })
+    await releaseChat()
+    assert.ok(start?.width === 899 && Math.abs(start.imageTop + 150) <= 2 && start.captionTop >= start.viewHeight
+      && start.bottomGap >= 90 && start.jump, `Expected the view to start 150px inside the image with its caption below the view: ${JSON.stringify(start)}`)
+
+    let previous = start
+    // 899 and 800 px both cap the reading column, so the image keeps its height there. Each width below changes it.
+    const widths = [900, 899, 700, 1280]
+    const heights = [start.imageHeight]
+    for (const width of widths) {
+      await cross(page, width)
+      const state = await measureWhenReady(page, tallImageState, { width, previousWidth: previous.viewWidth, startHeight: start.imageHeight })
+      const expectedTop = -150 * state?.imageHeight / start.imageHeight
+      assert.ok(state?.width === width && state.viewWidth !== previous.viewWidth && Math.abs(state.imageHeight - previous.imageHeight) > 4
+        && Math.abs(state.imageTop - expectedTop) <= 2, `Expected the image height to change and its top to be ${expectedTop}px at ${width}px: ${JSON.stringify(state)}`)
+      previous = state
+      heights.push(state.imageHeight)
+    }
+    console.log(`  ${[width, ...widths].join(' → ')}: the image kept its proportional offset from -150px (rendered heights ${heights.join(' → ')}px)`)
+  }, { deskPanes: [beta, alpha], startWidth: 899, transcript: tallImageReply })
+}
+
 function caretState({ selector, expected }) {
   const input = document.querySelector(`${selector} .composer textarea`)
   if (!input) return null
@@ -420,39 +483,77 @@ async function assertWrappedCaret(page, input) {
   await assertCaretInView(page, input, { draft, positions, narrow: 560, label: 'Wrapped caret' })
 }
 
-// A split desk slot can make the input 368.5px wide. Its integer clientWidth (369) fits one more word on some line.
-async function assertFractionalCaret(page, input) {
-  let seed = 11
-  const random = () => (seed = seed * 16807 % 2147483647) / 2147483647
-  const words = ['a', 'an', 'the', 'layout', 'is', 'wide', 'narrow', 'chat', 'window', 'keeps', 'its', 'place', 'when', 'text',
-    'wraps', 'to', 'new', 'lines', 'of', 'different', 'lengths', 'and', 'widths', 'internationalization', 'ok']
-  const draft = Array.from({ length: 400 }, () => words[Math.floor(random() * words.length)]).join(' ')
-  const positions = [...draft.matchAll(/\S+/g)].slice(-12).map(({ index }) => ({ position: index + 1, kind: 'word' }))
-  await assertCaretInView(page, input, { draft, positions, narrow: 925, label: 'Caret at a fractional input width',
-    // Precondition: the input width is fractional, and this draft wraps to a different height at the rounded clientWidth.
-    // Without both, the check cannot tell the two widths apart.
-    check: element => {
-      const style = getComputedStyle(element)
-      const width = parseFloat(style.width)
-      const rounded = document.createElement('div')
-      for (const property of ['font-family', 'font-size', 'font-style', 'font-weight', 'font-stretch', 'font-variant',
-        'font-feature-settings', 'font-kerning', 'line-height', 'letter-spacing', 'word-spacing', 'white-space',
-        'overflow-wrap', 'word-break', 'tab-size', 'text-rendering', 'padding-top', 'padding-bottom'])
-        rounded.style.setProperty(property, style.getPropertyValue(property))
-      Object.assign(rounded.style, { position: 'absolute', top: '0', left: '0', visibility: 'hidden', boxSizing: 'content-box',
-        border: '0', paddingLeft: '0', paddingRight: '0',
-        width: `${element.clientWidth - parseFloat(style.paddingLeft) - parseFloat(style.paddingRight)}px` })
-      rounded.textContent = element.value
-      document.body.append(rounded)
-      const roundedHeight = rounded.offsetHeight
-      rounded.remove()
-      const lineHeight = parseFloat(style.lineHeight)
-      return { width, clientWidth: element.clientWidth, scrollHeight: element.scrollHeight, roundedHeight, lineHeight,
-        exercised: width !== Math.round(width) && Math.abs(roundedHeight - element.scrollHeight) >= lineHeight / 2 }
-    } })
+function measureTextareaWrapping(element, prefixes = [element.value]) {
+  const style = getComputedStyle(element)
+  const width = parseFloat(style.width)
+  const height = style.height
+  const lineHeight = parseFloat(style.lineHeight)
+  const clientWidth = element.clientWidth
+  const borders = parseFloat(style.borderLeftWidth) + parseFloat(style.borderRightWidth)
+  const scrollbar = element.offsetWidth - clientWidth - borders
+  const roundedWidth = clientWidth + borders + scrollbar
+  const cloneAt = width => {
+    const clone = element.cloneNode(false)
+    Object.assign(clone.style, { position: 'absolute', visibility: 'hidden', top: '0', left: '0', width, height })
+    return clone
+  }
+  const fractional = cloneAt(style.width)
+  const rounded = cloneAt(`${roundedWidth}px`)
+  element.after(fractional, rounded)
+
+  let first, seed = null, tried = 0
+  for (const value of prefixes) {
+    tried++
+    fractional.value = rounded.value = value
+    const heights = { fractionalHeight: fractional.scrollHeight, roundedHeight: rounded.scrollHeight }
+    first ??= heights
+    if (width === Math.round(width)) break
+    if (Math.abs(heights.fractionalHeight - heights.roundedHeight) >= lineHeight / 2) {
+      seed = tried
+      break
+    }
+  }
+  // The clone at the fractional width must wrap the whole value as the input does, or the search measured the wrong box.
+  fractional.value = element.value
+  const valueHeight = fractional.scrollHeight
+  fractional.remove()
+  rounded.remove()
+  return { width, roundedWidth, clientWidth, lineHeight, scrollHeight: element.scrollHeight, valueHeight, first, seed, tried }
 }
 
-async function assertCaretInView(page, input, { draft, positions, narrow, label, check }) {
+async function assertFractionalCaret(page, input) {
+  const words = ['a', 'an', 'the', 'layout', 'is', 'wide', 'narrow', 'chat', 'window', 'keeps', 'its', 'place', 'when', 'text',
+    'wraps', 'to', 'new', 'lines', 'of', 'different', 'lengths', 'and', 'widths', 'internationalization', 'ok']
+  const candidates = Array.from({ length: 200 }, (_, index) => {
+    let seed = index + 1
+    const random = () => (seed = seed * 16807 % 2147483647) / 2147483647
+    const draft = Array.from({ length: 400 }, () => words[Math.floor(random() * words.length)]).join(' ')
+    const checkedWords = [...draft.matchAll(/\S+/g)].slice(-12)
+    // A wrap difference before these words can affect every checked position.
+    return { draft, prefix: draft.slice(0, checkedWords[0].index), checkedWords }
+  })
+  const narrow = 925
+  await input.fill(candidates[0].draft)
+  const wideWidth = await input.evaluate(element => element.offsetWidth)
+  const waitForInputWidth = same => page.waitForFunction(({ selector, wideWidth, same }) => {
+    const input = document.querySelector(`${selector} .chat-page .composer textarea`)
+    return input && (input.offsetWidth === wideWidth) === same
+  }, { selector: selectedChat, wideWidth, same })
+
+  await cross(page, narrow)
+  await waitForInputWidth(false)
+  const search = await input.evaluate(measureTextareaWrapping, candidates.map(({ prefix }) => prefix))
+  await cross(page, 1280)
+  await waitForInputWidth(true)
+  assert.ok(search.seed, `No fractional wrap difference before the checked words after ${search.tried} seed measurements. Seed 1: ${JSON.stringify(search)}`)
+
+  const { draft, prefix, checkedWords } = candidates[search.seed - 1]
+  const positions = checkedWords.map(({ index }) => ({ position: index + 1, kind: 'word' }))
+  await assertCaretInView(page, input, { draft, positions, narrow, label: `Caret at a fractional input width, seed ${search.seed}`,
+    check: measureTextareaWrapping, checkArg: [prefix] })
+}
+
+async function assertCaretInView(page, input, { draft, positions, narrow, label, check, checkArg }) {
   await input.fill(draft)
   const failures = []
   for (const { position, kind } of positions) {
@@ -474,8 +575,12 @@ async function assertCaretInView(page, input, { draft, positions, narrow, label,
     await cross(page, narrow)
     await page.waitForFunction(() => window.__b505CaretResized)
     if (check) {
-      const state = await input.evaluate(check)
-      assert.ok(state.exercised, `At ${narrow}px the precondition of this check does not hold: ${JSON.stringify(state)}`)
+      // Precondition on the live input: a fractional width, a clone that wraps the draft as the input does, and a text
+      // before the checked words that wraps differently at the rounded width.
+      const state = await input.evaluate(check, checkArg)
+      assert.ok(state.width !== Math.round(state.width) && Math.abs(state.scrollHeight - state.valueHeight) < state.lineHeight / 2
+        && state.seed === 1,
+        `At ${narrow}px the precondition of this check does not hold: ${JSON.stringify(state)}`)
     }
     const before = await input.evaluate(element => element.scrollTop)
     const empty = kind === 'empty line'
@@ -644,12 +749,14 @@ async function windowControls(browser) {
 }
 
 async function main() {
-  const browser = await getBrowser({ local: true })
+  // TETHER_CDP_URL selects the shared browser. Otherwise use local headless Chromium.
+  const browser = await getBrowser({ local: !process.env.TETHER_CDP_URL })
   const cases = [
     ['Single pane terminal', singlePane],
     ['Chat draft, focus, caret and scroll', chatState],
     ['Selected terminal in slot index 1 of a split desk', splitDesk],
     ['Reading position in two long replies', longReply],
+    ['Reading position in a tall image', tallImage],
     ['Window Controls Overlay through the bare wrappers', windowControls],
   ]
   let passed = 0
