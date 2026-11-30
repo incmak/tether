@@ -97,9 +97,11 @@ export function dragSize(handle: Handle, dx: number, dy: number, room: number, c
     return clamp(height + delta, HEIGHT.min, Math.max(HEIGHT.min, room * 0.6))
   }
   const width = rect.right - rect.left
-  if (!dx || width < WIDTH.min) return Math.round(width)
-  const widest = chat === undefined ? WIDTH.max : Math.min(WIDTH.max, Math.max(WIDTH.min, width + chat - CHAT_MIN))
-  return clamp(width + (edge === 'right' ? dx : -dx), WIDTH.min, widest)
+  if (!dx) return Math.round(width)
+  // A panel narrower than WIDTH.min (a custom layout's column, or one the fit holds small) can grow but not shrink.
+  const least = Math.min(WIDTH.min, Math.round(width))
+  const widest = chat === undefined ? WIDTH.max : Math.min(WIDTH.max, Math.max(least, width + chat - CHAT_MIN))
+  return clamp(width + (edge === 'right' ? dx : -dx), least, widest)
 }
 
 /** Where a closed panel's reopen tab goes: the side of the chat that the panel had in the layout. */

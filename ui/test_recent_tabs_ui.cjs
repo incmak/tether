@@ -453,6 +453,8 @@ const outsideShell = page => page.locator('.app-shell > *').evaluateAll(children
   return left < -0.5 || right > document.documentElement.clientWidth + 0.5 ? [{ element: child.className, left, right }] : []
 }))
 
+// A valid custom column under 180 px (the manifest allows it): it must still resize when the window has room.
+const customNarrow = { ...customA, id: 'fit-narrow', name: 'Fit narrow', grid: { columns: [{ main: 'sessions', width: 220 }, { main: 'chat' }, { main: 'status', width: 160 }, { main: 'waiting', width: 170 }] } }
 const wideSizes = { sessions: 640, status: 640, waiting: 640, inbox: 640 }
 const savedPanelSizes = page => page.evaluate(key => JSON.parse(localStorage.getItem(key)).panelSizes, prefKey)
 const widthOf = panel => panel.evaluate(el => el.getBoundingClientRect().width)
@@ -470,7 +472,7 @@ async function fitCase(browser, { layout, custom, width, sizes, overlay }, run) 
       look: { layout, surface: 'flat', backdrop: 'ember', custom },
       layout: { desktop: { sidebar: true, inbox: true } },
       panelSizes: sizes ? { [layout]: sizes } : {},
-    }, layouts: [customA, customB] })
+    }, layouts: [customA, customB, customNarrow] })
     if (overlay) await page.addInitScript(({ left, right }) => {
       const mock = Object.assign(new EventTarget(), { visible: true, left, right })
       mock.getTitlebarAreaRect = () => new DOMRect(mock.left, 0, document.documentElement.clientWidth - mock.left - mock.right, 38)
@@ -487,10 +489,13 @@ async function fitCase(browser, { layout, custom, width, sizes, overlay }, run) 
 }
 
 async function fitTitlebar(browser, check) {
-  for (const [layout, right, sizes] of [
+  for (const [layout, right, sizes, viewport = 900] of [
     ['classic', 180, { sessions: 640 }], ['classic', 140, wideSizes], ['status', 140, wideSizes],
+    // Default widths: the 240 px inbox is narrower than the clearance, so the column must grow.
+    ['status', 180, undefined], ['islands', 180, undefined, 1024], ['vscode', 180, undefined], ['classic', 180, undefined],
+    ['custom:fit-left', 180, undefined], ['status', 180, { inbox: 200 }],
   ]) {
-    await fitCase(browser, { layout, width: 900, sizes, overlay: { left: 0, right } }, async page => {
+    await fitCase(browser, { layout, custom: layout === 'custom:fit-left' ? customA : undefined, width: viewport, sizes, overlay: { left: 0, right } }, async page => {
       // Headless Chromium cannot set the titlebar env values. Apply the real stylesheet's overlay rules,
       // then supply the root value that env(titlebar-area-*) would have given them.
       await page.evaluate(right => {
@@ -504,16 +509,37 @@ async function fitTitlebar(browser, check) {
       const inbox = page.locator('.inbox')
       const close = inbox.getByRole('button', { name: /^Hide Needs you/ })
       await inbox.and(page.locator('[data-wco="r"]')).waitFor()
-      const label = `${layout} 900px, ${right}px right overlay`
+      const label = `${layout} ${viewport}px, ${right}px right overlay${sizes ? ', saved ' + JSON.stringify(sizes) : ', default widths'}`
       await check(`${label}: inbox width keeps the header clear`, async () => {
-        const wanted = sizes.inbox ?? right + 180
-        const hard = Math.min(wanted, right + 180)
-        const width = await widthOf(inbox)
-        assert.ok(width >= hard, `rendered inbox is ${width}px, needs ${hard}px`)
+        // 180 px of the inbox stay left of the controls, whatever its saved or default width is.
+        const left = await inbox.evaluate(el => el.getBoundingClientRect().left)
+        assert.ok(left <= viewport - right - 180 + 0.5, `inbox starts at x=${left}, needs x<=${viewport - right - 180}`)
+        assert.deepEqual(await outsideShell(page), [])
       })
       await check(`${label}: native overlay starts after the inbox close button`, async () => {
         const edge = await close.evaluate(el => el.getBoundingClientRect().right)
-        assert.ok(edge <= 900 - right, `close button right edge x=${edge}, overlay starts at x=${900 - right}`)
+        assert.ok(edge <= viewport - right, `close button right edge x=${edge}, overlay starts at x=${viewport - right}`)
+      })
+      await check(`${label}: resize inputs keep the close button clear`, async () => {
+        const grip = gripFor(page, 'Needs you')
+        for (const key of ['ArrowRight', 'Shift+ArrowRight', 'ArrowLeft', 'ArrowRight', 'ArrowRight']) {
+          await grip.press(key)
+          await panelGripsReady(page)
+          const edge = await close.evaluate(el => el.getBoundingClientRect().right)
+          assert.ok(edge <= viewport - right, `after ${key}: close button right edge x=${edge}, overlay starts at x=${viewport - right}`)
+          assert.deepEqual(await outsideShell(page), [])
+        }
+        const [x, y] = await gripPoint(grip)
+        await page.mouse.move(x, y)
+        await page.mouse.down()
+        try {
+          await page.mouse.move(x + 120, y)
+          const edge = await close.evaluate(el => el.getBoundingClientRect().right)
+          assert.ok(edge <= viewport - right, `during a drag: close button right edge x=${edge}`)
+        } finally { await page.mouse.up() }
+        await panelGripsReady(page)
+        const edge = await close.evaluate(el => el.getBoundingClientRect().right)
+        assert.ok(edge <= viewport - right, `after a drag: close button right edge x=${edge}`)
       })
       if (process.env.SHOTS && layout === 'classic' && right === 180) {
         await page.screenshot({ path: path.join(process.env.SHOTS, 'round6-classic-overlay-900.png') })
@@ -521,6 +547,13 @@ async function fitTitlebar(browser, check) {
       await check(`${label}: inbox close takes a real click`, async () => {
         await close.click({ timeout: 1500 })
         await inbox.waitFor({ state: 'hidden' })
+      })
+      if (layout === 'status') await check(`${label}: with the inbox closed, the Status column takes the clearance`, async () => {
+        const status = page.locator('.l-status')
+        await status.and(page.locator('[data-wco="r"]')).waitFor()
+        const left = await status.evaluate(el => el.getBoundingClientRect().left)
+        assert.ok(left <= viewport - right - 180 + 0.5, `Status starts at x=${left}, needs x<=${viewport - right - 180}`)
+        assert.deepEqual(await outsideShell(page), [])
       })
     })
   }
@@ -594,6 +627,33 @@ async function fitResizes(browser, check) {
       assert.deepEqual(await snapshot(page, '.l-status', 'status'), before)
     })
   })
+  for (const [name, panel, key, width] of [['Status', '.l-status', 'status', 160], ['Waiting on you', '.l-waiting', 'waiting', 170]]) {
+    await fitCase(browser, { layout: 'custom:fit-narrow', custom: customNarrow, width: 1500 }, async page => {
+      const grip = gripFor(page, name)
+      const before = await snapshot(page, panel, key)
+      assert.equal(before.rendered, width)
+      await check(`custom:fit-narrow 1500px: a shrink key does not change the ${width}px ${name} column`, async () => {
+        await grip.press('ArrowRight')
+        assert.deepEqual(await snapshot(page, panel, key), before)
+      })
+      await check(`custom:fit-narrow 1500px: a grow key widens the ${width}px ${name} column`, async () => {
+        await grip.press('ArrowLeft')
+        const after = await snapshot(page, panel, key)
+        assert.equal(after.rendered, width + 16)
+        assert.equal(after.saved['custom:fit-narrow'][key], width + 16)
+      })
+      await panelGripsReady(page)
+      await check(`custom:fit-narrow 1500px: a drag widens the ${name} column past 180px`, async () => {
+        const [x, y] = await gripPoint(grip)
+        await page.mouse.move(x, y)
+        await page.mouse.down()
+        try { await page.mouse.move(x - 60, y) } finally { await page.mouse.up() }
+        const after = await snapshot(page, panel, key)
+        assert.equal(after.rendered, width + 76)
+        assert.equal(after.saved['custom:fit-narrow'][key], width + 76)
+      })
+    })
+  }
   for (const input of ['keyboard', 'pointer']) {
     await fitCase(browser, { layout: 'classic', width: 1100, sizes: { sessions: 640 } }, async page => {
       const grip = gripFor(page, 'Sessions')

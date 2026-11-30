@@ -38,6 +38,10 @@ assert.equal(dragSize(status, -900, 0, 900, 2000), 640, 'a wide chat keeps the 6
 const fittedPanel = { ...sessions, rect: r(56, 201.4, 200, 900) }
 assert.equal(dragSize(fittedPanel, -16, 0, 900, 310), 145, 'a fitted width under the floor cannot shrink')
 assert.equal(dragSize(fittedPanel, 16, 0, 900, 310), 145, 'a fitted width under the floor cannot grow')
+const narrow = { name: 'status', edge: 'left', rect: r(1000, 1160, 0, 900) }
+assert.equal(dragSize(narrow, -16, 0, 900, 900), 176, 'a 160 px custom column grows when the window has room')
+assert.equal(dragSize(narrow, -64, 0, 900, 900), 224, 'and grows past the 180 px floor')
+assert.equal(dragSize(narrow, 16, 0, 900, 900), 160, 'a shrink input does not grow a narrow column')
 assert.equal(dragSize(waiting, 0, 60, 900), 260, 'edge height grows')
 assert.equal(dragSize(waiting, 0, 900, 900), 540, 'edge height cap is 60% of the shell')
 assert.equal(dragSize({ ...waiting, rect: r(56, 300, 0, 65) }, 0, -16, 900), 65, 'a shrink input cannot grow a short row')
@@ -94,17 +98,28 @@ for (let i = 0; i < 500; i++) {
 const [classic, statusLayout, islands] = BUILT_INS
 const shown = { rail: true, sessions: true, inbox: true }
 const room = { available: 900 - RAIL_WIDTH, inbox: 240 }
-assert.deepEqual(plain(fitColumns(classic, shown, room, undefined)), {})
-assert.deepEqual(plain(fitColumns(classic, shown, room, { sessions: 640, inbox: 640 })), { sessions: 260, inbox: 260 })
-assert.deepEqual(plain(fitColumns(classic, shown, { ...room, inboxMin: 300 }, { inbox: 250 })), { sessions: 237, inbox: 282 })
-assert.deepEqual(plain(fitColumns(classic, shown, { ...room, inboxMin: 360, controlReach: { left: 0, right: 180 } }, { sessions: 640 })), { sessions: 172 })
-assert.deepEqual(plain(fitColumns(statusLayout, shown, room, { sessions: -1, status: NaN })), { sessions: 175, status: 175, inbox: 175 })
-assert.deepEqual(plain(fitColumns(statusLayout, shown, { ...room, controlReach: { left: 120, right: 140 } }, { sessions: 640 })), { sessions: 300, status: 108 })
-assert.deepEqual(plain(fitColumns(statusLayout, { ...shown, inbox: false }, room, undefined)), {})
+assert.deepEqual(plain(fitColumns(classic, shown, room, undefined).caps), {})
+assert.deepEqual(plain(fitColumns(classic, shown, room, { sessions: 640, inbox: 640 }).caps), { sessions: 260, inbox: 260 })
+assert.deepEqual(plain(fitColumns(classic, shown, { ...room, inboxMin: 300 }, { inbox: 250 }).caps), { sessions: 237, inbox: 282 })
+assert.deepEqual(plain(fitColumns(classic, shown, { ...room, inboxMin: 360, controlReach: { left: 0, right: 180 } }, { sessions: 640 }).caps), { sessions: 172 })
+assert.deepEqual(plain(fitColumns(statusLayout, shown, room, { sessions: -1, status: NaN }).caps), { sessions: 175, status: 175, inbox: 175 })
+// Window controls: the outer column needs reach + 180 px, also when its saved or default width is less.
+const reached = fitColumns(statusLayout, shown, { ...room, controlReach: { left: 0, right: 180 } }, undefined)
+assert.deepEqual(plain(reached.needs), { inbox: 360 }, 'the default 240 px inbox needs 360 px under a 180 px overlay')
+assert.equal(reached.caps.inbox, undefined, 'the needed width is never capped')
+assert.deepEqual(plain(reached.caps), { sessions: 127, status: 127 })
+const reachedSaved = fitColumns(statusLayout, shown, { ...room, controlReach: { left: 0, right: 180 } }, { inbox: 200, sessions: 640 })
+assert.deepEqual(plain(reachedSaved.needs), { inbox: 360 }, 'a saved width under the need does not lower it')
+assert.equal(reachedSaved.caps.inbox, undefined)
+assert.deepEqual(plain(fitColumns(islands, { ...shown, inbox: true }, { available: 1024 - RAIL_WIDTH, inbox: 240, controlReach: { left: 0, right: 180 } }, undefined).needs), { inbox: 360 })
+assert.deepEqual(plain(fitColumns(statusLayout, { ...shown, inbox: false }, { ...room, controlReach: { left: 0, right: 150 } }, undefined).needs), { status: 330 }, 'the need goes to the last column')
+assert.deepEqual(plain(fitColumns(statusLayout, shown, { ...room, controlReach: { left: 100, right: 0 } }, undefined).needs), { sessions: 280 }, 'left controls: the first side column')
+assert.deepEqual(plain(fitColumns(statusLayout, shown, room, undefined).needs), {}, 'no controls: no need')
+assert.deepEqual(plain(fitColumns(statusLayout, { ...shown, inbox: false }, room, undefined).caps), {})
 const custom = { grid: { columns: [{ main: 'sessions', width: 220 }, { main: 'status' }, { main: 'waiting' }, { main: 'chat' }] } }
 const customOverhead = columnOverhead({ padding: 20, margins: 0, gap: 10, columns: 6, rail: RAIL_WIDTH })
-assert.deepEqual(plain(fitColumns(custom, shown, { ...room, available: 900 - customOverhead }, undefined)), { sessions: 133, status: 133, waiting: 133, inbox: 133 })
+assert.deepEqual(plain(fitColumns(custom, shown, { ...room, available: 900 - customOverhead }, undefined).caps), { sessions: 133, status: 133, waiting: 133, inbox: 133 })
 const swapped = { ...shown, sessions: false }
 assert.deepEqual(plain(gridColumns(islands, swapped).map(column => column.main)), ['activity', 'waiting', 'chat', 'inbox'])
-assert.deepEqual(plain(fitColumns(islands, swapped, room, { waiting: 640, sessions: 640 })), { waiting: 321, inbox: 198 })
+assert.deepEqual(plain(fitColumns(islands, swapped, room, { waiting: 640, sessions: 640 }).caps), { waiting: 321, inbox: 198 })
 console.log('panel edges ok')

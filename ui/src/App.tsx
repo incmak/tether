@@ -1138,7 +1138,7 @@ function App() {
     setMeasured(current => JSON.stringify(current) === JSON.stringify(next) ? current : next)
   }, [panelsOn, columnNames, lookId, closedPanels, gap, narrowRail, glass, width, unauthorized])
   const overhead = measured?.overhead ?? columnOverhead({ padding: 2 * gap, margins: 0, gap, columns: columns.length, rail })
-  const caps = panelsOn ? fitColumns(fitLayout, shown, {
+  const fit = panelsOn ? fitColumns(fitLayout, shown, {
     available: width - overhead,
     inbox: Math.min(320, Math.max(240, 0.22 * width)),
     inboxMin: lookGrid || !titlebar ? undefined : titlebar.right + HEADER_CLEARANCE,
@@ -1146,10 +1146,11 @@ function App() {
       left: titlebar.left - (measured?.left ?? rail + 2 * gap),
       right: titlebar.right - (measured?.right ?? gap),
     } : undefined,
-  }, savedSizes) : {}
+  }, savedSizes) : { caps: {}, needs: {} }
   const panelStyle = {
     ...panelsOn ? sizeVars(savedSizes) : {},
-    ...Object.fromEntries(Object.entries(caps).map(([name, size]) => [`--fit-${name}`, `${size}px`])),
+    ...Object.fromEntries(Object.entries(fit.needs).map(([name, size]) => [`--need-${name}`, `${size}px`])),
+    ...Object.fromEntries(Object.entries(fit.caps).map(([name, size]) => [`--fit-${name}`, `${size}px`])),
   }
   const showPanel = (name: PanelName) => lookGrid && layoutHas(lookShown, name) && !panelsClosed.includes(name)
   const lookStyle = lookKeep || lookShown.id === 'classic' ? panelStyle as CSSProperties : {

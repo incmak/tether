@@ -267,26 +267,31 @@ interface FitRoom {
 }
 export const HEADER_CLEARANCE = 180
 
-/** Return caps only for side columns that give up width. */
-export function fitColumns(layout: Layout, shown: GridShown, room: FitRoom, saved: Record<string, number> | undefined): Record<string, number> {
+/** caps: the side columns that give up width. needs: the least width of a column that the window controls reach into,
+ *  so its header keeps HEADER_CLEARANCE beside them. A need can be more than the saved or default width: CSS takes
+ *  max(width, need) first and min(that, cap) second. */
+export function fitColumns(layout: Layout, shown: GridShown, room: FitRoom, saved: Record<string, number> | undefined) {
   const columns = gridColumns(layout, shown)
   const sides = columns.filter(column => column.main !== 'chat' && column.main !== 'activity')
   const first = columns.find(column => column.main !== 'activity')
   const last = columns[columns.length - 1]
-  const wanted = sides.map(column => {
+  const hard = sides.map(column => {
+    const reach = (column === first ? room.controlReach?.left : column === last ? room.controlReach?.right : 0) ?? 0
+    return reach > 0 ? Math.ceil(reach + HEADER_CLEARANCE) : 0
+  })
+  const wanted = sides.map((column, index) => {
     const size = saved?.[column.main]
     const fallback = column.main === 'inbox' ? room.inbox : columnWidth(column)
     const width = size !== undefined && Number.isFinite(size) && size > 0 ? Math.round(size) : fallback
-    return column.main === 'inbox' ? Math.max(width, room.inboxMin ?? 0) : width
-  })
-  const hard = sides.map(column => {
-    const reach = (column === first ? room.controlReach?.left : column === last ? room.controlReach?.right : 0) ?? 0
-    return reach > 0 ? reach + HEADER_CLEARANCE : 0
+    return Math.max(width, hard[index], column.main === 'inbox' ? room.inboxMin ?? 0 : 0)
   })
   const fitted = fitPanelWidths(room.available, wanted, { hard })
-  const caps: Record<string, number> = {}
-  sides.forEach((column, index) => { if (fitted[index] < wanted[index]) caps[column.main] = fitted[index] })
-  return caps
+  const caps: Record<string, number> = {}, needs: Record<string, number> = {}
+  sides.forEach((column, index) => {
+    if (fitted[index] < wanted[index]) caps[column.main] = fitted[index]
+    if (hard[index] > 0) needs[column.main] = hard[index]
+  })
+  return { caps, needs }
 }
 
 /** The shell's CSS grid for a layout: three rows (top, main, bottom) and one track per column, left to right. */
@@ -297,7 +302,7 @@ export function gridStyle(layout: Layout, shown: GridShown, margins?: Record<str
     if (main === 'chat') return 'minmax(0, 1fr)'
     if (main === 'activity') return 'auto'
     const fallback = main === 'inbox' ? 'clamp(240px, 22vw, 320px)' : `${columnWidth(column)}px`
-    const width = `min(var(--lw-${main}, ${fallback}), var(--fit-${main}, 9999px))`
+    const width = `min(max(var(--lw-${main}, ${fallback}), var(--need-${main}, 0px)), var(--fit-${main}, 9999px))`
     // A grid track includes the item's margins. Saved widths and fit caps size the panel itself.
     const margin = margins?.[main]
     return margin ? `calc(${width} + (${margin}px))` : width
