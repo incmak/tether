@@ -20,30 +20,44 @@ export const RAIL_NARROW = 48
 /** The chat keeps this much room if the panel floors fit. Dragging cannot take room below it. */
 export const CHAT_MIN = 320
 
-/** Fit side columns and chat into the room left after the rail, gaps and padding. */
-export function fitPanelWidths(room: number, wanted: number[], chatMin = CHAT_MIN, floor = WIDTH.min): number[] {
+/** Horizontal space outside the side column widths and the workspace width. */
+export function columnOverhead({ padding, margins, gap, columns, rail }: {
+  padding: number; margins: number; gap: number; columns: number; rail: number
+}) {
+  return padding + margins + gap * Math.max(0, columns - 1) + rail
+}
+
+interface FitOptions { chatMin?: number; floor?: number; hard?: number[] }
+
+/** Fit side columns and chat into the room left after the shell's horizontal overhead. */
+export function fitPanelWidths(room: number, wanted: number[], options: FitOptions = {}): number[] {
   const nonnegative = (value: number) => Number.isFinite(value) && value > 0 ? value : 0
   const widths = wanted.map(nonnegative)
   if (!Number.isFinite(room) || room <= 0) return widths.map(() => 0)
-  chatMin = nonnegative(chatMin)
-  floor = nonnegative(floor)
+  const chatMin = nonnegative(options.chatMin ?? CHAT_MIN)
+  const floor = nonnegative(options.floor ?? WIDTH.min)
   const total = widths.reduce((sum, width) => sum + width, 0)
   if (total + chatMin <= room) return widths
 
-  const floors = widths.map(width => Math.min(floor, width))
+  const hard = widths.map((width, index) => Math.min(width, nonnegative(options.hard?.[index] ?? 0)))
+  const hardTotal = hard.reduce((sum, width) => sum + width, 0)
+  const floors = widths.map((width, index) => Math.max(Math.min(floor, width), hard[index]))
   const floorTotal = floors.reduce((sum, width) => sum + width, 0)
   const available = room - chatMin
   if (available < floorTotal) {
-    const share = room / (floorTotal + chatMin)
-    return floors.map(width => Math.floor(width * share))
+    const remaining = room - hardTotal
+    if (remaining === 0) return hard
+    if (remaining < 0) return hard.map(width => Math.floor(width * (room / hardTotal)))
+    const share = remaining / (floorTotal - hardTotal + chatMin)
+    return floors.map((width, index) => hard[index] + Math.floor((width - hard[index]) * share))
   }
   const share = total === floorTotal ? 0 : (available - floorTotal) / (total - floorTotal)
-  return widths.map((width, index) => Math.floor(floors[index] + (width - floors[index]) * share))
+  return widths.map((width, index) => Math.max(hard[index], Math.floor(floors[index] + (width - floors[index]) * share)))
 }
 
 const safe = (name: string) => name.replace(/[^a-z0-9-]/g, '')
 /** The saved size key: the panel name for a width, "top" or "bottom" for an edge row height. */
-export const sizeKey = (handle: Pick<Handle, 'name' | 'edge'>) => handle.edge === 'top' || handle.edge === 'bottom' ? handle.edge : safe(handle.name)
+export const sizeKey = (handle: Pick<Handle, 'name' | 'edge'>) => handle.edge === 'bottom' ? 'top' : handle.edge === 'top' ? 'bottom' : safe(handle.name)
 export const sizeVar = (key: string) => key === 'top' || key === 'bottom' ? `--lh-${key}` : `--lw-${safe(key)}`
 
 /** The style variables for the saved sizes of one layout. */
@@ -76,10 +90,14 @@ const clamp = (value: number, min: number, max: number) => Math.round(Math.min(m
  *  `chat` is the chat's width when the panel has the width of handle.rect: a column grows only while the chat keeps CHAT_MIN. */
 export function dragSize(handle: Handle, dx: number, dy: number, room: number, chat?: number) {
   const { rect, edge } = handle
-  const most = Math.max(HEIGHT.min, room * 0.6)
-  if (edge === 'bottom') return clamp(rect.bottom - rect.top + dy, HEIGHT.min, most)
-  if (edge === 'top') return clamp(rect.bottom - rect.top - dy, HEIGHT.min, most)
+  if (edge === 'bottom' || edge === 'top') {
+    const height = rect.bottom - rect.top
+    const delta = edge === 'bottom' ? dy : -dy
+    if (!delta || (delta < 0 && height <= HEIGHT.min)) return Math.round(height)
+    return clamp(height + delta, HEIGHT.min, Math.max(HEIGHT.min, room * 0.6))
+  }
   const width = rect.right - rect.left
+  if (!dx || width < WIDTH.min) return Math.round(width)
   const widest = chat === undefined ? WIDTH.max : Math.min(WIDTH.max, Math.max(WIDTH.min, width + chat - CHAT_MIN))
   return clamp(width + (edge === 'right' ? dx : -dx), WIDTH.min, widest)
 }

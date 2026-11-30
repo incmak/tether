@@ -3,6 +3,7 @@ import { fitPanelWidths } from './panelEdges'
 import type { Api } from './api'
 import manifest from '../../server/ui_manifest.json'
 import { accentFill, accentInk, contrast, luminance } from './tones'
+import type { TitlebarSides } from './titlebar'
 
 // Layouts are data: { id, name, grid, panels, style, theme }. The desktop shell draws the same panels in a different
 // grid; the phone keeps its own UI and takes only the theme and the style. Classic is today's UI and adds nothing.
@@ -258,34 +259,48 @@ export function gridColumns(layout: Layout, shown: GridShown): Column[] {
   return columns
 }
 
-interface FitRoom { width: number; gap: number; padding: number; rail: number; inbox: number; inboxMin?: number }
+interface FitRoom {
+  available: number
+  inbox: number
+  inboxMin?: number
+  controlReach?: TitlebarSides
+}
+export const HEADER_CLEARANCE = 180
 
 /** Return caps only for side columns that give up width. */
 export function fitColumns(layout: Layout, shown: GridShown, room: FitRoom, saved: Record<string, number> | undefined): Record<string, number> {
   const columns = gridColumns(layout, shown)
   const sides = columns.filter(column => column.main !== 'chat' && column.main !== 'activity')
+  const first = columns.find(column => column.main !== 'activity')
+  const last = columns[columns.length - 1]
   const wanted = sides.map(column => {
     const size = saved?.[column.main]
     const fallback = column.main === 'inbox' ? room.inbox : columnWidth(column)
-    const width = size !== undefined && Number.isFinite(size) && size > 0 ? size : fallback
+    const width = size !== undefined && Number.isFinite(size) && size > 0 ? Math.round(size) : fallback
     return column.main === 'inbox' ? Math.max(width, room.inboxMin ?? 0) : width
   })
-  const available = room.width - 2 * room.padding - room.rail - room.gap * (columns.length - 1)
-  const fitted = fitPanelWidths(available, wanted)
+  const hard = sides.map(column => {
+    const reach = (column === first ? room.controlReach?.left : column === last ? room.controlReach?.right : 0) ?? 0
+    return reach > 0 ? reach + HEADER_CLEARANCE : 0
+  })
+  const fitted = fitPanelWidths(room.available, wanted, { hard })
   const caps: Record<string, number> = {}
   sides.forEach((column, index) => { if (fitted[index] < wanted[index]) caps[column.main] = fitted[index] })
   return caps
 }
 
 /** The shell's CSS grid for a layout: three rows (top, main, bottom) and one track per column, left to right. */
-export function gridStyle(layout: Layout, shown: GridShown) {
+export function gridStyle(layout: Layout, shown: GridShown, margins?: Record<string, number>) {
   const columns = gridColumns(layout, shown)
   const track = (column: Column) => {
     const { main } = column
     if (main === 'chat') return 'minmax(0, 1fr)'
     if (main === 'activity') return 'auto'
     const fallback = main === 'inbox' ? 'clamp(240px, 22vw, 320px)' : `${columnWidth(column)}px`
-    return `min(var(--lw-${main}, ${fallback}), var(--fit-${main}, 9999px))`
+    const width = `min(var(--lw-${main}, ${fallback}), var(--fit-${main}, 9999px))`
+    // A grid track includes the item's margins. Saved widths and fit caps size the panel itself.
+    const margin = margins?.[main]
+    return margin ? `calc(${width} + (${margin}px))` : width
   }
   const row = (pick: (column: Column) => Area) => `"${columns.map(pick).join(' ')}"`
   return {

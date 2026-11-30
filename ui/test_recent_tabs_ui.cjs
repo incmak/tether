@@ -10,7 +10,7 @@ const panelEdges = {}
 runInNewContext(ts.transpileModule(readFileSync(path.join(__dirname, 'src/panelEdges.ts'), 'utf8'), {
   compilerOptions: { target: ts.ScriptTarget.ES2020, module: ts.ModuleKind.CommonJS },
 }).outputText, { exports: panelEdges })
-const { RAIL_WIDTH, RAIL_NARROW } = panelEdges
+const { CHAT_MIN, WIDTH, RAIL_WIDTH, RAIL_NARROW } = panelEdges
 
 const dist = path.resolve(process.env.DIST || path.join(__dirname, 'dist'))
 const origin = 'http://localhost:43178'
@@ -453,6 +453,191 @@ const outsideShell = page => page.locator('.app-shell > *').evaluateAll(children
   return left < -0.5 || right > document.documentElement.clientWidth + 0.5 ? [{ element: child.className, left, right }] : []
 }))
 
+const wideSizes = { sessions: 640, status: 640, waiting: 640, inbox: 640 }
+const savedPanelSizes = page => page.evaluate(key => JSON.parse(localStorage.getItem(key)).panelSizes, prefKey)
+const widthOf = panel => panel.evaluate(el => el.getBoundingClientRect().width)
+const gripFor = (page, name) => page.getByRole('separator', { name: `Resize ${name}`, exact: true })
+async function gripPoint(grip) {
+  const { x, y, width, height } = await grip.boundingBox()
+  const vertical = await grip.getAttribute('aria-orientation') === 'vertical'
+  return [x + width * (vertical ? 0.5 : 0.6), y + height * (vertical ? 0.6 : 0.5)]
+}
+
+async function fitCase(browser, { layout, custom, width, sizes, overlay }, run) {
+  const context = await browser.newContext({ viewport: { width, height: 700 }, serviceWorkers: 'block' })
+  try {
+    const { page, errors } = await setup(context, { saved: {
+      look: { layout, surface: 'flat', backdrop: 'ember', custom },
+      layout: { desktop: { sidebar: true, inbox: true } },
+      panelSizes: sizes ? { [layout]: sizes } : {},
+    }, layouts: [customA, customB] })
+    if (overlay) await page.addInitScript(({ left, right }) => {
+      const mock = Object.assign(new EventTarget(), { visible: true, left, right })
+      mock.getTitlebarAreaRect = () => new DOMRect(mock.left, 0, document.documentElement.clientWidth - mock.left - mock.right, 38)
+      Object.defineProperty(navigator, 'windowControlsOverlay', { value: mock })
+    }, overlay)
+    await page.goto(chatUrl)
+    await page.locator('.workspace-bar').waitFor()
+    await panelGripsReady(page)
+    await run(page)
+    assert.deepEqual(errors, [])
+  } finally {
+    await context.close()
+  }
+}
+
+async function fitTitlebar(browser, check) {
+  for (const [layout, right, sizes] of [
+    ['classic', 180, { sessions: 640 }], ['classic', 140, wideSizes], ['status', 140, wideSizes],
+  ]) {
+    await fitCase(browser, { layout, width: 900, sizes, overlay: { left: 0, right } }, async page => {
+      // Headless Chromium cannot set the titlebar env values. Apply the real stylesheet's overlay rules,
+      // then supply the root value that env(titlebar-area-*) would have given them.
+      await page.evaluate(right => {
+        for (const sheet of document.styleSheets) {
+          for (const rule of sheet.cssRules) {
+            if (rule instanceof CSSMediaRule && rule.conditionText === '(display-mode: window-controls-overlay)') rule.media.mediaText = 'all'
+          }
+        }
+        document.documentElement.style.setProperty('--titlebar-right', right + 'px')
+      }, right)
+      const inbox = page.locator('.inbox')
+      const close = inbox.getByRole('button', { name: /^Hide Needs you/ })
+      await inbox.and(page.locator('[data-wco="r"]')).waitFor()
+      const label = `${layout} 900px, ${right}px right overlay`
+      await check(`${label}: inbox width keeps the header clear`, async () => {
+        const wanted = sizes.inbox ?? right + 180
+        const hard = Math.min(wanted, right + 180)
+        const width = await widthOf(inbox)
+        assert.ok(width >= hard, `rendered inbox is ${width}px, needs ${hard}px`)
+      })
+      await check(`${label}: native overlay starts after the inbox close button`, async () => {
+        const edge = await close.evaluate(el => el.getBoundingClientRect().right)
+        assert.ok(edge <= 900 - right, `close button right edge x=${edge}, overlay starts at x=${900 - right}`)
+      })
+      if (process.env.SHOTS && layout === 'classic' && right === 180) {
+        await page.screenshot({ path: path.join(process.env.SHOTS, 'round6-classic-overlay-900.png') })
+      }
+      await check(`${label}: inbox close takes a real click`, async () => {
+        await close.click({ timeout: 1500 })
+        await inbox.waitFor({ state: 'hidden' })
+      })
+    })
+  }
+  await fitCase(browser, { layout: 'custom:fit-right', custom: customB, width: 900, sizes: wideSizes, overlay: { left: 220, right: 0 } }, async page => {
+    const sidebar = page.locator('.sidebar')
+    const left = await sidebar.evaluate(el => el.getBoundingClientRect().left)
+    assert.equal(left, 72, 'shell padding, rail and gap precede Sessions')
+    await check('custom:fit-right: left controls keep the first side column wide enough', async () => {
+      const width = await widthOf(sidebar)
+      const hard = 220 - left + 180
+      assert.ok(width >= hard, `rendered Sessions is ${width}px, needs ${hard}px`)
+    })
+    await page.evaluate(() => {
+      const overlay = navigator.windowControlsOverlay
+      overlay.left = 260
+      overlay.dispatchEvent(new Event('geometrychange'))
+    })
+    await check('custom:fit-right: geometrychange updates the left clearance', async () => {
+      const hard = 260 - left + 180
+      const width = await widthOf(sidebar)
+      assert.ok(width >= hard, `rendered Sessions is ${width}px, needs ${hard}px`)
+    })
+  })
+}
+
+async function fitResizes(browser, check) {
+  const snapshot = (page, panel, key) => page.locator('.app-shell').evaluate((shell, { panel, key, prefKey }) => {
+    const size = shell.querySelector(panel).getBoundingClientRect()
+    return {
+      rendered: key === 'top' || key === 'bottom' ? size.height : size.width,
+      inline: shell.style.getPropertyValue(`--l${key === 'top' || key === 'bottom' ? 'h' : 'w'}-${key}`),
+      saved: JSON.parse(localStorage.getItem(prefKey)).panelSizes,
+    }
+  }, { panel, key, prefKey })
+
+  for (const [layout, width, sizes, custom, name, key] of [
+    ['custom:fit-left', 900, wideSizes, customA, 'Waiting on you', 'waiting'],
+    ['classic', 1700, { sessions: 432 }, undefined, 'Sessions', 'sessions'],
+    ['classic', 1700, undefined, undefined, 'Sessions', 'sessions'],
+    ['islands', 1280, { top: 140 }, undefined, 'Waiting on you', 'top'],
+    ['vscode', 1280, { bottom: 170 }, undefined, 'Waiting on you', 'bottom'],
+  ]) {
+    await fitCase(browser, { layout, width, sizes, custom }, async page => {
+      const grip = gripFor(page, name), panel = selectors[name]
+      const before = await snapshot(page, panel, key)
+      const label = `${layout} ${width}px, ${key} ${sizes ? 'saved' : 'default'}`
+      await check(`${label}: grip click without movement keeps size and prefs`, async () => {
+        await page.mouse.click(...await gripPoint(grip))
+        assert.deepEqual(await snapshot(page, panel, key), before)
+      })
+      if (key === 'top' || key === 'bottom') {
+        await check(`${label}: edge row resizes in the requested direction`, async () => {
+          if (key === 'bottom') {
+            const atLimit = await snapshot(page, panel, key)
+            await grip.press('ArrowUp')
+            assert.deepEqual(await snapshot(page, panel, key), atLimit, 'height cap preserves the saved value')
+          }
+          await grip.press(key === 'top' ? 'ArrowUp' : 'ArrowDown')
+          const after = await snapshot(page, panel, key)
+          assert.ok(after.rendered < before.rendered, `${before.rendered}px -> ${after.rendered}px`)
+          assert.equal(after.saved[layout][key], after.rendered)
+        })
+      }
+    })
+  }
+  await fitCase(browser, { layout: 'status', width: 900, sizes: wideSizes }, async page => {
+    const before = await snapshot(page, '.l-status', 'status')
+    assert.ok(before.rendered < WIDTH.min)
+    await check('status 900px: shrink key below the floor keeps size and prefs', async () => {
+      await gripFor(page, 'Status').press('ArrowRight')
+      assert.deepEqual(await snapshot(page, '.l-status', 'status'), before)
+    })
+  })
+  for (const input of ['keyboard', 'pointer']) {
+    await fitCase(browser, { layout: 'classic', width: 1100, sizes: { sessions: 640 } }, async page => {
+      const grip = gripFor(page, 'Sessions')
+      const before = await snapshot(page, '.sidebar', 'sessions')
+      assert.ok(before.rendered > WIDTH.min && before.rendered < 640)
+      if (input === 'keyboard') {
+        await check('classic 1100px: capped grow key keeps saved 640px', async () => {
+          await grip.press('ArrowRight')
+          assert.deepEqual(await snapshot(page, '.sidebar', 'sessions'), before)
+        })
+      } else {
+        await check('classic 1100px: a drag back to the start restores the inline width', async () => {
+          const [x, y] = await gripPoint(grip)
+          await page.mouse.move(x, y)
+          await page.mouse.down()
+          try {
+            await page.mouse.move(x - 32, y)
+            assert.ok(await widthOf(page.locator('.sidebar')) < before.rendered)
+            await page.mouse.move(x, y)
+          } finally {
+            await page.mouse.up()
+          }
+          assert.deepEqual(await snapshot(page, '.sidebar', 'sessions'), before)
+        })
+      }
+      await panelGripsReady(page)
+      await check(`classic 1100px: capped panel shrinks after ${input} input`, async () => {
+        const start = await snapshot(page, '.sidebar', 'sessions')
+        if (input === 'keyboard') {
+          await grip.press('Shift+ArrowLeft')
+        } else {
+          const [x, y] = await gripPoint(grip)
+          await page.mouse.move(x, y)
+          await page.mouse.down()
+          try { await page.mouse.move(x - 32, y) } finally { await page.mouse.up() }
+        }
+        const after = await snapshot(page, '.sidebar', 'sessions')
+        assert.ok(after.rendered < start.rendered, `${start.rendered}px -> ${after.rendered}px`)
+        assert.equal(after.saved.classic.sessions, after.rendered)
+      })
+    })
+  }
+}
+
 async function fitLayouts(browser) {
   const failures = []
   let cases = 0
@@ -468,6 +653,8 @@ async function fitLayouts(browser) {
     ['custom:fit-left', ['Sessions', 'Status', 'Waiting on you'], customA],
     ['custom:fit-right', ['Sessions', 'Status', 'Waiting on you'], customB],
     ['classic', ['Sessions'], undefined, 'glass'],
+    ['status', ['Sessions', 'Status'], undefined, 'glass'],
+    ['custom:fit-left', ['Sessions', 'Status', 'Waiting on you'], customA, 'glass'],
   ]) {
     for (const oversized of [false, true]) {
       const context = await browser.newContext({ viewport: { width: 900, height: 700 }, serviceWorkers: 'block' })
@@ -475,14 +662,29 @@ async function fitLayouts(browser) {
         const saved = {
           look: { layout, surface, backdrop: 'ember', custom },
           layout: { desktop: { sidebar: true, inbox: true } },
-          panelSizes: oversized ? { [layout]: { sessions: 640, status: 640, waiting: 640, inbox: 640 } } : {},
+          panelSizes: oversized ? { [layout]: wideSizes } : {},
         }
         const { page, errors } = await setup(context, { saved, layouts: [customA, customB] })
+        const checkFirstFrame = layout === 'classic' && surface === 'glass' && oversized
+        if (checkFirstFrame) await page.addInitScript(() => {
+          const record = () => {
+            const workspace = document.querySelector('.app-shell > .workspace')
+            if (!workspace) requestAnimationFrame(record)
+            else window.firstWorkspaceWidth = workspace.getBoundingClientRect().width
+          }
+          requestAnimationFrame(record)
+        })
         await page.goto(chatUrl)
         await page.locator(custom ? '.app-shell[data-layout="custom"] .workspace-bar' : '.workspace-bar').waitFor()
         const sidebar = page.locator('.workspace-bar button[aria-label^="Sidebar"]')
         const inbox = page.locator('.inbox'), inboxToggle = page.locator('.workspace-bar .inbox-toggle')
         await inbox.waitFor()
+        if (checkFirstFrame) await check('classic glass 900px, saved 640px: first workspace frame gets its minimum', async () => {
+          await page.waitForFunction(() => window.firstWorkspaceWidth !== undefined)
+          const width = await page.evaluate(() => window.firstWorkspaceWidth)
+          assert.ok(width >= CHAT_MIN - 0.5, `first frame workspace is ${width}px`)
+          if (process.env.SHOTS) await page.screenshot({ path: path.join(process.env.SHOTS, 'round6-classic-glass-900.png') })
+        })
         for (const width of oversized ? [900] : [900, 1024, 1280]) {
           if (page.viewportSize().width !== width) {
             await page.setViewportSize({ width, height: 700 })
@@ -495,11 +697,21 @@ async function fitLayouts(browser) {
             const label = `${layout} ${surface} ${width}px, inbox ${open ? 'open' : 'closed'}${oversized ? ', saved 640px' : ''}`
             cases += 1
             await check(`${label}: shell bounds`, async () => assert.deepEqual(await outsideShell(page), []))
+            await check(`${label}: workspace gets its minimum or every side is at its floor`, async () => {
+              const workspace = await widthOf(page.locator('.workspace'))
+              const sides = await page.locator('.panel-edge.vertical .panel-grip').evaluateAll((grips, selectors) =>
+                Object.fromEntries(grips.map(grip => {
+                  const name = grip.getAttribute('aria-label').slice('Resize '.length)
+                  return [name, document.querySelector(selectors[name]).getBoundingClientRect().width]
+                })), selectors)
+              assert.ok(workspace >= CHAT_MIN - 0.5 || Object.values(sides).every(width => width <= WIDTH.min + 0.5),
+                `workspace is ${workspace}px, side widths ${JSON.stringify(sides)}`)
+            })
             if (process.env.SHOTS && !oversized && open && ((custom === customA && width === 900) || (custom === customB && width === 1280))) {
-              await page.screenshot({ path: path.join(process.env.SHOTS, `round5-${custom.id}-${width}.png`) })
+              await page.screenshot({ path: path.join(process.env.SHOTS, `round6-${custom.id}-${surface}-${width}.png`) })
             }
             await check(`${label}: rail width`, async () => {
-              // The fit in App.tsx uses these two numbers; an icon-bar layout (data-activity) has the narrow rail.
+              // An icon-bar layout (data-activity) has the narrow rail.
               const narrow = await page.locator('.app-shell').evaluate(el => el.hasAttribute('data-activity'))
               assert.equal(await page.locator('.app-rail').evaluate(el => el.getBoundingClientRect().width), narrow ? RAIL_NARROW : RAIL_WIDTH)
             })
@@ -538,7 +750,7 @@ async function fitLayouts(browser) {
         }
         if (oversized) {
           await check(`${layout} ${surface}: fit preserves saved sizes`, async () => assert.deepEqual(
-            await page.evaluate(key => JSON.parse(localStorage.getItem(key)).panelSizes, prefKey), saved.panelSizes))
+            await savedPanelSizes(page), saved.panelSizes))
           await page.setViewportSize({ width: 3300, height: 700 })
           if (!await inbox.isVisible()) await inboxToggle.click({ timeout: 1500 })
           const columns = custom || layout === 'status' ? [...labels, 'Needs you'] : ['Sessions', 'Needs you']
@@ -558,7 +770,6 @@ async function fitLayouts(browser) {
             await page.mouse.down()
             try {
               await page.mouse.move(x + width / 2 + 32, y + height * 0.6)
-              assert.ok(await page.locator('.app-shell').evaluate(el => el.style.getPropertyValue('--lw-waiting')))
               assert.deepEqual(await outsideShell(page), [])
             } finally {
               await page.mouse.up()
@@ -568,7 +779,6 @@ async function fitLayouts(browser) {
           await check('custom:fit-left 900px: arrow key keeps the shell inside', async () => {
             await grip.press('Enter')
             await grip.press('ArrowRight')
-            assert.ok(await page.locator('.app-shell').evaluate(el => el.style.getPropertyValue('--lw-waiting')))
             assert.deepEqual(await outsideShell(page), [])
           })
         }
@@ -578,6 +788,8 @@ async function fitLayouts(browser) {
       }
     }
   }
+  await fitTitlebar(browser, check)
+  await fitResizes(browser, check)
   console.log(`Panel fit: ${cases} layout cases, ${failures.length} failed checks`)
   assert.deepEqual(failures, [])
 }

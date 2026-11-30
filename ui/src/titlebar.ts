@@ -69,14 +69,20 @@ function subscribeTitlebar(notify: () => void) {
   }
 }
 
-function titlebarRight() {
+export type TitlebarSides = { left: number; right: number }
+let lastSides: TitlebarSides | null = null
+
+function titlebarSides() {
   const overlay = windowControlsOverlay()
   if (!overlay?.visible) return null
   const { x, width } = overlay.getTitlebarAreaRect()
-  return Math.max(0, document.documentElement.clientWidth - x - width)
+  const left = Math.max(0, x)
+  const right = Math.max(0, document.documentElement.clientWidth - x - width)
+  if (lastSides?.left !== left || lastSides.right !== right) lastSides = { left, right }
+  return lastSides
 }
 
-export const useTitlebarRight = () => useSyncExternalStore(subscribeTitlebar, titlebarRight)
+export const useTitlebarSides = () => useSyncExternalStore(subscribeTitlebar, titlebarSides)
 
 export function useWindowControls(shown: boolean) {
   useEffect(() => {

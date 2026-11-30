@@ -8,12 +8,12 @@ const mod = {}
 const browser = new EventTarget()
 const overlay = new EventTarget()
 const document = { documentElement: { clientWidth: 900 } }
-let readRight, watchRight
+let readSides, watchSides
 runInNewContext(code, {
   exports: mod, window: browser, document, navigator: { windowControlsOverlay: overlay },
-  require: () => ({ useSyncExternalStore: (subscribe, snapshot) => { watchRight = subscribe; readRight = snapshot; return snapshot() } }),
+  require: () => ({ useSyncExternalStore: (subscribe, snapshot) => { watchSides = subscribe; readSides = snapshot; return snapshot() } }),
 })
-const { controlInsets, useTitlebarRight } = mod
+const { controlInsets, useTitlebarSides } = mod
 const plain = value => JSON.parse(JSON.stringify(value))
 const box = (left, right, top = 0, bottom = 900) => ({ left, right, top, bottom })
 // Windows/Linux: controls on the right, 138px wide, strip 32px high, free area 0..1302 of 1440.
@@ -31,13 +31,15 @@ assert.deepEqual(plain(controlInsets(box(300, 1440), mac, 1440)), { left: 0, rig
 assert.deepEqual(plain(controlInsets(box(1100, 1440), { x: 0, width: 0, height: 0 }, 1440)), { left: 0, right: 0, height: 0 })
 assert.deepEqual(plain(controlInsets(box(1100, 1440, 0, 0), win, 1440)), { left: 0, right: 0, height: 0 })
 
-// Classic fits the inbox against the right controls on the first render and when their geometry changes.
+// The fit reads both sides on the first render and when the overlay geometry changes.
 let area = { x: 50, width: 700 }
 overlay.visible = true
 overlay.getTitlebarAreaRect = () => area
-assert.equal(useTitlebarRight(), 150)
+const first = useTitlebarSides()
+assert.deepEqual(plain(first), { left: 50, right: 150 })
+assert.equal(readSides(), first, 'unchanged geometry returns the same snapshot')
 const changes = []
-const stop = watchRight(() => changes.push(readRight()))
+const stop = watchSides(() => changes.push(readSides()))
 area = { x: 40, width: 760 }
 overlay.dispatchEvent(new Event('geometrychange'))
 overlay.visible = false
@@ -45,7 +47,7 @@ overlay.dispatchEvent(new Event('geometrychange'))
 overlay.visible = true
 document.documentElement.clientWidth = 920
 browser.dispatchEvent(new Event('resize'))
-assert.deepEqual(changes, [100, null, 120])
+assert.deepEqual(plain(changes), [{ left: 40, right: 100 }, null, { left: 40, right: 120 }])
 stop()
 overlay.dispatchEvent(new Event('geometrychange'))
 browser.dispatchEvent(new Event('resize'))

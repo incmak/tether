@@ -17,7 +17,7 @@ import { usePrefs } from './prefs'
 import { resumeBackground } from './backgrounds'
 import { applyPhoto, usePhotoStage } from './photoLook'
 import { applyScheme } from './schemes'
-import { DEFAULT_LOOK, PHOTO_URL, type Look, type PanelName, applyLayoutTheme, fitColumns, gridStyle, hasPanel as layoutHas, lookKey, lookLayout, themeMode, variantAttrs } from './layouts'
+import { CLASSIC, DEFAULT_LOOK, HEADER_CLEARANCE, PHOTO_URL, type Look, type PanelName, applyLayoutTheme, fitColumns, gridColumns, gridStyle, hasPanel as layoutHas, lookKey, lookLayout, themeMode, variantAttrs } from './layouts'
 import { StatusColumn, WaitingPanel } from './LayoutPanels'
 import './layouts.css'
 import './glass.css'
@@ -98,13 +98,13 @@ import './App.css'
 import './TabletChat.css'
 import './screens.css'
 import './TitleBar.css'
-import { useTitlebarRight, useWindowControls } from './titlebar'
+import { useTitlebarSides, useWindowControls } from './titlebar'
 import { PanelHandles } from './PanelHandles'
 import { decisions as workDecisions, itemsByPane, useWork } from './work'
 import { DecisionsGroup, useDecisionAnswers } from './WorkItems'
 import { WorkSheet } from './WorkBoard'
 import type { WorkView } from './WorkBoard'
-import { RAIL_NARROW, RAIL_WIDTH, sizeVars } from './panelEdges'
+import { PANELS as SIDE_PANEL_SELECTORS, RAIL_NARROW, RAIL_WIDTH, columnOverhead, sizeVars } from './panelEdges'
 import { useActivityPing } from './activityPing'
 import { useUsageLog } from './uiUsage'
 import { useQuickCreate } from './QuickToast'
@@ -116,6 +116,38 @@ function subscribeViewportWidth(notify: () => void) {
   return () => window.removeEventListener('resize', notify)
 }
 const TABLET_PANEL_KEY = 'tether.tablet.sessions-panel'
+
+const columnSelectors: Record<string, string> = { ...SIDE_PANEL_SELECTORS, activity: '.app-rail', chat: '.workspace' }
+
+function measureColumnRoom(shell: HTMLElement, columnNames: string) {
+  const shellStyle = getComputedStyle(shell)
+  const px = (value: string) => parseFloat(value) || 0
+  const paddingLeft = px(shellStyle.paddingLeft), paddingRight = px(shellStyle.paddingRight)
+  const gap = px(shellStyle.columnGap)
+  // Follow track order. A panel in a top or bottom row shares its track with a main area.
+  const children = Array.from(shell.children) as HTMLElement[]
+  const columns = columnNames.split(' ').flatMap(name => {
+    const selector = columnSelectors[name]
+    const child = children.find(element => element.dataset.area === name || (selector && element.matches(selector)))
+    if (!child) return []
+    const style = getComputedStyle(child)
+    if (style.display === 'none' || style.position === 'absolute' || style.position === 'fixed') return []
+    return [{ name, child, left: px(style.marginLeft), right: px(style.marginRight) }]
+  })
+  const rail = columns.find(column => column.name === 'activity')
+  const railWidth = rail?.child.getBoundingClientRect().width ?? 0
+  const first = columns.find(column => column !== rail)
+  return {
+    overhead: columnOverhead({
+      padding: paddingLeft + paddingRight, gap, columns: columns.length, rail: railWidth,
+      margins: columns.reduce((sum, column) => sum + column.left + column.right, 0),
+    }),
+    left: paddingLeft + (rail ? rail.left + railWidth + rail.right + gap : 0) + (first?.left ?? 0),
+    right: paddingRight + (columns[columns.length - 1]?.right ?? 0),
+    margins: Object.fromEntries(columns.filter(column => column.left + column.right !== 0)
+      .map(column => [column.name, column.left + column.right])),
+  }
+}
 
 // One tap turns notifications for this pane off or on. Hidden until this browser has notifications on.
 
@@ -1085,14 +1117,35 @@ function App() {
   // Panel sizes and closed panels (PanelHandles.tsx), per layout on this device. Only the wide workspace uses them.
   const panelsOn = wide && !!view && !home && !files && !share
   const width = useSyncExternalStore(subscribeViewportWidth, viewportWidth)
-  const titlebarRight = useTitlebarRight()
+  const titlebar = useTitlebarSides()
   const gap = lookGrid ? lookShown.style.gap : 0
+  const glass = deviceLook.surface === 'glass'
   const savedSizes = prefs.panelSizes[lookId]
-  const panelsClosed = lookGrid ? (prefs.panelsClosed[lookId] ?? []).filter(name => layoutHas(lookShown, name as PanelName)) : []
-  const shown = { rail: wide, sessions: desk.sidebar && layoutHas(lookShown, 'sessions'), inbox: desk.inbox, closed: panelsClosed }
-  const caps = panelsOn ? fitColumns(lookShown, shown, {
-    width, gap, padding: gap, rail: lookGrid && layoutHas(lookShown, 'activity') ? RAIL_NARROW : RAIL_WIDTH, inbox: Math.min(320, Math.max(240, 0.22 * width)),
-    inboxMin: lookGrid || titlebarRight === null ? undefined : titlebarRight + 180,
+  const closedPanels = lookGrid ? prefs.panelsClosed[lookId] : undefined
+  const panelsClosed = (closedPanels ?? []).filter(name => layoutHas(lookShown, name as PanelName))
+  const fitLayout = lookGrid ? lookShown : CLASSIC
+  const shown = { rail: wide, sessions: desk.sidebar && layoutHas(fitLayout, 'sessions'), inbox: desk.inbox, closed: panelsClosed }
+  const columns = panelsOn ? gridColumns(fitLayout, shown) : []
+  const columnNames = columns.map(column => column.main).join(' ')
+  const narrowRail = lookGrid && layoutHas(lookShown, 'activity')
+  const rail = narrowRail ? RAIL_NARROW : RAIL_WIDTH
+  const shellRef = useRef<HTMLElement>(null)
+  const [measured, setMeasured] = useState<ReturnType<typeof measureColumnRoom> | null>(null)
+  useLayoutEffect(() => {
+    if (!panelsOn || !shellRef.current) return
+    const next = measureColumnRoom(shellRef.current, columnNames)
+    // Match the committed shell geometry before paint.
+    setMeasured(current => JSON.stringify(current) === JSON.stringify(next) ? current : next)
+  }, [panelsOn, columnNames, lookId, closedPanels, gap, narrowRail, glass, width, unauthorized])
+  const overhead = measured?.overhead ?? columnOverhead({ padding: 2 * gap, margins: 0, gap, columns: columns.length, rail })
+  const caps = panelsOn ? fitColumns(fitLayout, shown, {
+    available: width - overhead,
+    inbox: Math.min(320, Math.max(240, 0.22 * width)),
+    inboxMin: lookGrid || !titlebar ? undefined : titlebar.right + HEADER_CLEARANCE,
+    controlReach: titlebar ? {
+      left: titlebar.left - (measured?.left ?? rail + 2 * gap),
+      right: titlebar.right - (measured?.right ?? gap),
+    } : undefined,
   }, savedSizes) : {}
   const panelStyle = {
     ...panelsOn ? sizeVars(savedSizes) : {},
@@ -1101,10 +1154,9 @@ function App() {
   const showPanel = (name: PanelName) => lookGrid && layoutHas(lookShown, name) && !panelsClosed.includes(name)
   const lookStyle = lookKeep || lookShown.id === 'classic' ? panelStyle as CSSProperties : {
     '--l-radius': `${lookShown.style.radius}px`, '--l-gap': `${gap}px`, ...lookShown.grid.chatWidth ? { '--l-chat': `${lookShown.grid.chatWidth}px` } : {}, ...panelStyle,
-    ...lookGrid ? gridStyle(lookShown, shown) : {},
+    ...lookGrid ? gridStyle(lookShown, shown, measured?.margins) : {},
   } as CSSProperties
   // Glass options (Settings › Style): only safe values reach CSS. The photo URL must be one of Tether's own backgrounds.
-  const glass = deviceLook.surface === 'glass'
   const tint = glass && deviceLook.tint && /^#[0-9a-f]{6}$/i.test(deviceLook.tint) ? deviceLook.tint : undefined
   const photo = glass && deviceLook.backdrop === 'photo' && deviceLook.photo && PHOTO_URL.test(deviceLook.photo.url) ? deviceLook.photo.url : undefined
   const fill = glass && typeof deviceLook.fill === 'number' ? Math.min(0.9, Math.max(0.3, deviceLook.fill)) : undefined
@@ -1148,7 +1200,7 @@ function App() {
   const shellClass = ['app-shell', (view || (wide && home)) && !desk.sidebar && 'no-sidebar', wide && 'with-rail',
     files && 'screen-files', wide && share && 'screen-share', home && wide && 'screen-home', (home || noTerminal) && !wide && 'phone-home',
     tablet ? 'tablet-shell' : !wide && 'phone-tabs', phoneFiles && 'phone-files', !wide && share && 'phone-share'].filter(Boolean).join(' ')
-  return <WordsContext.Provider value={words}><main className={shellClass} data-tablet-panel={tablet && !tabletPanelShown ? 'closed' : undefined} style={shellStyle} {...lookAttrs}>
+  return <WordsContext.Provider value={words}><main ref={shellRef} className={shellClass} data-tablet-panel={tablet && !tabletPanelShown ? 'closed' : undefined} style={shellStyle} {...lookAttrs}>
     {wide && <Rail screen={home ? 'home' : screen} waiting={waitingCount} onScreen={chooseScreen} onLive={openLive} />}
     {tablet && phoneNavigation && <TabletRail api={api} navigation={phoneNavigation} panelOpen={tabletPanelShown} onTogglePanel={toggleTabletPanel}
       catchUp={waitCount(visiblePanes, now, prefs.attention)} sessions={sessions} selected={openId} onOpenPane={openPane}
@@ -1199,7 +1251,7 @@ function App() {
     {deck && <ActionDeck api={api} items={deckCards} sessions={sessions} review={review} onOpen={openPane} onClose={() => setDeck(false)} onUpdate={() => void refresh()} />}
     {liveMode && <Suspense fallback={<Loading as="div" className="lazy-float" label={`Opening ${ASSISTANT}…`} />}><Live api={api} panes={panes} attention={{ asks: waiting, count: waitingCount, done: groups.done.map(card => card.pane.id) }} selected={pane} acts={prefs.fridayActs} onShowPane={onShowPane} onShowSession={onShowSession} commands={view ? commands.filter(item => !item.label.includes('Live mode')) : []} onClose={() => setLive(false)} onBacklog={() => setBacklog({ mode: 'sheet' })} reveal={liveReveal} from={liveFrom} /></Suspense>}
     {view && <Inbox api={api} items={inbox} sessions={sessions} selected={openId} open={desk.inbox} decisions={decisionsGroup(true)} decisionCount={decisionCount} onToggle={() => { if (!home) setDesk({ inbox: !desk.inbox }) }} onOpen={openPane} onUpdate={() => void refresh()} />}
-    {panelsOn && <PanelHandles grid={lookShown.grid} closed={panelsClosed}
+    {panelsOn && <PanelHandles grid={fitLayout.grid} closed={panelsClosed}
       onSize={(key, size) => update(current => { const sizes = { ...current.panelSizes[lookId] }; if (size === null) delete sizes[key]; else sizes[key] = size; return { panelSizes: { ...current.panelSizes, [lookId]: sizes } } })}
       onClose={name => { if (name === 'sessions') setDesk({ sidebar: false }); else if (name === 'inbox') setDesk({ inbox: false }); else update(current => ({ panelsClosed: { ...current.panelsClosed, [lookId]: [...new Set([...(current.panelsClosed[lookId] ?? []), name])] } })) }}
       onOpen={name => update(current => ({ panelsClosed: { ...current.panelsClosed, [lookId]: (current.panelsClosed[lookId] ?? []).filter(item => item !== name) } }))} />}
