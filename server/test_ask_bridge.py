@@ -673,11 +673,13 @@ class HttpRoundtripTests(unittest.TestCase):
             env.pop('MOBILE_TMUX_PORT', None)
             env.pop('TMUX', None)  # verify_entry is mocked to the empty socket
             process = None
+            # An open phone stream (WATCHING) marks the pane as watched with no time window. A one-time WATCHED stamp
+            # ages out after WATCH_GRACE, and a slow hook start-up made the ask vanish (B499, CPUQuota=1%).
             with patch.object(bridge, 'pending', store), patch.object(bridge, 'enabled', return_value=True), \
                     patch.object(server, 'choose', return_value=entry), patch.object(bridge, 'verify_entry', return_value=''), \
                     patch.object(auth, 'TOKEN_FILE', token), patch.object(auth, 'MODE', 'token'), \
-                    patch.dict(server.WATCHED, {'%9': time.monotonic()} if watched else {}, clear=True), \
-                    patch.dict(server.WATCHING, clear=True), \
+                    patch.dict(server.WATCHED, clear=True), \
+                    patch.dict(server.WATCHING, {'%9': 1} if watched else {}, clear=True), \
                     patch.object(store, 'register', side_effect=record_register) as register, \
                     patch.object(store, 'poll', wraps=store.poll) as poll:
                 worker.start()
@@ -699,8 +701,7 @@ class HttpRoundtripTests(unittest.TestCase):
                     while not registered.wait(.02) and process.poll() is None:
                         pass
                     ask = store.attention(entry)
-                    # Exit code 0 and no ask: the hook fell through, e.g. its own 1 s register request timed out
-                    # because the server answered too slowly (seen at CPUQuota=1%, B499).
+                    # Exit code 0 and no ask: the hook fell through, for example a request hit its own 1 s timeout.
                     self.assertIsNotNone(ask, f'no live ask; hook exit code {process.poll()}')
                     connection = http.client.HTTPConnection('127.0.0.1', httpd.server_port, timeout=3)
                     try:
