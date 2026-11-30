@@ -23,7 +23,9 @@ import unicodedata
 
 import agents
 import attention
+import audit
 import auth
+import caller_pane
 import codex_messages
 import helper_tabs
 import history
@@ -32,6 +34,7 @@ import needs
 import parser_store
 import paths
 import push
+import undo_store
 
 PATH = '/mobile/api/coordinator'
 ROLE_PATH = '/mobile/api/coordinator-role'
@@ -352,12 +355,23 @@ def serve(handler, body, *, sessions, fresh, lock, run, status, fresh_status, se
             or not hmac.compare_digest(credential.encode(), auth.session_value().encode())):
         handler.respond(403, {'error': 'Local hook authentication required.'})
         return
-    entries = sessions()
-    caller = next((entry for entry in entries if entry['id'] == body.get('session')), None)
-    if caller is None:
-        raise ValueError('That session has ended. Select another tab.')
-    handler.respond(*act(body, caller, entries, fresh=fresh, lock=lock, run=run, status=status,
-                         fresh_status=fresh_status, send=send, last_reply=last_reply, timeline=timeline))
+    claimed = body.get('session')
+    try:
+        caller_pane.verify(handler, claimed)
+    except caller_pane.Mismatch:
+        handler.respond(403, {'error': caller_pane.MISMATCH_MESSAGE.format(claimed=claimed)})
+        return
+    except caller_pane.Unknown:
+        handler.respond(503, {'error': caller_pane.UNKNOWN_MESSAGE})
+        return
+    actor = audit.actor_from_request(handler.headers, pane=claimed)
+    with audit.acting(**actor), undo_store.acting('user'), undo_store.step():
+        entries = sessions()
+        caller = next((entry for entry in entries if entry['id'] == claimed), None)
+        if caller is None:
+            raise ValueError('That session has ended. Select another tab.')
+        handler.respond(*act(body, caller, entries, fresh=fresh, lock=lock, run=run, status=status,
+                             fresh_status=fresh_status, send=send, last_reply=last_reply, timeline=timeline))
 
 
 def message(events, mode):

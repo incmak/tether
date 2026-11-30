@@ -10,6 +10,7 @@ import audit
 import auth
 import auto_resume
 import auto_stacks
+import caller_pane
 import delegate
 import groups
 import helper_close
@@ -215,13 +216,29 @@ def _pick_group(body, caller, home, run):
 def serve(handler, body, *, task_tree=None, **kwargs):
     """The agent's own steps (start, close) go in the undo history under its tab name; a failed start records
     nothing (undo_store.step)."""
-    caller = next((entry for entry in kwargs['sessions']() if entry['id'] == body.get('session')), None) \
-        if body.get('action') in ('start', 'close') else None
-    if caller is None:
-        return _serve(handler, body, task_tree=task_tree, **kwargs)
-    name = caller.get('pane_name') or caller.get('agent_name') or caller.get('label') or ''
-    with undo_store.acting('agent', name), undo_store.step():
-        return _serve(handler, body, task_tree=task_tree, **kwargs)
+    credential = handler.headers.get('X-Tether-Hook', '')
+    if (not auth.is_loopback(handler.client_address[0]) or not credential
+            or not hmac.compare_digest(credential.encode(), auth.session_value().encode())):
+        handler.respond(403, {'error': 'Local hook authentication required.'})
+        return
+    claimed = body.get('session')
+    try:
+        caller_pane.verify(handler, claimed)
+    except caller_pane.Mismatch:
+        handler.respond(403, {'error': caller_pane.MISMATCH_MESSAGE.format(claimed=claimed)})
+        return
+    except caller_pane.Unknown:
+        handler.respond(503, {'error': caller_pane.UNKNOWN_MESSAGE})
+        return
+    actor = audit.actor_from_request(handler.headers, pane=claimed)
+    with audit.acting(**actor), undo_store.acting('user'), undo_store.step():
+        caller = next((entry for entry in kwargs['sessions']() if entry['id'] == claimed), None) \
+            if body.get('action') in ('start', 'close') else None
+        if caller is None:
+            return _serve(handler, body, task_tree=task_tree, **kwargs)
+        name = caller.get('pane_name') or caller.get('agent_name') or caller.get('label') or ''
+        with undo_store.acting('agent', name), undo_store.step():
+            return _serve(handler, body, task_tree=task_tree, **kwargs)
 
 
 def _mark_done(body, tree_factory):
@@ -246,11 +263,6 @@ def _mark_done(body, tree_factory):
 
 def _serve(handler, body, *, sessions, folder, snapshot, last_reply, run, lock, status, send, timeline, fresh=None,
            task_tree=None):
-    credential = handler.headers.get('X-Tether-Hook', '')
-    if (not auth.is_loopback(handler.client_address[0]) or not credential
-            or not hmac.compare_digest(credential.encode(), auth.session_value().encode())):
-        handler.respond(403, {'error': 'Local hook authentication required.'})
-        return
     if body.get('action') in ('send', 'wait'):
         entries = sessions()
         caller = next((entry for entry in entries if entry['id'] == body.get('session')), None)

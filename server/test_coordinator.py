@@ -18,6 +18,7 @@ import unittest
 from unittest.mock import Mock, patch
 
 import agent_coordinator_cli as cli
+import caller_pane
 import coordinator
 import helper_tabs
 import history
@@ -1647,6 +1648,7 @@ def post_coordinator_send(result, moved):
     fresh = [caller, dict(target, tmux_session='$1') if moved else target]
     with result, HTTPServer(('127.0.0.1', 0), server.Handler) as httpd, \
             patch.object(server.auth, 'token', return_value='test-token'), \
+            patch.object(caller_pane, 'verify'), \
             patch.object(server, 'sessions', return_value=[caller, target]), \
             patch.object(server, 'fresh_sessions', return_value=fresh), \
             patch.object(server, 'shared_status', return_value={'state': 'Idle'}), \
@@ -1704,6 +1706,70 @@ class SendRouteTests(unittest.TestCase):
         self.assertEqual(body['error'], 'That tab moved or started a new chat. Run tabs again.')
         self.assertEqual(calls, [])
         self.assertFalse(locked)
+
+
+class HookRouteTests(unittest.TestCase):
+    def setUp(self):
+        import server
+
+        self.server = server
+        self.world = World()
+        self.world.entries[0]['coordinator'] = 'all'
+        self.enterContext(patch.object(server.auth, 'session_value', return_value='test-credential'))
+        self.verify = self.enterContext(patch.object(caller_pane, 'verify'))
+
+    def request(self, action, *, session='%1', credential='test-credential', peer='127.0.0.1'):
+        handler = object.__new__(self.server.Handler)
+        body = json.dumps({'action': action, 'session': session, 'pane': '%2', 'message': 'Status?'}).encode()
+        handler.command, handler.path = 'POST', coordinator.PATH
+        handler.headers = {'Host': 'localhost', 'Origin': 'http://localhost', 'Content-Length': str(len(body)),
+                           'X-Codex-Mobile': '1', 'X-Tether-Hook': credential,
+                           'X-Tether-Client': 'agent-cli', 'X-Tether-Pane': '%9',
+                           'Cookie': f'{self.server.auth.COOKIE}=test-credential'}
+        handler.client_address = (peer, 1234)
+        handler.rfile = io.BytesIO(body)
+        with patch.object(handler, 'respond') as respond:
+            handler.do_POST()
+        respond.assert_called_once()
+        return respond.call_args.args
+
+    def test_every_action_checks_the_caller_before_effects(self):
+        with contextlib.ExitStack() as stack:
+            server = self.server
+            effects = [(server, 'sessions'), (server, 'fresh_sessions'), (server, 'SEND_LOCK'),
+                       (server, 'send_text'),
+                       (server.subprocess, 'run'), (server.worktrees, 'from_body'),
+                       (server.audit, 'acting'), (server.audit, 'record'), (server.undo_store, 'step')]
+            mocks = [stack.enter_context(patch.object(module, name)) for module, name in effects]
+            for action in ('claim', 'release', 'events', 'tabs', 'reply', 'send'):
+                for claimed in ('%1', '%3'):
+                    for error, status, message in (
+                            (caller_pane.Mismatch, 403, caller_pane.MISMATCH_MESSAGE.format(claimed=claimed)),
+                            (caller_pane.Unknown, 503, caller_pane.UNKNOWN_MESSAGE)):
+                        with self.subTest(action=action, claimed=claimed, error=error):
+                            self.verify.reset_mock()
+                            self.verify.side_effect = error
+                            self.assertEqual(self.request(action, session=claimed), (status, {'error': message}))
+                            self.verify.assert_called_once()
+                            self.assertEqual(self.verify.call_args.args[1], claimed)
+            for effect in mocks:
+                self.assertEqual(effect.mock_calls, [])
+
+    def test_hook_credential_and_loopback_are_required_before_lookup(self):
+        for credential, peer in (('', '127.0.0.1'), ('wrong', '127.0.0.1'), ('test-credential', '192.0.2.1')):
+            with self.subTest(credential=credential, peer=peer):
+                self.assertEqual(self.request('tabs', credential=credential, peer=peer),
+                                 (403, {'error': 'Local hook authentication required.'}))
+        self.verify.assert_not_called()
+
+    def test_verified_caller_can_list_its_session_tabs(self):
+        with patch.object(self.server, 'sessions', self.world.fresh), \
+                patch.object(self.server, 'shared_status', self.world.status), \
+                patch.object(self.server, 'last_reply', self.world.last_reply), \
+                patch.object(self.server, 'timeline', return_value={}):
+            status, body = self.request('tabs')
+        self.assertEqual(status, 200, body)
+        self.assertEqual({entry['pane'] for entry in body['tabs']}, {'%2', '%3'})
 
 
 class BrowserRoleRoute(unittest.TestCase):

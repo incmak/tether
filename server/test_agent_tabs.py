@@ -16,6 +16,7 @@ import agent_tab_cli as cli
 import agent_tabs
 import audit
 import auth
+import caller_pane
 import delegate
 import review_links
 import server
@@ -38,6 +39,7 @@ class AgentTabsTests(unittest.TestCase):
         self.fresh = self.enterContext(patch.object(server, 'fresh_sessions', return_value=self.entries))
         self.enterContext(patch.object(server, 'agent_folder', return_value=str(self.root)))
         self.enterContext(patch.object(auth, 'session_value', return_value='test-credential'))
+        self.verify = self.enterContext(patch.object(caller_pane, 'verify'))
         self.real_run = subprocess.run
         self.run = self.enterContext(patch.object(server.subprocess, 'run'))
         self.reply = self.enterContext(patch.object(server, 'last_reply', return_value='Work done.'))
@@ -195,7 +197,7 @@ class AgentTabsTests(unittest.TestCase):
         self.run.assert_not_called()
 
     def test_hook_auth_rejects_missing_wrong_and_nonlocal_credentials(self):
-        with patch.object(delegate, 'start') as start:
+        with patch.object(delegate, 'start') as start, patch.object(server, 'sessions') as sessions:
             for headers, peer in (({'X-Tether-Hook': ''}, '127.0.0.1'),
                                   ({'X-Tether-Hook': 'wrong'}, '127.0.0.1'),
                                   ({'X-Tether-Hook': 'é'}, '127.0.0.1'), ({}, '192.0.2.1')):
@@ -207,6 +209,34 @@ class AgentTabsTests(unittest.TestCase):
             self.assertIsNone(self.request({'action': 'start'}, denied=True))
         start.assert_not_called()
         self.run.assert_not_called()
+        sessions.assert_not_called()
+        self.verify.assert_not_called()
+
+    def test_every_action_checks_the_caller_before_effects(self):
+        requests = [dict(action=action) for action in
+                    ('send', 'wait', 'start', 'done', 'link', 'stop', 'escalate', 'close', 'list')]
+        requests.append(dict(action='start', worktree='feature/other'))
+        with contextlib.ExitStack() as stack:
+            effects = [(server, 'sessions'), (server, 'fresh_sessions'), (server, 'SEND_LOCK'),
+                       (server, 'live_task_tree'), (agent_tabs.worktrees, 'from_body'),
+                       (agent_tabs.undo_store, 'step'), (audit, 'acting'), (audit, 'record'),
+                       (server, 'review_send'), (delegate, 'start')]
+            mocks = [stack.enter_context(patch.object(module, name)) for module, name in effects]
+            for request in requests:
+                for claimed in ('%12', '%14'):
+                    for error, status, message in (
+                            (caller_pane.Mismatch, 403, caller_pane.MISMATCH_MESSAGE.format(claimed=claimed)),
+                            (caller_pane.Unknown, 503, caller_pane.UNKNOWN_MESSAGE)):
+                        with self.subTest(request=request, claimed=claimed, error=error):
+                            self.verify.reset_mock()
+                            self.verify.side_effect = error
+                            self.assertEqual(self.request(dict(request, session=claimed),
+                                                          {'X-Tether-Pane': '%13'}),
+                                             (status, {'error': message}))
+                            self.verify.assert_called_once()
+                            self.assertEqual(self.verify.call_args.args[1], claimed)
+            for effect in [*mocks, self.run]:
+                self.assertEqual(effect.mock_calls, [])
 
     def test_start_fills_thread_defaults_agent_and_holds_send_lock(self):
         def start(entry, body, folder, run, recent, cwd, owner, group, name):
@@ -326,7 +356,7 @@ class AgentTabsTests(unittest.TestCase):
             worktree.assert_not_called()
 
     def test_audit_records_one_start_and_close_with_cli_actor(self):
-        headers = {'X-Tether-Client': 'agent-cli', 'X-Tether-Pane': '%12'}
+        headers = {'X-Tether-Client': 'agent-cli', 'X-Tether-Pane': '%14'}
         ownership = {'owner_pane': '%12', 'owner_thread': THREAD, 'helper_thread': THREAD}
         with patch.object(audit.paths, 'CONFIG', self.root), patch.object(audit, '_tab_name', return_value=('Source', None)), \
                 patch.object(delegate, 'start', return_value=('%15', 'Audit Log')), \
