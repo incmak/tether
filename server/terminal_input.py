@@ -1148,7 +1148,8 @@ def attention(entry, screen, working, now=None, login_screen=None, styled_screen
         choice = choice_state.parse(styled_screen or screen, entry['agent'])
         if choice is not None:
             found['choice'] = choice
-    if entry['agent'] == 'claude' and (current := current or choice_state.ask_current(styled_screen or screen)):
+    if (entry['agent'] == 'claude' and (current := current or choice_state.ask_current(styled_screen or screen))
+            and (not current['ellipsis'] or found.get('menu_verified'))):
         found['ask_current'] = current
     return found
 
