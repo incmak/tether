@@ -1130,6 +1130,59 @@ def _clear_follow_up(link):
         link.pop(key, None)
 
 
+def _approval_follow_up(link, worker, scope, last_reply, feedback, source, started_at, finished_at):
+    """Handle a completion after an approval. Return the scope only if the work changed."""
+    approved = link.get('approved_state') or {}
+    at = approved.get('at', feedback['sent_at'] if feedback is not None else None)
+    checked_at = link.get('follow_up_checked_at', 0)
+    new_finish = finished_at is not None and at is not None and finished_at > max(at, checked_at)
+    observed_finish = link['seen_working'] and (finished_at is None or finished_at > checked_at)
+    # Some Codex and Antigravity transcripts have no completion timestamp.
+    reply_mark = None
+    if finished_at is None and 'approved_before' in link and worker.get('agent') in ('codex', 'antigravity'):
+        reply_mark = _digest(last_reply(worker))
+    new_reply = not link['seen_working'] and reply_mark is not None and reply_mark != link['approved_before']
+    if not (observed_finish or new_finish or new_reply or link.get('confirm_ticks')):
+        return None
+    changed, target = _follow_up_change(link, worker, scope)
+    if changed is None:
+        link['confirm_ticks'] = link.get('confirm_ticks', 0) + 1
+        if link['confirm_ticks'] < VERIFY_TICKS:
+            return None
+        # Give up on this turn after VERIFY_TICKS failed scope reads.
+    if new_finish:
+        link['follow_up_checked_at'] = finished_at
+    approved_dirty = link.get('approved_dirty')
+    if at is None or started_at is None and finished_at is None:
+        # Preserve the observed-turn and reply-digest paths when the transcript has no times.
+        handled_approval = finished_at is None and source in ('review-feedback', 'user')
+    elif started_at is None:
+        # The prompt has no time, so it may be an earlier queued prompt. Keep the marker; the idle guard
+        # still lets the reviewer close once this checked completion left the work unchanged.
+        handled_approval = False
+        if not changed:
+            link['follow_up_untimed_at'] = finished_at
+    else:
+        handled_approval = (source == 'review-feedback' and started_at >= at
+                            or source == 'user' and started_at > at)
+    if changed or handled_approval:
+        _clear_follow_up(link)
+    else:
+        link.pop('confirm_ticks', None)
+        if reply_mark is not None:
+            link['approved_before'] = reply_mark  # do not recheck the same untimed completion
+    link['seen_working'] = bool(changed)
+    if not changed:
+        return None
+    folder = target.get('folder')
+    if folder:
+        link['follow_up_folder'] = folder
+    if (approved_dirty and folder == approved.get('folder', link.get('review_folder'))
+            and target['commit'] != approved_dirty and target.get('dirty') is False):
+        link['confirm_commit'] = approved_dirty
+    return target
+
+
 def _same_scope(before, target, *, commit_only=False):
     if (before is None or target is None or target.get('folder') != before['folder']
             or target['commit'] != before['commit']):
@@ -1740,9 +1793,8 @@ def _step(link, cap, snapshot, entries, status, send, last_reply, awaiting, clea
     link.pop('lost_reason', None)
     state = status(worker)['state']
     deferred = link.get('deferred')
-    probe_idle = (state == 'Idle' and deferred and not link.get('awaiting')
-                  and not (link['seen_working'] or link.get('approved_turn')))
-    if key in turn_reads and turn_reads[key] is None and not probe_idle:
+    can_probe = state == 'Idle' and deferred is not None and not link.get('awaiting')
+    if key in turn_reads and turn_reads[key] is None and not can_probe:
         raise injected_prompts.ReceiptsUnreadable('Review turn source unavailable this tick')
     turn = key, cap.get('cap_reset')
     # Only the correction's own pending turn is not a work turn. A marker left by another turn must not block reviews.
@@ -1761,11 +1813,12 @@ def _step(link, cap, snapshot, entries, status, send, last_reply, awaiting, clea
             read = turn_source(worker) if turn_source is not None else (None if between_ticks else 'user')
         except injected_prompts.ReceiptsUnreadable:
             # A state probe can still run. Leave the cap's turn markers for the next readable tick.
-            if not probe_idle:
+            if not can_probe:
                 raise
         else:
             turn_reads[key] = read if isinstance(read, tuple) else (read, None, None)
-    if read_turn and turn_reads[key] is not None:
+    turn_unavailable = key in turn_reads and turn_reads[key] is None
+    if read_turn and not turn_unavailable:
         if upgrade_paused:
             # A parent stamps the cap before it sends the prompt. The store has it once its turn is readable.
             with _lock:
@@ -1790,7 +1843,7 @@ def _step(link, cap, snapshot, entries, status, send, last_reply, awaiting, clea
                 sources[turn] = _idle_source(link, cap, turn_reads[key])
             source, started_at, finished_at, clipped = sources[turn]
     summary = source == 'review-summary'
-    if state == 'Idle' and 'restart' in cap and turn_reads[key] is not None:
+    if state == 'Idle' and 'restart' in cap and not turn_unavailable:
         start = cap.pop('restart')
         start = start if isinstance(start, dict) else {}
         if upgrade_paused:
@@ -1831,12 +1884,16 @@ def _step(link, cap, snapshot, entries, status, send, last_reply, awaiting, clea
                 cap.pop('upgrade_alert_deferred', None)
                 cap.pop('upgrade_at', None)
             cap['cap_reset'] = secrets.token_hex(8)
-    if state == 'Idle' and link.pop('worker_busy_send', False) and not summary:
+    probe_only = turn_unavailable
+    if state == 'Idle' and not turn_unavailable and link.pop('worker_busy_send', False) and not summary:
         if any(_prompt_kind(marker) == 'review-summary' for marker in cap.get('review_prompts', ())):
             link['seen_working'] = False
         if not link.get('approved_turn') or finished_at is None:
-            return link
-        link['seen_working'] = False  # a queued approval needs transcript evidence for this completion
+            if not can_probe:
+                return link
+            probe_only = True  # The queued notice says nothing about changes to the work.
+        else:
+            link['seen_working'] = False  # a queued approval needs transcript evidence for this completion
     if source in ('review-summary', 'review-notice'):
         link['seen_working'] = False
         if summary and 'limit' in cap and 'agent_prompt' in cap and not _agent_prompt_fresh(cap):
@@ -1855,7 +1912,8 @@ def _step(link, cap, snapshot, entries, status, send, last_reply, awaiting, clea
             cap.pop('agent_prompt', None)
     if cap.get('paused') == UPGRADE_PAUSE:
         # Keep watching for a new Mak turn while all review requests and reply delivery are on hold.
-        link['seen_working'] = state == 'Working'
+        if not turn_unavailable:
+            link['seen_working'] = state == 'Working'
         return link
     if cap.get('grant_pending') or (state == 'Idle'
             and (feedback := cap.get('feedback_turn')) is not None
@@ -2104,80 +2162,40 @@ def _step(link, cap, snapshot, entries, status, send, last_reply, awaiting, clea
                         'retries', 'request_id', 'send_reply', 'verify_ticks'):
                 link.pop(key, None)
         return link
-    if state == 'Idle' and source == injected_prompts.UNKNOWN_RECEIPT and not probe_idle:
+    if state == 'Idle' and source == injected_prompts.UNKNOWN_RECEIPT:
         # This completion cannot start a review. A later turn can still do so.
         link['seen_working'] = False
-        return link
-    probe_folder, target = None, None
-    if probe_idle and source != 'review-grant':
-        probe_folder, target = _probe_deferred(link, worker, scope, commit, folder)
+        probe_only = True
     if state == 'Working':
         if link['worker'] not in awaiting and not correction_turn:
             link['seen_working'] = True
-    elif state == 'Idle' and (link['seen_working'] or link.get('approved_turn') or source == 'review-grant'
-                              or probe_folder or target is not None):
-        if source == 'review-grant':
-            link['seen_working'] = True  # This turn can start and end between polls.
-        if link.get('approved_turn'):
-            approved = link.get('approved_state') or {}
-            at = approved.get('at', feedback['sent_at'] if feedback is not None else None)
-            checked_at = link.get('follow_up_checked_at', 0)
-            new_finish = (finished_at is not None and at is not None
-                          and finished_at > max(at, checked_at))
-            observed_finish = link['seen_working'] and (finished_at is None or finished_at > checked_at)
-            # Some Codex and Antigravity transcripts have no completion timestamp.
-            reply_mark = None
-            if finished_at is None and 'approved_before' in link and worker.get('agent') in ('codex', 'antigravity'):
-                reply_mark = _digest(last_reply(worker))
-            new_reply = not link['seen_working'] and reply_mark is not None and reply_mark != link['approved_before']
-            if not (observed_finish or new_finish or new_reply or link.get('confirm_ticks')):
+    elif state == 'Idle':
+        probe_folder, target = None, None
+        turn_trigger = not probe_only and (link['seen_working'] or link.get('approved_turn') or source == 'review-grant')
+        if turn_trigger:
+            if source == 'review-grant':
+                link['seen_working'] = True  # This turn can start and end between polls.
+            if link.get('approved_turn'):
+                target = _approval_follow_up(link, worker, scope, last_reply, feedback, source, started_at, finished_at)
+                turn_trigger = target is not None
+        if not turn_trigger:
+            if not can_probe:
                 return link
-            changed, target = _follow_up_change(link, worker, scope)
-            if changed is None:
-                link['confirm_ticks'] = link.get('confirm_ticks', 0) + 1
-                if link['confirm_ticks'] < VERIFY_TICKS:
-                    return link
-                # Give up on this turn after VERIFY_TICKS failed scope reads.
-            if new_finish:
-                link['follow_up_checked_at'] = finished_at
-            approved_dirty = link.get('approved_dirty')
-            if at is None or started_at is None and finished_at is None:
-                # Preserve the observed-turn and reply-digest paths when the transcript has no times.
-                handled_approval = finished_at is None and source in ('review-feedback', 'user')
-            elif started_at is None:
-                # The prompt has no time, so it may be an earlier queued prompt. Keep the marker; the idle guard
-                # still lets the reviewer close once this checked completion left the work unchanged.
-                handled_approval = False
-                if not changed:
-                    link['follow_up_untimed_at'] = finished_at
-            else:
-                handled_approval = (source == 'review-feedback' and started_at >= at
-                                    or source == 'user' and started_at > at)
-            if changed or handled_approval:
-                _clear_follow_up(link)
-            else:
-                link.pop('confirm_ticks', None)
-                if reply_mark is not None:
-                    link['approved_before'] = reply_mark  # do not recheck the same untimed completion
-            link['seen_working'] = bool(changed)
-            if not changed:
+            probe_folder, target = _probe_deferred(link, worker, scope, commit, folder)
+            if probe_folder is None and target is None:
                 return link
-            folder = target.get('folder')
-            if folder:
-                link['follow_up_folder'] = folder
-            if (approved_dirty and folder == approved.get('folder', link.get('review_folder'))
-                    and target['commit'] != approved_dirty and target.get('dirty') is False):
-                link['confirm_commit'] = approved_dirty
         if _turn_ended_on_limit(worker):
             link.pop('confirm_commit', None)
             link.pop('follow_up_folder', None)
-            link['seen_working'] = False
+            if not turn_unavailable:
+                link['seen_working'] = False
             return link
         if _at_cap(cap) or cap.get('unreadable'):
-            _pause_at_limit(cap, link)
-            link.pop('confirm_commit', None)
-            link.pop('follow_up_folder', None)
-            link['seen_working'] = False
+            if not turn_unavailable:
+                _pause_at_limit(cap, link)
+                link.pop('confirm_commit', None)
+                link.pop('follow_up_folder', None)
+                link['seen_working'] = False
             return link
         reviewer_state = status(reviewer)['state']
         if not (reviewer_state == 'Idle' or reviewer_state == 'Working' and reviewer.get('agent') == 'claude') \
@@ -2199,7 +2217,8 @@ def _step(link, cap, snapshot, entries, status, send, last_reply, awaiting, clea
             if deferred and _same_scope(deferred, target, commit_only=deferred['wait'] == 'commit'):
                 for key in SCOPE_RETRY_FIELDS:
                     link.pop(key, None)
-                link['seen_working'] = False
+                if not turn_unavailable:
+                    link['seen_working'] = False
                 return link
             if target is not None and isinstance(target.get('folder'), str):
                 # B368: the repository of this folder, read now, before the request names the commit and folder.
@@ -2214,6 +2233,8 @@ def _step(link, cap, snapshot, entries, status, send, last_reply, awaiting, clea
                     delay = SCOPE_BACKOFF[min(failures, len(SCOPE_BACKOFF) - 1)]
                     link.update(scope_ticks=failures + 1, scope_since=since, scope_retry_at=min(now + delay, deadline))
                     return link
+                if turn_unavailable:
+                    return link  # Keep the cap and binding until a readable turn can settle the timeout.
                 # Still unreadable. A timeout does not show that an approval is for the current commit: the review
                 # stops and the user decides. The user's next prompt restarts reviews without the old binding.
                 for key in ('review_commit', 'review_clean', 'review_folder', 'review_repo', 'stale_commit',
@@ -2489,7 +2510,8 @@ def observe(entries, status, send, last_reply, *, alert=None, work_mark=None, re
                                 delivery, work_mark, review_reply, stalled_replies, turn_source,
                                 turn_reads, sources, level, parent, reply_effect, scope, commit, fresh, folder)
                 # Give any new verdict priority. Only a correction already stored before this tick can be sent.
-                if (updated is not None and 'lost_reason' not in updated and 'verdict' not in reply_effect
+                if (turn_reads.get(key, False) is not None and updated is not None
+                        and 'lost_reason' not in updated and 'verdict' not in reply_effect
                         and (correction := current.get('stale_correction')) and 'stale_correction' in updated):
                     _send_correction(updated, correction, cap, snapshot, by_pane, status, send, clear, delivery)
                 if updated is not None and updated != current:
