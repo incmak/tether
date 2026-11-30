@@ -22,7 +22,7 @@ const names = load('fridayNames.ts', { './Sidebar': sidebar })
 const attention = load('attention.ts', { './paneState': paneState })
 const needs = load('needs.ts', { './Sidebar': sidebar, './paneState': paneState })
 const { homeGroups } = load('homeGroups.ts', { './needs': needs, './paneState': paneState })
-const { approvalTarget, chats, chatList } = load('Live.tsx', {
+const { approvalEpochs, approvalTarget, boundApproval, chats, chatList } = load('Live.tsx', {
   './Sidebar': sidebar, './fridayNames': names, './fridaySessions': load('fridaySessions.ts'),
   './speech': load('speech.ts'),
 })
@@ -56,22 +56,25 @@ function homeAttention(panes, enabled, hidden = () => false, seen = {}, selected
   return { asks, count: new Set([...needs, ...asks].map(item => item.pane.id)).size, done: done.map(card => card.pane.id) }
 }
 const agentsOf = panes => panes.filter(pane => pane.agent !== 'shell')
+const currentEpochs = agents => approvalEpochs(new Map(), agents)
 
 test('Friday reports the same waiting asks and total as Home only in Attention mode', () => {
   const agents = agentsOf(fixture)
   const on = homeAttention(fixture, true)
   const off = homeAttention(fixture, false)
+  const epochs = currentEpochs(agents)
   const previous = {
     target: 'Map', busy: [], idle: 4,
     needs: [{ chat: 'Map', needs: 'Which route?' }, { chat: 'Catalog', needs: 'Publish the proof?' }],
+    approvals: [{ chat: 'Catalog', pane: '%2', ticket: 'proof:1' }],
   }
   assert.equal(on.count, 3)
   assert.deepEqual(plain(on.done), [])
-  assert.deepEqual(plain(chats(agents, question, on)), {
+  assert.deepEqual(plain(chats(agents, question, on, epochs)), {
     ...previous, idle: 3, waiting: [{ chat: 'Palette', kind: 'question', text: 'Choose a palette' }], waiting_count: on.count,
     done: [], done_count: 0,
   })
-  assert.deepEqual(plain(chats(agents, question, off)), {
+  assert.deepEqual(plain(chats(agents, question, off, epochs)), {
     ...previous, waiting: [], waiting_count: off.count, done: [], done_count: 0,
   })
   const previousList = {
@@ -94,7 +97,7 @@ test('Friday keeps prompt priority, orders visible asks by age and keeps waiting
   const panes = [both, longAsk, hidden, oldest]
   const agents = agentsOf(panes)
   const home = homeAttention(panes, true, pane => pane.id === hidden.id)
-  const state = plain(chats(agents, undefined, home))
+  const state = plain(chats(agents, undefined, home, currentEpochs(agents)))
   assert.equal(state.waiting_count, home.count)
   assert.equal(home.count, 3)
   assert.deepEqual(state.needs, [{ chat: 'Map', needs: 'Which route?' }])
@@ -127,9 +130,10 @@ test('Friday counts a finished turn once, with prompts and waiting asks taking p
   const agents = [needs, palette, proof, pane('%12', 'Paper'), running]
   const home = homeAttention(agents, true)
   const overlapping = { ...home, done: [needs.id, proof.id] }
-  const state = plain(chats(agents, undefined, overlapping))
+  const state = plain(chats(agents, undefined, overlapping, currentEpochs(agents)))
   assert.deepEqual(state, {
     target: '', busy: ['Print'], needs: [{ chat: 'Catalog', needs: 'Publish the proof?' }],
+    approvals: [{ chat: 'Catalog', pane: '%2', ticket: 'proof:1' }],
     waiting: [{ chat: 'Palette', kind: 'question', text: 'Choose a palette' }], waiting_count: 2,
     done: [{ chat: 'Proof' }], done_count: 1, idle: 1,
   })
@@ -154,7 +158,7 @@ test('Friday preserves Home Done order and omits opened, hidden and waiting chat
   const waiting = { ...palette, finished: 990 }
   const agents = [proof, cover, read, selected, hidden, waiting]
   const home = homeAttention(agents, true, pane => pane.id === hidden.id, { [read.id]: read.finished }, selected.id)
-  const state = plain(chats(agents, selected, home))
+  const state = plain(chats(agents, selected, home, currentEpochs(agents)))
   assert.deepEqual(state.done, [{ chat: 'Cover' }, { chat: 'Proof' }])
   assert.equal(state.done_count, 2)
   assert.equal(state.idle, 3)
@@ -232,4 +236,69 @@ test('no waiting chats produce errors for named and unnamed approvals', () => {
   assert.equal(approvalTarget([idle, noOptions], '').error, 'No chat is waiting for approval.')
   assert.equal(approvalTarget([idle, noOptions], 'Invoices').error,
     'No chat called Invoices is waiting for approval. Waiting: none.')
+})
+
+const withoutPrompt = { ...prompt, approval: null }
+const newPrompt = { ...prompt, approval: { ...prompt.approval, id: 'revised-proof' } }
+const changedRequest = 'The request in Catalog changed after I asked. Nothing was decided.'
+
+test('Friday state includes each pane ticket and sends an empty list after requests leave', () => {
+  const other = { ...prompt, id: '%3', pane_name: 'Other catalog' }
+  const agents = [prompt, other, question]
+  const epochs = currentEpochs(agents)
+  const attention = { asks: [], count: 0, done: [] }
+  assert.deepEqual(plain(chats(agents, prompt, attention, epochs).approvals), [
+    { chat: 'Catalog', pane: '%2', ticket: 'proof:1' },
+    { chat: 'Other catalog', pane: '%3', ticket: 'proof:1' },
+  ])
+  const quiet = approvalEpochs(epochs, [withoutPrompt])
+  assert.deepEqual(plain(chats([withoutPrompt], withoutPrompt, attention, quiet).approvals), [])
+  const returned = approvalEpochs(quiet, [prompt])
+  assert.equal(chats([prompt], prompt, attention, returned).approvals[0].ticket, 'proof:3')
+})
+
+test('approval epochs count changed ids and observed gaps', () => {
+  const initial = currentEpochs([prompt])
+  const epoch = epochs => plain(epochs.get(prompt.id))
+  assert.deepEqual(epoch(initial), { id: 'proof', n: 1 })
+  assert.deepEqual(epoch(approvalEpochs(initial, [{ ...prompt }])), { id: 'proof', n: 1 })
+  const gap = approvalEpochs(initial, [withoutPrompt])
+  assert.deepEqual(epoch(gap), { id: null, n: 2 })
+  assert.deepEqual(epoch(approvalEpochs(gap, [prompt])), { id: 'proof', n: 3 })
+  assert.deepEqual(epoch(approvalEpochs(initial, [newPrompt])), { id: 'revised-proof', n: 2 })
+  assert.deepEqual(epoch(approvalEpochs(approvalEpochs(initial, []), [prompt])), { id: 'proof', n: 3 })
+  assert.deepEqual(epoch(initial), { id: 'proof', n: 1 })
+})
+
+test('bound approval returns the checked request only in the named pane id', () => {
+  const other = { ...prompt, id: '%3', approval: { ...prompt.approval } }
+  const agents = [other, prompt]
+  const epochs = currentEpochs(agents)
+  for (const pane of agents) {
+    const bound = boundApproval(agents, epochs, pane.id, 'proof:1', 'Catalog')
+    assert.equal(bound.pane, pane)
+    assert.equal(bound.approval, pane.approval)
+  }
+  assert.equal(boundApproval([other], approvalEpochs(epochs, [other]), prompt.id, 'proof:1', 'Catalog').error,
+    changedRequest)
+})
+
+test('bound approval refuses a changed id, a gone request, and the same id after a gap', () => {
+  const initial = currentEpochs([prompt])
+  const gap = approvalEpochs(initial, [withoutPrompt])
+  for (const [pane, epochs] of [
+    [newPrompt, approvalEpochs(initial, [newPrompt])],
+    [withoutPrompt, gap],
+    [prompt, approvalEpochs(gap, [prompt])],
+  ]) {
+    assert.equal(boundApproval([pane], epochs, prompt.id, 'proof:1', 'Old title').error, changedRequest)
+  }
+})
+
+test('bound approval refuses missing and non-string binding fields', () => {
+  const epochs = currentEpochs([prompt])
+  for (const [pane, ticket] of [[undefined, 'proof:1'], [prompt.id, undefined], [2, 'proof:1'], [prompt.id, 1]]) {
+    assert.equal(boundApproval([prompt], epochs, pane, ticket, 'Catalog').error,
+      'Friday could not check which request you meant. Nothing was decided.')
+  }
 })
