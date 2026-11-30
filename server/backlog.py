@@ -31,9 +31,9 @@ import paths
 import tether_zone
 from projects import ProjectError, _read, _write, invalid
 
-# A backlog save is at most 1 MiB (projects_api.py BACKLOG_BODY_LIMIT). 200,000 characters fit in any language,
-# 4 bytes each at most in UTF-8, with room for the JSON around them.
-LIMIT = 200000
+# A backlog save is at most 2 MiB (projects_api.py BACKLOG_BODY_LIMIT).
+# 400,000 characters need at most 1.6 MB in UTF-8 (4 bytes each), with room for the JSON around them.
+LIMIT = 400000
 # Past ARCHIVE_AT characters, finished items move to DONE.md, in file order, until the list is at ARCHIVE_TO or less.
 # Agents read the whole list, so it stays short; LIMIT is room for a list with many open items.
 ARCHIVE_AT, ARCHIVE_TO = 48000, 36000
