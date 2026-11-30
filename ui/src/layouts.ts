@@ -1,4 +1,5 @@
 import { useEffect, useState } from 'react'
+import { CHAT_MIN } from './panelEdges'
 import type { Api } from './api'
 import manifest from '../../server/ui_manifest.json'
 import { accentFill, accentInk, contrast, luminance } from './tones'
@@ -236,6 +237,10 @@ export interface GridShown { rail: boolean; sessions: boolean; inbox: boolean; c
 type Area = Placed | 'inbox'
 interface Column { top?: Area; main: Area; bottom?: Area; width?: number }
 
+const PANEL_FLOOR = 180
+/** The inbox column: its dragged width, else the width App.css gives .inbox. */
+const INBOX_WIDTH = 'var(--lw-inbox, clamp(240px, 22vw, 320px))'
+
 /** The shell's CSS grid for a layout: three rows (top, main, bottom) and one track per column, left to right. */
 export function gridStyle(layout: Layout, shown: GridShown) {
   let columns: Column[] = layout.grid.columns.map(column => ({ ...column }))
@@ -253,7 +258,10 @@ export function gridStyle(layout: Layout, shown: GridShown) {
   })
   if (shown.inbox) columns.push({ main: 'inbox' })
   // Widths the user dragged (panels.ts) arrive as --lw-<panel>; edge heights as --lh-top and --lh-bottom.
-  const track = (column: Column) => column.main === 'chat' ? 'minmax(0, 1fr)' : column.main === 'activity' || column.main === 'inbox' ? 'auto' : `var(--lw-${column.main}, ${column.width ?? (column.main === 'sessions' ? 248 : 240)}px)`
+  // The chat keeps CHAT_MIN: when saved widths do not fit the window, the side columns give way, down to PANEL_FLOOR.
+  const side = (width: string) => `minmax(min(${PANEL_FLOOR}px, ${width}), ${width})`
+  const track = (column: Column) => column.main === 'chat' ? `minmax(${CHAT_MIN}px, 1fr)` : column.main === 'activity' ? 'auto'
+    : column.main === 'inbox' ? side(INBOX_WIDTH) : side(`var(--lw-${column.main}, ${column.width ?? (column.main === 'sessions' ? 248 : 240)}px)`)
   const row = (pick: (column: Column) => Area) => `"${columns.map(pick).join(' ')}"`
   return {
     gridTemplateColumns: columns.map(track).join(' '),

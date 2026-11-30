@@ -41,7 +41,7 @@ export function PanelHandles({ grid, closed, onSize, onClose, onOpen }: Props) {
   const gridRef = useRef(grid)
   useEffect(() => { gridRef.current = grid })
   const [drag, setDrag] = useState<string | null>(null)
-  const start = useRef<{ x: number; y: number; handle: Handle; size: number } | null>(null)
+  const start = useRef<{ x: number; y: number; handle: Handle; size: number; chat?: number } | null>(null)
 
   useEffect(() => {
     const shell = shellOf()
@@ -67,6 +67,8 @@ export function PanelHandles({ grid, closed, onSize, onClose, onOpen }: Props) {
   }
   const commit = (key: string, size: number | null) => { setLive(key, size); onSize(key, size) }
   const room = () => shellOf()?.getBoundingClientRect().height ?? window.innerHeight
+  // Measured at the start of a drag or a key step, with the panel at the handle's width.
+  const chatWidth = () => shellOf()?.querySelector<HTMLElement>(':scope > .workspace')?.getBoundingClientRect().width
 
   const edges = shown.handles.map(handle => {
     const key = sizeKey(handle), vertical = handle.edge === 'left' || handle.edge === 'right'
@@ -78,8 +80,8 @@ export function PanelHandles({ grid, closed, onSize, onClose, onOpen }: Props) {
     return <div key={`${handle.name}-${handle.edge}`} className={`panel-edge ${vertical ? 'vertical' : 'horizontal'} edge-${handle.edge}${drag === key ? ' dragging' : ''}`} style={style}>
       <div role="separator" tabIndex={0} className="panel-grip" aria-orientation={vertical ? 'vertical' : 'horizontal'} aria-label={`Resize ${label}`} aria-valuenow={size}
         title={`Drag to resize ${label}. Double-click to reset.`}
-        onPointerDown={event => { if (event.button !== 0) return; event.currentTarget.setPointerCapture(event.pointerId); event.preventDefault(); start.current = { x: event.clientX, y: event.clientY, handle, size }; setDrag(key) }}
-        onPointerMove={event => { const from = start.current; if (!from) return; from.size = dragSize(from.handle, event.clientX - from.x, event.clientY - from.y, room()); setLive(key, from.size) }}
+        onPointerDown={event => { if (event.button !== 0) return; event.currentTarget.setPointerCapture(event.pointerId); event.preventDefault(); start.current = { x: event.clientX, y: event.clientY, handle, size, chat: chatWidth() }; setDrag(key) }}
+        onPointerMove={event => { const from = start.current; if (!from) return; from.size = dragSize(from.handle, event.clientX - from.x, event.clientY - from.y, room(), from.chat); setLive(key, from.size) }}
         onPointerUp={() => { const from = start.current; start.current = null; setDrag(null); if (from) onSize(key, from.size) }}
         onPointerCancel={() => { const from = start.current; start.current = null; setDrag(null); if (from) onSize(key, from.size) }}
         onDoubleClick={() => commit(key, null)}
@@ -90,7 +92,7 @@ export function PanelHandles({ grid, closed, onSize, onClose, onOpen }: Props) {
             event.preventDefault()
             const step = (event.shiftKey ? STEP * 4 : STEP) * (event.key === grow ? 1 : -1)
             const dx = handle.edge === 'right' ? step : handle.edge === 'left' ? -step : 0, dy = handle.edge === 'bottom' ? step : handle.edge === 'top' ? -step : 0
-            commit(key, dragSize(handle, dx, dy, room()))
+            commit(key, dragSize(handle, dx, dy, room(), chatWidth()))
           } else if (event.key === 'Enter') { event.preventDefault(); commit(key, null) }
         }}><span aria-hidden="true" /></div>
       <button type="button" className="panel-close" aria-label={`Close ${label}`} title={`Close ${label}`} onClick={() => onClose(handle.name)}><Icon size={14} aria-hidden="true" /></button>

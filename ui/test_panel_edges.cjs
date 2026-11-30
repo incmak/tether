@@ -21,6 +21,11 @@ assert.equal(dragSize(sessions, 50, 0, 900), 294, 'column grows towards the chat
 assert.equal(dragSize(status, 50, 0, 900), 190, 'right column shrinks when dragged right')
 assert.equal(dragSize(status, -900, 0, 900), 640, 'width cap')
 assert.equal(dragSize(sessions, -900, 0, 900), 180, 'width floor')
+// The chat keeps 320 px: a column grows only by what the chat can give up.
+assert.equal(dragSize(sessions, 900, 0, 900, 400), sessions.rect.right - sessions.rect.left + 80, 'column stops when the chat is 320 px wide')
+assert.equal(dragSize(sessions, 16, 0, 900, 320), sessions.rect.right - sessions.rect.left, 'no growth when the chat is at its floor')
+assert.equal(dragSize(sessions, 16, 0, 900, 16), 180, 'a chat already under the floor: the next step gives room back, down to the width floor')
+assert.equal(dragSize(status, -900, 0, 900, 2000), 640, 'a wide chat keeps the 640 px cap')
 assert.equal(dragSize(waiting, 0, 60, 900), 260, 'edge height grows')
 assert.equal(dragSize(waiting, 0, 900, 900), 540, 'edge height cap is 60% of the shell')
 const grid = { columns: [{ main: 'sessions', top: 'waiting' }, { main: 'chat', bottom: 'status' }, { main: 'activity' }] }

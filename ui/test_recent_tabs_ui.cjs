@@ -1,0 +1,460 @@
+// Built UI with fixture routes, following test_undo_ui.cjs. All writes stay in Playwright.
+const assert = require('node:assert/strict')
+const path = require('node:path')
+const { getBrowser, prefsStore } = require('./browser_test_helper.cjs')
+
+const dist = path.resolve(process.env.DIST || path.join(__dirname, 'dist'))
+const origin = 'http://localhost:43178'
+const session = '$1'
+const names = ['Deploy fix', 'Docs pass', 'Check keyboard access', 'A very long tab name for checking that recent titles truncate without shifting other chips']
+const panes = names.map((pane_name, index) => ({
+  id: '%' + (index + 1), tmux_session: session, label: 'project:0.' + index, pane_name,
+  agent: index % 2 ? 'codex' : 'claude', dir: '/fixture', state: 'Idle', writable: true,
+  thread: 't' + (index + 1), approval: null, ask: null,
+}))
+const secrets = { on: false, expires_at: null }
+const fixture = {
+  footer: { observed: false, notices: [] },
+  subagents: { main: { model: null, context: null, title: null }, agents: [], tasks: [] },
+  catalog: { commands: [], plugins: [], mcp: [], note: '' },
+  'codex-runs': { running: 0, runs: [] },
+  'side-shells': { shells: [] },
+  'browser/agents': { enabled: false, available: false, agents: [], asks: [] },
+  'browser/signed/access': { browser: 'signed', requests: [], grants: [], ended: [] },
+  'projects/marks': {}, 'projects/backlog': { text: '', version: 'v1', limit: 50000 },
+  'work/board': { projects: [], items: [] },
+  attention: { asks: [], snoozed: [], later: [], digest: { enabled: false, hour: 9 }, rules: {}, handled_today: 0 },
+  reminders: { reminders: [] },
+  usage: { claude: null, codex: null },
+  'files/places': { home: '~', pinned: [], sessions: [], disk: null, secrets },
+  'files/list': { path: '~', name: '~', parent: null, entries: [], truncated: false, repo: null, secrets },
+  'share/list': { files: [], next: null, usage: { used: 0, quota: 1000000, count: 0 } },
+  'share/uploads': { uploads: [] },
+}
+const STEP = 'Moved tab `Docs pass` to stack `API`'
+const prefKey = 'tmux-chat.prefs.v1'
+const chatUrl = origin + '/chat/?session=%251'
+
+async function setup(context, { saved = {}, live = panes } = {}) {
+  const page = await context.newPage()
+  const writes = [], errors = []
+  const prefs = prefsStore()
+  let undone = false
+  let currentPanes = live
+  let sessionsStatus = 200
+  page.setDefaultTimeout(12000)
+  page.on('pageerror', error => errors.push(error.message))
+  await page.emulateMedia({ reducedMotion: 'reduce', colorScheme: 'light' })
+  await page.routeWebSocket('**/*', socket => socket.close())
+  await page.route('**/*', async route => {
+    const request = route.request()
+    const url = new URL(request.url())
+    if (url.origin !== origin) return route.abort('blockedbyclient')
+    if (request.method() !== 'GET') writes.push({ path: url.pathname, body: request.postData() })
+    if (url.pathname.startsWith('/mobile/api/')) {
+      const endpoint = url.pathname.slice('/mobile/api/'.length)
+      if (endpoint === 'stream') return route.fulfill({ status: 204 })
+      if (endpoint === 'sessions') return sessionsStatus === 200 ? route.fulfill({ json: { sessions: currentPanes, default_thread: 't1' } })
+        : route.fulfill({ status: sessionsStatus, json: { error: 'Fixture session error' } })
+      if (endpoint.startsWith('chat')) {
+        const pane = panes.find(item => item.id === url.searchParams.get('session')) ?? panes[0]
+        return route.fulfill({ json: { messages: [], busy: false, session: pane.id, thread: pane.thread,
+          agent: pane.agent, writable: true, earlier: 0, limit: 100, state: 'Idle', approval: null } })
+      }
+      if (endpoint === 'prefs') return route.fulfill({ json: request.method() === 'GET' ? prefs.get() : prefs.post(request.postDataJSON()) })
+      if (endpoint === 'undo') {
+        if (request.method() !== 'GET') {
+          const { action } = request.postDataJSON()
+          undone = action === 'undo'
+          return route.fulfill({ json: { status: 'done', id: 'u1', label: STEP, direction: action } })
+        }
+        return route.fulfill({ json: { entries: [], next_undo: undone ? null : 'u1', next_redo: undone ? 'u1' : null,
+          next_undo_label: undone ? null : STEP, next_redo_label: undone ? STEP : null } })
+      }
+      return route.fulfill({ json: fixture[endpoint] ?? {} })
+    }
+    if (url.pathname.startsWith('/chat/') && !url.pathname.endsWith('/sw.js')) {
+      const rel = url.pathname.slice('/chat/'.length) || 'index.html'
+      return route.fulfill({ path: path.join(dist, rel) })
+    }
+    return route.fulfill({ status: 404 })
+  })
+  await page.addInitScript(({ prefKey, saved }) => {
+    Object.defineProperty(Navigator.prototype, 'platform', { get: () => 'Linux x86_64' })
+    localStorage.setItem('tmux-chat.prefs.synced', '1')
+    if (!localStorage.getItem(prefKey)) {
+      localStorage.setItem(prefKey, JSON.stringify({
+        selected: '%1', theme: 'system', voiceOff: true, voiceSound: false, uiUsage: false,
+        sideMode: 'sessions', expanded: { '$1': true }, layout: { desktop: { sidebar: true, inbox: false } }, ...saved,
+      }))
+    }
+  }, { prefKey, saved })
+  return { page, writes, errors, setLive: live => { currentPanes = live }, setSessionsStatus: status => { sessionsStatus = status } }
+}
+
+const focused = locator => locator.evaluate(el => el === document.activeElement)
+const colorRatios = chip => chip.evaluate(el => {
+  function solidBackground(element) {
+    for (let node = element; node; node = node.parentElement) {
+      const color = getComputedStyle(node).backgroundColor
+      if (color !== 'rgba(0, 0, 0, 0)' && color !== 'transparent') return color
+    }
+    throw new Error('No opaque workspace color')
+  }
+  const luminance = color => color.match(/[\d.]+/g).slice(0, 3).map(Number).reduce((sum, channel, i) => {
+    const value = channel / 255
+    return sum + [0.2126, 0.7152, 0.0722][i] * (value <= 0.04045 ? value / 12.92 : ((value + 0.055) / 1.055) ** 2.4)
+  }, 0)
+  const ratio = (foreground, background) => {
+    const values = [luminance(foreground), luminance(background)].sort((a, b) => b - a)
+    return (values[0] + 0.05) / (values[1] + 0.05)
+  }
+  const history = document.querySelector('.history-step[aria-disabled="false"]')
+  return {
+    chip: ratio(getComputedStyle(el).color, solidBackground(el)),
+    history: ratio(getComputedStyle(history).color, solidBackground(history)),
+  }
+})
+
+async function desktop(browser) {
+  const context = await browser.newContext({ viewport: { width: 1280, height: 900 }, serviceWorkers: 'block' })
+  try {
+    const { page, writes, errors, setLive } = await setup(context)
+    const bar = page.getByRole('toolbar', { name: 'Workspace' })
+    const group = bar.getByRole('group', { name: 'History' })
+    const rail = page.locator('.app-rail')
+    const toggle = bar.getByRole('button', { name: 'Recent tabs', exact: true })
+    const strip = page.getByRole('toolbar', { name: 'Recent tabs', exact: true })
+    const chips = strip.locator('.recent-open')
+    const chip = name => strip.getByRole('button', { name, exact: true })
+    const labels = () => chips.allTextContents()
+    const sidebar = page.locator('aside.sidebar')
+    const row = id => sidebar.locator(`[data-select-pane="${id}"]`)
+    const menu = page.getByRole('dialog', { name: 'Search', exact: true })
+    async function command(query, label) {
+      await page.keyboard.press('Alt+Space')
+      await menu.getByRole('combobox').fill(query)
+      await menu.getByRole('option').filter({ has: page.locator('.command-label').getByText(label, { exact: true }) }).click()
+      await menu.waitFor({ state: 'hidden' })
+    }
+    const current = name => strip.locator('.recent-open[aria-current="true"]').getByText(name, { exact: true }).waitFor()
+
+    await page.goto(chatUrl)
+    await group.getByRole('button', { name: 'Undo: ' + STEP, exact: true }).waitFor()
+    assert.equal(await rail.getByRole('button', { name: /^(Back|Forward|Undo|Redo)(:|$)/ }).count(), 0)
+    assert.deepEqual(await group.getByRole('button').evaluateAll(buttons => buttons.map(button => [button.getAttribute('aria-label'), button.title, button.disabled])), [
+      ['Back', 'Back  Alt ←', false], ['Forward', 'Forward  Alt →', false],
+      ['Undo: ' + STEP, 'Undo: ' + STEP + '  Ctrl Z', false], ['Redo', 'Nothing to redo', false],
+    ])
+    assert.deepEqual(await bar.evaluate(el => [...el.children].map(child => child.getAttribute('aria-label') ?? child.className).slice(0, 5)),
+      ['History', 'workspace-spacer', 'Recent tabs', 'Sidebar (⌘B)', 'Layout'])
+    assert.equal(await bar.locator(':scope > :last-child').getAttribute('aria-label'), 'Panels')
+    assert.equal(await bar.locator(':scope > .layout-switch + button').count(), 1)
+    assert.equal(await toggle.getAttribute('aria-expanded'), 'false')
+    assert.equal(await toggle.getAttribute('aria-controls'), 'recent-tabs')
+    assert.equal(await toggle.getAttribute('aria-pressed'), null)
+    assert.equal(await page.locator('#recent-tabs').count(), 0)
+
+    await group.getByRole('button', { name: 'Undo: ' + STEP, exact: true }).click()
+    await group.getByRole('button', { name: 'Redo: ' + STEP, exact: true }).click()
+    await group.getByRole('button', { name: 'Undo: ' + STEP, exact: true }).waitFor()
+    assert.deepEqual(writes.filter(write => write.path.endsWith('/undo')).map(write => JSON.parse(write.body).action), ['undo', 'redo'])
+    const sidebarToggle = bar.getByRole('button', { name: 'Sidebar (⌘B)', exact: true })
+    await sidebarToggle.click()
+    await sidebar.waitFor({ state: 'hidden' })
+    await sidebarToggle.click()
+    await sidebar.waitFor()
+    const layout = bar.getByRole('group', { name: 'Layout' })
+    await layout.getByRole('button', { name: /^Show 2 side by side/ }).click()
+    await page.locator('.slot[data-slot="1"]').waitFor()
+    await layout.getByRole('button', { name: 'Show 1 pane', exact: true }).click()
+    await page.locator('.slot[data-slot="1"]').waitFor({ state: 'detached' })
+    console.log('ok history, toolbar order, Undo/Redo, Sidebar and Layout')
+
+    await toggle.click()
+    await current(names[0])
+    assert.equal(await toggle.getAttribute('aria-expanded'), 'true')
+    await page.reload()
+    await current(names[0])
+    assert.equal(await toggle.getAttribute('aria-expanded'), 'true')
+    await command('Hide recent tabs', 'Hide recent tabs')
+    assert.equal(await page.locator('#recent-tabs').count(), 0)
+    await command('Show recent tabs', 'Show recent tabs')
+    await row('%2').click()
+    await current(names[1])
+    await command(names[2], 'project · ' + names[2])
+    await current(names[2])
+    assert.deepEqual(await labels(), [names[2], names[1], names[0]])
+    assert.equal(await chip(names[1]).getAttribute('title'), names[1] + ' · project')
+    await row('%1').click()
+    await current(names[0])
+    assert.deepEqual(await labels(), [names[2], names[1], names[0]])
+    const before = await chips.evaluateAll(list => list.map(el => el.getBoundingClientRect().x))
+    await chip(names[1]).click()
+    await current(names[1])
+    assert.deepEqual(await chips.evaluateAll(list => list.map(el => el.getBoundingClientRect().x)), before)
+    await group.getByRole('button', { name: 'Back', exact: true }).click()
+    await current(names[0])
+    await group.getByRole('button', { name: 'Forward', exact: true }).click()
+    await current(names[1])
+    console.log('ok persistence, sidebar and search recording, chip open, stable order, Back/Forward')
+
+    await page.mouse.move(0, 0)
+    for (const colorScheme of ['light', 'dark']) {
+      await page.emulateMedia({ colorScheme })
+      const ratios = await colorRatios(chip(names[0]).locator('.recent-name'))
+      assert.ok(ratios.chip >= 4.5, JSON.stringify(ratios))
+      assert.ok(ratios.history >= 3, JSON.stringify(ratios))
+      console.log(`ok ${colorScheme} contrast: chip ${ratios.chip.toFixed(2)}:1, history ${ratios.history.toFixed(2)}:1`)
+    }
+    const remove = strip.getByRole('button', { name: 'Remove ' + names[1] + ' from recent tabs', exact: true })
+    const hit = await remove.boundingBox()
+    assert.deepEqual([hit.width, hit.height], [24, 24])
+    const firstWrite = writes.length
+    await remove.click()
+    await chip(names[1]).waitFor({ state: 'detached' })
+    assert.equal(await strip.evaluate(el => el.contains(document.activeElement)), false)
+    assert.equal(await row('%2').getAttribute('aria-current'), 'page')
+    assert.deepEqual(writes.slice(firstWrite).filter(write => write.path !== '/mobile/api/prefs'), [])
+    assert.ok(writes.filter(write => write.path === '/mobile/api/prefs').every(write => !/recentTabs|recentStrip/.test(write.body)))
+    console.log('ok remove only changes the device list and preserves sidebar selection')
+
+    await bar.locator('button').last().focus()
+    await page.keyboard.press('Tab')
+    assert.equal(await focused(chip(names[2])), true)
+    await page.keyboard.press('Tab')
+    assert.equal(await strip.evaluate(el => el.contains(document.activeElement)), false)
+    await page.keyboard.press('Shift+Tab')
+    assert.equal(await focused(chip(names[2])), true)
+    await page.keyboard.press('ArrowLeft')
+    assert.equal(await focused(chip(names[0])), true)
+    await page.keyboard.press('ArrowRight')
+    assert.equal(await focused(chip(names[2])), true)
+    await page.keyboard.press('End')
+    assert.equal(await focused(chip(names[0])), true)
+    await page.keyboard.press('Home')
+    await page.keyboard.press('Enter')
+    await current(names[2])
+    await page.keyboard.press('Shift+Delete')
+    assert.deepEqual(await labels(), [names[2], names[0]])
+    await page.keyboard.press('Delete')
+    assert.equal(await focused(chip(names[0])), true)
+    assert.deepEqual(await labels(), [names[0]])
+    await page.keyboard.press('Backspace')
+    assert.equal(await focused(toggle), true)
+    await strip.getByText('No recent tabs yet. A tab you open shows here.', { exact: true }).waitFor()
+    console.log('ok one toolbar tab stop, arrows and endpoints, Enter, Delete, Backspace, and empty state')
+
+    await row('%4').click()
+    await current(names[3])
+    assert.equal(await chip(names[3]).locator('.recent-name').evaluate(el => el.scrollWidth > el.clientWidth), true)
+    await row('%1').click()
+    await current(names[0])
+    // The focused chip's pane closes elsewhere: focus moves to the chip that remains, not to the page.
+    await chip(names[3]).focus()
+    setLive(panes.slice(0, 3))
+    await page.evaluate(() => document.dispatchEvent(new Event('visibilitychange')))
+    await chip(names[3]).waitFor({ state: 'detached' })
+    assert.deepEqual(await labels(), [names[0]])
+    assert.equal(await focused(chip(names[0])), true, 'focus stays in the strip when the focused pane closes elsewhere')
+    console.log('ok a closed pane disappears and a long title truncates')
+
+    for (const [screen, header] of [['Home', '.home-head'], ['Files', '.fx-places-head'], ['Share', '.sh-head']]) {
+      await rail.getByRole('button', { name: new RegExp('^' + screen) }).click()
+      await page.locator(header).getByRole('group', { name: 'History' }).waitFor()
+      assert.equal(await page.locator('.history-buttons:visible').count(), 1)
+      assert.equal(await page.locator('#recent-tabs').count(), 0)
+    }
+    await rail.getByRole('button', { name: 'Chats', exact: true }).click()
+    await page.setViewportSize({ width: 900, height: 700 })
+    await bar.waitFor()
+    const measure = () => bar.evaluate(el => [el.scrollWidth, el.clientWidth])
+    const sidebarOnly = await measure()
+    assert.equal(sidebarOnly[0], sidebarOnly[1], String(sidebarOnly))
+    await bar.locator('.inbox-toggle').click()
+    await page.locator('.inbox').waitFor()
+    const both = await measure()
+    assert.equal(both[0], both[1], String(both))
+    // The Sessions resize handle can leave the workspace about 100 px wide: every bar button stays inside the bar and clickable.
+    for (const width of [160, 96]) {
+      const outside = await page.evaluate(wide => {
+        const workspace = document.querySelector('.workspace')
+        workspace.style.flex = 'none'; workspace.style.width = wide + 'px'
+        const barEl = workspace.querySelector('.workspace-bar'), box = barEl.getBoundingClientRect()
+        const bad = [...barEl.querySelectorAll('button')].filter(button => {
+          const b = button.getBoundingClientRect()
+          const hit = document.elementFromPoint(b.left + b.width / 2, b.top + b.height / 2)
+          return b.left < box.left - 0.5 || b.right > box.right + 0.5 || !hit || !button.contains(hit)
+        }).map(button => button.getAttribute('aria-label') || button.title)
+        workspace.style.flex = ''; workspace.style.width = ''
+        return bad
+      }, width)
+      assert.deepEqual(outside, [], `${width}px workspace: buttons outside the bar or covered`)
+    }
+    const usable = label => usableBar(page, label)
+    const push = (name, panel, key, times) => pushGrip(page, name, panel, key, times)
+    const sessionsGrip = await push('Resize Sessions', '.sidebar', 'Shift+ArrowRight', 12)
+    await usable('Sessions at its widest, 900px window, inbox open')
+    const inboxGrip = await push('Resize Needs you', '.inbox', 'Shift+ArrowLeft', 12)
+    await usable('Needs you at its widest too')
+    // Widths saved on a wide window, then a smaller window: the panels give way.
+    await page.setViewportSize({ width: 1700, height: 700 })
+    await push('Resize Sessions', '.sidebar', 'Shift+ArrowRight', 12)
+    await push('Resize Needs you', '.inbox', 'Shift+ArrowLeft', 12)
+    assert.ok(await page.locator('.sidebar').evaluate(el => el.getBoundingClientRect().width) > 500, 'the wide window allows a wide sidebar')
+    await page.setViewportSize({ width: 900, height: 700 })
+    await usable('wide saved panels in a 900px window')
+    for (const grip of [sessionsGrip, inboxGrip]) { await grip.focus(); await page.keyboard.press('Enter') }
+    await page.waitForFunction(() => Math.round(document.querySelector('.sidebar').getBoundingClientRect().width) === 248, null, { polling: 50 })
+    await row('%2').click()
+    await current(names[1])
+    await row('%3').click()
+    await current(names[2])
+    assert.equal(await strip.evaluate(el => el.scrollWidth > el.clientWidth), true)
+    const inView = locator => locator.evaluate(button => {
+      const bounds = button.getBoundingClientRect()
+      const viewport = button.closest('.recent-tabs').getBoundingClientRect()
+      return bounds.left >= viewport.left - 1 && bounds.right <= viewport.right + 1
+    })
+    await row('%1').click()
+    await current(names[0])
+    assert.equal(await inView(chip(names[0])), true, 'selection comes into view')
+    await chip(names[0]).focus()
+    await page.keyboard.press('Home')
+    assert.equal(await inView(chip(names[2])), true, 'keyboard focus comes into view')
+    await page.keyboard.press('End')
+    await page.keyboard.press('Delete')
+    assert.equal(await focused(chip(names[1])), true, 'deleting the last chip focuses the preceding chip')
+    await rail.getByRole('button', { name: 'Files', exact: true }).click()
+    const filesHead = page.locator('.fx-places-head')
+    await filesHead.waitFor()
+    assert.equal(await filesHead.evaluate(el => el.scrollWidth <= el.clientWidth), true)
+    assert.equal(await page.getByRole('button', { name: 'Previous folder', exact: true }).getAttribute('title'), 'Previous folder (Alt+←)')
+    assert.equal(await page.getByRole('button', { name: 'Next folder', exact: true }).getAttribute('title'), 'Next folder (Alt+→)')
+    console.log(`ok wide Home, Files and Share. 900px bar scroll/client: ${sidebarOnly.join('/')} sidebar, ${both.join('/')} with inbox`)
+    assert.deepEqual(errors, [])
+  } finally {
+    await context.close()
+  }
+}
+
+// The real resize controls, pushed to their limit: the workspace keeps 320 px and every bar button stays clickable.
+const barState = page => page.evaluate(() => {
+  const workspace = document.querySelector('.workspace'), barEl = workspace.querySelector('.workspace-bar'), box = barEl.getBoundingClientRect()
+  const bad = [...barEl.querySelectorAll('button')].filter(button => {
+    const b = button.getBoundingClientRect()
+    const hit = document.elementFromPoint(b.left + b.width / 2, b.top + b.height / 2)
+    return b.left < box.left - 0.5 || b.right > box.right + 0.5 || !hit || !button.contains(hit)
+  }).map(button => button.getAttribute('aria-label') || button.title)
+  return { width: Math.round(workspace.getBoundingClientRect().width), bad }
+})
+async function usableBar(page, label) {
+  const state = await barState(page)
+  assert.ok(state.width >= 320, `${label}: workspace is ${state.width}px`)
+  assert.deepEqual(state.bad, [], `${label}: buttons outside the bar or covered`)
+}
+async function pushGrip(page, name, panel, key, times) {
+  const grip = page.getByRole('separator', { name, exact: true })
+  await grip.focus()
+  for (let i = 0; i < times; i++) {
+    await page.keyboard.press(key)
+    // The next step reads the measured panel: wait until the handle has caught up with the layout.
+    await page.waitForFunction(([label, selector]) => {
+      const handle = document.querySelector(`[role="separator"][aria-label="${label}"]`), target = document.querySelector(selector)
+      return handle && target && Number(handle.getAttribute('aria-valuenow')) === Math.round(target.getBoundingClientRect().width)
+    }, [name, panel], { polling: 50 })
+  }
+  return grip
+}
+const SIDE_PANELS = { 'Resize Sessions': '.sidebar', 'Resize Needs you': '.inbox', 'Resize Status': '.l-status', 'Resize Waiting on you': '.l-waiting' }
+
+// The grid layouts: widen every side column on a wide window, then make the window small. The History and layout
+// buttons live in the workspace bar, so the workspace must keep its room in every layout.
+async function gridLayouts(browser) {
+  for (const layout of ['vscode', 'status', 'islands', 'zed']) {
+    const context = await browser.newContext({ viewport: { width: 1700, height: 700 }, serviceWorkers: 'block' })
+    try {
+      const { page, errors } = await setup(context, { saved: { look: { layout, surface: 'flat', backdrop: 'ember' }, layout: { desktop: { sidebar: true, inbox: true } } } })
+      await page.goto(chatUrl)
+      await page.locator('.app-shell[data-grid] .workspace-bar .history-buttons').waitFor()
+      await page.locator('.inbox').waitFor()
+      const grips = await page.locator('.panel-edge.vertical').evaluateAll(edges => edges.map(edge => ({
+        name: edge.querySelector('[role="separator"]').getAttribute('aria-label'), key: edge.classList.contains('edge-right') ? 'Shift+ArrowRight' : 'Shift+ArrowLeft',
+      })))
+      assert.ok(grips.some(grip => grip.name === 'Resize Sessions') && grips.some(grip => grip.name === 'Resize Needs you'), `${layout}: ${JSON.stringify(grips)}`)
+      for (const grip of grips) await pushGrip(page, grip.name, SIDE_PANELS[grip.name], grip.key, 12)
+      assert.ok(await page.locator('.sidebar').evaluate(el => el.getBoundingClientRect().width) > 500, `${layout}: the wide window allows a wide sidebar`)
+      await usableBar(page, `${layout}: side columns at their widest, 1700px window`)
+      await page.setViewportSize({ width: 900, height: 700 })
+      await usableBar(page, `${layout}: wide saved columns in a 900px window`)
+      for (const grip of grips) await pushGrip(page, grip.name, SIDE_PANELS[grip.name], grip.key, 3)
+      await usableBar(page, `${layout}: resize keys at the limit in a 900px window`)
+      assert.deepEqual(errors, [])
+    } finally {
+      await context.close()
+    }
+  }
+  console.log('ok VS Code, Status, Islands and Zed layouts keep a usable workspace bar after wide side columns')
+}
+
+async function otherStates(browser) {
+  const phone = await browser.newContext({ viewport: { width: 390, height: 844 }, hasTouch: true, serviceWorkers: 'block' })
+  try {
+    const { page, errors } = await setup(phone, { saved: { recentStrip: true, recentTabs: ['%2'] } })
+    await page.goto(chatUrl)
+    await page.locator('.chat-panel').waitFor()
+    assert.equal(await page.locator('.history-buttons:visible, #recent-tabs, .recent-toggle').count(), 0)
+    const tabs = page.locator('.phone-tabbar')
+    for (const name of ['Home', 'Files', 'Share']) {
+      if (name === 'Share') {
+        await tabs.getByRole('button', { name: /^More/ }).click()
+        await page.getByRole('menuitem', { name: 'Share', exact: true }).click()
+      } else await tabs.getByRole('button', { name: new RegExp('^' + name) }).click()
+      await page.locator({ Home: 'section.home', Files: '.xp', Share: 'section.share' }[name]).waitFor()
+      assert.equal(await page.locator('.history-buttons:visible, #recent-tabs, .recent-toggle').count(), 0)
+    }
+    assert.deepEqual(errors, [])
+    console.log('ok 390px phone has no desktop controls')
+  } finally {
+    await phone.close()
+  }
+
+  const context = await browser.newContext({ viewport: { width: 1280, height: 800 }, serviceWorkers: 'block' })
+  try {
+    const { page, errors, setSessionsStatus } = await setup(context, { live: [], saved: { selected: null, recentTabs: 'old invalid value' } })
+    await page.goto(origin + '/chat/')
+    await page.locator('.home-blank').getByRole('heading', { name: 'Space for your next task.' }).waitFor()
+    await page.locator('.home-blank').getByRole('group', { name: 'History' }).waitFor()
+    setSessionsStatus(500)
+    await page.reload()
+    await page.locator('.home-blank').getByRole('heading', { name: 'Could not load sessions' }).waitFor()
+    await page.locator('.home-blank').getByRole('group', { name: 'History' }).waitFor()
+    assert.deepEqual(errors, [])
+    console.log('ok wide Home empty and session error')
+  } finally {
+    await context.close()
+  }
+  const migrated = await browser.newContext({ viewport: { width: 1280, height: 800 }, serviceWorkers: 'block' })
+  try {
+    const { page, errors } = await setup(migrated, { saved: { recentStrip: true, recentTabs: 'bad stored value' } })
+    await page.goto(chatUrl)
+    await page.locator('.recent-open[aria-current="true"]').getByText(names[0], { exact: true }).waitFor()
+    assert.deepEqual(await page.evaluate(key => JSON.parse(localStorage.getItem(key)).recentTabs, prefKey), ['%1'])
+    assert.deepEqual(errors, [])
+    console.log('ok non-array recent preference recovers on first record')
+  } finally {
+    await migrated.close()
+  }
+}
+
+async function main() {
+  const browser = await getBrowser({ local: true })
+  try {
+    await desktop(browser)
+    await otherStates(browser)
+    await gridLayouts(browser)
+  } finally {
+    await browser.close()
+  }
+}
+main().catch(error => { console.error(error); process.exitCode = 1 })

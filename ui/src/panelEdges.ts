@@ -14,6 +14,8 @@ export interface Columns { columns: { top?: string; main: string; bottom?: strin
 export const PANELS: Record<string, string> = { sessions: '.sidebar', inbox: '.inbox', status: '.l-status', waiting: '.l-waiting' }
 export const WIDTH = { min: 180, max: 640 }
 export const HEIGHT = { min: 80 }
+/** A side panel never takes the chat below this width: its toolbar and composer need the room. */
+export const CHAT_MIN = 320
 
 const safe = (name: string) => name.replace(/[^a-z0-9-]/g, '')
 /** The saved size key: the panel name for a width, "top" or "bottom" for an edge row height. */
@@ -46,13 +48,16 @@ export function handles(panels: Found[], chat: Rect, grid?: Columns): Handle[] {
 
 const clamp = (value: number, min: number, max: number) => Math.round(Math.min(max, Math.max(min, value)))
 
-/** The new size after moving the handle by (dx, dy) pixels. `room` is the shell height, for the edge rows. */
-export function dragSize(handle: Handle, dx: number, dy: number, room: number) {
+/** The new size after moving the handle by (dx, dy) pixels. `room` is the shell height, for the edge rows.
+ *  `chat` is the chat's width when the panel has the width of handle.rect: a column grows only while the chat keeps CHAT_MIN. */
+export function dragSize(handle: Handle, dx: number, dy: number, room: number, chat?: number) {
   const { rect, edge } = handle
   const most = Math.max(HEIGHT.min, room * 0.6)
   if (edge === 'bottom') return clamp(rect.bottom - rect.top + dy, HEIGHT.min, most)
   if (edge === 'top') return clamp(rect.bottom - rect.top - dy, HEIGHT.min, most)
-  return clamp(rect.right - rect.left + (edge === 'right' ? dx : -dx), WIDTH.min, WIDTH.max)
+  const width = rect.right - rect.left
+  const widest = chat === undefined ? WIDTH.max : Math.min(WIDTH.max, Math.max(WIDTH.min, width + chat - CHAT_MIN))
+  return clamp(width + (edge === 'right' ? dx : -dx), WIDTH.min, widest)
 }
 
 /** Where a closed panel's reopen tab goes: the side of the chat that the panel had in the layout. */

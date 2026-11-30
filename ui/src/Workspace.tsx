@@ -1,9 +1,10 @@
 import { useEffect, useRef, useState } from 'react'
 import type { ReactNode } from 'react'
-import { Columns2, Columns3, LayoutGrid, PanelLeft, Rows2, Search, Square, X } from 'lucide-react'
+import { ChevronDown, ChevronUp, Columns2, Columns3, LayoutGrid, PanelLeft, Rows2, Search, Square, X } from 'lucide-react'
 import type { Pane } from './api'
 import type { DesktopLayout } from './prefs'
 import { useModal } from './hooks'
+import { HistoryButtons } from './HistoryButtons'
 import { agentNames, paneTitle, shownIndex } from './Sidebar'
 import { profileSuffix } from './provider'
 import type { Session } from './Sidebar'
@@ -29,6 +30,7 @@ interface WorkspaceProps {
   onFocus: (index: number) => void
   onLayout: (patch: Partial<DesktopLayout>) => void
   renderSlot: (pane: Pane, index: number, shown: number) => ReactNode
+  recent: { open: boolean; onToggle: () => void; strip: ReactNode }
   tools?: ReactNode
   /** The panel buttons at the right end of the toolbar, and the panel column beside the slots (PanelColumn.tsx). */
   panelTools?: ReactNode
@@ -46,7 +48,7 @@ type Drop = { index: number; mode: 'replace' | 'swap' | 'session' | Side }
 const EDGE = 0.28
 
 /** Desktop workspace: a toolbar and a grid of slots with dividers you can drag, or move with the arrow keys. */
-export function Workspace({ layout, slots, focus, zoomed, onCount, onFocus, onLayout, renderSlot, tools, panelTools, panels, onDropPane, onDropSession, onDropChat, onSwap }: WorkspaceProps) {
+export function Workspace({ layout, slots, focus, zoomed, onCount, onFocus, onLayout, renderSlot, recent, tools, panelTools, panels, onDropPane, onDropSession, onDropChat, onSwap }: WorkspaceProps) {
   const shown = zoomed ? slots.slice(focus, focus + 1) : slots
   const count = shown.length
   const stacked = count === 2 && !!layout.stack
@@ -142,14 +144,20 @@ export function Workspace({ layout, slots, focus, zoomed, onCount, onFocus, onLa
 
   return <div className="workspace">
     <div className="workspace-bar" role="toolbar" aria-label="Workspace">
+      <HistoryButtons />
+      <span className="workspace-spacer" />
+      <button type="button" className="icon-button recent-toggle" aria-label="Recent tabs" aria-expanded={recent.open}
+        aria-controls="recent-tabs" title={recent.open ? 'Hide recent tabs' : 'Show recent tabs'} onClick={recent.onToggle}>
+        {recent.open ? <ChevronUp size={18} /> : <ChevronDown size={18} />}
+      </button>
       <button type="button" className="icon-button" aria-label="Sidebar (⌘B)" title="Sidebar (⌘B)" aria-pressed={layout.sidebar} onClick={() => onLayout({ sidebar: !layout.sidebar })}><PanelLeft size={18} /></button>
       <div className="layout-switch" role="group" aria-label="Layout">
         {LAYOUTS.map(({ count: value, stack, label, icon: Icon }) => <button key={label} type="button" aria-label={label} title={label} aria-pressed={!zoomed && layout.count === value && (value !== 2 || !!layout.stack === stack)} onClick={() => onCount(value, stack)}><Icon size={16} /></button>)}
       </div>
-      <span className="workspace-spacer" />
       {tools}
       {panelTools}
     </div>
+    {recent.open && recent.strip}
     <div className="workspace-body">
     <div ref={grid} className={count > 1 ? 'slots multi' : 'slots single'} style={{ gridTemplateColumns: columns > 1 ? tracks(bounds) : undefined, gridTemplateRows: rows > 1 ? tracks([row]) : undefined }}>
       {shown.map((pane, at) => { const index = zoomed ? focus : at; return <section key={pane.id} data-slot={index} className={index === focus ? 'slot focused' : 'slot'} aria-label={`Slot ${index + 1}`}

@@ -9,6 +9,7 @@ import { ImageViewer, type Media } from './ImageViewer'
 import { backfillThumb, cancelUpload, CHUNK, inspect, listShare, listUploads, putThumb, rawUrl, renameShare, restoreShare, sameFile, shareToChat, textPreview, thumbUrl, trashShare, uploadResumable, uploadShare, type ShareFile, type ShareFilter, type ShareKind, type ShareUpload, type ShareUsage, type Wait } from './shareApi'
 import './Share.css'
 import { wheelSideways } from './wheelSideways'
+import { HistoryButtons } from './HistoryButtons'
 import { fmtDate, useTetherZone, zonedTime, zoneParts } from './zone'
 
 const PdfView = lazy(() => import('./SharePdfView').then(m => ({ default: m.PdfView })))
@@ -369,6 +370,7 @@ export function Share({ wide, onAddToMessage }: { wide: boolean; onAddToMessage?
   return <section className={['share', wide ? 'wide' : 'narrow', selecting && 'selecting', current && wide && 'with-pane'].filter(Boolean).join(' ')} aria-label="Share" {...drop}>
     <div className="sh-main">
       <header className="sh-head">
+        {wide && <HistoryButtons />}
         <h1>Share</h1>
         {quota && <span className="sh-usage" title="Storage used">{quota}</span>}
         <label className="text-field sh-search"><Search aria-hidden="true" /><input type="search" placeholder="Search Share" aria-label="Search Share" value={query} onChange={e => setQuery(e.target.value)} /></label>
