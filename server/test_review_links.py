@@ -41,6 +41,12 @@ THREAD = '0f8fad5b-d9cb-469f-a165-70867728950e'
 WORKER_THREAD = '17b9c72a-a916-46a0-bc10-bc41a8c6249a'
 PARENT_THREAD = 'b9f98ea7-fffc-42fe-b94e-8d231cf3b019'
 FINDINGS = 'Still broken: the lock is not released.'
+DEFERRED_RULE = ('If there is nothing for you to review, start your reply with DEFERRED and give the reason in one '
+                 'line: nothing changed since your last review and your verdict stands, or the tab says that the work '
+                 'is not ready (for example it waits for a commit). Tether then counts no round and asks you again '
+                 'after the next change or commit. Put no new findings in a DEFERRED reply. ')
+EMPTY_REQUEST = 'No file and no commit changed since your last review request. '
+DEFERRAL_END = 'Continue the work your instructions give. If nothing is left to do before that, stop and wait.'
 # The UI card (ui/src/Messages.tsx REVIEW_REQUEST) reads the request with this regex.
 REVIEW_REQUEST = (r'^\[Tether review\] The (\S+) tab “([^”]*)” \((%\d+)\) finished a turn\.'
                   r'[\s\S]*?Its last reply:\s*([\s\S]*?)\s*Transcript: (\S*)'
@@ -974,7 +980,7 @@ class ReviewLinksTests(unittest.TestCase):
             '[Tether review] The Codex tab “Fix the bug” (%13) finished a turn. '
             'Review its work: check the changes and the claims, then list what is wrong or missing. '
             'Start your reply with APPROVED if nothing is. Tether sends your reply to that tab. '
-            f'Review id: {request_id}. '
+            f'Review id: {request_id}. {DEFERRED_RULE}'
             f'Its last reply:\n\nI fixed it.\n\nTranscript: {self.worker["transcript"]}', 'Idle')
         pattern = (r'^\[Tether review\] The (\S+) tab “([^”]*)” \((%\d+)\) finished a turn\.'
                    r'[\s\S]*?Its last reply:\s*([\s\S]*?)\s*Transcript: (\S*)'
@@ -6148,6 +6154,324 @@ class ReviewLinksTests(unittest.TestCase):
         self.anchored_reply = None
         self.review_reply = lambda entry, request_id: self.anchored_reply
 
+    def test_commit_deferral_holds_across_turn_sources_and_background_edits(self):
+        self.bind()
+        self.work_mark = Mock(return_value='initial tree')
+        self.request_review()
+        self.finish_review(FINDINGS)
+        self.turn_source = lambda entry: 'review-feedback'
+        self.work_mark.return_value = 'edits from feedback'
+        self.bind(mark='edits from feedback')
+        self.request_review()
+        self.finish_review('DEFERRED: the work is still in progress.')
+        self.send.assert_called_with(self.worker, '[Tether review] The reviewer tab (%12) deferred this review:\n\n'
+                                     'DEFERRED: the work is still in progress.\n\nNo review round was counted. '
+                                     f'Tether asks the reviewer again after the next commit. {DEFERRAL_END}', 'Idle')
+        self.assertEqual(self.links()[0]['rounds'], 1)
+        self.assertEqual(self.links()[0]['deferred']['wait'], 'commit')
+        self.send.reset_mock()
+        for source in ('review-feedback', 'background', 'user'):
+            with self.subTest(source=source):
+                self.turn_source = lambda entry: source
+                self.bind(mark=f'edit during {source}')
+                self.work_mark.return_value = f'edit during {source}'
+                self.request_review()
+                self.send.assert_not_called()
+                self.assertFalse(self.links()[0]['seen_working'])
+                self.assertNotIn('paused', self.links()[0])
+        self.alert.assert_not_called()
+
+    def test_commit_during_deferral_notice_turn_requests_review_and_clears_wait(self):
+        self.bind()
+        self.request_review()
+        self.finish_review('DEFERRED: waiting for the commit.')
+        self.assertIn('deferred', self.links()[0])
+        self.send.reset_mock()
+        self.turn_source = lambda entry: 'review-feedback'
+        self.head = self.NEXT
+        self.send.side_effect = DraftError('reviewer draft')
+        self.request_review()
+        self.assertIn('deferred', self.links()[0])
+        self.send.reset_mock(side_effect=True)
+        self.observe()
+        self.send.assert_called_once()
+        self.assertEqual(self.send.call_args.args[0], self.reviewer)
+        self.assertIn(f'Commit under review: {self.NEXT}', self.send.call_args.args[1])
+        self.assertNotIn('deferred', self.links()[0])
+
+    def test_empty_feedback_turn_defers_until_the_files_change(self):
+        self.bind(mark='tree:base')
+        self.work_mark = Mock(return_value='tree')
+        self.request_review()
+        self.finish_review(FINDINGS)
+        self.turn_source = lambda entry: 'review-feedback'
+        self.request_review()
+        self.assertIn(EMPTY_REQUEST + DEFERRED_RULE + 'Its last reply:', self.send.call_args.args[1])
+        self.finish_review('DEFERRED\nThe last verdict stands.')
+        self.assertIn('No review round was counted. Tether asks the reviewer again when the commit or the files '
+                      f'change. {DEFERRAL_END}', self.send.call_args.args[1])
+        link, = self.links()
+        self.assertEqual(link['rounds'], 1)
+        self.assertNotIn('empty_rounds', link)
+        self.assertEqual(link['deferred']['wait'], 'change')
+        self.send.reset_mock()
+        for mark in ('tree:base', 'tree:updated-base', 'tree:updated-base'):
+            self.bind(mark=mark)
+            self.request_review()
+            self.send.assert_not_called()
+        self.bind(mark='new-tree:updated-base')
+        self.request_review()
+        self.send.assert_called_once()
+        self.assertEqual(self.send.call_args.args[0], self.reviewer)
+        self.assertNotIn('deferred', self.links()[0])
+        self.alert.assert_not_called()
+
+    def test_change_deferral_compares_the_scope_named_at_request_time(self):
+        self.bind(mark='before')
+        self.work_mark = Mock(return_value='before')
+        self.turn_source = lambda entry: 'review-feedback'
+        self.request_review()
+        self.finish_review(FINDINGS)
+        self.request_review()
+        self.bind(mark='changed while reviewer was working')
+        self.finish_review('DEFERRED')
+        self.assertEqual(self.links()[0]['deferred']['mark'], 'before')
+        self.send.reset_mock()
+        self.request_review()
+        self.send.assert_called_once()
+        self.assertEqual(self.send.call_args.args[0], self.reviewer)
+
+    def test_change_deferral_requires_both_marks_and_matching_dirty_state(self):
+        for old_mark, mark, dirty in ((None, 'tree', False), ('tree', None, False), ('tree', 'tree', True)):
+            with self.subTest(old_mark=old_mark, mark=mark, dirty=dirty):
+                self.add()
+                self.bind(mark=old_mark)
+                self.work_mark = Mock(return_value='same legacy mark')
+                self.turn_source = lambda entry: 'review-feedback'
+                self.request_review()
+                self.finish_review(FINDINGS)
+                self.request_review()
+                self.finish_review('DEFERRED')
+                self.assertEqual(self.links()[0]['deferred']['wait'], 'change')
+                self.bind(mark=mark, dirty=dirty)
+                self.send.reset_mock()
+                self.request_review()
+                self.send.assert_called_once()
+                self.assertEqual(self.send.call_args.args[0], self.reviewer)
+
+    def test_unreadable_scope_after_deferral_keeps_request_pending_until_readable(self):
+        for unreadable in (None, {'commit': None}):
+            with self.subTest(unreadable=unreadable):
+                self.add()
+                self.bind(mark='tree')
+                self.work_mark = Mock(return_value='tree')
+                self.turn_source = lambda entry: 'review-feedback'
+                self.request_review()
+                self.finish_review(FINDINGS)
+                self.request_review()
+                self.finish_review('DEFERRED')
+                self.assertEqual(self.links()[0]['deferred']['wait'], 'change')
+                self.scope = Mock(return_value=unreadable)
+                self.send.reset_mock()
+                with own_time(review_links, time=Mock(return_value=1000)) as clock:
+                    self.request_review()
+                    self.send.assert_not_called()
+                    self.assertTrue(self.links()[0]['seen_working'])
+                    self.assertEqual(self.links()[0]['scope_retry_at'], 1002)
+                    self.bind(mark='new tree')
+                    clock.return_value = 1002
+                    self.observe()
+                self.send.assert_called_once()
+                self.assertEqual(self.send.call_args.args[0], self.reviewer)
+
+    def test_deferrals_do_not_break_the_stale_approval_cap(self):
+        self.bind()
+        self.turn_source = lambda entry: 'review-feedback'
+        self.request_review()
+        for count in range(1, review_links.MAX_ROUNDS + 1):
+            self.finish_review(f'APPROVED {self.NEXT}')
+            self.assertEqual(self.links()[0]['stale_rounds'], count)
+            self.assertNotIn('deferrals', self.links()[0])
+            if count < review_links.MAX_ROUNDS:
+                self.observe()
+                self.finish_review('DEFERRED: waiting for a commit.')
+                self.assertEqual(self.links()[0]['stale_rounds'], count)
+                self.head = f'{count:040x}'
+                self.request_review()
+        self.assertTrue(self.links()[0]['paused'])
+        self.alert.assert_called_once()
+
+    def test_deferral_preserves_approval_fields_and_reviewer_counts(self):
+        self.bind()
+        self.repos['/work/my tree'] = self.REPO
+        self.request_review()
+        self.finish_review(f'APPROVED {self.HASH}')
+        self.turn_source = lambda entry: 'review-feedback'
+        self.request_review()  # the approval's unchanged follow-up
+        self.head = self.NEXT
+        self.request_review()
+        rows = self.rows()
+        cap = next(row for row in rows if row.get('cap'))
+        self.set_counts(cap, '%12', rounds=1, empty_rounds=1)
+        self.file.write_text(json.dumps(rows))
+        fields = ('approved_commit', 'approved_at', 'approved_folder', 'approved_repo', 'approved_state',
+                  'rounds', 'empty_rounds')
+        before = {field: self.links()[0][field] for field in fields}
+        with patch.object(audit, 'record') as audit_record:
+            self.finish_review('DEFERRED: the old approval remains.')
+        audit_record.assert_not_called()
+        self.assertEqual({field: self.links()[0].get(field) for field in fields}, before)
+        self.alert.assert_not_called()
+
+    def test_repeated_deferrals_on_new_commits_reach_the_round_cap(self):
+        self.bind()
+        self.turn_source = lambda entry: 'review-feedback'
+        for rounds in range(review_links.MAX_ROUNDS):
+            for streak in range(review_links.MAX_ROUNDS + 1):
+                self.head = f'{rounds * (review_links.MAX_ROUNDS + 1) + streak:040x}'
+                self.request_review()
+                self.finish_review('DEFERRED: waiting again.')
+                link, = self.links()
+                if streak < review_links.MAX_ROUNDS:
+                    self.assertEqual(link.get('rounds', 0), rounds)
+                    self.assertEqual(link['deferrals'], streak + 1)
+                    self.assertIn('deferred this review', self.send.call_args.args[1])
+                else:
+                    self.assertEqual(link['rounds'], rounds + 1)
+                    self.assertNotIn('deferrals', link)
+                    self.assertIn('Feedback from the reviewer tab' if rounds < review_links.MAX_ROUNDS - 1 else
+                                  'Stopped after 3 review rounds', self.send.call_args.args[1])
+        self.assertTrue(self.links()[0]['paused'])
+        self.alert.assert_called_once()
+
+    def test_deferral_notice_turn_preserves_the_cap_and_counts(self):
+        self.bind()
+        self.request_review()
+        self.finish_review('DEFERRED')
+        notice = self.send.call_args.args[1]
+        self.assertIn('deferred this review', notice)
+        self.worker['agent'] = 'claude'
+        sent = self.links()[0]['feedback_turn']['sent_at']
+        prompt = claude('user', notice, timestamp=datetime.fromtimestamp(sent + 1, timezone.utc).isoformat())
+        source = review_links.prompt_source(self.worker, prompt, notice)
+        self.assertEqual(source, 'review-feedback')
+        rows = self.rows()
+        cap = next(row for row in rows if row.get('cap'))
+        self.set_counts(cap, '%12', rounds=review_links.MAX_ROUNDS)
+        cap.update(paused=True, restart={'counts': deepcopy(cap['counts']), 'paused': True})
+        self.file.write_text(json.dumps(rows))
+        self.turn_source = lambda entry: (source, sent + 1, sent + 2)
+        self.send.reset_mock()
+        self.request_review()
+        self.assertEqual(self.links()[0]['rounds'], review_links.MAX_ROUNDS)
+        self.assertTrue(self.links()[0]['paused'])
+        self.assertNotIn('restart', self.links()[0])
+        self.send.assert_not_called()
+
+    def test_only_uppercase_deferred_at_the_start_is_a_deferral(self):
+        cases = ('DEFERRED', '  DEFERRED: reason  ', 'DEFERRED\nreason',
+                 'deferred', 'DEFERREDX', 'Not approved. DEFERRED', f'APPROVED {self.HASH}')
+        for index, reply in enumerate(cases):
+            with self.subTest(reply=reply):
+                self.add()
+                self.bind()
+                self.request_review()
+                self.finish_review(reply)
+                link, = self.links()
+                if index < 3:
+                    self.assertEqual(link.get('deferrals'), 1)
+                    self.assertNotIn('rounds', link)
+                elif index < 6:
+                    self.assertEqual(link['rounds'], 1)
+                    self.assertNotIn('deferrals', link)
+                else:
+                    self.assertEqual(link['approved_commit'], self.HASH)
+                    self.assertNotIn('deferrals', link)
+
+    def test_deferral_at_the_cap_or_with_unreadable_cap_sends_nothing(self):
+        for flags in ({}, {'paused': True}, {'unreadable': True}):
+            with self.subTest(flags=flags):
+                self.add(worker_thread=WORKER_THREAD)
+                self.request_review()
+                rows = self.rows()
+                cap = next(row for row in rows if row.get('cap'))
+                self.set_counts(cap, '%12', rounds=review_links.MAX_ROUNDS)
+                cap.update(flags)
+                self.file.write_text(json.dumps(rows))
+                self.send.reset_mock()
+                self.finish_review('DEFERRED')
+                self.send.assert_not_called()
+                self.alert.assert_not_called()
+                self.assertFalse(self.links()[0]['awaiting'])
+                self.assertEqual(next(row for row in self.rows() if row.get('cap')), cap)
+
+    def test_untimed_codex_and_antigravity_turns_can_leave_a_deferral(self):
+        for agent in ('codex', 'antigravity'):
+            with self.subTest(agent=agent):
+                self.worker['agent'] = agent
+                self.add()
+                self.bind()
+                self.turn_source = lambda entry: ('review-feedback', None, None)
+                self.request_review()
+                self.finish_review('DEFERRED: waiting for changes.')
+                self.send.reset_mock()
+                self.request_review()
+                self.send.assert_not_called()
+                if agent == 'codex':
+                    self.head = self.NEXT
+                else:
+                    self.scope = lambda entry: dict(commit=self.HASH, folder='/work/another tree')
+                self.request_review()
+                self.send.assert_called_once()
+                self.assertEqual(self.send.call_args.args[0], self.reviewer)
+
+    def test_deferral_state_is_validated_and_survives_close_restore(self):
+        self.bind(dirty=True, mark='tree')
+        self.request_review()
+        self.finish_review('DEFERRED')
+        scope = dict(commit=self.HASH, dirty=True, mark='tree', folder='/work/my tree')
+        deferred = dict(scope, wait='commit')
+        snapshot = review_links.capture_close('%12')
+        review_links.close('%12')
+        self.assertTrue(review_links.restore_close([snapshot], {'%12': ('%21', THREAD)}, {'%13': WORKER_THREAD}))
+        link = next(row for row in review_links._read() if row.get('reviewer') == '%21')
+        self.assertEqual(link['deferred'], deferred)
+        self.assertEqual(link['request_scope'], scope)
+        self.assertEqual(link['deferrals'], 1)
+        for field, value in (('deferred', dict(deferred, wait='user')), ('deferred', dict(deferred, dirty=0)),
+                             ('request_scope', dict(scope, mark=[])), ('request_scope', dict(scope, commit=None)),
+                             ('deferrals', True), ('deferrals', -1)):
+            with self.subTest(field=field, value=value):
+                self.assertNotIn(field, review_links._sanitize({**link, field: value}))
+
+    def test_deferral_without_a_named_scope_still_counts_toward_the_streak(self):
+        self.request_review()
+        self.finish_review('DEFERRED')
+        link, = self.links()
+        self.assertNotIn('deferred', link)
+        self.assertEqual(link.get('deferrals'), 1)
+        self.turn_source = lambda entry: 'review-feedback'
+        self.send.reset_mock()
+        self.request_review()
+        self.send.assert_called_once()
+        self.assertEqual(self.send.call_args.args[0], self.reviewer)
+
+    def test_deferral_draft_retries_and_delivers_one_notice(self):
+        self.bind()
+        self.request_review()
+        self.send.reset_mock()
+        self.send.side_effect = DraftError('worker draft')
+        self.finish_review('DEFERRED: waiting for a commit.')
+        self.assertTrue(self.links()[0]['awaiting'])
+        self.assertNotIn('deferrals', self.links()[0])
+        self.send.reset_mock(side_effect=True)
+        self.observe()
+        self.observe()
+        self.send.assert_called_once()
+        self.assertIn('deferred this review', self.send.call_args.args[1])
+        self.assertFalse(self.links()[0]['awaiting'])
+        self.assertEqual(self.links()[0]['deferrals'], 1)
+
     def test_request_names_the_commit_the_rules_and_the_approval_form(self):
         self.bind()
         self.request_review()
@@ -6156,7 +6480,7 @@ class ReviewLinksTests(unittest.TestCase):
         self.assertIn(f"Review id: {request_id}. Commit under review: {self.HASH} in '/work/my tree'. "
                       "Read the review rules first: `git -C '/work/my tree' show origin/main:REVIEW.md`. "
                       f'An approval counts only for this commit: start it with `APPROVED {self.HASH}` (the full hash). '
-                      'Its last reply:\n\nI fixed it.', text)
+                      f'{DEFERRED_RULE}Its last reply:\n\nI fixed it.', text)
         self.assertEqual(self.links()[0]['review_commit'], self.HASH)
         self.assertTrue(self.links()[0]['review_clean'])
         self.assertEqual(re.match(REVIEW_REQUEST, text).groups()[:5],
@@ -6174,7 +6498,7 @@ class ReviewLinksTests(unittest.TestCase):
                       '- R3 Launch tabs: Start a tab. Check the prompt. (Incident: B188)\n', text)
         self.assertIn('- R4 Check Its last reply\\: Keep it in the card. (Incident: B205)\n'
                       'This diff changes the UI (1 file(s), for example ui/index.html). ', text)
-        self.assertIn('check them against the claims.\nIts last reply:', text)
+        self.assertIn(f'check them against the claims.\n{DEFERRED_RULE}Its last reply:', text)
         self.assertEqual(re.match(REVIEW_REQUEST, text).groups()[:5],
                          ('Codex', 'Fix the bug', '%13', 'I fixed it.', self.worker['transcript']))
 
@@ -6188,7 +6512,7 @@ class ReviewLinksTests(unittest.TestCase):
                 self.request_review()
                 text = self.send.call_args.args[1]
                 expected = sentence if fields == {'ui': None} else ''
-                self.assertIn(f'`APPROVED {self.HASH}` (the full hash). {expected}Its last reply:', text)
+                self.assertIn(f'`APPROVED {self.HASH}` (the full hash). {expected}{DEFERRED_RULE}Its last reply:', text)
 
     def test_request_replaces_binding_controls_and_passes_the_terminal_guard(self):
         # The second and third sets: review round 2, finding 5 (direction marks and other format characters).
@@ -6222,7 +6546,8 @@ class ReviewLinksTests(unittest.TestCase):
         lines = [line for line in text.splitlines() if line.startswith('- R')]
         self.assertEqual([line.split()[1] for line in lines], [f'R{i}' for i in range(1, 9)])
         self.assertTrue(all(len(line) == 400 and line.endswith('…') for line in lines))
-        self.assertIn("- and 2 more: run python3 scripts/checklist.py --repo '/work/my tree'\nIts last reply:", text)
+        self.assertIn("- and 2 more: run python3 scripts/checklist.py --repo '/work/my tree'\n"
+                      f'{DEFERRED_RULE}Its last reply:', text)
 
     def test_request_explains_an_unchecked_checklist_before_it_asks_for_screenshots(self):
         reason = 'x' * 250
@@ -6233,7 +6558,7 @@ class ReviewLinksTests(unittest.TestCase):
                       'This diff changes the UI (2 file(s), for example server/app.js). '
                       'Do not approve without before and after screenshots at 320 px and 1280 px for each changed '
                       "screen: the worker's reply must name the folder that holds them. Open the screenshots and "
-                      'check them against the claims. Its last reply:', self.send.call_args.args[1])
+                      f'check them against the claims. {DEFERRED_RULE}Its last reply:', self.send.call_args.args[1])
 
     def test_request_omits_clear_absent_and_malformed_checklist_results(self):
         results = ({'status': 'clear'}, {'status': 'absent'}, 'hit', {'status': []},
@@ -6246,7 +6571,8 @@ class ReviewLinksTests(unittest.TestCase):
                 self.send.reset_mock()
                 self.request_review()
                 self.send.assert_called_once()
-                self.assertIn(f'`APPROVED {self.HASH}` (the full hash). Its last reply:', self.send.call_args.args[1])
+                self.assertIn(f'`APPROVED {self.HASH}` (the full hash). {DEFERRED_RULE}Its last reply:',
+                              self.send.call_args.args[1])
 
     def test_request_says_uncommitted_changes_and_omits_rules_the_repository_does_not_have(self):
         self.bind(dirty=True, rules=False)
@@ -6286,7 +6612,8 @@ class ReviewLinksTests(unittest.TestCase):
         self.observe()
         self.assertEqual(self.send.call_args.args[0], self.reviewer)
         self.assertIn(f'Review id: {self.links()[0]["request_id"]}. Your approval of {self.HASH[:12]} was not '
-                      'forwarded: this tab is not at that commit. Its last reply:', self.send.call_args.args[1])
+                      f'forwarded: this tab is not at that commit. {DEFERRED_RULE}Its last reply:',
+                      self.send.call_args.args[1])
         self.finish_review(f'APPROVED {self.NEXT}')  # names the commit the tab is at: forwarded, not recorded
         self.assertEqual(self.send.call_args.args[0], self.worker)
         self.assertNotIn('approved_commit', self.links()[0])
@@ -6449,7 +6776,7 @@ class ReviewLinksTests(unittest.TestCase):
         self.assertEqual(self.send.call_args.args[0], self.reviewer)
         self.assertIn(f'Commit under review: {self.NEXT} in', self.send.call_args.args[1])
         self.assertIn(f'Your approval of {self.HASH[:12]} was not forwarded: this tab is not at that commit. '
-                      'Its last reply:', self.send.call_args.args[1])
+                      f'{DEFERRED_RULE}Its last reply:', self.send.call_args.args[1])
         link = self.links()[0]
         self.assertEqual(link['review_commit'], self.NEXT)
         self.assertNotIn('stale_commit', link)
@@ -6521,7 +6848,7 @@ class ReviewLinksTests(unittest.TestCase):
                 self.assertEqual(self.links()[0]['stale_rounds'], 1)
                 self.observe()
                 self.assertEqual(self.send.call_args.args[0], self.reviewer)
-                self.assertIn(note + 'Its last reply:', self.send.call_args.args[1])
+                self.assertIn(note + DEFERRED_RULE + 'Its last reply:', self.send.call_args.args[1])
 
     def test_latest_reply_of_a_stalled_bound_review_needs_the_commit_and_is_never_commit_proof(self):
         # Review round 1, finding 3 and round 2, finding 2: "Send latest reply" has no transcript anchor. The reply
@@ -6613,7 +6940,7 @@ class ReviewLinksTests(unittest.TestCase):
         self.assertIn(f'Commit under review: {self.NEXT} in', request)
         # Review round 5, finding 1: the approval did reach the tab; the request must not say it was not forwarded.
         self.assertIn(f'Your approval of {self.HASH[:12]} reached the tab after it had moved to another commit, so it '
-                      'does not count for the current work. Its last reply:', request)
+                      f'does not count for the current work. {DEFERRED_RULE}Its last reply:', request)
         self.assertNotIn('was not forwarded', request)
         self.assertNotIn('stale_delivered', self.links()[0])
         self.observe(elapsed=1)
@@ -6950,7 +7277,8 @@ class ReviewLinksTests(unittest.TestCase):
         self.assertEqual(self.send.call_args.args[0], self.reviewer)
         self.assertIn(f'Commit under review: {self.NEXT} in', text)
         self.assertIn(f'You approved this work as commit {self.HASH[:12]} plus uncommitted changes. The tab has '
-                      'committed since: check that this commit holds that work and nothing else. Its last reply:', text)
+                      'committed since: check that this commit holds that work and nothing else. '
+                      f'{DEFERRED_RULE}Its last reply:', text)
         self.finish_review(f'APPROVED {self.NEXT}')
         link = self.links()[0]
         self.assertEqual(link['approved_commit'], self.NEXT)
@@ -7718,6 +8046,7 @@ class ServerWatcherTests(unittest.TestCase):
     def test_review_reply_anchors_last_request_and_bounds_at_next_user_message(self):
         request_text = (f'[Tether review] The Codex tab “T” (%13) finished a turn. {review_links.INTRO} '
                         'Review id: a1b2c3d4. Its last reply:\n\nDone.\n\nTranscript: /t.jsonl')
+        self.assertEqual(review_links.REQUEST_PATTERN.search(request_text).groups(), ('a1b2c3d4',))
         request = claude('user', request_text)
         queued = {'type': 'attachment', 'attachment': {'type': 'queued_command', 'prompt': request_text}}
         blocking = [claude_final(FINDINGS), CLAUDE_DONE]

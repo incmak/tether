@@ -58,6 +58,7 @@ SCOPE_WAIT = 60  # seconds from the first failed scope read before a bound revie
 SCOPE_BACKOFF = (2, 4, 8, 15)
 SCOPE_RETRY_FIELDS = ('scope_ticks', 'scope_since', 'scope_retry_at')
 NAMED = re.compile(r'APPROVED[\s:,.(`*\u2013\u2014-]*(?:for\s+)?(?:commit\s+)?[`*]*([0-9a-f]{7,64})\b', re.I)
+DEFERRED = re.compile(r'DEFERRED\b')
 MENTIONED_COMMIT = re.compile(r'\bcommit\s+[`*]*([0-9a-f]{7,64})\b', re.I)
 FULL = re.compile(r'[0-9a-f]{40}|[0-9a-f]{64}')  # a short hash can match two commits; only a full one names a commit
 GRACE = 30
@@ -137,7 +138,7 @@ def _sanitize(row):
     row.pop('follow_up_ticks', None)  # obsolete idle-poll counter
     for fields, check in (
         ((*COUNTS, 'limit', 'grant_rounds', 'mak_grants', 'parent_missing', 'confirm_ticks', 'lost_ticks', 'idle_ticks',
-          'pending_idle_ticks', 'scope_ticks', 'verify_ticks'),
+          'pending_idle_ticks', 'scope_ticks', 'verify_ticks', 'deferrals'),
          lambda value: type(value) is int and value >= 0),
         (('created', 'saved_at'), lambda value: type(value) in (int, float)),
         ((*PARENT_FIELDS, 'review_turn_at', 'upgrade_at'), _is_time),
@@ -180,6 +181,15 @@ def _sanitize(row):
         folder = row.get('review_folder')
         row['approved_state'] = approved if 'folder' in approved else {
             **approved, 'mark': None, 'folder': folder if isinstance(folder, str) else None}
+    for field, extra in (('request_scope', set()), ('deferred', {'wait'})):
+        scope = row.pop(field, None)
+        if (_is_link(row) and isinstance(scope, dict) and scope.keys() == {'commit', 'dirty', 'mark', 'folder'} | extra
+                and isinstance(scope['commit'], str)
+                and (scope['dirty'] is None or type(scope['dirty']) is bool)
+                and (scope['mark'] is None or isinstance(scope['mark'], str))
+                and (scope['folder'] is None or isinstance(scope['folder'], str))
+                and (not extra or scope['wait'] in ('commit', 'change'))):
+            row[field] = scope
     correction = row.pop('stale_correction', None)
     if (_is_link(row) and isinstance(correction, dict)
             and correction.keys() == {'commit', 'now', 'request', 'requested'}
@@ -1066,6 +1076,10 @@ def _clear_restart_counts(cap, reviewer, fields):
 
 INTRO = ('Review its work: check the changes and the claims, then list what is wrong or missing. '
          'Start your reply with APPROVED if nothing is. Tether sends your reply to that tab.')
+DEFERRAL_RULE = ('If there is nothing for you to review, start your reply with DEFERRED and give the reason in one '
+                 'line: nothing changed since your last review and your verdict stands, or the tab says that the work '
+                 'is not ready (for example it waits for a commit). Tether then counts no round and asks you again '
+                 'after the next change or commit. Put no new findings in a DEFERRED reply. ')
 
 
 # Match the request's tab line, fixed instructions and id. Allow a folder note and wrapped whitespace.
@@ -1106,6 +1120,16 @@ def _follow_up_change(link, worker, scope):
 def _clear_follow_up(link):
     for key in ('approved_turn', 'approved_before', 'approved_dirty', 'confirm_ticks', 'follow_up_untimed_at'):
         link.pop(key, None)
+
+
+def _deferral_holds(deferred, target):
+    if target is None or target.get('folder') != deferred['folder'] or target['commit'] != deferred['commit']:
+        return False
+    if deferred['wait'] == 'commit':
+        return True
+    before, after = deferred['mark'], target.get('mark')
+    return (target.get('dirty') is deferred['dirty'] and isinstance(before, str) and isinstance(after, str)
+            and review_scope.same_work_mark(before, after))
 
 
 def _named_commit(reply):
@@ -1412,9 +1436,11 @@ def _parent_options(worker):
             f'To hand it to Mak: python3 {cli} escalate --pane {worker}.')
 
 
+DEFERRAL_END = 'Continue the work your instructions give. If nothing is left to do before that, stop and wait.'
 FEEDBACK = (
     (re.compile(r'^\[Tether review\] Feedback from the reviewer tab \(%[0-9]+\):\n\n'),
      '\n\nFix what it raises, then stop and wait.'),
+    (re.compile(r'^\[Tether review\] The reviewer tab \(%[0-9]+\) deferred this review:\n\n'), DEFERRAL_END),
     (re.compile(r'^\[Tether review\] Stopped after [0-9]+ review rounds: the reviewer tab \(%[0-9]+\) '
                 r'still finds blocking problems\. Do not fix them in this turn\. Mak decides the next step\.'),
      'then end with "Needs you: yes".'),
@@ -1832,6 +1858,7 @@ def _step(link, cap, snapshot, entries, status, send, last_reply, awaiting, clea
                 reply = raw.strip()
                 count = 'empty_rounds' if link.get('empty_turn') else 'rounds'
                 approved = reply.upper().startswith('APPROVED')
+                deferred = not approved and DEFERRED.match(reply)
                 forwarded = False
                 verdict = None
                 bound = link.get('review_commit') if approved else None
@@ -1881,6 +1908,7 @@ def _step(link, cap, snapshot, entries, status, send, last_reply, awaiting, clea
                     if verdict is not None and verdict['folder']:
                         link['follow_up_folder'] = verdict['folder']
                     _record_round(cap, link, 'stale_rounds')
+                    link.pop('deferrals', None)
                     link['seen_working'] = True
                     link['awaiting'] = False
                 elif approved:
@@ -1959,6 +1987,21 @@ def _step(link, cap, snapshot, entries, status, send, last_reply, awaiting, clea
                         link['approved_turn'] = True
                         if before is not None:
                             link['approved_before'] = before
+                elif deferred and (_at_cap(cap) or link.get('deferrals', 0) < MAX_ROUNDS):
+                    if not _at_cap(cap):
+                        wait = 'change' if link.get('empty_turn') else 'commit'
+                        again = ('when the commit or the files change' if wait == 'change' else 'after the next commit')
+                        text = (f"[Tether review] The reviewer tab ({link['reviewer']}) deferred this review:\n\n"
+                                f'{_bounded_reply(reply, reviewer)}\n\nNo review round was counted. '
+                                f'Tether asks the reviewer again {again}. {DEFERRAL_END}')
+                        if not _send_worker(link, cap, snapshot, worker, text, state, send, clear,
+                                            entries, delivery, blocking=True):
+                            return link
+                        link['deferrals'] = link.get('deferrals', 0) + 1
+                        if (requested := link.get('request_scope')) is not None:
+                            link['deferred'] = dict(requested, wait=wait)
+                        link.pop('empty_turn', None)
+                    link['awaiting'] = False
                 else:
                     if _at_cap(cap):
                         _pause_at_limit(cap, link)
@@ -2005,6 +2048,7 @@ def _step(link, cap, snapshot, entries, status, send, last_reply, awaiting, clea
                                 reply_effect['alert'] = (_findings_preview(reply), limit)
                         link['awaiting'] = False
                 if forwarded:
+                    link.pop('deferrals', None)
                     # Preserve the last delivered verdict while a newer request waits for its own verdict.
                     link['approved_state'] = dict(verdict, at=cap['feedback_turn']['sent_at'])
                 if forwarded and reply:
@@ -2102,6 +2146,11 @@ def _step(link, cap, snapshot, entries, status, send, last_reply, awaiting, clea
             if target is None:
                 target = _call(scope, _review_entry(worker, link.get('follow_up_folder')))
             target = target if isinstance(target, dict) and isinstance(target.get('commit'), str) else None
+            if (deferred := link.get('deferred')) and _deferral_holds(deferred, target):
+                for key in SCOPE_RETRY_FIELDS:
+                    link.pop(key, None)
+                link['seen_working'] = False
+                return link
             if target is not None and isinstance(target.get('folder'), str):
                 # B368: the repository of this folder, read now, before the request names the commit and folder.
                 target = {**target, 'repo': review_scope.repo_identity(target['folder'])}
@@ -2174,11 +2223,13 @@ def _step(link, cap, snapshot, entries, status, send, last_reply, awaiting, clea
                 else c for c in binding)
             agent = 'Claude' if link['agent'] == 'claude' else 'Codex'
             request_id = secrets.token_hex(4)
+            mark = work_mark(_review_entry(worker, target and target.get('folder'))) if work_mark is not None else None
+            empty = mark is not None and mark == link.get('work_mark')
+            empty_note = 'No file and no commit changed since your last review request. ' if empty else ''
             text = (f"[Tether review] The {agent} tab “{link['name']}” ({link['worker']}) finished a turn. "
-                    f'{INTRO} Review id: {request_id}. {binding}'
+                    f'{INTRO} Review id: {request_id}. {binding}{empty_note}{DEFERRAL_RULE}'
                     f"Its last reply:\n\n{last_reply(worker)[:1500]}\n\nTranscript: {worker.get('transcript', '')}")
             before = _digest(last_reply(reviewer))
-            mark = work_mark(_review_entry(worker, target and target.get('folder'))) if work_mark is not None else None
             if not _linked(link, snapshot, entries):
                 return link  # stopped or replaced during the reads above: no request for a link that is gone
             try:
@@ -2188,6 +2239,8 @@ def _step(link, cap, snapshot, entries, status, send, last_reply, awaiting, clea
             except (DraftError, RuntimeError):
                 pass
         if delivered:
+            link.pop('deferred', None)
+            link.pop('request_scope', None)
             link.pop('stalled', None)
             link.pop('stalled_reply', None)
             link.pop('pending_idle_ticks', None)
@@ -2203,6 +2256,7 @@ def _step(link, cap, snapshot, entries, status, send, last_reply, awaiting, clea
             link.pop('review_folder', None)
             link.pop('review_repo', None)
             if target is not None:
+                link['request_scope'] = {key: target.get(key) for key in ('commit', 'dirty', 'mark', 'folder')}
                 link['review_commit'] = target['commit']
                 link['review_clean'] = target.get('dirty') is False
                 if isinstance(target.get('folder'), str):
@@ -2214,7 +2268,7 @@ def _step(link, cap, snapshot, entries, status, send, last_reply, awaiting, clea
             else:
                 link.pop('review_commit', None)
                 link.pop('review_clean', None)
-            if mark is not None and mark == link.get('work_mark'):
+            if empty:
                 link['empty_turn'] = True
             else:
                 link.pop('empty_turn', None)
