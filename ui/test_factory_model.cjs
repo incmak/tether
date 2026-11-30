@@ -18,7 +18,7 @@ const load = (file, deps = {}, extra = '') => {
 const paneState = load('src/paneState.ts')
 const items = load('src/backlogItems.ts')
 const zone = load('src/zone.ts')
-const m = load('src/factoryModel.ts', { './paneState': paneState, './zone': zone })
+const m = load('src/factoryModel.ts', { './backlogItems': items, './paneState': paneState, './zone': zone })
 
 test('a date-only deploy line keeps its written day in New York', () => {
   const dateOnly = { day: '2026-11-21', at: Date.parse('2026-11-20T18:30Z') / 1000, timed: false }
@@ -58,6 +58,16 @@ function floor(panes, tools = {}, extra = {}) {
   return m.buildFloor({ panes, rows: items.parseBacklog(backlog), data: { now: NOW / 1000, tools, deployed: [], commits: [], ...extra }, now: NOW })
 }
 const byId = (result, id) => result.tasks.find(task => task.id === id)
+
+test('a Doing chat keeps its task after it moves to a new pane', () => {
+  const rows = items.parseBacklog('- [ ] Fix sync #B81\n  - Doing: claude · pane %12 · chat abc-123')
+  const reused = pane('%12', { thread: 'other', pane_name: 'Old pane' })
+  const resumed = pane('%18', { thread: 'abc-123', pane_name: 'Sync fix', state: 'Working' })
+  const task = panes => byId(m.buildFloor({ panes, rows, data: null, now: NOW }), 'B81')
+  assert.deepEqual(task([reused, resumed]).agents.map(agent => agent.pane.id), ['%18'])
+  assert.match(task([reused, resumed]).why, /Doing line names Sync fix/)
+  assert.match(task([reused]).why, /Doing tab %12 is closed/)
+})
 const exactStamps = JSON.parse(readFileSync('../server/fixtures/zone_exact_stamps.json', 'utf8'))
 
 for (const { zone, instant, stamp } of exactStamps) {

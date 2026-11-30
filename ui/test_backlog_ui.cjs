@@ -374,6 +374,117 @@ async function main() {
     await page.waitForTimeout(100)
     check('closing the shortcuts over Settings gives the cursor back', await settings.getByRole('searchbox', { name: 'Search settings' }).evaluate(node => node === document.activeElement))
     check('a Settings search finds a key', await settings.locator('dt', { hasText: 'Grid of four' }).isVisible() && (await settings.locator('.shortcuts-rows').count()) === 1)
+
+    // A resumed Doing tab and its reviewer can both match an item. The Doing tab opens first even if the reviewer
+    // already matches by name and is listed first in the session.
+    const pane = (id, index, name, thread, extra = {}) => ({ id, tmux_session: '$9', label: `Tether:0.${index}`,
+      pane_name: name, agent: 'claude', dir: '/srv/tether', state: 'Idle', thread, writable: true, approval: null, ...extra })
+    fixture.sessions = { default_thread: null, groups: { '$9': [{ id: 'parent', name: 'Parent of all', project: '' }] }, sessions: [
+      pane('%231', 0, 'B606 review', 'review-chat', { agent: 'codex' }),
+      pane('%230', 1, 'Tether Bugs', 'resumed-chat', { group: 'parent', reviewers: ['%231'], state: 'Working' }),
+      pane('%165', 2, 'Unrelated', 'other-chat'),
+    ] }
+    saved = { ...saved, text: [
+      '## tether',
+      '- [ ] Fix touch input backlog (claude · pane %165 · chat resumed-chat) #B606',
+      '  - Doing: claude · tmux $9 · pane %165 · chat resumed-chat',
+      '- [ ] Added from the resumed chat (claude · pane %165 · chat resumed-chat) #B608',
+      '- [ ] Closed old run #B607',
+      '  - Doing: claude · pane %165 · chat deadbeef-closed',
+      ...Array.from({ length: 50 }, (_, index) => `- [ ] Backlog fixture #B${700 + index}`),
+    ].join('\n') }
+    const now = Date.now() / 1000
+    fixture['work/board'].items = Array.from({ length: 51 }, (_, index) => ({ id: `T-${index}`, project: 'shop', title: `Backlog work ${index}`,
+      stage: 'ready', qa: false, ask: null, askFrom: null, refs: [], tabs: [], history: [], source: '', created: now, updated: now, doneAt: null, jira: null, version: 3 }))
+    await page.addInitScript(() => Object.defineProperty(navigator, 'clipboard', { value: { writeText: async text => { window.copiedChat = text } } }))
+    await page.goto(`${origin}/chat/?go=backlog`, { waitUntil: 'load' })
+    const linkedBacklog = page.locator('dialog.backlog-page')
+    const openTag = linkedBacklog.getByRole('button', { name: 'In progress in claude · Tether Bugs · Tether: open tab' })
+    await openTag.waitFor()
+    check('Added-by tag also links to the resumed chat, once: not beside a Doing tag for the same chat', await linkedBacklog.getByRole('button', { name: 'Added by claude · Tether Bugs · Tether: open tab' }).count() === 1)
+    const closedTag = linkedBacklog.locator('button.backlog-tag-closed')
+    check('closed tag says the tab is closed and has a dashed border', await closedTag.innerText() === 'claude · deadbeef · tab closed' &&
+      await closedTag.evaluate(node => getComputedStyle(node).borderStyle === 'dashed' && /closed.*copy the chat ID/.test(node.title)))
+    await page.screenshot({ path: path.join(SHOTS, 'backlog-linked-tags-1280.png') })
+    await page.setViewportSize({ width: 320, height: 640 })
+    await closedTag.scrollIntoViewIfNeeded()
+    check('320px open and closed tags fit', await openTag.isVisible() && await closedTag.isVisible() && !(await overflow()))
+    await page.screenshot({ path: path.join(SHOTS, 'backlog-linked-tags-320.png') })
+    await page.setViewportSize({ width: 1280, height: 860 })
+    await closedTag.click()
+    await page.waitForFunction(() => document.querySelector('button.backlog-tag-closed')?.textContent === 'Copied')
+    check('closed tag copies the full chat ID', await page.evaluate(() => window.copiedChat) === 'deadbeef-closed')
+    await openTag.click()
+    await linkedBacklog.waitFor({ state: 'detached' })
+    const chat = id => page.locator(`.chat-panel[data-pane="${id}"]`).first()
+    await chat('%230').waitFor()
+    check('the Doing tag opens the resumed tab', true)
+
+    // Start in the reviewer so Enter must actually change the selected tab.
+    await page.keyboard.press('Control+KeyK')
+    const search = menu.getByRole('combobox')
+    await search.fill('B606 review')
+    await menu.getByRole('option', { name: /Tether · B606 review/ }).click()
+    await chat('%231').waitFor()
+    const filters = menu.getByRole('group', { name: 'Show results' })
+    const filter = label => filters.getByRole('button', { name: new RegExp(`^${label}`) })
+    const filterCount = label => filter(label).locator('.command-filter-count').textContent()
+    const groups = () => menu.locator('.command-group').allTextContents()
+    const active = menu.locator('[aria-selected=true]')
+    await page.keyboard.press('Control+KeyK')
+    check('empty search hides filters', await filters.count() === 0)
+    await search.fill('606')
+    await menu.getByText('Doing B606 · Parent of all · Claude · Working', { exact: true }).waitFor()
+    check('tab first, with Doing and reviewer hints', (await groups()).join(',') === 'Tabs,Backlog,Create' &&
+      (await active.innerText()).includes('Tether Bugs') && (await active.locator('.command-type').textContent()) === 'Tab' &&
+      (await menu.getByText(/^Reviews B606/).count()) === 1)
+    check('counts exclude the backlog search and Create rows', await filterCount('All') === '3' && await filterCount('Tabs') === '2' &&
+      await filterCount('Backlog') === '1' && await filters.getByRole('button').count() === 3)
+    await search.press('Tab')
+    check('Tab reaches the filter buttons with a tab result active', await filter('All').evaluate(node => node === document.activeElement))
+    await search.focus()
+    await search.press('ArrowDown')
+    await filter('Backlog').click()
+    check('filter click narrows the rows and resets selection without leaving the search input', (await groups()).join(',') === 'Backlog,Create' &&
+      (await active.innerText()).includes('Fix touch input') && await search.getAttribute('aria-activedescendant') === 'command-0' &&
+      await search.evaluate(node => node === document.activeElement))
+    await search.press('Control+]')
+    check('Ctrl+] wraps to the next visible filter', await filter('All').getAttribute('aria-pressed') === 'true')
+    await search.press('Control+[')
+    check('Ctrl+[ wraps to the previous visible filter', await filter('Backlog').getAttribute('aria-pressed') === 'true')
+    await search.fill('qzzzz')
+    check('active zero-hit filter stays visible with the empty message', await filterCount('Backlog') === '0' &&
+      await filters.getByRole('button').count() === 1 && await menu.getByText('Nothing matches “qzzzz”.').isVisible())
+    await search.fill('')
+    await search.fill('606')
+    check('clearing the query resets the filter and the active row', await filter('All').getAttribute('aria-pressed') === 'true' && (await active.innerText()).includes('Tether Bugs'))
+    await page.screenshot({ path: path.join(SHOTS, 'search-linked-1280.png') })
+    await search.press('Enter')
+    await chat('%230').waitFor()
+    check('Enter on 606 opens the Doing tab', !await menu.count())
+
+    await page.setViewportSize({ width: 320, height: 640 })
+    await page.keyboard.press('Control+KeyK')
+    await search.fill('backlog')
+    const result = label => menu.getByRole('option', { name: label })
+    await result(/See all 51 in the backlog/).waitFor({ state: 'attached' })
+    await result(/See all 51 on the work board/).waitFor({ state: 'attached' })
+    check('counts include all Work and Backlog hits before the cap', await filterCount('Work') === '51' && await filterCount('Backlog') === '51' &&
+      (await groups()).join(',') === 'Tabs,Commands,Work,Backlog,Create')
+    check('all groups cap Work and Backlog at six hits each', await result(/^Backlog work \d/).count() === 6 && await result(/^Backlog fixture|^Fix touch input/).count() === 6)
+    check('320px filter row wraps with no overflow and still shows the link hint', await filters.evaluate(node => {
+      const buttons = [...node.children]
+      return node.scrollWidth <= node.clientWidth && buttons.some(button => button.offsetTop !== buttons[0].offsetTop)
+    }) && !(await overflow()) && await menu.getByText(/^Doing B606/).isVisible())
+    await page.screenshot({ path: path.join(SHOTS, 'search-linked-320.png') })
+    await filter('Work').click()
+    check('Work filter shows up to 50 Work hits, See all, and Create', (await groups()).join(',') === 'Work,Create' &&
+      await result(/^Backlog work \d/).count() === 50 && await result(/See all 51 on the work board/).count() === 1)
+    await filter('Backlog').click()
+    check('Backlog filter shows up to 50 Backlog hits, See all, and Create', (await groups()).join(',') === 'Backlog,Create' &&
+      await result(/^Backlog fixture|^Fix touch input/).count() === 50 && await result(/See all 51 in the backlog/).count() === 1)
+    await page.keyboard.press('Escape')
+    await menu.waitFor({ state: 'detached' })
     check('no page errors', !pageErrors.length, pageErrors.join('; '))
   } catch (error) {
     if (page) await page.screenshot({ path: path.join(SHOTS, 'error.png') }).catch(() => {})

@@ -15,6 +15,7 @@
 //   Build   anything else that has a tab: edits, or no step evidence at all ("guessed").
 import type { Pane } from './api'
 import type { Item, Row } from './backlogItems'
+import { tabOfSource } from './backlogItems'
 import { needsYou } from './paneState'
 import { dayParts, fmtDate, fmtDay, fmtTime, zonedTime, zonedTimeLatest } from './zone'
 
@@ -75,6 +76,64 @@ export const toMs = (at: string | number | null | undefined) => {
 }
 export const refOf = (text: string | undefined) => text?.match(REF)?.[0]
 export const paneName = (pane: Pane) => pane.pane_name || pane.brief?.name || pane.agent_name || `${pane.agent} ${pane.id}`
+
+const agentPanes = (panes: Pane[]) => new Map(panes.filter(pane => pane.agent !== 'shell').map(pane => [pane.id, pane]))
+
+/** A reviewer follows the first tab that lists it, even when the review is paused. */
+function reviewersOf(byId: Map<string, Pane>) {
+  const reviewerOf = new Map<Pane, Pane>()
+  for (const pane of byId.values()) {
+    for (const id of [...(pane.reviewers ?? []), ...(pane.reviewers_paused ?? [])]) {
+      const reviewer = byId.get(id)
+      if (reviewer && reviewer !== pane && !reviewerOf.has(reviewer)) reviewerOf.set(reviewer, pane)
+    }
+  }
+  return reviewerOf
+}
+
+interface ItemTab { itemId: string; ref: string; title: string; why: 'doing' | 'named' | 'notes' | 'reviews' }
+
+/** Which open items each tab works on or reviews, in backlog order for direct links. */
+export function itemTabs(panes: Pane[], rows: Row[]): Map<string, ItemTab[]> {
+  const byId = agentPanes(panes)
+  const agents = [...byId.values()].filter(pane => pane.role !== 'advisor')
+  const links = new Map<string, ItemTab[]>()
+  const add = (pane: Pane, link: ItemTab) => {
+    const existing = links.get(pane.id)
+    if (existing) existing.push(link)
+    else links.set(pane.id, [link])
+  }
+  for (const item of rows) {
+    if (item.kind !== 'item' || item.done || !item.ref) continue
+    const { id: itemId, ref, text: title } = item
+    const link = { itemId, ref, title }
+    const statusTab = tabOfSource(item.status?.source, agents)
+    if (statusTab && item.status?.kind === 'doing') add(statusTab, { ...link, why: 'doing' })
+    for (const pane of agents) {
+      // A reopened item can still have a Done line. Its tab is excluded from name and note links.
+      if (pane === statusTab) continue
+      const name = pane.pane_name
+      if (refOf(name) === ref || refOf(pane.brief?.name) === ref) add(pane, { ...link, why: 'named' })
+      else if (name && item.details.some(detail => detail.text.toLowerCase().includes(`tab: ${name.toLowerCase()}`))) add(pane, { ...link, why: 'notes' })
+    }
+  }
+  const reviewerOf = reviewersOf(byId)
+  for (const pane of agents) {
+    const visited = new Set([pane])
+    const refs = new Set<string>()
+    let reviewed = reviewerOf.get(pane)
+    while (reviewed && !visited.has(reviewed)) {
+      visited.add(reviewed)
+      for (const link of links.get(reviewed.id) ?? []) {
+        if (link.why === 'reviews' || refs.has(link.ref)) continue
+        add(pane, { ...link, why: 'reviews' })
+        refs.add(link.ref)
+      }
+      reviewed = reviewerOf.get(reviewed)
+    }
+  }
+  return links
+}
 
 export function agentState(pane: Pane): AgentState {
   if (needsYou(pane.state)) return 'prompt'
@@ -152,17 +211,11 @@ const withLinks = (why: string, reasons: string[]) => reasons.length ? `${why} Â
 
 /** Tasks with no item and no activity in the past 24 h count as parked while all members are idle. */
 export function buildFloor({ panes, rows, data, groupName, now, zone }: Input): Floor {
-  const byId = new Map(panes.filter(pane => pane.agent !== 'shell').map(pane => [pane.id, pane]))
+  const byId = agentPanes(panes)
   const agents = [...byId.values()]
   const toolsOf = (pane: Pane) => data?.tools[pane.id] ?? []
   const lastOf = (pane: Pane) => Math.max(toolMs(toolsOf(pane)), toMs(pane.finished ?? 0), pane.state === 'Working' ? now : 0)
-  const reviewerOf = new Map<Pane, Pane>()   // reviewer pane -> the pane it reviews
-  for (const pane of agents) {
-    for (const id of [...(pane.reviewers ?? []), ...(pane.reviewers_paused ?? [])]) {
-      const reviewer = byId.get(id)
-      if (reviewer && reviewer !== pane && !reviewerOf.has(reviewer)) reviewerOf.set(reviewer, pane)
-    }
-  }
+  const reviewerOf = reviewersOf(byId)
   const agent = (pane: Pane, role: Role): Agent => ({ pane, name: paneName(pane), role, state: agentState(pane), step: stepOf(pane, toolsOf(pane)), tools: toolsOf(pane), last: lastOf(pane), sweep: (data?.sweep?.lines ?? []).filter(line => line.pane === pane.id) })
 
   // Resolve reviews before parent links. In --review-it, the new tab's parent is its reviewer.
@@ -193,21 +246,19 @@ export function buildFloor({ panes, rows, data, groupName, now, zone }: Input): 
   const deploysOf = (ref?: string) => ref ? (data?.deployed ?? []).filter(line => line.refs.includes(ref)) : []
   const commitsOf = (ref?: string) => ref ? (data?.commits ?? []).filter(commit => commit.refs.includes(ref)) : []
 
-  // Which tabs work on which item: the item's "Doing:" tab, and tabs whose name carries the item's number or that the
-  // item's notes name ("Worker tab: Factory View").
+  // Each tab keeps its first direct claim. Review groups get assigned below.
+  const tabLinks = itemTabs(agents, rows)
+  const linksByItem = new Map(items.map(({ item, links }) => [item.id, links]))
+  const namedItems = new Set([...tabLinks.values()].flatMap(links => links.filter(link => link.why === 'named' || link.why === 'notes').map(link => link.itemId)))
   const direct = new Map<Pane, { links: Links; role: Role; reason: string }>()
-  for (const { item, links } of items) {
-    if (item.done) continue
-    const ref = links.ref
-    const add = (pane: Pane | undefined, role: Role, reason: string) => {
-      if (pane && !direct.has(pane)) direct.set(pane, { links, role: roleOf(pane, role), reason })
-    }
-    const named = agents.filter(pane => pane.id !== item.status?.source?.pane && pane.role !== 'advisor'
-      && (refOf(pane.pane_name) === ref || refOf(pane.brief?.name) === ref
-        || item.details.some(detail => !!pane.pane_name && detail.text.toLowerCase().includes(`tab: ${pane.pane_name.toLowerCase()}`))))
-    const doing = item.status?.kind === 'doing' ? byId.get(item.status.source?.pane ?? '') : undefined
-    if (doing) add(doing, named.length ? 'main' : 'worker', `the item's Doing line names ${paneName(doing)}`)
-    for (const pane of named) add(pane, 'worker', refOf(pane.pane_name) === ref || refOf(pane.brief?.name) === ref ? `tab name ${paneName(pane)} carries ${ref}` : `the item's notes name tab ${paneName(pane)}`)
+  for (const [id, links] of tabLinks) {
+    const claim = links.find(link => link.why !== 'reviews')
+    if (!claim) continue
+    const pane = byId.get(id)!
+    const role = roleOf(pane, claim.why === 'doing' && namedItems.has(claim.itemId) ? 'main' : 'worker')
+    const reason = claim.why === 'doing' ? `the item's Doing line names ${paneName(pane)}`
+      : claim.why === 'named' ? `tab name ${paneName(pane)} carries ${claim.ref}` : `the item's notes name tab ${paneName(pane)}`
+    direct.set(pane, { links: linksByItem.get(claim.itemId)!, role, reason })
   }
 
   // A review group follows the reviewed tab's direct link, or inherits a reviewer's link if it has none.
@@ -283,7 +334,9 @@ export function buildFloor({ panes, rows, data, groupName, now, zone }: Input): 
     if (item.done) { phase = 'done'; why = checkedOff ? `checked off ${clock(checkedOff)}` : `checked off; DEPLOYED.md names ${ref}` }
     else if (!linked.length) {
       phase = 'inbox'
-      why = item.status?.kind === 'doing' ? `open item; its Doing tab ${item.status.source?.pane ?? ''} is closed` : 'open item, no tab works on it'
+      const source = item.status?.kind === 'doing' ? item.status.source : undefined
+      why = item.status?.kind === 'doing' && !tabOfSource(source, agents)
+        ? `open item; its Doing tab${source?.pane ? ` ${source.pane}` : ''} is closed` : 'open item, no tab works on it'
     } else {
       const recent = deploys.find(line => now - deployAt(line, zone) <= DAY)
       if (recent) {
