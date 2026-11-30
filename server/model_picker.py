@@ -674,6 +674,8 @@ def claude_window(entry, lines):
             layout.append(('above', int(match[1])))
         elif match := MORE_BELOW.fullmatch(line):
             layout.append(('below', int(match[1])))
+        elif line.lstrip().startswith(('↑', '↓')):
+            raise claude_picker_error(entry)  # a clipped or unknown scroll hint must not fall back to the legacy reading
         elif match := NUMBERED.match(line):
             layout.append(('row', int(match['number'])))
         elif more_row(line):
@@ -681,6 +683,8 @@ def claude_window(entry, lines):
     if not any(kind in ('above', 'below') for kind, _ in layout):
         return None
 
+    if any(kind in ('above', 'below') and count < 1 for kind, count in layout):
+        raise claude_picker_error(entry)
     up = layout.pop(0)[1] if layout[0][0] == 'above' else 0
     down = layout.pop()[1] if layout and layout[-1][0] == 'below' else 0
     total = up + len(layout) + down
@@ -753,9 +757,15 @@ class Cursor:
 
     def step(self, direction):
         def read(text):
-            return live_row_id('claude', text)
+            # Check the whole window on every frame, including the one that authorizes the key.
+            try:
+                view = claude_view(self.entry, self.run, text)
+            except PickerError:
+                return None
+            known = view['model_count'] is None or self.model_count in (None, view['model_count'])
+            return (live_row_id('claude', text), view['total']) if known else None
         # A frame that marks the last position also tells us which kind of row it is.
-        expected = CLAUDE_MORE_ID if self.at == self.total and self.model_count == self.total - 1 else str(self.at)
+        expected = (CLAUDE_MORE_ID if self.at == self.total and self.model_count == self.total - 1 else str(self.at), self.total)
         try:
             screen = redraw(self.entry, direction, self.run, self.sleep, read, expected)
         except PickerError as error:

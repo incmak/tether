@@ -149,3 +149,22 @@ class ClaudeModelWindowTests(unittest.TestCase):
         with self.assertRaisesRegex(model_picker.PickerError, 'changed unexpectedly'):
             model_picker.claude_options(ENTRY, pane, lambda _: None)
         self.assertEqual(pane.keys, ['Down'])
+
+    def test_clipped_or_empty_hint_refuses_before_any_key(self):
+        for broken in ('    ↓ 3 mor…', '    ↓ 0 more'):
+            with self.subTest(broken=broken):
+                frames = short_frames()
+                frames[0] = frames[0].replace('    ↓ 3 more', broken)
+                frames[1] = frames[1].replace('    ↓ 3 more', broken)
+                pane = Pane(frames)
+                with self.assertRaisesRegex(model_picker.PickerError, r'Claude Code 2\.1\.332 may have changed'):
+                    model_picker.claude_apply(ENTRY, '3', None, pane, lambda _: None)
+                self.assertEqual(pane.keys, [])
+
+    def test_step_checks_the_window_on_the_frame_that_sends_the_key(self):
+        pane = Pane(short_frames())
+        cursor, _ = model_picker.claude_start(ENTRY, pane, lambda _: None)
+        pane.frames[1] = pane.frames[1].replace('↓ 3 more', '↓ 4 more')
+        with self.assertRaises(model_picker.PickerError):
+            cursor.step('Up')
+        self.assertEqual(pane.keys, [])
