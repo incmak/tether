@@ -920,6 +920,7 @@ class BlockingFollowupTest(unittest.TestCase):
                       'What I need from you:\nA. Choose.\nNext: Choose.\nNeeds you: yes',
                       'What I need from you:\n1. Choose.\nNeeds you: yes',
                       'What I need from you:\n1. Choose.\nNext: Choose.\nNeeds you: no',
+                      'Pick the service.\nWhat I need from you:\n1. Next: Choose.\nNeeds you: yes',
                       '```md\n' + blocking_footer('Demo only'),
                       blocking_footer('Choose.').replace('Needs you:', 'Urgent: Production is down.\nNeeds you:')):
             with self.subTest(reply=reply):
@@ -927,7 +928,7 @@ class BlockingFollowupTest(unittest.TestCase):
         self.assertTrue(attention.blocking_reply(blocking_footer('Give the reference.')))
         self.assertTrue(attention.blocking_reply(
             'What I need from you:\n1. Run the import.\n   ```\n   ledger verify\n   ```\n'
-            'Next: Run the import.\nNeeds you: yes'))
+            '2) **Next:** Run the import.\nNeeds you: yes'))
 
     def test_known_nonpersonal_replies_follow_legacy_rule_and_uncertain_ownership_waits(self):
         tabs = [entry('%1', 't1', personal=False), entry('%2', 't2', personal=None)]
@@ -960,6 +961,75 @@ class BlockingFollowupTest(unittest.TestCase):
         self.assertEqual(self.send.call_count, 2)
         self.assertEqual(len(self.store.waiting()), 1)
         self.log.record.assert_not_called()
+
+    def test_stopped_blocker_waits_for_idle_before_sending_or_moving(self):
+        tab = entry()
+        self.world.turn('%1', blocking_footer('Confirm the contract number.'), 1)
+        self.observe(tab)
+        self.clock.now += attention.STALE
+        self.world.status['%1'] = {'state': 'Stopped'}
+        self.observe(tab)
+        self.send.assert_not_called()
+        self.assertEqual(len(self.store.waiting()), 1)
+        self.log.record.assert_not_called()
+        self.world.status['%1'] = {'state': 'Idle'}
+        self.observe(tab)
+        self.send.assert_called_once()
+        self.world.status['%1'] = {'state': 'Stopped'}
+        self.observe(tab)
+        self.assertEqual(len(self.store.waiting()), 1)
+        self.log.record.assert_not_called()
+        self.world.status['%1'] = {'state': 'Idle'}
+        self.observe(tab)
+        self.assertEqual(len(self.store.later_asks()), 1)
+        self.send.assert_called_once()
+
+    def test_restart_before_dispatch_can_send_the_reserved_ask(self):
+        tab = entry()
+        self.world.turn('%1', blocking_footer('Approve the report.'), 1)
+        self.observe(tab)
+        launch = self.thread.side_effect
+        self.thread.side_effect = None
+        self.clock.now += attention.STALE
+        self.observe(tab)
+        self.thread.return_value.start.assert_called_once()
+        self.send.assert_not_called()
+        # The old worker never got to the dispatch boundary.
+        self.restart()
+        self.thread.side_effect = launch
+        self.observe(tab)
+        self.send.assert_called_once()
+        self.observe(tab)
+        self.assertEqual(len(self.store.later_asks()), 1)
+
+    def test_restart_after_dispatch_started_does_not_send_twice(self):
+        tab = entry()
+        self.world.turn('%1', blocking_footer('Confirm the report.'), 1)
+        self.observe(tab)
+        self.clock.now += attention.STALE
+        self.send.side_effect = lambda argv: self.restart()
+        self.observe(tab)
+        self.clock.now += attention.STALE
+        self.observe(tab)
+        self.send.assert_called_once()
+        self.assertEqual(len(self.store.waiting()), 1)
+        self.log.record.assert_not_called()
+
+    def test_failure_to_save_a_definite_refusal_does_not_lose_the_retry(self):
+        tab = entry()
+        self.world.turn('%1', blocking_footer('Approve the report.'), 1)
+        self.observe(tab)
+        self.clock.now += attention.STALE
+        save = self.store._save
+        self.send.side_effect = [False, True]
+        with mock.patch.object(self.store, '_save', side_effect=lambda now: not self.send.called and save(now)):
+            self.observe(tab)
+        self.assertEqual(json.loads(self.path.read_text())['asks']['%1']['followup'], 'pending')
+        self.observe(tab)  # persist the refusal after storage recovers
+        self.restart()
+        self.clock.now += attention.FOLLOWUP_RETRY
+        self.observe(tab)
+        self.assertEqual(self.send.call_count, 2)
 
     def test_deferral_and_answer_during_delivery_do_not_move_an_ask(self):
         tab = entry()

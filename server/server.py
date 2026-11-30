@@ -478,19 +478,34 @@ def review_level(entry):
         return 0
 
 
-def blocking_ask_owner(entry):
-    """True for a personal Full-auto tab, False for other tabs, None if context cannot be confirmed."""
-    if entry.get('role') == 'advisor' or entry.get('helper') == 'reviewer' or entry.get('friday_draft'):
-        return False
-    if not helper_tabs.verified_thread(entry):
-        return None
-    try:
-        shown = codex_level._tmux('display-message', '-p', '-t', entry['id'],
-                                 '#{pane_id}\t#{session_id}\t#{@project}\t#{@tether_helper}')
-        fields = shown.stdout.rstrip('\n').split('\t', 3)
-        if shown.returncode or len(fields) != 4 or fields[:2] != [entry['id'], entry.get('tmux_session')]:
+def blocking_ask_owners():
+    """Classify aged asks from one pane snapshot per observation, only when needed."""
+    contexts = None
+    levels = {}
+
+    def owner(entry):
+        """True for a personal Full-auto tab, False for other tabs, None for unreadable context."""
+        nonlocal contexts
+        if entry.get('role') == 'advisor' or entry.get('helper') == 'reviewer' or entry.get('friday_draft'):
+            return False
+        if not helper_tabs.verified_thread(entry):
             return None
-        pid, raw = fields[2:]
+        if contexts is None:
+            contexts = {}
+            try:
+                shown = codex_level._tmux('list-panes', '-a', '-F',
+                                         '#{pane_id}\t#{session_id}\t#{@project}\t#{@tether_helper}')
+            except (OSError, subprocess.SubprocessError):
+                return None
+            if shown.returncode == 0:
+                for line in shown.stdout.splitlines():
+                    pane, *context = line.split('\t', 3)
+                    if len(context) == 3:
+                        contexts[pane] = context if contexts.get(pane, context) == context else None
+        context = contexts.get(entry['id'])
+        if not context or context[0] != entry.get('tmux_session'):
+            return None
+        _, pid, raw = context
         if pid and not autonomy.PROJECT_ID.fullmatch(pid):
             return None
         if raw:
@@ -499,9 +514,11 @@ def blocking_ask_owner(entry):
                 return None
             if helper_tabs.placement_owner(record)[0] is not None:
                 return False
-        return autonomy.resolve(pid or None)['level'] == 5
-    except (OSError, subprocess.SubprocessError):
-        return None
+        if pid not in levels:
+            levels[pid] = autonomy.resolve(pid or None)['level']
+        return levels[pid] == 5
+
+    return owner
 
 
 def review_parent(entry, entries):
@@ -671,7 +688,7 @@ def monitor_notices():
         try:
             attention.STORE.observe(entries, shared_status, notification_reply_turn,
                                     lambda entry: timeline(entry['id'])['finished'], notification_version,
-                                    followup_for=blocking_ask_owner)
+                                    followup_for=blocking_ask_owners())
             digest = attention.STORE.digest_due()
             if digest:
                 notify(digest, False)

@@ -170,6 +170,7 @@ After BriskBot accepts the digest, the stale ask rule can move the included asks
 back to Attention. During Do Not Disturb, while Teams delivery is off, or when delivery cannot be confirmed,
 the ask stays in Attention.
 To turn off this digest separately, set `"ask_digest_enabled": false` in `~/.config/mobile-tmux/urgent-ping.json`.
+With the digest off or no BriskBot 1:1 chat configured, these blockers stay in Attention until you act.
 
 Attachments use random names in the owner-only `~/.cache/mobile-tmux/uploads/` folder and expire after a week.
 The agent receives the file path. It may request permission to read that folder.

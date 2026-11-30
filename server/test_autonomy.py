@@ -177,7 +177,7 @@ class Rules(Base):
         with mock.patch.object(codex_level, '_tmux') as tmux:
             def result(place='', session='$5'):
                 tmux.return_value = SimpleNamespace(returncode=0, stdout=f'%53\t{session}\t{PID}\t{place}\n')
-                return server.blocking_ask_owner(tab)
+                return server.blocking_ask_owners()(tab)
             self.assertIs(result(), True)
             self.assertIs(result(own), True)
             self.assertIs(result(parent), False)
@@ -185,8 +185,20 @@ class Rules(Base):
             self.assertIs(result(session='$6'), None)
             autonomy.set_project(PID, True, 4)
             self.assertIs(result(), False)
-            self.assertIs(server.blocking_ask_owner(dict(tab, role='advisor')), False)
-            self.assertIs(server.blocking_ask_owner(dict(tab, pending_conversation=True)), None)
+            self.assertIs(server.blocking_ask_owners()(dict(tab, role='advisor')), False)
+            self.assertIs(server.blocking_ask_owners()(dict(tab, pending_conversation=True)), None)
+
+    def test_blocker_owner_lookup_uses_one_snapshot_for_multiple_tabs(self):
+        autonomy.set_global(5)
+        output = f'%53\t$5\t{PID}\t\n%54\t$5\t{PID}\t\n%54\t$6\t\t\n'
+        tab = dict(id='%53', tmux_session='$5', thread='88888888-4b9d-4ad4-8888-0123456789ab',
+                   agent='claude', registry='/test/session.json')
+        with mock.patch.object(codex_level, '_tmux', return_value=SimpleNamespace(returncode=0, stdout=output)) as tmux:
+            owner = server.blocking_ask_owners()
+            tmux.assert_not_called()
+            self.assertIs(owner(tab), True)
+            self.assertIs(owner(dict(tab, id='%54')), None)
+            tmux.assert_called_once()
 
     def test_saved_answers_only_at_levels_three_to_five_for_the_selected_project(self):
         folder = paths.TETHER / 'projects' / PID

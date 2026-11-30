@@ -176,7 +176,9 @@ def remind(reminder, *, clock=time.monotonic, runner=subprocess.run):
 def _teams_text(value):
     plain = ''.join(char if char.isprintable() else ' ' for char in value)
     # Teams parses extended Markdown. Only the Tether URL we supply should make a link.
-    return re.sub(r'([\\`*_\[\]()<>.!|~:&])', r'\\\1', plain).replace('@', '&#64;')
+    escaped = re.sub(r'([\\`*_\[\]()<>!|~&])', r'\\\1', plain)
+    escaped = re.sub(r'\b(?:https?(?=://)|www(?=\.))', lambda match: match[0] + '\u200b', escaped, flags=re.I)
+    return escaped.replace('@', '\u200b&#64;')
 
 
 def ask_digest_argv(asks, now):
@@ -222,12 +224,12 @@ def send_ask_digest(argv, *, runner=subprocess.run):
         return None
     if result.returncode == 0:
         return True
-    # BriskBot prints the HTTP status. A timeout or lost response (including 000) may follow a successful post.
-    code = result.stdout.strip().splitlines()[-1:] if result.stdout else []
-    if code and code[0] in (b'400', b'401', b'403', b'404', b'413', b'429'):
-        print('Teams ask digest was refused. Will retry.', file=sys.stderr)
-        return False
-    if result.stderr.startswith((b'teams_refused: ', b'rate-limited: ')):
+    # The direct chat command writes a line after the POST, even if curl reports no HTTP status.
+    # A normal preflight exit (provider, arguments or rate limit) produces no stdout.
+    status = result.stdout.strip().split(b'\n')[-1]
+    if (result.returncode > 0 and b'subprocess.TimeoutExpired:' not in result.stderr
+            and (not result.stdout or status in (b'400', b'401', b'403', b'404', b'413', b'429')
+                 or result.stderr.startswith(b'teams_refused: '))):
         print('Teams ask digest was refused. Will retry.', file=sys.stderr)
         return False
     print('Teams ask digest delivery is unknown.', file=sys.stderr)

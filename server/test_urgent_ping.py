@@ -65,10 +65,11 @@ class UrgentPingTest(unittest.TestCase):
         self.assertNotIn('--urgent', argv)
         self.assertNotIn('--tone', argv)
         first = urgent_ping._url(config['base_url'], '%41')
-        self.assertIn(rf'Next|[Ledger \[import\]]({first}) — Confirm the ledger\.', argv)
+        self.assertIn(rf'Next|[Ledger \[import\]]({first}) — Confirm the ledger.', argv)
         self.assertIn(urgent_ping._url(config['base_url'], '%42'), argv[-1])
         self.assertIn(r'\[another link\]\(', argv[-1])
-        self.assertIn('&#64;person', argv[-1])
+        self.assertIn('https\u200b://elsewhere.test', argv[-1])
+        self.assertIn('\u200b&#64;person', argv[-1])
         for change in ({'enabled': False}, {'ask_digest_enabled': False}, {'fields': {'space': 'team'}},
                        {'command': ['python3', '/test/post-update.py', '--space', 'team']},
                        {'base_url': 'data:text/html,test'}, {'base_url': 'https://user:pass@tether.test/'}):
@@ -92,10 +93,22 @@ class UrgentPingTest(unittest.TestCase):
         self.assertIsNone(urgent_ping.ask_digest_argv(asks, self.now + 120))
 
     def test_ask_digest_distinguishes_a_refusal_from_an_unknown_delivery(self):
-        for code, status, expected in ((0, b'200', True), (1, b'429', False),
-                                       (1, b'000', None), (1, b'502', None), (-15, b'', None)):
-            with self.subTest(status=status):
-                self.runner.return_value = SimpleNamespace(returncode=code, stdout=status, stderr=b'')
+        for code, stdout, stderr, expected in (
+            (0, b'200\n', b'', True),
+            (1, b'429\n', b'', False),
+            (1, b'', b'BriskBot feed did not report the Teams provider\n', False),
+            (1, b'', b'posting URL must use HTTPS\n', False),
+            (2, b'', b'usage: post-update.py\npost-update.py: error: unrecognized arguments: --bad\n', False),
+            (1, b'', b"rate-limited: last 'dm:tether-blocking-asks' card 3 min ago.\n", False),
+            (1, b'502\n', b'teams_refused: 403\n', False),
+            (1, b'502\n', b'', None),
+            (1, b'000\n', b'', None),
+            (1, b'\n', b'', None),
+            (1, b'', b'subprocess.TimeoutExpired: Command timed out\n', None),
+            (-15, b'', b'', None),
+        ):
+            with self.subTest(code=code, stdout=stdout, stderr=stderr):
+                self.runner.return_value = SimpleNamespace(returncode=code, stdout=stdout, stderr=stderr)
                 self.assertIs(urgent_ping.send_ask_digest(['post'], runner=self.runner), expected)
         self.runner.side_effect = subprocess.TimeoutExpired('post', 60)
         self.assertIsNone(urgent_ping.send_ask_digest(['post'], runner=self.runner))
