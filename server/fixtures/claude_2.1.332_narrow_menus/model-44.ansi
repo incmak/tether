@@ -1,0 +1,50 @@
+
+           [1mClaude Code[0m [38;5;246mv2.1.332[39m
+[38;5;174m ▐[48;5;16m▛███▛█[39m[49m   [38;5;246mOpus 5.5 with medium effort[39m
+[38;5;174m▝▜[48;5;16m█████[49m█▀[39m  [38;5;246mClaude Ultra[39m
+[38;5;174m ▝▝   ▝▝ [39m  [38;5;246m/…/scratchpad/b462/proj[39m
+
+
+[38;5;246m[48;5;237m❯ [38;5;231mUse the Write tool to create notes.txt [39m
+  [38;5;231mcontaining the word hi. Nothing else.[39m
+
+[38;5;211m[49m●[39m [1mWrite[0m(]8;id=1foox6x;file:///tmp/claude-1000/-home-user-workspaces/00000000-0000-0000-0000-000000000000/scratchpad/b462/proj/notes.txt\notes.txt]8;;\)
+[38;5;246m  ⎿  Rejected write to [1m]8;id=1foox6x;file:///tmp/claude-1000/-home-user-workspaces/00000000-0000-0000-0000-000000000000/scratchpad/b462/proj/notes.txt\notes.txt[0m]8;;\
+     [2m 1 hi[0m
+
+
+
+
+
+
+
+
+
+
+
+
+
+[38;5;153m▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔
+[39m  [1m[38;5;153mSelect model[0m
+  [38;5;246mYour pick is the default for new [39m
+  [38;5;246msessions. For other models, use --model.[39m
+
+    [38;5;246m1.  [39mDefault (recommen…  [38;5;246mOpus 5.5[39m
+  [38;5;153m❯[39m [38;5;246m2.  [38;5;114mOpus 5.5[39m [38;5;114m✔[39m          [38;5;246mFor complex [39m
+                            [38;5;246mwork and [39m
+                            [38;5;246meveryday tasks[39m
+    [38;5;246m3.  [38;5;174mFable 5.2[39m           [38;5;246mFor your [39m
+                            [38;5;246mtoughest [39m
+                            [38;5;246mchallenges[39m
+    [38;5;246m4.  [39mSonnet 5.5          [38;5;246mMost efficient[39m
+                            [38;5;246mfor simpler [39m
+                            [38;5;246mtasks[39m
+    [38;5;246m5.  [39mHaiku 5.5           [38;5;246mFastest for [39m
+                            [38;5;246mquick answers[39m
+    [38;5;246m▸   [39mMore models         [38;5;246m [39m
+
+
+  [38;5;174m◐[38;5;246m Medium effort (default) ←/→ to adjust[39m
+
+  [3m[38;5;246ms to use this session only · Enter to [0m
+  [3m[38;5;246msave · Esc to cancel[0m

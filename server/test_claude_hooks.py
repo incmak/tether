@@ -325,6 +325,26 @@ class HookTests(unittest.TestCase):
         self.feed('UserPromptSubmit', 100)
         self.assertIsNone(self.read()['spinner'])
 
+    def test_effort_observations_are_ordered_independently_of_other_hooks(self):
+        self.feed('Stop', 100, effort={'level': 'medium'})
+        metrics = {'effort': {'level': 'xhigh'}, 'reported_at': 105}
+        self.feed('PermissionRequest', 110)
+        self.assertEqual(claude_hooks.overlay(self.config, self.screen, 110, metrics=metrics)['effort'], 'xhigh')
+        self.feed('PreToolUse', 111, effort={'level': 'unknown'})
+        self.assertEqual(claude_hooks.overlay(self.config, self.screen, 112, metrics=metrics)['effort'], 'xhigh')
+
+        self.feed('PostModelSwitch', 109, effort={'level': 'max'})
+        self.feed('PostModelSwitch', 108, effort={'level': 'low'})
+        self.assertEqual(claude_hooks.overlay(self.config, self.screen, 112, metrics=metrics)['effort'], 'max')
+        state = json.loads((self.cache / 'hooks/abc123.json').read_text())
+        self.assertEqual(state['effort_at'], 109)
+
+    def test_status_line_wins_over_legacy_effort_without_its_own_date(self):
+        state = {'effort': 'medium', 'settings_at': 110, 'reported_at': 110}
+        metrics = {'effort': {'level': 'xhigh'}, 'reported_at': 105}
+        self.assertEqual(claude_hooks.with_effort(self.screen, metrics, state)['effort'], 'xhigh')
+        self.assertEqual(claude_hooks.with_effort(self.screen, {}, state)['effort'], 'medium')
+
     def test_idle_settings_have_no_age_limit_but_require_live_identity(self):
         self.feed('Stop', permission_mode='acceptEdits', effort={'level': 'high'})
         result = self.read(86500)
@@ -528,6 +548,38 @@ class HookTests(unittest.TestCase):
                 handler.do_GET()
             self.assertEqual(results[-1][0], 200)
             self.assertEqual(footer.mode_key(results[-1][1]['mode']), expected)
+
+    def test_footer_shares_one_status_line_read_for_model_and_latest_effort(self):
+        handler = server.Handler.__new__(server.Handler)
+        handler.path = '/mobile/api/footer?session=%25test'
+        handler.deny = lambda: False
+        handler.respond = Mock()
+        screen = '  ◕ high · /effort\n' + '─' * 80 + '\n❯\n' + '─' * 80
+        self.screen = footer.parse(screen)
+        self.assertEqual(self.screen['effort'], 'high')
+        metrics_file = self.cache / 'abc123.json'
+        for hook_level, reported, effort, expected in (
+                (None, 105, {'level': 'low'}, 'low'),
+                (None, 105, 'high', 'high'),
+                ('medium', 105, {'level': 'xhigh'}, 'xhigh'),
+                ('medium', 95, {'level': 'max'}, 'medium'),
+                ('medium', 100, {'level': 'low'}, 'medium'),
+                ('medium', 105, {'level': ['high']}, 'medium'),
+                ('medium', '105', {'level': 'xhigh'}, 'medium')):
+            with self.subTest(hook=hook_level, reported=reported, effort=effort):
+                if hook_level is not None:
+                    self.feed('Stop', effort={'level': hook_level})
+                metrics_file.write_text(json.dumps({
+                    'model': {'display_name': 'Opus'}, 'effort': effort, 'reported_at': reported}))
+                read_text = Path.read_text
+                with patch.object(server, 'choose', return_value=self.config), \
+                        patch.object(server, 'capture', return_value=screen), \
+                        patch.object(server.agents, 'METRICS', self.cache), \
+                        patch.object(Path, 'read_text', autospec=True, side_effect=read_text) as read:
+                    handler.do_GET()
+                status, result = handler.respond.call_args.args
+                self.assertEqual((status, result['model'], result['effort']), (200, 'Opus', expected))
+                self.assertEqual(sum(call.args[0] == metrics_file for call in read.call_args_list), 1)
 
 
 if __name__ == '__main__':

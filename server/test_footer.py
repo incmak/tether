@@ -455,6 +455,14 @@ class CodexFooterTests(unittest.TestCase):
         self.assertEqual(footer.codex_screen('  GPT high · ~/x · Credits 0')['credits'], {'balance': '0'})
         self.assertNotIn('context', footer.codex_screen('  GPT high · 5h 87% left'))
 
+    def test_codex_screen_reports_canonical_effort_ids(self):
+        for label, effort in (('extra high', 'xhigh'), ('XHIGH', 'xhigh'), ('Max', 'max'), ('ULTRA', 'ultra'),
+                              ('minimal', 'minimal'), ('none', 'none')):
+            with self.subTest(label=label):
+                shown = footer.codex_screen(f'  gpt-6.2-sol {label} · Context 29% used')
+                self.assertEqual((shown['model'], shown['effort']), ('gpt-6.2-sol', effort))
+                self.assertEqual(footer.codex({'model': shown['model'], 'effort': label})['effort'], effort)
+
     def test_clear_uses_screen_without_mutating_rollout_context(self):
         state = self.rollout()
         with patch.object(server, 'capture', return_value='OpenAI Codex\n› \n  GPT high · Context 100% left'):

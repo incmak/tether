@@ -6,6 +6,7 @@ from pathlib import Path
 import re
 import time
 
+from model_picker import codex_effort_id
 from terminal_input import ANSI_SGR, dim_prompt_text
 
 RULE = re.compile(r'^─+')
@@ -32,7 +33,8 @@ CARD_KEYS = {
 AGENT = re.compile(r'^\s*([●◯○])\s+(\S+)(?:\s{2,}(.*?))?(?:\s{2,}(\d[\dhms ]*\S.*))?\s*$')
 AGENT_LOOSE = re.compile(r'^\s*([●◯○])\s+(\S+)\s(.*)$')
 CODEX_CONTEXT = re.compile(r'\bContext\s+(\d+(?:\.\d+)?)%\s+(left|used)\b|(\d+(?:\.\d+)?)%\s+context\s+(left|used)\b', re.I)
-CODEX_MODEL = re.compile(r'^\s*([\w.-]+)(?:\s+(minimal|low|medium|high|xhigh|extra high|max))?(?:\s+(fast|ultrafast))?\s+·', re.I)
+CODEX_MODEL = re.compile(r'^\s*([\w.-]+)(?:\s+(none|minimal|low|medium|high|xhigh|extra high|max|ultra))?'
+                         r'(?:\s+(fast|ultrafast))?\s+·', re.I)
 
 
 def codex_screen(screen):
@@ -46,7 +48,7 @@ def codex_screen(screen):
             value, direction = float(context[1] or context[3]), context[2] or context[4]
             result['context'] = {'percent': max(0, min(100, 100 - value if direction.lower() == 'left' else value))}
         if model and model[2]:
-            result['effort'] = model[2].lower()
+            result['effort'] = codex_effort_id(model[2])
         if model and model[3]:
             result['tier'] = model[3].lower()
         credits = re.search(r'\bcredits(?: balance)?\s*:?\s+(\d+(?:\.\d+)?|unlimited)\b', line, re.I)
@@ -62,6 +64,8 @@ def codex_screen(screen):
 def codex(report):
     """Expose Codex metrics through the same status/effort strip as Claude."""
     result = {key: report[key] for key in ('model', 'effort', 'tier', 'credits') if report.get(key) not in (None, '', {})}
+    if isinstance(result.get('effort'), str):
+        result['effort'] = codex_effort_id(result['effort'])
     context = report.get('context') or {}
     if context.get('percent') is not None:
         result['context'] = context

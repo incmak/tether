@@ -9,12 +9,28 @@ import threading
 import time
 
 from activity import merge as merge_activity, notice as notice_item, action as activity_action, group_actions
+from antigravity_provider import BILLING, GEMINI_KEY
 import paths
 import procinfo
 
 ROOT = paths.ANTIGRAVITY
 CACHE = paths.CACHE / 'antigravity'
 NOTICES_LOCK = threading.Lock()
+BUSY_STATES = ('thinking', 'working', 'tool_use', 'running')
+
+
+def current_report(entry, *, metrics=None):
+    """Return the status report only if it belongs to this conversation and process."""
+    try:
+        thread = entry['thread']
+        if metrics is None:
+            metrics = json.loads((CACHE / (thread + '.json')).read_text())
+        if not isinstance(metrics, dict) or metrics.get('conversation_id') != thread:
+            return {}
+        began = procinfo.start_ms(entry['process_start']) / 1000
+        return metrics if metrics['reported_at'] >= began else {}
+    except (OSError, ValueError, TypeError, KeyError, OverflowError, RecursionError):
+        return {}
 
 
 def saved_notices(thread):
@@ -167,12 +183,21 @@ def _agy_tool_parts(call):
     args = call.get('args') if isinstance(call, dict) and isinstance(call.get('args'), dict) else {}
 
     def value(key):
-        return str(args.get(key, '')).strip().strip('"')
+        raw = args.get(key, '')
+        if isinstance(raw, str) and raw.startswith('"') and raw.endswith('"'):
+            try:
+                decoded = json.loads(raw, strict=False)
+            except json.JSONDecodeError:
+                pass
+            else:
+                if isinstance(decoded, str):
+                    return decoded.strip()
+        return str(raw).strip().strip('"')
 
     name = call.get('name', 'tool') if isinstance(call, dict) else 'tool'
     command = value('CommandLine')
     first_line = command.split('\n', 1)[0] if command else None
-    return name, first_line, value('toolAction') or value('toolSummary'), value('AbsolutePath')
+    return name, first_line, value('toolAction') or value('toolSummary'), value('AbsolutePath') or value('Path')
 
 
 def agy_tool_line(call):
@@ -289,14 +314,19 @@ def snapshot(entry, clean, read_records, normalize_usage):
         metrics = json.loads((CACHE / (entry['thread'] + '.json')).read_text())
     except (OSError, ValueError):
         pass
-    if not metrics.get('quota'):  # an agy started without the status hook: the account quota still shows from its newest report
+    if not isinstance(metrics, dict):
+        metrics = {}
+    busy = current_report(entry, metrics=metrics).get('agent_state') in BUSY_STATES
+    key_mode = entry.get('agy_credential') == GEMINI_KEY
+    if not key_mode and not metrics.get('quota'):  # without the status hook, use the latest account report
         metrics = dict(metrics, **account_quota())
     context = metrics.get('context_window', {})
     windows = []
     model = metrics.get('model', {})
     model_name = (str(model.get('id', '')) + ' ' + str(model.get('display_name', ''))).lower()
     bucket = bucket_for(model_name)
-    for name, quota in metrics.get('quota', {}).items():
+    quotas = {} if key_mode else metrics.get('quota', {})
+    for name, quota in quotas.items():
         if not isinstance(quota, dict):
             continue
         reset = quota.get('reset_time')
@@ -314,10 +344,12 @@ def snapshot(entry, clean, read_records, normalize_usage):
         timeline.append((position if position is not None else max(positions.values(), default=0) + 1, notice))
     timeline.extend(extras)
     timeline.sort(key=lambda item: item[0])
-    return {'messages': group_actions(merge_activity([message for _, message in timeline])), 'busy': metrics.get('agent_state') in ('thinking', 'working', 'tool_use'),
-            'usage': dict(normalize_usage({'percent': context.get('used_percentage'), 'tokens': context.get('total_input_tokens'),
-                                           'limit': context.get('context_window_size')}, windows, metrics.get('reported_at')),
-                          model=model.get('display_name') or model.get('id') or ''),
+    usage = dict(normalize_usage({'percent': context.get('used_percentage'), 'tokens': context.get('total_input_tokens'),
+                                  'limit': context.get('context_window_size')}, windows, metrics.get('reported_at')),
+                 model=model.get('display_name') or model.get('id') or '')
+    if key_mode:
+        usage['billing'] = BILLING
+    return {'messages': group_actions(merge_activity([message for _, message in timeline])), 'busy': busy, 'usage': usage,
             'thread': entry['thread'], 'agent': 'antigravity', 'session': entry['id'], 'writable': entry['writable'],
             'messaging_note': ''}
 

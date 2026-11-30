@@ -46,13 +46,23 @@ async function open(browser, viewport, theme) {
 }
 
 // The badge box in visual viewport CSS px (what the user sees), from its layout box and the zoom.
-const placement = page => page.evaluate(() => {
+const PLACEMENT = () => {
   const el = document.querySelector('.zoom-badge'), view = visualViewport
   const r = el.getBoundingClientRect()
   const toView = (x, y) => [(x - view.offsetLeft) * view.scale, (y - view.offsetTop) * view.scale]
   const [left, top] = toView(r.left, r.top), [right, bottom] = toView(r.right, r.bottom)
   return { left, top, right, bottom, viewWidth: view.width * view.scale, viewHeight: view.height * view.scale, open: el.matches(':popover-open') }
-})
+}
+const placement = page => page.evaluate(PLACEMENT)
+// What the badge says and whether it shows, with the zoom and the viewport meta.
+const BADGE_STATE = () => {
+  const el = document.querySelector('.zoom-badge')
+  return { scale: visualViewport.scale, shown: el.matches(':popover-open'), label: el.getAttribute('aria-label'), meta: document.querySelector('meta[name="viewport"]').content }
+}
+const badgeState = page => page.evaluate(BADGE_STATE)
+// Waits in the page until test(BADGE_STATE(), arg) holds. The default timeout only catches a hang, so on a timeout
+// it returns and the assertion that follows reports the state the badge stopped in.
+const settle = (page, test, arg) => page.waitForFunction(`(${test})((${BADGE_STATE})(), ${JSON.stringify(arg)})`).catch(() => {})
 
 async function zoom(run, scale) {
   await run.cdp.send('Emulation.setPageScaleFactor', { pageScaleFactor: scale })
@@ -79,8 +89,14 @@ async function main() {
         const run = await open(browser, viewport, theme)
         try {
           await zoom(run, 1.5)
-          const badge = run.page.getByRole('button', { name: 'Zoomed to 150%. Reset to 100%.' })
-          await badge.waitFor({ timeout: 5000 })
+          const name = 'Zoomed to 150%. Reset to 100%.'
+          // Wait on the badge state in the page, not on a polled role locator: under load each locator retry costs
+          // seconds, so a timed locator fails while the badge is already right.
+          await settle(run.page, (s, name) => s.shown && s.label === name, name)
+          const zoomed = await badgeState(run.page)
+          assert.deepEqual([zoomed.shown, zoomed.label], [true, name], `the badge opens with the 150% name (${JSON.stringify(zoomed)})`)
+          const badge = run.page.getByRole('button', { name })
+          assert.equal(await badge.count(), 1, 'the badge has the 150% name')
           assert.equal((await badge.textContent()).trim(), '150%')
           const box = await placement(run.page)
           assert.ok(box.open, 'badge is in the top layer')
@@ -91,7 +107,10 @@ async function main() {
           // The keyboard or browser bars change the viewport height at the same zoom: the badge moves with the edge.
           await run.page.setViewportSize({ width: viewport.width, height: viewport.height - 200 })
           await run.page.waitForFunction(h => Math.abs(visualViewport.height * visualViewport.scale - h) < 2, viewport.height - 200)
-          await run.page.waitForTimeout(100)
+          // The badge moves in the animation frame after the viewport resize event, which a loaded host can delay
+          // past any fixed wait: wait for the move itself, with the default timeout as a hang guard. On timeout the
+          // assertion below reports where the badge stopped.
+          await run.page.waitForFunction(`(p => Math.abs(p.viewHeight - p.bottom - 68) < 2)((${PLACEMENT})())`).catch(() => {})
           const moved = await placement(run.page)
           assert.ok(Math.abs(moved.viewHeight - moved.bottom - 68) < 2, `stays 68px from the new bottom edge (${moved.viewHeight - moved.bottom})`)
           await run.page.setViewportSize(viewport)
@@ -99,19 +118,44 @@ async function main() {
           assert.deepEqual(run.errors, [])
         } finally { await run.context.close() }
       })
+      // The reset ends when the original meta is back and the badge shows the result: hidden at 100%, or Pinch out
+      // above it. Frames and the reset timer run late on a loaded host, so each check waits for that state.
+      const done = (s, want) => s.meta === want.original
+        && (s.scale < 1.01 ? !s.shown : s.shown && s.label === `Zoomed to ${want.percent}%. Pinch out to return to 100%.`)
+      const ended = async (run, original, percent, step) => {
+        const want = { original, percent }
+        await settle(run.page, done, want)
+        const end = await badgeState(run.page)
+        assert.ok(done(end, want), `${step} ends with the original meta and a matching badge (${JSON.stringify(end)}, original meta ${original})`)
+        results.push(`   ${label}: ${step} ${end.scale < 1.01 ? 'returned to 100%' : `kept ${end.scale}, badge says Pinch out`}`)
+      }
       await check(`${label}: a tap on the badge returns to 100% or says to pinch out`, async () => {
         const run = await open(browser, viewport, theme)
         try {
+          const original = (await badgeState(run.page)).meta
+          // A real tap: hit testing and touch input must reach the badge.
           await zoom(run, 1.3)
-          // A double tap must not save the temporary clamp as the original meta.
           await run.page.locator('.zoom-badge').tap()
-          await run.page.locator('.zoom-badge').tap().catch(() => {})
-          await run.page.waitForTimeout(600)
-          const scale = await run.page.evaluate(() => visualViewport.scale)
-          if (scale < 1.01) assert.equal(await run.page.locator('.zoom-badge').isVisible(), false, 'badge hides at 100%')
-          else await run.page.getByRole('button', { name: 'Zoomed to 130%. Pinch out to return to 100%.' }).waitFor({ timeout: 2000 })
-          results.push(`   ${label}: reset ${scale < 1.01 ? 'returned to 100%' : `kept ${scale}, badge says Pinch out`}`)
-          assert.equal(await run.page.evaluate(() => document.querySelector('meta[name="viewport"]').content.includes('maximum-scale')), false, 'meta restored')
+          await ended(run, original, 130, 'tap')
+        } finally { await run.context.close() }
+      })
+      // Its own page: after a reset to 100%, a new emulated zoom in the same page can stay at 100% under load.
+      await check(`${label}: a double tap keeps the original viewport meta`, async () => {
+        const run = await open(browser, viewport, theme)
+        try {
+          const original = (await badgeState(run.page)).meta
+          await zoom(run, 1.3)
+          // A double tap must not save the temporary clamp as the original meta. Both clicks run in one page task,
+          // so the second always meets the active clamp, however slow the host.
+          const clamped = await run.page.evaluate(() => {
+            const el = document.querySelector('.zoom-badge')
+            el.click()
+            const during = document.querySelector('meta[name="viewport"]').content
+            el.click()
+            return during
+          })
+          assert.ok(clamped.includes('maximum-scale=1'), `the first tap clamps the zoom (${clamped})`)
+          await ended(run, original, 130, 'double tap')
         } finally { await run.context.close() }
       })
     }

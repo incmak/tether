@@ -247,7 +247,7 @@ async function main() {
       if (tier) check(`${width}px ${tier}: correct tier word`, await word.textContent() === tier)
       if (tier === 'fast') {
         await pill.press('Enter')
-        const picker = page.locator('dialog.model-sheet[open]')
+        const picker = page.locator('dialog.model-pop[open]')
         await picker.waitFor()
         await page.keyboard.press('Escape')
         await picker.waitFor({ state: 'detached' })

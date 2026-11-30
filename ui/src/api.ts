@@ -19,13 +19,15 @@ export interface SignedBrowserRequest {
 export interface SignedBrowserGrant {
   browser: SignedBrowserSource
   id: string; pane: string; agent: string; tab: string; expires: number; reason: string
+  auto?: boolean
 }
 export interface SignedBrowserEnded {
   id: string; pane: string; agent: string; browser: SignedBrowserSource; reason: string; message: string; at: number
 }
-/** GET signed/access and POST signed/allow, signed/deny, signed/end, signed/dismiss. No CDP token is exposed to the panel. */
+/** Signed-in browser panel state. No CDP token is exposed to the panel. */
 export interface SignedBrowserAccess {
   browser: 'signed'; requests: SignedBrowserRequest[]; grants: SignedBrowserGrant[]; ended: SignedBrowserEnded[]
+  auto?: boolean
 }
 /** POST signed/dismiss {id} removes an ended row and returns SignedBrowserAccess. */
 export interface SignedBrowserDismiss { id: string }
@@ -91,6 +93,7 @@ export interface Pane {
   codex_profile?: string | null  // a Codex pane started with `codex -p foundry`: 'foundry'. null = the ChatGPT plan
   since?: number | null
   finished?: number | null
+  context_percent?: number | null
   tasks?: string[]  // background work from Claude's footer: "1 shell", "1 monitor"
   crons?: PaneCron[]  // Claude's session cron jobs (CronCreate), from its last Stop hook (server/claude_hooks.crons)
   attention?: Attention | null
@@ -98,6 +101,7 @@ export interface Pane {
   ask?: Ask | null  // Attention mode: the ask that waits on you until you answer it (server/attention.py)
   reviewers?: string[]
   reviewers_paused?: string[]  // the panes that review each finished turn of this one (server/review_links.py)
+  review_grant?: { rounds: number; limit: number; token: string; thread: string | null }
   parent?: string  // the tab that started this one, from @tether_helper (server/helper_tabs.py)
   opened_by?: { pane: string; name: string | null; live: boolean }  // the tab that ran `start` for this one (B400)
   owner?: string  // the live tab that owns this tab's work; the tab nests under it (B400)
@@ -291,6 +295,7 @@ export interface ChatData {
   started?: string | null  // ISO time of the thread's first record; null when unknown
   attention?: Attention | null
   footer?: Footer
+  usage?: { billing?: 'Gemini API key' }
   scheduled?: Record<string, ScheduledRun>
   // Claude only, while it works: prompts waiting in its input queue, from any sender (this browser, Friday, another device, the terminal).
   queued?: { id?: number; text: string; time: string | null }[]
@@ -361,6 +366,7 @@ export interface FoundrySpend {
   bill: { state: 'ok'; usd: number; currency: string; checked: number } | { state: 'not-set-up' } | { state: 'error'; hint: string }
 }
 export interface CodexProvider { provider: 'plan' | 'foundry'; profile: string; model: string | null; ready: boolean; hint: string | null; everywhere?: boolean }
+export interface AntigravityProvider { provider: 'google' | 'gemini'; key_set: boolean; key_checked: boolean; agy_installed: boolean; hint: string | null }
 export interface UsageAccount { email: string | null; plan: string | null }
 export interface UsageData { claude: UsageReport | null; codex: UsageReport | null; accounts?: { claude: UsageAccount | null; codex: UsageAccount | null }; live_errors?: { claude?: string; codex?: string } }
 export interface AutoResumeData { failed: number; tabs: { thread: string; agent: string; name: string; folder: string; error: string; state: string }[] }

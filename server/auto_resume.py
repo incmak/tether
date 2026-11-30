@@ -32,6 +32,14 @@ SESSION_OPTIONS = ('@project', '@groups')  # @groups: the session's groups (grou
 _STATES = ('open', 'pending', 'resuming', 'failed', 'deferred')
 _FORMAT = '\t'.join('#{' + field + '}' for field in
                     ('pane_id', *OPTIONS, *SESSION_OPTIONS))
+SHELLS = frozenset(('bash', 'dash', 'fish', 'ksh', 'sh', 'zsh'))
+RESTORE_SECS = 30  # tmux-continuum restores its windows within this time of the server start
+PROMPT_SECS = 5  # a new shell draws its prompt within this time; later output means a person typed or ran something
+_RESTORED = '\t'.join('#{' + field + '}' for field in
+                      ('pane_id', 'window_index', 'pane_index', 'pane_current_command', 'pane_current_path',
+                       '@chat_name', '@tether_role', 'window_activity', 'start_time', 'pane_pid', 'pid', 'pane_in_mode',
+                       'pane_synchronized', 'pane_input_off'))
+
 _lock = threading.Lock()
 _wake = threading.Event()
 _tombstones = {}
@@ -64,6 +72,7 @@ def _valid_tab(thread, tab):
             and _number(tab.get('started'))
             and (tab.get('missing_since') is None or _number(tab['missing_since']))
             and type(tab.get('offset')) is int and tab['offset'] >= 0
+            and type(tab.get('reused', False)) is bool
             and all(isinstance(tab.get(key), dict) and all(
                 opt in allowed and isinstance(value, str) and value
                 for opt, value in tab[key].items())
@@ -203,6 +212,102 @@ def _pane_rows(*, run):
     return rows
 
 
+def _started(pid):
+    """The start time of a process in seconds since the epoch, or None where /proc cannot tell.
+
+    The boot time it builds on drifts from the wall clock by a few seconds, so compare two of these values
+    with each other, not with a tmux time."""
+    try:
+        with open('/proc/%d/stat' % int(pid), encoding='ascii') as stream:
+            ticks = int(stream.read().rsplit(')', 1)[1].split()[19])
+        with open('/proc/stat', encoding='ascii') as stream:
+            boot = next(int(line.split()[1]) for line in stream if line.startswith('btime '))
+        return boot + ticks / os.sysconf('SC_CLK_TCK')
+    except (OSError, ValueError, IndexError, StopIteration):
+        return None
+
+
+def _restoring(run, now):
+    """True while tmux-continuum may still restore windows into a new tmux server."""
+    result = _tmux(run, 'display-message', '-p', '#{start_time}\t#{@continuum-restore}')
+    start, _, restore = result.stdout.strip().partition('\t')
+    # A clock stepped back before the server start does not hold resumes back.
+    return result.returncode == 0 and restore == 'on' and start.isdigit() and 0 <= now - int(start) < RESTORE_SECS
+
+
+def _restored_shell(tab, *, run):
+    """The idle shell that a tmux restore (tmux-resurrect or tmux-continuum) put where this tab's agent ran, or None.
+
+    A restore brings back the windows but not the agents in them. Resuming into a new window would leave that
+    shell as an empty duplicate tab. A match needs tmux-continuum restore on, the same session, window.pane
+    position and folder, a shell in the foreground that takes keys (not in copy mode, not synchronized with
+    other panes, input not disabled), and no @chat_name or @tether_role. The shell must have started
+    within RESTORE_SECS of the tmux server, so a shell a person opens later does not match. Its window must have
+    had no output after the prompt: a typed draft or a command updates window_activity.
+    Returns (pane, (shell pid, window_activity)). The caller claims the pane with _claim. Right before the keys,
+    _ours checks that the shell, the activity and the key state did not change.
+
+    Known limits: a shell a person opens at that same position within RESTORE_SECS of the server start, or a
+    draft typed within PROMPT_SECS of the shell start, looks like a restored shell. A restore slower than
+    RESTORE_SECS, or a host without /proc (macOS), falls back to a new window and keeps the duplicate. A draft
+    typed in the instant between the last check and the keys still gets Enter. When _ours refuses after the
+    option writes, the tab ends as failed and Retry opens a new window. Output paused with Ctrl+S does not
+    update window_activity, so a draft typed then also gets Enter. A close of the shell right after _claim
+    reads as a close of the agent tab and drops its resume record.
+    B614 and B615 track two older launch races that also apply here."""
+    result = _tmux(run, 'list-panes', '-s', '-t', '=' + tab['session'] + ':', '-F', _RESTORED)
+    restore = _tmux(run, 'show-options', '-gqv', '@continuum-restore')
+    if result.returncode or restore.stdout.strip() != 'on':
+        return None
+    folder = os.path.realpath(tab['folder'])
+    for line in result.stdout.splitlines():
+        fields = line.split('\t')
+        if len(fields) != 14:
+            continue
+        pane, window, index, command, cwd, name, role, activity, start, pid, server, *keys = fields
+        if not ([window, index] == [str(part) for part in tab['order']]
+                and command in SHELLS and cwd and os.path.realpath(cwd) == folder and not name and not role and keys == ['0', '0', '0']
+                and activity.isdigit() and start.isdigit() and pid.isdigit() and server.isdigit()):
+            continue
+        shell, began = _started(pid), _started(server)
+        if shell is None or began is None:
+            continue
+        after = shell - began  # seconds from the tmux server start to the shell start
+        if 0 <= after <= RESTORE_SECS and -1 <= int(activity) - int(start) - after <= PROMPT_SECS:
+            return pane, (pid, activity)
+    return None
+
+
+def _ours(thread, pane, seen, *, run, now):
+    """True when the tab still claims the reused pane and tmux still shows the same idle shell in it.
+    seen is (shell pid, window_activity) from _restored_shell: new output since then means a person typed."""
+    with _lock:
+        _prune(now)
+        tab = _read()['tabs'].get(thread)
+        claimed = tab is not None and tab['pane'] == pane and tab.get('reused') and pane not in _tombstones
+    if not claimed:
+        return False
+    result = _tmux(run, 'display-message', '-p', '-t', pane,
+                   '#{pane_pid}\t#{pane_current_command}\t#{window_activity}'
+                   '\t#{pane_in_mode}\t#{pane_synchronized}\t#{pane_input_off}')
+    fields = result.stdout.strip().split('\t')
+    return (result.returncode == 0 and len(fields) == 6 and fields[1] in SHELLS
+            and (fields[0], fields[2]) == seen and fields[3:] == ['0', '0', '0'])
+
+
+def _claim(thread, pane, *, now):
+    """Give a restored shell to a resuming tab. Refuse when another tab owns it or a close named it."""
+    def change(saved):
+        _prune(now)
+        tab = saved['tabs'].get(thread)
+        if (tab is None or tab['state'] != 'resuming' or pane in _tombstones
+                or any(other['pane'] == pane for other in saved['tabs'].values())):
+            return False
+        tab.update(pane=pane, reused=True)
+        return True
+    return _edit(change)
+
+
 def _order(position):
     try:
         window, pane = position.split('.')
@@ -293,7 +398,8 @@ def tick(*, entries, folder_of, status_of, display_dir, run=subprocess.run,
                     screen = _tmux(run, 'capture-pane', '-p', '-t', pane).stdout
                     lines = [line.strip() for line in screen.splitlines() if line.strip()]
                     failed[tab['thread']] = lines[-1][:160] if lines else 'The resume command exited.'
-                    _tmux(run, 'kill-pane', '-t', pane)
+                    if not tab.get('reused'):  # A restored shell was there before the resume; leave it.
+                        _tmux(run, 'kill-pane', '-t', pane)
                 elif age >= 5 * VERIFY_SECS or not entry or not entry.get('pending_conversation'):
                     failed[tab['thread']] = 'Could not verify the resumed conversation.'
 
@@ -366,6 +472,8 @@ def launch(*, entries, run=subprocess.run, now=time.time, sleep=time.sleep):
                          key=lambda tab: (tab['session'], tab['order']))
         return [tab['thread'] for tab in pending[:MAX_PASS]]
     try:
+        if _restoring(run, now()):
+            return False  # The restore may still bring back the shells these tabs would reuse.
         selected = _edit(select)
     except Exception:
         return False  # Without a durable claim, no conversation may start.
@@ -403,30 +511,43 @@ def launch(*, entries, run=subprocess.run, now=time.time, sleep=time.sleep):
                 continue
             existing = _tmux(run, 'list-panes', '-s', '-t', '=' + tab['session'] + ':', '-F', '#{pane_id}')
             panes = existing.stdout.splitlines() if existing.returncode == 0 else []
-            if panes:
+            restored = _restored_shell(tab, run=run) if panes else None
+            shell_pid = None
+            if restored and _claim(thread, restored[0], now=now()):
+                pane, shell_pid = restored  # Not ours to remove on failure: it was there before this launch.
+            elif panes:
                 pane = new_window_after(panes[-1], run, cwd=tab['folder'], group=tab['options'].get('@group', ''))
                 cleanup = True
             else:
                 pane = resume_session(tab['session'], tab['folder'], thread, run=run,
                                       agent=tab['agent'], profile=tab['profile'])
-                _update(thread, pane=pane)
+                _update(thread, pane=pane, reused=False)
             session_id = _tmux(run, 'display-message', '-p', '-t', pane, '#{session_id}', check=True).stdout.strip()
             # For a new session resume_session already sent the keys. The shell
             # buffers them during startup; the launcher reads @project afterwards.
             _options(tab, pane, session_id, run=run)
             if panes:
                 # The project launcher needs the options before these shell keys.
-                if _tab(thread) is None:
-                    _tmux(run, 'kill-pane', '-t', pane)
+                if shell_pid is not None:
+                    if not _ours(thread, pane, shell_pid, run=run, now=now()):
+                        continue  # Closed or replaced since the claim: leave the pane alone.
+                    # One tmux command list, so no other client command runs between the text and Enter.
+                    _tmux(run, 'send-keys', '-t', pane, '-l', command, ';', 'send-keys', '-t', pane, 'Enter',
+                          check=True)
+                elif _tab(thread) is None:
+                    if cleanup:
+                        _tmux(run, 'kill-pane', '-t', pane)
                     continue
-                _tmux(run, 'send-keys', '-t', pane, '-l', command, check=True)
-                _tmux(run, 'send-keys', '-t', pane, 'Enter', check=True)
+                else:
+                    _tmux(run, 'send-keys', '-t', pane, '-l', command, check=True)
+                    _tmux(run, 'send-keys', '-t', pane, 'Enter', check=True)
             transcript = tab['transcript'] or (chat or {}).get('transcript') or ''
             try:
                 offset = os.path.getsize(transcript)
             except OSError:
                 offset = 0
-            _update(thread, pane=pane, session_id=session_id, transcript=transcript, offset=offset)
+            _update(thread, pane=pane, session_id=session_id, transcript=transcript, offset=offset,
+                    reused=shell_pid is not None)
             launched = True
         except Exception as exc:
             try:

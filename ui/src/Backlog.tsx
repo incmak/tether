@@ -5,7 +5,7 @@ import type { LucideIcon } from 'lucide-react'
 import { ArrowDownUp, Check, ChevronLeft, ChevronRight, CircleCheck, ClipboardList, FileText, GripVertical, Hash, Inbox, Layers, ListChecks, Maximize2, Minimize2, Pencil, Plus, Search, Send, Timer, Trash2, UserRound, X } from 'lucide-react'
 import { ApiError, errorText } from './api'
 import type { Api, Pane } from './api'
-import { addItem, blockOf, moveItem, openGroups, parseBacklog, keptLength, removeItem, restoreItem, rewordItem, setDone, startItem, withIds } from './backlogItems'
+import { addItem, blockOf, moveItem, openGroups, parseBacklog, keptLength, removeItem, restoreItem, rewordItem, setDone, startItem, tabOfSource, withIds } from './backlogItems'
 import type { Change, Item, Note, Source, Status } from './backlogItems'
 import { copyText } from './clipboard'
 import { useModal } from './hooks'
@@ -17,6 +17,7 @@ import { SelectMenu } from './SelectMenu'
 import { DEFAULT_VIEW, SORT_LABELS, STATUS_LABELS, WHO_LABELS, canReorder, detailMatched, highlight, isFiltered, matchesStatus, matchesWho, projectCounts, projectGroups, viewGroups } from './backlogView'
 import type { SortKey, StatusFilter, View, Who } from './backlogView'
 import { rememberCount, rememberedCount } from './skeletonCounts'
+import { sessionName } from './Sidebar'
 import './Backlog.css'
 import { wheelSideways } from './wheelSideways'
 
@@ -31,8 +32,6 @@ const saveProblem = (failure: unknown) => failure instanceof ApiError ? errorTex
 
 /** How the sidebar names a tab. */
 const tabName = (pane: Pane) => pane.pane_name || pane.agent_name || pane.label || pane.id
-/** The open tab a source names: the same pane, still on the same chat when both are known. */
-const tabOf = (source: Source | undefined, panes: Pane[]) => source?.pane ? panes.find(pane => pane.id === source.pane && (!source.chat || !pane.thread || pane.thread === source.chat)) : undefined
 
 interface Links { panes: Pane[]; onOpenPane?: (pane: Pane) => void }
 
@@ -41,15 +40,20 @@ function SourceTag({ source, links, verb = 'Added by' }: { source: Source; links
   const [copied, setCopied] = useState(false)
   const short = source.chat?.slice(0, 8)
   const full = [source.tmux && `tmux ${source.tmux}`, source.pane && `pane ${source.pane}`, source.chat && `chat ${source.chat}`].filter(Boolean).join(' · ')
-  const tab = tabOf(source, links.panes)
-  if (tab && links.onOpenPane) {
+  const tab = tabOfSource(source, links.panes)
+  if (tab) {
     const open = links.onOpenPane
-    return <button type="button" className="backlog-tag backlog-tag-open" title={`${full}. Open this tab.`} aria-label={`${verb} ${source.agent}: open ${tabName(tab)}`} onClick={() => open(tab)}>{source.agent} · {tabName(tab)}</button>
+    const label = [source.agent, tabName(tab), sessionName(tab)].filter(Boolean).join(' · ')
+    return open ? <button type="button" className="backlog-tag backlog-tag-open" title={`${full}. Open this tab.`} aria-label={`${verb} ${label}: open tab`} onClick={() => open(tab)}>{label}</button>
+      : <span className="backlog-tag" title={full}>{label}</span>
   }
-  const label = `${source.agent}${short ? ` · ${short}` : ''}`
-  if (!source.chat) return <span className="backlog-tag" title={full}>{label}</span>
-  return <button type="button" className="backlog-tag" title={`${full}. Click to copy the chat ID.`} aria-label={`${verb} ${source.agent}. Copy chat ID ${short}`}
-    onClick={() => { void copyText(source.chat!).then(() => { setCopied(true); window.setTimeout(() => setCopied(false), 1500) }, () => {}) }}>{copied ? 'Copied' : label}</button>
+  // Only a Doing tag says the tab is closed: most Added-by chats ended long ago.
+  const label = [source.agent, short, verb === 'In progress in' && 'tab closed'].filter(Boolean).join(' · ')
+  const closed = [full, 'The tab is closed'].filter(Boolean).join('. ')
+  const chat = source.chat
+  if (!chat) return <span className="backlog-tag backlog-tag-closed" title={`${closed}.`}>{label}</span>
+  return <button type="button" className="backlog-tag backlog-tag-closed" title={`${closed}. Click to copy the chat ID.`} aria-label={`${verb} ${label}. Copy chat ID ${short}`}
+    onClick={() => { void copyText(chat).then(() => { setCopied(true); window.setTimeout(() => setCopied(false), 1500) }, () => {}) }}>{copied ? 'Copied' : label}</button>
 }
 
 /** Who works on the item now, or what came of it. */
@@ -150,7 +154,8 @@ function ItemRow({ item, actions, links, sending, locked, editing, setEditing, t
           : <span className="backlog-text-line" onDoubleClick={reword}>{title}</span>}
       {(item.ref || item.source) && <span className="backlog-meta">
         {item.ref && <span className="backlog-ref" title="The ID agents use for this item">{item.ref}</span>}
-        {item.source && <SourceTag source={item.source} links={links} />}
+        {/* The Doing tag below already names the same chat. */}
+        {item.source && !(!item.done && item.status?.kind === 'doing' && item.status.source?.chat && item.status.source.chat === item.source.chat) && <SourceTag source={item.source} links={links} />}
       </span>}
       {item.status && (item.status.kind === 'done' ? item.done : !item.done) && <StatusLine status={item.status} links={links} />}
       {notes.length > 0 && <button type="button" className="backlog-done-toggle backlog-notes-toggle" aria-expanded={notesOpen} disabled={matchedNote} onClick={() => setShowNotes(!showNotes)}>

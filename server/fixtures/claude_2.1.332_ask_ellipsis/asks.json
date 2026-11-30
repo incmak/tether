@@ -1,0 +1,25 @@
+{
+ "ellipsis": {
+  "questions": [
+   {
+    "question": "Question 2 of 6. (First, for B606: only your tap can grant the rounds. Tap \"Allow 2 more rounds\" in `tether-bugs`.) Now `B347 Friday thinking partner` is stuck on a Claude Code prompt that asks to enter its own worktree /worktrees/sample-project/ (\"permission-root relocation\u2026 outside .claude/worktrees/\"). Its reviewer asked for this move, because the review request named the main checkout (bug B553). After it enters, its 2 reviewers review 187ce041, and then it pushes. What should I do?",
+    "header": "B347",
+    "multiSelect": false,
+    "options": [
+     {
+      "label": "I press Yes for you (Recommended)",
+      "description": "I check that the screen still shows this exact prompt, then press 1 in that tab. No Tether command can answer a prompt, so this uses tmux keys once."
+     },
+     {
+      "label": "I'll tap Yes myself",
+      "description": "You answer the prompt in the B347 tab in Tether."
+     },
+     {
+      "label": "No, park B347",
+      "description": "Answer No. Branch b347-thinking-partner stays at 187ce041 unpushed, and the tab records its state and closes."
+     }
+    ]
+   }
+  ]
+ }
+}

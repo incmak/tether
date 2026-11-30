@@ -1,6 +1,8 @@
 // Reads the backlog's Markdown into checklist rows, and changes it one line at a time. The file stays the only copy, so
 // whatever else an agent or person wrote stays as it was. A change finds its line again by its text: an agent may have
 // moved it since the person clicked.
+import type { Pane } from './api'
+
 export interface Source { agent: 'claude' | 'codex'; tmux?: string; pane?: string; chat?: string }
 export interface Detail { line: number; text: string; done?: boolean; raw: string }
 /** Who works on an item now ("Doing"), or what came of it ("Done"). Agents write these lines (server: backlog.py). */
@@ -11,6 +13,12 @@ export interface Note { kind: 'note'; id: string; line: number; raw: string; tex
 export type Row = Item | Note
 /** A change to the text. null: the line it needs is gone. */
 export type Change = (text: string) => string | null
+
+/** Like backlog.py's _names: a chat can move, and tmux can reuse a pane ID. */
+export function tabOfSource(source: Source | undefined, panes: Pane[]): Pane | undefined {
+  if (source?.chat) return panes.find(pane => pane.thread === source.chat)
+  if (source?.pane) return panes.find(pane => pane.id === source.pane)
+}
 
 const CHECK = /^(\s*)[-*] \[([ xX])\] (.*)$/
 const SOURCE = /\s*\((claude|codex)((?: · [^()·]+)*)\)\s*$/

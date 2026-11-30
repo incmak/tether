@@ -1,12 +1,13 @@
 import { RetryButton } from './Retry'
 import { Spinner } from './Skeleton'
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react'
-import type { KeyboardEvent as ReactKeyboardEvent, PointerEvent as ReactPointerEvent } from 'react'
-import { AppWindow, ArrowLeft, ArrowRight, Bot, Check, ChevronDown, Crosshair, FlaskConical, HatGlasses, Keyboard, KeyRound, Monitor, PenLine, PictureInPicture2, Plus, RotateCw, Send, Smartphone, Square, Tablet, Trash2, Type, UserRound, X } from 'lucide-react'
+import type { FocusEvent as ReactFocusEvent, KeyboardEvent as ReactKeyboardEvent, MouseEvent as ReactMouseEvent, PointerEvent as ReactPointerEvent } from 'react'
+import { createPortal } from 'react-dom'
+import { AppWindow, ArrowLeft, ArrowRight, Bot, Check, ChevronDown, Crosshair, FlaskConical, Gauge, HatGlasses, Image, Keyboard, KeyRound, Monitor, PenLine, PictureInPicture2, Plus, RotateCw, Send, Smartphone, Square, Star, StarOff, Tablet, Trash2, Type, UserRound, X } from 'lucide-react'
 import { errorText } from './api'
 import { useBackStep } from './backNav'
 import type { Api, BrowserAvailability, BrowserId, Pane } from './api'
-import { usePaneLabel, WATCH_EVENT } from './AgentBrowser'
+import { usePaneLabel, useSignedAuto, WATCH_EVENT } from './AgentBrowser'
 import { useHost } from './host'
 import { MacPairing } from './MacPairing'
 import { openLive } from './liveStream'
@@ -16,7 +17,15 @@ import { wheelSideways } from './wheelSideways'
 
 // Same shape as PanelProps in src/panels.ts (frame lane); kept here until the lanes merge.
 // onPopOut: show a button that moves the panel into its own window (BrowserWindow.tsx).
-export interface BrowserPanelProps { api: Api; pane: Pane; folder: string | null; active: boolean; onPopOut?: () => void }
+export interface BrowserPanelProps {
+  api: Api
+  pane: Pick<Pane, 'id'>
+  folder: string | null
+  active: boolean
+  fullControls?: HTMLElement | null
+  onPopOut?: (event: ReactMouseEvent<HTMLButtonElement>) => void
+  onAttach?: (file: File) => Promise<string | null>
+}
 
 type Mode = 'private' | 'saved'
 // 'agent': a tab an agent opened over CDP (server/browser_cdp.py). The agent owns its size until a person takes over
@@ -24,6 +33,8 @@ type Mode = 'private' | 'saved'
 interface BrowserTab { id: string; url: string; title: string; preset: string; mode: Mode | 'agent'; width: number; height: number; touch: boolean; owner?: { pane: string | null } | null; controller?: 'user' | 'agent' }
 interface Preset { id: string; label: string; width: number; height: number; touch: boolean }
 interface BrowserState { tabs: BrowserTab[]; presets: Preset[]; nav?: { back: boolean; forward: boolean }; browsers?: BrowserAvailability[]; live?: string; live_port?: number | null; live_run?: string | null; window_view?: boolean }
+interface Bookmark { id: string; url: string; title: string; added: number }
+interface BookmarkList { bookmarks: Bookmark[] }
 interface FrameMessage { seq: number; width: number; height: number; jpeg: string; scrollOffsetX?: number; scrollOffsetY?: number }
 type Gesture = Record<string, string | number | string[]>
 type Tool = 'point' | 'pen' | 'rect' | 'text'
@@ -31,6 +42,7 @@ type Shape = { kind: 'point'; x: number; y: number } | { kind: 'pen'; points: nu
 
 // The composer of the pane with this id takes the files and uploads them (see Composer.tsx). It cancels the event when it does.
 const ATTACH_EVENT = 'tether-attach'
+export const ATTACH_REFUSED = 'This pane does not take files. Choose a Claude or Codex pane, then send again.'
 const MARK = '#e5372b'
 const KEYS = new Set(['Enter', 'Backspace', 'Tab', 'Escape', 'Delete', 'ArrowLeft', 'ArrowUp', 'ArrowRight', 'ArrowDown', 'Home', 'End', 'PageUp', 'PageDown'])
 const COMMANDS: Record<string, string> = { a: 'selectAll', c: 'copy', x: 'cut', z: 'undo', y: 'redo' }
@@ -45,6 +57,10 @@ function modifiers(event: { altKey: boolean; ctrlKey: boolean; metaKey: boolean;
   return (event.altKey ? 1 : 0) | (event.ctrlKey ? 2 : 0) | (event.metaKey ? 4 : 0) | (event.shiftKey ? 8 : 0)
 }
 function shown(url: string) { return url === 'about:blank' ? '' : url }
+function bookmarkHost(url: string) {
+  if (!/^https?:\/\//i.test(url)) return ''
+  try { return new URL(url).hostname } catch { return '' }
+}
 function tabName(tab: BrowserTab) {
   if (tab.title && tab.title !== 'about:blank') return tab.title
   try { return tab.url === 'about:blank' ? 'New tab' : new URL(tab.url).host || tab.url } catch { return tab.url || 'New tab' }
@@ -59,8 +75,41 @@ function DeviceIcon({ preset }: { preset: string }) {
   return preset === 'desktop' ? <Monitor size={17} /> : preset === 'tablet' ? <Tablet size={17} /> : <Smartphone size={17} />
 }
 
-// Close a menu on Escape or on a click outside it.
-function useMenu() {
+const PICTURE_KEY = 'tether-browser-picture'
+const PICTURES = [
+  { id: 'sharp', label: 'Sharp text', hint: 'Full color. Best for reading', icon: Type },
+  { id: 'standard', label: 'Standard', hint: 'Less work for this device', icon: Image },
+  { id: 'light', label: 'Low data', hint: '30 fps, lower bitrate. For slow links', icon: Gauge },
+] as const
+type Picture = typeof PICTURES[number]['id']
+
+function savedPicture() {
+  try {
+    const id = localStorage.getItem(PICTURE_KEY)
+    return PICTURES.find(item => item.id === id)?.id ?? null
+  } catch { return null }
+}
+
+async function supportsSharpPicture() {
+  if (typeof VideoDecoder === 'undefined') return false
+  const config = { codec: 'avc1.F4001E', codedWidth: 1280, codedHeight: 720 }
+  // Match Selkies' decoder preference order. Some browsers support this profile in software only.
+  for (const attempt of [config, { ...config, hardwareAcceleration: 'prefer-software' } as const]) {
+    let timer: number | undefined
+    try {
+      const result = await Promise.race([
+        VideoDecoder.isConfigSupported(attempt),
+        new Promise<null>(resolve => { timer = window.setTimeout(() => resolve(null), 10000) }),
+      ])
+      if (result === null) return false
+      if (result.supported) return true
+    } catch { /* Try the next decoder preference. */ } finally { window.clearTimeout(timer) }
+  }
+  return false
+}
+
+// Close a menu on Escape or on a click outside it. Arrow keys move between items in DOM order.
+function useMenu({ arrowKeys = false, maxHeight = 360 } = {}) {
   const [open, setOpen] = useState(false)
   useBackStep(open, () => setOpen(false))
   const ref = useRef<HTMLDivElement>(null)
@@ -74,14 +123,32 @@ function useMenu() {
     if (!open) return
     const fit = () => {
       const menu = ref.current?.querySelector<HTMLElement>('.browser-menu')
-      if (menu) menu.style.maxHeight = `${Math.max(24, Math.min(360, innerHeight - menu.getBoundingClientRect().top - 8))}px`
+      if (menu) menu.style.maxHeight = `${Math.max(24, Math.min(maxHeight, innerHeight - menu.getBoundingClientRect().top - 8))}px`
     }
     fit()
     window.addEventListener('resize', fit)
     return () => window.removeEventListener('resize', fit)
-  }, [open])
-  const onKeyDown = (event: ReactKeyboardEvent) => { if (event.key === 'Escape' && open) { event.preventDefault(); event.stopPropagation(); setOpen(false); ref.current?.querySelector<HTMLButtonElement>('button')?.focus() } }
-  return { open, setOpen, ref, onKeyDown }
+  }, [open, maxHeight])
+  const close = () => { setOpen(false); ref.current?.querySelector<HTMLButtonElement>('button')?.focus() }
+  const onKeyDown = (event: ReactKeyboardEvent) => {
+    if (!open) return
+    if (event.key === 'Escape') { event.preventDefault(); event.stopPropagation(); close(); return }
+    if (!arrowKeys) return
+    if (event.key === 'Tab' && event.target instanceof HTMLElement && event.target.closest('[role="menu"]')) { close(); return }
+    if (!['ArrowDown', 'ArrowUp', 'Home', 'End'].includes(event.key)) return
+    const items = [...(ref.current?.querySelectorAll<HTMLButtonElement>('button[role^="menuitem"]:not(:disabled)') ?? [])]
+    if (!items.length) return
+    event.preventDefault()
+    const index = items.findIndex(item => item === document.activeElement)
+    const last = items.length - 1
+    const next = event.key === 'Home' ? 0 : event.key === 'End' ? last
+      : event.key === 'ArrowDown' ? (index + 1) % items.length : index <= 0 ? last : index - 1
+    items[next].focus()
+  }
+  // Focus that moves to another control closes the menu: Escape there could not reach it. A blur with no new target
+  // (a click on plain text, Safari buttons that take no focus) keeps it open; a pointer outside closes it above.
+  const onBlur = (event: ReactFocusEvent) => { const next = event.relatedTarget as Node | null; if (open && next && !ref.current?.contains(next)) setOpen(false) }
+  return { open, setOpen, ref, close, onKeyDown, onBlur }
 }
 
 function usePageVisible() {
@@ -98,15 +165,17 @@ function usePageVisible() {
 // A phone: tabs it opens or takes over start at phone width.
 const onPhone = () => typeof matchMedia === 'function' && matchMedia('(pointer: coarse) and (max-width: 820px)').matches
 const savedNote = (host: string) => `Saved logins · readable by agents on ${host}`
-const signedNote = (host: string) => `Your sign-ins · agents cannot drive this browser, but can read its files on ${host}`
+const signedNote = (host: string, auto: boolean) => auto
+  ? `Your sign-ins · agents can use it and ask before risky steps · files on ${host}`
+  : `Your sign-ins · agents ask you before they use it · files on ${host}`
 const WHICH_KEY = 'tether-browser-which'
 const tabKey = (which: BrowserId) => which === 'test' ? 'tether-browser-tab' : `tether-browser-tab-${which}`
 // 'mac' is the old id for 'chrome', still saved in some browsers' localStorage.
 const asBrowser = (value: unknown): BrowserId => value === 'mac' || value === 'chrome' ? 'chrome' : value === 'signed' ? 'signed' : 'test'
 const BROWSERS: { id: BrowserId; label: string; note: string; icon: typeof UserRound }[] = [
   { id: 'test', label: 'Test', note: 'Agents can use it. No sign-ins.', icon: FlaskConical },
-  { id: 'signed', label: 'Signed in', note: 'Chromium with your sign-ins. Agents need your permission.', icon: UserRound },
-  { id: 'chrome', label: 'Your Chrome', note: 'Your own Chrome, through the Tether extension. Agents use a tab only after you allow it.', icon: AppWindow },
+  { id: 'signed', label: 'Signed in', note: 'Chromium with your sign-ins. Settings › Shared browser sets agent access.', icon: UserRound },
+  { id: 'chrome', label: 'Your Chrome', note: 'Your own Chrome, through the Tether extension. Settings › Shared browser sets agent access.', icon: AppWindow },
 ]
 
 /** The Test and Signed-in server browsers and the extension view for Your Chrome.
@@ -114,6 +183,21 @@ const BROWSERS: { id: BrowserId; label: string; note: string; icon: typeof UserR
 export function BrowserPanel(props: BrowserPanelProps) {
   const [which, setWhich] = useState<BrowserId>(() => { try { return asBrowser(localStorage.getItem(WHICH_KEY)) } catch { return 'test' } })
   const change = (id: BrowserId) => { setWhich(id); try { localStorage.setItem(WHICH_KEY, id) } catch { /* private mode */ } }
+  const [pictureChoice, setPictureChoice] = useState(savedPicture)
+  const [sharpSupported, setSharpSupported] = useState<boolean | null>(null)
+  const hasPicture = which !== 'chrome'
+  const { active } = props
+  useEffect(() => {
+    if (!hasPicture || !active || sharpSupported !== null) return
+    let cancelled = false
+    void supportsSharpPicture().then(supported => { if (!cancelled) setSharpSupported(supported) })
+    return () => { cancelled = true }
+  }, [hasPicture, active, sharpSupported])
+  const picture = pictureChoice === 'light' || pictureChoice === 'standard' ? pictureChoice : sharpSupported ? 'sharp' : 'standard'
+  function changePicture(id: Picture) {
+    setPictureChoice(id)
+    try { localStorage.setItem(PICTURE_KEY, id) } catch { /* private mode */ }
+  }
   // "Watch" opens an agent tab: in the test browser, or in the signed-in browser when Mak allowed it (detail.browser).
   useEffect(() => {
     const onWatch = (event: Event) => {
@@ -126,17 +210,21 @@ export function BrowserPanel(props: BrowserPanelProps) {
     window.addEventListener(WATCH_EVENT, onWatch)
     return () => window.removeEventListener(WATCH_EVENT, onWatch)
   }, [which])
-  return <BrowserView key={which} {...props} which={which} onSwitch={change} />
+  return <BrowserView key={which} {...props} which={which} onSwitch={change} picture={picture} sharpSupported={sharpSupported} onPicture={changePicture} />
 }
 
-function BrowserView({ api: baseApi, pane, active, onPopOut, which, onSwitch }: BrowserPanelProps & { which: BrowserId; onSwitch: (id: BrowserId) => void }) {
+function BrowserView({ api: baseApi, pane, active, fullControls, onPopOut, onAttach, which, onSwitch, picture: localPicture, sharpSupported, onPicture }: BrowserPanelProps & {
+  which: BrowserId; onSwitch: (id: BrowserId) => void; picture: Picture; sharpSupported: boolean | null; onPicture: (id: Picture) => void
+}) {
   const host = useHost()
+  const auto = useSignedAuto(baseApi) ?? true
   // Every request names the browser. The signed container can take longer than 10 s to start.
   const api: Api = which === 'test' ? baseApi : (path, body, signal, method, timeout, priority) => baseApi(
     body === undefined ? `${path}${path.includes('?') ? '&' : '?'}browser=${which}` : path,
     body === undefined ? undefined : { ...(body as object), browser: which }, signal, method, timeout ?? 30000, priority)
   const [browsers, setBrowsers] = useState<BrowserAvailability[]>([])
   const switchMenu = useMenu()
+  const hasPicture = which !== 'chrome'
   const [tabs, setTabs] = useState<BrowserTab[]>([])
   const [presets, setPresets] = useState<Preset[]>([])
   const [nav, setNav] = useState({ back: false, forward: false })
@@ -148,6 +236,7 @@ function BrowserView({ api: baseApi, pane, active, onPopOut, which, onSwitch }: 
   // The browser runs in a Selkies container and shows its real window as video (state.live is the path).
   // The video page has its own origin (state.live_port), so a page from the container cannot reach Tether.
   const [liveBase, setLiveBase] = useState<{ path: string; port: number; run: string } | null>(null)
+  const [pictureState, setPictureState] = useState<{ liveBase: typeof liveBase; preset: Picture | null } | null>(null)
   const [liveReady, setLiveReady] = useState(false)
   const [liveReach, setLiveReach] = useState<'checking' | 'ok' | 'down'>('checking')
   const [liveAttempt, setLiveAttempt] = useState(0)
@@ -165,9 +254,20 @@ function BrowserView({ api: baseApi, pane, active, onPopOut, which, onSwitch }: 
   const [label, setLabel] = useState<{ x: number; y: number; left: number; top: number; text: string } | null>(null)
   const visible = usePageVisible()
   const tabMenu = useMenu()
-  const deviceMenu = useMenu()
+  const deviceMenu = useMenu(hasPicture ? { arrowKeys: true, maxHeight: Infinity } : undefined)
+  const bookmarksMenu = useMenu()
+  const [bookmarks, setBookmarks] = useState<Bookmark[] | null>(null)
+  const [bookmarkError, setBookmarkError] = useState('')
+  const [savingBookmark, setSavingBookmark] = useState(false)
+  const [loadingBookmarks, setLoadingBookmarks] = useState(false)
+  const bookmarkRequest = useRef(0)
+  const bookmarkButton = useRef<HTMLButtonElement>(null)
+  const bookmarkAction = useRef<HTMLButtonElement>(null)
   const tab = tabs.find(item => item.id === current) ?? tabs[0] ?? null
   const tabId = tab?.id ?? null
+  const currentBookmark = bookmarks?.find(item => item.url === tab?.url)
+  // Offer add or remove only from a list fetched since the popover opened: another device can have changed it.
+  const canBookmark = !!tab && !!bookmarkHost(tab.url) && !savingBookmark && !loadingBookmarks && !!bookmarks && !bookmarkError
   // Agent tabs are watch-only until the person takes over: no clicks, keys or navigation reach the page.
   // The server holds who controls the viewport, so every phone and desktop shows the same state.
   const watching = tab?.mode === 'agent' && tab.controller !== 'user'
@@ -176,23 +276,40 @@ function BrowserView({ api: baseApi, pane, active, onPopOut, which, onSwitch }: 
   useLayoutEffect(() => { watchingRef.current = watching }, [watching])
   // While an agent controls the tab, the live view takes no keys either: inert keeps Tab out, and focus already in it leaves.
   const liveFrameRef = useRef<HTMLIFrameElement>(null)
+  const pendingPicture = useRef<Picture | null>(null)
   useLayoutEffect(() => { if (watching && document.activeElement === liveFrameRef.current) liveFrameRef.current?.blur() }, [watching])
   const owner = usePaneLabel(tab?.owner?.pane)
   const liveMode = !!liveBase && !!tab
   const liveView = liveMode && !noting
   const liveOffline = liveView && liveReach === 'down'
   const liveSrc = liveBase ? `${location.protocol}//${location.hostname}:${liveBase.port}${liveBase.path}` : ''
+  const picture = pictureState && pictureState.liveBase === liveBase ? pictureState.preset : localPicture
+  useLayoutEffect(() => {
+    if (!liveSrc) return
+    const origin = new URL(liveSrc).origin
+    const onMessage = (event: MessageEvent) => {
+      const frame = liveFrameRef.current
+      if (!frame || event.source !== frame.contentWindow || event.origin !== origin || event.data?.tether !== 'picture-state') return
+      const preset: unknown = event.data.preset
+      if (preset !== null && preset !== 'sharp' && preset !== 'standard' && preset !== 'light') return
+      setPictureState(previous => previous?.liveBase === liveBase && previous.preset === preset ? previous : { liveBase, preset })
+    }
+    window.addEventListener('message', onMessage)
+    return () => window.removeEventListener('message', onMessage)
+  }, [liveBase, liveSrc])
   // Selkies sizes the remote display from the iframe's viewport. Scale the iframe without changing that viewport.
-  const livePreset = tab && tab.preset !== 'desktop' && !windowView ? tab : null
-  const liveScale = livePreset ? Math.min(1, stage.width / livePreset.width, stage.height / livePreset.height) : 1
+  // Native Wayland Chromium needs 500 CSS px to show the full window, even on a narrower panel.
+  const liveViewport = windowView
+    ? stage.width > 0 && stage.width < 500 && stage.height > 0 ? { width: 500, height: stage.height } : null
+    : tab && tab.preset !== 'desktop' ? tab : null
+  const liveScale = liveViewport ? Math.min(1, stage.width / liveViewport.width, stage.height / liveViewport.height) : 1
   // Selkies draws its canvas with pixelated sampling. Scaled down, that drops whole pixel columns from thin glyph
-  // strokes, so a scaled preset asks the live page for smooth sampling (tether-wheel.js).
+  // strokes, so a scaled frame asks the live page for smooth sampling (tether-wheel.js).
   const liveSmooth = liveScale < 1
   const syncLiveInput = useCallback(() => {
     if (liveSrc) liveFrameRef.current?.contentWindow?.postMessage({ tether: 'wheel-mode', relay: !windowView, smooth: liveSmooth }, new URL(liveSrc).origin)
   }, [liveSrc, windowView, liveSmooth])
   useEffect(syncLiveInput, [syncLiveInput])
-
   const stageRef = useRef<HTMLDivElement | null>(null)
   // The stage mounts late in Your Chrome (after the pairing card), so observe the element itself, not the load.
   const [stageBox, setStageBox] = useState<HTMLDivElement | null>(null)
@@ -241,6 +358,9 @@ function BrowserView({ api: baseApi, pane, active, onPopOut, which, onSwitch }: 
   // Start the browser only when the panel is first shown.
   // eslint-disable-next-line react-hooks/set-state-in-effect -- Loading starts an external request; state changes occur after await or when the request fails.
   useEffect(() => { if (active && !loaded) void load() }, [active]) // eslint-disable-line react-hooks/exhaustive-deps
+  useEffect(() => {
+    if (loaded && !failure && which !== 'chrome' && !bookmarkRequest.current) void loadBookmarks()
+  }, [loaded, failure, which]) // eslint-disable-line react-hooks/exhaustive-deps
   // eslint-disable-next-line react-hooks/set-state-in-effect -- Keep fallback tab selection, frame reset, navigation reset, and saved tab identity in one transition.
   useEffect(() => { if (tab && tab.id !== current) choose(tab.id) }, [tab?.id]) // eslint-disable-line react-hooks/exhaustive-deps
   // "Watch" in a chat card (AgentBrowser.tsx): show that tab. Reload the list: the tab can be newer than the stream's last list.
@@ -446,17 +566,36 @@ function BrowserView({ api: baseApi, pane, active, onPopOut, which, onSwitch }: 
     showing.current = showing.current.then(() => {
       if (!stopped) return api('browser/show', { tab: tabId })
     }).catch(error => { if (!stopped) setStatus(errorText(error)) })
-    const poll = () => {
-      if (viewChange.current.pending) return
+    let polling = false
+    let refreshAfterPoll: [number, number] | undefined
+    const poll = (liveSize?: [number, number]) => {
+      if (stopped || viewChange.current.pending) return
+      if (polling) { refreshAfterPoll = liveSize ?? refreshAfterPoll; return }
+      polling = true
       const version = viewChange.current.version
-      void api<BrowserState>(`browser/tabs?tab=${encodeURIComponent(tabId)}`).then(state => {
+      const sizeQuery = liveSize ? `&live_size=${liveSize.join('x')}` : ''
+      void api<BrowserState>(`browser/tabs?tab=${encodeURIComponent(tabId)}${sizeQuery}`).then(state => {
         if (!stopped && version === viewChange.current.version) { apply(state); setFailure('') }
-      }, () => undefined)
+      }, () => undefined).finally(() => {
+        polling = false
+        const next = refreshAfterPoll
+        refreshAfterPoll = undefined
+        if (next) poll(next)
+      })
     }
-    const timer = window.setInterval(() => void poll(), 2000)
+    const origin = new URL(liveSrc).origin
+    const onResize = (event: MessageEvent) => {
+      const frame = liveFrameRef.current, data = event.data
+      if (frame && event.source === frame.contentWindow && event.origin === origin && data?.tether === 'live-resize'
+          && Number.isInteger(data.width) && Number.isInteger(data.height)
+          && tabRef.current?.preset === 'desktop' && !watchingRef.current) poll([data.width, data.height])
+    }
+    // Refresh the fullscreen viewport after Selkies changes its output, before the next status poll.
+    window.addEventListener('message', onResize)
+    const timer = window.setInterval(() => poll(), 2000)
     void poll()
-    return () => { stopped = true; clearInterval(timer) }
-  }, [active, visible, liveMode, tabId]) // eslint-disable-line react-hooks/exhaustive-deps
+    return () => { stopped = true; clearInterval(timer); window.removeEventListener('message', onResize) }
+  }, [active, visible, liveMode, liveSrc, tabId]) // eslint-disable-line react-hooks/exhaustive-deps
   // eslint-disable-next-line react-hooks/set-state-in-effect -- A new container run loads a new page.
   useEffect(() => setLiveReady(false), [liveBase?.run])
   // Check that the live port answers before showing the frame. A cross-origin iframe cannot report a failed load.
@@ -677,9 +816,9 @@ function BrowserView({ api: baseApi, pane, active, onPopOut, which, onSwitch }: 
     setStatus('')
     try { return await api<T>(path, body) } catch (error) { setStatus(errorText(error)); return null }
   }
-  async function newTab(mode: Mode) {
+  async function newTab(mode: Mode, url?: string) {
     tabMenu.setOpen(false)
-    const row = await act<BrowserTab>('browser/new', { mode })
+    const row = await act<BrowserTab>('browser/new', { mode, url })
     if (!row) return
     const fitted = onPhone() ? await act<BrowserTab>('browser/device', { tab: row.id, preset: 'phone' }) : null
     setTabs(list => [...list.filter(item => item.id !== row.id), fitted ?? row])
@@ -702,6 +841,42 @@ function BrowserView({ api: baseApi, pane, active, onPopOut, which, onSwitch }: 
     setDraft(null)
     urlRef.current?.blur()
   }
+
+  async function loadBookmarks() {
+    const request = ++bookmarkRequest.current
+    setLoadingBookmarks(true)
+    try {
+      const reply = await api<BookmarkList>('browser/bookmarks')
+      if (request !== bookmarkRequest.current) return
+      setBookmarks(reply.bookmarks)
+      setBookmarkError('')
+    } catch (error) {
+      if (request === bookmarkRequest.current) setBookmarkError(errorText(error))
+    } finally {
+      if (request === bookmarkRequest.current) setLoadingBookmarks(false)
+    }
+  }
+  async function changeBookmark(action: 'add' | 'remove', body: { id: string } | { url: string; title: string }, rowButton?: HTMLButtonElement) {
+    if (savingBookmark) return
+    setSavingBookmark(true)
+    const reply = await act<BookmarkList>(`browser/bookmarks/${action}`, body)
+    if (reply) {
+      // A pending refresh can contain the list from before the write.
+      ++bookmarkRequest.current
+      setLoadingBookmarks(false)
+      if (rowButton && document.activeElement === rowButton) bookmarkAction.current?.focus()
+      setBookmarks(reply.bookmarks)
+      setBookmarkError('')
+    }
+    setSavingBookmark(false)
+  }
+  function openBookmark(url: string) {
+    if (watching || windowView) return
+    bookmarksMenu.setOpen(false)
+    bookmarkButton.current?.focus()
+    if (tab) void navigate(url)
+    else void newTab(which === 'signed' ? 'saved' : 'private', url)
+  }
   async function sendDevice(body: Record<string, unknown>) {
     if (viewChange.current.pending) return null
     viewChange.current.pending = true
@@ -713,7 +888,8 @@ function BrowserView({ api: baseApi, pane, active, onPopOut, which, onSwitch }: 
     } finally { viewChange.current.pending = false }
   }
   async function setDevice(preset: string) {
-    deviceMenu.setOpen(false)
+    if (hasPicture) deviceMenu.close()
+    else deviceMenu.setOpen(false)
     if (!tab) return
     await sendDevice(preset === 'desktop' ? { tab: tab.id, preset, width: Math.max(320, stage.width), height: Math.max(240, stage.height) } : { tab: tab.id, preset })
   }
@@ -830,8 +1006,10 @@ function BrowserView({ api: baseApi, pane, active, onPopOut, which, onSwitch }: 
     let host = 'page'
     try { host = new URL(tab?.url ?? '').host.replace(/[^\w.-]+/g, '-') || 'page' } catch { /* about:blank */ }
     const file = new File([blob], `browser-${host}-${new Date().toISOString().slice(0, 19).replace(/[:T]/g, '-')}.png`, { type: 'image/png' })
-    const taken = !window.dispatchEvent(new CustomEvent(ATTACH_EVENT, { cancelable: true, detail: { pane: pane.id, files: [file] } }))
-    if (!taken) { setStatus('This pane does not take files. Choose a Claude or Codex pane, then send again.'); return }
+    const error = onAttach ? await onAttach(file) : window.dispatchEvent(
+      new CustomEvent(ATTACH_EVENT, { cancelable: true, detail: { pane: pane.id, files: [file] } }),
+    ) ? ATTACH_REFUSED : null
+    if (error) { setStatus(error); return }
     stopNotes()
     setStatus('Image added to the message box.')
   }
@@ -841,6 +1019,25 @@ function BrowserView({ api: baseApi, pane, active, onPopOut, which, onSwitch }: 
   const scale = size && stage.width && stage.height ? Math.min(stage.width / size.width, stage.height / size.height) : 0
   const view = size && scale ? { width: Math.floor(size.width * scale), height: Math.floor(size.height * scale) } : { width: 0, height: 0 }
   const presetLabel = presets.find(item => item.id === tab?.preset)?.label ?? 'Desktop'
+  const pictureLabel = PICTURES.find(item => item.id === picture)?.label ?? 'Custom picture'
+  const displayLabel = hasPicture ? `Display: ${presetLabel} · ${pictureLabel}` : `Device: ${presetLabel}`
+  const focusPicture = hasPicture && (watching || windowView || !presets.length)
+  const firstPicture = !picture || (picture === 'sharp' && !sharpSupported) ? (sharpSupported ? 'sharp' : 'standard') : picture
+  function sendPendingPicture() {
+    const preset = pendingPicture.current
+    const frame = liveFrameRef.current?.contentWindow
+    if (!preset || !liveSrc || !frame) return
+    pendingPicture.current = null
+    frame.postMessage({ tether: 'picture', preset }, new URL(liveSrc).origin)
+  }
+  function setPicture(id: Picture) {
+    if (id === 'sharp' && !sharpSupported) return
+    deviceMenu.close()
+    onPicture(id)
+    setPictureState({ liveBase, preset: id })
+    pendingPicture.current = id
+    if (liveReady) sendPendingPicture()
+  }
   async function changeWindowView(enabled: boolean) {
     if (!tab || grabbing || viewChange.current.pending) return
     viewChange.current.pending = true
@@ -857,7 +1054,7 @@ function BrowserView({ api: baseApi, pane, active, onPopOut, which, onSwitch }: 
   }
 
   const chosen = BROWSERS.find(item => item.id === which)!
-  const switcher = <div className="browser-menu-anchor" ref={switchMenu.ref} onKeyDown={switchMenu.onKeyDown}>
+  const switcher = <div className="browser-menu-anchor" ref={switchMenu.ref} onKeyDown={switchMenu.onKeyDown} onBlur={switchMenu.onBlur}>
     <button type="button" className="browser-switch" aria-label={`Browser: ${chosen.label}`} aria-haspopup="menu" aria-expanded={switchMenu.open} onClick={() => switchMenu.setOpen(!switchMenu.open)}>
       <chosen.icon size={15} aria-hidden="true" /><span>{chosen.label}</span><ChevronDown size={14} aria-hidden="true" />
     </button>
@@ -883,12 +1080,15 @@ function BrowserView({ api: baseApi, pane, active, onPopOut, which, onSwitch }: 
     <MacPairing api={baseApi} connected={!!browsers.find(row => row.id === 'chrome')?.available} />
   </div>
 
+  const keyboard = !noting && !windowView && <button type="button" className="browser-icon browser-touch-only" aria-label="Type into the page"
+    disabled={watching || liveOffline} onClick={() => keysRef.current?.focus()}><Keyboard size={fullControls ? 20 : 17} /></button>
   return <div className={`browser-panel${which === 'signed' ? ' browser-signed' : ''}`} onKeyDown={event => { if (noting && event.key === 'Escape' && !event.defaultPrevented) stopNotes() }}>
+    {fullControls && !watching && !liveOffline && createPortal(keyboard, fullControls)}
     <div ref={wheelSideways} className="browser-tabs" role="tablist" aria-label="Browser tabs">
       {switcher}
       <div className="browser-tab-strip">{tabs.map(item => {
         const name = tabName(item)
-        return <div key={item.id} className={item.id === tab?.id ? 'browser-tab active' : 'browser-tab'} title={item.mode === 'saved' ? `${name} · ${which === 'signed' ? signedNote(host) : savedNote(host)}` : item.mode === 'agent' ? `${name} · Agent` : `${name} · Private`}>
+        return <div key={item.id} className={item.id === tab?.id ? 'browser-tab active' : 'browser-tab'} title={item.mode === 'saved' ? `${name} · ${which === 'signed' ? signedNote(host, auto) : savedNote(host)}` : item.mode === 'agent' ? `${name} · Agent` : `${name} · Private`}>
           <button type="button" role="tab" aria-selected={item.id === tab?.id} className="browser-tab-main" onClick={() => choose(item.id)}>
             {item.mode === 'saved' ? <KeyRound size={14} aria-label="Saved" /> : item.mode === 'agent' ? <Bot size={14} aria-label="Agent" /> : <HatGlasses size={14} aria-label="Private" />}
             <span>{name}</span>
@@ -896,7 +1096,7 @@ function BrowserView({ api: baseApi, pane, active, onPopOut, which, onSwitch }: 
           <button type="button" className="browser-tab-close" aria-label={`Close ${name}`} onClick={() => void closeTab(item.id)}><X size={14} /></button>
         </div>
       })}</div>
-      {which !== 'chrome' && <div className="browser-menu-anchor" ref={tabMenu.ref} onKeyDown={tabMenu.onKeyDown}>
+      {which !== 'chrome' && <div className="browser-menu-anchor" ref={tabMenu.ref} onKeyDown={tabMenu.onKeyDown} onBlur={tabMenu.onBlur}>
         <button type="button" className="browser-icon" aria-label="New tab" aria-haspopup={which === 'signed' ? undefined : 'menu'} aria-expanded={which === 'signed' ? undefined : tabMenu.open} onClick={() => which === 'signed' ? void newTab('saved') : tabMenu.setOpen(!tabMenu.open)}><Plus size={17} /></button>
         {tabMenu.open && <div className="browser-menu" role="menu">
           <button type="button" role="menuitem" autoFocus onClick={() => void newTab('private')}><HatGlasses size={16} /><span>New private tab<small>Logins go away when the tab closes</small></span></button>
@@ -920,21 +1120,57 @@ function BrowserView({ api: baseApi, pane, active, onPopOut, which, onSwitch }: 
       <input ref={urlRef} className="browser-url" aria-label="Address" readOnly={watching} disabled={windowView} placeholder="Address or port, like 8765" spellCheck={false} autoCapitalize="off" autoCorrect="off" enterKeyHint="go" inputMode="url"
         value={draft ?? shown(tab?.url ?? '')} onFocus={event => { setDraft(shown(tab?.url ?? '')); event.currentTarget.select() }} onBlur={() => setDraft(null)} onChange={event => setDraft(event.target.value)}
         onKeyDown={event => { if (event.key === 'Escape') { setDraft(null); event.currentTarget.blur() } }} />
-      <div className="browser-menu-anchor" ref={deviceMenu.ref} onKeyDown={deviceMenu.onKeyDown}>
-        <button type="button" className="browser-icon" aria-label={`Device: ${presetLabel}`} title={`Device: ${presetLabel}`} aria-haspopup="menu" aria-expanded={deviceMenu.open} disabled={!tab || watching || windowView} onClick={() => deviceMenu.setOpen(!deviceMenu.open)}><DeviceIcon preset={tab?.preset ?? 'desktop'} /></button>
+      {which !== 'chrome' && <div className="browser-menu-anchor" ref={bookmarksMenu.ref} onKeyDown={bookmarksMenu.onKeyDown} onBlur={bookmarksMenu.onBlur}>
+        <button ref={bookmarkButton} type="button" className="browser-icon" aria-label="Bookmarks" title="Bookmarks" aria-haspopup="dialog" aria-expanded={bookmarksMenu.open}
+          onClick={() => { if (!bookmarksMenu.open) void loadBookmarks(); bookmarksMenu.setOpen(!bookmarksMenu.open) }}><Star size={17} fill={currentBookmark ? 'currentColor' : 'none'} /></button>
+        {bookmarksMenu.open && <div className="browser-menu end browser-bookmarks" role="dialog" aria-label="Bookmarks">
+          <button ref={bookmarkAction} type="button" autoFocus aria-disabled={!canBookmark} onClick={() => {
+            if (!canBookmark || !tab) return
+            if (currentBookmark) void changeBookmark('remove', { id: currentBookmark.id })
+            else void changeBookmark('add', { url: tab.url, title: tab.title })
+          }}>{currentBookmark ? <><StarOff size={16} />Remove this page</> : <><Star size={16} />Bookmark this page</>}</button>
+          {(watching || windowView) && <p className="browser-bookmarks-note">{watching ? 'Take over the tab to open a bookmark.' : 'Switch back to page view to open a bookmark.'}</p>}
+          {bookmarkError ? <div className="browser-bookmarks-note">
+            <p role="alert">{bookmarkError}</p>
+            <RetryButton onRetry={() => { bookmarkAction.current?.focus(); return loadBookmarks() }} />
+          </div>
+            : !bookmarks ? <p className="browser-bookmarks-note" role="status">Loading bookmarks…</p>
+              : !bookmarks.length ? <p className="browser-bookmarks-note">No bookmarks yet. Open a page, then bookmark it.</p>
+                : bookmarks.map(item => <div className="browser-bookmark" key={item.id}>
+                  <button type="button" title={`${item.title}\n${item.url}`} disabled={watching || windowView} onClick={() => openBookmark(item.url)}>
+                    <span><span>{item.title}</span><small>{bookmarkHost(item.url)}</small></span>
+                  </button>
+                  <button type="button" className="browser-bookmark-remove" aria-label={`Remove ${item.title}`} aria-disabled={savingBookmark}
+                    onClick={event => void changeBookmark('remove', { id: item.id }, event.currentTarget)}><X size={16} /></button>
+                </div>)}
+        </div>}
+      </div>}
+      <div className="browser-menu-anchor" ref={deviceMenu.ref} onKeyDown={deviceMenu.onKeyDown} onBlur={deviceMenu.onBlur}>
+        <button type="button" className="browser-icon" aria-label={displayLabel} title={displayLabel} aria-haspopup="menu" aria-expanded={deviceMenu.open} disabled={!tab || (!hasPicture && (watching || windowView))} onClick={() => deviceMenu.setOpen(!deviceMenu.open)}><DeviceIcon preset={tab?.preset ?? 'desktop'} /></button>
         {deviceMenu.open && <div className="browser-menu end" role="menu">
-          {presets.map(item => <button key={item.id} type="button" role="menuitemradio" aria-checked={item.id === tab?.preset} autoFocus={item.id === tab?.preset} onClick={() => void setDevice(item.id)}>
+          {presets.map((item, index) => <button key={item.id} type="button" role="menuitemradio" aria-checked={item.id === tab?.preset} aria-disabled={watching || windowView || undefined}
+            autoFocus={hasPicture ? !focusPicture && index === 0 : item.id === tab?.preset} tabIndex={hasPicture ? -1 : undefined} onClick={() => { if (!watching && !windowView) void setDevice(item.id) }}>
             <DeviceIcon preset={item.id} /><span>{item.label}<small>{item.id === 'desktop' ? 'Fits the panel' : `${item.width} × ${item.height}`}</small></span>{item.id === tab?.preset && <Check size={16} />}
           </button>)}
+          {hasPicture && <>
+            <hr className="browser-menu-separator" role="separator" />
+            <div role="group" aria-label="Picture">
+              <div className="browser-menu-heading" aria-hidden="true">Picture</div>
+              {PICTURES.map(item => <button key={item.id} type="button" role="menuitemradio" aria-checked={item.id === picture}
+                aria-disabled={item.id === 'sharp' && !sharpSupported ? true : undefined} autoFocus={focusPicture && item.id === firstPicture} tabIndex={-1} onClick={() => setPicture(item.id)}>
+                <item.icon size={17} /><span>{item.label}<small>{item.id === 'sharp' && sharpSupported === false ? 'This device cannot decode it' : item.hint}</small></span>{item.id === picture && <Check size={16} />}
+              </button>)}
+            </div>
+          </>}
         </div>}
       </div>
-      {!windowView && <button type="button" className="browser-icon browser-touch-only" aria-label="Type into the page" disabled={watching || liveOffline} onClick={() => keysRef.current?.focus()}><Keyboard size={17} /></button>}
+      {!fullControls && keyboard}
       {which === 'signed' && <button type="button" className="browser-icon" aria-label="Show the whole Chrome window" title="Whole window: Chrome's dialogs, toolbar and extensions" aria-pressed={windowView} aria-disabled={changingWindow || grabbing} disabled={!tab} onClick={() => void changeWindowView(!windowView)}><AppWindow size={17} /></button>}
       <button type="button" className="browser-icon" aria-label="Add notes to this frame" title={windowView ? 'Notes are available in page view' : 'Notes'} aria-description={windowView ? 'Notes are available in page view.' : undefined} disabled={(liveMode ? !liveReady : !frame) || windowView || changingWindow || grabbing} onClick={() => void startNotes()}><PenLine size={17} /></button>
     </form>}
 
     {(windowView || tab?.mode === 'saved') && <p className="browser-saved">{which === 'signed' ? <><UserRound size={13} aria-hidden="true" />
-      <span>{windowView ? "Whole Chrome window · use Chrome's own toolbar and dialogs" : signedNote(host)}</span>
+      <span>{windowView ? "Whole Chrome window · use Chrome's own toolbar and dialogs" : signedNote(host, auto)}</span>
       {!windowView && <button type="button" className="browser-window-link" aria-disabled={changingWindow} onClick={() => void changeWindowView(true)}>Dialog not showing? Show the whole window</button>}
     </> : <><KeyRound size={13} />{savedNote(host)}</>}</p>}
     {tab?.mode === 'agent' && <div className="browser-agent" role="note">
@@ -953,10 +1189,10 @@ function BrowserView({ api: baseApi, pane, active, onPopOut, which, onSwitch }: 
           onChange={event => setLabel({ ...label, text: event.target.value })} onBlur={commitLabel}
           onKeyDown={event => { if (event.key === 'Enter') { event.preventDefault(); commitLabel() } else if (event.key === 'Escape') { event.stopPropagation(); setLabel(null) } }} />}
       </div>
-      {liveMode && liveReach === 'ok' && <iframe key={liveBase?.run} ref={liveFrameRef} className={livePreset ? 'browser-live browser-live-preset' : 'browser-live'} src={liveSrc} hidden={noting} inert={watching}
-        style={livePreset ? { width: livePreset.width, height: livePreset.height, transform: `translate(-50%, -50%) scale(${liveScale})` } : undefined}
+      {liveMode && liveReach === 'ok' && <iframe key={liveBase?.run} ref={liveFrameRef} className={liveViewport ? 'browser-live browser-live-preset' : 'browser-live'} src={liveSrc} hidden={noting} inert={watching}
+        style={liveViewport ? { width: liveViewport.width, height: liveViewport.height, transform: `translate(-50%, -50%) scale(${liveScale})` } : undefined}
         title={`Page: ${tab?.title || tab?.url || 'New tab'}`} sandbox="allow-scripts allow-same-origin" allow="clipboard-read; clipboard-write"
-        referrerPolicy="no-referrer" onLoad={() => { setLiveReady(true); syncLiveInput() }} />}
+        referrerPolicy="no-referrer" onLoad={() => { setLiveReady(true); syncLiveInput(); sendPendingPicture() }} />}
       {liveView && liveReach === 'ok' && watching && <div className="browser-live-block" aria-hidden="true" />}
       {liveOffline && <div className="browser-empty browser-live-error">
         <p role="alert">Could not connect to live video on port {liveBase?.port}.</p>
