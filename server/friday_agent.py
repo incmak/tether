@@ -743,26 +743,22 @@ def draft_bypass(prompt, topics=None):
 
 
 def false_success(text):
-    """Split after periods, exclamation marks, semicolons, newlines and question marks, keeping the end mark.
+    """A question mark anywhere exempts the reply. A negation exempts only its own sentence.
 
-    Return True if any sentence has a claim word and has neither a question mark nor a negation.
-    A word list misses other wordings ("I will hold that"); B481 replaces it with a rule on tool results.
-    A negation anywhere in a sentence exempts it, so "Noted for Auth, not sent yet." also passes.
+    A newline ends a sentence. A period, exclamation mark or semicolon does so only before whitespace
+    or at the end of the reply. Return True if a sentence has a claim word and no negation.
+    "Noted. Anything else?", "Noted for Auth, not sent yet." and
+    "Sent the prompt to Docs. Should I close the draft chat?" all pass after a failed action.
+    B481 replaces the word list with a rule on tool results.
     """
+    if QUESTION_MARK.search(text):
+        return False
     claim = re.compile(r'\b(?:sent|done|approved|denied|switched|started|added|showing|opened|queued|closed|set|'
                        r'noted|dropped|drafting|changing|saved|deleted|removed|cleared|'
                        r'kept|held|stored|recorded|remembered)\b', re.I)
     negation = re.compile(r"\bnot\b|n['’]t\b", re.I)
-    start = 0
-    for end, char in enumerate(text + '\n', 1):
-        question = QUESTION_MARK.search(char)
-        if not question and char not in '.!;\n':
-            continue
-        sentence = text[start:end]
-        if not question and claim.search(sentence) and not negation.search(sentence):
-            return True
-        start = end
-    return False
+    sentences = re.split(r'(?<=[.!;])\s+|\n', text)
+    return any(claim.search(sentence) and not negation.search(sentence) for sentence in sentences)
 
 
 def spoken_failure(reason):
@@ -859,29 +855,44 @@ def plain_yes(text, affirmatives=YES_WORDS, allowed=YES_WORDS | YES_FILLER):
 
 
 # A delete needs a short, closed yes. "to" is left out: "Correct yes to okay" corrects a word (B496).
-# "send" never confirms a delete.
+# "send" is left out: it never confirms a delete. "Yes, delete it" confirms; any other word gets a fresh read-back.
 DROP_YES_WORDS = YES_WORDS - {'send'}
 # A yes to a send never names a destination. A chat title is free text ("Hold Off", "Good", "All"), so
 # "Yes, send it to docs", "Yes to hold off" and "Yes, the Good chat" all get a fresh read-back (fail-safe).
 SEND_YES_ALLOWED = YES_WORDS | (YES_FILLER - {'to', 'the', 'chat', 'session', 'tab'})
 PROMPT_YES_WORDS = YES_WORDS - {'send'}
-# A delete needs a yes made of complete phrases: "yes that's" and "yes sounds" are pieces of longer ones. A final
-# connective or hesitation can mean turn detection cut the user off, so ask again. "That's okay", "that's all
-# right" and "it's fine" are not phrases here: they often mean no. A verb needs its object: "yes delete" can go on.
-DROP_YES_FILLER = frozenset(('so', 'and', 'then', 'just', 'uh', 'um'))
-DROP_YES_PHRASES = (
-    {(word,) for word in (DROP_YES_WORDS - {'ahead'}) | DROP_YES_FILLER}
-    | {('go', 'ahead'), ('go', 'right', 'ahead'), ('do', 'it'), ('do', 'that'), ('do', 'this'), ('do', 'it', 'all')}
-    | {(verb, *target) for verb in ('delete', 'drop', 'remove', 'clear')
-       for target in (('it',), ('them',), ('that',), ('this',), ('all',), ('them', 'all'), ('it', 'all'))}
-    | {tuple(phrase.split()) for phrase in (
-        'please', 'thanks', 'good', 'great', 'perfect', 'fine', 'right', 'now', 'right now', 'all good', 'all right',
-        'that s right', 'that s correct', 'that s it', 'that s fine', 'that s good', 'that s great', 'that s perfect',
-        'sounds good', 'sounds great', 'sounds fine', 'sounds perfect', 'sounds right',
-        'that sounds good', 'that sounds great', 'that sounds fine', 'that sounds perfect', 'that sounds right',
-    )}
+DROP_YES_ALLOWED = DROP_YES_WORDS | (YES_FILLER - {'to', 'chat', 'session', 'tab'}) | frozenset(
+    'delete drop remove clear them'.split())
+# B506: a yes made of these words still gets a fresh read-back when it ends unfinished, ends in a cut-off mark, or
+# holds words that often mean no. Turn detection cuts the user off at the end, so only the end is checked: in
+# "sure the delete it" the user went on talking. DROP_YES_ENDINGS gives each word as the last word: True (complete),
+# False (unfinished), or (result, predecessors): the result when a predecessor comes just before it, else the opposite.
+_DROP_YES_OBJECT_PREDECESSORS = tuple((word,) for word in ('do', 'delete', 'drop', 'remove', 'clear'))
+_DROP_YES_RIGHT_PREDECESSORS = ('it', 'them', 'that', 'this', 'do', 'delete', 'drop', 'remove', 'clear', 'go')
+DROP_YES_ENDINGS = {
+    **dict.fromkeys(
+        'absolutely alright correct ok okay sure yeah yep yes yup please thanks now good great perfect fine'.split(),
+        True),
+    **dict.fromkeys('so and then just uh um the s sounds thank do go delete drop remove clear'.split(), False),
+    'it': (True, (*_DROP_YES_OBJECT_PREDECESSORS, ('that', 's'))),
+    **dict.fromkeys(('them', 'that', 'this'), (True, _DROP_YES_OBJECT_PREDECESSORS)),
+    'all': (True, tuple((word,) for word in ('them', 'it', 'delete', 'drop', 'remove', 'clear'))),
+    'ahead': (True, (('go',), ('go', 'right'))),
+    'right': (False, tuple((word,) for word in _DROP_YES_RIGHT_PREDECESSORS)
+              + tuple((word, 'all') for word in _DROP_YES_RIGHT_PREDECESSORS)),
+}
+DROP_YES_NO_IDIOMS = (
+    'that s okay', 'that s ok', 'that s alright', 'that s all right',
+    'it s okay', 'it s ok', 'it s alright', 'it s all right', 'it s fine', 'it s all good',
 )
-DROP_YES_MAX_PHRASE_LENGTH = max(map(len, DROP_YES_PHRASES))
+
+
+def drop_yes_words(text):
+    """Return the normalized words if the answer is shaped like a delete yes."""
+    words = tuple(f' {norm(text)} '.replace(' thank you ', ' thanks ').split())
+    if any(word in DROP_YES_WORDS for word in words) and all(word in DROP_YES_ALLOWED for word in words):
+        return words
+    return ()
 
 
 def drop_yes(text):
@@ -889,21 +900,20 @@ def drop_yes(text):
         return False
     if re.search(r"\bcorrect\s+(?:%s)\b" % '|'.join(sorted(CORRECTION_OBJECTS)), text, re.I):
         return False
-    words = tuple(f' {norm(text)} '.replace(' thank you ', ' thanks ').split())
-    if any(word == 'ahead' and 'go' not in words[max(0, i - 2):i] for i, word in enumerate(words)):
+    # The answer ends in a letter or digit, then one period or only exclamation marks. Any other ending is a
+    # cut-off mark: "right—", "delete it,", "yes…" and "right—." all refuse.
+    tail = re.sub(r'\s+', '', re.search(r'[\W_]*$', text).group())
+    if tail not in ('', '.') and set(tail) != {'!'}:
         return False
-    if not any(word in DROP_YES_WORDS for word in words) or words[-1] in DROP_YES_FILLER:
+    words = drop_yes_words(text)
+    if not words or any(word == 'ahead' and 'go' not in words[max(0, i - 2):i] for i, word in enumerate(words)):
         return False
-
-    # Record every complete prefix so overlapping phrases can both be tried.
-    reachable = [True] + [False] * len(words)
-    for start in range(len(words)):
-        if reachable[start]:
-            last_end = min(start + DROP_YES_MAX_PHRASE_LENGTH, len(words))
-            for end in range(start + 1, last_end + 1):
-                if words[start:end] in DROP_YES_PHRASES:
-                    reachable[end] = True
-    return reachable[-1]
+    complete = DROP_YES_ENDINGS[words[-1]]
+    if not isinstance(complete, bool):
+        complete_on_match, predecessors = complete
+        complete = any(words[-1 - len(prefix):-1] == prefix for prefix in predecessors) == complete_on_match
+    normalized = f" {' '.join(words)} "
+    return complete and not any(f' {idiom} ' in normalized for idiom in DROP_YES_NO_IDIOMS)
 
 
 def drop_note_matches(args, proposed_note):
@@ -1164,7 +1174,8 @@ def check_tool(name, args, source, last_user_text, used, previous_assistant='', 
                          and args.get('texts') == list(pending.target[3]) if pending.target[1] is None
                          else args.get('text') == pending.target[2])):
                 return None
-            if plain_yes(last_user_text) and (drop_followup or (pending and pending.name == name)
+            if (plain_yes(last_user_text) or drop_yes_words(last_user_text)) and (
+                    drop_followup or (pending and pending.name == name)
                     or DROP_READBACK_START.casefold() in previous_assistant.casefold()):
                 return READBACK_REQUIRED
             if not re.search(r'\b(?:drop|delete|remove|clear|forget|erase|discard|scrap)\b', last_user_text, re.I):
