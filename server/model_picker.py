@@ -650,32 +650,84 @@ def open_picker(entry, run=subprocess.run, sleep=time.sleep):
 # ---- Claude: a list taller than the pane, with wrap-around ---------------------------------------------------------
 
 MORE = detection_rules.pattern('claude', 'MODEL_MORE', groups=1)
+MORE_ABOVE = detection_rules.pattern('claude', 'MODEL_MORE_ABOVE', groups=1)
+MORE_BELOW = detection_rules.pattern('claude', 'MODEL_MORE_BELOW', groups=1)
+CLAUDE_LIST_CHANGED = 'The Claude model list or selection changed unexpectedly. Check the terminal view.'
+CHECKED_CLAUDE_PICKER = '2.1.332'
+
+
+def claude_picker_error(entry, message=CLAUDE_LIST_CHANGED):
+    from terminal_input import _agent_version
+
+    version = _agent_version(entry)
+    if version:
+        return PickerError(f'{message} Claude Code {version} may have changed the model picker.')
+    return PickerError(f'{message} A newer Claude Code version may have changed the model picker. '
+                       f'Tether checked version {CHECKED_CLAUDE_PICKER}.')
+
+
+def claude_window(entry, lines):
+    """Read row counts from one window. The last row can be a model or More models."""
+    layout = []
+    for line in lines:
+        if match := MORE_ABOVE.fullmatch(line):
+            layout.append(('above', int(match[1])))
+        elif match := MORE_BELOW.fullmatch(line):
+            layout.append(('below', int(match[1])))
+        elif line.lstrip().startswith(('↑', '↓')):
+            raise claude_picker_error(entry)  # a clipped or unknown scroll hint must not fall back to the legacy reading
+        elif match := NUMBERED.match(line):
+            layout.append(('row', int(match['number'])))
+        elif more_row(line):
+            layout.append(('more', 0))
+    if not any(kind in ('above', 'below') for kind, _ in layout):
+        return None
+
+    if any(kind in ('above', 'below') and count < 1 for kind, count in layout):
+        raise claude_picker_error(entry)
+    up = layout.pop(0)[1] if layout[0][0] == 'above' else 0
+    down = layout.pop()[1] if layout and layout[-1][0] == 'below' else 0
+    total = up + len(layout) + down
+    more_shown = bool(layout and layout[-1][0] == 'more')
+    numbered = layout[:-1] if more_shown else layout
+    # Check the first position, then reject gaps, duplicate rows and misplaced hints.
+    if (not layout or numbered != [('row', pos) for pos in range(up + 1, up + len(numbered) + 1)]
+            or (more_shown and (down or total < 2))):
+        raise claude_picker_error(entry)
+    model_count = total - int(more_shown) if down == 0 else None
+    return total, model_count
 
 
 def claude_view(entry, run, on_screen=None):
-    """Read model rows from scrollback and cursor positions from the picker."""
+    """Read the visible window, or use scrollback for legacy pickers."""
     if on_screen is None:
         on_screen = visible(entry, run)
     if not picker_open('claude', on_screen):
-        raise PickerError('The model picker disappeared. Check the terminal view.')
-    history = capture(entry, run)
-    lines = region(history, 'Select model')
-    rows = {row['id']: row for row in claude_rows(lines)}
+        raise claude_picker_error(entry, 'The model picker disappeared. Check the terminal view.')
     visible_lines = region(on_screen, 'Select model') or on_screen.splitlines()
     shown = claude_rows(visible_lines)
-    rows.update((row['id'], row) for row in shown)
-    has_more = rows.pop(CLAUDE_MORE_ID, None) is not None
+    window = claude_window(entry, visible_lines)
+    if window is not None:
+        total, model_count = window
+        rows = {row['id']: row for row in shown if row['id'] != CLAUDE_MORE_ID}
+    else:
+        lines = region(capture(entry, run), 'Select model')
+        rows = {row['id']: row for row in claude_rows(lines)}
+        rows.update((row['id'], row) for row in shown)
+        has_more = rows.pop(CLAUDE_MORE_ID, None) is not None
+        if not lines or not rows:
+            raise claude_picker_error(entry, 'Could not read the model list. Use the terminal view.')
+        hidden = [int(match[1]) for line in visible_lines if (match := MORE.search(line))]
+        last_shown_model = max((int(row['id']) for row in shown if row['id'] != CLAUDE_MORE_ID), default=0)
+        model_count = max(max(map(int, rows)), last_shown_model + (hidden[-1] if hidden else 0))
+        total = model_count + has_more
     if any(row['label'].endswith('…') for row in rows.values()):
         raise PickerError(NARROW_MODELS)
     selected = selected_row(shown)
-    if not lines or not rows or not shown or (selected is None and any(row['selected'] for row in shown)):
-        raise PickerError('Could not read the model list. Use the terminal view.')
-    hidden = [int(match[1]) for line in visible_lines if (match := MORE.search(line))]
-    last_shown_model = max((int(row['id']) for row in shown if row['id'] != CLAUDE_MORE_ID), default=0)
-    model_count = max(max(map(int, rows)), last_shown_model + (hidden[-1] if hidden else 0))
-    total = model_count + has_more
+    if not shown or (selected is None and any(row['selected'] for row in shown)):
+        raise claude_picker_error(entry, 'Could not read the model list. Use the terminal view.')
     if total > MAX_ROWS:
-        raise PickerError('The Claude model picker shows more than %d rows. Use the terminal view.' % MAX_ROWS)
+        raise claude_picker_error(entry, 'The Claude model picker shows more than %d rows. Use the terminal view.' % MAX_ROWS)
     marked = None
     if selected:
         marked = total if selected['id'] == CLAUDE_MORE_ID else int(selected['id'])
@@ -693,17 +745,31 @@ class Cursor:
 
     def look(self, on_screen=None):
         view = claude_view(self.entry, self.run, on_screen)
-        if (view['total'], view['model_count'], view['marked']) != (self.total, self.model_count, self.at):
-            raise PickerError('The Claude model list or selection changed unexpectedly. Check the terminal view.')
+        model_count = view['model_count']
+        if ((view['total'], view['marked']) != (self.total, self.at)
+                or (model_count is not None and self.model_count not in (None, model_count))):
+            raise claude_picker_error(self.entry)
+        if model_count is not None:
+            self.model_count = model_count
         for identifier, row in view['rows'].items():
             self.rows[identifier] = {'id': identifier, 'label': row['label'], 'current': row['current']}
         return view
 
     def step(self, direction):
         def read(text):
-            return live_row_id('claude', text)
-        expected = CLAUDE_MORE_ID if self.at > self.model_count else str(self.at)
-        screen = redraw(self.entry, direction, self.run, self.sleep, read, expected)
+            # Check the whole window on every frame, including the one that authorizes the key.
+            try:
+                view = claude_view(self.entry, self.run, text)
+            except PickerError:
+                return None
+            known = view['model_count'] is None or self.model_count in (None, view['model_count'])
+            return (live_row_id('claude', text), view['total']) if known else None
+        # A frame that marks the last position also tells us which kind of row it is.
+        expected = (CLAUDE_MORE_ID if self.at == self.total and self.model_count == self.total - 1 else str(self.at), self.total)
+        try:
+            screen = redraw(self.entry, direction, self.run, self.sleep, read, expected)
+        except PickerError as error:
+            raise claude_picker_error(self.entry, str(error)) from error
         self.at = self.at % self.total + 1 if direction == 'Down' else (self.at - 2) % self.total + 1
         return self.look(screen)
 
@@ -712,14 +778,17 @@ class Cursor:
             target = int(target)
         except (TypeError, ValueError):
             raise PickerError('That choice is not in the list any more.') from None
-        if not 1 <= target <= self.model_count:
+        if not 1 <= target <= self.total:
             raise PickerError('That choice is not in the list any more.')
         for _ in range(MAX_ROWS):
+            # A hidden last position can only be accepted after it is seen as a numbered row.
+            if self.model_count is not None and target > self.model_count:
+                raise PickerError('That choice is not in the list any more.')
             if self.at == target:
                 return
             down = (target - self.at) % self.total
             self.step('Down' if down <= self.total - down else 'Up')
-        raise PickerError('Could not reach that choice.')
+        raise claude_picker_error(self.entry, 'Could not reach that choice.')
 
 
 def claude_start(entry, run, sleep):
@@ -727,7 +796,7 @@ def claude_start(entry, run, sleep):
     rows = {identifier: {'id': identifier, 'label': row['label'], 'current': row['current']} for identifier, row in view['rows'].items()}
     current = view['marked']
     if current is None:
-        raise PickerError('Could not see which model is selected. Widen the pane, then try again.')
+        raise claude_picker_error(entry, 'Could not see which model is selected. Widen the pane, then try again.')
     return Cursor(entry, run, sleep, rows, current, view['total'], view['model_count']), view
 
 
@@ -737,8 +806,9 @@ def claude_options(entry, run, sleep):
     if cursor.total > 1:
         for _ in range(cursor.total):  # one full lap shows every row, hidden ones included
             cursor.step('Down')
-    if cursor.at != start or len(cursor.rows) != cursor.model_count:
-        raise PickerError('Could not verify a full lap of the Claude model list. Check the terminal view.')
+    if (cursor.at != start or cursor.model_count is None
+            or cursor.rows.keys() != {str(pos) for pos in range(1, cursor.model_count + 1)}):
+        raise claude_picker_error(entry, 'Could not verify a full lap of the Claude model list. Check the terminal view.')
     models = sorted(cursor.rows.values(), key=lambda row: int(row['id']))
     if start > cursor.model_count:
         start = next((row['id'] for row in models if row['current']), models[0]['id'])
@@ -776,7 +846,7 @@ def claude_apply(entry, model, effort, run, sleep, *, label=None, active=False):
     live = view['rows'][row['id']]
     check_model(live, label, active)
     if live['label'] != row['label']:
-        raise PickerError('The Claude model list or selection changed unexpectedly. Check the terminal view.')
+        raise claude_picker_error(entry)
     level = view['effort']
     if effort:
         if not level:
