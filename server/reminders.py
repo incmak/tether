@@ -199,7 +199,10 @@ def _load(now, *, prune_deleted=True):
 
 
 def op_receipt(key, now):
-    # This is a cross-route check. The reminder list can be broken while its receipts are still readable.
+    """Look up a cross-route conflict under the operation ID lock, without waiting for the reminders lock.
+
+    The reminder list can be broken while its receipts are still readable.
+    """
     try:
         data = json.loads(op_log.read_regular(_path()))
     except (OSError, ValueError, RecursionError):
@@ -214,7 +217,6 @@ def _save(data, restored_id=None):
                   key=lambda r: (r['id'] == restored_id, r.get('done_at') or 0))
     drop = {r['id'] for r in done[:-DONE_KEPT]} if len(done) > DONE_KEPT else set()
     data['reminders'] = [r for r in data['reminders'] if r['id'] not in drop]
-    data['ops'] = op_log.limited(data['ops'])
     fd, temp = tempfile.mkstemp(prefix='.reminders-', dir=folder())
     try:
         with os.fdopen(fd, 'w', encoding='utf-8') as stream:
@@ -791,14 +793,16 @@ def serve(handler, body):
         return 200, {'reminder': result}
 
     def work(op):
-        now = time.time()
         try:
             if op is None:
-                return apply(now, op, _store)
-            with _locked():
+                return apply(time.time(), op, _store)
+            with contextlib.ExitStack() as commit, _locked():
+                now = time.time()
                 data = _load(now)
                 if op.key in data['ops']:
                     return op.reply(data['ops'][op.key])
+                if len(data['ops']) >= op_log.LIMIT:
+                    return op_log.RECEIPTS_FULL
                 saved_restore = None
 
                 def stage_save(_data, restored_id=None):
@@ -811,7 +815,7 @@ def serve(handler, body):
 
                 status, response = apply(now, op, store)
                 data['ops'][op.key] = op.entry(response, status)
-                data['ops'] = op_log.limited(data['ops'], reserve=op.key)
+                commit.enter_context(op_log.committing())
                 _save(data, restored_id=saved_restore)
                 return status, response
         except ReminderError as exc:
@@ -824,7 +828,13 @@ def serve(handler, body):
 
     if action in ACTIONS:
         import backlog
-        handler.respond(*op_log.apply(handler, body, work, lookup=backlog.op_receipt))
+        result = op_log.apply(handler, body, work, lookup=backlog.op_receipt)
+        if result[0] == 200 and getattr(handler, 'headers', {}).get('X-Tether-Op') is not None:
+            # The HTTP handler also treats ValueError as a bad request. A reply failure is a server failure.
+            with op_log.committing():
+                handler.respond(*result)
+        else:
+            handler.respond(*result)
     else:
         handler.respond(*work(None))
 

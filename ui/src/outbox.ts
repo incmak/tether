@@ -28,6 +28,7 @@ function validReply(entry: Pick<Entry, 'path' | 'body'>, data: unknown) {
 
 const UNCONFIRMED = 'Tether did not confirm this change.'
 const unconfirmed = (error: unknown) => error instanceof ApiError && error.status >= 200 && error.status < 300
+const serverError = (error: unknown) => error instanceof ApiError && error.status >= 500
 
 export interface Entry {
   op: string
@@ -179,7 +180,7 @@ export async function writeOutbox<T>(api: Api, path: Path, body: Record<string, 
       return { queued: false as const, data }
     }
   } catch (error) {
-    if (!noResponse(error) && !unconfirmed(error)) throw error
+    if (!noResponse(error) && !unconfirmed(error) && !serverError(error)) throw error
   }
   try {
     await queueEntry({ op, path, body: payload, label, created, attempts: 0, state: 'pending' })
@@ -267,7 +268,7 @@ async function replay(stillOwnsLock: () => Promise<boolean>) {
       ? 'The time passed before Tether could send it.'
       : 'The new time passed before Tether could send it.'
     const unknown = unconfirmed(error)
-    const retryable = unknown || error.status >= 500
+    const retryable = unknown || serverError(error)
     const attempts = entry.attempts + (retryable ? 1 : 0)
     const wait = signIn || (retryable && attempts < 5)
     await storeEntry({

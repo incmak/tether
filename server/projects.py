@@ -78,6 +78,14 @@ def session_project(session_id, run=subprocess.run):
 
 # ---- files on disk ----
 
+def _sync_directory(path):
+    directory = os.open(path, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        os.fsync(directory)
+    finally:
+        os.close(directory)
+
+
 def _write(path, text, *, durable=False):
     """Replace the file atomically. A durable write syncs the file and its directory."""
     path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -90,11 +98,7 @@ def _write(path, text, *, durable=False):
                 os.fsync(out.fileno())
         os.replace(temp, path)
         if durable:
-            directory = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY)
-            try:
-                os.fsync(directory)
-            finally:
-                os.close(directory)
+            _sync_directory(path.parent)
     finally:
         temp.unlink(missing_ok=True)
 

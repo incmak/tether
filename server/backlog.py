@@ -32,7 +32,7 @@ import audit
 import op_log
 import paths
 import tether_zone
-from projects import ProjectError, _read, _write, invalid
+from projects import ProjectError, _read, _sync_directory, _write, invalid
 
 # A backlog save is at most 2 MiB (projects_api.py BACKLOG_BODY_LIMIT).
 # 400,000 characters need at most 1.6 MB in UTF-8 (4 bytes each), with room for the JSON around them.
@@ -192,7 +192,8 @@ def _save_ops(records):
 
 
 def _disk_hash():
-    return hashlib.sha256(_read_file(_path())).hexdigest()
+    raw = _read_file(_path(), missing=None)
+    return hashlib.sha256(raw).hexdigest() if raw is not None else None
 
 
 def _disk_identity():
@@ -204,34 +205,38 @@ def _disk_identity():
     return [found.st_ino, found.st_size, found.st_mtime_ns, found.st_ctime_ns]
 
 
-def _settle_ops(*, strict=False):
+def _recent_ops(now, *, strict=False):
+    return {key: record for key, record in _load_ops(strict=strict).items()
+            if 'pre' in record or record['at'] >= now - op_log.KEEP}
+
+
+def _settle_ops(records, now):
     """Resolve intents with the backlog lock held, before the next Tether write can change the evidence."""
-    records = _load_ops(strict=strict)
     pending = [key for key, record in records.items() if 'pre' in record]
-    now = time.time()
     if pending:
         current, identity = _disk_hash(), _disk_identity()
         for key in pending:
             record = records[key]
             pre, post, pre_file = record.pop('pre'), record.pop('post'), record.pop('pre_file')
             if current == post:
+                # The original writer may have stopped before its directory sync. Keep the intent until this succeeds.
+                _sync_directory(folder())
                 record['at'] = now
-            elif current == pre and identity == pre_file:
+            elif current == pre and pre_file is not None and identity is not None and identity == pre_file:
                 # The same bytes in the same untouched file: the write never happened.
                 del records[key]
             else:
                 # A direct edit changed the file, or put the old bytes back after the write. Do not guess.
                 record['at'] = now
                 record['status'], record['body'] = op_log.UNKNOWN_OUTCOME
-    kept = op_log.limited({key: record for key, record in records.items() if record['at'] >= now - op_log.KEEP})
-    if pending or (strict and len(kept) < len(records)):
-        _save_ops(kept)
-    return kept
+        _save_ops(records)
 
 
 def op_receipt(key, now):
-    """Look up a cross-route conflict. The caller holds the outbox lock, so this must not wait for the backlog lock:
-    a slow backlog write would then stop every reminder write. os.replace publishes the journal as a whole."""
+    """Look up a cross-route conflict under the operation ID lock, without waiting for the backlog lock.
+
+    os.replace publishes the journal as a whole.
+    """
     try:
         record = _load_ops().get(key)
     except (OSError, ProjectError):
@@ -332,9 +337,10 @@ def _archive(text, everything=False):
 
 
 def _replace(current, text, everything=False, audit_before=None, before_write=None, intent=None):
-    # Every Tether writer holds the backlog lock and passes here. Queued adds already settled before checking for replay.
+    # Every Tether writer passes here under the backlog lock. Queued adds settle intents before they get here.
     if intent is None:
-        _settle_ops()
+        now = time.time()
+        _settle_ops(_recent_ops(now), now)
     with contextlib.ExitStack() as stack:
         audited = _audit_writable()
         if audited:
@@ -360,32 +366,32 @@ def _replace_audited(current, text, everything, audit_before, before_write, audi
     _keep(current)  # an agent may have edited the file directly since the last copy
     if before_write:
         before_write()
-    if intent is None:
-        _write(_path(), text)
-    else:
+    if intent is not None:
         op, response, records = intent
+        path = _path()
+        if not path.exists():
+            _write(path, '', durable=True)
+        pre, pre_file = _disk_hash(), _disk_identity()
+        if pre is None or pre_file is None:
+            raise OSError('The backlog disappeared before Tether could save the operation.')
         receipt = op.entry(response, 200)
-        records[op.key] = dict(receipt, pre=_disk_hash(), pre_file=_disk_identity(),
+        records[op.key] = dict(receipt, pre=pre, pre_file=pre_file,
                                post=hashlib.sha256(text.encode('utf-8')).hexdigest())
-        records = op_log.limited(records, reserve=op.key)
         _save_ops(records)
-        _write(_path(), text, durable=True)
-        records[op.key] = receipt
-        try:
+    with op_log.committing() if intent is not None else contextlib.nullcontext():
+        _write(_path(), text, durable=intent is not None)
+        if intent is not None:
+            records[op.key] = receipt
             _save_ops(records)
-        except OSError as exc:
-            # On disk, the intent still proves this write. The next writer must settle it before changing the file.
-            LOG.warning('Could not record an applied backlog operation (%s).', type(exc).__name__)
-    _keep(text)
-    if audited:
-        recorded = audit_before is None or _audit_changes(audit_before, edited)
-        # When the file changed after the caller read it, this write may drop those changes. Keep the snapshot at
-        # the file before the write, so observe() records the whole difference (a repeat is better than a loss).
-        if seen is not None and recorded and on_disk == current:
-            # Only this write's own archived items join the seen set. Anything else new in DONE.md stays for observe().
-            moved = _audit_items(edited)[0].keys() - _audit_items(text)[0].keys()
-            _save_seen(text, seen | moved)
-    return _state(text)
+        _keep(text)
+        if audited:
+            recorded = audit_before is None or _audit_changes(audit_before, edited)
+            # Keep the old snapshot if the file changed after the caller read it, so observe() records the difference.
+            if seen is not None and recorded and on_disk == current:
+                # Only this write's own archived items join the seen set. Others stay for observe().
+                moved = _audit_items(edited)[0].keys() - _audit_items(text)[0].keys()
+                _save_seen(text, seen | moved)
+        return _state(text)
 
 
 def _audit_writable():
@@ -692,11 +698,22 @@ def add(item, source='', project='', details=(), *, literal=False, before_write=
 def add_queued(op, prepare):
     """Check for replay before validating and applying a new queued add."""
     with _locked():
-        records = _settle_ops(strict=True)
+        now = time.time()
+        records = _recent_ops(now, strict=True)
+        record = records.get(op.key)
+        if record is not None:
+            if 'pre' not in record or not op.matches(record):
+                return op.reply(record)
+        elif len(records) >= op_log.LIMIT:
+            # Unsettled intents count toward the cap. A new ID at capacity cannot change the journal.
+            return op_log.RECEIPTS_FULL
+        _settle_ops(records, now)
         if op.key in records:
             return op.reply(records[op.key])
+        if len(records) >= op_log.LIMIT:
+            return op_log.RECEIPTS_FULL
         item, source, details = prepare()
-        return 200, _add_locked(item, source, '', details, op=op, records=records)
+        return 200, _add_locked(item, source, '', details, literal=True, op=op, records=records)
 
 
 def has_id(ref):
