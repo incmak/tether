@@ -3619,6 +3619,30 @@ class FridayAPITests(unittest.IsolatedAsyncioTestCase):
         self.assertIn(('dispatch', 'think_start'), frames)
         self.assertEqual(session.last_dispatch, dict(topic='Office', first=words, chat='Layout', ticket='server-start'))
 
+    async def test_thinking_start_reoffer_keeps_the_first_turns_words(self):
+        result = {'ok': True, 'id': 'T1', 'state': 'starting', 'chat': 'Think B12'}
+        words = "Let's think through B12 pricing with Claude."
+        offer = dict(topic='B12', first='Pricing.')
+        opener = Mock(side_effect=lambda *a, **k: io.BytesIO(b'{"ticket": "server-start"}'))
+        with patch.object(friday, 'friday_loopback_opener', return_value=opener), patch.object(
+                friday.command_history, 'friday_token', return_value='test-friday'):
+            session, _ = await self.tool_flow(words, [('', 1, [('think_start', offer, result)])])
+            first = session.pending_proposal
+            readback = friday.send_readback(first)
+            # An unclear answer: the model offers again on a turn with other words.
+            history = [{'role': 'assistant', 'content': readback}, {'role': 'user', 'content': 'Sure, but use Opus.'}]
+            session, frames = await self.tool_flow(history, [('', 1, [('think_start', offer, result)])],
+                                                   replace(first, heard=True, turn=0))
+            again = session.pending_proposal
+            self.assertNotIn(('dispatch', 'think_start'), frames)
+            self.assertEqual(again.payload, words)
+            history = [{'role': 'assistant', 'content': readback}, {'role': 'user', 'content': 'Yes.'}]
+            session, frames = await self.tool_flow(history, [('', 1, [('think_start', offer, result)])],
+                                                   replace(again, heard=True, turn=0))
+        opener.assert_called_once()
+        self.assertEqual(json.loads(opener.call_args.args[0].data), dict(action='start', title='B12', first=words))
+        self.assertIn(('dispatch', 'think_start'), frames)
+
     async def test_thinking_say_ticket_binds_verified_identity_and_spoken_words(self):
         grant = dict(id='T1', pane=None, thread=None, role=friday.THINK_ROLE)
         live = dict(id='T1', pane='%12', thread='actual-thread', state='ready', role_ok=True)

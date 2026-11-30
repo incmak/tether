@@ -3265,8 +3265,13 @@ def runtime_types():
                                     properties=FridaySpokenToolResult(run_llm=False, text=failure))
                                 return
                         else:
-                            proposal = SendProposal.from_args(name, params.arguments, run.user_turn,
-                                                              last_user_text=run.last_user_text)
+                            offer = SendProposal.from_args(name, params.arguments, run.user_turn,
+                                                           last_user_text=run.last_user_text)
+                            # A re-offer of the same chat keeps the words from the turn that asked for it.
+                            if (name == 'think_start' and proposal is not None and proposal.name == name
+                                    and proposal.key == offer.key and proposal.live(run.user_turn)):
+                                offer = replace(offer, payload=proposal.payload)
+                            proposal = offer
                         run.readback_spoken = True
                         text, marker_id, cue = self.offer_readback(proposal, params.tool_call_id)
                         if name == 'send_prompt' and marker_id:

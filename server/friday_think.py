@@ -676,7 +676,8 @@ def _prune_tickets(now):
 
 def _mint_ticket(action, fields, runtime):
     with _ticket_lock:
-        now = runtime.clock()
+        # Monotonic: a wall-clock step back must not extend a ticket.
+        now = runtime.monotonic()
         _prune_tickets(now)
         ticket = secrets.token_urlsafe(32)
         _tickets[ticket] = action, fields, now + TICKET_TTL
@@ -685,7 +686,7 @@ def _mint_ticket(action, fields, runtime):
 
 def _consume_ticket(ticket, action, fields, runtime):
     with _ticket_lock:
-        _prune_tickets(runtime.clock())
+        _prune_tickets(runtime.monotonic())
         entry = _tickets.pop(ticket, None) if isinstance(ticket, str) else None
     if entry is None or entry[:2] != (action, fields):
         raise notes.NotesError(TICKET_REFUSED, 403)

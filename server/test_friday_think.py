@@ -682,6 +682,12 @@ class ThinkingTests(unittest.TestCase):
         self.run.assert_not_called()
         self.send.assert_not_called()
         self.assertEqual(self.jobs, [])
+        # A wall-clock step back does not extend a ticket: expiry uses the monotonic clock.
+        rolled = dict(fields, ticket=self.mint('start', fields))
+        self.elapsed += 121
+        self.now -= 121
+        self.assert_ticket_refused('start', rolled)
+        self.now += 121
         approved = dict(fields, ticket=self.mint('start', fields))
         self.advance(119)
         self.assertEqual(self.request('POST', '/start', approved)[0], 200)
