@@ -22,7 +22,7 @@ class AuthTests(unittest.TestCase):
         for patch in self.patches:
             patch.start()
         self.http = ThreadingHTTPServer(('127.0.0.1', 0), server.Handler)
-        threading.Thread(target=self.http.serve_forever, daemon=True).start()
+        threading.Thread(target=self.http.serve_forever, kwargs={'poll_interval': .01}, daemon=True).start()
         self.port = self.http.server_address[1]
 
     def tearDown(self):
@@ -181,7 +181,7 @@ class AuthTests(unittest.TestCase):
         from functools import partial
         http = ThreadingHTTPServer(('127.0.0.1', 0),
                                    partial(server.BrowserLiveOriginHandler, panel_browser=browser.BROWSER))
-        threading.Thread(target=http.serve_forever, daemon=True).start()
+        threading.Thread(target=http.serve_forever, kwargs={'poll_interval': .01}, daemon=True).start()
         self.addCleanup(http.server_close)
         self.addCleanup(http.shutdown)
         return http.server_address[1]

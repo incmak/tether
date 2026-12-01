@@ -637,7 +637,7 @@ class ProxyCase(unittest.TestCase):
         self.upstream = ThreadingHTTPServer(('127.0.0.1', 0), Upstream)
         self.upstream.daemon_threads = True
         self.upstream.handle_error = lambda *_args: None  # a cut connection is part of several tests
-        threading.Thread(target=self.upstream.serve_forever, daemon=True).start()
+        threading.Thread(target=self.upstream.serve_forever, kwargs={'poll_interval': .01}, daemon=True).start()
         self.dev_port = self.upstream.server_port
         self.previews = DevPreviews(**LOCAL)
         self.logged = []
@@ -855,7 +855,7 @@ class ProxyTests(ProxyCase):
         second = ThreadingHTTPServer(('127.0.0.1', 0), Upstream)
         second.daemon_threads = True
         second.handle_error = lambda *_args: None
-        threading.Thread(target=second.serve_forever, daemon=True).start()
+        threading.Thread(target=second.serve_forever, kwargs={'poll_interval': .01}, daemon=True).start()
         self.addCleanup(lambda: (second.shutdown(), second.server_close()))
         with self.assertRaises(Refused) as caught:  # the pool has one port: nothing moves by itself
             self.previews.open(second.server_port)
@@ -1810,12 +1810,12 @@ class ApiTests(unittest.TestCase):
     def setUp(self):
         import server
         self.upstream = ThreadingHTTPServer(('127.0.0.1', 0), Upstream)
-        threading.Thread(target=self.upstream.serve_forever, daemon=True).start()
+        threading.Thread(target=self.upstream.serve_forever, kwargs={'poll_interval': .01}, daemon=True).start()
         quiet = unittest.mock.patch.object(server.Handler, 'log_message', lambda *_args: None)
         quiet.start()
         self.addCleanup(quiet.stop)
         self.main = ThreadingHTTPServer(('127.0.0.1', 0), server.Handler)
-        threading.Thread(target=self.main.serve_forever, daemon=True).start()
+        threading.Thread(target=self.main.serve_forever, kwargs={'poll_interval': .01}, daemon=True).start()
         self.previews = DevPreviews(ports=[7700], denied={self.main.server_port}, **LOCAL)
         patcher = unittest.mock.patch.object(dev_previews, 'PREVIEWS', self.previews)
         patcher.start()
