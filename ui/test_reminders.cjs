@@ -103,9 +103,9 @@ test('parseWhen preserves the wall clock in gaps and folds so the server can res
 test('relative dates use the server reference offset if it puts today on the other side of midnight', () => {
   const zone = 'America/Havana'
   const { parseWhen } = loadReminders(zone)
-  const now = seconds('2026-11-01T04:30Z')
-  assert.deepEqual(parseWhen('tomorrow 01:30', now, zone, { zone, offset: -14400 }), schedule('2026-11-02T01:30:00', zone))
-  assert.deepEqual(parseWhen('tomorrow 01:30', now, zone, { zone, offset: -18000 }), schedule('2026-11-01T01:30:00', zone))
+  const now = seconds('2026-11-02T04:30Z')
+  assert.deepEqual(parseWhen('tomorrow 01:30', now, zone, { zone, offset: -14400 }), schedule('2026-11-03T01:30:00', zone))
+  assert.deepEqual(parseWhen('tomorrow 01:30', now, zone, { zone, offset: -18000 }), schedule('2026-11-02T01:30:00', zone))
 })
 
 test('labels use the IST day and include the year only when needed', () => {
@@ -116,9 +116,7 @@ test('labels use the IST day and include the year only when needed', () => {
     ['2027-11-25T04:30:00Z', 'Thu 25 Nov 2027 10:00'], ['2026-11-18T19:00:00Z', 'Tomorrow 00:30'],
   ]
   for (const [iso, label] of labels) assert.equal(whenLabel(seconds(iso), NOW), label)
-  const ist = new Intl.DateTimeFormat('en-US', { timeZone: 'Asia/Kolkata', timeZoneName: 'short' })
-    .formatToParts(TOMORROW * 1000).find(part => part.type === 'timeZoneName').value
-  assert.equal(fullLabel(TOMORROW), `Thu 19 Nov 2026, 10:00 ${ist}`)
+  assert.equal(fullLabel(TOMORROW), 'Thu 19 Nov 2026, 10:00 UTC+05:30')
 })
 
 test('labels use the New York day and the offset of the displayed time', () => {
@@ -129,8 +127,8 @@ test('labels use the New York day and the offset of the displayed time', () => {
     ['2027-11-25T15:00:00Z', 'Thu 25 Nov 2027 10:00'], ['2026-11-18T19:00:00Z', 'Today 14:00'],
   ]
   for (const [iso, expected] of labels) assert.equal(whenLabel(seconds(iso), NOW), expected)
-  assert.equal(fullLabel(seconds('2026-11-19T15:00:00Z')), 'Thu 19 Nov 2026, 10:00 EST')
-  assert.equal(fullLabel(seconds('2026-07-01T14:00:00Z')), 'Wed 1 Jul 2026, 10:00 EDT')
+  assert.equal(fullLabel(seconds('2026-11-19T15:00:00Z')), 'Thu 19 Nov 2026, 10:00 UTC-05:00')
+  assert.equal(fullLabel(seconds('2026-07-01T14:00:00Z')), 'Wed 1 Jul 2026, 10:00 UTC-04:00')
 })
 
 test('repeat labels use the anchor weekday in IST', () => {
@@ -239,20 +237,20 @@ test('quick picks respect the evening cutoff and round-trip across month end', (
   const monthEnd = seconds('2026-11-30T06:30:43Z')
   assert.ok(quickPicks(NOW).some(pick => pick.label === 'This evening 18:00'))
   assert.ok(!quickPicks(late).some(pick => pick.label === 'This evening 18:00'))
-  assert.equal(quickPicks(monthEnd).find(pick => pick.label === 'Tomorrow 10:00')?.at, seconds('2026-12-01T04:30:00Z'))
+  assert.deepEqual(quickPicks(monthEnd).find(pick => pick.label === 'Tomorrow 10:00')?.schedule, schedule('2026-12-01T10:00:00'))
   for (const now of [NOW, late, monthEnd]) {
-    for (const { label, at, typed } of quickPicks(now)) {
+    for (const { label, schedule: picked, typed } of quickPicks(now)) {
       const parsed = parseWhen(typed, now)
-      if (label === 'In 1 h') assert.ok(parsed !== null && Math.abs(parsed.due - at) <= 60, `${typed} at ${now}`)
-      else assert.deepEqual(parsed, schedule(new Date((at + 19800) * 1000).toISOString().slice(0, 19)), `${typed} at ${now}`)
+      if (label === 'In 1 h') assert.ok(parsed !== null && Math.abs(parsed.due - picked.due) <= 60, `${typed} at ${now}`)
+      else assert.deepEqual(picked, parsed, `${typed} at ${now}`)
     }
   }
 })
 
 test('snooze offers 10 minutes, an hour, and 10:00 IST tomorrow', () => {
   const { snoozePicks } = loadReminders()
-  assert.deepEqual(snoozePicks(NOW).map(({ label, at }) => [label, at]), [
-    ['10 min', NOW + 600], ['1 h', NOW + 3600], ['Tomorrow 10:00', TOMORROW],
+  assert.deepEqual(snoozePicks(NOW).map(({ label, body }) => [label, body]), [
+    ['10 min', { for: 600 }], ['1 h', { for: 3600 }], ['Tomorrow 10:00', schedule('2026-11-19T10:00:00')],
   ])
 })
 

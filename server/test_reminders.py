@@ -697,6 +697,21 @@ class HttpTests(Base):
         status, result = self.call('edit', {**body, 'id': made['id'], 'due': NOW + 600})
         self.assertEqual((status, result['reminder']['due']), (200, NOW + 600))
 
+    def test_wall_time_snooze_uses_the_requested_zone_and_keeps_epoch_and_duration(self):
+        made = self.add()
+        when = '2026-11-19T10:00:00'
+        zone = 'America/Havana'
+        body = {'id': made['id'], 'occ': made['occ'], 'when': when, 'zone': zone}
+        status, result = self.call('snooze', body)
+        expected = datetime.fromisoformat(when).replace(tzinfo=ZoneInfo(zone)).timestamp()
+        self.assertEqual(status, 200)
+        self.assertEqual(result['reminder']['due'], expected)
+        body.update(occ=result['reminder']['occ'], zone='Invalid/Zone')
+        for extra, due in (({'until': NOW + 7200}, NOW + 7200), ({'for': 600}, NOW + 600)):
+            status, result = self.call('snooze', {**body, **extra})
+            self.assertEqual((status, result['reminder']['due']), (200, due))
+            body['occ'] = result['reminder']['occ']
+
     def test_restore_requires_an_id_from_recently_deleted(self):
         _, body = self.call('add', {'text': 'Call', 'due': NOW + 60})
         record = body['reminder']

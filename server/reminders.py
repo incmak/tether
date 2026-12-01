@@ -530,6 +530,8 @@ def change(rid, action, body=None, now=None, *, by_id=False, zone=None):
                 if type(seconds) is not int or not 60 <= seconds <= MAX_AHEAD:
                     raise ReminderError('Pick a snooze duration from one minute to five years.')
                 until = now + seconds
+            elif 'until' not in body and 'when' in body:
+                until, _ = _wall_due(body, now)
             _schedule(record, _due(until, now))
             record['snoozes'] = int(record.get('snoozes') or 0) + 1
         elif action == 'delete':
@@ -778,7 +780,7 @@ def get(handler):
 
 
 def serve(handler, body):
-    """Resolve {when, zone?} for preview, or accept it in place of `due` on add and edit."""
+    """Resolve {when, zone?} for preview, add, edit, or a snooze to a wall time."""
     action = handler.path.split('?', 1)[0][len(PREFIX) + 1:]
     try:
         now = time.time()

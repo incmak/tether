@@ -5,7 +5,7 @@ import { parse as parseDate } from 'chrono-node'
 import type { Api } from './api'
 import type { MenuOption } from './SelectMenu'
 import { usePolling } from './hooks'
-import { offsetMinutes, pickZone, tetherZone, zoneLabel, zoneParts, zonedTime } from './zone'
+import { offsetMinutes, pickZone, tetherZone, zoneParts } from './zone'
 
 export type ReminderState = 'scheduled' | 'due' | 'done'
 export type Repeat = 'day' | 'weekday' | 'week' | 'month' | 'year'
@@ -16,7 +16,8 @@ export interface RepeatRule { every: Repeat; interval?: number; day?: number; mo
 export interface ReminderLink { pane?: string; thread?: string; project?: string; item?: string }
 export interface WallOffset { zone: string; offset: number } // Seconds east of UTC from the server's time-zone data.
 export interface ResolvedTime { due: number; due_local?: WallOffset | null }
-export type Schedule = { due: number } | { when: string; zone: string }
+export interface WallTime { when: string; zone: string }
+export type Schedule = { due: number } | WallTime
 export interface Reminder extends ResolvedTime {
   id: string; text: string; created: number; by: string; state: ReminderState
   fired_at: number | null; late: boolean; snoozes: number; done_at: number | null; link: ReminderLink | null
@@ -46,8 +47,6 @@ function parts(at: number, zone = tetherZone(), local?: WallOffset | null) {
   if (local?.zone === zone) return zoneParts((at + local.offset) * 1000, 'UTC')
   return zoneParts(at * 1000, zone === tetherZone() ? zone : pickZone(zone, tetherZone()))
 }
-/** Epoch seconds of a wall time in Tether's zone. Day overflow rolls into the next month. */
-export const zoneTime = (year: number, month: number, date: number, hour: number, minute = 0) => zonedTime(year, month, date, hour, minute) / 1000
 const dayNumber = ({ year, month, date }: ReturnType<typeof parts>) => Date.UTC(year, month, date) / 86400000
 
 const pad = (value: number) => String(value).padStart(2, '0')
@@ -58,8 +57,8 @@ function utcOffsetLabel(seconds: number) {
 }
 
 export function reminderZoneLabel(zone: string, at: number, local?: WallOffset | null) {
-  if (local?.zone === zone && local.offset !== offsetMinutes(zone, at * 1000) * 60) return utcOffsetLabel(local.offset)
-  return zoneLabel(zone, at * 1000)
+  const offset = local?.zone === zone ? local.offset : offsetMinutes(zone, at * 1000) * 60
+  return Number.isFinite(offset) ? utcOffsetLabel(offset) : zone
 }
 
 const DAYS = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat']
@@ -185,30 +184,35 @@ export function whenLabel(at: number, now: number, local?: WallOffset | null, no
 }
 
 /** The full date and time with the zone, for titles and screen readers. */
-export function fullLabel(at: number, local?: WallOffset | null) {
-  const zone = tetherZone()
+export function fullLabel(at: number, local?: WallOffset | null, zone = tetherZone()) {
   const p = parts(at, zone, local)
-  const label = local?.zone === zone ? utcOffsetLabel(local.offset) : zoneLabel(zone, at * 1000)
-  return `${DAYS[p.weekday]} ${p.date} ${MONTHS[p.month]} ${p.year}, ${clock(p)} ${label}`
+  return `${DAYS[p.weekday]} ${p.date} ${MONTHS[p.month]} ${p.year}, ${clock(p)} ${reminderZoneLabel(zone, at, local)}`
 }
 
 /** typed: the When text a pick fills in, so the field stays the one source of the time. */
-export interface Pick { label: string; at: number; typed: string }
+export interface Pick { label: string; schedule: Schedule; typed: string }
 
-const tomorrowAt = (now: number, hour: number) => { const p = parts(now); return zoneTime(p.year, p.month, p.date + 1, hour) }
+function wallPick({ year, month, date }: ReturnType<typeof parts>, zone: string, days: number, hour: number): WallTime {
+  const when = new Date(Date.UTC(year, month, date + days, hour)).toISOString().slice(0, 19)
+  return { when, zone }
+}
 
 /** Quick picks for a new reminder (research: Slack, Apple Reminders, Things). "This evening" only before 17:00. */
-export function quickPicks(now: number): Pick[] {
-  const p = parts(now)
-  const picks: Pick[] = [{ label: 'In 1 h', at: Math.round(now / 60) * 60 + 3600, typed: 'in 1 hour' }]
-  if (p.hour < 17) picks.push({ label: 'This evening 18:00', at: zoneTime(p.year, p.month, p.date, 18), typed: 'today 18:00' })
-  picks.push({ label: 'Tomorrow 10:00', at: tomorrowAt(now, 10), typed: 'tomorrow 10:00' })
+export function quickPicks(now: number, zone = tetherZone(), reference?: WallOffset | null): Pick[] {
+  const p = parts(now, zone, reference)
+  const picks: Pick[] = [{ label: 'In 1 h', schedule: { due: Math.round(now / 60) * 60 + 3600 }, typed: 'in 1 hour' }]
+  if (p.hour < 17) picks.push({ label: 'This evening 18:00', schedule: wallPick(p, zone, 0, 18), typed: 'today 18:00' })
+  picks.push({ label: 'Tomorrow 10:00', schedule: wallPick(p, zone, 1, 10), typed: 'tomorrow 10:00' })
   return picks
 }
 
-/** Snooze choices, from a notification or a row. */
-export function snoozePicks(now: number): Pick[] {
-  return [{ label: '10 min', at: now + 600, typed: 'in 10 minutes' }, { label: '1 h', at: now + 3600, typed: 'in 1 hour' }, { label: 'Tomorrow 10:00', at: tomorrowAt(now, 10), typed: 'tomorrow 10:00' }]
+/** A duration counts from the server's clock. Tomorrow keeps its calendar date and zone. */
+export function snoozePicks(now: number, zone = tetherZone(), reference?: WallOffset | null): { label: string; body: { for: number } | WallTime }[] {
+  return [
+    { label: '10 min', body: { for: 600 } },
+    { label: '1 h', body: { for: 3600 } },
+    { label: 'Tomorrow 10:00', body: wallPick(parts(now, zone, reference), zone, 1, 10) },
+  ]
 }
 
 const PART_OF_DAY = /\b(tonight|evening|morning|afternoon|noon|midnight|night)\b/i

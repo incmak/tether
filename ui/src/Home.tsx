@@ -18,7 +18,7 @@ import type { WaitSort } from './Attention'
 import type { Waiting } from './attention'
 import type { DueReminders } from './Attention'
 import { act, fullLabel, whenLabel } from './reminders'
-import type { Reminder } from './reminders'
+import type { Reminder, WallOffset } from './reminders'
 import { errorText } from './api'
 import { age } from './needs'
 import type { Session } from './Sidebar'
@@ -142,16 +142,17 @@ function AsksGroup({ api, items, reminders, sessions, sort, onOpen }: { api: Api
         </button>
       </li>
     })}
-    {reminders && due.map(item => <ReminderCard key={`${item.id}:${item.occ ?? 0}`} api={api} item={item} now={now} onOpen={reminders.onOpen} />)}</ul>
+    {reminders && due.map(item => <ReminderCard key={`${item.id}:${item.occ ?? 0}`} api={api} item={item} now={now} reference={reminders.reference} onOpen={reminders.onOpen} />)}</ul>
   </section>
 }
 
 /** A due reminder on Home: the text opens the Reminders sheet; Done and Snooze 1 h act here. */
-function ReminderCard({ api, item, now, onOpen }: { api: Api; item: Reminder; now: number; onOpen: () => void }) {
+function ReminderCard({ api, item, now, reference, onOpen }: { api: Api; item: Reminder; now: number; reference?: WallOffset | null; onOpen: () => void }) {
   useTetherZone()
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState('')
-  const when = `${item.late ? 'Late, was due' : 'Due'} ${whenLabel(item.due, now)}`
+  const date = whenLabel(item.due, now, item.due_local, reference)
+  const when = `${item.late ? 'Late, was due' : 'Due'} ${date}`
   const run = async (action: 'done' | 'snooze', body: Record<string, unknown>) => {
     setBusy(true); setError('')
     try { await act(api, action, { id: item.id, occ: item.occ, ...body }) } catch (failure) { setError(errorText(failure)); setBusy(false) }
@@ -161,7 +162,7 @@ function ReminderCard({ api, item, now, onOpen }: { api: Api; item: Reminder; no
       <span className="home-card-top">
         <span className="home-icon"><BellRing size={14} aria-hidden="true" /></span>
         <span className="home-source">Reminder</span>
-        <time className={item.late ? 'home-time late' : 'home-time'} dateTime={new Date(item.due * 1000).toISOString()} title={fullLabel(item.due)}>{whenLabel(item.due, now)}</time>
+        <time className={item.late ? 'home-time late' : 'home-time'} dateTime={new Date(item.due * 1000).toISOString()} title={fullLabel(item.due, item.due_local)}>{date}</time>
       </span>
       <span className="home-status" title={item.text}>{item.text}</span>
     </button>

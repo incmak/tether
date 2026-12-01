@@ -9,7 +9,7 @@ import { Bone } from './Skeleton'
 import { SelectMenu } from './SelectMenu'
 import { chatTitle } from './Sidebar'
 import { act, choiceLabel, choiceOf, choiceValid, fullLabel, groupReminders, INTERVAL_MAX, NO_REPEAT, parseWhen, quickPicks, reminderZoneLabel, repeatBody, repeatLabel, repeatOptions, sameChoice, snoozePicks, TEXT_LIMIT, unitName, whenLabel } from './reminders'
-import type { Listing, Reminder, RepeatChoice, RepeatPick, RepeatRule, RepeatUnit, ResolvedTime, useReminders, WallOffset } from './reminders'
+import type { Listing, Pick, Reminder, RepeatChoice, RepeatPick, RepeatRule, RepeatUnit, ResolvedTime, Schedule, useReminders, WallOffset } from './reminders'
 import { TodosPanel } from './Todos'
 import { useTasks } from './tasks'
 import { useTetherZone } from './zone'
@@ -21,24 +21,24 @@ const nowSeconds = () => Date.now() / 1000
 const WHO: Record<string, string> = { you: '', codex: 'Codex', claude: 'Claude', antigravity: 'Antigravity' }
 const byLabel = (by: string) => by === 'you' ? '' : `Set by ${WHO[by.split(':')[0]] || by}`
 
-/** What the When field holds: the typed text, and the instant of a quick pick until the text changes. A pick keeps its
- *  instant, so "In 1 h" does not move while the sheet is open, and "Tomorrow 10:00" does not move past midnight. */
-export interface When { text: string; at?: number }
+/** A quick pick keeps its schedule until the text changes, including the local date of a wall-time pick. */
+export interface When { text: string; picked?: Schedule }
 const EMPTY: When = { text: '' }
 
 function useSchedule(api: Api, when: When, now: number, zone: string, reference?: WallOffset | null) {
-  const request = useMemo(() => when.at === undefined ? parseWhen(when.text, now, zone, reference) : { due: when.at },
+  const request = useMemo(() => when.picked ?? parseWhen(when.text, now, zone, reference),
     [when, now, zone, reference])
-  const wall = request && 'when' in request ? request.when : null
+  const wallTime = request && 'when' in request ? request : null
+  const wall = wallTime?.when, wallZone = wallTime?.zone
   const [attempt, setAttempt] = useState(0)
-  const key = wall === null ? null : `${zone} ${wall} ${attempt}`
+  const key = wallTime ? `${wallZone} ${wall} ${attempt}` : null
   const [preview, setPreview] = useState<{ key: string; input: When; time?: ResolvedTime; error?: string }>()
   useEffect(() => {
-    if (wall === null || key === null) return
+    if (!wall || !wallZone || key === null) return
     const controller = new AbortController()
     const timer = window.setTimeout(async () => {
       try {
-        const time = await api<ResolvedTime>('reminders/resolve', { when: wall, zone }, controller.signal)
+        const time = await api<ResolvedTime>('reminders/resolve', { when: wall, zone: wallZone }, controller.signal)
         if (!Number.isFinite(time?.due)) throw new Error('Tether did not return a time.')
         if (!controller.signal.aborted) setPreview({ key, input: when, time })
       } catch (error) {
@@ -46,20 +46,27 @@ function useSchedule(api: Api, when: When, now: number, zone: string, reference?
       }
     }, 250)
     return () => { window.clearTimeout(timer); controller.abort() }
-  }, [api, key, wall, zone, when])
+  }, [api, key, wall, wallZone, when])
   const resolved = preview?.key === key && preview.input === when ? preview : undefined
   const time: ResolvedTime | undefined = request && 'due' in request ? request : resolved?.time
+  const nextClockTime = wall && !wall.includes('T') ? resolved?.time?.due : undefined
+  useEffect(() => {
+    if (nextClockTime === undefined) return
+    const remaining = (nextClockTime - nowSeconds()) * 1000
+    const timer = window.setTimeout(() => setAttempt(value => value + 1), remaining > 0 ? remaining + 50 : 15000)
+    return () => window.clearTimeout(timer)
+  }, [nextClockTime])
   // A bare clock time means "next". Keep the occurrence the user saw in the preview if the clock advances before Save.
-  const save = wall && !wall.includes('T') && resolved?.time
-    ? { when: new Date(resolved.time.due * 1000).toISOString(), zone }
+  const save = nextClockTime !== undefined && wallZone
+    ? { when: new Date(nextClockTime * 1000).toISOString(), zone: wallZone }
     : request
   return { time, save, invalid: !!when.text.trim() && request === null,
-    pending: wall !== null && resolved === undefined, error: resolved?.error, retry: () => setAttempt(value => value + 1) }
+    pending: wallTime !== null && resolved === undefined, error: resolved?.error, retry: () => setAttempt(value => value + 1) }
 }
 
 /** The "When" field: typed text, its parsed time below it, and quick picks that fill it. */
-function WhenField({ id, when, onChange, schedule, now, label, picks = true }: {
-  id: string; when: When; onChange: (when: When) => void; schedule: ReturnType<typeof useSchedule>; now: number; label: string; picks?: boolean
+function WhenField({ id, when, onChange, schedule, now, label, picks }: {
+  id: string; when: When; onChange: (when: When) => void; schedule: ReturnType<typeof useSchedule>; now: number; label: string; picks?: Pick[]
 }) {
   const value = when.text
   const { time, invalid, pending, error, retry } = schedule
@@ -67,7 +74,7 @@ function WhenField({ id, when, onChange, schedule, now, label, picks = true }: {
   const hint = `${id}-hint`
   const message = invalid ? 'Not a time. Try "tomorrow 10:00" or "in 2 h".'
     : error ?? (pending ? 'Checking time…' : !time ? 'Type a time, or pick one.'
-      : time.due <= now ? 'That time has passed.' : fullLabel(time.due, time.due_local))
+      : time.due <= now ? 'That time has passed.' : fullLabel(time.due, time.due_local, time.due_local?.zone))
   return <div className="reminder-when">
     <label htmlFor={id}>When <span className="reminder-zone">({label})</span></label>
     <input id={id} ref={input} type="text" value={value} autoComplete="off" enterKeyHint="done" placeholder="tomorrow 10:00, in 2 h, fri 18:00"
@@ -75,7 +82,8 @@ function WhenField({ id, when, onChange, schedule, now, label, picks = true }: {
     <p id={hint} className={invalid || error ? 'reminder-parsed bad' : 'reminder-parsed'} aria-live="polite">{message}</p>
     {error && <button type="button" className="secondary sm" onClick={() => { retry(); input.current?.focus() }}>Retry time check</button>}
     {picks && <div className="reminder-picks" role="group" aria-label="Quick times">
-      {quickPicks(now).map(pick => <button key={pick.label} type="button" className="secondary sm reminder-pick" aria-pressed={when.at !== undefined && value === pick.typed} onClick={() => onChange({ text: pick.typed, at: pick.at })}>{pick.label}</button>)}
+      {picks.map(pick => <button key={pick.label} type="button" className="secondary sm reminder-pick"
+        aria-pressed={when.picked !== undefined && value === pick.typed} onClick={() => onChange({ text: pick.typed, picked: pick.schedule })}>{pick.label}</button>)}
     </div>}
   </div>
 }
@@ -121,10 +129,10 @@ function ReminderTime({ item, now, reference }: { item: Reminder; now: number; r
 }
 
 /** One reminder: text, time, links and actions. Editing swaps the row for a small form. */
-function Row({ item, now, zone, zoneName, reference, panes, api, onOpenPane, onOpenItem, onDelete, onError }: {
+function Row({ item, now, zone, zoneName, reference, panes, api, onOpenPane, onOpenItem, onDelete, onError, onTimePassed }: {
   item: Reminder; now: number; zone: string; zoneName: string; reference?: WallOffset | null
   panes: Pane[]; api: Api; onOpenPane?: (pane: Pane) => void; onOpenItem?: (ref: string) => void
-  onDelete: (item: Reminder) => void; onError: (text: string) => void
+  onDelete: (item: Reminder) => void; onError: (text: string) => void; onTimePassed: (now: number) => void
 }) {
   const [editing, setEditing] = useState(false)
   const [text, setText] = useState(item.text)
@@ -151,7 +159,9 @@ function Row({ item, now, zone, zoneName, reference, panes, api, onOpenPane, onO
     const ready = !busy && !!text.trim() && (!typed || (at !== null && at > now)) && choiceValid(repeat)
     const save = async (event: FormEvent) => {
       event.preventDefault()
-      if (!ready || (at !== null && at <= nowSeconds())) return
+      if (!ready) return
+      const submittedAt = nowSeconds()
+      if (at !== null && at <= submittedAt) { onTimePassed(submittedAt); return }
       const body: Record<string, unknown> = { id: item.id, ...schedule.save }
       if (text.trim() !== item.text) body.text = text.trim()
       if (repeatDraft !== null && !sameChoice(repeatDraft, choiceOf(item.repeat))) body.repeat = repeatBody(repeatDraft)
@@ -161,7 +171,7 @@ function Row({ item, now, zone, zoneName, reference, panes, api, onOpenPane, onO
       <form onSubmit={save} aria-label={`Edit reminder: ${item.text}`}>
         <label htmlFor={`${formId}-text`}>Reminder</label>
         <textarea id={`${formId}-text`} rows={2} maxLength={TEXT_LIMIT} value={text} onChange={event => setText(event.target.value)} autoFocus />
-        <WhenField id={`${formId}-when`} when={when} onChange={setWhen} schedule={schedule} now={now} label={zoneName} picks={false} />
+        <WhenField id={`${formId}-when`} when={when} onChange={setWhen} schedule={schedule} now={now} label={zoneName} />
         <p className="reminder-keep">{typed ? '' : `Leave When empty to keep ${whenLabel(item.due, now, item.due_local, reference)}.`}</p>
         {/* A kept due (blank or re-typed) can be a snoozed time; the server keeps the rule's own occurrence then. */}
         {/* A new time gives the rule a new day; a kept time keeps the rule's own day and month. */}
@@ -178,10 +188,10 @@ function Row({ item, now, zone, zoneName, reference, panes, api, onOpenPane, onO
       </form>
     </li>
   }
+  const snoozes = snoozePicks(now, zone, reference)
   const snooze = (value: string) => {
-    const index = Number(value), pick = snoozePicks(nowSeconds())[index]
-    // 10 min and 1 h count from the server's clock; "Tomorrow 10:00" is a fixed time.
-    if (pick) void run(() => act(api, 'snooze', { id: item.id, occ: item.occ, ...(index < 2 ? { for: index ? 3600 : 600 } : { until: pick.at }) }))
+    const pick = snoozes[Number(value)]
+    if (pick) void run(() => act(api, 'snooze', { id: item.id, occ: item.occ, ...pick.body }))
   }
   const who = byLabel(item.by)
   const label = repeatLabel(item.repeat, item)
@@ -213,7 +223,7 @@ function Row({ item, now, zone, zoneName, reference, panes, api, onOpenPane, onO
           <button type="button" className="icon-button reminder-done" aria-label={`Done: ${item.text}`} title="Done" disabled={busy} onClick={() => void run(() => act(api, 'done', { id: item.id, occ: item.occ }))}><Check size={17} /></button>
           <SelectMenu value="" label="Snooze" triggerLabel="" triggerTitle={item.text} className="icon-button reminder-snooze" minWidth={180} disabled={busy}
             icon={<AlarmClock size={16} aria-hidden="true" />} onChange={snooze}
-            options={snoozePicks(now).map((pick, index) => ({ value: String(index), label: pick.label, detail: whenLabel(pick.at, now) }))} />
+            options={snoozes.map((pick, index) => ({ value: String(index), label: pick.label }))} />
           <button type="button" className="icon-button" aria-label={`Edit: ${item.text}`} title="Edit" disabled={busy} onClick={() => { setText(item.text); setWhen(EMPTY); setRepeatDraft(null); setEditing(true) }}><Pencil size={15} /></button>
         </>}
       <button type="button" className="icon-button" aria-label={`Delete: ${item.text}`} title="Delete" disabled={busy} onClick={() => onDelete(item)}><Trash2 size={15} /></button>
@@ -271,7 +281,9 @@ export function RemindersSheet({ api, polled, panes, current, onOpenPane, onOpen
   const ready = !!text.trim() && at !== null && at > now && choiceValid(repeat)
   const add = async (event: FormEvent) => {
     event.preventDefault()
-    if (!ready || saving || at === null || at <= nowSeconds()) return
+    if (!ready || saving || at === null) return
+    const submittedAt = nowSeconds()
+    if (at <= submittedAt) { setNow(submittedAt); return }
     setSaving(true); setProblem('')
     try {
       const link = linkTab && current ? { pane: current.id, thread: current.thread || undefined } : undefined
@@ -292,7 +304,7 @@ export function RemindersSheet({ api, polled, panes, current, onOpenPane, onOpen
     try { await act(api, 'restore', { id }) } catch (error) { setProblem(errorText(error)) }
   }
   const deleted = useMemo(() => [...(data?.deleted ?? [])].sort((a, b) => b.deleted_at - a.deleted_at), [data])
-  const row = (item: Reminder) => <Row key={item.id} item={item} now={now} zone={zone} zoneName={zoneName} reference={reference} panes={panes} api={api} onDelete={item => void remove(item)} onError={setProblem}
+  const row = (item: Reminder) => <Row key={item.id} item={item} now={now} zone={zone} zoneName={zoneName} reference={reference} panes={panes} api={api} onDelete={item => void remove(item)} onError={setProblem} onTimePassed={setNow}
     onOpenPane={onOpenPane && (pane => { onClose(); onOpenPane(pane) })} onOpenItem={onOpenItem && (ref => { onClose(); onOpenItem(ref) })} />
   const list: Listing | undefined = data
   return <dialog {...modal} className="sheet settings-sheet reminders-sheet" aria-labelledby={`${ids}-title`}>
@@ -320,7 +332,7 @@ export function RemindersSheet({ api, polled, panes, current, onOpenPane, onOpen
       <textarea id={`${ids}-text`} ref={textRef} rows={2} maxLength={TEXT_LIMIT} value={text} placeholder="Check the deploy"
         onChange={event => setText(event.target.value)}
         onKeyDown={event => { if (event.key === 'Enter' && (event.metaKey || event.ctrlKey)) void add(event) }} />
-      <WhenField id={`${ids}-when`} when={when} onChange={setWhen} schedule={schedule} now={now} label={zoneName} />
+      <WhenField id={`${ids}-when`} when={when} onChange={setWhen} schedule={schedule} now={now} label={zoneName} picks={quickPicks(now, zone, reference)} />
       <RepeatField id={`${ids}-repeat`} value={repeat} at={at} local={schedule.time?.due_local} onChange={setRepeat} />
       {current && <label className="reminder-link-tab"><input type="checkbox" checked={linkTab} onChange={event => setLinkTab(event.target.checked)} />
         <span>Link to this tab: {chatTitle(current)}</span></label>}
