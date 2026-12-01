@@ -1,4 +1,4 @@
-// Search commands with no workspace, plus the original workspace order.
+// Search commands with no workspace, plus the workspace order.
 const assert = require('node:assert/strict')
 const fs = require('node:fs/promises')
 const path = require('node:path')
@@ -46,7 +46,7 @@ const workspaceCommands = [
   ['Home', 'Alt H'], ['Split right', 'Ctrl \\'], ['Grid of four', 'Ctrl Shift \\'], ['Terminal view of the focused pane', 'Alt T'],
   ['Show the terminal panel', 'Ctrl .'], ['Show the changes panel', ''], ['Show the browser panel', ''], ['Show the files panel', ''],
   ['Side chat: fork this chat beside it', 'Ctrl ;'], ['Show background tasks', ''],
-  ['New session', 'Alt N'], ['Hide the sidebar', 'Ctrl B'], ['Back', 'Alt ←'], ['Keyboard shortcuts', 'Ctrl /'], ['Undo history', ''],
+  ['New session', 'Alt N'], ['Hide the sidebar', 'Ctrl B'], ['Show recent tabs', ''], ['Back', 'Alt ←'], ['Keyboard shortcuts', 'Ctrl /'], ['Undo history', ''],
   ['Make a layout', 'Alt L'], ['Restore the default layout', 'Alt Shift L'], ['Plan usage', ''], ['Backlog', 'Alt B'],
   ['Backlog page', 'Alt Shift B'], ['Reminders', ''], ['Work board', ''], ['Agents page', ''], ['Factory view', ''],
   ['Message all sessions', ''], [live, ''],

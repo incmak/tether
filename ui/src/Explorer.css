@@ -9,7 +9,8 @@
 
 /* Places */
 .fx-places { flex: none; width: 224px; display: flex; flex-direction: column; min-height: 0; background: var(--sidebar); border-right: 1px solid var(--line); }
-.fx-title { margin: 0; padding: 16px 16px 6px; font-size: 15px; font-weight: 600; }
+.fx-places-head { display: flex; align-items: center; gap: 8px; padding: 12px 16px 6px; }
+.fx-title { margin: 0; font-size: 15px; font-weight: 600; }
 .fx-places-scroll { flex: 1; min-height: 0; overflow: auto; padding: 0 8px 12px; }
 .fx-group { margin: 16px 8px 4px; font-size: 11px; font-weight: 600; letter-spacing: .06em; text-transform: uppercase; color: var(--muted); }
 .fx-place-list { list-style: none; margin: 0; padding: 0; }

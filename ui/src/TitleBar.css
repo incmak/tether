@@ -14,7 +14,7 @@
   :root .app-rail { padding-top: max(12px, var(--titlebar-height)); }
   :root .sidebar-top { min-height: var(--wco-h, 0px); padding-left: max(16px, calc(var(--wco-l, 0px) + 8px)); padding-right: max(12px, calc(var(--wco-r, 0px) + 8px)); }
   :root .workspace-bar { min-height: max(40px, var(--wco-h, 0px)); padding-left: max(8px, calc(var(--wco-l, 0px) + 8px)); padding-right: calc(var(--wco-r, 0px) + 8px); }
-  :root .app-shell:not([data-grid]) > .inbox { width: max(var(--lw-inbox, clamp(240px, 22vw, 320px)), calc(var(--titlebar-right) + 180px)); }
+  :root .app-shell:not([data-grid]) > .inbox { width: min(max(var(--lw-inbox, clamp(240px, 22vw, 320px)), calc(var(--titlebar-right) + 180px), var(--need-inbox, 0px)), var(--fit-inbox, 9999px)); }
   :root .inbox-head { min-height: max(40px, var(--wco-h, 0px)); padding-left: max(12px, calc(var(--wco-l, 0px) + 8px)); padding-right: calc(var(--wco-r, 0px) + 6px); }
   :root .inbox-head h2 { white-space: nowrap; }
   :root .inbox[data-wco] .inbox-next kbd { display: none; }
@@ -25,7 +25,7 @@
   :root .chat-header:not(.workspace .chat-header) { padding-left: max(10px, var(--wco-l, var(--titlebar-left))); padding-right: calc(var(--wco-r, var(--titlebar-right)) + 16px); }
   /* A panel without one of the headers above (layout panels, panels added later) moves its content below the
      controls. The strip above stays free to move the window. */
-  :root .app-shell > [data-wco]:not(.app-rail):not(:has(:is(.sidebar-top, .workspace-bar, .inbox-head, .fx-tabs, .sh-head, .home-head, .chat-header))) {
+  :root .app-shell [data-wco]:not(.app-rail):not(:has(:is(.sidebar-top, .workspace-bar, .inbox-head, .fx-tabs, .sh-head, .home-head, .chat-header))) {
     padding-top: var(--wco-h);
   }
   :root .app-shell > [data-wco].l-panel { -webkit-app-region: drag; app-region: drag; }

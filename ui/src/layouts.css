@@ -1,5 +1,4 @@
-/* Layouts (layouts.ts). App.tsx sets these attributes on main.app-shell. Classic sets none of them and no inline
-   style, so Classic keeps App.css exactly as it is.
+/* Layouts (layouts.ts). App.tsx sets these attributes on main.app-shell. Classic uses its flex layout from App.css.
    - data-grid: the wide chat screen with a layout. gridStyle() writes the columns and the area names
      (activity, sessions, chat, status, waiting, inbox).
    - data-gap: the panels float as cards, --l-gap apart, with --l-radius corners.
@@ -9,7 +8,7 @@
 .app-shell[data-grid] > * { grid-area: chat; min-width: 0; min-height: 0; }
 .app-shell[data-grid] > .app-rail { grid-area: activity; }
 .app-shell[data-grid] > .sidebar { grid-area: sessions; width: auto; }
-.app-shell[data-grid] > .inbox { grid-area: inbox; }
+.app-shell[data-grid] > .inbox { grid-area: inbox; width: auto; }  /* gridStyle() sizes the column */
 .app-shell[data-grid] > .l-status { grid-area: status; }
 .app-shell[data-grid] > .l-waiting { grid-area: waiting; }
 .app-shell[data-sessions="off"] > .sidebar { display: none; }
@@ -50,7 +49,7 @@
 .l-status-kind { flex: none; color: var(--attention); font-size: 11.5px; font-weight: 600; }
 .l-status-group.idle .l-status-row { color: var(--muted); }
 
-/* data-activity: the layout asks for an icon bar, so the rail is narrow and marks the open screen with a bar. */
+/* data-activity: the layout asks for an icon bar, so the rail is narrow (RAIL_NARROW in panelEdges.ts) and marks the open screen with a bar. */
 .app-shell[data-activity] > .app-rail { width: 48px; padding: 8px 0; }
 .app-shell[data-activity] .app-rail-button[aria-current="page"] { background: none; box-shadow: inset 2px 0 0 var(--accent); border-radius: 0; }
 
@@ -59,7 +58,7 @@
 .app-shell[data-layout="vscode"][data-grid] > .l-waiting[data-edge] { max-height: 170px; }
 
 /* Zed: no lines under the header or the tabs, centred tabs. */
-.app-shell[data-layout="zed"][data-grid] :is(.chat-header, .pane-tabs, .workspace-bar) { border-bottom-color: transparent; }
+.app-shell[data-layout="zed"][data-grid] :is(.chat-header, .pane-tabs, .workspace-bar, .recent-tabs) { border-bottom-color: transparent; }
 .app-shell[data-layout="zed"][data-grid] .pane-tabs { justify-content: center; }
 .app-shell[data-layout="zed"][data-grid] .composer { border-radius: var(--l-radius); }
 
@@ -76,7 +75,7 @@
 }
 .app-shell[data-layout="islands"][data-grid] > .workspace { --card: rgb(22 17 52 / .50); }
 .app-shell[data-layout="islands"][data-grid] > .l-waiting { --card: rgb(60 40 10 / .30); box-shadow: inset 0 1px 0 rgb(255 255 255 / .18), 0 0 0 1px rgb(251 191 36 / .25), 0 0 26px rgb(251 191 36 / .22), 0 14px 34px rgb(0 0 0 / .4); }
-.app-shell[data-layout="islands"][data-grid] :is(.chat-header, .pane-tabs, .workspace-bar) { border-bottom-color: transparent; }
+.app-shell[data-layout="islands"][data-grid] :is(.chat-header, .pane-tabs, .workspace-bar, .recent-tabs) { border-bottom-color: transparent; }
 .app-shell[data-layout="islands"][data-grid] .pane-tabs button.active { box-shadow: 0 0 14px rgb(167 139 250 / .45), inset 0 1px 0 rgb(255 255 255 / .25); }
 .app-shell[data-layout="islands"][data-grid] .composer { background: rgb(255 255 255 / .06); border-color: rgb(255 255 255 / .14); box-shadow: inset 0 1px 0 rgb(255 255 255 / .14); }
 .app-shell[data-layout="islands"][data-grid] .slots.multi .slot { background: transparent; }

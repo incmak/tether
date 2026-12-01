@@ -21,6 +21,7 @@ import { baseName, crumbs, filesUrl, formatModified, formatSize, fullDate, gitTe
 import type { FileEntry, FileList, FilePreview, FileSearch, FileStat, PlacesData, SecretsState, Shape, SortKey, ViewMode } from './files'
 import './Explorer.css'
 import { wheelSideways } from './wheelSideways'
+import { HistoryButtons } from './HistoryButtons'
 import { useTetherZone } from './zone'
 
 const MENU_ICONS = { open: FolderOpen, add: AtSign, terminal: SquareTerminal, rename: Pencil, duplicate: CopyPlus, copyTo: Copy, moveTo: FolderInput, copyPath: Copy, pin: BookMarked, download: Download, trash: Trash2 }
@@ -476,7 +477,7 @@ export function Explorer({ api, panes, pane, target, onTarget, onAddToMessage, o
 
   return <section className="explorer" aria-label="Files">
     <aside className="fx-places" aria-label="Places">
-      <h1 className="fx-title">Files</h1>
+      <header className="fx-places-head"><HistoryButtons /><h1 className="fx-title">Files</h1></header>
       <div className="fx-places-scroll">
         <h2 className="fx-group">Pinned</h2>
         <ul className="fx-place-list">
@@ -513,8 +514,8 @@ export function Explorer({ api, panes, pane, target, onTarget, onAddToMessage, o
       </div>
 
       <div className="fx-navbar">
-        <button type="button" className="fx-ib" data-nav="back" aria-label="Back" title="Back (Alt+←)" disabled={!tab.back.length} onClick={back}><ChevronLeft size={16} /></button>
-        <button type="button" className="fx-ib" data-nav="fwd" aria-label="Forward" title="Forward (Alt+→)" disabled={!tab.fwd.length} onClick={fwd}><ChevronRight size={16} /></button>
+        <button type="button" className="fx-ib" data-nav="back" aria-label="Previous folder" title="Previous folder (Alt+←)" disabled={!tab.back.length} onClick={back}><ChevronLeft size={16} /></button>
+        <button type="button" className="fx-ib" data-nav="fwd" aria-label="Next folder" title="Next folder (Alt+→)" disabled={!tab.fwd.length} onClick={fwd}><ChevronRight size={16} /></button>
         <button type="button" className="fx-ib" aria-label="Parent folder" title="Parent folder (Backspace)" disabled={!parentOf(cwd)} onClick={up}><ArrowUp size={16} /></button>
         <nav className="fx-path" aria-label="Path">
           <ol>{crumbs(cwd).map((crumb, at, all) => <li key={crumb.path}>
