@@ -1,6 +1,7 @@
 import unittest_isolated  # noqa: F401  (B290: isolate before fixtures)
 import http.client
 import json
+import re
 import threading
 import unittest
 from http.server import ThreadingHTTPServer
@@ -13,6 +14,40 @@ import auth
 import server
 
 
+class LoginContrastTests(unittest.TestCase):
+    def test_login_text_contrast(self):
+        def colors(css):
+            rules = {}
+            for selector, declarations in re.findall(r'([^{}]+)\{([^{}]*)\}', css):
+                rule = rules.setdefault(selector.strip(), {})
+                for name, value in re.findall(r'(?:^|;)\s*(color|background(?:-color)?)\s*:\s*([^;]+)', declarations):
+                    rule[name.removesuffix('-color')] = value.strip()
+            return rules
+
+        def luminance(color):
+            self.assertRegex(color, r'(?i)\A#(?:[0-9a-f]{3}|[0-9a-f]{6})\Z')
+            hex_digits = color[1:]
+            if len(hex_digits) == 3:
+                hex_digits = ''.join(digit * 2 for digit in hex_digits)
+            channels = [int(hex_digits[i:i + 2], 16) / 255 for i in (0, 2, 4)]
+            linear = [c / 12.92 if c <= 0.04045 else ((c + 0.055) / 1.055) ** 2.4 for c in channels]
+            return sum(weight * channel for weight, channel in zip((0.2126, 0.7152, 0.0722), linear))
+
+        css = auth.LOGIN_PAGE.split('<style>', 1)[1].split('</style>', 1)[0]
+        default_css, light_css = re.split(r'@media\s*\(\s*prefers-color-scheme\s*:\s*light\s*\)\s*\{', css, maxsplit=1)
+        defaults = colors(default_css)
+        for theme, overrides in [('dark', {}), ('light', colors(light_css))]:
+            button = defaults['button'] | overrides.get('button', {})
+            body = defaults['body'] | overrides.get('body', {})
+            error = defaults['p'] | overrides.get('p', {})
+            for text, foreground, background in [('Sign in', button['color'], button['background']),
+                                                 ('error', error['color'], body['background'])]:
+                with self.subTest(theme=theme, text=text):
+                    low, high = sorted((luminance(foreground), luminance(background)))
+                    ratio = (high + 0.05) / (low + 0.05)
+                    self.assertGreaterEqual(ratio, 4.5, f'{foreground} on {background} is {ratio:.2f}:1')
+
+
 class AuthTests(unittest.TestCase):
     def setUp(self):
         self.folder = TemporaryDirectory()
@@ -22,7 +57,7 @@ class AuthTests(unittest.TestCase):
         for patch in self.patches:
             patch.start()
         self.http = ThreadingHTTPServer(('127.0.0.1', 0), server.Handler)
-        threading.Thread(target=self.http.serve_forever, daemon=True).start()
+        threading.Thread(target=self.http.serve_forever, kwargs={'poll_interval': .01}, daemon=True).start()
         self.port = self.http.server_address[1]
 
     def tearDown(self):
@@ -78,7 +113,11 @@ class AuthTests(unittest.TestCase):
         self.assertFalse(auth.tailscale_signed_in('owner@example.com', '100.64.0.5'))  # only Serve on this machine may vouch
 
     def test_login_page_and_icons_are_public(self):
-        self.assertEqual(self.request('GET', '/mobile/login')[0].status, 200)
+        response, page = self.request('GET', '/mobile/login')
+        self.assertEqual(response.status, 200)
+        self.assertIn(b'<title>Tether</title>', page)
+        self.assertIn(b'<label for="access-token">Access token', page)
+        self.assertIn(b'id="access-token" name="token" type="password"', page)
         self.assertEqual(self.request('GET', '/mobile/icon-192.png')[0].status, 200)
 
     def test_right_token_sets_a_session_cookie(self):
@@ -92,7 +131,10 @@ class AuthTests(unittest.TestCase):
         self.assertEqual(page.status, 200)
 
     def test_wrong_token_and_forged_cookie_are_refused(self):
-        self.assertEqual(self.sign_in('nope')[0].status, 401)
+        response, page = self.sign_in('nope')
+        self.assertEqual(response.status, 401)
+        self.assertIn(b'aria-describedby="login-error"', page)
+        self.assertIn(b'<p id="login-error">', page)
         self.assertEqual(self.request('GET', '/mobile/api/sessions', headers={'Cookie': auth.COOKIE + '=forged'})[0].status, 401)
 
     def test_client_id_uses_the_proxy_address_only_when_trusted_and_local(self):
@@ -167,7 +209,7 @@ class AuthTests(unittest.TestCase):
         from functools import partial
         http = ThreadingHTTPServer(('127.0.0.1', 0),
                                    partial(server.BrowserLiveOriginHandler, panel_browser=browser.BROWSER))
-        threading.Thread(target=http.serve_forever, daemon=True).start()
+        threading.Thread(target=http.serve_forever, kwargs={'poll_interval': .01}, daemon=True).start()
         self.addCleanup(http.server_close)
         self.addCleanup(http.shutdown)
         return http.server_address[1]

@@ -31,9 +31,9 @@ import paths
 import tether_zone
 from projects import ProjectError, _read, _write, invalid
 
-# A backlog save is at most 1 MiB (projects_api.py BACKLOG_BODY_LIMIT). 200,000 characters fit in any language,
-# 4 bytes each at most in UTF-8, with room for the JSON around them.
-LIMIT = 200000
+# A backlog save is at most 2 MiB (projects_api.py BACKLOG_BODY_LIMIT).
+# 400,000 characters need at most 1.6 MB in UTF-8 (4 bytes each), with room for the JSON around them.
+LIMIT = 400000
 # Past ARCHIVE_AT characters, finished items move to DONE.md, in file order, until the list is at ARCHIVE_TO or less.
 # Agents read the whole list, so it stays short; LIMIT is room for a list with many open items.
 ARCHIVE_AT, ARCHIVE_TO = 48000, 36000
@@ -48,7 +48,7 @@ ID = re.compile(r'(?<!\s)\s+#B([0-9]+)\s*$')  # every item ends with its ID, lik
 ID_QUERY = re.compile(r'#?[Bb]([0-9]+)')
 STATUS = re.compile(r'\s+- (?:Doing|Done):')
 PANE_HINT = re.compile(r'pane (%[0-9]+)')
-ARCHIVE_STAMP = re.compile(r' \(moved [0-9]{4}-[0-9]{2}-[0-9]{2} [0-9]{2}:[0-9]{2}\)$')
+ARCHIVE_STAMP = re.compile(rf' \(moved {tether_zone.STAMP_PATTERN}\)$')
 WORKTREE = re.compile(r'gitdir:\s*(.+?)/\.git/worktrees/')
 _SEEN = 'backlog-seen.json'
 _observed_files = None
@@ -203,7 +203,7 @@ def _archive(text, everything=False):
         moved, lines, drop = _finished(text, everything)  # the list must fit: this week's finished items move too
     if not moved:
         return text
-    stamp = tether_zone.stamp()
+    stamp = tether_zone.stamp_exact()
     out, last = [], None
     for section, block in moved:
         if section != last:

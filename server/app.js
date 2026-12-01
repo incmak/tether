@@ -638,28 +638,57 @@ latest.addEventListener('click', bottom);
 addEventListener('scroll', () => { if (!latest.hidden && nearBottom()) latest.hidden = true; }, {passive: true});
 // Live screen: a read-only view of the tmux pane itself, for anything the chat view does not show.
 const screenDialog = document.querySelector('#screen-dialog'), screenText = document.querySelector('#screen-text'), screenMeta = document.querySelector('#screen-meta');
-let screenTimer = null, screenLines = 80, screenBusy = false, screenLast = '';
-async function refreshScreen() {
-  if (screenBusy || !screenDialog.open || document.hidden || !selected) return;
-  screenBusy = true;
+let screenTimer = null, screenLines = 80, screenBusy = null, screenLast = '';
+const screenTimeOptions = {hour: '2-digit', minute: '2-digit', second: '2-digit'};
+const screenBrowserTime = new Intl.DateTimeFormat([], {...screenTimeOptions, timeZoneName: 'short'});
+let screenZoneLoad;
+async function loadScreenZone(previous) {
+  let prefs;
   try {
-    const response = await fetch('/mobile/api/screen?session=' + encodeURIComponent(selected) + '&lines=' + screenLines, {cache: 'no-store'});
-    if (!response.ok || !response.headers.get('content-type')?.includes('application/json')) throw new Error('Could not read the screen.');
-    const data = await response.json();
-    const selection = getSelection();
-    const selecting = selection && !selection.isCollapsed && screenText.contains(selection.anchorNode);
-    if (data.text !== screenLast && !selecting) {   // never replace text while someone is selecting it to copy
-      const follow = screenText.scrollHeight - screenText.scrollTop - screenText.clientHeight < 60;
-      screenText.textContent = data.text; screenLast = data.text;
-      if (follow) screenText.scrollTop = screenText.scrollHeight;
+    const response = await fetch('/mobile/api/prefs', {cache: 'no-store'});
+    const type = response.headers.get('content-type')?.split(';', 1)[0].trim().toLowerCase();
+    if (!response.ok || type !== 'application/json') return previous;
+    prefs = await response.json();
+  } catch { return previous; }
+  const zone = prefs?.zone;
+  if (typeof zone !== 'string' || !zone) return null;
+  try { return new Intl.DateTimeFormat([], {...screenTimeOptions, timeZone: zone}); }
+  catch (error) {
+    if (!(error instanceof RangeError)) throw error;
+    return null;
+  }
+}
+async function refreshScreen() {
+  const zoneLoad = screenZoneLoad;
+  if (screenBusy === zoneLoad || !screenDialog.open || document.hidden || !selected) return;
+  screenBusy = zoneLoad;
+  try {
+    try {
+      const response = await fetch('/mobile/api/screen?session=' + encodeURIComponent(selected) + '&lines=' + screenLines, {cache: 'no-store'});
+      if (!response.ok || !response.headers.get('content-type')?.includes('application/json')) throw new Error('Could not read the screen.');
+      const data = await response.json();
+      if (!screenDialog.open || zoneLoad !== screenZoneLoad) return;
+      const selection = getSelection();
+      const selecting = selection && !selection.isCollapsed && screenText.contains(selection.anchorNode);
+      if (data.text !== screenLast && !selecting) {   // never replace text while someone is selecting it to copy
+        const follow = screenText.scrollHeight - screenText.scrollTop - screenText.clientHeight < 60;
+        screenText.textContent = data.text; screenLast = data.text;
+        if (follow) screenText.scrollTop = screenText.scrollHeight;
+      }
+    } catch (error) {
+      if (screenDialog.open && zoneLoad === screenZoneLoad) screenMeta.textContent = error.message;
+      return;
     }
-    screenMeta.textContent = 'updated ' + new Date().toLocaleTimeString([], {hour: '2-digit', minute: '2-digit', second: '2-digit'});
-  } catch (error) { screenMeta.textContent = error.message; }
-  finally { screenBusy = false; }
+    const formatter = await zoneLoad;
+    if (screenDialog.open && zoneLoad === screenZoneLoad) {
+      screenMeta.textContent = 'updated ' + (formatter || screenBrowserTime).format(new Date());
+    }
+  } finally { if (screenBusy === zoneLoad) screenBusy = null; }
 }
 function openScreen() {
   if (!selected) return;
   screenLast = ''; screenText.textContent = ''; screenMeta.textContent = 'loading…';
+  screenZoneLoad = loadScreenZone(screenZoneLoad);
   screenDialog.showModal(); refreshScreen();
   clearInterval(screenTimer); screenTimer = setInterval(refreshScreen, 1000);
   setTimeout(() => { screenText.scrollTop = screenText.scrollHeight; }, 300);

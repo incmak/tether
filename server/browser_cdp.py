@@ -82,52 +82,17 @@ def peer_pane(peer_port, server_port, *, read_text=_read_text, list_dir=procinfo
         return _darwin_peer_pane(peer_port, server_port, pane_reader, clock, uid)
     deadline = clock() + 2
     uid = os.getuid() if uid is None else uid
+
+    def check():
+        if clock() >= deadline:
+            raise TimeoutError
+
     try:
-        inode = None
-        for table in (procinfo.ROOT + '/net/tcp', procinfo.ROOT + '/net/tcp6'):
-            if clock() >= deadline:
-                return None
-            try:
-                rows = read_text(table).splitlines()[1:]
-            except OSError:
-                continue
-            for row in rows:
-                if clock() >= deadline:
-                    return None
-                fields = row.split()
-                if len(fields) > 9 and fields[3] == '01':
-                    local = int(fields[1].rsplit(':', 1)[1], 16)
-                    remote = int(fields[2].rsplit(':', 1)[1], 16)
-                    if local == peer_port and remote == server_port and int(fields[7]) == uid:
-                        inode = fields[9]
-                        break
-            if inode:
-                break
+        inode = procinfo.tcp_socket_inode(peer_port, server_port, uid, procinfo.ROOT, read=read_text, check=check)
         if not inode:
             return None
-        pid = None
-        for name in list_dir(procinfo.ROOT):
-            if clock() >= deadline:
-                return None
-            if not name.isdigit():
-                continue
-            folder = procinfo.ROOT + '/' + name
-            try:
-                if uid_of(folder) != uid:
-                    continue
-                for fd in list_dir(folder + '/fd'):
-                    if clock() >= deadline:
-                        return None
-                    try:
-                        if read_link(folder + '/fd/' + fd) == 'socket:[%s]' % inode:
-                            pid = int(name)
-                            break
-                    except OSError:
-                        continue
-            except OSError:
-                continue
-            if pid:
-                break
+        pid = procinfo.pid_with_socket(inode, uid, procinfo.ROOT, ls=list_dir, link=read_link,
+                                       owner=uid_of, check=check)
         if not pid or clock() >= deadline:
             return None
         panes = {}
@@ -135,13 +100,8 @@ def peer_pane(peer_port, server_port, *, read_text=_read_text, list_dir=procinfo
             parts = line.split()
             if len(parts) == 2 and re.fullmatch(r'%\d+', parts[0]):
                 panes[int(parts[1])] = parts[0]
-        visited = set()
-        while pid > 0 and pid not in visited and clock() < deadline:
-            if pid in panes:
-                return panes[pid]
-            visited.add(pid)
-            # comm can contain spaces and parentheses; ppid follows the final ') state'.
-            pid = int(read_text(procinfo.ROOT + '/%d/stat' % pid).rsplit(')', 1)[1].split()[1])
+        return procinfo.pane_for_pid(
+            pid, panes, lambda n: procinfo.stat_parent(read_text(f'{procinfo.ROOT}/{n}/stat')), check)
     except (OSError, ValueError, IndexError, subprocess.SubprocessError):
         pass
     return None
@@ -707,6 +667,9 @@ class Proxy:
     def owns_context(self, context):
         with self.lock:
             return any(context in client.contexts for client in self.clients if not client.closed)
+
+    def owns_target(self, target_id):
+        return False  # Test browser agent pages are identified by context.
 
     def browser_stopped(self):
         with self.lock:

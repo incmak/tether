@@ -10,6 +10,7 @@ ROLES = {'reviewer': 'Review', 'advisor': 'Advisor', 'second-advisor': 'Second a
 DONE = '@tether_done'
 REOPENED = '@tether_reopened'
 DONE_AT = '@tether_done_at'
+DONE_BY = '@tether_done_by'
 CLOSE_AFTER = 24 * 3600
 
 
@@ -157,13 +158,19 @@ def annotate_done(rows, entries, options, user_prompt_at=None):
         read_prompt = (lambda _: 0) if holds else (lambda _: float('inf'))
         if holds:
             row['done_mark'] = True
+            row['done_by'] = marks.done_by if marks.done_by in ('agent', 'user') else 'user'
         if pane not in pending and is_done(entry, row, children.get(pane, []), marks, done, read_prompt):
             row['done'] = True
 
 
 def set_marks(pane, run, **values):
     """Publish related mark changes in one tmux command."""
-    names = {'done': DONE, 'reopened': REOPENED, 'done_at': DONE_AT}
+    names = {'done': DONE, 'reopened': REOPENED, 'done_at': DONE_AT, 'done_by': DONE_BY}
+    if 'done' in values and values['done'] is None:
+        author = values.pop('done_by', None)
+        values['done_by'] = author  # Clear Done before its author, even if the last unset fails.
+    elif values.get('done') is not None and 'done_by' in values:
+        values = {'done_by': values.pop('done_by'), **values}  # Write the author first, so a Done mark never shows a stale one.
     command = [paths.TMUX]
     for name, value in values.items():
         if len(command) > 1:

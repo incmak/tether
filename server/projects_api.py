@@ -13,7 +13,8 @@ import projects
 
 PREFIX = '/mobile/api/projects/'
 BODY_LIMIT = 262144
-BACKLOG_BODY_LIMIT = 1 << 20  # the whole backlog text in one save (backlog.LIMIT)
+BACKLOG_BODY_LIMIT = 2 << 20  # the whole backlog text in one save (backlog.LIMIT)
+NOTE_BODY_LIMIT = 12 * projects.NOTE_LIMIT + 4096  # JSON can use two six-byte escapes per Unicode character
 # Who added an item from the browser: the chat where the text was selected (agent_backlog_cli.py source).
 SOURCE = re.compile(r"(claude|codex)(?: · (?:tmux \$[0-9]+|pane %[0-9]+|chat [A-Za-z0-9_-]{1,80}))*")
 
@@ -66,7 +67,8 @@ def post(handler, home=None):
 
     def work():
         size = int(handler.headers.get('Content-Length', '0') or 0)
-        if not 0 < size <= (BACKLOG_BODY_LIMIT if name == 'backlog' else BODY_LIMIT):
+        limit = {'backlog': BACKLOG_BODY_LIMIT, 'note': NOTE_BODY_LIMIT}.get(name, BODY_LIMIT)
+        if not 0 < size <= limit:
             raise projects.ProjectError(413, 'Invalid request.')
         body = json.loads(handler.rfile.read(size))
         if not isinstance(body, dict):
@@ -86,6 +88,13 @@ def post(handler, home=None):
             return {'line': backlog.start(body.get('item'), body.get('who'))}
         pid = body.get('project')
         projects.bundle(pid)  # checks the id
+        if name in ('note', 'note-delete'):
+            note_revision = body.get('note_revision')
+            if not isinstance(note_revision, str) or not re.fullmatch(r'[0-9a-f]{64}', note_revision):
+                raise projects.ProjectError(409, 'Reopen the note before saving or deleting it.')
+            if name == 'note':
+                return projects.write_note(pid, body.get('name'), body.get('text'), note_revision)
+            return projects.delete_note(pid, body.get('name'), note_revision)
         revision = body.get('revision')
         if name == 'instructions':
             projects.set_instructions(pid, body.get('text'), revision)
@@ -95,10 +104,6 @@ def post(handler, home=None):
             projects.pin(pid, body.get('path'), body.get('mode'), revision, home)
         elif name == 'unpin':
             projects.unpin(pid, body.get('name'), revision)
-        elif name == 'note':
-            projects.write_note(pid, body.get('name'), body.get('text'))
-        elif name == 'note-delete':
-            projects.delete_note(pid, body.get('name'))
         elif name == 'seen':
             projects.mark_seen(pid)
         else:

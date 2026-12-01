@@ -232,6 +232,11 @@ class DarwinTests(DarwinFixtures):
                                         '-sTCP:ESTABLISHED', '-F', 'pn'],
                                        capture_output=True, text=True, timeout=1)
 
+    def test_socket_owner_rejects_output_from_failed_lsof(self):
+        with patch.object(procinfo.subprocess, 'run', return_value=SimpleNamespace(
+                stdout='p21765\nn127.0.0.1:55001->127.0.0.1:29000\n', returncode=1)):
+            self.assertIsNone(procinfo.socket_owner(55001, 29000, 501, addresses=('127.0.0.1', '127.0.0.1')))
+
 
 class SysctlIOTests(unittest.TestCase):
     def test_size_query_then_read(self):

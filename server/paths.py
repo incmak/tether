@@ -103,6 +103,12 @@ def friday_think():
     return Path(os.environ.get('TETHER_FRIDAY_THINK') or TETHER / 'projects' / 'friday-think')
 
 
+def shared_roots():
+    """The data folders the Friday worker shares with the server. Compared at each Live start (friday_proxy)."""
+    return {name: str(os.path.realpath(path)) for name, path in
+            dict(notes=friday_notes(), tether=TETHER, config=CONFIG, cache=CACHE).items()}
+
+
 def task_sources():
     """Settings and last complete Microsoft task snapshots (task_sources.py)."""
     return Path(os.environ.get('TETHER_TASK_SOURCES') or TETHER / 'task-sources')

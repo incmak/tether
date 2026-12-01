@@ -1,0 +1,375 @@
+.compact-chat > .chat-header {
+  flex: none;
+  flex-wrap: wrap-reverse;
+  min-height: 0;
+  gap: 0;
+  padding: 0;
+  border-bottom: 0;
+  box-shadow: inset 0 -1px var(--line);
+  background: var(--sidebar);
+}
+
+.compact-chat .chat-header-tabs {
+  display: flex;
+  align-items: center;
+  flex: 1 0 max-content;
+  min-width: 0;
+  max-width: 100%;
+  height: 40px;
+  padding-inline: var(--compact-bar-start, 8px) 10px;
+}
+.compact-chat .chat-header-tabs .pane-tabs {
+  align-self: flex-end;
+  height: 34px;
+  flex: 1 1 auto;
+  min-width: 0;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  overscroll-behavior-x: contain;
+}
+.compact-chat .pane-tabs > :is([role=tab], .tab-add) { min-height: 0; }
+.compact-chat .chat-header button:focus-visible { outline: 2px solid var(--focus); outline-offset: -2px; }
+.compact-chat .group-switch {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  flex: none;
+  min-height: 28px;
+  max-width: 220px;
+  margin-right: 6px;
+  padding: 0 8px 0 10px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius);
+  font-size: 13px;
+  font-weight: 600;
+}
+.compact-chat .group-switch .group-name { min-width: 0; max-width: none; }
+.compact-chat .group-switch > :is(svg, .group-badge) { flex: none; }
+
+.compact-chat .chat-header-tools {
+  display: flex;
+  align-items: center;
+  flex: 0 0 auto;
+  width: max-content;
+  max-width: 100%;
+  height: 40px;
+  margin-left: auto;
+  padding-right: var(--compact-bar-end, 10px);
+}
+.compact-chat .chat-header-tools > .chat-title {
+  flex: 0 1 auto;
+  min-width: 112px;
+  min-height: 40px;
+  padding-inline: 8px;
+  font-size: 12px;
+  text-align: left;
+  color: var(--muted);
+}
+.compact-chat .chat-title > span { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+
+.compact-chat .chat-header-tools > :is(.icon-button, .keys-container, .oldest-button) { flex: none; margin-inline: 0; }
+:where(.tablet-shell) .compact-chat .chat-header-tools > .oldest-button.compact,
+.compact-status-chip {
+  height: 28px;
+  min-height: 28px;
+  font-size: 12px;
+}
+.compact-status-anchor { position: relative; flex: none; margin-right: 4px; }
+.compact-status-chip {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  padding: 0 8px;
+  border: 1px solid var(--line);
+  border-radius: 999px;
+  background: var(--surface);
+  color: var(--accent-ink);
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+.compact-status-chip.pins-status-chip { color: var(--pin); }
+button.compact-status-chip[aria-expanded=true] { background: var(--hover); }
+.compact-status-anchor > .agent-pop {
+  position: absolute;
+  width: 340px;
+  right: 0;
+  top: calc(100% + 6px);
+  max-height: var(--compact-chip-menu-height, calc(100dvh - 56px));
+  transform-origin: top right;
+}
+
+:where(.tablet-shell) .compact-chat .chat-header > .mobile-menu { display: none; }
+.compact-chat .chat-header-tools > .side-pin-toggle { display: inline-flex; }
+:where(.tablet-shell) .compact-chat .chat-header-tools > :is(.review-toggle, .side-pin-toggle, .search-toggle, .terminal-toggle),
+:where(.tablet-shell) .compact-chat .keys-container > .icon-button {
+  width: 40px;
+  height: 40px;
+  min-height: 40px;
+}
+:where(.tablet-shell) .compact-chat .keys-container > .icon-button > svg { width: 20px; height: 20px; }
+:where(.tablet-shell) .compact-chat .keys-menu {
+  top: 42px;
+  max-height: calc(100dvh - 40px - env(safe-area-inset-bottom));
+  overflow-y: auto;
+  overscroll-behavior: contain;
+}
+
+.tablet-shell[data-tablet-panel=closed] .compact-chat:not(.shell-page) {
+  --chat-column: 860px;
+  --composer-width: calc(var(--chat-column) + 28px);
+}
+
+@media (min-height: 501px) {
+  :where(.tablet-shell) .compact-chat:not(.shell-page) .composer-area {
+    container: tablet-composer / inline-size;
+    padding-block: 2px max(8px, env(safe-area-inset-bottom));
+  }
+
+  @container tablet-composer (min-width: 640px) {
+    :where(.tablet-shell) .compact-chat .composer.compact {
+      display: flex;
+      align-items: center;
+      gap: 4px;
+      height: 54px;
+      padding: 6px;
+    }
+    :where(.tablet-shell) .compact-chat .composer.compact .composer-input { flex: 1 1 9rem; order: 2; min-width: 0; }
+    :where(.tablet-shell) .compact-chat .composer.compact textarea { min-height: 26px; max-height: 26px; overflow: hidden; font-size: 15px; line-height: 26px; }
+    :where(.tablet-shell) .compact-chat .composer.compact :is(.composer-controls, .composer-controls > div:first-child) { display: contents; }
+    :where(.tablet-shell) .compact-chat .composer.compact .attach-container { flex: none; order: 1; }
+    :where(.tablet-shell) .compact-chat .composer.compact .composer-pills { flex: 0 1 auto; order: 3; }
+    :where(.tablet-shell) .compact-chat .composer.compact .composer-controls > div:last-child { order: 4; }
+    :where(.tablet-shell) .compact-chat .composer.compact .composer-status { display: none; }
+    :where(.tablet-shell) .compact-chat .composer.compact :is(.attach, .mic, .send-button) {
+      flex: none;
+      width: 40px;
+      height: 40px;
+      min-height: 40px;
+      padding: 0;
+    }
+
+    /* composerMorph.ts animates the outline from the bottom and moves the existing controls. */
+    :where(.tablet-shell) .compact-chat .composer[data-morph] { position: relative; isolation: isolate; transition: none; }
+    :where(.tablet-shell) .compact-chat .composer[data-morph], :where(.tablet-shell) .compact-chat .composer[data-morph]:focus-within { border-color: transparent; background: transparent; box-shadow: none; }
+    :where(.tablet-shell) .compact-chat .composer[data-morph]::before { content: ''; position: absolute; z-index: -1; inset: auto -1px -1px; border: 1px solid var(--line); border-radius: inherit; background: var(--surface); pointer-events: none; }
+    :where(.tablet-shell) .compact-chat .composer[data-morph]:focus-within::before { border-color: var(--muted); box-shadow: 0 0 0 1px var(--muted); }
+  }
+}
+
+/* The tablet keeps the touch targets and the device's safe areas. */
+.tablet-shell .compact-chat {
+  --compact-bar-start: max(8px, env(safe-area-inset-left));
+  --compact-bar-end: max(10px, env(safe-area-inset-right));
+  --compact-chip-menu-height: calc(100dvh - 56px - env(safe-area-inset-bottom));
+}
+:where(.tablet-shell) .compact-chat .chat-header-tools > .chat-title { touch-action: pan-y; }
+
+/* Desktop uses the same wrapping bar with mouse targets and an always reachable new tab button. */
+.with-rail .compact-chat {
+  --compact-bar-end: 8px;
+}
+.with-rail .compact-chat > .chat-header { --header-control: 32px; }
+.with-rail .compact-chat > .chat-header[draggable="true"] { --header-control: 30px; cursor: grab; }
+.with-rail .compact-chat :is(.chat-header-tabs, .chat-header-tools) { gap: 2px; }
+.with-rail .compact-chat .chat-header-tabs { padding-right: 8px; }
+.with-rail .compact-chat .chat-header-tabs:empty { display: none; }
+.with-rail .compact-chat .slot-badge { margin-right: 4px; }
+.with-rail .compact-chat .group-switch { margin-right: 4px; background: var(--surface); }
+.with-rail .compact-chat .group-switch:hover { background: var(--hover); }
+/* The percentage basis is indefinite during max-content sizing. Containment and the cancelled row gap give the
+   chips zero intrinsic width. Once the header wraps, this slot can grow into the space the tabs leave free. */
+.group-closed-slot {
+  position: relative;
+  contain: inline-size;
+  flex: 1 0 min(100%, var(--group-closed-basis, 0px));
+  min-inline-size: 0;
+  max-inline-size: 0;
+  margin-inline-start: -2px;
+}
+.group-chip-measure { position: absolute; inset: 0 auto auto 0; width: 0; height: 0; overflow: clip; visibility: hidden; }
+.group-chip-measure > .group-chip-line { width: max-content; }
+.group-chip-line { display: flex; gap: 4px; padding-inline-start: 4px; }
+.group-chip {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex: none;
+  height: 28px;
+  padding: 0 9px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius);
+  color: var(--muted);
+  font-size: 12.5px;
+  white-space: nowrap;
+}
+.group-chip .group-name { max-width: 72px; }
+.group-chip .state-dot.idle { box-shadow: inset 0 0 0 1.5px var(--muted); }
+.group-chip .group-badge { min-width: 16px; height: 16px; padding-inline: 4px; font-size: 10px; line-height: 16px; }
+.group-chip:hover { background: var(--surface); color: var(--text); }
+.group-chip.drop-over { background: var(--accent-soft); }
+.group-chip[draggable="true"] { cursor: grab; }
+.group-chip.dragging { opacity: .5; }
+.group-chip.group-more { gap: 4px; padding-inline-end: 7px; font-weight: 600; }
+.group-preview-anchor { flex: none; }
+.group-preview {
+  position: fixed;
+  inset: auto;
+  inline-size: min(260px, calc(100vw - 16px));
+  margin: 0;
+  padding: 6px 0 0;
+  border: 0;
+  background: transparent;
+  color: var(--text);
+  overflow: visible;
+}
+/* The clear padding joins the chip to the card so the pointer can travel straight onto its tabs. */
+.group-preview[data-above] { padding-block: 0 6px; }
+.group-preview-card {
+  max-block-size: min(248px, var(--group-preview-room, 248px));
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  padding: 6px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-lg);
+  background: var(--surface);
+  box-shadow: 0 8px 24px #00000026;
+  font-size: 12.5px;
+}
+.group-preview-card p { margin: 0; padding: 4px 6px; font-weight: 600; overflow-wrap: anywhere; }
+.group-preview-card ul { margin: 0; padding: 0; list-style: none; }
+.group-preview-card button {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  width: 100%;
+  min-height: 28px;
+  padding: 3px 6px;
+  border-radius: var(--radius);
+  text-align: start;
+  overflow-wrap: anywhere;
+}
+@media (hover: none) { .group-preview { display: none; } }
+.with-rail .compact-chat .chat-tab-strip {
+  display: flex;
+  align-self: flex-end;
+  min-width: 0;
+  height: 32px;
+}
+.with-rail .compact-chat .chat-header-tabs .pane-tabs { height: 100%; }
+.with-rail .compact-chat:not([data-strip-scroll]) .chat-header-tabs .pane-tabs { overscroll-behavior-x: auto; }
+.with-rail .chat-tab-strip [role=tab] {
+  max-width: 100%;
+  padding-inline: 10px;
+  font-size: 12.5px;
+}
+.with-rail .chat-tab-strip .closable [role=tab] { padding-right: 30px; }
+/* The close button overlays its tab. Keep the last tab's edge inside the scroll area. */
+.with-rail .pane-tabs.closable button.tab-close { margin-right: 4px; }
+.with-rail .chat-tab-strip .tab-add {
+  display: grid;
+  place-items: center;
+  flex: none;
+  width: var(--header-control);
+  min-height: 0;
+  border-radius: var(--radius) var(--radius) 0 0;
+  color: var(--muted);
+}
+.with-rail .chat-tab-strip .tab-add:hover { background: var(--hover); color: var(--text); }
+.with-rail .compact-chat .chat-header-tools .icon-button {
+  width: var(--header-control);
+  height: var(--header-control);
+  min-height: 0;
+}
+.with-rail .compact-chat .chat-header-tools .icon-button > svg { width: 16px; height: 16px; }
+.with-rail .compact-chat .chat-header-tools > .chat-title {
+  display: flex;
+  align-items: center;
+  min-width: 24px;
+  min-height: 28px;
+  border-radius: var(--radius);
+}
+.with-rail .compact-chat .chat-title .chat-details-icon { display: none; }
+.with-rail .compact-chat .chat-title:hover { background: var(--hover); }
+.with-rail .compact-chat .group-list-row > button.drop-over { background: var(--accent-soft); }
+.with-rail .compact-chat .group-list-row > button[draggable="true"] { cursor: grab; }
+
+/* Keep the active terminal in view. The menu provides the other actions even before chat data loads. */
+@container (max-width: 420px) {
+  .with-rail .compact-chat .chat-header-tools > :is(.side-pin-toggle, .search-toggle).foldable,
+  .with-rail .compact-chat .chat-header-tools > .terminal-toggle.foldable:not([aria-pressed="true"]) { display: none; }
+  .with-rail .compact-chat .keys-menu > .keys-fold { display: flex; }
+}
+@container (max-width: 320px) {
+  .with-rail .compact-chat .chat-header :is(.slot-badge, .slot-pick, .slot-zoom) { display: none; }
+  .with-rail .compact-chat .keys-menu > .keys-fold-slot { display: flex; }
+  .with-rail .compact-chat .keys-menu > span.keys-fold-slot { justify-content: space-between; }
+  .with-rail .compact-chat .group-switch { max-width: min(96px, calc(100% - 92px)); padding-inline: 5px; }
+}
+@container (max-width: 280px) {
+  .with-rail .compact-chat > .chat-header { flex-wrap: wrap-reverse; }
+  .with-rail .compact-chat .chat-header-tools > .chat-title {
+    flex: 0 1 auto;
+    justify-content: center;
+    order: 0;
+    width: var(--header-control);
+    height: var(--header-control);
+    padding-inline: 0;
+  }
+  .with-rail .compact-chat .chat-title > span { display: none; }
+  .with-rail .compact-chat .chat-title .chat-details-icon { display: block; }
+  .with-rail .compact-chat .compact-status-anchor { margin-right: 0; }
+  .with-rail .compact-chat .compact-status-chip { justify-content: center; width: 24px; padding: 0; }
+  .with-rail .compact-chat .compact-status-chip > span { display: none; }
+}
+@container (max-width: 200px) {
+  .with-rail .compact-chat > .chat-header:has(.compact-status-chip) { --header-control: 24px; }
+}
+@container (max-width: 160px) {
+  .with-rail .compact-chat .chat-header-tools { gap: 0; padding-right: 2px; }
+  .with-rail .compact-chat .group-switch > .group-badge { display: none; }
+  .with-rail .chat-tab-strip .closable [role=tab] { gap: 3px; padding-inline: 5px 26px; }
+}
+
+/* Size the idle form by the width left after the desktop chat gutters. */
+.with-rail .compact-chat:not(.shell-page) .composer-area { container: desktop-composer / inline-size; }
+.with-rail .compact-chat:not(.shell-page) .composer-area:has(> .composer.compact) { padding-block: 2px 8px; }
+.with-rail .compact-chat .composer.compact :is(.attach, .mic, .send-button) {
+  flex: none;
+  width: 32px;
+  height: 32px;
+  min-height: 0;
+  padding: 0;
+}
+.with-rail .compact-chat .composer.compact .composer-status:empty { display: none; }
+.with-rail .compact-chat .composer.compact .attach-container { display: flex; }
+@container desktop-composer (min-width: 640px) {
+  .with-rail .compact-chat .composer.compact {
+    display: flex;
+    flex-direction: row;
+    align-items: center;
+    gap: 4px;
+    height: 50px;
+    padding: 6px;
+  }
+  .with-rail .compact-chat .composer.compact .composer-input { flex: 1 1 9rem; order: 2; }
+  .with-rail .compact-chat .composer.compact textarea { min-height: 26px; max-height: 26px; overflow: hidden; font-size: 15px; line-height: 26px; }
+  .with-rail .compact-chat .composer.compact :is(.composer-controls, .composer-controls > div:first-child) { display: contents; }
+  .with-rail .compact-chat .composer.compact .attach-container { flex: none; order: 1; }
+  .with-rail .compact-chat .composer.compact .composer-pills { flex: 0 1 auto; order: 3; }
+  .with-rail .compact-chat .composer.compact .composer-controls > div:last-child { order: 4; }
+  .with-rail .compact-chat .composer.compact .composer-keys { display: none; }
+  .with-rail .compact-chat .composer.compact .send-button { width: 36px; height: 36px; }
+}
+@container desktop-composer (width < 640px) {
+  .with-rail .compact-chat .composer.compact { margin-top: 2px; padding: 8px 10px 6px; }
+  .with-rail .compact-chat .composer.compact textarea { min-height: 24px; max-height: 24px; overflow: hidden; line-height: 24px; }
+  .with-rail .compact-chat .composer.compact .composer-controls { min-height: 32px; margin-top: 4px; }
+}
+/* At the smallest slot widths the existing control wrap keeps all the buttons reachable. */
+@container desktop-composer (198px <= width < 640px) {
+  .with-rail .compact-chat .composer.compact .composer-controls { flex-wrap: nowrap; gap: 2px; }
+  .with-rail .compact-chat .composer.compact .composer-controls > div:first-child { flex: 0 1 auto; flex-wrap: nowrap; gap: 2px; }
+  .with-rail .compact-chat .composer.compact .composer-pills { flex: 0 1 auto; flex-wrap: nowrap; }
+}

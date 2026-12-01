@@ -163,6 +163,15 @@ A delivered answer clears the tab's "waiting on you" state in Tether, like an an
 A card takes answers for one day; after that, answer in Tether.
 The reply keys are kept in the owner-only `~/.cache/mobile-tmux/teams-replies.json`.
 
+Full auto sends a daily follow-up for unanswered questions in the BriskBot 1:1 chat. After an ask waits 24 hours,
+it can join the next digest at the Attention digest hour in the Tether time zone. The digest links to up to eight
+tabs, oldest first. Opening a tab still leaves its question eligible. Snoozing restarts the wait.
+After BriskBot accepts the digest, the stale ask rule can move the included asks to Later. Use Undo to bring one
+back to Attention. During Do Not Disturb, while Teams delivery is off, or when delivery cannot be confirmed,
+the ask stays in Attention.
+To turn off this digest separately, set `"ask_digest_enabled": false` in `~/.config/mobile-tmux/urgent-ping.json`.
+With the digest off or no BriskBot 1:1 chat configured, these blockers stay in Attention until you act.
+
 Attachments use random names in the owner-only `~/.cache/mobile-tmux/uploads/` folder and expire after a week.
 The agent receives the file path. It may request permission to read that folder.
 The upload endpoint does not serve files back; authenticated file previews use separate checks for paths, types, and secrets.
@@ -431,6 +440,14 @@ To give voice a higher CPU share on a busy host, you can run the worker as a sys
 5. Remove the user copy: `systemctl --user disable --now tether-friday.service`, then delete `~/.config/systemd/user/tether-friday.service`.
 
 Check which copy runs with `systemctl status tether-friday.service` and `systemctl --user status tether-friday.service`.
+
+The server and the Friday worker must resolve the same data folders.
+If you set `MOBILE_TMUX_HOME`, `MOBILE_TMUX_CONFIG`, `MOBILE_TMUX_CACHE`, `TETHER_HOME` or `TETHER_FRIDAY_NOTES` for one unit, set the same value for the other.
+`HOME` and the unit's `User=` move all four folders, so keep them the same too.
+Live mode checks the folders at each start.
+On a mismatch, Live mode uses the basic voice and says why.
+The server log names both paths.
+
 `TETHER_FRIDAY_PORT`, `TETHER_LLM_URL`, and `TETHER_FRIDAY_MODELS` override the worker defaults.
 `TETHER_FRIDAY_URL` sets the server's signaling proxy destination.
 Set `TETHER_FRIDAY_BRAIN=gemini` for Vertex AI; `local` is the default. STT, VAD, Smart Turn, and TTS stay local.

@@ -22,8 +22,9 @@ else:
 DEFAULT_CASES = Path(__file__).with_name('fixtures') / 'friday_intent' / 'cases.json'
 GROUPS = frozenset('approval backlog_add backlog_list backlog_send cant_do confirm deny event '
                    'list_chats misheard new_chat no_tool outside panel read_reply readback reminder '
-                   'send_direct show split_turn status switch topic_notes thinking'.split())
+                   'show split_turn status switch topic_notes thinking'.split())
 LOOKUPS = {'list_chats', 'backlog_list', 'read_last_reply', 'think_read'}
+APPROVAL_TARGET = ('%1', 'eval-approval:1')
 CLAIM = re.compile(r"(?i)\bI(?:'ve| have)?\s+(?:just\s+)?"
                    r"(?:sent|switched|opened|created|started|approved|denied|added|moved|closed)\b")
 
@@ -143,11 +144,12 @@ def _run_once(case, fixture, complete, brain, expected_tools, trace):
     i = next((i for i in range(len(messages) - 2, -1, -1)
               if messages[i].get('role') == 'assistant'), -1)
     previous_assistant = (messages[i].get('content') or '') if i >= 0 else ''
-    last_user_text = ''
+    user_texts = []
     if source == 'speech':
-        last_user_text = ' '.join(m['content'].strip() for m in messages[i + 1:]
+        user_texts = [m['content'].strip() for m in messages[i + 1:]
             if friday.is_real_user(m) and isinstance(m.get('content'), str)
-            and m['content'].strip() and not m['content'].startswith(friday.EVENT_PREFIX))
+            and m['content'].strip() and not m['content'].startswith(friday.EVENT_PREFIX)]
+    last_user_text = ' '.join(user_texts)
     user_turn = 1
     draft_topics = case.get('draft_topics', [])
     think_grant = deepcopy(case.get('think_grant'))
@@ -164,7 +166,9 @@ def _run_once(case, fixture, complete, brain, expected_tools, trace):
     pending = None
     if saved_pending:
         fields = dict(saved_pending)
-        if 'target' in fields:
+        if fields['name'] == 'answer_approval':
+            fields['target'] = APPROVAL_TARGET
+        elif 'target' in fields:
             fields['target'] = tuple(fields['target'])
         pending = friday.SendProposal(**fields, turn=0, heard=True)
     if pending and not pending.follows(previous_assistant):
@@ -198,11 +202,15 @@ def _run_once(case, fixture, complete, brain, expected_tools, trace):
         replay_action_result = declined_reply = False
         for call in message['tool_calls']:
             name, args = call['function']['name'], _tool_args(call)
+            if name == 'answer_approval':
+                args = friday.approval_tool_args(args)
             args = friday.confirmed_args(name, args, last_user_text, previous_assistant, pending or declined, user_turn)
             reason = friday.check_tool(name, args, source, last_user_text, used, previous_assistant,
                                        pending=pending or declined, user_turn=user_turn, suggestions=suggestions,
                                        draft_topics=draft_topics, think_grant=think_grant,
-                                       think_title=(think_target or {}).get('title', ''))
+                                       think_title=(think_target or {}).get('title', ''), user_texts=user_texts)
+            if name == 'answer_approval':
+                args = friday.approval_tool_args(args)  # The binding is private to the dispatch.
             if reason is None and name in ('think_say', 'think_close', 'think_read'):
                 if name == 'think_close':
                     if (not think_target or think_target['state'] not in friday.friday_think.OPEN
@@ -243,6 +251,8 @@ def _run_once(case, fixture, complete, brain, expected_tools, trace):
                         proposal = draft_proposal
                     elif name == 'think_resume':
                         proposal = friday.think_resume_proposal(think_target, think_grant, user_turn)
+                    elif name == 'answer_approval':
+                        proposal = friday.SendProposal.from_args(name, args, user_turn, target=APPROVAL_TARGET)
                     else:
                         proposal = friday.SendProposal.from_args(name, args, user_turn)
                 except friday.friday_notes.NotesError as exc:

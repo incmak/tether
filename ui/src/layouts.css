@@ -1,5 +1,4 @@
-/* Layouts (layouts.ts). App.tsx sets these attributes on main.app-shell. Classic sets none of them and no inline
-   style, so Classic keeps App.css exactly as it is.
+/* Layouts (layouts.ts). App.tsx sets these attributes on main.app-shell. Classic uses its flex layout from App.css.
    - data-grid: the wide chat screen with a layout. gridStyle() writes the columns and the area names
      (activity, sessions, chat, status, waiting, inbox).
    - data-gap: the panels float as cards, --l-gap apart, with --l-radius corners.
@@ -9,11 +8,10 @@
 .app-shell[data-grid] > * { grid-area: chat; min-width: 0; min-height: 0; }
 .app-shell[data-grid] > .app-rail { grid-area: activity; }
 .app-shell[data-grid] > .sidebar { grid-area: sessions; width: auto; }
-.app-shell[data-grid] > .inbox { grid-area: inbox; }
+.app-shell[data-grid] > .inbox { grid-area: inbox; width: auto; }  /* gridStyle() sizes the column */
 .app-shell[data-grid] > .l-status { grid-area: status; }
 .app-shell[data-grid] > .l-waiting { grid-area: waiting; }
 .app-shell[data-sessions="off"] > .sidebar { display: none; }
-.app-shell[data-tabs="off"] .pane-tabs { display: none; }
 
 /* The chat stays at the layout's width in the middle. Split panes keep the full width. */
 .app-shell[data-centre] .workspace-body:not(:has(.slots.multi)) { width: 100%; max-width: var(--l-chat); margin-inline: auto; }
@@ -50,8 +48,7 @@
 .l-status-kind { flex: none; color: var(--attention); font-size: 11.5px; font-weight: 600; }
 .l-status-group.idle .l-status-row { color: var(--muted); }
 
-/* data-activity: the layout asks for an icon bar, so the rail is narrow and marks the open screen with a bar. */
-.app-shell[data-activity] > .app-rail { width: 48px; padding: 8px 0; }
+/* Layouts with an activity panel mark the open screen with a bar. */
 .app-shell[data-activity] .app-rail-button[aria-current="page"] { background: none; box-shadow: inset 2px 0 0 var(--accent); border-radius: 0; }
 
 /* VS Code: square tabs with an accent line on the open tab, and a short bottom panel. */
@@ -59,8 +56,8 @@
 .app-shell[data-layout="vscode"][data-grid] > .l-waiting[data-edge] { max-height: 170px; }
 
 /* Zed: no lines under the header or the tabs, centred tabs. */
-.app-shell[data-layout="zed"][data-grid] :is(.chat-header, .pane-tabs, .workspace-bar) { border-bottom-color: transparent; }
-.app-shell[data-layout="zed"][data-grid] .pane-tabs { justify-content: center; }
+.app-shell[data-layout="zed"][data-grid] :is(.chat-header, .pane-tabs, .recent-tabs-row) { border-bottom-color: transparent; }
+.app-shell[data-layout="zed"][data-grid] .pane-tabs { justify-content: safe center; }
 .app-shell[data-layout="zed"][data-grid] .composer { border-radius: var(--l-radius); }
 
 /* Islands: glass cards on a night stage with two neon arcs. The layout theme sets every other colour. */
@@ -76,7 +73,7 @@
 }
 .app-shell[data-layout="islands"][data-grid] > .workspace { --card: rgb(22 17 52 / .50); }
 .app-shell[data-layout="islands"][data-grid] > .l-waiting { --card: rgb(60 40 10 / .30); box-shadow: inset 0 1px 0 rgb(255 255 255 / .18), 0 0 0 1px rgb(251 191 36 / .25), 0 0 26px rgb(251 191 36 / .22), 0 14px 34px rgb(0 0 0 / .4); }
-.app-shell[data-layout="islands"][data-grid] :is(.chat-header, .pane-tabs, .workspace-bar) { border-bottom-color: transparent; }
+.app-shell[data-layout="islands"][data-grid] :is(.chat-header, .pane-tabs, .recent-tabs-row) { border-bottom-color: transparent; }
 .app-shell[data-layout="islands"][data-grid] .pane-tabs button.active { box-shadow: 0 0 14px rgb(167 139 250 / .45), inset 0 1px 0 rgb(255 255 255 / .25); }
 .app-shell[data-layout="islands"][data-grid] .composer { background: rgb(255 255 255 / .06); border-color: rgb(255 255 255 / .14); box-shadow: inset 0 1px 0 rgb(255 255 255 / .14); }
 .app-shell[data-layout="islands"][data-grid] .slots.multi .slot { background: transparent; }
@@ -165,6 +162,10 @@ button.look-confirm.primary, button.look-confirm.secondary { background: color-m
 .lp-tabs-underline b { border-radius: 0; background: transparent; }
 .lp-tabs-underline b.on { background: transparent; box-shadow: inset 0 -2px var(--p-accent); }
 .lp-tabs-square b { border-radius: 0; }
+.lp-compact-head { display: flex; flex-wrap: wrap-reverse; align-items: center; justify-content: space-between; gap: 2px; width: 100%; margin-inline: auto; }
+.lp-compact-head .lp-tabs { max-width: 100%; padding: 0; border: 0; }
+.lp-compact-head .lp-tabs b { width: 16px; }
+.lp-compact-head > .lp-line { width: 26%; margin-left: auto; }
 .lp-messages { display: flex; flex: 1; flex-direction: column; gap: 5px; width: 100%; margin-inline: auto; padding: 6px; overflow: hidden; }
 .lp-bubble { max-width: 70%; padding: 3px 5px; border-radius: 5px; }
 .lp-them { align-self: flex-start; width: 62%; background: color-mix(in srgb, var(--p-text) 8%, var(--p-surface)); }
@@ -221,14 +222,15 @@ button.look-confirm.primary, button.look-confirm.secondary { background: color-m
 
 /* Layout variants (manifest "variants"; App.tsx sets data-v-* on the app shell). The defaults add nothing. */
 .session-avatar { display: none; }
-.app-shell[data-v-sessions="avatars"] .session-avatar { display: grid; flex: none; place-items: center; width: 34px; height: 34px; border-radius: 50%; background: hsl(var(--avatar, 210) 55% 52%); color: #fff; font-size: 13px; font-weight: 600; letter-spacing: .02em; }
-.app-shell[data-v-sessions="avatars"] :is(.session-main, .pane-children button) { min-height: 50px; }
-.app-shell[data-v-sessions="avatars"] .pane-children button { display: flex; align-items: center; gap: 10px; }
-.app-shell[data-v-sessions="avatars"] .pane-children button > .state-slot { order: 2; }
-.app-shell[data-v-sessions="avatars"] .session-main > .state-slot { order: 2; }
-.app-shell[data-v-sessions="avatars"] .session-title { font-size: 14.5px; font-weight: 500; }
-.app-shell[data-v-sessions="compact"] .session-main { min-height: 28px; gap: 8px; }
-.app-shell[data-v-sessions="compact"] .session-title { font-size: 13px; }
+/* The compact panel owns its row sizes and dot positions on desktop and tablet. */
+.app-shell[data-v-sessions="avatars"] :where(.sidebar-inner:not(.sidebar-compact)) .session-avatar { display: grid; flex: none; place-items: center; width: 34px; height: 34px; border-radius: 50%; background: hsl(var(--avatar, 210) 55% 52%); color: #fff; font-size: 13px; font-weight: 600; letter-spacing: .02em; }
+.app-shell[data-v-sessions="avatars"] :where(.sidebar-inner:not(.sidebar-compact)) :is(.session-main, .pane-children button) { min-height: 50px; }
+.app-shell[data-v-sessions="avatars"] :where(.sidebar-inner:not(.sidebar-compact)) .pane-children button { display: flex; align-items: center; gap: 10px; }
+.app-shell[data-v-sessions="avatars"] :where(.sidebar-inner:not(.sidebar-compact)) .pane-children button > .state-slot,
+.app-shell[data-v-sessions="avatars"] :where(.sidebar-inner:not(.sidebar-compact)) .session-main > .state-slot { order: 2; }
+.app-shell[data-v-sessions="avatars"] :where(.sidebar-inner:not(.sidebar-compact)) .session-title { font-size: 14.5px; font-weight: 500; }
+.app-shell[data-v-sessions="compact"] :where(.sidebar-inner:not(.sidebar-compact)) .session-main { min-height: 28px; gap: 8px; }
+.app-shell[data-v-sessions="compact"] :where(.sidebar-inner:not(.sidebar-compact)) .session-title { font-size: 13px; }
 .app-shell[data-v-chat="bubbles"] .assistant-message:not(.bang-run) { width: fit-content; max-width: min(92%, 760px); padding: 12px 16px; border-radius: 18px 18px 18px 5px; background: color-mix(in srgb, var(--text) 5%, var(--surface)); border: 1px solid var(--line); }
 /* Two attribute checks beat the Glass tab rule (glass.css), which loads later. */
 .app-shell[data-v-tabs="underline"][data-v-tabs] .pane-tabs :is(.pane-tab-pill, button.active) { border-color: transparent; border-radius: 0; background: transparent; box-shadow: inset 0 -2px var(--accent); }

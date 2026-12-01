@@ -40,6 +40,8 @@ except ImportError:
 
 
 _asyncio_handler = logging.StreamHandler(sys.__stderr__)
+APPROVAL_TARGET = ('%41', 'hash:1')
+APPROVAL_BINDING = dict(zip(friday.APPROVAL_BINDING_FIELDS, APPROVAL_TARGET))
 
 
 def setUpModule():
@@ -1088,8 +1090,10 @@ class FridayRulesTests(unittest.TestCase):
         for name, args in [
                 ('send_to_chat', {'chat': 'docs', 'prompt': 'Fix the login bug'}),
                 ('answer_approval', {'chat': 'docs', 'decision': 'approve'})]:
-            pending = friday.replace(friday.SendProposal.from_args(name, args, 0), heard=True)
+            target = APPROVAL_TARGET if name == 'answer_approval' else ()
+            pending = friday.replace(friday.SendProposal.from_args(name, args, 0, target=target), heard=True)
             previous = friday.send_readback(pending)
+            args = friday.confirmed_args(name, args, 'yes', previous, pending, 1)
             self.assertIsNone(friday.check_tool(name, args, 'speech', 'yes', set(), previous, pending, 1))
             used = {name}
             self.assertIsNotNone(friday.check_tool(name, args, 'speech', 'yes', used, previous, pending, 1))
@@ -1148,11 +1152,34 @@ class FridayRulesTests(unittest.TestCase):
                                                    'speech', 'Approve it', set()),
                                  'Name the chat that waits for approval.')
 
+    def test_approval_target_matches_browser_spoken_names(self):
+        weekly = dict(chat='weekly-reporting', pane='%40', ticket='weekly:1')
+        docs = dict(chat='Docs', **APPROVAL_BINDING)
+        self.assertEqual(friday.approval_target([weekly, docs], 'weekly reporting'), ('%40', 'weekly:1'))
+        self.assertEqual(friday.approval_target([weekly, docs], 'the docs chat'), APPROVAL_TARGET)
+        self.assertEqual(friday.approval_target([dict(chat='Straße', **APPROVAL_BINDING)], 'STRASSE'),
+                         'No chat called STRASSE is waiting for approval. Waiting: Straße.')
+        self.assertEqual(friday.approval_target([docs, dict(weekly, chat='Docs chat')], 'Docs chat'),
+                         'Multiple chats are waiting for approval: Docs, Docs chat. Ask which one.')
+
+    def test_approval_needs_an_exact_two_string_binding(self):
+        proposal = friday.SendProposal('answer_approval', 'Docs', 'approve', 0, heard=True, target=APPROVAL_TARGET)
+        args = dict(chat='Docs', decision='approve', **APPROVAL_BINDING)
+        question = friday.send_readback(proposal)
+        for pending, call in (
+                (proposal, dict(args, pane='%42')),
+                (proposal, dict(args, ticket='hash:2')),
+                (replace(proposal, target=()), args),
+                (replace(proposal, target=('%41', 1)), dict(args, ticket=1))):
+            with self.subTest(target=pending.target, call=call):
+                self.assertEqual(friday.check_tool(proposal.name, call, 'speech', 'Yes', set(),
+                                                   question, pending, 1), friday.APPROVAL_CONFIRM_REQUIRED)
+
     def test_approval_question_binds_the_chat_and_decision(self):
         for chat, decision, answers in (('Docs . Staging', 'approve', ('Yes', 'Yes, approve it', 'Okay.')),
                                         ('docs', 'deny', ('Deny', 'Yes')),
                                         ('update-bot', 'approve', ('Yes',)), ('Send Bot', 'approve', ('Yes',))):
-            proposal = friday.SendProposal('answer_approval', chat, decision, 0, heard=True)
+            proposal = friday.SendProposal('answer_approval', chat, decision, 0, heard=True, target=APPROVAL_TARGET)
             previous = friday.send_readback(proposal)
             spoken_chat = 'Docs, Staging' if chat == 'Docs . Staging' else chat
             status = 'approved' if decision == 'approve' else 'denied'
@@ -1162,7 +1189,7 @@ class FridayRulesTests(unittest.TestCase):
                     # The model may change the case; the call carries the exact name the user heard.
                     args = friday.confirmed_args(proposal.name, {'chat': f' {chat.upper()} ', 'decision': decision},
                                                  answer, previous, proposal, 1)
-                    self.assertEqual(args, {'chat': chat, 'decision': decision})
+                    self.assertEqual(args, dict(chat=chat, decision=decision, **APPROVAL_BINDING))
                     self.assertIsNone(friday.check_tool(proposal.name, args, 'speech', answer, set(),
                                                        previous, proposal, 1))
 
@@ -1170,7 +1197,7 @@ class FridayRulesTests(unittest.TestCase):
         # B489 review 4: send words never answer an approval; one tokenizer for "don't"; bad args never crash.
         confirm_required = friday.APPROVAL_CONFIRM_REQUIRED
         for decision in ('approve', 'deny'):
-            proposal = friday.SendProposal('answer_approval', 'Docs', decision, 0, heard=True)
+            proposal = friday.SendProposal('answer_approval', 'Docs', decision, 0, heard=True, target=APPROVAL_TARGET)
             question = friday.send_readback(proposal)
             for text, expected in (('Correct yes to okay.', confirm_required), ('Correct', confirm_required),
                                    ('Ahead', confirm_required), ('Okay, send it', confirm_required),
@@ -1185,7 +1212,8 @@ class FridayRulesTests(unittest.TestCase):
                                    ('Okay\u2047', confirm_required), ('Yes\u203d', confirm_required),
                                    ('Yes\u037e', confirm_required)):
                 with self.subTest(decision=decision, text=text):
-                    reason = friday.check_tool('answer_approval', {'chat': 'Docs', 'decision': decision},
+                    args = dict(chat='Docs', decision=decision, **APPROVAL_BINDING)
+                    reason = friday.check_tool('answer_approval', args,
                                                'speech', text, set(), question, proposal, 1)
                     if expected == 'not None':
                         self.assertIsNotNone(reason)
@@ -1229,7 +1257,7 @@ class FridayRulesTests(unittest.TestCase):
     def test_approval_dispatches_the_chat_the_user_heard(self):
         # B489 review: casefold("Straße") == "strasse", and the browser resolves names by its own rules.
         for heard, said in (('Straße', 'STRASSE'), ('None', None), ('Docs', 'docs')):
-            proposal = friday.SendProposal('answer_approval', heard, 'approve', 0, heard=True)
+            proposal = friday.SendProposal('answer_approval', heard, 'approve', 0, heard=True, target=APPROVAL_TARGET)
             previous = friday.send_readback(proposal)
             with self.subTest(heard=heard, said=said):
                 args = friday.confirmed_args(proposal.name, {'chat': said, 'decision': 'approve'}, 'Yes',
@@ -1253,15 +1281,15 @@ class FridayRulesTests(unittest.TestCase):
                                 # Review 2: a no or stop can withdraw the denial; "ahead" only in "go ahead".
                                 ('deny', 'No, stop!'), ('deny', 'Stop'), ('deny', 'Nope, deny'),
                                 ('approve', 'Ahead.')):
-            proposal = friday.SendProposal('answer_approval', 'docs', payload, 0, heard=True)
+            proposal = friday.SendProposal('answer_approval', 'docs', payload, 0, heard=True, target=APPROVAL_TARGET)
             previous = friday.send_readback(proposal)
             with self.subTest(payload=payload, answer=answer):
                 self.assertFalse(friday.confirms(proposal, answer))
-                self.assertNotEqual(friday.check_tool(proposal.name, {'chat': 'docs', 'decision': payload},
+                self.assertNotEqual(friday.check_tool(proposal.name, dict(chat='docs', decision=payload, **APPROVAL_BINDING),
                                                       'speech', answer, set(), previous, proposal, 1), None)
 
     def test_approval_rejects_answers_that_do_not_bind_to_the_question(self):
-        proposal = friday.SendProposal('answer_approval', 'docs', 'approve', 1, heard=True)
+        proposal = friday.SendProposal('answer_approval', 'docs', 'approve', 1, heard=True, target=APPROVAL_TARGET)
         question = 'Not approved yet. Should I approve docs? Yes or no?'
         required = 'Ask the user to confirm this approval decision first.'
         ambiguous = 'The user did not give unambiguous consent for this decision.'
@@ -1276,7 +1304,7 @@ class FridayRulesTests(unittest.TestCase):
                 ('docs', 'approve', 'Yes, but not now', question, proposal, 2, ambiguous),
                 ('docs', 'approve', "That's all, please", question, proposal, 2, required)):
             with self.subTest(chat=chat, decision=decision, answer=answer, previous=previous, pending=pending, turn=turn):
-                args = {'chat': chat, 'decision': decision}
+                args = dict(chat=chat, decision=decision, **APPROVAL_BINDING)
                 self.assertEqual(friday.check_tool(proposal.name, args, 'speech', answer, set(), previous, pending, turn),
                                  reason)
 
@@ -1317,16 +1345,16 @@ class FridayRulesTests(unittest.TestCase):
         for text, decision, allowed in cases:
             with self.subTest(text=text, decision=decision):
                 proposal = friday.SendProposal('answer_approval', 'docs', 'approve' if decision == 'invalid' else decision,
-                                               0, heard=True)
-                self.assertEqual(friday.check_tool(proposal.name, {'chat': 'docs', 'decision': decision},
+                                               0, heard=True, target=APPROVAL_TARGET)
+                self.assertEqual(friday.check_tool(proposal.name, dict(chat='docs', decision=decision, **APPROVAL_BINDING),
                     'speech', text, set(), friday.send_readback(proposal), proposal, 1) is None, allowed)
         for decision, words in [('approve', ['approve', 'approved', 'yes', 'yeah', 'yep',
                                             'ok', 'okay', 'sure', 'allow', 'go ahead']),
                                 ('deny', ['deny', 'denied', 'no', 'nope', 'reject', 'stop', "don't"])]:
             for word in words:
                 with self.subTest(word=word):
-                    proposal = friday.SendProposal('answer_approval', 'docs', decision, 0, heard=True)
-                    reason = friday.check_tool(proposal.name, {'chat': 'docs', 'decision': decision},
+                    proposal = friday.SendProposal('answer_approval', 'docs', decision, 0, heard=True, target=APPROVAL_TARGET)
+                    reason = friday.check_tool(proposal.name, dict(chat='docs', decision=decision, **APPROVAL_BINDING),
                         'speech', word.upper() + '!', set(), friday.send_readback(proposal), proposal, 1)
                     # "Don't!" to "Should I deny docs?" can mean "don't deny it": it decides nothing.
                     # B489 review 5: a past tense ("Approved!", "Denied!") is not an answer; it decides nothing.
@@ -1388,8 +1416,8 @@ class FridayRulesTests(unittest.TestCase):
         )
         for chat, text, decision, allowed in cases:
             with self.subTest(chat=chat, text=text, decision=decision):
-                proposal = friday.SendProposal('answer_approval', chat, decision, 0, heard=True)
-                reason = friday.check_tool('answer_approval', {'chat': chat, 'decision': decision},
+                proposal = friday.SendProposal('answer_approval', chat, decision, 0, heard=True, target=APPROVAL_TARGET)
+                reason = friday.check_tool('answer_approval', dict(chat=chat, decision=decision, **APPROVAL_BINDING),
                                            'speech', text, set(), friday.send_readback(proposal), proposal, 1)
                 self.assertEqual(reason is None, allowed)
 
@@ -2466,6 +2494,7 @@ class FridayRulesTests(unittest.TestCase):
         self.assertIn('Which project?', tools['new_chat']['properties']['project']['description'])
         self.assertEqual(tools['new_chat']['properties']['agent']['enum'], ['claude', 'codex'])
         self.assertEqual(tools['answer_approval']['properties']['decision']['enum'], ['approve', 'deny'])
+        self.assertEqual(set(tools['answer_approval']['properties']), {'chat', 'decision'})
         self.assertEqual(tools['open_panel']['properties']['open']['type'], 'boolean')
         self.assertEqual(tools['reminder_add']['required'], ['reminders'])
         self.assertEqual(tools['reminder_list'], {'type': 'object', 'properties': {}, 'required': []})
@@ -3072,6 +3101,181 @@ class FridayAPITests(unittest.IsolatedAsyncioTestCase):
     def setUpClass(cls):
         cls.rt = friday.runtime_types()
 
+    async def test_approval_binding_is_declared_on_each_connection_before_state(self):
+        from pipecat.transports.smallwebrtc.connection import SmallWebRTCConnection
+        from pipecat.transports.smallwebrtc.transport import SmallWebRTCTransport
+        connection = SmallWebRTCConnection(ice_servers=[])
+        models = Mock(brain=friday.brain_config({}), smart_turn=None)
+        models.tts.sample_rate = 24000
+        rt = Mock(wraps=self.rt)
+        rt.SharedVAD.return_value = None
+        transports = []
+
+        def capture_transport(*args, **kwargs):
+            transport = SmallWebRTCTransport(*args, **kwargs)
+            transports.append(transport)
+            return transport
+
+        with patch('pipecat.transports.smallwebrtc.transport.SmallWebRTCTransport', side_effect=capture_transport):
+            session = friday.Session(rt, models, connection)
+        session.rtvi.send_server_message = AsyncMock()
+        transport, = transports
+        try:
+            for peer in (connection, SimpleNamespace(pc_id='replacement-peer')):
+                with self.subTest(peer=peer.pc_id):
+                    session.rtvi.send_server_message.reset_mock()
+                    await transport._call_event_handler('on_client_connected', peer)
+                    await asyncio.gather(*(task for _, task in transport._event_tasks))
+                    session.rtvi.send_server_message.assert_awaited_once_with(
+                        {'t': 'approval_binding', 'd': {'peer': peer.pc_id}})
+                    self.assertIsNone(session.state)
+            # The client's ready message proves an open data channel: the declaration goes out again.
+            session.rtvi.send_server_message.reset_mock()
+            await session.rtvi._call_event_handler('on_client_ready')
+            await asyncio.gather(*(task for _, task in session.rtvi._event_tasks))
+            session.rtvi.send_server_message.assert_awaited_once_with(
+                {'t': 'approval_binding', 'd': {'peer': connection.pc_id}})
+        finally:
+            if session.loop_task is not None:
+                session.loop_task.cancel()
+                await asyncio.gather(session.loop_task, return_exceptions=True)
+            await connection.disconnect()
+            await session.llm._client.close()
+
+    async def approval_conversation(self, exercise):
+        session = friday.Session.__new__(friday.Session)
+        session.turn = 1
+        session.rtvi = SimpleNamespace(handle_function_call=AsyncMock())
+        service = self.rt.FridayLLM(session, friday.brain_config({}))
+
+        async def call_approval(words, previous='', **binding):
+            messages = [{'role': 'assistant', 'content': previous}, {'role': 'user', 'content': words}]
+            run = service.prepare_run(messages)
+            service._active_run.set(run)
+            service._active_response.set(SimpleNamespace(turn=session.turn, completed=False))
+            params = SimpleNamespace(function_name='answer_approval', tool_call_id=f'approval-{run.user_turn}',
+                                     arguments=dict(chat='Docs', decision='approve', **binding),
+                                     result_callback=AsyncMock())
+            await service.handle_browser_tool(params)
+            return run, params
+
+        try:
+            with patch('sys.stderr'):
+                await exercise(session, service, call_approval)
+        finally:
+            await service.cleanup()
+            await service._client.close()
+
+    async def test_approval_dispatches_the_ticket_from_question_time(self):
+        async def exercise(session, service, call_approval):
+            await session.client_message('state', {'approvals': [dict(chat='Docs', pane='%41', ticket='hash:1')]})
+            run, _ = await call_approval('Approve Docs')
+            self.assertTrue(run.readback_spoken)
+            proposal = session.pending_proposal
+            self.assertEqual(proposal.target, ('%41', 'hash:1'))
+            service.mark_readback_heard(proposal)
+            await session.client_message('state', {'approvals': [dict(chat='Docs', pane='%41', ticket='hash:3')]})
+            _, call = await call_approval('Yes', friday.send_readback(proposal))
+            session.rtvi.handle_function_call.assert_awaited_once_with(call)
+            self.assertEqual(call.arguments, dict(chat='Docs', decision='approve', pane='%41', ticket='hash:1'))
+
+        await self.approval_conversation(exercise)
+
+    async def test_approval_question_requires_one_matching_entry(self):
+        async def exercise(session, service, call_approval):
+            for data, error in (
+                    ({}, 'This page is out of date. Reload Tether, then ask again.'),
+                    ({'approvals': []}, 'No chat called Docs is waiting for approval. Waiting: none.'),
+                    ({'approvals': [dict(chat='Release', **APPROVAL_BINDING)]},
+                     'No chat called Docs is waiting for approval. Waiting: Release.'),
+                    ({'approvals': [dict(chat='Docs', **APPROVAL_BINDING),
+                                    dict(chat='Docs', pane='%42', ticket='hash:1')]},
+                     'Multiple chats are waiting for approval: Docs, Docs. Ask which one.')):
+                with self.subTest(data=data):
+                    await session.client_message('state', data)
+                    run, call = await call_approval('Approve Docs')
+                    call.result_callback.assert_awaited_once_with({'error': error})
+                    session.rtvi.handle_function_call.assert_not_awaited()
+                    self.assertTrue(run.failed_action)
+                    self.assertFalse(run.readback_spoken)
+                    self.assertIsNone(session.pending_proposal)
+
+        await self.approval_conversation(exercise)
+
+    async def test_model_approval_args_cannot_set_or_change_the_binding(self):
+        async def exercise(session, service, call_approval):
+            fake = dict(pane='%99', ticket='fake:3')
+            await session.client_message('state', {'approvals': []})
+            _, call = await call_approval('Approve Docs', **fake)
+            self.assertIsNone(session.pending_proposal)
+            self.assertEqual(call.arguments, dict(chat='Docs', decision='approve'))
+
+            await session.client_message('state', {'approvals': [dict(chat='Docs', **APPROVAL_BINDING)]})
+            _, call = await call_approval('Approve Docs', **fake)
+            proposal = session.pending_proposal
+            self.assertEqual(proposal.target, APPROVAL_TARGET)
+            self.assertEqual(call.arguments, dict(chat='Docs', decision='approve'))
+            service.mark_readback_heard(proposal)
+            _, call = await call_approval('Yes', friday.send_readback(proposal), **fake)
+            session.rtvi.handle_function_call.assert_awaited_once_with(call)
+            self.assertEqual(call.arguments, dict(chat='Docs', decision='approve', **APPROVAL_BINDING))
+
+        await self.approval_conversation(exercise)
+
+    async def test_approval_proposal_without_binding_does_not_dispatch(self):
+        async def exercise(session, service, call_approval):
+            proposal = friday.SendProposal('answer_approval', 'Docs', 'approve', 0, heard=True)
+            session.pending_proposal = proposal
+            _, call = await call_approval('Yes', friday.send_readback(proposal), **APPROVAL_BINDING)
+            call.result_callback.assert_awaited_once_with(
+                {'error': 'This page is out of date. Reload Tether, then ask again.'})
+            session.rtvi.handle_function_call.assert_not_awaited()
+
+        await self.approval_conversation(exercise)
+
+    async def test_approval_state_validates_entries_and_keeps_bindings_out_of_model_state(self):
+        session = friday.Session.__new__(friday.Session)
+        data = {'target': 'Docs', 'approvals': [
+            None, {}, dict(chat='Docs', pane='%41', ticket=12),
+            dict(chat='Docs', pane='', ticket='hash:1'), dict(chat=' ', **APPROVAL_BINDING),
+            dict(chat='Docs', **APPROVAL_BINDING, extra='ignored'),
+        ]}
+        await session.client_message('state', data)
+        self.assertEqual(session.approvals, [dict(chat='Docs', **APPROVAL_BINDING)])
+        self.assertEqual(session.state, {'target': 'Docs'})
+        _, sent = friday.add_state([{'role': 'user', 'content': 'Approve Docs'}], session.state, [], None)
+        self.assertEqual(json.loads(sent), {'state': {'target': 'Docs'}, 'notes': []})
+        await session.client_message('state', {'approvals': None})
+        self.assertEqual(session.approvals, [])
+        await session.client_message('state', {})
+        self.assertIsNone(session.approvals)
+
+    async def test_second_yes_after_browser_refusal_requires_a_fresh_question(self):
+        async def exercise(session, service, call_approval):
+            await session.client_message('state', {'approvals': [dict(chat='Docs', **APPROVAL_BINDING)]})
+            await call_approval('Approve Docs')
+            proposal = session.pending_proposal
+            service.mark_readback_heard(proposal)
+            await session.client_message('state', {'approvals': [dict(chat='Docs', pane='%41', ticket='hash:3')]})
+            run, call = await call_approval('Yes', friday.send_readback(proposal))
+            reason = 'The request in Docs changed after I asked. Nothing was decided.'
+            await service.finish_browser_tool(self.rt.FunctionCallResultFrame(
+                function_name=call.function_name, tool_call_id=call.tool_call_id, arguments=call.arguments,
+                result={'error': reason}))
+            self.assertTrue(run.failed_action)
+            self.assertEqual(run.failed_reason, reason)
+            self.assertIsNone(session.pending_proposal)
+            previous = friday.spoken_failure(reason) if heard_refusal else friday.send_readback(proposal)
+            run, _ = await call_approval('Yes', previous)
+            session.rtvi.handle_function_call.assert_awaited_once_with(call)
+            self.assertTrue(run.readback_spoken)
+            self.assertEqual(session.pending_proposal.target, ('%41', 'hash:3'))
+            self.assertFalse(session.pending_proposal.heard)
+
+        for heard_refusal in (True, False):
+            with self.subTest(heard_refusal=heard_refusal):
+                await self.approval_conversation(exercise)
+
     async def test_installed_pipecat_still_defers_tool_pushes_with_the_flag_friday_reads(self):
         # friday_agent reads this private flag; a Pipecat update that drops it must fail here.
         from pipecat.processors.aggregators import llm_response_universal
@@ -3280,6 +3484,21 @@ class FridayAPITests(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(service.tts_per_char)
         data = json.loads(log.call_args.args[0][len('Friday tts '):])
         self.assertIsNone(data['speed'])
+
+    async def test_stores_reports_paths_without_probing_the_llm(self):
+        import httpx
+
+        models = Mock(warmup_tasks=set(), llm_health=AsyncMock())
+        with patch.object(friday, 'Models', return_value=models), \
+                patch.object(friday.HistoryPoster, 'start'), \
+                patch.dict(friday.os.environ, {'TETHER_FRIDAY_BRAIN': 'local'}):
+            app = friday.create_app()
+            async with app.router.lifespan_context(app), httpx.AsyncClient(
+                    transport=httpx.ASGITransport(app=app), base_url='http://test') as client:
+                response = await client.get('/stores')
+            self.assertEqual(response.status_code, 200)
+            self.assertEqual(response.json(), {'stores': friday.paths.shared_roots()})
+            models.llm_health.assert_not_called()
 
     async def test_offer_replaces_session_even_when_close_hangs(self):
         import httpx
@@ -6579,7 +6798,7 @@ class FridayAPITests(unittest.IsolatedAsyncioTestCase):
 
     async def test_tool_followups_keep_source_consent_and_action_budget(self):
         rtvi = SimpleNamespace(handle_function_call=AsyncMock())
-        proposal = friday.SendProposal('answer_approval', 'docs', 'approve', 0, heard=True)
+        proposal = friday.SendProposal('answer_approval', 'docs', 'approve', 0, heard=True, target=APPROVAL_TARGET)
         session = SimpleNamespace(rtvi=rtvi, pending_proposal=proposal)
         service = self.rt.FridayLLM(session, friday.brain_config({'TETHER_LLM_URL': 'http://127.0.0.1:7697'}))
         try:
@@ -7326,6 +7545,8 @@ class FridayAPITests(unittest.IsolatedAsyncioTestCase):
         session.user_speaking = session.bot_speaking = session.busy = session.llm_running = session.reply_open = False
         session.output = Output(TransportParams(audio_out_enabled=True, audio_out_sample_rate=24000,
                                                 audio_out_end_silence_secs=0))
+        if approval:
+            await session.client_message('state', {'approvals': [dict(chat=chat, **APPROVAL_BINDING)]})
         session.llm = self.rt.FridayLLM(session, friday.brain_config({}))
         session.tts = self.rt.SharedPocketTTS(SimpleNamespace(sample_rate=24000), 'test', session)
         session.context = LLMContext()
@@ -7646,7 +7867,7 @@ class FridayAPITests(unittest.IsolatedAsyncioTestCase):
                         else:
                             await speak('Yes.')
                             self.assertEqual(await results.get(), {'ok': True})
-                            self.assertEqual(sends, [{'chat': chat, 'decision': 'deny'}])
+                            self.assertEqual(sends, [dict(chat=chat, decision='deny', **APPROVAL_BINDING)])
                             self.assertEqual(await replies.get(), 'Denied.')
                         self.assertEqual(speech.count(expected), 1)
                         self.assertIsNone(session.pending_proposal)

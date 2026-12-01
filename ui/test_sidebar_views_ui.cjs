@@ -3,7 +3,7 @@
 const http = require('node:http')
 const fs = require('node:fs/promises')
 const path = require('node:path')
-const { getBrowser, shotsDir } = require('./browser_test_helper.cjs')
+const { getBrowser, shotsDir, emptyApiFixtures } = require('./browser_test_helper.cjs')
 
 const DIST = path.resolve(process.env.DIST || path.join(__dirname, 'dist'))
 const SHOTS = shotsDir('sidebar-catchup')
@@ -27,6 +27,9 @@ const busy = {
 const calm = { sessions: [pane('%3', '$1', 'Sidebar build', 'tether', {}), pane('%30', '$4', 'Scratch', 'scratch', {})], default_thread: 't3' }
 let sessions = busy
 const fixture = {
+  'autonomy/review': emptyApiFixtures['autonomy/review'],
+  reminders: emptyApiFixtures.reminders,
+  undo: emptyApiFixtures.undo,
   chat: { messages: [], busy: false, thread: 't3', agent: 'claude', writable: true, session: '%3', earlier: 0, limit: 100, state: 'Idle', approval: null },
   footer: { observed: true, model: 'Opus 5.5', mode: 'default', notices: [] },
   subagents: { main: { model: null, context: null, title: null }, agents: [], tasks: [] },
@@ -136,7 +139,7 @@ async function main() {
     // Alt+Down steps through the Catch up rows.
     await page.keyboard.press('Alt+ArrowDown')
     const currentRow = (name, selector = '.catchup-row') => page.locator(`${SIDE} ${selector}[aria-current="page"]`, { hasText: name })
-    const title = () => page.locator('.chat-title h1').first().innerText()
+    const title = () => page.locator('.chat-header h1').first().innerText()
     await currentRow('Voice fix').waitFor()
     // Voice fix is the next row; it stays in its place while it is open.
     check('Alt+Down opens the next Catch up row', await title() === 'Voice fix' && await currentRow('Voice fix').count() === 1, await title())
@@ -157,15 +160,24 @@ async function main() {
     await page.locator(`${SIDE} .side-mode-switch button`, { hasText: 'Sessions' }).click()
     check('Sessions is pressed', await pressed('Sessions') === 'true')
     check('no lifted "Needs you" group', await page.locator(`${SIDE} .group-toggle`, { hasText: 'Needs you' }).count() === 0)
-    const groupCount = await page.locator(`${SIDE} .group-toggle .rollup`).first().textContent()
-    check('the group row counts the tabs that wait (3)', groupCount.startsWith('3'), groupCount)
+    const groupCount = page.locator(`${SIDE} .group-head > .rollup`).first()
+    const groupDescription = await groupCount.getAttribute('id')
+    check('the group row counts the tabs that wait (3)', (await groupCount.textContent()).startsWith('3')
+      && await page.locator(`${SIDE} .group-toggle[aria-describedby="${groupDescription}"]`).count() === 1)
     const tether = page.locator(`${SIDE} .session-list > li[data-id="$1"]`)
-    check('the session row counts its waiting tabs (2)', (await tether.locator('.session-main .rollup').textContent()).startsWith('2'))
     check('a session with waiting tabs is open', await tether.locator('.pane-children').count() === 1)
-    // B474: one plain count per stack row (its tabs); the Needs you dot and the name carry the wait.
+    const sessionMain = tether.locator('.session-main')
+    await sessionMain.click()
+    await tether.locator('.session-main[aria-expanded=false]').waitFor()
+    const sessionCount = tether.locator('.session-row > .rollup')
+    check('the folded session row counts its waiting tabs (2)', (await sessionCount.textContent()) === '2 need you'
+      && await sessionMain.getAttribute('aria-describedby') === await sessionCount.getAttribute('id'))
+    await sessionMain.click()
+    await tether.locator('.session-main[aria-expanded=true]').waitFor()
+    // The compact stack shows its count when folded. The dot and name carry the wait.
     const releaseHead = tether.locator('.pane-stack-head', { hasText: 'Release' })
-    check('the stack row shows one plain count and the Needs you dot', await releaseHead.locator('.rollup').count() === 0
-      && await releaseHead.locator('.group-count').count() === 1 && await releaseHead.locator('.state-dot.approval').isVisible())
+    check('the open stack row shows the Needs you dot', await releaseHead.locator('.group-count').count() === 0
+      && await releaseHead.locator('.state-dot.approval').isVisible())
     const releaseNotes = tether.getByRole('button', { name: 'Release notes, Task, needs you', exact: true })
     check('a tab whose ask waits has the Needs you dot', await releaseNotes.locator('.task-dot.needs').isVisible())
     check('79.99% stays below the warning threshold', await releaseNotes.locator('.context-mark').count() === 0)
@@ -177,6 +189,7 @@ async function main() {
     await releaseStack.locator('.pane-stack-fold[aria-expanded="false"]').waitFor()
     check('the folded Release stack still shows that tabs wait', await releaseStack.locator('.pane-stack-head .state-dot.approval').isVisible()
       && (await releaseStack.locator('.pane-stack-head').getAttribute('aria-label')).includes('2 need you')
+      && await releaseStack.locator('.pane-stack-row > .group-count').textContent() === '2'
       && await releaseStack.locator('button[data-select-pane]').count() === 0)
     await releaseStack.locator('.pane-stack-fold').click()
     await releaseStack.locator('.pane-stack-fold[aria-expanded="true"]').waitFor()

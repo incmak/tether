@@ -9,15 +9,20 @@ paths.TETHER/projects/<id>/:
 render() builds the text an agent gets at start, resume, clear and compact. Built-in guidance has its own
 allowance. The project budget covers the remaining content, and the whole prompt has a hard cap.
 Rename, cd, split and close do not change the id. A bundle folder exists only after the first write."""
+import errno
+import fcntl
+import hashlib
 import json
 import os
 import re
 import secrets
 import shlex
 import shutil
+import stat
 import subprocess
 import sys
 import time
+from contextlib import contextmanager
 from pathlib import Path
 
 import files
@@ -30,6 +35,7 @@ BUDGET = 4000
 BUDGET_MIN, BUDGET_MAX = 1000, 10000  # 10,000 is the limit of a Claude Code hook's output
 INSTRUCTIONS_LIMIT = 20000
 NOTE_LIMIT = 100000
+NOTE_BYTES = 4 * NOTE_LIMIT  # max UTF-8 bytes in an editable note
 COPY_LIMIT = 1024 * 1024
 PINS_LIMIT = 50
 NEWEST = 5
@@ -78,14 +84,22 @@ def session_project(session_id, run=subprocess.run):
 
 # ---- files on disk ----
 
-def _write(path, text):
+def _write(path, text, *, before_replace=None, create=False):
     """Write a file in one step: a reader sees the old file or the new one."""
-    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    if before_replace is None:
+        path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     temp = path.with_name(f'.{path.name}.{secrets.token_hex(4)}.tmp')
     try:
         with open(temp, 'x', encoding='utf-8') as out:
             out.write(text)
-        os.replace(temp, path)
+            out.flush()
+            if create:
+                os.link(temp, path)  # Refuse to replace any existing name.
+            else:
+                if before_replace is not None:
+                    before_replace()
+                os.replace(temp, path)
+            return os.fstat(out.fileno())
     finally:
         temp.unlink(missing_ok=True)
 
@@ -263,10 +277,20 @@ def _title(text, name):
     return name
 
 
+def _linked_note_folder(path):
+    folder = path.parent
+    return folder.parent.is_symlink() or folder.is_symlink()
+
+
 def _note(pid, name):
     if not isinstance(name, str) or not NOTE.fullmatch(name):
         raise invalid('Use a note name that ends in .md, with letters, digits, space, dot, dash or underscore.')
     return bundle(pid) / 'notes' / name
+
+
+def _require_writable_note_folder(path):
+    if _linked_note_folder(path):
+        raise invalid('The notes folder is a link. Open the file in its original folder.')
 
 
 def notes(pid):
@@ -283,37 +307,139 @@ def notes(pid):
     return sorted(found, key=lambda item: -item['mtime'])
 
 
+@contextmanager
+def note_write_lock(pid):
+    """Share the compare-and-write lock with Upkeep. The lock stays put when a note or bundle moves."""
+    folder = bundle(pid).parent / '.note-locks'
+    folder.mkdir(mode=0o700, parents=True, exist_ok=True)
+    fd = os.open(folder / pid, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        yield
+    finally:
+        os.close(fd)
+
+
+def _note_identity(info):
+    return info.st_dev, info.st_ino, info.st_ctime_ns, info.st_mtime_ns, info.st_size
+
+
+def _note_revision(path, info, data):
+    stamp = repr(_note_identity(info)).encode('ascii')
+    return hashlib.sha256(os.fsencode(path) + b'\0' + stamp + b'\0' + data).hexdigest()
+
+
+def _note_conflict():
+    return ProjectError(409, 'The note changed or was deleted. Reopen it to check the latest version.')
+
+
+def _note_snapshot(path):
+    """Read one version of a regular file with an upper bound on the bytes we load."""
+    try:
+        fd = os.open(path, files.READ_FLAGS)
+    except OSError as exc:
+        if exc.errno in (errno.ENOENT, errno.ELOOP):
+            raise ProjectError(404, 'That note is gone.') from None
+        raise
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode):
+            raise ProjectError(404, 'That note is gone.')
+        with os.fdopen(fd, 'rb', closefd=False) as source:
+            data = source.read(NOTE_BYTES + 1)
+        if _note_identity(info) != _note_identity(os.fstat(fd)):
+            raise _note_conflict()
+        return info, data
+    finally:
+        os.close(fd)
+
+
+def _note_text(data):
+    # Keep universal newlines, as in _read. A lossy UTF-8 decode is for a read-only preview.
+    reason = None
+    try:
+        text = data.decode('utf-8')
+    except UnicodeDecodeError:
+        text = data.decode('utf-8', errors='replace')
+        reason = 'This note contains bytes outside UTF-8.'
+    text = text.replace('\r\n', '\n').replace('\r', '\n')
+    if len(data) > NOTE_BYTES or len(text) > NOTE_LIMIT:
+        reason = f'This note is longer than {NOTE_LIMIT:,} characters.'
+    return text[:NOTE_LIMIT], reason
+
+
 def read_note(pid, name):
     path = _note(pid, name)
-    if not path.is_file() or path.is_symlink():
-        raise ProjectError(404, 'That note is gone.')
-    return {'name': name, 'text': _read(path, NOTE_LIMIT)}
+    info, data = _note_snapshot(path)
+    text, reason = _note_text(data)
+    if not reason and _linked_note_folder(path):
+        reason = 'This note is in a linked folder.'
+    if reason:
+        return {'name': name, 'text': text, 'revision': None, 'read_only': reason}
+    return {'name': name, 'text': text, 'revision': _note_revision(path, info, data)}
 
 
-def write_note(pid, name, text):
+def _require_note_revision(path, revision):
+    try:
+        info, data = _note_snapshot(path)
+    except ProjectError as exc:
+        if exc.status == 404:
+            raise _note_conflict() from None
+        raise
+    if _note_revision(path, info, data) != revision or _note_text(data)[1]:
+        raise _note_conflict()
+    return info
+
+
+def _check_note_identity(path, before):
+    # Agents can also write directly. Check for changes once more after staging the write.
+    try:
+        current = path.lstat()
+    except FileNotFoundError:
+        raise _note_conflict() from None
+    if _note_identity(current) != _note_identity(before):
+        raise _note_conflict()
+
+
+def write_note(pid, name, text, revision=None):
+    """Create a new note, or replace exactly the revision the editor opened."""
     if not isinstance(text, str) or len(text) > NOTE_LIMIT:
         raise invalid(f'A note can have at most {NOTE_LIMIT:,} characters.')
     path = _note(pid, name)
-    if path.is_symlink():
-        raise invalid('That note is a link. Tether does not change it.')
-    _write(path, text)
-    return {'name': name}
+    data = text.encode('utf-8')
+    with note_write_lock(pid):
+        _require_writable_note_folder(path)
+        if revision is None:
+            try:
+                _write(path, text, create=True)
+            except FileExistsError:
+                raise _note_conflict() from None
+            return {'name': name}
+        before = _require_note_revision(path, revision)
+        after = _write(path, text, before_replace=lambda: _check_note_identity(path, before))
+        return {'name': name, 'revision': _note_revision(path, after, data)}
 
 
 def trash_name(name):
-    return f'{time.strftime("%Y%m%d-%H%M%S")}-{secrets.token_hex(2)}-{name}'
+    return f'{time.strftime("%Y%m%d-%H%M%S")}-{secrets.token_hex(8)}-{name}'
 
 
-def delete_note(pid, name):
-    """Move the note to notes/.trash/. Nothing is deleted for good."""
+def delete_note(pid, name, revision):
+    """Move the opened revision to notes/.trash/."""
     path = _note(pid, name)
-    if not path.is_file() or path.is_symlink():
-        raise ProjectError(404, 'That note is gone.')
-    trash = path.parent / '.trash'
-    trash.mkdir(mode=0o700, exist_ok=True)
-    kept = trash_name(name)
-    os.replace(path, trash / kept)
-    return {'name': name, 'trash': kept}
+    with note_write_lock(pid):
+        _require_writable_note_folder(path)
+        before = _require_note_revision(path, revision)
+        trash = path.parent / '.trash'
+        if trash.is_symlink():
+            raise invalid('The notes trash folder is a link. Tether cannot move the note there.')
+        trash.mkdir(mode=0o700, exist_ok=True)
+        kept = trash_name(name)
+        if os.path.lexists(trash / kept):
+            raise ProjectError(409, 'That name is in the notes trash already. Try again.')
+        _check_note_identity(path, before)
+        os.replace(path, trash / kept)
+        return {'name': name, 'trash': kept}
 
 
 def mark_seen(pid):
@@ -424,11 +550,11 @@ def _render(pid, data, home, group=None, backlog_project=None):
     fixed = ['\n## Tab icon\nOnce the task is clear, run `tmux set-option -p -t "$TMUX_PANE" @chat_icon NAME`. NAME: a lucide.dev '
              f'icon name, or svg-X after you write a 24x24 stroke SVG to {paths.TETHER}/icons/X.svg. Skip it if @chat_icon_by is "user" or "tether".\n']
     fixed.append('\n## Naming tabs\nIn replies, write the visible name of a tab in backticks, like `B69 review`: Tether links it. Never write a pane id like %71 unless the user must type it.\n')
-    fixed.append('\n## Claims of absence\nBefore you say that something does not exist, cannot work, or has no fix, read the primary source for the exact version in use: '
-                 'source code, official docs, or the real config. A failed search on guessed names, or a page that did not load, is not evidence of absence. '
-                 'If you did not read the primary source, write "not checked", name what you did not read, and keep looking when the answer can change what the user does.\n')
-    fixed.append('\n## Watchers\nTo watch for events (messages, CI, logs), use Monitor: a script prints one line per new event, no message bodies. '
-                 'Re-arm it when it expires. Use CronCreate only for work due at a set time, never to poll.\n')
+    fixed.append('\n## Claims of absence\nRead the exact version’s source, official docs or config before you say something is absent, cannot work or has no fix. '
+                 'A failed search for guessed names or a page that did not load is not evidence of absence. '
+                 'If you skipped the primary source, write "not checked" and name what you skipped. Keep looking if the answer affects what the user does.\n')
+    fixed.append('\n## Watchers\nFor messages, CI and logs, use Monitor. Print one line per new event and omit message bodies. '
+                 'Re-arm it when it expires. Use CronCreate for scheduled work only. Never use it to poll.\n')
     cli = Path(__file__).resolve().with_name('agent_tab_cli.py')
     fixed.append(f'\n## New tabs and reviewers\nUse your own subagents for searches, research and side work. '
                  'Give separate user tasks to worker tabs. Send a full spec, use `--worktree` for code, then `wait`. '
@@ -448,6 +574,9 @@ def _render(pid, data, home, group=None, backlog_project=None):
                  'When a tab you started or review is done, save a note in notes/ (what it did, outcome, findings), '
                  'then run `close --pane %N`. Busy tabs stay open. '
                  'Asked to close this tab: run `close --self` (exit 0 = it closes after your reply). '
+                 "When this tab's task is finished and verified and your reply ends Needs you: no, run "
+                 '`done --self`: the tab moves to Done (marked by agent; a new user prompt reopens it). '
+                 'Helper and reviewer tabs skip this. '
                  'To coordinate this session\'s tabs: `agent_coordinator_cli.py claim` (same folder).\n')
     backlog = f'{sys.executable} {Path(__file__).resolve().with_name("agent_backlog_cli.py")}'
     fixed.append(f'\n## Backlog\nOne backlog serves all sessions. Change it only with `{backlog}`, never edit its file. '
@@ -462,8 +591,8 @@ def _render(pid, data, home, group=None, backlog_project=None):
                  'Then leave the item and report the new tab name. Hand off one item, then stop.\n')
     reminder = shlex.join((sys.executable, str(Path(__file__).resolve().with_name('agent_reminder_cli.py'))))
     tools = ('\n## Tether tools\n'
-             'If a Tether tool can do what the user asks, use it first. Use outside apps (Outlook, Microsoft To Do, '
-             'calendar events, cron, or CronCreate) only if the user names them.\n'
+             'Use Tether tools first. Use outside apps (Outlook, Microsoft To Do, calendar events, cron or CronCreate) '
+             'only if the user names them.\n'
              f'- Reminders ("remind me", "set a reminder", "follow up on <day>"): `{reminder} add "text" --at "YYYY-MM-DD HH:MM"` (Tether time zone).\n'
              '- Times like `in 2h`, `tomorrow 10:00`, and `10:00` also work. Use `list`, `done R3`, `snooze R3 --until "in 2h"`, or `--help` for repeats.\n'
              '- `tether tools` lists every Tether agent command with its full path and purpose.\n')

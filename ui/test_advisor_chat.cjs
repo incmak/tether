@@ -2,7 +2,7 @@
 const { strict: assert } = require('node:assert')
 const fs = require('node:fs/promises')
 const path = require('node:path')
-const { getBrowser } = require('./browser_test_helper.cjs')
+const { getBrowser, emptyApiFixtures } = require('./browser_test_helper.cjs')
 
 const DIST = path.resolve(process.env.DIST || path.join(__dirname, 'dist'))
 const ORIGIN = 'http://advisor.test'
@@ -40,6 +40,9 @@ async function main() {
       if (url.pathname.startsWith('/mobile/api/')) {
         const endpoint = url.pathname.slice('/mobile/api/'.length)
         const fixture = {
+          'autonomy/review': emptyApiFixtures['autonomy/review'],
+          reminders: emptyApiFixtures.reminders,
+          undo: emptyApiFixtures.undo,
           sessions: { sessions: [{ ...pane, state }], default_thread: pane.thread },
           chat: { ...pane, session: pane.id, state, busy: state === 'Working', messages, earlier: 0, limit: 100 },
           footer: { observed: true, notices: [] },
@@ -94,7 +97,8 @@ async function main() {
     assert.equal(await item('pending').locator('.advisor-call-body p').textContent(), 'Claude is waiting for the advisor to answer.')
 
     await page.setViewportSize({ width: 320, height: 640 })
-    await page.waitForFunction(() => innerWidth === 320)
+    // Wait for the app to leave the desktop layout too; innerWidth changes before the media query listener runs.
+    await page.waitForFunction(() => innerWidth === 320 && !!document.querySelector('.app-shell:not(.with-rail)'))
     for (const id of ['pending', 'failed']) {
       const layout = await summary(id).evaluate(node => {
         const meta = node.querySelector('.advisor-call-meta')

@@ -4,7 +4,8 @@
 //   node ui/tools/verify.cjs --surface settings,backlog      built-in surfaces: see --list
 //   node ui/tools/verify.cjs --recipe my_surface.cjs         your own surface: see .claude/skills/verify/SKILL.md
 // Options: --dist DIR (a build to reuse; default: build the current sources into a temporary folder), --name LABEL
-// (shots folder label; default: the branch), --shots NEW_DIR, --widths 320,1280, --local (own headless Chromium).
+// (shots folder label; default: the branch), --shots NEW_DIR, --widths 320,1280, --height N (override the default heights),
+// --local (own headless Chromium), --touch (local Chromium with a touch context).
 const fs = require('node:fs')
 const http = require('node:http')
 const { createHash } = require('node:crypto')
@@ -16,6 +17,8 @@ const { displaySurfaces } = require('../responsive_tools/browser_display.cjs')
 
 const UI = path.resolve(__dirname, '..'), REPO = path.resolve(UI, '..')
 const HEIGHTS = { 320: 640, 1280: 800 }
+const workspaceSource = fs.readFileSync(path.join(UI, 'src/workspace.ts'), 'utf8')
+const WORKSPACE_QUERY = workspaceSource.match(/^export const WORKSPACE_QUERY\s*=\s*(['"])([^'"\n]+)\1/m)?.[2]
 // The test Tether starts no browser (it would be a second Chromium or the live container), so these two say so.
 const EXPECTED = { 'browser/agents': 503, 'browser/signed/access': 503 }
 const API = '/mobile/api/'
@@ -84,6 +87,8 @@ function parseArgs(argv) {
     else if (flag === '--shots') args.shots = path.resolve(value())
     else if (flag === '--name') args.name = value()
     else if (flag === '--widths') args.widths = value().split(',').map(Number)
+    else if (flag === '--height') args.height = Number(value())
+    else if (flag === '--touch') { args.touch = true; args.local = true }
     else if (flag === '--local') args.local = true
     else if (flag === '--list') args.list = true
     else if (flag === '--help' || flag === '-h') args.help = true
@@ -91,6 +96,7 @@ function parseArgs(argv) {
   }
   if (args.name !== undefined && !/^[A-Za-z0-9][A-Za-z0-9._-]{0,79}$/.test(args.name)) throw new Error('--name: use letters, digits, dot, dash or underscore')
   if (!args.widths.length || args.widths.some(width => !Number.isInteger(width) || width < 320 || width > 3840)) throw new Error('--widths: whole numbers from 320 to 3840')
+  if (args.height !== undefined && (!Number.isSafeInteger(args.height) || args.height < 1)) throw new Error('--height: use a positive whole number')
   args.widths = [...new Set(args.widths)]
   return args
 }
@@ -356,6 +362,7 @@ async function routeToServer(context, info, existing, reportFailure) {
 }
 
 function init(pane) {
+  if (window !== window.top) return // Preview frames have their own origins and storage.
   if ('serviceWorker' in navigator) navigator.serviceWorker.register = () => Promise.reject(new Error('The verify run turns off service workers'))
   localStorage.clear()
   localStorage.setItem('tmux-chat.prefs.synced', '1')
@@ -561,20 +568,21 @@ async function waitForApi(shot, signal, afterCapture = false) {
   }
 }
 
-async function shoot(run, info, name, surface, width, folder, signal) {
+async function shoot(run, info, name, surface, width, folder, signal, height = HEIGHTS[width] || 800) {
   const shot = run.measure(surface.expect)
   const file = path.join(folder, name + '-' + width + '.png')
   const notes = []
   let page, captured = false
   try {
-    const height = HEIGHTS[width] || 800
+    if (!WORKSPACE_QUERY) throw new Error('Expected a literal WORKSPACE_QUERY in ui/src/workspace.ts.')
     page = await run.newPage()
     signal?.throwIfAborted()
     page.setDefaultTimeout(15000)
     await page.setViewportSize({ width, height })
     await page.emulateMedia({ reducedMotion: 'reduce', colorScheme: 'light' })
     await page.addInitScript(init, info.pane)
-    const ctx = { width, phone: width < 768, pane: info.pane, thread: info.thread, url: info.url }
+    const desktop = await page.evaluate(query => matchMedia(query).matches, WORKSPACE_QUERY)
+    const ctx = { width, height, phone: !desktop, pane: info.pane, thread: info.thread, url: info.url }
     const checkPage = async () => {
       if (await page.locator('.signin, form[action="/mobile/login"]').count()) throw new Error('the sign-in page opened')
       if (await page.locator('.crash-actions').count()) throw new Error('the crash screen is showing')
@@ -620,14 +628,14 @@ async function shoot(run, info, name, surface, width, folder, signal) {
   shot.finish()
   const problems = [...new Set(shot.problems)]
   return {
-    surface: name, width, file: path.basename(file), ok: problems.length === 0, problems, notes,
+    surface: name, width, height, file: path.basename(file), ok: problems.length === 0, problems, notes,
     requests: [...shot.requests].sort(),
   }
 }
 
 async function main() {
   const args = parseArgs(process.argv.slice(2))
-  if (args.help) { console.log(fs.readFileSync(__filename, 'utf8').split('\n').slice(1, 7).map(line => line.replace(/^\/\/ ?/, '')).join('\n')); return }
+  if (args.help) { console.log(fs.readFileSync(__filename, 'utf8').split('\n').slice(1, 8).map(line => line.replace(/^\/\/ ?/, '')).join('\n')); return }
   if (args.list) { for (const [name, surface] of Object.entries(SURFACES)) console.log(name.padEnd(10) + ' ' + surface.about); return }
   const { surfaces, chosen } = loadSurfaces(args)
   if (!chosen.length) throw new Error('Name what to check with --surface or --recipe. See --list.')
@@ -667,14 +675,14 @@ async function main() {
     console.log('Test Tether: ' + info.url + ' (fixture data in ' + info.root + ')')
     browser = await getBrowser({ local: Boolean(args.local) })
     cancel.signal.throwIfAborted()
-    if (args.local) ownContext = await browser.newContext({ serviceWorkers: 'block' })
+    if (args.local) ownContext = await browser.newContext({ serviceWorkers: 'block', hasTouch: Boolean(args.touch) })
     const context = ownContext || browser.contexts()[0]
     if (!context) throw new Error('The shared browser has no open context.')
     run = await useContext(context, info)
     for (const name of chosen) for (const width of args.widths) {
       cancel.signal.throwIfAborted()
       if (!args.local && context.pages().length >= 3) throw new Error('The shared browser already has three tabs. Close one, or run with --local.')
-      const result = await unlessCancelled(shoot(run, info, name, surfaces[name], width, folder, cancel.signal), cancel.signal)
+      const result = await unlessCancelled(shoot(run, info, name, surfaces[name], width, folder, cancel.signal, args.height), cancel.signal)
       results.push(result)
       console.log((result.ok ? 'ok   ' : 'FAIL ') + name + ' ' + width + ' px' + (result.ok ? '' : ': ' + result.problems.join('; ')))
       for (const note of result.notes) console.log('note: ' + name + ' ' + width + ' px ' + note)
@@ -698,7 +706,7 @@ async function main() {
   for (const leak of leaks) console.log('FAIL the test server refused: ' + leak)
   for (const entry of blocked) console.log('note: the test server refused ' + entry)
   fs.writeFileSync(path.join(folder, 'manifest.json'), JSON.stringify({
-    passed, built, tree, treeAfter, at: new Date().toISOString(), widths: args.widths, results, leaks, blocked, failure, cleanupErrors, cancelled: Boolean(exit),
+    passed, built, tree, treeAfter, at: new Date().toISOString(), widths: args.widths, touch: Boolean(args.touch), results, leaks, blocked, failure, cleanupErrors, cancelled: Boolean(exit),
   }, null, 2) + '\n')
   console.log('Shots: ' + folder)
   if (!passed) {

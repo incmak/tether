@@ -1,6 +1,6 @@
 {
   "version": 1,
-  "comment": "Antigravity panels, model picker, delivery, and startup banner.",
+  "comment": "Antigravity panels, model picker, and startup banner.",
   "patterns": {
     "AGY_MODE_HINT": {
       "regex": "\\bmode\\b.*(?:\\(shift\\+tab to cycle\\)|\\.\\.\\.|…)\\s*$",
@@ -15,11 +15,6 @@
         "IGNORECASE"
       ],
       "comment": "Find Antigravity panel navigation or line counts."
-    },
-    "AGY_BUSY": {
-      "regex": "esc to cancel|Loading\\.\\.\\.|Working",
-      "flags": [],
-      "comment": "Find busy text that confirms Antigravity accepted a message."
     },
     "MODEL_CURRENT": {
       "regex": "\\(curr",

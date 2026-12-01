@@ -181,6 +181,20 @@ class PayloadPreviewTests(unittest.TestCase):
         data, _ = self.payload(signatures=[(1,), (2,)])
         self.assertNotIn('preview', data)
 
+    def test_chat_payload_keeps_the_provisional_key_for_the_same_process(self):
+        def snapshot(config):
+            return {'agent': 'claude', 'thread': config['thread'], 'writable': config['writable'], 'messages': []}
+
+        with patch.object(server, 'live_status', return_value={'state': 'Idle', 'approval': None}), \
+                patch.object(server, 'snapshot', side_effect=snapshot), \
+                patch.object(server.shell_log, 'merge', side_effect=lambda pane, rows: rows):
+            config = dict(self.entry, owner_pid=321, process_start='800', thread='pending-321-800', writable=True)
+            self.assertEqual(server.chat_payload(config)['pending_thread'], config['thread'])
+            known = dict(config, thread='first-thread')
+            self.assertEqual(server.chat_payload(known)['pending_thread'], 'pending-321-800')
+            self.assertEqual(server.chat_payload(dict(known, process_start='801'))['pending_thread'], 'pending-321-801')
+            self.assertNotIn('pending_thread', server.chat_payload(dict(known, writable=False)))
+
 
 if __name__ == '__main__':
     unittest.main()

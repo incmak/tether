@@ -10,8 +10,8 @@ import { fromLabel, needsMak } from './helperTabs'
 import { isTaskAdvisor, taskIdentity, taskRole, taskState, taskStateLabel } from './taskTree'
 import './HelperTabs.css'
 
-export function TaskDot({ state, label }: { state: ReturnType<typeof taskState>; label?: string }) {
-  return state === 'done' ? <Check className="task-check" size={13} aria-hidden="true" />
+export function TaskDot({ state, label, title }: { state: ReturnType<typeof taskState>; label?: string; title?: string }) {
+  return state === 'done' ? <Check className="task-check" size={13} aria-hidden="true">{title && <title>{title}</title>}</Check>
     : <span className={`task-dot ${state}`} role={label ? 'img' : undefined} aria-label={label} aria-hidden={label ? undefined : true} />
 }
 

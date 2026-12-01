@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState, type KeyboardEvent } from 'react'
+import { useEffect, useLayoutEffect, useRef, useState, type KeyboardEvent } from 'react'
 import { AudioLines, Ellipsis, Folder, Globe, Home, Images, MessageCircle, SquareTerminal } from 'lucide-react'
 import { ASSISTANT } from './assistant'
 import type { Screen } from './Rail'
@@ -23,7 +23,21 @@ const MORE_MENU = 'phone-more-menu'
 /** browser: opens the shared browser full screen. busy = an agent has tabs open, asking = an agent needs the person there. */
 export interface PhoneBrowser { onOpen: () => void; busy: boolean; asking: boolean }
 
-export function PhoneTabs({ screen, waiting = 0, onScreen, setScreen, onLive, onFriday, browser }: { screen: Screen; waiting?: number; onScreen: (screen: Screen) => void; setScreen: (screen: Screen) => void; onLive?: (event?: { currentTarget: Element | null }) => void; onFriday?: () => void; browser?: PhoneBrowser }) {
+export interface PhoneNavigationProps {
+  screen: Screen
+  waiting?: number
+  onScreen: (screen: Screen) => void
+  setScreen: (screen: Screen) => void
+  onLive?: (event?: { currentTarget: Element | null }) => void
+  onFriday?: () => void
+  browser?: PhoneBrowser
+}
+
+export function PhoneTabs(props: PhoneNavigationProps) {
+  return <nav className="phone-tabbar" aria-label="Tether"><PhoneNavigation {...props} /></nav>
+}
+
+export function PhoneNavigation({ screen, waiting = 0, onScreen, setScreen, onLive, onFriday, browser, rail = false }: PhoneNavigationProps & { rail?: boolean }) {
   const [more, setMore] = useState(false)
   const moreButton = useRef<HTMLButtonElement>(null)
   const menu = useRef<HTMLDivElement>(null)
@@ -44,6 +58,33 @@ export function PhoneTabs({ screen, waiting = 0, onScreen, setScreen, onLive, on
   // The menu opens with its first row in focus, so the arrow keys and a screen reader start inside it.
   useEffect(() => { if (more) menu.current?.querySelector<HTMLButtonElement>('[role="menuitem"]')?.focus() }, [more])
 
+  useLayoutEffect(() => {
+    const anchor = moreButton.current, popup = menu.current
+    if (!rail || !more || !anchor || !popup) return
+    const scroller = anchor.closest('.tablet-rail')
+    const position = () => {
+      const box = anchor.getBoundingClientRect()
+      popup.style.left = `${box.right + 8}px`
+      popup.style.top = `${Math.max(8, Math.min(box.top, window.innerHeight - popup.offsetHeight - 8))}px`
+    }
+    const closeOnRailAction = (event: Event) => {
+      const target = event.target
+      if (target instanceof Element && !anchor.contains(target) && !popup.contains(target)) setMore(false)
+    }
+    position()
+    const size = new ResizeObserver(position)
+    size.observe(popup)
+    scroller?.addEventListener('scroll', position)
+    scroller?.addEventListener('click', closeOnRailAction)
+    window.addEventListener('resize', position)
+    return () => {
+      size.disconnect()
+      scroller?.removeEventListener('scroll', position)
+      scroller?.removeEventListener('click', closeOnRailAction)
+      window.removeEventListener('resize', position)
+    }
+  }, [rail, more])
+
   const browserState = browser?.asking ? 'an agent needs you' : browser?.busy ? 'agents are using it' : ''
   // Focus goes back to More first: a dialog that the row opens (Browser, the assistant) returns focus there when it closes.
   const choose = (run: () => void) => { setMore(false); moreButton.current?.focus(); run() }
@@ -58,13 +99,14 @@ export function PhoneTabs({ screen, waiting = 0, onScreen, setScreen, onLive, on
     if (next) { event.preventDefault(); next.focus() }
   }
 
-  return <nav className="phone-tabbar" aria-label="Tether">
+  const iconSize = rail ? 20 : 22
+  return <>
     {TABS.map(({ id, label, icon: Icon }) => <button key={id} type="button" aria-current={screen === id ? 'page' : undefined}
-      aria-label={id === 'home' && waiting ? `${label}, ${waiting} need you` : undefined} onClick={() => { setMore(false); onScreen(id) }}><span className="phone-tab-icon"><Icon size={22} aria-hidden="true" />{id === 'home' && waiting > 0 && <span className="phone-tab-dot asking" aria-hidden="true" />}</span><span>{label}</span></button>)}
+      aria-label={id === 'home' && waiting ? `${label}, ${waiting} need you` : undefined} onClick={() => { setMore(false); onScreen(id) }}><span className="phone-tab-icon"><Icon size={iconSize} aria-hidden="true" />{id === 'home' && waiting > 0 && <span className="phone-tab-dot asking" aria-hidden="true" />}</span><span>{label}</span></button>)}
     {/* More is current while one of its pages shows. Its dot and name carry the browser's state, as the Browser tab did. */}
     <button ref={moreButton} type="button" className="phone-tab-more" data-ui="More" aria-haspopup="menu" aria-expanded={more} aria-controls={more ? MORE_MENU : undefined}
       aria-current={screen === 'share' ? 'page' : undefined} aria-label={browserState ? `More, Browser: ${browserState}` : undefined} onClick={() => setMore(open => !open)}>
-      <span className="phone-tab-icon"><Ellipsis size={22} aria-hidden="true" />{browser?.asking && <span className="phone-tab-dot asking" aria-hidden="true" />}</span>
+      <span className="phone-tab-icon"><Ellipsis size={iconSize} aria-hidden="true" />{browser?.asking && <span className="phone-tab-dot asking" aria-hidden="true" />}</span>
       <span>More</span>
     </button>
     {more && <>
@@ -83,5 +125,5 @@ export function PhoneTabs({ screen, waiting = 0, onScreen, setScreen, onLive, on
         </button>}
       </div>
     </>}
-  </nav>
+  </>
 }

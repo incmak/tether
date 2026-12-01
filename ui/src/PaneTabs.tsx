@@ -40,8 +40,10 @@ interface Props {
   onPaneActions: (id: string, at?: Anchor) => void
   onSplit: (direction: 'right') => void
   onReorder: (ids: string[]) => void
-  /** Desktop: a tab dropped on a group in the group row ([data-group-drop]) moves into it. */
+  /** Desktop: a tab dropped on a stack ([data-group-drop]) moves into it. */
   onDropGroup?: (pane: string, group: string) => void
+  onStackDrag?: (over: HTMLElement | null) => void
+  fixedAdd?: boolean
   /** Several chosen tabs (Ctrl/Cmd/Shift+click) and the × close on each tab (tabSelection.ts). */
   pick?: TabPickControls
   api: Api
@@ -111,7 +113,7 @@ const REORDER_CURVE = 'cubic-bezier(.32,.72,0,1)'
 
 // Tabs for the panes of one session. Reorder: long-press a tab, then drag it (a mouse drags at once).
 // A long press without a drag opens the pane actions, as before. Only Tether's order changes; tmux panes stay put.
-export const PaneTabs = forwardRef<HTMLDivElement, Props>(function PaneTabs({ session, pane, panelId, onOpenPane, onPaneActions, onSplit, onReorder, onDropGroup, pick, api, onUpdate, micOk, chime, onNotice }, ref) {
+export const PaneTabs = forwardRef<HTMLDivElement, Props>(function PaneTabs({ session, pane, panelId, onOpenPane, onPaneActions, onSplit, onReorder, onDropGroup, onStackDrag, fixedAdd, pick, api, onUpdate, micOk, chime, onNotice }, ref) {
   const strip = useRef<HTMLDivElement>(null)
   const words = useWords()
   useImperativeHandle(ref, () => strip.current!)
@@ -201,8 +203,8 @@ export const PaneTabs = forwardRef<HTMLDivElement, Props>(function PaneTabs({ se
       cancelAnimationFrame(scrollTween.get(box) ?? 0)
     }
   }, [pane.id, order, key])
-  const latest = useRef({ ids, onReorder, onPaneActions, onDropGroup })
-  latest.current = { ids, onReorder, onPaneActions, onDropGroup }
+  const latest = useRef({ ids, onReorder, onPaneActions, onDropGroup, onStackDrag, fixedAdd })
+  latest.current = { ids, onReorder, onPaneActions, onDropGroup, onStackDrag, fixedAdd }
 
   useEffect(() => {
     const box = strip.current
@@ -343,8 +345,11 @@ export const PaneTabs = forwardRef<HTMLDivElement, Props>(function PaneTabs({ se
       if (!tab || event.button !== 0) return
       drag.current = begin(tab, event.clientX, event.clientY, false)
     }
-    // A group in the group row under the pointer, while a tab is dragged (desktop only).
-    const dropAt = (x: number, y: number) => latest.current.onDropGroup ? document.elementFromPoint(x, y)?.closest<HTMLElement>('[data-group-drop]') ?? null : null
+    const inChat = (element: Element | null | undefined) => !!element && element.closest('.chat-panel') === box.closest('.chat-panel')
+    const dropAt = (hit: Element | null) => {
+      const target = hit?.closest<HTMLElement>('[data-group-drop]') ?? null
+      return latest.current.onDropGroup && (!latest.current.fixedAdd || inChat(target)) ? target : null
+    }
     let over: HTMLElement | null = null
     const hover = (target: HTMLElement | null) => { if (over === target) return; over?.classList.remove('drop-over'); over = target; over?.classList.add('drop-over') }
     const mouseMove = (event: MouseEvent) => {
@@ -352,16 +357,21 @@ export const PaneTabs = forwardRef<HTMLDivElement, Props>(function PaneTabs({ se
       if (!state || state.touch) return
       if (!state.lifted) { if (Math.abs(event.clientX - state.startX) < 6) return; lift(state) }
       state.moved = true
-      hover(dropAt(event.clientX, event.clientY))
+      const hit = document.elementFromPoint(event.clientX, event.clientY)
+      const stackSwitch = hit?.closest<HTMLElement>('.group-switch, .group-more')
+      if (stackSwitch && inChat(stackSwitch)) latest.current.onStackDrag?.(stackSwitch)
+      hover(dropAt(hit))
       track(state, event.clientX)
     }
     const mouseUp = (event: MouseEvent) => {
       const state = drag.current
       if (!state || state.touch) return
-      const target = state.lifted ? dropAt(event.clientX, event.clientY) : null
+      const hit = document.elementFromPoint(event.clientX, event.clientY)
+      const target = state.lifted ? dropAt(hit) : null
       hover(null)
       if (target) { finish(false); latest.current.onDropGroup?.(state.id, target.dataset.groupDrop ?? '') }
-      else finish(true)
+      else finish(!latest.current.fixedAdd || box.contains(hit))
+      latest.current.onStackDrag?.(null)
     }
     box.addEventListener('touchstart', touchStart, { passive: true })
     box.addEventListener('touchmove', touchMove, { passive: false })
@@ -389,8 +399,16 @@ export const PaneTabs = forwardRef<HTMLDivElement, Props>(function PaneTabs({ se
 
   const byId = new Map(tasks.map(item => [item.id, item]))
   const shown = preview ? preview.flatMap(id => { const item = byId.get(id); return item ? [item] : [] }) : tasks
+  const addTab = <>
+    <button className="tab-add" aria-label={`${words.newRight} with a task`} title={`${words.newRight} with a task`} aria-haspopup="dialog" aria-expanded={!!taskAt}
+      onClick={event => { const box = event.currentTarget.getBoundingClientRect(); setTaskAt({ x: box.right - 360, y: box.bottom + 6 }) }}><Plus size={16} /></button>
+    {taskAt && createPortal(<NewTask api={api} pane={pane} at={taskAt} micOk={micOk} chime={chime} onClose={() => setTaskAt(null)} onEmpty={() => { setTaskAt(null); onSplit('right') }}
+      onCreated={(id, made) => { setTaskAt(null); setFresh(id); onUpdate(); if (made) onNotice(worktreeNotice(made)) }}
+      onOpen={item => { setTaskAt(null); setFresh(item.id); onUpdate(); onOpenPane(item) }}
+      onMoved={item => { setTaskAt(null); setFresh(item.id); onUpdate(); onOpenPane(item) }} />, document.body)}
+  </>
   // While tabs are reordered, each tab draws its own highlight again.
-  return <div className={[preview ? 'pane-tabs' : 'pane-tabs has-pill', pick ? 'closable' : ''].filter(Boolean).join(' ')} ref={strip} role="tablist" aria-label={`Tasks in ${session.name}`} data-ui="Session tabs" data-select-scope="">
+  const tabList = <div className={[preview ? 'pane-tabs' : 'pane-tabs has-pill', pick ? 'closable' : ''].filter(Boolean).join(' ')} ref={strip} role="tablist" aria-label={`Tasks in ${session.name}`} data-ui="Session tabs" data-select-scope="">
     <span className="pane-tab-pill" aria-hidden="true" />
     {shown.map(item => {
       const picked = !!pick?.picked.has(item.id)
@@ -431,11 +449,7 @@ export const PaneTabs = forwardRef<HTMLDivElement, Props>(function PaneTabs({ se
     {pick && !preview && <button type="button" className={item.id === pane.id ? 'tab-close current' : 'tab-close'} data-close-for={item.id} data-ui="Close tab" tabIndex={-1} aria-label={`Close ${paneTitle(item)}`} title={`Close ${words.pane} (Delete)`}
       onClick={event => pick.onCloseTab(item.id, anchorOf(event))}><X size={14} aria-hidden="true" /></button>}
     </Fragment> })}
-    <button className="tab-add" aria-label={`${words.newRight} with a task`} title={`${words.newRight} with a task`} aria-haspopup="dialog" aria-expanded={!!taskAt}
-      onClick={event => { const box = event.currentTarget.getBoundingClientRect(); setTaskAt({ x: box.right - 360, y: box.bottom + 6 }) }}><Plus size={16} /></button>
-    {taskAt && createPortal(<NewTask api={api} pane={pane} at={taskAt} micOk={micOk} chime={chime} onClose={() => setTaskAt(null)} onEmpty={() => { setTaskAt(null); onSplit('right') }}
-      onCreated={(id, made) => { setTaskAt(null); setFresh(id); onUpdate(); if (made) onNotice(worktreeNotice(made)) }}
-      onOpen={item => { setTaskAt(null); setFresh(item.id); onUpdate(); onOpenPane(item) }}
-      onMoved={item => { setTaskAt(null); setFresh(item.id); onUpdate(); onOpenPane(item) }} />, document.body)}
+    {!fixedAdd && addTab}
   </div>
+  return fixedAdd ? <div className="chat-tab-strip">{tabList}{addTab}</div> : tabList
 })

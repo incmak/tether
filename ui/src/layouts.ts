@@ -1,7 +1,9 @@
 import { useEffect, useState } from 'react'
+import { fitPanelWidths } from './panelEdges'
 import type { Api } from './api'
 import manifest from '../../server/ui_manifest.json'
 import { accentFill, accentInk, contrast, luminance } from './tones'
+import type { TitlebarSides } from './titlebar'
 
 // Layouts are data: { id, name, grid, panels, style, theme }. The desktop shell draws the same panels in a different
 // grid; the phone keeps its own UI and takes only the theme and the style. Classic is today's UI and adds nothing.
@@ -236,8 +238,10 @@ export interface GridShown { rail: boolean; sessions: boolean; inbox: boolean; c
 type Area = Placed | 'inbox'
 interface Column { top?: Area; main: Area; bottom?: Area; width?: number }
 
-/** The shell's CSS grid for a layout: three rows (top, main, bottom) and one track per column, left to right. */
-export function gridStyle(layout: Layout, shown: GridShown) {
+const columnWidth = (column: Column) => column.width ?? (column.main === 'sessions' ? 248 : 240)
+
+/** The columns present in the shell, left to right. */
+export function gridColumns(layout: Layout, shown: GridShown): Column[] {
   let columns: Column[] = layout.grid.columns.map(column => ({ ...column }))
   if (shown.rail && columns[0].main !== 'activity') columns.unshift({ main: 'activity' })
   if (!shown.rail) columns = columns.filter(column => column.main !== 'activity')
@@ -252,8 +256,57 @@ export function gridStyle(layout: Layout, shown: GridShown) {
     return edge ? [{ main: edge, width: column.width }] : []
   })
   if (shown.inbox) columns.push({ main: 'inbox' })
-  // Widths the user dragged (panels.ts) arrive as --lw-<panel>; edge heights as --lh-top and --lh-bottom.
-  const track = (column: Column) => column.main === 'chat' ? 'minmax(0, 1fr)' : column.main === 'activity' || column.main === 'inbox' ? 'auto' : `var(--lw-${column.main}, ${column.width ?? (column.main === 'sessions' ? 248 : 240)}px)`
+  return columns
+}
+
+interface FitRoom {
+  available: number
+  inbox: number
+  inboxMin?: number
+  controlReach?: TitlebarSides
+}
+export const HEADER_CLEARANCE = 180
+
+/** caps: the side columns that give up width. needs: the least width of a column that the window controls reach into,
+ *  so its header keeps HEADER_CLEARANCE beside them. A need can be more than the saved or default width: CSS takes
+ *  max(width, need) first and min(that, cap) second. */
+export function fitColumns(layout: Layout, shown: GridShown, room: FitRoom, saved: Record<string, number> | undefined) {
+  const columns = gridColumns(layout, shown)
+  const sides = columns.filter(column => column.main !== 'chat' && column.main !== 'activity')
+  const first = columns.find(column => column.main !== 'activity')
+  const last = columns[columns.length - 1]
+  const hard = sides.map(column => {
+    const reach = (column === first ? room.controlReach?.left : column === last ? room.controlReach?.right : 0) ?? 0
+    return reach > 0 ? Math.ceil(reach + HEADER_CLEARANCE) : 0
+  })
+  const wanted = sides.map((column, index) => {
+    const size = saved?.[column.main]
+    const fallback = column.main === 'inbox' ? room.inbox : columnWidth(column)
+    const width = size !== undefined && Number.isFinite(size) && size > 0 ? Math.round(size) : fallback
+    return Math.max(width, hard[index], column.main === 'inbox' ? room.inboxMin ?? 0 : 0)
+  })
+  const fitted = fitPanelWidths(room.available, wanted, { hard })
+  const caps: Record<string, number> = {}, needs: Record<string, number> = {}
+  sides.forEach((column, index) => {
+    if (fitted[index] < wanted[index]) caps[column.main] = fitted[index]
+    if (hard[index] > 0) needs[column.main] = hard[index]
+  })
+  return { caps, needs }
+}
+
+/** The shell's CSS grid for a layout: three rows (top, main, bottom) and one track per column, left to right. */
+export function gridStyle(layout: Layout, shown: GridShown, margins?: Record<string, number>) {
+  const columns = gridColumns(layout, shown)
+  const track = (column: Column) => {
+    const { main } = column
+    if (main === 'chat') return 'minmax(0, 1fr)'
+    if (main === 'activity') return 'auto'
+    const fallback = main === 'inbox' ? 'clamp(240px, 22vw, 320px)' : `${columnWidth(column)}px`
+    const width = `min(max(var(--lw-${main}, ${fallback}), var(--need-${main}, 0px)), var(--fit-${main}, 9999px))`
+    // A grid track includes the item's margins. Saved widths and fit caps size the panel itself.
+    const margin = margins?.[main]
+    return margin ? `calc(${width} + (${margin}px))` : width
+  }
   const row = (pick: (column: Column) => Area) => `"${columns.map(pick).join(' ')}"`
   return {
     gridTemplateColumns: columns.map(track).join(' '),

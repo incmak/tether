@@ -1,14 +1,16 @@
-// Search commands with no workspace, plus the original workspace order.
+// Search commands with no workspace, plus the workspace order.
 const assert = require('node:assert/strict')
 const fs = require('node:fs/promises')
 const path = require('node:path')
-const { getBrowser } = require('./browser_test_helper.cjs')
+const { getBrowser, emptyApiFixtures } = require('./browser_test_helper.cjs')
 
 const dist = path.resolve(process.env.DIST || path.join(__dirname, 'dist'))
 const shots = process.env.SHOTS
 const origin = 'http://localhost:43177'
 const pane = { id: '%1', tmux_session: '$1', label: 'example:0.1', agent: 'claude', dir: '/srv/example', state: 'Idle', thread: 't1', writable: true, approval: null, ask: null }
 const fixture = {
+  'autonomy/review': emptyApiFixtures['autonomy/review'],
+  factory: { now: 0, tools: {}, deployed: [], commits: [], sweep: { at: 0, every: 1800, lines: [] }, history: {} },
   chat: { messages: [], agent: pane.agent, thread: pane.thread, session: pane.id, writable: true, state: pane.state, busy: false, earlier: 0, limit: 100, approval: null },
   footer: { observed: false, notices: [] },
   subagents: { main: { model: null, context: null, title: null }, agents: [], tasks: [] },
@@ -46,7 +48,7 @@ const workspaceCommands = [
   ['Home', 'Alt H'], ['Split right', 'Ctrl \\'], ['Grid of four', 'Ctrl Shift \\'], ['Terminal view of the focused pane', 'Alt T'],
   ['Show the terminal panel', 'Ctrl .'], ['Show the changes panel', ''], ['Show the browser panel', ''], ['Show the files panel', ''],
   ['Side chat: fork this chat beside it', 'Ctrl ;'], ['Show background tasks', ''],
-  ['New session', 'Alt N'], ['Hide the sidebar', 'Ctrl B'], ['Back', 'Alt ←'], ['Keyboard shortcuts', 'Ctrl /'], ['Undo history', ''],
+  ['New session', 'Alt N'], ['Hide the sidebar', 'Ctrl B'], ['Show recent tabs', ''], ['Back', 'Alt ←'], ['Keyboard shortcuts', 'Ctrl /'], ['Undo history', ''],
   ['Make a layout', 'Alt L'], ['Restore the default layout', 'Alt Shift L'], ['Plan usage', ''], ['Backlog', 'Alt B'],
   ['Backlog page', 'Alt Shift B'], ['Reminders', ''], ['Work board', ''], ['Agents page', ''], ['Factory view', ''],
   ['Message all sessions', ''], [live, ''],
@@ -109,6 +111,9 @@ async function main() {
         await page.goto(`${origin}/chat/${width < 900 ? '?go=search' : ''}`)
         if (workspace) {
           await page.waitForFunction(id => history.state?.place?.pane === id, pane.id)
+          const historyGroup = page.locator('.app-rail').getByRole('group', { name: 'History' })
+          assert.deepEqual(await historyGroup.getByRole('button').evaluateAll(buttons => buttons.map(button => button.getAttribute('aria-label'))),
+            ['Back', 'Forward', 'Undo', 'Redo'])
           await page.getByRole('button', { name: 'Command menu' }).click()
         } else {
           await page.locator(width < 900 ? '.phone-home' : '.screen-home').waitFor()

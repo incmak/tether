@@ -2,12 +2,15 @@
 // Every API request stays in this page's fixtures: no real tab closes.
 const fs = require('node:fs/promises')
 const path = require('node:path')
-const { getBrowser } = require('./browser_test_helper.cjs')
+const { getBrowser, emptyApiFixtures } = require('./browser_test_helper.cjs')
 
 const DIST = path.resolve(process.env.DIST || path.join(__dirname, 'dist'))
 const MIME = { '.html': 'text/html', '.js': 'text/javascript', '.css': 'text/css', '.svg': 'image/svg+xml', '.png': 'image/png', '.json': 'application/json', '.webmanifest': 'application/manifest+json' }
 const pane = (id, name, session = '$1', extra = {}) => ({ id, tmux_session: session, label: `${session === '$1' ? 'project' : 'api'}:0.${id.slice(1)}`, pane_name: name, agent: 'claude', dir: '/srv/project', state: 'Idle', writable: true, thread: `t${id.slice(1)}`, approval: null, ask: null, ...extra })
 const fixture = {
+  'autonomy/review': emptyApiFixtures['autonomy/review'],
+  reminders: emptyApiFixtures.reminders,
+  undo: emptyApiFixtures.undo,
   sessions: { sessions: [pane('%1', 'Loose tab'), pane('%2', 'Login fix'), pane('%3', 'Login review', '$1', { state: 'Working' }), pane('%4', 'Docs pass'), pane('%5', 'Api server', '$2')], default_thread: 't2', groups: {} },
   chat: { messages: [], busy: false, thread: 't2', agent: 'claude', writable: true, session: '%2', earlier: 0, limit: 100, state: 'Idle', approval: null },
   footer: { observed: true, model: 'Opus 5.5', mode: 'default', notices: [] },
@@ -166,7 +169,10 @@ async function main() {
     const nav = page.locator('.sidebar .session-groups')
     const row = name => nav.locator('.pane-children li.pane-row', { hasText: name })
     await row('Docs pass').waitFor()
-    check('each chat row has a × named Close <name>', await nav.getByRole('button', { name: 'Close Docs pass' }).count() === 1 && await nav.getByRole('button', { name: 'Close api' }).count() === 1)
+    const closeDocs = nav.locator('button.row-close[aria-label="Close Docs pass"]')
+    const closeApi = nav.locator('button.row-close[aria-label="Close api"]')
+    check('each idle chat row has a named × that is hidden in the compact panel', await closeDocs.count() === 1
+      && await closeApi.count() === 1 && !await closeDocs.isVisible() && !await closeApi.isVisible())
     await row('Docs pass').hover()
     check('row hover shows the ×', await opacity(nav.getByRole('button', { name: 'Close Docs pass' })) === 1)
         await nav.getByRole('button', { name: 'Close Docs pass' }).click()
@@ -174,7 +180,7 @@ async function main() {
     check('row × opens the same close question and does not switch chat', await openDialog().getByText('Close this tab?').count() === 1 && await tab('Login fix').getAttribute('aria-selected') === 'true')
     await openDialog().getByRole('button', { name: 'Cancel' }).click(); await openDialog().waitFor({ state: 'detached' })
     await row('Docs pass').locator('button').first().click({ modifiers: ['ControlOrMeta'] })
-    await nav.locator('.session-row', { has: page.getByRole('button', { name: 'Close api' }) }).locator('.session-main').click({ modifiers: ['ControlOrMeta'] })
+    await nav.locator('.session-main[data-select-pane="%5"]').click({ modifiers: ['ControlOrMeta'] })
     check('Ctrl/Cmd+click picks rows across sessions', await page.locator('.picked').count() >= 3 && (await bar.innerText()).includes('3 tabs selected'))
     await bar.getByRole('button', { name: 'Group…' }).click({ force: true })  // aria-disabled: it stays focusable and says why
     check('Group across sessions explains instead of opening', await openDialog().count() === 0 && (await bar.innerText()).includes('Choose tabs from one session'))
