@@ -180,25 +180,6 @@ class StartupBannerTests(unittest.TestCase):
                          'Claude Code v2.1\nSonnet 5.5 · Claude Pro\n/home/user\nUsing Sonnet 5.5 · /model')
 
 
-class DeliveryConfirmationTests(unittest.TestCase):
-    def fake(self, screen):
-        import types
-        return lambda *args, **kwargs: types.SimpleNamespace(stdout=screen)
-
-    def test_antigravity_message_missing_from_screen_is_reported(self):
-        import terminal_input
-        original = terminal_input.time.sleep
-        terminal_input.time.sleep = lambda seconds: None
-        try:
-            entry = {'id': '%1', 'agent': 'antigravity'}
-            terminal_input.confirm_delivery(entry, 'helloworld', self.fake('> hello world\n  Working...\n'))
-            with self.assertRaises(RuntimeError):
-                terminal_input.confirm_delivery(entry, 'helloworld', self.fake('>\n'))
-            terminal_input.confirm_delivery({'id': '%1', 'agent': 'claude'}, 'helloworld', self.fake('>\n'))
-        finally:
-            terminal_input.time.sleep = original
-
-
 class ReplyCleanupTests(unittest.TestCase):
     def test_wrapped_lines_are_joined_and_footer_dropped(self):
         import terminal_replies as t

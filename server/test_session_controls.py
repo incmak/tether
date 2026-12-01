@@ -205,8 +205,7 @@ class ReviewDraftTests(unittest.TestCase):
                 self.draft.side_effect = [[], [], ['a person stashed this earlier'], []]
                 self.run.reset_mock()
                 with patch.object(terminal, 'leave_scrollback'), \
-                        patch.object(terminal, 'capture', return_value=''), \
-                        patch.object(terminal, 'confirm_delivery'):
+                        patch.object(terminal, 'capture', return_value=''):
                     terminal.submit(dict(self.entry, **({'_review': True} if review else {})),
                                     self.message, self.run)
                 enters = [call for call in self.run.call_args_list if call.args[0][-1] == 'Enter']

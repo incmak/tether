@@ -36,7 +36,7 @@ import parser_store
 import antigravity
 import antigravity_provider
 from antigravity import snapshot as antigravity_snapshot, transcript_message as antigravity_message, window_active
-from terminal_input import NAME_HELP, valid_name, fork_chat, new_window_after, DraftError, card_key, menu_choose, picker_choose, unqueue, clear_draft as terminal_clear_draft, type_text, live_status, capture, capture_screen, submit as terminal_submit, respond_approval, plan_menu, start_agent, create_session, shell_snapshot, shell_submit, verify
+from terminal_input import NAME_HELP, valid_name, fork_chat, new_window_after, DeliveryUnknown, DraftError, card_key, menu_choose, picker_choose, unqueue, clear_draft as terminal_clear_draft, type_text, live_status, capture, capture_screen, submit as terminal_submit, respond_approval, plan_menu, start_agent, create_session, shell_snapshot, shell_submit, verify
 from quota_notices import error_message, merge as merge_quota_notices
 import tool_details
 import subagents
@@ -1894,7 +1894,7 @@ def friday_draft_runtime():
 def submit(message, config=None, *, user=False):
     config = config or settings()
     with SEND_LOCK:
-        submit_locked(message, config, user=user)
+        return submit_locked(message, config, user=user)
 
 
 def _require_writable(config):
@@ -1909,7 +1909,7 @@ def submit_locked(message, config, *, user=False, exact=False):
     if marker:
         continuations.stage(config, wrapped, marker)
     started = time.time()
-    terminal_submit(config, wrapped)
+    delivery = terminal_submit(config, wrapped)
     pane, thread = config['id'], helper_tabs.verified_thread(config)
     TASK_SEND_AT[pane] = time.monotonic()
     if user:
@@ -1921,6 +1921,7 @@ def submit_locked(message, config, *, user=False, exact=False):
         TASK_AUTOMATED[key] = (*TASK_AUTOMATED.get(key, ())[-15:], delivery)
     if marker:
         continuations.sent(config, marker)
+    return delivery
 
 
 def task_user_delivery(entry):
@@ -1940,8 +1941,9 @@ def task_user_delivery(entry):
 
 
 def send_text(config, message, state=None, *, held=False, user=False, exact=False):
-    """The chat composer's guarded send to one pane. Returns 'queued' when the agent was working (it takes typed input
-    while busy; Tether keeps no queue of its own), else 'submitted'. held: the caller already holds SEND_LOCK.
+    """The chat composer's guarded send to one pane. Returns 'submitted' on native confirmation, else 'queued' if the
+    agent was working or 'submitted' if idle. Antigravity raises DeliveryUnknown if a prompt has no receipt.
+    held: the caller already holds SEND_LOCK.
     exact: deliver an approved text without the composer's normalization or added context."""
     state = state or live_status(config)['state']
     if not exact and config['agent'] == 'codex' and re.match(r'/ls(\s|$)', message.strip()):
@@ -1955,14 +1957,14 @@ def send_text(config, message, state=None, *, held=False, user=False, exact=Fals
         message = note + message.strip()
     if exact:
         with nullcontext() if held else SEND_LOCK:
-            submit_locked(message, config, user=user, exact=True)
+            delivery = submit_locked(message, config, user=user, exact=True)
     elif held:
-        submit_locked(message, config, user=user)
+        delivery = submit_locked(message, config, user=user)
     else:
-        submit(message, config, user=user)
+        delivery = submit(message, config, user=user)
     if wants_reply:  # Codex answers its slash commands on the terminal only
         threading.Thread(target=terminal_replies.record, args=(config, before, capture), daemon=True).start()
-    return 'queued' if state == 'Working' else 'submitted'
+    return 'queued' if state == 'Working' and delivery != 'submitted' else 'submitted'
 
 
 def review_send(config, message, state=None, *, receipt=False, held=False):
@@ -4036,7 +4038,11 @@ class Handler(BaseHTTPRequestHandler):
                 attention.STORE.clear(config['id'], config.get('thread'))
                 self.respond(200, {'accepted': True})
             else:
-                delivery = send_text(config, message, user=True)
+                try:
+                    delivery = send_text(config, message, user=True)
+                except DeliveryUnknown as exc:
+                    self.respond(503, {'error': str(exc), 'delivery': 'unknown', 'evidence': exc.evidence})
+                    return
                 attention.STORE.clear(config['id'], config.get('thread'))  # you answered the tab
                 self.respond(200, {'accepted': True, 'delivery': delivery})
         except undo.CloseInterrupted as exc:
