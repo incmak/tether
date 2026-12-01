@@ -1,6 +1,6 @@
 // Installed app name and icon (Settings › Appearance, src/AppIdentity.tsx, server/app_identity.py) against an existing
 // build: the setting loads, previews the name and colour, saves both, renders at 320 px and 1280 px without overflow,
-// and names the save in a status line. The sidebar brand shows the saved name and icon, and follows a save at once. Every API request stays in this page's fixtures.
+// and names the save in a status line. The installed identity updates the page title and icon, plus the phone's sidebar brand. Every API request stays in this page's fixtures.
 // Run: cd ui && npm run test:ui (or DIST=<build> node test_app_identity_ui.cjs).
 const http = require('node:http')
 const fs = require('node:fs/promises')
@@ -124,9 +124,15 @@ async function main() {
       await page.setViewportSize({ width, height })
       await page.goto(`${origin}/chat/`, { waitUntil: 'load' })
       await page.locator('.chat-panel[data-pane="%1"]').first().waitFor()
-      if (width < 800) await page.getByRole('button', { name: /menu|sessions|open the list/i }).first().click().catch(() => {})
-      const brand = page.locator('.sidebar-brand:visible')
-      check(`${at} sidebar shows the default name and mark`, (await brand.textContent()) === 'Tether' && await brand.locator('img').getAttribute('src') === '/chat/icon.svg')
+      const pageIcon = page.locator('link[rel="icon"]')
+      if (width < 800) {
+        await page.getByRole('button', { name: 'Open sessions', exact: true }).click()
+        const brand = page.locator('.sidebar-brand:visible')
+        check(`${at} sidebar shows the default name and mark`, (await brand.textContent()) === 'Tether' && await brand.locator('img').getAttribute('src') === '/chat/icon.svg')
+      } else {
+        await page.locator('#desktop-sessions .sidebar-compact').waitFor()
+        check(`${at} page shows the default name and mark`, await page.title() === 'Tether' && await pageIcon.getAttribute('href') === '/chat/icon.svg')
+      }
       settingsLoad = Promise.withResolvers()
       await page.getByRole('button', { name: 'Settings' }).first().click()
       await page.getByRole('searchbox', { name: 'Search settings' }).fill('home screen icon')
@@ -155,11 +161,13 @@ async function main() {
       const sent = posts.find(post => post.endpoint === 'app-identity')
       check(`${at} posts the trimmed name and colour`, sent && sent.body.name === 'Work box' && sent.body.color === 'blue', JSON.stringify(sent))
       check(`${at} title follows`, await page.title() === 'Work box')
-      const sidebarBrand = page.locator('.sidebar-brand')
-      check(`${at} sidebar name follows the save`, (await sidebarBrand.first().textContent()) === 'Work box')
-      const firstIcon = await sidebarBrand.first().locator('img').getAttribute('src')
-      check(`${at} sidebar icon loads again`, /^\/chat\/icon\.svg\?v=\d+$/.test(firstIcon || ''), firstIcon)
-      check(`${at} tab icon loads again`, await page.locator('link[rel="icon"]').getAttribute('href') === firstIcon)
+      const firstIcon = await pageIcon.getAttribute('href')
+      check(`${at} tab icon loads again`, /^\/chat\/icon\.svg\?v=\d+$/.test(firstIcon || ''), firstIcon)
+      if (width < 800) {
+        const sidebarBrand = page.locator('.sidebar-brand').first()
+        check(`${at} sidebar name follows the save`, (await sidebarBrand.textContent()) === 'Work box')
+        check(`${at} sidebar icon follows the tab icon`, await sidebarBrand.locator('img').getAttribute('src') === firstIcon)
+      }
       check(`${at} save turns off after saving`, await save.isDisabled())
       await name.fill('')
       await page.locator('.preferences-colors label').filter({ hasText: 'Green' }).click()
@@ -184,7 +192,9 @@ async function main() {
       await page.getByRole('button', { name: 'Use this icon' }).click()
       await page.getByRole('status').filter({ hasText: 'Your picture is now the app icon' }).waitFor()
       check(`${at} preview shows the picture`, await preview.locator('img').count() === 1)
-      check(`${at} sidebar icon follows the new picture`, await page.locator('.sidebar-brand img').first().getAttribute('src') !== firstIcon)
+      const newIcon = await pageIcon.getAttribute('href')
+      check(`${at} tab icon follows the new picture`, newIcon !== firstIcon)
+      if (width < 800) check(`${at} sidebar icon follows the new picture`, await page.locator('.sidebar-brand img').first().getAttribute('src') === newIcon)
       check(`${at} use posts useDraft only`, posts.some(post => post.endpoint === 'app-identity' && post.body.useDraft === true && post.body.draft === 'd1' && !('name' in post.body)))
       await page.locator('.app-identity-own input[type=file]').setInputFiles({ name: 'me.png', mimeType: 'image/png', buffer: await fs.readFile(path.join(DIST, 'icon-192.png')) })
       await draft.waitFor()
@@ -203,7 +213,12 @@ async function main() {
       await page.setViewportSize({ width, height })
       await page.goto(`${origin}/chat/`, { waitUntil: 'load' })
       await page.locator('.chat-panel[data-pane="%1"]').first().waitFor()
-      if (width < 800) await page.getByRole('button', { name: /menu|sessions|open the list/i }).first().click().catch(() => {})
+      if (width >= 800) {
+        check(`${at} page shows the served name`, await page.title() === served)
+        check(`${at} no page overflow with a long name`, !(await overflow()))
+        continue
+      }
+      await page.getByRole('button', { name: 'Open sessions', exact: true }).click()
       const brand = page.locator('.sidebar-brand:visible')
       check(`${at} sidebar shows the served name`, (await brand.textContent()) === served)
       const fit = await page.evaluate(() => {
@@ -211,7 +226,7 @@ async function main() {
         const top = name.closest('.sidebar-top'), last = top.querySelector('.sidebar-top-actions').lastElementChild
         return { cut: name.scrollWidth > name.clientWidth, inside: last.getBoundingClientRect().right <= top.getBoundingClientRect().right + 0.5, title: name.title }
       })
-      check(`${at} a long name ends in an ellipsis`, width > 800 || fit.cut, JSON.stringify(fit))
+      check(`${at} a long name ends in an ellipsis`, fit.cut, JSON.stringify(fit))
       check(`${at} header buttons stay whole`, fit.inside && fit.title === served, JSON.stringify(fit))
       check(`${at} no page overflow with a long name`, !(await overflow()))
       await page.locator('.sidebar-top:visible').screenshot({ path: path.join(SHOTS, `sidebar-brand-${width}.png`) })

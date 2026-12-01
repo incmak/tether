@@ -301,6 +301,42 @@ test('Offline outbox through Tether', { timeout: 180_000 }, async t => {
   const route = 'reminders/add'
   const backlogRoute = 'projects/backlog-add'
   const storageError = 'Tether could not save this change on this device. Nothing was sent.'
+  await t.test('An offline wall-time reminder replays the same body and uses the server time zone', async t => {
+    const { origin, offline } = await proxy(t, info)
+    const { page, sheet } = await open(t, browser, origin, info, { width: 320 })
+    const label = 'Send the wall-time reminder after reconnecting'
+    offline(true)
+    await sheet.getByRole('textbox', { name: 'Remind me to' }).fill(label)
+    await sheet.getByRole('button', { name: 'Tomorrow 10:00' }).click()
+    await sheet.getByText('Tether checks this time when the server answers.', { exact: true }).waitFor()
+    const first = page.waitForRequest(isPost(route))
+    await sheet.getByRole('button', { name: 'Add reminder' }).click()
+    await queued(sheet, label).waitFor()
+    await replayIdle(page)
+    const request = await first
+    const op = request.headers()['x-tether-op']
+    const body = request.postDataJSON()
+    assert.match(body.when, /^\d{4}-\d{2}-\d{2}T10:00:00$/)
+    assert.equal(String(body.created), request.headers()['x-tether-op-created'])
+    assert.deepEqual(JSON.parse(JSON.stringify((await storedEntry(page, op)).body)), body)
+    const direct = await api('reminders/resolve', { body: { when: body.when, zone: body.zone } })
+    assert.equal(direct.status, 200)
+    const expected = await direct.json()
+    const reply = page.waitForResponse(response => response.request().headers()['x-tether-op'] === op)
+    offline(false)
+    await wake(page)
+    const response = await reply
+    assert.equal(response.status(), 200)
+    assert.equal(response.request().postData(), request.postData())
+    assert.equal(response.request().headers()['x-tether-op-created'], String(body.created))
+    const { reminder } = await response.json()
+    assert.equal(reminder.due, expected.due)
+    assert.deepEqual(reminder.due_local, expected.due_local)
+    await sheet.getByRole('button', { name: 'Done: ' + label }).waitFor()
+    assert.equal(await storedEntry(page, op), undefined)
+    assert.equal((await reminders(label)).length, 1)
+  })
+
   for (const [path, name] of [[route, 'Reminder'], [backlogRoute, 'Backlog item']]) {
     const isBacklog = path === backlogRoute
     const form = async (page, sheet, when) => {
@@ -1050,7 +1086,7 @@ test('Offline outbox through Tether', { timeout: 180_000 }, async t => {
     })
   }
 
-  await t.test('Sidebar counts pending and failed entries for each list', async t => {
+  await t.test('The desktop rail distinguishes waiting and failed entries for each list', async t => {
     const { origin } = await proxy(t, info)
     const { page } = await open(t, browser, origin, info, { chat: true })
     const now = Date.now()
@@ -1065,9 +1101,9 @@ test('Offline outbox through Tether', { timeout: 180_000 }, async t => {
     await seedEntries(page, entries)
     await wake(page)
     for (const [name, pending, failed] of [['Reminders', 1, 2], ['Backlog', 2, 1]]) {
-      const button = page.getByRole('button', { name: new RegExp(`^${name}.*${pending} waiting, ${failed} not sent$`) }).first()
-      await button.getByText(`+${pending} waiting`, { exact: true }).waitFor()
-      await button.getByText(`${failed} not sent`, { exact: true }).waitFor()
+      const button = page.getByRole('navigation', { name: 'Tether' }).getByRole('button', { name: new RegExp(`^${name}.*${pending} waiting, ${failed} not sent$`) })
+      await button.getByText(`+${pending}`, { exact: true }).waitFor()
+      await button.getByText(`!${failed}`, { exact: true }).waitFor()
     }
   })
 

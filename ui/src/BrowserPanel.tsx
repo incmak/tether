@@ -30,9 +30,9 @@ export interface BrowserPanelProps {
 type Mode = 'private' | 'saved'
 // 'agent': a tab an agent opened over CDP (server/browser_cdp.py). The agent owns its size until a person takes over
 // (controller 'user'); Stop gives the agent its own viewport back.
-interface BrowserTab { id: string; url: string; title: string; preset: string; mode: Mode | 'agent'; width: number; height: number; touch: boolean; owner?: { pane: string | null } | null; controller?: 'user' | 'agent' }
+interface BrowserTab { id: string; url: string; title: string; preset: string; mode: Mode | 'agent'; width: number; height: number; touch: boolean; owner?: { pane: string | null } | null; controller?: 'user' | 'agent'; blocked_popup_at?: number | null; opener?: string | null }
 interface Preset { id: string; label: string; width: number; height: number; touch: boolean }
-interface BrowserState { tabs: BrowserTab[]; presets: Preset[]; nav?: { back: boolean; forward: boolean }; browsers?: BrowserAvailability[]; live?: string; live_port?: number | null; live_run?: string | null; window_view?: boolean }
+interface BrowserState { tabs: BrowserTab[]; presets: Preset[]; nav?: { back: boolean; forward: boolean }; browsers?: BrowserAvailability[]; live?: string; live_port?: number | null; live_run?: string | null; window_view?: boolean; front?: string | null; version?: number }
 interface Bookmark { id: string; url: string; title: string; added: number }
 interface BookmarkList { bookmarks: Bookmark[] }
 interface FrameMessage { seq: number; width: number; height: number; jpeg: string; scrollOffsetX?: number; scrollOffsetY?: number }
@@ -186,7 +186,7 @@ export function BrowserPanel(props: BrowserPanelProps) {
   const [pictureChoice, setPictureChoice] = useState(savedPicture)
   const [sharpSupported, setSharpSupported] = useState<boolean | null>(null)
   const hasPicture = which !== 'chrome'
-  const { active } = props
+  const { active, api } = props
   useEffect(() => {
     if (!hasPicture || !active || sharpSupported !== null) return
     let cancelled = false
@@ -205,11 +205,13 @@ export function BrowserPanel(props: BrowserPanelProps) {
       const target = asBrowser(detail.browser)
       if (which === target) return
       try { localStorage.setItem(tabKey(target), detail.tab) } catch { /* private mode */ }
-      change(target)
+      if (target === 'chrome') { change(target); return }
+      // The Watch action explicitly picks a target before its view mounts and reads the shared front.
+      void api('browser/show', { tab: detail.tab, browser: target }).then(() => change(target), () => change(target))
     }
     window.addEventListener(WATCH_EVENT, onWatch)
     return () => window.removeEventListener(WATCH_EVENT, onWatch)
-  }, [which])
+  }, [which, api])
   return <BrowserView key={which} {...props} which={which} onSwitch={change} picture={picture} sharpSupported={sharpSupported} onPicture={changePicture} />
 }
 
@@ -229,6 +231,9 @@ function BrowserView({ api: baseApi, pane, active, fullControls, onPopOut, onAtt
   const [presets, setPresets] = useState<Preset[]>([])
   const [nav, setNav] = useState({ back: false, forward: false })
   const [current, setCurrent] = useState<string | null>(() => { try { return localStorage.getItem(tabKey(which)) } catch { return null } })
+  const selected = useRef(current)
+  const tabChoice = useRef({ pending: false, version: 0 })
+  const showing = useRef<Promise<void>>(Promise.resolve())
   const [loaded, setLoaded] = useState(false)
   const [failure, setFailure] = useState('')
   const [status, setStatus] = useState('')
@@ -245,6 +250,7 @@ function BrowserView({ api: baseApi, pane, active, fullControls, onPopOut, onAtt
   const [typing, setTyping] = useState(false)
   const [windowView, setWindowView] = useState(false)
   const [changingWindow, setChangingWindow] = useState(false)
+  const [dismissedPopups, setDismissedPopups] = useState<Set<string>>(() => new Set())
   const [draft, setDraft] = useState<string | null>(null)
   const [stage, setStage] = useState({ width: 0, height: 0 })
   const [frame, setFrame] = useState<{ width: number; height: number } | null>(null)
@@ -263,8 +269,19 @@ function BrowserView({ api: baseApi, pane, active, fullControls, onPopOut, onAtt
   const bookmarkRequest = useRef(0)
   const bookmarkButton = useRef<HTMLButtonElement>(null)
   const bookmarkAction = useRef<HTMLButtonElement>(null)
+  const activeTabRef = useRef<HTMLDivElement>(null)
   const tab = tabs.find(item => item.id === current) ?? tabs[0] ?? null
   const tabId = tab?.id ?? null
+  // Scroll only the tab strip: scrollIntoView would also move the panel column or the page to this panel.
+  useLayoutEffect(() => {
+    const item = activeTabRef.current, strip = item?.parentElement
+    if (!item || !strip) return
+    const box = item.getBoundingClientRect(), view = strip.getBoundingClientRect()
+    if (box.left < view.left) strip.scrollLeft -= view.left - box.left
+    else if (box.right > view.right) strip.scrollLeft += box.right - view.right
+  }, [tabId])
+  const popupKey = tab?.blocked_popup_at == null ? null : `${tab.id}:${tab.blocked_popup_at}`
+  const popupNotice = popupKey !== null && !dismissedPopups.has(popupKey)
   const currentBookmark = bookmarks?.find(item => item.url === tab?.url)
   // Offer add or remove only from a list fetched since the popover opened: another device can have changed it.
   const canBookmark = !!tab && !!bookmarkHost(tab.url) && !savingBookmark && !loadingBookmarks && !!bookmarks && !bookmarkError
@@ -328,20 +345,42 @@ function BrowserView({ api: baseApi, pane, active, fullControls, onPopOut, onAtt
   const notingRef = useRef(noting)
   useLayoutEffect(() => { notingRef.current = noting }, [noting])
 
-  function apply(state: BrowserState) {
+  function apply(state: BrowserState, fallback?: string) {
+    const previous = selected.current
+    const hasTab = (id: string | null | undefined) => id != null && state.tabs.some(item => item.id === id)
+    const opener = tabRef.current?.id === previous ? tabRef.current?.opener : undefined
+    const next = !tabChoice.current.pending && hasTab(state.front) ? state.front
+      : hasTab(previous) || tabChoice.current.pending ? previous
+        : hasTab(opener) ? opener : fallback ?? state.tabs[0]?.id
+    if (next && previous !== next) choose(next)
+    else if (state.nav) setNav(state.nav)
     setWindowView(state.window_view === true)
     setTabs(state.tabs)
     if (state.presets) setPresets(state.presets)
-    if (state.nav) setNav(state.nav)
     if (state.browsers) setBrowsers(state.browsers)
     const path = state.live ?? null, port = state.live_port ?? 0, run = state.live_run ?? ''
     setLiveBase(old => !path || !port ? null : old && old.path === path && old.port === port && old.run === run ? old : { path, port, run })
   }
   function choose(id: string) {
+    selected.current = id
     setCurrent(id)
+    setDraft(null)
     setFrame(null)
     setNav({ back: false, forward: false })
     try { localStorage.setItem(tabKey(which), id) } catch { /* private mode */ }
+  }
+  function pickTab(id: string) {
+    if (selected.current !== id) choose(id)
+    if (which === 'chrome') return Promise.resolve()
+    const version = ++tabChoice.current.version
+    tabChoice.current.pending = true
+    // Serialize explicit clicks so the last pick also wins on the shared display.
+    showing.current = showing.current.then(async () => {
+      if (version === tabChoice.current.version) await act('browser/show', { tab: id })
+    }).finally(() => {
+      if (version === tabChoice.current.version) tabChoice.current.pending = false
+    })
+    return showing.current
   }
   async function load() {
     // A cold Selkies container may need up to 90 seconds to open its CDP socket.
@@ -361,14 +400,12 @@ function BrowserView({ api: baseApi, pane, active, fullControls, onPopOut, onAtt
   useEffect(() => {
     if (loaded && !failure && which !== 'chrome' && !bookmarkRequest.current) void loadBookmarks()
   }, [loaded, failure, which]) // eslint-disable-line react-hooks/exhaustive-deps
-  // eslint-disable-next-line react-hooks/set-state-in-effect -- Keep fallback tab selection, frame reset, navigation reset, and saved tab identity in one transition.
-  useEffect(() => { if (tab && tab.id !== current) choose(tab.id) }, [tab?.id]) // eslint-disable-line react-hooks/exhaustive-deps
   // "Watch" in a chat card (AgentBrowser.tsx): show that tab. Reload the list: the tab can be newer than the stream's last list.
   useEffect(() => {
     const onWatch = (event: Event) => {
       const detail = (event as CustomEvent<{ tab: string; browser?: BrowserId }>).detail
-      if (which !== (detail.browser === 'signed' ? 'signed' : 'test')) return
-      choose(detail.tab); void load()
+      if (which !== asBrowser(detail.browser)) return
+      void pickTab(detail.tab).then(load)
     }
     window.addEventListener(WATCH_EVENT, onWatch)
     return () => window.removeEventListener(WATCH_EVENT, onWatch)
@@ -556,31 +593,53 @@ function BrowserView({ api: baseApi, pane, active, fullControls, onPopOut, onAtt
   }, [active, visible, tabId, noting, liveMode, streamWidth, streamHeight, stage.width > 0, retry, transport]) // eslint-disable-line react-hooks/exhaustive-deps
 
   // The live view has no picture stream to bring tab titles and history, so ask for them while it shows.
-  // Each poll also keeps the browser from stopping as idle. A new tab, or this screen coming back, brings it to the front.
+  // Each poll follows Chromium's front tab and keeps the browser from stopping as idle.
   const viewChange = useRef({ pending: false, version: 0 })
-  const showing = useRef<Promise<unknown>>(Promise.resolve())
   useEffect(() => {
     if (!active || !visible || !liveMode || !tabId) return
     let stopped = false
-    // Finish the previous activation first, so a slow response cannot leave the wrong tab on the shared display.
-    showing.current = showing.current.then(() => {
-      if (!stopped) return api('browser/show', { tab: tabId })
-    }).catch(error => { if (!stopped) setStatus(errorText(error)) })
-    let polling = false
+    let timer = 0
+    let request: AbortController | null = null
+    let waiting = false
+    let revision: number | undefined
     let refreshAfterPoll: [number, number] | undefined
+    const pollInterval = 2000
+    const schedule = (delay: number) => { clearTimeout(timer); timer = window.setTimeout(poll, delay) }
     const poll = (liveSize?: [number, number]) => {
-      if (stopped || viewChange.current.pending) return
-      if (polling) { refreshAfterPoll = liveSize ?? refreshAfterPoll; return }
-      polling = true
+      if (stopped) return
+      if (viewChange.current.pending || tabChoice.current.pending) { schedule(pollInterval); return }
+      if (request) {
+        refreshAfterPoll = liveSize ?? refreshAfterPoll
+        if (liveSize && waiting) request.abort()
+        return
+      }
+      clearTimeout(timer)
+      const control = new AbortController()
+      request = control
+      const since = liveSize ? undefined : revision
+      waiting = since !== undefined
+      const began = performance.now()
       const version = viewChange.current.version
+      const choice = tabChoice.current.version
       const sizeQuery = liveSize ? `&live_size=${liveSize.join('x')}` : ''
-      void api<BrowserState>(`browser/tabs?tab=${encodeURIComponent(tabId)}${sizeQuery}`).then(state => {
-        if (!stopped && version === viewChange.current.version) { apply(state); setFailure('') }
+      const waitQuery = since === undefined ? '' : `&wait_version=${since}`
+      let success = false
+      void api<BrowserState>(`browser/tabs?tab=${encodeURIComponent(tabId)}${sizeQuery}${waitQuery}`, undefined, control.signal).then(state => {
+        success = true
+        revision = state.version
+        if (!stopped && version === viewChange.current.version && choice === tabChoice.current.version) {
+          apply(state); setFailure('')
+        }
       }, () => undefined).finally(() => {
-        polling = false
+        request = null
+        if (stopped) return
         const next = refreshAfterPoll
         refreshAfterPoll = undefined
         if (next) poll(next)
+        else if (!success || revision === undefined) schedule(pollInterval)
+        // Older servers can return immediately without honoring the wait. Keep their 2 s cadence.
+        else if (since === revision) schedule(Math.max(0, pollInterval - (performance.now() - began)))
+        else schedule(0)
       })
     }
     const origin = new URL(liveSrc).origin
@@ -592,9 +651,8 @@ function BrowserView({ api: baseApi, pane, active, fullControls, onPopOut, onAtt
     }
     // Refresh the fullscreen viewport after Selkies changes its output, before the next status poll.
     window.addEventListener('message', onResize)
-    const timer = window.setInterval(() => poll(), 2000)
     void poll()
-    return () => { stopped = true; clearInterval(timer); window.removeEventListener('message', onResize) }
+    return () => { stopped = true; request?.abort(); clearTimeout(timer); window.removeEventListener('message', onResize) }
   }, [active, visible, liveMode, liveSrc, tabId]) // eslint-disable-line react-hooks/exhaustive-deps
   // eslint-disable-next-line react-hooks/set-state-in-effect -- A new container run loads a new page.
   useEffect(() => setLiveReady(false), [liveBase?.run])
@@ -829,8 +887,7 @@ function BrowserView({ api: baseApi, pane, active, fullControls, onPopOut, onAtt
     const index = tabs.findIndex(item => item.id === id)
     const state = await act<BrowserState>('browser/close', { tab: id })
     if (!state) return
-    apply(state)
-    if (id === tab?.id) { const next = state.tabs[Math.min(index, state.tabs.length - 1)]; if (next) choose(next.id) }
+    apply(state, state.tabs[Math.min(index, state.tabs.length - 1)]?.id)
   }
   async function navigate(text: string) {
     if (!tab || !text.trim()) return
@@ -1088,8 +1145,8 @@ function BrowserView({ api: baseApi, pane, active, fullControls, onPopOut, onAtt
       {switcher}
       <div className="browser-tab-strip">{tabs.map(item => {
         const name = tabName(item)
-        return <div key={item.id} className={item.id === tab?.id ? 'browser-tab active' : 'browser-tab'} title={item.mode === 'saved' ? `${name} · ${which === 'signed' ? signedNote(host, auto) : savedNote(host)}` : item.mode === 'agent' ? `${name} · Agent` : `${name} · Private`}>
-          <button type="button" role="tab" aria-selected={item.id === tab?.id} className="browser-tab-main" onClick={() => choose(item.id)}>
+        return <div key={item.id} ref={item.id === tabId ? activeTabRef : null} className={item.id === tabId ? 'browser-tab active' : 'browser-tab'} title={item.mode === 'saved' ? `${name} · ${which === 'signed' ? signedNote(host, auto) : savedNote(host)}` : item.mode === 'agent' ? `${name} · Agent` : `${name} · Private`}>
+          <button type="button" role="tab" aria-selected={item.id === tab?.id} className="browser-tab-main" onClick={() => void pickTab(item.id)}>
             {item.mode === 'saved' ? <KeyRound size={14} aria-label="Saved" /> : item.mode === 'agent' ? <Bot size={14} aria-label="Agent" /> : <HatGlasses size={14} aria-label="Private" />}
             <span>{name}</span>
           </button>
@@ -1169,9 +1226,22 @@ function BrowserView({ api: baseApi, pane, active, fullControls, onPopOut, onAtt
       <button type="button" className="browser-icon" aria-label="Add notes to this frame" title={windowView ? 'Notes are available in page view' : 'Notes'} aria-description={windowView ? 'Notes are available in page view.' : undefined} disabled={(liveMode ? !liveReady : !frame) || windowView || changingWindow || grabbing} onClick={() => void startNotes()}><PenLine size={17} /></button>
     </form>}
 
-    {(windowView || tab?.mode === 'saved') && <p className="browser-saved">{which === 'signed' ? <><UserRound size={13} aria-hidden="true" />
+    <div className="browser-popup-status" role="status">
+      {popupNotice && <p className="browser-popup-note">
+        <AppWindow size={13} aria-hidden="true" />
+        <span>
+          {which !== 'signed' ? 'Chrome may have blocked a pop-up from this page. To allow pop-ups, open the page in the signed-in browser.'
+            : windowView ? "In Chrome's address bar, open the pop-up icon at the right. Choose Always allow, then Done, and use the page's button again."
+              : 'Chrome may have blocked a pop-up from this page.'}
+          {which === 'signed' && !windowView && <button type="button" className="browser-window-link" aria-disabled={changingWindow} onClick={() => void changeWindowView(true)}>Show the whole window</button>}
+        </span>
+        <button type="button" className="browser-popup-dismiss" aria-label="Dismiss" title="Dismiss"
+          onClick={() => setDismissedPopups(old => new Set(old).add(popupKey))}><X size={14} aria-hidden="true" /></button>
+      </p>}
+    </div>
+    {!popupNotice && (windowView || tab?.mode === 'saved') && <p className="browser-saved">{which === 'signed' ? <><UserRound size={13} aria-hidden="true" />
       <span>{windowView ? "Whole Chrome window · use Chrome's own toolbar and dialogs" : signedNote(host, auto)}</span>
-      {!windowView && <button type="button" className="browser-window-link" aria-disabled={changingWindow} onClick={() => void changeWindowView(true)}>Dialog not showing? Show the whole window</button>}
+      {!windowView && <button type="button" className="browser-window-link" aria-disabled={changingWindow} onClick={() => void changeWindowView(true)}>Dialog or pop-up not showing? Show the whole window</button>}
     </> : <><KeyRound size={13} />{savedNote(host)}</>}</p>}
     {tab?.mode === 'agent' && <div className="browser-agent" role="note">
       <Bot size={14} aria-hidden="true" />

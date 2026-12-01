@@ -361,7 +361,9 @@ async function main() {
     // The desktop layout allows a chat panel to shrink below phone width.
     await open(1440, 900)
     await page.locator('.chat-panel').first().evaluate(el => { el.style.width = '180px'; el.style.flex = 'none' })
-    check('180px: title has space', await page.locator('.chat-title h1').first().evaluate(el => el.clientWidth >= 40))
+    check('180px: the details button keeps its name and a 24px target', await page.locator('.chat-title').first().evaluate(el =>
+      el.clientWidth >= 24 && el.clientHeight >= 24 && el.getAttribute('aria-label').startsWith('Session details: ') &&
+      el.querySelector('.chat-details-icon').getClientRects().length > 0))
     check('180px: model label has space', await page.locator('.composer-pills .pill-text').first().evaluate(el => el.clientWidth >= 24))
     await audit('180px: header controls fit', '.chat-header', { bounds: false })
     await audit('180px: composer controls fit', '.composer-controls', { bounds: false })

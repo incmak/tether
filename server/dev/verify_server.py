@@ -143,7 +143,7 @@ REFUSED = {
         'projects/backlog-add', 'projects/budget', 'projects/instructions', 'projects/note',
         'projects/note-delete', 'projects/pin', 'projects/seen', 'projects/unpin',
         'reminders/add', 'reminders/delete', 'reminders/done', 'reminders/edit', 'reminders/reopen',
-        'reminders/restore', 'reminders/snooze', 'tasks/backlog', 'tasks/settings', 'tasks/sync',
+        'reminders/resolve', 'reminders/restore', 'reminders/snooze', 'tasks/backlog', 'tasks/settings', 'tasks/sync',
         'ui-usage/clear', 'undo', 'voice-log',
         'work/answer', 'work/fix', 'work/item', 'work/jira', 'work/project', 'work/qa', 'work/stage', 'work/triage',
     },
@@ -165,7 +165,8 @@ def fixture_handler(base, root, pane, outbox=False):
     # These writes use only the fixture home and cache. No production scheduler runs here.
     import op_log
     import reminders
-    writes = {f'{reminders.PREFIX}/{action}' for action in reminders.ACTIONS} | {op_log.BACKLOG_ADD, op_log.DISCARD_PATH}
+    writes = {f'{reminders.PREFIX}/{action}' for action in (*reminders.ACTIONS, 'resolve')} | {
+        op_log.BACKLOG_ADD, op_log.DISCARD_PATH}
 
     class VerifyHandler(base):
         def parse_request(self):

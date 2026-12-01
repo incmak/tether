@@ -30,13 +30,14 @@ function Sessions({ variant }: { variant?: string }) {
   </div>)}</div>
 }
 
-function Chat({ layout, phone }: { layout: Layout; phone?: boolean }) {
+function Chat({ layout, phone, desktop }: { layout: Layout; phone?: boolean; desktop?: boolean }) {
   const bubbles = layout.variants?.chat === 'bubbles'
   const tabs = !phone && layout.panels.includes('agents')
   const centre = !phone && layout.grid.chatWidth ? { maxWidth: `${Math.round(layout.grid.chatWidth / 14.4)}%` } : undefined
+  const strip = tabs && <div className={`lp-tabs lp-tabs-${layout.variants?.tabs ?? 'pills'}`}>{[0, 1, 2].map(at => <b key={at} className={at === 0 ? 'on' : ''} />)}</div>
   return <div className="lp-chat">
-    <div className="lp-head"><i className="lp-line" style={{ width: '34%' }} /></div>
-    {tabs && <div className={`lp-tabs lp-tabs-${layout.variants?.tabs ?? 'pills'}`}>{[0, 1, 2].map(at => <b key={at} className={at === 0 ? 'on' : ''} />)}</div>}
+    {desktop ? <div className="lp-head lp-compact-head" style={centre}>{strip}<i className="lp-line" /></div>
+      : <><div className="lp-head"><i className="lp-line" style={{ width: '34%' }} /></div>{strip}</>}
     <div className="lp-messages" style={centre}>
       {bubbles ? <>
         <div className="lp-bubble lp-them"><Lines count={2} /></div>
@@ -52,10 +53,10 @@ function Chat({ layout, phone }: { layout: Layout; phone?: boolean }) {
   </div>
 }
 
-function Panel({ name, layout }: { name: string; layout: Layout }) {
+function Panel({ name, layout, desktop }: { name: string; layout: Layout; desktop: boolean }) {
   let body: ReactNode = null
-  if (name === 'sessions') body = <Sessions variant={layout.variants?.sessions} />
-  else if (name === 'chat') body = <Chat layout={layout} />
+  if (name === 'sessions') body = <Sessions variant={desktop ? undefined : layout.variants?.sessions} />
+  else if (name === 'chat') body = <Chat layout={layout} desktop={desktop} />
   else if (name === 'activity') body = <div className="lp-activity">{[0, 1, 2, 3].map(at => <b key={at} className={at === 0 ? 'on' : ''} />)}</div>
   else if (name === 'waiting') body = <div className="lp-waiting">{[0, 1].map(at => <b key={at} />)}</div>
   else if (name === 'status') body = <div className="lp-status">{[0, 1, 2, 3, 4].map(at => <span key={at}><b className={at < 2 ? 'need' : ''} /><i className="lp-line" /></span>)}</div>
@@ -64,16 +65,17 @@ function Panel({ name, layout }: { name: string; layout: Layout }) {
 
 function Wide({ layout, device }: { layout: Layout; device: Exclude<Device, 'phone'> }) {
   const { width, frame } = SIZE[device]
+  const desktop = device === 'desktop'
   const scale = frame / width
   let columns: GridColumn[] = layout.grid.columns.filter(column => !(column.main === 'sessions' && layout.grid.sessionsClosed))
   if (columns[0]?.main !== 'activity') columns = [{ main: 'activity' }, ...columns]
-  const track = (column: GridColumn) => column.main === 'chat' ? 'minmax(0, 1fr)' : `${Math.round((column.main === 'activity' ? 52 : column.width ?? 240) * scale)}px`
+  const track = (column: GridColumn) => column.main === 'chat' ? 'minmax(0, 1fr)' : `${Math.round((column.main === 'activity' ? (desktop ? 48 : 52) : column.width ?? 240) * scale)}px`
   const gap = layout.style.gap * scale
   return <div className="lp-grid" style={{ gridTemplateColumns: columns.map(track).join(' '), gap, padding: gap, '--p-radius': `${Math.max(1, layout.style.radius * scale)}px` } as CSSProperties}>
     {columns.map((column, at) => <div key={at} className="lp-column">
-      {column.top && <Panel name={column.top} layout={layout} />}
-      <Panel name={column.main} layout={layout} />
-      {column.bottom && <Panel name={column.bottom} layout={layout} />}
+      {column.top && <Panel name={column.top} layout={layout} desktop={desktop} />}
+      <Panel name={column.main} layout={layout} desktop={desktop} />
+      {column.bottom && <Panel name={column.bottom} layout={layout} desktop={desktop} />}
     </div>)}
   </div>
 }

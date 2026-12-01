@@ -1,12 +1,12 @@
 // Reminders (server/reminders.py): Tether delivers reminders at their time on the urgent channels
-// (push, urgent ping, Waiting on you). Times are UTC epoch seconds on the wire and show in Tether's time zone.
+// (push, urgent ping, Waiting on you). Typed wall times resolve on the server. Schedules use epoch seconds.
 import { useCallback, useEffect, useState } from 'react'
 import { parse as parseDate } from 'chrono-node'
 import type { Api } from './api'
 import type { MenuOption } from './SelectMenu'
 import { usePolling } from './hooks'
 import { REMINDERS_CHANGED, writeOutbox } from './outbox'
-import { offsetMinutes, pickZone, tetherZone, zoneLabel, zoneParts, zonedTime, zonedTimes } from './zone'
+import { offsetMinutes, pickZone, tetherZone, zoneParts } from './zone'
 
 export type ReminderState = 'scheduled' | 'due' | 'done'
 export type Repeat = 'day' | 'weekday' | 'week' | 'month' | 'year'
@@ -15,8 +15,12 @@ export type RepeatUnit = 'day' | 'week' | 'month' | 'year'
  *  moves to its last day. month: year rules, 1–12. The server sets day and month; they outlive a clamped anchor. */
 export interface RepeatRule { every: Repeat; interval?: number; day?: number; month?: number; anchor: number; zone: string; origin?: number }
 export interface ReminderLink { pane?: string; thread?: string; project?: string; item?: string }
-export interface Reminder {
-  id: string; text: string; due: number; created: number; by: string; state: ReminderState
+export interface WallOffset { zone: string; offset: number } // Seconds east of UTC from the server's time-zone data.
+export interface ResolvedTime { due: number; due_local?: WallOffset | null }
+export interface WallTime { when: string; zone: string }
+export type Schedule = { due: number } | WallTime
+export interface Reminder extends ResolvedTime {
+  id: string; text: string; created: number; by: string; state: ReminderState
   fired_at: number | null; late: boolean; snoozes: number; done_at: number | null; link: ReminderLink | null
   /** The schedule's number: it changes on each snooze or new time, so an old notice cannot act on a new schedule. */
   occ?: number
@@ -29,7 +33,7 @@ export interface Reminder {
 }
 /** A deleted reminder, kept for 30 days in Recently deleted. */
 export interface Deleted extends Reminder { deleted_at: number }
-export interface Listing { reminders: Reminder[]; deleted?: Deleted[]; now: number }
+export interface Listing { reminders: Reminder[]; deleted?: Deleted[]; now: number; now_local?: WallOffset | null }
 export type Action = 'add' | 'edit' | 'done' | 'reopen' | 'snooze' | 'delete' | 'restore'
 
 export const PATH = 'reminders'
@@ -39,15 +43,24 @@ const POLL_MS = 15000
 const LIST_KEY = 'tether.reminders.list.v1'
 
 /** Keep the zone on stored rules. An unknown stored zone uses Tether's current zone. */
-function parts(at: number, zone = tetherZone()) {
+function parts(at: number, zone = tetherZone(), local?: WallOffset | null) {
+  if (local?.zone === zone) return zoneParts((at + local.offset) * 1000, 'UTC')
   return zoneParts(at * 1000, zone === tetherZone() ? zone : pickZone(zone, tetherZone()))
 }
-/** Epoch seconds of a wall time in Tether's zone. Day overflow rolls into the next month. */
-export const zoneTime = (year: number, month: number, date: number, hour: number, minute = 0) => zonedTime(year, month, date, hour, minute) / 1000
 const dayNumber = ({ year, month, date }: ReturnType<typeof parts>) => Date.UTC(year, month, date) / 86400000
 
 const pad = (value: number) => String(value).padStart(2, '0')
 const clock = ({ hour, minute }: ReturnType<typeof parts>) => `${pad(hour)}:${pad(minute)}`
+function utcOffsetLabel(seconds: number) {
+  const offset = Math.abs(seconds)
+  return `UTC${seconds < 0 ? '-' : '+'}${pad(Math.floor(offset / 3600))}:${pad(Math.floor(offset / 60) % 60)}`
+}
+
+export function reminderZoneLabel(zone: string, at: number, local?: WallOffset | null) {
+  const offset = local?.zone === zone ? local.offset : offsetMinutes(zone, at * 1000) * 60
+  return Number.isFinite(offset) ? utcOffsetLabel(offset) : zone
+}
+
 const DAYS = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat']
 const WEEKDAYS = ['Sunday', 'Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday']
 const MONTHS = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec']
@@ -66,12 +79,11 @@ export function ordinal(value: number) {
 /** The calendar facts a rule repeats on: from the rule's own day and month when it has them, else from a date in
  *  `zone` (the kept rule's zone or Tether's current zone for a new rule). */
 interface Target { weekday: number; day: number; month: number }
-function target(at: number, rule?: RepeatRule | null, zone = rule?.zone): Target {
-  const p = parts(at, zone)
+function target(at: number, rule?: RepeatRule | null, zone = rule?.zone, local?: WallOffset | null): Target {
+  const p = parts(at, zone, local)
   const keeps = rule && (rule.every === 'month' || rule.every === 'year') && typeof rule.day === 'number'
   return { weekday: p.weekday, day: keeps ? rule.day! : p.date, month: keeps && rule.every === 'year' && typeof rule.month === 'number' ? rule.month - 1 : p.month }
 }
-const lastDay = (at: number, zone?: string) => { const p = parts(at, zone); return new Date(Date.UTC(p.year, p.month + 1, 0)).getUTCDate() }
 
 function describe(every: Repeat, interval: number, on: Target) {
   const each = interval > 1 ? `Every ${interval} ${unitName(every === 'weekday' ? 'day' : every, interval)}` : ''
@@ -82,9 +94,9 @@ function describe(every: Repeat, interval: number, on: Target) {
   return `${each || 'Every year'} on ${on.day === -1 ? 'the last day of' : on.day} ${MONTHS[on.month]}`
 }
 
-export function repeatLabel(rule: RepeatRule | null | undefined): string {
+export function repeatLabel(rule: RepeatRule | null | undefined, time?: ResolvedTime): string {
   if (!rule) return ''
-  return describe(rule.every, rule.interval ?? 1, target(rule.anchor, rule))
+  return describe(rule.every, rule.interval ?? 1, target(rule.anchor, rule, rule.zone, time?.due === rule.anchor ? time.due_local : undefined))
 }
 
 /** What the Repeat picker holds. last: the last day of every month. custom: every `interval` `unit`s;
@@ -120,12 +132,12 @@ export function repeatBody(choice: RepeatChoice): RepeatBody {
 export const sameChoice = (a: RepeatChoice, b: RepeatChoice) => JSON.stringify(repeatBody(a)) === JSON.stringify(repeatBody(b))
 
 /** The rule a choice makes on a date, in words: "Every 2 weeks on Thursday". rule: the kept rule (an edit that keeps its time). */
-export function choiceLabel(choice: RepeatChoice, at: number, rule?: RepeatRule | null): string {
+export function choiceLabel(choice: RepeatChoice, at: number, rule?: RepeatRule | null, local?: WallOffset | null): string {
   const body = repeatBody(choice)
   if (body === null) return ''
   const every = typeof body === 'string' ? body : body.every
   const last = onLastDay(choice)
-  const on = target(at, keptFor(every, last, rule), rule?.zone)
+  const on = target(at, keptFor(every, last, rule), rule?.zone, local)
   if (last) on.day = -1
   return describe(every, typeof body === 'object' ? body.interval ?? 1 : 1, on)
 }
@@ -136,10 +148,11 @@ const keptFor = (every: Repeat, last: boolean, rule?: RepeatRule | null) =>
   rule && rule.every === every && (rule.day === -1) === last ? rule : null
 
 /** The picker's choices. at: the date the rule starts from; rule: the kept rule, whose own day wins over a clamped date. */
-export function repeatOptions(at: number | null, rule?: RepeatRule | null, current?: RepeatPick): MenuOption[] {
+export function repeatOptions(at: number | null, rule?: RepeatRule | null, current?: RepeatPick, local?: WallOffset | null): MenuOption[] {
   const zone = rule?.zone
-  const on = at === null ? null : target(at, keptFor('month', false, rule), zone)
-  const yearly = at === null ? null : target(at, keptFor('year', false, rule), zone)
+  const day = at === null ? null : parts(at, zone, local)
+  const on = at === null ? null : target(at, keptFor('month', false, rule), zone, local)
+  const yearly = at === null ? null : target(at, keptFor('year', false, rule), zone, local)
   const shorter = on && on.day >= 29 ? `, or the last day` : ''
   const options: MenuOption[] = [
     { value: 'never', label: 'Never' },
@@ -149,7 +162,7 @@ export function repeatOptions(at: number | null, rule?: RepeatRule | null, curre
     { value: 'month', label: 'Every month', detail: on ? `On the ${ordinal(on.day)}${shorter}` : 'Same date each month' },
   ]
   // The last day differs from "the same date" only for a date that ends a month shorter than 31 days (30 Nov, 28 Feb).
-  if (current === 'last' || (at !== null && on && on.day === parts(at, zone).date && on.day === lastDay(at, zone) && on.day < 31)) {
+  if (current === 'last' || (day && on && on.day === day.date && on.day < 31 && on.day === new Date(Date.UTC(day.year, day.month + 1, 0)).getUTCDate())) {
     options.push({ value: 'last', label: 'Last day of every month', detail: 'The 28th to the 31st, as the month ends' })
   }
   options.push(
@@ -160,8 +173,8 @@ export function repeatOptions(at: number | null, rule?: RepeatRule | null, curre
 }
 
 /** "Today 10:00", "Tomorrow 10:00", "Yesterday 18:00", "Wed 25 Nov 10:00", "Wed 25 Nov 2027 10:00". */
-export function whenLabel(at: number, now: number) {
-  const p = parts(at), today = parts(now)
+export function whenLabel(at: number, now: number, local?: WallOffset | null, nowLocal?: WallOffset | null) {
+  const p = parts(at, undefined, local), today = parts(now, undefined, nowLocal)
   const days = dayNumber(p) - dayNumber(today)
   if (days === 0) return `Today ${clock(p)}`
   if (days === 1) return `Tomorrow ${clock(p)}`
@@ -171,61 +184,67 @@ export function whenLabel(at: number, now: number) {
 }
 
 /** The full date and time with the zone, for titles and screen readers. */
-export function fullLabel(at: number) {
-  const p = parts(at)
-  return `${DAYS[p.weekday]} ${p.date} ${MONTHS[p.month]} ${p.year}, ${clock(p)} ${zoneLabel(tetherZone(), at * 1000)}`
+export function fullLabel(at: number, local?: WallOffset | null, zone = tetherZone()) {
+  const p = parts(at, zone, local)
+  return `${DAYS[p.weekday]} ${p.date} ${MONTHS[p.month]} ${p.year}, ${clock(p)} ${reminderZoneLabel(zone, at, local)}`
 }
 
 /** typed: the When text a pick fills in, so the field stays the one source of the time. */
-export interface Pick { label: string; at: number; typed: string }
+export interface Pick { label: string; schedule: Schedule; typed: string }
 
-const tomorrowAt = (now: number, hour: number) => { const p = parts(now); return zoneTime(p.year, p.month, p.date + 1, hour) }
+function wallPick({ year, month, date }: ReturnType<typeof parts>, zone: string, days: number, hour: number): WallTime {
+  const when = new Date(Date.UTC(year, month, date + days, hour)).toISOString().slice(0, 19)
+  return { when, zone }
+}
 
 /** Quick picks for a new reminder (research: Slack, Apple Reminders, Things). "This evening" only before 17:00. */
-export function quickPicks(now: number): Pick[] {
-  const p = parts(now)
-  const picks: Pick[] = [{ label: 'In 1 h', at: Math.round(now / 60) * 60 + 3600, typed: 'in 1 hour' }]
-  if (p.hour < 17) picks.push({ label: 'This evening 18:00', at: zoneTime(p.year, p.month, p.date, 18), typed: 'today 18:00' })
-  picks.push({ label: 'Tomorrow 10:00', at: tomorrowAt(now, 10), typed: 'tomorrow 10:00' })
+export function quickPicks(now: number, zone = tetherZone(), reference?: WallOffset | null): Pick[] {
+  const p = parts(now, zone, reference)
+  const picks: Pick[] = [{ label: 'In 1 h', schedule: { due: Math.round(now / 60) * 60 + 3600 }, typed: 'in 1 hour' }]
+  if (p.hour < 17) picks.push({ label: 'This evening 18:00', schedule: wallPick(p, zone, 0, 18), typed: 'today 18:00' })
+  picks.push({ label: 'Tomorrow 10:00', schedule: wallPick(p, zone, 1, 10), typed: 'tomorrow 10:00' })
   return picks
 }
 
-/** Snooze choices, from a notification or a row. */
-export function snoozePicks(now: number): Pick[] {
-  return [{ label: '10 min', at: now + 600, typed: 'in 10 minutes' }, { label: '1 h', at: now + 3600, typed: 'in 1 hour' }, { label: 'Tomorrow 10:00', at: tomorrowAt(now, 10), typed: 'tomorrow 10:00' }]
+/** A duration counts from the server's clock. Tomorrow keeps its calendar date and zone. */
+export function snoozePicks(now: number, zone = tetherZone(), reference?: WallOffset | null): { label: string; body: { for: number } | WallTime }[] {
+  return [
+    { label: '10 min', body: { for: 600 } },
+    { label: '1 h', body: { for: 3600 } },
+    { label: 'Tomorrow 10:00', body: wallPick(parts(now, zone, reference), zone, 1, 10) },
+  ]
 }
 
 const PART_OF_DAY = /\b(tonight|evening|morning|afternoon|noon|midnight|night)\b/i
 
-/** A typed time ("tomorrow 10am", "in 2 h", "fri 18:00", "3 dec 15:00") in Tether's zone.
- *  A day without a time means 09:00, as in Slack and Apple Reminders. null: not a time. */
-export function parseWhen(text: string, now: number): number | null {
+/** Normalize natural-language input while keeping local calendar fields separate from the time zone's offset. */
+export function parseWhen(text: string, now: number, zone = tetherZone(), reference?: WallOffset | null): Schedule | null {
   const typed = text.trim()
   if (!typed) return null
   // An elapsed time is plain arithmetic. Chrono adds it on the device's calendar, which is off by an hour across a
   // device DST change, so read it here, as the server does ("in 90m", "in 2h", "in 1d").
   const elapsed = /^in\s+(\d{1,5})\s*(m|mins?|minutes?|h|hrs?|hours?|d|days?)\.?$/i.exec(typed)
-  if (elapsed) return now + Number(elapsed[1]) * ({ m: 60, h: 3600, d: 86400 } as Record<string, number>)[elapsed[2][0].toLowerCase()]
+  if (elapsed) return { due: now + Number(elapsed[1]) * ({ m: 60, h: 3600, d: 86400 } as Record<string, number>)[elapsed[2][0].toLowerCase()] }
   const instant = new Date(now * 1000)
-  // Chrono accepts offsets and abbreviations. Use the current offset for its reference date.
-  const found = parseDate(typed, { instant, timezone: offsetMinutes(tetherZone(), instant.getTime()) }, { forwardDate: true })[0]
+  // Chrono needs a reference offset for words like "tomorrow". The offset at the target date belongs to the server.
+  const timezone = reference?.zone === zone ? reference.offset / 60 : offsetMinutes(zone, instant.getTime())
+  const found = parseDate(typed, { instant, timezone }, { forwardDate: true })[0]
   // Text around the time ("call mom tomorrow") belongs in the reminder text, not here.
   if (!found || found.text.length < typed.replace(/[\s.,]+$/, '').length - 1) return null
   const time = found.start
-  const year = time.get('year')!, month = time.get('month')! - 1, date = time.get('day')!
-  if (!time.isCertain('hour') && !PART_OF_DAY.test(typed) && !/\bin\s+\d/i.test(typed)) return zoneTime(year, month, date, 9)
+  const dayOnly = !time.isCertain('hour') && !PART_OF_DAY.test(typed) && !/\bin\s+\d/i.test(typed)
   // Explicit offsets and elapsed times already identify an instant.
-  if (time.isCertain('timezoneOffset')) return Math.floor(found.date().getTime() / 1000)
-  const hour = time.get('hour')!, minute = time.get('minute') ?? 0, second = time.get('second') ?? 0
+  if (!dayOnly && time.isCertain('timezoneOffset')) return { due: Math.floor(found.date().getTime() / 1000) }
+  const hour = dayOnly ? 9 : time.get('hour')!
+  const minute = dayOnly ? 0 : time.get('minute') ?? 0
+  const second = dayOnly ? 0 : time.get('second') ?? 0
+  const clock = `${pad(hour)}:${pad(minute)}:${pad(second)}`
   if (time.isCertain('hour') && !time.isCertain('day') && !time.isCertain('weekday') && !time.isCertain('month')) {
-    // Chrono's reference offset cannot resolve a bare clock time across an offset change.
-    const today = parts(now)
-    const upcoming = zonedTimes(today.year, today.month, today.date, hour, minute)
-      .map(at => at / 1000 + second).find(at => at > now)
-    return upcoming ?? (zoneTime(today.year, today.month, today.date + 1, hour, minute) + second)
+    // Let the server pick the next occurrence of a bare clock time, including the second time in a fold.
+    return { when: clock, zone }
   }
-  // Re-read wall times in the zone at the target date, where its offset may differ.
-  return zoneTime(year, month, date, hour, minute) + second
+  const date = `${String(time.get('year')).padStart(4, '0')}-${pad(time.get('month')!)}-${pad(time.get('day')!)}`
+  return { when: `${date}T${clock}`, zone }
 }
 
 export interface Groups { due: Reminder[]; upcoming: Reminder[]; done: Reminder[] }
