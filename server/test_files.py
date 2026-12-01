@@ -1,5 +1,6 @@
 """Files explorer (files.py) against a temporary root. No network, no tmux."""
 import unittest_isolated  # noqa: F401  (B290: isolate before fixtures)
+import errno
 import io
 import json
 import os
@@ -278,6 +279,208 @@ class FilesTests(unittest.TestCase):
         self.assertCode('invalid', files.rename, '~/proj/c.py', 'a/b')
         self.assertCode('invalid', files.rename, '~/proj/c.py', '..')
         self.assertCode('invalid', files.rename, '~', 'x')
+
+    def test_rename_rejects_a_late_destination(self):
+        source = self.root / 'proj' / 'app.py'
+        target = source.with_name('édit.py')
+        publish = files.rename_noreplace
+
+        def compete(old, new, **folders):
+            self.assertEqual(new, target.name)
+            with target.open('xb') as other:
+                other.write(b'other writer')
+            return publish(old, new, **folders)
+
+        body = json.dumps({'path': '~/proj/app.py', 'name': target.name}).encode()
+        handler = FakeHandler(headers={'Content-Length': str(len(body))}, body=body)
+        with mock.patch.object(files, 'rename_noreplace', side_effect=compete):
+            files.serve_post(handler, '/mobile/api/files/rename')
+        self.assertEqual((handler.status, handler.answer['code']), (409, 'exists'))
+        self.assertEqual(source.read_bytes(), b'print(1)\n')
+        self.assertEqual(target.read_bytes(), b'other writer')
+
+    def test_move_retries_late_regular_and_numbered_destinations(self):
+        target = self.root / 'dest'
+        target.mkdir()
+        publish = files.rename_noreplace
+        source = self.root / 'proj' / 'app.py'
+        payload = source.read_bytes()
+
+        def compete(old, new, **folders):
+            if new in ('app.py', 'app (2).py'):
+                with (target / new).open('xb') as other:
+                    other.write(new.encode())
+            return publish(old, new, **folders)
+
+        with mock.patch.object(files, 'rename_noreplace', side_effect=compete):
+            result = files.transfer(['~/proj/app.py'], '~/dest', True)
+        self.assertEqual(result, {'done': [{'from': '~/proj/app.py', 'path': '~/dest/app (3).py'}], 'failed': []})
+        self.assertEqual((target / 'app.py').read_bytes(), b'app.py')
+        self.assertEqual((target / 'app (2).py').read_bytes(), b'app (2).py')
+        self.assertEqual((target / 'app (3).py').read_bytes(), payload)
+        self.assertFalse(source.exists())
+
+    def test_move_retries_a_late_empty_directory(self):
+        target = self.root / 'dest'
+        target.mkdir()
+        incumbent = target / 'sub'
+        publish = files.rename_noreplace
+        created = []
+
+        def compete(old, new, **folders):
+            if new == 'sub':
+                incumbent.mkdir()
+                created.append(incumbent.stat().st_ino)
+            return publish(old, new, **folders)
+
+        with mock.patch.object(files, 'rename_noreplace', side_effect=compete):
+            result = files.transfer(['~/proj/sub'], '~/dest', True)
+        self.assertEqual(result['done'], [{'from': '~/proj/sub', 'path': '~/dest/sub (2)'}])
+        self.assertEqual(result['failed'], [])
+        self.assertEqual(incumbent.stat().st_ino, created[0])
+        self.assertEqual(list(incumbent.iterdir()), [])
+        self.assertEqual((target / 'sub (2)' / 'notes.md').read_bytes(), b'# hi\n')
+
+    def test_copy_and_duplicate_retry_collision_with_complete_staged_bytes(self):
+        target = self.root / 'dest'
+        target.mkdir()
+        source = self.root / 'proj' / 'app.py'
+        publish = files.rename_noreplace
+        payload = source.read_bytes()
+        for action, destination, candidate in (('copy', target, 'app.py'), ('duplicate', source.parent, 'app (2).py')):
+            with self.subTest(action=action):
+                attempts = []
+
+                def compete(old, new, **folders):
+                    fd = os.open(old, files.READ_FLAGS, dir_fd=folders['src_dir_fd'])
+                    with os.fdopen(fd, 'rb') as staged:
+                        self.assertEqual(staged.read(), payload)
+                        attempts.append(os.fstat(staged.fileno()).st_ino)
+                    if new == candidate:
+                        with (destination / new).open('xb') as other:
+                            other.write(b'other writer')
+                    return publish(old, new, **folders)
+
+                with mock.patch.object(files, 'rename_noreplace', side_effect=compete):
+                    if action == 'copy':
+                        result = files.transfer(['~/proj/app.py'], '~/dest', False)
+                        self.assertEqual(result['failed'], [])
+                        final = 'app (2).py'
+                        self.assertEqual(result['done'][0]['path'], '~/dest/' + final)
+                    else:
+                        final = 'app (3).py'
+                        self.assertEqual(files.duplicate('~/proj/app.py')['name'], final)
+                self.assertGreaterEqual(len(attempts), 2)
+                self.assertEqual(len(set(attempts)), 1)
+                self.assertEqual((destination / candidate).read_bytes(), b'other writer')
+                self.assertEqual((destination / final).read_bytes(), payload)
+                self.assertEqual(source.read_bytes(), payload)
+                self.assertFalse(any(p.name.startswith('.tether-copy-') for p in destination.iterdir()))
+
+    def test_copy_and_duplicate_discard_failed_file_or_tree(self):
+        target = self.root / 'dest'
+        target.mkdir()
+        project = self.root / 'proj'
+        readonly = project / 'a-read-only'
+        readonly.mkdir()
+        (readonly / 'first.txt').write_bytes(b'complete sibling')
+        (readonly / 'link').symlink_to(self.outside / 'loot.txt')
+        readonly.chmod(0o500)
+        write = files.write_all
+        try:
+            for path, failing_data in (('~/proj/app.py', b'print(1)\n'), ('~/proj', b'# hi\n')):
+                for action in ('copy', 'duplicate'):
+                    with self.subTest(path=path, action=action):
+                        folder = target if action == 'copy' else (project if path.endswith('app.py') else self.root)
+                        before = set(folder.iterdir())
+
+                        def fail_leaf(fd, data):
+                            if data == failing_data:
+                                write(fd, data[:2])
+                                added, = set(folder.iterdir()) - before
+                                self.assertTrue(added.name.startswith('.tether-copy-'))
+                                raise OSError(errno.ENOSPC, 'test disk full')
+                            write(fd, data)
+
+                        with mock.patch.object(files, 'write_all', side_effect=fail_leaf):
+                            if action == 'copy':
+                                result = files.transfer([path], '~/dest', False)
+                                self.assertEqual(result['done'], [])
+                                self.assertEqual(result['failed'], [{'path': path, 'error': 'The disk is full.'}])
+                            else:
+                                self.assertEqual(self.assertCode('failed', files.duplicate, path).status, 507)
+                        self.assertEqual(set(folder.iterdir()), before)
+                        self.assertEqual((project / 'app.py').read_bytes(), b'print(1)\n')
+                        self.assertEqual((project / 'sub' / 'notes.md').read_bytes(), b'# hi\n')
+                        self.assertEqual((self.outside / 'loot.txt').read_bytes(), b'outside')
+        finally:
+            readonly.chmod(0o700)
+
+    def test_copy_is_unpublished_when_flush_fails(self):
+        path = '~/proj/app.py'
+        before = set((self.root / 'proj').iterdir())
+        with mock.patch.object(files.os, 'fsync', side_effect=OSError(errno.ENOSPC, 'test disk full')):
+            self.assertEqual(self.assertCode('failed', files.duplicate, path).status, 507)
+        self.assertEqual(set((self.root / 'proj').iterdir()), before)
+
+    def test_staged_copy_stays_out_of_other_files_requests(self):
+        project = self.root / 'proj'
+        write = files.write_all
+
+        def inspect_stage(fd, data):
+            write(fd, data[:2])
+            stage, = (p for p in project.iterdir() if p.name.startswith('.tether-copy-'))
+            alias = project / 'working-copy'
+            alias.symlink_to(stage)
+            try:
+                self.assertNotIn(stage.name, self.names('~/proj'))
+                self.assertNotIn(alias.name, self.names('~/proj'))
+                self.assertEqual(files.search('~/proj', stage.name, hidden=True)['hits'], [])
+                self.assertEqual(files.size_of(['~/proj'])['files'], 2)
+                self.assertCode('missing', files.stat_path, f'~/proj/{stage.name}/item')
+                self.assertCode('missing', files.rename, '~/proj/working-copy/item', 'final.txt')
+            finally:
+                alias.unlink()
+            write(fd, data[2:])
+
+        with mock.patch.object(files, 'write_all', side_effect=inspect_stage):
+            self.assertEqual(files.duplicate('~/proj/app.py')['name'], 'app (2).py')
+        self.assertEqual((project / 'app (2).py').read_bytes(), b'print(1)\n')
+
+    def test_unsupported_exclusive_rename_fails_without_replacing(self):
+        project = self.root / 'proj'
+        target = project / 'existing.py'
+        target.write_bytes(b'other writer')
+        with mock.patch.object(files, '_rename_exclusive', None):
+            self.assertCode('failed', files.rename, '~/proj/app.py', target.name)
+            self.assertCode('failed', files.duplicate, '~/proj/app.py')
+        self.assertEqual(target.read_bytes(), b'other writer')
+        self.assertEqual((project / 'app.py').read_bytes(), b'print(1)\n')
+        self.assertNotIn('app (2).py', self.names('~/proj'))
+
+    def test_copy_across_filesystems_and_refuse_move(self):
+        try:
+            temp = tempfile.TemporaryDirectory(prefix='tether-files-', dir='/dev/shm')
+        except OSError as exc:
+            self.skipTest(f'No writable second filesystem at /dev/shm: {exc.strerror}')
+        with temp as target_dir:
+            target = Path(target_dir).resolve()
+            if target.stat().st_dev == self.root.stat().st_dev:
+                self.skipTest('Source and destination are on the same filesystem')
+            root = Path(os.path.commonpath((self.root, target)))
+            project = self.root / 'proj'
+            sources = [str(project / 'app.py'), str(project / 'sub')]
+            moved = files.transfer(sources, str(target), True, root)
+            self.assertEqual(moved['done'], [])
+            self.assertEqual([failure['error'] for failure in moved['failed']],
+                             ['Tether cannot move items between disks.'] * 2)
+            self.assertEqual(list(target.iterdir()), [])
+            copied = files.transfer(sources, str(target), False, root)
+            self.assertEqual(copied['failed'], [])
+            self.assertEqual(set(p.name for p in target.iterdir()), {'app.py', 'sub'})
+            self.assertEqual((target / 'app.py').read_bytes(), (project / 'app.py').read_bytes())
+            self.assertEqual((target / 'sub' / 'notes.md').read_bytes(), (project / 'sub' / 'notes.md').read_bytes())
+            self.assertEqual(copied['skipped'], {'secret': 1})
 
     def test_named_pipe_does_not_hang_reads_or_copies(self):
         os.mkfifo(self.root / 'proj' / 'pipe')  # opening a FIFO to read blocks until a writer comes

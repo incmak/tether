@@ -97,3 +97,9 @@ diff is ignored.
 - Text: `new-session`
 - Check: Use `private_tmux` from `server/test_tmux_isolation.py`. The detached watcher starts each server as its own foreground child on a private socket with `-f /dev/null`. Clients use `-N` to prevent replacement servers. The watcher reaps its children before it removes their folders, even if `timeout` kills the test process.
 - Incident: B465; note test-tmux-leak.md
+
+## R15: Files claims the final name without replacing it
+- Paths: `^server/files\.py$`
+- Text: `\bos\.(rename|replace)\(|\b(rename_noreplace|copy_item|copy_tree)\(`
+- Check: Run `test_files`. For Rename, Move, Copy and Duplicate, a writer at the regular or numbered path survives publication. A copy that fails during a nested write leaves no partial result. Check that Copy works across filesystems and a cross-filesystem Move preserves the source.
+- Incident: B710
