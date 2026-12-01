@@ -3640,6 +3640,10 @@ def create_app():
         return {'ok': models is not None, 'llm': await models.llm_health() if models else False,
                 'stt': models is not None, 'tts': models is not None}
 
+    @app.get('/stores')
+    async def stores():
+        return {'stores': paths.shared_roots()}
+
     @app.post('/offer')
     async def offer(request: Request):
         nonlocal active, retiring, request_handler

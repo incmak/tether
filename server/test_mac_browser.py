@@ -563,7 +563,7 @@ class RealContextTests(GrantHarness, unittest.TestCase):
                 self.wfile.write(data)
         server = ThreadingHTTPServer(('127.0.0.1', 0), Page)
         server.daemon_threads = True
-        thread = threading.Thread(target=server.serve_forever, name='mac-context-test-http')
+        thread = threading.Thread(target=server.serve_forever, kwargs={'poll_interval': .01}, name='mac-context-test-http')
         thread.start()
         def stop():
             server.shutdown()
@@ -1195,7 +1195,7 @@ class WebSocketAuthTests(unittest.TestCase):
                 mac.upgrade(self, broker)
         self.httpd = ThreadingHTTPServer(('127.0.0.1', 0), Handler)
         self.httpd.daemon_threads = True
-        self.thread = threading.Thread(target=self.httpd.serve_forever)
+        self.thread = threading.Thread(target=self.httpd.serve_forever, kwargs={'poll_interval': .01})
         self.thread.start()
         self.addCleanup(self.cleanup)
 

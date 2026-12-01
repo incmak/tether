@@ -4295,6 +4295,9 @@ if __name__ == '__main__':
     import browser
     import pane_view
     import detection_rules
+    browser.LOG.setLevel(logging.INFO)
+    browser.LOG.addHandler(logging.StreamHandler())
+    browser.LOG.propagate = False
     detection_rules.save_last_good()
     panel_browsers = (('test', browser.BROWSER), ('signed', browser.SIGNED_BROWSER))
     if any(not 1 <= port <= 65535 for port in (browser_container.LIVE_PORT, browser_container.SIGNED_LIVE_PORT)):
@@ -4324,6 +4327,7 @@ if __name__ == '__main__':
         print('Mobile Tmux listening on http://%s:%d/mobile/ -- sign in with the token in %s' % (host, port, auth.TOKEN_FILE), flush=True)
         auth.token()
     threading.Thread(target=monitor_notices, daemon=True).start()
+    threading.Thread(target=friday_proxy.check_stores, name='friday-stores', daemon=True).start()
     REMINDERS.start()  # its own thread: a failing session scan never delays a reminder
     task_sources.start()
     threading.Thread(target=tmux_names.watch, daemon=True).start()  # tmux renames flow back into pane names

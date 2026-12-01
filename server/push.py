@@ -1,5 +1,7 @@
 """Web Push notifications for agent state changes (finished, needs approval, needs input)."""
 import base64
+from contextlib import contextmanager
+import fcntl
 import json
 import os
 import re
@@ -9,6 +11,7 @@ import threading
 import time
 from pathlib import Path
 from urllib.parse import quote, urlsplit
+from uuid import uuid4
 import injected_prompts
 import paths
 from notification_priority import classify
@@ -109,20 +112,36 @@ def save(data, store=STORE):
     temporary.replace(store)
 
 
+@contextmanager
+def _subscription_lock(store):
+    """Serialize subscription writes in the server and Friday across each JSON replacement."""
+    store.parent.mkdir(parents=True, exist_ok=True)
+    fd = os.open(store.with_name(store.name + '.lock'), os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        yield
+    finally:
+        os.close(fd)
+
+
 def subscribe(subscription, store=STORE):
     if not valid_subscription(subscription):
         raise ValueError('Invalid push subscription.')
-    with LOCK:
+    with _subscription_lock(store):
         data = load(store)
-        data[subscription['endpoint']] = {'subscription': {'endpoint': subscription['endpoint'], 'keys': subscription['keys']},
-                                          'created': int(time.time())}
+        endpoint = subscription['endpoint']
+        data[endpoint] = {'subscription': {'endpoint': endpoint, 'keys': subscription['keys']},
+                          'created': int(time.time()), 'registration': uuid4().hex}
         save(data, store)
 
 
-def unsubscribe(endpoint, store=STORE):
-    with LOCK:
+def unsubscribe(endpoint, store=STORE, *, if_current=None):
+    """Remove an endpoint. A push failure may only remove the registration it tried."""
+    with _subscription_lock(store):
         data = load(store)
-        if data.pop(endpoint, None) is not None:
+        record = data.get(endpoint)
+        if record is not None and (if_current is None or record == if_current):
+            del data[endpoint]
             save(data, store)
 
 
@@ -258,7 +277,7 @@ def send_all(payload, urgent=False, store=STORE, sender=None, *, endpoints=None,
                    vapid_claims={'sub': SUBJECT}, ttl=3600, headers={'Urgency': 'high' if urgent else 'normal'}, timeout=10)
         except WebPushException as exc:
             if getattr(exc.response, 'status_code', None) in (404, 410):
-                unsubscribe(endpoint, store)
+                unsubscribe(endpoint, store, if_current=record)
         except (OSError, ValueError) as exc:
             if not maybe_delivered(exc):
                 continue

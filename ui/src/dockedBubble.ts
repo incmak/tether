@@ -86,6 +86,22 @@ export function useDockedBubble(storageKey: string, fallback: Place, onEscape?: 
   }, [open, closing])
   useBackStep(open, close)
 
+  useLayoutEffect(() => {
+    const trigger = button.current, menu = pop.current
+    const header = trigger?.closest('.with-rail .chat-header')
+    if (!anchored || !open || !trigger || !menu || !header) return
+    const fit = () => {
+      const box = trigger.getBoundingClientRect()
+      menu.style.right = `${Math.min(0, box.right - menu.offsetWidth - EDGE)}px`
+      menu.style.maxHeight = `${Math.max(0, window.innerHeight - box.bottom - 6 - EDGE)}px`
+    }
+    fit()
+    const observer = new ResizeObserver(fit)
+    observer.observe(header)
+    window.addEventListener('resize', fit)
+    return () => { observer.disconnect(); window.removeEventListener('resize', fit) }
+  }, [anchored, open])
+
   useEffect(() => {
     if (!open) return
     pop.current?.focus()

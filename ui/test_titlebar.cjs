@@ -22,10 +22,13 @@ assert.deepEqual(plain(controlInsets(box(1100, 1440), win, 1440)), { left: 0, ri
 assert.deepEqual(plain(controlInsets(box(300, 1100), win, 1440)), { left: 0, right: 0, height: 0 }, 'middle panel is clear')
 assert.deepEqual(plain(controlInsets(box(1320, 1430, 8), win, 1440)), { left: 0, right: 110, height: 24 }, 'a floating card 8px down: the whole card width, 24px down')
 assert.deepEqual(plain(controlInsets(box(1100, 1440, 40), win, 1440)), { left: 0, right: 0, height: 0 }, 'below the strip')
+assert.deepEqual(plain(controlInsets(box(900, 1432, 9, 450), win, 1440)), { left: 0, right: 130, height: 23 }, 'only the top-right slot overlaps')
+assert.deepEqual(plain(controlInsets(box(900, 1432, 458), win, 1440)), { left: 0, right: 0, height: 0 }, 'the right slot on the next row stays clear')
 // macOS: controls on the left, 80px; free area 80..1440.
 const mac = { x: 80, width: 1360, height: 40 }
 assert.deepEqual(plain(controlInsets(box(60, 300), mac, 1440)), { left: 20, right: 0, height: 40 }, 'sidebar next to the rail')
 assert.deepEqual(plain(controlInsets(box(0, 60), mac, 1440)), { left: 60, right: 0, height: 40 }, 'the rail')
+assert.deepEqual(plain(controlInsets(box(10, 58, 10), mac, 1440)), { left: 48, right: 0, height: 30 }, 'the 48 px rail set into the Islands look')
 assert.deepEqual(plain(controlInsets(box(300, 1440), mac, 1440)), { left: 0, right: 0, height: 0 })
 // Overlay hidden (height 0) or a panel with no size: nothing.
 assert.deepEqual(plain(controlInsets(box(1100, 1440), { x: 0, width: 0, height: 0 }, 1440)), { left: 0, right: 0, height: 0 })

@@ -1,4 +1,4 @@
-/* The tablet sessions panel uses the same list and controls at their compact sizes. */
+/* The desktop and tablet Sessions panels share their grid and tree sizes. */
 .sidebar-inner.sidebar-compact {
   --panel-inset: 8px;
   --tree-end: 6px;
@@ -33,6 +33,7 @@
   font-size: 12px;
 }
 .sidebar-compact .side-mode-switch > button[aria-pressed=true] { background: var(--surface); font-weight: 600; }
+.sidebar-compact .side-mode-icon { display: none; }
 .sidebar-compact :is(.side-mode-count, .rollup) {
   flex: none;
   padding: 0 5px;
@@ -200,4 +201,26 @@
     display: grid;
     place-items: center;
   }
+}
+
+.with-rail .sidebar-compact { container: sessions-panel / inline-size; }
+.with-rail .sidebar-compact .side-mode-switch > button { min-width: max-content; white-space: nowrap; }
+.with-rail .sidebar-compact .sidebar-search button.search-key { min-width: 24px; min-height: 24px; }
+.with-rail .sidebar-compact .sidebar-search:has(input:placeholder-shown) button.search-key { display: inline-flex; }
+.with-rail .sidebar-compact :is(.session-row[data-panel-active], .task-row:has(> .selected)) > .row-close { opacity: 1; }
+.with-rail .sidebar-compact .pane-stack-row[data-stack-drop] { background: var(--hover); box-shadow: inset 0 0 0 2px var(--accent-ink); }
+
+@container sessions-panel (max-width: 230px) {
+  .sidebar-compact .sidebar-search { gap: 4px; padding-inline: 5px; }
+}
+
+/* Give the fields room when the panel is close to its 180px drag limit. */
+@container sessions-panel (max-width: 214px) {
+  .sidebar-compact .sidebar-search { gap: 2px; padding-inline: 3px; }
+  .sidebar-compact .sidebar-search > svg { display: none; }
+  .sidebar-compact .sidebar-search .search-key { padding-inline: 3px; font-size: 10px; }
+  .sidebar-compact .side-mode-switch > button { gap: 2px; font-size: 11.5px; }
+  .sidebar-compact .side-mode-switch .side-mode-count { padding-inline: 3px; }
+  .sidebar-compact .side-mode-icon { display: block; flex: none; }
+  .sidebar-compact .side-mode-label { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
 }
