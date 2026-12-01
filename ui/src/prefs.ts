@@ -110,21 +110,51 @@ function keptDrafts(drafts: Record<string, Draft>) {
   return Object.fromEntries(Object.entries(drafts).filter(([, draft]) => draft.text || now - draft.at < CLEARED_KEEP))
 }
 
+const differs = (a: unknown, b: unknown) => JSON.stringify(a) !== JSON.stringify(b)
+function changedKeys(prev: Prefs, next: Prefs): (keyof Prefs)[] {
+  const keys = new Set([...Object.keys(prev), ...Object.keys(next)] as (keyof Prefs)[])
+  return [...keys].filter(key => differs(prev[key], next[key]))
+}
+
+function parseObject(value: string | null): Record<string, unknown> {
+  const parsed: unknown = JSON.parse(value ?? '{}')
+  return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed as Record<string, unknown> : {}
+}
+
+function readStoredObject(key: string) {
+  const value = localStorage.getItem(key)
+  try { return parseObject(value) } catch { return {} }
+}
+
+function normalizePrefs(parsed: Partial<Prefs>): Prefs {
+  const prefs = { ...DEFAULTS, ...parsed }
+  return { ...prefs, recentTabs: Array.isArray(prefs.recentTabs) ? prefs.recentTabs : [] }
+}
+
+function readPrefs(): Prefs {
+  try { return normalizePrefs(readStoredObject(KEY)) } catch { return DEFAULTS }
+}
+
 function load(): Prefs {
-  let prefs = DEFAULTS
-  try { prefs = { ...DEFAULTS, ...JSON.parse(localStorage.getItem(KEY) ?? '{}') as Partial<Prefs> } } catch { /* keep the defaults */ }
+  const prefs = readPrefs()
+  return { ...prefs, drafts: keptDrafts(prefs.drafts) }
+}
+
+function loadForSync(): Prefs {
+  let prefs = readPrefs()
   // Drafts used to live in their own key, as plain text per pane.
   try {
     const old = JSON.parse(localStorage.getItem('tether.drafts') ?? 'null') as Record<string, string> | null
     if (old) {
       const at = Date.now() / 1000
       const moved = Object.fromEntries(Object.entries(old).filter(([pane, text]) => text && !prefs.drafts[pane]).map(([pane, text]) => [pane, { text, at }]))
-      prefs = { ...prefs, drafts: { ...moved, ...prefs.drafts } }
-      localStorage.setItem(KEY, JSON.stringify(prefs))
-      localStorage.removeItem('tether.drafts')
+      const next = { ...prefs, drafts: { ...moved, ...prefs.drafts } }
+      const saved = store(next, prefs)
+      prefs = next
+      if (saved) localStorage.removeItem('tether.drafts')
     }
   } catch { /* storage blocked */ }
-  return { ...prefs, drafts: keptDrafts(prefs.drafts), recentTabs: Array.isArray(prefs.recentTabs) ? prefs.recentTabs : [] }
+  return { ...prefs, drafts: keptDrafts(prefs.drafts) }
 }
 
 const SYNCED = ['pinned', 'sidePins', 'order', 'paneOrder', 'sort', 'colors', 'groups', 'groupOf', 'groupBy', 'seen', 'collapsed', 'showPaths', 'tmuxWords', 'liveReplyPreview', 'voiceOff', 'fridayActs', 'voiceSound', 'theme', 'scheme', 'drafts', 'archived', 'archivedTabs', 'hideHelpers', 'shownHelpers', 'hosts', 'layout', 'autoResume', 'attention', 'waitingOrder', 'imagePromptTuned', 'mainModel', 'activity', 'activityAgents', 'uiUsage', 'timeZone'] as const
@@ -135,43 +165,85 @@ const USER_CONTENT = new Set<SharedKey>(['pinned', 'sidePins', 'order', 'paneOrd
 const PENDING_KEY = 'tmux-chat.prefs.pending'
 const REJECTED_KEY = 'tmux-chat.prefs.rejected'
 
-interface Rejections { keys: Set<SharedKey>; zone?: string }
+interface Rejections { keys: Set<SharedKey>; zone?: string; unsaved?: Set<SharedKey> }
+interface RejectionDelta { add?: SharedKey[]; remove?: SharedKey[]; zone?: string }
 
-function loadRejections(): Rejections {
+function readRejections(): Rejections {
+  const raw = localStorage.getItem(REJECTED_KEY)
+  let keys = new Set<SharedKey>()
+  let zone: string | undefined
   try {
-    const stored: unknown = JSON.parse(localStorage.getItem(REJECTED_KEY) ?? 'null')
-    if (Array.isArray(stored)) return { keys: new Set(SYNCED.filter(key => stored.includes(key))) }
-    if (stored && typeof stored === 'object' && 'keys' in stored && Array.isArray(stored.keys)) {
+    const stored: unknown = JSON.parse(raw ?? 'null')
+    if (Array.isArray(stored)) keys = new Set(SYNCED.filter(key => stored.includes(key)))
+    else if (stored && typeof stored === 'object' && 'keys' in stored && Array.isArray(stored.keys)) {
       const savedKeys: unknown[] = stored.keys
-      const keys = new Set(SYNCED.filter(key => savedKeys.includes(key)))
-      const zone = keys.has('timeZone') && 'zone' in stored && typeof stored.zone === 'string' ? stored.zone : undefined
-      return { keys, zone }
+      keys = new Set(SYNCED.filter(key => savedKeys.includes(key)))
+      if ('zone' in stored && typeof stored.zone === 'string') zone = stored.zone
     }
   } catch { /* keep no rejection markers */ }
-  return { keys: new Set() }
+  return { keys, zone: keys.has('timeZone') ? zone : undefined }
 }
 
-function saveRejections({ keys, zone }: Rejections) {
-  try {
-    if (keys.size) localStorage.setItem(REJECTED_KEY, JSON.stringify({ keys: [...keys], zone }))
-    else localStorage.removeItem(REJECTED_KEY)
-  } catch { /* private mode: keep it for this visit only */ }
+function withUnsavedRejections({ keys, zone }: Rejections, fallback: Rejections): Rejections {
+  // A failed write stays in memory while other tabs' markers still come from storage.
+  for (const key of fallback.unsaved ?? []) {
+    if (fallback.keys.has(key)) keys.add(key)
+    else keys.delete(key)
+    if (key === 'timeZone') zone = fallback.zone
+  }
+  return { keys, zone: keys.has('timeZone') ? zone : undefined, unsaved: fallback.unsaved }
 }
+
+function loadRejections(fallback: Rejections = { keys: new Set() }): Rejections {
+  try { return withUnsavedRejections(readRejections(), fallback) } catch { return fallback }
+}
+
+function changeRejections(previous: Rejections, { add = [], remove = [], zone }: RejectionDelta): Rejections {
+  const keys = new Set(previous.keys)
+  for (const key of remove) keys.delete(key)
+  for (const key of add) keys.add(key)
+  return { keys, zone: keys.has('timeZone') ? (add.includes('timeZone') ? zone : previous.zone) : undefined }
+}
+
+function saveRejections(fallback: Rejections, delta: RejectionDelta): Rejections {
+  const { add = [], remove = [] } = delta
+  const changed = [...add, ...remove]
+  try {
+    const stored = readRejections()
+    const next = changeRejections(stored, delta)
+    if (add.length || remove.some(key => stored.keys.has(key))) {
+      if (next.keys.size) localStorage.setItem(REJECTED_KEY, JSON.stringify({ keys: [...next.keys], zone: next.zone }))
+      else localStorage.removeItem(REJECTED_KEY)
+    }
+    const unsaved = fallback.unsaved && new Set([...fallback.unsaved].filter(key => !changed.includes(key)))
+    return withUnsavedRejections(next, { ...fallback, unsaved })
+  } catch {
+    const previous = loadRejections(fallback)
+    return { ...changeRejections(previous, delta), unsaved: new Set([...(previous.unsaved ?? []), ...changed]) }
+  }
+}
+
+const syncedOnly = (prefs: Record<string, unknown>) =>
+  Object.fromEntries(Object.entries(prefs).filter(([key]) => SYNCED.some(synced => synced === key))) as Shared
 
 export function loadPending(): Shared {
-  try {
-    const pending: unknown = JSON.parse(localStorage.getItem(PENDING_KEY) ?? '{}')
-    if (!pending || typeof pending !== 'object' || Array.isArray(pending)) return {}
-    return Object.fromEntries(Object.entries(pending).filter(([key]) => SYNCED.some(synced => synced === key))) as Shared
-  } catch { return {} }
+  try { return syncedOnly(readStoredObject(PENDING_KEY)) } catch { return {} }
 }
 
-export function savePending(pending: Shared): void {
+export function savePending(pending: Shared, before: Shared = {}): Shared {
+  const kept = syncedOnly(pending)
   try {
-    const kept = Object.fromEntries(Object.entries(pending).filter(([key]) => SYNCED.some(synced => synced === key)))
-    if (Object.keys(kept).length) localStorage.setItem(PENDING_KEY, JSON.stringify(kept))
-    else localStorage.removeItem(PENDING_KEY)
-  } catch { /* private mode: keep it for this visit only */ }
+    const stored = syncedOnly(readStoredObject(PENDING_KEY))
+    for (const key of SYNCED) {
+      if (key in kept) {
+        if (!(key in before) || differs(kept[key], before[key])) Object.assign(stored, { [key]: kept[key] })
+      } else if (key in before && !differs(stored[key], before[key])) delete stored[key]
+    }
+    const encoded = JSON.stringify(stored)
+    if (encoded === '{}') localStorage.removeItem(PENDING_KEY)
+    else localStorage.setItem(PENDING_KEY, encoded)
+    return kept
+  } catch { return before }
 }
 
 interface Stored { prefs: Shared; version: number; zone?: string }
@@ -190,9 +262,49 @@ async function requestStored(body?: { changes: Shared }): Promise<Stored> {
 }
 const PULL_MS = 20000
 export const PREFS_PULL_EVENT = 'tether-prefs-pull'
+export const PREFS_STORED_EVENT = 'tether-prefs-stored'
 
-function store(prefs: Prefs) {
-  try { localStorage.setItem(KEY, JSON.stringify(prefs)) } catch { /* private mode: keep it for this visit only */ }
+// Prune old cleared drafts here too: a merge keeps entries the other copy already dropped.
+function mergeDrafts(stored: Record<string, Draft>, incoming: Record<string, Draft>) {
+  const merged = { ...stored }
+  for (const [id, draft] of Object.entries(incoming)) {
+    if (!merged[id] || draft.at > merged[id].at) merged[id] = draft
+  }
+  return keptDrafts(merged)
+}
+
+function store(next: Prefs, prev: Prefs): boolean {
+  const changed = changedKeys(prev, next)
+  if (!changed.length) return true
+  try {
+    const stored: Partial<Prefs> = readStoredObject(KEY)
+    for (const key of changed) {
+      const value = key === 'drafts' ? mergeDrafts(stored.drafts ?? {}, next.drafts) : next[key]
+      Object.assign(stored, { [key]: value })
+    }
+    localStorage.setItem(KEY, JSON.stringify(stored))
+  } catch { return false }
+  window.dispatchEvent(new Event(PREFS_STORED_EVENT))
+  return true
+}
+
+function isPrefsStorageEvent(event: StorageEvent) {
+  try { return event.key === KEY && event.storageArea === localStorage } catch { return false }
+}
+
+export function useStoredPrefs(): Prefs {
+  const [prefs, setPrefs] = useState(load)
+  useEffect(() => {
+    const refresh = () => setPrefs(load())
+    const changed = (event: StorageEvent) => { if (isPrefsStorageEvent(event)) refresh() }
+    window.addEventListener(PREFS_STORED_EVENT, refresh)
+    window.addEventListener('storage', changed)
+    return () => {
+      window.removeEventListener(PREFS_STORED_EVENT, refresh)
+      window.removeEventListener('storage', changed)
+    }
+  }, [])
+  return prefs
 }
 const SYNCED_KEY = 'tmux-chat.prefs.synced'
 const firstSyncDone = () => { try { return localStorage.getItem(SYNCED_KEY) === '1' } catch { return false } }
@@ -214,8 +326,8 @@ export function rejectedKeep(changes: Record<string, unknown>, error: unknown): 
   return Object.fromEntries(Object.entries(changes).filter(([key]) => key !== match[1]))
 }
 
-export function usePrefs({ syncZone = true } = {}) {
-  const [prefs, setPrefs] = useState<Prefs>(load)
+export function usePrefs() {
+  const [prefs, setPrefs] = useState<Prefs>(loadForSync)
   const [serverZone, setServerZone] = useState<{ name?: string; preference?: string }>()
   // Keep rejected content until a later save accepts it. A rejected setting only waits for a server copy.
   const localRejections = useRef(loadRejections())
@@ -223,43 +335,40 @@ export function usePrefs({ syncZone = true } = {}) {
   // The server decides the zone once it answered for this choice. A name this browser cannot format falls back below.
   const confirmedZone = prefs.timeZone === serverZone?.preference && serverZone?.name && canFormat(serverZone.name) ? serverZone.name : undefined
   const effectiveZone = confirmedZone ?? pickZone(prefs.timeZone, serverZone?.name)
-  useLayoutEffect(() => { if (syncZone) setTetherZone(effectiveZone, !!confirmedZone) }, [confirmedZone, effectiveZone, syncZone])
+  useLayoutEffect(() => { setTetherZone(effectiveZone, !!confirmedZone) }, [confirmedZone, effectiveZone])
   const rememberZone = useCallback((stored: Stored) => {
-    if (!syncZone) return
     setServerZone(current => current?.name === stored.zone && current?.preference === stored.prefs.timeZone
       ? current : { name: stored.zone, preference: stored.prefs.timeZone })
-  }, [syncZone])
+  }, [])
   const latest = useRef(prefs)  // The local copy and pending writes advance together, before React renders.
   const lastStored = useRef<Stored>(undefined)
   const pending = useRef<Shared>(loadPending())  // changed here, not saved yet
+  const pendingBaseline = useRef<Shared>({ ...pending.current })
   const busy = useRef(false)
   const sending = useRef<Shared>({})  // sent, no answer yet; kept on disk until the server takes it
-  const persist = useCallback(() => savePending({ ...sending.current, ...pending.current }), [])
+  const persist = useCallback(() => {
+    pendingBaseline.current = savePending({ ...sending.current, ...pending.current }, pendingBaseline.current)
+  }, [])
   const timer = useRef(0)
   const flushRef = useRef<() => Promise<void>>(async () => {})
 
   const forgetRejections = useCallback((keys: SharedKey[]) => {
-    const rejected = localRejections.current
-    const size = rejected.keys.size
-    for (const key of keys) rejected.keys.delete(key)
-    if (rejected.keys.size !== size) {
-      if (!rejected.keys.has('timeZone')) rejected.zone = undefined
-      saveRejections(rejected)
-    }
+    if (keys.length) localRejections.current = saveRejections(localRejections.current, { remove: keys })
   }, [])
 
   const mergeLocal = useCallback((incoming: Shared) => {
     if (!Object.keys(incoming).length) return
     const current = latest.current
     const next = { ...current, ...incoming }
-    if (JSON.stringify(pick(next)) === JSON.stringify(pick(current))) return
+    if (!SYNCED.some(key => differs(next[key], current[key]))) return
     latest.current = next
-    store(next)
+    store(next, current)
     setPrefs(next)
   }, [])
 
   const apply = useCallback((stored: Stored, fromPull = false) => {
     lastStored.current = stored
+    localRejections.current = loadRejections(localRejections.current)
     const rejected = localRejections.current.keys
     const restoredKeys = fromPull ? [...rejected].filter(key => !USER_CONTENT.has(key) && !(key in pending.current)) : []
     const incoming = Object.fromEntries(SYNCED.flatMap(key => {
@@ -290,10 +399,7 @@ export function usePrefs({ syncZone = true } = {}) {
     const settings = keys.filter(key => !USER_CONTENT.has(key))
     const keepLocal = stored ? keys.filter(key => USER_CONTENT.has(key)) : keys
     if (keepLocal.length) {
-      const rejected = localRejections.current
-      for (const key of keepLocal) rejected.keys.add(key)
-      if (keepLocal.includes('timeZone')) rejected.zone = changes.timeZone
-      saveRejections(rejected)
+      localRejections.current = saveRejections(localRejections.current, { add: keepLocal, zone: changes.timeZone })
     }
     if (settings.includes('timeZone') && changes.timeZone) setZoneRejection(changes.timeZone)
     if (!settings.length) return
@@ -352,6 +458,7 @@ export function usePrefs({ syncZone = true } = {}) {
       // A queued local write can defer the shared prefs, but the server's fallback zone is still usable.
       rememberZone(stored)
       if (busy.current || Object.keys(pending.current).length) return
+      localRejections.current = loadRejections(localRejections.current)
       const rejected = localRejections.current.keys
       const needsRestore = [...rejected].some(key => !USER_CONTENT.has(key))
       // A device's first sync adds its own choices to the shared copy, so nothing set before sync is lost.
@@ -375,18 +482,46 @@ export function usePrefs({ syncZone = true } = {}) {
     const every = window.setInterval(visible, PULL_MS)
     document.addEventListener('visibilitychange', visible)
     window.addEventListener('focus', visible)
+    const adopt = (event: StorageEvent) => {
+      if (!isPrefsStorageEvent(event) || event.newValue === null) return
+      let from: Prefs, to: Prefs
+      try {
+        from = normalizePrefs(parseObject(event.oldValue))
+        to = normalizePrefs(parseObject(event.newValue))
+      } catch { return }
+      const current = latest.current
+      const adopted: Partial<Prefs> = {}
+      for (const key of changedKeys(from, to)) {
+        // Keep this chat open and let this tab's own writes finish.
+        if (key === 'selected' || (key !== 'drafts' && (key in pending.current || key in sending.current))) continue
+        const value = key === 'drafts' ? mergeDrafts(current.drafts, to.drafts) : to[key]
+        if (differs(current[key], value)) Object.assign(adopted, { [key]: value })
+      }
+      if (!Object.keys(adopted).length) return
+      const next = { ...current, ...adopted }
+      latest.current = next
+      setPrefs(next)
+    }
+    window.addEventListener('storage', adopt)
     // An undo of a reorder changed the server copy: read it now (Undo.tsx).
     const pullNow = () => void pull()
     window.addEventListener(PREFS_PULL_EVENT, pullNow)
-    return () => { window.clearInterval(every); window.clearTimeout(timer.current); document.removeEventListener('visibilitychange', visible); window.removeEventListener('focus', visible); window.removeEventListener(PREFS_PULL_EVENT, pullNow) }
+    return () => {
+      window.clearInterval(every)
+      window.clearTimeout(timer.current)
+      document.removeEventListener('visibilitychange', visible)
+      window.removeEventListener('focus', visible)
+      window.removeEventListener('storage', adopt)
+      window.removeEventListener(PREFS_PULL_EVENT, pullNow)
+    }
   }, [pull])
 
   const update = useCallback((change: (current: Prefs) => Partial<Prefs>) => {
     const current = latest.current
     const next = { ...current, ...change(current) }
-    for (const key of SYNCED) if (JSON.stringify(next[key]) !== JSON.stringify(current[key])) (pending.current as Record<string, unknown>)[key] = next[key]
+    for (const key of SYNCED) if (differs(next[key], current[key])) Object.assign(pending.current, { [key]: next[key] })
     latest.current = next
-    store(next)
+    store(next, current)
     persist()
     window.clearTimeout(timer.current)
     timer.current = window.setTimeout(flush, 400)

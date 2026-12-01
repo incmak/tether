@@ -2,7 +2,7 @@ import { useEffect } from 'react'
 import type { ChangeEvent, InputHTMLAttributes, Ref, TextareaHTMLAttributes } from 'react'
 import { Mic, Square, X } from 'lucide-react'
 import { useDictation } from './useDictation'
-import { usePrefs } from './prefs'
+import { useStoredPrefs } from './prefs'
 
 type Props = {
   value: string; setValue: (value: string) => void; label: string
@@ -13,9 +13,8 @@ type Props = {
 
 // Keep the mic beside its field, including while an inline title is edited.
 export function VoiceField({ value, setValue, label, multiline, fieldRef, field, onLeave, onBusyChange }: Props) {
-  // The app owns the zone. A field can mount before its own prefs request returns.
-  const [prefs] = usePrefs({ syncZone: false })
-  const dictation = useDictation({ text: value, setText: setValue, chime: prefs.voiceSound })
+  const { voiceSound, voiceOff } = useStoredPrefs()
+  const dictation = useDictation({ text: value, setText: setValue, chime: voiceSound })
   const { listening, transcribing, canRecord } = dictation
   useEffect(() => { onBusyChange?.(listening || transcribing); return () => onBusyChange?.(false) }, [listening, transcribing, onBusyChange])
   const props = { ...field, value, readOnly: field.readOnly || listening || transcribing, onChange: (event: ChangeEvent<HTMLInputElement | HTMLTextAreaElement>) => setValue(event.target.value) }
@@ -23,7 +22,7 @@ export function VoiceField({ value, setValue, label, multiline, fieldRef, field,
     if (!event.currentTarget.contains(event.relatedTarget) && !listening && !transcribing) onLeave?.()
   }}>
     {multiline ? <textarea {...props} ref={fieldRef as Ref<HTMLTextAreaElement>} /> : <input {...props} ref={fieldRef as Ref<HTMLInputElement>} />}
-    {!prefs.voiceOff && canRecord && <button type="button" className={`icon-button mic ${listening || transcribing ? 'active' : ''}`}
+    {!voiceOff && canRecord && <button type="button" className={`icon-button mic ${listening || transcribing ? 'active' : ''}`}
       aria-label={transcribing ? `Stop converting ${label}` : listening ? `Stop recording ${label}` : `Dictate ${label}`}
       aria-pressed={listening} disabled={field.disabled || field.readOnly} title={transcribing ? 'Keep the live text' : listening ? 'Stop recording' : `Dictate ${label}`}
       onMouseDown={event => event.preventDefault()} onClick={() => { if (transcribing) dictation.cancelConverting(); else void dictation.toggle() }}>

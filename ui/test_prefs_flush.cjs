@@ -21,38 +21,83 @@ const imports = { react: {}, './api': api, './layouts': { DEFAULT_LOOK: {} }, '.
 const pendingKey = 'tmux-chat.prefs.pending'
 const prefsKey = 'tmux-chat.prefs.v1'
 const rejectedKey = 'tmux-chat.prefs.rejected'
-function storage() {
+const settle = () => new Promise(setImmediate)
+function storage({ tabs = false } = {}) {
   const items = new Map()
-  return {
-    getItem: key => items.get(key) ?? null,
-    setItem: (key, value) => items.set(key, value),
-    removeItem: key => items.delete(key),
+  const facades = []
+  const tab = () => {
+    const listeners = new Map()
+    const write = (key, newValue) => {
+      const oldValue = facade.getItem(key)
+      if (newValue === null) items.delete(key)
+      else items.set(key, newValue)
+      if (tabs && newValue !== oldValue) {
+        for (const other of facades) {
+          if (other === facade) continue
+          const event = { type: 'storage', key, oldValue, newValue, storageArea: other }
+          setImmediate(() => other.dispatchEvent(event))
+        }
+      }
+    }
+    const facade = {
+      getItem: key => items.get(key) ?? null,
+      setItem: (key, value) => write(key, String(value)),
+      removeItem: key => write(key, null),
+      addEventListener: (type, listener) => {
+        if (!listeners.has(type)) listeners.set(type, new Set())
+        listeners.get(type).add(listener)
+      },
+      removeEventListener: (type, listener) => listeners.get(type)?.delete(listener),
+      dispatchEvent: event => {
+        for (const listener of listeners.get(event.type) ?? []) listener(event)
+      },
+    }
+    facades.push(facade)
+    return facade
   }
+  return tabs ? { tab } : tab()
 }
 const localStorage = storage()
 const { rejectedKeep, loadPending, savePending } = load('prefs', imports, { localStorage })
 const plain = value => JSON.parse(JSON.stringify(value))
-savePending({ order: ['a'], timeZone: 'America/New_York' })
-assert.deepEqual(plain(loadPending()), { order: ['a'], timeZone: 'America/New_York' })
-savePending({})
-assert.equal(localStorage.getItem(pendingKey), null)
-for (const value of ['{"unknown":true}', '{broken', 'null', '[]', '42', '"text"']) {
-  localStorage.setItem(pendingKey, value)
-  assert.deepEqual(plain(loadPending()), {})
-}
-localStorage.setItem(pendingKey, '{"order":["a"],"unknown":true}')
-assert.deepEqual(plain(loadPending()), { order: ['a'] })
-savePending({ order: ['a'], unknown: true })
-assert.deepEqual(JSON.parse(localStorage.getItem(pendingKey)), { order: ['a'] })
-const blocked = load('prefs', imports, { localStorage: {
-  getItem: () => { throw new Error('Blocked') },
-  setItem: () => { throw new Error('Blocked') },
-  removeItem: () => { throw new Error('Blocked') },
-} })
-assert.deepEqual(plain(blocked.loadPending()), {})
-assert.doesNotThrow(() => blocked.savePending({ order: ['a'] }))
-assert.doesNotThrow(() => blocked.savePending({}))
-console.log('Prefs pending: round trip, removal, invalid data and blocked storage pass')
+test('prefs pending round trip, removal, invalid data and blocked storage', () => {
+  const queue = { order: ['a'], timeZone: 'America/New_York' }
+  const before = savePending(queue)
+  assert.deepEqual(plain(before), queue)
+  assert.deepEqual(plain(loadPending()), queue)
+  assert.deepEqual(plain(savePending({}, before)), {})
+  assert.equal(localStorage.getItem(pendingKey), null)
+  savePending({ timeZone: undefined })
+  assert.equal(localStorage.getItem(pendingKey), null)
+  for (const value of ['{"unknown":true}', '{broken', 'null', '[]', '42', '"text"']) {
+    localStorage.setItem(pendingKey, value)
+    assert.deepEqual(plain(loadPending()), {})
+  }
+  localStorage.setItem(pendingKey, '{"order":["a"],"unknown":true}')
+  assert.deepEqual(plain(loadPending()), { order: ['a'] })
+  const filtered = savePending({ order: ['a'], unknown: true }, loadPending())
+  assert.deepEqual(plain(filtered), { order: ['a'] })
+  assert.deepEqual(JSON.parse(localStorage.getItem(pendingKey)), { order: ['a'] })
+  const blocked = load('prefs', imports, { localStorage: {
+    getItem: () => { throw new Error('Blocked') },
+    setItem: () => { throw new Error('Blocked') },
+    removeItem: () => { throw new Error('Blocked') },
+  } })
+  assert.deepEqual(plain(blocked.loadPending()), {})
+  assert.doesNotThrow(() => blocked.savePending({ order: ['a'] }))
+  assert.doesNotThrow(() => blocked.savePending({}, { order: ['a'] }))
+})
+
+test('prefs pending leaves a newer value on disk when a writer keeps or sends its older value', () => {
+  const old = savePending({ theme: 'light' })
+  const newer = savePending({ theme: 'dark' })
+  const before = savePending({ theme: 'light', order: ['a'] }, old)
+  assert.deepEqual(plain(loadPending()), { theme: 'dark', order: ['a'] })
+  savePending({}, before)
+  assert.deepEqual(plain(loadPending()), { theme: 'dark' })
+  savePending({}, newer)
+  assert.equal(localStorage.getItem(pendingKey), null)
+})
 const changes = Object.freeze({ waitingOrder: 'newest', theme: 'dark' })
 const kept = error => {
   const result = rejectedKeep(changes, error)
@@ -86,10 +131,10 @@ async function testFlush(error, newer, expected, retries, warns) {
   const pending = { current: { ...changes } }
   const localStorage = storage()
   const { loadPending, savePending } = load('prefs', imports, { localStorage })
-  savePending(pending.current)
+  let before = savePending(pending.current)
   const busy = { current: false }
   const sending = { current: {} }
-  const persist = () => savePending({ ...sending.current, ...pending.current })
+  const persist = () => { before = savePending({ ...sending.current, ...pending.current }, before) }
   const calls = []
   const timers = []
   const warnings = []
@@ -129,12 +174,13 @@ async function testFlush(error, newer, expected, retries, warns) {
   if (warns) assert.deepEqual(warnings[0].slice(1), [error.status, error.message])
 }
 
-function prefsHarness(initial, get, post, localStorage = storage()) {
-  localStorage.setItem('tmux-chat.prefs.synced', '1')
+function prefsHarness(initial, get, post, localStorage = storage(), { reader = false } = {}) {
+  if (!reader) localStorage.setItem('tmux-chat.prefs.synced', '1')
   if (initial) localStorage.setItem(prefsKey, JSON.stringify(initial))
   const slots = []
   let slot = 0
   let pull
+  let cleanup
   let timer, renderError
   let stateUpdates
   const layouts = []
@@ -156,28 +202,38 @@ function prefsHarness(initial, get, post, localStorage = storage()) {
     useEffect: effect => { pull ??= effect },
     useLayoutEffect: effect => { layouts.push(effect) },
   }
-  const { usePrefs } = load('prefs', { ...imports, react, './api': {
+  const { usePrefs, useStoredPrefs } = load('prefs', { ...imports, react, './api': {
     ...api, request: async (path, body) => {
       assert.equal(path, 'prefs')
       return body ? post(plain(body.changes)) : typeof get === 'function' ? get() : get
     },
   } }, {
-    Object, localStorage, document: { addEventListener() {} },  // Mock API bodies come from this realm.
+    Object, Event, localStorage,  // Mock API bodies come from this realm.
+    document: { visibilityState: 'visible', addEventListener() {}, removeEventListener() {} },
     window: {
-      setInterval() {}, addEventListener() {}, clearTimeout() { timer = undefined },
+      setInterval() {}, clearInterval() {}, clearTimeout() { timer = undefined },
+      addEventListener: localStorage.addEventListener,
+      removeEventListener: localStorage.removeEventListener,
+      dispatchEvent: localStorage.dispatchEvent,
       setTimeout: (callback, delay) => { timer = { callback, delay } },
     },
   })
   const render = () => {
     if (renderError) throw renderError
     slot = 0
-    const result = usePrefs()
+    const result = reader ? useStoredPrefs() : usePrefs()
     for (const effect of layouts.splice(0)) effect()
     return result
+  }
+  const mount = () => {
+    render()
+    cleanup = pull()
   }
   return {
     localStorage,
     render,
+    mount,
+    close: () => cleanup?.(),
     holdStateUpdates: () => {
       const held = stateUpdates = []
       return () => {
@@ -186,9 +242,9 @@ function prefsHarness(initial, get, post, localStorage = storage()) {
       }
     },
     pull: async () => {
-      render()
-      pull()
-      await new Promise(setImmediate)
+      if (cleanup) localStorage.dispatchEvent(new Event('focus'))
+      else mount()
+      await settle()
       return render()
     },
     flush: () => {
@@ -576,6 +632,313 @@ test('prefs reads legacy rejection markers and preserves rejected local content'
   assert.deepEqual(plain(current.sidePins), sidePins)
 })
 
+function sharedPrefs(initial) {
+  let stored = { prefs: initial, version: 1 }
+  return {
+    get: () => stored,
+    post: changes => (stored = { prefs: { ...stored.prefs, ...changes }, version: stored.version + 1 }),
+  }
+}
+
+test('tabs 1: a rejected 20,001-character draft survives another tab saving theme', async () => {
+  const tabs = storage({ tabs: true })
+  const id = '%1:first-thread'
+  const server = sharedPrefs({ drafts: { [id]: { text: 'Last synced draft', at: 1 } } })
+  const text = 'x'.repeat(20_001)
+  const a = prefsHarness(undefined, server.get, changes => {
+    assert.equal(changes.drafts[id].text, text)
+    throw new api.ApiError(400, 'Invalid preference: drafts.')
+  }, tabs.tab())
+  const batches = []
+  const b = prefsHarness(undefined, server.get, changes => {
+    batches.push(changes)
+    return server.post(changes)
+  }, tabs.tab())
+  const [, updateA] = await a.pull()
+  const [, updateB] = await b.pull()
+  updateA(() => ({ drafts: { [id]: { text, at: 2 } } }))
+  await a.flush()
+  await settle()
+  const adopted = b.render()[0].drafts[id].text
+  assert.equal(a.queued(), null)
+  updateB(() => ({ theme: 'dark' }))
+  await b.flush()
+  a.close()
+
+  const reloaded = prefsHarness(undefined, server.get, undefined, tabs.tab())
+  const [current] = await reloaded.pull()
+  assert.equal(current.drafts[id].text === text, true, 'the entire rejected draft survives reload and pull')
+  assert.equal(adopted === text, true, 'B shows the draft from A')
+  assert.deepEqual(batches, [{ theme: 'dark' }])
+  assert.equal(reloaded.queued(), null)
+})
+
+test('tabs 2: a device text size survives another tab saving theme', async () => {
+  const tabs = storage({ tabs: true })
+  const server = sharedPrefs({})
+  const a = prefsHarness(undefined, server.get, undefined, tabs.tab())
+  const b = prefsHarness(undefined, server.get, server.post, tabs.tab())
+  const [, updateA] = await a.pull()
+  const [, updateB] = await b.pull()
+  updateA(() => ({ textSize: 'large' }))
+  await settle()
+  const adopted = b.render()[0].textSize
+  updateB(() => ({ theme: 'dark' }))
+  await b.flush()
+  a.close()
+
+  const [current] = await prefsHarness(undefined, server.get, undefined, tabs.tab()).pull()
+  assert.equal(current.textSize, 'large', 'reload keeps the device preference')
+  assert.equal(adopted, 'large', 'B adopts the device preference')
+})
+
+test('tabs 3: a rejected pin note survives another tab receiving server pins', async () => {
+  const tabs = storage({ tabs: true })
+  const serverPins = [{ pane: '%1', note: 'Last synced note' }]
+  const sidePins = [{ pane: '%1', note: 'x'.repeat(61) }]
+  const server = sharedPrefs({ sidePins: serverPins })
+  const a = prefsHarness(undefined, server.get, changes => {
+    assert.deepEqual(changes, { sidePins })
+    throw new api.ApiError(400, 'Invalid preference: sidePins.')
+  }, tabs.tab())
+  const bStorage = tabs.tab()
+  const b = prefsHarness(undefined, server.get, server.post, bStorage)
+  const [, updateA] = await a.pull()
+  const [, updateB] = await b.pull()
+  updateA(() => ({ sidePins }))
+  await a.flush()
+  await settle()
+
+  const writtenPins = []
+  const setItem = bStorage.setItem
+  bStorage.setItem = (key, value) => {
+    if (key === prefsKey) writtenPins.push(JSON.parse(value).sidePins)
+    setItem(key, value)
+  }
+  updateB(() => ({ theme: 'dark' }))
+  await b.flush()
+  a.close()
+  const [current] = await prefsHarness(undefined, server.get, undefined, tabs.tab()).pull()
+  assert.deepEqual(plain(current.sidePins), sidePins)
+  assert.deepEqual(server.get().prefs.sidePins, serverPins)
+  assert.deepEqual(writtenPins, [sidePins], 'B only writes the theme change over the local note')
+})
+
+test('tabs 4: another tab flushing a different key leaves the offline queue for reload', async () => {
+  const tabs = storage({ tabs: true })
+  const server = sharedPrefs({})
+  const a = prefsHarness(undefined, offline, offline, tabs.tab())
+  const b = prefsHarness(undefined, server.get, server.post, tabs.tab())
+  const [, updateA] = await a.pull()
+  const [, updateB] = await b.pull()
+  updateA(() => ({ showPaths: true }))
+  await a.flush()
+  assert.deepEqual(JSON.parse(a.queued()), { showPaths: true })
+  updateB(() => ({ theme: 'dark' }))
+  await b.flush()
+  assert.deepEqual(JSON.parse(a.queued()), { showPaths: true })
+  a.close()
+
+  const posted = []
+  const reloaded = prefsHarness(undefined, server.get, changes => {
+    posted.push(changes)
+    return server.post(changes)
+  }, tabs.tab())
+  await reloaded.pull()
+  assert.deepEqual(posted, [{ showPaths: true }])
+  assert.equal(reloaded.queued(), null)
+})
+
+test('tabs 5: forgetting a theme rejection leaves another tab’s drafts marker', async () => {
+  const tabs = storage({ tabs: true })
+  const bStorage = tabs.tab()
+  bStorage.setItem(rejectedKey, JSON.stringify(['theme']))
+  const server = sharedPrefs({ theme: 'light' })
+  const b = prefsHarness(undefined, offline, server.post, bStorage)
+  const a = prefsHarness(undefined, offline, () => {
+    throw new api.ApiError(400, 'Invalid preference: drafts.')
+  }, tabs.tab())
+  const [, updateB] = await b.pull()
+  const [, updateA] = await a.pull()
+  updateA(() => ({ drafts: { '%1:first-thread': { text: 'Local draft', at: 2 } } }))
+  await a.flush()
+  const markersBefore = JSON.parse(bStorage.getItem(rejectedKey)).keys
+  updateB(() => ({ theme: 'dark' }))
+  await b.flush()
+  assert.deepEqual(JSON.parse(bStorage.getItem(rejectedKey))?.keys, ['drafts'])
+  assert.deepEqual(new Set(markersBefore), new Set(['theme', 'drafts']))
+})
+
+test('a blocked marker write protects the local value for this visit', async () => {
+  const localStorage = storage()
+  localStorage.setItem(rejectedKey, JSON.stringify(['layout']))
+  const setItem = localStorage.setItem
+  let blocked = true
+  localStorage.setItem = (key, value) => {
+    if (blocked && key === rejectedKey) throw new Error('Blocked')
+    setItem(key, value)
+  }
+  const server = sharedPrefs({ sidePins: [] })
+  const sidePins = [{ pane: '%1', note: 'x'.repeat(61) }]
+  const a = prefsHarness(undefined, server.get, changes => {
+    if ('sidePins' in changes) throw new api.ApiError(400, 'Invalid preference: sidePins.')
+    return server.post(changes)
+  }, localStorage)
+  const [, update] = await a.pull()
+  update(() => ({ sidePins }))
+  await a.flush()
+  assert.deepEqual(JSON.parse(localStorage.getItem(rejectedKey)), ['layout'])
+  blocked = false
+  server.post({ theme: 'dark' })
+  await a.pull()
+  assert.deepEqual(a.saved().sidePins, sidePins)
+
+  update(() => ({ layout: { active: '$1' } }))
+  await a.flush()
+  assert.equal(localStorage.getItem(rejectedKey), null, 'saving a different key does not persist the failed marker')
+  assert.deepEqual(a.saved().sidePins, sidePins)
+})
+
+test('tabs 6: theme follows another tab while the selected chat stays put', async () => {
+  const tabs = storage({ tabs: true })
+  const a = prefsHarness(undefined, offline, offline, tabs.tab())
+  const b = prefsHarness({ selected: '%2' }, offline, offline, tabs.tab())
+  const [, updateA] = await a.pull()
+  await b.pull()
+  updateA(() => ({ selected: '%1', theme: 'dark' }))
+  await settle()
+  const [current] = b.render()
+  assert.equal(current.theme, 'dark')
+  assert.equal(current.selected, '%2')
+})
+
+test('tabs 7: another tab’s write leaves a pending or in-flight theme alone', async () => {
+  const tabs = storage({ tabs: true })
+  const { promise, resolve } = Promise.withResolvers()
+  const a = prefsHarness(undefined, offline, offline, tabs.tab())
+  const b = prefsHarness(undefined, offline, () => promise, tabs.tab())
+  const [, updateA] = await a.pull()
+  const [, updateB] = await b.pull()
+  updateB(() => ({ theme: 'dark' }))
+  updateA(() => ({ theme: 'light', textSize: 'small' }))
+  await settle()
+  assert.equal(b.render()[0].textSize, 'small')
+  assert.equal(b.render()[0].theme, 'dark')
+
+  const saving = b.flush()
+  updateA(() => ({ theme: 'system', textSize: 'large' }))
+  await settle()
+  assert.equal(b.render()[0].textSize, 'large')
+  assert.equal(b.render()[0].theme, 'dark')
+  resolve({ prefs: { theme: 'dark' }, version: 1 })
+  await saving
+})
+
+test('tabs 8: two writers in one document preserve both writes without storage events', () => {
+  const localStorage = storage()
+  const a = prefsHarness(undefined, offline, offline, localStorage)
+  const b = prefsHarness(undefined, offline, offline, localStorage)
+  const [, updateA] = a.render()
+  const [, updateB] = b.render()
+  updateA(() => ({ textSize: 'large' }))
+  updateB(() => ({ theme: 'dark' }))
+  const [reloaded] = prefsHarness(undefined, offline, offline, localStorage).render()
+  assert.equal(reloaded.textSize, 'large')
+  assert.equal(reloaded.theme, 'dark')
+})
+
+test('prefs merges drafts by conversation and timestamp even while drafts are pending', async () => {
+  const tabs = storage({ tabs: true })
+  const a = prefsHarness(undefined, offline, offline, tabs.tab())
+  const b = prefsHarness(undefined, offline, offline, tabs.tab())
+  const [, updateA] = await a.pull()
+  const [, updateB] = await b.pull()
+  const first = '%1:first-thread', second = '%1:second-thread', third = '%2:first-thread'
+  const at = Date.now() / 1000
+  const cleared = { text: '', at: at + 2 }
+  const local = { text: 'Local conversation', at }
+  const other = { text: 'Other conversation', at }
+  updateB(() => ({ drafts: { [first]: cleared, [second]: local } }))
+  updateA(() => ({ drafts: {
+    [first]: { text: 'Older draft', at },
+    [second]: { text: 'Same time', at },
+    [third]: other,
+  } }))
+  await settle()
+  const expected = { [first]: cleared, [second]: local, [third]: other }
+  assert.deepEqual(a.saved().drafts, expected)
+  assert.deepEqual(plain(b.render()[0].drafts), expected)
+})
+
+test('a draft write drops old cleared drafts from storage and keeps a recent one', () => {
+  const localStorage = storage()
+  const at = Date.now() / 1000
+  const drafts = { '%1:old': { text: '', at: at - 3 * 24 * 3600 }, '%1:recent': { text: '', at: at - 60 }, '%1:kept': { text: 'Old text', at: 1 } }
+  const tab = prefsHarness({ drafts }, offline, offline, localStorage)
+  const [, update] = tab.render()
+  update(() => ({ drafts: { '%2:new': { text: 'New', at } } }))
+  assert.deepEqual(Object.keys(tab.saved().drafts).sort(), ['%1:kept', '%1:recent', '%2:new'])
+})
+
+test('prefs drops a removed optional value and ignores unrelated, cleared and malformed storage events', async () => {
+  const tabs = storage({ tabs: true })
+  const aStorage = tabs.tab()
+  const bStorage = tabs.tab()
+  const a = prefsHarness({ timeZone: 'Europe/London' }, offline, offline, aStorage)
+  const b = prefsHarness(undefined, offline, offline, bStorage)
+  const [, update] = await a.pull()
+  await b.pull()
+  update(() => ({ timeZone: undefined, recentTabs: ['%1'] }))
+  await settle()
+  assert.deepEqual(a.saved(), { recentTabs: ['%1'] })
+  assert.equal(b.render()[0].timeZone, undefined)
+  assert.deepEqual(plain(b.render()[0].recentTabs), ['%1'])
+
+  const event = { type: 'storage', key: prefsKey, oldValue: null, newValue: '{"theme":"dark"}', storageArea: bStorage }
+  bStorage.dispatchEvent({ ...event, key: 'other' })
+  bStorage.dispatchEvent({ ...event, storageArea: aStorage })
+  bStorage.dispatchEvent({ ...event, newValue: 'broken' })
+  bStorage.dispatchEvent({ ...event, key: null, oldValue: null, newValue: null })
+  aStorage.removeItem(prefsKey)
+  await settle()
+  assert.equal(b.render()[0].theme, 'system')
+  assert.deepEqual(plain(b.render()[0].recentTabs), ['%1'])
+  assert.equal(b.saved(), null, 'adopting prefs does not write storage')
+})
+
+test('stored prefs reader follows same-window and cross-tab events without writing or pulling', async () => {
+  const tabs = storage({ tabs: true })
+  const localStorage = tabs.tab()
+  localStorage.setItem('tether.drafts', JSON.stringify({ '%1': 'Legacy draft' }))
+  let writes = 0
+  let requests = 0
+  const setItem = localStorage.setItem
+  localStorage.setItem = (key, value) => { writes++; setItem(key, value) }
+  const removeItem = localStorage.removeItem
+  localStorage.removeItem = key => { writes++; removeItem(key) }
+  const request = () => { requests++; return offline() }
+  const reader = prefsHarness(undefined, request, request, localStorage, { reader: true })
+  reader.mount()
+  assert.equal(reader.render().voiceSound, true)
+  assert.equal(writes, 0, 'mount does not migrate the separate legacy draft key')
+
+  const writer = prefsHarness(undefined, offline, offline, localStorage)
+  const [, update] = writer.render()
+  assert.equal(writer.saved().drafts['%1'].text, 'Legacy draft')
+  assert.deepEqual(Object.keys(writer.saved()), ['drafts'])
+  update(() => ({ voiceSound: false }))
+  assert.equal(reader.render().voiceSound, false)
+  const before = writes
+  tabs.tab().setItem(prefsKey, JSON.stringify({ ...writer.saved(), voiceOff: true }))
+  await settle()
+  assert.equal(reader.render().voiceOff, true)
+  assert.equal(writes, before, 'the reader never writes in response to events')
+  assert.equal(requests, 0)
+  reader.close()
+  update(() => ({ voiceSound: true }))
+  assert.equal(reader.render().voiceSound, false, 'unmount removes the same-window listener')
+})
+
 function renderTimeZoneSetting(rejectedZone) {
   const React = require('react')
   const { renderToStaticMarkup } = require('react-dom/server')
@@ -597,12 +960,11 @@ test('Time zone settings renders a live status below the menu after rejection', 
   assert.match(html, /<\/button><div role="status"><p[^>]*>Tether could not use America\/Coyhaique on the server\. It still uses Pacific\/Auckland\.<\/p><\/div>/)
 })
 
-Promise.all([
+test('prefs flush keeps the sent batch on disk and preserves newer changes when the save settles', () => Promise.all([
   testFlush(null, {}, {}, 0, 0),
   testFlush(new api.ApiError(400, 'Invalid preference: waitingOrder.'), {}, { theme: 'dark' }, 1, 1),
   testFlush(new api.ApiError(400, 'Invalid preference: waitingOrder.'),
     { waitingOrder: 'oldest', theme: 'light' }, { waitingOrder: 'oldest', theme: 'light' }, 1, 1),
   testFlush(new api.ApiError(400, 'Rejected body'), {}, {}, 0, 1),
   testFlush(new Error('Offline'), { theme: 'light' }, { waitingOrder: 'newest', theme: 'light' }, 1, 0),
-]).then(() => console.log('Prefs flush: actual catch preserves newer changes, schedules retries and warns once per rejected batch'))
-  .catch(error => { console.error(error); process.exitCode = 1 })
+]))
