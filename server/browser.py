@@ -31,10 +31,8 @@ IDLE_SECONDS = 15 * 60
 CALL_TIMEOUT = 15
 MAX_TABS = 12
 POPUP_GRACE = 1.5
+POPUP_WAIT = 2
 LOG = logging.getLogger(__name__)
-LOG.setLevel(logging.INFO)
-LOG.addHandler(logging.StreamHandler())
-LOG.propagate = False
 PROFILE = paths.CACHE / 'browser' / 'profile'  # both folders are mode 700
 SIGNED_UNAVAILABLE = 'The signed-in browser needs Docker and the pinned Chromium image.'
 MODES = ('private', 'saved')
@@ -553,7 +551,7 @@ class Browser:
     def wait_for_popup_change(self, version):
         # A live poll normally waits 2 s. Wake it at the grace deadline or a foreground change.
         with self.popup_changed:
-            self.popup_changed.wait_for(lambda: self.popup_version > version, timeout=2)
+            self.popup_changed.wait_for(lambda: self.popup_version > version, timeout=POPUP_WAIT)
 
     def _set_front(self, target):
         if self.front != target:
@@ -562,8 +560,9 @@ class Browser:
 
     def _read_front(self, preferred=None):
         """Read Chromium's focused page after it activates another tab. Only panel tabs: agent pages stay untouched."""
-        candidates = [preferred] if preferred is not None else []
+        candidates = [preferred] if preferred is not None and preferred.mode != 'agent' else []
         candidates.extend(tab for tab in self.tabs.values() if tab is not preferred and tab.mode != 'agent')
+        focused = []
         for tab in candidates:
             try:
                 tree = self.conn.call('Page.getFrameTree', session=tab.session, timeout=1)
@@ -578,8 +577,8 @@ class Browser:
             except BrowserError:
                 continue
             if result.get('result', {}).get('value') is True:
-                return tab.target
-        return None
+                focused.append(tab.target)
+        return focused[0] if len(focused) == 1 else None
 
     def _adopt(self, target, info=None, mode='saved', context=None, owner=None):
         if self.signed and (mode != 'saved' or context):
@@ -1209,6 +1208,10 @@ class Browser:
                 threading.Thread(target=self._forget_locked, args=(known,), daemon=True).start()
         elif method == 'Target.targetCreated':
             if info.get('type') == 'page' and not info.get('subtype') and info['targetId'] not in self.hidden_targets:
+                # target_event has already registered grant pop-ups. Check now, before an agent can disconnect.
+                if self.agent_proxy and (self.agent_proxy.owns_context(info.get('browserContextId'))
+                                         or self.agent_proxy.owns_target(info['targetId'])):
+                    return
                 threading.Thread(target=self._adopt_popup, args=(self.conn, info), daemon=True).start()
 
     def _popup_log(self, target, stage, *args):
@@ -1256,6 +1259,7 @@ class Browser:
         tab.popup_timer.start()
 
     def _expire_popup_attempts(self, tab):
+        expired = 0
         with self.popup_lock:
             tab.popup_timer = None
             if self.by_session.get(tab.session) is not tab:
@@ -1265,16 +1269,18 @@ class Browser:
                 tab.popup_attempts.popleft()
                 tab.blocked_popup_at = time.time_ns() // 1_000_000
                 self._bump_popup()
-                self._popup_log(tab.target, 'probable-block')
+                expired += 1
             if tab.popup_attempts:
                 self._schedule_popup_check(tab, tab.popup_attempts[0][0] + POPUP_GRACE - now)
+        for _ in range(expired):
+            self._popup_log(tab.target, 'probable-block')
 
     def _adopt_popup(self, conn, info):
         target, context = info['targetId'], info.get('browserContextId')
         with self.lock:
             if conn is not self.conn or not self.running() or target in self.tabs:
                 return
-            if self.agent_proxy and self.agent_proxy.owns_context(context):
+            if self.agent_proxy and (self.agent_proxy.owns_context(context) or self.agent_proxy.owns_target(target)):
                 return
             self._popup_log(target, 'target-created opener=%s', (info.get('openerId') or 'none')[:8])
             private = context and any(tab.context == context for tab in self.tabs.values())
@@ -1284,9 +1290,10 @@ class Browser:
             except BrowserError as error:
                 self._popup_log(target, 'adopt-failed %s', type(error).__name__)
                 return
-            front = self._read_front(tab) or (target if tab.opener else None)
-            if front:
-                self._set_front(front)
+            if tab.mode != 'agent':
+                front = self._read_front(tab) or (target if tab.opener else None)
+                if front:
+                    self._set_front(front)
             self._popup_log(target, 'adopted-over-cap' if over_cap else 'adopted')
 
     def _user_tab_count(self):

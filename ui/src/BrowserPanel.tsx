@@ -205,6 +205,7 @@ export function BrowserPanel(props: BrowserPanelProps) {
       const target = asBrowser(detail.browser)
       if (which === target) return
       try { localStorage.setItem(tabKey(target), detail.tab) } catch { /* private mode */ }
+      if (target === 'chrome') { change(target); return }
       // The Watch action explicitly picks a target before its view mounts and reads the shared front.
       void api('browser/show', { tab: detail.tab, browser: target }).then(() => change(target), () => change(target))
     }
@@ -403,7 +404,7 @@ function BrowserView({ api: baseApi, pane, active, fullControls, onPopOut, onAtt
   useEffect(() => {
     const onWatch = (event: Event) => {
       const detail = (event as CustomEvent<{ tab: string; browser?: BrowserId }>).detail
-      if (which !== (detail.browser === 'signed' ? 'signed' : 'test')) return
+      if (which !== asBrowser(detail.browser)) return
       void pickTab(detail.tab).then(load)
     }
     window.addEventListener(WATCH_EVENT, onWatch)

@@ -13,6 +13,7 @@ from unittest.mock import Mock, patch
 import browser
 import browser_api
 import prefs_sync
+import signed_access
 
 
 class FakeChrome:
@@ -87,9 +88,10 @@ class FakeChrome:
                 os.close(self.to_chrome_w)
 
 
-def make():
+def make(**kwargs):
     fake = FakeChrome()
-    return fake, browser.Browser(launcher=fake.launcher, chrome_finder=lambda: '/fake/chrome', profile=Path('/nonexistent/profile'))
+    return fake, browser.Browser(launcher=fake.launcher, chrome_finder=lambda: '/fake/chrome',
+                                 profile=Path('/nonexistent/profile'), **kwargs)
 
 
 class UrlTests(unittest.TestCase):
@@ -336,9 +338,137 @@ class FakePipeTests(unittest.TestCase):
             }.get(message['method'], {})
 
         with patch.object(self.fake, 'answer', side_effect=agent_has_focus):
-            self.assertIsNone(self.browser._read_front())
+            self.assertIsNone(self.browser._read_front(self.browser.tabs['A1']))
         probed = {command.get('sessionId') for command in self.fake.sent('Page.createIsolatedWorld')}
         self.assertEqual(probed, {'S-T1'})
+
+    def test_close_with_ambiguous_focus_keeps_opener_or_leaves_front_unset(self):
+        self.browser.list_tabs()
+        self.browser.new_tab()
+        third = self.browser.new_tab()['id']
+        answer = self.fake.answer
+
+        def all_focused(message):
+            return {
+                'Page.getFrameTree': {'frameTree': {'frame': {'id': 'root'}}},
+                'Page.createIsolatedWorld': {'executionContextId': 1},
+                'Runtime.evaluate': {'result': {'value': True}},
+            }.get(message['method']) or answer(message)
+
+        with patch.object(self.fake, 'answer', side_effect=all_focused):
+            self.browser._adopt_popup(self.browser.conn, {'targetId': 'P1', 'type': 'page', 'openerId': 'T2'})
+            self.assertEqual(self.browser.front, 'P1')
+            self.assertEqual(self.browser.close_tab('P1')['front'], 'T2')
+            self.browser.show(third)
+            self.assertIsNone(self.browser.close_tab(third)['front'])
+        self.assertEqual([call['sessionId'] for call in self.fake.sent('Runtime.evaluate')[-2:]], ['S-T1', 'S-T2'])
+
+    def test_signed_grant_popup_stays_agent_owned_in_both_adoption_orders(self):
+        fake, real = make(signed=True)
+        self.addCleanup(fake.close)
+        self.addCleanup(real.stop)
+        access = signed_access.Access(real, lambda *args: None, clock=lambda: 0)
+        real.list_tabs()
+        opener = real.new_tab()['id']
+        grant = signed_access.Grant({'id': 'grant', 'pane': '%1', 'agent': 'codex', 'reason': 'test'}, opener, 5, 0)
+        grant.timer = Mock()
+        with real.lock, access.lock:
+            access.grants['grant'] = grant
+            access._mark(grant, real.tabs[opener])
+        real.show('T1')
+        adopt = access.adopt
+        new_thread = threading.Thread
+        answer = fake.answer
+
+        def popup_focused(message):
+            return {
+                'Page.getFrameTree': {'frameTree': {'frame': {'id': 'root'}}},
+                'Page.createIsolatedWorld': {'executionContextId': 1},
+                'Runtime.evaluate': {'result': {'value': message.get('sessionId') in ('S-P1', 'S-P2')}},
+            }.get(message['method']) or answer(message)
+
+        fake.answer = popup_focused
+
+        for grant_first, target in ((True, 'P1'), (False, 'P2')):
+            with self.subTest(grant_first=grant_first):
+                info = {'targetId': target, 'type': 'page', 'openerId': opener}
+                started, proceed, finished = threading.Event(), threading.Event(), threading.Event()
+
+                def adopt_grant(*args):
+                    started.set()
+                    try:
+                        if proceed.wait(2):
+                            adopt(*args)
+                    finally:
+                        finished.set()
+
+                with patch.object(access, 'adopt', adopt_grant), \
+                        patch('browser.threading.Thread', wraps=new_thread) as thread:
+                    try:
+                        with real.lock:
+                            fake.emit({'method': 'Target.targetCreated', 'params': {'targetInfo': info}})
+                            # The pipe handles the event before this reply, even while Browser.lock is held.
+                            real.conn.call('Browser.getVersion', timeout=2)
+                            self.assertTrue(started.wait(1))
+                        if grant_first:
+                            proceed.set()
+                            self.assertTrue(finished.wait(1))
+                        # Exercise the second guard as if another worker was already queued.
+                        real._adopt_popup(real.conn, info)
+                    finally:
+                        proceed.set()
+                        self.assertTrue(finished.wait(2))
+                    self.assertEqual([call.kwargs['target'] for call in thread.call_args_list], [adopt_grant])
+                self.assertEqual(real.tabs[target].mode, 'agent')
+                self.assertIs(real.tabs[target].agent_client, grant)
+                self.assertEqual(real.front, 'T1')
+                for method in ('Page.createIsolatedWorld', 'Runtime.evaluate'):
+                    self.assertNotIn('S-' + target, [call.get('sessionId') for call in fake.sent(method)])
+
+    @patch('browser.POPUP_WAIT', 30)
+    def test_popup_wait_returns_immediately_for_an_older_version(self):
+        self.browser._bump_popup()
+        finished = threading.Event()
+
+        def wait():
+            self.browser.wait_for_popup_change(self.browser.popup_version - 1)
+            finished.set()
+
+        worker = threading.Thread(target=wait, daemon=True)
+        worker.start()
+        try:
+            self.assertTrue(finished.wait(1))
+        finally:
+            self.browser._bump_popup()
+            worker.join(2)
+
+    @patch('browser.POPUP_WAIT', 30)
+    def test_popup_wait_wakes_on_bump(self):
+        waiting, finished = threading.Event(), threading.Event()
+        version = self.browser.popup_version
+        wait_for = self.browser.popup_changed.wait_for
+
+        def observe(*args, **kwargs):
+            waiting.set()
+            return wait_for(*args, **kwargs)
+
+        def wait():
+            self.browser.wait_for_popup_change(version)
+            finished.set()
+
+        worker = threading.Thread(target=wait, daemon=True)
+        with patch.object(self.browser.popup_changed, 'wait_for', side_effect=observe) as condition_wait:
+            worker.start()
+            try:
+                self.assertTrue(waiting.wait(1))
+                with self.browser.popup_changed:
+                    self.assertFalse(finished.is_set())
+                    self.browser._bump_popup()
+                self.assertTrue(finished.wait(1))
+                self.assertEqual(condition_wait.call_args.kwargs['timeout'], 30)
+            finally:
+                self.browser._bump_popup()
+                worker.join(2)
 
     def test_discovery_excludes_hidden_and_non_page_targets_and_does_not_attach_own_tabs_twice(self):
         self.browser.list_tabs()
@@ -406,9 +536,9 @@ class FakePipeTests(unittest.TestCase):
         with patch('browser.threading.Thread') as worker:
             self.browser._event('Target.targetCreated', {'targetInfo': {
                 'targetId': 'agent', 'type': 'page', 'openerId': 'T1', 'browserContextId': 'agent-context'}}, None)
-            self.assertIsNone(tab.blocked_popup_at)  # cleared before the adoption worker filters the context
-            method, args = (worker.call_args.kwargs[key] for key in ('target', 'args'))
-        method(*args)
+            self.assertIsNone(tab.blocked_popup_at)  # cleared even when the reader filters the context
+        self.browser.agent_proxy.owns_context.assert_called_once_with('agent-context')
+        worker.assert_not_called()
         self.assertNotIn('agent', self.browser.tabs)
         self.assertGreater(self.browser.version, version)
 
@@ -582,6 +712,27 @@ class RouteTests(unittest.TestCase):
     def tearDown(self):
         self.fake.close()
 
+    def test_tabs_waits_for_popup_version_only_in_a_running_container(self):
+        container = object()
+        for query, backend, running, expected in (
+            ('?wait_version=17', container, True, 17),
+            ('?wait_version=17', container, False, None),
+            ('?wait_version=17', None, True, None),
+            ('', container, True, None),
+        ):
+            with self.subTest(query=query, container=backend is not None, running=running):
+                handler = FakeHandler('/mobile/api/browser/tabs' + query)
+                with patch.object(self.browser, 'container', backend), \
+                        patch.object(self.browser, 'running', return_value=running), \
+                        patch.object(self.browser, 'list_tabs', return_value={'tabs': []}), \
+                        patch.object(self.browser, 'wait_for_popup_change') as wait:
+                    browser_api.get(handler, self.browser)
+                self.assertEqual(handler.replies[0][0], 200)
+                if expected is None:
+                    wait.assert_not_called()
+                else:
+                    wait.assert_called_once_with(expected)
+
     def test_live_size_requires_two_positive_dimensions_and_a_server_browser(self):
         self.browser.list_tabs()
         target = self.browser.order[0]
@@ -634,6 +785,21 @@ class RouteTests(unittest.TestCase):
                      'Set TETHER_REAL_BROWSER_TEST=1 to run the real Chromium test')
 @unittest.skipUnless(browser.find_chrome(), 'Chromium is not installed')
 class RealChromiumSmokeTest(unittest.TestCase):
+    def test_close_front_with_ambiguous_headless_focus(self):
+        with tempfile.TemporaryDirectory() as folder:
+            real = browser.Browser(profile=Path(folder) / 'profile')
+            try:
+                self.assertIsNone(real.container)
+                first = real.list_tabs()['tabs'][0]['id']
+                second = real.new_tab()['id']
+                front = real.new_tab()['id']
+                self.assertEqual(real.state()['front'], front)
+                state = real.close_tab(front)
+                self.assertEqual([tab['id'] for tab in state['tabs']], [first, second])
+                self.assertIsNone(state['front'])
+            finally:
+                real.stop()
+
     def test_launch_load_and_get_one_frame(self):
         folder = tempfile.TemporaryDirectory()
         self.addCleanup(folder.cleanup)
