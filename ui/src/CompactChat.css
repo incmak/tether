@@ -178,6 +178,40 @@ button.compact-status-chip[aria-expanded=true] { background: var(--hover); }
 .with-rail .compact-chat .slot-badge { margin-right: 4px; }
 .with-rail .compact-chat .group-switch { margin-right: 4px; background: var(--surface); }
 .with-rail .compact-chat .group-switch:hover { background: var(--hover); }
+/* The percentage basis is indefinite during max-content sizing. Containment and the cancelled row gap give the
+   chips zero intrinsic width. Once the header wraps, this slot can grow into the space the tabs leave free. */
+.group-closed-slot {
+  position: relative;
+  contain: inline-size;
+  flex: 1 0 min(100%, var(--group-closed-basis, 0px));
+  min-inline-size: 0;
+  max-inline-size: 0;
+  margin-inline-start: -2px;
+}
+.group-chip-measure { position: absolute; inset: 0 auto auto 0; width: 0; height: 0; overflow: clip; visibility: hidden; }
+.group-chip-measure > .group-chip-line { width: max-content; }
+.group-chip-line { display: flex; gap: 4px; padding-inline-start: 4px; }
+.group-chip {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex: none;
+  height: 28px;
+  padding: 0 9px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius);
+  color: var(--muted);
+  font-size: 12.5px;
+  white-space: nowrap;
+}
+.group-chip .group-name { max-width: 72px; }
+.group-chip .state-dot.idle { box-shadow: inset 0 0 0 1.5px var(--muted); }
+.group-chip .group-badge { min-width: 16px; height: 16px; padding-inline: 4px; font-size: 10px; line-height: 16px; }
+.group-chip:hover { background: var(--surface); color: var(--text); }
+.group-chip.drop-over { background: var(--accent-soft); }
+.group-chip[draggable="true"] { cursor: grab; }
+.group-chip.dragging { opacity: .5; }
+.group-chip.group-more { gap: 4px; padding-inline-end: 7px; font-weight: 600; }
 .with-rail .compact-chat .chat-tab-strip {
   display: flex;
   align-self: flex-end;
