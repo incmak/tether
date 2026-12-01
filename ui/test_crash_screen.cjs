@@ -62,6 +62,78 @@ const stopped = page => page.getByRole('alert').filter({ hasText: 'Tether stoppe
 const missingChunk = chunk => /\/dynamic-[^/]+\.js$/.test(chunk)
 const crashWaitTimeout = 60000
 
+async function holdRequest(context, url, skipFirst = false) {
+  let release, intercepted
+  const gate = new Promise(resolve => { release = resolve })
+  const held = new Promise(resolve => { intercepted = resolve })
+  await context.route(url, async route => {
+    if (skipFirst) {
+      skipFirst = false
+    } else {
+      intercepted()
+      await gate
+    }
+    await route.fallback()
+  }, { times: skipFirst ? 2 : 1 })
+  return { held, release }
+}
+
+const oldDocumentPrefix = 'Old document before reload: '
+
+async function observeBeforeReload(context, selector) {
+  await context.addInitScript(({ selector, prefix }) => {
+    const NativeMessageChannel = MessageChannel
+    let queued = 0
+    let onDrain
+    // React's scheduler posts a continuation when work spills into another task.
+    window.MessageChannel = class extends NativeMessageChannel {
+      constructor() {
+        super()
+        const post = this.port2.postMessage.bind(this.port2)
+        this.port2.postMessage = (...args) => {
+          post(...args)
+          queued++
+        }
+        this.port1.addEventListener('message', () => {
+          if (--queued === 0) onDrain?.()
+        })
+      }
+    }
+    window.addEventListener('vite:preloadError', () => {
+      // Let React's retry run in the old document before the reload response replaces it.
+      requestAnimationFrame(() => {
+        const task = new NativeMessageChannel()
+        task.port1.onmessage = () => {
+          if (queued) {
+            onDrain = () => task.port2.postMessage(null)
+            return
+          }
+          onDrain = undefined
+          task.port1.close()
+          task.port2.close()
+          const visible = [...document.querySelectorAll(selector)].find(node => {
+            const rect = node.getBoundingClientRect()
+            return rect.width && rect.height && getComputedStyle(node).visibility === 'visible'
+          })
+          console.info(prefix + (visible?.textContent?.trim() ?? ''))
+        }
+        task.port2.postMessage(null)
+      })
+    }, { once: true })
+  }, { selector, prefix: oldDocumentPrefix })
+}
+
+async function checkBeforeReload(page, miss, reload, expected) {
+  // Move past React 19's Suspense throttle before the failed request starts the reload.
+  await page.clock.runFor(300)
+  const oldDocument = page.waitForEvent('console', {
+    predicate: message => message.text().startsWith(oldDocumentPrefix), timeout: 20000,
+  })
+  miss.release()
+  const [message] = await Promise.all([oldDocument, reload.held])
+  assert.equal(message.text().slice(oldDocumentPrefix.length), expected, 'visible text in the held old document')
+}
+
 async function unexpectedCrash() {
   const browser = await getBrowser()
   try {
@@ -105,11 +177,22 @@ async function main() {
       let misses = 0
       const run = await open(browser, { width: 1280, height: 900 }, 'light', chunk => missingChunk(chunk) && misses++ === 0)
       try {
+        const miss = await holdRequest(run.context, `${ORIGIN}/chat/assets/dynamic-*.js`)
+        // The icon loads during the first document. Let that document through and hold the reload.
+        const reload = await holdRequest(run.context, `${ORIGIN}/chat/`, true)
+        const row = '.session-row .session-title-name'
+        await observeBeforeReload(run.context, row)
+        await run.page.clock.install()
+        await run.page.goto(`${ORIGIN}/chat/`)
+        await run.page.locator(row).filter({ hasText: 'Crash test' }).waitFor()
         // The first page shows the session name before its icon chunk fails, so the name alone cannot prove the reload
         // (B449). Wait for the chunk to load: only the reloaded page gets it, because the first request got a 404.
-        const loaded = run.page.waitForResponse(response => /\/dynamic-[^/]+\.js$/.test(new URL(response.url()).pathname) && response.ok(), { timeout: 20000 })
-        await run.page.goto(`${ORIGIN}/chat/`)
-        await loaded
+        try {
+          await Promise.all([
+            run.page.waitForResponse(response => missingChunk(new URL(response.url()).pathname) && response.ok(), { timeout: 20000 }),
+            checkBeforeReload(run.page, miss, reload, 'Crash test').finally(() => reload.release()),
+          ])
+        } finally { miss.release(); reload.release() }
         await run.page.getByText('Crash test').first().waitFor({ timeout: 20000 })
         assert.equal(misses, 2, 'chunk asked for again after the reload')
         assert.equal(run.navigations(), 2, 'exactly one reload')
@@ -141,33 +224,11 @@ async function main() {
           await run.page.locator('.fx-row').getByText(name, { exact: true }).dblclick()
           await run.page.locator('.text-viewer[open]').getByRole('button', { name: 'Edit', exact: true }).click({ noWaitAfter: true })
         }
-        await run.context.addInitScript(() => {
-          window.addEventListener('vite:preloadError', () => {
-            // Let React's retry run in the old document before the reload response replaces it.
-            requestAnimationFrame(() => {
-              const task = new MessageChannel()
-              task.port1.onmessage = () => {
-                task.port1.close()
-                task.port2.close()
-                console.info('Source editor reload:', document.querySelector('.text-viewer[open] .loading-note')?.textContent ?? '')
-              }
-              task.port2.postMessage(null)
-            })
-          }, { once: true })
-        })
+        await observeBeforeReload(run.context, '.text-viewer[open] .loading-note')
         await run.page.clock.install()
         await run.page.goto(`${ORIGIN}/chat/`)
-        let releaseMiss, releaseReload
-        const miss = new Promise(resolve => { releaseMiss = resolve })
-        const reload = new Promise(resolve => { releaseReload = resolve })
-        await run.context.route(`${ORIGIN}/chat/assets/SourceEditor-*.js`, async route => {
-          await miss
-          await route.fallback()
-        }, { times: 1 })
-        await run.context.route(`${ORIGIN}/chat/`, async route => {
-          await reload
-          await route.fallback()
-        }, { times: 1 })
+        const miss = await holdRequest(run.context, `${ORIGIN}/chat/assets/SourceEditor-*.js`)
+        const reload = await holdRequest(run.context, `${ORIGIN}/chat/`)
         await Promise.all([
           // Not framenavigated: opening Files and the viewer calls history.pushState, which fires it too (backNav.ts).
           run.page.waitForEvent('load', { timeout: 20000 }),
@@ -175,14 +236,8 @@ async function main() {
             try {
               await editFile()
               await run.page.getByText('Loading editor…', { exact: true }).waitFor()
-              // Move past React 19's Suspense throttle before the failed request starts the reload.
-              await run.page.clock.runFor(300)
-              const oldDocument = run.page.waitForEvent('console', {
-                predicate: message => message.text().startsWith('Source editor reload:'), timeout: 20000,
-              })
-              releaseMiss()
-              assert.equal((await oldDocument).text(), 'Source editor reload: Loading editor…')
-            } finally { releaseMiss(); releaseReload() }
+              await checkBeforeReload(run.page, miss, reload, 'Loading editor…')
+            } finally { miss.release(); reload.release() }
           })(),
         ])
         await editFile()

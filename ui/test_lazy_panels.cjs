@@ -2,7 +2,7 @@
 const { strict: assert } = require('node:assert')
 const { mkdtempSync, readFileSync, rmSync, writeFileSync, existsSync } = require('node:fs')
 const { tmpdir } = require('node:os')
-const { join } = require('node:path')
+const { join, relative } = require('node:path')
 const { brotliDecompressSync } = require('node:zlib')
 const ts = require('typescript')
 
@@ -17,6 +17,79 @@ function load(file, modules, globals = {}) {
   return exports
 }
 const flush = async () => { for (let at = 0; at < 10; at++) await Promise.resolve() }
+
+const named = (node, name) => ts.isIdentifier(node) && node.text === name
+const directImport = node => node && ts.isCallExpression(node) && node.expression.kind === ts.SyntaxKind.ImportKeyword
+
+function factoryResult(factory) {
+  if (!factory || (!ts.isArrowFunction(factory) && !ts.isFunctionExpression(factory))) return
+  const body = factory.body
+  if (!ts.isBlock(body)) return ts.skipParentheses(body)
+  if (body.statements.length !== 1 || !ts.isReturnStatement(body.statements[0])) return
+  const result = body.statements[0].expression
+  return result && ts.skipParentheses(result)
+}
+
+function lazySites(source) {
+  // The panel factories call local loaders. Accept them only when their bodies return a direct import.
+  const panelImports = new Set()
+  if (source.fileName === 'lazyPanels.ts') {
+    for (const statement of source.statements) {
+      if (!ts.isVariableStatement(statement)) continue
+      for (const { name, initializer } of statement.declarationList.declarations) {
+        if (!named(name, 'loaders') || !initializer || !ts.isObjectLiteralExpression(initializer)) continue
+        for (const property of initializer.properties) {
+          if (ts.isPropertyAssignment(property) && ts.isIdentifier(property.name) && directImport(factoryResult(property.initializer))) {
+            panelImports.add(property.name.text)
+          }
+        }
+      }
+    }
+  }
+
+  const bad = []
+  let good = 0
+  function visit(node) {
+    if (ts.isCallExpression(node)) {
+      const callee = node.expression
+      if (named(callee, 'lazy') || (ts.isPropertyAccessExpression(callee) && named(callee.expression, 'React') && named(callee.name, 'lazy'))) {
+        let result = factoryResult(node.arguments[0])
+        // Named exports map to React's default only after the guarded import.
+        if (result && ts.isCallExpression(result) && ts.isPropertyAccessExpression(result.expression) && named(result.expression.name, 'then')) {
+          result = result.expression.expression
+        }
+        const input = result && ts.isCallExpression(result) && named(result.expression, 'loadLazyModule') && result.arguments[0]
+        const panelImport = input && ts.isCallExpression(input) && input.arguments.length === 0
+          && ts.isPropertyAccessExpression(input.expression) && named(input.expression.expression, 'loaders')
+          && panelImports.has(input.expression.name.text)
+        if (directImport(input) || panelImport) good++
+        else bad.push(`${source.fileName}:${source.getLineAndCharacterOfPosition(node.getStart(source)).line + 1}`)
+      }
+    }
+    ts.forEachChild(node, visit)
+  }
+  visit(source)
+  return { good, bad }
+}
+
+function lazyImportGuards() {
+  const root = process.env.LAZY_PANELS_SRC || join(__dirname, 'src')
+  const parse = (file, text) => ts.createSourceFile(file, text, ts.ScriptTarget.Latest, true)
+  const scans = ts.sys.readDirectory(root, ['.ts', '.tsx']).sort()
+    .map(file => lazySites(parse(relative(root, file), readFileSync(file, 'utf8'))))
+  const bad = scans.flatMap(scan => scan.bad)
+  assert.equal(bad.length, 0, `Wrap lazy imports in loadLazyModule before export mapping:\n${bad.join('\n')}`)
+  assert.equal(scans.reduce((total, scan) => total + scan.good, 0), 8, 'guarded lazy sites')
+
+  const examples = [
+    "lazy(() => import('./X'))",
+    "lazy(() => import('./X').then(m => ({ default: m.X })))",
+  ]
+  for (const text of examples) {
+    assert.deepEqual(lazySites(parse('unguarded.ts', text)), { good: 0, bad: ['unguarded.ts:1'] })
+  }
+  console.log('UI B511: all 8 lazy sites guard their imports, and both bare import examples fail the check')
+}
 
 function fakeDocument(files, prefetch = true) {
   const head = [], json = files === undefined ? null : { textContent: typeof files === 'string' ? files : JSON.stringify(files) }
@@ -149,4 +222,4 @@ function brotli() {
 }
 
 
-prefetch().then(brotli).catch(error => { console.error(error); process.exitCode = 1 })
+prefetch().then(brotli).then(lazyImportGuards).catch(error => { console.error(error); process.exitCode = 1 })
