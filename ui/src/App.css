@@ -399,6 +399,7 @@ label.broadcast-row:hover { background: var(--hover); }
 @keyframes attach-up { from { transform: translateY(24px); opacity: 0; } }
 @media (prefers-reduced-motion: reduce) { .attach-menu { animation: none; } }
 .attach-menu button:hover { background: var(--hover); }
+.attach-menu button:focus-visible { outline: 2px solid var(--focus); outline-offset: -2px; }
 .stop-button { background: var(--text); color: var(--bg); }
 button.stop-button:not(:disabled):hover { background: var(--muted); }
 /* Session actions sheet */

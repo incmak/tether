@@ -78,7 +78,11 @@ class AuthTests(unittest.TestCase):
         self.assertFalse(auth.tailscale_signed_in('owner@example.com', '100.64.0.5'))  # only Serve on this machine may vouch
 
     def test_login_page_and_icons_are_public(self):
-        self.assertEqual(self.request('GET', '/mobile/login')[0].status, 200)
+        response, page = self.request('GET', '/mobile/login')
+        self.assertEqual(response.status, 200)
+        self.assertIn(b'<title>Tether</title>', page)
+        self.assertIn(b'<label for="access-token">Access token', page)
+        self.assertIn(b'id="access-token" name="token" type="password"', page)
         self.assertEqual(self.request('GET', '/mobile/icon-192.png')[0].status, 200)
 
     def test_right_token_sets_a_session_cookie(self):
@@ -92,7 +96,10 @@ class AuthTests(unittest.TestCase):
         self.assertEqual(page.status, 200)
 
     def test_wrong_token_and_forged_cookie_are_refused(self):
-        self.assertEqual(self.sign_in('nope')[0].status, 401)
+        response, page = self.sign_in('nope')
+        self.assertEqual(response.status, 401)
+        self.assertIn(b'aria-describedby="login-error"', page)
+        self.assertIn(b'<p id="login-error">', page)
         self.assertEqual(self.request('GET', '/mobile/api/sessions', headers={'Cookie': auth.COOKIE + '=forged'})[0].status, 401)
 
     def test_client_id_uses_the_proxy_address_only_when_trusted_and_local(self):
