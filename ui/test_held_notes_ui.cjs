@@ -302,6 +302,10 @@ async function main() {
           expected: ['C', 'BODY', 'B', 'B'], label: 'Remove note 1' },
       ]
       const t2z = topic('T2', 'Blog ideas', [note('Z', 9)])
+      const draft = { state: 'ready', error: null, chat: null, asked_close: false,
+        revisions: [{ rev: 1, text: 'Version 1.', skill: null, summary: 'S.', at: now }] }
+      const d1 = notes => ({ ...t1(notes), draft })
+      const d2z = { ...t2z, draft }
       const inFlight = [
         { name: 'a drop with no focus move in flight focuses the next note',
           start: [t1([A, B, C])], tapped: 1, rest: [t1([B, C])], expected: ['BODY', 'B'] },
@@ -332,6 +336,23 @@ async function main() {
           start: [t1([A, B]), t2z], tapped: 'clear', rest: [t2z], expected: ['BODY', 'Z'] },
         { name: 'focus moved to an outside control in flight stays there after a topic clear',
           start: [t1([A, B]), t2z], tapped: 'clear', moves: ['other'], rest: [t2z], expected: ['BODY', 'other', 'other'] },
+        // Focus moves in flight onto an element the drop removes: the draft of the cleared topic, or Close with the last note.
+        { name: 'a topic clear focuses the next topic when focus moved in flight to the draft it removes',
+          start: [d1([A, B]), t2z], tapped: 'clear', moves: ['draft'], rest: [t2z], expected: ['BODY', 'draft T1', 'Z'] },
+        { name: 'a topic clear focuses the next topic when Tab moved focus in flight to the draft it removes',
+          start: [d1([A, B]), t2z], tapped: 'clear', moves: ['tab', 'tab'], rest: [t2z], expected: ['BODY', 'close', 'draft T1', 'Z'] },
+        { name: 'focus that left the removed draft in flight stays out after a topic clear',
+          start: [d1([A, B]), t2z], tapped: 'clear', moves: ['draft', 'blur'], rest: [t2z], expected: ['BODY', 'draft T1', 'BODY', 'BODY'] },
+        { name: 'focus moved in flight to a draft that stays keeps it after the drop',
+          start: [d1([A, B, C])], tapped: 1, moves: ['draft'], rest: [d1([B, C])], expected: ['BODY', 'draft T1', 'draft T1'] },
+        { name: 'focus moved in flight to the other topic draft keeps it after the drop',
+          start: [t1([A, B, C]), d2z], tapped: 1, moves: ['draft'], rest: [t1([B, C]), d2z], expected: ['BODY', 'draft T2', 'draft T2'] },
+        { name: 'dropping the last note focuses Talk when Tab moved focus in flight to Close',
+          start: [t1([A])], tapped: 1, moves: ['tab'], rest: [], expected: ['BODY', 'close', 'outside'] },
+        { name: 'focus that left Close in flight stays out after the last note goes',
+          start: [t1([A])], tapped: 1, moves: ['tab', 'blur'], rest: [], expected: ['BODY', 'close', 'BODY', 'BODY'] },
+        { name: 'focus moved from an outside control back to Close in flight stays on Close after the drop',
+          start: [t1([A, B, C])], tapped: 1, moves: ['other', 'tab'], rest: [t1([B, C])], expected: ['BODY', 'other', 'close', 'close'] },
       ]
       const focus = () => page.evaluate(() => {
         const at = document.activeElement
@@ -343,6 +364,7 @@ async function main() {
         if (at.matches('.live-held-clear')) return { name: 'clear' }
         if (at.matches('.live-held-chip')) return { name: 'chip' }
         if (at.matches('.live-held-sheet')) return { name: 'sheet' }
+        if (at.matches('.live-held-draft-text')) return { name: `draft ${at.closest('[data-draft]').dataset.draft}` }
         if (at.matches('#talk')) return { name: 'outside' }
         if (at.matches('#other')) return { name: 'other' }
         return { name: at.tagName + '#' + at.id }
@@ -460,7 +482,8 @@ async function main() {
             await page.getByRole('button', { name: 'Clear topic', exact: true }).first().click()
             await page.locator('.live-held-clear[data-armed="true"]').click()
           } else {
-            await removeButton(tapped).click()
+            // Topic T1 comes first: with two topics there are two "Remove note 1" buttons.
+            await removeButton(tapped).first().click()
             await page.getByRole('button', { name: `Confirm: remove note ${tapped}`, exact: true }).click()
           }
           await page.waitForFunction(() => typeof window.release === 'function' && document.querySelector('.live-held-remove:disabled'))
@@ -477,6 +500,9 @@ async function main() {
                 break
               case 'tab':
                 await page.keyboard.press('Tab')
+                break
+              case 'draft':
+                await page.locator('.live-held-draft-text').first().focus()
                 break
             }
             steps.push(move)

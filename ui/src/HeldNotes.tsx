@@ -6,7 +6,8 @@ import { chipLabel, NOTES_PATH as PATH, type HeldTopic } from './fridayNotes'
 import { HeldDraft } from './HeldDraft'
 import { placeAfterDrop } from './heldNoteFocus'
 type HeldNote = HeldTopic['notes'][number]
-type FocusPlan = { topic?: { id: string; before: HeldNote[]; tapped: number; dropped: boolean }; keys: string[] }
+// `moved`: focus moved on purpose while the drop was in flight.
+type FocusPlan = { topic?: { id: string; before: HeldNote[]; tapped: number; dropped: boolean }; keys: string[]; moved?: boolean }
 
 // A note is armed by what it says, not by its place: a refresh can shift places under the finger.
 // Twins (one batch can save the same text twice, with the same time) differ by their copy number.
@@ -59,6 +60,12 @@ export function HeldNotes({ api, topics, refresh, onEmpty, show }: Props) {
     if (busy) return
     let plan = focusNext.current
     focusNext.current = null
+    // Focus that moved during the drop stays where it went. When the drop removed that element (the draft of a
+    // cleared topic, Close with the last note), focus fell to the page with no blur, so the plan applies after all.
+    if (plan?.moved) {
+      const at = document.activeElement
+      if ((at && at !== document.body) || !focusInside.current) plan = null
+    }
     if (!topics.length) {
       if (plan || focusInside.current) onEmpty?.()
       focusInside.current = false
@@ -159,7 +166,8 @@ export function HeldNotes({ api, topics, refresh, onEmpty, show }: Props) {
     setBusy(true)
     const next = afterRemove(topicIndex, noteIndex)
     // Disabling the tapped button drops focus to the page with no focusin. Focus that moves anywhere while
-    // the drop is in flight (a Tab, an outside control) was moved on purpose: the drop must not move it again.
+    // the drop is in flight (a Tab, an outside control) was moved on purpose: the drop must not move it again,
+    // unless the drop removes the element it moved to (see the layout effect).
     let moved = false
     const onMove = (event: FocusEvent) => { moved = true; focusInside.current = !!root.current?.contains(event.target as Node) }
     document.addEventListener('focusin', onMove)
@@ -178,7 +186,7 @@ export function HeldNotes({ api, topics, refresh, onEmpty, show }: Props) {
       focusNext.current = next
       await refresh()
       document.removeEventListener('focusin', onMove)
-      if (moved) focusNext.current = null
+      next.moved = moved
       setBusy(false)
     }
   }
