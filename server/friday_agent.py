@@ -163,6 +163,7 @@ CONSENT_TOOLS = (*DELIVERY_TOOLS, 'drop_notes')
 ACTION_TOOLS = (*CONSENT_TOOLS, 'answer_approval', 'new_chat', 'switch_chat', 'show_chat', 'show_session',
                 'backlog_add', 'open_panel', 'reminder_add', 'hold_note', 'make_prompt', 'edit_prompt', 'close_draft')
 READBACK_REQUIRED = 'Read the prompt back and ask the user to confirm before sending.'
+DROP_PLAIN_YES_REQUIRED = 'The answer could name another saved topic. Read the delete back and ask for a plain yes.'
 SEND_CHAT_REQUIRED = 'Name the chat to send to.'
 APPROVAL_CONFIRM_REQUIRED = 'Ask the user to confirm this approval decision first.'
 APPROVAL_DECLINED = 'The user said no to the approval question. Nothing was decided; do not ask again.'
@@ -170,6 +171,7 @@ APPROVAL_DECLINED_REPLY = 'Okay. I did not approve or deny it.'
 SEND_READBACK_START = 'Not sent yet. '
 SEND_READBACK_REQUEST = SEND_READBACK_START + 'Should I send '
 DROP_READBACK_START = 'Not deleted yet. Should I delete '
+DROP_PLAIN_YES_END = ' Your answer could name another topic. Just yes or no?'
 SEND_READBACK_END = '. Yes or no?'
 SEND_READBACK_QUESTION_END = '?' + SEND_READBACK_END.removeprefix('.')
 PROMPT_READBACK_END = ' Say yes to send it, or no.'
@@ -560,6 +562,7 @@ class SendProposal:
     summary: str = ''
     skill: str | None = None
     cue_given: bool = False
+    ask_plain_yes: bool = False
 
     @classmethod
     def from_args(cls, name, args, turn, *, target=()):
@@ -632,14 +635,15 @@ def readback_overlapped(session):
 def send_readback(proposal):
     if proposal.name == 'drop_notes':
         note = proposal.target[1]
+        end = DROP_PLAIN_YES_END if proposal.ask_plain_yes else ' Yes or no?'
         if note is None:
             count = proposal.payload.split()[0]
             notes = 'its note' if count == '1' else f'all {count} of its notes'
-            return f'{DROP_READBACK_START}{proposal.chat} and {notes}? Yes or no?'
+            return f'{DROP_READBACK_START}{proposal.chat} and {notes}?{end}'
         text = proposal.payload.strip()
         if len(proposal.payload) > 300:
             text = ' '.join(text.split()[:40]) + ' and the rest of that note'
-        return f'{DROP_READBACK_START}note {note} from {proposal.chat}: {text.rstrip(".?!")}? Yes or no?'
+        return f'{DROP_READBACK_START}note {note} from {proposal.chat}: {text.rstrip(".?!")}?{end}'
     if proposal.name == 'send_prompt':
         _, rev, _, _, read_all = proposal.target
         if read_all:
@@ -1049,6 +1053,36 @@ def drop_note_matches(args, pending):
     return type(note) is int and note == proposed_note
 
 
+def _name_forms(text):
+    """The ways a name can be read from text: as written, folded per character, NFKC over the whole text (a
+    circled letter and a following combining accent compose only then), and each of these without marks or
+    format characters (accents, enclosing circles, zero-width spaces)."""
+    forms = {text, fold_marks(text)}
+    forms |= {unicodedata.normalize('NFKC', form) for form in tuple(forms)}
+    forms |= {''.join(char for char in unicodedata.normalize('NFKD', form)
+                      if unicodedata.category(char)[0] != 'M' and unicodedata.category(char) != 'Cf')
+              for form in tuple(forms)}
+    return forms
+
+
+def _name_words(text):
+    return {word for form in _name_forms(text) for word in norm(form).split()}
+
+
+def drop_answer_names_other(text, pending, topics):
+    """True when an answer word could name another saved topic, in any form of the answer or the title."""
+    others = [topic for topic in topics if topic['id'] != pending.target[0]]
+    forms = _name_forms(text)
+    words = _name_words(text)
+    for candidate in words.union(*(form.split() for form in forms)):
+        try:
+            if friday_notes.find(others, candidate, open_only=False, match_sent=True) is not None:
+                return True
+        except friday_notes.NotesError:
+            return True
+    return any(words.intersection(_name_words(topic['title'])) for topic in others)
+
+
 APPROVAL_ANSWERS = frozenset('approve approved yes yeah yep yup ok okay sure allow alright'.split())
 DENIAL_ANSWERS = frozenset('deny denied no nope reject stop'.split())
 APPROVAL_FILLER = frozenset('it that this please the request one right now thanks thank you just uh um and'.split())
@@ -1220,7 +1254,7 @@ def hotword_text(names):
 
 
 def check_tool(name, args, source, last_user_text, used, previous_assistant='', pending=None, user_turn=0,
-               *, suggestions=(), readback_debt=False, drop_followup=False, draft_topics=None):
+               *, suggestions=(), readback_debt=False, drop_followup=False, draft_topics=None, topics=None):
     """Return a short refusal, without changing the originating turn's state."""
     guarded_action = name in ACTION_TOOLS and name != 'open_panel'
     if source == 'event' and guarded_action:
@@ -1297,6 +1331,10 @@ def check_tool(name, args, source, last_user_text, used, previous_assistant='', 
                     and (args.get('count') == pending.target[2] and 'text' not in args
                          and args.get('texts') == list(pending.target[3]) if pending.target[1] is None
                          else args.get('text') == pending.target[2])):
+                if topics is None:
+                    return READBACK_REQUIRED
+                if drop_answer_names_other(last_user_text, pending, topics):
+                    return DROP_PLAIN_YES_REQUIRED
                 return None
             if (plain_yes(last_user_text) or drop_yes_words(last_user_text)) and (
                     drop_followup or (pending and pending.name == name)
@@ -2977,11 +3015,17 @@ def runtime_types():
                                                   run.previous_assistant, proposal, run.user_turn)
             # A later turn clearing the debt does not authorize an older tool call.
             readback_debt = getattr(self.session, 'readback_debt', False) or (run is not None and run.readback_debt)
+            topics = None
+            if name == 'drop_notes' and proposal is not None and proposal.name == 'drop_notes':
+                try:
+                    topics = friday_notes.listing(strict=True)['topics']
+                except (friday_notes.NotesError, OSError):
+                    pass
             reason = check_tool(params.function_name, params.arguments,
                 run.source if run else None, run.last_user_text if run else '',
                 run.used if run else set(), run.previous_assistant if run else '',
                 proposal, run.user_turn if run else 0, suggestions=run.suggestions if run else (),
-                readback_debt=readback_debt, drop_followup=getattr(run, 'drop_followup', False))
+                readback_debt=readback_debt, drop_followup=getattr(run, 'drop_followup', False), topics=topics)
             response = self._active_response.get()
             draft_readback = None
             if name == 'send_prompt' and (reason is None or
@@ -3009,7 +3053,7 @@ def runtime_types():
                     run.failed_action = True
                     run.failed_reason = None
                 print(f'Friday blocked {params.function_name}: {reason}', file=sys.stderr, flush=True)
-                if reason in (READBACK_REQUIRED, APPROVAL_CONFIRM_REQUIRED):
+                if reason in (READBACK_REQUIRED, DROP_PLAIN_YES_REQUIRED, APPROVAL_CONFIRM_REQUIRED):
                     speak = (not run.readback_spoken and run is self.tool_run
                              and (not response or response.turn == getattr(self.session, 'turn', None)))
                     status = (APPROVAL_READBACK_START[params.arguments['decision']]
@@ -3022,6 +3066,8 @@ def runtime_types():
                             try:
                                 topics = friday_notes.listing(strict=True)['topics']
                                 proposal = drop_readback_proposal(params.arguments, run.user_turn, topics)
+                                if reason == DROP_PLAIN_YES_REQUIRED:
+                                    proposal = replace(proposal, ask_plain_yes=True)
                             except friday_notes.NotesError as exc:
                                 await params.result_callback({'error': str(exc)})
                                 return
