@@ -1,5 +1,6 @@
 """Run real suites in temp folders to check the rerun labels and exit status of run_tests.py."""
 import unittest_isolated  # noqa: F401  (B290: isolate before fixtures)
+import io
 import os
 from pathlib import Path
 import signal
@@ -9,6 +10,9 @@ import tempfile
 import threading
 import time
 import unittest
+from unittest.mock import patch
+
+import run_tests
 
 RUNNER = Path(__file__).resolve().with_name('run_tests.py')
 
@@ -162,6 +166,77 @@ class RunTests(unittest.TestCase):
                 self.assertRegex(out, r'Ran 2 tests in 2 modules with 2 jobs in [\d.]+ s\nOK\n$')
                 self.assertEqual('worker output' in out, bool(options), out)
 
+    def test_parallel_counts_imported_test_cases_in_each_discovery_module(self):
+        shared = PASSES.replace('class T(', 'class Shared(')
+        for own_tests, count in (('', 2), (PASSES, 3)):
+            with self.subTest(count=count):
+                files = {'test_a.py': shared, 'test_b.py': 'from test_a import Shared\n' + own_tests}
+                code, out = self.run_folder(files)
+                self.assertEqual(code, 0, out)
+                self.assertIn(f'Ran {count} tests in', out)
+                code, out = self.run_folder(files, '--jobs', '2')
+                self.assertEqual(code, 0, out)
+                self.assertIn(f'Ran {count} tests in 2 modules', out)
+                self.assertNotIn('test IDs differ', out)
+
+    def test_parallel_matches_serial_for_packages_with_and_without_load_tests(self):
+        delegate = '''from pathlib import Path
+
+def load_tests(loader, tests, pattern):
+    return loader.discover(Path(__file__).parent, pattern=pattern)
+'''
+        with tempfile.TemporaryDirectory() as temp:
+            folder = Path(temp)
+            for name in ('plain', 'delegated', 'empty'):
+                (folder / name).mkdir()
+            files = {'plain/__init__.py': 'from .test_inner import T\n', 'plain/test_inner.py': PASSES,
+                     'delegated/__init__.py': delegate, 'delegated/test_inner.py': PASSES, 'empty/__init__.py': ''}
+            for options, summary in (((), 'Ran 3 tests in'), (('--jobs', '2'), 'Ran 3 tests in 3 modules')):
+                code, out = self.run_folder(files, *options, folder=folder)
+                self.assertEqual(code, 0, out)
+                self.assertIn(summary, out)
+
+    def test_parallel_preserves_repeated_ids_from_load_tests(self):
+        source = PASSES + '''
+def load_tests(loader, tests, pattern):
+    return unittest.TestSuite((tests, loader.loadTestsFromTestCase(T)))
+'''
+        files = {'test_repeat.py': source}
+        for options, summary in (((), 'Ran 2 tests in'), (('--jobs', '2'), 'Ran 2 tests in 1 modules')):
+            code, out = self.run_folder(files, *options)
+            self.assertEqual(code, 0, out)
+            self.assertIn(summary, out)
+
+    def test_parallel_whole_run_detects_an_unscheduled_module(self):
+        group_modules = run_tests.group_modules
+
+        def drop_module(suite):
+            modules = group_modules(suite)
+            del modules['test_unscheduled_b510']
+            return modules
+
+        with tempfile.TemporaryDirectory() as temp:
+            folder = Path(temp)
+            (folder / 'test_scheduled_b510.py').write_text(PASSES)
+            (folder / 'test_unscheduled_b510.py').write_text(PASSES)
+            stream = io.StringIO()
+            cwd = Path.cwd()
+            with patch.object(run_tests, 'group_modules', drop_module), patch.dict(sys.modules), \
+                    patch.object(sys, 'path', sys.path.copy()), patch.object(sys, 'stderr', stream):
+                try:
+                    code = run_tests.main([str(folder), '--jobs', '2'])
+                finally:
+                    os.chdir(cwd)
+        out = stream.getvalue()
+        self.assertEqual(code, 1, out)
+        self.assertIn('FAILED (errors=1)', out)
+        self.assertIn('run: test IDs differ (missing: test_unscheduled_b510.T.test_ok; extra: none)', out)
+
+    def test_group_modules_rejects_an_untagged_discovery_suite(self):
+        child = unittest.TestSuite([RunTests('test_all_pass')])
+        with self.assertRaisesRegex(ValueError, 'could not identify the module for discovery suite 1'):
+            run_tests.group_modules(unittest.TestSuite([child]))
+
     def test_parallel_test_failure_and_unexpected_success(self):
         code, out = self.run_folder({'test_a.py': ALWAYS, 'test_b.py': SURPRISE}, '--jobs', '2')
         self.assertEqual(code, 1, out)
@@ -182,6 +257,21 @@ class RunTests(unittest.TestCase):
                 self.assertIn('FAILED (errors=1)', out)
                 self.assertIn(error, out)
                 self.assertRegex(out, r'not rerun\s+test_broken \(unittest\.loader\._FailedTest\.test_broken\)')
+
+    def test_parallel_load_tests_error_is_not_rerun(self):
+        source = 'def load_tests(loader, tests, pattern):\n    raise RuntimeError("failed to load")\n'
+        code, out = self.run_folder({'test_broken.py': source}, '--jobs', '2', '--label-flaky')
+        self.assertEqual(code, 1, out)
+        self.assertIn('FAILED (errors=1)', out)
+        self.assertRegex(out, r'not rerun\s+test_broken \(unittest\.loader\._FailedTest\.test_broken\)')
+
+    def test_parallel_import_skip_matches_serial(self):
+        files = {'test_skip.py': 'from unittest import SkipTest\nraise SkipTest("no module")\n'}
+        for options in ((), ('--jobs', '2')):
+            code, out = self.run_folder(files, *options)
+            self.assertEqual(code, 0, out)
+            self.assertIn('Ran 1 test', out)
+            self.assertIn('OK (skipped=1)', out)
 
     def test_parallel_setup_error_and_missing_test_are_not_rerun(self):
         code, out = self.run_folder({'test_setup.py': SETUP}, '--jobs', '2', '--label-flaky')
@@ -226,6 +316,21 @@ if not marker.exists():
         code, out = self.run_folder({'test_no_start.py': source}, '--jobs', '2', '--label-flaky')
         self.assertEqual(code, 1, out)
         self.assertRegex(out, r'not rerun\s+test_no_start: 1 tests did not start')
+
+    def test_parallel_compares_how_many_times_each_id_was_loaded(self):
+        source = 'from pathlib import Path\n' + PASSES + '''
+def load_tests(loader, tests, pattern):
+    marker = Path(__file__).with_suffix('.seen')
+    if marker.exists():
+        return tests
+    marker.touch()
+    return unittest.TestSuite((tests, loader.loadTestsFromTestCase(T)))
+'''
+        code, out = self.run_folder({'test_repeat.py': source}, '--jobs', '2')
+        self.assertEqual(code, 1, out)
+        self.assertIn('FAILED (errors=1)', out)
+        self.assertIn('test_repeat: test IDs differ (missing: test_repeat.T.test_ok; extra: none)', out)
+        self.assertNotIn('run: test IDs differ', out)
 
     def wait_until(self, condition, message):
         deadline = time.monotonic() + 10
@@ -298,6 +403,9 @@ class T(unittest.TestCase):
 
     def test_parallel_sigint_stops_workers(self):
         self.assert_parallel_stops_workers(signal.SIGINT)
+
+    def test_parallel_sighup_stops_workers(self):
+        self.assert_parallel_stops_workers(signal.SIGHUP)
 
     def test_parallel_timeout_is_a_module_error(self):
         hanging = 'import threading\n' + PASSES.replace('        pass', '        threading.Event().wait()')

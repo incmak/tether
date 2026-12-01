@@ -56,19 +56,46 @@ def first_run(folder, pattern, verbosity, stream):
     return result.testsRun, len(result.skipped), found
 
 
-def tests_in(suite):
-    for test in suite:
-        if isinstance(test, unittest.TestSuite):
+def tests_in(item):
+    if isinstance(item, unittest.TestSuite):
+        for test in item:
             yield from tests_in(test)
-        else:
-            yield test
+    else:
+        yield item
 
 
-def test_module(test):
+class DiscoveryLoader(unittest.TestLoader):
+    def loadTestsFromModule(self, module, *args, pattern=None, **kws):
+        suite = super().loadTestsFromModule(module, *args, pattern=pattern, **kws)
+        suite.discovery_module = module.__name__
+        return suite
+
+
+def synthetic_test_module(test):
     cls = type(test)
     if cls.__module__ == 'unittest.loader' and cls.__name__ in ('_FailedTest', 'ModuleImportFailure', 'ModuleSkipped'):
         return test._testMethodName
-    return cls.__module__
+    return None
+
+
+def group_modules(suite):
+    modules = {}
+    for index, child in enumerate(suite, 1):
+        tests = list(tests_in(child))
+        module = getattr(child, 'discovery_module', None)
+        if module is None and len(tests) == 1:
+            module = synthetic_test_module(tests[0])
+        if module is None:
+            raise ValueError(f'could not identify the module for discovery suite {index}')
+        if tests:
+            modules.setdefault(module, Counter()).update(test.id() for test in tests)
+    return modules
+
+
+def id_mismatch(expected, actual):
+    missing = ', '.join(sorted((expected - actual).elements())) or 'none'
+    extra = ', '.join(sorted((actual - expected).elements())) or 'none'
+    return f'test IDs differ (missing: {missing}; extra: {extra})'
 
 
 class ModuleResult(unittest.TextTestResult):
@@ -87,8 +114,9 @@ def describe_test(test):
 
 
 def module_worker(module, result_path):
-    sys.path.insert(0, os.getcwd())
-    loader = unittest.defaultTestLoader
+    folder = os.getcwd()
+    sys.path.insert(0, folder)
+    loader = DiscoveryLoader()
     # Use discovery's synthetic tests so an import problem has the same ID in both processes.
     try:
         imported = importlib.import_module(module)
@@ -97,7 +125,14 @@ def module_worker(module, result_path):
     except (Exception, SystemExit):
         suite, _ = unittest.loader._make_failed_import_test(module, loader.suiteClass)
     else:
-        suite = loader.loadTestsFromModule(imported, pattern=os.environ['TETHER_TEST_MODULE_PATTERN'])
+        # Match discovery's context for a load_tests hook that calls loader.discover().
+        loader._top_level_dir = folder
+        if hasattr(imported, '__path__'):
+            loader._loading_packages.add(module)
+        try:
+            suite = loader.loadTestsFromModule(imported, pattern=os.environ['TETHER_TEST_MODULE_PATTERN'])
+        finally:
+            loader._loading_packages.discard(module)
     loaded = [test.id() for test in tests_in(suite)]
     result = unittest.TextTestRunner(stream=sys.stderr, verbosity=int(os.environ['TETHER_TEST_MODULE_VERBOSITY']),
                                      resultclass=ModuleResult).run(suite)
@@ -184,7 +219,7 @@ def run_module(folder, module, result_path, output_path, env, seconds, workers):
 
 def parallel_run(folder, pattern, verbosity, jobs, stream, env):
     workers = ModuleWorkers()
-    handlers = {sig: signal.signal(sig, workers.stop) for sig in (signal.SIGTERM, signal.SIGINT)}
+    handlers = {sig: signal.signal(sig, workers.stop) for sig in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP)}
     try:
         return run_modules(folder, pattern, verbosity, jobs, stream, env, workers)
     finally:
@@ -198,12 +233,19 @@ def run_modules(folder, pattern, verbosity, jobs, stream, env, workers):
     worker_env = dict(env, TETHER_TEST_MODULE_PATTERN=pattern, TETHER_TEST_MODULE_VERBOSITY=str(verbosity))
     os.chdir(folder)
     sys.path.insert(0, str(folder))
-    suite = unittest.defaultTestLoader.discover(str(folder), pattern=pattern)
-    modules = {}
-    for test in tests_in(suite):
-        modules.setdefault(test_module(test), set()).add(test.id())
+    suite = DiscoveryLoader().discover(str(folder), pattern=pattern)
+    discovered = Counter(test.id() for test in tests_in(suite))
+    try:
+        modules = group_modules(suite)
+    except ValueError as exc:
+        problem = f'run: {exc}'
+        print(problem, file=stream)
+        return 0, 0, [(problem, None)]
 
     ran = 0
+    results_received = 0
+    module_mismatch = False
+    loaded = Counter()
     counts = dict.fromkeys(('failures', 'errors', 'skipped', 'expected failures', 'unexpected successes'), 0)
     found = []
     with tempfile.TemporaryDirectory() as temp, ThreadPoolExecutor(max_workers=jobs) as pool:
@@ -222,6 +264,7 @@ def run_modules(folder, pattern, verbosity, jobs, stream, env, workers):
             result, problem = future.result()
             failed = False
             if result is not None:
+                results_received += 1
                 ran += len(result['ids'])
                 counts['skipped'] += result['skipped']
                 counts['expected failures'] += len(result['expected failures'])
@@ -229,13 +272,13 @@ def run_modules(folder, pattern, verbosity, jobs, stream, env, workers):
                     counts[key] += len(result[key])
                     failed |= bool(result[key])
                     found.extend((name, target) for name, target, *_ in result[key])
-                actual = set(result['loaded'])
+                actual = Counter(result['loaded'])
+                loaded.update(actual)
                 if actual != modules[module]:
-                    missing = ', '.join(sorted(modules[module] - actual)) or 'none'
-                    extra = ', '.join(sorted(actual - modules[module])) or 'none'
-                    problem = f'test IDs differ (missing: {missing}; extra: {extra})'
+                    problem = id_mismatch(modules[module], actual)
+                    module_mismatch = True
                 elif not result['fixture issue']:
-                    not_started = Counter(result['loaded']) - Counter(result['ids'])
+                    not_started = actual - Counter(result['ids'])
                     if not_started:
                         problem = f'{sum(not_started.values())} tests did not start'
             if problem:
@@ -252,6 +295,10 @@ def run_modules(folder, pattern, verbosity, jobs, stream, env, workers):
         finished = sum(not future.cancelled() and future.result() != (None, None) for future in pending)
         print(f'Stopped: {len(modules) - finished} modules did not finish.', file=stream)
         raise SystemExit(128 + workers.signum)
+    # A module mismatch already fails the run; this check finds a module that was never scheduled.
+    if results_received == len(modules) and not module_mismatch and loaded != discovered:
+        counts['errors'] += 1
+        found.append((f'run: {id_mismatch(discovered, loaded)}', None))
     print(f'Ran {ran} tests in {len(modules)} modules with {jobs} jobs in {time.monotonic() - start:.3f} s', file=stream)
     status = 'FAILED' if found else 'OK'
     details = ', '.join(f'{name}={count}' for name, count in counts.items() if count)
