@@ -70,20 +70,22 @@ async function main() {
       localStorage.setItem('tmux-chat.prefs.synced', '1')
       localStorage.setItem('tmux-chat.prefs.v1', JSON.stringify({ theme: 'system', voiceOff: true, voiceSound: false, mainModel: 'none' }))
     })
-    const stack = name => page.locator('.group-row .group-tab', { hasText: name }).first()
+    const picker = page.getByRole('dialog', { name: 'Stacks', exact: true })
+    const stack = name => picker.locator('button[data-group-drop]', { hasText: name })
+    const openStacks = async () => { await page.locator('.group-switch').click(); await picker.waitFor() }
     const noSideScroll = () => page.evaluate(() => document.scrollingElement.scrollWidth <= innerWidth + 1)
 
-    // Wide screen: the stack row.
+    // Wide screen: the stack switch menu.
     await page.setViewportSize({ width: 1280, height: 860 })
     await page.goto(`${origin}/chat/?session=%252`, { waitUntil: 'load' })
-    await stack('Gamma').waitFor({ state: 'visible' }).catch(async error => { console.log((await page.locator('body').innerText()).slice(0, 600)); console.log(pageErrors.join('\n')); throw error })
-    check('1280: the stack row shows Unstacked and three stacks', await page.locator('.group-row .group-tab').count() === 4)
+    await openStacks()
+    check('1280: the stack switch menu shows Unstacked and three stacks', await picker.locator('button[data-group-drop]').count() === 4)
     check('1280: stacks can be dragged, Unstacked cannot', await stack('Gamma').getAttribute('draggable') === 'true' && await stack('Unstacked').getAttribute('draggable') === 'false')
     const alpha = await stack('Alpha').boundingBox()
     // HTML5 drag events with one DataTransfer, sent in the order Chromium sends them. Native mouse drags do not
     // reach the page in every shared-browser mode, so the test sends the events the browser would send.
     await Promise.all([waitForPost('groups/reorder'), page.evaluate(({ x, y }) => {
-      const tabs = [...document.querySelectorAll('.group-row .group-tab')]
+      const tabs = [...document.querySelectorAll('dialog[open] .group-list button[data-group-drop]')]
       const from = tabs.find(tab => tab.textContent.includes('Gamma')), to = tabs.find(tab => tab.textContent.includes('Alpha'))
       const data = new DataTransfer()
       const send = (target, type, at) => target.dispatchEvent(new DragEvent(type, { bubbles: true, cancelable: true, dataTransfer: data, clientX: at.x, clientY: at.y }))
@@ -93,22 +95,23 @@ async function main() {
         send(to, 'dragenter', { x, y }); send(to, 'dragover', { x, y })
         requestAnimationFrame(() => { send(to, 'drop', { x, y }); requestAnimationFrame(() => { send(from, 'dragend', { x, y }); resolve() }) })
       }))
-    }, { x: alpha.x + 4, y: alpha.y + alpha.height / 2 })])
+    }, { x: alpha.x + alpha.width / 2, y: alpha.y + 4 })])
     check('1280: a drag saves the new stack order', JSON.stringify(posted('groups/reorder').at(-1)) === JSON.stringify({ session: '$1', groups: ['g00000003', 'g00000001', 'g00000002'] }), JSON.stringify(posted('groups/reorder')))
-    const shown = await page.locator('.group-row .group-tab .group-name').allTextContents()
-    check('1280: the row shows the new order at once', shown.join() === 'Unstacked,Gamma,Alpha,Beta', shown.join())
+    const shown = await picker.locator('button[data-group-drop] .group-name').allTextContents()
+    check('1280: the menu shows the new order at once', shown.join() === 'Unstacked,Gamma,Alpha,Beta', shown.join())
 
     // The stack menu: a one-tap reorder (WCAG 2.5.7) and a new tab in the stack.
-    await stack('Beta').click({ button: 'right' })
+    await picker.getByRole('button', { name: 'Actions for Beta', exact: true }).click()
     const menu = page.locator('dialog[open]', { has: page.locator('#group-menu-title') })
     await menu.waitFor({ state: 'visible' })
     check('1280: the stack menu has New tab here and Move left/right', await menu.getByRole('button', { name: 'New tab here' }).isVisible() && await menu.getByRole('button', { name: 'Move right' }).isDisabled())
     await page.screenshot({ path: path.join(SHOTS, 'stack-menu-1280.png') })
     await Promise.all([waitForPost('groups/reorder'), menu.getByRole('button', { name: 'Move left' }).click()])
-    check('1280: Move left starts from the order the row shows', JSON.stringify(posted('groups/reorder').at(-1)?.groups) === JSON.stringify(['g00000003', 'g00000002', 'g00000001']), JSON.stringify(posted('groups/reorder').at(-1)))
+    check('1280: Move left starts from the order the picker shows', JSON.stringify(posted('groups/reorder').at(-1)?.groups) === JSON.stringify(['g00000003', 'g00000002', 'g00000001']), JSON.stringify(posted('groups/reorder').at(-1)))
 
     // New stack: a popover with a name, a folder picker and a first task.
-    await page.locator('.group-row .group-add').click()
+    await openStacks()
+    await picker.getByRole('button', { name: 'New stack', exact: true }).click()
     const create = page.locator('dialog[open]').last()
     await create.getByLabel('Stack name').waitFor({ state: 'visible' })
     const box = await create.boundingBox()
@@ -133,13 +136,19 @@ async function main() {
     check('1280: Enter in New folder makes the folder only', sent.join() === 'files/mkdir' && await create.isVisible(), sent.join())
     await page.keyboard.press('Escape')
     await page.keyboard.press('Escape')
+    await create.waitFor({ state: 'hidden' })
+    await page.waitForFunction(() => history.state?.layer === 0)
 
     // Two stacks and no loose tab: the stacks can still be dragged.
     const full = fixture.sessions
     fixture.sessions = { ...full, sessions: full.sessions.filter(item => item.group && item.group !== 'g00000003'), groups: { $1: stacks.slice(0, 2) } }
     await page.goto(`${origin}/chat/?session=%252`, { waitUntil: 'load' })
+    await openStacks()
     await stack('Beta').waitFor({ state: 'visible' })
     check('1280: two stacks with an empty Unstacked can be dragged', await stack('Alpha').getAttribute('draggable') === 'true' && await stack('Beta').getAttribute('draggable') === 'true')
+    await page.keyboard.press('Escape')
+    await picker.waitFor({ state: 'hidden' })
+    await page.waitForFunction(() => history.state?.layer === 0)
     fixture.sessions = full
 
     // Phone: the stack sheet, Suggest stacks with tabs that go back to Unstacked.

@@ -61,7 +61,7 @@ export async function uploadFile(file: File, session: string, thread: string | n
   return { path: data.path, name: name }
 }
 
-interface ComposerProps { onTerminalEscape?: () => void; api: Api; pane: Pane; thread: string | null; disabled: boolean; onSend: (text: string) => Promise<boolean>; error: string; errorAction?: React.ReactNode; draft: string; setDraft: (text: string) => void; working: boolean; onStop: () => void; micOk: boolean; hint?: string; chime: boolean; options?: React.ReactNode; onTools: () => void; handsFree: boolean; listenRequest: number; sent?: string[] }
+interface ComposerProps { desktopCompact?: boolean; onTerminalEscape?: () => void; api: Api; pane: Pane; thread: string | null; disabled: boolean; onSend: (text: string) => Promise<boolean>; error: string; errorAction?: React.ReactNode; draft: string; setDraft: (text: string) => void; working: boolean; onStop: () => void; micOk: boolean; hint?: string; chime: boolean; options?: React.ReactNode; onTools: () => void; handsFree: boolean; listenRequest: number; sent?: string[] }
 // With no accept list, Chrome on Android opens the system app chooser (Camera, Camcorder, Media picker).
 // showOpenFilePicker (Chrome 132+ on Android) opens the Files app directly, with every file type.
 // Older Android Chrome falls back to a list of document types, which also skips the chooser.
@@ -129,7 +129,7 @@ function showMessageCaret(input: HTMLTextAreaElement) {
   else if (top < input.scrollTop) input.scrollTop = top - paddingTop
 }
 
-export function Composer({ onTerminalEscape, api, pane, thread, disabled, onSend, error, errorAction, draft, setDraft, working, onStop, micOk, chime, options, onTools, hint, handsFree, listenRequest, sent = [] }: ComposerProps) {
+export function Composer({ desktopCompact, onTerminalEscape, api, pane, thread, disabled, onSend, error, errorAction, draft, setDraft, working, onStop, micOk, chime, options, onTools, hint, handsFree, listenRequest, sent = [] }: ComposerProps) {
   const host = useHost()
   const [menu, setMenu] = useState(false)
   useBackStep(menu, () => setMenu(false))
@@ -196,7 +196,7 @@ export function Composer({ onTerminalEscape, api, pane, thread, disabled, onSend
     return () => cancelAnimationFrame(frame)
   }, [menu])
   const compact = !focused && !menu && !draft && !files.length && !pastes.length && !listening && !transcribing && !uploading && pane.agent !== 'shell'
-  useComposerMorph(form, compact)
+  useComposerMorph(form, !desktopCompact && compact)
   // Upload files in order and return how many worked. onSaved runs after each good upload.
   // A second batch (another drop during an upload) waits for the first, so Send stays off until all files are in.
   const uploadQueue = useRef<Promise<unknown>>(Promise.resolve())
@@ -363,7 +363,10 @@ export function Composer({ onTerminalEscape, api, pane, thread, disabled, onSend
   return <div className="composer-area">{pane.agent === 'shell' && <div ref={wheelSideways} className="shell-key-strip" role="group" aria-label="Terminal keys" onMouseDown={keepFocus}>
     {([['Escape', 'esc', 'Send Escape to terminal'], ['Tab', 'tab', 'Insert tab'], ['C-c', 'ctrl+c', 'Stop command'], ['ArrowUp', '↑', 'Previous command'], ['ArrowDown', '↓', 'Next command'], ['ArrowLeft', '←', 'Move cursor left'], ['ArrowRight', '→', 'Move cursor right']] as const).map(([key, label, title]) => <button key={key} type="button" title={title} aria-label={title} disabled={disabled || sending || listening || transcribing} onClick={() => terminalKey(key)}>{label}</button>)}
   </div>}<Suggestions ref={suggest} api={api} pane={pane} draft={draft} setDraft={setDraft} focus={() => textarea.current?.focus()} run={text => { setDraft(text); void submit(undefined, text, true) }} sendAnyway={() => void submit(undefined, undefined, true)} /><form className={`composer${shellMode ? ' shell-mode' : ''}${compact ? ' compact' : ''}`} ref={form} onSubmit={submit} onMouseDown={keepFocus}
-    onFocus={() => setFocused(true)} onBlur={event => { const next = event.relatedTarget as HTMLElement | null; if (!next || (!event.currentTarget.contains(next) && !next.closest('dialog'))) setFocused(false) }}>
+    onFocus={event => {
+      // Keep an idle desktop control in place between pointer down and click.
+      if (!desktopCompact || event.target.matches('.composer-input > textarea')) setFocused(true)
+    }} onBlur={event => { const next = event.relatedTarget as HTMLElement | null; if (!next || (!event.currentTarget.contains(next) && !next.closest('dialog'))) setFocused(false) }}>
     {files.length + pastes.length > 0 && <ul className="attachments" aria-label="Attached files and pasted text">{files.map((file, index) => <li key={file.path} className="chip">{file.url ? <button type="button" className="chip-view" aria-label={`View ${file.name}`} onClick={() => setViewing({ name: file.name, url: file.url! })}><img src={file.url} alt="" /><span>{file.name}</span></button> : <><Paperclip size={13} /><span>{file.name}</span></>}<button type="button" aria-label={`Remove ${file.name}`} onClick={() => setFiles(current => current.filter((_, at) => at !== index))}><X size={14} /></button></li>)}{pastes.map(paste => <PasteChip key={paste.id} paste={paste} open={openPaste === paste.id} onToggle={() => setOpenPaste(openPaste === paste.id ? null : paste.id)} onEdit={() => { setDraft(inlinePaste(draft, paste)); setPastes(current => current.filter(item => item.id !== paste.id)); setOpenPaste(null); textarea.current?.focus() }} onRemove={() => { setPastes(current => current.filter(item => item.id !== paste.id)); textarea.current?.focus() }} />)}</ul>}
     <ImageViewer image={viewing} close={() => setViewing(null)} items={files.flatMap(file => file.url ? [{ name: file.name, url: file.url }] : [])} onSelect={setViewing} />
     <div className="composer-input">{pane.agent === 'shell' && <span className="terminal-sigil" aria-hidden="true">$</span>}{shellMode && <span className="shell-prompt" title={pane.dir ? `Runs in ${pane.dir}` : undefined}><span className="shell-folder">{shortFolder(pane.dir)}</span><span aria-hidden="true">$</span></span>}

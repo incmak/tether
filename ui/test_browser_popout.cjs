@@ -34,11 +34,23 @@ const fixtures = {
   chat: { messages: [], busy: false, thread: '1', agent: 'claude', writable: true, session: PANE, earlier: 0 },
 }
 const openButton = page => page.getByRole('button', { name: 'Open the browser in its own window', exact: true })
-const dockToggle = page => page.getByRole('group', { name: 'Panels', exact: true }).getByRole('button', { name: 'Browser', exact: true })
 const dockPanel = page => page.locator('section.panel[aria-label="Browser"]')
 const away = page => page.getByText(AWAY, { exact: true })
 const returned = page => dockPanel(page).locator('.browser-panel').waitFor()
 const status = (page, text) => page.getByRole('status').filter({ hasText: text }).waitFor()
+
+async function withDockToggle(page, action) {
+  await page.locator('.app-rail').getByRole('button', { name: /^Panels(?:,|$)/ }).click()
+  const menu = page.getByRole('dialog', { name: 'Panels', exact: true })
+  const toggle = menu.getByRole('button', { name: 'Browser', exact: true })
+  await toggle.waitFor()
+  try {
+    return await action(toggle)
+  } finally {
+    await page.keyboard.press('Escape')
+    await menu.waitFor({ state: 'hidden' })
+  }
+}
 
 // Install before the app script in the first popup document, even if it loads before Playwright attaches.
 function pictureStream() {
@@ -134,10 +146,9 @@ async function run() {
           }
           return page
         }
-        const openDock = async page => {
-          await dockToggle(page).waitFor()
-          if (await dockToggle(page).getAttribute('aria-pressed') === 'false') await dockToggle(page).click()
-        }
+        const openDock = page => withDockToggle(page, async toggle => {
+          if (await toggle.getAttribute('aria-pressed') === 'false') await toggle.click()
+        })
         const pop = async page => {
           const [popup] = await Promise.all([page.waitForEvent('popup'), openButton(page).click()])
           await popup.waitForURL(origin + '/chat/?browser=window')
@@ -279,7 +290,7 @@ async function run() {
       await status(popup, REFUSED)
       await popup.getByRole('button', { name: 'Close notes' }).click()
 
-      if (await dockToggle(second).getAttribute('aria-pressed') === 'true') {
+      if (await withDockToggle(second, toggle => toggle.getAttribute('aria-pressed')) === 'true') {
         await dockPanel(second).getByRole('button', { name: 'Close browser', exact: true }).click()
         await dockPanel(second).waitFor({ state: 'detached' })
       }
@@ -290,7 +301,7 @@ async function run() {
       await watch(second)
       await popup.waitForFunction(() => window.forwardedWatches.some(item => item.tab === 'tab-2'), undefined, { polling: 50 })
       await popup.getByRole('tab', { name: 'Watched tab', selected: true }).waitFor()
-      assert.equal(await dockToggle(second).getAttribute('aria-pressed'), 'false')
+      assert.equal(await withDockToggle(second, toggle => toggle.getAttribute('aria-pressed')), 'false')
       assert.equal(await second.locator('.browser-sheet, .browser-panel').count(), 0)
     })
 

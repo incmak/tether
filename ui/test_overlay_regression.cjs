@@ -325,9 +325,15 @@ async function main() {
           await page.waitForFunction(() => { const el = document.querySelector('.status-stack'); return Math.abs(el.scrollTop - (el.scrollHeight - el.clientHeight) / 2) <= 1 && el.scrollTop > 0 })
         }
         if (state === 'approval') await page.waitForSelector('.status-chip[aria-expanded=true][aria-controls$="-action"]')
-        await page.waitForSelector('.agent-bubble:not(.side-pin-bubble)')
-        await page.waitForSelector('.side-pin-bubble')
-        bubbleCases.add(name)
+        const desktop = width >= 900
+        if (desktop) {
+          await page.waitForSelector('.chat-header .agent-status-chip')
+          await page.waitForSelector('.chat-header .pins-status-chip')
+        } else {
+          await page.waitForSelector('.agent-bubble:not(.side-pin-bubble)')
+          await page.waitForSelector('.side-pin-bubble')
+          bubbleCases.add(name)
+        }
         await page.evaluate(() => document.fonts.ready)
         await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))))
         await page.screenshot({ path: path.join(SHOTS, `${name}.png`) })
@@ -336,24 +342,34 @@ async function main() {
         check(`${name} A text (${result.textLines} lines)`, result.textLines ? result.textErrors : ['No visible floating text'])
         check(`${name} B controls (${result.controls})`, result.controls ? result.controlErrors : ['No visible floating controls'])
         check(`${name} C page overflow`, result.overflow ? ['documentElement.scrollWidth exceeds innerWidth'] : [])
-        const { bubbles: n, gutters, errors } = await page.evaluate(inspectBubbles)
-        gutterCases[gutters ? 'on' : 'off']++
-        check(`${name} D bubbles (${n})`, n ? errors : ['No visible bubbles'])
-        if (state === 'quiet' && n && !gutters) {
-          // A size change that no DOM mutation inside the shell shows (here a stylesheet in <head>) still moves the column.
-          // The column moves after a ResizeObserver callback and a render; a busy runner needs more than a fixed pause.
-          const gutterAfter = async (css, want) => {
-            await page.evaluate(text => {
-              let tag = document.getElementById('gutter-probe')
-              if (!tag) { tag = document.createElement('style'); tag.id = 'gutter-probe'; document.head.append(tag) }
-              tag.textContent = text
-            }, css)
-            await page.waitForFunction(on => (document.querySelectorAll('.agent-bubble[data-gutter]').length > 0) === on, want, { timeout: 2000 }).catch(() => {})
-            return page.evaluate(() => document.querySelectorAll('.agent-bubble[data-gutter]').length)
+        if (desktop) {
+          const chips = await page.locator('.chat-header .compact-status-chip').evaluateAll(items =>
+            items.length === 2 && items.every(item => {
+              const chip = item.getBoundingClientRect(), header = item.closest('.chat-header').getBoundingClientRect()
+              return chip.width >= 24 && chip.height >= 24 && chip.left >= header.left && chip.right <= header.right
+            }))
+          check(`${name} D status chips`, chips ? [] : ['Status chips do not fit the header'])
+        }
+        if (!desktop) {
+          const { bubbles: n, gutters, errors } = await page.evaluate(inspectBubbles)
+          gutterCases[gutters ? 'on' : 'off']++
+          check(`${name} D bubbles (${n})`, n ? errors : ['No visible bubbles'])
+          if (state === 'quiet' && n && !gutters) {
+            // A size change that no DOM mutation inside the shell shows (here a stylesheet in <head>) still moves the column.
+            // The column moves after a ResizeObserver callback and a render; a busy runner needs more than a fixed pause.
+            const gutterAfter = async (css, want) => {
+              await page.evaluate(text => {
+                let tag = document.getElementById('gutter-probe')
+                if (!tag) { tag = document.createElement('style'); tag.id = 'gutter-probe'; document.head.append(tag) }
+                tag.textContent = text
+              }, css)
+              await page.waitForFunction(on => (document.querySelectorAll('.agent-bubble[data-gutter]').length > 0) === on, want, { timeout: 2000 }).catch(() => {})
+              return page.evaluate(() => document.querySelectorAll('.agent-bubble[data-gutter]').length)
+            }
+            const grown = await gutterAfter('.chat-panel .composer-area { padding-top: 70vh !important }', true)
+            const shrunk = await gutterAfter('', false)
+            check(`${name} E tab column follows foot height (grown ${grown}, shrunk ${shrunk})`, grown && !shrunk ? [] : ['Tab column did not follow a size-only change of the foot'])
           }
-          const grown = await gutterAfter('.chat-panel .composer-area { padding-top: 70vh !important }', true)
-          const shrunk = await gutterAfter('', false)
-          check(`${name} E tab column follows foot height (grown ${grown}, shrunk ${shrunk})`, grown && !shrunk ? [] : ['Tab column did not follow a size-only change of the foot'])
         }
         if (pageErrors.length > errorStart) check(`${name} runtime`, pageErrors.slice(errorStart))
       } catch (error) {

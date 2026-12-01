@@ -70,7 +70,8 @@ async function main() {
       await page.goto(`${ORIGIN}/chat/`)
       await page.locator('.chat-panel[data-pane="%1"]').first().waitFor()
       if (width < 800) await page.getByRole('button', { name: 'Open sessions', exact: true }).click()
-      await page.getByRole('button', { name: 'Settings', exact: true }).click()
+      const launcher = page.locator(width < 800 ? 'dialog.drawer[open]' : '.app-rail')
+      await launcher.getByRole('button', { name: 'Settings', exact: true }).click()
       await settings.waitFor()
     }
 
