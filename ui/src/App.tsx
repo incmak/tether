@@ -151,6 +151,8 @@ function measureColumnRoom(shell: HTMLElement, columnNames: string) {
 const focusedToggle = (shell: HTMLElement) => shell.querySelector<HTMLButtonElement>(
   '.workspace .slots > .slot.focused > .chat-panel .terminal-toggle, .pane-host-slot > .chat-panel .terminal-toggle',
 )
+const targetsPane = (request: WorkspaceDestination, id: string | undefined) =>
+  !!id && (!request.pane || request.pane === id)
 const hasVisibleBox = (element: HTMLElement) => element.getClientRects().length > 0 && getComputedStyle(element).visibility === 'visible'
 const visibleChatIds = (shell: HTMLElement) => [...new Set(
   [...shell.querySelectorAll<HTMLElement>('.chat-panel[data-pane]:not(.shell-page)')]
@@ -436,7 +438,7 @@ function App() {
       const panel = toggle?.closest<HTMLElement>('.chat-panel')
       const id = panel?.dataset.pane
       const mode = toggle ? (toggle.getAttribute('aria-pressed') === 'true' ? 'terminals' : 'chats') : undefined
-      if (requestMode && appliedMode.current !== requestMode && toggle && id && (!requestMode.pane || requestMode.pane === id)) {
+      if (requestMode && appliedMode.current !== requestMode && toggle && targetsPane(requestMode, id)) {
         if (mode !== requestMode.screen) {
           toggle.click()
           return
@@ -503,7 +505,8 @@ function App() {
   const historyScreen = workspaceRoute && pane && !focusedMode ? undefined : screen
   const previousPlace = useRef<{ pane?: string; screen: Screen; slots: string[] }>({ screen, slots: [] })
   useEffect(() => {
-    if (!historyScreen || (pane && requestMode && requestMode !== appliedMode.current)) return
+    // Only the focused pane's mode request can delay recording its history.
+    if (!historyScreen || (requestMode && requestMode !== appliedMode.current && targetsPane(requestMode, pane?.id))) return
     const before = previousPlace.current
     const focusOnly = before.screen === historyScreen && before.pane !== pane?.id && !!before.pane && !!pane?.id && before.slots.includes(before.pane) && before.slots.includes(pane.id)
     setPlace({ pane: pane?.id, screen: historyScreen }, { push: !focusOnly })

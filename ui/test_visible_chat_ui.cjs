@@ -53,7 +53,7 @@ const addNotice = (page, id) => page.evaluate(tag => window.fixtureNotices.add(t
 const hasNotice = (page, id) => page.evaluate(tag => window.fixtureNotices.has(tag), `session-%${id}`)
 const waitDismissed = (page, id) => page.waitForFunction(tag => !window.fixtureNotices.has(tag), `session-%${id}`)
 
-async function openFixture(page, width) {
+async function openFixture(page, width, linkedPane) {
   const panes = [pane(1, 'Origin', 'Origin report'), pane(2, 'Release project', 'Review candidate'),
     pane(3, 'Release project', 'Second review')]
   const prefs = prefsStore({ prefs: { selected: '%1', lastPane: { $2: '%3' }, voiceOff: true, attention: false } })
@@ -111,7 +111,9 @@ async function openFixture(page, width) {
     }[endpoint] ?? {})
   })
   await page.clock.install()
-  await page.goto(ORIGIN + '/chat/')
+  const url = new URL('/chat/', ORIGIN)
+  if (linkedPane) url.searchParams.set('session', linkedPane)
+  await page.goto(url.href)
   await chatPage(page, 1).getByText('Fixture reply for Origin report.').waitFor()
   return async id => {
     const target = panes.find(pane => pane.id === `%${id}`)
@@ -127,6 +129,15 @@ async function openFixture(page, width) {
   }
 }
 
+async function backFromHeaderTerminal(page) {
+  await chat(page, 1).getByRole('button', { name: 'Open terminal', exact: true }).click()
+  await current(page, 'Terminals')
+  await place(page, 'terminals', 1)
+  await page.evaluate(() => history.back())
+  await place(page, 'chats', 1)
+  await chatPage(page, 1).waitFor()
+}
+
 async function screenshot(page, name) {
   if (SHOTS) await page.screenshot({ path: path.join(SHOTS, name + '.png'), animations: 'disabled' })
 }
@@ -138,7 +149,7 @@ async function main() {
     if (SHOTS) await fs.mkdir(SHOTS, { recursive: true })
     const context = browser.contexts()[0]
     assert(context && context.pages().length < 3, 'Browser has no free fixture tab')
-    const run = async (name, width, check) => {
+    const run = async (name, width, check, linkedPane) => {
       const label = `${name}-${width}`
       if (process.env.CASE && !label.includes(process.env.CASE)) return
       const page = await context.newPage()
@@ -147,7 +158,7 @@ async function main() {
       const errors = []
       page.on('pageerror', error => errors.push(error.stack?.split('\n').slice(0, 3).join(' ') ?? error.message))
       try {
-        const finish = await openFixture(page, width)
+        const finish = await openFixture(page, width, linkedPane)
         await check(page, finish)
         assert.deepEqual(errors, [])
         await screenshot(page, label)
@@ -199,6 +210,17 @@ async function main() {
       await current(page, 'Chats')
     })
     for (const width of [320, 1280]) {
+      await run('stale-session-link', width, backFromHeaderTerminal, '%999')
+      await run('stale-session-notification', width, async page => {
+        await place(page, 'chats', 1)
+        await Promise.all([
+          page.waitForResponse(response => response.url().endsWith('/api/sessions') && response.ok()),
+          page.evaluate(() => navigator.serviceWorker.dispatchEvent(
+            new MessageEvent('message', { data: { session: '%999' } }),
+          )),
+        ])
+        await backFromHeaderTerminal(page)
+      })
       await run('terminal-back-to-chat', width, async page => {
         await nav(page, 'Terminals').click()
         const back = chat(page, 1).getByRole('button', { name: 'Back to chat', exact: true })
