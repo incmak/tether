@@ -8,7 +8,7 @@ import tempfile
 import threading
 import time
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import browser
 import browser_api
@@ -292,6 +292,150 @@ class FakePipeTests(unittest.TestCase):
         while 'P1' not in self.browser.tabs and time.time() < deadline:
             time.sleep(.01)
         self.assertEqual((self.browser.tabs['P1'].mode, self.browser.tabs['P1'].context), ('private', 'C1'))
+
+    def test_popup_and_openerless_page_are_adopted_over_the_cap(self):
+        self.browser.list_tabs()
+        for _ in range(browser.MAX_TABS - 1):
+            self.browser.new_tab()
+        with self.assertRaisesRegex(browser.BrowserError, 'limit is 12'):
+            self.browser.new_tab()
+        conn = self.browser.conn
+        self.browser._adopt_popup(conn, {'targetId': 'P1', 'type': 'page', 'openerId': 'T1', 'browserContextId': 'C1'})
+        state = self.browser.state()
+        self.assertEqual(len(state['tabs']), 13)
+        self.assertEqual(state['front'], 'P1')
+        self.assertEqual(state['tabs'][-1]['opener'], 'T1')
+        self.assertEqual(self.browser.close_tab('P1')['front'], 'T1')
+        with patch.object(self.browser, '_read_front', return_value='P2'):
+            self.browser._adopt_popup(conn, {'targetId': 'P2', 'type': 'page'})
+        state = self.browser.state()
+        self.assertEqual(state['front'], 'P2')
+        self.assertIsNone(state['tabs'][-1]['opener'])
+        def focus_reply(message):
+            return {
+                'Page.getFrameTree': {'frameTree': {'frame': {'id': 'root'}}},
+                'Page.createIsolatedWorld': {'executionContextId': 1},
+                'Runtime.evaluate': {'result': {'value': message.get('sessionId') == 'S-T2'}},
+            }.get(message['method'], {})
+
+        with patch.object(self.fake, 'answer', side_effect=focus_reply):
+            self.assertEqual(self.browser.close_tab('P2')['front'], 'T2')
+        self.browser.show('T1')
+        self.assertEqual(self.browser.state()['front'], 'T1')
+
+    def test_front_reader_never_runs_in_agent_pages(self):
+        self.browser.list_tabs()
+        with self.browser.lock:
+            self.browser._adopt('A1', {'targetId': 'A1', 'type': 'page'}, 'agent', 'AC', {'pane': '%1'})
+
+        def agent_has_focus(message):
+            return {
+                'Page.getFrameTree': {'frameTree': {'frame': {'id': 'root'}}},
+                'Page.createIsolatedWorld': {'executionContextId': 1},
+                'Runtime.evaluate': {'result': {'value': message.get('sessionId') == 'S-A1'}},
+            }.get(message['method'], {})
+
+        with patch.object(self.fake, 'answer', side_effect=agent_has_focus):
+            self.assertIsNone(self.browser._read_front())
+        probed = {command.get('sessionId') for command in self.fake.sent('Page.createIsolatedWorld')}
+        self.assertEqual(probed, {'S-T1'})
+
+    def test_discovery_excludes_hidden_and_non_page_targets_and_does_not_attach_own_tabs_twice(self):
+        self.browser.list_tabs()
+        worker = Mock()
+        with patch('browser.threading.Thread', worker):
+            for info in ({'targetId': 'T0', 'type': 'page'},
+                         {'targetId': 'prerender', 'type': 'page', 'subtype': 'prerender'},
+                         {'targetId': 'iframe', 'type': 'iframe'}):
+                self.browser._event('Target.targetCreated', {'targetInfo': info}, None)
+        worker.assert_not_called()
+        # Simulate a discovery event before the createTarget reply is back. Observe the
+        # worker finishing after the create lock is released instead of waiting by time.
+        finished = threading.Event()
+        create = self.fake.answer
+        adopt = self.browser._adopt_popup
+
+        def answer(message):
+            result = create(message)
+            if message['method'] == 'Target.createTarget':
+                self.fake.emit({'method': 'Target.targetCreated',
+                                'params': {'targetInfo': {'targetId': result['targetId'], 'type': 'page'}}})
+            return result
+
+        def observe(*args):
+            try:
+                adopt(*args)
+            finally:
+                finished.set()
+
+        with patch.object(self.fake, 'answer', side_effect=answer), patch.object(self.browser, '_adopt_popup', observe):
+            row = self.browser.new_tab()
+            self.assertTrue(finished.wait(2))
+        self.assertEqual([command['params']['targetId'] for command in self.fake.sent('Target.attachToTarget')],
+                         ['T1', row['id']])
+
+    @patch('browser.threading.Timer')
+    def test_popup_grace_navigation_and_a_filtered_target_clear_the_flag(self, timer):
+        self.browser.list_tabs()
+        tab = self.browser.tab('T1')
+        clock = self.browser.clock = Mock(return_value=10)
+        version = self.browser.version
+        self.browser._event('Page.windowOpen', {'userGesture': False}, tab.session)
+        self.assertEqual(timer.call_args.args[:2], (1.5, self.browser._expire_popup_attempts))
+        self.assertEqual(list(tab.popup_attempts), [(10, False)])
+        clock.return_value = 11.49
+        self.browser._expire_popup_attempts(tab)
+        self.assertIsNone(tab.row()['blocked_popup_at'])
+        clock.return_value = 11.5
+        with patch('browser.time.time_ns', return_value=1760000000123456789):
+            self.browser._expire_popup_attempts(tab)
+        self.assertEqual(self.browser.state()['tabs'][0]['blocked_popup_at'], 1760000000123)
+        self.assertGreater(self.browser.version, version)
+        self.browser._event('Page.frameNavigated', {'frame': {'id': 'child', 'parentId': 'top'}}, tab.session)
+        self.assertIsNotNone(tab.blocked_popup_at)
+        version = self.browser.version
+        self.browser._event('Page.frameNavigated', {'frame': {'id': 'top'}}, tab.session)
+        self.assertIsNone(tab.blocked_popup_at)
+        self.assertGreater(self.browser.version, version)
+        self.browser._event('Page.windowOpen', {'userGesture': False}, tab.session)
+        clock.return_value = 13
+        self.browser._expire_popup_attempts(tab)
+        self.assertIsNotNone(tab.blocked_popup_at)
+        version = self.browser.version
+        self.browser.agent_proxy = Mock()
+        with patch('browser.threading.Thread') as worker:
+            self.browser._event('Target.targetCreated', {'targetInfo': {
+                'targetId': 'agent', 'type': 'page', 'openerId': 'T1', 'browserContextId': 'agent-context'}}, None)
+            self.assertIsNone(tab.blocked_popup_at)  # cleared before the adoption worker filters the context
+            method, args = (worker.call_args.kwargs[key] for key in ('target', 'args'))
+        method(*args)
+        self.assertNotIn('agent', self.browser.tabs)
+        self.assertGreater(self.browser.version, version)
+
+    @patch('browser.threading.Timer')
+    def test_popup_events_match_in_both_orders_and_are_consumed_once(self, _timer):
+        self.browser.list_tabs()
+        tab = self.browser.tab('T1')
+        clock = self.browser.clock = Mock(return_value=100)
+        created = {'targetInfo': {'type': 'page', 'targetId': 'P1', 'openerId': 'T1', 'subtype': 'prerender'}}
+        for event_order in (
+            [('Target.targetCreated', created, None), ('Page.windowOpen', {'userGesture': True}, tab.session)],
+            [('Page.windowOpen', {'userGesture': True}, tab.session), ('Target.targetCreated', created, None)],
+        ):
+            for event in event_order:
+                self.browser._event(*event)
+            clock.return_value += 1.5
+            self.browser._expire_popup_attempts(tab)
+            self.assertIsNone(tab.blocked_popup_at)
+        self.browser._event('Page.windowOpen', {'userGesture': True}, tab.session)
+        self.browser._event('Page.windowOpen', {'userGesture': False}, tab.session)
+        self.browser._event('Target.targetCreated', created, None)
+        clock.return_value += 1.5
+        self.browser._expire_popup_attempts(tab)
+        self.assertIsNotNone(tab.blocked_popup_at)
+        self.browser.close_tab(tab.target)
+        self.browser._expire_popup_attempts(tab)
+        self.assertIsNone(tab.blocked_popup_at)
 
     def test_heal_applies_the_device_again_when_frames_lose_it(self):
         self.browser.list_tabs()

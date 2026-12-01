@@ -6,9 +6,11 @@ other processes cannot open them through /proc.
 It keeps its own profile under the cache folder (logins survive restarts) and stops after IDLE_SECONDS of no use.
 Pages use Page.startScreencast. Frames are acknowledged on receipt and replace one newest-frame slot per tab;
 network viewers never hold up capture. See .work-notes/2026-11-02/panels/browser-research.md for sources."""
+from collections import deque
 import fcntl
 import glob
 import json
+import logging
 import os
 from pathlib import Path
 import re
@@ -28,6 +30,11 @@ import tether_zone
 IDLE_SECONDS = 15 * 60
 CALL_TIMEOUT = 15
 MAX_TABS = 12
+POPUP_GRACE = 1.5
+LOG = logging.getLogger(__name__)
+LOG.setLevel(logging.INFO)
+LOG.addHandler(logging.StreamHandler())
+LOG.propagate = False
 PROFILE = paths.CACHE / 'browser' / 'profile'  # both folders are mode 700
 SIGNED_UNAVAILABLE = 'The signed-in browser needs Docker and the pinned Chromium image.'
 MODES = ('private', 'saved')
@@ -340,6 +347,11 @@ class Tab:
         self.target, self.session = target, session
         self.mode, self.context = mode, context  # private tabs own an in-memory browser context
         self.owner = owner
+        self.opener = None
+        self.blocked_popup_at = None
+        self.popup_attempts = deque()
+        self.popup_targets = deque()
+        self.popup_timer = None
         self.controller = 'agent' if mode == 'agent' else 'user'
         self.agent_client = None
         self.grant = None
@@ -364,7 +376,8 @@ class Tab:
         preset = PRESETS[self.preset]
         width, height = self.size if self.preset == 'desktop' else (preset['width'], preset['height'])
         row = {'id': self.target, 'url': self.url, 'title': self.title, 'preset': self.preset, 'mode': self.mode,
-               'width': width, 'height': height, 'touch': preset['mobile']}
+               'width': width, 'height': height, 'touch': preset['mobile'], 'opener': self.opener,
+               'blocked_popup_at': self.blocked_popup_at}
         if self.mode == 'agent':
             row['owner'] = self.owner or {'pane': None}
             row['controller'] = self.controller
@@ -386,11 +399,17 @@ class Browser:
         self.window_view = False
         self.default_mode = 'saved' if signed else 'private'
         self.lock = threading.RLock()
+        # The CDP reader must be free to deliver replies even while a request holds Browser.lock.
+        self.popup_lock = threading.RLock()
+        self.popup_changed = threading.Condition(self.popup_lock)
+        self.popup_version = 0
         self.conn = None
         self.pid = None
         self.tabs = {}
         self.order = []
         self.by_session = {}
+        self.front = None
+        self.hidden_targets = set()
         self.version = 0
         self.user_agent = ''
         self.product = ''
@@ -439,8 +458,10 @@ class Browser:
                     self.agent_proxy.version_checked(self.product)
                 self.user_agent = str(version.get('userAgent') or '').replace('HeadlessChrome', 'Chrome')
                 self.conn.call('Browser.setDownloadBehavior', {'behavior': 'deny'})
+                # Keep the initial blank page hidden so closing all panel tabs does not exit Chromium.
+                self.hidden_targets = {info['targetId'] for info in self.conn.call('Target.getTargets').get('targetInfos', [])
+                                       if info.get('type') == 'page' and info.get('url') == 'about:blank'}
                 self.conn.call('Target.setDiscoverTargets', {'discover': True})
-                # The start-up about:blank page stays hidden: it keeps the browser alive when every tab is closed.
                 self._create('about:blank', self.default_mode)
             except (BrowserError, OSError, RuntimeError) as exc:
                 self.stop()
@@ -476,10 +497,18 @@ class Browser:
 
     def _reset(self):
         self.window_view = False
+        self.front = None
+        self.hidden_targets = set()
+        with self.popup_lock:
+            for tab in self.by_session.values():
+                if tab.popup_timer:
+                    tab.popup_timer.cancel()
+                tab.blocked_popup_at = None
+            self.by_session = {}
         for tab in self.tabs.values():
             with tab.changed:
                 tab.changed.notify_all()
-        self.tabs, self.order, self.by_session = {}, [], {}
+        self.tabs, self.order = {}, []
         self._bump()
 
     def _closed(self):
@@ -512,7 +541,45 @@ class Browser:
 
     # tabs -----------------------------------------------------------------------------------------------------
     def _bump(self):
-        self.version += 1
+        with self.popup_lock:
+            self.version += 1
+
+    def _bump_popup(self):
+        with self.popup_changed:
+            self._bump()
+            self.popup_version = self.version
+            self.popup_changed.notify_all()
+
+    def wait_for_popup_change(self, version):
+        # A live poll normally waits 2 s. Wake it at the grace deadline or a foreground change.
+        with self.popup_changed:
+            self.popup_changed.wait_for(lambda: self.popup_version > version, timeout=2)
+
+    def _set_front(self, target):
+        if self.front != target:
+            self.front = target
+            self._bump_popup()
+
+    def _read_front(self, preferred=None):
+        """Read Chromium's focused page after it activates another tab. Only panel tabs: agent pages stay untouched."""
+        candidates = [preferred] if preferred is not None else []
+        candidates.extend(tab for tab in self.tabs.values() if tab is not preferred and tab.mode != 'agent')
+        for tab in candidates:
+            try:
+                tree = self.conn.call('Page.getFrameTree', session=tab.session, timeout=1)
+                frame = tree.get('frameTree', {}).get('frame', {}).get('id')
+                if not frame:
+                    continue
+                world = self.conn.call('Page.createIsolatedWorld', {'frameId': frame, 'worldName': 'tether-focus'},
+                                       tab.session, timeout=1)
+                result = self.conn.call('Runtime.evaluate', {'expression': 'document.hasFocus()',
+                                        'contextId': world['executionContextId'], 'returnByValue': True},
+                                        tab.session, timeout=1)
+            except BrowserError:
+                continue
+            if result.get('result', {}).get('value') is True:
+                return tab.target
+        return None
 
     def _adopt(self, target, info=None, mode='saved', context=None, owner=None):
         if self.signed and (mode != 'saved' or context):
@@ -521,17 +588,24 @@ class Browser:
         tab = Tab(target, session, mode, context, owner)
         if info:
             tab.url, tab.title = info.get('url') or tab.url, info.get('title') or ''
-        self.tabs[target], self.by_session[session] = tab, tab
+            tab.opener = info.get('openerId')
+        self.tabs[target] = tab
+        with self.popup_lock:
+            self.by_session[session] = tab
         self.order.append(target)
-        self.conn.call('Page.enable', session=session)
-        if self.container is not None:
-            try:
-                self._set_window_bounds(tab, self.window_view)
-            except BrowserError:
-                pass  # an agent target may have no window, or the tab closed during adoption
-        self._apply_preset(tab, 'desktop')
-        if mode == 'agent':
-            self._agent_size(tab)
+        try:
+            self.conn.call('Page.enable', session=session)
+            if self.container is not None:
+                try:
+                    self._set_window_bounds(tab, self.window_view)
+                except BrowserError:
+                    pass  # an agent target may have no window, or the tab closed during adoption
+            self._apply_preset(tab, 'desktop')
+            if mode == 'agent':
+                self._agent_size(tab)
+        except BrowserError:
+            self._forget(tab)
+            raise
         self._bump()
         return tab
 
@@ -539,6 +613,8 @@ class Browser:
         """A new tab. A private tab gets its own browser context: cookies and storage live in memory only, nothing is
         written to the profile folder, and all of it is gone when the tab closes (disposeOnDetach also drops it if
         this server's pipe closes)."""
+        # All callers hold self.lock through creation and registration. The discovery worker
+        # takes that same lock before checking self.tabs, even if the event precedes the reply.
         params = {'url': 'about:blank'}
         context = None
         if mode == 'private':
@@ -551,6 +627,7 @@ class Browser:
                 self.conn.send('Target.disposeBrowserContext', {'browserContextId': context})
             raise
         tab = self._adopt(target, mode=mode, context=context)
+        self._set_front(target)
         if url != 'about:blank':
             self._navigate(tab, url)
         return tab
@@ -592,6 +669,8 @@ class Browser:
                     pass  # the window may have closed
                 raise
             self.window_view = enabled
+            if not enabled:
+                self._set_front(tab.target)
             self._bump()
             return {'window_view': enabled}
 
@@ -606,6 +685,7 @@ class Browser:
                     self._apply_preset(tab, tab.preset)
             self.conn.call('Target.activateTarget', {'targetId': tab.target})
             self.conn.call('Page.bringToFront', session=tab.session)
+            self._set_front(tab.target)
             tab.last_input = tab.watched = self.clock()
         return {'ok': True}
 
@@ -621,10 +701,13 @@ class Browser:
 
     def state(self):
         with self.lock:
-            state = {'running': self.running(), 'version': self.version,
+            with self.popup_lock:
+                version = self.version
+                rows = [self.tabs[target].row() for target in self.order if target in self.tabs]
+            state = {'running': self.running(), 'version': version, 'front': self.front,
                      **({'live': browser_container.LIVE_PREFIX, 'live_port': self.container.live_port, 'live_run': self.container.run_id}
                         if self.container is not None else {}),
-                    'tabs': [self.tabs[target].row() for target in self.order if target in self.tabs],
+                    'tabs': rows,
                     'presets': [{'id': key, 'label': value['label'], 'width': value['width'], 'height': value['height'],
                                  'touch': value['mobile']} for key, value in PRESETS.items()]}
             if self.signed:
@@ -667,13 +750,31 @@ class Browser:
 
     def _forget(self, tab):
         self.tabs.pop(tab.target, None)
-        self.by_session.pop(tab.session, None)
+        with self.popup_lock:
+            self.by_session.pop(tab.session, None)
+            if tab.popup_timer:
+                tab.popup_timer.cancel()
+            self._clear_popup_flag(tab)
         if tab.mode != 'agent' and tab.context and self.running() and not any(other.context == tab.context for other in self.tabs.values()):
             self.conn.send('Target.disposeBrowserContext', {'browserContextId': tab.context})  # drop its cookies now
         if tab.target in self.order:
             self.order.remove(tab.target)
         with tab.changed:
             tab.changed.notify_all()
+        if self.front == tab.target:
+            opener = self.tabs.get(tab.opener)
+            front = None
+            if self.running():
+                if opener is not None:
+                    try:
+                        self.conn.call('Page.bringToFront', session=opener.session, timeout=1)
+                        front = opener.target
+                    except BrowserError:
+                        pass  # The opener may have closed too.
+                if front is None:
+                    front = self._read_front()
+            self._set_front(front)
+        self._popup_log(tab.target, 'closed')
         self._bump()
 
     def _forget_locked(self, tab):
@@ -1072,6 +1173,11 @@ class Browser:
         return self.conn.call('Page.captureScreenshot', {'format': 'jpeg', 'quality': QUALITY}, tab.session).get('data') or ''
 
     def _event(self, method, params, session):
+        if method == 'Target.targetCreated':
+            info = params.get('targetInfo') or {}
+            opener = self.tabs.get(info.get('openerId'))
+            if opener is not None:
+                self._popup_target_created(opener)
         if self.agent_proxy and not session:
             self.agent_proxy.target_event(method, params)
         tab = self.by_session.get(session) if session else None
@@ -1083,6 +1189,14 @@ class Browser:
                 tab.changed.notify_all()
         elif method == 'Page.navigatedWithinDocument' and tab is not None:
             self._bump()  # pushState can change Back/Forward without changing the URL or title
+        elif method == 'Page.windowOpen' and tab is not None and isinstance(self.conn, Connection):
+            # The extension relay has no browser-wide target discovery to match against.
+            self._popup_attempt(tab, bool(params.get('userGesture')))
+        elif method == 'Page.frameNavigated' and tab is not None and 'parentId' not in (params.get('frame') or {}):
+            with self.popup_lock:
+                tab.popup_attempts.clear()
+                tab.popup_targets.clear()
+                self._clear_popup_flag(tab)
         elif method == 'Target.targetInfoChanged':
             info = params.get('targetInfo') or {}
             known = self.tabs.get(info.get('targetId'))
@@ -1094,21 +1208,86 @@ class Browser:
             if known is not None:  # never take self.lock on the reader thread: a caller holding it waits on us
                 threading.Thread(target=self._forget_locked, args=(known,), daemon=True).start()
         elif method == 'Target.targetCreated':
-            info = params.get('targetInfo') or {}
-            # A page opened by window.open or target=_blank: show it as a tab.
-            if (info.get('type') == 'page' and info.get('openerId') and info['targetId'] not in self.tabs
-                    and not (self.agent_proxy and self.agent_proxy.owns_context(info.get('browserContextId')))):
-                threading.Thread(target=self._adopt_popup, args=(info,), daemon=True).start()
+            if info.get('type') == 'page' and not info.get('subtype') and info['targetId'] not in self.hidden_targets:
+                threading.Thread(target=self._adopt_popup, args=(self.conn, info), daemon=True).start()
 
-    def _adopt_popup(self, info):
+    def _popup_log(self, target, stage, *args):
+        LOG.info('browser %s %s ' + stage, 'signed' if self.signed else 'test', target[:8], *args)
+
+    def _clear_popup_flag(self, tab):
+        if tab.blocked_popup_at is not None:
+            tab.blocked_popup_at = None
+            self._bump_popup()
+
+    def _popup_attempt(self, tab, gesture):
+        self._popup_log(tab.target, 'open-attempt gesture=%s', str(gesture).lower())
+        with self.popup_lock:
+            if self.by_session.get(tab.session) is not tab:
+                return
+            now = self.clock()
+            while tab.popup_targets and now - tab.popup_targets[0] > POPUP_GRACE:
+                tab.popup_targets.popleft()
+            if tab.popup_targets:
+                tab.popup_targets.popleft()
+                return
+            tab.popup_attempts.append((now, gesture))
+            if tab.popup_timer is None:
+                self._schedule_popup_check(tab, POPUP_GRACE)
+
+    def _popup_target_created(self, tab):
+        with self.popup_lock:
+            if self.by_session.get(tab.session) is not tab:
+                return
+            self._clear_popup_flag(tab)
+            now = self.clock()
+            # An overdue attempt must not raise a fresh notice after a target has already opened.
+            while tab.popup_attempts and now - tab.popup_attempts[0][0] > POPUP_GRACE:
+                tab.popup_attempts.popleft()
+            if tab.popup_attempts:
+                tab.popup_attempts.popleft()
+            else:
+                while tab.popup_targets and now - tab.popup_targets[0] > POPUP_GRACE:
+                    tab.popup_targets.popleft()
+                tab.popup_targets.append(now)
+
+    def _schedule_popup_check(self, tab, delay):
+        tab.popup_timer = threading.Timer(delay, self._expire_popup_attempts, args=(tab,))
+        tab.popup_timer.daemon = True
+        tab.popup_timer.start()
+
+    def _expire_popup_attempts(self, tab):
+        with self.popup_lock:
+            tab.popup_timer = None
+            if self.by_session.get(tab.session) is not tab:
+                return
+            now = self.clock()
+            while tab.popup_attempts and now >= tab.popup_attempts[0][0] + POPUP_GRACE:
+                tab.popup_attempts.popleft()
+                tab.blocked_popup_at = time.time_ns() // 1_000_000
+                self._bump_popup()
+                self._popup_log(tab.target, 'probable-block')
+            if tab.popup_attempts:
+                self._schedule_popup_check(tab, tab.popup_attempts[0][0] + POPUP_GRACE - now)
+
+    def _adopt_popup(self, conn, info):
+        target, context = info['targetId'], info.get('browserContextId')
         with self.lock:
-            if self.running() and info['targetId'] not in self.tabs and self._user_tab_count() < MAX_TABS:
-                context = info.get('browserContextId')
-                private = context and any(tab.context == context for tab in self.tabs.values())
-                try:  # a popup shares its opener's cookies, so it keeps the opener's mode
-                    self._adopt(info['targetId'], info, 'private' if private else 'saved', context if private else None)
-                except BrowserError:
-                    pass
+            if conn is not self.conn or not self.running() or target in self.tabs:
+                return
+            if self.agent_proxy and self.agent_proxy.owns_context(context):
+                return
+            self._popup_log(target, 'target-created opener=%s', (info.get('openerId') or 'none')[:8])
+            private = context and any(tab.context == context for tab in self.tabs.values())
+            over_cap = self._user_tab_count() >= MAX_TABS
+            try:  # a popup shares its opener's cookies, so it keeps the opener's mode
+                tab = self._adopt(target, info, 'private' if private else 'saved', context if private else None)
+            except BrowserError as error:
+                self._popup_log(target, 'adopt-failed %s', type(error).__name__)
+                return
+            front = self._read_front(tab) or (target if tab.opener else None)
+            if front:
+                self._set_front(front)
+            self._popup_log(target, 'adopted-over-cap' if over_cap else 'adopted')
 
     def _user_tab_count(self):
         return sum(tab.mode != 'agent' for tab in self.tabs.values())
