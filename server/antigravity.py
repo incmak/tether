@@ -291,13 +291,10 @@ def user_request(content):
     return match[1].strip() if match else content
 
 
-def input_key(text):
-    return hashlib.sha256(text.strip().encode('utf-8', 'surrogatepass')).hexdigest()
-
-
 def attempt_key(text):
-    # agy expands a pasted tab to four spaces, independent of its column.
-    return input_key(text.replace('\t', '    '))
+    # agy can preserve pasted tabs or expand each to four spaces. Use the same key for both forms.
+    normalized = text.replace('\t', '    ').strip()
+    return hashlib.sha256(normalized.encode('utf-8', 'surrogatepass')).hexdigest()
 
 
 def _varint(blob, offset):
@@ -390,7 +387,7 @@ def native_input_key(record, read_full):
         and EXPORT_HALF <= len(exported) - marker.end() <= EXPORT_HALF + 6
         for marker in EXPORT_CUT.finditer(exported))
     if not cut:
-        return None if 'content' in truncated else input_key(user_request(content))
+        return None if 'content' in truncated else attempt_key(user_request(content))
     full = read_full(record['step_index'], record.get('created_at'))
     _, closing_tag, metadata = exported.rpartition(REQUEST_CLOSE)
     if full is None or not closing_tag:
@@ -405,7 +402,7 @@ def native_input_key(record, read_full):
     if text != content:
         return None
     try:
-        return input_key(full.decode('utf-8'))
+        return attempt_key(full.decode('utf-8'))
     except UnicodeError:
         return None
 

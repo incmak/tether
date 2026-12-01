@@ -1,4 +1,5 @@
 import unittest_isolated  # noqa: F401  (B290: isolate before fixtures)
+from contextlib import closing
 from datetime import datetime, timezone
 from functools import partial
 import io
@@ -334,34 +335,31 @@ class AntigravityProviderTest(unittest.TestCase):
             with self.subTest(rows=rows):
                 status, body = self.agy_send(prompt, 'Working · esc to cancel\n>', [old], after=rows, draft=['Other draft'])
                 self.assertEqual((status, body.get('delivery')), (503, 'unknown'))
-                self.assertEqual(body['evidence'], {'after': 4, 'since': 1800000000, 'key': antigravity.input_key(prompt)})
+                self.assertEqual(body['evidence'], {'after': 4, 'since': 1800000000, 'key': antigravity.attempt_key(prompt)})
 
-    def native_conversation(self, thread, records, prompts):
+    def native_conversation(self, thread, records, inputs):
         folder = self.folder / 'conversations'
         folder.mkdir(exist_ok=True)
         database = folder / (thread + '.db')
-        db = sqlite3.connect(database)
-        try:
-            with db:
-                db.executescript('CREATE TABLE trajectory_meta (cascade_id text);'
-                                 'CREATE TABLE steps (idx integer PRIMARY KEY, step_type integer, step_format integer, '
-                                 'metadata blob, step_payload blob);')
-                db.execute('INSERT INTO trajectory_meta VALUES (?)', (thread,))
-                for case, record in records.items():
-                    at = int(datetime.fromisoformat(record['created_at']).timestamp())
-                    metadata = proto_field(1, proto_field(1, at))
-                    # Keep only the captured schema's timestamp and user input fields in the fixture database.
-                    payload = proto_field(19, proto_field(2, prompts[case].replace('\t', '    ').encode()))
-                    db.execute('INSERT INTO steps VALUES (?,14,0,?,?)', (record['step_index'], metadata, payload))
-        finally:
-            db.close()
+        with closing(sqlite3.connect(database)) as db, db:
+            db.executescript('CREATE TABLE trajectory_meta (cascade_id text);'
+                             'CREATE TABLE steps (idx integer PRIMARY KEY, step_type integer, step_format integer, '
+                             'metadata blob, step_payload blob);')
+            db.execute('INSERT INTO trajectory_meta VALUES (?)', (thread,))
+            for case, record in records.items():
+                at = int(datetime.fromisoformat(record['created_at']).timestamp())
+                metadata = proto_field(1, proto_field(1, at))
+                # Keep only the captured schema's timestamp and user input fields in the fixture database.
+                payload = proto_field(19, proto_field(2, inputs[case].encode()))
+                db.execute('INSERT INTO steps VALUES (?,14,0,?,?)', (record['step_index'], metadata, payload))
         return database
 
     def test_real_1521_export_forms_confirm_normal_sends_and_supply_chat_receipts(self):
         records = json.loads((RECEIPTS / 'receipt_records.json').read_text())
         prompts = json.loads((RECEIPTS / 'receipt_prompts.json').read_text())
         entry = self.agy_entry()
-        self.native_conversation(entry['thread'], records, prompts)
+        cut_records = {case: row for case, row in records.items() if 'content' in row.get('truncated_fields', [])}
+        self.native_conversation(entry['thread'], cut_records, prompts)
         with patch.object(antigravity, 'ROOT', self.folder), patch.object(server.terminal_replies, 'capture_banner'):
             for case, record in records.items():
                 with self.subTest(case=case):
@@ -379,7 +377,7 @@ class AntigravityProviderTest(unittest.TestCase):
         record, prompt = records[case], prompts[case]
         at = int(datetime.fromisoformat(record['created_at']).timestamp())
         entry = self.agy_entry()
-        database = self.native_conversation(entry['thread'], records, prompts)
+        database = self.native_conversation(entry['thread'], {case: record}, prompts)
         different_middle = prompt[:2100] + ('y' if prompt[2100] == 'x' else 'x') + prompt[2101:]
         unfamiliar_cut = record['content'].replace('<truncated 398 bytes>', '[... omitted ...]')
         with patch.object(antigravity, 'ROOT', self.folder), patch.object(server.terminal_replies, 'capture_banner'):
@@ -401,16 +399,20 @@ class AntigravityProviderTest(unittest.TestCase):
             # The database can catch up without changing the log's signature.
             (self.folder / 'unavailable.db').rename(database)
             self.assertTrue(antigravity.delivery_log(entry['transcript'], stamp, **evidence)[2])
+            with closing(sqlite3.connect(database)) as db, db:
+                db.execute('UPDATE trajectory_meta SET cascade_id = ?', ('different-agy-thread',))
+            status, body = self.agy_send(prompt, '>', after=[record], now=at)
+            self.assertEqual((status, body.get('delivery')), (503, 'unknown'))
+            self.assertNotIn('agy_input', server.snapshot(entry)['messages'][0])
 
     def test_another_tab_position_and_utf8_cut_follow_the_native_export_rule(self):
         entry = self.agy_entry()
         at = 1800000000
         timestamp = '2027-01-15T08:00:00Z'
         self.assertEqual(int(datetime.fromisoformat(timestamp).timestamp()), at)
-        # A tab after a different column still occupies four spaces, even inside an exported long request.
-        prompt = 'abc\tZ\n' + 'a' * 2023 + '🪐' + 'unicode filler café\n' * 230 + 'End.'
-        actual = prompt.replace('\t', '    ')
-        raw = f'<USER_REQUEST>\n{actual}\n</USER_REQUEST>\n<ADDITIONAL_METADATA>\nsynthetic context\n'.encode()
+        # A long paste can keep a literal tab. This capture also cuts through a UTF-8 character.
+        prompt = 'abc\tZ\n' + 'a' * 2026 + '🪐' + 'unicode filler café\n' * 230 + 'End.'
+        raw = f'<USER_REQUEST>\n{prompt}\n</USER_REQUEST>\n<ADDITIONAL_METADATA>\nsynthetic context\n'.encode()
         self.assertEqual(raw[2047:2051], '🪐'.encode())
         removed = len(raw) - 4096
         content = (raw[:2048] + f'\n<truncated {removed} bytes>\n'.encode() + raw[-2048:]).decode('utf-8', 'replace')
