@@ -891,8 +891,28 @@ TMUX_WRITES = {coordinator.PATH, quick_tab.START_PATH, quick_tab.MOVE_PATH, '/mo
 
 
 def _web_draft(pane):
-    draft = (prefs_sync.load()['prefs'].get('drafts') or {}).get(pane)
-    return draft.get('text', '') if isinstance(draft, dict) and isinstance(draft.get('text'), str) else ''
+    """Closing a pane must warn about its current and recoverable drafts."""
+    drafts = prefs_sync.load()['prefs'].get('drafts', {})
+    latest_text, latest_at = '', 0
+    for key, draft in drafts.items():
+        if not isinstance(draft, dict) or not isinstance(draft.get('text'), str) or not draft['text'].strip():
+            continue
+        if key != pane:
+            if not key.startswith('['):
+                continue
+            try:
+                scope = json.loads(key)
+            except (ValueError, RecursionError):
+                continue
+            if not (isinstance(scope, list) and scope and scope[0] == pane and
+                    (len(scope) == 2 and isinstance(scope[1], str) or
+                     len(scope) == 3 and scope[1] is None and isinstance(scope[2], str))):
+                continue
+        at = draft.get('at')
+        at = at if isinstance(at, (int, float)) else 0
+        if not latest_text or at >= latest_at:
+            latest_text, latest_at = draft['text'], at
+    return latest_text
 
 
 def undo_env():
@@ -2124,6 +2144,10 @@ def chat_payload(config, shell_mode=False, limit=DEFAULT_WINDOW, preview=False):
     if earlier:
         data = dict(data, messages=messages[-limit:])
     result = dict(data, earlier=earlier + dropped, limit=limit, max_limit=MAX_WINDOW, started=thread_started.started(config), **state)
+    owner, started = config.get('owner_pid'), config.get('process_start')
+    if result.get('writable') and result.get('agent') != 'shell' and owner and started:
+        # The placeholder also identifies this process after its first thread id arrives.
+        result['pending_thread'] = agents.pending_thread(owner, started)
     if config['agent'] == 'claude' and state['state'] == 'Working':
         text = None
         try:

@@ -534,6 +534,12 @@ a { -webkit-touch-callout: default; }
 .working-line { display: flex; gap: 9px; align-items: center; color: var(--muted); font-size: 13px; padding: 4px 0; }
 .jump-button { position: absolute; bottom: 14px; left: calc(50% - 22px); border: 1px solid var(--line); background: var(--surface); border-radius: 50%; box-shadow: 0 2px 10px #00000010; }
 .composer-area { flex-shrink: 0; width: 100%; max-width: var(--composer-width, 808px); margin: 0 auto; padding: 8px max(14px, env(safe-area-inset-right)) max(14px, env(safe-area-inset-bottom)) max(14px, env(safe-area-inset-left)); }
+.draft-recovery { margin-bottom: 6px; padding-inline: 8px; color: var(--text); font-size: 13px; }
+.draft-recovery summary { min-height: var(--control); align-content: center; cursor: pointer; }
+.draft-recovery ul { list-style: none; margin: 0; padding: 0 4px; max-height: 22dvh; overflow-y: auto; }
+.draft-recovery li { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 3px 0; }
+.draft-recovery li span { overflow-wrap: anywhere; }
+.draft-recovery li button { flex: none; min-height: var(--control); padding-inline: 8px; border: 1px solid var(--line); border-radius: var(--radius); font: inherit; }
 .composer { border: 1px solid var(--line); border-radius: var(--radius-xl); background: var(--surface); padding: 15px 14px 10px; }
 .composer:focus-within { border-color: var(--muted); box-shadow: 0 0 0 1px var(--muted); }
 .composer textarea { resize: none; display: block; width: 100%; border: 0; padding: 0 3px; font-size: 16px; line-height: 1.5; background: transparent; max-height: 180px; min-height: 28px; }
