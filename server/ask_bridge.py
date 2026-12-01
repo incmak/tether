@@ -70,7 +70,7 @@ def identity(entry):
 
 def process_alive(pid, started):
     try:
-        if not started:
+        if not started or not procinfo.stat_exists(pid):
             return False
         fields = procinfo.stat_fields(pid)
         return fields[19] == started and fields[0] != 'Z'

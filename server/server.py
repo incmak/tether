@@ -808,7 +808,10 @@ def cached_status(entry, *, fresh=False):
         pane_lock = STATUS_PANE_LOCKS.setdefault(entry['id'], threading.Lock())
     with pane_lock:
         when, status, codex_fresh = STATUS_CACHE.get(entry['id'], (0.0, None, False))
-        if status is None or fresh or time.monotonic() - when > 1:
+        # A cached Claude status is stale as soon as its hold epoch is: a write with the old epoch is refused.
+        stale = (status is not None and 'holdEpoch' in status
+                 and status['holdEpoch'] != ask_bridge.pending.sample_epoch(entry))
+        if status is None or fresh or stale or time.monotonic() - when > 1:
             codex_fresh = False
 
             def observe_banner(screen):
@@ -2025,29 +2028,31 @@ def review_send(config, message, state=None, *, receipt=False, held=False):
     prompt = injected_prompts.track_send(config, message, 'review') if receipt else nullcontext(message)
     # The reservation never waits: it refuses. It covers the draft stash, the send, the failure cleanup and the restore.
     # It is outside SEND_LOCK here so that the review claim keeps its place before the lock, as before.
-    with ask_bridge.screen_reply(config), lock, prompt as delivery:
-        stashed = stash_quiet_draft(config) if config.get('agent') == 'claude' else None
-        try:
-            result = send_text(config, delivery, state, held=receipt or held)
-        except Exception as exc:
+    with ask_bridge.screen_reply(config):
+        with lock, prompt as delivery:
+            stashed = stash_quiet_draft(config) if config.get('agent') == 'claude' else None
             try:
-                if 'reached the agent input' in str(exc):
-                    terminal_clear_draft(config)
-                else:
-                    clear_unsent(config, message)
-            except (RuntimeError, OSError, subprocess.SubprocessError):
-                pass
-            if stashed:
+                result = send_text(config, delivery, state, held=receipt or held)
+            except Exception as exc:
                 try:
-                    if not any(prompt_draft(config)):
-                        verify(config)
-                        subprocess.run([paths.TMUX, 'send-keys', '-t', config['id'], 'C-s'],
-                                       check=True, capture_output=True, timeout=5)
+                    if 'reached the agent input' in str(exc):
+                        terminal_clear_draft(config)
+                    else:
+                        clear_unsent(config, message)
                 except (RuntimeError, OSError, subprocess.SubprocessError):
                     pass
-            if isinstance(exc, (OSError, subprocess.SubprocessError)):
-                raise RuntimeError('Could not deliver the review message.') from exc
-            raise
+                if stashed:
+                    try:
+                        if not any(prompt_draft(config)):
+                            verify(config)
+                            subprocess.run([paths.TMUX, 'send-keys', '-t', config['id'], 'C-s'],
+                                           check=True, capture_output=True, timeout=5)
+                    except (RuntimeError, OSError, subprocess.SubprocessError):
+                        pass
+                if isinstance(exc, (OSError, subprocess.SubprocessError)):
+                    raise RuntimeError('Could not deliver the review message.') from exc
+                raise
+        # After the lock and the receipt, as before; still inside the reservation.
         if stashed:
             restore_check(config, stashed)
     return result
@@ -2236,7 +2241,8 @@ def change_signature(config):
             parts.append((info.st_ino, info.st_mtime_ns, info.st_size))
         except (OSError, TypeError):
             parts.append(None)
-    epoch = ask_bridge.pending.epoch(config['id']) if config.get('agent') == 'claude' else None
+    # sample_epoch also applies a release that is due, so an open stream sends the new epoch without a status read.
+    epoch = ask_bridge.pending.sample_epoch(config) if config.get('agent') == 'claude' else None
     return (*parts, injected_prompts.revision(config), epoch)
 
 

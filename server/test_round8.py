@@ -70,7 +70,11 @@ class PaneGuardTests(unittest.TestCase):
         self.now += bridge.SETTLE_SECONDS - .01
         self.assert_blocked()
         self.assertEqual(self.sampled_status(native)['holdEpoch'], epoch)
+        signature = server.change_signature(ENTRY)
         self.now += .01
+        # An open stream sees the release without a status read, so the page gets the new epoch.
+        self.assertNotEqual(server.change_signature(ENTRY), signature)
+        self.assertNotEqual(self.store.epoch(ENTRY['id']), epoch)
         fresh = self.sampled_status(native)['holdEpoch']
         self.assertNotEqual(fresh, epoch)
         with self.assertRaises(bridge.HoldEpochChanged), server.screen_write(ENTRY, {'holdEpoch': epoch}):

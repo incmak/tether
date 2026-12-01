@@ -864,6 +864,7 @@ class HookTests(unittest.TestCase):
     def test_hook_process_must_be_live_descendant(self):
         with patch.object(agents, 'process_start', return_value='child-start'), \
                 patch.object(bridge.procinfo, 'stat_fields', return_value=['S', *['0'] * 18, 'child-start']), \
+                patch.object(bridge.procinfo, 'stat_exists', return_value=True), \
                 patch.object(bridge.procinfo, 'parent', side_effect=lambda pid: {456: 124, 124: 123, 123: 1}[pid]):
             self.assertEqual(bridge.hook_process(456, 123), 'child-start')
             with self.assertRaises(ValueError):
