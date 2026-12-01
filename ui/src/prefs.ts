@@ -229,7 +229,7 @@ export function usePrefs({ syncZone = true } = {}) {
     setServerZone(current => current?.name === stored.zone && current?.preference === stored.prefs.timeZone
       ? current : { name: stored.zone, preference: stored.prefs.timeZone })
   }, [syncZone])
-  const latest = useRef(prefs)
+  const latest = useRef(prefs)  // The local copy and pending writes advance together, before React renders.
   const lastStored = useRef<Stored>(undefined)
   const pending = useRef<Shared>(loadPending())  // changed here, not saved yet
   const busy = useRef(false)
@@ -250,13 +250,12 @@ export function usePrefs({ syncZone = true } = {}) {
 
   const mergeLocal = useCallback((incoming: Shared) => {
     if (!Object.keys(incoming).length) return
-    setPrefs(current => {
-      const next = { ...current, ...incoming }
-      if (JSON.stringify(pick(next)) === JSON.stringify(pick(current))) return current
-      store(next)
-      latest.current = next
-      return next
-    })
+    const current = latest.current
+    const next = { ...current, ...incoming }
+    if (JSON.stringify(pick(next)) === JSON.stringify(pick(current))) return
+    latest.current = next
+    store(next)
+    setPrefs(next)
   }, [])
 
   const apply = useCallback((stored: Stored, fromPull = false) => {
@@ -383,16 +382,15 @@ export function usePrefs({ syncZone = true } = {}) {
   }, [pull])
 
   const update = useCallback((change: (current: Prefs) => Partial<Prefs>) => {
-    setPrefs(current => {
-      const next = { ...current, ...change(current) }
-      store(next)
-      latest.current = next
-      for (const key of SYNCED) if (JSON.stringify(next[key]) !== JSON.stringify(current[key])) (pending.current as Record<string, unknown>)[key] = next[key]
-      persist()
-      window.clearTimeout(timer.current)
-      timer.current = window.setTimeout(flush, 400)
-      return next
-    })
+    const current = latest.current
+    const next = { ...current, ...change(current) }
+    for (const key of SYNCED) if (JSON.stringify(next[key]) !== JSON.stringify(current[key])) (pending.current as Record<string, unknown>)[key] = next[key]
+    latest.current = next
+    store(next)
+    persist()
+    window.clearTimeout(timer.current)
+    timer.current = window.setTimeout(flush, 400)
+    setPrefs(next)
   }, [flush, persist])
   return [prefs, update, rejectedZone] as const
 }

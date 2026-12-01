@@ -4,7 +4,7 @@ import { ArrowDown, ArrowLeft, ArrowRight, ArrowUp, ChevronDown, FolderInput, Fo
 import { Spinner } from './Skeleton'
 import type { Api, GroupInfo, Pane } from './api'
 import { errorText } from './api'
-import { anchorOf, useModal } from './hooks'
+import { anchorOf } from './hooks'
 import { NameField } from './CreateFields'
 import { ListSearch } from './ListSearch'
 import { useListSearch } from './listSearch'
@@ -42,20 +42,22 @@ const STATE_DOT = { needs: 'approval', done: 'done', working: 'working', idle: '
 const STATE_WORD = { needs: 'needs you', done: 'done', working: 'working', idle: '' } as const
 
 /**
- * The group row above the tab strip (wide screens) and the group switcher left of it (phones).
+ * The group switcher beside the tab strip and the stack row in the legacy chat.
  * It shows only when the session has two or more places (Unstacked while it holds a tab, and each group).
  * `children` is the tab strip; it shows as before when the row does not.
  */
-export function GroupBar({ api, session, pane, hooks, onOpenPane, onUpdate, children, compact = false }: {
+export function GroupBar({ api, session, pane, hooks, onOpenPane, onUpdate, children, compact, desktop }: {
   compact?: boolean
-  api: Api; session: Session; pane: Pane; hooks: GroupHooks; onOpenPane: (pane: Pane) => void; onUpdate: () => void; children?: React.ReactNode
+  desktop?: boolean
+  api: Api; session: Session; pane: Pane; hooks: GroupHooks; onOpenPane: (pane: Pane) => void; onUpdate: () => void
+  children: (onStackDrag?: (over: HTMLElement | null) => void) => React.ReactNode
 }) {
   const groups = session.groups
   const current = groupOf(taskOf(pane, session.panes), groups)
   // Each group remembers its last tab on this device, so a switch back opens it again.
   useEffect(() => { if (groups?.length) rememberTab(session.id, current, pane.id) }, [groups?.length, session.id, current, pane.id])
   const [menu, setMenu] = useState<{ place: Place; at?: Anchor } | null>(null)
-  const [picking, setPicking] = useState(false)
+  const [picking, setPicking] = useState<{ at?: Anchor; carrying?: boolean } | null>(null)
   // Drag a stack to reorder it, like a tab (a mouse drags at once; the stack menu has Move left and Move right too).
   // `order` is the stack order shown while a drag runs and until the saved order comes back.
   const [dragged, setDragged] = useState<string | null>(null)
@@ -88,16 +90,17 @@ export function GroupBar({ api, session, pane, hooks, onOpenPane, onUpdate, chil
     observer.observe(box)
     return () => { box.removeEventListener('scroll', save); observer.disconnect() }
   }, [session.id, current, shown, compact])
-  if (!shown) return <>{children}</>
+  if (!shown) return <>{children()}</>
   const places = order ? [...all.filter(place => !place.id), ...order.flatMap(id => all.filter(place => place.id === id))] : all
-  const over = (event: React.DragEvent<HTMLButtonElement>, target: Place) => {
+  const over = (event: React.DragEvent<HTMLButtonElement>, target: Place, vertical: boolean) => {
     if (!dragged || !target.id) return
     event.preventDefault()
     event.dataTransfer.dropEffect = 'move'
     if (target.id === dragged) return
     const box = event.currentTarget.getBoundingClientRect()
     const ids = places.filter(place => place.id && place.id !== dragged).map(place => place.id)
-    const at = ids.indexOf(target.id) + (event.clientX > box.left + box.width / 2 ? 1 : 0)
+    const after = vertical ? event.clientY > box.top + box.height / 2 : event.clientX > box.left + box.width / 2
+    const at = ids.indexOf(target.id) + (after ? 1 : 0)
     const next = [...ids.slice(0, at), dragged, ...ids.slice(at)]
     if (next.join() !== places.filter(place => place.id).map(place => place.id).join()) setOrder(next)
   }
@@ -117,6 +120,30 @@ export function GroupBar({ api, session, pane, hooks, onOpenPane, onUpdate, chil
   }
   const waiting = waitingElsewhere(places, current)
   const movable = places.filter(place => place.id).length > 1  // two named stacks can swap, with or without Unstacked
+  const stackDrag = (place: Place, vertical: boolean): React.ButtonHTMLAttributes<HTMLButtonElement> => ({
+    draggable: !!place.id && movable,
+    onDragStart: event => {
+      if (!place.id) return
+      event.dataTransfer.effectAllowed = 'move'
+      event.dataTransfer.setData('text/plain', place.name)
+      setDragged(place.id)
+    },
+    onDragOver: event => over(event, place, vertical),
+    onDrop: event => { if (dragged) { event.preventDefault(); drop() } },
+    onDragEnd: () => { if (dragged) { setDragged(null); setOrder(null) } },
+  })
+  const below = (button: HTMLElement): Anchor => {
+    const box = button.getBoundingClientRect()
+    return { x: box.left, y: box.bottom + 4 }
+  }
+  const onStackDrag = desktop ? (button: HTMLElement | null) => {
+    if (button) {
+      const at = below(button)
+      setPicking(current => current ?? { at, carrying: true })
+    } else {
+      setPicking(current => current?.carrying ? null : current)
+    }
+  } : undefined
   return <>
     {!compact && <nav ref={row} className="group-row" aria-label={`Stacks of ${session.name}`}>
       {places.map(place => {
@@ -124,10 +151,7 @@ export function GroupBar({ api, session, pane, hooks, onOpenPane, onUpdate, chil
         const word = STATE_WORD[state]
         return <button key={place.id || 'main'} type="button" data-group-drop={place.id} aria-current={place.id === here.id ? 'true' : undefined}
           className={['group-tab', place.id === here.id ? 'active' : '', dragged === place.id ? 'dragging' : ''].filter(Boolean).join(' ')}
-          draggable={!!place.id && movable}
-          onDragStart={event => { if (!place.id) return; event.dataTransfer.effectAllowed = 'move'; event.dataTransfer.setData('text/plain', place.name); setDragged(place.id) }}
-          onDragOver={event => over(event, place)} onDrop={event => { if (dragged) { event.preventDefault(); drop() } }}
-          onDragEnd={() => { if (dragged) { setDragged(null); setOrder(null) } }}
+          {...stackDrag(place, false)}
           aria-label={`${place.name}, ${place.panes.length} ${place.panes.length === 1 ? 'tab' : 'tabs'}${word ? `, ${word}` : ''}`}
           title={place.id ? `${place.name}. Drag to reorder. Right-click for stack actions.` : 'Tabs that are in no stack'}
           onClick={event => go(place, anchorOf(event))}
@@ -141,30 +165,34 @@ export function GroupBar({ api, session, pane, hooks, onOpenPane, onUpdate, chil
       <button type="button" className="group-add" aria-label="New stack" title="New stack" aria-haspopup="dialog" onClick={event => { const box = event.currentTarget.getBoundingClientRect(); hooks.onNewStack(pane, { x: box.right - 392, y: box.bottom + 6 }) }}><Plus size={16} /></button>
     </nav>}
     <div className="group-strip">
-      <button type="button" className="group-switch" aria-haspopup="dialog" onClick={() => setPicking(true)}
+      <button type="button" className="group-switch" aria-haspopup="dialog" aria-expanded={desktop ? !!picking : undefined}
+        onClick={event => setPicking(desktop ? { at: below(event.currentTarget) } : {})}
         aria-label={`Stack: ${here.name}. Change stack${waiting ? `. ${waiting} ${waiting === 1 ? 'tab needs' : 'tabs need'} you in other stacks` : ''}`}>
         <span className="group-name">{here.name}</span>
         {waiting > 0 && <span className="group-badge" aria-hidden="true">{waiting}</span>}
         <ChevronDown size={14} aria-hidden="true" />
       </button>
-      {children}
+      {children(onStackDrag)}
     </div>
     {picking && <GroupSwitcher api={api} onUpdate={onUpdate} session={session} places={places} current={here.id} hooks={hooks}
-      onPick={place => { setPicking(false); go(place) }} onMenu={place => { setPicking(false); setMenu({ place }) }}
-      onNew={() => { setPicking(false); hooks.onNewStack(pane) }} onClose={() => setPicking(false)} />}
+      at={picking.at} stackDrag={desktop ? place => stackDrag(place, true) : undefined} error={error}
+      onPick={place => { setPicking(null); go(place, picking.at) }}
+      onMenu={place => { setPicking(null); setMenu({ place, at: picking.at }) }}
+      onNew={() => { setPicking(null); hooks.onNewStack(pane, picking.at) }} onClose={() => setPicking(null)} />}
     {menu && <GroupMenu api={api} session={session} place={menu.place} order={places.filter(place => place.id).map(place => place.id)} at={menu.at} from={pane} hooks={hooks} onClose={() => setMenu(null)} onDone={() => { setMenu(null); onUpdate() }} />}
   </>
 }
 
-/** The phone sheet: every place with its state, then New stack. */
-function GroupSwitcher({ api, onUpdate, session, places, current, hooks, onPick, onMenu, onNew, onClose }: {
+/** Every place with its state, then New stack. On desktop the list also accepts tab and stack drags. */
+function GroupSwitcher({ api, onUpdate, session, places, current, hooks, at, stackDrag, error, onPick, onMenu, onNew, onClose }: {
+  at?: Anchor; stackDrag?: (place: Place) => React.ButtonHTMLAttributes<HTMLButtonElement>; error: string
   api: Api; onUpdate: () => void; session: Session; places: Place[]; current: string; hooks: GroupHooks; onPick: (place: Place) => void; onMenu: (place: Place) => void; onNew: () => void; onClose: () => void
 }) {
-  const modal = useModal(true, onClose)
+  const dialog = useActionsDialog(at, onClose)
   const [suggesting, setSuggesting] = useState(false)
   const search = useListSearch(places, place => [place.name])
   const { shown, query, setQuery, input, setList, listKeys } = search
-  return <dialog {...modal} className="sheet" aria-labelledby="group-switch-title">
+  return <dialog {...dialog} aria-labelledby="group-switch-title">
     <div className="sheet-heading"><h2 id="group-switch-title">Stacks</h2><button type="button" className="icon-button" aria-label="Close" onClick={onClose}><X /></button></div>
     <p className="sheet-sub">{session.name}</p>
     {suggesting
@@ -177,7 +205,8 @@ function GroupSwitcher({ api, onUpdate, session, places, current, hooks, onPick,
             const state = topState(place.panes, hooks.seen, hooks.selected)
             const waiting = place.panes.filter(item => needsYou(item.state)).length
             return <div key={place.id || 'main'} className="group-list-row">
-              <button type="button" aria-current={place.id === current ? 'true' : undefined} onClick={() => onPick(place)}>
+              <button type="button" aria-current={place.id === current ? 'true' : undefined} data-group-drop={stackDrag ? place.id : undefined}
+                {...stackDrag?.(place)} onClick={() => onPick(place)}>
                 <span className={`state-dot ${STATE_DOT[state]}`} aria-hidden="true" />
                 <span className="group-name">{place.name}</span>
                 <small>{waiting ? `${waiting} ${waiting === 1 ? 'needs' : 'need'} you` : `${place.panes.length} ${place.panes.length === 1 ? 'tab' : 'tabs'}`}</small>
@@ -186,6 +215,7 @@ function GroupSwitcher({ api, onUpdate, session, places, current, hooks, onPick,
             </div>
           })}
           <hr />
+          {stackDrag && error && <p className="error" role="alert">{error}</p>}
           <button type="button" data-search-skip onClick={onNew}><Plus size={18} />New stack</button>
           {session.panes.length > 1 && <button type="button" data-search-skip onClick={() => setSuggesting(true)}><Sparkles size={18} />Suggest stacks…</button>}
         </div>

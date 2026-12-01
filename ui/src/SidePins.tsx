@@ -138,7 +138,7 @@ export function SidePins({ api, pins, sessions, seen, selected, onOpen, onPin, o
   }
 
   const content = <>
-    {chip ? <button ref={button} type="button" className="tablet-status-chip pins-status-chip"
+    {chip ? <button ref={button} type="button" className="compact-status-chip pins-status-chip"
       aria-label={label} title={label} aria-haspopup="dialog" aria-expanded={open} onClick={event => click(event, resetList)}>
       <Pin size={15} aria-hidden="true" /><span aria-hidden="true">{live.length}</span>
     </button> : <button ref={button} type="button" className={`agent-bubble side-pin-bubble ${waiting ? 'attention' : unreadCount ? 'unread' : ''} ${place.side} ${docked ? 'docked' : ''} ${dragging ? 'dragging' : ''} ${open ? 'open' : ''}`} style={shape}
@@ -185,5 +185,5 @@ export function SidePins({ api, pins, sessions, seen, selected, onOpen, onPin, o
       <div className="side-pin-announcement" aria-live="polite" aria-atomic="true">{announcement}</div>
     </div>}
   </>
-  return chip ? <div className="tablet-status-anchor">{content}</div> : content
+  return chip ? <div className="compact-status-anchor">{content}</div> : content
 }

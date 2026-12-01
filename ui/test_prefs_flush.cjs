@@ -136,14 +136,19 @@ function prefsHarness(initial, get, post, localStorage = storage()) {
   let slot = 0
   let pull
   let timer, renderError
+  let stateUpdates
   const layouts = []
   const react = {
     useState: init => {
       const i = slot++
       if (!(i in slots)) slots[i] = typeof init === 'function' ? init() : init
       return [slots[i], update => {
-        try { slots[i] = typeof update === 'function' ? update(slots[i]) : update }
-        catch (error) { renderError = error }  // React can run a state updater during render, outside the caller's try.
+        const apply = () => {
+          try { slots[i] = typeof update === 'function' ? update(slots[i]) : update }
+          catch (error) { renderError = error }  // React can run a state updater during render, outside the caller's try.
+        }
+        if (stateUpdates) stateUpdates.push(apply)
+        else apply()
       }]
     },
     useRef: current => (slots[slot++] ??= { current }),
@@ -173,6 +178,13 @@ function prefsHarness(initial, get, post, localStorage = storage()) {
   return {
     localStorage,
     render,
+    holdStateUpdates: () => {
+      const held = stateUpdates = []
+      return () => {
+        stateUpdates = undefined
+        for (const apply of held) apply()
+      }
+    },
     pull: async () => {
       render()
       pull()
@@ -191,6 +203,61 @@ function prefsHarness(initial, get, post, localStorage = storage()) {
 }
 
 const zonePrefs = (timeZone, get, post) => prefsHarness({ timeZone }, get, post)
+
+test('prefs keeps a newer layout and setting when an older save answers before render', async () => {
+  const desktop = (count, ...panes) => ({ desks: { $1: { count, panes } } })
+  const two = desktop(2, '%1', '%2')
+  const one = desktop(1, '%1')
+  const split = desktop(2, '%1', '%3')
+  const stored = { prefs: { layout: two, showPaths: false }, version: 1 }
+  let answer
+  const firstSave = new Promise(resolve => { answer = resolve })
+  const batches = []
+  const prefs = prefsHarness({}, stored, changes => {
+    batches.push(changes)
+    return batches.length === 1 ? firstSave : { prefs: changes, version: 3 }
+  })
+  const [, update] = await prefs.pull()
+  update(() => ({ layout: one }))
+  const save = prefs.flush()
+  assert.deepEqual(batches, [{ layout: one }])
+
+  const renderUpdates = prefs.holdStateUpdates()
+  update(() => ({ layout: split }))
+  update(() => ({ showPaths: true }))
+  answer({ prefs: { layout: one, showPaths: false, theme: 'dark' }, version: 2 })
+  await save
+  renderUpdates()
+
+  const [current] = prefs.render()
+  assert.deepEqual(plain(current.layout), split, 'the new split survives the earlier save answer')
+  assert.equal(current.showPaths, true, 'another locally changed key also survives')
+  assert.equal(current.theme, 'dark', 'an untouched key still takes the server value')
+  assert.deepEqual(prefs.saved().layout, split)
+  assert.deepEqual(JSON.parse(prefs.queued()), { layout: split, showPaths: true })
+  await prefs.flush()
+  assert.deepEqual(batches.at(-1), { layout: split, showPaths: true })
+  assert.equal(prefs.queued(), null)
+})
+
+test('prefs shows drafts from both devices while resending the newer local draft', async () => {
+  const local = { '%1': { text: 'Newer local draft', at: 2 } }
+  const remote = { '%1': { text: 'Older draft', at: 1 }, '%2': { text: 'Draft from another device', at: 3 } }
+  const merged = { ...remote, ...local }
+  const batches = []
+  const prefs = prefsHarness({ drafts: local }, { prefs: { drafts: remote }, version: 1 }, changes => {
+    batches.push(changes)
+    return { prefs: changes, version: 2 }
+  })
+  const [current] = await prefs.pull()
+  assert.deepEqual(plain(current.drafts), merged)
+  assert.deepEqual(prefs.saved().drafts, merged)
+  assert.deepEqual(JSON.parse(prefs.queued()), { drafts: merged })
+  await prefs.flush()
+  await new Promise(setImmediate)  // The reconciliation timer starts the async save without returning it.
+  assert.deepEqual(batches, [{ drafts: merged }])
+  assert.equal(prefs.queued(), null)
+})
 
 test('prefs shows the server zone for a confirmed fixed-offset preference', async () => {
   const prefs = zonePrefs('+05:30', { prefs: { timeZone: '+05:30' }, version: 1, zone: 'Pacific/Auckland' })

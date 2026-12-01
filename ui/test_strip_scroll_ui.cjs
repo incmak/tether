@@ -1,4 +1,4 @@
-// Strip scroll (stripScroll.ts): real wheel events (CDP) over a chat's stack row or tab strip, or 10 px above them, scroll
+// Strip scroll (stripScroll.ts): real wheel events (CDP) over the stack switch or tab strip, or 10 px above them, scroll
 // that strip and never switch tabs. The title row cancels the swipe (no Back/Forward). The chat, also just below the tab
 // strip, has no listener and keeps B81.
 // With the setting off and on the phone, nothing changes. Every API request stays in this page's fixtures; no terminal
@@ -11,7 +11,7 @@ const { getBrowser, shotsDir } = require('./browser_test_helper.cjs')
 const DIST = path.resolve(process.env.DIST || path.join(__dirname, 'dist'))
 const SHOTS = shotsDir('header-scroll')
 const pane = (id, name, extra) => ({ id, tmux_session: '$1', label: `project:0.${id.slice(1)}`, pane_name: name, agent: 'claude', dir: '/srv/project', state: 'Idle', writable: true, thread: `t${id.slice(1)}`, approval: null, ask: null, ...extra })
-// Many tabs with long names in ten stacks: both strips overflow at 1280 px. %1 to %12 are in "Ship"; the rest spread.
+// Many tabs with long names in ten stacks. The tabs of "Ship" overflow at 1280 px.
 const names = ['Deploy fix', 'Docs pass for the release notes', 'Review the parser change', 'Automation tether', 'BriskBot daily', 'Voice worker on CPU', 'Backlog detail pane', 'Header strips scroll', 'Sidebar fuzzy search', 'Release notes draft', 'Usage limits page', 'Agent map layout']
 const panes = names.map((name, i) => pane(`%${i + 1}`, name, { group: 'g0' }))
 const stacks = ['Ship', 'Automation tether', 'BriskBot website', 'Voice and dictation', 'Backlog and planning', 'Release work', 'Design system', 'Research notes', 'Ops and deploys', 'Customer follow-ups']
@@ -87,8 +87,9 @@ async function main() {
       window.__wheels = []
       addEventListener('wheel', event => window.__wheels.push(event.defaultPrevented), { passive: true })
     })
+    await page.clock.install()
     const selected = () => page.locator('[role="tab"][aria-selected="true"]').first().getAttribute('data-pane')
-    const current = () => page.locator('.group-tab[aria-current="true"] .group-name').first().textContent()
+    const current = () => page.locator('.group-switch .group-name').first().textContent()
     const finger = [2, 6, 14, 26, 38, 44, 40, 30, 26, 22, 18, 15, 12, 10, 8, 6, 5, 4, 3, 2, 1]
     const total = finger.reduce((sum, dx) => sum + dx, 0)
     // One swipe: the finger part and its momentum, then a pause so the next swipe is a new gesture.
@@ -96,7 +97,8 @@ async function main() {
       await page.mouse.move(at.x, at.y)
       await page.evaluate(() => { window.__wheels = [] })
       for (const dx of finger) await page.mouse.wheel(sign * dx, dy)
-      await page.waitForTimeout(260)
+      await page.waitForFunction(count => window.__wheels.length === count, finger.length)
+      await page.clock.runFor(200)
       return page.evaluate(() => window.__wheels)
     }
     const box = selector => page.locator(selector).first().boundingBox()
@@ -107,16 +109,17 @@ async function main() {
       await page.goto(`${origin}/chat/?session=%252${query}`, { waitUntil: 'load' })
       await page.locator('[role="tab"][data-pane="%2"][aria-selected="true"]').waitFor()
     }
-    const TABS = '.chat-panel .pane-tabs', ROW = '.chat-panel .group-row'
+    const TABS = '.chat-panel .pane-tabs', SWITCH = '.chat-panel .group-switch'
     const all = list => list.length === finger.length && list.every(Boolean)
     const none = list => list.length > 0 && list.every(value => !value)
 
     await open(1280)
-    await page.locator(ROW).waitFor()
+    await page.locator(SWITCH).waitFor()
     check('desktop layout', await page.evaluate(() => matchMedia('(min-width: 900px) and (hover: hover) and (pointer: fine)').matches))
-    check('both strips overflow at 1280 px', await page.evaluate(sel => sel.every(s => { const e = document.querySelector(s); return e.scrollWidth > e.clientWidth + 100 }), [TABS, ROW]))
-    check('the strips stop at their ends (overscroll-behavior-x: contain)', await page.evaluate(sel => sel.every(s => getComputedStyle(document.querySelector(s)).overscrollBehaviorX === 'contain'), [TABS, ROW]))
-    let tabs = await box(TABS), row = await box(ROW)
+    check('the strip overflows at 1280 px', await page.locator(TABS).evaluate(el => el.scrollWidth > el.clientWidth + 100))
+    check('the strip stops at its ends (overscroll-behavior-x: contain)', await page.locator(TABS).evaluate(el => getComputedStyle(el).overscrollBehaviorX === 'contain'))
+    let tabs = await box(TABS)
+    const stackSwitch = await box(SWITCH)
     const x = 640
     // 1. Over the tab strip: it scrolls natively; no tab switch.
     let wheels = await swipe(1, { x, y: tabs.y + tabs.height / 2 })
@@ -126,18 +129,20 @@ async function main() {
     await page.screenshot({ path: path.join(SHOTS, 'strip-scroll-tabs-1280.png') })
     wheels = await swipe(-1, { x, y: tabs.y + tabs.height / 2 })
     check('tab strip: a swipe right scrolls it back', await scrolled(TABS) < left && await selected() === '%2', String(await scrolled(TABS)))
-    // 2. Over the stack row: it scrolls; the stack and tab stay.
+    // 2. The stack switch shares the tab strip's scroll zone.
     const stack = await current()
-    wheels = await swipe(1, { x, y: row.y + row.height / 2 })
-    check('stack row: a swipe left scrolls it, no stack or tab switch', await scrolled(ROW) > 100 && await current() === stack && await selected() === '%2', `${await scrolled(ROW)} ${await current()}`)
+    await setScroll(TABS, 0)
+    const overSwitch = { x: stackSwitch.x + stackSwitch.width / 2, y: stackSwitch.y + stackSwitch.height / 2 }
+    wheels = await swipe(1, overSwitch)
+    check('stack switch: the swipe scrolls tabs without opening or switching', await scrolled(TABS) > 100 && all(wheels) && await current() === stack && await selected() === '%2')
     await page.screenshot({ path: path.join(SHOTS, 'strip-scroll-stacks-1280.png') })
-    // 3. The 10 px band above the stack row (over the title row) scrolls the stack row. Below the tab strip lies the chat:
-    // it has no listener (its scroll never waits), so a swipe there passes (B81).
-    await setScroll(TABS, 0); await setScroll(ROW, 0)
-    wheels = await swipe(1, { x, y: row.y - 8 })
-    check('band above the stack row: scrolls the stack row 1:1, cancelled (no Back)', Math.abs(await scrolled(ROW) - total) <= 1 && all(wheels) && await scrolled(TABS) === 0 && await selected() === '%2', `${await scrolled(ROW)} ${JSON.stringify(wheels)}`)
+    // 3. The band above the tabs scrolls them. Below the tabs the chat has no listener.
+    await setScroll(TABS, 0)
+    wheels = await swipe(1, { x, y: tabs.y - 6 })
+    check('band above the tabs: scrolls the tab strip 1:1, cancelled', Math.abs(await scrolled(TABS) - total) <= 1 && all(wheels) && await selected() === '%2')
+    await setScroll(TABS, 0)
     wheels = await swipe(1, { x, y: tabs.y + tabs.height + 4 })
-    check('just below the tab strip: the chat, not cancelled (B81), no strip scroll', none(wheels) && await scrolled(TABS) === 0, JSON.stringify(wheels))
+    check('just below the tabs: no strip scroll or cancellation', none(wheels) && await scrolled(TABS) === 0)
     check('the chat has no wheel listener of the header swipe', await page.evaluate(() => {
       const scroll = document.querySelector('.chat-scroll'), event = new WheelEvent('wheel', { deltaX: 40, bubbles: true, cancelable: true })
       scroll.dispatchEvent(event)
@@ -152,15 +157,15 @@ async function main() {
     check('no stacks, band above the tab strip: scrolls the tab strip, cancelled', await scrolled(TABS) > 100 && all(wheels), `${await scrolled(TABS)} ${JSON.stringify(wheels)}`)
     sessions = many
     await open(1280)
-    tabs = await box(TABS); row = await box(ROW)
+    tabs = await box(TABS)
     // 4. At the strip's end: the swipe stops there, cancelled.
     await setScroll(TABS, 'end')
     const end = await scrolled(TABS)
     wheels = await swipe(1, { x, y: tabs.y + tabs.height / 2 })
     check('at the end of the tab strip: no Back (cancelled), no tab switch', all(wheels) && await scrolled(TABS) === end && await selected() === '%2', JSON.stringify(wheels))
-    await setScroll(ROW, 0)
-    wheels = await swipe(-1, { x, y: row.y + row.height / 2 })
-    check('at the start of the stack row: no Forward (cancelled)', all(wheels) && await scrolled(ROW) === 0, JSON.stringify(wheels))
+    await setScroll(TABS, 0)
+    wheels = await swipe(-1, overSwitch)
+    check('over the stack switch at the start: no Forward (cancelled)', all(wheels) && await scrolled(TABS) === 0, JSON.stringify(wheels))
     // 5. The title row outside the zone: cancelled, nothing moves. The chat: B81.
     const title = await box('.chat-header .chat-title')
     wheels = await swipe(1, { x: title.x + title.width / 2, y: title.y + title.height / 2 })
@@ -169,22 +174,30 @@ async function main() {
     wheels = await swipe(1, await box('.chat-scroll').then(b => ({ x: b.x + b.width / 2, y: b.y + b.height / 2 })))
     check('chat: the swipe passes to the browser (B81 Back/Forward)', none(wheels), JSON.stringify(wheels))
     // 6. A mouse wheel (vertical) over a strip scrolls it sideways and glides; no tab switch. Up scrolls back.
-    const notches = async (dy, count, at) => {
+    const notches = async (dy, count, at, expected) => {
+      // Advance the test clock past the previous wheel gesture and its saved glide target.
+      await page.clock.fastForward(500)
       await page.mouse.move(at.x, at.y)
       await page.evaluate(() => { window.__wheels = [] })
-      for (let i = 0; i < count; i++) await page.mouse.wheel(0, dy)
-      await page.waitForTimeout(600)
+      for (let i = 0; i < count; i++) {
+        await page.mouse.wheel(0, dy)
+        await page.waitForFunction(length => window.__wheels.length === length, i + 1)
+      }
+      if (expected !== undefined) {
+        await page.waitForFunction(({ selector, expected }) => Math.abs(document.querySelector(selector).scrollLeft - expected) <= 1,
+          { selector: TABS, expected })
+      }
       return page.evaluate(() => window.__wheels)
     }
     await setScroll(TABS, 0)
-    wheels = await notches(100, 3, { x, y: tabs.y + tabs.height / 2 })
+    wheels = await notches(100, 3, { x, y: tabs.y + tabs.height / 2 }, 300)
     check('mouse wheel down over the tab strip: scrolls it right, cancelled, no tab switch', await scrolled(TABS) >= 250 && wheels.every(Boolean) && await selected() === '%2', `${await scrolled(TABS)} ${JSON.stringify(wheels)}`)
     const right = await scrolled(TABS)
-    await notches(-100, 1, { x, y: tabs.y + tabs.height / 2 })
+    await notches(-100, 1, { x, y: tabs.y + tabs.height / 2 }, right - 100)
     check('mouse wheel up over the tab strip: scrolls it back left', Math.abs(await scrolled(TABS) - (right - 100)) <= 2, `${right} -> ${await scrolled(TABS)}`)
-    await setScroll(ROW, 0)
-    await notches(100, 2, { x, y: row.y + row.height / 2 })
-    check('mouse wheel over the stack row: scrolls it right', await scrolled(ROW) >= 150, String(await scrolled(ROW)))
+    await setScroll(TABS, 0)
+    await notches(100, 2, overSwitch, 200)
+    check('mouse wheel over the stack switch: scrolls tabs right', await scrolled(TABS) >= 150, String(await scrolled(TABS)))
     await setScroll(TABS, 0)
     wheels = await notches(100, 1, { x: title.x + title.width / 2, y: title.y + title.height / 2 })
     check('mouse wheel over the title row: passes, no strip scroll', wheels.length > 0 && wheels.every(v => !v) && await scrolled(TABS) === 0, JSON.stringify(wheels))
@@ -192,7 +205,8 @@ async function main() {
     sessions = few
     await open(1280)
     tabs = await box(TABS)
-    check('few tabs: the strip does not overflow', await page.evaluate(s => { const e = document.querySelector(s); return e.scrollWidth <= e.clientWidth }, TABS))
+    const extra = await page.locator(TABS).evaluate(el => el.scrollWidth - el.clientWidth)
+    check('few tabs: the strip does not overflow', extra === 0, `${extra}px outside the strip`)
     wheels = await swipe(1, { x, y: tabs.y + tabs.height / 2 })
     check('strip without overflow: no Back (cancelled), no tab switch', all(wheels) && await selected() === '%2', JSON.stringify(wheels))
     sessions = many
@@ -233,7 +247,7 @@ async function main() {
     // around the strip also has data-pane; a move after the press must not drag the whole panel.
     sessions = few
     await open(1280)
-    const add = await box('.pane-tabs .tab-add')
+    const add = await box('.chat-header-tabs .tab-add')
     const panelMoved = () => page.evaluate(() => { const p = document.querySelector('.chat-panel'); return p.style.transform || getComputedStyle(p).transform !== 'none' ? p.style.transform || getComputedStyle(p).transform : '' })
     await page.mouse.move(add.x + add.width / 2, add.y + add.height / 2)
     await page.mouse.down()
@@ -241,9 +255,8 @@ async function main() {
     const pressMove = await panelMoved()
     await page.mouse.up()
     check('press on + and move 40 px: the chat panel does not move', !pressMove && !(await page.locator('.pane-tabs .dragging').count()), pressMove)
-    const strip = await box(TABS)
-    const gap = { x: Math.min(add.x + add.width + 40, strip.x + strip.width - 4), y: add.y + add.height / 2 }
-    const gapOk = await page.evaluate(({ x, y }) => document.elementFromPoint(x, y)?.matches('.pane-tabs'), gap)
+    const gap = { x: add.x + add.width + 12, y: add.y + add.height / 2 }
+    const gapOk = await page.evaluate(({ x, y }) => document.elementFromPoint(x, y)?.matches('.chat-header-tabs'), gap)
     await page.mouse.move(gap.x, gap.y)
     await page.mouse.down()
     await page.mouse.move(gap.x - 60, gap.y, { steps: 4 })
@@ -255,7 +268,7 @@ async function main() {
     await page.mouse.move(add.x + add.width / 2 - 10, add.y + add.height / 2, { steps: 2 })
     await page.mouse.move(add.x + add.width / 2, add.y + add.height / 2, { steps: 2 })
     await page.mouse.up()
-    check('press on +, small move, release on +: the new-task popover opens', await page.locator('.pane-tabs .tab-add').getAttribute('aria-expanded') === 'true')
+    check('press on +, small move, release on +: the new-task popover opens', await page.locator('.chat-header-tabs .tab-add').getAttribute('aria-expanded') === 'true')
     await page.keyboard.press('Escape')
     sessions = many
     check('no page errors', !pageErrors.length, pageErrors.join('; '))

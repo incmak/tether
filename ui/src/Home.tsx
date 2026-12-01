@@ -1,6 +1,5 @@
 import { useEffect, useLayoutEffect, useRef, useState } from 'react'
 import { RetryButton } from './Retry'
-import { HistoryButtons } from './HistoryButtons'
 import { groupOf, placeName } from './groups'
 import type { FocusEvent as ReactFocusEvent, KeyboardEvent as ReactKeyboardEvent, ReactNode, Ref } from 'react'
 import { BellRing, Check, ClipboardList, Hand, Menu, MessageCircle, Plus, Terminal } from 'lucide-react'
@@ -177,7 +176,6 @@ function ReminderCard({ api, item, now, reference, onOpen }: { api: Api; item: R
 function Blank({ title, text, children, onMenu, rootRef }: { title: string; text: string; children?: ReactNode; onMenu: () => void; rootRef?: Ref<HTMLElement> }) {
   // h1 takes focus when the last card leaves under it (Home's focus recovery reaches it through rootRef).
   return <section className="home home-blank" ref={rootRef}>
-    <HistoryButtons />
     <button type="button" className="icon-button mobile-menu" aria-label="Open sessions" onClick={onMenu}><Menu /></button>
     <div><Terminal size={32} strokeWidth={1.4} /><h1 tabIndex={-1}>{title}</h1>{text && <p>{text}</p>}{children}</div>
   </section>
@@ -264,7 +262,6 @@ export function Home({ api, groups: all, asks = [], later, reminders, sessions =
   return <section className="home" ref={root} aria-label="Home" onFocus={onFocus}>
     <div className="home-inner">
       <header className="home-head">
-        <HistoryButtons />
         <button type="button" className="icon-button mobile-menu" aria-label="Open sessions" onClick={onMenu}><Menu /></button>
         <h1 tabIndex={-1} aria-live="polite">{loaded ? headline(groups.needs.length, asks.length, reminders?.items.length ?? 0) : <><Bone w="9.5em" className="home-head-bone" /><span className="visually-hidden">Finding your agents…</span></>}</h1>
         {loaded && asks.length > 0 && <OldestButton items={asks} sessions={sessions} onOpen={onOpen} />}

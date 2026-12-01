@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from 'react'
 import type { KeyboardEvent as ReactKeyboardEvent, ReactNode } from 'react'
-import { Inbox as InboxIcon, X } from 'lucide-react'
+import { X } from 'lucide-react'
 import type { Api, Pane } from './api'
 import { AgentIcon, agentNames, paneTitle, shownIndex } from './Sidebar'
 import type { Session } from './Sidebar'
@@ -32,14 +32,6 @@ interface InboxProps {
   /** Decisions on work items, shown above the tabs that wait for input. */
   decisions?: ReactNode
   decisionCount?: number
-}
-
-/** The button in the workspace bar that shows and hides the list. */
-export function InboxButton({ count, open, onToggle }: { count: number; open: boolean; onToggle: () => void }) {
-  const label = `Needs you${count ? `, ${count}` : ''} (${MOD}I)`
-  return <button type="button" className="icon-button inbox-toggle" aria-label={label} title={label} aria-pressed={open} onClick={onToggle}>
-    <InboxIcon size={17} />{count > 0 && <span className="inbox-badge" aria-hidden="true">{count > 99 ? '99+' : count}</span>}
-  </button>
 }
 
 const focusRow = (id: string) => document.querySelector<HTMLButtonElement>(`.inbox [data-pane="${CSS.escape(id)}"] .inbox-open`)?.focus()

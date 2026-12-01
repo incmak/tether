@@ -21,7 +21,6 @@ import { baseName, crumbs, filesUrl, formatModified, formatSize, fullDate, gitTe
 import type { FileEntry, FileList, FilePreview, FileSearch, FileStat, PlacesData, SecretsState, Shape, SortKey, ViewMode } from './files'
 import './Explorer.css'
 import { wheelSideways } from './wheelSideways'
-import { HistoryButtons } from './HistoryButtons'
 import { useTetherZone } from './zone'
 
 const MENU_ICONS = { open: FolderOpen, add: AtSign, terminal: SquareTerminal, rename: Pencil, duplicate: CopyPlus, copyTo: Copy, moveTo: FolderInput, copyPath: Copy, pin: BookMarked, download: Download, trash: Trash2 }
@@ -477,7 +476,7 @@ export function Explorer({ api, panes, pane, target, onTarget, onAddToMessage, o
 
   return <section className="explorer" aria-label="Files">
     <aside className="fx-places" aria-label="Places">
-      <header className="fx-places-head"><HistoryButtons /><h1 className="fx-title">Files</h1></header>
+      <header className="fx-places-head"><h1 className="fx-title">Files</h1></header>
       <div className="fx-places-scroll">
         <h2 className="fx-group">Pinned</h2>
         <ul className="fx-place-list">
