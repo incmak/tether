@@ -90,19 +90,43 @@ export function useWindowControls(shown: boolean) {
     const root = document.querySelector('.app-shell')
     if (!overlay || !shown || !root) return
     let frame = 0
-    const panels = () => Array.from(document.querySelectorAll<HTMLElement>('.app-shell > *'))
-    const regions = () => [...panels(), ...root.querySelectorAll<HTMLElement>('.workspace :is(.slot, .panel-column)')]
+    const panels = (parent: Element): HTMLElement[] => Array.from(parent.children).flatMap(child =>
+      getComputedStyle(child).display === 'contents' ? panels(child) : child instanceof HTMLElement ? [child] : [])
+    const clearInsets = (panel: HTMLElement) => {
+      panel.removeAttribute('data-wco-below')
+      if (!panel.hasAttribute('data-wco')) return
+      panel.removeAttribute('data-wco')
+      for (const name of ['--wco-l', '--wco-r', '--wco-h']) panel.style.removeProperty(name)
+      if (!panel.style.length) panel.removeAttribute('style')
+    }
+    let watched = new Set<HTMLElement>()
     const measure = () => {
       frame = 0
+      const topPanels = panels(root)
+      const current = new Set([...topPanels, ...root.querySelectorAll<HTMLElement>('.workspace :is(.slot, .panel-column)')])
+      if (watched.size !== current.size || [...watched].some(panel => !current.has(panel))) {
+        for (const panel of watched) {
+          if (current.has(panel)) continue
+          sizes.unobserve(panel)
+          clearInsets(panel)
+        }
+        for (const panel of current) if (!watched.has(panel)) sizes.observe(panel)
+        watched = current
+      }
+      const containers = [...root.querySelectorAll('.workspace :is(.workspace-body, .slots)')]
+      if (containers.length !== watchedContainers.length || containers.some((node, index) => node !== watchedContainers[index])) {
+        slotChanges.disconnect()
+        for (const container of containers) slotChanges.observe(container, { childList: true })
+        watchedContainers = containers
+      }
       const visible = overlay.visible
       const area = overlay.getTitlebarAreaRect()
       let under: HTMLElement | null = null
-      for (const panel of regions()) {
+      for (const panel of current) {
         const box = panel.getBoundingClientRect()
         const inset = visible ? controlInsets(box, { x: area.x, width: area.width, height: area.height }, window.innerWidth) : null
         if (!inset || (!inset.left && !inset.right)) {
-          if (panel.hasAttribute('data-wco')) { panel.removeAttribute('data-wco'); for (const name of ['--wco-l', '--wco-r', '--wco-h']) panel.style.removeProperty(name) }
-          panel.removeAttribute('data-wco-below')
+          clearInsets(panel)
           continue
         }
         panel.setAttribute('data-wco', (inset.left ? 'l' : '') + (inset.right ? 'r' : ''))
@@ -115,29 +139,23 @@ export function useWindowControls(shown: boolean) {
       if (visible && area.height > 0) {
         // The panel that shows under the right-hand controls (overlays such as resize handles let clicks through).
         const x = Math.min(window.innerWidth - 2, (area.width > 0 ? area.x + area.width : window.innerWidth) + 8)
-        under = document.elementFromPoint(x, area.height / 2)?.closest<HTMLElement>('.app-shell > *') ?? null
+        for (let node = document.elementFromPoint(x, area.height / 2); node && node !== root; node = node.parentElement) {
+          if (node instanceof HTMLElement && topPanels.includes(node)) { under = node; break }
+        }
       }
       // Glass: the panels draw a patch of --g-wco under the controls (glass.css), so the boxes take that colour.
       const glass = root.getAttribute('data-surface') === 'glass'
-      const patch = glass ? panels().find(panel => panel.hasAttribute('data-wco') && !panel.classList.contains('panel-handles')) : undefined
+      const patch = glass ? topPanels.find(panel => panel.hasAttribute('data-wco') && !panel.classList.contains('panel-handles')) : undefined
       const patchColour = patch ? solid(getComputedStyle(patch, patch.getAttribute('data-wco')!.includes('r') ? '::after' : '::before').backgroundColor) : null
       const colour = visible && under && !themeColorHeld() ? patchColour ?? shownColour(under) : null
       if (colour) document.querySelectorAll<HTMLMetaElement>('meta[name="theme-color"]').forEach(meta => { if (meta.content !== colour) meta.content = colour })
     }
     const later = () => { if (!frame) frame = requestAnimationFrame(measure) }
     const sizes = new ResizeObserver(later)
-    const slotChanges = new MutationObserver(() => watch())
-    const watch = () => {
-      sizes.disconnect()
-      slotChanges.disconnect()
-      for (const panel of regions()) sizes.observe(panel)
-      for (const container of root.querySelectorAll('.workspace :is(.workspace-body, .slots)')) {
-        slotChanges.observe(container, { childList: true })
-      }
-      later()
-    }
+    let watchedContainers: Element[] = []
+    const slotChanges = new MutationObserver(later)
     // Panels come and go (inbox, layout panels), and a layout change moves them without a resize of the window.
-    const changes = new MutationObserver(watch)
+    const changes = new MutationObserver(later)
     changes.observe(root, { childList: true, attributes: true, attributeFilter: ['style', 'class', 'data-grid', 'data-layout', 'data-gap', 'data-backdrop', 'data-fill'] })
     // A scheme or layout theme rewrites its style element and resets the theme-color: measure again after it.
     const themes = new MutationObserver(later)
@@ -148,7 +166,7 @@ export function useWindowControls(shown: boolean) {
     dark.addEventListener('change', later)
     overlay.addEventListener('geometrychange', later)
     window.addEventListener('resize', later)
-    watch()
+    later()
     return () => { cancelAnimationFrame(frame); sizes.disconnect(); changes.disconnect(); slotChanges.disconnect(); themes.disconnect(); mode.disconnect(); dark.removeEventListener('change', later); overlay.removeEventListener('geometrychange', later); window.removeEventListener('resize', later) }
   }, [shown])
 }

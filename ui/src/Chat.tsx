@@ -82,9 +82,11 @@ import { CodexTrustCard } from './CodexTrust'
 import { useCodexTrust } from './codexTrustState'
 import { HOLD_MS } from './gesture'
 import { foreignQueued } from './queueMatch'
+import { restoreReadingAnchor, takeReadingAnchor } from './readingAnchor'
+import type { ReadingAnchor } from './readingAnchor'
 
 
-interface ChatProps { compactChrome?: boolean; tablet?: boolean; showTabs?: boolean; liveReplyPreview: boolean; /** Desktop: a trackpad swipe over the stack row or tab strip scrolls it, not Back/Forward (Settings). */ headerSwipe?: boolean; pane: Pane; session: Session | undefined; api: Api; onMenu: () => void; onUpdate: () => void; draft: string; setDraft: (text: string) => void; onOpenPane: (pane: Pane) => void; onSessionActions: (at?: Anchor) => void; onPaneActions: (pane: string, at?: Anchor) => void; onSplit: (direction: 'right' | 'down') => void; onFork: () => void; onContinued: (id: string) => void; onReorder: (ids: string[]) => void; micOk: boolean; chime: boolean; readAloud: boolean; handsFree: boolean; slot?: SlotControls; running?: number; sidePin?: SidePinControls; allPanes: Pane[]; headerExtra?: ReactNode; statusChips?: ReactNode; askBar?: ReactNode; groupHooks?: GroupHooks; onDropGroup?: (pane: string, group: string) => void; onBacklogAdd?: (text: string, pane: Pane) => void; /** The × close and multi-select on the tab strip (tabSelection.ts). */ tabPick?: TabPickControls }
+interface ChatProps { inWorkspace: boolean; compactChrome?: boolean; tablet?: boolean; showTabs?: boolean; liveReplyPreview: boolean; /** Desktop: a trackpad swipe over the stack row or tab strip scrolls it, not Back/Forward (Settings). */ headerSwipe?: boolean; pane: Pane; session: Session | undefined; api: Api; onMenu: () => void; onUpdate: () => void; draft: string; setDraft: (text: string) => void; onOpenPane: (pane: Pane) => void; onSessionActions: (at?: Anchor) => void; onPaneActions: (pane: string, at?: Anchor) => void; onSplit: (direction: 'right' | 'down') => void; onFork: () => void; onContinued: (id: string) => void; onReorder: (ids: string[]) => void; micOk: boolean; chime: boolean; readAloud: boolean; handsFree: boolean; slot?: SlotControls; running?: number; sidePin?: SidePinControls; allPanes: Pane[]; headerExtra?: ReactNode; statusChips?: ReactNode; askBar?: ReactNode; groupHooks?: GroupHooks; onDropGroup?: (pane: string, group: string) => void; onBacklogAdd?: (text: string, pane: Pane) => void; /** The × close and multi-select on the tab strip (tabSelection.ts). */ tabPick?: TabPickControls }
 /** Desktop workspace controls for a Chat shown in a slot next to other slots. */
 export interface SlotControls { index: number; zoomed: boolean; onZoom: () => void; onClose?: () => void; onPick?: () => void; onDragStart?: (event: React.DragEvent) => void; onSwapTo?: (to: number) => void }
 export interface SidePinControls { pinned: boolean; index: number; total: number; note: string; onToggle(): void; onNote(text: string): void; onStep(dir: 1 | -1): void }
@@ -288,7 +290,7 @@ function useSteadyPreview(text: string | undefined) {
   return text && preview.ready ? text : undefined
 }
 
-export function Chat({ compactChrome = false, tablet = false, showTabs = true, liveReplyPreview, headerSwipe = false, pane, session, api, onMenu, onUpdate, draft, setDraft, onOpenPane, onSessionActions, onPaneActions, onSplit, onFork, onContinued, onReorder, micOk, chime, readAloud, handsFree, slot, running = 0, sidePin, allPanes, headerExtra, statusChips, askBar, groupHooks, onDropGroup, onBacklogAdd, tabPick }: ChatProps) {
+export function Chat({ inWorkspace, compactChrome = false, tablet = false, showTabs = true, liveReplyPreview, headerSwipe = false, pane, session, api, onMenu, onUpdate, draft, setDraft, onOpenPane, onSessionActions, onPaneActions, onSplit, onFork, onContinued, onReorder, micOk, chime, readAloud, handsFree, slot, running = 0, sidePin, allPanes, headerExtra, statusChips, askBar, groupHooks, onDropGroup, onBacklogAdd, tabPick }: ChatProps) {
   useTetherZone()
   const desktopCompact = compactChrome && !tablet
   const agentBrowser = useAgentBrowser(api)
@@ -705,14 +707,31 @@ export function Chat({ compactChrome = false, tablet = false, showTabs = true, l
   const restore = useRef(scrollByPane.get(pane.id) ?? null)
   const sticky = useRef(scrollByPane.get(pane.id)?.bottom ?? true)
   const anchor = useRef<{ height: number; top: number } | null>(null)
+  const reading = useRef<{ width: number; anchor: ReadingAnchor | null; restoredTop: number | null }>({
+    width: 0, anchor: null, restoredTop: null,
+  })
+  const readingFrame = useRef<number | null>(null)
   // The chat stands still while text in it is selected: a scroll under the finger would move the selection.
   const frozen = useRef(false)
   const followBottom = useCallback(() => {
     if (!sticky.current || anchor.current) return false
     const selection = window.getSelection()
     frozen.current = !!selection && !selection.isCollapsed && !!viewport.current?.contains(selection.anchorNode)
+    if (!frozen.current) {
+      reading.current.anchor = null
+      reading.current.restoredTop = null
+    }
     return !frozen.current
   }, [])
+  const rememberReadingPosition = useCallback(() => {
+    if (readingFrame.current !== null) return
+    readingFrame.current = requestAnimationFrame(() => {
+      readingFrame.current = null
+      const view = viewport.current, position = reading.current
+      if (!view || !position.width || view.clientWidth !== position.width || view.scrollTop === position.restoredTop || followBottom()) return
+      position.anchor = takeReadingAnchor(view)
+    })
+  }, [followBottom])
   const keysRef = useRef<HTMLDivElement>(null)
   // Menus opened from ⋯ hang below it, right-aligned (a popover is 288px wide).
   const menuAnchor = (): Anchor | undefined => { const box = keysRef.current?.getBoundingClientRect(); return box && { x: box.right - 288, y: box.bottom + 4 } }
@@ -841,7 +860,7 @@ export function Chat({ compactChrome = false, tablet = false, showTabs = true, l
   // the top layer (popover), under the … button and inside the window, and it moves when the window or slot resizes (B378).
   useLayoutEffect(() => {
     const keys = keysRef.current, menu = keys?.querySelector<HTMLElement>('.keys-menu'), panel = panelRef.current
-    if (!keysOpen || !keys || !menu || !panel?.closest('.workspace') || typeof menu.showPopover !== 'function') return
+    if (!keysOpen || !inWorkspace || !keys || !menu || !panel || typeof menu.showPopover !== 'function') return
     menu.popover = 'manual'
     menu.showPopover()
     const place = () => {
@@ -861,8 +880,14 @@ export function Chat({ compactChrome = false, tablet = false, showTabs = true, l
     const observer = new ResizeObserver(place)
     observer.observe(panel)
     window.addEventListener('resize', place)
-    return () => { observer.disconnect(); window.removeEventListener('resize', place); if (menu.matches(':popover-open')) menu.hidePopover() }
-  }, [keysOpen])
+    return () => {
+      observer.disconnect()
+      window.removeEventListener('resize', place)
+      if (menu.matches(':popover-open')) menu.hidePopover()
+      menu.removeAttribute('popover')
+      menu.removeAttribute('style')
+    }
+  }, [inWorkspace, keysOpen])
   // When a header or menu action hides the focused control (a menu item closes the menu, Back to chat folds the terminal
   // button, a pin folds), focus moves to the … button, not to the page (WCAG 2.4.3). Only while focus was in this header.
   // A resize can hide it too: a menu item or header button folds or unfolds at a container breakpoint.
@@ -925,14 +950,43 @@ export function Chat({ compactChrome = false, tablet = false, showTabs = true, l
     return () => document.removeEventListener('selectionchange', caughtUp)
   }, [followBottom])
   useEffect(() => {
+    const view = viewport.current, list = content.current
+    if (!view || !list) return
+    const position = reading.current
+    position.width = view.clientWidth
     const observer = new ResizeObserver(() => {
-      if (hold.current && viewport.current && Date.now() < hold.current.until) viewport.current.scrollTop = hold.current.top
-      else if (viewport.current && followBottom()) viewport.current.scrollTop = viewport.current.scrollHeight
+      const width = view.clientWidth
+      const widthChanged = width > 0 && width !== position.width
+      if (hold.current && Date.now() < hold.current.until) {
+        view.scrollTop = hold.current.top
+        if (widthChanged) {
+          position.restoredTop = null
+          rememberReadingPosition()
+        }
+      } else if (followBottom()) {
+        view.scrollTop = view.scrollHeight
+      } else if (widthChanged && position.anchor) {
+        if (restoreReadingAnchor(view, position.anchor)) {
+          // A resize scroll can clamp at either end. Keep the anchor until the reader moves again.
+          position.restoredTop = view.scrollTop
+        } else {
+          position.anchor = null
+          position.restoredTop = null
+          rememberReadingPosition()
+        }
+      }
+      if (widthChanged) position.width = width
     })
-    if (content.current) observer.observe(content.current)
-    if (viewport.current) observer.observe(viewport.current)
-    return () => observer.disconnect()
-  }, [followBottom, term])
+    observer.observe(list)
+    observer.observe(view)
+    return () => {
+      observer.disconnect()
+      if (readingFrame.current !== null) cancelAnimationFrame(readingFrame.current)
+      readingFrame.current = null
+      position.anchor = null
+      position.restoredTop = null
+    }
+  }, [followBottom, rememberReadingPosition, term])
   const lastFailure = useRef<unknown>(null)
   const cardError = useRef(false)
   async function write(path: string, body: object) {
@@ -1394,8 +1448,18 @@ export function Chat({ compactChrome = false, tablet = false, showTabs = true, l
     <div className="chat-pager" id={tabPanelId} role={session && showTabs ? 'tabpanel' : undefined} aria-label={session && showTabs ? chatTitle(pane, session) : undefined}><div className="chat-page" ref={page}>
     <ThreadPrimitive.Root className={opening ? 'thread opening' : 'thread'}><div className="chat-scroll" ref={viewport} onTouchStart={swipeStart} onTouchMove={event => { pullMove(event); swipeMove(event) }} onTouchEnd={swipeEnd} onTouchCancel={swipeCancel} onScroll={() => {
       const view = viewport.current
-      if (view && hold.current && Date.now() < hold.current.until && Math.abs(view.scrollTop - hold.current.top) > 2) return
-      if (view) { hold.current = null; sticky.current = view.scrollHeight - view.scrollTop - view.clientHeight < 90; setJump(!sticky.current); scrollByPane.set(pane.id, { top: view.scrollTop, limit, bottom: sticky.current }) }
+      if (!view) return
+      if (hold.current && Date.now() < hold.current.until && Math.abs(view.scrollTop - hold.current.top) > 2) return
+      const position = reading.current
+      if (!hold.current && position.anchor && view.clientWidth !== position.width) return
+      if (hold.current || sticky.current || view.scrollTop !== position.restoredTop) {
+        hold.current = null
+        position.restoredTop = null
+        sticky.current = view.scrollHeight - view.scrollTop - view.clientHeight < 90
+        setJump(!sticky.current)
+        rememberReadingPosition()
+      }
+      scrollByPane.set(pane.id, { top: view.scrollTop, limit, bottom: sticky.current })
     }}><div className="messages" ref={content}>
       {error && !data && <div className="inline-error" role="alert">{error}<RetryButton label="Retry" className="" onRetry={refresh} /></div>}
       {loading && <Skeleton label="Loading conversation…" className="sk-chat">

@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react'
+import { useEffect, useLayoutEffect, useRef, useState } from 'react'
 import type { ReactNode } from 'react'
 import { ChevronUp, Search, X } from 'lucide-react'
 import type { Pane } from './api'
@@ -13,6 +13,8 @@ import type { Side } from './workspace'
 const PAD = 8, GAP = 8
 
 interface WorkspaceProps {
+  /** No view: one pane, no workspace chrome. Same element types and keys as the full tree, so the chat stays mounted across the breakpoint (B505). */
+  bare?: boolean
   layout: DesktopLayout
   slots: Pane[]
   focus: number
@@ -35,7 +37,7 @@ type Drop = { index: number; mode: 'replace' | 'swap' | 'session' | Side }
 const EDGE = 0.28
 
 /** Desktop workspace: a grid of slots with dividers you can drag, or move with the arrow keys. */
-export function Workspace({ layout, slots, focus, zoomed, onFocus, onLayout, renderSlot, recent, panels, onDropPane, onDropSession, onDropChat, onSwap }: WorkspaceProps) {
+export function Workspace({ bare, layout, slots, focus, zoomed, onFocus, onLayout, renderSlot, recent, panels, onDropPane, onDropSession, onDropChat, onSwap }: WorkspaceProps) {
   const shown = zoomed ? slots.slice(focus, focus + 1) : slots
   const count = shown.length
   const stacked = count === 2 && !!layout.stack
@@ -47,12 +49,25 @@ export function Workspace({ layout, slots, focus, zoomed, onFocus, onLayout, ren
   const frame = useRef(0)
   const pending = useRef<(() => void) | null>(null)
   const [drag, setDrag] = useState<string | null>(null)
+  const [drop, setDrop] = useState<Drop | null>(null)
+  // Leaving the workspace cancels interactions with the dividers and drop targets.
+  if (bare && (drag || draft || drop)) {
+    setDrag(null)
+    setDraft(null)
+    setDrop(null)
+  }
   useEffect(() => () => cancelAnimationFrame(frame.current), [])
   const grid = useRef<HTMLDivElement>(null)
+  useLayoutEffect(() => {
+    if (!bare) return
+    cancelAnimationFrame(frame.current)
+    frame.current = 0
+    pending.current = null
+    draftRef.current = null
+  }, [bare])
   const bounds = draft?.cols ?? columnBounds(layout, count)
   const row = draft?.row ?? clampRow(layout.row)
   const saveCols = (next: number[]) => onLayout({ cols: { ...layout.cols, [count]: next } })
-  const [drop, setDrop] = useState<Drop | null>(null)
   // Where a drag would land: a slot header swaps; a pane replaces the slot, or adds a slot when held over its right edge.
   const dropAt = (event: React.DragEvent<HTMLElement>, index: number): Drop | null => {
     const types = event.dataTransfer.types
@@ -129,24 +144,30 @@ export function Workspace({ layout, slots, focus, zoomed, onFocus, onLayout, ren
       }}><span aria-hidden="true" /></div>
   }
 
-  return <div className="workspace">
-    {recent && <div className="recent-tabs-row">
+  return <div className={bare ? 'pane-host' : 'workspace'}>
+    {!bare && recent && <div className="recent-tabs-row">
       {recent.strip}
       <button type="button" className="icon-button recent-toggle" aria-label="Hide recent tabs" title="Hide recent tabs"
         aria-controls="recent-tabs" onClick={recent.onHide}><ChevronUp size={16} aria-hidden="true" /></button>
     </div>}
-    <div className="workspace-body">
-    <div ref={grid} className={count > 1 ? 'slots multi' : 'slots single'} style={{ gridTemplateColumns: columns > 1 ? tracks(bounds) : undefined, gridTemplateRows: rows > 1 ? tracks([row]) : undefined }}>
-      {shown.map((pane, at) => { const index = zoomed ? focus : at; return <section key={pane.id} data-slot={index} className={index === focus ? 'slot focused' : 'slot'} aria-label={`Slot ${index + 1}`}
-        onPointerDownCapture={() => { if (index !== focus) onFocus(index) }} onFocusCapture={() => { if (index !== focus) onFocus(index) }} {...dropProps(index)}>
-        {renderSlot(pane, index, count)}
-        <div className="drop-hint touch-drop-hint" aria-hidden="true" />
-        {drop?.index === index && <div className={`drop-hint ${drop.mode}`} aria-hidden="true"><span>{hint(drop.mode)}</span></div>}
-      </section> })}
-      {columns > 1 && bounds.map((share, j) => divider('col', j, share, columns))}
-      {rows > 1 && divider('row', 0, row, 2)}
-    </div>
-    {panels}
+    <div className={bare ? 'pane-host-body' : 'workspace-body'}>
+      <div ref={grid} className={bare ? 'pane-host-slots' : count > 1 ? 'slots multi' : 'slots single'}
+        style={bare ? undefined : { gridTemplateColumns: columns > 1 ? tracks(bounds) : undefined, gridTemplateRows: rows > 1 ? tracks([row]) : undefined }}>
+        {shown.map((pane, at) => {
+          const index = zoomed ? focus : at
+          const focusSlot = bare ? undefined : () => { if (index !== focus) onFocus(index) }
+          return <section key={pane.id} className={bare ? 'pane-host-slot' : index === focus ? 'slot focused' : 'slot'}
+            data-slot={bare ? undefined : index} aria-label={bare ? undefined : `Slot ${index + 1}`}
+            onPointerDownCapture={focusSlot} onFocusCapture={focusSlot} {...(bare ? undefined : dropProps(index))}>
+            {renderSlot(pane, index, count)}
+            {!bare && <div className="drop-hint touch-drop-hint" aria-hidden="true" />}
+            {!bare && drop?.index === index && <div className={`drop-hint ${drop.mode}`} aria-hidden="true"><span>{hint(drop.mode)}</span></div>}
+          </section>
+        })}
+        {!bare && columns > 1 && bounds.map((share, j) => divider('col', j, share, columns))}
+        {!bare && rows > 1 && divider('row', 0, row, 2)}
+      </div>
+      {!bare && panels}
     </div>
   </div>
 }

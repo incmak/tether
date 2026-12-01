@@ -190,7 +190,7 @@ test('tablet shell destinations, panel, shared usage, and scroll at keyboard hei
   const menu = page.getByRole('menu', { name: 'More' })
   // Lazy placeholders share the region name but get replaced before the layout is measured.
   const mountedRegion = name => page.getByRole('region', { name, exact: true }).and(page.locator('section:not(.lazy-panel)'))
-  const chat = page.locator('.app-shell.tablet-shell > .chat-panel')
+  const chat = page.locator('.app-shell.tablet-shell .chat-panel')
   const terminalToggle = chat.locator('.terminal-toggle')
   const settings = rail.getByRole('button', { name: 'Settings' })
   await visible(rail)
@@ -323,7 +323,7 @@ test('tablet shell destinations, panel, shared usage, and scroll at keyboard hei
   const running = page.getByRole('dialog', { name: 'Running now' })
   await running.getByRole('button', { name: /Deploy check/ }).tap()
   await hidden(running)
-  const composer = page.locator('.app-shell.tablet-shell > .chat-panel[data-pane="%2"] .chat-page form.composer')
+  const composer = page.locator('.app-shell.tablet-shell .chat-panel[data-pane="%2"] .chat-page form.composer')
   await visible(composer)
   await composer.locator('textarea').focus()
   await page.setViewportSize({ width: 1200, height: 420 })
