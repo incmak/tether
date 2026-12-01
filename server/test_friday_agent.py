@@ -3469,7 +3469,7 @@ class FridayAPITests(unittest.IsolatedAsyncioTestCase):
                 'function': {'name': 'list_chats', 'arguments': '{}'}}
 
     async def tool_flow(self, user, responses, proposal=None, *, aggregate=False, trim=False, think_grant=None,
-                        think_close_question=None, before_tool_calls=None):
+                        think_close_question=None, before_tool_calls=None, next_speech=None):
         """Drive Pipecat completions and return the downstream frame and dispatch order."""
         from pipecat.processors.aggregators.llm_context import LLMContext
         from pipecat.processors.aggregators.llm_response_universal import LLMAssistantAggregator
@@ -3490,7 +3490,7 @@ class FridayAPITests(unittest.IsolatedAsyncioTestCase):
         llm._setup = SimpleNamespace(observer=None, enable_metrics=True, enable_usage_metrics=False,
             report_only_initial_ttfb=False, pipeline_worker=SimpleNamespace(app_resources=None, worker_runner=None))
         messages = [{'role': 'user', 'content': user}] if isinstance(user, str) else list(user)
-        context = LLMContext(messages)
+        context = session.context = LLMContext(messages)
         if think_close_question is not None:
             llm._think_close_reply = (messages[0], think_close_question)
         assistant = None
@@ -3566,6 +3566,9 @@ class FridayAPITests(unittest.IsolatedAsyncioTestCase):
             with patch.object(FrameProcessor, 'push_frame', push), patch.object(
                     friday.time, 'time', side_effect=lambda: elapsed[0]):
                 for number, (text, delay, calls) in enumerate(responses):
+                    if number == 1 and next_speech is not None:
+                        session.new_turn()
+                        context.add_message({'role': 'user', 'content': next_speech})
                     current = []
                     for index, (name, args, result) in enumerate(calls):
                         llm.register_function(name, llm.handle_browser_tool, cancel_on_interruption=False)
@@ -3589,7 +3592,6 @@ class FridayAPITests(unittest.IsolatedAsyncioTestCase):
                         context.add_message({'role': 'tool', 'content': '{}'})
         finally:
             await llm._client.close()
-        session.context = context
         session.call_log = llm.call_log
         return session, frames
 
@@ -3606,7 +3608,8 @@ class FridayAPITests(unittest.IsolatedAsyncioTestCase):
                    {'role': 'user', 'content': 'Yes.'}]
         with patch.object(friday, 'mint_think_ticket', return_value='test-ticket'):
             session, frames = await self.tool_flow(history, [('', 1, [action])], replace(proposal, heard=True, turn=0))
-        self.assertEqual(session.think_grant, dict(id='T1', pane=None, thread=None, role=friday.THINK_ROLE))
+        self.assertEqual(session.think_grant, dict(id='T1', pane=None, thread=None, role=friday.THINK_ROLE,
+                                                 speech_boundary=history[1]))
         self.assertIn(('page', {'t': 'thinking', 'd': {'id': 'T1', 'title': 'Office'}}), frames)
         self.assertIn(('dispatch', 'think_start'), frames)
         self.assertIn('Opening a thinking chat with Claude about Office. It takes about a minute.',
@@ -3727,29 +3730,69 @@ class FridayAPITests(unittest.IsolatedAsyncioTestCase):
         self.assertIn(('dispatch', 'think_say'), frames)
         self.assertEqual(session.last_dispatch, dict(expected, ticket='server-say'))
 
-    async def test_thinking_say_uses_only_the_latest_spoken_message(self):
-        first, current = 'Save the old plan for later.', 'Use the south window.'
+    async def test_thinking_say_relays_both_utterances_after_an_interruption(self):
+        first, current = 'Keep the NORTH window!', 'Use the south window too.'
         history = [{'role': 'user', 'content': text} for text in (first, current)]
         grant = dict(id='T1', pane='%12', thread='actual-thread', role=friday.THINK_ROLE)
         live = dict(grant, state='ready', role_ok=True)
-        expected = dict(id='T1', pane='%12', thread='actual-thread', text=current)
+        expected = dict(id='T1', pane='%12', thread='actual-thread', text=f'{first} {current}')
         result = dict(ok=True, id='T1', n=2, state='thinking')
+        action = ('think_say', {'text': expected['text'].lower()}, result)
         with patch.object(friday, 'resolve_think_grant', return_value=live), patch.object(
                 friday, 'mint_think_ticket', return_value='test-ticket') as mint:
-            with self.subTest(call='current message'):
-                session, frames = await self.tool_flow(history, [('', 1, [('think_say', {'text': current}, result)])],
-                                                       think_grant=grant)
-                mint.assert_called_once_with('say', expected)
-                self.assertIn(('dispatch', 'think_say'), frames)
+            session, frames = await self.tool_flow(history, [('', 1, [action, action])], think_grant=grant)
+        mint.assert_called_once_with('say', expected)
+        self.assertEqual(frames.count(('dispatch', 'think_say')), 1)
+        self.assertEqual(session.last_dispatch, dict(expected, ticket='test-ticket'))
+
+    async def test_thinking_say_checks_controls_in_either_utterance(self):
+        grant = dict(id='T1', pane='%12', thread='actual-thread', role=friday.THINK_ROLE)
+        live = dict(grant, state='ready', role_ok=True)
+        ideas = 'Use the south window.'
+        for control in ('Stop thinking.', 'Talk to you.', 'Read all of it.', 'Close the thinking chat.'):
+            for words in ((control, ideas), (ideas, control)):
+                with self.subTest(words=words), patch.object(friday, 'resolve_think_grant', return_value=live), patch.object(
+                        friday, 'mint_think_ticket', return_value='test-ticket') as mint:
+                    history = [{'role': 'user', 'content': text} for text in words]
+                    actions = [('think_say', {'text': ' '.join(words)}, {'ok': True})]
+                    if control == 'Close the thinking chat.':
+                        actions.append(('think_close', {}, {'ok': True}))
+                    session, frames = await self.tool_flow(history, [('', 1, actions)], think_grant=grant)
+                    mint.assert_not_called()
+                    self.assertNotIn(('dispatch', 'think_say'), frames)
+                    errors = [f.result for f in frames if isinstance(f, self.rt.FunctionCallResultFrame)
+                              and f.function_name == 'think_say']
+                    stays_active = control == 'Read all of it.'
+                    expected = ('The user asked Friday to act on the thinking chat.' if stays_active
+                                or control == 'Close the thinking chat.' else friday.NO_THINK_GRANT)
+                    self.assertEqual(errors, [{'error': expected}])
+                    self.assertIs(session.think_grant, grant if stays_active else None)
+                    self.assertEqual(frames.count(('page', {'t': 'thinking', 'd': None})), int(not stays_active))
+                    if control == 'Close the thinking chat.':
+                        self.assertIn(('dispatch', 'think_close'), frames)
+
+    async def test_thinking_say_excludes_speech_before_start_or_resume_without_an_acknowledgment(self):
+        target = dict(id='T1', pane='%12', thread='actual-thread', role=friday.THINK_ROLE)
+        live = dict(target, state='ready', role_ok=True)
+        for name, args, result, binding, speech in (
+                ('think_start', {'topic': 'Office', 'first': 'Keep the north window.'}, {'ok': True, 'id': 'T1'},
+                 (None,), 'Use the south window.'),
+                ('think_resume', {}, None, ('T1', '%12', 'actual-thread'), 'Yes.')):
+            with self.subTest(name=name), patch.object(friday, 'resolve_think_grant', return_value=live), patch.object(
+                    friday, 'mint_think_ticket', return_value='test-ticket') as mint:
+                proposal = friday.SendProposal(name, 'Office', args.get('first', ''), 0, heard=True, target=binding)
+                history = [{'role': 'assistant', 'content': friday.send_readback(proposal)},
+                           {'role': 'user', 'content': 'Yes.'}]
+                actions = [('think_say', {'text': f'Yes. {speech}'}, {'ok': True}),
+                           ('think_say', {'text': speech}, {'ok': True, 'id': 'T1', 'n': 2, 'state': 'thinking'})]
+                session, frames = await self.tool_flow(history, [('', 1, [(name, args, result)]), ('', 1, actions)],
+                                                       proposal, next_speech=speech)
+                expected = dict(id='T1', pane='%12', thread='actual-thread', text=speech)
+                self.assertEqual(session.llm.tool_run.last_user_text, speech)
+                self.assertEqual(session.llm.tool_run.user_texts, (speech,))
+                self.assertEqual([call.args for call in mint.call_args_list if call.args[0] == 'say'], [('say', expected)])
+                self.assertEqual(frames.count(('dispatch', 'think_say')), 1)
                 self.assertEqual(session.last_dispatch, dict(expected, ticket='test-ticket'))
-            with self.subTest(call='joined messages'):
-                mint.reset_mock()
-                joined = {'text': f'{first} {current}'}
-                _, frames = await self.tool_flow(history, [('', 1, [('think_say', joined, result)])], think_grant=grant)
-                mint.assert_not_called()
-                self.assertNotIn(('dispatch', 'think_say'), frames)
-                self.assertIn({'error': friday.THINK_OWN_WORDS}, [f.result for f in frames
-                              if isinstance(f, self.rt.FunctionCallResultFrame) and f.function_name == 'think_say'])
 
     async def test_thinking_ticket_failure_is_spoken_without_browser_dispatch(self):
         proposal = friday.SendProposal('think_start', 'Office', 'Keep the north window.', 0, heard=True, target=(None,))
@@ -3801,7 +3844,8 @@ class FridayAPITests(unittest.IsolatedAsyncioTestCase):
                 [{'role': 'assistant', 'content': readback}, {'role': 'user', 'content': 'Yes.'}],
                 [('', 1, [resume])], proposal)
         resolve.assert_called_once_with('T1')
-        self.assertEqual(session.think_grant, dict(id='T1', pane='%12', thread='actual-thread', role=friday.THINK_ROLE))
+        self.assertEqual(session.think_grant, dict(id='T1', pane='%12', thread='actual-thread', role=friday.THINK_ROLE,
+                                                 speech_boundary={'role': 'user', 'content': 'Yes.'}))
         self.assertIsNone(session.pending_proposal)
         self.assertNotIn(('dispatch', 'think_resume'), frames)
         self.assertIn(('page', {'t': 'thinking', 'd': {'id': 'T1', 'title': 'Office'}}), frames)

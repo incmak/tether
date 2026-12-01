@@ -151,6 +151,7 @@ SYSTEM_PROMPT = (
     'On no or pick it up, call think_resume to ask for consent to resume. '
     'Call think_resume again on yes to "Pick up the thinking chat". '
     'With the thinking chat active in this call, pass the user\'s ideas and answers to it with think_say in their own words; '
+    'relay all unrelayed speech from the current turn in order, after the chat was opened or picked up. '
     'do not answer planning questions yourself unless asked. When the user says read all of it, call think_read with all. '
     'When think_read queues the reading, let it speak for itself. '
     'When the user says talk to you, stop thinking, stop the thinking chat, or close it, stop relaying; '
@@ -1153,9 +1154,14 @@ def leaves_think_relay(words, title=''):
             or think_close_requested(words, title) or norm(words).removesuffix(' please') == 'close it')
 
 
+def any_utterance(texts, joined, test):
+    """True when the joined turn or any single utterance in it passes test. A control word in any utterance counts."""
+    return test(joined) or any(test(text) for text in texts)
+
+
 def check_tool(name, args, source, last_user_text, used, previous_assistant='', pending=None, user_turn=0,
                *, suggestions=(), readback_debt=False, drop_followup=False, draft_topics=None, think_grant=None,
-               think_title='', current_user_text=None):
+               think_title='', user_texts=()):
     """Return a short refusal, without changing the originating turn's state."""
     guarded_action = name in ACTION_TOOLS and name != 'open_panel'
     if source == 'event' and guarded_action:
@@ -1211,17 +1217,19 @@ def check_tool(name, args, source, last_user_text, used, previous_assistant='', 
             if live or 'think_resume' in used:
                 return 'Answer the pending read-back before relaying.'
             text = args.get('text')
-            words = last_user_text if current_user_text is None else current_user_text
+            words = last_user_text
             if not isinstance(text, str) or not norm(words) or norm(text) != norm(words):
                 return THINK_OWN_WORDS
-            if (leaves_think_relay(last_user_text, think_title) or think_close_confirmed(last_user_text, previous_assistant)
-                    or norm(last_user_text).removesuffix(' please') == 'read all of it'):
+            if any_utterance(user_texts, last_user_text, lambda words: (
+                    leaves_think_relay(words, think_title) or think_close_confirmed(words, previous_assistant)
+                    or norm(words).removesuffix(' please') == 'read all of it')):
                 return 'The user asked Friday to act on the thinking chat.'
             if args.get('skill') is not None and args['skill'] not in friday_think.PLANNING_SKILLS:
                 return 'Choose an allowed planning skill.'
         if name == 'think_close':
-            asked = think_close_requested(last_user_text, think_title)
-            yes = not live and think_close_confirmed(last_user_text, previous_assistant)
+            asked = any_utterance(user_texts, last_user_text, lambda words: think_close_requested(words, think_title))
+            yes = not live and any_utterance(user_texts, last_user_text,
+                                             lambda words: think_close_confirmed(words, previous_assistant))
             if name in used or not (asked or yes):
                 return THINK_CLOSE_REFUSAL
             if not think_grant or (think_grant.get('close_only') and not yes):
@@ -2743,8 +2751,7 @@ def runtime_types():
             if call.name == 'think_start' and getattr(self.session, 'close_task', None) is None:
                 ident = result.get('id')
                 if isinstance(ident, str) and friday_think.CHAT_ID.fullmatch(ident):
-                    self.session.think_grant = dict(id=ident, pane=None, thread=None, role=THINK_ROLE)
-                    self.session.think_title = call.args['topic']
+                    self.set_think_grant(dict(id=ident, pane=None, thread=None, role=THINK_ROLE), call.args['topic'])
                     think_changed = True
             if call.name in SEND_TOOLS:
                 self.readback_budget.reset(SendProposal.from_args(call.name, call.args, 0))
@@ -3230,6 +3237,13 @@ def runtime_types():
                                        if ident in active_ids}
             return params
 
+        def set_think_grant(self, grant, title):
+            # Keep the last user message by identity. If context trimming removes it,
+            # every earlier user message is gone as well.
+            grant['speech_boundary'] = next((message for message in reversed(self.session.context.get_messages())
+                                             if is_real_user(message)), None)
+            self.session.think_grant, self.session.think_title = grant, title
+
         def prepare_run(self, messages):
             # Inspect original context roles, before Pipecat converts its
             # developer follow-up to user. State and tool results grant no turn.
@@ -3248,7 +3262,7 @@ def runtime_types():
                 declined = replay = prompt_send_cue = False
                 close_question = None
                 grant = getattr(self.session, 'think_grant', None)
-                current_user_text = ''
+                spoken = []
                 if self.run_source == 'speech':
                     self.user_turn += 1
                     close_reply = self._think_close_reply
@@ -3257,15 +3271,18 @@ def runtime_types():
                     if i >= 0 and friday_think.is_close_question(previous):
                         # Keep the consumed marker so a second answer cannot use the unrecorded-model fallback.
                         self._think_close_reply = (messages[i], ThinkCloseQuestion(None))
-                    spoken = [m['content'].strip() for m in messages[i + 1:]
+                    boundary = grant.get('speech_boundary') if grant else None
+                    speech_start = next((j + 1 for j in range(len(messages) - 1, i, -1)
+                                         if messages[j] is boundary), i + 1)
+                    spoken = [m['content'].strip() for m in messages[speech_start:]
                               if is_real_user(m) and isinstance(m.get('content'), str)
                               and m['content'].strip() and not m['content'].startswith(EVENT_PREFIX)]
                     self.last_user_text = ' '.join(spoken)
-                    current_user_text = spoken[-1] if spoken else ''
                     if close_question:
                         close_question.answered = True
                     if (grant and (close_only := grant.get('close_only'))
-                            and (close_question is not close_only or not think_close_confirmed(self.last_user_text, previous))):
+                            and (close_question is not close_only or not any_utterance(
+                                spoken, self.last_user_text, lambda words: think_close_confirmed(words, previous)))):
                         self.session.think_grant = None
                     live = proposal is not None and proposal.live(self.user_turn)
                     if not live or (not proposal.follows(previous) and (proposal.heard or previous)):
@@ -3286,7 +3303,7 @@ def runtime_types():
                                                    for i, word in enumerate(words))
                                            and not confirms(proposal, self.last_user_text))
                 self.tool_run = SimpleNamespace(source=self.run_source,
-                    last_user_text=self.last_user_text, current_user_text=current_user_text, used=set(),
+                    last_user_text=self.last_user_text, user_texts=tuple(spoken), used=set(),
                     drop_followup=drop_followup,
                     previous_assistant=previous,
                     think_close_question=close_question,
@@ -3325,10 +3342,13 @@ def runtime_types():
             after_question = False
             if name == 'think_close' and run and run.source == 'speech':
                 run.think_close_attempted = True
-                after_question = think_close_confirmed(run.last_user_text, run.previous_assistant)
+                after_question = any_utterance(getattr(run, 'user_texts', ()), run.last_user_text,
+                                               lambda words: think_close_confirmed(words, run.previous_assistant))
             tool_grant = getattr(self.session, 'think_grant', None)
             if run and name == 'think_close':
                 tool_grant = run.think_grant
+            elif run and name == 'think_say' and tool_grant is not run.think_grant:
+                tool_grant = None
             elif (run and name == 'think_read' and tool_grant is None
                     and run.think_grant and run.think_grant.get('close_only')):
                 # The answer may have dropped the grant. It still cannot authorize a read on this turn.
@@ -3338,8 +3358,8 @@ def runtime_types():
                 run.used if run else set(), run.previous_assistant if run else '',
                 proposal, run.user_turn if run else 0, suggestions=run.suggestions if run else (),
                 readback_debt=readback_debt, drop_followup=getattr(run, 'drop_followup', False),
-                think_grant=tool_grant,
-                think_title=think_title, current_user_text=run.current_user_text if run else '')
+                think_grant=tool_grant, think_title=think_title,
+                user_texts=getattr(run, 'user_texts', ()) if run else ())
             response = self._active_response.get()
             if name == 'think_say' and run and run.readback_spoken:
                 reason = 'Answer the pending read-back before relaying.'
@@ -3493,7 +3513,7 @@ def runtime_types():
                             raise friday_notes.NotesError(friday_think.GONE, 409)
                         grant = think_resume_grant(proposal, target, self.session.think_grant)
                         self.session.pending_proposal = None
-                        self.session.think_grant, self.session.think_title = grant, proposal.chat
+                        self.set_think_grant(grant, proposal.chat)
                         run.succeeded_action = True
                         await self.session.send_thinking_state()
                         text = f'Picking up the thinking chat about {proposal.chat}.'
@@ -3507,7 +3527,7 @@ def runtime_types():
                             raise friday_notes.NotesError(friday_think.BUSY, 409)
                         if self.session.pending_proposal is not None:
                             raise friday_notes.NotesError('Answer the pending read-back before relaying.', 409)
-                        args = dict(text=run.current_user_text, **({'skill': args['skill']} if args.get('skill') else {}))
+                        args = dict(text=run.last_user_text, **({'skill': args['skill']} if args.get('skill') else {}))
                         params.arguments = dict(args, id=target['id'], pane=target['pane'], thread=target['thread'])
                     elif name == 'think_read':
                         result = await asyncio.to_thread(friday_think.read_reply, target['id'], args['which'])
@@ -3625,12 +3645,14 @@ def runtime_types():
             run = self.prepare_run(run_messages)
             speech_run = run is not None and run.source == 'speech'
             close_request = speech_run and (
-                think_close_requested(run.last_user_text, run.think_title)
-                or think_close_confirmed(run.last_user_text, run.previous_assistant))
+                any_utterance(getattr(run, 'user_texts', ()), run.last_user_text, lambda words: (
+                    think_close_requested(words, run.think_title)
+                    or think_close_confirmed(words, run.previous_assistant))))
             if (self.run_source == 'speech' and not close_request and run.think_grant is not None
                     and not run.think_grant.get('close_only')
                     and self.session.think_grant is run.think_grant
-                    and leaves_think_relay(run.last_user_text, run.think_title)):
+                    and any_utterance(getattr(run, 'user_texts', ()), run.last_user_text,
+                                      lambda words: leaves_think_relay(words, run.think_title))):
                 await self.session.clear_think_grant(run.think_grant)
             context.set_messages(messages)
             response = self._active_response.get()
