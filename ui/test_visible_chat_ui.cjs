@@ -1,0 +1,257 @@
+// B716. Drive the built UI with synthetic sessions, prefs and notifications.
+const assert = require('node:assert/strict')
+const fs = require('node:fs/promises')
+const path = require('node:path')
+const { getBrowser, prefsStore, shotsDir } = require('./browser_test_helper.cjs')
+
+const DIST = path.resolve(process.env.DIST || path.join(__dirname, 'dist'))
+const SHOTS = process.env.SHOTS && shotsDir('visible-chat')
+const ORIGIN = 'http://visible-chat.localhost'
+const MIME = { '.html': 'text/html', '.js': 'text/javascript', '.css': 'text/css', '.svg': 'image/svg+xml' }
+const pane = (id, project, title) => ({
+  id: `%${id}`, tmux_session: project === 'Origin' ? '$1' : '$2', label: `${project}:0.${id}`,
+  pane_name: title, agent: 'claude', dir: '/work', thread: `thread-${id}`, state: 'Idle', writable: true,
+})
+const nav = (page, name) => page.getByRole('navigation', { name: 'Tether', exact: true })
+  .getByRole('button', { name, exact: true })
+const chat = (page, id) => page.locator(`.chat-panel[data-pane="%${id}"]`)
+const chatPage = (page, id) => chat(page, id).locator('.chat-page')
+const place = (page, screen, id) => page.waitForFunction(({ screen, id }) =>
+  history.state?.layer === 0 && history.state.place?.screen === screen && history.state.place?.pane === `%${id}`,
+{ screen, id })
+const current = (page, name) => page.waitForFunction(label =>
+  [...document.querySelectorAll('nav[aria-label="Tether"] [aria-current="page"]')]
+    .some(button => (button.getAttribute('aria-label') || button.textContent.trim()) === label), name)
+
+async function openCover(page, width, cover) {
+  if (cover === 'Share' && width < 768) {
+    await nav(page, 'More').click()
+    await page.getByRole('menuitem', { name: 'Share', exact: true }).click()
+  } else await nav(page, cover).click()
+  await current(page, cover === 'Share' && width < 768 ? 'More' : cover)
+  await page.getByRole('region', { name: cover, exact: true }).waitFor()
+}
+
+async function search(page, query, result) {
+  await page.keyboard.press('Control+k')
+  const dialog = page.getByRole('dialog', { name: 'Search', exact: true })
+  await dialog.getByRole('combobox').fill(query)
+  const option = dialog.getByRole('option').filter({ has: page.locator('.command-label').filter({ hasText: result }) })
+  await option.click()
+  await dialog.waitFor({ state: 'hidden' })
+}
+
+const seen = (page, id) => page.evaluate(id =>
+  JSON.parse(localStorage.getItem('tmux-chat.prefs.v1')).seen?.[`%${id}`] ?? 0, id)
+const waitSeen = (page, id, finish) => page.waitForFunction(({ id, finish }) =>
+  (JSON.parse(localStorage.getItem('tmux-chat.prefs.v1')).seen?.[`%${id}`] ?? 0) >= finish, { id, finish })
+const visibility = (page, state) => page.evaluate(state => {
+  window.fixtureVisibility = state
+  document.dispatchEvent(new Event('visibilitychange'))
+}, state)
+const addNotice = (page, id) => page.evaluate(tag => window.fixtureNotices.add(tag), `session-%${id}`)
+const hasNotice = (page, id) => page.evaluate(tag => window.fixtureNotices.has(tag), `session-%${id}`)
+const waitDismissed = (page, id) => page.waitForFunction(tag => !window.fixtureNotices.has(tag), `session-%${id}`)
+
+async function openFixture(page, width) {
+  const panes = [pane(1, 'Origin', 'Origin report'), pane(2, 'Release project', 'Review candidate'),
+    pane(3, 'Release project', 'Second review')]
+  const prefs = prefsStore({ prefs: { selected: '%1', lastPane: { $2: '%3' }, voiceOff: true, attention: false } })
+  await page.setViewportSize({ width, height: width === 320 ? 640 : 800 })
+  await page.emulateMedia({ reducedMotion: 'reduce', colorScheme: 'light' })
+  await page.addInitScript(initial => {
+    localStorage.setItem('tmux-chat.prefs.synced', '1')
+    localStorage.setItem('tmux-chat.prefs.v1', JSON.stringify(initial))
+    localStorage.removeItem('tmux-chat.prefs.pending')
+    window.fixtureVisibility = 'visible'
+    Object.defineProperties(document, {
+      visibilityState: { get: () => window.fixtureVisibility },
+      hidden: { get: () => window.fixtureVisibility === 'hidden' },
+    })
+    window.fixtureNotices = new Set()
+    navigator.serviceWorker.register = () => Promise.reject(new Error('Fixture only'))
+    navigator.serviceWorker.getRegistration = async () => ({
+      getNotifications: async ({ tag }) => window.fixtureNotices.has(tag)
+        ? [{ close: () => window.fixtureNotices.delete(tag) }] : [],
+    })
+  }, prefs.get().prefs)
+  await page.routeWebSocket('**/*', socket => socket.close())
+  await page.route('**/*', async route => {
+    const request = route.request(), url = new URL(request.url())
+    if (url.origin !== ORIGIN) return route.abort('blockedbyclient')
+    const response = json => route.fulfill({ json })
+    if (url.pathname.startsWith('/terminal/')) return route.fulfill({ body: '<body>Fixture terminal</body>', contentType: 'text/html' })
+    if (url.pathname.startsWith('/chat/') && !url.pathname.endsWith('/sw.js')) {
+      const file = path.resolve(DIST, url.pathname.slice(6) || 'index.html')
+      if (!file.startsWith(DIST + path.sep)) return route.abort()
+      try { return await route.fulfill({ body: await fs.readFile(file), contentType: MIME[path.extname(file)] }) }
+      catch (error) { if (error.code === 'ENOENT') return route.fulfill({ status: 404 }); throw error }
+    }
+    if (!url.pathname.startsWith('/mobile/api/')) return route.fulfill({ status: 404 })
+    const endpoint = url.pathname.slice('/mobile/api/'.length)
+    if (request.method() !== 'GET') return endpoint === 'prefs'
+      ? response(prefs.post(request.postDataJSON())) : route.fulfill({ status: 405 })
+    if (endpoint === 'prefs') return response(prefs.get())
+    if (endpoint === 'sessions') return response({ sessions: panes, default_thread: panes[0].thread })
+    if (endpoint === 'codex-runs') return response({ pane: url.searchParams.get('session'), running: 0, runs: [] })
+    if (endpoint === 'chat') {
+      const target = panes.find(pane => pane.id === url.searchParams.get('session')) ?? panes[0]
+      return response({ ...target, session: target.id, earlier: 0, limit: 100, messages: [{
+        id: target.thread, role: 'assistant', text: `Fixture reply for ${target.pane_name}.`, time: '2026-01-01T09:00:00Z',
+      }] })
+    }
+    if (endpoint.endsWith('stream')) return route.fulfill({ status: 204 })
+    return response({
+      'files/list': { path: '~', entries: [], truncated: false }, 'files/places': { home: '~', sessions: [], pinned: [] },
+      'share/list': { files: [], next: null, usage: { used: 0, count: 0, quota: 1e9 } },
+      'share/uploads': { uploads: [] }, history: { chats: [], next: null, counts: {}, dirs: [] },
+      'work/board': { revision: 1, projects: [], items: [], stages: [] }, 'side-shells': { shells: [] },
+      'projects/backlog': { text: '', version: 'v1' },
+      footer: { observed: true, notices: [] }, subagents: { agents: [], tasks: [] },
+    }[endpoint] ?? {})
+  })
+  await page.clock.install()
+  await page.goto(ORIGIN + '/chat/')
+  await chatPage(page, 1).getByText('Fixture reply for Origin report.').waitFor()
+  return async id => {
+    const target = panes.find(pane => pane.id === `%${id}`)
+    const finish = await page.evaluate(() => Date.now() / 1000)
+    target.finished = finish
+    const polled = page.waitForResponse(async response => response.url().endsWith('/api/sessions') &&
+      (await response.json()).sessions.some(pane => pane.id === target.id && pane.finished === finish))
+    await page.clock.fastForward(4200)
+    await polled
+    // Wait for the session response and the React commit before inspecting prefs.
+    await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))))
+    return finish
+  }
+}
+
+async function screenshot(page, name) {
+  if (SHOTS) await page.screenshot({ path: path.join(SHOTS, name + '.png'), animations: 'disabled' })
+}
+
+async function main() {
+  const browser = await getBrowser()
+  let failed = 0
+  try {
+    if (SHOTS) await fs.mkdir(SHOTS, { recursive: true })
+    const context = browser.contexts()[0]
+    assert(context && context.pages().length < 3, 'Browser has no free fixture tab')
+    const run = async (name, width, check) => {
+      const label = `${name}-${width}`
+      if (process.env.CASE && !label.includes(process.env.CASE)) return
+      const page = await context.newPage()
+      page.setDefaultTimeout(4500)
+      page.setDefaultNavigationTimeout(9000)
+      const errors = []
+      page.on('pageerror', error => errors.push(error.stack?.split('\n').slice(0, 3).join(' ') ?? error.message))
+      try {
+        const finish = await openFixture(page, width)
+        await check(page, finish)
+        assert.deepEqual(errors, [])
+        await screenshot(page, label)
+        console.log('PASS', label)
+      } catch (error) {
+        failed++
+        await screenshot(page, label).catch(() => {})
+        console.error('FAIL', label, error.message.split('\n')[0])
+        if (errors.length) console.error('Page errors:', errors.join(' | '))
+      } finally {
+        await page.close()
+      }
+    }
+    for (const width of [320, 1280]) {
+      for (const cover of ['Files', 'Share']) {
+        await run(`search-from-${cover.toLowerCase()}`, width, async page => {
+          await openCover(page, width, cover)
+          await place(page, cover.toLowerCase(), 1)
+          await search(page, 'Review candidate', /^Release project · Review candidate/)
+          await chatPage(page, 2).getByText('Fixture reply for Review candidate.').waitFor()
+          await current(page, 'Chats')
+          assert.equal(await page.evaluate(() => document.activeElement?.closest('.chat-panel')?.dataset.pane), '%2')
+          await place(page, 'chats', 2)
+          await page.evaluate(() => history.back())
+          await place(page, cover.toLowerCase(), 1)
+          await current(page, cover === 'Share' && width === 320 ? 'More' : cover)
+          await page.evaluate(() => history.forward())
+          await place(page, 'chats', 2)
+          await chatPage(page, 2).waitFor()
+        })
+        await run(`seen-behind-${cover.toLowerCase()}`, width, async (page, finish) => {
+          await openCover(page, width, cover)
+          await addNotice(page, 1)
+          const finished = await finish(1)
+          await visibility(page, 'hidden')
+          await visibility(page, 'visible')
+          assert(await seen(page, 1) < finished, 'A covered reply was marked seen')
+          assert(await hasNotice(page, 1), 'A covered reply notification was dismissed')
+          await nav(page, 'Chats').click()
+          await waitSeen(page, 1, finished)
+          await waitDismissed(page, 1)
+        })
+      }
+    }
+    await run('compact-multi-tab', 320, async page => {
+      await openCover(page, 320, 'Share')
+      await search(page, 'Release project', /^Release project$/)
+      await chatPage(page, 3).getByText('Fixture reply for Second review.').waitFor()
+      await current(page, 'Chats')
+    })
+    for (const width of [320, 1280]) {
+      await run('terminal-back-to-chat', width, async page => {
+        await nav(page, 'Terminals').click()
+        const back = chat(page, 1).getByRole('button', { name: 'Back to chat', exact: true })
+        await back.click()
+        await chatPage(page, 1).waitFor()
+        await current(page, 'Chats')
+        await place(page, 'chats', 1)
+        await page.evaluate(() => history.back())
+        await back.waitFor()
+        await current(page, 'Terminals')
+        await page.evaluate(() => history.forward())
+        await chatPage(page, 1).waitFor()
+        await current(page, 'Chats')
+      })
+    }
+    await run('split-chat-and-terminal', 1280, async (page, finish) => {
+      await search(page, 'Release project', /^Release project$/)
+      await chatPage(page, 2).waitFor()
+      await chatPage(page, 3).waitFor()
+      await nav(page, 'Terminals').click()
+      const back = chat(page, 2).getByRole('button', { name: 'Back to chat', exact: true })
+      await back.waitFor()
+      await addNotice(page, 2)
+      await addNotice(page, 3)
+      const hidden = await finish(2)
+      const visible = await finish(3)
+      await waitSeen(page, 3, visible)
+      await waitDismissed(page, 3)
+      assert(await seen(page, 2) < hidden, 'A reply behind its terminal was marked seen')
+      assert(await hasNotice(page, 2), 'A terminal dismissed a chat notification')
+      await back.click()
+      await current(page, 'Chats')
+      await waitSeen(page, 2, hidden)
+      await waitDismissed(page, 2)
+    })
+    await run('background-document', 1280, async (page, finish) => {
+      await nav(page, 'Home').click()
+      const finished = await finish(1)
+      await page.locator('.home .home-open').filter({ hasText: 'Origin report' }).waitFor()
+      await addNotice(page, 1)
+      await visibility(page, 'hidden')
+      await page.evaluate(() => history.back())
+      await chatPage(page, 1).waitFor()
+      assert(await seen(page, 1) < finished, 'A background reply was marked seen')
+      assert(await hasNotice(page, 1), 'A background reply notification was dismissed')
+      await visibility(page, 'visible')
+      await waitSeen(page, 1, finished)
+      await waitDismissed(page, 1)
+    })
+  } finally {
+    await browser.close().catch(() => {})
+  }
+  if (failed) process.exitCode = 1
+}
+
+main().catch(error => { console.error(error.message); process.exitCode = 1 })
