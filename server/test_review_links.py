@@ -1,6 +1,6 @@
 """Watcher transitions use isolated stores and mocked sends, never live panes."""
 import unittest_isolated  # noqa: F401  (B290: isolate before fixtures)
-from contextlib import nullcontext
+from contextlib import contextmanager, nullcontext
 from copy import deepcopy
 import hashlib
 import importlib.util
@@ -8560,6 +8560,33 @@ class ApprovalTurnWorktreeTests(ApprovalTurnFixture):
         self.assertNotEqual(replacement, before)
         return replacement
 
+    @contextmanager
+    def unreadable_identity_after(self, owner, name):
+        read = getattr(owner, name)
+        live_identity = commit_gate.live_git_dir_key
+        fail_next = False
+        failed_folders = []
+
+        def read_then_arm(*args, **kwargs):
+            nonlocal fail_next
+            result = read(*args, **kwargs)
+            fail_next = True
+            return result
+
+        def identity(folder, **kwargs):
+            nonlocal fail_next
+            if fail_next:
+                fail_next = False
+                failed_folders.append(folder)
+                return None
+            return live_identity(folder, **kwargs)
+
+        with (patch.object(owner, name, side_effect=read_then_arm) as step,
+              patch.object(commit_gate, "live_git_dir_key", side_effect=identity)):
+            yield
+        step.assert_called_once()
+        self.assertEqual(failed_folders, [str(self.reviewed)])
+
     def test_deferred_follow_up_rejects_replaced_worktree(self):
         approved = self.approve_reviewed_worktree()
         identity = self.gate_fields(self.reviewed)["git_dir"]
@@ -8614,6 +8641,27 @@ class ApprovalTurnWorktreeTests(ApprovalTurnFixture):
         self.assertEqual(self.saved_link()["review_commit"], approved)
         self.assertIn("scope_retry_at", self.saved_link())
 
+    def test_first_request_is_unbound_when_repo_check_cannot_read_identity(self):
+        head = self.git("rev-parse", "HEAD", cwd=self.reviewed)
+        with self.unreadable_identity_after(review_scope, "repo_identity"):
+            self.worker_turn()
+        self.assertEqual(self.send.call_count, 1)
+        self.assertNotIn("Commit under review:", self.send.call_args.args[1])
+        self.assertNotIn("review_commit", self.saved_link())
+        self.deliver_approval(head)
+        self.assertNotIn("approved_commit", self.saved_link())
+
+    def test_bound_request_waits_when_repo_check_cannot_read_identity(self):
+        approved = self.approve_reviewed_worktree()
+        self.observe("Working")
+        self.commit_in(self.reviewed, "Follow-up commit")
+        with self.unreadable_identity_after(review_scope, "repo_identity"):
+            self.observe()
+        self.assertEqual(self.send.call_count, 2)
+        link = self.saved_link()
+        self.assertEqual(link["review_commit"], approved)
+        self.assertIn("scope_retry_at", link)
+
     def replace_during_work_mark_read(self):
         read = self.work_mark
 
@@ -8651,6 +8699,17 @@ class ApprovalTurnWorktreeTests(ApprovalTurnFixture):
         self.assertEqual(self.send.call_count, 2)
         self.assertEqual(self.saved_link()["review_commit"], approved)
         self.assertIn("scope_retry_at", self.saved_link())
+
+    def test_first_request_waits_when_late_check_cannot_read_identity(self):
+        head = self.git("rev-parse", "HEAD", cwd=self.reviewed)
+        with self.unreadable_identity_after(self, "work_mark"):
+            self.worker_turn()
+        self.send.assert_not_called()
+        self.assertNotIn("review_commit", self.saved_link())
+        self.observe()
+        self.send.assert_called_once()
+        self.assertIn(f"Commit under review: {head}", self.send.call_args.args[1])
+        self.assertEqual(self.saved_link()["review_commit"], head)
 
     def test_stale_approval_checks_deferred_follow_up_identity(self):
         self.worker_turn()
@@ -8696,6 +8755,75 @@ class ApprovalTurnWorktreeTests(ApprovalTurnFixture):
         self.assertEqual(link["approved_state"].get("git_dir"), identity)
         self.replace_reviewed_worktree()
         self.assertEqual(review_links._follow_up_change(link, self.worker, self.scope), (None, None))
+
+    def test_verdict_takes_identity_from_live_scope_without_a_saved_one(self):
+        head = self.git("rev-parse", "HEAD", cwd=self.reviewed)
+        identity = self.gate_fields(self.reviewed)["git_dir"]
+        self.assertEqual(commit_gate.live_git_dir_key(str(self.reviewed)), commit_gate.git_dir_key(identity))
+        initial_rows = review_links._read()
+        baselines = {}
+        for request in ("bound", "unbound"):
+            with (self.subTest(request=request),
+                  patch.object(review_links, "FILE", self.root / f"{request}-review-links.json"),
+                  patch.object(self, "next_turn_source", "user")):
+                review_links._write(initial_rows)
+                self.send.reset_mock()
+                if request == "bound":
+                    self.worker_turn()
+                    rows = review_links._read()
+                    link = next(row for row in rows if row.get("reviewer") == self.reviewer["id"])
+                    self.assertEqual(link["review_folder"], str(self.reviewed))
+                    self.assertEqual(link["review_commit"], head)
+                    self.assertEqual(link.pop("review_git_dir"), identity)
+                    review_links._write(rows)
+                else:
+                    with patch.object(self, "scope", return_value=None):
+                        self.worker_turn()
+                    self.assertNotIn("review_commit", self.saved_link())
+                    self.assertNotIn("Commit under review:", self.send.call_args.args[1])
+                self.send.assert_called_once()
+                self.assertNotIn("review_git_dir", self.saved_link())
+                self.deliver_approval(head)
+                self.assertEqual(self.send.call_count, 2)
+                self.assertEqual(self.send.call_args.args[0], self.worker)
+                link = baselines[request] = self.saved_link()
+                self.assertEqual(link["approved_state"]["commit"], head)
+                self.assertEqual(link["approved_state"]["folder"], str(self.reviewed))
+                self.assertEqual(link["approved_state"].get("git_dir"), identity)
+
+        self.replace_reviewed_worktree()
+        for request, link in baselines.items():
+            with self.subTest(request=request, after_replacement=True):
+                self.assertEqual(review_links._follow_up_change(link, self.worker, self.scope), (None, None))
+
+    def test_idle_close_keeps_reviewer_when_worktree_was_replaced(self):
+        self.approve_reviewed_worktree()
+        self.worker_turn()  # The turn that received the approval ended without changes.
+        self.assertEqual(self.send.call_count, 2)
+        self.assertFalse(self.reviewer_should_stay_open())
+
+        with self.subTest(worktree="unreadable"):
+            self.assertTrue(self.reviewed.is_dir())
+            with patch.object(commit_gate, "live_git_dir_key", return_value=None):
+                self.assertFalse(self.reviewer_should_stay_open())
+
+        self.replace_reviewed_worktree()
+        with self.subTest(worktree="replaced"):
+            self.assertTrue(self.reviewer_should_stay_open())
+
+        with self.subTest(worktree="replaced, legacy link"):
+            rows = review_links._read()
+            link = next(row for row in rows if row.get("reviewer") == self.reviewer["id"])
+            link["approved_state"].pop("git_dir")
+            link.pop("review_git_dir")
+            with patch.object(review_links, "FILE", self.root / "legacy-review-links.json"):
+                review_links._write(rows)
+                self.assertTrue(self.reviewer_should_stay_open())
+
+        with self.subTest(worktree="removed"):
+            self.git("worktree", "remove", str(self.reviewed))
+            self.assertFalse(self.reviewed.exists())
+            self.assertFalse(self.reviewer_should_stay_open())
 
     def test_worktree_identities_load_only_when_valid(self):
         folder = str(self.reviewed)

@@ -449,6 +449,9 @@ def review_scope_of(entry, *, light=False):
     (review_scope.fingerprint: commit, base, status, tracked, staged and untracked files), or after REVIEW_SCOPE_AGE
     seconds. Idle close reads an uncached scope without the review request metadata."""
     folder, git_dir = _review_target(entry)
+    # B524: a known identity must still match after the reads; an identity Git cannot read then is not verified, so
+    # the scope is unreadable. With none known, read one now; when Git cannot read it either (a Git without
+    # --path-format, as for rows with no identity), the scope keeps the path-only behavior of 4af0c5a3.
     if git_dir is None and folder:
         git_dir = commit_gate.live_git_dir_key(folder)
     mark = review_scope.fingerprint(folder)

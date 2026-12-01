@@ -191,6 +191,71 @@ class ReviewFolderTests(unittest.TestCase):
                 scope.assert_not_called()
             self.assertNotIn(self.entry['id'], cache)
 
+    def test_unreadable_identity_after_reads_makes_scope_unreadable(self):
+        folder = str(self.work)
+        self.log.write_bytes(self.line())
+        bound = {**self.entry, 'review_folder': folder, 'review_git_dir': self.work_check['git_dir']}
+        head = self.git('rev-parse', 'HEAD', cwd=self.work)
+        read_mark, read_scope = review_scope.fingerprint, review_scope.scope
+        read_identity = server.commit_gate.live_git_dir_key
+
+        for source, entry in (('gate row', self.entry), ('bound entry', bound)):
+            for mode in ('cold', 'warm', 'light'):
+                with self.subTest(source=source, mode=mode), patch.object(server, 'REVIEW_SCOPES', {}) as cache:
+                    if mode != 'cold':
+                        original = server.review_scope_of(entry)
+                        self.assertEqual(original['commit'], head)
+                        self.assertIn(entry['id'], cache)
+                    fail_next = False
+                    failed_folders = []
+
+                    def fingerprint(path):
+                        nonlocal fail_next
+                        mark = read_mark(path)
+                        fail_next = mode == 'warm'  # A cache hit only reads the fingerprint.
+                        return mark
+
+                    def scope(path, **kwargs):
+                        nonlocal fail_next
+                        found = read_scope(path, **kwargs)
+                        fail_next = mode != 'warm'
+                        return found
+
+                    def identity(path, **kwargs):
+                        nonlocal fail_next
+                        if fail_next:
+                            fail_next = False
+                            failed_folders.append(path)
+                            return None
+                        return read_identity(path, **kwargs)
+
+                    with (patch.object(review_scope, 'fingerprint', side_effect=fingerprint),
+                          patch.object(review_scope, 'scope', side_effect=scope) as lookup,
+                          patch.object(server.commit_gate, 'live_git_dir_key', side_effect=identity)):
+                        found = server.review_scope_of(entry, light=mode == 'light')
+                    self.assertEqual(failed_folders, [folder])
+                    if mode == 'warm':
+                        lookup.assert_not_called()
+                    elif mode == 'light':
+                        lookup.assert_called_once_with(folder, light=True)
+                    else:
+                        lookup.assert_called_once_with(folder)
+                    self.assertIsNone(found)
+                    self.assertNotIn(entry['id'], cache)
+
+    def test_unknown_identity_with_none_known_keeps_path_scope(self):
+        folder = str(self.work)
+        entry = {**self.entry, 'cwd': folder}
+        head = self.git('rev-parse', 'HEAD', cwd=self.work)
+        with (patch.object(server, 'REVIEW_SCOPES', {}),
+              patch.object(server.commit_gate, 'live_git_dir_key', return_value=None) as identity):
+            scope = server.review_scope_of(entry)
+        self.assertIsNotNone(scope)
+        self.assertEqual(scope['commit'], head)
+        self.assertEqual(scope['folder'], folder)
+        self.assertNotIn('git_dir', scope)
+        identity.assert_called_once_with(folder)
+
     def test_scope_cache_key_includes_worktree_identity(self):
         entry = {**self.entry, 'review_folder': str(self.work)}
         # Hold the work mark constant to isolate the identity part of the cache key.

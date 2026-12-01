@@ -685,7 +685,20 @@ def unreviewed_work(worker, reviewer, scope):
             or any(key.startswith('stale_') for key in link)):
         return True
     changed, _ = _follow_up_change(link, worker, scope)
-    return changed is True
+    return changed is True or changed is None and _replaced(link)
+
+
+def _replaced(link):
+    """True when the verdict's worktree path now holds another Git directory: the reviewer has not seen that worktree
+    (B524). False when it is the same one, or when Git cannot read it: a removed worktree must not keep its reviewer."""
+    before = link.get('approved_state')
+    if before is None:  # the same legacy baseline as _follow_up_change
+        before = dict(folder=link.get('review_folder'), git_dir=link.get('review_git_dir'))
+    folder, git_dir = before.get('folder'), before.get('git_dir')
+    if not isinstance(folder, str) or not _is_git_dir(git_dir):
+        return False
+    live = commit_gate.live_git_dir_key(folder)
+    return live is not None and live != commit_gate.git_dir_key(git_dir)
 
 
 def escalated(entries):
