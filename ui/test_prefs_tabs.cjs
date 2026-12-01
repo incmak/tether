@@ -115,6 +115,7 @@ async function testTabs(context, width) {
     assert(!prefsPost(saved.request(), 'drafts'), 'B only adopts the rejected draft locally')
     await b.screenshot({ path: path.join(shots, `settings-${width}.png`) })
 
+    await a.bringToFront()  // a page in the background may not paint, so its screenshot can wait forever
     await a.reload({ waitUntil: 'domcontentloaded' })
     await a.waitForFunction(expected => document.querySelector('.composer textarea')?.value === expected, text)
     assert.equal((await box.inputValue()).length, 20_001)

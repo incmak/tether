@@ -210,13 +210,13 @@ function saveRejections(fallback: Rejections, delta: RejectionDelta): Rejections
   const changed = [...add, ...remove]
   try {
     const stored = readRejections()
-    const next = changeRejections(stored, delta)
-    if (add.length || remove.some(key => stored.keys.has(key))) {
+    // The next write that works also writes what a blocked write missed.
+    const next = changeRejections(withUnsavedRejections(stored, fallback), delta)
+    if (add.length || fallback.unsaved?.size || remove.some(key => stored.keys.has(key))) {
       if (next.keys.size) localStorage.setItem(REJECTED_KEY, JSON.stringify({ keys: [...next.keys], zone: next.zone }))
       else localStorage.removeItem(REJECTED_KEY)
     }
-    const unsaved = fallback.unsaved && new Set([...fallback.unsaved].filter(key => !changed.includes(key)))
-    return withUnsavedRejections(next, { ...fallback, unsaved })
+    return next
   } catch {
     const previous = loadRejections(fallback)
     return { ...changeRejections(previous, delta), unsaved: new Set([...(previous.unsaved ?? []), ...changed]) }
@@ -228,6 +228,13 @@ const syncedOnly = (prefs: Record<string, unknown>) =>
 
 export function loadPending(): Shared {
   try { return syncedOnly(readStoredObject(PENDING_KEY)) } catch { return {} }
+}
+
+// Keys another tab of this browser changed and has not saved: they are newer here than a server copy.
+// Drafts are left out because they merge per entry.
+function queuedElsewhere(own: Shared): Set<SharedKey> {
+  const queued = loadPending()
+  return new Set(SYNCED.filter(key => key !== 'drafts' && key in queued && differs(queued[key], own[key])))
 }
 
 export function savePending(pending: Shared, before: Shared = {}): Shared {
@@ -370,9 +377,12 @@ export function usePrefs() {
     lastStored.current = stored
     localRejections.current = loadRejections(localRejections.current)
     const rejected = localRejections.current.keys
-    const restoredKeys = fromPull ? [...rejected].filter(key => !USER_CONTENT.has(key) && !(key in pending.current)) : []
+    // A key another tab has not saved yet keeps its local value. That tab's save or rejection marker settles it.
+    const queued = queuedElsewhere({ ...sending.current, ...pending.current })
+    const waits = (key: SharedKey) => key in pending.current || queued.has(key)
+    const restoredKeys = fromPull ? [...rejected].filter(key => !USER_CONTENT.has(key) && !waits(key)) : []
     const incoming = Object.fromEntries(SYNCED.flatMap(key => {
-      if (key in pending.current) return []
+      if (waits(key)) return []
       if (rejected.has(key)) {
         return restoredKeys.includes(key) ? [[key, stored.prefs[key] ?? DEFAULTS[key]]] : []
       }
@@ -387,7 +397,9 @@ export function usePrefs() {
       const newer = Object.entries(local).filter(([pane, draft]) =>
         draft.at > (incoming.drafts?.[pane]?.at ?? 0) && (draft.text || pane in incoming.drafts!))
       for (const [pane, draft] of newer) merged[pane] = draft
-      if (newer.length > 0) { pending.current.drafts = merged; persist(); window.clearTimeout(timer.current); timer.current = window.setTimeout(() => void flushRef.current(), 400) }
+      // An entry that another tab has queued goes up with that tab's save.
+      const queuedDrafts = loadPending().drafts ?? {}
+      if (newer.some(([pane, draft]) => queuedDrafts[pane]?.at !== draft.at)) { pending.current.drafts = merged; persist(); window.clearTimeout(timer.current); timer.current = window.setTimeout(() => void flushRef.current(), 400) }
       incoming.drafts = merged
     }
     mergeLocal(incoming)
@@ -437,11 +449,11 @@ export function usePrefs() {
       sending.current = {}
       const rejected = rejectedKeep(changes, error)
       pending.current = { ...(rejected ?? changes), ...pending.current }
+      if (rejected !== null && error instanceof ApiError) console.warn('Preference save rejected:', error.status, error.message)
+      // Mark a rejected key before it leaves the shared queue, so another tab always sees one of the two.
+      const restoring = rejected !== null ? restoreRejected(changes) : undefined
       persist()
-      if (rejected !== null) {
-        if (error instanceof ApiError) console.warn('Preference save rejected:', error.status, error.message)
-        await restoreRejected(changes)
-      }
+      await restoring
     }
     busy.current = false
     if (Object.keys(pending.current).length) timer.current = window.setTimeout(flush, 2000)
@@ -521,8 +533,8 @@ export function usePrefs() {
     const next = { ...current, ...change(current) }
     for (const key of SYNCED) if (differs(next[key], current[key])) Object.assign(pending.current, { [key]: next[key] })
     latest.current = next
+    persist()  // queue first, so another tab never finds the change stored and not queued
     store(next, current)
-    persist()
     window.clearTimeout(timer.current)
     timer.current = window.setTimeout(flush, 400)
     setPrefs(next)
