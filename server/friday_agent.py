@@ -2825,18 +2825,20 @@ def runtime_types():
             response = self._active_response.get()
             reason = authorize(_DRAFT_CHECK_REQUIRED)
             if reason is _DRAFT_CHECK_REQUIRED:
-                turn = response.turn if response else getattr(self.session, 'turn', None)
+                # The call keeps the consent and send budget of its originating run.
+                # Compare the live state on each side of the worker call.
+                active_run = self.tool_run
+                turn = getattr(self.session, 'turn', None)
                 draft_refusal = await asyncio.to_thread(draft_bypass, params.arguments.get('prompt', ''))
-                if (run is not self.tool_run or turn != getattr(self.session, 'turn', None)
+                if (active_run is not self.tool_run or turn != getattr(self.session, 'turn', None)
                         or self._browser_deadlines_closed or getattr(self.session, 'close_task', None) is not None):
-                    await params.result_callback({'error': 'This spoken request is no longer current.'})
-                    return
-                if (name == 'send_to_chat' and proposal is not None and not run.declined
-                        and proposal is not getattr(self.session, 'pending_proposal', None)):
-                    await params.result_callback({'error': 'The send confirmation changed. Ask again.'})
-                    return
-                # Another call can use the send slot while the worker checks the draft.
-                reason = authorize(draft_refusal)
+                    reason = 'This spoken request is no longer current.'
+                elif (name == 'send_to_chat' and proposal is not None and not run.declined
+                      and proposal is not getattr(self.session, 'pending_proposal', None)):
+                    reason = 'The send confirmation changed. Ask again.'
+                else:
+                    # Another call can use the send slot while the worker checks the draft.
+                    reason = authorize(draft_refusal)
             draft_readback = None
             if name == 'send_prompt' and (reason is None or
                     (reason == READBACK_REQUIRED and not run.readback_spoken and run is self.tool_run)):

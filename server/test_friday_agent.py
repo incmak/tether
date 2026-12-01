@@ -654,6 +654,15 @@ class FridayRulesTests(unittest.TestCase):
                                                    'Send it to docs', set(), draft_topics=topics),
                                  friday.READBACK_REQUIRED if tool == 'send_to_chat' else None)
 
+    def test_draft_bypass_checks_an_exact_window_at_odd_offsets(self):
+        saved = ('preserve the token check and use a new endpoint for the archive document the claims '
+                 'in the existing guide so each caller knows what to expect')
+        topics = [saved_draft(saved)]
+        copy = saved[1:119]
+        self.assertEqual(len(friday.norm(copy)), 118)
+        self.assertEqual(friday.draft_bypass('Please ' + copy, topics), 'Use send_prompt for a drafted prompt.')
+        self.assertIsNone(friday.draft_bypass('Please ' + copy[:-1], topics))
+
     def test_draft_bypass_guards_a_draft_shorter_than_one_window(self):
         tiny = 'Add a regression test for the archive route.'
         topics = [saved_draft(tiny)]
@@ -3630,15 +3639,21 @@ class FridayAPITests(unittest.IsolatedAsyncioTestCase):
                 self.assertNotEqual(worker_thread, event_thread)
                 self.assertEqual(scan_threads, [worker_thread])
 
-    async def test_browser_draft_guard_rechecks_authority_after_the_store_read(self):
+    async def test_browser_draft_guard_checks_when_authority_changed(self):
         loop = asyncio.get_running_loop()
-        for tool, change, reason in (
-                ('new_chat', 'turn', 'This spoken request is no longer current.'),
-                ('new_chat', 'close', 'This spoken request is no longer current.'),
-                ('send_to_chat', 'run', 'This spoken request is no longer current.'),
-                ('send_to_chat', 'proposal', 'The send confirmation changed. Ask again.'),
-                ('send_to_chat', 'used', 'Only one send is allowed per spoken turn.')):
-            with self.subTest(tool=tool, change=change):
+        stale = 'This spoken request is no longer current.'
+        for tool, change, when, reason in (
+                ('new_chat', 'turn', 'before', None),
+                ('new_chat', 'run', 'before', None),
+                ('send_to_chat', 'turn', 'before', None),
+                ('send_to_chat', 'run', 'before', None),
+                ('new_chat', 'turn', 'during', stale),
+                ('new_chat', 'close', 'during', stale),
+                ('new_chat', 'cleanup', 'during', stale),
+                ('send_to_chat', 'run', 'during', stale),
+                ('send_to_chat', 'proposal', 'during', 'The send confirmation changed. Ask again.'),
+                ('send_to_chat', 'used', 'during', 'Only one send is allowed per spoken turn.')):
+            with self.subTest(tool=tool, change=change, when=when):
                 args = {'chat': 'Docs', 'prompt': 'Check the report.'}
                 pending, messages = self.send_confirmation(args)
                 if tool == 'new_chat':
@@ -3648,7 +3663,8 @@ class FridayAPITests(unittest.IsolatedAsyncioTestCase):
                 session = SimpleNamespace(turn=1, pending_proposal=pending, rtvi=rtvi)
                 llm = self.rt.FridayLLM(session, friday.brain_config({}))
                 run = llm.prepare_run(messages)
-                llm._active_run.set(run)
+                run_token = llm._active_run.set(run)
+                response_token = llm._active_response.set(SimpleNamespace(turn=session.turn, completed=False))
                 params = SimpleNamespace(function_name=tool, tool_call_id='draft-guard', arguments=args,
                                          result_callback=AsyncMock())
 
@@ -3657,8 +3673,10 @@ class FridayAPITests(unittest.IsolatedAsyncioTestCase):
                         session.turn += 1
                     elif change == 'close':
                         session.close_task = object()
+                    elif change == 'cleanup':
+                        llm._browser_deadlines_closed = True
                     elif change == 'run':
-                        llm.prepare_run([{'role': 'user', 'content': 'Wait.'}])
+                        llm.prepare_run([*messages, {'role': 'user', 'content': 'Thanks.'}])
                     elif change == 'proposal':
                         session.pending_proposal = None
                     else:
@@ -3666,18 +3684,65 @@ class FridayAPITests(unittest.IsolatedAsyncioTestCase):
 
                 def list_notes(**kwargs):
                     # Enqueue the change before to_thread can signal that the scan finished.
-                    loop.call_soon_threadsafe(change_authority)
+                    if when == 'during':
+                        loop.call_soon_threadsafe(change_authority)
                     return {'topics': []}
 
                 try:
+                    if when == 'before':
+                        change_authority()
                     with patch.object(friday.friday_notes, 'listing', side_effect=list_notes), patch('sys.stderr'):
                         await llm.handle_browser_tool(params)
-                    params.result_callback.assert_awaited_once_with({'error': reason})
-                    rtvi.handle_function_call.assert_not_awaited()
-                    self.assertNotIn(tool, run.used)
+                    if reason is None:
+                        params.result_callback.assert_not_awaited()
+                        rtvi.handle_function_call.assert_awaited_once_with(params)
+                        self.assertIn(tool, run.used)
+                    else:
+                        params.result_callback.assert_awaited_once_with({'error': reason})
+                        rtvi.handle_function_call.assert_not_awaited()
+                        self.assertNotIn(tool, run.used)
                 finally:
+                    llm._active_response.reset(response_token)
+                    llm._active_run.reset(run_token)
                     await llm.cleanup()
                     await llm._client.close()
+
+    async def test_browser_draft_guard_refusals_correct_false_send_claims(self):
+        loop = asyncio.get_running_loop()
+        action = ('send_to_chat', {'chat': 'Docs', 'prompt': 'Check the report.'}, {'ok': True})
+        proposal, confirmation = self.send_confirmation(action[1])
+        new_turn = friday.Session.new_turn
+        session = None
+
+        def capture_session(current):
+            nonlocal session
+            session = current
+            new_turn(current)
+
+        for change, reason in (
+                ('turn', 'This spoken request is no longer current.'),
+                ('proposal', 'The send confirmation changed. Ask again.')):
+            with self.subTest(change=change):
+                def change_authority():
+                    if change == 'turn':
+                        session.turn += 1
+                    else:
+                        session.pending_proposal = None
+
+                def list_notes(**kwargs):
+                    loop.call_soon_threadsafe(change_authority)
+                    return {'topics': []}
+
+                with patch.object(friday.Session, 'new_turn', capture_session), \
+                        patch.object(friday.friday_notes, 'listing', side_effect=list_notes), patch('sys.stderr'):
+                    _, frames = await self.tool_flow(confirmation, [
+                        ('', 1, [action]), (['I have s', 'ent that.'], 1, [])], proposal)
+                result, = [frame.result for frame in frames if isinstance(frame, self.rt.FunctionCallResultFrame)]
+                self.assertEqual(result, {'error': reason})
+                self.assertNotIn(('dispatch', 'send_to_chat'), frames)
+                self.assertFalse(any(isinstance(frame, self.rt.LLMTextFrame) for frame in frames))
+                self.assertEqual([frame.text for frame in frames if isinstance(frame, self.rt.TTSSpeakFrame)],
+                                 ['That did not go through.'])
 
     async def test_browser_draft_guard_keeps_the_optional_new_chat_prompt_and_fails_closed(self):
         args = {'name': 'Docs', 'agent': 'codex'}
