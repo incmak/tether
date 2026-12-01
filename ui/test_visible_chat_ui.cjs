@@ -53,7 +53,7 @@ const addNotice = (page, id) => page.evaluate(tag => window.fixtureNotices.add(t
 const hasNotice = (page, id) => page.evaluate(tag => window.fixtureNotices.has(tag), `session-%${id}`)
 const waitDismissed = (page, id) => page.waitForFunction(tag => !window.fixtureNotices.has(tag), `session-%${id}`)
 
-async function openFixture(page, width, { linkedPane, shellPane } = {}) {
+async function openFixture(page, width, { linkedPane, shellPane, sideChat } = {}) {
   const panes = [pane(1, 'Origin', 'Origin report'), pane(2, 'Release project', 'Review candidate'),
     pane(3, 'Release project', 'Second review')]
   if (shellPane) panes.find(pane => pane.id === `%${shellPane}`).agent = 'shell'
@@ -90,6 +90,9 @@ async function openFixture(page, width, { linkedPane, shellPane } = {}) {
     }
     if (!url.pathname.startsWith('/mobile/api/')) return route.fulfill({ status: 404 })
     const endpoint = url.pathname.slice('/mobile/api/'.length)
+    if (sideChat && endpoint === 'fork' && request.method() === 'POST' && request.postDataJSON()?.session === '%1') {
+      return response({ pane: '%3', name: 'Second review' })
+    }
     if (request.method() !== 'GET') return endpoint === 'prefs'
       ? response(prefs.post(request.postDataJSON())) : route.fulfill({ status: 405 })
     if (endpoint === 'prefs') return response(prefs.get())
@@ -104,6 +107,7 @@ async function openFixture(page, width, { linkedPane, shellPane } = {}) {
     if (endpoint.endsWith('stream')) return route.fulfill({ status: 204 })
     return response({
       'files/list': { path: '~', entries: [], truncated: false }, 'files/places': { home: '~', sessions: [], pinned: [] },
+      'repo/tree': { folder: '/work', path: '', entries: [], truncated: false },
       'share/list': { files: [], next: null, usage: { used: 0, count: 0, quota: 1e9 } },
       'share/uploads': { uploads: [] }, history: { chats: [], next: null, counts: {}, dirs: [] },
       'work/board': { revision: 1, projects: [], items: [], stages: [] }, 'side-shells': { shells: [] },
@@ -161,6 +165,20 @@ async function backFromHeaderTerminal(page) {
   await page.evaluate(() => history.back())
   await place(page, 'chats', 1)
   await chatPage(page, 1).waitFor()
+}
+
+async function openLateSideChat(page, finish) {
+  const side = page.locator('.panel-column').locator('.chat-panel[data-pane="%3"]')
+  await side.waitFor({ state: 'detached' })
+  await page.keyboard.press('Control+Semicolon')
+  await side.locator('.chat-page').getByText('Fixture reply for Second review.').waitFor()
+  await addNotice(page, 3)
+  const finished = await finish(3)
+  await waitSeen(page, 3, finished).catch(error => {
+    throw new Error(`The visible side chat reply stayed unread. ${error.message}`, { cause: error })
+  })
+  await waitDismissed(page, 3)
+  return side
 }
 
 async function screenshot(page, name) {
@@ -297,6 +315,26 @@ async function main() {
       await waitSeen(page, 2, hidden)
       await waitDismissed(page, 2)
     })
+    await run('late-side-chat', 1440, openLateSideChat, { sideChat: true })
+    await run('late-side-chat-in-existing-column', 1280, async (page, finish) => {
+      await nav(page, 'Panels').click()
+      const panels = page.getByRole('dialog', { name: 'Panels', exact: true })
+      await panels.getByRole('button', { name: 'Files', exact: true }).click()
+      await page.keyboard.press('Escape')
+      await panels.waitFor({ state: 'hidden' })
+      const stack = page.locator('.panel-stack').filter({ has: page.getByRole('heading', { name: 'Files', exact: true }) })
+      await stack.getByText('This folder is empty').waitFor()
+      const side = await openLateSideChat(page, finish)
+      await stack.locator('.chat-panel[data-pane="%3"]').waitFor()
+      await screenshot(page, 'late-side-chat-in-existing-column-open-1280')
+
+      await page.keyboard.press('Control+Semicolon')
+      await side.waitFor({ state: 'detached' })
+      await addNotice(page, 3)
+      const finished = await finish(3)
+      assert(await seen(page, 3) < finished, 'A closed side chat reply was marked seen')
+      assert(await hasNotice(page, 3), 'Closing the side chat dismissed a later notification')
+    }, { sideChat: true })
     await run('background-document', 1280, async (page, finish) => {
       await nav(page, 'Home').click()
       const finished = await finish(1)

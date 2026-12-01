@@ -153,9 +153,12 @@ const focusedToggle = (shell: HTMLElement) => shell.querySelector<HTMLButtonElem
 )
 const targetsPane = (request: WorkspaceDestination, id: string | undefined) =>
   !!id && (!request.pane || request.pane === id)
+const chatPanelSelector = '.chat-panel[data-pane]'
+const includesChatPanel = (node: Node) => node instanceof Element &&
+  (node.matches(chatPanelSelector) || node.querySelector(chatPanelSelector) !== null)
 const hasVisibleBox = (element: HTMLElement) => element.getClientRects().length > 0 && getComputedStyle(element).visibility === 'visible'
 const visibleChatIds = (shell: HTMLElement) => [...new Set(
-  [...shell.querySelectorAll<HTMLElement>('.chat-panel[data-pane]:not(.shell-page)')]
+  [...shell.querySelectorAll<HTMLElement>(`${chatPanelSelector}:not(.shell-page)`)]
     .filter(panel => panel.querySelector('.chat-page') && hasVisibleBox(panel))
     .map(panel => panel.dataset.pane!),
 )].sort()
@@ -452,10 +455,14 @@ function App() {
       const chats = visibleChatIds(shell)
       setWorkspace(current => current.pane === id && current.mode === mode && current.chats.join() === chats.join() ? current : { pane: id, mode, chats })
     }
-    // The same chat panel can enter or leave chat view when its agent changes.
+    // Mounted panels can change mode. Added and removed panels can use any workspace wrapper.
     const observer = new MutationObserver(records => {
-      if (records.some(({ target }) => target instanceof Element &&
-        target.matches('.terminal-toggle, .slots, .pane-host-slots, .panel-column, .panel-stack, .chat-panel[data-pane]'))) sync()
+      const affected = records.some(({ type, target, addedNodes, removedNodes }) => {
+        if (target instanceof Element &&
+          target.matches(`.terminal-toggle, .slots, .pane-host-slots, .panel-column, .panel-stack, ${chatPanelSelector}`)) return true
+        return type === 'childList' && [...addedNodes, ...removedNodes].some(includesChatPanel)
+      })
+      if (affected) sync()
     })
     observer.observe(host, { subtree: true, childList: true, attributes: true, attributeFilter: ['aria-pressed', 'class'] })
     sync()
