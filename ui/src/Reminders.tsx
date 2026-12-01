@@ -14,7 +14,7 @@ import { TodosPanel } from './Todos'
 import { useTasks } from './tasks'
 import { useTetherZone, zoneLabel } from './zone'
 import { OutboxFeedback } from './OutboxFeedback'
-import { useOutbox } from './outbox'
+import { useOutbox, useOutboxNotice } from './outbox'
 import './Reminders.css'
 
 type Polled = ReturnType<typeof useReminders>
@@ -210,6 +210,7 @@ export function RemindersSheet({ api, polled, panes, current, onOpenPane, onOpen
   const [saving, setSaving] = useState(false)
   const [problem, setProblem] = useState('')
   const [notice, setNotice] = useState('')
+  useOutboxNotice('reminders', setNotice)
   const waiting = useOutbox('reminders')
   const waitingIds = new Set(waiting.map(entry => entry.body.id))
   const [undo, setUndo] = useState<null | { label: string; back: () => Promise<unknown> }>(null)

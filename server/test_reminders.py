@@ -650,7 +650,7 @@ class HttpTests(Base):
         record = body['reminder']
         change = {'id': record['id'], 'occ': record['occ']}
         created = NOW - 8 * 86400
-        headers = {'X-Tether-Op': '12345678-1234-4321-9876-0123456789ab'}
+        headers = {'X-Tether-Op': '12345678-1234-4321-9876-0123456789ab', 'X-Tether-Op-Created': str(NOW)}
         before = self.stored()
         for action, body in (
             ('add', {'text': 'Queued call', 'created': created, 'due': created + 600}),

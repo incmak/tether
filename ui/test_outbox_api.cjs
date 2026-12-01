@@ -9,14 +9,14 @@ const source = ts.transpileModule(readFileSync(path.join(__dirname, 'src/api.ts'
   compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 },
 }).outputText
 
-function api(fetch, online = true, signal = AbortSignal) {
+function api(fetch, online = true, signal = AbortSignal, globals = {}) {
   const exports = {}
   runInNewContext(source, { exports, require: () => ({}), console, fetch, navigator: { onLine: online }, AbortSignal: signal,
-    DOMException, Error, TypeError, SyntaxError, ReferenceError, RangeError, EvalError, URIError })
+    DOMException, Error, TypeError, SyntaxError, ReferenceError, RangeError, EvalError, URIError, ...globals })
   return exports
 }
 
-const op = '12345678-1234-4321-9876-0123456789ab'
+const op = { id: '12345678-1234-4321-9876-0123456789ab', created: 1796120000.123 }
 const post = (client, signal) => client.request('reminders/add', { text: 'Check the build' }, signal, undefined, 10, undefined, op)
 
 test('No HTTP response covers fetch rejection and both timeout error names', async () => {
@@ -41,6 +41,30 @@ test('A received HTTP failure preserves its status even while offline', async ()
   }
 })
 
+test('The server clock accepts dated errors and 304s even when storage is unavailable', async () => {
+  const device = Date.UTC(2026, 0, 1)
+  const server = device + 3_600_000
+  let response
+  const blocked = () => { throw new Error('Storage is unavailable') }
+  const client = api(async () => response, true, AbortSignal, {
+    Date: { now: () => device, parse: Date.parse }, localStorage: { getItem: blocked, setItem: blocked },
+  })
+  assert.equal(client.serverNow(), device)
+  response = Response.json({ error: 'Tether answered' }, { status: 409, headers: { Date: new Date(server).toUTCString(), 'Cache-Control': 'no-store' } })
+  await assert.rejects(post(client), { status: 409 })
+  assert.equal(client.serverNow(), server)
+  response = new Response(null, { status: 304, headers: { Date: new Date(server + 1000).toUTCString(), 'Cache-Control': 'private, no-cache' } })
+  assert.deepEqual(await client.requestIfChanged('reminders', { data: [] }), [])
+  assert.equal(client.serverNow(), server + 1000)
+  // A reply the browser could take from its HTTP cache has an old Date: it must not move the clock.
+  const cached = { Date: new Date(server - 86_400_000).toUTCString(), 'Cache-Control': 'max-age=600' }
+  for (const headers of [{}, { Date: 'invalid', 'Cache-Control': 'no-store' }, cached]) {
+    response = Response.json({}, { headers })
+    await client.request('reminders')
+    assert.equal(client.serverNow(), server + 1000)
+  }
+})
+
 test('A complete non-JSON 2xx body is an invalid reply', async () => {
   for (const response of [
     new Response('<html>Sign in</html>', { headers: { 'Content-Type': 'text/html' } }),
@@ -59,7 +83,7 @@ test('A body read interrupted after headers leaves the write outcome unknown', a
     [503, new TypeError('Connection closed')],
     [200, new Error('Body read failed')],
   ]) {
-    const client = api(async () => ({ status, ok: status === 200, json: async () => { throw error } }))
+    const client = api(async () => ({ status, headers: new Headers(), ok: status === 200, json: async () => { throw error } }))
     await assert.rejects(post(client), failure => client.noResponse(failure)
       && client.errorText(failure) === 'Tether cannot reach the server.')
   }
@@ -69,7 +93,7 @@ function timedReply(status, phase, caller) {
   const deadline = new AbortController()
   const parsed = { error: 'Tether answered', code: 'fixture-rejection' }
   const expire = () => deadline.abort(new DOMException('Timed out', 'TimeoutError'))
-  const client = api(async () => ({ status, ok: status === 200, json: async () => {
+  const client = api(async () => ({ status, headers: new Headers(), ok: status === 200, json: async () => {
     caller?.abort()
     if (phase === 'cut body') throw new TypeError('Connection closed')
     if (phase === 'deadline during read') {
@@ -119,7 +143,8 @@ test('The first attempt sends its operation ID and write headers', async () => {
     assert.equal(path, '/mobile/api/reminders/add')
     assert.equal(init.method, 'POST')
     assert.equal(init.credentials, 'same-origin')
-    assert.equal(init.headers['X-Tether-Op'], op)
+    assert.equal(init.headers['X-Tether-Op'], op.id)
+    assert.equal(init.headers['X-Tether-Op-Created'], String(op.created))
     assert.equal(init.headers['X-Codex-Mobile'], '1')
     return Response.json({ reminder: { id: 'R1' } })
   })

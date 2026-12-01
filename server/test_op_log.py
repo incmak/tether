@@ -7,6 +7,7 @@ from itertools import product
 import json
 import os
 from pathlib import Path
+import re
 import stat
 import subprocess
 import sys
@@ -23,12 +24,17 @@ import paths
 import projects
 import projects_api
 import reminders
+import server
 
 
 UNKNOWN_OUTCOME = (409, {'error': 'Tether cannot confirm that this item was saved. Check the backlog, then discard this row.',
                          'code': 'unknown-outcome'})
 RECEIPTS_FULL = (503, {'error': 'Tether holds too many recent offline changes. Try again later.',
                        'code': 'receipts-full'})
+EXPIRED = (409, {'error': 'This change is too old to send safely. Check whether it was saved, then discard this row.',
+                 'code': 'expired'})
+DISCARDED = (409, {'error': 'This change was discarded.', 'code': 'discarded'})
+DEFAULT_CREATED = object()
 
 
 class Handler:
@@ -53,13 +59,187 @@ class OutboxTests(unittest.TestCase):
         self.now = time.time()
         self.body = {'text': 'Check the build', 'due': self.now + 3600}
 
-    def post(self, path, body, op=None):
+    def post(self, path, body, op=None, *, created=DEFAULT_CREATED):
         handler = Handler(path, body, op)
+        if op is not None and created is not None:
+            handler.headers['X-Tether-Op-Created'] = str(time.time() if created is DEFAULT_CREATED else created)
         if path.startswith('reminders/'):
             reminders.serve(handler, body)
+        elif path == 'outbox/discard':
+            http = object.__new__(server.Handler)
+            http.__dict__.update(handler.__dict__)
+            handler = http
+            handler.respond = lambda status, result: setattr(http, 'result', (status, result))
+            handler.deny = lambda: False
+            handler.headers.update({'Host': 'fixture.test', 'Origin': 'http://fixture.test', 'X-Codex-Mobile': '1'})
+            server.Handler.do_POST(handler)
         else:
             projects_api.post(handler)
         return handler.result
+
+    def mutations(self):
+        yield 'projects/backlog-add', {'text': 'Send this backlog item once'}
+        yield 'reminders/add', {'text': 'Send this reminder once', 'due': self.now + 30 * 86400}
+        repeating = self.post('reminders/add', {**self.body, 'repeat': {'every': 'day'}})
+        self.assertEqual(repeating[0], 200, repeating)
+        item = repeating[1]['reminder']
+        yield 'reminders/done', {'id': item['id'], 'occ': item['occ']}
+
+    def store_files(self):
+        return {file: file.read_bytes() for file in (
+            reminders._path(), backlog._path(), backlog._ops_path(), backlog.folder() / 'last-id',
+        ) if file.exists()}
+
+    def discard(self, path, op, created):
+        return self.post('outbox/discard', {'path': path, 'op': op, 'created': created})
+
+    def test_stale_post_after_receipt_window_does_not_repeat_the_mutation(self):
+        with patch.object(time, 'time', return_value=self.now):
+            for path, body in self.mutations():
+                with self.subTest(path=path):
+                    op = str(uuid4())
+                    first = self.post(path, body, op, created=self.now)
+                    self.assertEqual(first[0], 200, first)
+                    before = self.store_files()
+                    with patch.object(time, 'time', return_value=self.now + 8 * 86400):
+                        self.assertEqual(self.post(path, body, op, created=self.now), EXPIRED)
+                    self.assertEqual(self.store_files(), before)
+
+    def test_post_after_discard_does_not_apply_the_mutation(self):
+        with patch.object(time, 'time', return_value=self.now):
+            for path, body in self.mutations():
+                with self.subTest(path=path):
+                    op = str(uuid4())
+                    discard = self.discard(path, op, self.now)
+                    before = self.store_files()
+                    self.assertEqual(self.post(path, body, op, created=self.now), DISCARDED)
+                    self.assertEqual(discard, (200, {'outcome': 'discarded'}))
+                    self.assertEqual(self.store_files(), before)
+
+    def test_creation_timestamp_is_required_and_must_be_finite(self):
+        for path, body in self.mutations():
+            before = self.store_files()
+            for created in (None, '', 'tomorrow', 'NaN', 'inf', '-Infinity', '1e999', '1_000'):
+                with self.subTest(path=path, created=created):
+                    self.assertEqual(self.post(path, body, str(uuid4()), created=created)[0], 400)
+                    self.assertEqual(self.store_files(), before)
+        for created in (None, '123', False, [], float('nan'), float('inf'), 10 ** 400):
+            with self.subTest(discard_created=created):
+                self.assertEqual(self.discard('reminders/add', str(uuid4()), created)[0], 400)
+                self.assertEqual(self.store_files(), before)
+
+    def test_clock_ahead_refuses_new_ids_but_live_receipts_win_over_age(self):
+        with patch.object(time, 'time', return_value=self.now):
+            for path, body in self.mutations():
+                with self.subTest(path=path):
+                    op = str(uuid4())
+                    before = self.store_files()
+                    self.assertEqual(self.post(path, body, op, created=self.now + 7200),
+                                     (409, {'error': 'The clock on this device is ahead of Tether. Correct the clock, then try again.',
+                                            'code': 'clock-ahead'}))
+                    self.assertEqual(self.store_files(), before)
+                    # Earliest possible receipt for this creation timestamp.
+                    created = self.now + 3600
+                    first = self.post(path, body, op, created=created)
+                    self.assertEqual(first[0], 200, first)
+                    journal = backlog._ops_path() if path == 'projects/backlog-add' else reminders._path()
+                    self.assertEqual(json.loads(journal.read_bytes())['ops'][op]['at'], self.now)
+                    with patch.object(time, 'time', return_value=created + 6.5 * 86400 + 1):
+                        self.assertEqual(self.post(path, body, op, created=created), first)
+
+    def test_age_is_checked_after_waiting_for_each_store_lock(self):
+        for module, path in ((backlog, 'projects/backlog-add'), (reminders, 'reminders/add')):
+            with self.subTest(path=path):
+                locked, entered = module._locked, Event()
+
+                def waiting():
+                    entered.set()
+                    return locked()
+
+                with patch.object(time, 'time', return_value=self.now) as clock, ThreadPoolExecutor(1) as pool:
+                    with locked(), patch.object(module, '_locked', waiting):
+                        before = self.store_files()
+                        body = {**self.body, 'due': self.now + 10 * 86400}
+                        future = pool.submit(self.post, path, body, str(uuid4()), created=self.now)
+                        self.assertTrue(entered.wait(timeout=5))
+                        clock.return_value = self.now + 6.5 * 86400 + 1
+                    self.assertEqual(future.result(timeout=5), EXPIRED)
+                    self.assertEqual(self.store_files(), before)
+
+    def test_future_dated_discard_covers_acceptance_after_reload_and_pruning(self):
+        for path in ('projects/backlog-add', 'reminders/add'):
+            with self.subTest(path=path), patch.object(time, 'time', return_value=self.now) as clock:
+                op, created = str(uuid4()), self.now + 10 * 86400
+                self.assertEqual(self.discard(path, op, created), (200, {'outcome': 'discarded'}))
+                journal = backlog._ops_path() if path == 'projects/backlog-add' else reminders._path()
+                clock.return_value = created
+                body = {'text': 'New work at day ten', 'due': created + 3600}
+                self.assertEqual(self.post(path, body, str(uuid4()), created=created)[0], 200)
+                record = json.loads(journal.read_bytes())['ops'][op]
+                self.assertEqual(record['until'], created + 6.5 * 86400 + 3600)
+                before = self.store_files()
+                self.assertEqual(self.post(path, self.body, op, created=created), DISCARDED)
+                other = 'reminders/add' if path == 'projects/backlog-add' else 'projects/backlog-add'
+                self.assertEqual(self.post(other, body, op, created=created), op_log.CONFLICT)
+                self.assertEqual(self.store_files(), before)
+                clock.return_value = record['until'] + 1
+                self.assertEqual(self.post(path, {**body, 'due': clock.return_value + 3600}, str(uuid4()))[0], 200)
+                self.assertNotIn(op, json.loads(journal.read_bytes())['ops'])
+
+    def test_discard_after_success_reports_applied_without_writing_either_store(self):
+        for path, other in (('projects/backlog-add', 'reminders/add'), ('reminders/add', 'projects/backlog-add')):
+            with self.subTest(path=path):
+                op = str(uuid4())
+                self.assertEqual(self.post(path, self.body, op, created=self.now)[0], 200)
+                before = self.store_files()
+                for target in (path, other, path):
+                    self.assertEqual(self.discard(target, op, self.now), (200, {'outcome': 'applied'}))
+                    self.assertEqual(self.store_files(), before)
+        self.assertEqual(backlog.read()['text'].count(self.body['text']), 1)
+        self.assertEqual(len(reminders.listing()['reminders']), 1)
+
+    def test_discard_after_unknown_backlog_outcome_preserves_the_record(self):
+        path, text = 'projects/backlog-add', 'Interrupted change with direct edits'
+        op = self.crash_backlog_add(text, 'after')
+        backlog._path().unlink()
+        self.assertEqual(self.discard('reminders/add', op, self.now), (200, {'outcome': 'unknown'}))
+        before = self.store_files()
+        self.assertEqual(self.discard(path, op, self.now), (200, {'outcome': 'unknown'}))
+        self.assertEqual(self.post(path, {'text': text}, op, created=self.now), UNKNOWN_OUTCOME)
+        self.assertEqual(self.store_files(), before)
+
+    def test_discard_counts_toward_cap_and_known_ids_are_answered_at_capacity(self):
+        for path in ('projects/backlog-add', 'reminders/add'):
+            with self.subTest(path=path), patch.object(op_log, 'LIMIT', 1):
+                op = str(uuid4())
+                self.assertEqual(self.discard(path, op, self.now), (200, {'outcome': 'discarded'}))
+                before = self.store_files()
+                self.assertEqual(self.discard(path, str(uuid4()), self.now), RECEIPTS_FULL)
+                self.assertEqual(self.post(path, self.body, str(uuid4())), RECEIPTS_FULL)
+                self.assertEqual(self.post(path, self.body, op, created=self.now), DISCARDED)
+                self.assertEqual(self.discard(path, op, self.now), (200, {'outcome': 'discarded'}))
+                self.assertEqual(self.store_files(), before)
+
+    def test_discard_retries_directory_sync_before_confirmation(self):
+        for path in ('projects/backlog-add', 'reminders/add'):
+            with self.subTest(path=path):
+                op = str(uuid4())
+                with patch.object(op_log, 'sync_directory', side_effect=OSError('cannot sync')) as sync:
+                    for _ in range(2):
+                        self.assertEqual(self.discard(path, op, self.now)[0], 500)
+                    self.assertEqual(sync.call_count, 2)
+                self.assertEqual(self.discard(path, op, self.now), (200, {'outcome': 'discarded'}))
+                self.assertEqual(self.post(path, self.body, op, created=self.now), DISCARDED)
+
+    def test_age_fence_covers_client_limit_and_fits_receipt_retention(self):
+        source = Path(__file__).resolve().parents[1] / 'ui' / 'src' / 'outbox.ts'
+        limit = re.search(r'^const MAX_REPLAY_AGE_SECONDS = (\d+) \* (\d+)', source.read_text(), re.M)
+        self.assertIsNotNone(limit)
+        days, seconds = map(int, limit.groups())
+        self.assertLess(days * seconds, op_log.MAX_AGE)
+        self.assertEqual(op_log.MAX_AGE, 6.5 * 86400)
+        self.assertEqual(op_log.FUTURE, 3600)
+        self.assertLessEqual(op_log.MAX_AGE + op_log.FUTURE, op_log.KEEP)
 
     def test_reminder_add_replays_the_same_result(self):
         op = str(uuid4())
@@ -180,6 +360,7 @@ import os
 from pathlib import Path
 import stat
 import sys
+import time
 from types import SimpleNamespace
 
 import backlog
@@ -220,7 +401,8 @@ def sync_at_phase(fd):
 backlog._save_ops, backlog._write, os.replace, os.fsync = save_at_phase, write_at_phase, track_replace, sync_at_phase
 payload = json.dumps({'text': text}).encode()
 handler = SimpleNamespace(path='/mobile/api/projects/backlog-add', rfile=BytesIO(payload),
-                          headers={'Content-Length': str(len(payload)), 'X-Tether-Op': op}, respond=lambda *_: None)
+                          headers={'Content-Length': str(len(payload)), 'X-Tether-Op': op,
+                                   'X-Tether-Op-Created': str(time.time())}, respond=lambda *_: None)
 projects_api.post(handler)
 """
         result = subprocess.run([sys.executable, '-c', child, str(self.root), op, text, phase],
@@ -327,10 +509,10 @@ projects_api.post(handler)
         initial = {'absent': None, 'empty': b'', 'populated': b'- [ ] Original item #B1\n'}
         edits = ('none', 'remove', 'restore', 'direct-edit', 'tether-add')
         route, body = 'projects/backlog-add', {'text': 'Crash matrix item'}
-        for index, (phase, start, edit) in enumerate(product(phases, initial, edits)):
+        for index, (phase, start, edit, discard) in enumerate(product(phases, initial, edits, (False, True))):
             if start == 'absent' and edit == 'restore':
                 continue  # there are no original bytes to restore
-            with self.subTest(phase=phase, start=start, edit=edit):
+            with self.subTest(phase=phase, start=start, edit=edit, discard=discard):
                 case = self.root / str(index)
                 with patch.object(self, 'root', case), patch.object(paths, 'TETHER', case / 'tether'), \
                         patch.object(paths, 'CACHE', case / 'cache'):
@@ -351,11 +533,23 @@ projects_api.post(handler)
                     elif edit == 'tether-add':
                         backlog.add('Other')
                     before_replay = backlog.read()['text'].count(body['text'])
+                    unknown = phase in ('before', 'sync', 'after') and edit in ('remove', 'restore', 'direct-edit')
+                    if discard:
+                        # A finalized receipt reports the original write even after a later removal.
+                        applied = phase == 'receipt' or before_replay == 1 and not unknown
+                        outcome = 'applied' if applied else 'unknown' if unknown else 'discarded'
+                        self.assertLessEqual(before_replay, 1)
+                        if outcome == 'discarded':
+                            self.assertEqual(before_replay, 0)
+                        self.assertEqual(self.discard(route, op, self.now), (200, {'outcome': outcome}))
                     first = self.post(route, body, op)
                     after = backlog.read()['text']
                     copies = after.count(body['text'])
                     self.assertLessEqual(copies, 1)
-                    if phase in ('before', 'sync', 'after') and edit in ('remove', 'restore', 'direct-edit'):
+                    if discard and outcome == 'discarded':
+                        self.assertEqual(first, DISCARDED)
+                        self.assertEqual(copies, 0)
+                    elif unknown:
                         self.assertEqual(first, UNKNOWN_OUTCOME)
                         self.assertEqual(copies, before_replay)
                     else:
@@ -378,6 +572,7 @@ import json
 import os
 from pathlib import Path
 import sys
+import time
 from types import SimpleNamespace
 
 import paths
@@ -389,7 +584,8 @@ paths.TETHER = Path(root) / 'tether'
 paths.CACHE = Path(root) / 'cache'
 os.environ['TETHER_REMINDERS'] = str(Path(root) / 'reminders')
 handler = SimpleNamespace(path='/mobile/api/' + path, rfile=BytesIO(payload.encode()),
-                          headers={'Content-Length': str(len(payload.encode())), 'X-Tether-Op': sys.argv[4]},
+                          headers={'Content-Length': str(len(payload.encode())), 'X-Tether-Op': sys.argv[4],
+                                   'X-Tether-Op-Created': str(time.time())},
                           respond=lambda status, body: print(status))
 if path.startswith('reminders/'):
     reminders.serve(handler, json.loads(payload))
@@ -545,10 +741,9 @@ else:
         route, body = 'projects/backlog-add', {'text': 'Old backlog add'}
         first = self.post(route, body)
         digest = hashlib.sha256(b'{"text":"Old backlog add"}').hexdigest()
-        operation = op_log.Operation(receipt, '/mobile/api/' + route, digest)
         paths.CACHE.mkdir()
         log = paths.CACHE / 'outbox.json'
-        entry = operation.entry(first[1], first[0])
+        entry = {'at': self.now, 'path': '/mobile/api/' + route, 'sha256': digest, 'status': first[0], 'body': first[1]}
         log.write_text(json.dumps({receipt: entry, intent: {key: value for key, value in entry.items() if key != 'status'}}))
         self.assertEqual(self.post(route, body, receipt), first)
         self.assertEqual(self.post(route, body, intent), UNKNOWN_OUTCOME)

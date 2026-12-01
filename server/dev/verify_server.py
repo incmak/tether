@@ -139,7 +139,7 @@ REFUSED = {
         'friday-notes/draft', 'friday-notes/draft-edit', 'friday-notes/draft-send',
         'friday-notes/draft-close', 'friday-notes/draft-asked',
         'groups/arrange', 'groups/create', 'groups/move',
-        'groups/remove', 'groups/rename', 'groups/reorder', 'groups/ungroup', 'history/hide', 'passkeys',
+        'groups/remove', 'groups/rename', 'groups/reorder', 'groups/ungroup', 'history/hide', 'outbox/discard', 'passkeys',
         'projects/backlog-add', 'projects/budget', 'projects/instructions', 'projects/note',
         'projects/note-delete', 'projects/pin', 'projects/seen', 'projects/unpin',
         'reminders/add', 'reminders/delete', 'reminders/done', 'reminders/edit', 'reminders/reopen',
@@ -163,8 +163,9 @@ def allowed_route(method, target):
 
 def fixture_handler(base, root, pane, outbox=False):
     # These writes use only the fixture home and cache. No production scheduler runs here.
+    import op_log
     import reminders
-    writes = {f'{reminders.PREFIX}/{action}' for action in reminders.ACTIONS} | {API_PREFIX + 'projects/backlog-add'}
+    writes = {f'{reminders.PREFIX}/{action}' for action in reminders.ACTIONS} | {op_log.BACKLOG_ADD, op_log.DISCARD_PATH}
 
     class VerifyHandler(base):
         def parse_request(self):

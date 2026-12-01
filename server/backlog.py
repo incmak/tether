@@ -6,7 +6,7 @@ paths.TETHER/backlog/
   versions/    the last copies, so a bad overwrite can be undone by hand
   last-id      the highest ID ever saved, so no ID is given twice
   DONE.md      finished items moved out of BACKLOG.md when it grows near its limit, in file order, under their section
-  ops.json     outbox intents and receipts, read and written under .lock
+  ops.json     outbox intents, receipts and discards, written under .lock
 
 Codex's sandbox gets write access to this folder only, so it holds nothing else. Agents change the list through
 agent_backlog_cli.py. A saved version check catches anything that edits the file another way.
@@ -150,8 +150,12 @@ def valid_add_reply(body):
 
 
 def _valid_op(key, record):
-    if (not op_log.valid_record(key, record) or record['path'] != op_log.BACKLOG_ADD
-            or not SHA256.fullmatch(record['sha256'])):
+    if not op_log.valid_record(key, record) or record['path'] != op_log.BACKLOG_ADD:
+        return False
+    has_intent = bool({'pre', 'post', 'pre_file'} & record.keys())
+    if op_log.is_discard(record):
+        return not has_intent
+    if not SHA256.fullmatch(record['sha256']):
         return False
     status, body = record.get('status'), record['body']
     if type(status) is not int:
@@ -161,7 +165,7 @@ def _valid_op(key, record):
             return False
     elif (status, body) != op_log.UNKNOWN_OUTCOME:
         return False
-    if not {'pre', 'post', 'pre_file'} & record.keys():
+    if not has_intent:
         return True
     identity = record.get('pre_file', False)
     return (status == 200 and all(isinstance(record.get(key), str) and SHA256.fullmatch(record[key])
@@ -207,12 +211,12 @@ def _disk_identity():
 
 def _recent_ops(now, *, strict=False):
     return {key: record for key, record in _load_ops(strict=strict).items()
-            if 'pre' in record or record['at'] >= now - op_log.KEEP}
+            if 'pre' in record or op_log.is_live(record, now)}
 
 
-def _settle_ops(records, now):
+def _settle_ops(records, now, *, key=None):
     """Resolve intents with the backlog lock held, before the next Tether write can change the evidence."""
-    pending = [key for key, record in records.items() if 'pre' in record]
+    pending = [op for op, record in records.items() if 'pre' in record and (key is None or key == op)]
     if pending:
         current, identity = _disk_hash(), _disk_identity()
         for key in pending:
@@ -232,16 +236,21 @@ def _settle_ops(records, now):
         _save_ops(records)
 
 
-def op_receipt(key, now):
-    """Look up a cross-route conflict under the operation ID lock, without waiting for the backlog lock.
+@contextlib.contextmanager
+def lock_pending_op(key):
+    """Under the ID lock, wait for the backlog only if this request must settle an intent."""
+    with _locked() if 'pre' in (_load_ops().get(key) or {}) else contextlib.nullcontext():
+        yield
 
-    os.replace publishes the journal as a whole.
-    """
-    try:
-        record = _load_ops().get(key)
-    except (OSError, ProjectError):
-        return None
-    if record and ('pre' in record or record['at'] >= now - op_log.KEEP):
+
+def op_receipt(key, now):
+    """Read the other store under the ID lock. lock_pending_op also holds .lock for an intent."""
+    record = _load_ops().get(key)
+    if record and 'pre' in record:
+        records = _recent_ops(now, strict=True)
+        _settle_ops(records, now, key=key)
+        return records.get(key)
+    if record and op_log.is_live(record, now):
         return record
 
 
@@ -367,14 +376,14 @@ def _replace_audited(current, text, everything, audit_before, before_write, audi
     if before_write:
         before_write()
     if intent is not None:
-        op, response, records = intent
+        op, response, records, now = intent
         path = _path()
         if not path.exists():
             _write(path, '', durable=True)
         pre, pre_file = _disk_hash(), _disk_identity()
         if pre is None or pre_file is None:
             raise OSError('The backlog disappeared before Tether could save the operation.')
-        receipt = op.entry(response, 200)
+        receipt = op.entry(response, 200, now)
         records[op.key] = dict(receipt, pre=pre, pre_file=pre_file,
                                post=hashlib.sha256(text.encode('utf-8')).hexdigest())
         _save_ops(records)
@@ -663,7 +672,7 @@ def add_reply(line):
     return {'line': line, 'ref': ref}
 
 
-def _add_locked(item, source, project, details, *, literal=False, before_write=None, op=None, records=None):
+def _add_locked(item, source, project, details, *, literal=False, before_write=None, op=None, records=None, now=None):
     item = _one_line(item)
     if not item:
         raise invalid('Write the item text.')
@@ -685,7 +694,7 @@ def _add_locked(item, source, project, details, *, literal=False, before_write=N
     response = add_reply(line) if op else None
     _replace(current, with_ids('\n'.join(lines) + '\n', current), audit_before=current,
              before_write=(lambda: before_write(line)) if before_write else None,
-             intent=(op, response, records) if op else None)
+             intent=(op, response, records, now) if op else None)
     return response if op else line
 
 
@@ -697,23 +706,32 @@ def add(item, source='', project='', details=(), *, literal=False, before_write=
 
 def add_queued(op, prepare):
     """Check for replay before validating and applying a new queued add."""
+    import reminders
+
     with _locked():
         now = time.time()
         records = _recent_ops(now, strict=True)
-        record = records.get(op.key)
-        if record is not None:
-            if 'pre' not in record or not op.matches(record):
-                return op.reply(record)
-        elif len(records) >= op_log.LIMIT:
-            # Unsettled intents count toward the cap. A new ID at capacity cannot change the journal.
-            return op_log.RECEIPTS_FULL
-        _settle_ops(records, now)
-        if op.key in records:
-            return op.reply(records[op.key])
+        _settle_ops(records, now, key=op.key)
+        refusal = op_log.known_reply(op, records, now, reminders.op_receipt(op.key, now)) or op.age_refusal(now)
+        if refusal:
+            return refusal
         if len(records) >= op_log.LIMIT:
             return op_log.RECEIPTS_FULL
+        # A new write changes the evidence for every outstanding intent.
+        _settle_ops(records, now)
         item, source, details = prepare()
-        return 200, _add_locked(item, source, '', details, literal=True, op=op, records=records)
+        return 200, _add_locked(item, source, '', details, literal=True, op=op, records=records, now=now)
+
+
+def discard_op(key, route, created):
+    import reminders
+
+    with _locked():
+        now = time.time()
+        records = _recent_ops(now, strict=True)
+        _settle_ops(records, now, key=key)
+        other = reminders.op_receipt(key, now), reminders._path()
+        return op_log.discard_record(key, route, created, now, records, _ops_path(), _save_ops, other)
 
 
 def has_id(ref):

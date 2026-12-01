@@ -389,13 +389,19 @@ export class ApiError extends Error {
 }
 /** timeout: milliseconds before the request gives up (10 s). A broadcast types into many panes one after another, so it waits longer.
  *  priority: 'low' for background polls the current view does not wait on, so they do not compete with chat on a slow link (B67). */
-export type Api = <T>(path: string, body?: unknown, signal?: AbortSignal, method?: 'DELETE', timeout?: number, priority?: RequestPriority, op?: string) => Promise<T>
-export async function request<T>(path: string, body?: unknown, signal?: AbortSignal, method?: 'DELETE', timeout = 10000, priority?: RequestPriority, op?: string): Promise<T> {
+type Operation = { id: string; created: number }
+export type Api = <T>(path: string, body?: unknown, signal?: AbortSignal, method?: 'DELETE', timeout?: number, priority?: RequestPriority, op?: Operation) => Promise<T>
+export async function request<T>(path: string, body?: unknown, signal?: AbortSignal, method?: 'DELETE', timeout = 10000, priority?: RequestPriority, op?: Operation): Promise<T> {
   const raw = typeof Blob !== 'undefined' && body instanceof Blob  // background uploads send the image bytes as is
   const init: RequestInit = {
     method: method ?? (body === undefined ? 'GET' : 'POST'),
     credentials: 'same-origin',
-    headers: body === undefined ? undefined : { 'Content-Type': raw ? body.type || 'application/octet-stream' : 'application/json', 'X-Codex-Mobile': '1', 'X-Tether-Client': 'web', ...(op && { 'X-Tether-Op': op }) },
+    headers: body === undefined ? undefined : {
+      'Content-Type': raw ? body.type || 'application/octet-stream' : 'application/json',
+      'X-Codex-Mobile': '1',
+      'X-Tether-Client': 'web',
+      ...(op && { 'X-Tether-Op': op.id, 'X-Tether-Op-Created': String(op.created) }),
+    },
     body: body === undefined ? undefined : raw ? body : JSON.stringify(body),
     signal: signal ? AbortSignal.any([signal, AbortSignal.timeout(timeout)]) : AbortSignal.timeout(timeout),
   }
@@ -498,6 +504,17 @@ export async function reach(input: RequestInfo | URL, init?: RequestInit) {
 
 export const API_SUCCESS = 'tether-api-success'
 
+const SERVER_CLOCK_OFFSET = 'tether.server-clock-offset'
+let serverClockOffset = 0
+try {
+  const stored = Number(localStorage.getItem(SERVER_CLOCK_OFFSET))
+  if (Number.isFinite(stored)) serverClockOffset = stored
+} catch { /* A response can still supply the offset. */ }
+
+export function serverNow() {
+  return Date.now() + serverClockOffset
+}
+
 class CallerAbort extends Error {
   name = 'AbortError'
 }
@@ -515,6 +532,12 @@ async function apiResponse(path: string, init: RequestInit, caller?: AbortSignal
     response = await reach(`/mobile/api/${path}`, init)
   } catch (error) {
     throw callerError(error, caller)
+  }
+  const serverTime = Date.parse(response.headers.get('Date') ?? '')
+  // A reply from the HTTP cache has an old Date. Tether marks its live API replies no-store or no-cache.
+  if (Number.isFinite(serverTime) && /no-store|no-cache/.test(response.headers.get('Cache-Control') ?? '')) {
+    serverClockOffset = serverTime - Date.now()
+    try { localStorage.setItem(SERVER_CLOCK_OFFSET, String(serverClockOffset)) } catch { /* Keep the offset in memory. */ }
   }
   if (announce && (response.ok || response.status === 304)) announceApiSuccess()
   return response

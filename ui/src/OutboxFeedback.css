@@ -2,3 +2,4 @@
 .outbox-actions { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 6px; }
 .outbox-actions button { min-height: 28px; }
 .outbox-notice:empty { margin: 0; }
+.outbox-status.outbox-notice:empty { position: absolute; }

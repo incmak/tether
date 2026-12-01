@@ -18,7 +18,7 @@ import type { WaitSort } from './Attention'
 import type { Waiting } from './attention'
 import type { DueReminders } from './Attention'
 import { act, fullLabel, whenLabel } from './reminders'
-import { useOutbox } from './outbox'
+import { useOutbox, useOutboxNotice } from './outbox'
 import { OutboxFeedback } from './OutboxFeedback'
 import type { Reminder } from './reminders'
 import { errorText } from './api'
@@ -205,6 +205,9 @@ export function Home({ api, groups: all, asks = [], later, reminders, sessions =
   onRetry: () => unknown; onOpen: (pane: Pane) => void; onMarkRead: (panes: string[]) => void; onUpdate: () => void; onNew: () => void; onMenu: () => void; onBacklog?: () => void
 }) {
   const root = useRef<HTMLElement>(null)
+  const [outboxNotice, setOutboxNotice] = useState('')
+  useOutboxNotice('reminders', setOutboxNotice)
+  const discardStatus = <p className="outbox-status outbox-notice" role="status">{outboxNotice}</p>
   // A tab that waits on you shows in Waiting on you only, not again in Done.
   const asking = new Set(asks.map(item => item.pane.id))
   const groups = asking.size ? { ...all, done: all.done.filter(card => !asking.has(card.pane.id)) } : all
@@ -266,7 +269,7 @@ export function Home({ api, groups: all, asks = [], later, reminders, sessions =
   // The first paint, before any list has come back, and a server that never answered.
   if (!loaded && !loading) return <Blank title="Could not load sessions" text={error || 'The session list did not load.'} onMenu={onMenu}><span className="home-blank-action"><RetryButton onRetry={onRetry} className="secondary" /></span></Blank>
   // With no agent and no open question, the blank page still shows the last answer's result (sent or not).
-  if (loaded && !hasAgents && !decisionCount && !reminders) return <Blank rootRef={root} title="Space for your next task." text="No agent is running. Open a session, or start something new." onMenu={onMenu}><button type="button" className="primary home-blank-action" onClick={onNew}><Plus size={18} />New session</button>{decisions}</Blank>
+  if (loaded && !hasAgents && !decisionCount && !reminders) return <Blank rootRef={root} title="Space for your next task." text="No agent is running. Open a session, or start something new." onMenu={onMenu}><button type="button" className="primary home-blank-action" onClick={onNew}><Plus size={18} />New session</button>{decisions}{discardStatus}</Blank>
 
   return <section className="home" ref={root} aria-label="Home" onFocus={onFocus}>
     <div className="home-inner">
@@ -287,6 +290,7 @@ export function Home({ api, groups: all, asks = [], later, reminders, sessions =
           </button>)}
         </div>}
       </header>
+      {discardStatus}
       {loaded && onBacklog && <BacklogNews api={api} onOpen={onBacklog} />}
       {error && loaded && <p className="home-stale" role="alert"><span>Could not refresh this list. {error}</span><RetryButton onRetry={onRetry} className="ghost sm" /></p>}
       <div className={`home-board${loaded ? '' : ' loading skeleton'}`} aria-busy={!loaded}>

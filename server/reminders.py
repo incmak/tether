@@ -164,14 +164,18 @@ def _valid_repeat(rule):
     return every != 'year' or _int_between(rule.get('month'), 1, 12)
 
 
-def _load(now, *, prune_deleted=True):
+def _read_store():
     try:
         data = json.loads(_path().read_text(encoding='utf-8'))
     except FileNotFoundError:
         data = {}
     except (OSError, ValueError) as exc:
         raise ReminderError(f'Cannot read {_path()}: {exc}', 500) from exc
-    data = data if isinstance(data, dict) else {}
+    return data if isinstance(data, dict) else {}
+
+
+def _load(now, *, prune_deleted=True):
+    data = _read_store()
     items = [record for record in data.get('reminders') or [] if _valid(record)]
     deleted = [record for record in data.get('deleted') or []
                if _valid(record) and isinstance(record.get('deleted_at'), (int, float))]
@@ -222,11 +226,32 @@ def _save(data, restored_id=None):
         with os.fdopen(fd, 'w', encoding='utf-8') as stream:
             json.dump(data, stream, ensure_ascii=False, indent=1)
             stream.write('\n')
+            if data['ops']:
+                stream.flush()
+                os.fsync(stream.fileno())
         os.replace(temp, _path())
+        if data['ops']:
+            op_log.sync_directory(_path())
     except OSError:
         with contextlib.suppress(OSError):
             os.unlink(temp)
         raise
+
+
+def discard_op(key, route, created):
+    import backlog
+
+    with backlog.lock_pending_op(key), _locked():
+        now = time.time()
+        other = backlog.op_receipt(key, now), backlog._ops_path()
+        data = _read_store()
+        records = op_log.receipts(data.get('ops'), now)
+        file = _path()
+
+        def save_records(ops):
+            op_log.save(file, dict(data, ops=ops))
+
+        return op_log.discard_record(key, route, created, now, records, file, save_records, other)
 
 
 def _text(text):
@@ -775,6 +800,8 @@ def get(handler):
 def serve(handler, body):
     """POST /mobile/api/reminders/add {text, due or when, link?, repeat?}, or /{action} {id, ...}."""
     action = handler.path.split('?', 1)[0][len(PREFIX) + 1:]
+    import backlog
+    from projects import ProjectError
 
     def apply(now, op, store):
         if action == 'add':
@@ -796,11 +823,13 @@ def serve(handler, body):
         try:
             if op is None:
                 return apply(time.time(), op, _store)
-            with contextlib.ExitStack() as commit, _locked():
+            with backlog.lock_pending_op(op.key), _locked():
                 now = time.time()
+                other = backlog.op_receipt(op.key, now)
                 data = _load(now)
-                if op.key in data['ops']:
-                    return op.reply(data['ops'][op.key])
+                refusal = op_log.known_reply(op, data['ops'], now, other) or op.age_refusal(now)
+                if refusal:
+                    return refusal
                 if len(data['ops']) >= op_log.LIMIT:
                     return op_log.RECEIPTS_FULL
                 saved_restore = None
@@ -814,21 +843,20 @@ def serve(handler, body):
                     return contextlib.nullcontext((data, stage_save))
 
                 status, response = apply(now, op, store)
-                data['ops'][op.key] = op.entry(response, status)
-                commit.enter_context(op_log.committing())
-                _save(data, restored_id=saved_restore)
+                data['ops'][op.key] = op.entry(response, status, now)
+                with op_log.committing():
+                    _save(data, restored_id=saved_restore)
                 return status, response
         except ReminderError as exc:
             error = {'error': str(exc)}
             if exc.code:
                 error['code'] = exc.code
             return exc.status, error
-        except OSError as exc:
-            return 500, {'error': f'Cannot save reminders: {exc.strerror or exc}'}
+        except (OSError, ProjectError) as exc:
+            return 500, {'error': f'Cannot save reminders: {getattr(exc, "strerror", None) or exc}'}
 
     if action in ACTIONS:
-        import backlog
-        result = op_log.apply(handler, body, work, lookup=backlog.op_receipt)
+        result = op_log.apply(handler, body, work)
         if result[0] == 200 and getattr(handler, 'headers', {}).get('X-Tether-Op') is not None:
             # The HTTP handler also treats ValueError as a bad request. A reply failure is a server failure.
             with op_log.committing():

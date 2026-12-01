@@ -20,7 +20,7 @@ import { rememberCount, rememberedCount } from './skeletonCounts'
 import { sessionName } from './Sidebar'
 import './Backlog.css'
 import { wheelSideways } from './wheelSideways'
-import { BACKLOG_CHANGED, useOutbox } from './outbox'
+import { BACKLOG_CHANGED, useOutbox, useOutboxNotice } from './outbox'
 import { OutboxFeedback } from './OutboxFeedback'
 
 // The app's one backlog (server: backlog.py). People use the checklist or the text; agents use a command. Every save
@@ -434,6 +434,8 @@ export function Backlog({ api, guard: guardRef, active = true, panes = [], onOpe
   }, [fetchLatest, remember, work])
   usePanelPoll(load, POLL_MS, active)
   const waiting = useOutbox('projects')
+  const [outboxNotice, setOutboxNotice] = useState('')
+  useOutboxNotice('projects', setOutboxNotice)
   useEffect(() => {
     if (!active) return
     let controller: AbortController | undefined
@@ -780,6 +782,7 @@ export function Backlog({ api, guard: guardRef, active = true, panes = [], onOpe
 
   // Save errors, retries and Undo. On a narrow screen the detail pane covers the list, so it shows them instead.
   const feedback = <>
+    <p className="outbox-status outbox-notice" role="status">{outboxNotice}</p>
     {sent && !undo && !inText && <div className="backlog-undo" role="status"><span>{sent.label}</span>{sent.pane && onOpenPane && <button type="button" className="link-button" onClick={() => onOpenPane(sent.pane!)}>Open</button>}<button type="button" className="icon-button" aria-label="Dismiss" onClick={() => setSent(null)}><X size={14} /></button></div>}
     {undo && !inText && <div className="backlog-undo" role="status"><span>{undo.label}</span><button type="button" className="link-button" onClick={() => { const back = undo.change; setUndo(null); change(back) }}>Undo</button><button type="button" className="icon-button" aria-label="Dismiss" onClick={() => setUndo(null)}><X size={14} /></button></div>}
     {conflict ? <div className="confirm-box" role="alertdialog" aria-labelledby="backlog-conflict">

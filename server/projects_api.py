@@ -11,7 +11,6 @@ import advisor_log
 import backlog
 import op_log
 import projects
-import reminders
 
 PREFIX = '/mobile/api/projects/'
 BODY_LIMIT = 262144
@@ -103,7 +102,7 @@ def post(handler, home=None):
             status, result = _result(lambda: backlog.add_queued(op, prepare))
             return result if status == 200 else (status, result)
 
-        status, result = op_log.apply(handler, body, write, lookup=reminders.op_receipt)
+        status, result = op_log.apply(handler, body, write)
         # Legacy receipts passed through the old add route, which allowed an empty reference.
         if status == 200 and not backlog.valid_add_reply(result):
             status, result = 500, {'error': backlog.MISSING_REF}

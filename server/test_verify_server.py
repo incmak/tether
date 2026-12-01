@@ -239,6 +239,7 @@ BLOCKED_REQUESTS = [
     ('POST', '/mobile/api/start', {}),
     ('POST', '/mobile/api/login/start', {}),
     ('POST', '/mobile/api/reminders/add', {}),
+    ('POST', '/mobile/api/outbox/discard', {}),
     ('GET', '/mobile/api/friday-notes?topic=Spec', {}),
     ('POST', '/mobile/api/friday-notes/hold', {}),
     ('POST', '/mobile/api/friday-notes/drop', {}),

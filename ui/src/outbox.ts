@@ -1,5 +1,5 @@
-import { useSyncExternalStore } from 'react'
-import { API_SUCCESS, ApiError, errorText, noResponse, request } from './api'
+import { useEffect, useSyncExternalStore } from 'react'
+import { API_SUCCESS, ApiError, errorText, noResponse, request, serverNow } from './api'
 import type { Api } from './api'
 
 const paths = [
@@ -35,9 +35,9 @@ export interface Entry {
   path: Path
   body: Record<string, unknown>
   label: string
-  created: number // Unix seconds, also sent to the server for reminder adds.
+  created: number // Unix seconds, fixed for the life of the operation.
   attempts: number
-  state: 'pending' | 'failed'
+  state: 'pending' | 'failed' | 'discarding'
   error?: string
   retryAt?: number
   sendingUntil?: number // Unix milliseconds.
@@ -48,12 +48,13 @@ export interface Entry {
 export const REMINDERS_CHANGED = 'tether-reminders-changed'
 export const BACKLOG_CHANGED = 'tether-backlog-changed'
 export const OUTBOX_REJECTED = 'tether-outbox-rejected'
+const OUTBOX_APPLIED = 'tether-outbox-applied'
 const NAME = 'tether-outbox'
 const ENTRIES = 'entries'
 const LOCK = 'replay'
 const PERSIST_REQUESTED = 'persist-requested'
 const INTERVAL = 30_000
-const MAX_REPLAY_AGE_SECONDS = 6 * 86400 // One day below the server's op_log.KEEP.
+const MAX_REPLAY_AGE_SECONDS = 6 * 86400 // Below the server's op_log.MAX_AGE.
 const LEASE_MS = 60_000 // Longer than a request's deadline. A closed tab's lease expires.
 const FIRST_SEND_MS = 30_000 // Longer than the 10 s request deadline, with time to finish the local transaction.
 let database: Promise<IDBDatabase> | undefined
@@ -131,10 +132,24 @@ function subscribe(listener: () => void) {
   return () => { listeners.delete(listener) }
 }
 const snapshot = () => visibleEntries
+type Group = 'reminders' | 'projects'
 
-export function useOutbox(group: 'reminders' | 'projects') {
+export function useOutbox(group: Group) {
   return useSyncExternalStore(subscribe, snapshot).filter(entry => entry.path.startsWith(group + '/'))
 }
+
+export function useOutboxNotice(group: Group, setNotice: (notice: string) => void) {
+  useEffect(() => {
+    const applied = (event: Event) => {
+      const path: Path = (event as CustomEvent<Path>).detail
+      if (path.startsWith(group + '/')) setNotice('This change was already saved.')
+    }
+    window.addEventListener(OUTBOX_APPLIED, applied)
+    return () => window.removeEventListener(OUTBOX_APPLIED, applied)
+  }, [group, setNotice])
+}
+
+const hasWork = () => entries.some(entry => entry.state === 'pending' || entry.state === 'discarding')
 
 async function readEntries() {
   const list = await transaction<Entry[]>(ENTRIES, 'readonly', tx => tx.objectStore(ENTRIES).getAll())
@@ -163,20 +178,25 @@ async function refresh() {
     firstSendTimer = 0
     void refresh().then(wake).catch(console.error)
   }, next - now) : 0
-  if (!interval && entries.some(entry => entry.state === 'pending')) interval = window.setInterval(wake, INTERVAL)
-  if (interval && !entries.some(entry => entry.state === 'pending')) {
+  if (!interval && hasWork()) interval = window.setInterval(wake, INTERVAL)
+  if (interval && !hasWork()) {
     window.clearInterval(interval)
     interval = 0
   }
   listeners.forEach(listener => listener())
 }
 
-function notify(path?: Path) {
-  if (channel) channel.postMessage(path ?? '')
+function announce(path: Path, applied: boolean) {
+  if (applied) window.dispatchEvent(new CustomEvent(OUTBOX_APPLIED, { detail: path }))
+  acknowledge(path)
+}
+
+function notify(path?: Path, applied = false) {
+  if (channel) channel.postMessage(applied ? { path, applied } : path ?? '')
   else {
-    try { localStorage.setItem(changedKey, JSON.stringify({ id: crypto.randomUUID(), path })) } catch { /* Visibility and the timer also reload the outbox. */ }
+    try { localStorage.setItem(changedKey, JSON.stringify({ id: crypto.randomUUID(), path, applied })) } catch { /* Visibility and the timer also reload the outbox. */ }
   }
-  if (path) acknowledge(path)
+  if (path) announce(path, applied)
 }
 
 interface Lease { owner: string; until: number }
@@ -196,7 +216,7 @@ async function commitOutcome(entry: Entry, change: Entry | null, options: {
       const get = store.get(entry.op)
       get.onsuccess = () => {
         const current: Entry | undefined = get.result
-        if (current?.state !== 'pending') return
+        if (current?.state !== entry.state) return
         if (firstSend ? current.sendingUntil !== entry.sendingUntil : JSON.stringify(current) !== JSON.stringify(entry)) return
         if (owner) metadata.put({ owner, until: Date.now() + LEASE_MS }, LOCK)
         if (persist) {
@@ -226,7 +246,8 @@ async function commitOutcome(entry: Entry, change: Entry | null, options: {
 export async function writeOutbox<T>(api: Api, path: Path, body: Record<string, unknown>, label: string) {
   if (!paths.includes(path)) throw new Error('This action cannot be saved offline.')
   const now = Date.now()
-  const created = now / 1000
+  // The server checks created against its clock. The estimate needs a new reply after a device clock change.
+  const created = serverNow() / 1000
   const op = crypto.randomUUID()
   const payload = path === 'reminders/add' ? { ...body, created } : body
   const pending: Entry = { op, path, body: payload, label, created, attempts: 0, state: 'pending' }
@@ -242,7 +263,7 @@ export async function writeOutbox<T>(api: Api, path: Path, body: Record<string, 
   let data: T | undefined
   let rejection: ApiError | undefined
   try {
-    data = await api<T>(path, payload, undefined, undefined, undefined, undefined, op)
+    data = await api<T>(path, payload, undefined, undefined, undefined, undefined, { id: op, created })
   } catch (error) {
     if (error instanceof ApiError && error.status >= 400 && error.status < 500) rejection = error
   }
@@ -255,7 +276,7 @@ export async function writeOutbox<T>(api: Api, path: Path, body: Record<string, 
   const applied = await commitOutcome(entry, rejection ? null : pending, { firstSend: true, persist: !rejection }).catch(() => false)
   if (applied && !rejection) notify()
   await refresh().catch(console.error)
-  if (applied && rejection) {
+  if (rejection && (applied || rejection.status === 409 && rejection.code === 'discarded')) {
     window.dispatchEvent(new CustomEvent(OUTBOX_REJECTED, { detail: rejection }))
     throw rejection
   }
@@ -275,12 +296,12 @@ export async function resolveFailed(op: string, retry: boolean) {
           store.put({ ...current, state: 'pending', attempts: 0, error: undefined, retryAt: undefined })
         }
       }
-      else store.delete(op)
+      else store.put({ ...current, state: 'discarding', attempts: 0, retryAt: undefined })
     }
   })
   notify()
   await refresh()
-  if (retry) wake()
+  wake()
 }
 
 async function lease(owner: string, action: 'acquire' | 'renew' | 'release') {
@@ -302,8 +323,42 @@ async function lease(owner: string, action: 'acquire' | 'renew' | 'release') {
   return held
 }
 
+async function replayDiscard(entry: Entry, owner?: string) {
+  if (entry.retryAt && entry.retryAt > Date.now()) return true
+  if (owner && !await lease(owner, 'renew')) return false
+  const { op, path, created } = entry
+  let outcome: unknown
+  try {
+    const data = await request<{ outcome?: string }>('outbox/discard', { op, path, created },
+      undefined, undefined, undefined, undefined, { id: op, created })
+    outcome = data?.outcome
+    if (outcome !== 'discarded' && outcome !== 'unknown' && outcome !== 'applied') throw new ApiError(200, UNCONFIRMED)
+  } catch (failure) {
+    const rejected = failure instanceof ApiError && failure.status >= 400 && failure.status < 500
+      && failure.status !== 401 && failure.status !== 403
+    const attempts = entry.attempts + 1
+    const change: Entry = rejected
+      ? { ...entry, state: 'failed', error: errorText(failure), retryAt: undefined }
+      : { ...entry, attempts, retryAt: Date.now() + INTERVAL * 2 ** Math.min(attempts - 1, 3) }
+    if (!await commitOutcome(entry, change, { owner })) return false
+    notify()
+    return true
+  }
+  if (!await commitOutcome(entry, null, { owner })) return false
+  if (outcome === 'applied') notify(path, true)
+  else notify()
+  return true
+}
+
 async function replay(owner?: string) {
-  for (let entry of await readEntries()) {
+  const rows = await readEntries()
+  for (const entry of rows) {
+    if (entry.state === 'discarding' && !await replayDiscard(entry, owner)) {
+      await refresh()
+      return
+    }
+  }
+  for (let entry of rows) {
     if (entry.state !== 'pending' || inFirstSend(entry.sendingUntil)) continue
     if (entry.sendingUntil !== undefined) {
       const claimed = { ...entry }
@@ -314,7 +369,7 @@ async function replay(owner?: string) {
       }
       entry = claimed
     }
-    if (Date.now() / 1000 - entry.created > MAX_REPLAY_AGE_SECONDS) {
+    if (serverNow() / 1000 - entry.created > MAX_REPLAY_AGE_SECONDS) {
       if (!await commitOutcome(entry, {
         ...entry, state: 'failed', discardOnly: true,
         error: 'This change waited too long to send safely. Check whether it was saved, then discard this row.',
@@ -328,7 +383,8 @@ async function replay(owner?: string) {
     try {
       // Recheck the allowlist even for entries read back from disk.
       if (!paths.includes(entry.path)) throw new ApiError(400, 'This action cannot be sent from the outbox.')
-      const data = await request(entry.path, entry.body, undefined, undefined, undefined, undefined, entry.op)
+      const data = await request(entry.path, entry.body, undefined, undefined, undefined, undefined,
+        { id: entry.op, created: entry.created })
       if (!validReply(entry, data)) throw new ApiError(200, UNCONFIRMED)
     } catch (failure) {
       if (noResponse(failure)) break
@@ -353,7 +409,7 @@ async function replay(owner?: string) {
       ...entry, attempts, state: wait ? 'pending' : 'failed',
       error: expiredTime ? expiredMessage : signIn ? 'Sign in to send' : unknown ? UNCONFIRMED : errorText(error),
       expiredTime,
-      discardOnly: error.status === 409 && error.code === 'unknown-outcome',
+      discardOnly: error.status === 409 && (error.code === 'unknown-outcome' || error.code === 'expired'),
       retryAt: wait && !signIn ? Date.now() + INTERVAL * 2 ** (attempts - 1) : undefined,
     }, { owner })) break
     notify()
@@ -380,7 +436,7 @@ let running = false
 let wakeAgain = false
 function wake() {
   if (running) { wakeAgain = true; return }
-  if (!entries.some(entry => entry.state === 'pending')) return
+  if (!hasWork()) return
   running = true
   void replayWithLock().catch(error => {
     // The request's own success event must not immediately resend an unapplied outcome.
@@ -397,16 +453,22 @@ function wake() {
 export function startOutbox() {
   if (!('indexedDB' in window)) return
   const reload = () => { void refresh().then(wake).catch(console.error) }
-  const update = (path?: Path) => {
-    if (path && paths.includes(path)) acknowledge(path)
+  const update = (path?: Path, applied = false) => {
+    if (path && paths.includes(path)) announce(path, applied)
     void refresh().catch(console.error)
   }
   if (typeof BroadcastChannel === 'function') {
     channel = new BroadcastChannel(NAME)
-    channel.onmessage = event => update(event.data)
+    channel.onmessage = ({ data }) => {
+      if (typeof data === 'string') update(data as Path)
+      else update(data?.path, data?.applied)
+    }
   } else {
     window.addEventListener('storage', event => {
-      if (event.key === changedKey && event.newValue) update(JSON.parse(event.newValue).path)
+      if (event.key === changedKey && event.newValue) {
+        const { path, applied } = JSON.parse(event.newValue)
+        update(path, applied)
+      }
     })
   }
   window.addEventListener(API_SUCCESS, wake)
