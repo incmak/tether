@@ -70,6 +70,15 @@ class ContainerTests(unittest.TestCase):
             prefs_sync.save({'timeZone': 'America/Los_Angeles'})
             self.assertIn('TZ=America/Los_Angeles', self.container.run_args())
 
+    def test_run_args_match_the_zone_tether_shows_not_the_host_zone(self):
+        # With no saved zone, Tether's clocks and Settings show tether_zone.name(); the browser must show the same time,
+        # even when the server's own TZ is a different zone.
+        self.container.password = 'fixture'
+        with mock.patch.object(prefs_sync, 'FILE', Path(self.tmp.name) / 'no-prefs.json'), \
+                mock.patch.dict(os.environ, {'TZ': 'Europe/Berlin'}, clear=True):
+            self.assertEqual(browser_container.tether_zone.name(), 'Asia/Kolkata')
+            self.assertIn('TZ=Asia/Kolkata', self.container.run_args())
+
     def test_run_command_publishes_no_port_and_keeps_the_sandbox_on(self):
         self.container.start()
         args = self.runner.ran('run')[0]
