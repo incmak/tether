@@ -22,7 +22,7 @@ interface WorkspaceProps {
   onFocus: (index: number) => void
   onLayout: (patch: Partial<DesktopLayout>) => void
   renderSlot: (pane: Pane, index: number, shown: number) => ReactNode
-  recent?: { strip: ReactNode; onHide: () => void }
+  recent?: { strip: ReactNode; choices: ReactNode; onHide: () => void }
   panels?: ReactNode
   /** Drops from the sidebar (a pane or a whole session) and from another slot's header. A side means "next to this slot". */
   onDropPane: (id: string, index: number, side: Side | null) => void
@@ -145,10 +145,11 @@ export function Workspace({ bare, layout, slots, focus, zoomed, onFocus, onLayou
   }
 
   return <div className={bare ? 'pane-host' : 'workspace'}>
-    {!bare && recent && <div className="recent-tabs-row">
+    {!bare && recent && <div className="recent-tabs-row" id="tabs-and-layout-strip">
       {recent.strip}
-      <button type="button" className="icon-button recent-toggle" aria-label="Hide recent tabs" title="Hide recent tabs"
-        aria-controls="recent-tabs" onClick={recent.onHide}><ChevronUp size={16} aria-hidden="true" /></button>
+      {recent.choices}
+      <button type="button" className="icon-button recent-toggle" aria-label="Hide tabs and layout strip" title="Hide tabs and layout strip"
+        aria-controls="tabs-and-layout-strip" onClick={recent.onHide}><ChevronUp size={16} aria-hidden="true" /></button>
     </div>}
     <div className={bare ? 'pane-host-body' : 'workspace-body'}>
       <div ref={grid} className={bare ? 'pane-host-slots' : count > 1 ? 'slots multi' : 'slots single'}

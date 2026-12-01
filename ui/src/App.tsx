@@ -70,7 +70,7 @@ import { Shortcuts } from './Shortcuts'
 import { UndoCenter } from './Undo'
 import { IS_MAC, toggleTerminal, toggleVoice } from './keys'
 import { copyPaneName, nameKindOf } from './CopyNames'
-import { Rail } from './Rail'
+import { LayoutChoices, Rail } from './Rail'
 import type { Screen } from './Rail'
 import { mentionText } from './fileWrites'
 import type { FilesTarget } from './Explorer'
@@ -1244,7 +1244,9 @@ function App() {
         onDragStart: event => { event.dataTransfer.setData(DRAG_SLOT, String(index)); event.dataTransfer.effectAllowed = 'move' },
       } : undefined, showDesktopChips) : () => bareChat}
       onDropPane={dropPane} onDropSession={dropSession} onDropChat={dropChat} onSwap={swap}
-      recent={recentOpen ? { onHide: hideRecent, strip:
+      recent={view && recentOpen ? { onHide: hideRecent,
+        choices: <LayoutChoices desk={desk} zoomed={zoomed && multi} onCount={setCount} />,
+        strip:
         <RecentTabs panes={shownRecent(prefs.recentTabs, panes, prefs.archivedTabs, shownPaneId)} selected={shownPaneId} sessions={sessions}
           onOpen={openPane} onRemove={id => update(current => ({ recentTabs: removeRecent(current.recentTabs, id) }))} /> } : undefined}
       panels={view ? <PanelColumn api={api} desk={desk} pane={pane} setPanels={setPanels} renderChat={id => { const target = panes.find(item => item.id === id); return target ? chatFor(target) : null }} /> : undefined} />}

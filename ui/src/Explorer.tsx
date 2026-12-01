@@ -75,7 +75,6 @@ export interface FilesTarget { path: string; select?: string }
 interface Props {
   api: Api
   panes: Pane[]
-  headerStart?: ReactNode
   /** The active chat. The explorer starts at its folder. */
   pane?: Pane
   /** Open this folder (the panel column's "Open in Files", a chat's "Show in Files"), then call onTarget. */
@@ -89,7 +88,7 @@ interface Props {
   onPin?: { label: string; run: (path: string) => void }
 }
 
-export function Explorer({ api, panes, headerStart, pane, target, onTarget, onAddToMessage, onTerminalHere, onPin }: Props) {
+export function Explorer({ api, panes, pane, target, onTarget, onAddToMessage, onTerminalHere, onPin }: Props) {
   useTetherZone()
   const [stored, setStored] = useState(loadStored)
   const [places, setPlaces] = useState<PlacesData | null>(null)
@@ -477,7 +476,7 @@ export function Explorer({ api, panes, headerStart, pane, target, onTarget, onAd
 
   return <section className="explorer" aria-label="Files">
     <aside className="fx-places" aria-label="Places">
-      <header className="fx-places-head">{headerStart}<h1 className="fx-title">Files</h1></header>
+      <header className="fx-places-head"><h1 className="fx-title">Files</h1></header>
       <div className="fx-places-scroll">
         <h2 className="fx-group">Pinned</h2>
         <ul className="fx-place-list">

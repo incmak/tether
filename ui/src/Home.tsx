@@ -172,10 +172,9 @@ function ReminderCard({ api, item, now, onOpen }: { api: Api; item: Reminder; no
   </li>
 }
 
-function Blank({ title, text, children, headerStart, onMenu, rootRef }: { title: string; text: string; children?: ReactNode; headerStart?: ReactNode; onMenu: () => void; rootRef?: Ref<HTMLElement> }) {
+function Blank({ title, text, children, onMenu, rootRef }: { title: string; text: string; children?: ReactNode; onMenu: () => void; rootRef?: Ref<HTMLElement> }) {
   // h1 takes focus when the last card leaves under it (Home's focus recovery reaches it through rootRef).
   return <section className="home home-blank" ref={rootRef}>
-    {headerStart}
     <button type="button" className="icon-button mobile-menu" aria-label="Open sessions" onClick={onMenu}><Menu /></button>
     <div><Terminal size={32} strokeWidth={1.4} /><h1 tabIndex={-1}>{title}</h1>{text && <p>{text}</p>}{children}</div>
   </section>
@@ -191,9 +190,9 @@ export function NoTerminal({ loaded, loading, error, onRetry, onMenu }: { loaded
   </Blank>
 }
 
-export function Home({ api, groups: all, asks = [], later, reminders, sessions = [], sort, decisions, decisionCount = 0, hasAgents, loaded, loading, error, headerStart, onRetry, onOpen, onMarkRead, onUpdate, onNew, onMenu, onBacklog }: {
+export function Home({ api, groups: all, asks = [], later, reminders, sessions = [], sort, decisions, decisionCount = 0, hasAgents, loaded, loading, error, onRetry, onOpen, onMarkRead, onUpdate, onNew, onMenu, onBacklog }: {
   api: Api; groups: HomeGroups; asks?: Waiting[]; later?: Waiting[] | null; reminders?: DueReminders; sessions?: Session[]; sort?: WaitSort; decisions?: ReactNode; decisionCount?: number; hasAgents: boolean; loaded: boolean; loading: boolean; error: string
-  headerStart?: ReactNode; onRetry: () => unknown; onOpen: (pane: Pane) => void; onMarkRead: (panes: string[]) => void; onUpdate: () => void; onNew: () => void; onMenu: () => void; onBacklog?: () => void
+  onRetry: () => unknown; onOpen: (pane: Pane) => void; onMarkRead: (panes: string[]) => void; onUpdate: () => void; onNew: () => void; onMenu: () => void; onBacklog?: () => void
 }) {
   const root = useRef<HTMLElement>(null)
   // A tab that waits on you shows in Waiting on you only, not again in Done.
@@ -255,14 +254,13 @@ export function Home({ api, groups: all, asks = [], later, reminders, sessions =
   }
 
   // The first paint, before any list has come back, and a server that never answered.
-  if (!loaded && !loading) return <Blank title="Could not load sessions" text={error || 'The session list did not load.'} headerStart={headerStart} onMenu={onMenu}><span className="home-blank-action"><RetryButton onRetry={onRetry} className="secondary" /></span></Blank>
+  if (!loaded && !loading) return <Blank title="Could not load sessions" text={error || 'The session list did not load.'} onMenu={onMenu}><span className="home-blank-action"><RetryButton onRetry={onRetry} className="secondary" /></span></Blank>
   // With no agent and no open question, the blank page still shows the last answer's result (sent or not).
-  if (loaded && !hasAgents && !decisionCount && !reminders) return <Blank rootRef={root} title="Space for your next task." text="No agent is running. Open a session, or start something new." headerStart={headerStart} onMenu={onMenu}><button type="button" className="primary home-blank-action" onClick={onNew}><Plus size={18} />New session</button>{decisions}</Blank>
+  if (loaded && !hasAgents && !decisionCount && !reminders) return <Blank rootRef={root} title="Space for your next task." text="No agent is running. Open a session, or start something new." onMenu={onMenu}><button type="button" className="primary home-blank-action" onClick={onNew}><Plus size={18} />New session</button>{decisions}</Blank>
 
   return <section className="home" ref={root} aria-label="Home" onFocus={onFocus}>
     <div className="home-inner">
       <header className="home-head">
-        {headerStart}
         <button type="button" className="icon-button mobile-menu" aria-label="Open sessions" onClick={onMenu}><Menu /></button>
         <h1 tabIndex={-1} aria-live="polite">{loaded ? headline(groups.needs.length, asks.length, reminders?.items.length ?? 0) : <><Bone w="9.5em" className="home-head-bone" /><span className="visually-hidden">Finding your agents…</span></>}</h1>
         {loaded && asks.length > 0 && <OldestButton items={asks} sessions={sessions} onOpen={onOpen} />}

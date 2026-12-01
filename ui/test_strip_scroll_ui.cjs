@@ -175,17 +175,14 @@ async function main() {
     check('chat: the swipe passes to the browser (B81 Back/Forward)', none(wheels), JSON.stringify(wheels))
     // 6. A mouse wheel (vertical) over a strip scrolls it sideways and glides; no tab switch. Up scrolls back.
     const notches = async (dy, count, at, expected) => {
-      await page.evaluate(({ dy, count, at }) => {
-        // Give each notch sequence its own event time. The browser still runs the real smooth scroll.
-        window.__wheels = []
-        const time = window.__notchTime = (window.__notchTime ?? performance.now()) + 500
-        const target = document.elementFromPoint(at.x, at.y)
-        for (let i = 0; i < count; i++) {
-          const event = new WheelEvent('wheel', { deltaY: dy, clientX: at.x, clientY: at.y, bubbles: true, cancelable: true })
-          Object.defineProperty(event, 'timeStamp', { value: time + i })
-          target.dispatchEvent(event)
-        }
-      }, { dy, count, at })
+      // Advance the test clock past the previous wheel gesture and its saved glide target.
+      await page.clock.fastForward(500)
+      await page.mouse.move(at.x, at.y)
+      await page.evaluate(() => { window.__wheels = [] })
+      for (let i = 0; i < count; i++) {
+        await page.mouse.wheel(0, dy)
+        await page.waitForFunction(length => window.__wheels.length === length, i + 1)
+      }
       if (expected !== undefined) {
         await page.waitForFunction(({ selector, expected }) => Math.abs(document.querySelector(selector).scrollLeft - expected) <= 1,
           { selector: TABS, expected })

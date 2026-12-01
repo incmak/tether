@@ -92,7 +92,15 @@ function RailDivider() {
 export function LayoutChoices({ desk, zoomed, onCount, label = 'Layout choices' }: {
   desk: DesktopLayout; zoomed: boolean; onCount: RailWorkspace['onCount']; label?: string
 }) {
-  return <div className="layout-switch" role="group" aria-label={label}>
+  return <div className="layout-switch" role="group" aria-label={label} onKeyDown={event => {
+    if ((event.key !== 'ArrowLeft' && event.key !== 'ArrowRight') || event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) return
+    const buttons = Array.from(event.currentTarget.querySelectorAll('button'))
+    const index = buttons.findIndex(button => button === event.target)
+    if (index < 0) return
+    event.preventDefault()
+    const step = event.key === 'ArrowLeft' ? -1 : 1
+    buttons[(index + step + buttons.length) % buttons.length].focus()
+  }}>
     {LAYOUTS.map(({ count, stack, label, icon: Icon }) =>
       <button key={label} type="button" aria-label={label} title={label}
         aria-pressed={!zoomed && desk.count === count && (count !== 2 || !!desk.stack === stack)}
@@ -117,7 +125,7 @@ function LayoutMenu({ at, workspace, desk, close }: { at: Anchor; workspace: Rai
       {recent && <>
         <hr />
         <button type="button" aria-pressed={recent.open} onClick={() => { close(); recent.onToggle() }}>
-          <ListFilter size={16} aria-hidden="true" /><span>Recent tabs</span>
+          <ListFilter size={16} aria-hidden="true" /><span>Tabs and layout strip</span>
           {recent.open && <Check size={15} className="panel-menu-check" aria-hidden="true" />}
         </button>
       </>}
