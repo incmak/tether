@@ -46,12 +46,12 @@ async function layoutAt(page, width, touch = false) {
 }
 
 async function cross(page, width, touch = false) {
-  await page.setViewportSize({ width, height: 800 })
+  await page.setViewportSize({ width, height: page.viewportSize().height })
   await layoutAt(page, width, touch)
 }
 
 async function fixture(browser, run, { deskPanes = [alpha], startWidth = 1280, glass = false, transcript = [], seen = alreadySeen, recentStrip = false, touch = false } = {}) {
-  const context = await browser.newContext({ viewport: { width: startWidth, height: 800 }, hasTouch: touch, serviceWorkers: 'block' })
+  const context = await browser.newContext({ viewport: { width: startWidth, height: touch ? 820 : 800 }, hasTouch: touch, serviceWorkers: 'block' })
   try {
     const page = await context.newPage()
     page.setDefaultTimeout(8000)
@@ -755,9 +755,9 @@ async function compactCrossing(browser, { recentStrip, touch = false }) {
   await fixture(browser, async controls => {
     const { page, chat, frameLoads } = controls
     const input = chat.locator('.composer textarea')
-    const row = page.locator('.workspace > .recent-tabs-row')
+    const row = page.locator('.recent-tabs-row')
     const showsStrip = recentStrip && !touch
-    assert.equal(await row.count(), Number(showsStrip))
+    assert.equal(await row.count(), Number(showsStrip), `Unexpected strip count at ${startWidth}px (${touch ? 'touch' : 'mouse'})`)
     const draft = 'Keep this compact-shell draft.'
     await input.fill(draft)
     await input.evaluate(element => { element.__compactDraft = true })
