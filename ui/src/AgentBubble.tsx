@@ -25,7 +25,7 @@ export function AgentBubble({ sessions, seen, selected, onOpen, onHide, onMarkRe
   const label = `Agents: ${summary}${unread ? `, ${unread} unread` : ''}`
 
   const content = <>
-    {chip ? <button ref={button} type="button" className="tablet-status-chip agent-status-chip"
+    {chip ? <button ref={button} type="button" className="compact-status-chip agent-status-chip"
       aria-label={label} title={label} aria-haspopup="dialog" aria-expanded={open}
       onClick={event => click(event, () => setTab(firstTab(lists)))}>
       <Bot size={15} aria-hidden="true" /><span aria-hidden="true">{working} · {unread}</span>
@@ -51,5 +51,5 @@ export function AgentBubble({ sessions, seen, selected, onOpen, onHide, onMarkRe
       </footer>
     </div>}
   </>
-  return chip ? <div className="tablet-status-anchor">{content}</div> : content
+  return chip ? <div className="compact-status-anchor">{content}</div> : content
 }

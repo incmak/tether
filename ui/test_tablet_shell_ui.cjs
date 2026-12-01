@@ -188,7 +188,9 @@ test('tablet shell destinations, panel, shared usage, and scroll at keyboard hei
   const terminals = rail.getByRole('button', { name: 'Terminals' })
   const more = rail.locator('[data-ui=More]')
   const menu = page.getByRole('menu', { name: 'More' })
-  const chat = page.locator('.app-shell.tablet-shell > .chat-panel')
+  // Lazy placeholders share the region name but get replaced before the layout is measured.
+  const mountedRegion = name => page.getByRole('region', { name, exact: true }).and(page.locator('section:not(.lazy-panel)'))
+  const chat = page.locator('.app-shell.tablet-shell .chat-panel')
   const terminalToggle = chat.locator('.terminal-toggle')
   const settings = rail.getByRole('button', { name: 'Settings' })
   await visible(rail)
@@ -237,7 +239,7 @@ test('tablet shell destinations, panel, shared usage, and scroll at keyboard hei
   await page.screenshot({ path: path.join(SHOTS, 'tablet-home.png') })
 
   await files.tap()
-  const explorer = page.getByRole('region', { name: 'Files', exact: true })
+  const explorer = mountedRegion('Files')
   await screenBounds(explorer, 60)
   await hidden(panel)
   await toggle.tap()
@@ -285,7 +287,7 @@ test('tablet shell destinations, panel, shared usage, and scroll at keyboard hei
   await hidden(menu)
   await more.tap()
   await menu.getByRole('menuitem', { name: 'Share' }).tap()
-  await screenBounds(page.getByRole('region', { name: 'Share', exact: true }), 60)
+  await screenBounds(mountedRegion('Share'), 60)
   await current(rail, 'More')
   await focusName(page, 'More')
   await page.screenshot({ path: path.join(SHOTS, 'tablet-share.png') })
@@ -321,7 +323,7 @@ test('tablet shell destinations, panel, shared usage, and scroll at keyboard hei
   const running = page.getByRole('dialog', { name: 'Running now' })
   await running.getByRole('button', { name: /Deploy check/ }).tap()
   await hidden(running)
-  const composer = page.locator('.app-shell.tablet-shell > .chat-panel[data-pane="%2"] .chat-page form.composer')
+  const composer = page.locator('.app-shell.tablet-shell .chat-panel[data-pane="%2"] .chat-page form.composer')
   await visible(composer)
   await composer.locator('textarea').focus()
   await page.setViewportSize({ width: 1200, height: 420 })
@@ -354,7 +356,7 @@ test('tablet shell destinations, panel, shared usage, and scroll at keyboard hei
   await emptyRail.getByRole('button', { name: 'Terminals' }).tap()
   const emptyScreen = empty.page.locator('.home-blank', { hasText: 'No chat is open' })
   await screenBounds(emptyScreen, 316)
-  assert.equal(await empty.page.locator('.agent-bubble, .tablet-status-chip').count(), 0)
+  assert.equal(await empty.page.locator('.agent-bubble, .compact-status-chip').count(), 0)
   assert.equal(await emptyRail.getByRole('button', { name: /^Running|^Work board/ }).count(), 0)
   await visible(emptyRail.getByRole('button', { name: 'Plan usage', exact: true }).getByText('–', { exact: true }))
   await emptyRail.getByRole('button', { name: 'Sessions panel' }).tap()
@@ -379,7 +381,7 @@ test('tablet shell destinations, panel, shared usage, and scroll at keyboard hei
   await pinned.page.locator('.tablet-rail').getByRole('button', { name: 'Terminals' }).tap()
   await visible(pinned.page.locator('.home-blank', { hasText: 'No chat is open' }))
   await visible(pinned.page.locator('.app-shell > .side-pin-bubble'))
-  assert.equal(await pinned.page.locator('.agent-bubble:not(.side-pin-bubble), .tablet-status-chip').count(), 0)
+  assert.equal(await pinned.page.locator('.agent-bubble:not(.side-pin-bubble), .compact-status-chip').count(), 0)
   assert.deepEqual(pinned.errors, [])
   await pinned.page.close()
   await touch.close()
@@ -824,7 +826,7 @@ test('tablet chat shares one bar, expands the composer, and widens the closed-pa
   delete single.groups
   for (const tab of single.sessions.slice(1, 3)) tab.tmux_session = '$others'
   const { page, errors } = await openFixture(context, origin, single)
-  const chat = page.locator('.tablet-chat')
+  const chat = page.locator('.compact-chat')
   const bar = chat.locator('.chat-header')
   const details = bar.getByRole('button', { name: 'Session details: Claude · Idle · 13% · release-review', exact: true })
   const panelToggle = page.locator('.tablet-rail-panel button')
@@ -841,7 +843,7 @@ test('tablet chat shares one bar, expands the composer, and widens the closed-pa
   await hidden(chat.locator('.group-row'))
   const statusSizes = await bar.evaluate(node => {
     const search = node.querySelector('.search-toggle').getBoundingClientRect()
-    return [...node.querySelectorAll('.oldest-button, .tablet-status-chip')].map(chip => {
+    return [...node.querySelectorAll('.oldest-button, .compact-status-chip')].map(chip => {
       const box = chip.getBoundingClientRect()
       return [box.height, getComputedStyle(chip).fontSize, box.right <= search.left]
     })
@@ -905,7 +907,7 @@ test('tablet chat shares one bar, expands the composer, and widens the closed-pa
   const anchoredUnder = pop => {
     return measureWhen(pop, ({ node }) => {
       if (node.getAnimations().some(animation => animation.playState === 'running' || animation.pending)) return false
-      const button = node.parentElement.querySelector('.tablet-status-chip').getBoundingClientRect()
+      const button = node.parentElement.querySelector('.compact-status-chip').getBoundingClientRect()
       const dialog = node.getBoundingClientRect()
       return dialog.top >= button.bottom && dialog.top <= button.bottom + 8 && dialog.right === button.right
     })
@@ -1037,12 +1039,12 @@ test('tablet chat shares one bar, expands the composer, and widens the closed-pa
   longStack.preferences.sidePins = []
   const capped = await openFixture(context, origin, longStack)
   await capped.page.setViewportSize({ width: 1024, height: 768 })
-  const cappedSwitch = capped.page.locator('.tablet-chat .group-switch')
+  const cappedSwitch = capped.page.locator('.compact-chat .group-switch')
   await measureWhen(cappedSwitch, ({ node }) => {
     const name = node.querySelector('.group-name')
     return innerWidth === 1024 && node.getBoundingClientRect().width <= 220 && name.scrollWidth > name.clientWidth
   })
-  assert.equal(await capped.page.locator('.tablet-status-chip').count(), 0)
+  assert.equal(await capped.page.locator('.compact-status-chip').count(), 0)
   assert.deepEqual(capped.errors, [])
   await capped.page.close()
 
@@ -1054,7 +1056,7 @@ test('tablet chat shares one bar, expands the composer, and widens the closed-pa
     ...Array.from({ length: 7 }, (_, i) => pane(10 + i, `Prepare release candidate ${i + 1}`, 'Idle')))
   const narrow = await openFixture(context, origin, crowded)
   await narrow.page.setViewportSize({ width: 1024, height: 768 })
-  const narrowChat = narrow.page.locator('.tablet-chat')
+  const narrowChat = narrow.page.locator('.compact-chat')
   await visible(narrowChat.getByRole('button', { name: /^Mode: Auto/ }))
   await hidden(narrowChat.locator('.group-switch'))
   const geometry = await chatGeometry(narrowChat, { viewport: [1024, 768], header: 80, detailOverflow: true })
@@ -1173,7 +1175,7 @@ test('tablet rotation keeps the draft, the panel preference, and the saved bubbl
   await visible(page.locator('.home'))
   await boxWhen(page.locator('.app-shell > .side-pin-bubble'), { x: 60 })
   assert.equal(await bubbles.count(), 1)
-  assert.equal(await page.locator('.tablet-status-chip').count(), 0)
+  assert.equal(await page.locator('.compact-status-chip').count(), 0)
   await toggle.tap()
   const openPanel = page.locator('#tablet-sessions')
   const [railBox, panelBox, pinBox] = await Promise.all([
@@ -1240,7 +1242,7 @@ test('tablet top bar gives long and numerous tabs a full row', async t => {
   await legacyContext.close()
 
   const { page, errors } = await openFixture(context, origin, crowded)
-  const bar = page.locator('.tablet-chat > .chat-header')
+  const bar = page.locator('.compact-chat > .chat-header')
   const toggle = page.getByRole('button', { name: 'Sessions panel' })
   await visible(bar.locator('.chat-title[title*="13%"]'))
   await visible(bar.locator('.pins-status-chip'))
@@ -1335,7 +1337,7 @@ test('tablet top bar gives long and numerous tabs a full row', async t => {
   crowded.preferences.paneOrder.$1.push(...extra.map(tab => tab.id))
   await page.setViewportSize({ width: 1200, height: 768 })
   await refresh()
-  await page.waitForFunction(() => document.querySelectorAll('.tablet-chat .pane-tabs [role=tab]').length === 17)
+  await page.waitForFunction(() => document.querySelectorAll('.compact-chat .pane-tabs [role=tab]').length === 17)
   await page.locator('#tablet-sessions [data-select-pane="%23"]').tap()
   await visible(strip.locator('[data-pane="%23"][aria-selected=true]'))
   const many = await ready({ width: 1200, height: 80, scroll: true, scrolled: true, detailOverflow: false })
@@ -1348,7 +1350,7 @@ test('tablet top bar gives long and numerous tabs a full row', async t => {
   await hidden(page.locator('#tablet-sessions'))
   crowded.sessions.splice(-extra.length)
   await refresh()
-  await page.waitForFunction(() => document.querySelectorAll('.tablet-chat .pane-tabs [role=tab]').length === 3)
+  await page.waitForFunction(() => document.querySelectorAll('.compact-chat .pane-tabs [role=tab]').length === 3)
   const fewer = await ready({ height: 40, scroll: false })
   assert.equal(fewer.height, 40)
   assert.ok(!fewer.scroll)

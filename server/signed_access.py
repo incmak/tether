@@ -230,6 +230,10 @@ class Access:
     def owns_context(self, context):
         return False
 
+    def owns_target(self, target_id):
+        with self.lock:
+            return any(target_id in grant.targets and self.valid(grant) for grant in self.grants.values())
+
     def busy(self):
         with self.lock:
             return bool(self.grants)

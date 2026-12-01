@@ -1,5 +1,5 @@
 // Undo and redo (Undo.tsx): the toast after a step, ⌘Z / ⌘⇧Z (Ctrl off a Mac) with real key presses, the keys staying
-// with text fields, the confirm dialog for critical steps, refusals, the rail Undo buttons, the command menu and phone ⋯ menu entries, and History.
+// with text fields, the confirm dialog for critical steps, refusals, the rail history buttons, the command menu and phone ⋯ menu entries, and History.
 // The phone bottom bar holds destinations only: it has no Undo.
 // Every API request stays in this page's fixtures; no terminal is touched.
 const http = require('node:http')
@@ -124,7 +124,6 @@ async function main() {
       await page.setViewportSize({ width, height })
       await page.goto(`${origin}/chat/?session=%251`, { waitUntil: 'load' })
       await page.locator('form.composer textarea').first().waitFor({ state: 'visible' })
-      await page.waitForTimeout(300)
     }
     const away = async () => { await page.evaluate(() => (document.activeElement instanceof HTMLElement) && document.activeElement.blur()) }
 
@@ -132,8 +131,9 @@ async function main() {
     await page.emulateMedia({ colorScheme: 'light', reducedMotion: 'no-preference' })
     await open(1280, 900)
     check('toast region is a polite live region', await region.getAttribute('aria-live') === 'polite' && await region.getAttribute('role') === 'status')
-    const rail = page.locator('.app-rail [aria-label^="Undo"]')
-    check('rail shows Undo with the next step', (await rail.getAttribute('aria-label')) === 'Undo: Moved tab `Docs pass` to stack `API`', await rail.getAttribute('aria-label'))
+    const historyUndo = page.locator('.app-rail .history-buttons [aria-label^="Undo: "]')
+    await historyUndo.waitFor()
+    check('rail shows Undo with the next step', (await historyUndo.getAttribute('aria-label')) === 'Undo: Moved tab `Docs pass` to stack `API`', await historyUndo.getAttribute('aria-label'))
 
     // A step from a request: typing saves a draft (prefs), whose answer names a step. The toast offers Undo.
     const box = page.locator('form.composer textarea').first()
@@ -145,7 +145,7 @@ async function main() {
 
     // In the composer, the key undoes text, not a Tether step.
     await page.keyboard.press(`${mod}+z`)
-    await page.waitForTimeout(300)
+    await page.waitForFunction(() => document.querySelector('form.composer textarea')?.value !== 'half a prompt')
     check('⌘Z in the composer leaves Tether steps alone', posts.length === 0, JSON.stringify(posts))
 
     // Out of the text field, ⌘Z undoes the newest step at once (not critical) and offers Redo.
@@ -205,7 +205,7 @@ async function main() {
     check('⌘Z does nothing while a confirm box (alertdialog) is open', posts.length === sent)
 
     // The rail Redo button, then History with a refused older step.
-    await page.locator('.app-rail [aria-label^="Redo"]').click()
+    await page.locator('.app-rail .history-buttons [aria-label^="Redo"]').click()
     await dialog.waitFor({ state: 'visible' })
     await dialog.getByRole('button', { name: 'Cancel' }).click()
     Object.assign(entries[1], { state: 'done', refuse: 'Tab `Docs pass` moved to another stack since.' })
@@ -232,7 +232,7 @@ async function main() {
     const STEP = 'Moved tab `Docs pass` to stack `API`'
     const menuRow = name => page.locator('dialog.command-menu [role="option"]').filter({ hasText: name })
     const openMenu = async words => { await away(); await page.keyboard.press(`${mod}+k`); await page.locator('dialog.command-menu input').fill(words) }
-    await page.waitForFunction(() => document.querySelector('.app-rail [aria-label^="Undo: "]'))
+    await page.waitForFunction(() => document.querySelector('.app-rail .history-buttons [aria-label^="Undo: "]'))
     await openMenu('undo')
     check('command menu offers Undo with the step', await menuRow(`Undo: ${STEP}`).count() === 1 && await menuRow('Undo history').count() === 1, (await page.locator('dialog.command-menu [role="option"]').allTextContents()).join(' | '))
     check('command menu offers no Redo when nothing is undone', await menuRow('Redo: ').count() === 0)
@@ -241,7 +241,7 @@ async function main() {
     await page.waitForFunction(() => document.querySelector('.undo-toast')?.textContent?.includes('Undid'))
     check('the command menu Undo entry undoes the newest step', posts.length === sentBefore + 1 && posts.at(-1).action === 'undo' && entries[1].state === 'undone', JSON.stringify(posts.at(-1)))
     check('the command menu closes after Undo', await page.locator('dialog.command-menu').count() === 0)
-    await page.waitForFunction(() => document.querySelector('.app-rail [aria-label^="Redo: "]'))
+    await page.waitForFunction(() => document.querySelector('.app-rail .history-buttons [aria-label^="Redo: "]'))
     await openMenu('redo')
     await menuRow(`Redo: ${STEP}`).click()
     await page.waitForFunction(() => document.querySelector('.undo-toast')?.textContent?.includes('Redid'))
@@ -261,8 +261,7 @@ async function main() {
       await page.screenshot({ path: path.join(SHOTS, `phone-bar-${width}-${scheme}.png`) })
       const more = page.locator('.chat-header .keys-container > button')
       const step = name => page.locator('.keys-menu .keys-step').filter({ hasText: name })
-      await page.waitForTimeout(400)  // the first read of the next step
-      await more.tap().catch(() => more.click())
+      await more.click()
       await step('Undo: ').waitFor({ state: 'visible' })
       check(`${width}px: the ⋯ menu offers Undo with the step and no Redo`, (await step('Undo: ').textContent()) === `Undo: ${STEP}` && await step('Redo: ').count() === 0, await page.locator('.keys-menu').textContent())
       const size = await step('Undo: ').boundingBox(), menuBox = await page.locator('.keys-menu').boundingBox()
@@ -290,7 +289,7 @@ async function main() {
       await page.screenshot({ path: path.join(SHOTS, `phone-history-${width}-${scheme}.png`) })
       await page.locator('dialog.undo-history').getByRole('button', { name: 'Close' }).click()
       await page.locator('dialog.undo-history').waitFor({ state: 'detached' })
-      await more.tap().catch(() => more.click())
+      await more.click()
       await step('Redo: ').waitFor({ state: 'visible' })
       await step('Redo: ').tap().catch(() => step('Redo: ').click())
       await page.waitForFunction(() => document.querySelector('.undo-toast')?.textContent?.includes('Redid'))

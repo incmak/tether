@@ -585,9 +585,9 @@ class WhenTests(unittest.TestCase):
 
 
 class HttpTests(Base):
-    def call(self, action, body):
+    def call(self, action, body, now=NOW):
         handler = Handler(f'{reminders.PREFIX}/{action}')
-        with mock.patch.object(reminders.time, 'time', return_value=NOW):
+        with mock.patch.object(reminders.time, 'time', return_value=now):
             reminders.serve(handler, body)
         return handler.sent
 
@@ -635,6 +635,7 @@ class HttpTests(Base):
         status, body = self.call('add', {'text': 'Call', 'due': NOW + 600, 'when': 'later'})
         self.assertEqual(status, 200)
         self.assertEqual(body['reminder']['due'], NOW + 600)
+        self.assertNotIn('due_local', body['reminder'])
 
     def test_add_rejects_invalid_or_past_spoken_time(self):
         self.assertEqual(self.call('add', {'text': 'Call', 'when': 'later'}), (400, {
@@ -643,6 +644,73 @@ class HttpTests(Base):
                          (400, {'error': 'Pick a time in the future.'}))
         self.assertEqual(self.call('add', {'text': 'Call', 'when': 17}), (400, {'error': 'Pick a time.'}))
         self.assertFalse((self.folder / 'reminders.json').exists())
+
+    def test_typed_wall_time_preview_add_and_edit_use_the_requested_zone(self):
+        cases = (
+            ('America/Havana', '2026-10-31T16:00:00Z', '2026-11-01 01:30', None),
+            ('Asia/Kolkata', '2026-10-31T16:00:00Z', '2026-11-01 01:30', '2026-10-31T20:00:00Z'),
+            ('America/New_York', '2026-03-07T16:00:00Z', '2026-03-08 02:30', '2026-03-08T07:30:00Z'),
+            ('America/New_York', '2026-10-31T16:00:00Z', '2026-11-01 01:30', '2026-11-01T05:30:00Z'),
+            ('America/New_York', '2026-11-01T06:10:00Z', '01:30', '2026-11-01T06:30:00Z'),
+        )
+        self.assertTrue(reminders.handles(f'{reminders.PREFIX}/resolve'))
+        for zone, ref, when, expected in cases:
+            with self.subTest(zone=zone, when=when, ref=ref):
+                now = datetime.fromisoformat(ref).timestamp()
+                args = ['add', 'CLI', '--at', when, '--no-project']
+                with mock.patch.object(tether_zone, 'name', return_value=zone), \
+                        mock.patch.object(reminders.time, 'time', return_value=now), \
+                        contextlib.redirect_stdout(io.StringIO()) as shown:
+                    self.assertEqual(agent_reminder_cli.main(args), 0)
+                due = self.stored()['reminders'][-1]['due']
+                if expected:
+                    self.assertEqual(due, datetime.fromisoformat(expected).timestamp())
+                cli_stamp = datetime.fromtimestamp(due, timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ')
+                self.assertIn(cli_stamp, shown.getvalue())
+                offset = datetime.fromtimestamp(due, ZoneInfo(zone)).utcoffset().total_seconds()
+                body = {'when': when, 'zone': zone}
+                before = self.stored()
+                with mock.patch.object(tether_zone, 'name', return_value='UTC'):
+                    self.assertEqual(self.call('resolve', body, now), (
+                        200, {'due': due, 'due_local': {'zone': zone, 'offset': offset}}))
+                    self.assertEqual(self.stored(), before)
+                    status, result = self.call('add', {**body, 'text': 'Form', 'repeat': 'week'}, now)
+                    self.assertEqual(status, 200)
+                    made = result['reminder']
+                    self.assertEqual(made['due'], due)
+                    self.assertEqual(made['repeat']['zone'], zone)
+                    status, result = self.call('edit', {**body, 'id': made['id']}, now)
+                    self.assertEqual((status, result['reminder']['occ']), (200, made['occ']))
+                    change = {'when': '2027-01-01 10:00', 'zone': zone, 'id': made['id']}
+                    status, result = self.call('edit', change, now)
+                    self.assertEqual(status, 200)
+                    self.assertEqual(result['reminder']['repeat']['zone'], zone)
+                    self.assertEqual(result['reminder']['due'], datetime(2027, 1, 1, 10, tzinfo=ZoneInfo(zone)).timestamp())
+
+    def test_invalid_wall_time_leaves_state_alone_and_due_still_takes_precedence(self):
+        made = self.add()
+        body = {'when': '2026-11-19T10:00:00', 'zone': 'Invalid/Zone'}
+        before = self.stored()
+        self.assertEqual(self.call('resolve', body), (400, {'error': 'Pick a valid time zone.'}))
+        self.assertEqual(self.call('edit', {**body, 'id': made['id']})[0], 400)
+        self.assertEqual(self.stored(), before)
+        status, result = self.call('edit', {**body, 'id': made['id'], 'due': NOW + 600})
+        self.assertEqual((status, result['reminder']['due']), (200, NOW + 600))
+
+    def test_wall_time_snooze_uses_the_requested_zone_and_keeps_epoch_and_duration(self):
+        made = self.add()
+        when = '2026-11-19T10:00:00'
+        zone = 'America/Havana'
+        body = {'id': made['id'], 'occ': made['occ'], 'when': when, 'zone': zone}
+        status, result = self.call('snooze', body)
+        expected = datetime.fromisoformat(when).replace(tzinfo=ZoneInfo(zone)).timestamp()
+        self.assertEqual(status, 200)
+        self.assertEqual(result['reminder']['due'], expected)
+        body.update(occ=result['reminder']['occ'], zone='Invalid/Zone')
+        for extra, due in (({'until': NOW + 7200}, NOW + 7200), ({'for': 600}, NOW + 600)):
+            status, result = self.call('snooze', {**body, **extra})
+            self.assertEqual((status, result['reminder']['due']), (200, due))
+            body['occ'] = result['reminder']['occ']
 
     def test_restore_requires_an_id_from_recently_deleted(self):
         _, body = self.call('add', {'text': 'Call', 'due': NOW + 60})

@@ -112,7 +112,7 @@ async function main() {
       await search.fill('b1')
       assert.deepEqual(await page.locator('[data-item]').evaluateAll(els => els.map(el => el.dataset.item)), ['B1'], 'an ID alone finds that item, not B10')
       assert.deepEqual(await page.locator('[data-item="B1"] mark').allTextContents(), ['B1'], 'an ID word marks the ID, not title letters')
-      await page.getByRole('button', { name: /^Needs you/ }).click()
+      await page.locator('dialog.work-sheet').getByRole('button', { name: /^Needs you/ }).click()
       await search.fill('lgin')
       assert.equal(await page.locator('.work-sheet [role="status"].visually-hidden').textContent(), '0 matches', 'Needs you counts its own questions: none match')
       await page.getByText('Nothing matches “lgin”.').waitFor()

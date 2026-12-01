@@ -51,35 +51,36 @@ async function main() {
     check('disabled pressed: no hover change', off.rest === off.hovered, `${off.rest} -> ${off.hovered}`)
 
     const fixtures = [
-      { width: 200, minTitle: 60, folded: true, foldedSlot: true },
+      { width: 200, folded: true, foldedSlot: true },
       { width: 300, minTitle: 100, folded: true, foldedSlot: true },
       { width: 331, minTitle: 100, folded: true },
       { width: 420, minTitle: 100, folded: true },
       { width: 421, minTitle: 100 },
       { width: 700, minTitle: 100 },
       { width: 331, pressed: true, folded: true, label: '331px, terminal open' },
-      { width: 300, disabled: true, label: '300px, menu disabled' },
+      { width: 300, disabled: true, folded: true, foldedSlot: true, label: '300px, chat data unavailable' },
       { width: 331, review: true, minTitle: 80, folded: true, label: '331px, review button' },
     ]
     const icon = (classes = '', attributes = '') => `<button class="icon-button ${classes}" ${attributes}><svg width="20" height="20" aria-hidden="true"></svg></button>`
     const header = ({ width, pressed = false, disabled = false, review = false }) => {
-      const foldable = disabled ? '' : ' foldable'
-      return `<div class="chat-panel" style="width:${width}px"><header class="chat-header">
-        <kbd class="slot-badge">⌥1</kbd>
-        <button class="chat-title"><h1>Plan the release notes for the next update</h1><div><span class="agent-word">Claude</span><bdi class="header-folder">a-long-folder-name</bdi></div></button>
-        ${review ? icon('review-toggle') : ''}
-        ${icon(`side-pin-toggle${foldable}`)}
-        ${icon(`search-toggle${foldable}`, disabled ? 'disabled' : '')}
-        ${icon(`terminal-toggle${foldable}`, `aria-pressed="${pressed}"`)}
-        <div class="keys-container">${icon('', disabled ? 'disabled' : 'aria-expanded="true"')}
-          ${disabled ? '' : `<div class="keys-menu">
-            <button class="keys-fold">Search this chat</button>
-            <button class="keys-fold">${pressed ? 'Back to chat' : 'Open terminal'}</button>
-            <button class="keys-fold-slot">Show another pane here</button>
-            <button class="keys-fold-slot">Zoom this slot<kbd>Alt+Z</kbd></button>
-          </div>`}
+      return `<div class="chat-panel compact-chat" style="width:${width}px"><header class="chat-header" draggable="true">
+        <div class="chat-header-tabs"><kbd class="slot-badge">⌥1</kbd></div>
+        <div class="chat-header-tools">
+          <button class="chat-title"><svg class="chat-details-icon" width="16" height="16"></svg><span>Claude · Idle · a-long-folder-name</span></button>
+          ${review ? icon('review-toggle') : ''}
+          ${icon('side-pin-toggle foldable')}
+          ${icon('search-toggle foldable', disabled ? 'disabled' : '')}
+          ${icon('terminal-toggle foldable', `aria-pressed="${pressed}"`)}
+          <div class="keys-container">${icon('', 'aria-expanded="true"')}
+            <div class="keys-menu">
+              <button class="keys-fold" ${disabled ? 'disabled' : ''}>Search this chat</button>
+              <button class="keys-fold">${pressed ? 'Back to chat' : 'Open terminal'}</button>
+              <button class="keys-fold-slot">Show another pane here</button>
+              <button class="keys-fold-slot">Zoom this slot<kbd>Alt+Z</kbd></button>
+            </div>
+          </div>
+          ${icon('slot-button slot-pick')}${icon('slot-button slot-zoom')}${icon('slot-button')}
         </div>
-        ${icon('slot-button slot-pick')}${icon('slot-button slot-zoom')}${icon('slot-button')}
       </header></div>`
     }
     await page.setContent(`<!doctype html><style>${css}</style><div class="workspace with-rail">${fixtures.map(header).join('')}</div>`)
@@ -96,6 +97,8 @@ async function main() {
       const displays = selector => [...head.querySelectorAll(selector)].map(item => getComputedStyle(item).display)
       return {
         width: panel.width,
+        headerHeight: head.offsetHeight,
+        detailsIcon: visible(head.querySelector('.chat-details-icon')),
         controls: Object.fromEntries(Object.entries(selectors).map(([name, selector]) => [name, !!visible(head.querySelector(selector))])),
         fold: displays('.keys-fold'), foldSlot: displays('.keys-fold-slot'),
         kids: [...head.querySelector('.chat-title').children].map(kid => {
@@ -106,26 +109,26 @@ async function main() {
       }
     }), selectors)
     for (const [index, row] of rows.entries()) {
-      const { width, minTitle, folded, foldedSlot, pressed, disabled, review, label = `${width}px` } = fixtures[index]
+      const { width, minTitle, folded, foldedSlot, pressed, review, label = `${width}px` } = fixtures[index]
       check(`pane ${label}: panel width is ${width}px`, row.width === width, `measured ${row.width}px`)
       const expected = { pin: !folded, search: !folded, terminal: !folded || !!pressed, menu: true,
         badge: !foldedSlot, pick: !foldedSlot, zoom: !foldedSlot, close: true, review: !!review }
       for (const [name, shown] of Object.entries(expected)) {
         check(`pane ${label}: ${name} is ${shown ? 'visible' : 'hidden'}`, row.controls[name] === shown)
       }
-      if (!disabled) {
+      check(`pane ${label}: the bar uses one or two 40px rows`, [40, 80].includes(row.headerHeight))
+      check(`pane ${label}: details switch to an icon at 280px`, row.detailsIcon === (width <= 280))
+      {
         for (const [name, displays, shown] of [['chat', row.fold, folded], ['slot', row.foldSlot, foldedSlot]]) {
           check(`pane ${label}: both ${name} fold items are ${shown ? 'shown' : 'display:none'}`,
             displays.length === 2 && displays.every(display => shown ? display !== 'none' : display === 'none'), displays.join(', '))
         }
       }
       if (minTitle) {
-        const h1 = row.kids.find(kid => kid.tag === 'H1')
-        check(`pane ${label}: title H1 is at least ${minTitle}px wide`, h1.width >= minTitle, `measured ${h1.width}px`)
-        for (const kid of row.kids) {
-          check(`pane ${label}: title ${kid.tag} stays inside the title box`, kid.inside)
-          check(`pane ${label}: title ${kid.tag} does not run under a visible button`, kid.clear)
-        }
+        const text = row.kids.find(kid => kid.tag === 'SPAN')
+        check(`pane ${label}: details text is at least ${minTitle}px wide`, text.width >= minTitle, `measured ${text.width}px`)
+        check(`pane ${label}: details text stays inside its button`, text.inside)
+        check(`pane ${label}: details text does not run under a visible button`, text.clear)
       }
     }
 

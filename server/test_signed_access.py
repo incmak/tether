@@ -837,7 +837,7 @@ class RealSignedAccessTests(Requests, unittest.TestCase):
             self.access = signed.Access(self.real)
             self.waiters = []
             page_server = ThreadingHTTPServer(('127.0.0.1', 0), Page)
-            page_thread = threading.Thread(target=page_server.serve_forever, daemon=True)
+            page_thread = threading.Thread(target=page_server.serve_forever, kwargs={'poll_interval': .01}, daemon=True)
             page_thread.start()
             node = None
             try:

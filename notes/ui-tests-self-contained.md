@@ -145,3 +145,4 @@ GitHub runs triggered by pushes are remote CI jobs; their status remains visible
 - A test that measures this host's real network (timing, bytes, compression) calls `getBrowser({ local: true })`.
   Today only `test_cold_load.cjs` does this.
 - `run_ui_tests.cjs` finds browser tests by `const { getBrowser, ... } = require('./browser_test_helper.cjs')`.
+  If the entry point launches a browser another way, put `// @browser-test` on its first line.

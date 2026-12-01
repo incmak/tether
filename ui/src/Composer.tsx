@@ -61,7 +61,7 @@ export async function uploadFile(file: File, session: string, thread: string | n
   return { path: data.path, name: name }
 }
 
-interface ComposerProps { onTerminalEscape?: () => void; api: Api; pane: Pane; thread: string | null; disabled: boolean; onSend: (text: string) => Promise<boolean>; error: string; errorAction?: React.ReactNode; draft: string; setDraft: (text: string) => void; working: boolean; onStop: () => void; micOk: boolean; hint?: string; chime: boolean; options?: React.ReactNode; onTools: () => void; handsFree: boolean; listenRequest: number; sent?: string[] }
+interface ComposerProps { desktopCompact?: boolean; onTerminalEscape?: () => void; api: Api; pane: Pane; thread: string | null; disabled: boolean; onSend: (text: string) => Promise<boolean>; error: string; errorAction?: React.ReactNode; draft: string; setDraft: (text: string) => void; working: boolean; onStop: () => void; micOk: boolean; hint?: string; chime: boolean; options?: React.ReactNode; onTools: () => void; handsFree: boolean; listenRequest: number; sent?: string[] }
 // With no accept list, Chrome on Android opens the system app chooser (Camera, Camcorder, Media picker).
 // showOpenFilePicker (Chrome 132+ on Android) opens the Files app directly, with every file type.
 // Older Android Chrome falls back to a list of document types, which also skips the chooser.
@@ -69,7 +69,67 @@ const ANDROID = typeof navigator !== 'undefined' && /Android/i.test(navigator.us
 const FILES_ACCEPT = ANDROID ? 'application/*,text/*' : undefined
 type OpenPicker = (options: { multiple: boolean }) => Promise<{ getFile(): Promise<File> }[]>
 const openPicker = () => ANDROID ? (window as unknown as { showOpenFilePicker?: OpenPicker }).showOpenFilePicker : undefined
-export function Composer({ onTerminalEscape, api, pane, thread, disabled, onSend, error, errorAction, draft, setDraft, working, onStop, micOk, chime, options, onTools, hint, handsFree, listenRequest, sent = [] }: ComposerProps) {
+
+function sizeMessageInput(input: HTMLTextAreaElement) {
+  input.style.height = 'auto'
+  // A long tab name in the placeholder must not enlarge an empty message box.
+  if (input.value) input.style.height = `${Math.min(input.scrollHeight, 180)}px`
+}
+
+function showMessageCaret(input: HTMLTextAreaElement) {
+  if (input.scrollHeight <= input.clientHeight) return
+  const style = getComputedStyle(input)
+  const caret = input.selectionDirection === 'backward' ? input.selectionStart : input.selectionEnd
+  const paddingTop = parseFloat(style.paddingTop), paddingBottom = parseFloat(style.paddingBottom)
+  const paddingLeft = parseFloat(style.paddingLeft), paddingRight = parseFloat(style.paddingRight)
+  const borders = parseFloat(style.borderLeftWidth) + parseFloat(style.borderRightWidth)
+  // A split desk slot can make the input 368.5 px wide. clientWidth rounds that to 369, and a line then fits one more word
+  // than in the input. Use the fractional used width, less the scrollbar (whole pixels).
+  const scrollbar = Math.max(0, Math.round(input.offsetWidth - input.clientWidth - borders))
+  const width = style.boxSizing === 'border-box'
+    ? parseFloat(style.width) - borders - scrollbar - paddingLeft - paddingRight
+    : input.clientWidth - paddingLeft - paddingRight
+  const mirror = document.createElement('div')
+  mirror.setAttribute('aria-hidden', 'true')
+  Object.assign(mirror.style, {
+    position: 'absolute', top: '0', left: '0', visibility: 'hidden', pointerEvents: 'none', overflow: 'hidden',
+    height: 'auto', boxSizing: 'content-box', border: '0', width: `${width}px`,
+  })
+  const layoutProperties = [
+    'padding-top', 'padding-right', 'padding-bottom', 'padding-left', 'line-height', 'letter-spacing', 'word-spacing',
+    'text-transform', 'text-indent', 'text-align', 'direction', 'unicode-bidi', 'white-space', 'white-space-collapse',
+    'text-wrap-mode', 'text-wrap-style', 'overflow-wrap', 'word-break', 'line-break', 'hyphens', 'tab-size', 'text-rendering',
+  ]
+  for (let index = 0; index < style.length; index++) {
+    const property = style.item(index)
+    if (property.startsWith('font-')) mirror.style.setProperty(property, style.getPropertyValue(property))
+  }
+  for (const property of layoutProperties) mirror.style.setProperty(property, style.getPropertyValue(property))
+  const language = input.closest('[lang]')?.getAttribute('lang') ?? ''
+  const bodyLanguage = document.body.closest('[lang]')?.getAttribute('lang') ?? ''
+  if (language !== bodyLanguage) mirror.lang = language
+
+  const tail = document.createElement('span')
+  // Keep the text after the caret in the same wrapping context.
+  tail.textContent = input.value.slice(caret) || '\u200b'
+  mirror.append(document.createTextNode(input.value.slice(0, caret)), tail)
+  let top: number, bottom: number
+  try {
+    document.body.append(mirror)
+    const rect = tail.getClientRects()[0]
+    if (!rect) return
+    const center = (rect.top + rect.bottom) / 2 - mirror.getBoundingClientRect().top
+    const lineHeight = style.lineHeight === 'normal' ? rect.height : parseFloat(style.lineHeight)
+    top = center - lineHeight / 2
+    bottom = center + lineHeight / 2
+  } finally {
+    mirror.remove()
+  }
+  if (bottom > input.scrollTop + input.clientHeight) input.scrollTop = bottom + paddingBottom - input.clientHeight
+  else if (top < input.scrollTop) input.scrollTop = top - paddingTop
+}
+
+export function Composer({ desktopCompact, onTerminalEscape, api, pane, thread, disabled, onSend, error, errorAction, draft, setDraft, working, onStop, micOk, chime, options, onTools, hint, handsFree, listenRequest, sent = [] }: ComposerProps) {
   const host = useHost()
   const [menu, setMenu] = useState(false)
   useBackStep(menu, () => setMenu(false))
@@ -136,7 +196,7 @@ export function Composer({ onTerminalEscape, api, pane, thread, disabled, onSend
     return () => cancelAnimationFrame(frame)
   }, [menu])
   const compact = !focused && !menu && !draft && !files.length && !pastes.length && !listening && !transcribing && !uploading && pane.agent !== 'shell'
-  useComposerMorph(form, compact)
+  useComposerMorph(form, !desktopCompact && compact)
   // Upload files in order and return how many worked. onSaved runs after each good upload.
   // A second batch (another drop during an upload) waits for the first, so Send stays off until all files are in.
   const uploadQueue = useRef<Promise<unknown>>(Promise.resolve())
@@ -210,13 +270,25 @@ export function Composer({ onTerminalEscape, api, pane, thread, disabled, onSend
     return () => window.removeEventListener('tether-attach', take)
   }, [canAttach, disabled, pane.id, thread]) // eslint-disable-line react-hooks/exhaustive-deps
   useLayoutEffect(() => {
-    const input = textarea.current
-    if (input) {
-      input.style.height = 'auto'
-      // A long tab name in the placeholder must not enlarge an empty message box.
-      if (draft) input.style.height = `${Math.min(input.scrollHeight, 180)}px`
-    }
+    if (textarea.current) sizeMessageInput(textarea.current)
   }, [draft])
+  // A draft can wrap differently when the same chat moves between layouts.
+  useEffect(() => {
+    const input = textarea.current
+    if (!input) return
+    let width = input.offsetWidth
+    const observer = new ResizeObserver(() => {
+      const next = input.offsetWidth
+      if (next === width) return
+      width = next
+      if (width && input.value) {
+        sizeMessageInput(input)
+        if (document.activeElement === input) showMessageCaret(input)
+      }
+    })
+    observer.observe(input)
+    return () => observer.disconnect()
+  }, [])
   // Hands-free: a read-aloud reply asks for the mic (listenRequest). A pause after speech stops it and sends.
   const dictationRef = useRef(dictation)
   useLayoutEffect(() => { dictationRef.current = dictation })
@@ -291,7 +363,10 @@ export function Composer({ onTerminalEscape, api, pane, thread, disabled, onSend
   return <div className="composer-area">{pane.agent === 'shell' && <div ref={wheelSideways} className="shell-key-strip" role="group" aria-label="Terminal keys" onMouseDown={keepFocus}>
     {([['Escape', 'esc', 'Send Escape to terminal'], ['Tab', 'tab', 'Insert tab'], ['C-c', 'ctrl+c', 'Stop command'], ['ArrowUp', '↑', 'Previous command'], ['ArrowDown', '↓', 'Next command'], ['ArrowLeft', '←', 'Move cursor left'], ['ArrowRight', '→', 'Move cursor right']] as const).map(([key, label, title]) => <button key={key} type="button" title={title} aria-label={title} disabled={disabled || sending || listening || transcribing} onClick={() => terminalKey(key)}>{label}</button>)}
   </div>}<Suggestions ref={suggest} api={api} pane={pane} draft={draft} setDraft={setDraft} focus={() => textarea.current?.focus()} run={text => { setDraft(text); void submit(undefined, text, true) }} sendAnyway={() => void submit(undefined, undefined, true)} /><form className={`composer${shellMode ? ' shell-mode' : ''}${compact ? ' compact' : ''}`} ref={form} onSubmit={submit} onMouseDown={keepFocus}
-    onFocus={() => setFocused(true)} onBlur={event => { const next = event.relatedTarget as HTMLElement | null; if (!next || (!event.currentTarget.contains(next) && !next.closest('dialog'))) setFocused(false) }}>
+    onFocus={event => {
+      // Keep an idle desktop control in place between pointer down and click.
+      if (!desktopCompact || event.target.matches('.composer-input > textarea')) setFocused(true)
+    }} onBlur={event => { const next = event.relatedTarget as HTMLElement | null; if (!next || (!event.currentTarget.contains(next) && !next.closest('dialog'))) setFocused(false) }}>
     {files.length + pastes.length > 0 && <ul className="attachments" aria-label="Attached files and pasted text">{files.map((file, index) => <li key={file.path} className="chip">{file.url ? <button type="button" className="chip-view" aria-label={`View ${file.name}`} onClick={() => setViewing({ name: file.name, url: file.url! })}><img src={file.url} alt="" /><span>{file.name}</span></button> : <><Paperclip size={13} /><span>{file.name}</span></>}<button type="button" aria-label={`Remove ${file.name}`} onClick={() => setFiles(current => current.filter((_, at) => at !== index))}><X size={14} /></button></li>)}{pastes.map(paste => <PasteChip key={paste.id} paste={paste} open={openPaste === paste.id} onToggle={() => setOpenPaste(openPaste === paste.id ? null : paste.id)} onEdit={() => { setDraft(inlinePaste(draft, paste)); setPastes(current => current.filter(item => item.id !== paste.id)); setOpenPaste(null); textarea.current?.focus() }} onRemove={() => { setPastes(current => current.filter(item => item.id !== paste.id)); textarea.current?.focus() }} />)}</ul>}
     <ImageViewer image={viewing} close={() => setViewing(null)} items={files.flatMap(file => file.url ? [{ name: file.name, url: file.url }] : [])} onSelect={setViewing} />
     <div className="composer-input">{pane.agent === 'shell' && <span className="terminal-sigil" aria-hidden="true">$</span>}{shellMode && <span className="shell-prompt" title={pane.dir ? `Runs in ${pane.dir}` : undefined}><span className="shell-folder">{shortFolder(pane.dir)}</span><span aria-hidden="true">$</span></span>}

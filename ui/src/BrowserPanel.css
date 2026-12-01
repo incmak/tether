@@ -8,6 +8,11 @@
 .browser-signed .browser-saved > svg { flex: none; }
 .browser-signed .browser-saved > span { flex: 1 1 220px; min-width: 0; overflow-wrap: anywhere; }
 .browser-window-link { min-height: 24px !important; padding: 2px 0; color: var(--accent-ink); text-align: left; text-decoration: underline; text-underline-offset: 2px; }
+.browser-popup-status { flex: none; }
+.browser-popup-note > svg { flex: none; }
+.browser-popup-note > span { display: flex; flex: 1; flex-wrap: wrap; align-items: center; column-gap: 8px; min-width: 0; overflow-wrap: anywhere; }
+.browser-panel .browser-popup-dismiss { display: grid; flex: none; place-items: center; width: 24px; height: 24px; border-radius: var(--radius); }
+.browser-popup-dismiss:hover { background: var(--hover); }
 @container (max-width: 420px) {
   /* Keep every toolbar control reachable at 320px, including the touch keyboard. */
   .browser-signed .browser-bar { flex-wrap: wrap; }
