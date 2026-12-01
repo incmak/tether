@@ -20,6 +20,9 @@ import { AssistantRuntimeProvider, ThreadPrimitive, useExternalStoreRuntime } fr
 import { ApiError, canFork, chatMessages, cleanChat, creditsLabel, cronsLabel, cronSummary, errorText, goalStatusLabel } from './api'
 import type { AdvisorCall, Api, Approval, AskBridge, Attention, ChatData, ChatMessage, Choice, DialogAction, Footer, Pane, PromptAction } from './api'
 import { usePolling } from './hooks'
+import { cacheChat, chatCache } from './chatCache'
+import { chatDraftKey, mergeDraftText, previousDrafts } from './chatDrafts'
+import type { DraftEdit, Drafts } from './chatDrafts'
 import { useBackStep } from './backNav'
 import type { Anchor } from './hooks'
 import { AgentIcon, PlanUsage, agentNames, chatTitle } from './Sidebar'
@@ -86,7 +89,7 @@ import { restoreReadingAnchor, takeReadingAnchor } from './readingAnchor'
 import type { ReadingAnchor } from './readingAnchor'
 
 
-interface ChatProps { inWorkspace: boolean; compactChrome?: boolean; tablet?: boolean; showTabs?: boolean; liveReplyPreview: boolean; /** Desktop: a trackpad swipe over the stack row or tab strip scrolls it, not Back/Forward (Settings). */ headerSwipe?: boolean; pane: Pane; session: Session | undefined; api: Api; onMenu: () => void; onUpdate: () => void; draft: string; setDraft: (text: string) => void; onOpenPane: (pane: Pane) => void; onSessionActions: (at?: Anchor) => void; onPaneActions: (pane: string, at?: Anchor) => void; onSplit: (direction: 'right' | 'down') => void; onFork: () => void; onContinued: (id: string) => void; onReorder: (ids: string[]) => void; micOk: boolean; chime: boolean; readAloud: boolean; handsFree: boolean; slot?: SlotControls; running?: number; sidePin?: SidePinControls; allPanes: Pane[]; headerExtra?: ReactNode; statusChips?: ReactNode; askBar?: ReactNode; groupHooks?: GroupHooks; onDropGroup?: (pane: string, group: string) => void; onBacklogAdd?: (text: string, pane: Pane) => void; /** The × close and multi-select on the tab strip (tabSelection.ts). */ tabPick?: TabPickControls }
+interface ChatProps { inWorkspace: boolean; compactChrome?: boolean; tablet?: boolean; showTabs?: boolean; liveReplyPreview: boolean; /** Desktop: a trackpad swipe over the stack row or tab strip scrolls it, not Back/Forward (Settings). */ headerSwipe?: boolean; pane: Pane; session: Session | undefined; api: Api; onMenu: () => void; onUpdate: () => void; drafts: Drafts; editDraft: (key: string, edit: DraftEdit) => void; recoverDraft: (key: string, previous: string) => void; onOpenPane: (pane: Pane) => void; onSessionActions: (at?: Anchor) => void; onPaneActions: (pane: string, at?: Anchor) => void; onSplit: (direction: 'right' | 'down') => void; onFork: () => void; onContinued: (id: string) => void; onReorder: (ids: string[]) => void; micOk: boolean; chime: boolean; readAloud: boolean; handsFree: boolean; slot?: SlotControls; running?: number; sidePin?: SidePinControls; allPanes: Pane[]; headerExtra?: ReactNode; statusChips?: ReactNode; askBar?: ReactNode; groupHooks?: GroupHooks; onDropGroup?: (pane: string, group: string) => void; onBacklogAdd?: (text: string, pane: Pane) => void; /** The × close and multi-select on the tab strip (tabSelection.ts). */ tabPick?: TabPickControls }
 /** Desktop workspace controls for a Chat shown in a slot next to other slots. */
 export interface SlotControls { index: number; zoomed: boolean; onZoom: () => void; onClose?: () => void; onPick?: () => void; onDragStart?: (event: React.DragEvent) => void; onSwapTo?: (to: number) => void }
 export interface SidePinControls { pinned: boolean; index: number; total: number; note: string; onToggle(): void; onNote(text: string): void; onStep(dir: 1 | -1): void }
@@ -99,9 +102,7 @@ function PinMark({ pin }: { pin: SidePinControls }) {
   return <><span className="header-separator">·</span><span className="pin-mark" title={`Pinned chat ${pin.index + 1} of ${pin.total}${pin.note ? `: ${pin.note}` : ''}`}><Pin size={12} aria-hidden="true" /><span className="pin-mark-place">{place}</span>{pin.note && <span className="pin-mark-note">{pin.note}</span>}</span></>
 }
 
-// The last chat data of each pane, so a pane switch shows the conversation at once and refreshes it after.
 // The panes next to the open one load in the background, so the first swipe to them is instant too.
-const chatCache = new Map<string, ChatData>()
 const prefetching = new Set<string>()
 // Claude's bottom strip belongs to one conversation in one pane.
 const footerCache = new Map<string, Footer>()
@@ -109,10 +110,6 @@ const footerKey = (id: string, thread: string | null) => JSON.stringify([id, thr
 const cacheFooter = (id: string, footer: Footer) => {
   footerCache.delete(id); footerCache.set(id, footer)
   if (footerCache.size > 24) footerCache.delete(footerCache.keys().next().value as string)
-}
-const cacheChat = (id: string, data: ChatData) => {
-  chatCache.delete(id); chatCache.set(id, data)
-  if (chatCache.size > 24) chatCache.delete(chatCache.keys().next().value as string)
 }
 // The replies that end a turn get the copy and read-aloud actions.
 function turnEndsOf(messages: ChatMessage[], working: boolean) {
@@ -290,7 +287,7 @@ function useSteadyPreview(text: string | undefined) {
   return text && preview.ready ? text : undefined
 }
 
-export function Chat({ inWorkspace, compactChrome = false, tablet = false, showTabs = true, liveReplyPreview, headerSwipe = false, pane, session, api, onMenu, onUpdate, draft, setDraft, onOpenPane, onSessionActions, onPaneActions, onSplit, onFork, onContinued, onReorder, micOk, chime, readAloud, handsFree, slot, running = 0, sidePin, allPanes, headerExtra, statusChips, askBar, groupHooks, onDropGroup, onBacklogAdd, tabPick }: ChatProps) {
+export function Chat({ inWorkspace, compactChrome = false, tablet = false, showTabs = true, liveReplyPreview, headerSwipe = false, pane, session, api, onMenu, onUpdate, drafts, editDraft, recoverDraft, onOpenPane, onSessionActions, onPaneActions, onSplit, onFork, onContinued, onReorder, micOk, chime, readAloud, handsFree, slot, running = 0, sidePin, allPanes, headerExtra, statusChips, askBar, groupHooks, onDropGroup, onBacklogAdd, tabPick }: ChatProps) {
   useTetherZone()
   const desktopCompact = compactChrome && !tablet
   const agentBrowser = useAgentBrowser(api)
@@ -314,9 +311,49 @@ export function Chat({ inWorkspace, compactChrome = false, tablet = false, showT
   }, [api, chatQuery])
   const streamPath = useCallback((shown?: ChatData) => `stream?${chatQuery}&delta=1${shown?.version ? `&have=${encodeURIComponent(shown.version)}` : ''}`, [chatQuery])
   const { data: received, error, loading, refresh } = usePolling(fetchChat, 1500, streamPath, chatCache.get(pane.id))
-  useEffect(() => { if (received) cacheChat(pane.id, received) }, [pane.id, received])
+  useLayoutEffect(() => { if (received) cacheChat(pane.id, received) }, [pane.id, received])
   // Everything below reads a clean transcript. `transcript` says whether the server sent a list at all.
   const data = useMemo(() => cleanChat(received), [received])
+  // Use the chat stream for the current thread. Keep a provisional composer when that same process gains its id.
+  const draftSource = data ?? pane
+  const draftThread = draftSource.thread
+  const draftKey = chatDraftKey(pane.id, draftSource)
+  const owner = data?.pending_thread && data.writable ? `${data.agent}:${data.pending_thread}` : null
+  const pendingOwner = owner && (draftThread === null || draftThread === data?.pending_thread) ? owner : null
+  const [scope, setScope] = useState({ key: draftKey, pendingOwner, mount: { id: 0 }, adoptedFrom: null as string | null })
+  if (scope.key !== draftKey || scope.pendingOwner !== pendingOwner) {
+    const changed = scope.key !== draftKey
+    const adopted = changed && scope.pendingOwner !== null && owner === scope.pendingOwner && pendingOwner === null && draftThread !== null
+    setScope({ key: draftKey, pendingOwner, mount: changed && !adopted ? { id: scope.mount.id + 1 } : scope.mount,
+      adoptedFrom: adopted ? scope.key : changed ? null : scope.adoptedFrom })
+  } else if (scope.adoptedFrom && !drafts[scope.adoptedFrom]?.text) {
+    setScope({ ...scope, adoptedFrom: null })
+  }
+  const draft = data ? mergeDraftText(drafts[draftKey]?.text ?? '', scope.adoptedFrom ? drafts[scope.adoptedFrom]?.text ?? '' : '') : ''
+  const recoverable = useMemo(() => previousDrafts(drafts, pane.id, draftKey), [drafts, pane.id, draftKey])
+  const draftTargets = useRef(new WeakMap<typeof scope.mount, string>())
+  // A callback keeps its own mount. Only adoption can move that mount's draft to a new key.
+  const setDraft = (edit: DraftEdit) => editDraft(draftTargets.current.get(scope.mount) ?? draftKey, edit)
+  const draftMount = scope.mount.id
+  const shownDraft = useRef<number | null>(null)
+  const composerFocus = useRef<number | null>(null)
+  const keepComposerFocus = useCallback((input: HTMLTextAreaElement) => {
+    const previous = composerFocus.current
+    composerFocus.current = null
+    // A reset replaces the box. Keep focus if the user was typing in this pane.
+    if (previous !== null && previous !== draftMount && document.activeElement === document.body &&
+        !input.disabled && !input.readOnly && input.getClientRects().length && !input.closest('[inert]')) {
+      input.focus({ preventScroll: true })
+    }
+    return () => { composerFocus.current = input === document.activeElement ? draftMount : null }
+  }, [draftMount])
+  useLayoutEffect(() => {
+    const previous = draftTargets.current.get(scope.mount)
+    draftTargets.current.set(scope.mount, draftKey)
+    if (previous !== undefined && previous !== draftKey) recoverDraft(draftKey, previous)
+    shownDraft.current = draftMount
+    return () => { shownDraft.current = null }
+  }, [scope.mount, draftMount, draftKey, recoverDraft])
   const transcript = Array.isArray(received?.messages)
   const preview = useSteadyPreview(liveReplyPreview ? data?.preview?.text : undefined)
   // Connection state for the banner: the browser's offline flag, plus failed chat reads while a chat is already on screen.
@@ -329,6 +366,12 @@ export function Chat({ inWorkspace, compactChrome = false, tablet = false, showT
   }, [refresh])
   const [sendError, setSendError] = useState('')
   const [draftBlocked, setDraftBlocked] = useState(false)
+  const [errorScope, setErrorScope] = useState(draftMount)
+  if (errorScope !== draftMount) {
+    setErrorScope(draftMount)
+    setSendError('')
+    setDraftBlocked(false)
+  }
   const [toast, setToast] = useState('')
   // The /permissions tab to open once the dialog shows, such as Recently blocked from a blocked notice.
   const [permissionsTab, setPermissionsTab] = useState<string | null>(null)
@@ -343,7 +386,8 @@ export function Chat({ inWorkspace, compactChrome = false, tablet = false, showT
   const [liveSheet, setLiveSheet] = useState<'goal' | 'tasks' | 'crons' | null>(null)
   const [searching, setSearching] = useState(false)
   const target = useRef<string | null>(null)
-  const [acting, setActing] = useState(false)
+  const [actingFor, setActing] = useState<boolean | number>(false)
+  const acting = actingFor === true || actingFor === draftMount
   const [term, setTermState] = useState(() => terminalPanes.has(pane.id))
   // The chat box unmounts while the terminal shows. On the way back, go to the saved place (or the bottom) again.
   const setTerm = (on: boolean) => { if (on) { terminalPanes.add(pane.id); restore.current = scrollByPane.get(pane.id) ?? null } else terminalPanes.delete(pane.id); setTermState(on) }
@@ -769,8 +813,10 @@ export function Chat({ inWorkspace, compactChrome = false, tablet = false, showT
     if (state === 'Working' || !lastReply || lastReply.id === readUpTo.current) return
     readUpTo.current = lastReply.id
     if (document.visibilityState !== 'visible') return
-    speak(lastReply.text, lastReply.text, handsFree && micOk && writable ? () => setListenRequest(count => count + 1) : undefined)
-  }, [data, received, state, lastReply, readAloud, handsFree, micOk, writable])
+    speak(lastReply.text, lastReply.text, handsFree && micOk && writable ? () => {
+      if (shownDraft.current === draftMount) setListenRequest(count => count + 1)
+    } : undefined)
+  }, [data, received, state, lastReply, readAloud, handsFree, micOk, writable, draftMount])
   useEffect(() => () => stopSpeaking(), [])
   const [pending, setPendingState] = useState<Pending[]>(() => pendingByPane.get(pane.id) ?? [])
   // A running `!` command shows in the thread with its live output, so its queued bubble is hidden.
@@ -994,10 +1040,19 @@ export function Chat({ inWorkspace, compactChrome = false, tablet = false, showT
     try { await api(path, body); await refresh(); onUpdate(); return true }
     catch (error) {
       if (error instanceof ApiError && error.status === 409) {
-        await refresh(); setToast(path === 'pick' ? errorText(error) : 'The thread changed. Review the chat, then try again.')
-      } else { lastFailure.current = error; setSendError(errorText(error)); setDraftBlocked(error instanceof ApiError && error.draft) }
+        await refresh()
+        if (shownDraft.current === draftMount) setToast(path === 'pick' ? errorText(error) : 'The thread changed. Review the chat, then try again.')
+      } else {
+        lastFailure.current = error
+        if (shownDraft.current === draftMount) { setSendError(errorText(error)); setDraftBlocked(error instanceof ApiError && error.draft) }
+      }
       return false
     }
+  }
+  function clearRecoveredQueue() {
+    if (shownDraft.current === null) return
+    const ids = new Set(pending.filter(item => item.thread === draftThread && !item.terminal).map(item => item.id))
+    setPending(list => list.filter(item => item.failed || !ids.has(item.id)))
   }
   // Claude: Up pulls every queued message back into its input; Tether clears that input and returns the text to the message box.
   // Other agents: Tether does not pull back their queue, so the × only hides a bubble this box sent. An entry read from
@@ -1005,12 +1060,14 @@ export function Chat({ inWorkspace, compactChrome = false, tablet = false, showT
   // id null: an entry another sender queued. Claude returns the whole queue, so it lands in the message box the same way.
   async function unqueue(id: number | null) {
     if (activePane.agent !== 'claude') { setPending(list => list.filter(other => other.id !== id)); return }
+    if (!data) return
     try {
-      const { text } = await api<{ text: string }>('unqueue', { session: pane.id, thread: data?.thread ?? null })
-      setPending(list => list.filter(other => other.failed))
-      setDraft(draft.trim() ? `${draft.trimEnd()}\n${text}` : text)
-      setToast('Cancelled. The queued text is back in your message box.')
+      const { text } = await api<{ text: string }>('unqueue', { session: pane.id, thread: draftThread })
+      clearRecoveredQueue()
+      if (text) setDraft(current => current ? `${current}\n${text}` : text)
+      if (shownDraft.current === draftMount) setToast('Cancelled. The queued text is back in your message box.')
     } catch (error) {
+      if (shownDraft.current !== draftMount) return
       setPending(list => list.filter(other => other.id !== id))
       setToast(`Not cancelled: ${errorText(error)}`)
     }
@@ -1019,21 +1076,25 @@ export function Chat({ inWorkspace, compactChrome = false, tablet = false, showT
   // The server clears that box and returns the text, so it lands in this message box instead of blocking the next send.
   async function stop() {
     if (activePane.agent !== 'claude') { void sendKey(activePane.agent === 'shell' ? 'C-c' : 'Escape'); return }
-    if (acting) return
-    setActing(true); setSendError(''); setDraftBlocked(false)
+    if (!data || acting) return
+    setActing(draftMount); setSendError(''); setDraftBlocked(false)
     try {
-      const { restored } = await api<{ restored?: string }>('key', { session: pane.id, thread: data?.thread ?? null, key: 'Escape', stop: true })
+      const { restored } = await api<{ restored?: string }>('key', { session: pane.id, thread: draftThread, key: 'Escape', stop: true })
       if (restored) {
         const text = expandPlaceholders(restored, [...sentPrompts, ...pending.map(item => item.text)])
-        setPending(list => list.filter(other => other.failed))
-        setDraft(draft.trim() ? `${text}\n\n${draft}` : text)
-        setToast('Stopped. Your message is back in the box.')
+        clearRecoveredQueue()
+        setDraft(current => current ? `${text}\n\n${current}` : text)
+        if (shownDraft.current === draftMount) setToast('Stopped. Your message is back in the box.')
       }
       await refresh(); onUpdate()
     } catch (error) {
-      if (error instanceof ApiError && error.status === 409) { await refresh(); setToast('The thread changed. Review the chat, then try again.') }
+      if (shownDraft.current !== draftMount) return
+      if (error instanceof ApiError && error.status === 409) {
+        await refresh()
+        if (shownDraft.current === draftMount) setToast('The thread changed. Review the chat, then try again.')
+      }
       else { setSendError(errorText(error)); setDraftBlocked(error instanceof ApiError && error.draft) }
-    } finally { setActing(false) }
+    } finally { setActing(current => current === draftMount ? false : current) }
   }
   // While Claude asks a question, the message box answers it through its own-answer row (checked on the server).
   const menuBlocksComposer = !data?.approval && (data?.attention?.menu_verified === false || data?.attention?.ask_current?.multi === true)
@@ -1092,7 +1153,7 @@ export function Chat({ inWorkspace, compactChrome = false, tablet = false, showT
   }
   function editFailed(item: Pending) {
     setPending(list => list.filter(other => other.id !== item.id))
-    setDraft(draft.trim() ? `${draft.trimEnd()}\n${item.text}` : item.text)
+    setDraft(current => current ? `${current}\n${item.text}` : item.text)
   }
   // A tap on the bar with your messages: put that message just under the bar and flash it.
   function revealMine(id: string) {
@@ -1136,7 +1197,7 @@ export function Chat({ inWorkspace, compactChrome = false, tablet = false, showT
   const [previewPage, setPreviewPage] = useState<PreviewTarget | null>(null)
   const tabOpener = useMemo(() => ({ panes: allPanes, current: pane, open: onOpenPane }), [allPanes, pane, onOpenPane])
   const openMedia = useCallback(async (path: string, kind: Kind, line?: number) => {
-    const url = `/mobile/api/file?session=${encodeURIComponent(activePane.id)}&path=${encodeURIComponent(path)}`
+    const url = `/mobile/api/file?session=${encodeURIComponent(pane.id)}&path=${encodeURIComponent(path)}`
     const name = path.split('/').pop() || path
     if (kind === 'text') { setTextFile({ path, url, line }); return }
     if (kind === 'html') { setPreviewPage({ path, title: name }); return }
@@ -1149,7 +1210,7 @@ export function Chat({ inWorkspace, compactChrome = false, tablet = false, showT
     else if (kind === 'file') saveFile(url, name)
     else if (kind === 'pdf') window.open(url, '_blank', 'noopener')
     else setOpened({ name: path, url, kind })
-  }, [activePane.id, host, setTextFile, setOfficeFile, setOpened, setPreviewPage])
+  }, [pane.id, host, setTextFile, setOfficeFile, setOpened, setPreviewPage])
   // Pages agents made: a Claude artifact opens its local copy in the drawer.
   const artifacts = useMemo(() => artifactsOf(messages), [messages])
   const previewActions = useMemo(() => ({
@@ -1343,7 +1404,7 @@ export function Chat({ inWorkspace, compactChrome = false, tablet = false, showT
       onSplit={onSplit} onReorder={onReorder} onDropGroup={onDropGroup} onStackDrag={onStackDrag} fixedAdd={desktopCompact}
       pick={tabPick} api={api} onUpdate={onUpdate} micOk={micOk} chime={chime} onNotice={setToast} />
   const tabStrip = session && view && (grouped && groupHooks
-      ? <GroupBar compact={compactChrome} desktop={desktopCompact} api={api} session={session} pane={pane} hooks={groupHooks} onOpenPane={onOpenPane} onUpdate={onUpdate}>
+      ? <GroupBar compact={compactChrome} desktop={desktopCompact} api={api} session={session} pane={pane} hooks={groupHooks} onOpenPane={onOpenPane} onUpdate={onUpdate} onNotice={setToast}>
           {onStackDrag => showTabs && renderTabs(view, onStackDrag)}
         </GroupBar>
       : showTabs && renderTabs(session))
@@ -1567,7 +1628,8 @@ export function Chat({ inWorkspace, compactChrome = false, tablet = false, showT
       onContinue={activePane.agent === 'claude' || activePane.agent === 'codex' ? () => { setModelSheet(false); setContinueSheet(true) } : undefined} />}
     {pane.id === task.id && <TaskNeeds api={api} task={task} children={children} onOpen={onOpenPane} onUpdate={onUpdate} />}
     {activePane.agent === 'antigravity' && data?.usage?.billing === 'Gemini API key' && <p className="agy-billing">Gemini API key · usage in Google AI Studio</p>}
-    <Composer desktopCompact={desktopCompact} onTerminalEscape={() => void sendKey('Escape')} options={activePane.agent === 'shell' ? undefined : <span className="composer-pills">
+    <Composer key={draftMount} keepInputFocus={keepComposerFocus} desktopCompact={desktopCompact} recoverable={recoverable} onRecover={previous => recoverDraft(draftKey, previous)}
+      onTerminalEscape={() => void sendKey('Escape')} options={activePane.agent === 'shell' ? undefined : <span className="composer-pills">
       <button type="button" className="pill" aria-label={`Model and effort${advisorAlert ? `. Advisor ${footer.advisor?.name} is not attached` : ''}${tierLabel}`} disabled={!writable || state === 'Working'} aria-haspopup="dialog" aria-expanded={!!modelSheet} onClick={event => setModelSheet(modelSheet ? false : pillAnchor(event.currentTarget))}>
         {advisorAlert && <TriangleAlert size={13} className="pill-warning" aria-hidden="true" />}
         <span className="pill-text">{model || 'Model'}</span>
@@ -1579,7 +1641,7 @@ export function Chat({ inWorkspace, compactChrome = false, tablet = false, showT
       {activePane.agent === 'codex' && (footer.context || !!footer.windows?.length || creditsLabel(footer.credits)) && <button type="button" className="pill" aria-label="Usage and credits" aria-haspopup="dialog" onClick={() => setUsageSheet(true)}><Gauge size={13} />Usage</button>}
       {activePane.agent === 'claude' && (footer.observed || footer.status || footer.mode) && <span className="mode-container" onKeyDown={event => { if (modeMenu && event.key === 'Escape') { event.stopPropagation(); setModeMenu(false); modeButton.current?.focus() } }}><button ref={modeButton} type="button" className="pill" aria-label={`Mode: ${MODES[currentMode]}. Change mode`} aria-expanded={modeMenu} disabled={!writable || !!modeBusy} onClick={() => setModeMenu(!modeMenu)}><Gauge size={13} /><span className="pill-text">{modeBusy ? `${MODES[modeBusy]}…` : MODES[currentMode]}</span></button>
         {modeMenu && <div className="attach-menu mode-menu" role="menu">{Object.entries(MODES).map(([key, label]) => <button key={key} role="menuitemradio" aria-checked={key === currentMode} type="button" onClick={() => void chooseMode(key)}>{label}{key === currentMode && <Check size={16} />}</button>)}</div>}</span>}
-    </span>} api={api} pane={activePane} thread={data?.thread ?? null} disabled={!data || !writable || menuBlocksComposer} onSend={send} error={sendError} errorAction={draftBlocked ? <button type="button" disabled={acting} onClick={() => void clearAgentInput()}>Clear {agentNames[activePane.agent]}’s input</button> : null} draft={draft} setDraft={setDraft} working={state === 'Working'} onStop={() => void stop()} micOk={micOk} chime={chime} handsFree={handsFree && readAloud} listenRequest={listenRequest} sent={sentPrompts} onTools={() => setTools(true)} hint={ownAnswer ? `Answer ${agentNames[activePane.agent]}’s question` : undefined} />
+    </span>} api={api} pane={activePane} thread={draftThread} disabled={!data || !writable || menuBlocksComposer} onSend={send} error={sendError} errorAction={draftBlocked ? <button type="button" disabled={acting} onClick={() => void clearAgentInput()}>Clear {agentNames[activePane.agent]}’s input</button> : null} draft={draft} setDraft={setDraft} working={state === 'Working'} onStop={() => void stop()} micOk={micOk} chime={chime} handsFree={handsFree && readAloud} listenRequest={listenRequest} sent={sentPrompts} onTools={() => setTools(true)} hint={ownAnswer ? `Answer ${agentNames[activePane.agent]}’s question` : undefined} />
     </div>{nextPane && <ChatPeek id={nextPane.id} data={chatCache.get(nextPane.id)} api={api} side={1} peekRef={peekNext} />}{previousPane && <ChatPeek id={previousPane.id} data={chatCache.get(previousPane.id)} api={api} side={-1} peekRef={peekPrevious} />}</div>
     </>}
     <ImageViewer image={opened} close={() => setOpened(null)} onShow={showInFiles(opened && !opened.error ? opened.name : null, () => setOpened(null))} />

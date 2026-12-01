@@ -284,6 +284,7 @@ export interface ChatData {
   messages: ChatMessage[]
   busy: boolean
   thread: string | null
+  pending_thread?: string | null  // Antigravity's process-bound identity before the first conversation.
   agent: Agent
   writable: boolean
   session: string
