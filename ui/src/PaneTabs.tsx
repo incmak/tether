@@ -358,7 +358,7 @@ export const PaneTabs = forwardRef<HTMLDivElement, Props>(function PaneTabs({ se
       if (!state.lifted) { if (Math.abs(event.clientX - state.startX) < 6) return; lift(state) }
       state.moved = true
       const hit = document.elementFromPoint(event.clientX, event.clientY)
-      const stackSwitch = hit?.closest<HTMLElement>('.group-switch')
+      const stackSwitch = hit?.closest<HTMLElement>('.group-switch, .group-more')
       if (stackSwitch && inChat(stackSwitch)) latest.current.onStackDrag?.(stackSwitch)
       hover(dropAt(hit))
       track(state, event.clientX)

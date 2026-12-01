@@ -164,6 +164,29 @@ class TetherZoneTests(unittest.TestCase):
             with self.subTest(stamp=stamp, reader='_pane_hint'):
                 self.assertEqual(backlog._pane_hint('backlog.done', block), '%12')
 
+    def test_backlog_archive_cutoff_respects_the_written_offset(self):
+        prefs_sync.save({'timeZone': 'America/New_York'})
+        lines = ['## Build']
+        for number, utc in ((1, '2026-11-01T05:30:00Z'), (2, '2026-11-01T06:30:00Z')):
+            with mock.patch.object(backlog.time, 'time', return_value=datetime.fromisoformat(utc).timestamp()):
+                lines.extend([f'- [x] Task #B{number}', backlog._done_line('finished', '')])
+        lines.extend(['- [x] Old task #B3', '  - Done: 2026-11-01 01:30 · finished'])
+        after_a_week = datetime.fromisoformat('2026-11-08T06:00:00Z').timestamp()
+
+        for zone, stamp, kept_ids in (('America/New_York', '2026-11-08 01:00 -0500', {2, 3}),
+                                      ('Asia/Kolkata', '2026-11-08 11:30 +0530', {2})):
+            with self.subTest(zone=zone):
+                prefs_sync.save({'timeZone': zone})
+                folder = self.root / zone.split('/')[1]
+                folder.mkdir()
+                with (mock.patch.multiple(backlog, folder=lambda: folder, ARCHIVE_AT=0, ARCHIVE_TO=0),
+                      mock.patch.object(backlog.time, 'time', return_value=after_a_week)):
+                    kept = backlog._archive('\n'.join(lines))
+                archived = (folder / 'DONE.md').read_text()
+                self.assertEqual(set(backlog._ids(kept)), kept_ids)
+                self.assertEqual(set(backlog._ids(archived)), {1, 2, 3} - kept_ids)
+                self.assertIn(f'\n## Build (moved {stamp})\n', archived)
+
     def test_exact_offsets_in_triage_ledger_and_advisor_markdown(self):
         for stamp, instant in (('2026-11-01 01:30 -0400', '2026-11-01T05:30:00Z'),
                                ('2026-04-05 01:45 +10:30', '2026-04-04T15:15:00Z')):
@@ -176,7 +199,7 @@ class TetherZoneTests(unittest.TestCase):
                 self.assertIsNotNone(entry)
                 self.assertEqual(entry['time'], at)
 
-    def test_backlog_and_triage_write_offsets_and_advisor_keeps_its_display_stamp(self):
+    def test_backlog_triage_and_advisor_write_offsets(self):
         at = datetime(2026, 11, 19, 1, 42, 38, tzinfo=timezone.utc).timestamp()
         minute = at - 38
         for zone, shown, offset in (('America/New_York', '2026-11-18 20:42', '-0500'),
@@ -188,7 +211,8 @@ class TetherZoneTests(unittest.TestCase):
                     done = backlog._done_line('finished', '')
                 entry = advisor_log.make('Question', {'status': 'decided', 'answer': 'Answer'}, 'claude', 'opus', now=at)
                 line = advisor_log.line(entry)
-                self.assertTrue(line.startswith(f'- {shown} [decided]'))
+                self.assertEqual(entry['stamp'], exact)
+                self.assertTrue(line.startswith(f'- {exact} [decided]'))
                 self.assertEqual(entry['time'], at)
                 self.assertEqual(advisor_log._legacy(line)['time'], minute)
                 self.assertEqual(work_triage.parse_time(shown), minute)
@@ -211,11 +235,52 @@ class TetherZoneTests(unittest.TestCase):
 
     def test_advisor_full_log_matches_its_markdown_after_a_zone_change(self):
         prefs_sync.save({'timeZone': 'America/New_York'})
-        entry = advisor_log.make('Question', {'status': 'decided', 'answer': 'Answer'}, 'claude', 'opus', now=1_700_000_000)
-        advisor_log.append(self.root, entry)
+        result = {'status': 'decided', 'answer': 'Answer'}
+        host = advisor_log.make('Host stamp', result, 'claude', 'opus', now=1_699_999_880)
+        host.pop('stamp')
+        host_stamp = datetime.fromtimestamp(host['time']).strftime('%Y-%m-%d %H:%M')
+        (self.root / 'advisor-log.jsonl').write_text(json.dumps(host) + '\n')
+        (self.root / 'advisor-log.md').write_text(advisor_log.line(host, stamp=host_stamp) + '\n')
+        bare = advisor_log.make('Saved bare stamp', result, 'claude', 'opus', now=1_699_999_940)
+        bare['stamp'] = tether_zone.stamp(bare['time'])
+        entry = advisor_log.make('Saved offset', result, 'claude', 'opus', now=1_700_000_000)
+        for item in (bare, entry):
+            advisor_log.append(self.root, item)
         prefs_sync.save({'timeZone': 'Pacific/Auckland'})
         rows = advisor_log.listing(self.root)
-        self.assertEqual([(row['id'], row['time']) for row in rows], [(entry['id'], entry['time'])])
+        self.assertEqual([(row['id'], row['time']) for row in rows],
+                         [(item['id'], item['time']) for item in (entry, bare, host)])
+
+    def test_advisor_append_without_a_stamp_keeps_markdown_paired_with_json(self):
+        prefs_sync.save({'timeZone': 'America/New_York'})
+        at = int(datetime.fromisoformat('2026-11-01T05:30:00Z').timestamp())
+        entry = advisor_log.make('Question', {'status': 'decided', 'answer': 'Answer'}, 'claude', 'opus', now=at)
+        entry.pop('stamp')
+        line = advisor_log.line(entry)
+        advisor_log.append(self.root, entry)
+        self.assertTrue(line.startswith('- 2026-11-01 01:30 -0400 [decided]'))
+        self.assertEqual((self.root / 'advisor-log.md').read_text(), line + '\n')
+        prefs_sync.save({'timeZone': 'Pacific/Auckland'})
+        self.assertEqual(advisor_log.find(self.root, entry['id'])['stamp'], '2026-11-01 01:30 -0400')
+        self.assertEqual([row['id'] for row in advisor_log.listing(self.root)], [entry['id']])
+
+    def test_advisor_markdown_only_rows_sort_by_instant_after_a_zone_change(self):
+        prefs_sync.save({'timeZone': 'America/New_York'})
+        result = {'status': 'decided', 'answer': 'Answer'}
+        first = int(datetime.fromisoformat('2026-11-01T05:30:00Z').timestamp())
+        second = int(datetime.fromisoformat('2026-11-01T06:30:00Z').timestamp())
+        for question, at in (('Second', second), ('First', first)):
+            advisor_log.append(self.root, advisor_log.make(question, result, 'claude', 'opus', now=at))
+        (self.root / 'advisor-log.jsonl').unlink()  # reads of Markdown without its JSONL records
+        with (self.root / 'advisor-log.md').open('a') as log:
+            log.write('- 2026-11-01 01:15 [decided] Q: Old -> A: Answer (claude opus)\n')
+
+        def rows():
+            return [(row['question'], row['time']) for row in advisor_log.listing(self.root)]
+
+        self.assertEqual(rows(), [('Second', second), ('Old', second - 15 * 60), ('First', first)])
+        prefs_sync.save({'timeZone': 'Etc/UTC'})
+        self.assertEqual(rows(), [('Second', second), ('First', first), ('Old', second - 5 * 3600 - 15 * 60)])
 
     def test_audit_date_filter_uses_the_same_midnight_as_display(self):
         prefs_sync.save({'timeZone': 'America/New_York'})

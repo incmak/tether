@@ -510,7 +510,7 @@ class UpdateEndpointTests(unittest.TestCase):
         patcher.start()
         self.addCleanup(patcher.stop)
         self.http = ThreadingHTTPServer(('127.0.0.1', 0), server.Handler)
-        self.worker = threading.Thread(target=self.http.serve_forever, daemon=True)
+        self.worker = threading.Thread(target=self.http.serve_forever, kwargs={'poll_interval': .01}, daemon=True)
         self.worker.start()
         self.addCleanup(self.stop_http)
 
@@ -664,7 +664,7 @@ class ReleaseTests(unittest.TestCase):
                 pass
 
         self.http = ThreadingHTTPServer(('127.0.0.1', 0), Quiet)
-        self.worker = threading.Thread(target=self.http.serve_forever, daemon=True)
+        self.worker = threading.Thread(target=self.http.serve_forever, kwargs={'poll_interval': .01}, daemon=True)
         self.worker.start()
         self.addCleanup(self.stop_http)
         self.base = f'http://127.0.0.1:{self.http.server_port}'

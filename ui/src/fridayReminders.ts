@@ -4,6 +4,7 @@ import { fullLabel, PATH, type Listing, type Reminder } from './reminders'
 
 const MAX = 5
 const short = (text: string, max: number) => text.length > max ? text.slice(0, max - 1).trimEnd() + '…' : text
+const whenLabel = ({ due, due_local }: Reminder) => fullLabel(due, due_local, due_local?.zone)
 
 /** Adds each reminder in the spoken order. One bad time does not lose the rest; the result names each failure. */
 export async function addReminders(api: Api, asked: unknown) {
@@ -16,7 +17,7 @@ export async function addReminders(api: Api, asked: unknown) {
     try {
       if (!text || !when) throw new Error('Each reminder needs text and a time.')
       const made = await api<{ reminder: Reminder }>(`${PATH}/add`, { text, when })
-      set.push({ id: made.reminder.id, text: made.reminder.text, when: fullLabel(made.reminder.due) })
+      set.push({ id: made.reminder.id, text: made.reminder.text, when: whenLabel(made.reminder) })
     } catch (error) {
       failed.push({ text: short(text, 80) || 'A reminder', error: errorText(error) })
     }
@@ -29,5 +30,5 @@ export async function listReminders(api: Api) {
   const data = await api<Listing>(PATH)
   const open = data.reminders.filter(item => item.state !== 'done').sort((a, b) => a.due - b.due)
   return { count: open.length, items: open.slice(0, 10).map(item =>
-    `${item.id} ${short(item.text, 120)}, ${fullLabel(item.due)}${item.state === 'due' ? ' (due now)' : ''}`) }
+    `${item.id} ${short(item.text, 120)}, ${whenLabel(item)}${item.state === 'due' ? ' (due now)' : ''}`) }
 }
