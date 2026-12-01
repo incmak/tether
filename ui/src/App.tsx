@@ -503,7 +503,9 @@ function App() {
   const { data: lessonsReview, error: reviewError, refresh: refreshReview } = useLessonsReview(api, prefs.attention)
   const review = lessonsReview?.due ? { label: reviewReason(lessonsReview), onOpen: () => { setDrawer(false); setReviewing(true) } } : undefined
   // Due reminders join Waiting on you as one row, like the lessons review.
-  const reminderEntry = dueReminders.length ? { items: dueReminders, onOpen: () => { setDrawer(false); setRemindersOpen(true) } } : undefined
+  const reminderEntry = dueReminders.length
+    ? { items: dueReminders, reference: reminderList.data?.now_local, onOpen: () => { setDrawer(false); setRemindersOpen(true) } }
+    : undefined
   const waitingCount = new Set([...groups.needs.map(item => item.pane.id), ...waiting.map(item => item.pane.id)]).size
   const stacked = !!desk.stack && slotPanes.length === 2
   // Keep the stored slots in step with what shows, so focus moves and pane picks survive a reload.
