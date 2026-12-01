@@ -229,6 +229,7 @@ COMMIT_FLAGS = {'--all', '--patch', '--signoff', '--no-signoff', '--no-verify', 
 SHORT_FLAGS = set('apsvqnzio')  # single letters of `git commit` that take no value and leave the message alone
 FILE_BYTES = 65536
 MESSAGE_HOOKS = ('prepare-commit-msg', 'commit-msg')
+PROCESS_RELATIVE_PATHS = frozenset(Path(name) for name in ('/proc', '/dev/fd', '/dev/stdin', '/dev/stdout', '/dev/stderr'))
 
 
 def _ansi_text(text):
@@ -587,10 +588,31 @@ def _output_paths(redirects, folder):
 
 
 def _path_may_depend_on_process(path):
-    # A link can lead to a process-relative path such as /proc/self/cwd or /dev/stdout.
-    # /dev/fd is also available as a directory on some systems.
-    return (os.path.normpath(path).startswith('/dev/fd/')
-            or any(part.is_symlink() for part in (path, *path.parents)))
+    """Spot process-relative components before following them in the preview process."""
+    root = folder = Path('/')
+    parts = list(reversed(path.parts[1:]))
+    links = 0
+    while parts:
+        part = parts.pop()
+        if part == '..':
+            folder = folder.parent
+            continue
+        child = folder / part
+        if child in PROCESS_RELATIVE_PATHS:
+            return True
+        if not child.is_symlink():
+            folder = child
+            continue
+        links += 1
+        if links > 40:  # Linux stops at 40 symlinks in a single path; bound the walk through loops too.
+            return True
+        target = child.readlink()
+        if target.is_absolute():
+            folder = root
+            parts.extend(reversed(target.parts[1:]))
+        else:
+            parts.extend(reversed(target.parts))
+    return False
 
 
 def _output_may_alias(path, message_stat):
@@ -606,11 +628,13 @@ def _read_message_file(folder, name, *, outputs=()):
     """The UTF-8 text of a message file, or None. Regular files only: a pipe would hold the hook."""
     try:
         path = Path(folder) / name
+        if outputs and _path_may_depend_on_process(path):
+            return None
         with open(path, 'rb', opener=lambda path, flags: os.open(path, flags | os.O_NONBLOCK)) as source:
             found = os.fstat(source.fileno())
             if not stat_module.S_ISREG(found.st_mode) or found.st_size > FILE_BYTES:
                 return None
-            if outputs and (_path_may_depend_on_process(path) or any(_output_may_alias(out, found) for out in outputs)):
+            if any(_output_may_alias(out, found) for out in outputs):
                 return None
             content = source.read(FILE_BYTES + 1)
             return content.decode('utf-8') if len(content) <= FILE_BYTES else None
