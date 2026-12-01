@@ -1093,6 +1093,7 @@ class RouteTests(unittest.TestCase):
             self.assertEqual(self.post('/mobile/api/key', {'key': 'Enter', 'holdEpoch': answered})[0], 409)
             self.store.retire(ENTRY, main)
             self.alive.return_value = False
+            self.now += bridge.SETTLE_SECONDS
             fresh = server.read_screen_status(ENTRY)['holdEpoch']
             self.assertNotEqual(fresh, answered)
             for path, body, target in self.screen_requests():
@@ -1293,6 +1294,9 @@ class HttpRoundtripTests(unittest.TestCase):
                                 self.assertEqual(json.loads(stdout), output({'behavior': 'allow',
                                                                              'updatedPermissions': BASH['permission_suggestions']}))
                                 self.alive.return_value = False
+                                store.attention(entry)
+                                self.assertEqual(store.records[card['id']]['state'], 'closing')  # Claude may not have redrawn yet
+                                self.now += bridge.SETTLE_SECONDS
                                 store.attention(entry)
                                 self.assertEqual(store.records[card['id']]['state'], 'retired')
                                 self.assertEqual(len(answered), 2)

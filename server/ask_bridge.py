@@ -29,6 +29,8 @@ POLL_INTERVAL = .5
 POLL_RETRY_SECONDS = 4
 LIFECYCLE_MAX_AGE = 900
 MAX_PER_PANE = 8
+# Claude Code 2.1.332 redraws about 80 ms after the hook exits. Keep the pane reserved for that redraw.
+SETTLE_SECONDS = 1
 MAX_PENDING = 32
 MAX_PAYLOAD = 262144
 MAX_SUGGESTIONS = 65536
@@ -454,6 +456,9 @@ class Pending:
         if item['state'] == 'answered':
             keep = ('identity', 'nonce', 'agent', 'pid', 'started', 'expires', 'receipt', 'hook_retired')
             closing = {key: item[key] for key in keep if key in item}
+            if hook_retired:
+                # The hook prints its decision after this acknowledgement. Claude then needs time to redraw.
+                closing['settle'] = self.monotonic() + SETTLE_SECONDS
             item.clear()
             item.update(closing, state='closing')
             return
@@ -487,7 +492,7 @@ class Pending:
                 self.records.pop(key)
                 continue
             if item['state'] != 'retired':
-                if dead.get(key) is item:
+                if dead.get(key) is item and item.get('settle', 0) <= now:
                     self.mark_retired(item)
                 elif item['state'] != 'closing' and item['lease'] <= now:
                     self.close(item)

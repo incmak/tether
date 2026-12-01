@@ -61,6 +61,11 @@ class PaneGuardTests(unittest.TestCase):
         native = {'state': 'Approval', 'approval': {'id': 'native'}}
         self.assertEqual(self.sampled_status(native)['holdEpoch'], epoch)
         self.alive.return_value = False
+        # The hook is gone, but Claude may not have redrawn yet: the pane and the epoch hold for the settle time.
+        self.now += bridge.SETTLE_SECONDS - .01
+        self.assert_blocked()
+        self.assertEqual(self.sampled_status(native)['holdEpoch'], epoch)
+        self.now += .01
         fresh = self.sampled_status(native)['holdEpoch']
         self.assertNotEqual(fresh, epoch)
         with self.assertRaises(bridge.HoldEpochChanged), server.screen_write(ENTRY, {'holdEpoch': epoch}):
@@ -328,7 +333,8 @@ print(json.dumps(result), flush=True)
                 token.write_text('isolated-test-token')
                 state = root / 'install.json'
                 state.write_text(json.dumps({'options': {'ask_bridge': True, 'port': httpd.server_port}}))
-                store = bridge.Pending(clock=lambda: 1000, monotonic=lambda: 1000,
+                mono = [1000]
+                store = bridge.Pending(clock=lambda: 1000, monotonic=lambda: mono[0],
                                        lifecycle=lambda _: ([], 0, 1000))
                 entry = dict(ENTRY, owner_pid=os.getpid())
                 for obj, key, value in (
@@ -366,6 +372,10 @@ print(json.dumps(result), flush=True)
                         else:
                             child.send_signal(signal.SIGKILL)
                         os.waitid(os.P_PID, child.pid, os.WEXITED | os.WNOWAIT)
+                        if end == 'ack':
+                            with self.assertRaises(bridge.ScreenReplyBlocked), bridge.screen_reply(entry):
+                                self.fail('Claude may not have redrawn yet')
+                            mono[0] += bridge.SETTLE_SECONDS
                         with bridge.screen_reply(entry):
                             self.assertNotEqual(store.epoch(entry['id']), epoch)
                     finally:
