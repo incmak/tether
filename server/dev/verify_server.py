@@ -143,7 +143,7 @@ REFUSED = {
         'projects/backlog-add', 'projects/budget', 'projects/instructions', 'projects/note',
         'projects/note-delete', 'projects/pin', 'projects/seen', 'projects/unpin',
         'reminders/add', 'reminders/delete', 'reminders/done', 'reminders/edit', 'reminders/reopen',
-        'reminders/restore', 'reminders/snooze', 'tasks/backlog', 'tasks/settings', 'tasks/sync',
+        'reminders/resolve', 'reminders/restore', 'reminders/snooze', 'tasks/backlog', 'tasks/settings', 'tasks/sync',
         'ui-usage/clear', 'undo', 'voice-log',
         'work/answer', 'work/fix', 'work/item', 'work/jira', 'work/project', 'work/qa', 'work/stage', 'work/triage',
     },

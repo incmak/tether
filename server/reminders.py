@@ -282,7 +282,7 @@ def _repeat_date(rule, last_day):
             rule['month'] = anchor.month
 
 
-def _clean_repeat(repeat, due, previous=None):
+def _clean_repeat(repeat, due, previous=None, *, zone=None):
     if repeat is None:
         return None
     options = repeat if isinstance(repeat, dict) else {'every': repeat}
@@ -302,7 +302,7 @@ def _clean_repeat(repeat, due, previous=None):
         raise ReminderError('Use last_day only with a monthly repeat.')
     # A rule-only edit keeps the series zone: its day and wall time belong to that zone.
     rule = {'every': every, 'anchor': previous['anchor'] if previous else due,
-            'zone': previous['zone'] if previous else tether_zone.name()}
+            'zone': previous['zone'] if previous else (zone or tether_zone.name())}
     if interval > 1:
         rule['interval'] = interval
     if previous and 'origin' in previous:
@@ -357,7 +357,7 @@ def next_due(rule, now):
         day += timedelta(days=step)
 
 
-def _new(text, due, by, link, now, repeat, source):
+def _new(text, due, by, link, now, repeat, source, *, zone=None):
     text = _text(text)
     source = _clean_source(source)
     due = _due(due, now, sourced=bool(source))
@@ -366,7 +366,7 @@ def _new(text, due, by, link, now, repeat, source):
     record = {'text': text, 'due': due, 'created': now, 'by': str(by or 'you')[:200],
               'state': 'scheduled', 'fired_at': None, 'late': False, 'snoozes': 0, 'done_at': None,
               'link': _clean_link(link), 'occ': 1, 'sent': [], 'tries': {}, 'retry_at': {}, 'sending': {}, 'failed': [],
-              'repeat': _clean_repeat(repeat, due)}
+              'repeat': _clean_repeat(repeat, due, zone=zone)}
     if source:
         record.update(source=source, source_at=due)
     return record
@@ -390,9 +390,9 @@ def _check_open_source(records, record):
             raise ReminderError('This task already has an open reminder.', 409)
 
 
-def add(text, due, by='you', link=None, now=None, repeat=None, *, source=None):
+def add(text, due, by='you', link=None, now=None, repeat=None, *, source=None, zone=None):
     now = time.time() if now is None else now
-    record = _new(text, due, by, link, now, repeat, source)
+    record = _new(text, due, by, link, now, repeat, source, zone=zone)
     with _locked():
         data = _load(now)
         _check_open_source(data['reminders'], record)
@@ -457,7 +457,7 @@ def sync_source(label, account, links, present, now):
     return links
 
 
-def change(rid, action, body=None, now=None, *, by_id=False):
+def change(rid, action, body=None, now=None, *, by_id=False, zone=None):
     """Edit, mark done, reopen, snooze by time or duration, or delete (returns None after delete)."""
     now = time.time() if now is None else now
     body = body or {}
@@ -487,13 +487,13 @@ def change(rid, action, body=None, now=None, *, by_id=False):
                 _schedule(record, _due(body['due'], now))
             rule = record['repeat']
             if 'repeat' in body:
-                repeat = _clean_repeat(body['repeat'], record['due'], None if due_changed else rule)
+                repeat = _clean_repeat(body['repeat'], record['due'], None if due_changed else rule, zone=zone)
                 if repeat is not None and record.get('source'):
                     raise ReminderError('A linked reminder cannot repeat.')
                 record['repeat'] = repeat
             elif due_changed and rule:
-                # A new time moves the series to the current Tether zone, as with a new rule.
-                rule.update(anchor=record['due'], zone=tether_zone.name())
+                # A new time moves the series to the zone used to schedule it.
+                rule.update(anchor=record['due'], zone=zone or tether_zone.name())
                 rule.pop('origin', None)
                 _repeat_date(rule, rule.get('day') == -1)
         elif action == 'done':
@@ -704,35 +704,36 @@ def payload(reminder, silent=False, now=None):
 # Times the CLI understands: "2026-11-19 10:00", "2026-11-19" (10:00), "2026-11-19T10:00+05:30", "10:00" (next), "tomorrow 10:00",
 # "tomorrow", "in 90m", "in 2h", "in 1d". A time without an offset is in the Tether time zone.
 RELATIVE = re.compile(r'in\s+(\d{1,5})\s*(m|min|mins|minutes?|h|hr|hrs|hours?|d|days?)', re.I)
-CLOCK = re.compile(r'(\d{1,2}):(\d{2})')
+CLOCK = re.compile(r'(\d{1,2}):(\d{2})(?::(\d{2}))?')
 DATE = re.compile(r'\d{4}-\d{2}-\d{2}')
 
 
-def parse_when(text, now=None):
+def parse_when(text, now=None, *, tz=None):
     now = time.time() if now is None else now
     text = ' '.join(str(text or '').split())
-    base = tether_zone.now(now)
     match = RELATIVE.fullmatch(text)
     if match:
         amount, unit = int(match[1]), match[2][0].lower()
         return now + amount * {'m': 60, 'h': 3600, 'd': 86400}[unit]
     try:
+        tz = tether_zone.zone() if tz is None else tz
         lower = text.lower()
         tomorrow = lower == 'tomorrow' or lower.startswith('tomorrow ')
         clock = CLOCK.fullmatch((text[8:].strip() or '09:00') if tomorrow else text)
         if tomorrow and not clock:
             raise ValueError
         if clock:
-            wall = base.replace(tzinfo=None, hour=int(clock[1]), minute=int(clock[2]), second=0, microsecond=0)
+            wall = datetime.fromtimestamp(now, tz).replace(
+                tzinfo=None, hour=int(clock[1]), minute=int(clock[2]), second=int(clock[3] or 0), microsecond=0)
             if not tomorrow:
-                for at in tether_zone.wall_times(wall, base.tzinfo):
+                for at in tether_zone.wall_times(wall, tz):
                     if at > now:
                         return at
-            return tether_zone.wall_times(wall + timedelta(days=1), base.tzinfo)[0]
+            return tether_zone.wall_times(wall + timedelta(days=1), tz)[0]
         at = datetime.fromisoformat(text.replace(' ', 'T', 1) if 'T' not in text else text)
         if DATE.fullmatch(text):
             at = at.replace(hour=10)
-        return (at if at.tzinfo is not None else at.replace(tzinfo=base.tzinfo)).timestamp()
+        return at.timestamp() if at.tzinfo is not None else tether_zone.wall_times(at, tz)[0]
     except (ValueError, OverflowError, OSError):
         raise ReminderError(f'Cannot read the time "{text}". Use "2026-11-19 10:00", "tomorrow 10:00" or "in 2h".') from None
 
@@ -741,33 +742,66 @@ def parse_when(text, now=None):
 
 def handles(path):
     path = path.split('?', 1)[0]
-    return path == PREFIX or path in [f'{PREFIX}/{action}' for action in ACTIONS]
+    return path in (PREFIX, f'{PREFIX}/resolve') or path in [f'{PREFIX}/{action}' for action in ACTIONS]
+
+
+def _local_time(at, tz):
+    """Use the same time-zone data to display an instant as to resolve it."""
+    try:
+        offset = datetime.fromtimestamp(at, tz).utcoffset()
+    except (ValueError, OverflowError, OSError):
+        return None
+    return {'zone': tz.key, 'offset': int(offset.total_seconds())}
+
+
+def _wall_due(body, now):
+    when = body.get('when')
+    if not isinstance(when, str):
+        raise ReminderError('Pick a time.')
+    name = body['zone'] if 'zone' in body else tether_zone.name()
+    if not tether_zone.valid(name):
+        raise ReminderError('Pick a valid time zone.')
+    tz = ZoneInfo(name)
+    return parse_when(when, now, tz=tz), tz
 
 
 def get(handler):
     try:
-        handler.respond(200, listing())
+        result = listing()
+        tz = tether_zone.zone()
+        result['now_local'] = _local_time(result['now'], tz)
+        for record in (*result['reminders'], *result['deleted']):
+            record['due_local'] = _local_time(record['due'], tz)
+        handler.respond(200, result)
     except ReminderError as exc:
         handler.respond(exc.status, {'error': str(exc)})
 
 
 def serve(handler, body):
-    """POST /mobile/api/reminders/add {text, due or when, link?, repeat?}, or /{action} {id, ...}."""
+    """Resolve {when, zone?} for preview, or accept it in place of `due` on add and edit."""
     action = handler.path.split('?', 1)[0][len(PREFIX) + 1:]
     try:
+        now = time.time()
+        if action == 'resolve':
+            due, tz = _wall_due(body, now)
+            handler.respond(200, {'due': due, 'due_local': _local_time(due, tz)})
+            return
+        tz = None
+        if action in ('add', 'edit') and 'due' not in body and 'when' in body:
+            due, tz = _wall_due(body, now)
+            body = dict(body, due=due)
+        zone = tz.key if tz else None
         if action == 'add':
-            now = time.time()
-            due = body.get('due')
-            when = body.get('when')
-            if 'due' not in body and isinstance(when, str):
-                due = parse_when(when, now)
-            result = add(body.get('text'), due, 'you', body.get('link'), now=now, repeat=body.get('repeat'))
+            result = add(body.get('text'), body.get('due'), 'you', body.get('link'), now=now,
+                         repeat=body.get('repeat'), zone=zone)
         elif action == 'restore':
-            result = restore(body.get('id'))
+            result = restore(body.get('id'), now)
         elif action in ACTIONS:
-            result = change(body.get('id'), action, body)
+            result = change(body.get('id'), action, body, now, zone=zone)
         else:
             raise ReminderError('Not found', 404)
+        if result is not None and tz is not None:
+            result['due_local'] = _local_time(result['due'], tz)
     except ReminderError as exc:
         handler.respond(exc.status, {'error': str(exc)})
         return

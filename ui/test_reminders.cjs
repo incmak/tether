@@ -10,10 +10,13 @@ const ts = require('typescript')
 const seconds = iso => Date.parse(iso) / 1000
 const NOW = seconds('2026-11-18T06:30:00Z')
 const TOMORROW = seconds('2026-11-19T04:30:00Z')
+const schedule = (value, zone = 'Asia/Kolkata') =>
+  typeof value === 'number' ? { due: value } : value === null ? null : { when: value, zone }
 const parseCases = [
-  ['tomorrow 10:00', TOMORROW], ['tomorrow 10am', TOMORROW], ['2026-11-19 10:00', TOMORROW],
-  ['in 2 h', NOW + 7200], ['10:00', TOMORROW], ['tomorrow', seconds('2026-11-19T03:30:00Z')],
-  ['tonight', seconds('2026-11-18T16:30:00Z')],
+  ['tomorrow 10:00', '2026-11-19T10:00:00'], ['tomorrow 10am', '2026-11-19T10:00:00'],
+  ['2026-11-19 10:00', '2026-11-19T10:00:00'],
+  ['in 2 h', NOW + 7200], ['10:00', '10:00:00'], ['tomorrow', '2026-11-19T09:00:00'],
+  ['tonight', '2026-11-18T22:00:00'],
   ['soon', null], ['', null], ['call mom tomorrow', null],
 ]
 
@@ -38,9 +41,9 @@ if (process.argv[2] === '--elapsed-across-device-dst') {
   // Tether in UTC, the device in New York on its spring-forward night: elapsed times stay plain arithmetic.
   const { parseWhen } = loadReminders('UTC')
   for (const now of [seconds('2026-03-08T02:30:00Z'), seconds('2026-03-08T06:45:00Z')]) {
-    assert.equal(parseWhen('in 30 minutes', now), now + 1800)
-    assert.equal(parseWhen('in 2h', now), now + 7200)
-    assert.equal(parseWhen('in 1 day', now), now + 86400)
+    assert.deepEqual(parseWhen('in 30 minutes', now), { due: now + 1800 })
+    assert.deepEqual(parseWhen('in 2h', now), { due: now + 7200 })
+    assert.deepEqual(parseWhen('in 1 day', now), { due: now + 86400 })
   }
   return
 }
@@ -48,7 +51,7 @@ if (process.argv[2] === '--elapsed-across-device-dst') {
 if (process.argv[2] === '--parse-in-zone') {
   const { parseWhen } = loadReminders()
   assert.equal(new Date(NOW * 1000).getTimezoneOffset(), Number(process.argv[3]))
-  for (const [input, expected] of parseCases) assert.equal(parseWhen(input, NOW), expected, JSON.stringify(input))
+  for (const [input, expected] of parseCases) assert.deepEqual(parseWhen(input, NOW), schedule(expected), JSON.stringify(input))
   return
 }
 
@@ -64,47 +67,46 @@ test('elapsed times ignore a device DST change', () => {
 })
 
 test('parseWhen uses New York wall time', () => {
-  const { parseWhen } = loadReminders('America/New_York')
-  const now = seconds('2026-11-18T17:00:00Z'), tomorrow = seconds('2026-11-19T15:00:00Z')
+  const zone = 'America/New_York'
+  const { parseWhen } = loadReminders(zone)
+  const now = seconds('2026-11-18T17:00:00Z')
   const cases = [
-    ['tomorrow 10:00', tomorrow], ['tomorrow 10am', tomorrow], ['2026-11-19 10:00', tomorrow],
-    ['in 2 h', now + 7200], ['10:00', tomorrow], ['tomorrow', seconds('2026-11-19T14:00:00Z')],
-    ['tonight', seconds('2026-11-19T03:00:00Z')],
+    ['tomorrow 10:00', '2026-11-19T10:00:00'], ['tomorrow 10am', '2026-11-19T10:00:00'],
+    ['2026-11-19 10:00', '2026-11-19T10:00:00'],
+    ['in 2 h', now + 7200], ['10:00', '10:00:00'], ['tomorrow', '2026-11-19T09:00:00'],
+    ['tonight', '2026-11-18T22:00:00'],
     ['soon', null], ['', null], ['call mom tomorrow', null],
   ]
-  for (const [input, expected] of cases) assert.equal(parseWhen(input, now), expected, JSON.stringify(input))
+  for (const [input, expected] of cases) assert.deepEqual(parseWhen(input, now), schedule(expected, zone), JSON.stringify(input))
 })
 
-test('parseWhen resolves wall times at the target offset and keeps elapsed times and explicit offsets', () => {
-  const { parseWhen, zoneTime } = loadReminders('America/New_York')
-  const spring = seconds('2026-03-07T07:30:00Z'), fall = seconds('2026-10-31T15:00:00Z')
-  assert.equal(parseWhen('tomorrow 10:00', spring), seconds('2026-03-08T14:00:00Z'))
-  assert.equal(parseWhen('tomorrow 10:00', fall), seconds('2026-11-01T15:00:00Z'))
-  assert.equal(parseWhen('in 25 hours', spring), spring + 25 * 3600)
-  assert.equal(parseWhen('2026-03-08T10:00:45Z', spring), seconds('2026-03-08T10:00:45Z'))
-  assert.equal(zoneTime(2026, 2, 8, 10), seconds('2026-03-08T14:00:00Z'))
+test('elapsed times and timestamps with explicit offsets keep their epoch', () => {
+  const { parseWhen } = loadReminders('America/New_York')
+  const spring = seconds('2026-03-07T07:30:00Z')
+  assert.deepEqual(parseWhen('in 25 hours', spring), { due: spring + 25 * 3600 })
+  assert.deepEqual(parseWhen('2026-03-08T10:00:45Z', spring), { due: seconds('2026-03-08T10:00:45Z') })
 })
 
-test('parseWhen matches server wall times through offset transitions', () => {
-  const newYork = loadReminders('America/New_York').parseWhen
-  const lordHowe = loadReminders('Australia/Lord_Howe').parseWhen
-  for (const [parseWhen, text, now, expected] of [
-    [newYork, 'tomorrow 02:30', '2026-03-07T07:30Z', '2026-03-08T07:30Z'],
-    [newYork, 'tomorrow 01:30', '2026-10-31T15:00Z', '2026-11-01T05:30Z'],
-    [lordHowe, 'tomorrow 02:15', '2026-10-02T16:00Z', '2026-10-03T15:45Z'],
-    [newYork, '10am', '2026-11-01T06:10Z', '2026-11-01T15:00Z'],
-    [newYork, '6pm', '2026-11-01T06:10Z', '2026-11-01T23:00Z'],
-    [newYork, '18:00', '2026-11-01T23:00Z', '2026-11-02T23:00Z'],
-  ]) assert.equal(parseWhen(text, seconds(now)), seconds(expected), `${text} at ${now}`)
+test('parseWhen preserves the wall clock in gaps and folds so the server can resolve it', () => {
+  const parseWhen = loadReminders().parseWhen
+  for (const [zone, text, now, expected] of [
+    ['America/New_York', 'tomorrow 02:30', '2026-03-07T07:30Z', '2026-03-08T02:30:00'],
+    ['America/New_York', 'tomorrow 01:30', '2026-10-31T15:00Z', '2026-11-01T01:30:00'],
+    ['Australia/Lord_Howe', 'tomorrow 02:15', '2026-10-02T16:00Z', '2026-10-04T02:15:00'],
+    ['America/Havana', '2026-11-01 01:30', '2026-10-31T16:00Z', '2026-11-01T01:30:00'],
+    ['America/New_York', '10am', '2026-11-01T06:10Z', '10:00:00'],
+    ['America/New_York', '6pm', '2026-11-01T06:10Z', '18:00:00'],
+    ['America/New_York', '18:00:45', '2026-11-01T23:00Z', '18:00:45'],
+  ]) assert.deepEqual(parseWhen(text, seconds(now), zone), schedule(expected, zone), `${text} at ${now}`)
 })
 
-const bareTimes = require('../server/fixtures/zone_bare_times.json')
-const parsers = new Map([...new Set(bareTimes.map(row => row.zone))].map(zone => [zone, loadReminders(zone).parseWhen]))
-for (const { zone, now, typed, expect } of bareTimes) {
-  test(`shared bare time: ${zone} ${typed} at ${now}`, () => {
-    assert.equal(parsers.get(zone)(typed, seconds(now)), seconds(expect))
-  })
-}
+test('relative dates use the server reference offset if it puts today on the other side of midnight', () => {
+  const zone = 'America/Havana'
+  const { parseWhen } = loadReminders(zone)
+  const now = seconds('2026-11-01T04:30Z')
+  assert.deepEqual(parseWhen('tomorrow 01:30', now, zone, { zone, offset: -14400 }), schedule('2026-11-02T01:30:00', zone))
+  assert.deepEqual(parseWhen('tomorrow 01:30', now, zone, { zone, offset: -18000 }), schedule('2026-11-01T01:30:00', zone))
+})
 
 test('labels use the IST day and include the year only when needed', () => {
   const { whenLabel, fullLabel } = loadReminders()
@@ -241,8 +243,8 @@ test('quick picks respect the evening cutoff and round-trip across month end', (
   for (const now of [NOW, late, monthEnd]) {
     for (const { label, at, typed } of quickPicks(now)) {
       const parsed = parseWhen(typed, now)
-      if (label === 'In 1 h') assert.ok(parsed !== null && Math.abs(parsed - at) <= 60, `${typed} at ${now}`)
-      else assert.equal(parsed, at, `${typed} at ${now}`)
+      if (label === 'In 1 h') assert.ok(parsed !== null && Math.abs(parsed.due - at) <= 60, `${typed} at ${now}`)
+      else assert.deepEqual(parsed, schedule(new Date((at + 19800) * 1000).toISOString().slice(0, 19)), `${typed} at ${now}`)
     }
   }
 })
