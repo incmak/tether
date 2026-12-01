@@ -3191,6 +3191,21 @@ class FridayAPITests(unittest.IsolatedAsyncioTestCase):
         data = json.loads(log.call_args.args[0][len('Friday tts '):])
         self.assertIsNone(data['speed'])
 
+    async def test_stores_reports_paths_without_probing_the_llm(self):
+        import httpx
+
+        models = Mock(warmup_tasks=set(), llm_health=AsyncMock())
+        with patch.object(friday, 'Models', return_value=models), \
+                patch.object(friday.HistoryPoster, 'start'), \
+                patch.dict(friday.os.environ, {'TETHER_FRIDAY_BRAIN': 'local'}):
+            app = friday.create_app()
+            async with app.router.lifespan_context(app), httpx.AsyncClient(
+                    transport=httpx.ASGITransport(app=app), base_url='http://test') as client:
+                response = await client.get('/stores')
+            self.assertEqual(response.status_code, 200)
+            self.assertEqual(response.json(), {'stores': friday.paths.shared_roots()})
+            models.llm_health.assert_not_called()
+
     async def test_offer_replaces_session_even_when_close_hangs(self):
         import httpx
         from pipecat.transports.smallwebrtc import request_handler as handlers

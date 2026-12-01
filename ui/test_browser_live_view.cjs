@@ -1,3 +1,4 @@
+// @browser-test
 // Fixture-only BrowserPanel test for the Selkies live view. No Tether server, container, shared browser or tmux.
 const assert = require('node:assert/strict')
 const { mkdirSync, readFileSync } = require('node:fs')

@@ -49,13 +49,17 @@ export interface AgentEvents {
   tools: Record<string, ToolHandler>
 }
 
-/** True when the worker answers its health check. */
-export async function agentReady() {
+/** Whether Friday can start, with the server's explanation when available. */
+export async function agentReady(): Promise<{ ok: boolean; error?: string }> {
   try {
     const response = await fetch('/mobile/api/live/agent', { credentials: 'same-origin', signal: AbortSignal.timeout(2500) })
-    const data = await response.json() as { ok?: boolean; llm?: boolean }
-    return response.ok && data.ok === true
-  } catch { return false }
+    // Only the Friday check itself (a 200 answer) explains why Friday is off. A sign-in or server error stays silent.
+    if (!response.ok) return { ok: false }
+    const data = await response.json() as { ok?: boolean; error?: unknown } | null
+    if (data?.ok === true) return { ok: true }
+    const error = data?.error
+    return typeof error === 'string' && error ? { ok: false, error } : { ok: false }
+  } catch { return { ok: false } }
 }
 
 export class FridayAgent {

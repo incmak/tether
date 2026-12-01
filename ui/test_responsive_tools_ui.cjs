@@ -1,3 +1,4 @@
+// @browser-test
 // Tools lane responsive regression sweep. Build ui/dist first. Every API stays in local fixtures.
 // Each suite closes its server and local headless Chromium. Never connect to the live server/browser.
 const { spawn } = require('node:child_process')
