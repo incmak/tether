@@ -381,6 +381,52 @@ test('Offline outbox through Tether', { timeout: 180_000 }, async t => {
     })
   }
 
+  await t.test('A page that stays open replays a closed page’s first send on its timer', async t => {
+    const { origin, fault, attempts } = await proxy(t, info)
+    const { context, page, sheet } = await open(t, browser, origin, info)
+    const other = await openSecondPage(context, origin, { time: Date.now() })
+    await other.sheet.waitFor()
+    assert.equal(await page.evaluate(() => document.visibilityState), 'visible')
+    await other.page.evaluate(() => {
+      // Make the first-send timer due before the 30 s replay interval.
+      const now = Date.now
+      Date.now = () => now() + 10_000
+      window.outboxLoaded = false
+      window.outboxWakeEvents = []
+      window.addEventListener('online', event => window.outboxWakeEvents.push(event.type))
+      document.addEventListener('visibilitychange', event => window.outboxWakeEvents.push(event.type))
+    })
+    const text = 'Recover a first send in a page that is already open'
+    fault.set(route, 'cut')
+    const headers = page.waitForResponse(response => response.url().endsWith('/' + route) && response.status() === 200)
+    await add(sheet, text)
+    const op = (await headers).request().headers()['x-tether-op']
+    const entry = await storedEntry(page, op)
+    assert.ok(entry, 'Closing the page must leave a durable row')
+    await page.close()
+    fault.clear()
+
+    await other.page.waitForFunction(() => window.outboxLoaded)
+    assert.equal(await other.page.evaluate(() => document.visibilityState), 'visible')
+    assert.equal(await queued(other.sheet, text).count(), 0)
+    assert.deepEqual(attempts.map(attempt => attempt.op), [op])
+    const replay = other.page.waitForResponse(response => response.url().endsWith('/' + route))
+    const remaining = entry.sendingUntil - await other.page.evaluate(() => Date.now())
+    assert.ok(remaining > 0)
+    await other.page.clock.fastForward(remaining + 1_000)
+    const reply = await replay
+    assert.equal(reply.status(), 200)
+    assert.equal(reply.request().headers()['x-tether-op'], op)
+    const done = other.sheet.getByRole('button', { name: 'Done: ' + text })
+    await done.waitFor()
+    await replayIdle(other.page)
+    assert.equal(await done.count(), 1)
+    assert.equal(await storedEntry(other.page, op), undefined)
+    assert.deepEqual(attempts.map(attempt => attempt.op), [op, op])
+    assert.deepEqual(await other.page.evaluate(() => window.outboxWakeEvents), [])
+    assert.equal((await reminders(text)).length, 1)
+  })
+
   await t.test('Closing a page mid-send replays the same operation once after reopening', async t => {
     const { origin, fault, attempts } = await proxy(t, info)
     const { context, page, sheet } = await open(t, browser, origin, info)
@@ -808,6 +854,53 @@ test('Offline outbox through Tether', { timeout: 180_000 }, async t => {
     assert.equal((await reminders(text)).length, 1)
   })
 
+  for (const interrupted of ['held reply', 'failed claim']) {
+    await t.test(`A page that lost the lease after a ${interrupted} cannot send the next row`, async t => {
+      const { origin } = await proxy(t, info)
+      const { context, page } = await open(t, browser, origin, info, { fallback: true })
+      const other = await openSecondPage(context, origin)
+      const now = Date.now()
+      await page.clock.setFixedTime(now)
+      const due = now / 1000 + 3600
+      const firstLabel = `First lease row after a ${interrupted}`
+      const nextLabel = `Next lease row after a ${interrupted}`
+      const first = pending(route, { text: firstLabel, due }, firstLabel)
+      const next = pending(route, { text: nextLabel, due }, nextLabel)
+      next.created = first.created + 1
+      if (interrupted === 'failed claim') first.sendingUntil = now - 1
+      const sentByFirstPage = []
+      page.on('request', request => {
+        const op = request.headers()['x-tether-op']
+        if (op) sentByFirstPage.push(op)
+      })
+      await other.page.route('**/' + route, request => request.request().headers()['x-tether-op'] === next.op
+        ? request.fulfill({ status: 409, json: { error: 'The second page failed this row' } })
+        : request.continue())
+      await seedEntries(page, [first, next])
+      await pauseReplayOutcome(page)
+      const held = interrupted === 'held reply' ? await holdPost(page, route) : undefined
+      await wake(page)
+      if (held) assert.equal((await held.received).headers()['x-tether-op'], first.op)
+      else await page.waitForFunction(() => !!window.resumeOutboxOpen)
+
+      await other.page.evaluate(now => { Date.now = () => now }, now + 61_000)
+      await wake(other.page)
+      await other.sheet.getByRole('button', { name: 'Done: ' + first.label }).waitFor()
+      await other.sheet.getByRole('button', { name: 'Try again: ' + next.label }).waitFor()
+      const outcome = await storedEntry(other.page, next.op)
+      assert.equal(outcome?.state, 'failed')
+      assert.equal(outcome?.error, 'The second page failed this row')
+      if (held) {
+        held.release(request => request.continue())
+        await page.waitForFunction(() => !!window.resumeOutboxOpen)
+      }
+      await page.evaluate(() => window.resumeOutboxOpen())
+      await page.waitForFunction(() => window.outboxReplayDone)
+      assert.deepEqual(sentByFirstPage, held ? [first.op] : [])
+      assert.deepEqual(await storedEntry(page, next.op), outcome)
+    })
+  }
+
   for (const outcome of [500, 200, 'age limit']) {
     await t.test(`An expired lease cannot apply a stale ${outcome} replay outcome`, async t => {
       const { origin, fault, attempts } = await proxy(t, info)
@@ -1058,6 +1151,47 @@ test('Offline outbox through Tether', { timeout: 180_000 }, async t => {
     await add(sheet, 'Second device save')
     await queued(sheet, 'Second device save').waitFor()
     assert.equal(await page.evaluate(() => localStorage.persistCalls), '1')
+  })
+
+  await t.test('A second submit opens a new connection after a write-ahead UnknownError', async t => {
+    const { origin, attempts } = await proxy(t, info)
+    const { page, sheet } = await open(t, browser, origin, info)
+    await page.evaluate(() => {
+      const transaction = IDBDatabase.prototype.transaction
+      let broken
+      window.outboxBrokenWrites = 0
+      IDBDatabase.prototype.transaction = function (names, mode, ...args) {
+        if (this.name === 'tether-outbox' && names === 'entries' && mode === 'readwrite') {
+          broken ??= this
+          if (this === broken) {
+            window.outboxBrokenWrites++
+            throw new DOMException('Fixture broke this connection', 'UnknownError')
+          }
+          const tx = transaction.call(this, names, mode, ...args)
+          tx.addEventListener('complete', () => { window.outboxSavedOnNewConnection = true }, { once: true })
+          return tx
+        }
+        return transaction.call(this, names, mode, ...args)
+      }
+    })
+    const text = 'Save after a write-ahead connection error'
+    await add(sheet, text)
+    const alert = sheet.getByRole('alert')
+    await alert.waitFor()
+    assert.equal(await alert.textContent(), storageError)
+    assert.deepEqual(attempts, [])
+    assert.equal(await sheet.getByRole('textbox', { name: 'Remind me to' }).inputValue(), text)
+
+    const post = await holdPost(page, route)
+    await sheet.getByRole('button', { name: 'Add reminder' }).click()
+    await page.waitForFunction(() => window.outboxSavedOnNewConnection || window.outboxBrokenWrites > 1)
+    assert.equal(await page.evaluate(() => window.outboxBrokenWrites), 1)
+    const op = (await post.received).headers()['x-tether-op']
+    assert.equal((await storedEntry(page, op))?.label, text)
+    post.release(request => request.continue())
+    await sheet.getByRole('button', { name: 'Done: ' + text }).waitFor()
+    assert.deepEqual(attempts.map(attempt => attempt.op), [op])
+    assert.equal((await reminders(text)).length, 1)
   })
 
   await t.test('Closed IndexedDB connections recover on close, version change and InvalidStateError', async t => {

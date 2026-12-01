@@ -83,24 +83,36 @@ function open() {
   return connection
 }
 
-async function transaction<T>(names: string | string[], mode: IDBTransactionMode, work: (tx: IDBTransaction) => IDBRequest<T> | void) {
-  const connection = open()
-  const db = await connection
-  let tx: IDBTransaction
+async function transaction<T>(names: string | string[], mode: IDBTransactionMode, work: (tx: IDBTransaction) => IDBRequest<T> | void, { resetOnFailure = false } = {}) {
+  let connection = open()
+  let db: IDBDatabase | undefined
   try {
-    tx = db.transaction(names, mode)
+    db = await connection
+    let tx: IDBTransaction
+    try {
+      tx = db.transaction(names, mode)
+    } catch (error) {
+      // A suspended page can lose its connection before the close event is delivered.
+      if (!(error instanceof DOMException) || error.name !== 'InvalidStateError') throw error
+      if (database === connection) database = undefined
+      db.close()
+      db = undefined
+      connection = open()
+      db = await connection
+      tx = db.transaction(names, mode)
+    }
+    return await new Promise<T>((resolve, reject) => {
+      tx.onabort = () => reject(tx.error)
+      const result = work(tx)
+      tx.oncomplete = () => resolve(result?.result as T)
+    })
   } catch (error) {
-    // A suspended page can lose its connection before the close event is delivered.
-    if (!(error instanceof DOMException) || error.name !== 'InvalidStateError') throw error
-    if (database === connection) database = undefined
-    db.close()
-    tx = (await open()).transaction(names, mode)
+    if (resetOnFailure) {
+      if (database === connection) database = undefined
+      db?.close()
+    }
+    throw error
   }
-  return new Promise<T>((resolve, reject) => {
-    tx.onabort = () => reject(tx.error)
-    const result = work(tx)
-    tx.oncomplete = () => resolve(result?.result as T)
-  })
 }
 
 const acknowledge = (path: Path) => window.dispatchEvent(new Event(path === 'projects/backlog-add' ? BACKLOG_CHANGED : REMINDERS_CHANGED))
@@ -220,10 +232,11 @@ export async function writeOutbox<T>(api: Api, path: Path, body: Record<string, 
   const pending: Entry = { op, path, body: payload, label, created, attempts: 0, state: 'pending' }
   const entry = { ...pending, sendingUntil: now + FIRST_SEND_MS }
   try {
-    await transaction(ENTRIES, 'readwrite', tx => tx.objectStore(ENTRIES).add(entry))
+    await transaction(ENTRIES, 'readwrite', tx => tx.objectStore(ENTRIES).add(entry), { resetOnFailure: true })
   } catch {
     throw new Error('Tether could not save this change on this device. Nothing was sent.')
   }
+  notify()
   void refresh().catch(console.error)
 
   let data: T | undefined
@@ -270,21 +283,23 @@ export async function resolveFailed(op: string, retry: boolean) {
   if (retry) wake()
 }
 
-async function lease(owner: string, take: boolean) {
-  let acquired = false
+async function lease(owner: string, action: 'acquire' | 'renew' | 'release') {
+  let held = false
   await transaction(LOCK, 'readwrite', tx => {
     const store = tx.objectStore(LOCK)
     const get = store.get(LOCK)
     get.onsuccess = () => {
       const current: Lease | undefined = get.result
       const now = Date.now()
-      if (take && (!current || current.until <= now)) {
-        acquired = true
+      const canTake = action === 'acquire' && (!current || current.until <= now)
+      const canRenew = action === 'renew' && current?.owner === owner
+      if (canTake || canRenew) {
+        held = true
         store.put({ owner, until: now + LEASE_MS }, LOCK)
-      } else if (!take && current?.owner === owner) store.delete(LOCK)
+      } else if (action === 'release' && current?.owner === owner) store.delete(LOCK)
     }
   })
-  return acquired
+  return held
 }
 
 async function replay(owner?: string) {
@@ -293,7 +308,10 @@ async function replay(owner?: string) {
     if (entry.sendingUntil !== undefined) {
       const claimed = { ...entry }
       delete claimed.sendingUntil
-      if (!await commitOutcome(entry, claimed, { owner })) continue
+      if (!await commitOutcome(entry, claimed, { owner })) {
+        if (owner) break
+        continue
+      }
       entry = claimed
     }
     if (Date.now() / 1000 - entry.created > MAX_REPLAY_AGE_SECONDS) {
@@ -305,6 +323,7 @@ async function replay(owner?: string) {
       continue
     }
     if (entry.retryAt && entry.retryAt > Date.now()) break
+    if (owner && !await lease(owner, 'renew')) break
     let error: ApiError | undefined
     try {
       // Recheck the allowlist even for entries read back from disk.
@@ -353,8 +372,8 @@ async function replayWithLock() {
   }
   // IndexedDB serializes read/write transactions between tabs, including acquisition of an expired lease.
   const owner = crypto.randomUUID()
-  if (!await lease(owner, true)) return
-  try { await replay(owner) } finally { await lease(owner, false) }
+  if (!await lease(owner, 'acquire')) return
+  try { await replay(owner) } finally { await lease(owner, 'release') }
 }
 
 let running = false
