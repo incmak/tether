@@ -7,7 +7,10 @@ const { getBrowser } = require('./browser_test_helper.cjs')
 const DIST = path.resolve(process.env.DIST || path.join(__dirname, 'dist'))
 const ORIGIN = 'http://tether.test'
 const fixtures = {
-  sessions: { sessions: [{ id: '%1', tmux_session: '$1', label: 'Crash test', pane_icon: 'squirrel', agent: 'claude', dir: '/srv/project', state: 'Idle', writable: true, thread: 'fixture-thread', approval: null }], default_thread: 'fixture-thread' },
+  sessions: { sessions: [{
+    id: '%1', tmux_session: '$1', label: 'Crash test', pane_icon: 'squirrel', agent: 'claude',
+    dir: '/srv/project', state: 'Approval', writable: true, thread: 'fixture-thread', approval: null,
+  }], default_thread: 'fixture-thread' },
   chat: { messages: Array.from({ length: 60 }, (_, i) => ({ id: `message-${i}`, role: i % 2 ? 'assistant' : 'user', text: `History item ${i + 1}. A fixture conversation with enough text to scroll.\n\nReview the interface and record the result.`, time: '2026-11-11T08:00:00Z' })), busy: false, thread: 'fixture-thread', agent: 'claude', writable: true, session: '%1', earlier: 0, limit: 100, state: 'Idle', approval: null },
   footer: { observed: true, model: 'Claude', mode: 'default', suggestion: 'Review the next step', heads_up: { text: 'Heads up · Overlay review', state: 'explained', detail: Array.from({ length: 18 }, (_, i) => `- Check ${i + 1}: Review the overlay text and each available option before the next step. Keep this card readable while its long details scroll beneath the pinned chip row.`), options: [{ key: '1', label: 'Understood' }, { key: '0', label: 'Dismiss' }] }, notices: [] },
   subagents: { main: { model: null, context: null, title: null }, agents: [] },
@@ -26,7 +29,7 @@ async function open(browser, viewport, theme, fail) {
   const context = await browser.newContext({ viewport, colorScheme: theme, serviceWorkers: 'block' })
   const chunks = [], errors = []
   let navigations = 0
-  // The Sessions view lists the session with its icon, which loads lucide's dynamic chunk.
+  // Needs you on desktop and the chat header on phone display the pane icon.
   await context.addInitScript(() => { if (!localStorage.getItem('tmux-chat.prefs.v1')) localStorage.setItem('tmux-chat.prefs.v1', JSON.stringify({ sideMode: 'sessions' })) })
   await context.route(`${ORIGIN}/**`, route => {
     const url = new URL(route.request().url())
@@ -60,7 +63,7 @@ async function main() {
     try { await fn(); results.push(`ok ${name}`) } catch (error) { results.push(`FAIL ${name}: ${error.message.split('\n')[0]}`); process.exitCode = 1 }
   }
   try {
-    // The session icon loads lucide's dynamic chunk, as in a real tab with @chat_icon.
+    // The pane icon loads lucide's dynamic chunk, as in a real tab with @chat_icon.
     await check('a chunk missing once: one reload, then the app opens', async () => {
       let misses = 0
       const run = await open(browser, { width: 1280, height: 900 }, 'light', chunk => /\/dynamic-[^/]+\.js$/.test(chunk) && misses++ === 0)
@@ -85,7 +88,6 @@ async function main() {
           await run.page.goto(`${ORIGIN}/chat/`)
           const alert = stopped(run.page)
           await alert.waitFor({ timeout: 20000 })
-          await run.page.waitForTimeout(1500)
           assert.equal(run.navigations(), 2, 'one automatic reload only')
           assert.ok(await alert.getByRole('button', { name: 'Reload' }).isVisible())
           assert.ok(await alert.getByRole('button', { name: 'Copy details' }).isVisible())

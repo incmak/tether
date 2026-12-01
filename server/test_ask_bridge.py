@@ -666,7 +666,7 @@ class HttpRoundtripTests(unittest.TestCase):
                 def log_message(self, *_):
                     pass
             httpd = ThreadingHTTPServer(('127.0.0.1', 0), QuietHandler)
-            worker = threading.Thread(target=httpd.serve_forever)
+            worker = threading.Thread(target=httpd.serve_forever, kwargs={'poll_interval': .01})
             state.write_text(json.dumps({'options': {'ask_bridge': True, 'port': httpd.server_port}}))
             env = dict(os.environ, HOME=folder, CLAUDE_CONFIG_DIR=str(home / 'claude'), CODEX_HOME=str(home / 'codex'),
                        MOBILE_TMUX_HOME=folder, MOBILE_TMUX_CONFIG=folder, TETHER_INSTALL_STATE=str(state), TMUX_PANE='%9')

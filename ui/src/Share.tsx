@@ -9,7 +9,6 @@ import { ImageViewer, type Media } from './ImageViewer'
 import { backfillThumb, cancelUpload, CHUNK, inspect, listShare, listUploads, putThumb, rawUrl, renameShare, restoreShare, sameFile, shareToChat, textPreview, thumbUrl, trashShare, uploadResumable, uploadShare, type ShareFile, type ShareFilter, type ShareKind, type ShareUpload, type ShareUsage, type Wait } from './shareApi'
 import './Share.css'
 import { wheelSideways } from './wheelSideways'
-import { HistoryButtons } from './HistoryButtons'
 import { fmtDate, useTetherZone, zonedTime, zoneParts } from './zone'
 
 const PdfView = lazy(() => import('./SharePdfView').then(m => ({ default: m.PdfView })))
@@ -34,8 +33,29 @@ const VIEWS: { id: View; label: string }[] = [
 ]
 const PARALLEL = 2
 
-type Upload = { key: string; file: globalThis.File; sent: number; state: 'waiting' | 'sending' | 'done' | 'failed'; error?: string; wait?: Wait; resume?: ShareUpload }
+type Upload = {
+  key: number; file: globalThis.File; sent: number; state: 'waiting' | 'sending' | 'done' | 'failed'
+  error?: string; wait?: Wait | 'checking'; sessionId?: string; candidates: ShareUpload[]; resumeOnly: boolean
+}
+type ShareOptions = { kind: ShareFilter; q: string; trash: boolean }
+type SubscribeUploads = (receive: (file: ShareFile) => void) => () => void
 type Toast = { text: string; undo?: () => void }
+
+function withUploads(files: ShareFile[], uploads: ShareFile[], { kind, q, trash }: ShareOptions) {
+  if (trash || !uploads.length) return files
+  const ids = new Set(files.map(file => file.id))
+  // SQLite lower() in Share's name search folds ASCII letters.
+  const fold = (name: string) => name.replace(/[A-Z]/g, char => char.toLowerCase())
+  const search = fold(q)
+  const added = uploads.filter(file => {
+    if (ids.has(file.id) || !fold(file.name).includes(search)) return false
+    const doc = file.kind === 'pdf' || file.kind === 'text' || /\.(docx?|xlsx?|pptx?|od[stp]|rtf)$/i.test(file.name)
+    const matches = kind === 'all' || (kind === 'doc' ? doc : file.kind === kind && !(kind === 'other' && doc))
+    if (matches) ids.add(file.id)
+    return matches
+  })
+  return added.length ? [...added, ...files].sort((a, b) => b.created.localeCompare(a.created) || b.id.localeCompare(a.id)) : files
+}
 
 /** The first lines of a text file, read with a Range request so a tile costs about 2 KB. */
 const pages = new Map<string, Promise<string>>()
@@ -95,27 +115,45 @@ function Ring({ value, size: px = 22 }: { value: number; size?: number }) {
   </svg>
 }
 
-const WAIT_TEXT: Record<NonNullable<Wait>, string> = { offline: 'Waiting for a connection', retrying: 'Connection lost. Trying again…' }
+const WAIT_TEXT = { checking: 'Preparing file…', offline: 'Waiting for a connection', retrying: 'Connection lost. Trying again…' }
 
-function Uploads({ list, close }: { list: Upload[]; close: () => void }) {
+function uploadSummary(list: Upload[]) {
   const left = list.filter(u => u.state === 'waiting' || u.state === 'sending')
   const wait = left.find(u => u.wait)?.wait
   const failed = list.filter(u => u.state === 'failed')
   const total = list.reduce((sum, u) => sum + u.file.size, 0), sent = list.reduce((sum, u) => sum + (u.state === 'done' ? u.file.size : u.sent), 0)
   const n = (count: number) => `${count} ${count === 1 ? 'file' : 'files'}`
+  const label = left.length ? `Adding ${n(list.length)}` : failed.length ? `${n(failed.length)} not added` : `Added ${n(list.length)}`
+  const detail = left.length ? wait ? WAIT_TEXT[wait] : `${size(sent)} of ${size(total)}` : ''
+  return { left, failed, wait, label, detail, progress: total ? sent / total : 0 }
+}
+
+function Uploads({ list, close }: { list: Upload[]; close: () => void }) {
+  const { left, failed, wait, label, detail, progress } = uploadSummary(list)
   const shown = left.length ? list.filter(u => u.state !== 'done') : failed
   return <aside className="sh-uploads" aria-label="Uploads">
     <header aria-live="polite">
-      {left.length ? <Ring value={total ? sent / total : 0} /> : failed.length ? <TriangleAlert size={18} className="sh-warn" aria-hidden="true" /> : <Check size={18} className="sh-ok" aria-hidden="true" />}
-      <b>{left.length ? `Adding ${n(list.length)}` : failed.length ? `${n(failed.length)} not added` : `Added ${n(list.length)}`}</b>
-      {left.length > 0 ? <span className={wait ? 'sh-up-wait' : undefined}>{wait ? WAIT_TEXT[wait] : `${size(sent)} of ${size(total)}`}</span>
+      {left.length ? <Ring value={progress} /> : failed.length ? <TriangleAlert size={18} className="sh-warn" aria-hidden="true" /> : <Check size={18} className="sh-ok" aria-hidden="true" />}
+      <b>{label}</b>
+      {left.length > 0 ? <span className={wait && wait !== 'checking' ? 'sh-up-wait' : undefined}>{detail}</span>
         : failed.length > 0 && <button type="button" className="icon-button sm" onClick={close} aria-label="Close uploads"><X size={15} /></button>}
     </header>
     {shown.length > 0 && <ul>{shown.slice(0, 3).map(u => <li key={u.key}>
       <span className="sh-up-name">{u.file.name}</span>
-      <span className={u.state === 'failed' ? 'sh-up-meta error' : 'sh-up-meta'}>{u.state === 'failed' ? u.error : u.state === 'waiting' ? 'Waiting' : u.wait ? `Paused at ${size(u.sent)} of ${size(u.file.size)}` : `${size(u.sent)} of ${size(u.file.size)}`}</span>
+      <span className={u.state === 'failed' ? 'sh-up-meta error' : 'sh-up-meta'} title={u.error}>{u.state === 'failed' ? u.error : u.state === 'waiting' ? 'Waiting' : u.wait === 'checking' ? WAIT_TEXT.checking : `${u.wait ? 'Paused at ' : ''}${size(u.sent)} of ${size(u.file.size)}`}</span>
       {u.state === 'failed' ? <TriangleAlert size={15} className="sh-warn" aria-hidden="true" /> : <Ring value={u.file.size ? u.sent / u.file.size : 0} size={18} />}
     </li>)}{shown.length > 3 && <li className="sh-up-more">and {shown.length - 3} more</li>}</ul>}
+  </aside>
+}
+
+function UploadBar({ uploads, open, hide }: { uploads: Upload[]; open: () => void; hide: () => void }) {
+  const { label, detail } = uploadSummary(uploads)
+  return <aside className="sh-upload-bar" aria-label="Share uploads">
+    <div className="sh-upload-bar-row">
+      <span role="status"><b>{label}</b>{detail && <small>{detail}</small>}</span>
+      <button type="button" className="secondary sm" onClick={open} aria-label="Open Share">Share</button>
+      <button type="button" className="icon-button sm" onClick={hide} aria-label="Hide upload progress" title="Hide upload progress"><X size={16} aria-hidden="true" /></button>
+    </div>
   </aside>
 }
 
@@ -184,7 +222,86 @@ function drops(files: ShareFile[]) {
   return out.slice(0, 2)
 }
 
-export function Share({ wide, onAddToMessage }: { wide: boolean; onAddToMessage?: (paths: string[]) => void }) {
+type SharePanelProps = { wide: boolean; onAddToMessage?: (paths: string[]) => void }
+
+export function Share({ active, openShare, ...panel }: SharePanelProps & { active: boolean; openShare: () => void }) {
+  const [uploads, setUploads] = useState<Upload[]>([])
+  const [sessionRevision, setSessionRevision] = useState(0)
+  const [hideBar, setHideBar] = useState(false)
+  const nextKey = useRef(0)
+  const started = useRef(new Set<number>())
+  const claimed = useRef(new Set<string>())
+  const listeners = useRef(new Set<(file: ShareFile) => void>())
+  const subscribe: SubscribeUploads = useCallback(receive => {
+    listeners.current.add(receive)
+    return () => { listeners.current.delete(receive) }
+  }, [])
+
+  // The queue stays mounted while the Share panel comes and goes. Only the queue holds the selected files.
+  useEffect(() => {
+    const active = uploads.filter(u => u.state === 'sending' || (u.state === 'waiting' && started.current.has(u.key))).length
+    const waiting = uploads.filter(u => u.state === 'waiting' && !started.current.has(u.key)).slice(0, PARALLEL - active)
+    for (const u of waiting) {
+      started.current.add(u.key)
+      const set = (patch: Partial<Upload>) => setUploads(list => list.map(x => x.key === u.key ? { ...x, ...patch } : x))
+      set({ state: 'sending', wait: 'checking' })
+      void (async () => {
+        let resume: ShareUpload | undefined
+        try {
+          for (const session of u.candidates) {
+            if (await sameFile(session, u.file) && !claimed.current.has(session.id)) {
+              resume = session
+              break
+            }
+          }
+          if (!resume && u.resumeOnly) {
+            resume = u.candidates.find(session => session.sha256 === null && !claimed.current.has(session.id))
+            if (!resume) throw new Error('Choose the original file.')
+          }
+          if (resume) claimed.current.add(resume.id)
+          set({ candidates: [], sessionId: resume?.id })
+          const { meta, thumb } = await inspect(u.file)
+          const onProgress = (sent: number) => set({ sent, wait: null })
+          const chunked = u.file.size && (resume || u.file.size > CHUNK) ? await uploadResumable(u.file, meta, {
+            resume, onProgress, onWait: wait => set({ wait }), onSession: sessionId => set({ sessionId }),
+          }) : null
+          let file = chunked ?? await uploadShare(u.file, meta, onProgress)
+          if (thumb) file = await putThumb(file.id, thumb).catch(() => file)
+          listeners.current.forEach(receive => receive(file))
+          set({ state: 'done', sent: u.file.size, wait: null })
+        } catch (e) {
+          if (resume) claimed.current.delete(resume.id)
+          set({ state: 'failed', error: errorText(e), wait: null })
+        } finally { setSessionRevision(value => value + 1) }
+      })()
+    }
+  }, [uploads])
+  const settled = uploads.length > 0 && uploads.every(u => u.state === 'done')
+  useEffect(() => {
+    if (!settled) return
+    const t = setTimeout(() => { setUploads([]); started.current.clear() }, 2600)
+    return () => clearTimeout(t)
+  }, [settled])
+  const add = (files: globalThis.File[], sessions: ShareUpload[], resumeOnly: boolean) => {
+    const next = files.map(file => ({
+      key: ++nextKey.current, file, sent: 0, state: 'waiting' as const, resumeOnly,
+      candidates: sessions.filter(session => session.size === file.size && (resumeOnly || !!session.sha256) &&
+        (session.name === file.name || (resumeOnly && !!session.sha256))),
+    }))
+    setHideBar(false)
+    setUploads(current => [...current.filter(u => u.state !== 'done'), ...next])
+  }
+  const close = () => { setUploads([]); started.current.clear() }
+
+  return active ? <SharePanel {...panel} uploads={uploads} sessionRevision={sessionRevision} subscribe={subscribe} enqueue={add} closeUploads={close} />
+    : uploads.length > 0 && !hideBar && <UploadBar uploads={uploads} open={openShare} hide={() => setHideBar(true)} />
+}
+
+function SharePanel({ wide, onAddToMessage, uploads, sessionRevision, subscribe, enqueue, closeUploads }: SharePanelProps & {
+  uploads: Upload[]; sessionRevision: number; subscribe: SubscribeUploads
+  enqueue: (files: globalThis.File[], sessions: ShareUpload[], resumeOnly: boolean) => void
+  closeUploads: () => void
+}) {
   const zone = useTetherZone()
   const [view, setView] = useState<View>('all')
   const [query, setQuery] = useState('')
@@ -200,12 +317,12 @@ export function Share({ wide, onAddToMessage }: { wide: boolean; onAddToMessage?
   const [selectMode, setSelectMode] = useState(false)
   const [openId, setOpenId] = useState<string | null>(null)
   const [opened, setOpened] = useState<ShareFile | null>(null)
-  const [uploads, setUploads] = useState<Upload[]>([])
   const [viewing, setViewing] = useState<Media | null>(null)
   const [toast, setToast] = useState<Toast | null>(null)
   const [dragging, setDragging] = useState(false)
-  const [unfinished, setUnfinished] = useState<ShareUpload[]>([])
+  const [sessions, setSessions] = useState<ShareUpload[]>([])
   const input = useRef<HTMLInputElement>(null)
+  const resumeOnly = useRef(false)
   const more = useRef<HTMLDivElement>(null)
   const loadingMore = useRef(false)
   const trash = view === 'trash'
@@ -215,12 +332,14 @@ export function Share({ wide, onAddToMessage }: { wide: boolean; onAddToMessage?
   useEffect(() => { if (!toast) return; const t = setTimeout(() => setToast(null), toast.undo ? 6000 : 3000); return () => clearTimeout(t) }, [toast])
 
   const options = useMemo(() => ({ kind: trash ? 'all' as const : view as ShareFilter, q, trash }), [view, q, trash])
-  const load = useCallback((signal?: AbortSignal) =>
-    listShare(options, signal).then(data => {
-      setFiles(data.files); setNext(data.next); setUsage(data.usage); setError('')
+  const load = useCallback((signal?: AbortSignal) => {
+    const added: ShareFile[] = []
+    const unsubscribe = subscribe(file => added.push(file))
+    return listShare(options, signal).then(data => {
+      setFiles(withUploads(data.files, added, options)); setNext(data.next); setUsage(data.usage); setError('')
     }).catch(e => { if (!signal?.aborted) setError(errorText(e)) })
-      .finally(() => { if (!signal?.aborted) setLoading(false) }),
-  [options])
+      .finally(() => { unsubscribe(); if (!signal?.aborted) setLoading(false) })
+  }, [options, subscribe])
   const loadAgents = useCallback((signal?: AbortSignal) => listShare({ source: 'agent', limit: 24 }, signal).then(data => setAgentFiles(data.files), () => {}), [])
   const [previousOptions, setPreviousOptions] = useState(options)
   if (options !== previousOptions) { setPreviousOptions(options); setLoading(true); setPicked([]) }
@@ -229,9 +348,18 @@ export function Share({ wide, onAddToMessage }: { wide: boolean; onAddToMessage?
     void load(stop.signal)
     return () => stop.abort()
   }, [load])
+  useEffect(() => subscribe(file => setFiles(list => withUploads(list, [file], options))), [options, subscribe])
   useEffect(() => { const stop = new AbortController(); void loadAgents(stop.signal); return () => stop.abort() }, [loadAgents])
   const refresh = () => { void loadAgents(); return load() }
-  useEffect(() => { const stop = new AbortController(); listUploads(stop.signal).then(setUnfinished, () => {}); return () => stop.abort() }, [])
+  useEffect(() => { const stop = new AbortController(); listUploads(stop.signal).then(setSessions, () => {}); return () => stop.abort() }, [sessionRevision])
+  const batchSettled = uploads.some(u => u.state === 'done') && uploads.every(u => u.state === 'done' || u.state === 'failed')
+  useEffect(() => {
+    if (!batchSettled) return
+    const stop = new AbortController()
+    // Use the catalog's totals after a batch. The loaded pages and cursor stay in place.
+    void listShare({ limit: 1 }, stop.signal).then(data => setUsage(data.usage), () => {})
+    return () => stop.abort()
+  }, [batchSettled])
   const update = useCallback((changed: ShareFile) => {
     setFiles(list => list.map(f => f.id === changed.id ? changed : f))
     setAgentFiles(list => list.map(f => f.id === changed.id ? changed : f))
@@ -254,49 +382,20 @@ export function Share({ wide, onAddToMessage }: { wide: boolean; onAddToMessage?
     return () => observer.disconnect()
   }, [next, options])
 
-  // Uploads: at most PARALLEL at once. Each one sends its thumbnail after the file.
-  const started = useRef(new Set<string>())
-  useEffect(() => {
-    const active = uploads.filter(u => u.state === 'sending').length
-    const waiting = uploads.filter(u => u.state === 'waiting' && !started.current.has(u.key)).slice(0, PARALLEL - active)
-    for (const u of waiting) {
-      started.current.add(u.key)
-      const set = (patch: Partial<Upload>) => setUploads(list => list.map(x => x.key === u.key ? { ...x, ...patch } : x))
-      set({ state: 'sending' })
-      void (async () => {
-        try {
-          const { meta, thumb } = await inspect(u.file)
-          const chunked = u.resume || u.file.size > CHUNK ? await uploadResumable(u.file, meta, sent => set({ sent }), wait => set({ wait }), undefined, u.resume) : null
-          let file = chunked ?? await uploadShare(u.file, meta, sent => set({ sent }))
-          if (thumb) file = await putThumb(file.id, thumb).catch(() => file)
-          setFiles(list => [file, ...list.filter(f => f.id !== file.id)])
-          setUsage(value => value && { ...value, used: value.used + file.size, count: value.count + 1 })
-          set({ state: 'done', sent: u.file.size, wait: null })
-        } catch (e) { set({ state: 'failed', error: errorText(e), wait: null }) }
-      })()
-    }
-  }, [uploads])
-  const busy = uploads.some(u => u.state === 'waiting' || u.state === 'sending')
-  const failed = uploads.some(u => u.state === 'failed')
-  useEffect(() => {
-    if (busy || failed || !uploads.length) return
-    const t = setTimeout(() => { setUploads([]); started.current.clear() }, 2600)
-    return () => clearTimeout(t)
-  }, [busy, failed, uploads.length])
-  const add = async (list: FileList | globalThis.File[] | null) => {
+  // A waiting file may need one of these sessions before its checksum has been checked.
+  const reserved = new Set(uploads.filter(u => u.state !== 'failed').flatMap(u => u.sessionId ? [u.sessionId] : u.candidates.map(session => session.id)))
+  const unfinished = sessions.filter(session => !reserved.has(session.id))
+  const add = (list: FileList | null, resume = false) => {
     if (!list?.length) return
     if (trash) setView('all')
-    const stamp = Date.now(), files = [...list], open = [...unfinished], taken = new Set<string>()
-    const next: Upload[] = []
-    for (const [i, file] of files.entries()) {
-      let resume: ShareUpload | undefined
-      for (const s of open) if (!taken.has(s.id) && await sameFile(s, file).catch(() => false)) { resume = s; taken.add(s.id); break }
-      next.push({ key: `${stamp}-${i}`, file, sent: resume?.offset ?? 0, state: 'waiting' as const, resume })
-    }
-    setUnfinished(current => current.filter(s => !taken.has(s.id)))
-    setUploads(current => [...current.filter(u => u.state !== 'done'), ...next])
+    enqueue([...list], unfinished, resume)
   }
-  const discard = () => { const list = unfinished; setUnfinished([]); for (const s of list) void cancelUpload(s.id).catch(() => {}) }
+  const chooseFile = (resume = false) => { resumeOnly.current = resume; input.current?.click() }
+  const discard = () => {
+    const ids = new Set(unfinished.map(session => session.id))
+    setSessions(current => current.filter(session => !ids.has(session.id)))
+    for (const id of ids) void cancelUpload(id).catch(() => {})
+  }
 
   const byId = (ids: string[]) => ids.map(id => files.find(f => f.id === id)).filter((f): f is ShareFile => !!f)
   const forget = (ids: string[]) => {
@@ -361,8 +460,8 @@ export function Share({ wide, onAddToMessage }: { wide: boolean; onAddToMessage?
   const drop = {
     onDragOver: (e: React.DragEvent) => { if (e.dataTransfer.types.includes('Files')) { e.preventDefault(); setDragging(true) } },
     onDragLeave: (e: React.DragEvent) => { if (!e.currentTarget.contains(e.relatedTarget as Node | null)) setDragging(false) },
-    onDrop: (e: React.DragEvent) => { if (!e.dataTransfer.files.length) return; e.preventDefault(); setDragging(false); void add(e.dataTransfer.files) },
-    onPaste: (e: React.ClipboardEvent) => { if (e.clipboardData.files.length && !(e.target instanceof HTMLInputElement)) { e.preventDefault(); void add(e.clipboardData.files) } },
+    onDrop: (e: React.DragEvent) => { if (!e.dataTransfer.files.length) return; e.preventDefault(); setDragging(false); add(e.dataTransfer.files) },
+    onPaste: (e: React.ClipboardEvent) => { if (e.clipboardData.files.length && !(e.target instanceof HTMLInputElement)) { e.preventDefault(); add(e.clipboardData.files) } },
   }
   const quota = usage ? `${size(usage.used)} of ${size(usage.quota)}` : ''
   const empty = trash ? 'Trash is empty.' : q ? `No files match “${q}”.` : view === 'all' ? 'Nothing here yet. Drop files anywhere on this screen, or press Add.' : 'No files of this kind.'
@@ -370,13 +469,12 @@ export function Share({ wide, onAddToMessage }: { wide: boolean; onAddToMessage?
   return <section className={['share', wide ? 'wide' : 'narrow', selecting && 'selecting', current && wide && 'with-pane'].filter(Boolean).join(' ')} aria-label="Share" {...drop}>
     <div className="sh-main">
       <header className="sh-head">
-        {wide && <HistoryButtons />}
         <h1>Share</h1>
         {quota && <span className="sh-usage" title="Storage used">{quota}</span>}
         <label className="text-field sh-search"><Search aria-hidden="true" /><input type="search" placeholder="Search Share" aria-label="Search Share" value={query} onChange={e => setQuery(e.target.value)} /></label>
         <button type="button" className="ghost" aria-pressed={selectMode} onClick={() => { setSelectMode(!selectMode); setPicked([]) }}>{selectMode ? 'Done' : 'Select'}</button>
-        <button type="button" className="primary" onClick={() => input.current?.click()}><Plus aria-hidden="true" />Add</button>
-        <input ref={input} type="file" multiple hidden onChange={e => { void add(e.target.files); e.target.value = '' }} />
+        <button type="button" className="primary" onClick={() => chooseFile()}><Plus aria-hidden="true" />Add</button>
+        <input ref={input} type="file" multiple hidden onChange={e => { add(e.target.files, resumeOnly.current); resumeOnly.current = false; e.target.value = '' }} />
       </header>
       <nav ref={wheelSideways} className="tab-bar sh-views" aria-label="Show">{VIEWS.map(v => <button key={v.id} type="button" aria-pressed={view === v.id} onClick={() => { setView(v.id); setOpenId(null) }}>{v.label}</button>)}</nav>
       <div className="sh-scroll">
@@ -393,8 +491,9 @@ export function Share({ wide, onAddToMessage }: { wide: boolean; onAddToMessage?
         {!trash && unfinished.length > 0 && <div className="sh-resume" role="status">
           <Upload size={16} aria-hidden="true" />
           <span><b>{unfinished.length === 1 ? `${unfinished[0].name} did not finish` : `${unfinished.length} uploads did not finish`}</b>
-            <small>{unfinished.length === 1 ? `${size(unfinished[0].offset)} of ${size(unfinished[0].size)} sent. Add the same file to go on.` : 'Add the same files to go on from where they stopped.'}</small></span>
-          <button type="button" className="secondary sm" onClick={() => input.current?.click()}>Resume</button>
+            <small>{unfinished.some(session => session.sha256 === null) ? 'Older uploads start from the beginning.'
+              : unfinished.length === 1 ? `${size(unfinished[0].offset)} of ${size(unfinished[0].size)} sent. Add the same file to go on.` : 'Add the same files to go on from where they stopped.'}</small></span>
+          <button type="button" className="secondary sm" onClick={() => chooseFile(true)}>Resume</button>
           <button type="button" className="ghost sm" onClick={discard}>Discard</button>
         </div>}
         {trash && files.length > 0 && <p className="sh-note">Files in Trash are deleted for good after 30 days.</p>}
@@ -413,7 +512,7 @@ export function Share({ wide, onAddToMessage }: { wide: boolean; onAddToMessage?
         {!loading && !error && !files.length && <p className="sh-empty">{empty}</p>}
         {next && <div ref={more} className="sh-more" aria-hidden="true" />}
       </div>
-      {uploads.length > 0 && !picked.length && <Uploads list={uploads} close={() => { setUploads([]); started.current.clear() }} />}
+      {uploads.length > 0 && !picked.length && <Uploads list={uploads} close={closeUploads} />}
       {progress.length > 0 && <span className="sh-sr" role="status">{`Adding ${progress.length} files`}</span>}
       {picked.length > 0 && <div className="sh-actionbar" role="toolbar" aria-label="Selected files">
         <button type="button" onClick={() => { setPicked([]); setSelectMode(false) }} aria-label="Clear selection"><X size={18} /></button>

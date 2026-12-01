@@ -9,7 +9,7 @@ export function contextWarning(pane: Pane) {
   return { value, label: `${value} of context used` }
 }
 
-// The sidebar or tablet rail polls plan usage. The other controls can show the report without another poll.
+// The rail or regular sidebar polls plan usage. Other controls can show the same report without another poll.
 let latest: UsageData | undefined
 const listeners = new Set<() => void>()
 export function shareUsage(data: UsageData | undefined) {

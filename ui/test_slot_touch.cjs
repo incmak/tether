@@ -15,6 +15,7 @@ async function main() {
   try {
     const page = await context.newPage(), errors = [], writes = []
     page.setDefaultTimeout(15000)
+    await page.clock.install()
     page.on('pageerror', error => errors.push(error.message))
     await page.routeWebSocket('**/*', socket => socket.close())
     const prefs = prefsStore()
@@ -81,7 +82,12 @@ async function main() {
       return { x: box.x + box.width / 2, y: box.y + box.height / 2 }
     }
     const title = index => `.slot[data-slot="${index}"] .chat-title`
-    const labels = () => page.locator('.slot .chat-title h1').allInnerTexts()
+    const header = '.slot[data-slot="0"] .chat-header'
+    const freeBar = async () => {
+      const box = await page.locator(header).boundingBox()
+      return { x: box.x + 2, y: box.y + 2 }
+    }
+    const labels = () => page.locator('.slot .chat-header h1').allInnerTexts()
     const shot = async name => {
       if (!process.env.SHOTS) return
       mkdirSync(process.env.SHOTS, { recursive: true })
@@ -91,7 +97,7 @@ async function main() {
       assert.equal(await page.locator('.touch-ghost, [data-carried], [data-touch-drop]').count(), 0)
     }
     const lift = async () => {
-      const from = await point(title(0))
+      const from = await freeBar()
       await input('touchStart', [from])
       await page.locator('.touch-ghost').waitFor()
       assert.equal(await page.evaluate(() => window.vibrated), 12)
@@ -110,7 +116,7 @@ async function main() {
     assert(Math.abs(position.x - to.x) < 1 && Math.abs(position.y - to.y) < 1, 'Ghost tracks the finger')
     await shot('wide-carry')
     await input('touchEnd')
-    await page.waitForFunction(first => document.querySelector('.slot .chat-title h1').innerText !== first, before[0])
+    await page.waitForFunction(first => document.querySelector('.slot .chat-header h1').innerText !== first, before[0])
     assert.deepEqual(await labels(), [before[1], before[0], before[2]])
     await clean()
     assert.equal(await page.locator('dialog[open]').count(), 0, 'Release does not open details')
@@ -132,16 +138,18 @@ async function main() {
     await input('touchEnd')
     await clean()
     assert.deepEqual(await labels(), swapped, 'Second finger cancels')
-    const pending = await point(title(0))
+    const pending = await freeBar()
     await input('touchStart', [pending]); await input('touchStart', [pending, { x: 3, y: 3 }])
-    await page.waitForTimeout(450); await clean(); await input('touchEnd')
+    await page.clock.runFor(450); await clean(); await input('touchEnd')
     console.log('Touch: stationary release, outside release, cancel and second finger pass')
 
-    const start = await point(title(0))
+    const start = await freeBar()
     await input('touchStart', [start]); await input('touchMove', [{ x: start.x, y: start.y + 20 }])
-    await page.waitForTimeout(450); await clean(); await input('touchCancel')
-    await input('touchStart', [await point('.slot[data-slot="0"] .icon-button[aria-label="Close this slot (Alt+X)"]')])
-    await page.waitForTimeout(450); await clean(); await input('touchCancel')
+    await page.clock.runFor(450); await clean(); await input('touchCancel')
+    for (const selector of [title(0), '.slot[data-slot="0"] .icon-button[aria-label="Close this slot (Alt+X)"]']) {
+      await input('touchStart', [await point(selector)])
+      await page.clock.runFor(450); await clean(); await input('touchCancel')
+    }
     console.log('Touch: early scroll and header button do not lift')
 
     await page.emulateMedia({ reducedMotion: 'reduce' })
@@ -161,8 +169,8 @@ async function main() {
     await page.setViewportSize({ width: 1280, height: 900 })
     await page.locator('.slot').nth(2).waitFor()
     const mouseBefore = await labels()
-    await page.locator(title(0)).dragTo(page.locator('.slot[data-slot="1"] .chat-page .chat-scroll'))
-    await page.waitForFunction(first => document.querySelector('.slot .chat-title h1').innerText !== first, mouseBefore[0])
+    await page.locator(header + ' .slot-badge').dragTo(page.locator('.slot[data-slot="1"] .chat-page .chat-scroll'))
+    await page.waitForFunction(first => document.querySelector('.slot .chat-header h1').innerText !== first, mouseBefore[0])
     assert.deepEqual(await labels(), [mouseBefore[1], mouseBefore[0], mouseBefore[2]])
     await page.locator(title(0)).focus(); await page.keyboard.press('Enter')
     await page.locator('dialog[open]').waitFor()

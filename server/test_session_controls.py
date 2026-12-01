@@ -1271,7 +1271,7 @@ class StreamTests(unittest.TestCase):
              patch.object(server, 'change_signature', side_effect=lambda c: (shared['n'] // 10,)), \
              patch.object(server, 'chat_payload', side_effect=lambda c, shell=False, limit=150: {'messages': [], 'value': shared['n'] // 10}):
             httpd = ThreadingHTTPServer(('127.0.0.1', 0), server.Handler)
-            threading.Thread(target=httpd.serve_forever, daemon=True).start()
+            threading.Thread(target=httpd.serve_forever, kwargs={'poll_interval': .01}, daemon=True).start()
             self.addCleanup(httpd.shutdown)
             connection = http.client.HTTPConnection('127.0.0.1', httpd.server_address[1], timeout=5)
             self.addCleanup(connection.close)
@@ -1301,7 +1301,7 @@ class StreamTests(unittest.TestCase):
              patch.object(server, 'change_signature', return_value=(0,)), \
              patch.object(server, 'chat_payload', return_value={'messages': []}):
             httpd = ThreadingHTTPServer(('127.0.0.1', 0), server.Handler)
-            threading.Thread(target=httpd.serve_forever, daemon=True).start()
+            threading.Thread(target=httpd.serve_forever, kwargs={'poll_interval': .01}, daemon=True).start()
             self.addCleanup(httpd.shutdown)
             connection = http.client.HTTPConnection('127.0.0.1', httpd.server_address[1], timeout=5)
             self.addCleanup(connection.close)
@@ -1539,7 +1539,7 @@ class LiveScreenTests(unittest.TestCase):
         with patch.object(server, 'choose', side_effect=lambda ident: seen.append(ident) or {'id': '%9', 'agent': 'claude'}), \
              patch.object(server, 'capture_screen', side_effect=lambda config, lines: 'screen of %s (%d)' % (config['id'], lines)):
             httpd = ThreadingHTTPServer(('127.0.0.1', 0), server.Handler)
-            threading.Thread(target=httpd.serve_forever, daemon=True).start()
+            threading.Thread(target=httpd.serve_forever, kwargs={'poll_interval': .01}, daemon=True).start()
             self.addCleanup(httpd.shutdown)
             def get(query):
                 connection = http.client.HTTPConnection('127.0.0.1', httpd.server_address[1], timeout=5)
