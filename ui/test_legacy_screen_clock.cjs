@@ -21,7 +21,7 @@ async function main() {
     const page = await context.newPage()
     page.setDefaultTimeout(4000)
     const errors = []
-    let prefs = { json: { zone: 'Asia/Tokyo' } }
+    let prefs = { json: { zone: 'Asia/Tokyo' } }, slowPrefs = null
     page.on('pageerror', error => errors.push(error.message))
     await page.routeWebSocket('**/*', socket => socket.close())
     await page.route('**/*', async route => {
@@ -35,8 +35,10 @@ async function main() {
         if (endpoint === 'screen') return route.fulfill({ json: { text: 'fixture screen' } })
         if (endpoint === 'prefs') {
           const { delay, ...response } = prefs
-          if (delay) await new Promise(resolve => setTimeout(resolve, delay))
-          return route.fulfill(response)
+          if (!delay) return route.fulfill(response)
+          const slow = slowPrefs = { settled: false }
+          slow.done = new Promise(resolve => setTimeout(resolve, delay)).then(() => route.fulfill(response)).then(() => { slow.settled = true })
+          return slow.done
         }
         return route.fulfill({ json: {} })
       }
@@ -74,11 +76,26 @@ async function main() {
         }
       }).observe(node, { childList: true })
     })
+    const checkLayout = async name => {
+      for (const width of [320, 1280]) {
+        await page.setViewportSize({ width, height: 900 })
+        const box = await meta.boundingBox()
+        assert.ok(box && box.x >= 0 && box.x + box.width <= width && box.y >= 0 && box.y + box.height <= 900,
+          `${name}, ${width} px: the clock fits inside the viewport`)
+        assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true, `${name}, ${width} px: no side scroll`)
+        if (shots) {
+          await fs.mkdir(shots, { recursive: true })
+          await page.screenshot({ path: path.join(shots, `legacy-screen-clock-${name}-${width}.png`) })
+        }
+      }
+      await page.setViewportSize({ width: 320, height: 900 })
+    }
 
     await page.setViewportSize({ width: 320, height: 900 })
     await load()
     await open()
     await expectClock(tokyo, 'Tokyo prefs: the first clock uses the Tether zone')
+    await checkLayout('zone')
     await close()
     prefs = { json: { zone: 'Asia/Kolkata' } }
     await open()
@@ -106,17 +123,7 @@ async function main() {
     await load()
     await open()
     await expectClock(browserTime, 'failed prefs on a fresh page: the clock labels the browser zone')
-    for (const width of [320, 1280]) {
-      await page.setViewportSize({ width, height: 900 })
-      const box = await meta.boundingBox()
-      assert.ok(box && box.x >= 0 && box.x + box.width <= width && box.y >= 0 && box.y + box.height <= 900,
-        `${width} px: the clock fits inside the viewport`)
-      assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true, `${width} px: no side scroll`)
-      if (shots) {
-        await fs.mkdir(shots, { recursive: true })
-        await page.screenshot({ path: path.join(shots, `legacy-screen-clock-${width}.png`) })
-      }
-    }
+    await checkLayout('fallback')
 
     prefs = { delay: 1500, json: { zone: 'Asia/Tokyo' } }
     await load()
@@ -126,8 +133,26 @@ async function main() {
     assert.deepEqual(await page.evaluate(() => [...new Set(window.screenClockUpdates)]), ['loading…', tokyo],
       'slow prefs: the clock never displays the browser time')
 
+    // Reopen while the earlier open's prefs still load: its tick waits on the old zone and must never write it.
+    prefs = { delay: 3000, json: { zone: 'Asia/Tokyo' } }
+    await load()
+    await open()
+    // The screen text is written just before the tick waits for the zone, so the old tick is now waiting.
+    await page.waitForFunction(() => document.querySelector('#screen-text').textContent === 'fixture screen')
+    await close()
+    prefs = { json: { zone: 'Asia/Kolkata' } }
+    await recordClock()
+    await open()
+    await expectClock(kolkata, 'reopen while the earlier prefs load: the clock uses the new zone')
+    assert.equal(slowPrefs.settled, false, 'reopen while the earlier prefs load: the first tick does not wait for the earlier open')
+    await slowPrefs.done
+    const seen = await page.evaluate(() => window.screenClockUpdates.length)
+    await page.waitForFunction(count => window.screenClockUpdates.length >= count + 2, seen)   // two more ticks after the old zone arrived
+    assert.deepEqual(await page.evaluate(() => [...new Set(window.screenClockUpdates)]), ['loading…', kolkata],
+      'reopen while the earlier prefs load: a tick from the earlier open never writes its zone')
+
     assert.deepEqual(errors, [])
-    console.log('Legacy Terminal clock: Tether zone and reopen, failed prefs, labeled browser fallback, slow prefs, and layout at 320 and 1280 px passed.')
+    console.log('Legacy Terminal clock: Tether zone and reopen, failed prefs, labeled browser fallback, slow prefs, a stale tick after reopen, and layout at 320 and 1280 px passed.')
   } finally { await browser.close() }
 }
 
