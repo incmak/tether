@@ -905,7 +905,10 @@ test('Offline outbox through Tether', { timeout: 180_000 }, async t => {
     await add(sheet, text)
     await queued(sheet, text).waitFor()
     const [{ op }] = attempts
-    await savedEntry(page, op, { attempts: 0, state: 'pending' })
+    // A poll's success event can start the first replay at once, so look at every commit, not only the last one.
+    await page.waitForFunction(op => window.outboxCommits.some(entry => (
+      entry.op === op && entry.attempts === 0 && entry.state === 'pending' && entry.sendingUntil === undefined
+    )), op)
     for (let count = 1; count <= 5; count++) {
       await replayIdle(page)
       const retryAt = count < 5 ? now + 30_000 * 2 ** (count - 1) : undefined
