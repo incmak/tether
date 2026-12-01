@@ -25,7 +25,8 @@ const check = (name, ok, detail = '') => { console.log(`${ok ? 'ok' : 'FAIL'} ${
 ;(async () => {
   const server = http.createServer((q, r) => { r.writeHead(404); r.end() }); await new Promise(r => server.listen(0, '127.0.0.1', r))
   const origin = `http://localhost:${server.address().port}`
-  const browser = await getBrowser(); const context = await browser.newContext({ viewport: { width: 390, height: 844 } }); const page = await context.newPage()
+  const browser = await getBrowser(); const context = browser.contexts()[0]
+  let page
   const posts = []
   let ratings = { a1: { rating: 'up', note: '' } }
   const ratingsT2 = { a1: { rating: 'up', note: '' } }
@@ -34,6 +35,8 @@ const check = (name, ok, detail = '') => { console.log(`${ok ? 'ok' : 'FAIL'} ${
   const gets = []
   const hold = () => { let release; const promise = new Promise(resolve => { release = resolve }); gate = { promise, release }; return gate }
   try {
+    if (!context || context.pages().length >= 3) throw new Error('Shared browser has no context or already has three tabs')
+    page = await context.newPage(); await page.setViewportSize({ width: 390, height: 844 })
     await page.routeWebSocket('**/*', s => s.close())
     const prefs = prefsStore()
     await page.route('**/*', async route => {
@@ -237,8 +240,59 @@ const check = (name, ok, detail = '') => { console.log(`${ok ? 'ok' : 'FAIL'} ${
     await fresh.getByRole('button', { name: 'Good response' }).click(); await page.waitForTimeout(300)
     check('a failed save says it was not saved', /Not saved/.test(await fresh.locator('.rate-error').textContent().catch(() => '')))
     check('a failed save leaves the thumbs up off', await fresh.getByRole('button', { name: 'Good response' }).getAttribute('aria-pressed') === 'false')
+
+    // Reach the attachment button from the normal Tab order at both layouts.
+    const hasFocus = locator => locator.evaluate(node => node === document.activeElement)
+    const add = page.getByRole('button', { name: 'Add photos and files', exact: true })
+    const attachments = page.getByRole('menu', { name: 'Add to message' })
+    const items = attachments.getByRole('menuitem')
+    for (const [width, height] of [[320, 640], [1280, 860]]) {
+      await page.setViewportSize({ width, height })
+      await page.goto(`${origin}/chat/?session=%251`)
+      await page.locator('form.composer button.attach:enabled').waitFor()
+      for (let tab = 0; tab < 85 && !(await hasFocus(add)); tab++) await page.keyboard.press('Tab')
+      if (!(await hasFocus(add))) throw new Error(`${width}px: Tab did not reach the attachment button`)
+
+      await page.keyboard.press('Enter')
+      await attachments.waitFor()
+      const firstFocused = await hasFocus(items.first())
+      check(`${width}px Enter focuses the first visible attachment action`, firstFocused)
+      await page.keyboard.press('ArrowDown')
+      const nextFocused = await hasFocus(items.nth(1))
+      check(`${width}px Down Arrow focuses the next attachment action`, nextFocused)
+      if (!firstFocused || !nextFocused) continue
+      await page.keyboard.press('Home')
+      check(`${width}px Home focuses the first attachment action`, await hasFocus(items.first()))
+      await page.keyboard.press('ArrowUp')
+      check(`${width}px Up Arrow wraps to the last attachment action`, await hasFocus(items.last()))
+      await page.keyboard.press('ArrowDown')
+      check(`${width}px Down Arrow wraps to the first attachment action`, await hasFocus(items.first()))
+      await page.keyboard.press('End')
+      check(`${width}px End focuses the last attachment action`, await hasFocus(items.last()))
+      await page.keyboard.press('Escape')
+      await attachments.waitFor({ state: 'detached' })
+      check(`${width}px Escape returns focus to the attachment button`, await hasFocus(add))
+      await page.keyboard.press('ArrowUp')
+      await attachments.waitFor()
+      check(`${width}px Up Arrow from the trigger opens at the last attachment action`, await hasFocus(items.last()))
+      await page.keyboard.press('Shift+Tab')
+      await attachments.waitFor({ state: 'detached' })
+      check(`${width}px Shift+Tab closes the menu and continues to the message box`, await hasFocus(form.locator('textarea')))
+      await page.keyboard.press('Tab')
+      await page.keyboard.press('Space')
+      await attachments.waitFor()
+      check(`${width}px Space opens at the first attachment action`, await hasFocus(items.first()))
+      await page.keyboard.press('Tab')
+      await attachments.waitFor({ state: 'detached' })
+      check(`${width}px Tab closes the menu and continues past the trigger`, !(await hasFocus(add)) &&
+        await page.evaluate(() => document.activeElement !== document.body))
+    }
   } catch (error) { console.log('FAIL', error.stack); failed++ }
-  finally { await context.close(); server.close() }
+  finally {
+    if (page) await page.close()
+    await browser.close()
+    server.close()
+  }
   console.log(failed ? `${failed} failed` : 'reply actions: all checks pass')
   process.exit(failed ? 1 : 0)
 })()
