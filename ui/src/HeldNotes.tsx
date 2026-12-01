@@ -34,6 +34,8 @@ export function HeldNotes({ api, topics, refresh, onEmpty, show }: Props) {
   const focusNext = useRef<FocusPlan | null>(null)
   // True while focus is on the chip or in the sheet; both unmount with the last note (no blur event then).
   const focusInside = useRef(false)
+  // The note button that had focus last, with the list it was in. Anything else in the widget that takes focus clears it.
+  const lastNote = useRef<{ id: string; notes: HeldNote[]; index: number } | null>(null)
   const sheetId = useId()
   const shape = JSON.stringify(topics.map(topic => [topic.id, topic.notes.map(note => [note.at, note.text])]))
   // The draft Friday last put on screen. It opens the sheet once per request, when the list holds that revision.
@@ -44,7 +46,7 @@ export function HeldNotes({ api, topics, refresh, onEmpty, show }: Props) {
   const drafts = topics.map(topic => `${topic.id}:${lastRev(topic)}`).join()
 
   const close = useCallback((focus = true) => {
-    setOpen(false); setArming({ key: '', shape: '' }); setProblem('')
+    setOpen(false); setArming({ key: '', shape: '' }); setProblem(''); lastNote.current = null
     if (focus) chip.current?.focus()
   }, [])
 
@@ -55,14 +57,20 @@ export function HeldNotes({ api, topics, refresh, onEmpty, show }: Props) {
 
   useLayoutEffect(() => {
     if (busy) return
-    const plan = focusNext.current
+    let plan = focusNext.current
     focusNext.current = null
     if (!topics.length) {
       if (plan || focusInside.current) onEmpty?.()
       focusInside.current = false
       return
     }
-    if (!plan) return
+    if (!plan) {
+      // A refresh removed the focused row (a twin behind a removed copy changes key): follow its note.
+      // While a note button keeps focus it already is that note, so leave it.
+      const last = lastNote.current, at = document.activeElement
+      if (!last || !sheet.current || (at && at !== document.body)) return
+      plan = { topic: { id: last.id, before: last.notes, tapped: last.index, dropped: false }, keys: [] }
+    }
     let keys = plan.keys
     const wanted = plan.topic
     if (wanted) {
@@ -167,7 +175,10 @@ export function HeldNotes({ api, topics, refresh, onEmpty, show }: Props) {
     }
   }
 
-  return <div ref={root} className="live-held" data-no-drag onFocus={() => { focusInside.current = true }}
+  return <div ref={root} className="live-held" data-no-drag onFocus={event => {
+    focusInside.current = true
+    if (!(event.target instanceof Element && event.target.matches('.live-held-remove'))) lastNote.current = null
+  }}
     onBlur={event => { focusInside.current = !!root.current?.contains(event.relatedTarget as Node | null) }}>
     <button ref={chip} type="button" className="live-held-chip" aria-expanded={open} aria-controls={open ? sheetId : undefined}
       aria-label={`${lead}: ${count} ${count === '1' ? 'note' : 'notes'}. Show held notes.`} onClick={() => open ? close() : setOpen(true)}>
@@ -186,10 +197,12 @@ export function HeldNotes({ api, topics, refresh, onEmpty, show }: Props) {
         <ol>
           {topic.notes.map((note, index) => {
             const key = noteKey(topic.id, topic.notes, index), on = armed === key
-            return <li key={`${note.at}-${index}`}>
+            // Key by the note, not its place: when another note goes, this row and its focus stay.
+            return <li key={key}>
               <span>{note.text}</span>
               <button type="button" className="live-held-remove" data-key={key} data-armed={on} disabled={busy}
                 aria-label={on ? `Confirm: remove note ${index + 1}` : `Remove note ${index + 1}`}
+                onFocus={() => { lastNote.current = { id: topic.id, notes: topic.notes, index } }}
                 onClick={() => void remove(topicIndex, index)}>{on ? 'Remove' : <X size={14} aria-hidden="true" />}</button>
             </li>
           })}

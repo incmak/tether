@@ -240,6 +240,124 @@ async function main() {
       }
     }
 
+    // Focus follows the note through a refresh, even when the refresh changes its row key.
+    {
+      const A = { at: 1, text: 'A' }, B = { at: 2, text: 'B' }, C = { at: 3, text: 'C' }
+      const D = { at: 1, text: 'B' }, E = { at: 1, text: 'C' }, T = { at: 1, text: 'Twin' }
+      const U = { at: 1, text: 'U' }, X = { at: 3, text: 'X' }, Z = { at: 9, text: 'Z' }
+      const t1 = notes => topic('T1', 'Urgent Call Spec', notes)
+      const t2 = topic('T2', 'Blog ideas', [Z])
+      const drops = [
+        { name: 'focus follows B after dropping A', notes: [A, B, C], tapped: 1, next: 'B', label: 'Remove note 1' },
+        { name: 'focus follows C after dropping B', notes: [A, B, C], tapped: 2, next: 'C', label: 'Remove note 2' },
+        { name: 'focus follows B after dropping the first note with a shared timestamp',
+          notes: [A, D, E], tapped: 1, next: 'B', label: 'Remove note 1' },
+        { name: 'focus follows C after dropping the middle note with a shared timestamp',
+          notes: [A, D, E], tapped: 2, next: 'C' },
+        { name: 'focus follows B after dropping the last note with a shared timestamp',
+          notes: [A, D, E], tapped: 3, next: 'B' },
+        { name: 'focus follows the second of two twins after dropping the first', notes: [T, T], tapped: 1, next: 'Twin', shot: true },
+        { name: 'focus follows the first of two twins after dropping the second', notes: [T, T], tapped: 2, next: 'Twin' },
+        { name: 'focus follows a surviving twin after dropping the middle of three twins', notes: [T, T, T], tapped: 2, next: 'Twin' },
+        { name: 'focus follows U after dropping the twin before it', notes: [T, U, T], tapped: 1, next: 'U', label: 'Remove note 1' },
+        { name: 'focus moves to the next twin after dropping U', notes: [T, U, T], tapped: 2, next: 'Twin' },
+        { name: 'focus follows the second twin before X after dropping the first', notes: [T, T, X], tapped: 1, next: 'Twin' },
+      ]
+      const lists = [
+        { name: 'focus follows note C when note A goes (no drop)',
+          notes: [A, B, C], focused: 3, updates: [[B, C]], next: 'C', label: 'Remove note 2' },
+        { name: 'focus follows X when a twin before it goes (no drop)',
+          notes: [T, T, X], focused: 3, updates: [[T, X]], next: 'X' },
+        { name: 'focus follows U when the twin before it goes (no drop)',
+          notes: [T, U, T], focused: 2, updates: [[U, T]], next: 'U', label: 'Remove note 1' },
+        { name: 'focus stays on B through fresh, old and fresh lists (no drop)',
+          notes: [A, B, C], focused: 2, updates: [[B, C], [A, B, C], [B, C]], next: 'B' },
+        { name: 'focus follows the second twin when the first goes (no drop)',
+          notes: [T, T, X], focused: 2, updates: [[T, X]], next: 'Twin' },
+        { name: 'focus stays on Close when the previously focused note moves (no drop)',
+          notes: [A, B, C], focused: 3, control: 'close', updates: [[B, C]], next: 'close' },
+        { name: 'focus stays on Clear topic when the previously focused note goes (no drop)',
+          notes: [A, B, C], focused: 3, control: 'clear', updates: [[B]], next: 'clear' },
+        { name: 'focus stays on the chip after Escape and a refresh (no drop)',
+          notes: [A, B, C], focused: 3, control: 'chip', updates: [[B]], next: 'chip' },
+        { name: 'focus moves to the sheet when the focused topic goes (no drop)',
+          notes: [A, B, C], focused: 3, otherTopic: true, updates: [null], next: 'sheet' },
+      ]
+      const focus = () => page.evaluate(() => {
+        const at = document.activeElement
+        if (!at || at === document.body) return { name: 'BODY' }
+        if (at.matches('.live-held-remove')) {
+          return { name: at.closest('li').querySelector('span').textContent, label: at.getAttribute('aria-label') }
+        }
+        if (at.matches('.live-held-x')) return { name: 'close' }
+        if (at.matches('.live-held-clear')) return { name: 'clear' }
+        if (at.matches('.live-held-chip')) return { name: 'chip' }
+        if (at.matches('.live-held-sheet')) return { name: 'sheet' }
+        return { name: at.tagName + '#' + at.id }
+      })
+      const frame = () => page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => resolve())))
+      const removeButton = number => page.getByRole('button', { name: `Remove note ${number}`, exact: true })
+      const checkFocus = (name, width, steps, actual, expected, label) => {
+        const matches = actual.length === expected.length && actual.every((at, index) => at.name === expected[index])
+          && (!label || actual.at(-1).label === label)
+        check(`${name} at ${width}`, matches, JSON.stringify({ steps, expected, label, actual }))
+      }
+
+      for (const size of [[1280, 900], [320, 640]]) {
+        const width = size[0]
+        for (const { name, notes, tapped, next, label, shot } of drops) {
+          await open([t1(notes)], size)
+          const remaining = notes.filter((_, index) => index !== tapped - 1)
+          await page.evaluate(listing => {
+            window.onDrop = () => {
+              window.listing = listing
+              window.failListing = true
+              return { ok: true }
+            }
+          }, [t1(remaining)])
+          await removeButton(tapped).click()
+          await page.getByRole('button', { name: `Confirm: remove note ${tapped}`, exact: true }).click()
+          await removeButton(tapped).and(page.locator('.live-held-remove:not(:disabled)')).waitFor()
+          const stale = await focus()
+          await page.evaluate(() => { window.failListing = false })
+          await setListing([t1(remaining)])
+          await page.waitForFunction(count => document.querySelectorAll('.live-held-sheet li').length === count, remaining.length)
+          await frame()
+          checkFocus(name, width, [`drop note ${tapped}, listing fails`, 'listing succeeds'],
+            [stale, await focus()], [next, next], label)
+          if (shot) await page.screenshot({ path: path.join(SHOTS, `refresh-twin-follow-${width}.png`) })
+        }
+
+        for (const { name, notes, focused, control, otherTopic, updates, next, label } of lists) {
+          await open(otherTopic ? [t1(notes), t2] : [t1(notes)], size)
+          await removeButton(focused).focus()
+          const steps = [`focus note ${focused}`]
+          const actual = [await focus()]
+          const expected = [notes[focused - 1].text]
+          if (control) {
+            if (control === 'chip') {
+              await page.keyboard.press('Escape')
+              await page.locator('.live-held-sheet').waitFor({ state: 'detached' })
+              steps.push('press Escape')
+            } else {
+              await page.getByRole('button', { name: control === 'close' ? 'Close held notes' : 'Clear topic', exact: true }).focus()
+              steps.push(`focus ${control}`)
+            }
+            actual.push(await focus())
+            expected.push(control)
+          }
+          for (const update of updates) {
+            await setListing(update ? [t1(update)] : [t2])
+            await frame()
+            steps.push(update ? `list [${update.map(note => note.text).join(', ')}]` : 'list T2 only')
+            actual.push(await focus())
+            expected.push(next)
+          }
+          checkFocus(name, width, steps, actual, expected, label)
+        }
+      }
+    }
+
     // 3. Clear topic posts the id and the note count the user saw.
     await open(two)
     await page.getByRole('button', { name: 'Clear topic' }).first().click()
