@@ -32,6 +32,8 @@ function panelsFor(loads = [], fetched = []) {
   return load('src/lazyPanels.ts', {
     react: () => ({ lazy: factory => ({ factory }) }),
     './Explorer': chunk('explorer'), './ExplorerPhone': chunk('explorerPhone'), './Share': chunk('share'), './Live': chunk('live'),
+    // The real stale-chunk helper: a loaded chunk passes through it unchanged.
+    './staleChunk': () => load('src/staleChunk.ts', { './backNav': () => ({ reloadPage() {} }) }),
   }, { navigator: {}, fetch: (url, init) => { fetched.push([url, init.priority]); return Promise.reject(new Error('offline')) } })
 }
 const FILES = { explorer: ['/chat/assets/Explorer-a.js', '/chat/assets/Explorer-a.css'], explorerPhone: ['/chat/assets/ExplorerPhone-b.js'], share: ['/chat/assets/Share-c.js'], live: ['/chat/assets/Live-d.js'] }
