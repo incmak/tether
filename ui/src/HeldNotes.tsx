@@ -7,7 +7,12 @@ import { HeldDraft } from './HeldDraft'
 type HeldNote = HeldTopic['notes'][number]
 
 // A note is armed by what it says, not by its place: a refresh can shift places under the finger.
-const noteKey = (topic: HeldTopic, note: HeldNote) => `${topic.id}\n${note.at}\n${note.text}`
+// Twins (one batch can save the same text twice, with the same time) differ by their copy number.
+const noteKey = (topicId: string, notes: HeldNote[], index: number) => {
+  const note = notes[index]
+  const copy = notes.slice(0, index).filter(other => other.at === note.at && other.text === note.text).length
+  return `${topicId}\n${note.at}\n${copy}\n${note.text}`
+}
 const clearKey = (topic: HeldTopic) => `${topic.id}\nclear`
 const FOCUSABLE = 'button:not(:disabled), [href], input, select, textarea, [tabindex]:not([tabindex="-1"])'
 
@@ -117,11 +122,11 @@ export function HeldNotes({ api, topics, refresh, onEmpty, show }: Props) {
     const keys: string[] = []
     if (noteIndex !== undefined) {
       const rest = topic.notes.filter((_, i) => i !== noteIndex)
-      const next = rest[noteIndex] ?? rest[noteIndex - 1]
-      if (next) keys.push(noteKey(topic, next), clearKey(topic))
+      const nextIndex = noteIndex < rest.length ? noteIndex : noteIndex - 1
+      if (rest[nextIndex]) keys.push(noteKey(topic.id, rest, nextIndex), clearKey(topic))
     }
     for (const other of [...topics.slice(topicIndex + 1), ...topics.slice(0, topicIndex).reverse()]) {
-      if (other.notes[0]) keys.push(noteKey(other, other.notes[0]))
+      if (other.notes[0]) keys.push(noteKey(other.id, other.notes, 0))
       keys.push(clearKey(other))
     }
     return keys
@@ -129,7 +134,7 @@ export function HeldNotes({ api, topics, refresh, onEmpty, show }: Props) {
 
   async function remove(topicIndex: number, noteIndex?: number) {
     const topic = topics[topicIndex]
-    const key = noteIndex === undefined ? clearKey(topic) : noteKey(topic, topic.notes[noteIndex])
+    const key = noteIndex === undefined ? clearKey(topic) : noteKey(topic.id, topic.notes, noteIndex)
     if (armed !== key) { setArming({ key, shape }); setProblem(''); return }
     setBusy(true)
     const next = afterRemove(topicIndex, noteIndex)
@@ -168,7 +173,7 @@ export function HeldNotes({ api, topics, refresh, onEmpty, show }: Props) {
         <h4><span>{topic.title}</span>{topic.chat && <small>for {topic.chat}</small>}</h4>
         <ol>
           {topic.notes.map((note, index) => {
-            const key = noteKey(topic, note), on = armed === key
+            const key = noteKey(topic.id, topic.notes, index), on = armed === key
             return <li key={`${note.at}-${index}`}>
               <span>{note.text}</span>
               <button type="button" className="live-held-remove" data-key={key} data-armed={on} disabled={busy}

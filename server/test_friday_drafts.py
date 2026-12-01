@@ -1111,6 +1111,17 @@ class DraftTests(unittest.TestCase):
         self.assertEqual(self.request('GET', '?topic=Server&scope=draft')[1]['topics'][0]['draft']['state'], 'closed')
         self.assertEqual(self.kills, [temp['pane']])
 
+    def test_http_draft_scope_matches_the_requested_symbol_title(self):
+        self.sign_in()
+        first = self.hold('First')
+        second = self.hold('Second')
+        # Seed both titles directly so the lookup test reaches GET even if hold merges symbol titles.
+        self.change(first, title='!!!', draft=draft(chat={'pane': '%12', 'thread': THREAD, 'name': 'First draft'}))
+        self.change(second, title='???', draft=draft(chat={'pane': '%13', 'thread': REUSED, 'name': 'Second draft'}))
+        status, result = self.request('GET', '?topic=%3F%3F%3F&scope=draft')
+        self.assertEqual(status, 200, result)
+        self.assertEqual([(item['id'], item['title']) for item in result['topics']], [(second, '???')])
+
     def friday_target(self, chat='Work Chat', *, token='test-friday', **kwargs):
         headers = kwargs.pop('extra_headers', {})
         if token is not None:

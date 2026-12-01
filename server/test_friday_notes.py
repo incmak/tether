@@ -63,6 +63,44 @@ class FridayNotesTests(unittest.TestCase):
         for title, expected in (('Specifier', 'T2'), ('Straße changes', 'T3'), ('STRASSE changes', 'T3')):
             self.assertEqual(self.hold(title)['id'], expected)
 
+    def test_hold_and_find_keep_distinct_title_characters(self):
+        cases = (
+            ('!!!', '???', 'T2', (('???', 'T2'),)),
+            ('❤️', '⭐️', 'T2', (('❤', 'T1'), ('⭐', 'T2'))),
+            ('🚀', '🚀', 'T1', (('🚀', 'T1'),)),
+            ('हिन्दी नोट्स', 'हिन्दी योजना', 'T2', (('नोट्स', 'T1'), ('हिन्दी  नोट्स!', 'T1'))),
+            ('नोट', 'नाट', 'T2', (('नोट', 'T1'), ('नाट', 'T2'))),
+            ('ملاحظات', '发布计划', 'T2', (('ملاحظات', 'T1'), ('发布计划', 'T2'))),
+            ('Ｒｅｌｅａｓｅ 🚀', 'Road\u200dmap', 'T2', (('release', 'T1'), ('roadmap', 'T2'))),
+        )
+        for number, (first, second, second_id, queries) in enumerate(cases):
+            with self.subTest(first=first, second=second), patch.dict(
+                    os.environ, {'TETHER_FRIDAY_NOTES': str(self.folder / str(number))}):
+                self.assertEqual(self.hold(first, ['a'])['id'], 'T1')
+                saved = self.hold(second, ['b'])
+                self.assertEqual(saved['id'], second_id)
+                topics = notes.listing(NOW)['topics']
+                self.assertEqual(len(topics), 1 if second_id == 'T1' else 2)
+                self.assertEqual([note['text'] for note in saved['notes']],
+                                 ['a', 'b'] if second_id == 'T1' else ['b'])
+                for query, expected in queries:
+                    with self.subTest(query=query):
+                        self.assertEqual((notes.find(topics, query) or {}).get('id'), expected)
+                if first == 'हिन्दी नोट्स':
+                    updated = self.hold('हिन्दी  नोट्स!', ['c'])
+                    self.assertEqual(updated['id'], 'T1')
+                    self.assertEqual([note['text'] for note in updated['notes']], ['a', 'c'])
+
+    def test_blank_queries_and_ignorable_only_titles_do_not_match_symbols(self):
+        symbol = self.hold('!!!')
+        for name in ('', '   ', '\u200d'):
+            with self.subTest(name=name):
+                self.assertIsNone(notes.find([symbol], name))
+        self.assertIsNone(notes.find([dict(symbol, title='  ')], ''))
+        ignorable = self.hold('\u200d')
+        self.assertEqual(ignorable['id'], 'T2')
+        self.assertEqual(notes.find([symbol, ignorable], '\u200d'), ignorable)
+
     def test_ambiguous_containment_refuses_writes_and_exact_match_wins(self):
         first = self.hold('API Server')
         second = self.hold('API Client')

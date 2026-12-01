@@ -7,6 +7,7 @@ import os
 import re
 import tempfile
 import time
+import unicodedata
 from urllib.parse import parse_qs, urlsplit
 
 try:
@@ -229,12 +230,32 @@ def public(topic):
     return result
 
 
+# Match spoken names by whole Unicode words and keep symbols in names with no words.
+# This preserves the characters that distinguish titles, even when a name has no letters or numbers.
 def _normalized(name):
-    return ' '.join(re.findall(r'[a-z0-9]+', name.casefold()))
+    folded = unicodedata.normalize('NFKC', name).casefold()
+    text = ''.join(char for char in unicodedata.normalize('NFKC', folded)
+                   if unicodedata.category(char) != 'Cf'
+                   and not ('\ufe00' <= char <= '\ufe0f' or '\U000e0100' <= char <= '\U000e01ef'))
+    words, word = [], []
+    for char in text:
+        category = unicodedata.category(char)[0]
+        if category in ('L', 'N') or (category == 'M' and word):
+            word.append(char)
+        elif word:
+            words.append(''.join(word))
+            word = []
+    if word:
+        words.append(''.join(word))
+    if words:
+        return ' '.join(words)
+    return ' '.join(text.split()) or ' '.join(folded.split())
 
 
 def find(topics, name, *, open_only=True, match_sent=False):
     wanted = _normalized(name)
+    if not wanted:
+        return None
     exact, matches = [], []
     for topic in topics:
         if open_only and topic['state'] != 'open':
