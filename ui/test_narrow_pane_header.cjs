@@ -1,7 +1,7 @@
 // B378 workspace header interactions against an existing build. All requests use fixtures.
 const assert = require('node:assert/strict')
 const path = require('node:path')
-const { getBrowser } = require('./browser_test_helper.cjs')
+const { getBrowser, emptyApiFixtures } = require('./browser_test_helper.cjs')
 
 const dist = path.resolve(process.env.DIST || path.join(__dirname, 'dist'))
 const origin = 'http://127.0.0.1:5378'
@@ -46,6 +46,8 @@ async function main() {
             thread: pane.thread, agent: pane.agent, state: pane.state, writable: pane.writable, earlier: 0, limit: 40, approval: null } })
         }
         const responses = {
+          'autonomy/review': emptyApiFixtures['autonomy/review'],
+          reminders: emptyApiFixtures.reminders,
           sessions: { sessions: panes, default_thread: selected.thread }, prefs: savedPrefs,
           footer: { observed: true }, host: { name: 'Fixture' }, 'projects/marks': {}, 'projects/backlog': { text: '' },
           'side-shells': { shells: [] }, 'work/board': { revision: 1, projects: [], items: [], stages: [] },
