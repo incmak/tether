@@ -296,6 +296,149 @@ async function exerciseFloatResize(browser, url) {
   } finally { await context.close() }
 }
 
+async function exerciseChromeWatch(browser, url, which, width) {
+  const context = await browser.newContext({ viewport: { width, height: 900 } })
+  try {
+    const page = await context.newPage()
+    await page.route('**/mobile/**', route => route.fulfill({ json: { name: 'fixture' } }))
+    await page.addInitScript(which => {
+      if (window !== window.top) return
+      window.calls = []
+      window.chromeGrant = { id: 'grant', title: 'Grant tab', mode: 'agent', controller: 'agent' }
+      localStorage.setItem('tether-browser-which', which)
+    }, which)
+    await page.goto(url)
+    const source = page.getByRole('button', { name: which === 'test' ? 'Browser: Test' : 'Browser: Signed in', exact: true })
+    await source.waitFor()
+    await page.getByRole('tab', { name: /Fixture tab/, selected: true }).waitFor()
+    await page.evaluate(() => window.dispatchEvent(new CustomEvent('tether-browser-watch', {
+      detail: { tab: 'grant', browser: 'chrome' },
+    })))
+    await page.getByRole('button', { name: 'Browser: Your Chrome', exact: true }).waitFor()
+    await page.getByRole('tab', { name: /Grant tab/, selected: true }).waitFor()
+    const state = await page.evaluate(key => ({
+      shows: window.calls.filter(call => call.path === 'browser/show'),
+      selection: localStorage.getItem(key),
+      chromeSelection: localStorage.getItem('tether-browser-tab-chrome'),
+    }), which === 'test' ? 'tether-browser-tab' : 'tether-browser-tab-signed')
+    assert.deepEqual(state, { shows: [], selection: 'fixture', chromeSelection: 'grant' })
+    console.log(`Browser live view: Chrome Watch from ${which} at ${width}px selects only the Chrome grant without show`)
+  } finally {
+    await context.close()
+  }
+}
+
+async function exerciseVersionedPoll(browser, url) {
+  const context = await browser.newContext({ viewport: { width: 1280, height: 900 } })
+  try {
+    const page = await context.newPage()
+    await page.route('**/mobile/**', route => route.fulfill({ json: { name: 'fixture' } }))
+    await page.addInitScript(() => {
+      if (window !== window.top) return
+      window.calls = []
+      window.holdWaitPoll = true
+    })
+    await page.goto(url)
+    const live = page.frameLocator('iframe.browser-live')
+    await live.getByText('Live video fixture').waitFor()
+    await page.waitForFunction(() => window.calls.some(call => call.waiting))
+    const polls = () => page.evaluate(() => window.calls.filter(call => call.path.startsWith('browser/tabs?tab=')))
+    assert.deepEqual((await polls()).map(call => call.path), ['browser/tabs?tab=fixture', 'browser/tabs?tab=fixture&wait_version=17'])
+    await live.locator('body').evaluate(() => parent.postMessage({ tether: 'live-resize', width: 940, height: 2520 }, '*'))
+    await page.waitForFunction(() => window.calls.some(call => call.path.includes('live_size=')))
+    const [, waiting, resized] = await polls()
+    assert.equal(waiting.aborted, true)
+    assert.equal(resized.path, 'browser/tabs?tab=fixture&live_size=940x2520')
+    console.log('Browser live view: versioned poll waits, then resize aborts it and sends live_size without wait_version')
+  } finally {
+    await context.close()
+  }
+}
+
+async function exercisePopupNotice(browser, url, signed) {
+  const context = await browser.newContext({ viewport: { width: 320, height: 700 }, serviceWorkers: 'block' })
+  try {
+    const page = await context.newPage()
+    await page.route('**/mobile/**', route => route.fulfill({ json: {} }))
+    await page.addInitScript(signed => {
+      localStorage.setItem('tether-browser-which', signed ? 'signed' : 'test')
+      window.calls = []
+      window.front = 'fixture'
+      window.fixtureTab = { mode: signed ? 'saved' : 'private' }
+    }, signed)
+    await page.goto(url)
+    const status = page.locator('.browser-popup-status')
+    const notice = status.locator('.browser-popup-note')
+    await status.waitFor({ state: 'attached' })
+    assert.equal(await status.evaluate(el => el.getBoundingClientRect().height), 0)
+    const setFlag = value => page.evaluate(value => { window.tab = { ...window.tab, blocked_popup_at: value } }, value)
+    const waitPoll = () => page.evaluate(() => window.calls.filter(call => call.path.startsWith('browser/tabs?tab=')).length)
+      .then(count => page.waitForFunction(count => window.calls.filter(call => call.path.startsWith('browser/tabs?tab=')).length > count, count))
+    if (signed) await page.getByRole('button', { name: 'Dialog or pop-up not showing? Show the whole window' }).waitFor()
+    await setFlag(1760000000000)
+    await notice.waitFor()
+    assert.equal(await page.locator('.browser-saved').count(), 0)
+    const dismiss = notice.getByRole('button', { name: 'Dismiss' })
+    const recover = notice.getByRole('button', { name: 'Show the whole window', exact: true })
+    for (const button of await notice.getByRole('button').all()) {
+      const box = await button.boundingBox()
+      assert(box.width >= 24 && box.height >= 24 && box.x + box.width <= 320)
+    }
+    if (!signed) {
+      assert.equal(await notice.locator('span').textContent(),
+        'Chrome may have blocked a pop-up from this page. To allow pop-ups, open the page in the signed-in browser.')
+      assert.equal(await recover.count(), 0)
+      await setFlag(null)
+      await notice.waitFor({ state: 'detached' })
+      assert.equal(await status.evaluate(el => el.getBoundingClientRect().height), 0)
+      console.log('Browser popup notice: Test copy and flag clearing pass at 320 px')
+      return
+    }
+    await dismiss.press('Enter')
+    await notice.waitFor({ state: 'detached' })
+    await waitPoll()
+    assert.equal(await notice.count(), 0, 'a later poll does not restore that dismissed value')
+    await setFlag(1760000001000)
+    await notice.waitFor()
+    await recover.press('Enter')
+    await notice.getByText("In Chrome's address bar, open the pop-up icon at the right. Choose Always allow, then Done, and use the page's button again.").waitFor()
+    assert.equal(await recover.count(), 0)
+    await setFlag(null)
+    await notice.waitFor({ state: 'detached' })
+
+    await page.evaluate(() => {
+      window.extraTabs = Array.from({ length: 10 }, (_, i) => ({ ...window.tab, id: `filler-${i}`, title: `Filler tab ${i}` }))
+      window.popup = { ...window.tab, id: 'popup', title: 'Popup tab', opener: 'fixture', blocked_popup_at: 1760000000000 }
+      window.front = 'popup'
+    })
+    await page.getByRole('tab', { name: /Popup tab/, selected: true }).waitFor()
+    await notice.waitFor() // this tab can show the timestamp already dismissed on the opener
+    const strip = await page.locator('.browser-tab-strip').boundingBox()
+    const close = await page.locator('.browser-tab.active .browser-tab-close').boundingBox()
+    assert(close.x >= strip.x && close.x + close.width <= strip.x + strip.width, 'the selected popup can be closed without scrolling')
+    await page.evaluate(() => { window.front = 'fixture' })
+    await page.getByRole('tab', { name: /Fixture tab/, selected: true }).waitFor()
+    const visibility = value => page.evaluate(value => {
+      Object.defineProperty(document, 'visibilityState', { configurable: true, value })
+      document.dispatchEvent(new Event('visibilitychange'))
+    }, value)
+    await visibility('hidden')
+    await page.evaluate(() => new Promise(done => requestAnimationFrame(() => requestAnimationFrame(done))))
+    await page.evaluate(() => { window.front = 'popup' })
+    await visibility('visible')
+    await page.getByRole('tab', { name: /Popup tab/, selected: true }).waitFor()
+    assert.equal(await page.evaluate(() => window.calls.filter(call => call.path === 'browser/show').length), 0)
+    await page.evaluate(() => { window.popup = null; window.front = null; window.extraTabs = [] })
+    await page.getByRole('tab', { name: /Fixture tab/, selected: true }).waitFor()
+    await notice.waitFor({ state: 'detached' })
+    await page.getByRole('tab', { name: /Tablet tab/ }).click()
+    await page.waitForFunction(() => window.calls.some(call => call.path === 'browser/show' && call.body.tab === 'tablet'))
+    console.log('Browser popup notice: Signed copy, dismissal, front, visibility, opener fallback and explicit tab selection pass at 320 px')
+  } finally {
+    await context.close()
+  }
+}
+
 async function main() {
   const { createServer } = await import('vite')
   const evidence = process.env.TETHER_BROWSER_TEST_SHOTS || resolve(__dirname, '../.work-notes/2026-11-14-selkies-live')
@@ -334,12 +477,21 @@ async function main() {
     window.tab = {id:'fixture', title:'Fixture tab', url:'https://example.com/', mode:'private', preset:'desktop', width:1280, height:800, touch:false, ...(window.fixtureTab || {})};
     const tablet = {...window.tab, ...presets[2], id:'tablet', preset:'tablet', title:'Tablet tab', mode:'private', controller:'user'};
     window.run = 'run-1'; window.livePort = window.livePort || ${livePort};
-    const api = async (path, body) => {
-      window.calls.push({path, body});
+    const api = async (path, body, signal) => {
+      const call = {path, body};
+      window.calls.push(call);
       if (path.startsWith('browser/tabs')) {
         if (window.resizeFixture && path.startsWith('browser/tabs?tab=')) window.fittedWidth = window.fixtureDisplayWidth;
-        const chrome = new URLSearchParams(path.split('?')[1]).get('browser') === 'chrome';
-        return {tabs:[window.tab, tablet], presets, nav:{back:true,forward:false}, ...(chrome ? {} : {live:'/browser/live/', live_port:window.livePort, live_run:window.run}), window_view:window.wholeWindow ?? false};
+        const query = new URLSearchParams(path.split('?')[1]);
+        if (window.holdWaitPoll && query.has('wait_version')) return new Promise((resolve, reject) => {
+          call.waiting = true;
+          signal.addEventListener('abort', () => { call.aborted = true; reject(signal.reason); }, {once:true});
+        });
+        const chrome = query.get('browser') === 'chrome';
+        const tabs = chrome && window.chromeGrant ? [{...window.tab, ...window.chromeGrant}]
+          : [window.tab, tablet, ...(window.extraTabs || []), ...(window.popup ? [window.popup] : [])];
+        return {tabs, front:window.front, version:17,
+          presets, nav:{back:true,forward:false}, ...(chrome ? {} : {live:'/browser/live/', live_port:window.livePort, live_run:window.run}), window_view:window.wholeWindow ?? false};
       }
       if (path === 'browser/window-view') {
         window.wholeWindow = body.enabled;
@@ -382,6 +534,12 @@ async function main() {
     }] })
     await server.listen()
     browser = await chromium.launch({ executablePath: process.env.MOBILE_TMUX_CHROME || '/usr/bin/google-chrome', headless: true, args: ['--no-sandbox'] })
+    const fixtureUrl = `http://127.0.0.1:${server.httpServer.address().port}/chat/live-view-fixture/`
+    await exerciseChromeWatch(browser, fixtureUrl, 'test', 320)
+    await exerciseChromeWatch(browser, fixtureUrl, 'signed', 1280)
+    await exerciseVersionedPoll(browser, fixtureUrl)
+    await exercisePopupNotice(browser, fixtureUrl, true)
+    await exercisePopupNotice(browser, fixtureUrl, false)
     await exerciseFloatResize(browser, `http://127.0.0.1:${server.httpServer.address().port}/chat/live-view-fixture/`)
     for (const [width, height, touch, agent, down, giveBack, signed] of [
       [1280, 900, false], [320, 700, true], [768, 1024, true, true], [1280, 900, false, false, true], [320, 700, true, false, true],
@@ -507,9 +665,9 @@ async function main() {
       const box = await frame.boundingBox(), stage = await page.locator('.browser-stage').boundingBox()
       assert(Math.abs(box.width - stage.width) < 1 && Math.abs(box.height - stage.height) < 1, 'live view fills the stage')
       assert.equal(await page.frameLocator('iframe.browser-live').locator('body').evaluate(() => devicePixelRatio), dpr)
-      await page.waitForFunction(() => window.calls.some(call => call.path === 'browser/show' && call.body.tab === 'fixture'))
       // No stream brings tab titles and history, so the panel polls for them, named by its tab.
       await page.waitForFunction(() => window.calls.filter(call => call.path.startsWith('browser/tabs?tab=fixture')).length >= 2, null, { timeout: 6000 })
+      assert.equal(await page.evaluate(() => window.calls.filter(call => call.path === 'browser/show').length), 0)
       assert(await page.getByRole('button', { name: 'Back', exact: true }).isEnabled() === !agent)
       assert.equal(await page.evaluate(() => document.documentElement.scrollWidth > innerWidth), false, `no overflow at ${width}px`)
       await page.screenshot({ path: resolve(evidence, `live-${width}${agent ? '-agent' : signed ? '-signed' : ''}.png`) })
@@ -654,7 +812,7 @@ async function main() {
       await page.getByRole('button', { name: 'Display: Desktop · Low data', exact: true }).waitFor()
       const loads = liveLoads
       await page.evaluate(() => { window.run = 'run-2' })
-      await page.waitForFunction(() => window.calls.filter(call => call.path === 'browser/tabs?tab=fixture').length >= 3, null, { timeout: 6000 })
+      await page.waitForFunction(() => window.calls.filter(call => call.path.startsWith('browser/tabs?tab=fixture')).length >= 3, null, { timeout: 6000 })
       for (let wait = 0; wait < 50 && liveLoads === loads; wait++) await page.waitForTimeout(100)
       assert.equal(liveLoads, loads + 1, 'a new run reloads the live view once')
       await assertPictureMenu(page, 'Display: Desktop · Standard', 'Standard')

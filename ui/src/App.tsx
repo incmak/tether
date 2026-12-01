@@ -535,8 +535,8 @@ function App() {
   // The panel column beside the slots (PanelColumn.tsx), saved with this session's layout.
   const setPanels: SetPanels = change => update(current => { const stored = deskFor(current.layout, deskKey); return { layout: withDesk(current.layout, deskKey, { ...stored, ...withPanels(stored, change(stored)) }) } })
   // "Watch" in a chat's browser card (AgentBrowser.tsx): show the Browser panel, or the full-screen sheet without a workspace.
-  const watchRef = useRef({ panel: false, open: false, setPanels })
-  useLayoutEffect(() => { watchRef.current = { panel: !!view, open: hasPanel(panelCols(desk), 'browser'), setPanels } })
+  const watchRef = useRef({ panel: false, open: false, sheet: false, setPanels })
+  useLayoutEffect(() => { watchRef.current = { panel: !!view, open: hasPanel(panelCols(desk), 'browser'), sheet: browserSheet, setPanels } })
   const paneLabels = useMemo(() => panes.map(item => ({ id: item.id, label: [paneTitle(item), shownIndex(item)].filter(Boolean).join(' ') })), [panes])
   const dockBrowser = () => {
     const { open, setPanels: change } = watchRef.current
@@ -549,13 +549,19 @@ function App() {
     const onWatch = (event: Event) => {
       const detail = (event as CustomEvent<BrowserWatch>).detail
       if (detail && forwardBrowserWatch(detail)) return
-      const { panel, open, setPanels: change } = watchRef.current
+      const { panel, open, sheet, setPanels: change } = watchRef.current
+      if (detail?.tab && (panel ? !open : !sheet)) {
+        const browser = detail.browser ?? 'test'
+        try { localStorage.setItem('tether-browser-which', browser) } catch { /* private mode */ }
+        // The panel does not exist yet to receive the user's explicit Watch action.
+        if (browser !== 'chrome') void api('browser/show', { tab: detail.tab, browser }).catch(error => setNotice(errorText(error)))
+      }
       if (!panel) setBrowserSheet(true)
       else if (!open) togglePanelKind(change, 'browser')
     }
     window.addEventListener(WATCH_EVENT, onWatch)
     return () => window.removeEventListener(WATCH_EVENT, onWatch)
-  }, [])
+  }, [api])
   useEffect(() => setPaneLabels(paneLabels), [paneLabels])
   const focusSlot = (index: number) => {
     const target = slotPanes[index]

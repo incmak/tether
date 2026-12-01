@@ -668,6 +668,9 @@ class Proxy:
         with self.lock:
             return any(context in client.contexts for client in self.clients if not client.closed)
 
+    def owns_target(self, target_id):
+        return False  # Test browser agent pages are identified by context.
+
     def browser_stopped(self):
         with self.lock:
             clients = list(self.clients)

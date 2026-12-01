@@ -4295,6 +4295,9 @@ if __name__ == '__main__':
     import browser
     import pane_view
     import detection_rules
+    browser.LOG.setLevel(logging.INFO)
+    browser.LOG.addHandler(logging.StreamHandler())
+    browser.LOG.propagate = False
     detection_rules.save_last_good()
     panel_browsers = (('test', browser.BROWSER), ('signed', browser.SIGNED_BROWSER))
     if any(not 1 <= port <= 65535 for port in (browser_container.LIVE_PORT, browser_container.SIGNED_LIVE_PORT)):
