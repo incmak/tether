@@ -2,6 +2,7 @@
 import unittest_isolated  # noqa: F401  (B290: isolate before fixtures)
 from concurrent.futures import ThreadPoolExecutor
 from io import BytesIO
+from itertools import permutations, product
 import json
 import os
 from pathlib import Path
@@ -165,6 +166,76 @@ class FridayNotesTests(unittest.TestCase):
         decorated = {'title': 'Release 🚀', 'state': 'open'}
         plain = {'title': 'Release', 'state': 'open'}
         self.assertIs(notes.find([decorated, plain], 'release'), plain)
+
+    def assert_full_match_beats_words_match(self, full_title, words_title, name):
+        # Through hold, the full form title comes first: a later hold of the shorter title joins the longer one.
+        # A later note lists its topic first, so check both list orders.
+        for number, touched in enumerate((full_title, words_title)):
+            with self.subTest(listed_first=touched, name=name), patch.dict(
+                    os.environ, {'TETHER_FRIDAY_NOTES': str(self.folder / str(number))}):
+                full_id, words_id = self.hold(full_title)['id'], self.hold(words_title)['id']
+                self.assertEqual((full_id, words_id), ('T1', 'T2'))
+                touched_id = full_id if touched == full_title else words_id
+                self.assertEqual(self.hold(touched, ['Touch.'], now=NOW + 1)['id'], touched_id)
+                topics = notes.listing(NOW + 1)['topics']
+                self.assertEqual(topics[0]['id'], touched_id)
+                for match_sent in (False, True):
+                    with self.subTest(match_sent=match_sent):
+                        self.assertEqual(notes.find(topics, name, match_sent=match_sent)['id'], full_id)
+                with self.subTest(action='hold'):
+                    updated = self.hold(name, ['Keep this.'], now=NOW + 2)
+                    counts = {topic['id']: len(topic['notes']) for topic in notes.listing(NOW + 2)['topics']}
+                    expected = {full_id: 2 + (touched_id == full_id), words_id: 1 + (touched_id == words_id)}
+                    self.assertEqual((updated['id'], counts), (full_id, expected))
+
+    def test_name_match_prefers_trademark_full_form_over_words_in_either_list_order(self):
+        self.assert_full_match_beats_words_match('Release ™', 'Release TM 🚀', 'Release TM')
+
+    def test_name_match_prefers_circled_letter_full_form_over_words_in_either_list_order(self):
+        self.assert_full_match_beats_words_match('Plan Ⓐ', 'Plan A 🚀', 'Plan A')
+
+    def test_name_match_always_prefers_the_title_with_the_matching_full_form(self):
+        titles = ('Release', 'Release ™', 'Release ℠', 'Release Ⓐ', 'Release 1️⃣', 'Release A\u20dd',
+                  'Release 🚀', 'Release TM 🚀', 'Release A 🚀', 'Release notes')
+        names = titles + ('Release TM', 'Release SM', 'Release A', 'release tm')
+        full_forms = {name: notes._forms(name).full for name in names}
+        for first, second in permutations(titles, 2):
+            if full_forms[first] == full_forms[second]:
+                continue
+            expected = {'title': first, 'state': 'open'}
+            topics = [expected, {'title': second, 'state': 'open'}]
+            for name, match_sent in product(names, (False, True)):
+                if full_forms[name] == full_forms[first]:
+                    with self.subTest(first=first, second=second, name=name, match_sent=match_sent):
+                        self.assertIs(notes.find(topics, name, match_sent=match_sent), expected)
+
+    def test_name_match_partially_matches_spoken_names_against_full_symbol_forms(self):
+        for number, (title, name) in enumerate((('Release ™ plan', 'Release TM'), ('Plan Ⓐ notes', 'Plan A'))):
+            with self.subTest(title=title, name=name), patch.dict(
+                    os.environ, {'TETHER_FRIDAY_NOTES': str(self.folder / str(number))}):
+                saved = self.hold(title)
+                self.assertEqual(notes.find(notes.listing(NOW)['topics'], name), saved)
+
+    def test_name_match_accepts_names_that_start_with_a_mark(self):
+        topics = [{'title': 'Sounds Good', 'state': 'open'}]
+        for codepoint in range(sys.maxunicode + 1):
+            char = chr(codepoint)
+            if not unicodedata.category(char).startswith('M'):
+                continue
+            for name in (char, char + 's'):
+                with self.subTest(action='forms', name=name):
+                    self.assertTrue(notes._forms(name).full)
+            with self.subTest(action='find', name=char + 's'):
+                notes.find(topics, char + 's', open_only=False, match_sent=True)
+        with self.subTest(action='find', name='yes that´s it'):
+            notes.find(topics, 'yes that´s it', open_only=False, match_sent=True)
+        with self.subTest(action='hold', name='\u0301 plan'):
+            try:
+                saved = self.hold('\u0301 plan', ['Keep this.'])
+            except notes.NotesError:
+                pass
+            else:
+                self.assertEqual(notes.listing(NOW)['topics'], [saved])
 
     def test_name_match_keeps_flag_tags(self):
         wales = '🏴\U000e0067\U000e0062\U000e0077\U000e006c\U000e0073\U000e007f'

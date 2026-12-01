@@ -44,9 +44,14 @@ export function placeAfterDrop(before: FitNote[], after: FitNote[], tapped: numb
   for (let k = tapped - 1; k >= 0; k--) order.push(k)
   if (!dropped) return followNote(before, after, order)
   // The server removed the note at the tapped place. Unless another client removed an earlier
-  // note first, that is the tapped note, so fit without it. If the refreshed list needs the
-  // tapped note to fit as far, it is still there: a later twin went instead.
+  // note first, that is the tapped note, so fit without it.
   const rest = before.filter((_, k) => k !== tapped)
-  if (fitLength(rest, after) < fitLength(before, after)) return followNote(before, after, order)
+  if (fitLength(rest, after) < fitLength(before, after)) {
+    // The list needs the tapped note to fit as far. If an earlier note is gone, a later twin went
+    // instead and the tapped note is still there. If every earlier note can still be in place, the
+    // list is older than the drop (a failed refresh keeps the old list): skip the tapped note.
+    if (followNote(before, after, [tapped]) < tapped) return followNote(before, after, order)
+    return followNote(before, after, order.slice(1))
+  }
   return followNote(rest, after, order.slice(1).map(k => k > tapped ? k - 1 : k))
 }

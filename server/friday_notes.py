@@ -300,7 +300,7 @@ def _forms(name) -> Forms:
             elif category.startswith('M'):
                 if not token:
                     kind = 'symbol'
-                    if unicodedata.category(previous).startswith('P'):
+                    if previous and unicodedata.category(previous).startswith('P'):
                         token.append(previous)
                 elif category == 'Me' and kind == 'word':
                     base = len(token) - 1
@@ -346,16 +346,18 @@ def find(topics, name, *, open_only=True, match_sent=False):
         if open_only and topic['state'] != 'open':
             continue
         title_words, title_full, _ = _forms(topic['title'])
-        title = title_words if spoken else title_full
-        if title == full:
+        # A name matches a title's full form. A spoken name cannot say symbols, so it also matches the title's words.
+        if title_full == full or (spoken and title_words == full):
             exact.append((topic, title_full))
-        # A part of a name matches. A spoken name cannot say symbols, so it may be part of the title's words.
-        # A shorter title must keep its symbols: spoken Release 1 is not Release 1⃣ or Release 🚀.
+        # A part of a name matches, in the same forms. A shorter title must keep its symbols:
+        # spoken Release 1 is not Release 1⃣ or Release 🚀.
         elif (topic['state'] == 'open' or match_sent) and words and title_words and (
-                f' {full} ' in f' {title} ' or f' {title_full} ' in f' {full} ') and (
+                f' {full} ' in f' {title_full} ' or (spoken and f' {full} ' in f' {title_words} ')
+                or f' {title_full} ' in f' {full} ') and (
                 not symbols or all(symbol in title_full.split(' ') for symbol in symbols)):
             matches.append(topic)
     if exact:
+        # A full form match wins over a match of the words alone.
         exact = [match for match in exact if match[1] == full] or exact
         matches = [topic for topic, _ in exact]
         if not match_sent and len({title_full for _, title_full in exact}) == 1:

@@ -60,7 +60,7 @@ const outcomesByKind = {
   untouched: ['refused', 'no-answer'],
 }
 
-function focusFailures(rule, maxLength) {
+function focusFailures(rule, maxLength, { stale = false } = {}) {
   const kinds = [{ at: 1, text: 'T' }, { at: 2, text: 'T' }, { at: 3, text: 'U' }]
   const appendBefore = [null, { at: 8, text: 'T' }, { at: 8, text: 'U' }]
   const appendAfter = [null, { at: 9, text: 'T' }, { at: 9, text: 'U' }]
@@ -84,27 +84,40 @@ function focusFailures(rule, maxLength) {
       for (const tapped of identities) {
         const wanted = order(tapped, length)
         const byObservation = new Map()
+        const observe = (after, key, truth, outcomes) => {
+          for (const outcome of outcomes) {
+            const observation = `${outcome}:${key}`
+            if (!byObservation.has(observation)) byObservation.set(observation, { after, outcome, truths: new Set() })
+            byObservation.get(observation).truths.add(truth)
+            histories++
+          }
+        }
+        const beforeKey = stale && before.map(note => codes.get(note)).join('')
         for (const keptBefore of subsets[length]) {
           for (const addedBefore of appendBefore) {
             // Identities are positions in this value table, even for exact twins.
             const values = [...before, addedBefore]
             const current = addedBefore ? [...keptBefore, length] : keptBefore
+            const currentValues = stale && current.map(identity => values[identity])
+            const currentKey = stale && currentValues.map(note => codes.get(note)).join('')
             const contractResult = values[current[tapped]]?.text === before[tapped].text ? 'removal' : 'refusal'
             for (const kind of [contractResult, 'untouched']) {
+              const outcomes = outcomesByKind[kind]
               const remaining = kind === 'removal' ? current.filter((_, index) => index !== tapped) : current
               for (const positions of subsets[remaining.length]) {
                 const keptAfter = positions.map(index => remaining[index])
                 const survivor = wanted.find(identity => keptAfter.includes(identity))
                 const truth = keptAfter.indexOf(survivor)
+                const beforeTruth = stale && identities.indexOf(survivor)
+                const currentTruth = stale && current.indexOf(survivor)
                 const keptValues = keptAfter.map(identity => values[identity])
                 for (const addedAfter of appendAfter) {
                   const after = addedAfter ? [...keptValues, addedAfter] : keptValues
                   const key = after.map(note => codes.get(note)).join('')
-                  for (const outcome of outcomesByKind[kind]) {
-                    const observation = `${outcome}:${key}`
-                    if (!byObservation.has(observation)) byObservation.set(observation, { after, outcome, truths: new Set() })
-                    byObservation.get(observation).truths.add(truth)
-                    histories++
+                  observe(after, key, truth, outcomes)
+                  if (stale) {
+                    observe(before, beforeKey, beforeTruth, outcomes)
+                    observe(currentValues, currentKey, currentTruth, outcomes)
                   }
                 }
               }
@@ -133,17 +146,54 @@ function focusFailures(rule, maxLength) {
 
 test('placeAfterDrop agrees with the possible server drop histories', () => {
   assert.equal(typeof placeAfterDrop, 'function', 'heldNoteFocus.ts must export placeAfterDrop')
+  assertDropHistories('placeAfterDrop exhaustive', 5)
+})
+
+function assertDropHistories(label, maxLength, options) {
   const start = performance.now()
   const { befores, histories, counts, failures } = focusFailures(
-    (b, a, t, o) => placeAfterDrop(b, a, t, o === 'success'), 5,
+    (b, a, t, o) => placeAfterDrop(b, a, t, o === 'success'), maxLength, options,
   )
   const elapsed = (performance.now() - start).toFixed(1)
-  console.log(`placeAfterDrop exhaustive: ${befores} befores, ${histories} histories in ${elapsed} ms`)
+  console.log(`${label}: ${befores} befores, ${histories} histories in ${elapsed} ms`)
   for (const [outcome, count] of Object.entries(counts)) {
     console.log(`${outcome}: ${count.groups} groups, ${count.agreed} agreed, ${count.ambiguous} ambiguous, ${count.failures} failures`)
   }
   assert.deepEqual(Object.values(counts).map(count => count.failures), [0, 0, 0],
     `Failing groups (showing ${failures.length}):\n${failures.map(failure => JSON.stringify(failure)).join('\n')}`)
+}
+
+test('placeAfterDrop agrees when the screen shows a list from before the drop', () => {
+  assertDropHistories('placeAfterDrop exhaustive with stale reads', 4, { stale: true })
+})
+
+function ce3c6e1aPlaceAfterDrop(before, after, tapped, dropped) {
+  function fitLength(before, after) {
+    let length = 0
+    for (let k = 0; k < before.length && length < after.length; k++) {
+      if (before[k].at === after[length].at && before[k].text === after[length].text) length++
+    }
+    return length
+  }
+
+  const order = [tapped]
+  for (let k = tapped + 1; k < before.length; k++) order.push(k)
+  for (let k = tapped - 1; k >= 0; k--) order.push(k)
+  if (!dropped) return followNote(before, after, order)
+  const rest = before.filter((_, k) => k !== tapped)
+  if (fitLength(rest, after) < fitLength(before, after)) return followNote(before, after, order)
+  return followNote(rest, after, order.slice(1).map(k => k > tapped ? k - 1 : k))
+}
+
+test('the stale drop oracle rejects the ce3c6e1a success rule', () => {
+  const start = performance.now()
+  const { counts, failures } = focusFailures(
+    (b, a, t, o) => ce3c6e1aPlaceAfterDrop(b, a, t, o === 'success'), 4, { stale: true },
+  )
+  console.log(`ce3c6e1a success rule with stale reads in ${(performance.now() - start).toFixed(1)} ms: ${JSON.stringify(
+    Object.fromEntries(Object.entries(counts).map(([outcome, count]) => [outcome, count.failures])))}`)
+  console.log(`Sample: ${JSON.stringify(failures.find(failure => failure.outcome === 'success'))}`)
+  assert.ok(counts.success.failures > 0)
 })
 
 test('the drop oracle rejects the dfecebc1 success rule', () => {
@@ -173,6 +223,9 @@ test('the drop oracle rejects a failure path that skips the tapped note', () => 
 const exactTwins = [twin, twin, twin]
 const twoTwins = [twin, twin]
 const nearTwins = [{ at: 3, text: 'A' }, { at: 1, text: 'T' }, { at: 2, text: 'T' }]
+const [a, b, c] = [{ at: 1, text: 'A' }, { at: 2, text: 'B' }, { at: 3, text: 'C' }]
+const distinct = [a, b, c]
+const x = { at: 3, text: 'X' }
 for (const { name, before, after, tapped, dropped, expected } of [
   { name: 'removing the first of three exact twins focuses the new first twin',
     before: exactTwins, after: twoTwins, tapped: 0, dropped: true, expected: 0 },
@@ -184,6 +237,20 @@ for (const { name, before, after, tapped, dropped, expected } of [
     before: exactTwins, after: exactTwins, tapped: 1, dropped: false, expected: 1 },
   { name: 'a successful drop that removed a later near twin keeps focus on the tapped note',
     before: nearTwins, after: [nearTwins[1]], tapped: 1, dropped: true, expected: 0 },
+  { name: 'a stale list after removing A focuses B',
+    before: distinct, after: distinct, tapped: 0, dropped: true, expected: 1 },
+  { name: 'a stale list after removing B focuses C',
+    before: distinct, after: distinct, tapped: 1, dropped: true, expected: 2 },
+  { name: 'a stale list after removing C focuses B',
+    before: distinct, after: distinct, tapped: 2, dropped: true, expected: 1 },
+  { name: 'a stale list after removing the only note has no note to focus',
+    before: [a], after: [a], tapped: 0, dropped: true, expected: -1 },
+  { name: 'a stale list after removing the first twin focuses the next twin',
+    before: exactTwins, after: exactTwins, tapped: 0, dropped: true, expected: 1 },
+  { name: 'a stale list after removing the last twin focuses the previous twin',
+    before: exactTwins, after: exactTwins, tapped: 2, dropped: true, expected: 1 },
+  { name: 'a read after X is removed keeps focus on the tapped twin when the later twin was dropped',
+    before: [x, twin, twin], after: twoTwins, tapped: 1, dropped: true, expected: 0 },
 ]) {
   test(name, () => {
     const actual = placeAfterDrop(before, after, tapped, dropped)

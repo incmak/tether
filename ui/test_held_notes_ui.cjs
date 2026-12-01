@@ -16,9 +16,12 @@ import { useEffect, useState } from 'react'
 import { HeldNotes } from './HeldNotes'
 import { NOTES_PATH, useHeldNotes } from './fridayNotes'
 const w = window as any
-w.listing = []; w.calls = []; w.onDrop = () => ({ ok: true })
+w.listing = []; w.calls = []; w.failListing = false; w.onDrop = () => ({ ok: true })
 const api: any = async (path: string, body?: unknown) => {
-  if (path === NOTES_PATH) return { topics: w.listing }
+  if (path === NOTES_PATH) {
+    if (w.failListing) throw new Error('Listing unavailable.')
+    return { topics: w.listing }
+  }
   w.calls.push([path, body])
   return w.onDrop(body)
 }
@@ -48,6 +51,7 @@ const apart = [topic('T1', 'Urgent Call Spec', [note('Ring twice.', 1), note('Us
 const shiftedTwins = [topic('T1', 'Urgent Call Spec', [note('Ring twice.', 1), note('Call Ana.', 1), note('Ring twice.', 1), note('Use Twilio.', 2)])]
 const threeTwins = [note('Twin', 1), note('Between', 2), note('Twin', 1), note('After', 3), note('Twin', 1), note('End', 4)]
 const exactTwins = [note('Twin', 1), note('Twin', 1), note('Twin', 1)]
+const distinct = [note('A', 1), note('B', 2), note('C', 3)]
 const long = [topic('T1', 'Urgent Call Spec', Array.from({ length: 14 }, (_, n) => note(`Note ${n + 1}: ring for 30 seconds, then fall back to a push.`, n)))]
 
 async function main() {
@@ -178,7 +182,7 @@ async function main() {
       check(`a successful removal focuses the next twin after its copy number changes at ${width}`,
         shiftedNextFocus === 'Remove note 1', shiftedNextFocus)
 
-      for (const { name, removed, tapped, refused, label, text, notes = threeTwins, shot } of [
+      for (const { name, removed, tapped, refused, failListing = false, label, text, notes = threeTwins, shot } of [
         { name: 'a 409 follows the tapped middle twin when the first twin is gone',
           removed: [0], tapped: 3, refused: true, label: 'Remove note 2', text: 'Twin' },
         { name: 'a 409 focuses After when the tapped middle twin is gone',
@@ -193,26 +197,45 @@ async function main() {
           notes: exactTwins, removed: [2], tapped: 3, refused: false, label: 'Remove note 2', text: 'Twin' },
         { name: 'a 409 on the middle twin with no change keeps focus on it',
           notes: exactTwins, removed: [], tapped: 2, refused: true, label: 'Remove note 2', text: 'Twin' },
+        { name: 'a successful removal of note 1 whose refresh fails focuses note 2',
+          notes: distinct, removed: [0], tapped: 1, failListing: true, label: 'Remove note 2', text: 'B', shot: 'refresh-fails-first' },
+        { name: 'a successful removal of note 2 whose refresh fails focuses note 3',
+          notes: distinct, removed: [1], tapped: 2, failListing: true, label: 'Remove note 3', text: 'C' },
+        { name: 'a successful removal of note 3 whose refresh fails focuses note 2',
+          notes: distinct, removed: [2], tapped: 3, failListing: true, label: 'Remove note 2', text: 'B' },
       ]) {
         await open([topic('T1', 'Urgent Call Spec', notes)], size)
         const remaining = notes.filter((_, index) => !removed.includes(index))
-        await page.evaluate(({ listing, refused }) => {
+        await page.evaluate(({ listing, refused, failListing }) => {
           window.onDrop = () => {
             window.listing = listing
             if (refused) throw new Error('Those notes changed. Look at the list again.')
+            window.failListing = failListing
             return { ok: true }
           }
-        }, { listing: [topic('T1', 'Urgent Call Spec', remaining)], refused })
+        }, { listing: [topic('T1', 'Urgent Call Spec', remaining)], refused, failListing })
         await page.getByRole('button', { name: `Remove note ${tapped}`, exact: true }).click()
         await page.getByRole('button', { name: `Confirm: remove note ${tapped}`, exact: true }).click()
         if (refused) await page.getByRole('alert').waitFor()
-        await page.locator('.live-held-remove').nth(remaining.length).waitFor({ state: 'detached' })
-        await page.locator('.live-held-remove:not(:disabled)').first().waitFor()
+        const enabledRemove = page.locator('.live-held-remove:not(:disabled)')
+        if (failListing) {
+          await page.getByRole('button', { name: `Remove note ${tapped}`, exact: true }).and(enabledRemove).waitFor()
+        } else {
+          await page.locator('.live-held-remove').nth(remaining.length).waitFor({ state: 'detached' })
+          await enabledRemove.first().waitFor()
+        }
         const focused = await page.evaluate(() => ({
           label: document.activeElement?.getAttribute('aria-label'),
           text: document.activeElement?.closest('li')?.querySelector('span')?.textContent,
         }))
         check(`${name} at ${width}`, focused.label === label && focused.text === text, JSON.stringify(focused))
+        if (failListing) {
+          const noteCount = await page.locator('.live-held-sheet li').count()
+          const alertCount = await page.getByRole('alert').count()
+          check(`failed refresh after removing note ${tapped} keeps 3 notes and shows no alert at ${width}`,
+            noteCount === 3 && alertCount === 0, JSON.stringify({ noteCount, alertCount }))
+          await page.evaluate(() => { window.failListing = false })
+        }
         if (shot) await page.screenshot({ path: path.join(SHOTS, `${shot}-${width}.png`) })
       }
     }
