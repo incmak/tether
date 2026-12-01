@@ -99,39 +99,54 @@ async function observeBeforeReload(context, selector) {
         })
       }
     }
+    // React 19 can also hold a commit: a Suspense retry commits up to 300 ms after the last fallback (a timer in
+    // timeoutHandle), and a suspended commit waits in cancelPendingCommit. Read the root fiber, as React DevTools does.
+    const fields = ['callbackNode', 'timeoutHandle', 'cancelPendingCommit']
+    const reactRoot = () => {
+      const container = document.getElementById('root')
+      const key = container && Object.keys(container).find(name => name.startsWith('__reactContainer$'))
+      const root = key && container[key]?.stateNode
+      return root && fields.every(name => name in root) ? root : null
+    }
     window.addEventListener('vite:preloadError', () => {
+      const root = reactRoot()
       // Let React's retry run in the old document before the reload response replaces it.
       requestAnimationFrame(() => {
         const task = new NativeMessageChannel()
+        const next = () => task.port2.postMessage(null)
         task.port1.onmessage = () => {
           if (queued) {
-            onDrain = () => task.port2.postMessage(null)
+            onDrain = next
             return
           }
           onDrain = undefined
+          if (root && (root.callbackNode !== null || root.timeoutHandle !== -1 || root.cancelPendingCommit !== null)) {
+            requestAnimationFrame(next)
+            return
+          }
           task.port1.close()
           task.port2.close()
           const visible = [...document.querySelectorAll(selector)].find(node => {
             const rect = node.getBoundingClientRect()
             return rect.width && rect.height && getComputedStyle(node).visibility === 'visible'
           })
-          console.info(prefix + (visible?.textContent?.trim() ?? ''))
+          console.info(prefix + (root ? visible?.textContent?.trim() ?? '' : 'React root fields not found: ' + fields.join(', ')))
         }
-        task.port2.postMessage(null)
+        next()
       })
     }, { once: true })
   }, { selector, prefix: oldDocumentPrefix })
 }
 
 async function checkBeforeReload(page, miss, reload, expected) {
-  // Move past React 19's Suspense throttle before the failed request starts the reload.
-  await page.clock.runFor(300)
   const oldDocument = page.waitForEvent('console', {
     predicate: message => message.text().startsWith(oldDocumentPrefix), timeout: 20000,
   })
   miss.release()
   const [message] = await Promise.all([oldDocument, reload.held])
-  assert.equal(message.text().slice(oldDocumentPrefix.length), expected, 'visible text in the held old document')
+  const text = message.text().slice(oldDocumentPrefix.length)
+  assert.equal(text, expected,
+    `visible text in the held old document: ${JSON.stringify(text)} (react-dom ${require('react-dom/package.json').version})`)
 }
 
 async function unexpectedCrash() {
@@ -182,7 +197,6 @@ async function main() {
         const reload = await holdRequest(run.context, `${ORIGIN}/chat/`, true)
         const row = '.session-row .session-title-name'
         await observeBeforeReload(run.context, row)
-        await run.page.clock.install()
         await run.page.goto(`${ORIGIN}/chat/`)
         await run.page.locator(row).filter({ hasText: 'Crash test' }).waitFor()
         // The first page shows the session name before its icon chunk fails, so the name alone cannot prove the reload
@@ -225,7 +239,6 @@ async function main() {
           await run.page.locator('.text-viewer[open]').getByRole('button', { name: 'Edit', exact: true }).click({ noWaitAfter: true })
         }
         await observeBeforeReload(run.context, '.text-viewer[open] .loading-note')
-        await run.page.clock.install()
         await run.page.goto(`${ORIGIN}/chat/`)
         const miss = await holdRequest(run.context, `${ORIGIN}/chat/assets/SourceEditor-*.js`)
         const reload = await holdRequest(run.context, `${ORIGIN}/chat/`)
