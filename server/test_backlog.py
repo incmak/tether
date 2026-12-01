@@ -92,7 +92,7 @@ class BacklogTests(unittest.TestCase):
         self.assertRegex(kept, r'- \[x\] Open web item #B61\n  - Done: [0-9-]+ [0-9:]+ [+-]\d{4} · shipped')
         self.assertNotIn('Old 1 #B1', kept)
         self.assertTrue(done.startswith('# Finished backlog items'))
-        self.assertRegex(done, r'\n## web \(moved [0-9-]+ [0-9:]+\)\n- \[x\] Newest done #B62\n  - Done: ok\n- \[x\] Old 1 #B1\n  - Done: word')
+        self.assertRegex(done, r'\n## web \(moved [0-9-]+ [0-9:]+ [+-]\d{4}\)\n- \[x\] Newest done #B62\n  - Done: ok\n- \[x\] Old 1 #B1\n  - Done: word')
         for number in range(1, 51):  # every item is in exactly one of the two files
             self.assertEqual((f'Old {number} #B{number}' in kept) + (f'Old {number} #B{number}' in done), 1, number)
         self.assertEqual(backlog.read()['next_id'], 63)

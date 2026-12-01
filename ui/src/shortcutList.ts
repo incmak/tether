@@ -62,7 +62,6 @@ export const SHORTCUT_GROUPS: readonly ShortcutGroup[] = [
     ['Copy the tmux pane name', '⌥⇧P'],
     ['Copy the tmux session name', '⌥⇧T'],
     ['Keyboard shortcuts', '⌘/'],
-    ['Keyboard shortcuts, when no text box has focus', '?'],
   ] },
 ]
 

@@ -14,6 +14,9 @@ import type { Anchor } from './hooks'
 import { goBack, goForward, reloadPage, setPlace, setPlaceHandler, setSearchOpener, setViewOpener, useNavAvailability } from './backNav'
 import { BACK_KEY, FORWARD_KEY, isNavKey } from './navKeys'
 import { usePrefs } from './prefs'
+import { chatCache } from './chatCache'
+import { chatDraftKey, editDraft, restoreDraft } from './chatDrafts'
+import type { DraftEdit } from './chatDrafts'
 import { resumeBackground } from './backgrounds'
 import { applyPhoto, usePhotoStage } from './photoLook'
 import { applyScheme } from './schemes'
@@ -272,9 +275,10 @@ function App() {
     root.dataset.textSize = prefs.textSize
   }, [themeShown, prefs.textSize])
   useLayoutEffect(() => { applyScheme(prefs.scheme); applyLayoutTheme(JSON.parse(lookTheme)) }, [prefs.scheme, lookTheme])
-  // Unsent drafts are part of the synced prefs: a reload, a pane switch or another device keeps them.
+  // Synced drafts belong to one conversation. Tombstones also sync when a draft is sent or restored.
   const reload = reloadPage
-  const setDraft = (id: string, text: string) => update(current => (current.drafts[id]?.text ?? '') === text ? {} : { drafts: { ...current.drafts, [id]: { text, at: Date.now() / 1000 } } })
+  const setDraft = (key: string, edit: DraftEdit) => update(current => ({ drafts: editDraft(current.drafts, key, edit) }))
+  const recoverDraft = useCallback((key: string, previous: string) => update(current => ({ drafts: restoreDraft(current.drafts, key, previous) })), [update])
   // An installed app on Android resumes instead of reloading. When it comes back to the front, check for a newer build.
   const [updated, setUpdated] = useState(false)
   useEffect(() => {
@@ -792,12 +796,6 @@ function App() {
         setMenu(current => current === 'shortcuts' ? null : 'shortcuts')
         return
       }
-      // ? does the same when no text box or sheet has focus.
-      if (event.key === '?' && !typing && !event.ctrlKey && !event.metaKey && !event.altKey && !document.querySelector('dialog[open]')) {
-        event.preventDefault()
-        setMenu('shortcuts')
-        return
-      }
       // ⌥B opens the backlog sheet and ⌥⇧B the backlog page, also from a text field. ⌘B is the sidebar. Read event.code: Alt+B types ∫ on a Mac.
       if (event.altKey && !event.ctrlKey && !event.metaKey && event.code === 'KeyB' && !document.querySelector('dialog[open]')) {
         event.preventDefault()
@@ -881,11 +879,15 @@ function App() {
   const [drawerPresent, setDrawerPresent] = useState(false)
   if (drawer && !drawerPresent) setDrawerPresent(true)
   useEffect(() => { if (!notice) return; const timer = setTimeout(() => setNotice(''), 5000); return () => clearTimeout(timer) }, [notice])
+  const appendMentions = (target: Pane, paths: string[]) => {
+    // Use the snapshot the composer shows. The pane list can lag after a native reset.
+    setDraft(chatDraftKey(target.id, chatCache.get(target.id) ?? target), current =>
+      current + (current && !/\s$/.test(current) ? ' ' : '') + mentionText(paths))
+  }
   // Files explorer → chat: "Add to message" puts @paths in the active chat's draft; "Terminal here" opens a side shell at a folder.
   const addToMessage = (paths: string[]) => {
     if (!pane || !paths.length) return setNotice('Open a chat first. Then add files to its message.')
-    const old = prefs.drafts[pane.id]?.text ?? ''
-    setDraft(pane.id, old + (old && !/\s$/.test(old) ? ' ' : '') + mentionText(paths))
+    appendMentions(pane, paths)
     chooseScreen('chats')
     setNotice(`Added ${paths.length === 1 ? paths[0] : `${paths.length} items`} to the message for ${paneTitle(pane)}.`)
     setTimeout(() => {
@@ -1141,7 +1143,8 @@ function App() {
     const onDropGroup = owner ? (id: string, group: string) => moveTabToStack(owner.id, id, group) : undefined
     return <Chat inWorkspace={desked} compactChrome={compactChrome} tablet={tablet} showTabs={showChatTabs} statusChips={chips && <>{agentControl(true)}{pinsControl(true)}</>}
       onBacklogAdd={(text, from) => setBacklogAdd({ text, pane: from })} headerExtra={wide ? undefined : <OldestButton compact sort={waitSort} onDeck={() => setDeck(true)} items={waiting} sessions={sessions} selected={openId} onOpen={openPane} />}
-      groupHooks={groupHooks} onDropGroup={onDropGroup} askBar={ask && target.writable ? <AskChips api={api} pane={target} ask={ask} onDone={setNotice} onUpdate={() => void refresh()} /> : undefined} allPanes={panes} sidePin={sidePin} liveReplyPreview={prefs.liveReplyPreview} headerSwipe={prefs.headerSwipe} key={target.id} pane={target} session={owner} api={api} onMenu={() => setDrawer(true)} onUpdate={() => void refresh()} draft={prefs.drafts[target.id]?.text ?? ''} setDraft={text => setDraft(target.id, text)} onOpenPane={slot ? (next: Pane) => openInSlot(next, slot.index) : openPane} onSessionActions={at => { if (owner) { setMenuAt(view ? at : undefined); setActionsDelete(false); setActions(owner.id) } }} onPaneActions={(id, at) => { setMenuAt(view ? at : undefined); setPaneClose(false); setPaneActions(id) }} tabPick={tabPickControls} onSplit={direction => void split(direction, target)} onFork={() => void fork(target)} onContinued={id => void openNewPane(id).catch(error => setNotice(errorText(error)))} onReorder={ids => { if (owner) update(current => ({ paneOrder: { ...current.paneOrder, [owner.id]: reorderPanes(groupSessions(panes).find(item => item.id === owner.id)!.panes, current.paneOrder[owner.id], ids) } })) }} micOk={!prefs.voiceOff} chime={prefs.voiceSound} readAloud={prefs.readAloud} handsFree={prefs.handsFree} slot={slot} running={running} />
+      drafts={prefs.drafts} editDraft={setDraft} recoverDraft={recoverDraft}
+      groupHooks={groupHooks} onDropGroup={onDropGroup} askBar={ask && target.writable ? <AskChips api={api} pane={target} ask={ask} onDone={setNotice} onUpdate={() => void refresh()} /> : undefined} allPanes={panes} sidePin={sidePin} liveReplyPreview={prefs.liveReplyPreview} headerSwipe={prefs.headerSwipe} key={target.id} pane={target} session={owner} api={api} onMenu={() => setDrawer(true)} onUpdate={() => void refresh()} onOpenPane={slot ? (next: Pane) => openInSlot(next, slot.index) : openPane} onSessionActions={at => { if (owner) { setMenuAt(view ? at : undefined); setActionsDelete(false); setActions(owner.id) } }} onPaneActions={(id, at) => { setMenuAt(view ? at : undefined); setPaneClose(false); setPaneActions(id) }} tabPick={tabPickControls} onSplit={direction => void split(direction, target)} onFork={() => void fork(target)} onContinued={id => void openNewPane(id).catch(error => setNotice(errorText(error)))} onReorder={ids => { if (owner) update(current => ({ paneOrder: { ...current.paneOrder, [owner.id]: reorderPanes(groupSessions(panes).find(item => item.id === owner.id)!.panes, current.paneOrder[owner.id], ids) } })) }} micOk={!prefs.voiceOff} chime={prefs.voiceSound} readAloud={prefs.readAloud} handsFree={prefs.handsFree} slot={slot} running={running} />
   }
   // Panel sizes and closed panels (PanelHandles.tsx), per layout on this device. Only the wide workspace uses them.
   const panelsOn = wide && !!view && !home && !files && !share
@@ -1276,15 +1279,13 @@ function App() {
     {noTerminal && <NoTerminal loaded={!!data} loading={loading} error={error} onRetry={() => void refresh()} onMenu={showSessions} />}
     {files && <Suspense fallback={<PanelLoading label="Files" />}><Explorer api={api} panes={panes} pane={pane} target={filesTarget} onTarget={() => setFilesTarget(null)} onAddToMessage={addToMessage} onTerminalHere={terminalHere} onPin={pinTarget} /></Suspense>}
     {(share || shareOpened) && <Suspense fallback={share && <PanelLoading label="Share" cover={!wide} />}><Share active={share} openShare={() => chooseScreen('share')} wide={wide} onAddToMessage={wide ? addToMessage : pane ? paths => {
-      const before = prefs.drafts[pane.id]?.text ?? ''
-      setDraft(pane.id, before + (before && !/\s$/.test(before) ? ' ' : '') + mentionText(paths))
+      appendMentions(pane, paths)
       choosePhoneScreen('chats', setScreen)
     } : undefined} /></Suspense>}
     {phoneFiles && <Suspense fallback={<PanelLoading label="Files" cover />}><ExplorerPhone api={api} target={filesTarget?.path ?? null} onTarget={() => setFilesTarget(null)} onPin={pinTarget} chatName={pane ? (pane.pane_name || owner?.name || pane.label) : undefined}
       onAddToChat={pane ? paths => {
         // "Add to chat": append @~/path to the open chat's unsent draft, then go back to the chat.
-        const before = prefs.drafts[pane.id]?.text ?? ''
-        setDraft(pane.id, before + (before && !/\s$/.test(before) ? ' ' : '') + mentionText(paths))
+        appendMentions(pane, paths)
         choosePhoneScreen('chats', setScreen)
         setNotice(paths.length === 1 ? `Added ${paths[0]} to the message.` : `Added ${paths.length} paths to the message.`)
       } : undefined} /></Suspense>}

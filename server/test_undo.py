@@ -46,6 +46,24 @@ class Private(unittest.TestCase):
 
 
 class StoreTests(Private):
+    def test_close_warning_reads_stored_conversation_and_legacy_drafts(self):
+        import server
+        env = server.undo_env()
+        env.entries = lambda: []
+        for pane, key, text in (
+                ('%4', '["%4","first-thread"]', 'known conversation'),
+                ('%5', '["%5",null,"codex"]', 'thread not known yet'),
+                ('%6', '%6', 'legacy pane draft')):
+            with self.subTest(key=key):
+                prefs_sync.save({'drafts': {key: {'text': text, 'at': time.time()}}})
+                effects = undo._close_effects(pane, env, name='Fixture')
+                self.assertIn(f'Its message box in Tether has unsent text: “{text}”.', effects)
+
+        prefs_sync.save({'drafts': {'["%44","other-thread"]': {'text': 'another pane', 'at': time.time()},
+                                   '["%40","cleared"]': {'text': '', 'at': time.time()}}})
+        for pane in ('%40', '%41'):
+            self.assertFalse(any('unsent text' in effect for effect in undo._close_effects(pane, env, name='Fixture')))
+
     def test_successful_close_offers_the_checkpoint_without_writing_another_step(self):
         tab = {'pane': '%1', 'name': 'Test tab', 'server': '10:20', 'options': {}, 'session_options': {}}
         with undo_store.acting('user'), undo_store.step():
