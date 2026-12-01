@@ -400,8 +400,9 @@ class Conflict(Exception):
 
 
 class ScreenReplyBlocked(RuntimeError):
-    def __init__(self):
-        super().__init__('Answer on the Tether card or in the terminal.')
+    def __init__(self, *, applying=False):
+        super().__init__('Claude is applying the answer. Try again in a moment.' if applying
+                         else 'Answer on the Tether card or in the terminal.')
 
 
 class HoldEpochChanged(RuntimeError):
@@ -707,10 +708,11 @@ def screen_reply(entry, *, possible_claude=False):
     dead = store.dead_processes(entry)
     with store.lock:
         store.prune(dead)
-        if pane in store.screen_actions or any(
-                item['state'] != 'retired' and item['identity'][0] == pane and item['agent'] is None
-                for item in store.records.values()):
-            raise ScreenReplyBlocked()
+        holds = [item['state'] for item in store.records.values()
+                 if item['state'] != 'retired' and item['identity'][0] == pane and item['agent'] is None]
+        if pane in store.screen_actions or holds:
+            # No pending card is left to answer when every hold already has its answer.
+            raise ScreenReplyBlocked(applying=bool(holds) and 'pending' not in holds)
         store.screen_actions.add(pane)
     token = _reserved_panes.set(reserved | {reservation})
     try:

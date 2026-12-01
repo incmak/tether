@@ -52,7 +52,11 @@ class PaneGuardTests(unittest.TestCase):
 
     def test_hook_retire_ack_keeps_live_process_reserved(self):
         handle = self.register()
+        with self.assertRaisesRegex(bridge.ScreenReplyBlocked, 'Answer on the Tether card'), bridge.screen_reply(ENTRY):
+            self.fail('A held pane accepted a write')
         self.answer(handle, 'allow')
+        with self.assertRaisesRegex(bridge.ScreenReplyBlocked, 'applying the answer'), bridge.screen_reply(ENTRY):
+            self.fail('A held pane accepted a write')
         self.assertEqual(self.store.poll(ENTRY, handle)['state'], 'answered')
         epoch = self.store.epoch(ENTRY['id'])
         for _ in range(2):
