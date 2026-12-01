@@ -258,7 +258,7 @@ class ExtensionZipTests(unittest.TestCase):
         self.enterContext(patch.object(auth, 'token', return_value='test-extension-token'))
         self.enterContext(patch.object(extension_zip, 'build', partial(extension_zip.build, self.root)))
         listener = self.enterContext(server.ThreadingHTTPServer(('127.0.0.1', 0), server.Handler))
-        thread = threading.Thread(target=listener.serve_forever, daemon=True)
+        thread = threading.Thread(target=listener.serve_forever, kwargs={'poll_interval': .01}, daemon=True)
         thread.start()
         self.addCleanup(thread.join, 5)
         self.addCleanup(listener.shutdown)
