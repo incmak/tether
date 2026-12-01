@@ -1,6 +1,7 @@
 import unittest_isolated  # noqa: F401  (B290: isolate before fixtures)
 import base64
 import concurrent.futures
+import os
 import socket
 import tempfile
 import threading
@@ -12,6 +13,7 @@ from unittest import mock
 
 import browser
 import browser_container
+import prefs_sync
 from test_browser import FakeChrome
 
 
@@ -45,6 +47,28 @@ class ContainerTests(unittest.TestCase):
         patcher = mock.patch.object(browser_container, 'docker_path', return_value='/usr/bin/docker')
         patcher.start()
         self.addCleanup(patcher.stop)
+
+    def test_run_args_read_the_current_synced_time_zone(self):
+        self.container.password = 'fixture'
+        with mock.patch.object(prefs_sync, 'FILE', Path(self.tmp.name) / 'prefs.json'), \
+                mock.patch.dict(os.environ, {}, clear=True):
+            prefs_sync.save({'timeZone': 'America/Los_Angeles'})
+            self.assertIn('TZ=America/Los_Angeles', self.container.run_args())
+            prefs_sync.save({'timeZone': 'Europe/Berlin'})
+            self.assertIn('TZ=Europe/Berlin', self.container.run_args())
+
+    def test_run_args_use_legacy_time_zone_without_a_preference(self):
+        self.container.password = 'fixture'
+        with mock.patch.object(prefs_sync, 'FILE', Path(self.tmp.name) / 'prefs.json'), \
+                mock.patch.dict(os.environ, {'TETHER_REMINDER_ZONE': 'Europe/Berlin'}, clear=True):
+            self.assertIn('TZ=Europe/Berlin', self.container.run_args())
+
+    def test_run_args_prefer_synced_time_zone_over_server_tz(self):
+        self.container.password = 'fixture'
+        with mock.patch.object(prefs_sync, 'FILE', Path(self.tmp.name) / 'prefs.json'), \
+                mock.patch.dict(os.environ, {'TZ': 'Etc/UTC'}):
+            prefs_sync.save({'timeZone': 'America/Los_Angeles'})
+            self.assertIn('TZ=America/Los_Angeles', self.container.run_args())
 
     def test_run_command_publishes_no_port_and_keeps_the_sandbox_on(self):
         self.container.start()

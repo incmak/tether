@@ -23,6 +23,7 @@ from uuid import uuid4
 import browser_container
 import paths
 import procinfo
+import tether_zone
 
 IDLE_SECONDS = 15 * 60
 CALL_TIMEOUT = 15
@@ -323,7 +324,7 @@ def launch(chrome, profile, extra=()):
                (os.POSIX_SPAWN_DUP2, to_child_r, 3),
                (os.POSIX_SPAWN_DUP2, from_child_w, 4)]
     try:
-        pid = os.posix_spawn(chrome, args, os.environ, file_actions=actions, setsid=True)
+        pid = os.posix_spawn(chrome, args, {**os.environ, 'TZ': tether_zone.name()}, file_actions=actions, setsid=True)
     except OSError:
         os.close(from_child_r)
         os.close(to_child_w)

@@ -36,6 +36,7 @@ import time
 from pathlib import Path
 
 import paths
+import tether_zone
 
 IMAGE = 'lscr.io/linuxserver/chromium@sha256:ff1b8235e20367c3b660d31892e14428687df75e2d62e274b7d8d40cf5537108'
 FILES = Path(__file__).resolve().parent / 'selkies'
@@ -102,13 +103,14 @@ class Container:
         return result.returncode == 0 and result.stdout.strip() == 'true'
 
     def run_args(self):
-        """The docker run command. No published port; the sockets are the only way in."""
+        """The docker run command. No published port; the sockets are the only way in.
+        TZ is the Tether time zone at this start, so a Settings change applies at the next browser start."""
         uid, gid = os.getuid(), os.getgid()
         args = ['docker', 'run', '-d', '--rm', '--name', self.name,
                 '--security-opt', 'seccomp=' + str(self.files / 'seccomp-chromium.json'),
                 '--security-opt', 'no-new-privileges=true',
                 '--shm-size=1g', '--pids-limit=2048', '--memory=4g',
-                '-e', 'PUID=%d' % uid, '-e', 'PGID=%d' % gid, '-e', 'TZ=' + (os.environ.get('TZ') or 'Etc/UTC'),
+                '-e', 'PUID=%d' % uid, '-e', 'PGID=%d' % gid, '-e', 'TZ=' + tether_zone.name(),
                 '-e', 'CUSTOM_USER=tether', '-e', 'PASSWORD=' + self.password,
                 '-e', 'SUBFOLDER=' + LIVE_PREFIX,  # Tether sets frame-ancestors itself (server.live_head)
                 '-e', 'HARDEN_DESKTOP=true', '-e', 'RESTART_APP=true',
