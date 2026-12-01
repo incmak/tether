@@ -32,8 +32,12 @@ const check = (name, ok, detail = '') => { console.log(`${ok ? 'ok' : 'FAIL'} ${
   const ratingsT2 = { a1: { rating: 'up', note: '' } }
   // A held save: the test releases it with a status after it changes the conversation.
   let gate = null, failing = false
-  const gets = []
-  const hold = () => { let release; const promise = new Promise(resolve => { release = resolve }); gate = { promise, release }; return gate }
+  const hold = (thread, rating) => {
+    let release
+    const promise = new Promise(resolve => { release = resolve })
+    gate = { thread, rating, promise, release }
+    return gate
+  }
   try {
     if (!context || context.pages().length >= 3) throw new Error('Shared browser has no context or already has three tabs')
     page = await context.newPage(); await page.setViewportSize({ width: 390, height: 844 })
@@ -47,14 +51,18 @@ const check = (name, ok, detail = '') => { console.log(`${ok ? 'ok' : 'FAIL'} ${
         if (ep === 'prefs') return route.fulfill({ json: route.request().method() === 'GET' ? prefs.get() : prefs.post(route.request().postDataJSON()) })
         if (route.request().method() === 'POST') {
           const body = route.request().postDataJSON(); posts.push({ ep, body })
-          if (ep === 'feedback' && gate) { const held = gate; gate = null; const status = await held.promise; if (status !== 200) return route.fulfill({ status, json: { error: 'Disk full.' } }) }
+          if (ep === 'feedback' && gate && gate.thread === body.thread && gate.rating === body.rating) {
+            const held = gate
+            gate = null
+            const status = await held.promise
+            if (status !== 200) return route.fulfill({ status, json: { error: 'Disk full.' } })
+          }
           if (ep === 'feedback' && failing) return route.fulfill({ status: 500, json: { error: 'Disk full.' } })
           if (ep === 'feedback' && body.message === 'fail') return route.fulfill({ status: 500, json: { error: 'Disk full.' } })
           return route.fulfill({ json: ep === 'feedback' ? { saved: body.rating ? { rating: body.rating, note: body.note } : null } : {} })
         }
         if (ep === 'stream') return route.fulfill({ status: 204, body: '' })
         if (ep.startsWith('chat')) return route.fulfill({ json: url.searchParams.get('session') === '%2' ? { ...fixture.chat, thread: 't2', session: '%2' } : fixture.chat })
-        if (ep === 'feedback') gets.push(url.searchParams.get('thread'))
         if (ep === 'feedback') return route.fulfill({ json: { ratings: url.searchParams.get('thread') === 't2' ? ratingsT2 : ratings } })
         return route.fulfill({ json: fixture[ep] || {} })
       }
@@ -166,95 +174,127 @@ const check = (name, ok, detail = '') => { console.log(`${ok ? 'ok' : 'FAIL'} ${
 
     // A slow save, then a change of conversation: the old failure must not undo the new conversation's rating.
     const tab = name => page.getByRole('tab', { name: new RegExp(name) }).first()
-    const live = () => page.locator('.chat-page .assistant-message .message-actions').last()
-    let held = hold()
-    await live().getByRole('button', { name: 'Good response' }).click()
+    const live = paneId => page.locator(`.chat-panel[data-pane="${paneId}"] .chat-page .assistant-message .message-actions`).last()
+    const good = (paneId, pressed) => live(paneId).getByRole('button', { name: 'Good response', pressed })
+    const bad = (paneId, pressed) => live(paneId).getByRole('button', { name: 'Bad response', pressed })
+    const isSave = (request, thread, rating) => request.method() === 'POST' &&
+      new URL(request.url()).pathname === '/mobile/api/feedback' &&
+      request.postDataJSON().thread === thread && request.postDataJSON().rating === rating
+    const waitForPost = (thread, rating) => page.waitForRequest(request => isSave(request, thread, rating))
+    const waitForSave = (thread, rating) => page.waitForResponse(response => isSave(response.request(), thread, rating))
+    let held = hold('t1', 'up')
+    const oldPost = waitForPost('t1', 'up')
+    await good('%1', false).click()
+    await oldPost
     await tab('Docs pass').click()
-    await page.waitForFunction(() => [...document.querySelectorAll('.chat-page .assistant-message .message-actions [aria-label="Good response"]')].some(item => item.getAttribute('aria-pressed') === 'true' && item.checkVisibility()), null, { timeout: 8000 }).catch(() => {})
-    check('the other conversation shows its own thumbs up', await live().getByRole('button', { name: 'Good response' }).getAttribute('aria-pressed') === 'true')
-    held.release(500); await page.waitForTimeout(400)
-    check('a late failure in the first conversation leaves the other conversation unchanged', await live().getByRole('button', { name: 'Good response' }).getAttribute('aria-pressed') === 'true')
+    await good('%2', true).waitFor()
+    check('the other conversation shows its own thumbs up', await good('%2', true).isVisible())
+    const oldFailure = waitForSave('t1', 'up')
+    held.release(500)
+    await (await oldFailure).finished()
+    check('a late failure in the first conversation leaves the other conversation unchanged', await good('%2', true).isVisible())
 
     // A slow "Tell the agent", then a change of conversation: nothing is sent to the other conversation.
-    await tab('Deploy fix').click(); await page.waitForTimeout(600)
+    // Start each Tell case from the fixture's saved rating.
+    await page.goto(`${origin}/chat/?session=%251`)
     posts.length = 0
-    held = hold()
-    await live().getByRole('button', { name: 'Bad response' }).click()
+    held = hold('t1', 'down')
+    await bad('%1', false).click()
     const sheet2 = page.getByRole('dialog', { name: 'What went wrong?' })
     await sheet2.getByRole('button', { name: 'Too long' }).click()
+    const firstTell = waitForPost('t1', 'down')
     await sheet2.getByRole('button', { name: 'Tell the agent' }).click()
+    await firstTell
     // The sheet is modal, so the switch comes from outside it (a back gesture, a closed pane): a script click.
-    await tab('Docs pass').evaluate(el => el.click()); await page.waitForTimeout(600)
-    held.release(200); await page.waitForTimeout(600)
+    await tab('Docs pass').evaluate(el => el.click())
+    await good('%2', true).waitFor()
+    const firstTellSave = waitForSave('t1', 'down')
+    held.release(200)
+    await (await firstTellSave).finished()
     check('the held save goes to the first conversation', posts.some(p => p.ep === 'feedback' && p.body.thread === 't1' && p.body.rating === 'down'), JSON.stringify(posts))
     check('after a tab switch, a late "Tell the agent" still goes to the rated tab and conversation', posts.filter(p => p.ep === 'message').every(p => p.body.session === '%1' && p.body.thread === 't1'), JSON.stringify(posts.filter(p => p.ep === 'message')))
     await page.keyboard.press('Escape')
 
     // A new conversation in the same tab (as after /clear) while the save waits: nothing is sent to it.
-    await tab('Deploy fix').click(); await page.waitForTimeout(600)
-    await live().getByRole('button', { name: 'Bad response' }).click()
-    if (await page.getByRole('dialog', { name: 'What went wrong?' }).count() === 0) await live().getByRole('button', { name: 'Bad response' }).click()
-    posts.length = 0; gets.length = 0
-    held = hold()
+    await page.goto(`${origin}/chat/?session=%251`)
+    await bad('%1', false).click()
+    posts.length = 0
+    held = hold('t1', 'down')
     const sheet3 = page.getByRole('dialog', { name: 'What went wrong?' })
     await sheet3.getByRole('button', { name: 'Not correct' }).click()
+    const resetTell = waitForPost('t1', 'down')
     await sheet3.getByRole('button', { name: 'Tell the agent' }).click()
+    await resetTell
     const oldThread = fixture.chat.thread
+    const resetFeedback = page.waitForResponse(response => {
+      const url = new URL(response.url())
+      return response.request().method() === 'GET' && url.pathname === '/mobile/api/feedback' && url.searchParams.get('thread') === 't9'
+    }, { timeout: 10000 })
     fixture.chat.thread = 't9'
-    await page.waitForFunction(() => true); for (let wait = 0; wait < 40 && !gets.includes('t9'); wait++) await page.waitForTimeout(250)
-    check('the tab moved to the new conversation', gets.includes('t9'), JSON.stringify(gets))
-    held.release(200); await page.waitForTimeout(600)
+    check('the tab moved to the new conversation', (await resetFeedback).ok())
+    held.release(200)
+    const notSent = sheet3.getByRole('alert').filter({ hasText: 'message was not sent' })
+    await notSent.waitFor()
     check('a late "Tell the agent" sends nothing to a new conversation in the same tab', !posts.some(p => p.ep === 'message'), JSON.stringify(posts.filter(p => p.ep === 'message')))
-    check('it says the message was not sent', /not sent/.test(await sheet3.locator('.error').textContent().catch(() => '')))
+    check('it says the message was not sent', await notSent.isVisible())
     fixture.chat.thread = oldThread
     await page.keyboard.press('Escape')
+    await sheet3.waitFor({ state: 'detached' })
 
     // Two changes to one reply overlap and both fail: the reply shows what the server holds, not the first unsaved change.
-    const overlap = async (name, start) => {
+    const overlap = async (name, paneId, thread, savedUp) => {
       failing = true
-      const gateNow = hold()
-      await live().getByRole('button', { name: 'Good response' }).click()
-      await live().getByRole('button', { name: 'Bad response' }).click()
+      const rating = savedUp ? '' : 'up'
+      const gateNow = hold(thread, rating)
+      const first = waitForPost(thread, rating)
+      await good(paneId, savedUp).click()
+      await first
+      await bad(paneId, false).click()
       const dialog = page.getByRole('dialog', { name: 'What went wrong?' })
       await dialog.getByRole('button', { name: 'Save only' }).click()
-      await page.waitForTimeout(200)
-      gateNow.release(500); await page.waitForTimeout(600)
-      check(`${name}: the sheet says the rating was not saved`, (await dialog.locator('.error').textContent().catch(() => '')).length > 0)
-      await page.keyboard.press('Escape'); await page.waitForTimeout(200)
-      const pressed = async label => await live().getByRole('button', { name: label }).getAttribute('aria-pressed') === 'true'
-      check(`${name}: the reply goes back to ${start || 'no rating'}`, await pressed('Good response') === (start === 'thumbs up') && !(await pressed('Bad response')))
+      await dialog.getByRole('button', { name: 'Saving…' }).waitFor()
+      gateNow.release(500)
+      await dialog.getByRole('alert').waitFor()
+      check(`${name}: the sheet says the rating was not saved`, await dialog.getByRole('alert').isVisible())
+      await page.keyboard.press('Escape')
+      await dialog.waitFor({ state: 'detached' })
+      check(`${name}: the reply goes back to ${savedUp ? 'thumbs up' : 'no rating'}`, await good(paneId, savedUp).isVisible() && await bad(paneId, false).isVisible())
       failing = false
     }
     ratings = {}
-    await page.goto(`${origin}/chat/?session=%251`); await live().waitFor(); await page.waitForTimeout(400)
-    await overlap('unrated reply', '')
-    await tab('Docs pass').click(); await page.waitForTimeout(800)
-    check('the second conversation starts with a saved thumbs up', await live().getByRole('button', { name: 'Good response' }).getAttribute('aria-pressed') === 'true')
-    await overlap('reply with a saved thumbs up', 'thumbs up')
+    await page.goto(`${origin}/chat/?session=%251`)
+    await overlap('unrated reply', '%1', 't1', false)
+    await tab('Docs pass').click()
+    await good('%2', true).waitFor()
+    check('the second conversation starts with a saved thumbs up', await good('%2', true).isVisible())
+    await overlap('reply with a saved thumbs up', '%2', 't2', true)
 
     // A rating that cannot save goes back and says why.
     fixture.chat.messages[1].id = 'fail'
     ratings = {}
-    await page.goto(`${origin}/chat/?session=%251`); await page.locator('.chat-page .assistant-message .message-actions').last().waitFor(); await page.waitForTimeout(300)
-    const fresh = page.locator('.chat-page .assistant-message .message-actions').last()
-    await fresh.getByRole('button', { name: 'Good response' }).click(); await page.waitForTimeout(300)
-    check('a failed save says it was not saved', /Not saved/.test(await fresh.locator('.rate-error').textContent().catch(() => '')))
-    check('a failed save leaves the thumbs up off', await fresh.getByRole('button', { name: 'Good response' }).getAttribute('aria-pressed') === 'false')
+    await page.goto(`${origin}/chat/?session=%251`)
+    await good('%1', false).click()
+    const rateError = live('%1').locator('.rate-error')
+    await rateError.waitFor()
+    check('a failed save says it was not saved', /Not saved/.test(await rateError.textContent()))
+    check('a failed save leaves the thumbs up off', await good('%1', false).isVisible())
 
     // Reach the attachment button from the normal Tab order at both layouts.
     const hasFocus = locator => locator.evaluate(node => node === document.activeElement)
     const add = page.getByRole('button', { name: 'Add photos and files', exact: true })
     const attachments = page.getByRole('menu', { name: 'Add to message' })
     const items = attachments.getByRole('menuitem')
-    for (const [width, height] of [[320, 640], [1280, 860]]) {
-      await page.setViewportSize({ width, height })
+    const openAttachments = async () => {
       await page.goto(`${origin}/chat/?session=%251`)
       await page.locator('form.composer button.attach:enabled').waitFor()
       for (let tab = 0; tab < 85 && !(await hasFocus(add)); tab++) await page.keyboard.press('Tab')
-      if (!(await hasFocus(add))) throw new Error(`${width}px: Tab did not reach the attachment button`)
-
+      if (!(await hasFocus(add))) throw new Error('Tab did not reach the attachment button')
       await page.keyboard.press('Enter')
       await attachments.waitFor()
+    }
+    for (const [width, height] of [[320, 640], [1280, 860]]) {
+      await page.setViewportSize({ width, height })
+      await openAttachments()
       const firstFocused = await hasFocus(items.first())
       check(`${width}px Enter focuses the first visible attachment action`, firstFocused)
       await page.keyboard.press('ArrowDown')
@@ -287,6 +327,19 @@ const check = (name, ok, detail = '') => { console.log(`${ok ? 'ok' : 'FAIL'} ${
       check(`${width}px Tab closes the menu and continues past the trigger`, !(await hasFocus(add)) &&
         await page.evaluate(() => document.activeElement !== document.body))
     }
+
+    // Press Enter on Files independently of arrow navigation. Keep the native picker inside the fixture.
+    await openAttachments()
+    await form.locator('input[type=file]').first().evaluate(input => {
+      input.addEventListener('click', event => {
+        event.preventDefault()
+        input.dataset.b718Activated = 'true'
+      }, { once: true })
+    })
+    await attachments.getByRole('menuitem', { name: 'Files', exact: true }).press('Enter')
+    await form.locator('input[data-b718-activated=true]').waitFor({ state: 'attached' })
+    await attachments.waitFor({ state: 'detached' })
+    check('keyboard activation of Files returns focus to the attachment button', await hasFocus(add))
   } catch (error) { console.log('FAIL', error.stack); failed++ }
   finally {
     if (page) await page.close()
