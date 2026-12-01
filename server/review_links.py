@@ -2178,18 +2178,24 @@ def _step(link, cap, snapshot, entries, status, send, last_reply, awaiting, clea
             if link.get('approved_turn'):
                 target = _approval_follow_up(link, worker, scope, last_reply, feedback, source, started_at, finished_at)
                 turn_trigger = target is not None
-        if not turn_trigger:
+        if turn_trigger:
+            # Turn path. A check of how the turn ended belongs here only: a turn that ended on a limit or a login
+            # error starts no review of its own.
+            if _turn_ended_on_limit(worker):
+                link.pop('confirm_commit', None)
+                link.pop('follow_up_folder', None)
+                link['seen_working'] = False  # turn_trigger means that the turn was readable
+                return link
+        else:
+            # Probe path. The end of a deferral wait depends on the work state only: a commit or a file change that
+            # Git shows releases it, however the last turn ended. Add no check of the turn here.
             if not can_probe:
                 return link
             probe_folder, target = _probe_deferred(link, worker, scope, commit, folder)
             if probe_folder is None and target is None:
                 return link
-        if _turn_ended_on_limit(worker):
-            link.pop('confirm_commit', None)
-            link.pop('follow_up_folder', None)
-            if not turn_unavailable:
-                link['seen_working'] = False
-            return link
+        # Both paths share only the pause checks from here: the cap, the reviewer's state and the scope read. The
+        # upgrade pause and a pending grant returned above.
         if _at_cap(cap) or cap.get('unreadable'):
             if not turn_unavailable:
                 _pause_at_limit(cap, link)

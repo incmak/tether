@@ -6320,6 +6320,69 @@ class ReviewLinksTests(unittest.TestCase):
 
         self.assert_deferred_request(self.NEXT)
 
+    def end_worker_turn_on(self, error):
+        Path(self.worker['transcript']).write_text(
+            json.dumps({'type': 'assistant', 'isApiErrorMessage': True, 'error': error}) + '\n')
+        self.assertTrue(review_links._turn_ended_on_limit(self.worker))
+
+    def test_idle_deferral_probe_requests_changed_work_after_a_limit_or_login_error(self):
+        # The end of a deferral wait depends on the work state only, not on how the last turn ended.
+        for wait, error in product(('commit', 'change'), ('rate_limit', 'authentication_failed')):
+            with self.subTest(wait=wait, error=error):
+                self.defer_between_polls('claude', wait)
+                self.end_worker_turn_on(error)
+                self.change_deferred_work(wait)
+
+                self.observe()
+
+                self.assert_deferred_request(self.NEXT if wait == 'commit' else self.HASH)
+
+    def test_failed_turn_starts_no_request_but_the_probe_releases_changed_deferred_work(self):
+        for wait, error in product(('commit', 'change'), ('rate_limit', 'authentication_failed')):
+            with self.subTest(wait=wait, error=error):
+                self.defer_between_polls('claude', wait)
+                self.observe(**{'%13': 'Working'})
+                self.assertTrue(self.links()[0]['seen_working'])
+                self.end_worker_turn_on(error)
+                self.change_deferred_work(wait)
+
+                self.observe(**{'%13': 'Idle'})
+
+                # The failed turn itself still starts no review.
+                self.send.assert_not_called()
+                self.assertFalse(self.links()[0]['seen_working'])
+                self.assertIn('deferred', self.links()[0])
+
+                self.observe()
+
+                self.assert_deferred_request(self.NEXT if wait == 'commit' else self.HASH)
+
+    def test_limit_or_login_error_with_unchanged_deferred_work_sends_no_request(self):
+        for wait, working in product(('commit', 'change'), (False, True)):
+            with self.subTest(wait=wait, working=working):
+                self.defer_between_polls('claude', wait)
+                if working:
+                    self.observe(**{'%13': 'Working'})
+                self.end_worker_turn_on('rate_limit')
+
+                self.observe(**{'%13': 'Idle'})
+                self.observe(elapsed=review_links.DEFER_PROBE_GAP)
+
+                self.send.assert_not_called()
+                self.assertEqual(self.links()[0]['deferred']['wait'], wait)
+
+    def test_idle_deferral_probe_after_a_limit_error_still_respects_the_cap(self):
+        self.defer_between_polls('claude', 'commit')
+        rows = self.rows()
+        self.set_counts(next(row for row in rows if row.get('cap')), '%12', rounds=review_links.MAX_ROUNDS)
+        self.file.write_text(json.dumps(rows))
+        self.end_worker_turn_on('rate_limit')
+        self.head = self.NEXT
+
+        self.observe()
+
+        self.send.assert_not_called()
+
     def observe_working_during_deferral(self, wait):
         self.defer_between_polls('claude', wait)
         self.observe(**{'%13': 'Working'})
