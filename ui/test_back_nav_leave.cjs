@@ -232,7 +232,7 @@ async function pushDuringLeave(page, url) {
 const cases = [
   ['Settings Escape during reload', { width: 1280, height: 900 }, async (page, url) => {
     await openChat(page, url)
-    await page.getByRole('button', { name: 'Settings', exact: true }).click()
+    await page.locator('.app-rail').getByRole('button', { name: 'Settings', exact: true }).click()
     const settings = page.getByRole('dialog', { name: 'Settings', exact: true })
     await page.waitForFunction(() => history.state?.layer === 1)
     const openedState = await page.evaluate(() => history.state)

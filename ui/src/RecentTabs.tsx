@@ -83,6 +83,6 @@ export function RecentTabs({ panes, selected, sessions, onOpen, onRemove }: Rece
           title="Remove from recent tabs (Delete)" onClick={() => onRemove(pane.id)}><X size={12} strokeWidth={2.4} /></button>
       </div>
     })}
-    {!panes.length && <p className="recent-empty">No recent tabs yet. A tab you open shows here.</p>}
+    {!panes.length && <p className="recent-empty">No recent tabs</p>}
   </div>
 }

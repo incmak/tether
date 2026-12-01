@@ -124,10 +124,11 @@ function draw(source: CanvasImageSource, width: number, height: number) {
 }
 
 // Resumable uploads: POST share/uploads, then 8 MiB chunks to share/uploads/<id>?offset=N (server/share_api.py).
-export interface ShareUpload { id: string; name: string; size: number; offset: number; mime: string; created: string; expires: number }
+export interface ShareUpload { id: string; name: string; size: number; offset: number; mime: string; created: string; expires: number; sha256: string | null }
+type UploadStatus = { upload: ShareUpload; file?: ShareFile }
 export const CHUNK = 8 * 1024 * 1024
 export const listUploads = (signal?: AbortSignal) => request<{ uploads: ShareUpload[] }>('share/uploads', undefined, signal).then(r => r.uploads)
-export const cancelUpload = (id: string) => request<{ ok: true }>(`share/uploads/${encodeURIComponent(id)}/cancel`, {}).then(r => { forget(id); return r })
+export const cancelUpload = (id: string) => request<{ ok: true }>(`share/uploads/${encodeURIComponent(id)}/cancel`, {})
 export type Wait = 'offline' | 'retrying' | null
 
 const sleep = (ms: number, signal?: AbortSignal) => new Promise<void>((resolve, reject) => {
@@ -139,30 +140,36 @@ const online = (signal?: AbortSignal) => navigator.onLine ? Promise.resolve() : 
   signal?.addEventListener('abort', () => reject(new DOMException('Upload stopped.', 'AbortError')), { once: true })
 })
 
-// A file with the same name and size is not always the same file. Each session keeps a fingerprint in this browser
-// (modified time and a hash of the first 64 KiB), so Resume joins only the same file.
-const PRINT = 'tether.shareUpload.'
-async function fingerprint(file: File) {
-  const head = new Uint8Array(await file.slice(0, 64 * 1024).arrayBuffer())
-  let hash = 0x811c9dc5 // FNV-1a: works without a secure context, unlike crypto.subtle.
-  for (const byte of head) hash = Math.imul(hash ^ byte, 0x01000193)
-  return `${file.lastModified}:${file.size}:${(hash >>> 0).toString(16)}`
-}
-const remember = (id: string, print: string) => { try { localStorage.setItem(PRINT + id, print) } catch { /* no storage */ } }
-const recall = (id: string) => { try { return localStorage.getItem(PRINT + id) } catch { return null } }
-const forget = (id: string) => { try { localStorage.removeItem(PRINT + id) } catch { /* no storage */ } }
-/** True when `file` may continue `session`: same name and size, and the same fingerprint when this browser has one. */
-export async function sameFile(session: ShareUpload, file: File) {
-  if (session.name !== file.name || session.size !== file.size) return false
-  const known = recall(session.id)
-  return known == null || known === await fingerprint(file)
+const fileHashes = new WeakMap<File, Promise<string>>()
+function hashFile(file: File) {
+  const cached = fileHashes.get(file)
+  if (cached) return cached
+  const hash = new Promise<string>((resolve, reject) => {
+    const worker = new Worker(new URL('./shareHashWorker.ts', import.meta.url), { type: 'module' })
+    const finish = (sha256?: string) => {
+      worker.terminate()
+      if (sha256) resolve(sha256)
+      else reject(new Error('Share could not check this file. Add it again.'))
+    }
+    worker.onmessage = ({ data }) => finish(data)
+    worker.onerror = () => finish()
+    worker.postMessage(file)
+  })
+  fileHashes.set(file, hash)
+  return hash
 }
 
-function sendChunk(id: string, offset: number, body: Blob, onProgress: (sent: number) => void, signal?: AbortSignal) {
-  return new Promise<{ status: number; data: { upload?: ShareUpload; file?: ShareFile; offset?: number; error?: string } }>((resolve, reject) => {
+/** The checksum belongs to the server session and is the same on any device. */
+export async function sameFile(session: ShareUpload, file: File) {
+  return !!session.sha256 && session.size === file.size && session.sha256 === await hashFile(file)
+}
+
+function sendChunk(id: string, offset: number, body: Blob, sha256: string, onProgress: (sent: number) => void, signal?: AbortSignal) {
+  return new Promise<{ status: number; data: Partial<UploadStatus> & { offset?: number; error?: string } }>((resolve, reject) => {
     const xhr = new XMLHttpRequest()
     xhr.open('POST', `${BASE}uploads/${encodeURIComponent(id)}?offset=${offset}`)
     write(xhr)
+    xhr.setRequestHeader('X-Upload-SHA256', sha256)
     xhr.upload.onprogress = event => onProgress(event.loaded)
     const done = () => { let data = {}; try { data = JSON.parse(xhr.responseText) } catch { /* not JSON */ } resolve({ status: xhr.status, data }) }
     xhr.onload = done; xhr.onerror = done; xhr.ontimeout = done
@@ -177,39 +184,55 @@ function sendChunk(id: string, offset: number, body: Blob, onProgress: (sent: nu
  * server for its offset, and goes on from there. Pass `resume` to continue a session from an earlier page load.
  * Returns null when the server has no resumable route (an older server), so the caller can use uploadShare.
  */
-export async function uploadResumable(file: File, meta: UploadMeta, onProgress: (sent: number) => void, onWait: (wait: Wait) => void,
-  signal?: AbortSignal, resume?: ShareUpload): Promise<ShareFile | null> {
-  const print = await fingerprint(file)
-  // A different file under the same name starts its own upload. The old session stays, so its own file can still resume it.
-  let session = resume && (recall(resume.id) ?? print) === print ? resume : undefined
+export async function uploadResumable(file: File, meta: UploadMeta, options: {
+  onProgress: (sent: number) => void; onWait: (wait: Wait) => void; onSession: (id: string) => void
+  signal?: AbortSignal; resume?: ShareUpload
+}): Promise<ShareFile | null> {
+  const { onProgress, onWait, onSession, signal, resume } = options
+  const sha256 = await hashFile(file)
+  let session = resume
+  if (session) {
+    const matches = session.sha256 === null ? session.name === file.name : session.sha256 === sha256
+    if (!matches || session.size !== file.size) throw new ApiError(422, 'Choose the same file to resume this upload.')
+  }
   if (!session) {
     try {
-      session = (await request<{ upload: ShareUpload }>('share/uploads', { name: file.name, size: file.size, mime: file.type || 'application/octet-stream', ...meta }, signal)).upload
-      remember(session.id, print)
+      session = (await request<UploadStatus>('share/uploads', { name: file.name, size: file.size, sha256, mime: file.type || 'application/octet-stream', ...meta }, signal)).upload
+      if (session?.sha256 !== sha256) throw new ApiError(422, 'Share could not verify this upload. Reload Tether and try again.')
     } catch (e) {
       if (e instanceof ApiError && e.status === 404) return null
       throw e
     }
   }
-  let offset = session.offset, tries = 0
+  onSession(session.id)
+  let offset = session.sha256 === null ? 0 : session.offset, tries = 0
   onProgress(offset)
   while (true) {
+    if (!navigator.onLine) onWait('offline')
     await online(signal)
     const end = Math.min(file.size, offset + CHUNK)
-    const { status, data } = await sendChunk(session.id, offset, file.slice(offset, end), sent => onProgress(offset + sent), signal)
-    if (status === 200 && data.file) { onWait(null); forget(session.id); return data.file }
+    const { status, data } = await sendChunk(session.id, offset, file.slice(offset, end), sha256, sent => onProgress(offset + sent), signal)
+    if (status === 200 && data.file) { onWait(null); return data.file }
     if (status === 200 && data.upload) { offset = data.upload.offset; tries = 0; onWait(null); onProgress(offset); continue }
-    // 409 with a new offset: go on from there. With the same offset, an earlier chunk still holds the session: wait below.
-    if (status === 409 && typeof data.offset === 'number' && data.offset !== offset) { offset = data.offset; onProgress(offset); continue }
-    // Lost connection, a restart (502/503) or a busy disk: wait and ask again. Anything else is final.
-    if (status === 0 || status >= 500 || status === 409) {
+    if (status === 409 && typeof data.offset === 'number' && data.offset !== offset && data.offset < file.size) {
+      offset = data.offset; onProgress(offset); continue
+    }
+    // A lost or incomplete response can hide a committed file. Ask for its receipt before resending bytes.
+    if (status === 0 || status === 200 || status >= 500 || status === 409) {
       onWait(navigator.onLine ? 'retrying' : 'offline')
       await sleep(Math.min(30_000, 1000 * 2 ** Math.min(tries++, 5)), signal)
       if (navigator.onLine) {
-        const fresh = await request<{ upload: ShareUpload }>(`share/uploads/${encodeURIComponent(session.id)}`, undefined, signal).catch((e: unknown) => e)
+        const fresh = await request<UploadStatus>(`share/uploads/${encodeURIComponent(session.id)}`, undefined, signal).catch(error => {
+          if (error instanceof ApiError && error.status === 404) throw new ApiError(404, 'This upload is no longer available. Add the file again.')
+          return null
+        })
         if (signal?.aborted) throw new DOMException('Upload stopped.', 'AbortError')
-        if (fresh instanceof ApiError && fresh.status === 404) { forget(session.id); throw new ApiError(404, 'The server lost this upload. Add the file again.') }
-        if (fresh && typeof fresh === 'object' && 'upload' in fresh) { offset = (fresh as { upload: ShareUpload }).upload.offset; onProgress(offset) }
+        if (fresh?.upload) {
+          if (fresh.upload.sha256 !== null && fresh.upload.sha256 !== sha256) throw new ApiError(422, 'Choose the same file to resume this upload.')
+          if (fresh.file) { onWait(null); return fresh.file }
+          offset = fresh.upload.sha256 === null ? 0 : fresh.upload.offset
+          onProgress(offset)
+        }
       }
       continue
     }
