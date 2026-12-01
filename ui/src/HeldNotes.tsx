@@ -66,9 +66,10 @@ export function HeldNotes({ api, topics, refresh, onEmpty, show }: Props) {
     }
     if (!plan) {
       // A refresh removed the focused row (a twin behind a removed copy changes key): follow its note.
-      // While a note button keeps focus it already is that note, so leave it.
+      // While a note button keeps focus it already is that note, so leave it. Focus that left the
+      // widget clears focusInside (a removed row sends no blur), and a refresh must not pull it back.
       const last = lastNote.current, at = document.activeElement
-      if (!last || !sheet.current || (at && at !== document.body)) return
+      if (!last || !focusInside.current || !sheet.current || (at && at !== document.body)) return
       plan = { topic: { id: last.id, before: last.notes, tapped: last.index, dropped: false }, keys: [] }
     }
     let keys = plan.keys

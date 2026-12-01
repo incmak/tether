@@ -283,6 +283,24 @@ async function main() {
         { name: 'focus moves to the sheet when the focused topic goes (no drop)',
           notes: [A, B, C], focused: 3, otherTopic: true, updates: [null], next: 'sheet' },
       ]
+      const focusChanges = [
+        { name: 'focus that left the widget stays out after a refresh (blur)',
+          notes: [A, B, C], actions: [['focus', 3], ['blur'], ['list', [A, B, C]], ['list', [B, C]]],
+          expected: ['C', 'BODY', 'BODY', 'BODY'] },
+        { name: 'focus that left the widget stays out after a refresh (outside then blur)',
+          notes: [A, B, C], actions: [['focus', 3], ['outside'], ['blur'], ['list', [A, B, C]], ['list', [B, C]]],
+          expected: ['C', 'outside', 'BODY', 'BODY', 'BODY'] },
+        { name: 'focus stays on the outside control after a refresh',
+          notes: [A, B, C], actions: [['focus', 3], ['outside'], ['list', [B, C]]],
+          expected: ['C', 'outside', 'outside'] },
+        { name: 'focus that left the widget stays out after a refresh (drop)',
+          notes: [A, B, C], actions: [['drop', 1], ['blur'], ['list', [B, C]]], expected: ['B', 'BODY', 'BODY'] },
+        { name: 'focus that left the widget stays out after a refresh (twin drop)',
+          notes: [T, T, X], actions: [['drop', 1], ['blur'], ['list', [T, X]]], expected: ['Twin', 'BODY', 'BODY'] },
+        { name: 'focus follows the note after focus returns to the widget',
+          notes: [A, B, C], actions: [['focus', 3], ['blur'], ['focus', 2], ['list', [B, C]]],
+          expected: ['C', 'BODY', 'B', 'B'], label: 'Remove note 1' },
+      ]
       const focus = () => page.evaluate(() => {
         const at = document.activeElement
         if (!at || at === document.body) return { name: 'BODY' }
@@ -293,10 +311,26 @@ async function main() {
         if (at.matches('.live-held-clear')) return { name: 'clear' }
         if (at.matches('.live-held-chip')) return { name: 'chip' }
         if (at.matches('.live-held-sheet')) return { name: 'sheet' }
+        if (at.matches('#talk')) return { name: 'outside' }
         return { name: at.tagName + '#' + at.id }
       })
       const frame = () => page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => resolve())))
       const removeButton = number => page.getByRole('button', { name: `Remove note ${number}`, exact: true })
+      const dropWithFailedListing = async (tapped, remaining) => {
+        await page.evaluate(listing => {
+          window.onDrop = () => {
+            window.listing = listing
+            window.failListing = true
+            return { ok: true }
+          }
+        }, [t1(remaining)])
+        await removeButton(tapped).click()
+        await page.getByRole('button', { name: `Confirm: remove note ${tapped}`, exact: true }).click()
+        await removeButton(tapped).and(page.locator('.live-held-remove:not(:disabled)')).waitFor()
+        const stale = await focus()
+        await page.evaluate(() => { window.failListing = false })
+        return stale
+      }
       const checkFocus = (name, width, steps, actual, expected, label) => {
         const matches = actual.length === expected.length && actual.every((at, index) => at.name === expected[index])
           && (!label || actual.at(-1).label === label)
@@ -308,18 +342,7 @@ async function main() {
         for (const { name, notes, tapped, next, label, shot } of drops) {
           await open([t1(notes)], size)
           const remaining = notes.filter((_, index) => index !== tapped - 1)
-          await page.evaluate(listing => {
-            window.onDrop = () => {
-              window.listing = listing
-              window.failListing = true
-              return { ok: true }
-            }
-          }, [t1(remaining)])
-          await removeButton(tapped).click()
-          await page.getByRole('button', { name: `Confirm: remove note ${tapped}`, exact: true }).click()
-          await removeButton(tapped).and(page.locator('.live-held-remove:not(:disabled)')).waitFor()
-          const stale = await focus()
-          await page.evaluate(() => { window.failListing = false })
+          const stale = await dropWithFailedListing(tapped, remaining)
           await setListing([t1(remaining)])
           await page.waitForFunction(count => document.querySelectorAll('.live-held-sheet li').length === count, remaining.length)
           await frame()
@@ -352,6 +375,39 @@ async function main() {
             steps.push(update ? `list [${update.map(note => note.text).join(', ')}]` : 'list T2 only')
             actual.push(await focus())
             expected.push(next)
+          }
+          checkFocus(name, width, steps, actual, expected, label)
+        }
+
+        for (const { name, notes, actions, expected, label } of focusChanges) {
+          await open([t1(notes)], size)
+          const steps = [], actual = []
+          for (const [action, value] of actions) {
+            switch (action) {
+              case 'focus':
+                await removeButton(value).focus()
+                steps.push(`focus note ${value}`)
+                break
+              case 'blur':
+                await page.evaluate(() => document.activeElement.blur())
+                steps.push('blur')
+                break
+              case 'outside':
+                await page.locator('#talk').focus()
+                steps.push('focus outside (Talk)')
+                break
+              case 'drop':
+                steps.push(`drop note ${value}, listing fails`)
+                actual.push(await dropWithFailedListing(value, notes.filter((_, index) => index !== value - 1)))
+                continue
+              case 'list':
+                await setListing([t1(value)])
+                await page.waitForFunction(count => document.querySelectorAll('.live-held-sheet li').length === count, value.length)
+                await frame()
+                steps.push(`list [${value.map(note => note.text).join(', ')}]`)
+                break
+            }
+            actual.push(await focus())
           }
           checkFocus(name, width, steps, actual, expected, label)
         }
