@@ -70,7 +70,22 @@ test('verify measures recipe answers and capture, and owns popups', { timeout: 1
     if (local) ownContext = await browser.newContext({ serviceWorkers: 'block' })
     const context = ownContext || browser.contexts()[0]
     run = await useContext(context, info)
-    const capture = (name, surface) => shoot(run, info, name, { landmark: '#landmark', open: async () => {}, ...surface }, 320, folder)
+    const capture = (name, surface, width = 320, activeRun = run) =>
+      shoot(activeRun, info, name, { landmark: '#landmark', open: async () => {}, ...surface }, width, folder)
+    const checkLayout = async (width, phone, activeRun = run) => {
+      const check = async (_page, ctx) => assert.equal(ctx.phone, phone)
+      const result = await capture(`layout-${width}`, { prepare: check, open: check }, width, activeRun)
+      assert.equal(result.ok, true, result.problems.join('\n'))
+    }
+    for (const [width, phone] of [[768, true], [875, true], [899, true], [900, false]]) await checkLayout(width, phone)
+    if (local) {
+      const touch = await browser.newContext({ hasTouch: true, serviceWorkers: 'block' })
+      try {
+        const touchRun = await useContext(touch, info)
+        try { await checkLayout(1280, true, touchRun) }
+        finally { await touchRun.stop() }
+      } finally { await touch.close() }
+    }
     const endpoint = 'fixture/error'
     const fail = async page => {
       await page.route('**/mobile/api/' + endpoint, route => route.fulfill({ status: 500 }))

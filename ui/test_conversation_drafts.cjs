@@ -7,22 +7,35 @@ const dist = path.resolve(process.env.DIST || path.join(__dirname, 'dist'))
 const pane = { id: '%45', tmux_session: '$1', label: 'Draft fixture', pane_name: 'Draft fixture',
   agent: 'claude', dir: '/fixture', state: 'Idle', writable: true, thread: 'first-thread', approval: null }
 const second = 'second-thread'
+const pendingThread = 'pending-321-800'
+const otherProcess = 'pending-321-801'
 const api = '/mobile/api/'
 const time = '2026-07-01T12:00:00Z'
+const fileName = 'fixture note.txt'
+const filePath = `/fixture/${fileName}`
+const sharedFile = { id: 'fixture-share', name: fileName, size: 12, mime: 'text/plain', kind: 'text',
+  created: time, modified: time, has_thumb: false, source: 'you' }
+const sharePath = `/fixture/uploads/${fileName}`
 const fixture = {
   sessions: { sessions: [pane], default_thread: pane.thread },
   host: { name: 'Fixture', office: false }, 'projects/marks': {}, 'projects/backlog': { text: '' },
   'side-shells': { shells: [] }, 'work/board': { revision: 1, projects: [], items: [], stages: [] },
   'browser/agents': { enabled: false, available: false, reason: 'off', asks: [] },
   'browser/signed/access': { browser: 'signed', requests: [], grants: [], ended: [] },
-  catalog: { commands: [], plugins: [], mcp: [], note: '' },
+  catalog: { commands: [{ name: 'clear', description: 'Start a new conversation', kind: 'builtin' }], plugins: [], mcp: [], note: '' },
   subagents: { main: { model: null, context: null, title: null }, agents: [], tasks: [] },
   'codex-runs': { pane: pane.id, running: 0, runs: [] },
+  'files/places': { pinned: [], sessions: [], disk: null },
+  'share/uploads': { uploads: [] },
+  'share/to-chat': { path: sharePath },
 }
-const snapshot = (thread, extra = {}) => ({
-  thread, agent: pane.agent, session: pane.id, writable: true, approval: null, earlier: 0, limit: 40,
-  busy: false, state: 'Idle', messages: [{ id: thread ?? 'fresh', text: thread ?? 'Fresh thread', role: 'assistant', time }], ...extra,
-})
+function snapshot(thread, extra = {}) {
+  const marker = thread ?? extra.pending_thread ?? 'Fresh thread'
+  return {
+    thread, agent: pane.agent, session: pane.id, writable: true, approval: null, earlier: 0, limit: 40,
+    busy: false, state: 'Idle', messages: [{ id: marker, text: marker, role: 'assistant', time }], ...extra,
+  }
+}
 const working = { busy: true, state: 'Working' }
 const queued = { ...working, queued: [{ text: 'Text waiting in the terminal', time }] }
 const requestFor = (page, endpoint) => page.waitForRequest(request =>
@@ -36,14 +49,14 @@ async function draftIs(page, box, expected) {
 const file = name => ({ name, mimeType: 'text/plain', buffer: Buffer.from('fixture file') })
 let caseNumber = 0
 
-async function withChat(context, width, { initial, prefs }, test) {
+async function withChat(context, width, { initial, initialThread = pane.thread, prefs }, test) {
   const page = await context.newPage()
   const origin = `http://drafts-${process.pid}-${++caseNumber}.test`
   const held = new Map()
   const uploads = []
   const errors = []
   const stored = prefsStore({ prefs })
-  let chat = snapshot(pane.thread, initial)
+  let chat = snapshot(initialThread, initial)
   try {
     page.setDefaultTimeout(6000)
     await page.setViewportSize({ width, height: width === 320 ? 640 : 800 })
@@ -60,6 +73,12 @@ async function withChat(context, width, { initial, prefs }, test) {
         if (endpoint === 'prefs') {
           return route.fulfill({ json: request.method() === 'POST' ? stored.post(request.postDataJSON()) : stored.get() })
         }
+        if (endpoint === 'files/list') return route.fulfill({ json: {
+          path: url.searchParams.get('path'), entries: [{ name: fileName, path: filePath, kind: 'text', dir: false, size: 12, modified: 1782907200 }],
+        } })
+        if (endpoint === 'share/list') return route.fulfill({ json: {
+          files: url.searchParams.get('source') === 'agent' ? [] : [sharedFile], next: null, usage: { used: 12, quota: 1024, count: 1 },
+        } })
         let json = fixture[endpoint] ?? {}
         if (endpoint === 'upload') {
           const headers = request.headers()
@@ -96,10 +115,10 @@ async function withChat(context, width, { initial, prefs }, test) {
     await page.goto(`${origin}/chat/?session=${encodeURIComponent(pane.id)}`, { waitUntil: 'domcontentloaded' })
     const box = page.locator('.composer textarea')
     await page.locator('.composer textarea:enabled').waitFor()
-    const advance = async thread => {
+    const advance = async (thread, extra) => {
       // Keep the /sessions pane list on the first thread. /chat learns about the native reset first.
-      chat = snapshot(thread)
-      await page.getByText(thread ?? 'Fresh thread', { exact: true }).waitFor()
+      chat = snapshot(thread, extra)
+      await page.getByText(chat.messages[0].text, { exact: true }).waitFor()
       assert.equal(await page.locator('.chat-panel').getAttribute('data-pane'), pane.id)
     }
     const active = []
@@ -138,6 +157,40 @@ async function beginRecovery({ page, hold }, action) {
   return text => release(action === 'Stop' ? { restored: text } : { text })
 }
 
+async function sendFromBox(page, box, thread, message) {
+  await box.fill(message)
+  const [request] = await Promise.all([requestFor(page, 'message'), box.press('Control+Enter')])
+  assert.deepEqual(request.postDataJSON(), { session: pane.id, thread, message })
+}
+
+async function addMention(page, surface) {
+  await page.locator('.composer textarea').blur()
+  const rail = page.locator(surface === 'desktop Files' ? '.app-rail' : '.phone-tabbar')
+  if (surface === 'compact Share') {
+    await rail.getByRole('button', { name: 'More', exact: true }).click()
+    await page.locator('.phone-more-menu').getByRole('menuitem', { name: 'Share', exact: true }).click()
+    const share = page.locator('.share')
+    await share.getByRole('button', { name: 'Select', exact: true }).click()
+    await share.getByRole('button', { name: `Select ${fileName}`, exact: true }).click()
+    const [request] = await Promise.all([requestFor(page, 'share/to-chat'),
+      share.getByRole('button', { name: 'Send to chat', exact: true }).click()])
+    assert.deepEqual(request.postDataJSON(), { id: sharedFile.id })
+    return sharePath
+  }
+  await rail.getByRole('button', { name: 'Files', exact: true }).click()
+  if (surface === 'desktop Files') {
+    const files = page.locator('.explorer')
+    await files.locator('.fx-row[data-path]').filter({ hasText: fileName }).click()
+    await files.locator('.fx-toolbar').getByRole('button', { name: /^Add to .* message$/ }).click()
+  } else {
+    const files = page.locator('.xp')
+    await files.getByRole('button', { name: 'Select', exact: true }).click()
+    await files.getByRole('checkbox', { name: `Select ${fileName}`, exact: true }).check()
+    await files.getByRole('button', { name: 'Add to chat', exact: true }).click()
+  }
+  return filePath
+}
+
 async function main() {
   const browser = await getBrowser()
   const context = browser.contexts()[0]
@@ -158,6 +211,7 @@ async function main() {
         await box.fill('Old conversation draft')
         await advance(second)
         assert.equal(await box.inputValue(), '', 'The new thread must start with an empty composer')
+        assert(await box.evaluate(input => input === document.activeElement), 'A native reset must keep focus in the message box')
         await box.fill('New conversation draft')
         await advance(pane.thread)
         assert.equal(await box.inputValue(), 'Old conversation draft', 'Returning to the first thread loads its own draft')
@@ -169,6 +223,82 @@ async function main() {
         await restore(page, 'Old conversation draft')
         assert.match(await box.inputValue(), /^New conversation draft\n+Old conversation draft$/)
       })
+
+      await run('/clear keeps the focused message box ready for the next thread', width, {}, async ({ page, box, advance }) => {
+        await box.fill('/clear')
+        await page.getByRole('option', { name: /clear/i }).waitFor()
+        const [request] = await Promise.all([requestFor(page, 'message'), box.press('Control+Enter')])
+        assert.deepEqual(request.postDataJSON(), { session: pane.id, thread: pane.thread, message: '/clear' })
+        await draftIs(page, box, '')
+        await advance(second)
+        assert(await box.evaluate(input => input === document.activeElement), 'A reset from the composer must retain focus')
+        await page.keyboard.type('Ready after clear')
+        await draftIs(page, box, 'Ready after clear')
+      })
+
+      for (const [label, thread] of [['null', null], ['pending', pendingThread]]) {
+        const owner = { pending_thread: pendingThread }
+        const initial = { initialThread: thread, initial: owner }
+        await run(`first ID keeps the ${label} draft and focused input`, width, initial, async ({ page, box, advance }) => {
+          await sendFromBox(page, box, thread, 'First prompt')
+          await draftIs(page, box, '')
+          await box.fill('Follow-up draft')
+          const original = await box.elementHandle()
+          await advance(second, owner)
+          assert.equal(await box.inputValue(), 'Follow-up draft')
+          assert(await box.evaluate((node, prior) => node === prior && node === document.activeElement, original),
+            'The first ID must keep the same focused textarea')
+          await original.dispose()
+          await page.keyboard.type(' kept typing')
+          await draftIs(page, box, 'Follow-up draft kept typing')
+          await page.reload({ waitUntil: 'domcontentloaded' })
+          await page.getByText(second, { exact: true }).waitFor()
+          await draftIs(page, box, 'Follow-up draft kept typing')
+        })
+
+        await run(`late first send acknowledgement clears the ${label} draft after the first ID`, width, initial,
+          async ({ page, box, advance, hold }) => {
+            const release = hold('message')
+            await sendFromBox(page, box, thread, 'First prompt')
+            const original = await box.elementHandle()
+            await advance(second, owner)
+            assert(await box.evaluate((node, prior) => node === prior && node === document.activeElement, original),
+              'The first ID must keep focus while the send response waits')
+            await original.dispose()
+            assert.equal(await box.inputValue(), 'First prompt')
+            release()
+            await draftIs(page, box, '')
+            assert.equal(await page.getByText(/^Recover drafts\b/).isVisible(), false)
+            await sendFromBox(page, box, second, 'Next prompt')
+            await draftIs(page, box, '')
+          })
+      }
+
+      await run('new process in the same pane gets a separate draft even before the first ID', width,
+        { initialThread: null, initial: { pending_thread: pendingThread } }, async ({ page, box, advance }) => {
+          await box.fill('Draft from first process')
+          await advance(null, { pending_thread: otherProcess })
+          assert.equal(await box.inputValue(), '', 'A second process must not inherit the earlier provisional draft')
+          await page.getByText(/^Recover drafts\b/).waitFor()
+          await box.fill('Draft from second process')
+          await advance(second, { pending_thread: otherProcess })
+          assert.equal(await box.inputValue(), 'Draft from second process')
+          await restore(page, 'Draft from first process')
+          assert.match(await box.inputValue(), /^Draft from second process\n+Draft from first process$/)
+        })
+
+      await run('a native reset to a provisional thread keeps the old draft separate', width,
+        { initial: { pending_thread: pendingThread } }, async ({ page, box, advance }) => {
+          const owner = { pending_thread: pendingThread }
+          await box.fill('Draft before clear')
+          await advance(pendingThread, owner)
+          assert.equal(await box.inputValue(), '')
+          await box.fill('Draft after clear')
+          await advance(second, owner)
+          assert.equal(await box.inputValue(), 'Draft after clear')
+          await restore(page, 'Draft before clear')
+          await draftIs(page, box, 'Draft after clear\n\nDraft before clear')
+        })
 
       for (const [action, initial] of [['Stop', working], ['Unqueue', queued]]) {
         await run(`${action} merges with typing during the write`, width, { initial }, async fixture => {
@@ -227,24 +357,33 @@ async function main() {
         await page.getByRole('button', { name: 'Remove fresh.txt', exact: true }).waitFor({ state: 'hidden' })
       })
     }
-    await run('first send can create a thread after the composer has already changed', 320, {}, async ({ page, box, advance, hold }) => {
-      await box.fill('Draft from before the native reset')
-      await advance(null)
-      assert.equal(await box.inputValue(), '', 'The fresh thread has its own draft even before it gets an ID')
-      await box.fill('First prompt')
-      const release = hold('message')
-      const [request] = await Promise.all([requestFor(page, 'message'), page.getByRole('button', { name: 'Send message', exact: true }).click()])
-      assert.deepEqual(request.postDataJSON(), { session: pane.id, thread: null, message: 'First prompt' })
-      await advance(second)
-      await box.fill('Next prompt')
-      await page.getByText(/^Recover drafts\b/).press('Enter')
-      const earlier = page.locator('.draft-recovery').getByText('First prompt', { exact: true })
-      await earlier.waitFor()
-      release()
-      await earlier.waitFor({ state: 'hidden' })
-      assert.equal(await box.inputValue(), 'Next prompt', 'The old send leaves the new draft intact')
-      await page.getByText('Draft from before the native reset', { exact: true }).waitFor()
-    })
+    for (const [width, surface] of [[1280, 'desktop Files'], [320, 'compact Files'], [320, 'compact Share']]) {
+      await run(`${surface} sends its mention to the visible conversation despite a stale pane list`, width, {},
+        async ({ page, box, advance }) => {
+          await box.fill('Old conversation draft')
+          await advance(second)
+          await box.fill('Current conversation draft')
+          const added = await addMention(page, surface)
+          await box.waitFor({ state: 'visible' })
+          await draftIs(page, box, `Current conversation draft @"${added}" `)
+          await advance(pane.thread)
+          assert.equal(await box.inputValue(), 'Old conversation draft', 'The mention must stay out of the old thread')
+        })
+    }
+    await run('first ID keeps an in-flight attachment and binds the next queued upload to the resolved thread', 1280,
+      { initialThread: pendingThread, initial: { pending_thread: pendingThread } }, async ({ page, advance, hold, uploads }) => {
+        const picker = page.locator('.composer input[type=file]').first()
+        const release = hold('upload')
+        await Promise.all([requestFor(page, 'upload'), picker.setInputFiles([file('first.txt'), file('second.txt')])])
+        await advance(second, { pending_thread: pendingThread })
+        release()
+        await page.getByRole('button', { name: 'Remove first.txt', exact: true }).waitFor()
+        await page.getByRole('button', { name: 'Remove second.txt', exact: true }).waitFor()
+        assert.deepEqual(uploads, [
+          { name: 'first.txt', session: pane.id, thread: pendingThread },
+          { name: 'second.txt', session: pane.id, thread: second },
+        ])
+      })
     await run('send clears only the attachments it submitted', 1280, {}, async ({ page, box, hold }) => {
       const picker = page.locator('.composer input[type=file]').first()
       await picker.setInputFiles(file('submitted.txt'))
@@ -276,4 +415,5 @@ async function main() {
   assert.deepEqual(failures, [])
 }
 
-main().catch(error => { console.error(error); process.exitCode = 1 })
+module.exports = { addMention, fileName, filePath }
+if (require.main === module) main().catch(error => { console.error(error); process.exitCode = 1 })

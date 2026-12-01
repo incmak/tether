@@ -63,7 +63,7 @@ export async function uploadFile(file: File, session: string, thread: string | n
   return { path: data.path, name: name }
 }
 
-interface ComposerProps { desktopCompact?: boolean; onTerminalEscape?: () => void; api: Api; pane: Pane; thread: string | null; disabled: boolean; onSend: (text: string) => Promise<boolean>; error: string; errorAction?: React.ReactNode; draft: string; setDraft: (edit: DraftEdit) => void; recoverable: [string, Draft][]; onRecover: (key: string) => void; working: boolean; onStop: () => void; micOk: boolean; hint?: string; chime: boolean; options?: React.ReactNode; onTools: () => void; handsFree: boolean; listenRequest: number; sent?: string[] }
+interface ComposerProps { desktopCompact?: boolean; onTerminalEscape?: () => void; api: Api; pane: Pane; thread: string | null; disabled: boolean; onSend: (text: string) => Promise<boolean>; error: string; errorAction?: React.ReactNode; draft: string; setDraft: (edit: DraftEdit) => void; recoverable: [string, Draft][]; onRecover: (key: string) => void; working: boolean; onStop: () => void; micOk: boolean; hint?: string; chime: boolean; options?: React.ReactNode; onTools: () => void; handsFree: boolean; listenRequest: number; sent?: string[]; keepInputFocus: (input: HTMLTextAreaElement) => () => void }
 // With no accept list, Chrome on Android opens the system app chooser (Camera, Camcorder, Media picker).
 // showOpenFilePicker (Chrome 132+ on Android) opens the Files app directly, with every file type.
 // Older Android Chrome falls back to a list of document types, which also skips the chooser.
@@ -131,7 +131,7 @@ function showMessageCaret(input: HTMLTextAreaElement) {
   else if (top < input.scrollTop) input.scrollTop = top - paddingTop
 }
 
-export function Composer({ desktopCompact, onTerminalEscape, api, pane, thread, disabled, onSend, error, errorAction, draft, setDraft, recoverable, onRecover, working, onStop, micOk, chime, options, onTools, hint, handsFree, listenRequest, sent = [] }: ComposerProps) {
+export function Composer({ desktopCompact, onTerminalEscape, api, pane, thread, disabled, onSend, error, errorAction, draft, setDraft, recoverable, onRecover, working, onStop, micOk, chime, options, onTools, hint, handsFree, listenRequest, sent = [], keepInputFocus }: ComposerProps) {
   const host = useHost()
   const [menu, setMenu] = useState(false)
   useBackStep(menu, () => setMenu(false))
@@ -178,18 +178,22 @@ export function Composer({ desktopCompact, onTerminalEscape, api, pane, thread, 
   const [openPaste, setOpenPaste] = useState<number | null>(null)
   // Chat mounts a new composer for each conversation. Cancel work and release previews when this one leaves.
   const lifetime = useRef<AbortController | null>(null)
+  const uploadThread = useRef(thread)
+  useLayoutEffect(() => { uploadThread.current = thread }, [thread])
   const previewUrls = useRef(new Set<string>())
   const displayedUrls = useRef(new Set<string>())
   useLayoutEffect(() => {
+    const saveFocus = textarea.current ? keepInputFocus(textarea.current) : undefined
     const scope = new AbortController()
     const urls = previewUrls.current
     lifetime.current = scope
     return () => {
+      saveFocus?.()
       scope.abort()
       for (const url of urls) URL.revokeObjectURL(url)
       urls.clear()
     }
-  }, [])
+  }, [keepInputFocus])
   useLayoutEffect(() => {
     const shown = new Set(files.flatMap(file => file.url ? [file.url] : []))
     if (viewing) shown.add(viewing.url)
@@ -242,7 +246,7 @@ export function Composer({ desktopCompact, onTerminalEscape, api, pane, thread, 
       for (const [index, file] of chosen.entries()) {
         if (signal.aborted) break
         setUploading(`Uploading ${chosen.length > 1 ? `${index + 1}/${chosen.length} ` : ''}${file.name || 'file'}…`)
-        const saved = await uploadFile(file, pane.id, thread, signal)
+        const saved = await uploadFile(file, pane.id, uploadThread.current, signal)
         if (signal.aborted) break
         const url = file.type.startsWith('image/') ? URL.createObjectURL(file) : undefined
         if (url) previewUrls.current.add(url)

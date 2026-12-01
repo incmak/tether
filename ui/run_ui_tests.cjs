@@ -12,9 +12,12 @@ if (![undefined, '--unit', '--browser'].includes(mode) || (option && !parallel) 
 }
 
 const tests = fs.readdirSync(__dirname).filter(name => /^test_.*\.cjs$/.test(name)).sort().filter(name => {
-  // The extension test uses its own MCP-managed Chrome with extension debugging enabled.
-  const browser = name === 'test_extension_search.cjs' || /const\s*\{\s*getBrowser\b[^}]*\}\s*=\s*require\(['"]\.\/browser_test_helper\.cjs['"]\)/.test(fs.readFileSync(path.join(__dirname, name), 'utf8'))
-  return !mode || (mode === '--browser' ? browser : !browser)
+  if (!mode) return true
+  const source = fs.readFileSync(path.join(__dirname, name), 'utf8')
+  // Use the marker when an entry point launches a browser without importing the helper.
+  const browser = /^\/\/ @browser-test(?:\r?\n|$)/.test(source)
+    || /const\s*\{\s*getBrowser\b[^}]*\}\s*=\s*require\(['"]\.\/browser_test_helper\.cjs['"]\)/.test(source)
+  return mode === '--browser' ? browser : !browser
 })
 
 const childOptions = { cwd: __dirname, timeout: 10 * 60 * 1000 }

@@ -1,11 +1,12 @@
-import type { Agent } from './api'
+import type { ChatData } from './api'
 import type { Draft } from './prefs'
 
 export type Drafts = Record<string, Draft>
 export type DraftEdit = string | ((text: string) => string)
 
-export function chatDraftKey(pane: string, thread: string | null, agent: Agent) {
-  return JSON.stringify(thread === null ? [pane, null, agent] : [pane, thread])
+export function chatDraftKey(pane: string, chat: Pick<ChatData, 'thread' | 'agent' | 'pending_thread' | 'writable'>) {
+  const thread = chat.thread ?? (chat.writable ? chat.pending_thread : undefined) ?? null
+  return JSON.stringify(thread === null ? [pane, null, chat.agent] : [pane, thread])
 }
 
 export function editDraft(drafts: Drafts, key: string, edit: DraftEdit) {
@@ -27,5 +28,9 @@ export function previousDrafts(drafts: Drafts, pane: string, active: string) {
 export function restoreDraft(drafts: Drafts, active: string, previous: string) {
   const text = drafts[previous]?.text
   if (!text || active === previous) return drafts
-  return editDraft(editDraft(drafts, active, current => current ? `${current}\n\n${text}` : text), previous, '')
+  return editDraft(editDraft(drafts, active, current => mergeDraftText(current, text)), previous, '')
+}
+
+export function mergeDraftText(current: string, restored: string) {
+  return current && restored ? `${current}\n\n${restored}` : current || restored
 }
