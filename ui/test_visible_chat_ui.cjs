@@ -53,9 +53,10 @@ const addNotice = (page, id) => page.evaluate(tag => window.fixtureNotices.add(t
 const hasNotice = (page, id) => page.evaluate(tag => window.fixtureNotices.has(tag), `session-%${id}`)
 const waitDismissed = (page, id) => page.waitForFunction(tag => !window.fixtureNotices.has(tag), `session-%${id}`)
 
-async function openFixture(page, width, linkedPane) {
+async function openFixture(page, width, { linkedPane, shellPane } = {}) {
   const panes = [pane(1, 'Origin', 'Origin report'), pane(2, 'Release project', 'Review candidate'),
     pane(3, 'Release project', 'Second review')]
+  if (shellPane) panes.find(pane => pane.id === `%${shellPane}`).agent = 'shell'
   const prefs = prefsStore({ prefs: { selected: '%1', lastPane: { $2: '%3' }, voiceOff: true, attention: false } })
   await page.setViewportSize({ width, height: width === 320 ? 640 : 800 })
   await page.emulateMedia({ reducedMotion: 'reduce', colorScheme: 'light' })
@@ -114,19 +115,43 @@ async function openFixture(page, width, linkedPane) {
   const url = new URL('/chat/', ORIGIN)
   if (linkedPane) url.searchParams.set('session', linkedPane)
   await page.goto(url.href)
-  await chatPage(page, 1).getByText('Fixture reply for Origin report.').waitFor()
-  return async id => {
+  if (shellPane === 1) await chat(page, 1).waitFor()
+  else await chatPage(page, 1).getByText('Fixture reply for Origin report.').waitFor()
+  async function report(id, changes) {
     const target = panes.find(pane => pane.id === `%${id}`)
-    const finish = await page.evaluate(() => Date.now() / 1000)
-    target.finished = finish
+    Object.assign(target, changes)
     const polled = page.waitForResponse(async response => response.url().endsWith('/api/sessions') &&
-      (await response.json()).sessions.some(pane => pane.id === target.id && pane.finished === finish))
+      (await response.json()).sessions.some(pane => pane.id === target.id &&
+        Object.entries(changes).every(([key, value]) => pane[key] === value)))
     await page.clock.fastForward(4200)
     await polled
     // Wait for the session response and the React commit before inspecting prefs.
     await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))))
+  }
+  async function finish(id) {
+    const finish = await page.evaluate(() => Date.now() / 1000)
+    await report(id, { finished: finish })
     return finish
   }
+  return { finish, report }
+}
+
+async function checkShellStartsAgent(page, id, agent, finish, report) {
+  const panel = chat(page, id)
+  const shell = panel.and(page.locator('.shell-page'))
+  await shell.waitFor()
+  const mounted = await shell.elementHandle()
+  await report(id, { agent })
+  await shell.waitFor({ state: 'detached' })
+  await chatPage(page, id).waitFor()
+  assert(await panel.evaluate((current, before) => current === before, mounted), 'The shell panel was remounted')
+
+  await addNotice(page, id)
+  const finished = await finish(id)
+  await waitSeen(page, id, finished).catch(error => {
+    throw new Error(`The visible ${agent} reply stayed unread. ${error.message}`, { cause: error })
+  })
+  await waitDismissed(page, id)
 }
 
 async function backFromHeaderTerminal(page) {
@@ -149,7 +174,7 @@ async function main() {
     if (SHOTS) await fs.mkdir(SHOTS, { recursive: true })
     const context = browser.contexts()[0]
     assert(context && context.pages().length < 3, 'Browser has no free fixture tab')
-    const run = async (name, width, check, linkedPane) => {
+    const run = async (name, width, check, options) => {
       const label = `${name}-${width}`
       if (process.env.CASE && !label.includes(process.env.CASE)) return
       const page = await context.newPage()
@@ -158,8 +183,8 @@ async function main() {
       const errors = []
       page.on('pageerror', error => errors.push(error.stack?.split('\n').slice(0, 3).join(' ') ?? error.message))
       try {
-        const finish = await openFixture(page, width, linkedPane)
-        await check(page, finish)
+        const { finish, report } = await openFixture(page, width, options)
+        await check(page, finish, report)
         assert.deepEqual(errors, [])
         await screenshot(page, label)
         console.log('PASS', label)
@@ -210,7 +235,7 @@ async function main() {
       await current(page, 'Chats')
     })
     for (const width of [320, 1280]) {
-      await run('stale-session-link', width, backFromHeaderTerminal, '%999')
+      await run('stale-session-link', width, backFromHeaderTerminal, { linkedPane: '%999' })
       await run('stale-session-notification', width, async page => {
         await place(page, 'chats', 1)
         await Promise.all([
@@ -235,7 +260,23 @@ async function main() {
         await chatPage(page, 1).waitFor()
         await current(page, 'Chats')
       })
+      await run('shell-starts-claude', width, async (page, finish, report) => {
+        await checkShellStartsAgent(page, 1, 'claude', finish, report)
+      }, { shellPane: 1 })
     }
+    await run('shell-starts-codex-in-unfocused-slot', 1280, async (page, finish, report) => {
+      await search(page, 'Release project', /^Release project$/)
+      const focused = page.locator('.slots > .slot.focused > .chat-panel[data-pane="%2"]')
+      await focused.waitFor()
+      await chat(page, 1).waitFor({ state: 'hidden' })
+      await addNotice(page, 1)
+      const hidden = await finish(1)
+
+      await checkShellStartsAgent(page, 3, 'codex', finish, report)
+      assert(await focused.isVisible(), 'Starting Codex moved focus away from the other slot')
+      assert(await seen(page, 1) < hidden, 'A hidden reply was marked seen')
+      assert(await hasNotice(page, 1), 'A hidden reply notification was dismissed')
+    }, { shellPane: 3 })
     await run('split-chat-and-terminal', 1280, async (page, finish) => {
       await search(page, 'Release project', /^Release project$/)
       await chatPage(page, 2).waitFor()

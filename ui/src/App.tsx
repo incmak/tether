@@ -452,9 +452,10 @@ function App() {
       const chats = visibleChatIds(shell)
       setWorkspace(current => current.pane === id && current.mode === mode && current.chats.join() === chats.join() ? current : { pane: id, mode, chats })
     }
+    // The same chat panel can enter or leave chat view when its agent changes.
     const observer = new MutationObserver(records => {
       if (records.some(({ target }) => target instanceof Element &&
-        target.matches('.terminal-toggle, .slots, .pane-host-slots, .panel-column, .panel-stack'))) sync()
+        target.matches('.terminal-toggle, .slots, .pane-host-slots, .panel-column, .panel-stack, .chat-panel[data-pane]'))) sync()
     })
     observer.observe(host, { subtree: true, childList: true, attributes: true, attributeFilter: ['aria-pressed', 'class'] })
     sync()
