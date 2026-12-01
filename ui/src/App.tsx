@@ -34,6 +34,7 @@ import { BacklogSheet } from './Backlog'
 import { RemindersSheet } from './Reminders'
 import { groupReminders, useReminders } from './reminders'
 import { BacklogAddSheet } from './BacklogAdd'
+import { OUTBOX_REJECTED } from './outbox'
 import { orderPanes, reorderPanes } from './PaneTabs'
 import { worktreeNotice } from './Worktree'
 import { NewTask } from './NewTask'
@@ -157,9 +158,17 @@ function App() {
   useWindowControls(!unauthorized)
   const api: Api = useCallback(async (path, body, signal, method, timeout, priority, op) => {
     try { return await request(path, body, signal, method, timeout, priority, op) } catch (error) {
-      if (error instanceof ApiError && error.status === 401) setUnauthorized(true)
+      // The outbox reports a rejection only after it applies the first-send outcome.
+      if (!op && error instanceof ApiError && error.status === 401) setUnauthorized(true)
       throw error
     }
+  }, [])
+  useEffect(() => {
+    const rejected = (event: Event) => {
+      if ((event as CustomEvent<ApiError>).detail?.status === 401) setUnauthorized(true)
+    }
+    window.addEventListener(OUTBOX_REJECTED, rejected)
+    return () => window.removeEventListener(OUTBOX_REJECTED, rejected)
   }, [])
   // The list moves no bytes while it is unchanged (ETag and 304), and the first one comes from index.html (B24).
   const lastSessions = useRef<{ tag?: string; data?: SessionsData }>({})

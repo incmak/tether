@@ -40,12 +40,14 @@ export interface Entry {
   state: 'pending' | 'failed'
   error?: string
   retryAt?: number
+  sendingUntil?: number // Unix milliseconds.
   expiredTime?: boolean
   discardOnly?: boolean
 }
 
 export const REMINDERS_CHANGED = 'tether-reminders-changed'
 export const BACKLOG_CHANGED = 'tether-backlog-changed'
+export const OUTBOX_REJECTED = 'tether-outbox-rejected'
 const NAME = 'tether-outbox'
 const ENTRIES = 'entries'
 const LOCK = 'replay'
@@ -53,6 +55,7 @@ const PERSIST_REQUESTED = 'persist-requested'
 const INTERVAL = 30_000
 const MAX_REPLAY_AGE_SECONDS = 6 * 86400 // One day below the server's op_log.KEEP.
 const LEASE_MS = 60_000 // Longer than a request's deadline. A closed tab's lease expires.
+const FIRST_SEND_MS = 30_000 // Longer than the 10 s request deadline, with time to finish the local transaction.
 let database: Promise<IDBDatabase> | undefined
 
 function open() {
@@ -104,16 +107,18 @@ const acknowledge = (path: Path) => window.dispatchEvent(new Event(path === 'pro
 
 const listeners = new Set<() => void>()
 let entries: Entry[] = []
+let visibleEntries: Entry[] = []
 let channel: BroadcastChannel | undefined
 let reading = 0
 const changedKey = 'tether.outbox.changed'
 let interval = 0
+let firstSendTimer = 0
 
 function subscribe(listener: () => void) {
   listeners.add(listener)
   return () => { listeners.delete(listener) }
 }
-const snapshot = () => entries
+const snapshot = () => visibleEntries
 
 export function useOutbox(group: 'reminders' | 'projects') {
   return useSyncExternalStore(subscribe, snapshot).filter(entry => entry.path.startsWith(group + '/'))
@@ -124,11 +129,28 @@ async function readEntries() {
   return list.sort((a, b) => a.created - b.created)
 }
 
+function inFirstSend(until = 0, now = Date.now()) {
+  return now < until && until <= now + FIRST_SEND_MS
+}
+
 async function refresh() {
   const id = ++reading
   const list = await readEntries()
   if (id !== reading) return
   entries = list
+  const now = Date.now()
+  let next = Infinity
+  visibleEntries = []
+  for (const entry of list) {
+    const until = entry.sendingUntil ?? 0
+    if (inFirstSend(until, now)) next = Math.min(next, until)
+    else visibleEntries.push(entry)
+  }
+  window.clearTimeout(firstSendTimer)
+  firstSendTimer = next < Infinity ? window.setTimeout(() => {
+    firstSendTimer = 0
+    void refresh().then(wake).catch(console.error)
+  }, next - now) : 0
   if (!interval && entries.some(entry => entry.state === 'pending')) interval = window.setInterval(wake, INTERVAL)
   if (interval && !entries.some(entry => entry.state === 'pending')) {
     window.clearInterval(interval)
@@ -145,50 +167,85 @@ function notify(path?: Path) {
   if (path) acknowledge(path)
 }
 
-async function storeEntry(entry: Entry) {
-  await transaction(ENTRIES, 'readwrite', tx => tx.objectStore(ENTRIES).put(entry))
-}
+interface Lease { owner: string; until: number }
 
-async function queueEntry(entry: Entry) {
-  let first = false
+// The lease check, row comparison and mutation must commit together. A suspended tab
+// can lose ownership even between opening two IndexedDB transactions.
+async function commitOutcome(entry: Entry, change: Entry | null, options: {
+  owner?: string; firstSend?: boolean; persist?: boolean
+} = {}) {
+  const { owner, firstSend, persist } = options
+  let applied = false
+  let requestPersistence = false
   await transaction([ENTRIES, LOCK], 'readwrite', tx => {
-    tx.objectStore(ENTRIES).put(entry)
+    const store = tx.objectStore(ENTRIES)
     const metadata = tx.objectStore(LOCK)
-    const get = metadata.get(PERSIST_REQUESTED)
-    get.onsuccess = () => {
-      if (get.result) return
-      metadata.put(true, PERSIST_REQUESTED)
-      first = true
+    const apply = () => {
+      const get = store.get(entry.op)
+      get.onsuccess = () => {
+        const current: Entry | undefined = get.result
+        if (current?.state !== 'pending') return
+        if (firstSend ? current.sendingUntil !== entry.sendingUntil : JSON.stringify(current) !== JSON.stringify(entry)) return
+        if (owner) metadata.put({ owner, until: Date.now() + LEASE_MS }, LOCK)
+        if (persist) {
+          const requested = metadata.get(PERSIST_REQUESTED)
+          requested.onsuccess = () => {
+            if (requested.result) return
+            metadata.put(true, PERSIST_REQUESTED)
+            requestPersistence = true
+          }
+        }
+        if (change) store.put(change)
+        else store.delete(entry.op)
+        applied = true
+      }
+    }
+    if (owner) {
+      const get = metadata.get(LOCK)
+      get.onsuccess = () => { if (get.result?.owner === owner) apply() }
+    } else {
+      apply()
     }
   })
-  if (first) void Promise.resolve().then(() => navigator.storage?.persist?.()).catch(() => {})
-}
-
-async function removeEntry(op: string) {
-  await transaction(ENTRIES, 'readwrite', tx => tx.objectStore(ENTRIES).delete(op))
+  if (requestPersistence) void Promise.resolve().then(() => navigator.storage?.persist?.()).catch(() => {})
+  return applied
 }
 
 export async function writeOutbox<T>(api: Api, path: Path, body: Record<string, unknown>, label: string) {
   if (!paths.includes(path)) throw new Error('This action cannot be saved offline.')
-  const created = Date.now() / 1000
+  const now = Date.now()
+  const created = now / 1000
   const op = crypto.randomUUID()
   const payload = path === 'reminders/add' ? { ...body, created } : body
+  const pending: Entry = { op, path, body: payload, label, created, attempts: 0, state: 'pending' }
+  const entry = { ...pending, sendingUntil: now + FIRST_SEND_MS }
   try {
-    const data = await api<T>(path, payload, undefined, undefined, undefined, undefined, op)
-    if (validReply({ path, body: payload }, data)) {
-      acknowledge(path)
-      return { queued: false as const, data }
-    }
-  } catch (error) {
-    if (!noResponse(error) && !unconfirmed(error) && !serverError(error)) throw error
-  }
-  try {
-    await queueEntry({ op, path, body: payload, label, created, attempts: 0, state: 'pending' })
+    await transaction(ENTRIES, 'readwrite', tx => tx.objectStore(ENTRIES).add(entry))
   } catch {
-    throw new Error('Tether could not save this change on this device.')
+    throw new Error('Tether could not save this change on this device. Nothing was sent.')
   }
-  notify()
+  void refresh().catch(console.error)
+
+  let data: T | undefined
+  let rejection: ApiError | undefined
+  try {
+    data = await api<T>(path, payload, undefined, undefined, undefined, undefined, op)
+  } catch (error) {
+    if (error instanceof ApiError && error.status >= 400 && error.status < 500) rejection = error
+  }
+  if (data !== undefined && validReply(entry, data)) {
+    await commitOutcome(entry, null, { firstSend: true }).catch(() => false)
+    acknowledge(path)
+    await refresh().catch(console.error)
+    return { queued: false as const, data }
+  }
+  const applied = await commitOutcome(entry, rejection ? null : pending, { firstSend: true, persist: !rejection }).catch(() => false)
+  if (applied && !rejection) notify()
   await refresh().catch(console.error)
+  if (applied && rejection) {
+    window.dispatchEvent(new CustomEvent(OUTBOX_REJECTED, { detail: rejection }))
+    throw rejection
+  }
   return { queued: true as const }
 }
 
@@ -213,9 +270,7 @@ export async function resolveFailed(op: string, retry: boolean) {
   if (retry) wake()
 }
 
-interface Lease { owner: string; until: number }
-
-async function lease(owner: string, take: boolean, first = false) {
+async function lease(owner: string, take: boolean) {
   let acquired = false
   await transaction(LOCK, 'readwrite', tx => {
     const store = tx.objectStore(LOCK)
@@ -223,7 +278,7 @@ async function lease(owner: string, take: boolean, first = false) {
     get.onsuccess = () => {
       const current: Lease | undefined = get.result
       const now = Date.now()
-      if (take && (current?.owner === owner || (first && (!current || current.until <= now)))) {
+      if (take && (!current || current.until <= now)) {
         acquired = true
         store.put({ owner, until: now + LEASE_MS }, LOCK)
       } else if (!take && current?.owner === owner) store.delete(LOCK)
@@ -232,15 +287,20 @@ async function lease(owner: string, take: boolean, first = false) {
   return acquired
 }
 
-async function replay(stillOwnsLock: () => Promise<boolean>) {
-  for (const entry of await readEntries()) {
-    if (entry.state !== 'pending') continue
-    if (!await stillOwnsLock()) break
+async function replay(owner?: string) {
+  for (let entry of await readEntries()) {
+    if (entry.state !== 'pending' || inFirstSend(entry.sendingUntil)) continue
+    if (entry.sendingUntil !== undefined) {
+      const claimed = { ...entry }
+      delete claimed.sendingUntil
+      if (!await commitOutcome(entry, claimed, { owner })) continue
+      entry = claimed
+    }
     if (Date.now() / 1000 - entry.created > MAX_REPLAY_AGE_SECONDS) {
-      await storeEntry({
+      if (!await commitOutcome(entry, {
         ...entry, state: 'failed', discardOnly: true,
         error: 'This change waited too long to send safely. Check whether it was saved, then discard this row.',
-      })
+      }, { owner })) break
       notify()
       continue
     }
@@ -256,9 +316,8 @@ async function replay(stillOwnsLock: () => Promise<boolean>) {
       if (!(failure instanceof ApiError)) throw failure
       error = failure
     }
-    if (!await stillOwnsLock()) break
     if (!error) {
-      await removeEntry(entry.op)
+      if (!await commitOutcome(entry, null, { owner })) break
       notify(entry.path)
       continue
     }
@@ -271,13 +330,13 @@ async function replay(stillOwnsLock: () => Promise<boolean>) {
     const retryable = unknown || serverError(error)
     const attempts = entry.attempts + (retryable ? 1 : 0)
     const wait = signIn || (retryable && attempts < 5)
-    await storeEntry({
+    if (!await commitOutcome(entry, {
       ...entry, attempts, state: wait ? 'pending' : 'failed',
       error: expiredTime ? expiredMessage : signIn ? 'Sign in to send' : unknown ? UNCONFIRMED : errorText(error),
       expiredTime,
       discardOnly: error.status === 409 && error.code === 'unknown-outcome',
       retryAt: wait && !signIn ? Date.now() + INTERVAL * 2 ** (attempts - 1) : undefined,
-    })
+    }, { owner })) break
     notify()
     if (wait) break
   }
@@ -288,14 +347,14 @@ async function replayWithLock() {
   const locks = navigator.locks
   if (locks) {
     await locks.request(NAME, { ifAvailable: true }, async lock => {
-      if (lock) await replay(async () => true)
+      if (lock) await replay()
     })
     return
   }
   // IndexedDB serializes read/write transactions between tabs, including acquisition of an expired lease.
   const owner = crypto.randomUUID()
-  if (!await lease(owner, true, true)) return
-  try { await replay(() => lease(owner, true)) } finally { await lease(owner, false) }
+  if (!await lease(owner, true)) return
+  try { await replay(owner) } finally { await lease(owner, false) }
 }
 
 let running = false
@@ -304,7 +363,11 @@ function wake() {
   if (running) { wakeAgain = true; return }
   if (!entries.some(entry => entry.state === 'pending')) return
   running = true
-  void replayWithLock().catch(console.error).finally(() => {
+  void replayWithLock().catch(error => {
+    // The request's own success event must not immediately resend an unapplied outcome.
+    wakeAgain = false
+    console.error(error)
+  }).finally(() => {
     running = false
     if (!wakeAgain) return
     wakeAgain = false
