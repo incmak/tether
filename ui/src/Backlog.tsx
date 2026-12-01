@@ -289,8 +289,8 @@ function BacklogBones() {
 }
 
 interface Undo { label: string; change: Change }
-/** What a close has to ask about: text that would otherwise be lost. */
-export type BacklogGuard = RefObject<() => boolean>
+/** Save the text before leaving, or ask before discarding unsaved changes. */
+type BacklogGuard = RefObject<(leave: () => void, confirm?: () => void) => void>
 
 // The order and "Added by" stay per browser. Search, status and project start fresh each time.
 // A search from the command menu ignores the saved "Added by", so the item it names is not hidden.
@@ -333,16 +333,16 @@ export function Backlog({ api, guard: guardRef, active = true, panes = [], onOpe
   const searchBox = useRef<HTMLInputElement>(null)
   const [saved, setSaved] = useState<Saved | null>(null)
   const [changes, setChanges] = useState<Change[]>([])  // made in the checklist, not saved yet
-  const [draft, setDraft] = useState<string | null>(null)  // the text while the person edits it as text
+  const [draft, updateDraft] = useState<string | null>(null)  // the text while the person edits it as text
   const [item, setItem] = useState('')
   const [itemVoice, setItemVoice] = useState(false)
   const [textVoice, setTextVoice] = useState(false)
   const [error, setError] = useState('')
-  const [failed, setFailed] = useState('')  // saving failed for a reason that a retry can fix
+  const [failed, updateFailed] = useState('')  // saving failed for a reason that a retry can fix
   const [saving, setSaving] = useState(false)
   const [editingRow, setEditingRow] = useState<string | null>(null)
   const [showDone, setShowDone] = useState(false)
-  const [conflict, setConflict] = useState<Saved | null>(null)  // the newer file, while the person chooses
+  const [conflict, updateConflict] = useState<Saved | null>(null)  // the newer file, while the person chooses
   const [undo, setUndo] = useState<Undo | null>(null)
   const [drag, setDrag] = useState<{ item: Item; target: string | null; after: boolean } | null>(null)
   const [sendFor, setSendFor] = useState<string | null>(null)  // the row whose Send panel is open
@@ -352,6 +352,7 @@ export function Backlog({ api, guard: guardRef, active = true, panes = [], onOpe
   const beside = useMedia(DETAIL_BESIDE)
   const detailHeading = useRef<HTMLHeadingElement>(null)
   const textBox = useRef<HTMLTextAreaElement>(null)
+  const modeButton = useRef<HTMLButtonElement>(null)
   const caret = useRef<number | null>(null)
   const typedRow = useRef('')
   const addBox = useRef<HTMLInputElement>(null)
@@ -362,13 +363,17 @@ export function Backlog({ api, guard: guardRef, active = true, panes = [], onOpe
   const working = useRef(false)
   const saves = useRef(0)  // a load that started before a save has old text
   const current = useRef<Saved | null>(null)
+  const draftSave = useRef<Promise<boolean> | null>(null)
   const latest = useRef({ draft, conflict, failed })
-  useEffect(() => { latest.current = { draft, conflict, failed } })
+  // A save reply can arrive before React commits the last edit or error.
+  const setDraft = useCallback((value: string | null) => { latest.current.draft = value; updateDraft(value) }, [])
+  const setConflict = useCallback((value: Saved | null) => { latest.current.conflict = value; updateConflict(value) }, [])
+  const setFailed = useCallback((value: string) => { latest.current.failed = value; updateFailed(value) }, [])
 
   const shown = saved ? changes.reduce((text, change) => change(text) ?? text, saved.text) : ''
   const dirty = !!saved && draft !== null && draft !== saved.text
   const tooLong = !!saved && draft !== null && keptLength(draft) > saved.limit
-  const unsaved = changes.length > 0 || dirty
+  const unsaved = changes.length > 0 || dirty || (draft !== null && (!!conflict || !!failed))
 
   const remember = useCallback((next: Saved) => { current.current = next; setSaved(next) }, [])
   const fetchLatest = useCallback((signal?: AbortSignal) => api<Saved>(PATH, undefined, signal), [api])
@@ -411,15 +416,15 @@ export function Backlog({ api, guard: guardRef, active = true, panes = [], onOpe
       working.current = false
       setSaving(false)
     }
-  }, [api, fetchLatest, remember])
+  }, [api, fetchLatest, remember, setFailed])
 
   const load = useCallback(async (signal: AbortSignal) => {
     const started = saves.current
     try {
       const next = await fetchLatest(signal)
       const now = latest.current
-      if (signal.aborted || started !== saves.current || working.current || now.conflict) return
-      if (now.failed) { void work(); return }
+      if (signal.aborted || started !== saves.current || working.current || draftSave.current || now.conflict) return
+      if (now.failed) { if (queue.current.length) void work(); return }
       if (!current.current) { setError(''); remember(next); return }
       if (next.version === current.current.version) return
       if (now.draft === null) remember(next)
@@ -427,7 +432,7 @@ export function Backlog({ api, guard: guardRef, active = true, panes = [], onOpe
     } catch (failure) {
       if (!signal.aborted && !current.current) setError(errorText(failure))
     }
-  }, [fetchLatest, remember, work])
+  }, [fetchLatest, remember, setDraft, work])
   usePanelPoll(load, POLL_MS, active)
 
   /** Show a checklist change now and save it in order. false: it cannot be made, and nothing changed. */
@@ -447,38 +452,62 @@ export function Backlog({ api, guard: guardRef, active = true, panes = [], onOpe
     return true
   }, [work])
 
-  const saveDraft = useCallback(async (over: Saved, value: string) => {
+  const saveDraft = useCallback((over?: Saved) => {
+    if (draftSave.current) return draftSave.current
+    const { draft: value, conflict, failed } = latest.current
+    const base = over ?? current.current
+    if (!base || value === null || (conflict && !over) || keptLength(value) > base.limit) return Promise.resolve(false)
+    if (value === base.text && !failed && !over) return Promise.resolve(true)
     setSaving(true); setFailed('')
     saves.current += 1
-    try {
-      const next = await api<Saved>(PATH, { text: value, version: over.version })
-      saves.current += 1
-      remember(next); setConflict(null)
-      // The server numbered new items. Show the numbers, and keep the cursor on its line.
-      if (latest.current.draft === value && next.text !== value) {
-        const box = textBox.current
-        if (box && document.activeElement === box) caret.current = moveCaret(value, next.text, box.selectionStart)
-        setDraft(next.text)
+    const pending = (async () => {
+      try {
+        const next = await api<Saved>(PATH, { text: value, version: base.version })
+        saves.current += 1
+        remember(next); setConflict(null)
+        // The server numbered new items. Show the numbers only if this is still the same draft.
+        if (latest.current.draft === value && next.text !== value) {
+          const box = textBox.current
+          if (box && document.activeElement === box) caret.current = moveCaret(value, next.text, box.selectionStart)
+          setDraft(next.text)
+        }
+        return true
+      } catch (failure) {
+        if (failure instanceof ApiError && failure.status === 409) {
+          try { setConflict(await fetchLatest()) } catch (again) { setFailed(saveProblem(again)) }
+        } else setFailed(saveProblem(failure))
+        return false
       }
-      return true
-    } catch (failure) {
-      if (failure instanceof ApiError && failure.status === 409) {
-        try { setConflict(await fetchLatest()) } catch (again) { setFailed(saveProblem(again)) }
-      } else setFailed(saveProblem(failure))
-      return false
-    } finally { setSaving(false) }
-  }, [api, fetchLatest, remember])
+    })().finally(() => { draftSave.current = null; setSaving(false) })
+    draftSave.current = pending
+    return pending
+  }, [api, fetchLatest, remember, setConflict, setDraft, setFailed])
+
+  const finishDraft = useCallback(async (leave: () => void) => {
+    for (;;) {
+      const pending = draftSave.current
+      if (pending) {
+        if (!await pending) return
+        continue
+      }
+      const { draft, conflict, failed } = latest.current
+      if (conflict) return
+      if (draft === null || (!failed && draft === current.current?.text)) { leave(); return }
+      // A newer edit uses the version returned by the last successful save.
+      if (!await saveDraft()) return
+    }
+  }, [saveDraft])
 
   useEffect(() => {
     if (!saved || !dirty || tooLong || saving || conflict || failed) return
-    const timer = window.setTimeout(() => void saveDraft(saved, draft!), SAVE_MS)
+    const timer = window.setTimeout(() => void saveDraft(), SAVE_MS)
     return () => window.clearTimeout(timer)
   }, [saved, dirty, tooLong, saving, conflict, failed, draft, saveDraft])
 
   useLayoutEffect(() => {
-    if (caret.current === null || !textBox.current) return
-    textBox.current.setSelectionRange(caret.current, caret.current)
+    const at = caret.current
     caret.current = null
+    if (at !== null) textBox.current?.setSelectionRange(at, at)
   }, [draft])
 
   useEffect(() => {
@@ -487,26 +516,22 @@ export function Backlog({ api, guard: guardRef, active = true, panes = [], onOpe
     return () => window.clearTimeout(timer)
   }, [undo])
 
-  const fresh = useRef({ item, conflict, failed, tooLong, dirty, changes: changes.length })
-  useEffect(() => { fresh.current = { item, conflict, failed, tooLong, dirty, changes: changes.length } })
-  useEffect(() => {
+  useLayoutEffect(() => {
     if (!guardRef) return
-    guardRef.current = () => { const now = fresh.current; return !!now.item.trim() || !!typedRow.current.trim() || !!now.conflict || !!now.tooLong || (!!now.failed && (now.changes > 0 || now.dirty)) }
-  }, [guardRef])
-
-  // Closing the sheet keeps what was typed. The version check still protects an agent's edit.
-  useEffect(() => () => {
-    const last = current.current, value = latest.current.draft
-    if (last && value !== null && value !== last.text && keptLength(value) <= last.limit && !latest.current.conflict) void api(PATH, { text: value, version: last.version }).catch(() => {})
-  }, [api])
+    guardRef.current = (leave, confirm) => {
+      const blocked = !draftSave.current && (latest.current.conflict || (latest.current.failed && unsaved))
+      if (item.trim() || typedRow.current.trim() || tooLong || blocked) confirm?.()
+      else void finishDraft(leave)
+    }
+  }, [finishDraft, guardRef, item, tooLong, unsaved])
 
   // A page close can stop a save that has not reached the server.
   useEffect(() => {
-    if (!unsaved) return
+    if (!unsaved && !saving) return
     const warn = (event: BeforeUnloadEvent) => event.preventDefault()
     window.addEventListener('beforeunload', warn)
     return () => window.removeEventListener('beforeunload', warn)
-  }, [unsaved])
+  }, [unsaved, saving])
 
   // The add box is disabled until the list loads, so the cursor goes there then. A phone keeps its keyboard closed.
   // A backlog opened on a search keeps the cursor in the search.
@@ -711,16 +736,13 @@ export function Backlog({ api, guard: guardRef, active = true, panes = [], onOpe
     change(remove, { label: `Cleared ${done.length} done`, change: restore })
     setShowDone(false)
   }
-  const leaveText = async () => {
-    if (draft === null || !saved) return setDraft(null)
-    if (draft === saved.text) return setDraft(null)
-    if (tooLong || conflict) return
-    if (await saveDraft(saved, draft)) setDraft(null)
-  }
+  const leaveText = () => finishDraft(() => {
+    if (document.activeElement === textBox.current) modeButton.current?.focus()
+    setDraft(null)
+  })
   const retry = () => {
-    setFailed('')
-    if (draft !== null && saved && dirty) void saveDraft(saved, draft)
-    else void work()
+    if (inText) void saveDraft()
+    else { setFailed(''); void work() }
   }
 
   const status = !saved ? (error ? '' : 'Loading backlog…')
@@ -769,11 +791,11 @@ export function Backlog({ api, guard: guardRef, active = true, panes = [], onOpe
     {conflict ? <div className="confirm-box" role="alertdialog" aria-labelledby="backlog-conflict">
       <p id="backlog-conflict"><strong>The backlog changed while you were editing.</strong> An agent or another tab saved a newer version.</p>
       <div className="sheet-buttons">
-        <button type="button" className="secondary" disabled={saving} onClick={() => { remember(conflict); setDraft(conflict.text); setConflict(null) }}>Use the newer version</button>
-        <button type="button" className="secondary danger-text" disabled={saving} onClick={() => { if (draft !== null) void saveDraft(conflict, draft) }}>Keep mine</button>
+        <button type="button" className="secondary" disabled={saving} onClick={() => { remember(conflict); setDraft(conflict.text); setConflict(null); setFailed('') }}>Use the newer version</button>
+        <button type="button" className="secondary danger-text" disabled={saving} onClick={() => void saveDraft(conflict)}>Keep mine</button>
       </div>
     </div>
-    : failed && unsaved ? <p className="error" role="alert"><strong>Not saved.</strong> {failed} Tether will keep trying. <button type="button" className="link-button" onClick={retry}>Try now</button></p>
+    : failed && unsaved ? <p className="error" role="alert"><strong>Not saved.</strong> {failed}{!inText && ' Tether will keep trying.'} <button type="button" className="link-button" onClick={retry}>Try now</button></p>
     : error ? <p className="error" role="alert">{error} <button type="button" className="link-button" onClick={() => setError('')}>Dismiss</button></p>
     : <p className={`backlog-status${tooLong ? ' error' : ''}${saved ? '' : ' loading'}`} role="status">{status}{!plain && saved && !inText && !overlay && <> · <button type="button" className="link-button" onClick={clearFilters}>Clear filters</button></>}</p>}
   </>
@@ -788,12 +810,12 @@ export function Backlog({ api, guard: guardRef, active = true, panes = [], onOpe
             <VoiceField label="new backlog item" onBusyChange={setItemVoice} value={item} setValue={setItem} fieldRef={addBox} field={{ 'aria-label': 'New backlog item', className: 'backlog-input', type: 'text', disabled: locked, placeholder: 'Add an item', enterKeyHint: 'done' }} />
             <button type="submit" className="secondary" disabled={locked || itemVoice || !item.trim()}>Add</button>
           </form>}
-      <button type="button" className="icon-button" aria-pressed={inText} disabled={!saved || itemVoice || textVoice || (!inText && changes.length > 0)} aria-label={inText ? 'Show checklist' : 'Edit as text'} title={inText ? 'Show checklist' : 'Edit as text'}
+      <button ref={modeButton} type="button" className="icon-button" aria-pressed={inText} disabled={!saved || itemVoice || textVoice || (!inText && changes.length > 0)} aria-label={inText ? 'Show checklist' : 'Edit as text'} title={inText ? 'Show checklist' : 'Edit as text'}
         onClick={() => { if (inText) void leaveText(); else { setUndo(null); setDraft(shown) } }}>{inText ? <ListChecks size={17} /> : <FileText size={16} />}</button>
     </div>
     {tools}
     {inText
-      ? <VoiceField label="backlog text" onBusyChange={setTextVoice} value={draft} setValue={setDraft} multiline fieldRef={textBox} field={{ 'aria-label': 'Backlog text', className: 'backlog-text', readOnly: !!conflict, disabled: !!conflict, spellCheck: true }} />
+      ? <VoiceField label="backlog text" onBusyChange={setTextVoice} value={draft} setValue={setDraft} multiline fieldRef={textBox} field={{ 'aria-label': 'Backlog text', className: 'backlog-text', readOnly: !!conflict, spellCheck: true }} />
       : <div className="backlog-list" ref={list} aria-busy={!saved && !error}>
           {!saved && !error && <BacklogBones />}
           {saved && !rows.length && <div className="backlog-empty"><ClipboardList size={26} aria-hidden="true" /><p><strong>Nothing here yet</strong></p><p>Add what you want to remember. Agents add follow-ups they find, and fill in items you point them to.</p></div>}
@@ -912,11 +934,10 @@ export function BacklogSheet({ api, onClose, panes, onOpenPane, page = false, qu
   api: Api; onClose: () => void; panes?: Pane[]; onOpenPane?: (pane: Pane) => void
   page?: boolean; query?: string; onResize?: () => void
 }) {
-  const guard = useRef<() => boolean>(() => false)
+  const guard: BacklogGuard = useRef(leave => leave())
   // What waits for "Leave anyway": closing. The switch between the sheet and the page keeps this component, so nothing is lost.
   const [asking, setAsking] = useState<null | (() => void)>(null)
-  const leave = (then: () => void) => { if (guard.current()) setAsking(() => then); else then() }
-  const close = () => leave(onClose)
+  const close = () => guard.current(onClose, () => setAsking(() => onClose))
   const modal = useModal(true, close, undefined, { view: page ? 'backlog:page' : 'backlog:sheet' })
   const sizing = useSheetSize()
   const resized = useRef(0)
@@ -932,7 +953,7 @@ export function BacklogSheet({ api, onClose, panes, onOpenPane, page = false, qu
       </span>
     </div>
     <p className="sheet-sub">One list for all your sessions</p>
-    <Backlog api={api} guard={guard} panes={panes} layout={page ? 'page' : 'sheet'} initialQuery={query} onOpenPane={onOpenPane && (pane => { if (!guard.current()) onClose(); onOpenPane(pane) })} />
+    <Backlog api={api} guard={guard} panes={panes} layout={page ? 'page' : 'sheet'} initialQuery={query} onOpenPane={onOpenPane && (pane => { guard.current(onClose); onOpenPane(pane) })} />
     {asking && <div className="confirm-box backlog-leave" role="alertdialog" aria-labelledby="backlog-leave">
       <p id="backlog-leave"><strong>Some text is not saved.</strong> Leave and lose it?</p>
       <div className="sheet-buttons">
