@@ -1,4 +1,5 @@
 import unittest_isolated  # noqa: F401  (B290: isolate before fixtures)
+import fcntl
 import io
 import json
 import os
@@ -7,9 +8,8 @@ import sys
 import tempfile
 import time
 import unittest
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
 from pathlib import Path
-from threading import Barrier
 from types import SimpleNamespace
 from unittest import mock
 
@@ -17,6 +17,7 @@ import advisor_log
 import paths
 import projects
 import projects_api
+import prune
 
 PID = 'a1b2c3d4e5f6'
 STACK = {'pid': 'b1b2c3d4e5f6', 'name': 'Docs'}
@@ -550,31 +551,77 @@ class ProjectTests(unittest.TestCase):
         self.assertEqual(saved.status, 200, saved.body)
         self.assertEqual(self.open_note(name), {'name': name, 'text': replacement, 'revision': saved.body['revision']})
 
-    def test_note_compare_and_change_has_one_winner(self):
-        for first_action in ('note', 'note-delete'):
-            with self.subTest(action=first_action):
-                name = f'{first_action}.md'
+    def run_after_note_lock(self, change, before_release):
+        """Wait for the OS to report contention before changing the fixture under the lock."""
+        blocked = Future()
+        flock = fcntl.flock
+
+        def observe_wait(fd, mode):
+            try:
+                flock(fd, mode | fcntl.LOCK_NB)
+            except BlockingIOError:
+                blocked.set_result(None)
+                flock(fd, mode)
+
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            with projects.note_write_lock(PID), mock.patch.object(fcntl, 'flock', side_effect=observe_wait):
+                result = pool.submit(change)
+                completed, _ = wait((blocked, result), timeout=5, return_when=FIRST_COMPLETED)
+                self.assertIn(blocked, completed, 'The mutation must wait on the project note lock.')
+                before_release()
+            return result.result(timeout=5)
+
+    def test_note_mutations_recheck_the_revision_under_the_shared_lock(self):
+        for action in ('note', 'note-delete'):
+            with self.subTest(action=action):
+                name = f'{action}.md'
                 projects.write_note(PID, name, 'Original')
-                revision = self.open_note(name).get('revision')
-                start = Barrier(2, timeout=5)
-
-                def change(action, text):
-                    start.wait()
-                    return self.change_note(action, name, note_revision=revision, text=text)
-
-                with ThreadPoolExecutor(max_workers=2) as pool:
-                    first = pool.submit(change, first_action, 'Writer A')
-                    second = pool.submit(change, 'note', 'Writer B')
-                    results = (first.result(timeout=5), second.result(timeout=5))
-                self.assertCountEqual([answer.status for answer in results], [200, 409])
+                revision = self.open_note(name)['revision']
                 path = projects.bundle(PID) / 'notes' / name
-                if results[0].status == 409:
-                    self.assertEqual(path.read_text(), 'Writer B')
-                elif first_action == 'note':
-                    self.assertEqual(path.read_text(), 'Writer A')
-                else:
-                    self.assertFalse(path.exists())
-                    self.assertEqual((path.parent / '.trash' / results[0].body['trash']).read_text(), 'Original')
+                body = {'text': 'Writer B'} if action == 'note' else {}
+                answer = self.run_after_note_lock(
+                    lambda: self.change_note(action, name, note_revision=revision, **body),
+                    lambda: path.write_text('Writer A'),
+                )
+                self.assertEqual(answer.status, 409, answer.body)
+                self.assertEqual(path.read_text(), 'Writer A')
+
+    def flagged_note(self):
+        self.enterContext(mock.patch.object(paths, 'CONFIG', self.home.parent / 'config'))
+        name = 'old.md'
+        projects.write_note(PID, name, 'Original')
+        path = projects.bundle(PID) / 'notes' / name
+        now = time.time()
+        old = now - (prune.NOTE_DAYS + 1) * prune.DAY
+        os.utime(path, (old, old))
+        prune.check(now)
+        return path, now, prune.state(now)['notes'][0]['mark']
+
+    def test_upkeep_removal_waits_for_the_note_lock_and_checks_the_new_text(self):
+        path, now, mark = self.flagged_note()
+
+        def edit_old_note():
+            mtime = path.stat().st_mtime_ns
+            path.write_text('Agent edit')
+            os.utime(path, ns=(mtime, mtime))  # Still old enough to be flagged.
+
+        with self.assertRaisesRegex(prune.PruneError, 'changed after the list loaded') as failed:
+            self.run_after_note_lock(lambda: prune.remove('note', PID, path.name, mark, now), edit_old_note)
+        self.assertEqual(failed.exception.status, 409)
+        self.assertEqual(path.read_text(), 'Agent edit')
+        self.assertEqual(prune.state(now)['removed'], [])
+
+    def test_upkeep_restore_waits_for_the_note_lock_and_keeps_a_new_note(self):
+        path, now, mark = self.flagged_note()
+        token = prune.remove('note', PID, path.name, mark, now)
+        trashed = next((path.parent / '.trash').iterdir())
+
+        with self.assertRaisesRegex(prune.PruneError, 'exists now') as failed:
+            self.run_after_note_lock(lambda: prune.restore(token, now), lambda: path.write_text('New note'))
+        self.assertEqual(failed.exception.status, 409)
+        self.assertEqual(path.read_text(), 'New note')
+        self.assertEqual(trashed.read_text(), 'Original')
+        self.assertEqual([record['token'] for record in prune.state(now)['removed']], [token])
 
     def test_note_save_rechecks_before_publishing_staged_text(self):
         name = 'agent-edits.md'
@@ -592,6 +639,72 @@ class ProjectTests(unittest.TestCase):
         self.assertEqual(saved.status, 409, saved.body)
         self.assertEqual(path.read_text(), 'Agent edit during save')
         self.assertEqual(list(path.parent.iterdir()), [path])
+
+    def test_note_delete_rechecks_before_moving_it_to_trash(self):
+        name = 'agent-edits.md'
+        projects.write_note(PID, name, 'Original')
+        revision = self.open_note(name)['revision']
+        path = projects.bundle(PID) / 'notes' / name
+        trash_name = projects.trash_name
+
+        def agent_edit(note):
+            path.write_text('Agent edit before trash')
+            return trash_name(note)
+
+        with mock.patch.object(projects, 'trash_name', side_effect=agent_edit):
+            removed = self.change_note('note-delete', name, note_revision=revision)
+        self.assertEqual(removed.status, 409, removed.body)
+        self.assertEqual(path.read_text(), 'Agent edit before trash')
+        self.assertEqual(list((path.parent / '.trash').iterdir()), [])
+
+    def test_linked_note_folders_open_read_only_and_refuse_writes(self):
+        name = 'shared.md'
+        original = '# Shared\nThe complete note.\n'
+        projects.write_note(PID, name, original)
+        revision = self.open_note(name)['revision']
+        target = projects.bundle(PID)
+        linked_project, linked_notes = STACK['pid'], 'c1b2c3d4e5f6'
+        projects.bundle(linked_project).symlink_to(target, target_is_directory=True)
+        projects.bundle(linked_notes).mkdir()
+        (projects.bundle(linked_notes) / 'notes').symlink_to(target / 'notes', target_is_directory=True)
+
+        for pid in (linked_project, linked_notes):
+            with self.subTest(project=pid):
+                self.assertEqual([note['name'] for note in projects.notes(pid)], [name])
+                opened = self.open_note(name, pid)
+                self.assertEqual(opened['text'], original)
+                self.assertIsNone(opened['revision'])
+                self.assertIn('linked folder', opened['read_only'])
+                for action in ('note', 'note-delete'):
+                    answer = self.change_note(action, name, pid=pid, note_revision=revision, text='Browser edit')
+                    self.assertEqual(answer.status, 400, answer.body)
+                    self.assertIn('notes folder is a link', answer.body['error'])
+                with self.assertRaisesRegex(projects.ProjectError, 'notes folder is a link'):
+                    projects.write_note(pid, 'new.md', 'Agent note')
+        self.assertEqual(list((target / 'notes').iterdir()), [target / 'notes' / name])
+        self.assertEqual((target / 'notes' / name).read_text(), original)
+
+    def test_note_delete_refuses_a_linked_trash_folder(self):
+        name = 'original.md'
+        projects.write_note(PID, name, 'Original')
+        revision = self.open_note(name)['revision']
+        folder = projects.bundle(PID) / 'notes'
+        other = self.home / 'other'
+        other.mkdir()
+        (folder / '.trash').symlink_to(other, target_is_directory=True)
+
+        removed = self.change_note('note-delete', name, note_revision=revision)
+        self.assertEqual(removed.status, 400, removed.body)
+        self.assertIn('trash folder is a link', removed.body['error'])
+        self.assertEqual((folder / name).read_text(), 'Original')
+        self.assertEqual(list(other.iterdir()), [])
+
+    def test_a_directory_named_like_a_note_returns_404(self):
+        folder = projects.bundle(PID) / 'notes' / 'folder.md'
+        folder.mkdir(parents=True)
+        request = Handler(f'/mobile/api/projects/note?project={PID}&name={folder.name}')
+        projects_api.get(request, home=self.home)
+        self.assertEqual(request.status, 404, request.body)
 
 
     def test_advisor_log_routes_merge_older_lines_and_check_ids(self):

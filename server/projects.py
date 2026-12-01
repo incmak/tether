@@ -277,13 +277,20 @@ def _title(text, name):
     return name
 
 
+def _linked_note_folder(path):
+    folder = path.parent
+    return folder.parent.is_symlink() or folder.is_symlink()
+
+
 def _note(pid, name):
     if not isinstance(name, str) or not NOTE.fullmatch(name):
         raise invalid('Use a note name that ends in .md, with letters, digits, space, dot, dash or underscore.')
-    folder = bundle(pid) / 'notes'
-    if folder.resolve() != root().resolve() / pid / 'notes':
+    return bundle(pid) / 'notes' / name
+
+
+def _require_writable_note_folder(path):
+    if _linked_note_folder(path):
         raise invalid('The notes folder is a link. Open the file in its original folder.')
-    return folder / name
 
 
 def notes(pid):
@@ -329,18 +336,22 @@ def _note_conflict():
 def _note_snapshot(path):
     """Read one version of a regular file with an upper bound on the bytes we load."""
     try:
-        with os.fdopen(os.open(path, files.READ_FLAGS), 'rb') as source:
-            info = os.fstat(source.fileno())
-            if not stat.S_ISREG(info.st_mode):
-                raise ProjectError(404, 'That note is gone.')
-            data = source.read(NOTE_BYTES + 1)
-            if _note_identity(info) != _note_identity(os.fstat(source.fileno())):
-                raise _note_conflict()
+        fd = os.open(path, files.READ_FLAGS)
     except OSError as exc:
         if exc.errno in (errno.ENOENT, errno.ELOOP):
             raise ProjectError(404, 'That note is gone.') from None
         raise
-    return info, data
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode):
+            raise ProjectError(404, 'That note is gone.')
+        with os.fdopen(fd, 'rb', closefd=False) as source:
+            data = source.read(NOTE_BYTES + 1)
+        if _note_identity(info) != _note_identity(os.fstat(fd)):
+            raise _note_conflict()
+        return info, data
+    finally:
+        os.close(fd)
 
 
 def _note_text(data):
@@ -361,6 +372,8 @@ def read_note(pid, name):
     path = _note(pid, name)
     info, data = _note_snapshot(path)
     text, reason = _note_text(data)
+    if not reason and _linked_note_folder(path):
+        reason = 'This note is in a linked folder.'
     if reason:
         return {'name': name, 'text': text, 'revision': None, 'read_only': reason}
     return {'name': name, 'text': text, 'revision': _note_revision(path, info, data)}
@@ -395,6 +408,7 @@ def write_note(pid, name, text, revision=None):
     path = _note(pid, name)
     data = text.encode('utf-8')
     with note_write_lock(pid):
+        _require_writable_note_folder(path)
         if revision is None:
             try:
                 _write(path, text, create=True)
@@ -414,6 +428,7 @@ def delete_note(pid, name, revision):
     """Move the opened revision to notes/.trash/."""
     path = _note(pid, name)
     with note_write_lock(pid):
+        _require_writable_note_folder(path)
         before = _require_note_revision(path, revision)
         trash = path.parent / '.trash'
         if trash.is_symlink():
