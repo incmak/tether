@@ -37,7 +37,7 @@ createRoot(document.getElementById('root')!).render(<Harness />)
 const PAGE = `<!doctype html><html><head><meta name="viewport" content="width=device-width"></head>
 <body style="margin:0"><div class="live" style="position:relative;height:100vh;display:flex;flex-direction:column;justify-content:flex-end;align-items:center">
 <div class="live-center" style="margin-bottom:80px"><div id="root"></div></div>
-<div class="live-controls" style="position:absolute;bottom:8px"><button id="talk">Talk</button></div></div></body></html>`
+<div class="live-controls" style="position:absolute;bottom:8px"><button id="talk">Talk</button><button id="other">Other</button></div></div></body></html>`
 
 const now = 1_800_000_000
 const note = (text, n) => ({ text, at: now + n })
@@ -301,6 +301,38 @@ async function main() {
           notes: [A, B, C], actions: [['focus', 3], ['blur'], ['focus', 2], ['list', [B, C]]],
           expected: ['C', 'BODY', 'B', 'B'], label: 'Remove note 1' },
       ]
+      const t2z = topic('T2', 'Blog ideas', [note('Z', 9)])
+      const inFlight = [
+        { name: 'a drop with no focus move in flight focuses the next note',
+          start: [t1([A, B, C])], tapped: 1, rest: [t1([B, C])], expected: ['BODY', 'B'] },
+        { name: 'focus moved to an outside control in flight stays there after the drop',
+          start: [t1([A, B, C])], tapped: 1, moves: ['other'], rest: [t1([B, C])], expected: ['BODY', 'other', 'other'] },
+        { name: 'a blur in flight changes nothing, so the drop focuses the next note',
+          start: [t1([A, B, C])], tapped: 1, moves: ['blur'], rest: [t1([B, C])], expected: ['BODY', 'BODY', 'B'] },
+        { name: 'focus that left the widget in flight stays out after the drop',
+          start: [t1([A, B, C])], tapped: 1, moves: ['other', 'blur'], rest: [t1([B, C])],
+          expected: ['BODY', 'other', 'BODY', 'BODY'] },
+        { name: 'focus moved by Tab in flight stays on Close after the drop',
+          start: [t1([A, B, C])], tapped: 1, moves: ['tab'], rest: [t1([B, C])], expected: ['BODY', 'close', 'close'] },
+        { name: 'a twin drop with no focus move in flight focuses the other twin',
+          start: [t1([T, T, X])], tapped: 1, rest: [t1([T, X])], expected: ['BODY', 'Twin'] },
+        { name: 'focus moved to an outside control in flight stays there after a twin drop',
+          start: [t1([T, T, X])], tapped: 1, moves: ['other'], rest: [t1([T, X])], expected: ['BODY', 'other', 'other'] },
+        { name: 'dropping the last note with no focus move in flight focuses Talk',
+          start: [t1([A])], tapped: 1, rest: [], expected: ['BODY', 'outside'] },
+        { name: 'focus moved to an outside control in flight stays there after the last note goes',
+          start: [t1([A])], tapped: 1, moves: ['other'], rest: [], expected: ['BODY', 'other', 'other'] },
+        { name: 'a failed drop with no focus move in flight focuses the tapped note',
+          start: [t1([A, B, C])], tapped: 1, fail: true, rest: [t1([A, B, C])], expected: ['BODY', 'A'],
+          label: 'Remove note 1', alert: 'Tether took too long to answer.' },
+        { name: 'focus moved to an outside control in flight stays there after a failed drop',
+          start: [t1([A, B, C])], tapped: 1, moves: ['other'], fail: true, rest: [t1([A, B, C])],
+          expected: ['BODY', 'other', 'other'] },
+        { name: 'a topic clear with no focus move in flight focuses the next topic',
+          start: [t1([A, B]), t2z], tapped: 'clear', rest: [t2z], expected: ['BODY', 'Z'] },
+        { name: 'focus moved to an outside control in flight stays there after a topic clear',
+          start: [t1([A, B]), t2z], tapped: 'clear', moves: ['other'], rest: [t2z], expected: ['BODY', 'other', 'other'] },
+      ]
       const focus = () => page.evaluate(() => {
         const at = document.activeElement
         if (!at || at === document.body) return { name: 'BODY' }
@@ -312,6 +344,7 @@ async function main() {
         if (at.matches('.live-held-chip')) return { name: 'chip' }
         if (at.matches('.live-held-sheet')) return { name: 'sheet' }
         if (at.matches('#talk')) return { name: 'outside' }
+        if (at.matches('#other')) return { name: 'other' }
         return { name: at.tagName + '#' + at.id }
       })
       const frame = () => page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => resolve())))
@@ -410,6 +443,58 @@ async function main() {
             actual.push(await focus())
           }
           checkFocus(name, width, steps, actual, expected, label)
+        }
+
+        for (const { name, start, tapped, moves = [], fail = false, rest, expected, label, alert } of inFlight) {
+          await open(start, size)
+          await page.evaluate(rest => {
+            window.onDrop = () => new Promise((resolve, reject) => {
+              window.release = fail => {
+                window.listing = rest
+                if (fail) reject(new Error('Tether took too long to answer.'))
+                else resolve({ ok: true })
+              }
+            })
+          }, rest)
+          if (tapped === 'clear') {
+            await page.getByRole('button', { name: 'Clear topic', exact: true }).first().click()
+            await page.locator('.live-held-clear[data-armed="true"]').click()
+          } else {
+            await removeButton(tapped).click()
+            await page.getByRole('button', { name: `Confirm: remove note ${tapped}`, exact: true }).click()
+          }
+          await page.waitForFunction(() => typeof window.release === 'function' && document.querySelector('.live-held-remove:disabled'))
+          await frame()
+          const steps = [tapped === 'clear' ? 'confirm Clear topic and hold the response' : `confirm Remove note ${tapped} and hold the response`]
+          const actual = [await focus()]
+          for (const move of moves) {
+            switch (move) {
+              case 'other':
+                await page.locator('#other').focus()
+                break
+              case 'blur':
+                await page.evaluate(() => document.activeElement.blur())
+                break
+              case 'tab':
+                await page.keyboard.press('Tab')
+                break
+            }
+            steps.push(move)
+            actual.push(await focus())
+          }
+
+          await page.evaluate(fail => window.release(fail), fail)
+          const count = rest.reduce((total, topic) => total + topic.notes.length, 0)
+          await page.waitForFunction(count => !document.querySelector('.live-held-remove:disabled')
+            && (count ? document.querySelectorAll('.live-held-sheet li').length === count : !document.querySelector('.live-held-chip')), count)
+          await frame()
+          steps.push(fail ? 'release the failed drop' : 'release the successful drop')
+          actual.push(await focus())
+          checkFocus(name, width, steps, actual, expected, label)
+          if (alert) {
+            const message = await page.getByRole('alert').allTextContents()
+            check(`a failed drop shows the timeout alert at ${width}`, message.length === 1 && message[0] === alert, JSON.stringify(message))
+          }
         }
       }
     }

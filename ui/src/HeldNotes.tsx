@@ -158,6 +158,11 @@ export function HeldNotes({ api, topics, refresh, onEmpty, show }: Props) {
     if (armed !== key) { setArming({ key, shape }); setProblem(''); return }
     setBusy(true)
     const next = afterRemove(topicIndex, noteIndex)
+    // Disabling the tapped button drops focus to the page with no focusin. Focus that moves anywhere while
+    // the drop is in flight (a Tab, an outside control) was moved on purpose: the drop must not move it again.
+    let moved = false
+    const onMove = (event: FocusEvent) => { moved = true; focusInside.current = !!root.current?.contains(event.target as Node) }
+    document.addEventListener('focusin', onMove)
     try {
       await api(`${PATH}/drop`, noteIndex === undefined
         ? { id: topic.id, count: topic.notes.length, texts: topic.notes.map(item => item.text) }
@@ -172,6 +177,8 @@ export function HeldNotes({ api, topics, refresh, onEmpty, show }: Props) {
     } finally {
       focusNext.current = next
       await refresh()
+      document.removeEventListener('focusin', onMove)
+      if (moved) focusNext.current = null
       setBusy(false)
     }
   }
