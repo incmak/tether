@@ -77,7 +77,7 @@ async function fixtureServer(t) {
 async function open(t, browser, origin, viewport, {
   records = [], panes = [PANE], selected = PANE.id, layout = 'islands', theme = 'light', now = NOW,
   loadGate, failFirst = false, go = true, zone = KOLKATA, holdPrefsSave = false, wallTimes = KOLKATA_TIMES,
-  nowLocal, browserZone,
+  nowLocal, browserZone, skew = 0,
 } = {}) {
   const context = await browser.newContext({ viewport, serviceWorkers: 'block', reducedMotion: 'reduce', timezoneId: 'UTC' })
   const prefs = prefsStore({ zone })
@@ -118,7 +118,8 @@ async function open(t, browser, origin, viewport, {
         const first = ++reads === 1
         if (first && loadGate) await loadGate
         if (first && failFirst) return route.fulfill({ status: 503, json: { error: 'Reminders fixture unavailable' } })
-        return route.fulfill({ json: { reminders: [...live.values()], deleted: [...deleted.values()], now, now_local: nowLocal } })
+        const headers = skew ? { Date: new Date(now * 1000).toUTCString(), 'Cache-Control': 'no-store' } : undefined
+        return route.fulfill({ headers, json: { reminders: [...live.values()], deleted: [...deleted.values()], now, now_local: nowLocal } })
       }
       if (endpoint.startsWith('reminders/')) {
         const action = endpoint.slice('reminders/'.length)
@@ -226,7 +227,7 @@ async function open(t, browser, origin, viewport, {
   const page = await context.newPage()
   page.setDefaultTimeout(5000)
   page.on('pageerror', error => errors.push(error.message))
-  await page.clock.setFixedTime(new Date(now * 1000))
+  await page.clock.setFixedTime(new Date((now + skew) * 1000))
   await page.goto(`${origin}/chat/${go ? '?go=reminders' : ''}`)
   const sheet = page.getByRole('dialog', { name: 'Reminders', exact: true })
   return { page, sheet, releasePrefsSave }
@@ -677,6 +678,16 @@ test('Reminders in Chromium', async t => {
       const datetime = new Date(at * 1000).toISOString()
       await row.locator(`time[datetime="${datetime}"]`).waitFor()
     }
+  })
+
+  await t.test('Tomorrow snooze uses the server calendar day when the device clock is three hours ahead', async t => {
+    const now = Date.parse('2026-11-18T17:30:00Z') / 1000
+    const { page, sheet } = await open(t, browser, origin, phone, { now, skew: 10800, records: [due] })
+    await page.waitForFunction(() => Number(localStorage.getItem('tether.server-clock-offset')) === -10800000)
+    await button(sheet, `Snooze: ${due.text}`).click()
+    const option = page.getByRole('listbox', { name: 'Snooze' }).getByRole('option', { name: /^Tomorrow 10:00\b/ })
+    assert.deepEqual(await post(page, 'snooze', () => option.click()), { id: due.id, occ: due.occ, ...KOLKATA_TOMORROW })
+    await sheet.getByRole('region', { name: /^Upcoming / }).locator(`time[datetime="${new Date(TOMORROW * 1000).toISOString()}"]`).waitFor()
   })
 
   await t.test('Done and Snooze require occ, and a stale Done shows the 409 message', async t => {

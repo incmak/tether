@@ -29,6 +29,12 @@ function validReply(entry: Pick<Entry, 'path' | 'body'>, data: unknown) {
 const UNCONFIRMED = 'Tether did not confirm this change.'
 const unconfirmed = (error: unknown) => error instanceof ApiError && error.status >= 200 && error.status < 300
 const serverError = (error: unknown) => error instanceof ApiError && error.status >= 500
+const CLOCK_CORRECTED = 'The clock on this device did not match Tether. Tether has corrected it. Try again.'
+const CLOCK_AHEAD = 'The clock on this device was ahead of Tether when you made this change. Discard this row, then make the change again.'
+
+export function isClockRefusal(error: unknown): boolean {
+  return error instanceof ApiError && error.status === 409 && (error.code === 'clock-ahead' || error.code === 'expired')
+}
 
 export interface Entry {
   op: string
@@ -54,7 +60,7 @@ const ENTRIES = 'entries'
 const LOCK = 'replay'
 const PERSIST_REQUESTED = 'persist-requested'
 const INTERVAL = 30_000
-const MAX_REPLAY_AGE_SECONDS = 6 * 86400 // Below the server's op_log.MAX_AGE.
+const MAX_BACKOFF_MS = 8 * INTERVAL
 const LEASE_MS = 60_000 // Longer than a request's deadline. A closed tab's lease expires.
 const FIRST_SEND_MS = 30_000 // Longer than the 10 s request deadline, with time to finish the local transaction.
 let database: Promise<IDBDatabase> | undefined
@@ -156,8 +162,9 @@ async function readEntries() {
   return list.sort((a, b) => a.created - b.created)
 }
 
-function inFirstSend(until = 0, now = Date.now()) {
-  return now < until && until <= now + FIRST_SEND_MS
+// A deadline past its full wait can only be stale after the device clock moved back.
+function inLocalWindow(until: number | undefined, limit: number, now = Date.now()) {
+  return until !== undefined && now < until && until <= now + limit
 }
 
 async function refresh() {
@@ -170,7 +177,7 @@ async function refresh() {
   visibleEntries = []
   for (const entry of list) {
     const until = entry.sendingUntil ?? 0
-    if (inFirstSend(until, now)) next = Math.min(next, until)
+    if (inLocalWindow(until, FIRST_SEND_MS, now)) next = Math.min(next, until)
     else visibleEntries.push(entry)
   }
   window.clearTimeout(firstSendTimer)
@@ -278,6 +285,9 @@ export async function writeOutbox<T>(api: Api, path: Path, body: Record<string, 
   await refresh().catch(console.error)
   if (rejection && (applied || rejection.status === 409 && rejection.code === 'discarded')) {
     window.dispatchEvent(new CustomEvent(OUTBOX_REJECTED, { detail: rejection }))
+    if (isClockRefusal(rejection)) {
+      throw new ApiError(rejection.status, CLOCK_CORRECTED, rejection.draft, rejection.approval, rejection.code)
+    }
     throw rejection
   }
   return { queued: true as const }
@@ -312,7 +322,7 @@ async function lease(owner: string, action: 'acquire' | 'renew' | 'release') {
     get.onsuccess = () => {
       const current: Lease | undefined = get.result
       const now = Date.now()
-      const canTake = action === 'acquire' && (!current || current.until <= now)
+      const canTake = action === 'acquire' && !inLocalWindow(current?.until, LEASE_MS, now)
       const canRenew = action === 'renew' && current?.owner === owner
       if (canTake || canRenew) {
         held = true
@@ -324,7 +334,7 @@ async function lease(owner: string, action: 'acquire' | 'renew' | 'release') {
 }
 
 async function replayDiscard(entry: Entry, owner?: string) {
-  if (entry.retryAt && entry.retryAt > Date.now()) return true
+  if (inLocalWindow(entry.retryAt, MAX_BACKOFF_MS)) return true
   if (owner && !await lease(owner, 'renew')) return false
   const { op, path, created } = entry
   let outcome: unknown
@@ -339,7 +349,7 @@ async function replayDiscard(entry: Entry, owner?: string) {
     const attempts = entry.attempts + 1
     const change: Entry = rejected
       ? { ...entry, state: 'failed', error: errorText(failure), retryAt: undefined }
-      : { ...entry, attempts, retryAt: Date.now() + INTERVAL * 2 ** Math.min(attempts - 1, 3) }
+      : { ...entry, attempts, retryAt: Date.now() + Math.min(MAX_BACKOFF_MS, INTERVAL * 2 ** (attempts - 1)) }
     if (!await commitOutcome(entry, change, { owner })) return false
     notify()
     return true
@@ -359,7 +369,7 @@ async function replay(owner?: string) {
     }
   }
   for (let entry of rows) {
-    if (entry.state !== 'pending' || inFirstSend(entry.sendingUntil)) continue
+    if (entry.state !== 'pending' || inLocalWindow(entry.sendingUntil, FIRST_SEND_MS)) continue
     if (entry.sendingUntil !== undefined) {
       const claimed = { ...entry }
       delete claimed.sendingUntil
@@ -369,15 +379,7 @@ async function replay(owner?: string) {
       }
       entry = claimed
     }
-    if (serverNow() / 1000 - entry.created > MAX_REPLAY_AGE_SECONDS) {
-      if (!await commitOutcome(entry, {
-        ...entry, state: 'failed', discardOnly: true,
-        error: 'This change waited too long to send safely. Check whether it was saved, then discard this row.',
-      }, { owner })) break
-      notify()
-      continue
-    }
-    if (entry.retryAt && entry.retryAt > Date.now()) break
+    if (inLocalWindow(entry.retryAt, MAX_BACKOFF_MS)) break
     if (owner && !await lease(owner, 'renew')) break
     let error: ApiError | undefined
     try {
@@ -397,6 +399,7 @@ async function replay(owner?: string) {
       continue
     }
     const signIn = error.status === 401 || error.status === 403
+    const clockAhead = error.status === 409 && error.code === 'clock-ahead'
     const expiredTime = error.code === 'time-passed'
     const expiredMessage = entry.path === 'reminders/add'
       ? 'The time passed before Tether could send it.'
@@ -407,9 +410,9 @@ async function replay(owner?: string) {
     const wait = signIn || (retryable && attempts < 5)
     if (!await commitOutcome(entry, {
       ...entry, attempts, state: wait ? 'pending' : 'failed',
-      error: expiredTime ? expiredMessage : signIn ? 'Sign in to send' : unknown ? UNCONFIRMED : errorText(error),
+      error: expiredTime ? expiredMessage : clockAhead ? CLOCK_AHEAD : signIn ? 'Sign in to send' : unknown ? UNCONFIRMED : errorText(error),
       expiredTime,
-      discardOnly: error.status === 409 && (error.code === 'unknown-outcome' || error.code === 'expired'),
+      discardOnly: isClockRefusal(error) || (error.status === 409 && error.code === 'unknown-outcome'),
       retryAt: wait && !signIn ? Date.now() + INTERVAL * 2 ** (attempts - 1) : undefined,
     }, { owner })) break
     notify()

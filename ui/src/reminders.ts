@@ -200,7 +200,7 @@ function wallPick({ year, month, date }: ReturnType<typeof parts>, zone: string,
 /** Quick picks for a new reminder (research: Slack, Apple Reminders, Things). "This evening" only before 17:00. */
 export function quickPicks(now: number, zone = tetherZone(), reference?: WallOffset | null): Pick[] {
   const p = parts(now, zone, reference)
-  const picks: Pick[] = [{ label: 'In 1 h', schedule: { due: Math.round(now / 60) * 60 + 3600 }, typed: 'in 1 hour' }]
+  const picks: Pick[] = [{ label: 'In 1 h', schedule: { due: now + 3600 }, typed: 'in 1 hour' }]
   if (p.hour < 17) picks.push({ label: 'This evening 18:00', schedule: wallPick(p, zone, 0, 18), typed: 'today 18:00' })
   picks.push({ label: 'Tomorrow 10:00', schedule: wallPick(p, zone, 1, 10), typed: 'tomorrow 10:00' })
   return picks

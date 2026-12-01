@@ -7,7 +7,6 @@ from itertools import product
 import json
 import os
 from pathlib import Path
-import re
 import stat
 import subprocess
 import sys
@@ -231,12 +230,9 @@ class OutboxTests(unittest.TestCase):
                 self.assertEqual(self.discard(path, op, self.now), (200, {'outcome': 'discarded'}))
                 self.assertEqual(self.post(path, self.body, op, created=self.now), DISCARDED)
 
-    def test_age_fence_covers_client_limit_and_fits_receipt_retention(self):
+    def test_only_server_checks_age_and_fence_fits_receipt_retention(self):
         source = Path(__file__).resolve().parents[1] / 'ui' / 'src' / 'outbox.ts'
-        limit = re.search(r'^const MAX_REPLAY_AGE_SECONDS = (\d+) \* (\d+)', source.read_text(), re.M)
-        self.assertIsNotNone(limit)
-        days, seconds = map(int, limit.groups())
-        self.assertLess(days * seconds, op_log.MAX_AGE)
+        self.assertNotIn('MAX_REPLAY_AGE_SECONDS', source.read_text())
         self.assertEqual(op_log.MAX_AGE, 6.5 * 86400)
         self.assertEqual(op_log.FUTURE, 3600)
         self.assertLessEqual(op_log.MAX_AGE + op_log.FUTURE, op_log.KEEP)

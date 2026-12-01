@@ -16,9 +16,12 @@ const hour = 3_600_000
 const day = 24 * hour
 const isPost = path => request => request.method() === 'POST' && request.url().endsWith('/' + path)
 const reminderNotice = 'Saved on this device. Tether sends it when the server answers. It cannot remind you until then.'
+const tooOldMessage = 'This change is too old to send safely. Check whether it was saved, then discard this row.'
+const clockAheadMessage = 'The clock on this device was ahead of Tether when you made this change. Discard this row, then make the change again.'
+const formClockMessage = 'The clock on this device did not match Tether. Tether has corrected it. Try again.'
 const selectionText = 'The mock conversation stays with this test.'
 
-async function proxy(t, info, { omitDate = false } = {}) {
+async function proxy(t, info) {
   const fault = new Map(), attempts = []
   let offline = false
   const server = http.createServer((request, response) => {
@@ -65,10 +68,6 @@ async function proxy(t, info, { omitDate = false } = {}) {
           response.write(body.subarray(0, Math.floor(body.length / 2)))
         })
       } else {
-        if (omitDate) {
-          delete reply.headers.date
-          response.sendDate = false
-        }
         response.writeHead(reply.statusCode, reply.headers)
         reply.pipe(response)
       }
@@ -98,6 +97,7 @@ async function open(t, browser, origin, info, options = {}) {
   page.setDefaultTimeout(15000)
   // Install before navigation so an API reply cannot sample the clock during its initial change.
   await page.clock.install({ time: options.time })
+  await options.beforeOpen?.(page)
   const query = new URLSearchParams({ session: info.pane })
   if (!options.chat) query.set('go', 'reminders')
   await page.goto(origin + '/chat/?' + query)
@@ -132,6 +132,30 @@ async function holdPost(page, path) {
     await respond(route)
   }, { times: 1 })
   return { received: received.promise, release: release.resolve }
+}
+
+async function holdOtherApi(t, page, paths, { initialListing = false } = {}) {
+  const gate = Promise.withResolvers()
+  t.after(() => gate.resolve())
+  await page.route('**/mobile/api/**', async route => {
+    const request = route.request()
+    if (initialListing && request.method() === 'GET' && new URL(request.url()).pathname === apiPrefix + 'reminders') {
+      initialListing = false
+    } else if (!paths.some(path => isPost(path)(request))) await gate.promise
+    await route.continue().catch(() => {}) // A held request may have been canceled while the gate was closed.
+  })
+  return gate.resolve
+}
+
+async function withoutClockSample(t, page, skew) {
+  const release = await holdOtherApi(t, page, ['reminders/add', 'outbox/discard'])
+  // The previous document can still finish a request. Clear the offset before the new document imports the app.
+  await page.addInitScript(() => localStorage.removeItem('tether.server-clock-offset'))
+  await page.clock.setFixedTime(Date.now() + skew)
+  const url = new URL(page.url())
+  url.searchParams.set('go', 'reminders')
+  await page.goto(url.href)
+  return release
 }
 
 async function abortEntryWrites(page, methods) {
@@ -278,8 +302,8 @@ const wake = page => page.evaluate(() => window.dispatchEvent(new Event('online'
 const replayIdle = page => page.evaluate(() => navigator.locks.request('tether-outbox', () => {}))
 const queued = (sheet, text) => sheet.getByRole('listitem').filter({ hasText: text }).filter({ hasText: 'Not sent yet' })
 
-// One deadline covers every subtest. The file has 69 subtests (105 s alone, more beside 31 other files),
-// so the deadline is the runner's own limit for one file. Each wait inside a subtest keeps its 15 s limit.
+// One deadline covers every subtest and matches the runner's limit for one file.
+// Each wait inside a subtest keeps its 15 s limit.
 test('Offline outbox through Tether', { timeout: 600_000 }, async t => {
   const server = startServer(dist, { outbox: true })
   t.after(() => server.stop())
@@ -743,26 +767,34 @@ test('Offline outbox through Tether', { timeout: 600_000 }, async t => {
     assert.equal(await storedEntry(page, entry.op), undefined)
   })
 
-  await t.test('Replay shows server expiry as discard only and an ahead clock with Try again', async t => {
-    // Keep the clock estimate unknown so replay can reach the server's expiry fence.
-    const { origin } = await proxy(t, info, { omitDate: true })
+  await t.test('Replay shows server expiry and an ahead clock as discard only', async t => {
+    const { origin } = await proxy(t, info)
     const { page, sheet } = await open(t, browser, origin, info)
     const now = Date.now()
-    await page.clock.setFixedTime(now - 2 * 86_400_000)
-    for (const [code, created, retry] of [
-      ['expired', now / 1000 - 7 * 86400, false],
-      ['clock-ahead', now / 1000 + 7200, true],
+    for (const [code, created, message] of [
+      ['clock-ahead', now / 1000 + 7200, clockAheadMessage],
+      ['expired', now / 1000 - 7 * 86400, tooOldMessage],
     ]) {
       const label = 'Server refused this operation as ' + code
       const entry = { ...pending(route, { text: label, due: now / 1000 + 3600 }, label), created }
       const reply = await replayEntry(page, entry)
       assert.equal(reply.status(), 409)
       assert.equal((await reply.json()).code, code)
-      await sheet.getByRole('button', { name: 'Discard: ' + label }).waitFor()
-      assert.equal(await sheet.getByRole('button', { name: 'Try again: ' + label }).count(), Number(retry))
+      const discard = sheet.getByRole('button', { name: 'Discard: ' + label })
+      await discard.waitFor()
+      assert.equal(await sheet.getByRole('button', { name: 'Try again: ' + label }).count(), 0, 'There must be no Try again button')
       const saved = await storedEntry(page, entry.op)
       assert.equal(saved.state, 'failed')
-      assert.equal(saved.discardOnly, !retry)
+      assert.equal(saved.discardOnly, true)
+      assert.equal(saved.error, message)
+      assert.equal(saved.created, created)
+      const discarded = page.waitForResponse(reply => isPost('outbox/discard')(reply.request()))
+      page.once('dialog', dialog => dialog.accept())
+      await discard.press('Enter')
+      assert.deepEqual(await (await discarded).json(), { outcome: 'discarded' })
+      await discard.waitFor({ state: 'detached' })
+      await replayIdle(page)
+      assert.equal(await storedEntry(page, entry.op), undefined)
       assert.deepEqual(await reminders(label), [])
     }
   })
@@ -942,6 +974,167 @@ test('Offline outbox through Tether', { timeout: 600_000 }, async t => {
       assert.equal(new Set(attempts.map(attempt => attempt.op)).size, 1)
     })
   }
+
+  for (const [direction, days] of [['ahead', 8], ['behind', -8]]) {
+    await t.test(`A fresh queued row replays before any reply after the clock jumps ${direction}`, async t => {
+      const { origin, offline, attempts } = await proxy(t, info)
+      const { page, sheet } = await open(t, browser, origin, info, {
+        beforeOpen: page => holdOtherApi(t, page, [route], { initialListing: true }),
+      })
+      const label = 'Replay before a new clock sample: ' + direction
+      offline(true)
+      const first = page.waitForRequest(isPost(route))
+      await add(sheet, label)
+      await queued(sheet, label).waitFor()
+      await replayIdle(page)
+      const original = await first
+      const op = original.headers()['x-tether-op']
+      const created = original.headers()['x-tether-op-created']
+      assert.equal((await storedEntry(page, op)).created, Number(created))
+
+      await page.clock.setFixedTime(Date.now() + days * day)
+      const replies = []
+      page.on('response', reply => {
+        if (reply.request().headers()['x-tether-op'] === op) replies.push(reply)
+      })
+      offline(false)
+      await wake(page)
+      const row = sheet.getByRole('listitem').filter({ hasText: label })
+      // A replay can finish by either removing the pending status or replacing it with a failure.
+      await row.getByText('Not sent yet', { exact: true }).waitFor({ state: 'detached' })
+      assert.equal(replies.length, 1, 'Replay must POST the original operation before another API reply')
+      assert.equal(replies[0].status(), 200, await replies[0].text())
+      assert.deepEqual(replies[0].request().postDataJSON(), original.postDataJSON())
+      assert.equal(replies[0].request().headers()['x-tether-op-created'], created)
+      assert.equal(attempts.filter(attempt => attempt.op === op && !attempt.mode).length, 1)
+      assert.equal(await storedEntry(page, op), undefined)
+      assert.equal((await reminders(label)).length, 1)
+    })
+  }
+
+  await t.test('An offline row created three hours ahead without a clock sample can only be discarded', async t => {
+    const { origin, offline } = await proxy(t, info)
+    const { page, sheet } = await open(t, browser, origin, info)
+    const label = 'Queued with no sample and the clock ahead'
+    const release = await withoutClockSample(t, page, 3 * hour)
+    offline(true)
+    const first = page.waitForRequest(isPost(route))
+    await add(sheet, label)
+    await queued(sheet, label).waitFor()
+    await replayIdle(page)
+    const request = await first
+    const op = request.headers()['x-tether-op']
+    const created = request.headers()['x-tether-op-created']
+    assert.equal(await page.evaluate(() => localStorage.getItem('tether.server-clock-offset')), null)
+    assert.ok(Number(created) * 1000 - Date.now() > 2 * hour)
+
+    offline(false)
+    const replayed = page.waitForResponse(reply => reply.request().headers()['x-tether-op'] === op)
+    await wake(page)
+    const refusal = await replayed
+    assert.equal(refusal.status(), 409)
+    assert.equal((await refusal.json()).code, 'clock-ahead')
+    assert.equal(refusal.request().headers()['x-tether-op-created'], created)
+    const row = sheet.getByRole('listitem').filter({ hasText: label })
+    const discard = row.getByRole('button', { name: 'Discard: ' + label })
+    await discard.waitFor()
+    assert.equal((await storedEntry(page, op)).discardOnly, true, 'A clock-ahead refusal must be discard only')
+    assert.equal((await storedEntry(page, op)).created, Number(created))
+    assert.equal(await row.getByRole('status').textContent(), clockAheadMessage)
+    assert.equal(await row.getByRole('button', { name: /^Try again/ }).count(), 0)
+    const discarded = page.waitForResponse(reply => isPost('outbox/discard')(reply.request()))
+    page.once('dialog', dialog => dialog.accept())
+    await discard.press('Enter')
+    assert.deepEqual(await (await discarded).json(), { outcome: 'discarded' })
+    assert.equal((await discarded).request().postDataJSON().created, Number(created))
+    await row.waitFor({ state: 'detached' })
+    assert.equal(await storedEntry(page, op), undefined)
+    assert.deepEqual(await reminders(label), [])
+    release()
+  })
+
+  for (const [code, skew] of [['clock-ahead', 3 * hour], ['expired', -8 * day]]) {
+    await t.test(`First Add corrects the ${code} refusal and keeps the reminder draft`, async t => {
+      const { origin } = await proxy(t, info)
+      const { page, sheet } = await open(t, browser, origin, info)
+      const label = 'Keep the form after ' + code
+      const release = await withoutClockSample(t, page, skew)
+      const first = page.waitForResponse(reply => isPost(route)(reply.request()))
+      await add(sheet, label)
+      const refusal = await first
+      assert.equal(refusal.status(), 409)
+      assert.equal((await refusal.json()).code, code)
+      await sheet.getByRole('alert').waitFor()
+      assert.equal(await sheet.getByRole('alert').textContent(), formClockMessage)
+      assert.equal(await sheet.getByRole('textbox', { name: 'Remind me to' }).inputValue(), label)
+      assert.equal(await sheet.getByRole('textbox', { name: /^When/ }).inputValue(), 'in 2 h')
+      assert.equal(await storedEntry(page, refusal.request().headers()['x-tether-op']), undefined)
+      const second = page.waitForResponse(reply => isPost(route)(reply.request()))
+      await sheet.getByRole('button', { name: 'Add reminder' }).click()
+      const accepted = await second
+      assert.equal(accepted.status(), 200, await accepted.text())
+      const request = accepted.request()
+      const now = Date.parse(accepted.headers().date) / 1000
+      assert.notEqual(request.headers()['x-tether-op'], refusal.request().headers()['x-tether-op'])
+      assert.ok(Math.abs(Number(request.headers()['x-tether-op-created']) - now) < 5)
+      assert.ok(Math.abs((await accepted.json()).reminder.due - now - 7200) < 5)
+      assert.equal((await reminders(label)).length, 1)
+      release()
+    })
+  }
+
+  for (const [name, seconds] of [['typed in 2 h', 7200], ['In 1 h quick pick', 3600]]) {
+    await t.test(`A reminder set with ${name} uses server time on a device three hours ahead`, async t => {
+      const { origin } = await proxy(t, info)
+      const { page, sheet } = await open(t, browser, origin, info, { time: Date.now() + 3 * hour })
+      assert.ok(Number(await page.evaluate(() => localStorage.getItem('tether.server-clock-offset'))) < -2 * hour)
+      const label = 'Correct relative due: ' + name
+      const replied = page.waitForResponse(reply => isPost(route)(reply.request()))
+      if (seconds === 7200) await add(sheet, label)
+      else {
+        await sheet.getByRole('textbox', { name: 'Remind me to' }).fill(label)
+        await sheet.getByRole('button', { name: 'In 1 h', exact: true }).click()
+        await sheet.getByRole('button', { name: 'Add reminder' }).click()
+      }
+      const reply = await replied
+      assert.equal(reply.status(), 200, await reply.text())
+      const now = Date.parse(reply.headers().date) / 1000
+      const { reminder } = await reply.json()
+      assert.ok(Math.abs(reminder.due - now - seconds) < 5, `Due in ${reminder.due - now} s, expected ${seconds} s`)
+      assert.equal((await reminders(label)).length, 1)
+    })
+  }
+
+  await t.test('A wall-clock preview after a clock jump corrects the time before Add', async t => {
+    const { origin } = await proxy(t, info)
+    const { page, sheet } = await open(t, browser, origin, info, {
+      beforeOpen: page => holdOtherApi(t, page, ['reminders/resolve', route], { initialListing: true }),
+    })
+    const listing = await (await api('reminders')).json()
+    const due = Math.floor((listing.now + 3600) / 60) * 60
+    const when = new Date((due + listing.now_local.offset) * 1000).toISOString().slice(11, 16)
+    const label = 'Use the preview clock sample'
+    await page.clock.setSystemTime(Date.now() + 3 * hour)
+    const previewed = page.waitForResponse(reply => isPost('reminders/resolve')(reply.request()))
+    await sheet.getByRole('textbox', { name: 'Remind me to' }).fill(label)
+    await sheet.getByRole('textbox', { name: /^When/ }).fill(when)
+    const preview = await previewed
+    assert.equal((await preview.json()).due, due)
+    await sheet.getByText('Checking time…', { exact: true }).waitFor({ state: 'detached' })
+    const addButton = sheet.getByRole('button', { name: 'Add reminder' })
+    assert.equal(await addButton.isEnabled(), true, 'The dated wall-clock preview must make Add available')
+    const replied = page.waitForResponse(reply => isPost(route)(reply.request()))
+    await addButton.click()
+    const reply = await Promise.race([
+      replied,
+      sheet.getByText('That time has passed.', { exact: true }).waitFor().then(() => null),
+    ])
+    assert.ok(reply, 'Add must POST the previewed time instead of classifying it as past')
+    assert.equal(reply.status(), 200, await reply.text())
+    assert.equal((await reply.json()).reminder.due, due)
+    assert.ok(Math.abs(Number(reply.request().headers()['x-tether-op-created']) * 1000 - Date.parse(reply.headers().date)) < 5000)
+    assert.equal((await reminders(label)).length, 1)
+  })
 
   await t.test('An offline reminder replays in server time after the device clock jumps ahead', async t => {
     const { origin, offline } = await proxy(t, info)
@@ -1176,6 +1369,80 @@ test('Offline outbox through Tether', { timeout: 600_000 }, async t => {
     assert.equal(await sheet.evaluate(el => getComputedStyle(el).position), 'fixed')
   })
 
+  await t.test('A clock rollback makes both pending and discarding backoffs due on the next wake', async t => {
+    const { origin, attempts } = await proxy(t, info)
+    const { page } = await open(t, browser, origin, info)
+    const release = await holdOtherApi(t, page, [route, 'outbox/discard'])
+    const now = Date.now()
+    const entries = ['pending', 'discarding'].map(state => {
+      const label = 'Wake after clock rollback: ' + state
+      const entry = pending(route, { text: label, due: now / 1000 + 3600 }, label)
+      return { ...entry, state, attempts: 1, retryAt: now + 30_000 }
+    })
+    await seedEntries(page, entries)
+    await page.clock.setFixedTime(now - 8 * day)
+    await page.evaluate(() => {
+      const request = navigator.locks.request.bind(navigator.locks)
+      navigator.locks.request = (name, options, run) => request(name, options, async lock => {
+        await run(lock)
+        if (name === 'tether-outbox' && lock) window.outboxReplayDone = true
+      })
+    })
+    await wake(page)
+    await page.waitForFunction(() => window.outboxReplayDone)
+    assert.deepEqual(attempts.map(attempt => attempt.route), ['outbox/discard', route],
+      'An out-of-range retryAt must allow both discard and send on the next wake')
+    for (const entry of entries) assert.equal(await storedEntry(page, entry.op), undefined)
+    assert.equal((await reminders(entries[0].label)).length, 1)
+    assert.deepEqual(await reminders(entries[1].label), [])
+    release()
+  })
+
+  await t.test('A clock rollback lets a new page take the closed page’s fallback lease', async t => {
+    const { origin, attempts } = await proxy(t, info)
+    const { context, page } = await open(t, browser, origin, info, { fallback: true })
+    const now = Date.now()
+    await page.clock.setFixedTime(now)
+    const label = 'Replay from a closed page after a clock rollback'
+    const entry = pending(route, { text: label, due: now / 1000 + 3600 }, label)
+    await page.evaluate(() => {
+      const fetch = window.fetch.bind(window)
+      window.fetch = (url, init) => {
+        if (url !== '/mobile/api/reminders/add') return fetch(url, init)
+        window.heldOutboxOp = init.headers['X-Tether-Op']
+        return new Promise(() => {})
+      }
+    })
+    await seedEntries(page, [entry])
+    await wake(page)
+    await page.waitForFunction(op => window.heldOutboxOp === op, entry.op)
+    await page.close()
+    const other = await openSecondPage(context, origin, {
+      fixedTime: now - 8 * day,
+      beforeOpen: tab => tab.addInitScript(() => {
+        const transaction = IDBDatabase.prototype.transaction
+        const put = IDBObjectStore.prototype.put
+        const renewed = new WeakSet()
+        IDBObjectStore.prototype.put = function (...args) {
+          if (this.name === 'replay') renewed.add(this.transaction)
+          return put.apply(this, args)
+        }
+        IDBDatabase.prototype.transaction = function (names, mode, ...args) {
+          const tx = transaction.call(this, names, mode, ...args)
+          if (this.name === 'tether-outbox' && names === 'replay' && mode === 'readwrite') {
+            // An acquisition refusal or the release ends the replay attempt.
+            tx.addEventListener('complete', () => { if (!renewed.has(tx)) window.outboxReplayDone = true })
+          }
+          return tx
+        }
+      }),
+    })
+    await other.page.waitForFunction(() => window.outboxReplayDone)
+    assert.deepEqual(attempts.map(attempt => attempt.op), [entry.op], 'The new page must take a lease beyond the 60 s window')
+    assert.equal(await storedEntry(other.page, entry.op), undefined)
+    assert.equal((await reminders(label)).length, 1)
+  })
+
   await t.test('Two pages without Web Locks use one replayer', async t => {
     const { origin, fault, attempts } = await proxy(t, info)
     const { context, page, sheet } = await open(t, browser, origin, info, { fallback: true })
@@ -1241,7 +1508,7 @@ test('Offline outbox through Tether', { timeout: 600_000 }, async t => {
     })
   }
 
-  for (const outcome of [500, 200, 'age limit']) {
+  for (const outcome of [500, 200, 'server expiry']) {
     await t.test(`An expired lease cannot apply a stale ${outcome} replay outcome`, async t => {
       const { origin, fault, attempts } = await proxy(t, info)
       const { context, page } = await open(t, browser, origin, info, { fallback: true })
@@ -1250,14 +1517,21 @@ test('Offline outbox through Tether', { timeout: 600_000 }, async t => {
       await page.clock.setFixedTime(now)
       const text = `Apply only the new owner after ${outcome}`
       const entry = pending(route, { text, due: now / 1000 + 3600 }, text)
-      if (outcome === 'age limit') entry.created = now / 1000 - 7 * 86400
+      if (outcome === 'server expiry') entry.created = now / 1000 - 7 * 86400
       await seedEntries(page, [entry])
       await pauseReplayOutcome(page)
-      const first = outcome === 'age limit' ? undefined : await holdPost(page, route)
+      const first = await holdPost(page, route)
       await wake(page)
-      if (first) {
-        assert.equal((await first.received).headers()['x-tether-op'], entry.op)
-        first.release(request => request.fulfill({ status: outcome, json: outcome === 500
+      const request = await first.received
+      assert.equal(request.headers()['x-tether-op'], entry.op)
+      if (outcome === 'server expiry') {
+        const replayed = page.waitForResponse(reply => reply.request() === request)
+        first.release(held => held.continue())
+        const refusal = await replayed
+        assert.equal(refusal.status(), 409)
+        assert.equal((await refusal.json()).code, 'expired')
+      } else {
+        first.release(held => held.fulfill({ status: outcome, json: outcome === 500
           ? { error: 'Stale first owner' } : { reminder: { id: 'R999999999' } } }))
       }
       await page.waitForFunction(() => !!window.resumeOutboxOpen)
@@ -1265,9 +1539,10 @@ test('Offline outbox through Tether', { timeout: 600_000 }, async t => {
       await other.page.evaluate(now => { Date.now = () => now }, now + 61_000)
       if (outcome === 200) fault.set(route, 409)
       await wake(other.page)
-      if (outcome === 'age limit') {
+      if (outcome === 'server expiry') {
         const discard = other.sheet.getByRole('button', { name: 'Discard: ' + text })
         await discard.waitFor()
+        assert.equal((await storedEntry(other.page, entry.op)).error, tooOldMessage)
         other.page.once('dialog', dialog => dialog.accept())
         await discard.press('Enter')
         await other.sheet.getByRole('listitem').filter({ hasText: text }).waitFor({ state: 'detached' })
@@ -1283,8 +1558,8 @@ test('Offline outbox through Tether', { timeout: 600_000 }, async t => {
       await page.evaluate(() => window.resumeOutboxOpen())
       await page.waitForFunction(() => window.outboxReplayDone)
       assert.deepEqual(await storedEntry(page, entry.op), newOutcome)
-      assert.deepEqual(attempts.map(attempt => [attempt.route, attempt.op]),
-        [[outcome === 'age limit' ? 'outbox/discard' : route, entry.op]])
+      const expectedRoutes = outcome === 'server expiry' ? [route, route, 'outbox/discard'] : [route]
+      assert.deepEqual(attempts.map(attempt => [attempt.route, attempt.op]), expectedRoutes.map(path => [path, entry.op]))
       assert.equal((await reminders(text)).length, outcome === 500 ? 1 : 0)
     })
   }
@@ -1616,22 +1891,23 @@ test('Offline outbox through Tether', { timeout: 600_000 }, async t => {
     }
   })
 
-  const tooOldMessage = 'This change waited too long to send safely. Check whether it was saved, then discard this row.'
-
-  await t.test('An old pending row is discard only and a fresh row still sends', async t => {
+  await t.test('The server refuses an old pending row and accepts the next row', async t => {
     const { origin, attempts } = await proxy(t, info)
     const { page, sheet } = await open(t, browser, origin, info)
     await page.setViewportSize({ width: 320, height: 800 })
     const now = Date.now()
     await page.clock.setFixedTime(new Date(now))
     const old = pending(route, { text: 'Old pending reminder', due: now / 1000 + 3600 }, 'Old pending reminder')
-    old.created = now / 1000 - 8 * 86400
+    old.created = (now - 7 * day) / 1000
     const fresh = pending(route, { text: 'Send within the limit', due: now / 1000 + 3600 }, 'Send within the limit')
-    // A later Date sample can move the estimate even while the page clock is fixed.
-    fresh.created = now / 1000 - 6 * 86400 + 60
+    fresh.created = (now - 6 * day - 6 * hour) / 1000
     await seedEntries(page, [old])
+    const expired = page.waitForResponse(reply => reply.request().headers()['x-tether-op'] === old.op)
     assert.equal((await replayEntry(page, fresh)).status(), 200)
-    assert.deepEqual(attempts.map(attempt => attempt.op), [fresh.op])
+    const refusal = await expired
+    assert.equal(refusal.status(), 409)
+    assert.equal((await refusal.json()).code, 'expired')
+    assert.deepEqual(attempts.map(attempt => attempt.op), [old.op, fresh.op])
     assert.equal(await storedEntry(page, fresh.op), undefined)
     const { state, discardOnly, error } = await storedEntry(page, old.op)
     assert.deepEqual({ state, discardOnly, error }, { state: 'failed', discardOnly: true, error: tooOldMessage })
@@ -1651,24 +1927,25 @@ test('Offline outbox through Tether', { timeout: 600_000 }, async t => {
     assert.ok(await sheet.locator('.sheet-heading button').first().evaluate(button => document.activeElement === button))
   })
 
-  await t.test('Try again on an old failed row makes it discard only without sending', async t => {
+  await t.test('Try again on an old failed row becomes discard only after the server refuses it', async t => {
     const { origin, attempts } = await proxy(t, info)
     const { page, sheet } = await open(t, browser, origin, info)
     const label = 'Old failed reminder'
     const entry = pending(route, { text: label, due: Date.now() / 1000 + 3600 }, label)
-    entry.created -= 8 * 86400
+    entry.created -= 7 * day / 1000
     entry.state = 'failed'
     entry.error = 'Earlier send failed'
     await seedEntries(page, [entry])
     await wake(page)
     const row = sheet.getByRole('listitem').filter({ hasText: label })
     const sent = page.waitForResponse(response => response.request().headers()['x-tether-op'] === entry.op)
-    const status = row.getByText(tooOldMessage, { exact: true })
-    const result = Promise.race([sent.then(() => 'sent'), status.waitFor().then(() => 'discard only')])
     await row.getByRole('button', { name: 'Try again: ' + label }).press('Enter')
-    assert.equal(await result, 'discard only')
+    const refusal = await sent
+    assert.equal(refusal.status(), 409)
+    assert.equal((await refusal.json()).code, 'expired')
     await replayIdle(page)
-    assert.equal(attempts.filter(attempt => attempt.op === entry.op).length, 0)
+    await row.getByText(tooOldMessage, { exact: true }).waitFor()
+    assert.equal(attempts.filter(attempt => attempt.op === entry.op).length, 1)
     assert.equal(await row.getByRole('button').count(), 1)
     assert.ok(await row.getByRole('button', { name: 'Discard: ' + label }).isVisible())
     const { state, discardOnly, error } = await storedEntry(page, entry.op)
