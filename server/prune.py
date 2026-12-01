@@ -6,7 +6,7 @@
 - "Keep" records the time: the item is not flagged again until it would be stale counted from then.
 - Nothing is removed without the person's tap on that item. check() only writes the list of flagged keys.
 - A removed lesson stays in this module's file for UNDO_DAYS days, and "Undo" puts it back as it was. After that the
-  weekly check drops it for good. A removed note moves to notes/.trash/ (projects.delete_note) and stays there: Tether
+  weekly check drops it for good. A removed note moves to notes/.trash/ and stays there: Tether
   never deletes a note file. "Undo" moves it back for UNDO_DAYS days; later the person can still copy it from .trash.
 
 State: paths.CONFIG/prune.json
@@ -19,7 +19,7 @@ import os
 import secrets
 import threading
 import time
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 
 import decisions
 import lessons
@@ -279,7 +279,8 @@ def remove(kind, pid, name, mark, now=None):
     now = time.time() if now is None else now
     key = _target(kind, pid, name)
     changed = PruneError(409, 'That item changed after the list loaded. Read it again, then choose.')
-    with _locked():
+    note_lock = projects.note_write_lock(pid) if kind == 'note' else nullcontext()
+    with _locked(), note_lock:
         data = _load()
         if key not in data['flagged']:
             raise PruneError(404, 'That item is no longer in the clean-up list.')
@@ -358,15 +359,16 @@ def restore(token, now=None):
             except ValueError as exc:
                 raise PruneError(409, str(exc)) from None
         else:
-            trash = _trash(pid)
-            source, target = trash / record['file'], trash.parent / record['name']
-            if not projects.NOTE.fullmatch(record['name']) or source.is_symlink() or not source.is_file():
-                raise PruneError(404, 'The removed note is no longer in the notes trash folder.')
-            try:
-                os.link(source, target)  # never replaces a note that was written since
-            except FileExistsError:
-                raise PruneError(409, f'A note named {record["name"]} exists now. Rename it, then undo again.') from None
-            source.unlink()
+            with projects.note_write_lock(pid):
+                trash = _trash(pid)
+                source, target = trash / record['file'], trash.parent / record['name']
+                if not projects.NOTE.fullmatch(record['name']) or source.is_symlink() or not source.is_file():
+                    raise PruneError(404, 'The removed note is no longer in the notes trash folder.')
+                try:
+                    os.link(source, target)  # never replaces a note that was written since
+                except FileExistsError:
+                    raise PruneError(409, f'A note named {record["name"]} exists now. Rename it, then undo again.') from None
+                source.unlink()
         data['trash'] = [item for item in data['trash'] if item['token'] != token]
         data['kept'][record.get('key') or _key(record['kind'], pid, record.get('name') or record['lesson']['id'])] = now
         _save(data)

@@ -7,7 +7,9 @@ import sys
 import tempfile
 import time
 import unittest
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from threading import Barrier
 from types import SimpleNamespace
 from unittest import mock
 
@@ -343,7 +345,7 @@ class ProjectTests(unittest.TestCase):
         self.assertIn('\n#### MEMORY.md\n', claude)
         self.assertIn('Run make.', claude)
         self.assertIn('Keep your own memory as before.', claude)
-        projects.delete_note(PID, 'build.md')
+        projects.delete_note(PID, 'build.md', projects.read_note(PID, 'build.md')['revision'])
         self.assertEqual([item['name'] for item in projects.notes(PID)], ['MEMORY.md'])
         self.assertEqual(len(list((projects.bundle(PID) / 'notes/.trash').iterdir())), 1)
         for bad in ('../x.md', 'a/b.md', 'x.txt', '.hidden.md'):
@@ -451,6 +453,145 @@ class ProjectTests(unittest.TestCase):
         projects_api.post(missing, self.home)
         self.assertEqual(missing.status, 404)
         self.assertEqual(json.loads((projects.bundle(pid) / 'project.json').read_text())['name'], 'web')
+
+    def open_note(self, name, pid=PID):
+        request = Handler(f'/mobile/api/projects/note?project={pid}&name={name}')
+        projects_api.get(request, home=self.home)
+        self.assertEqual(request.status, 200, request.body)
+        return request.body
+
+    def change_note(self, action, name, *, pid=PID, **body):
+        request = Handler(f'/mobile/api/projects/{action}', {'project': pid, 'name': name, **body})
+        projects_api.post(request, self.home)
+        return request
+
+    def test_note_saves_require_the_opened_revision(self):
+        name = 'shared.md'
+        projects.write_note(PID, name, 'Original')
+        first, second = self.open_note(name), self.open_note(name)
+        saved = self.change_note('note', name, note_revision=first.get('revision'), text='Writer A')
+        self.assertEqual(saved.status, 200, saved.body)
+        stale = self.change_note('note', name, note_revision=second.get('revision'), text='Writer B')
+        self.assertEqual(stale.status, 409, stale.body)
+        self.assertEqual(self.open_note(name)['text'], 'Writer A')
+        updated = self.change_note('note', name, note_revision=saved.body['revision'], text='Writer A again')
+        self.assertEqual(updated.status, 200, updated.body)
+        for action in ('note', 'note-delete'):
+            missing = self.change_note(action, name, text='from an older browser')
+            self.assertEqual(missing.status, 409, missing.body)
+        self.assertEqual(self.open_note(name)['text'], 'Writer A again')
+
+    def test_stale_stack_note_does_not_delete_or_recreate_a_note(self):
+        pid, name = STACK['pid'], 'research.md'
+        projects.write_note(pid, name, 'Original')
+        old = self.open_note(name, pid)
+        path = projects.bundle(pid) / 'notes' / name
+        path.write_text('Agent edit')
+        stale = self.change_note('note-delete', name, pid=pid, note_revision=old.get('revision'))
+        self.assertEqual(stale.status, 409, stale.body)
+        self.assertEqual(path.read_text(), 'Agent edit')
+        current = self.open_note(name, pid)
+        removed = self.change_note('note-delete', name, pid=pid, note_revision=current['revision'])
+        self.assertEqual(removed.status, 200, removed.body)
+        for revision in (old['revision'], current['revision'], None):
+            stale = self.change_note('note', name, pid=pid, note_revision=revision, text='Unsaved draft')
+            self.assertEqual(stale.status, 409, stale.body)
+            self.assertFalse(path.exists())
+        self.assertEqual((path.parent / '.trash' / removed.body['trash']).read_text(), 'Agent edit')
+        path.write_text('Agent edit')  # A new note can reuse the old name and text.
+        stale = self.change_note('note-delete', name, pid=pid, note_revision=current['revision'])
+        self.assertEqual(stale.status, 409, stale.body)
+        self.assertEqual(path.read_text(), 'Agent edit')
+
+    def test_over_limit_notes_are_read_only_and_keep_all_bytes(self):
+        inputs = ('a' * 100_000 + 'hidden-tail!!', '🙂' * 100_000 + '字')
+        folder = projects.bundle(PID) / 'notes'
+        folder.mkdir(parents=True)
+        for index, original in enumerate(inputs):
+            with self.subTest(length=len(original), tail=original[-1]):
+                name = f'long-{index}.md'
+                path = folder / name
+                path.write_text('before the agent edit')
+                old = self.open_note(name)
+                path.write_text(original)
+                opened = self.open_note(name)
+                self.assertEqual(opened['text'], original[:100_000])
+                for revision in (opened.get('revision'), old.get('revision')):
+                    edited = self.change_note('note', name, note_revision=revision, text='b' + opened['text'][1:])
+                    self.assertEqual(edited.status, 409, edited.body)
+                    removed = self.change_note('note-delete', name, note_revision=revision)
+                    self.assertEqual(removed.status, 409, removed.body)
+                self.assertIsNone(opened['revision'])
+                self.assertIn('100,000', opened['read_only'])
+                self.assertEqual(path.read_bytes(), original.encode())
+
+    def test_note_with_invalid_utf8_is_read_only(self):
+        name = 'invalid.md'
+        projects.write_note(PID, name, 'Original')
+        old = self.open_note(name)
+        path = projects.bundle(PID) / 'notes' / name
+        data = b'# A note\n\xff\nHidden tail'
+        path.write_bytes(data)
+        opened = self.open_note(name)
+        self.assertIsNone(opened['revision'])
+        self.assertIn('UTF-8', opened['read_only'])
+        saved = self.change_note('note', name, note_revision=old['revision'], text=opened['text'])
+        self.assertEqual(saved.status, 409, saved.body)
+        self.assertEqual(path.read_bytes(), data)
+
+    def test_note_limit_allows_a_complete_unicode_edit(self):
+        name = 'unicode.md'
+        original = '🙂' * 100_000
+        projects.write_note(PID, name, original)
+        opened = self.open_note(name)
+        self.assertEqual(opened['text'], original)
+        replacement = '漢' + original[1:]
+        saved = self.change_note('note', name, note_revision=opened.get('revision'), text=replacement)
+        self.assertEqual(saved.status, 200, saved.body)
+        self.assertEqual(self.open_note(name), {'name': name, 'text': replacement, 'revision': saved.body['revision']})
+
+    def test_note_compare_and_change_has_one_winner(self):
+        for first_action in ('note', 'note-delete'):
+            with self.subTest(action=first_action):
+                name = f'{first_action}.md'
+                projects.write_note(PID, name, 'Original')
+                revision = self.open_note(name).get('revision')
+                start = Barrier(2, timeout=5)
+
+                def change(action, text):
+                    start.wait()
+                    return self.change_note(action, name, note_revision=revision, text=text)
+
+                with ThreadPoolExecutor(max_workers=2) as pool:
+                    first = pool.submit(change, first_action, 'Writer A')
+                    second = pool.submit(change, 'note', 'Writer B')
+                    results = (first.result(timeout=5), second.result(timeout=5))
+                self.assertCountEqual([answer.status for answer in results], [200, 409])
+                path = projects.bundle(PID) / 'notes' / name
+                if results[0].status == 409:
+                    self.assertEqual(path.read_text(), 'Writer B')
+                elif first_action == 'note':
+                    self.assertEqual(path.read_text(), 'Writer A')
+                else:
+                    self.assertFalse(path.exists())
+                    self.assertEqual((path.parent / '.trash' / results[0].body['trash']).read_text(), 'Original')
+
+    def test_note_save_rechecks_before_publishing_staged_text(self):
+        name = 'agent-edits.md'
+        projects.write_note(PID, name, 'Original')
+        revision = self.open_note(name)['revision']
+        path = projects.bundle(PID) / 'notes' / name
+        original_check = projects._check_note_identity
+
+        def another_writer(target, before):
+            path.write_text('Agent edit during save')
+            original_check(target, before)
+
+        with mock.patch.object(projects, '_check_note_identity', side_effect=another_writer):
+            saved = self.change_note('note', name, note_revision=revision, text='Browser edit')
+        self.assertEqual(saved.status, 409, saved.body)
+        self.assertEqual(path.read_text(), 'Agent edit during save')
+        self.assertEqual(list(path.parent.iterdir()), [path])
 
 
     def test_advisor_log_routes_merge_older_lines_and_check_ids(self):
