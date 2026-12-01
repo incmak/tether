@@ -1030,7 +1030,7 @@ try:
         server.friday_proxy.URL = f'http://127.0.0.1:{outside.server_port}'
         threads = []
         for listener in (outside, fixture):
-            thread = threading.Thread(target=listener.serve_forever)
+            thread = threading.Thread(target=listener.serve_forever, kwargs={'poll_interval': .01})
             thread.start()
             threads.append(thread)
         try:

@@ -64,7 +64,7 @@ class CliTests(unittest.TestCase):
             do_POST = do_GET
 
         self.server = HTTPServer(('127.0.0.1', 0), Handler)
-        self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
+        self.thread = threading.Thread(target=self.server.serve_forever, kwargs={'poll_interval': .01}, daemon=True)
         self.thread.start()
         self.addCleanup(self.stop_server)
         self.url = f'ws://127.0.0.1:{self.server.server_port}/cdp/test-token'

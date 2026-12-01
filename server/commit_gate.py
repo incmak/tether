@@ -85,6 +85,7 @@ DAYS = 7
 LOG_BYTES = 2_000_000  # the log moves to commit-gate.log.1 above this size
 LOCK_SECONDS = 0.3
 HOOK_LOCK_SECONDS = 5
+CLI_SECONDS = 5  # Fail open if the commit-msg CLI is stuck.
 PENDING_SECONDS = 3600  # a commit command that has not ended after this long gets no result
 PENDING_MAX = 50
 LOG_TIME_TOLERANCE = 0.001  # allow for log timestamps rounded to milliseconds
@@ -2454,7 +2455,7 @@ def _main(args):
         try:
             if hasattr(signal, 'SIGALRM') and hasattr(signal, 'alarm'):
                 signal.signal(signal.SIGALRM, lambda *a: os._exit(0))
-                signal.alarm(5)
+                signal.alarm(CLI_SECONDS)
             if len(args) == 2:
                 code, message = commit_msg(args[1], cwd=os.getcwd())
                 if message:
