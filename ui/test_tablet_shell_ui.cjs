@@ -4,7 +4,7 @@ const http = require('node:http')
 const { mkdir, readFile } = require('node:fs/promises')
 const path = require('node:path')
 const { test } = require('node:test')
-const { getBrowser, prefsStore, serveLocal, shotsDir } = require('./browser_test_helper.cjs')
+const { getBrowser, prefsStore, serveLocal, shotsDir, emptyApiFixtures } = require('./browser_test_helper.cjs')
 
 const DIST = path.resolve(process.env.DIST || path.join(__dirname, 'dist'))
 const SHOTS = shotsDir('tablet-shell')
@@ -19,6 +19,8 @@ const EMPTY_BOARD = { revision: 1, projects: [], items: [], stages: [] }
 const IDLE_BROWSER = { enabled: true, available: true, reason: '', agents: [], asks: [] }
 const windowReport = percent => ({ windows: [{ label: '7d', percent, resets_at: null }], reported_at: null })
 const fixture = {
+  'autonomy/review': emptyApiFixtures['autonomy/review'],
+  'browser/bookmarks': { bookmarks: [] },
   footer: { observed: true, notices: [] },
   subagents: { main: { model: null, context: null, title: null }, agents: [], tasks: [] },
   'projects/marks': {}, 'side-shells': { shells: [] },

@@ -3,7 +3,7 @@
 const assert = require('node:assert/strict')
 const fs = require('node:fs/promises')
 const path = require('node:path')
-const { getBrowser } = require('./browser_test_helper.cjs')
+const { getBrowser, emptyApiFixtures } = require('./browser_test_helper.cjs')
 
 const DIST = path.resolve(process.env.DIST || path.join(__dirname, 'dist'))
 const ORIGIN = 'http://tether.test'
@@ -22,6 +22,9 @@ const tabs = Array.from({ length: 42 }, (_, index) => {
 const folders = ['Archive', 'Design', 'Docs', 'Images', 'Reports', 'Site', 'Tests', 'Work']
 const entry = (name, dir) => ({ name, dir, kind: dir ? 'folder' : 'text', modified: null, size: dir ? null : 12 })
 const fixtures = {
+  'autonomy/review': emptyApiFixtures['autonomy/review'],
+  reminders: emptyApiFixtures.reminders,
+  undo: emptyApiFixtures.undo,
   chat: { messages: [], busy: false, thread: 'thread-1', agent: 'claude', writable: true, session: '%1', earlier: 0, limit: 100, state: 'Idle', approval: null },
   footer: { observed: false, notices: [] },
   subagents: { main: {}, agents: [], tasks: [] },

@@ -1,12 +1,16 @@
 // A failed lazy chunk or a render error must never leave a blank page (src/staleChunk.ts, src/CrashScreen.tsx).
 // Real browser against a build: DIST (default dist). Run: node test_crash_screen.cjs
 const { strict: assert } = require('node:assert')
+const { spawnSync } = require('node:child_process')
 const fs = require('node:fs')
 const path = require('node:path')
-const { getBrowser } = require('./browser_test_helper.cjs')
+const { getBrowser, allowCrashScreen, emptyApiFixtures } = require('./browser_test_helper.cjs')
 const DIST = path.resolve(process.env.DIST || path.join(__dirname, 'dist'))
 const ORIGIN = 'http://tether.test'
 const fixtures = {
+  'autonomy/review': emptyApiFixtures['autonomy/review'],
+  reminders: emptyApiFixtures.reminders,
+  undo: emptyApiFixtures.undo,
   sessions: { sessions: [{
     id: '%1', tmux_session: '$1', label: 'Crash test', pane_icon: 'squirrel', agent: 'claude',
     dir: '/srv/project', state: 'Approval', writable: true, thread: 'fixture-thread', approval: null,
@@ -55,6 +59,39 @@ async function open(browser, viewport, theme, fail) {
 
 const SHOTS = process.env.SHOTS
 const stopped = page => page.getByRole('alert').filter({ hasText: 'Tether stopped' })
+const missingChunk = chunk => /\/dynamic-[^/]+\.js$/.test(chunk)
+const crashWaitTimeout = 60000
+
+async function unexpectedCrash() {
+  const browser = await getBrowser()
+  try {
+    const { context, page } = await open(browser, { width: 1280, height: 900 }, 'light', missingChunk)
+    // Start after the automatic retry, so Vite passes the failed import through to CrashScreen.
+    await context.addInitScript(() => sessionStorage.setItem('tether.stale-chunk-reload', String(Date.now())))
+    const start = performance.now()
+    const wait = page.getByText('This text never appears').waitFor({ timeout: crashWaitTimeout }).then(
+      () => ({ rejected: false, elapsed: performance.now() - start }),
+      error => ({ rejected: true, elapsed: performance.now() - start, name: error.name, message: error.message }),
+    )
+    await page.goto(`${ORIGIN}/chat/`, { waitUntil: 'commit' })
+    console.log('Crash wait:', JSON.stringify(await wait))
+  } finally { await browser.close() }
+}
+
+function checkUnexpectedCrash() {
+  const child = spawnSync(process.execPath, [__filename, '--unexpected-crash'], { encoding: 'utf8', timeout: 90000 })
+  process.stdout.write(child.stdout || '')
+  process.stderr.write(child.stderr || '')
+  if (child.error) throw child.error
+  const record = child.stdout.split('\n').find(line => line.startsWith('Crash wait: '))
+  assert.ok(record, 'child must record the locator wait result')
+  const wait = JSON.parse(record.slice('Crash wait: '.length))
+  assert.equal(child.status, 1, 'a swallowed crash must still fail the child process')
+  assert.equal(wait.rejected, true, 'the pending locator wait must reject')
+  assert.notEqual(wait.name, 'TimeoutError')
+  assert.match(wait.message.split('\n')[0], /CrashScreen: TypeError: Failed to fetch dynamically imported module: .*\/dynamic-[^/]+\.js/)
+  assert.match(child.stderr, /^UI test failure: CrashScreen: TypeError:/m)
+}
 
 async function main() {
   const browser = await getBrowser()
@@ -66,7 +103,7 @@ async function main() {
     // The pane icon loads lucide's dynamic chunk, as in a real tab with @chat_icon.
     await check('a chunk missing once: one reload, then the app opens', async () => {
       let misses = 0
-      const run = await open(browser, { width: 1280, height: 900 }, 'light', chunk => /\/dynamic-[^/]+\.js$/.test(chunk) && misses++ === 0)
+      const run = await open(browser, { width: 1280, height: 900 }, 'light', chunk => missingChunk(chunk) && misses++ === 0)
       try {
         // The first page shows the session name before its icon chunk fails, so the name alone cannot prove the reload
         // (B449). Wait for the chunk to load: only the reloaded page gets it, because the first request got a 404.
@@ -79,9 +116,88 @@ async function main() {
         assert.equal(await stopped(run.page).count(), 0)
       } finally { await run.context.close() }
     })
+    await check('SourceEditor chunk missing once: one reload, then the editor opens', async () => {
+      let requests = 0
+      const run = await open(browser, { width: 1280, height: 900 }, 'light',
+        chunk => /\/SourceEditor-[^/]+\.js$/.test(chunk) && requests++ === 0)
+      try {
+        const name = 'fixture.txt'
+        const body = 'Text from the file fixture.'
+        const file = { name, dir: false, kind: 'text', size: body.length, modified: 1 }
+        await run.context.route(`${ORIGIN}/mobile/api/files/**`, route => {
+          const url = new URL(route.request().url())
+          const filePath = url.searchParams.get('path')
+          switch (url.pathname.split('/').pop()) {
+            case 'places': return route.fulfill({ json: { home: '~', pinned: [], sessions: [] } })
+            case 'list': return route.fulfill({ json: { path: filePath, entries: [file], truncated: false, repo: null } })
+            case 'stat': return route.fulfill({ json: { ...file, path: filePath } })
+            case 'preview': return route.fulfill({ json: { path: filePath, kind: 'text', lines: [body], truncated: false } })
+            case 'raw': return route.fulfill({ contentType: 'text/plain', body })
+            default: return route.fulfill({ status: 404 })
+          }
+        })
+        const editFile = async () => {
+          await run.page.locator('.app-rail').getByRole('button', { name: 'Files', exact: true }).click()
+          await run.page.locator('.fx-row').getByText(name, { exact: true }).dblclick()
+          await run.page.locator('.text-viewer[open]').getByRole('button', { name: 'Edit', exact: true }).click({ noWaitAfter: true })
+        }
+        await run.context.addInitScript(() => {
+          window.addEventListener('vite:preloadError', () => {
+            // Let React's retry run in the old document before the reload response replaces it.
+            requestAnimationFrame(() => {
+              const task = new MessageChannel()
+              task.port1.onmessage = () => {
+                task.port1.close()
+                task.port2.close()
+                console.info('Source editor reload:', document.querySelector('.text-viewer[open] .loading-note')?.textContent ?? '')
+              }
+              task.port2.postMessage(null)
+            })
+          }, { once: true })
+        })
+        await run.page.clock.install()
+        await run.page.goto(`${ORIGIN}/chat/`)
+        let releaseMiss, releaseReload
+        const miss = new Promise(resolve => { releaseMiss = resolve })
+        const reload = new Promise(resolve => { releaseReload = resolve })
+        await run.context.route(`${ORIGIN}/chat/assets/SourceEditor-*.js`, async route => {
+          await miss
+          await route.fallback()
+        }, { times: 1 })
+        await run.context.route(`${ORIGIN}/chat/`, async route => {
+          await reload
+          await route.fallback()
+        }, { times: 1 })
+        await Promise.all([
+          // Not framenavigated: opening Files and the viewer calls history.pushState, which fires it too (backNav.ts).
+          run.page.waitForEvent('load', { timeout: 20000 }),
+          (async () => {
+            try {
+              await editFile()
+              await run.page.getByText('Loading editor…', { exact: true }).waitFor()
+              // Move past React 19's Suspense throttle before the failed request starts the reload.
+              await run.page.clock.runFor(300)
+              const oldDocument = run.page.waitForEvent('console', {
+                predicate: message => message.text().startsWith('Source editor reload:'), timeout: 20000,
+              })
+              releaseMiss()
+              assert.equal((await oldDocument).text(), 'Source editor reload: Loading editor…')
+            } finally { releaseMiss(); releaseReload() }
+          })(),
+        ])
+        await editFile()
+        const editor = run.page.getByRole('textbox', { name: `Edit ${name}` })
+        await editor.waitFor()
+        assert.equal(await editor.textContent(), body)
+        assert.equal(requests, 2, 'source editor chunk asked for again after the reload')
+        assert.equal(run.navigations(), 2, 'exactly one reload')
+        assert.equal(await stopped(run.page).count(), 0)
+      } finally { await run.context.close() }
+    })
     for (const [label, viewport, theme] of [['desktop light', { width: 1280, height: 900 }, 'light'], ['phone 320 dark', { width: 320, height: 640 }, 'dark']]) {
       await check(`a chunk missing for good (${label}): Tether stopped with Reload and details, no reload loop`, async () => {
-        const run = await open(browser, viewport, theme, chunk => /\/dynamic-[^/]+\.js$/.test(chunk))
+        const run = await open(browser, viewport, theme, missingChunk)
+        allowCrashScreen(run.context)
         const logged = []
         run.page.on('console', message => { if (message.type() === 'error' && message.text().startsWith('Tether stopped:')) logged.push(message.text()) })
         try {
@@ -109,7 +225,9 @@ async function main() {
       })
     }
   } finally { await browser.close() }
+  await check('an unexpected crash fails the test at once with its error', checkUnexpectedCrash)
   console.log(results.join('\n'))
   console.log(`crash screen: ${process.exitCode ? 'FAIL' : 'PASS'}`)
 }
-main().catch(error => { console.error(error); process.exitCode = 1 })
+const run = process.argv[2] === '--unexpected-crash' ? unexpectedCrash : main
+run().catch(error => { console.error(error); process.exitCode = 1 })
