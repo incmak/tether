@@ -278,7 +278,9 @@ const wake = page => page.evaluate(() => window.dispatchEvent(new Event('online'
 const replayIdle = page => page.evaluate(() => navigator.locks.request('tether-outbox', () => {}))
 const queued = (sheet, text) => sheet.getByRole('listitem').filter({ hasText: text }).filter({ hasText: 'Not sent yet' })
 
-test('Offline outbox through Tether', { timeout: 180_000 }, async t => {
+// One deadline covers every subtest. The file has 69 subtests (105 s alone, more beside 31 other files),
+// so the deadline is the runner's own limit for one file. Each wait inside a subtest keeps its 15 s limit.
+test('Offline outbox through Tether', { timeout: 600_000 }, async t => {
   const server = startServer(dist, { outbox: true })
   t.after(() => server.stop())
   const info = await server.ready
