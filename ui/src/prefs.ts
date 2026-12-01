@@ -64,7 +64,7 @@ export interface Prefs {
   seen: Record<string, number>
   // Tether's own order of the pane tabs, per session id. tmux pane order does not change.
   paneOrder: Record<string, string[]>
-  // Unsent text per pane. at: when it last changed (seconds); the newest edit wins across devices. '' = cleared.
+  // Unsent text per conversation. Old pane-only entries are recoverable. The newest edit wins; '' means cleared.
   drafts: Record<string, Draft>
   // Archived sessions: tmux id -> name when archived. Both must match, so a new session that reuses an old id stays out.
   archived: Record<string, string>
@@ -271,7 +271,7 @@ export function usePrefs({ syncZone = true } = {}) {
       return key === 'timeZone' || key in stored.prefs ? [[key, stored.prefs[key]]] : []
     })) as Shared
     forgetRejections(restoredKeys)
-    // Drafts: keep the newer copy per pane. A local edit the server has not seen (say, a reload right after typing) goes back up.
+    // Keep the newer copy of each draft. A local edit the server has not seen (say, a reload right after typing) goes back up.
     if (incoming.drafts) {
       const local = keptDrafts(latest.current.drafts)
       const merged = { ...incoming.drafts }
