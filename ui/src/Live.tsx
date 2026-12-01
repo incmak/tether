@@ -720,7 +720,14 @@ export function Live({ api, panes, attention, selected, commands, acts, onShowPa
         go('idle')
         return
       }
-      if (!ready) { classic(); return }
+      if (!ready.ok) {
+        if (ready.error) {
+          setProblem(`${ready.error} Using the basic voice instead.`)
+          reportVoice({ kind: 'friday', event: 'start-failed', detail: ready.error })
+        }
+        classic()
+        return
+      }
       const friday = new FridayAgent({
         tools: tools.current,
         onTurn: turn => {

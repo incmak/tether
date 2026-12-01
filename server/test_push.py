@@ -1,7 +1,10 @@
 import unittest_isolated  # noqa: F401  (B290: isolate before fixtures)
 import unittest
+from contextlib import contextmanager, redirect_stderr
+import fcntl
 import io
 import json
+import multiprocessing
 import tempfile
 from pathlib import Path
 from types import SimpleNamespace
@@ -11,6 +14,115 @@ from urllib.parse import quote
 import push
 import server
 from own_time import own_time
+
+
+@contextmanager
+def fake_push_service(status):
+    class PushError(Exception):
+        response = SimpleNamespace(status_code=status)
+
+    with patch.multiple(push, WebPushException=PushError, Vapid02=Mock(),
+                        vapid_keys=Mock(return_value=('test key', 'public')), create=True):
+        yield PushError
+
+
+def prune_from_friday(store, endpoint, status, start, reached):
+    import friday_agent
+
+    flock = fcntl.flock
+
+    def observe_lock(fd, mode):
+        # Wake the server writer when Friday finds its lock held. Without contention,
+        # wait for Friday to finish pruning so the server overwrites that change.
+        if mode == fcntl.LOCK_EX:
+            try:
+                return flock(fd, mode | fcntl.LOCK_NB)
+            except BlockingIOError:
+                reached.set()
+        return flock(fd, mode)
+
+    try:
+        if not start.wait(10):
+            raise AssertionError('The server writer did not read the subscription store.')
+        with fake_push_service(status) as PushError:
+            def send(subscription_info, **kwargs):
+                if subscription_info['endpoint'] == endpoint:
+                    raise PushError()
+
+            sender = Mock(side_effect=send)
+            topic = {'state': 'open', 'updated': 100, 'title': 'Docs', 'notes': ['note']}
+            send_all = push.send_all
+            with patch.object(friday_agent.friday_notes, 'listing', return_value={'topics': [topic]}), \
+                    patch.object(push, 'send_all', side_effect=lambda payload: send_all(payload, store=store, sender=sender)), \
+                    patch.object(fcntl, 'flock', side_effect=observe_lock), redirect_stderr(io.StringIO()) as errors:
+                friday_agent.notify_held(100)
+            assert not errors.getvalue(), errors.getvalue()
+            assert any(call.kwargs['subscription_info']['endpoint'] == endpoint and
+                       json.loads(call.kwargs['data'])['tag'] == 'friday-notes' for call in sender.call_args_list)
+    finally:
+        reached.set()
+
+
+class PushSubscriptionTests(unittest.TestCase):
+    @staticmethod
+    def subscription(name):
+        return {'endpoint': f'https://fcm.googleapis.com/fcm/send/{name}', 'keys': {'p256dh': 'k', 'auth': 'a'}}
+
+    def test_friday_prune_and_server_writes_keep_both_updates(self):
+        context = multiprocessing.get_context('spawn')
+        expired, kept, edited = map(self.subscription, ('expired', 'kept', 'edited'))
+        for writer, status in (('subscribe', 404), ('unsubscribe', 410)):
+            with self.subTest(writer=writer, status=status), tempfile.TemporaryDirectory() as folder:
+                store = Path(folder) / 'subscriptions.json'
+                initial = [expired, kept] if writer == 'subscribe' else [expired, kept, edited]
+                push.save({s['endpoint']: {'subscription': s, 'created': 99} for s in initial}, store)
+
+                start, reached = context.Event(), context.Event()
+                friday = context.Process(target=prune_from_friday, args=(store, expired['endpoint'], status, start, reached))
+                friday.start()
+                load = push.load
+
+                def pause_after_read(path):
+                    data = load(path)
+                    if path == store:
+                        start.set()
+                        self.assertTrue(reached.wait(10), 'Friday did not reach the subscription write.')
+                    return data
+
+                try:
+                    with patch.object(push, 'load', side_effect=pause_after_read):
+                        if writer == 'subscribe':
+                            push.subscribe(edited, store)
+                        else:
+                            push.unsubscribe(edited['endpoint'], store)
+                    friday.join(10)
+                    self.assertEqual(friday.exitcode, 0)
+                finally:
+                    if friday.is_alive():
+                        friday.kill()
+                    friday.join(2)
+                    friday.close()
+
+                expected = [kept, edited] if writer == 'subscribe' else [kept]
+                self.assertEqual({key: record['subscription'] for key, record in push.load_strict(store).items()},
+                                 {s['endpoint']: s for s in expected})
+
+    def test_late_push_failure_keeps_reregistered_subscription(self):
+        subscription = self.subscription('reregistered')
+        with tempfile.TemporaryDirectory() as folder, fake_push_service(410) as PushError, \
+                own_time(push, time=lambda: 100):
+            store = Path(folder) / 'subscriptions.json'
+            push.subscribe(subscription, store)
+
+            def reregister(**kwargs):
+                push.subscribe(subscription, store)
+                raise PushError()
+
+            sender = Mock(side_effect=reregister)
+            self.assertEqual(push.send_all({'title': 'test'}, store=store, sender=sender), 0)
+            sender.assert_called_once()
+            current = push.load_strict(store).get(subscription['endpoint'], {})
+            self.assertEqual(current.get('subscription'), subscription)
 
 
 class PushTests(unittest.TestCase):

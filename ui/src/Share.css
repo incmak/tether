@@ -20,6 +20,11 @@
 .sh-resume > span { display: grid; flex: 1; min-width: 0; color: var(--text); font-size: 13px; }
 .sh-resume b { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-weight: 600; }
 .sh-resume small { color: var(--muted); font-size: 12px; }
+@media (max-width: 480px) {
+  .share.narrow .sh-resume { display: grid; grid-template-columns: auto minmax(0, 1fr) auto auto; gap: 6px 10px; }
+  .share.narrow .sh-resume > span { grid-column: 2 / -1; }
+  .share.narrow .sh-resume > button:first-of-type { grid-column: 3; }
+}
 .sh-empty { overflow-wrap: anywhere; padding: 48px 16px; text-align: center; color: var(--muted); }
 .sh-more { height: 1px; }
 .sh-sr { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
@@ -91,6 +96,19 @@
 .sh-ring { flex: none; rotate: -90deg; }
 .sh-ring circle { fill: none; stroke-width: 2.5; stroke: color-mix(in srgb, currentColor 22%, transparent); }
 .sh-ring circle + circle { stroke: currentColor; stroke-linecap: round; transition: stroke-dashoffset .15s linear; }
+
+/* Reserve a strip for upload status so it never covers another screen or its controls. */
+.app-shell:has(> .sh-upload-bar) {
+  --sh-upload-bar: 42px;
+  top: calc(var(--sh-upload-bar) + env(safe-area-inset-top));
+}
+.app-shell:has(> .sh-upload-bar):has(> .resume-notice) { top: calc(var(--sh-upload-bar) + var(--resume-notice) + env(safe-area-inset-top)); }
+.sh-upload-bar { position: fixed; inset: 0 0 auto; z-index: 25; padding-top: env(safe-area-inset-top); background: var(--surface); color: var(--text); }
+.app-shell:has(> .resume-notice) > .sh-upload-bar { top: calc(var(--resume-notice) + env(safe-area-inset-top)); padding-top: 0; }
+.sh-upload-bar-row { display: flex; align-items: center; gap: 8px; height: var(--sh-upload-bar); padding-inline: max(12px, env(safe-area-inset-left)) max(8px, env(safe-area-inset-right)); border-bottom: 1px solid var(--line); }
+.sh-upload-bar-row > span { flex: 1; min-width: 0; display: flex; flex-wrap: wrap; align-items: baseline; column-gap: 8px; font-size: 13px; }
+.sh-upload-bar-row small { font-size: 12px; color: var(--muted); }
+.sh-upload-bar-row button { flex: none; }
 
 /* Selection bar */
 .sh-actionbar { flex-wrap: wrap; position: absolute; left: 16px; right: 16px; bottom: 16px; z-index: 20; display: flex; align-items: center; gap: 4px; max-width: 640px; margin: 0 auto; padding: 6px; border-radius: var(--radius-lg); background: var(--text); color: var(--bg); box-shadow: 0 10px 30px rgb(0 0 0 / .22); }

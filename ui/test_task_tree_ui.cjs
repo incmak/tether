@@ -129,7 +129,7 @@ async function main() {
   const side = () => page.locator('.sidebar')
   const write = (endpoint) => writes.filter(item => item.endpoint === endpoint).at(-1)?.body
   const assertFocus = async (locator) => assert(await locator.evaluate(node => document.activeElement === node))
-  const assertHelperLayout = async (sidebar) => {
+  const assertHelperLayout = async (sidebar, compact = false) => {
     const group = sidebar.locator('.task-fold.open .task-kids')
     const needs = group.getByRole('button', { name: /B446 review, Review, needs you/ })
     await needs.waitFor()
@@ -138,14 +138,16 @@ async function main() {
     assert.deepEqual(await group.evaluate(node => {
       const style = getComputedStyle(node)
       return [style.backgroundColor, style.borderLeftWidth]
-    }), ['rgba(0, 0, 0, 0)', '1px'])
+    }), ['rgba(0, 0, 0, 0)', compact ? '0px' : '1px'])
     for (const helper of ['B446 second advisor', 'B446 server review']) {
       const row = group.getByRole('button', { name: new RegExp(`^${helper},`) })
-      assert(await row.evaluate(button => {
+      assert(await row.evaluate((button, compact) => {
         const name = button.querySelector('.pane-child-name')
         const role = button.querySelector('.task-role')
+        if (compact) return name.nextElementSibling === role && name.parentElement.matches('.compact-helper-name')
+          && getComputedStyle(name).textOverflow === 'ellipsis'
         return name.clientWidth > role.clientWidth && getComputedStyle(role).textOverflow === 'ellipsis'
-      }), `${helper}: the name has more room than the role`)
+      }, compact), `${helper}: the name and role fit their row`)
     }
   }
   const assertCloseLayout = async (dialog, count) => {
@@ -305,7 +307,7 @@ async function main() {
     const childFold = side().locator(`[id="${foldId}"]`)
     assert.equal(await childFold.evaluate(node => getComputedStyle(node).transitionDuration), '0s')
     assert.equal(await childFold.getByRole('button', { name: /B446 server review, Worker's review, idle/ }).count(), 1)
-    await assertHelperLayout(side())
+    await assertHelperLayout(side(), true)
     await fold.click()
     assert.equal(await childFold.getAttribute('inert'), '')
     assert.equal(await side().getByRole('img', { name: 'B446 advisor, Advisor, idle' }).getAttribute('title'), 'B446 advisor, Advisor, idle')
@@ -452,7 +454,7 @@ async function main() {
     assert.equal(writes.filter(item => item.endpoint === 'session').length, 0, 'A parent close never takes the legacy DELETE route')
     await close.waitFor({ state: 'hidden' })
 
-    await side().getByRole('button', { name: 'Settings', exact: true }).click()
+    await page.locator('.app-rail').getByRole('button', { name: 'Settings', exact: true }).click()
     await page.getByRole('searchbox', { name: 'Search settings' }).fill(settingsLabel)
     const toggle = page.getByRole('switch', { name: new RegExp(settingsLabel) })
     assert.equal(await toggle.isChecked(), false)
@@ -461,7 +463,8 @@ async function main() {
     assert.deepEqual(write('prefs'), { changes: { task_auto_close: true } })
 
     await page.getByRole('button', { name: 'Close settings' }).click()
-    await page.getByRole('button', { name: /^Tether bugs, 1 tab/ }).click()
+    await panel.getByRole('button', { name: /^Stack: / }).click()
+    await page.getByRole('dialog', { name: 'Stacks' }).getByRole('button', { name: /^Tether bugs/ }).click()
     await tasks().getByRole('tab', { name: /B401 Sidebar fix, Task, idle/ }).waitFor()
     assert.equal(await tasks().getByRole('tab').count(), 1, 'A single-task stack has a task row')
 

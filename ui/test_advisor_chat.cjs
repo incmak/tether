@@ -94,7 +94,8 @@ async function main() {
     assert.equal(await item('pending').locator('.advisor-call-body p').textContent(), 'Claude is waiting for the advisor to answer.')
 
     await page.setViewportSize({ width: 320, height: 640 })
-    await page.waitForFunction(() => innerWidth === 320)
+    // Wait for the app to leave the desktop layout too; innerWidth changes before the media query listener runs.
+    await page.waitForFunction(() => innerWidth === 320 && !!document.querySelector('.app-shell:not(.with-rail)'))
     for (const id of ['pending', 'failed']) {
       const layout = await summary(id).evaluate(node => {
         const meta = node.querySelector('.advisor-call-meta')

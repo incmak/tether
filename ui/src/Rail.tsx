@@ -1,25 +1,243 @@
-import { AudioLines, Folder, Home, Images, MessageCircle, SquareTerminal } from 'lucide-react'
+import { useState, type MouseEvent, type ReactNode, type Ref } from 'react'
+import {
+  AudioLines, BellRing, Check, ClipboardList, Columns2, Columns3, Folder,
+  Hand, Home, Images, Inbox, LayoutDashboard, LayoutGrid, ListFilter, MessageCircle, PanelLeft, PanelsTopLeft,
+  Rows2, Settings, Square, SquareKanban, SquareSplitHorizontal, SquareSplitVertical, SquareTerminal, WifiOff,
+} from 'lucide-react'
+import type { Api, Pane } from './api'
 import { ASSISTANT } from './assistant'
+import { useBacklogNews } from './backlogNews'
+import { HistoryButtons } from './HistoryButtons'
+import type { Anchor } from './hooks'
 import { keyLabel } from './keys'
+import { MOD } from './needs'
+import { PopMenu } from './PanelColumn'
+import { PANELS, TOOLBAR_PANELS, extraPanels, togglePanelKind, type SetPanels } from './panels'
+import type { DesktopLayout, PanelKind } from './prefs'
+import { RunningList, runningPanes, runningSummary, type Session } from './Sidebar'
+import { usePlanUsage } from './usage'
+import { useWords } from './words'
+import type { WorkLinks } from './WorkBoard'
+import { hasPanel, panelCols } from './workspace'
 
 export type Screen = 'home' | 'chats' | 'files' | 'terminals' | 'share'
-const SCREENS: { id: Screen; label: string; key: string; icon: typeof Folder }[] = [
+
+const SCREENS = [
   { id: 'home', label: 'Home', key: '⌥H', icon: Home },
   { id: 'chats', label: 'Chats', key: '⌘1', icon: MessageCircle },
   { id: 'files', label: 'Files', key: '⌘2', icon: Folder },
   { id: 'terminals', label: 'Terminals', key: '⌘3', icon: SquareTerminal },
   { id: 'share', label: 'Share', key: '⌘4', icon: Images },
-]
+] as const
 
-/**
- * The desktop left rail shows Home, Chats, Files, Terminals and Share.
- * waiting: how many agents need you.
- */
-export function Rail({ screen, waiting = 0, onScreen, onLive }: { screen: Screen; waiting?: number; onScreen: (screen: Screen) => void; onLive?: () => void }) {
-  return <nav className="app-rail" aria-label="Tether">
-    <span className="app-rail-mark" aria-hidden="true"><SquareTerminal size={16} /></span>
-    {SCREENS.map(({ id, label, key, icon: Icon }) => <button key={id} type="button" className="app-rail-button" aria-label={id === 'home' && waiting ? `${label}, ${waiting} need you` : label} title={`${label}  ${keyLabel(key)}`}
-      aria-current={screen === id ? 'page' : undefined} onClick={() => onScreen(id)}><Icon size={20} aria-hidden="true" />{id === 'home' && waiting > 0 && <span className="inbox-badge" aria-hidden="true">{waiting > 99 ? '99+' : waiting}</span>}</button>)}
-    {onLive && <button type="button" className="app-rail-button app-rail-live" aria-label={`${ASSISTANT} Live mode`} title={`${ASSISTANT} Live mode: talk hands-free`} onClick={onLive}><AudioLines size={20} aria-hidden="true" /></button>}
-  </nav>
+const LAYOUTS = [
+  { count: 1, stack: false, label: 'Show 1 pane', icon: Square },
+  { count: 2, stack: false, label: 'Show 2 side by side (⌘\\ adds one)', icon: Columns2 },
+  { count: 2, stack: true, label: 'Show 2, one above the other', icon: Rows2 },
+  { count: 3, stack: false, label: 'Show 3 side by side', icon: Columns3 },
+  { count: 4, stack: false, label: 'Show 4 in a grid (⌘⇧\\)', icon: LayoutGrid },
+] as const
+
+interface RailWorkspace {
+  pane: Pane
+  zoomed: boolean
+  onCount: (count: DesktopLayout['count'], stack: boolean) => void
+  showSession?: { name: string; onOpen: () => void }
+  recent?: { open: boolean; onToggle: () => void }
+  onSplit: (direction: 'right' | 'down') => void
+  setPanels: SetPanels
+  onSideChat: () => void
+}
+
+interface RailProps {
+  api: Api
+  screen: Screen
+  desk: DesktopLayout
+  workspace?: RailWorkspace
+  waiting: number
+  catchUp: number
+  inboxCount: number
+  oldest?: { count: number; onOpen: () => void }
+  loading: boolean
+  error: string
+  sessions: Session[]
+  selected?: string
+  onOpenPane: (pane: Pane) => void
+  onScreen: (screen: Screen) => void
+  onLive: () => void
+  layoutButton: Ref<HTMLButtonElement>
+  onToggleSidebar: () => void
+  onToggleInbox: () => void
+  onBacklog: () => void
+  reminders: { due: number; onOpen: () => void }
+  work?: WorkLinks
+  usageOpen: boolean
+  onUsage: () => void
+  onSettings: () => void
+}
+
+function Figure({ children, count = 0 }: { children: ReactNode; count?: number }) {
+  return <span className="desktop-rail-figure" aria-hidden="true">{children}{count > 0 && <span className="desktop-rail-badge">{count > 99 ? '99+' : count}</span>}</span>
+}
+
+function menuAnchor(event: MouseEvent<HTMLButtonElement>): Anchor {
+  const rail = event.currentTarget.closest('nav')!.getBoundingClientRect()
+  return { x: rail.right + 8, y: event.currentTarget.getBoundingClientRect().top }
+}
+
+function RailDivider() {
+  return <span className="desktop-rail-divider" aria-hidden="true" />
+}
+
+export function LayoutChoices({ desk, zoomed, onCount, label = 'Layout choices' }: {
+  desk: DesktopLayout; zoomed: boolean; onCount: RailWorkspace['onCount']; label?: string
+}) {
+  return <div className="layout-switch" role="group" aria-label={label} onKeyDown={event => {
+    if ((event.key !== 'ArrowLeft' && event.key !== 'ArrowRight') || event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) return
+    const buttons = Array.from(event.currentTarget.querySelectorAll('button'))
+    const index = buttons.findIndex(button => button === event.target)
+    if (index < 0) return
+    event.preventDefault()
+    const step = event.key === 'ArrowLeft' ? -1 : 1
+    buttons[(index + step + buttons.length) % buttons.length].focus()
+  }}>
+    {LAYOUTS.map(({ count, stack, label, icon: Icon }) =>
+      <button key={label} type="button" aria-label={label} title={label}
+        aria-pressed={!zoomed && desk.count === count && (count !== 2 || !!desk.stack === stack)}
+        onClick={() => onCount(count, stack)}><Icon size={16} aria-hidden="true" /></button>)}
+  </div>
+}
+
+function LayoutMenu({ at, workspace, desk, close }: { at: Anchor; workspace: RailWorkspace; desk: DesktopLayout; close: () => void }) {
+  const { zoomed, showSession, onCount, onSplit, recent } = workspace
+  const { newRight, newBelow, tmux } = useWords()
+  const button = (direction: 'right' | 'down', name: string, title: string, icon: ReactNode) =>
+    <button type="button" aria-label={name} title={title} onClick={() => { close(); onSplit(direction) }}>{icon}{name}</button>
+  return <PopMenu at={at} label="Layout" onClose={close} className="desktop-rail-menu">
+    <div className="sheet-heading"><h2>Layout</h2></div>
+    <div className="action-list">
+      <LayoutChoices desk={desk} zoomed={zoomed} onCount={(count, stack) => { close(); onCount(count, stack) }} />
+      <hr />
+      {showSession && <button type="button" data-ui="Show session panes" title={`Show all panes of ${showSession.name}`}
+        onClick={() => { close(); showSession.onOpen() }}><LayoutDashboard size={17} aria-hidden="true" />Show all panes of {showSession.name}</button>}
+      {button('right', newRight, tmux ? 'New pane right (tmux split, opens in a new slot)' : 'New tab, opens in a new slot', <SquareSplitHorizontal size={17} aria-hidden="true" />)}
+      {button('down', newBelow, tmux ? 'New pane below (tmux split, opens in a new slot)' : 'New tab below, opens in a new slot', <SquareSplitVertical size={17} aria-hidden="true" />)}
+      {recent && <>
+        <hr />
+        <button type="button" aria-pressed={recent.open} onClick={() => { close(); recent.onToggle() }}>
+          <ListFilter size={16} aria-hidden="true" /><span>Tabs and layout strip</span>
+          {recent.open && <Check size={15} className="panel-menu-check" aria-hidden="true" />}
+        </button>
+      </>}
+    </div>
+  </PopMenu>
+}
+
+function PanelsMenu({ at, workspace, desk, close }: { at: Anchor; workspace: RailWorkspace; desk: DesktopLayout; close: () => void }) {
+  const cols = panelCols(desk)
+  const extras = extraPanels(desk, workspace.pane)
+  const button = (kind: PanelKind, key?: string) => {
+    const { title, icon: Icon } = PANELS[kind]
+    const open = hasPanel(cols, kind)
+    const label = key ? `${title} (${keyLabel(key)})` : title
+    return <button key={kind} type="button" aria-label={label} title={label} aria-pressed={open}
+      onClick={() => {
+        if (kind === 'chat' && !open) { close(); workspace.onSideChat() }
+        else togglePanelKind(workspace.setPanels, kind)
+      }}>
+      <Icon size={16} aria-hidden="true" /><span>{title}</span>
+      {open && <Check size={15} className="panel-menu-check" aria-hidden="true" />}
+      {key && <kbd aria-hidden="true">{keyLabel(key)}</kbd>}
+    </button>
+  }
+  return <PopMenu at={at} label="Panels" onClose={close} className="desktop-rail-menu">
+    <div className="sheet-heading"><h2>Panels</h2></div>
+    <div className="action-list">
+      {TOOLBAR_PANELS.map(({ kind, key }) => button(kind, key))}
+      <hr />
+      {extras.map(({ kind, key }) => button(kind, key))}
+      {!extras.length && <p className="panel-menu-empty">Nothing more for this pane. Side chat needs a Claude or Codex chat with a first message.</p>}
+    </div>
+  </PopMenu>
+}
+
+export function Rail({ api, screen, desk, workspace, waiting, catchUp, inboxCount, oldest, loading, error, sessions, selected,
+  onOpenPane, onScreen, onLive, layoutButton, onToggleSidebar, onToggleInbox, onBacklog, reminders, work, usageOpen, onUsage, onSettings }: RailProps) {
+  const [menu, setMenu] = useState<{ kind: 'layout' | 'panels' | 'running'; at: Anchor } | null>(null)
+  const close = () => setMenu(null)
+  const { open: backlog, fresh } = useBacklogNews(api)
+  const { data: usage } = usePlanUsage(api)
+  const limits = ([['Claude', usage?.claude], ['Codex', usage?.codex]] as const).flatMap(([name, report]) =>
+    (report?.windows ?? []).map(window => ({ label: `${name} ${window.label}`, percent: Math.max(0, Math.min(100, Math.round(window.percent))) })))
+  const highest = limits.length ? Math.max(...limits.map(window => window.percent)) : null
+  const running = runningPanes(sessions)
+  const working = running.filter(item => item.pane.state === 'Working').length
+  const runningName = `Running now: ${runningSummary(running)}`
+  const tone = running.length > working ? 'attention' : working ? 'working' : ''
+  const layout = LAYOUTS.find(choice => choice.count === desk.count && (choice.count !== 2 || choice.stack === !!desk.stack)) ?? LAYOUTS[0]
+  const LayoutIcon = layout.icon
+  const layoutName = `Layout: ${layout.label}`
+  const panelCount = panelCols(desk).reduce((count, column) => count + column.items.length, 0)
+  const panelsName = panelCount ? `Panels, ${panelCount} open` : 'Panels'
+  const inboxName = `Needs you${inboxCount ? `, ${inboxCount}` : ''} (${MOD}I)`
+  const oldestName = oldest && `Open the oldest waiting tab, ${oldest.count} waiting`
+  const connectionName = error ? 'Reconnecting…' : loading ? 'Connecting…' : null
+  const usageName = highest === null ? 'Plan usage' : `Plan usage, highest ${highest}% used`
+  return <>
+    <nav className="app-rail" aria-label="Tether">
+      <div className="desktop-rail-panel">
+        <button type="button" className="app-rail-button"
+          aria-label={!desk.sidebar && catchUp ? `Sessions panel, ${catchUp} in Catch up` : 'Sessions panel'}
+          title={`Sessions panel (${keyLabel('⌘B')})`} aria-expanded={desk.sidebar} aria-controls="desktop-sessions" onClick={onToggleSidebar}>
+          <Figure count={desk.sidebar ? 0 : catchUp}><PanelLeft /></Figure>
+        </button>
+      </div>
+      <HistoryButtons className="app-rail-history" />
+      <div className="desktop-rail-scroll">
+        {SCREENS.map(({ id, label, key, icon: Icon }) =>
+          <button key={id} type="button" className="app-rail-button" aria-label={id === 'home' && waiting ? `${label}, ${waiting} need you` : label}
+            title={`${label}  ${keyLabel(key)}`} aria-current={screen === id ? 'page' : undefined} onClick={() => onScreen(id)}>
+            <Figure count={id === 'home' ? waiting : 0}><Icon /></Figure>
+          </button>)}
+        <button type="button" className="app-rail-button app-rail-live" aria-label={`${ASSISTANT} Live mode`} title={`${ASSISTANT} Live mode: talk hands-free`} onClick={onLive}><AudioLines aria-hidden="true" /></button>
+        <RailDivider />
+        <button ref={layoutButton} type="button" className="app-rail-button" aria-label={layoutName} title={layoutName}
+          aria-haspopup="dialog" aria-expanded={menu?.kind === 'layout' && !!workspace} aria-disabled={!workspace}
+          onClick={event => { if (workspace) setMenu({ kind: 'layout', at: menuAnchor(event) }) }}><LayoutIcon aria-hidden="true" /></button>
+        <button type="button" className="app-rail-button" aria-label={panelsName} title={panelsName}
+          aria-haspopup="dialog" aria-expanded={menu?.kind === 'panels' && !!workspace} aria-disabled={!workspace} data-selected={panelCount > 0 || undefined}
+          onClick={event => { if (workspace) setMenu({ kind: 'panels', at: menuAnchor(event) }) }}><PanelsTopLeft aria-hidden="true" /></button>
+        <button type="button" className="app-rail-button" aria-label={inboxName} title={inboxName} aria-pressed={desk.inbox}
+          aria-disabled={!workspace} onClick={() => { if (workspace) onToggleInbox() }}><Figure count={inboxCount}><Inbox /></Figure></button>
+        <RailDivider />
+        <button type="button" className="app-rail-button" aria-label={['Backlog', fresh.length && `${fresh.length} new`, backlog && `${backlog} open`].filter(Boolean).join(', ')}
+          title={`Backlog (${keyLabel('⌥B')})`} aria-haspopup="dialog" onClick={onBacklog}><Figure count={fresh.length}><ClipboardList /></Figure></button>
+        <button type="button" className="app-rail-button" aria-label={reminders.due ? `Reminders, ${reminders.due} due` : 'Reminders'}
+          title="Reminders" aria-haspopup="dialog" onClick={reminders.onOpen}><Figure count={reminders.due}><BellRing /></Figure></button>
+        {work && <button type="button" className="app-rail-button" aria-label={['Work board', work.asking && `${work.asking} need you`, work.open && `${work.open} open`].filter(Boolean).join(', ')}
+          title="Work board" onClick={work.onOpen}><Figure count={work.asking}><SquareKanban /></Figure></button>}
+      </div>
+      <div className="desktop-rail-bottom">
+        {connectionName && <span className="app-rail-button desktop-rail-connection" role="status" aria-label={connectionName}
+          title={error || connectionName}><WifiOff aria-hidden="true" /></span>}
+        {oldest && <button type="button" className="app-rail-button desktop-rail-oldest" aria-label={oldestName} title={oldestName}
+          onClick={oldest.onOpen}><Figure count={oldest.count}><Hand /></Figure></button>}
+        <button type="button" className="app-rail-button desktop-rail-running" aria-label={runningName} title={runningName}
+          aria-haspopup="dialog" aria-expanded={menu?.kind === 'running'}
+          onClick={event => setMenu({ kind: 'running', at: menuAnchor(event) })}><Figure><span className={`running-mark ${tone}`} />{working}</Figure></button>
+        <button type="button" className="app-rail-button desktop-rail-usage" aria-label={usageName}
+          title={limits.length ? limits.map(window => `${window.label} ${window.percent}%`).join(' · ') : 'Plan usage'}
+          aria-haspopup="dialog" aria-expanded={usageOpen} onClick={onUsage}>{highest === null ? '–' : `${highest}%`}</button>
+        <button type="button" className="app-rail-button desktop-rail-settings" aria-label="Settings" title="Settings"
+          aria-haspopup="dialog" onClick={onSettings}><Settings aria-hidden="true" /></button>
+      </div>
+    </nav>
+    {menu?.kind === 'layout' && workspace && <LayoutMenu at={menu.at} workspace={workspace} desk={desk} close={close} />}
+    {menu?.kind === 'panels' && workspace && <PanelsMenu at={menu.at} workspace={workspace} desk={desk} close={close} />}
+    {menu?.kind === 'running' && <PopMenu at={menu.at} label="Running now" onClose={close} className="desktop-rail-menu">
+      <div className="sheet-heading"><h2>Running now</h2></div>
+      {running.length ? <div className="action-list"><RunningList running={running} selected={selected} onOpen={pane => { close(); onOpenPane(pane) }} /></div>
+        : <p className="panel-menu-empty">No agent is working. All are idle.</p>}
+    </PopMenu>}
+  </>
 }

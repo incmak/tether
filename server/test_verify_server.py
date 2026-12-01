@@ -220,7 +220,8 @@ BLOCKED_REQUESTS = [
     ('GET', '/terminal/live/socket', {'Upgrade': 'websocket', 'Connection': 'Upgrade'}),
     ('GET', '/mobile/api/live/agent', {}),
     ('PATCH', '/mobile/api/live/offer', {}),
-    ('GET', '/mobile/api/browser/bookmarks', {}),
+    ('GET', '/mobile/api/browser/bookmarks/unknown', {}),
+    ('POST', '/mobile/api/browser/bookmarks', {}),
     ('POST', '/mobile/api/browser/bookmarks/add', {}),
     ('POST', '/mobile/api/browser/bookmarks/remove', {}),
     ('GET', '/mobile/api/browser/extension/connect', {'Connection': 'Upgrade', 'Upgrade': 'websocket'}),
@@ -243,13 +244,15 @@ BLOCKED_REQUESTS = [
     ('POST', '/mobile/api/friday-notes/hold', {}),
     ('POST', '/mobile/api/friday-notes/drop', {}),
     ('POST', '/mobile/api/tmux-sessions', {}),
+    ('POST', '/mobile/api/unknown-fixture-route', {}),
 ]
 
 
 UI_SRC = HERE.parent / 'ui/src'
 CALL = re.compile(
-    r'\b(?<!function )(?<!wakeLock\.)(api|baseApi|request|requestIfChanged|withApproval|usePoll|'
-    r'fetch|reach|EventSource|openLive|xhr\.open|usePolling|write|act)\s*(?:<(?:[^\n]*?|[^()]*?)>\s*)?\('
+    r'\b(?<!function )(?:(?P<lock_receiver>locks|wakeLock)\s*(?:\?\.|\.)\s*)?'
+    r'(?P<helper>api|baseApi|request|requestIfChanged|withApproval|usePoll|'
+    r'fetch|reach|EventSource|openLive|xhr\.open|usePolling|write|act)\b\s*(?:<(?:[^\n]*?|[^()]*?)>\s*)?\('
 )
 JS_TOKEN = re.compile(r"""'(?:\\.|[^'\\])*'|"(?:\\.|[^"\\])*"|\x60|//[^\n]*|/\*.*?\*/|[()[\]{},]""", re.S)
 TEMPLATE_TOKEN = re.compile(r'\\.|\x60|\$\{', re.S)
@@ -351,6 +354,7 @@ COMPUTED_ROUTES = {
     ('work.ts', 'GET', 'api', 'BOARD_PATH'): ('work/board',),
     # Forwarding helpers. Their call sites supply the route and are scanned separately.
     ('App.tsx', 'POST', 'request', 'path'): (),
+    ('BrowserPopout.tsx', 'POST', 'request', 'path'): (),
     ('BrowserPanel.tsx', 'POST', 'baseApi', "body === undefined ? `${path}${path.includes('?') ? '&' : '?'}browser=${which}` : path"): (),
     ('BrowserPanel.tsx', 'POST', 'api', 'path'): (),
     ('Chat.tsx', 'POST', 'api', 'path'): (),
@@ -460,7 +464,10 @@ def ui_route_calls(file, source):
     relative.update(wrappers)
     handled = []
     for match in CALL.finditer(source):
-        helper = match[1]
+        helper = match['helper']
+        # Browser lock requests take a lock name, including when navigator.locks is stored in `locks`.
+        if helper == 'request' and match['lock_receiver']:
+            continue
         if helper in {'write', 'act'} and helper not in wrappers:
             continue
         args = list(islice(js_arguments(source, match.end()), 4 if helper in relative else 2))
@@ -512,6 +519,18 @@ def ui_route_calls(file, source):
 
 
 class RouteGate(unittest.TestCase):
+    def test_lock_requests_do_not_hide_http_requests(self):
+        source = '''navigator.locks.request(BROWSER_WINDOW, options, open)
+locks?.request(otherName, options, play)
+navigator.wakeLock.request('screen')
+request('unknown-fixture-route', body)
+http.request(computedPath, body)
+'''
+        self.assertEqual(list(ui_route_calls('fixture.ts', source)), [
+            (4, 'POST', 'unknown-fixture-route', None),
+            (5, 'POST', None, ('request', 'computedPath')),
+        ])
+
     def test_ui_api_routes_are_classified(self):
         files = sorted(path for path in UI_SRC.rglob('*')
                        if path.suffix in {'.ts', '.tsx', '.js', '.jsx', '.css', '.html'})
@@ -604,6 +623,8 @@ handler = verify_server.fixture_handler(server.Handler, root, '%17')
 with patch.object(server.Handler, 'do_GET', side_effect=AssertionError('real route ran')), \
      patch.object(verify_server.time, 'time', return_value=1234):
     for path, expected in (
+        ('browser/bookmarks?browser=test', {'bookmarks': []}),
+        ('browser/bookmarks?browser=signed', {'bookmarks': []}),
         ('codex-runs?session=%259', {'pane': '%17', 'running': 0, 'runs': []}),
         ('host', {'name': 'Fixture', 'resources': False, 'terminal': False, 'office': False}),
         ('reminders', {'reminders': [], 'deleted': [], 'now': 1234}),
@@ -1009,7 +1030,7 @@ try:
         server.friday_proxy.URL = f'http://127.0.0.1:{outside.server_port}'
         threads = []
         for listener in (outside, fixture):
-            thread = threading.Thread(target=listener.serve_forever)
+            thread = threading.Thread(target=listener.serve_forever, kwargs={'poll_interval': .01})
             thread.start()
             threads.append(thread)
         try:

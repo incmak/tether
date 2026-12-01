@@ -5,15 +5,27 @@
     --titlebar-left: env(titlebar-area-x, 0px);
     --titlebar-right: calc(100vw - env(titlebar-area-x, 0px) - env(titlebar-area-width, 100vw));
     --titlebar-height: env(titlebar-area-height, 0px);
-    --rail-width: 60px;
+    --rail-width: 48px;
   }
 
   /* Keep content clear of the controls. titlebar.ts measures every panel of the app shell and sets, on each panel
      the controls reach into, data-wco and --wco-l / --wco-r (how far they reach from its left / right edge) and
      --wco-h (how far down). So any layout, built in or made later, keeps its headers clear. */
-  :root .app-rail { padding-top: max(12px, var(--titlebar-height)); }
-  :root .sidebar-top { min-height: var(--wco-h, 0px); padding-left: max(16px, calc(var(--wco-l, 0px) + 8px)); padding-right: max(12px, calc(var(--wco-r, 0px) + 8px)); }
-  :root .workspace-bar { min-height: max(40px, var(--wco-h, 0px)); padding-left: max(8px, calc(var(--wco-l, 0px) + 8px)); padding-right: calc(var(--wco-r, 0px) + 8px); }
+  :root .app-rail .desktop-rail-panel { width: 100%; height: calc(40px + var(--wco-h, 0px)); padding-top: var(--wco-h, 0px); }
+  :root .app-shell:not(.with-rail) .sidebar-top { min-height: var(--wco-h, 0px); padding-left: max(16px, calc(var(--wco-l, 0px) + 8px)); padding-right: max(12px, calc(var(--wco-r, 0px) + 8px)); }
+  :root .workspace[data-wco] > .recent-tabs-row {
+    min-height: max(30px, var(--wco-h));
+    padding-left: var(--wco-l);
+    padding-right: var(--wco-r);
+  }
+  :root .with-rail .slot[data-wco] .compact-chat > .chat-header {
+    container-type: inline-size;
+    min-height: max(40px, var(--wco-h));
+    padding-left: var(--wco-l);
+    padding-right: var(--wco-r);
+  }
+  :root .with-rail .slot[data-wco-below] .compact-chat > .chat-header { padding: var(--wco-h) 0 0; }
+  :root .workspace .panel-column[data-wco] { padding-top: var(--wco-h); }
   :root .app-shell:not([data-grid]) > .inbox { width: min(max(var(--lw-inbox, clamp(240px, 22vw, 320px)), calc(var(--titlebar-right) + 180px), var(--need-inbox, 0px)), var(--fit-inbox, 9999px)); }
   :root .inbox-head { min-height: max(40px, var(--wco-h, 0px)); padding-left: max(12px, calc(var(--wco-l, 0px) + 8px)); padding-right: calc(var(--wco-r, 0px) + 6px); }
   :root .inbox-head h2 { white-space: nowrap; }
@@ -25,17 +37,19 @@
   :root .chat-header:not(.workspace .chat-header) { padding-left: max(10px, var(--wco-l, var(--titlebar-left))); padding-right: calc(var(--wco-r, var(--titlebar-right)) + 16px); }
   /* A panel without one of the headers above (layout panels, panels added later) moves its content below the
      controls. The strip above stays free to move the window. */
-  :root .app-shell > [data-wco]:not(.app-rail):not(:has(:is(.sidebar-top, .workspace-bar, .inbox-head, .fx-tabs, .sh-head, .home-head, .chat-header))) {
+  :root .app-shell [data-wco]:not(:is(.app-rail, .slot)):not(:has(:is(.sidebar-top, .recent-tabs-row, .inbox-head, .fx-tabs, .sh-head, .home-head, .chat-header))) {
     padding-top: var(--wco-h);
   }
   :root .app-shell > [data-wco].l-panel { -webkit-app-region: drag; app-region: drag; }
   :root .app-shell > [data-wco].l-panel > * { -webkit-app-region: no-drag; app-region: no-drag; }
 
   /* The empty parts of the top row move the window. */
-  .app-rail, .sidebar-top, .workspace-bar, .inbox-head, .fx-tabs, .sh-head, .home-head, .viewer-head, .text-viewer-head, .chat-header:not(.workspace .chat-header) {
+  .desktop-rail-panel, .sidebar-top, .recent-tabs-row, .inbox-head, .fx-tabs, .sh-head, .home-head, .viewer-head, .text-viewer-head,
+  .chat-header:not(.workspace .chat-header),
+  .with-rail .workspace .slot .chat-header[draggable="false"] {
     -webkit-app-region: drag; app-region: drag;
   }
-  button, a, input, select, textarea, label, summary, [role="tab"], [role="button"], .fx-tab, .sidebar-brand, dialog, [popover], .popover, .sheet, .drawer, .update-banner {
+  button, a, input, select, textarea, label, summary, [role="tab"], [role="button"], .fx-tab, .sidebar-brand, .keys-menu, dialog, [popover], .popover, .sheet, .drawer, .update-banner {
     -webkit-app-region: no-drag; app-region: no-drag;
   }
 }
