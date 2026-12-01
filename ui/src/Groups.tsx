@@ -1,5 +1,5 @@
 import { taskOf } from './taskTree'
-import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { ArrowDown, ArrowLeft, ArrowRight, ArrowUp, ChevronDown, FolderInput, FolderOutput, Pencil, Plus, ScrollText, Sparkles, Trash2, X } from 'lucide-react'
 import { Spinner } from './Skeleton'
 import type { Api, GroupInfo, Pane } from './api'
@@ -12,7 +12,7 @@ import type { MainModel } from './prefs'
 import type { Anchor } from './hooks'
 import { useActionsDialog } from './Sheets'
 import type { Session } from './Sidebar'
-import { chatTitle, needsYou } from './Sidebar'
+import { chatTitle, needsYou, paneTitle, shownIndex } from './Sidebar'
 import { groupNameError, groupOf, placesOf, rememberTab, revealLeft, tabFor, topState, waitingElsewhere } from './groups'
 import type { GroupState, Place } from './groups'
 
@@ -59,6 +59,78 @@ function StackBadge({ count }: { count: number }) {
 
 function MoreLabel({ count, waiting }: { count: number; waiting: number }) {
   return <>+{count}<StackBadge count={waiting} /><ChevronDown size={13} aria-hidden="true" /></>
+}
+
+function StackChipPreview({ place, seen, selected, onOpenPane, children }: {
+  place: Place; seen: GroupHooks['seen']; selected?: string; onOpenPane: (pane: Pane) => void; children: React.ReactNode
+}) {
+  const trigger = useRef<HTMLDivElement>(null)
+  const popup = useRef<HTMLDivElement>(null)
+  const timer = useRef<number | undefined>(undefined)
+  const [open, setOpen] = useState(false)
+  const shown = open && place.panes.length > 0
+  const close = useCallback(() => { window.clearTimeout(timer.current); setOpen(false) }, [])
+  useEffect(() => () => window.clearTimeout(timer.current), [])
+  useLayoutEffect(() => {
+    const panel = popup.current, anchor = trigger.current
+    if (!shown || !panel || !anchor || typeof panel.showPopover !== 'function') return
+    panel.showPopover()
+    const placePanel = () => {
+      const box = anchor.getBoundingClientRect(), width = panel.getBoundingClientRect().width
+      const above = box.top - 8, below = innerHeight - box.bottom - 8
+      const up = below < 160 && above > below
+      panel.toggleAttribute('data-above', up)
+      panel.style.left = `${Math.max(8, Math.min(box.right - width, innerWidth - width - 8))}px`
+      panel.style.top = up ? 'auto' : `${box.bottom}px`
+      panel.style.bottom = up ? `${innerHeight - box.top}px` : 'auto'
+      panel.style.setProperty('--group-preview-room', `${Math.max(0, (up ? above : below) - 6)}px`)
+    }
+    placePanel()
+    const observer = new ResizeObserver(placePanel)
+    observer.observe(anchor.closest('.chat-header-tabs') ?? anchor)
+    observer.observe(anchor)
+    const escape = (event: KeyboardEvent) => {
+      if (event.key !== 'Escape' || event.isComposing || document.querySelector('dialog[open]')) return
+      event.preventDefault()
+      event.stopPropagation()
+      close()
+    }
+    document.addEventListener('keydown', escape, true)
+    window.addEventListener('resize', placePanel)
+    return () => {
+      observer.disconnect()
+      document.removeEventListener('keydown', escape, true)
+      window.removeEventListener('resize', placePanel)
+      if (panel.matches(':popover-open')) panel.hidePopover()
+    }
+  }, [close, shown])
+  return <div className="group-preview-anchor" ref={trigger}
+    onPointerEnter={event => {
+      if (event.pointerType !== 'mouse' || event.buttons || !place.panes.length || !HTMLElement.prototype.showPopover) return
+      const hover = matchMedia('(hover: hover)'), anchor = event.currentTarget
+      if (hover.matches) timer.current = window.setTimeout(() => {
+        if (hover.matches && anchor.matches(':hover') && !document.querySelector('dialog[open]')) setOpen(true)
+      }, 400)
+    }}
+    onPointerLeave={close} onPointerCancel={close} onDragStart={close} onContextMenu={close}
+    onPointerDown={event => { if (!popup.current?.contains(event.target as Node)) close() }}>
+    {children}
+    {shown && <div ref={popup} popover="manual" className="group-preview" role="group" aria-label={`Tabs in ${place.name}`}>
+      <div className="group-preview-card">
+        <p>{place.name} · {tabCount(place.panes.length)}</p>
+        <ul>
+          {place.panes.map(tab => {
+            const name = [paneTitle(tab), shownIndex(tab)].filter(Boolean).join(' ')
+            const state = topState([tab], seen, selected)
+            return <li key={tab.id}><button type="button" tabIndex={-1} aria-label={`${name}, ${STATE_WORD[state] || 'idle'}`} title={name}
+              onClick={() => { close(); onOpenPane(tab) }}>
+              <span className={`state-dot ${STATE_DOT[state]}`} aria-hidden="true" /><span>{name}</span>
+            </button></li>
+          })}
+        </ul>
+      </div>
+    </div>}
+  </div>
 }
 
 /** Take the free flex space, or reserve up to a quarter of the row if it is full. The strip still determines wrap. */
@@ -297,7 +369,9 @@ export function GroupBar({ api, session, pane, hooks, onOpenPane, onUpdate, onNo
       </button>
       {strip}
       {strip && closed.length > 0 && <ClosedStacks stacks={closed} order={places} name={session.name} open={!!picking} onMore={openPicker}
-        renderStack={stack => renderStack(stack.place, stack.state, stack.waiting)} />}
+        renderStack={stack => <StackChipPreview key={stack.place.id || 'main'} place={stack.place} seen={seen} selected={selected} onOpenPane={onOpenPane}>
+          {renderStack(stack.place, stack.state, stack.waiting)}
+        </StackChipPreview>} />}
     </div>
     {picking && <GroupSwitcher api={api} onUpdate={onUpdate} session={session} places={places} current={here.id} hooks={hooks}
       at={picking.at} stackDrag={desktop ? place => stackDrag(place, true) : undefined} error={error}
