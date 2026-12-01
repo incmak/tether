@@ -1,0 +1,269 @@
+import unittest_isolated  # noqa: F401  (isolate before project fixtures)
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import nullcontext
+import fcntl
+import io
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import threading
+from types import SimpleNamespace
+import unittest
+from unittest.mock import Mock, patch
+
+import paths
+import projects
+import projects_api
+
+
+PID = 'a1b2c3d4e5f6'
+ALIAS = 'b1b2c3d4e5f6'
+WAIT = 5
+
+
+class ProjectSettingsTests(unittest.TestCase):
+    def setUp(self):
+        self.home = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.enterContext(patch.object(paths, 'TETHER', self.home / 'tether'))
+        self.folder = projects.bundle(PID)
+
+    def post(self, route, fields, *, pid=PID):
+        raw = json.dumps({'project': pid, **fields}).encode()
+        handler = SimpleNamespace(path=f'{projects_api.PREFIX}{route}',
+                                  headers={'Content-Length': str(len(raw))}, rfile=io.BytesIO(raw), respond=Mock())
+        projects_api.post(handler, self.home)
+        return handler.respond.call_args.args
+
+    def state(self):
+        handler = SimpleNamespace(path=f'{projects_api.PREFIX}project?session=%243', respond=Mock())
+        tmux = Mock(return_value=SimpleNamespace(returncode=0, stdout=f'$3\tExample\t{PID}\n'))
+        projects_api.get(handler, run=tmux, home=self.home)
+        status, body = handler.respond.call_args.args
+        self.assertEqual(status, 200, body)
+        return body
+
+    def overlapping_posts(self, first, second, *, second_pid=PID):
+        first_at_commit = threading.Event()
+        second_done_or_waiting = threading.Event()
+        request = threading.local()
+        metadata = self.folder / 'project.json'
+        replace, flock = os.replace, fcntl.flock
+
+        def replace_after_overlap(source, target, *args, **kwargs):
+            if target == metadata and getattr(request, 'first', False) and not first_at_commit.is_set():
+                first_at_commit.set()
+                if not second_done_or_waiting.wait(WAIT):
+                    raise AssertionError('The overlapping request did not reach the settings write.')
+            return replace(source, target, *args, **kwargs)
+
+        def report_lock_contention(fd, operation):
+            if getattr(request, 'second', False) and operation in (fcntl.LOCK_EX, fcntl.LOCK_SH):
+                # Let the first request finish when the second cannot enter. On the
+                # old store, the second completes while the first is still paused.
+                try:
+                    return flock(fd, operation | fcntl.LOCK_NB)
+                except BlockingIOError:
+                    second_done_or_waiting.set()
+            return flock(fd, operation)
+
+        def first_request():
+            request.first = True
+            return self.post(*first)
+
+        def second_request():
+            request.second = True
+            try:
+                return self.post(*second, pid=second_pid)
+            finally:
+                second_done_or_waiting.set()
+
+        with (patch.object(os, 'replace', replace_after_overlap),
+              patch.object(fcntl, 'flock', report_lock_contention), ThreadPoolExecutor(max_workers=2) as workers):
+            earlier = workers.submit(first_request)
+            self.assertTrue(first_at_commit.wait(WAIT), 'The first request did not reach publication.')
+            later = workers.submit(second_request)
+            return earlier.result(WAIT), later.result(WAIT)
+
+    def test_one_of_two_budget_requests_from_the_same_revision_wins(self):
+        saved, conflict = self.overlapping_posts(('budget', {'revision': 0, 'chars': 2000}),
+                                                 ('budget', {'revision': 0, 'chars': 3000}))
+        self.assertEqual((saved[0], conflict[0]), (200, 409))
+        state = self.state()
+        self.assertEqual((saved[1]['revision'], state['revision'], state['budget']), (1, 1, 2000))
+
+    def test_a_linked_bundle_and_its_original_use_the_same_revision(self):
+        self.folder.mkdir(parents=True)
+        projects.bundle(ALIAS).symlink_to(self.folder, target_is_directory=True)
+        saved, conflict = self.overlapping_posts(('budget', {'revision': 0, 'chars': 2000}),
+                                                 ('budget', {'revision': 0, 'chars': 3000}), second_pid=ALIAS)
+        self.assertEqual((saved[0], conflict[0]), (200, 409))
+        self.assertEqual(projects.meta(ALIAS)['budget'], 2000)
+
+    def test_instructions_and_budget_share_the_project_revision(self):
+        saved, conflict = self.overlapping_posts(('instructions', {'revision': 0, 'text': 'New rules.'}),
+                                                 ('budget', {'revision': 0, 'chars': 2000}))
+        self.assertEqual((saved[0], conflict[0]), (200, 409))
+        state = self.state()
+        self.assertEqual((state['revision'], state['instructions'], state['budget']),
+                         (1, 'New rules.\n', projects.BUDGET))
+        self.assertEqual(self.post('budget', {'revision': 1, 'chars': 2000})[0], 200)
+
+    def test_pin_and_unpin_share_the_project_revision(self):
+        (self.home / 'first.md').write_text('First', encoding='utf-8')
+        (self.home / 'second.md').write_text('Second', encoding='utf-8')
+        self.assertEqual(self.post('pin', {'revision': 0, 'path': '~/first.md', 'mode': 'link'})[0], 200)
+        removed, conflict = self.overlapping_posts(('unpin', {'revision': 1, 'name': 'first.md'}),
+                                                   ('pin', {'revision': 1, 'path': '~/second.md', 'mode': 'copy'}))
+        self.assertEqual((removed[0], conflict[0]), (200, 409))
+        state = self.state()
+        self.assertEqual((state['revision'], state['pins']), (2, []))
+
+    def test_a_concurrent_seen_request_preserves_the_budget_and_seen_marker(self):
+        projects.write_note(PID, 'Example.md', '# Example note\n')
+        self.assertTrue(self.state()['notes'][0]['new'])
+        saved, seen = self.overlapping_posts(('budget', {'revision': 0, 'chars': 2000}), ('seen', {}))
+        self.assertEqual((saved[0], seen[0]), (200, 200))
+        state = self.state()
+        self.assertEqual((state['revision'], state['budget'], state['notes'][0]['new']), (1, 2000, False))
+
+    def fail_publication(self, name, *, matches=None):
+        replace = os.replace
+
+        def replace_with_fault(source, target, *args, **kwargs):
+            if target == self.folder / name and (matches is None or matches(source)):
+                raise PermissionError('Injected publication failure')
+            return replace(source, target, *args, **kwargs)
+
+        return patch.object(os, 'replace', replace_with_fault)
+
+    def assert_instruction_save_can_retry(self, fault=None, rejected_text='Replacement rules.', status=500):
+        self.assertEqual(self.post('instructions', {'revision': 0, 'text': 'Original rules.'})[0], 200)
+        with self.fail_publication(fault) if fault else nullcontext():
+            rejected, _ = self.post('instructions', {'revision': 1, 'text': rejected_text})
+        self.assertEqual(rejected, status)
+        state = self.state()
+        self.assertEqual((state['revision'], state['instructions']), (1, 'Original rules.\n'))
+        self.assertIn('\n## Instructions\nOriginal rules.', state['preview'])
+
+        saved, state = self.post('instructions', {'revision': 1, 'text': 'Replacement rules.'})
+        self.assertEqual((saved, state['revision'], state['instructions']), (200, 2, 'Replacement rules.\n'))
+        self.assertIn('\n## Instructions\nReplacement rules.', state['preview'])
+
+    def test_instructions_publication_failure_preserves_text_and_revision(self):
+        self.assert_instruction_save_can_retry(fault='INSTRUCTIONS.md')
+
+    def test_metadata_publication_failure_preserves_text_and_revision(self):
+        self.assert_instruction_save_can_retry(fault='project.json')
+
+    def test_an_interrupted_rollback_recovers_the_old_instructions_on_the_next_read(self):
+        self.assertEqual(self.post('instructions', {'revision': 0, 'text': 'Original rules.'})[0], 200)
+        replace = os.replace
+
+        def fail_metadata_and_rollback(source, target):
+            if target == self.folder / 'project.json' or (
+                target == self.folder / 'INSTRUCTIONS.md' and source.read_bytes() == b'Original rules.\n'
+            ):
+                raise PermissionError('Injected publication failure')
+            replace(source, target)
+
+        request = {'revision': 1, 'text': 'Replacement rules.'}
+        with patch.object(os, 'replace', fail_metadata_and_rollback):
+            self.assertEqual(self.post('instructions', request)[0], 500)
+            with self.assertRaises(PermissionError):
+                projects.state(PID, self.home)
+
+        state = self.state()
+        self.assertEqual((state['revision'], state['instructions']), (1, 'Original rules.\n'))
+        self.assertEqual(self.post('instructions', request)[0], 200)
+
+    def test_metadata_failure_on_the_first_instructions_save_leaves_revision_zero(self):
+        request = {'revision': 0, 'text': 'First instructions.'}
+        with self.fail_publication('project.json'):
+            self.assertEqual(self.post('instructions', request)[0], 500)
+        state = self.state()
+        self.assertEqual((state['revision'], state['instructions']), (0, ''))
+        self.assertFalse((self.folder / 'INSTRUCTIONS.md').exists())
+        self.assertEqual(self.post('instructions', request)[0], 200)
+
+    def test_archive_name_and_instructions_commit_together(self):
+        self.assertEqual(self.post('instructions', {'revision': 0, 'text': 'Original', 'session_name': 'Example'})[0], 200)
+
+        request = {'revision': 1, 'text': 'Replacement', 'session_name': 'Renamed'}
+        with self.fail_publication('project.json', matches=lambda source: json.loads(source.read_text())['name'] == 'Renamed'):
+            self.assertEqual(self.post('instructions', request)[0], 500)
+        state = projects.state(PID, self.home)
+        self.assertEqual((state['revision'], state['name'], state['instructions']), (1, 'Example', 'Original\n'))
+        saved, state = self.post('instructions', request)
+        self.assertEqual((saved, state['revision'], state['name'], state['instructions']), (200, 2, 'Renamed', 'Replacement\n'))
+
+    def test_invalid_instructions_text_preserves_text_and_revision(self):
+        self.assert_instruction_save_can_retry(rejected_text='Invalid UTF-8: \ud800', status=400)
+
+    def test_failed_pin_and_unpin_preserve_the_copied_file_and_revision(self):
+        original = b'\x00A copied file\xff'
+        (self.home / 'first.bin').write_bytes(original)
+        (self.home / 'second.bin').write_bytes(b'Second file')
+        self.assertEqual(self.post('pin', {'revision': 0, 'path': '~/first.bin', 'mode': 'copy'})[0], 200)
+        for route, fields in (('pin', {'revision': 1, 'path': '~/second.bin', 'mode': 'copy'}),
+                              ('unpin', {'revision': 1, 'name': 'first.bin'})):
+            with self.subTest(route=route), self.fail_publication('project.json'):
+                self.assertEqual(self.post(route, fields)[0], 500)
+                state = projects.state(PID, self.home)
+                self.assertEqual((state['revision'], [pin['name'] for pin in state['pins']]), (1, ['first.bin']))
+                self.assertEqual(Path(state['pins'][0]['path']).read_bytes(), original)
+
+        saved, state = self.post('unpin', {'revision': 1, 'name': 'first.bin'})
+        self.assertEqual((saved, state['revision'], state['pins']), (200, 2, []))
+
+    def exit_after_publication(self, name):
+        writer = '''
+import os
+from pathlib import Path
+import sys
+from unittest.mock import patch
+
+import paths
+import projects
+
+paths.TETHER = Path(sys.argv[1])
+pid = sys.argv[2]
+folder = projects.bundle(pid)
+publication = folder / sys.argv[3]
+replace = os.replace
+
+def exit_after_publication(source, target, *args, **kwargs):
+    replace(source, target, *args, **kwargs)
+    if target == publication:
+        os._exit(17)
+
+with patch.object(os, 'replace', exit_after_publication):
+    projects.set_instructions(pid, 'Replacement rules.', 1)
+'''
+        crashed = subprocess.run([sys.executable, '-c', writer, str(paths.TETHER), PID, name],
+                                 cwd=Path(projects.__file__).resolve().parent, capture_output=True, text=True, timeout=WAIT)
+        self.assertEqual(crashed.returncode, 17, crashed.stderr)
+
+    def test_a_process_exit_during_an_instructions_save_recovers_a_whole_revision(self):
+        self.assertEqual(self.post('instructions', {'revision': 0, 'text': 'Original rules.'})[0], 200)
+        self.exit_after_publication('INSTRUCTIONS.md')
+
+        preview = projects.render(PID, home=self.home)
+        state = self.state()
+        self.assertEqual((state['revision'], state['instructions']), (1, 'Original rules.\n'))
+        self.assertIn('\n## Instructions\nOriginal rules.\n', preview)
+        self.assertIn('\n## Instructions\nOriginal rules.\n', state['preview'])
+        saved, retried = self.post('instructions', {'revision': 1, 'text': 'Rules after recovery.'})
+        self.assertEqual((saved, retried['revision'], retried['instructions']), (200, 2, 'Rules after recovery.\n'))
+
+    def test_a_process_exit_after_commit_preserves_the_committed_instructions(self):
+        self.assertEqual(self.post('instructions', {'revision': 0, 'text': 'Original rules.'})[0], 200)
+        self.exit_after_publication('project.json')
+
+        state = self.state()
+        self.assertEqual((state['revision'], state['instructions']), (2, 'Replacement rules.\n'))
+        self.assertIn('\n## Instructions\nReplacement rules.\n', state['preview'])
+        saved, retried = self.post('budget', {'revision': 2, 'chars': 2000})
+        self.assertEqual((saved, retried['revision'], retried['instructions']), (200, 3, 'Replacement rules.\n'))
