@@ -162,7 +162,7 @@ class ReviewDraftTests(unittest.TestCase):
                 patch.object(server, 'send_text', return_value='queued') as send, \
                 patch.object(server, 'restore_check', side_effect=restore):
             self.assertEqual(server.review_send(self.entry, self.message, 'Working'), 'queued')
-        send.assert_called_once_with(dict(self.entry, _review=True), self.message, 'Working', held=False)
+            send.assert_called_once_with(dict(self.entry, _review=True), self.message, 'Working', held=True)
         self.run.assert_not_called()
 
     def test_every_review_send_marks_config_without_mutating_the_caller(self):
@@ -172,7 +172,7 @@ class ReviewDraftTests(unittest.TestCase):
                     patch.object(server, 'send_text') as send:
                 entry = dict(self.entry, agent=agent)
                 server.review_send(entry, self.message)
-                send.assert_called_once_with(dict(entry, _review=True), self.message, None, held=False)
+                send.assert_called_once_with(dict(entry, _review=True), self.message, None, held=True)
                 self.assertNotIn('_review', entry)
 
     def test_failed_submit_clears_our_placeholder_or_folder_note_directly(self):

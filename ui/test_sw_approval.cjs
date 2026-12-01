@@ -1,0 +1,38 @@
+const assert = require('node:assert/strict')
+const { readFileSync } = require('node:fs')
+const path = require('node:path')
+const test = require('node:test')
+const vm = require('node:vm')
+
+for (const holdEpoch of ['boot:7', undefined]) {
+  test(holdEpoch ? 'notification approval posts the captured epoch' : 'old notification refusal opens the tab', async () => {
+    const events = new Map(), shown = [], writes = []
+    const self = {
+      addEventListener: (name, listener) => events.set(name, listener),
+      registration: {
+        getNotifications: async () => [],
+        showNotification: async (title, options) => shown.push({ title, ...options }),
+      },
+    }
+    vm.runInNewContext(readFileSync(path.join(__dirname, 'public/sw.js'), 'utf8'), {
+      self, fetch: async (url, options) => {
+        assert.equal(url, '/mobile/api/approval')
+        writes.push(JSON.parse(options.body))
+        return { ok: false, status: 409, json: async () => ({ error: 'Reload the page, then try again.' }) }
+      },
+    })
+    let work
+    const waitUntil = promise => { work = promise }
+    const scope = { session: '%4', thread: 'thread', approval: 'visible' }
+    events.get('push')({ data: { json: () => ({ title: 'Claude', ...scope, holdEpoch }) }, waitUntil })
+    await work
+    events.get('notificationclick')({
+      action: 'approve', notification: { ...shown[0], close() {} }, waitUntil,
+    })
+    await work
+    assert.deepEqual(writes, [{ ...scope, ...(holdEpoch && { holdEpoch }), action: 'approve' }])
+    assert.equal(shown[1].title, 'Claude: not approved')
+    assert.match(shown[1].body, /Reload the page, then try again\. Tap to open\./)
+    assert.equal(shown[1].data.session, scope.session)
+  })
+}

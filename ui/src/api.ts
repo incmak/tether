@@ -349,6 +349,14 @@ export function bridgeNoticeMatches(notice: BridgeNotice, data: ChatData) {
     : !data.approval && !data.plan && !data.attention
 }
 
+export function latestHoldEpoch(status?: string, footer?: string) {
+  if (!status || !footer) return status ?? footer
+  const [statusBoot, statusCount] = status.split(':')
+  const [footerBoot, footerCount] = footer.split(':')
+  // A boot token has no ordering. Use the conversation status if the server restarted between reads.
+  return statusBoot === footerBoot && Number(footerCount) > Number(statusCount) ? footer : status
+}
+
 export async function postAskAnswer(api: Api, session: string, thread: string | null, ask: AskBridge, answer: AskAnswer,
   requestId: string = crypto.randomUUID?.() ?? `${Date.now()}-${Math.random().toString(36).slice(2)}`) {
   const body: AskAnswerRequest = { session, thread, id: ask.id, nonce: ask.nonce, requestId, ...answer }
@@ -558,7 +566,7 @@ export interface Footer { holdEpoch?: string; observed?: boolean; suggestion?: s
 export const goalStatusLabel = (status: string) => ({ active: 'Active', paused: 'Paused', blocked: 'Blocked', usage_limited: 'Usage limit reached', budget_limited: 'Budget limit reached', complete: 'Complete' })[status] ?? status
 export interface LiveGoal { condition: string; met: boolean; status?: string; token_budget?: number | null; tokens_used?: number; time_used_seconds?: number; reason?: string; set_at?: number | null; checked_at?: number | null }
 export interface LiveTask { id: string; kind: 'shell' | 'monitor'; title: string; command: string; started: number | null; output: string | null; state: 'running' | 'ended' }
-export interface LiveState { goal: LiveGoal | null; tasks: LiveTask[] }
+export interface LiveState { goal: LiveGoal | null; tasks: LiveTask[]; thread?: string | null; holdEpoch?: string }
 export interface ModelOptions { agent: string; models: { id: string; label: string; current: boolean; effort?: boolean }[]; efforts: string[]; current_effort: string | null }
 
 /** One pane's outcome of a broadcast (server/broadcast.py). sent_busy: the agent was working and took the typed text;

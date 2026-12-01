@@ -10,6 +10,7 @@ import uuid
 from urllib.parse import urlsplit
 
 import accounts
+import ask_bridge
 import paths
 
 HOSTS = {'claude': {'claude.ai', 'claude.com', 'platform.claude.com', 'anthropic.com', 'console.anthropic.com'},
@@ -116,7 +117,7 @@ class LoginRunner:
             flow = {'session': session, 'deadline': time.monotonic() + LIMIT, 'state': empty('waiting_browser', 'Starting sign-in…'), 'submitted': False}
             self.flows[agent] = flow
             threading.Thread(target=self.watch, args=(agent, flow), daemon=True, name='login-' + agent).start()
-            return dict(flow['state'])
+            return self.state(agent)
 
     def finish(self, flow, phase, message, account=None):
         if flow['session']:
@@ -170,7 +171,21 @@ class LoginRunner:
     def state(self, agent):
         agent_name(agent)
         with self.lock:
-            return dict(self.flows[agent]['state']) if agent in self.flows else empty()
+            state = dict(self.flows[agent]['state']) if agent in self.flows else empty()
+            target = self.guard_entry(agent)
+            if target and ask_bridge.enabled():
+                state.update(holdEpoch=ask_bridge.pending.epoch(target['id']), flowId=target['id'])
+            return state
+
+    def guard_entry(self, agent):
+        """Name the current auth pane in the bridge store, separate from conversation panes."""
+        agent_name(agent)
+        flow = self.flows.get(agent)
+        if agent == 'claude' and flow and flow['session']:
+            if 'guard_id' not in flow:
+                flow['guard_id'] = 'login:' + uuid.uuid4().hex
+            return {'id': flow['guard_id'], 'agent': agent}
+        return None
 
     def code(self, agent, code):
         agent_name(agent)
@@ -187,7 +202,7 @@ class LoginRunner:
             self.tmux('send-keys', '-t', target, 'Enter')
             flow['submitted'] = True
             flow['state'].update(phase='waiting_browser', message='Checking the sign-in code…')
-            return dict(flow['state'])
+            return self.state(agent)
 
     def cancel(self, agent):
         agent_name(agent)

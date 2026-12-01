@@ -8,7 +8,7 @@ import { useHost } from './host'
 import { LoginLink } from './LoginLink'
 import { CopyButton } from './Messages'
 
-type LoginState = { phase: 'idle' | 'waiting_code' | 'waiting_browser' | 'done' | 'failed'; url: string | null; user_code: string | null; message: string; account: UsageAccount | null }
+type LoginState = { phase: 'idle' | 'waiting_code' | 'waiting_browser' | 'done' | 'failed'; url: string | null; user_code: string | null; message: string; account: UsageAccount | null; holdEpoch?: string; flowId?: string }
 
 export function AccountLogin({ agent, api, account, onDone }: { agent: 'claude' | 'codex'; api: Api; account?: UsageAccount | null; onDone: () => void }) {
   const host = useHost()
@@ -30,7 +30,8 @@ export function AccountLogin({ agent, api, account, onDone }: { agent: 'claude' 
   async function run(action: 'start' | 'code' | 'cancel') {
     setPending(true); setError('')
     try {
-      const body = action === 'start' ? { agent, ...(agent === 'claude' ? { method, email } : {}) } : action === 'code' ? { agent, code } : { agent }
+      const body = action === 'start' ? { agent, ...(agent === 'claude' ? { method, email } : {}) }
+        : { agent, holdEpoch: state?.holdEpoch, flowId: state?.flowId, ...(action === 'code' && { code }) }
       setState(await api<LoginState>(`login/${action}`, body)); setChoosing(false)
       if (action === 'code') setCode('')
       await refresh()

@@ -41,13 +41,13 @@ const screenQuestion = (epoch, text = 'Which color?') => ({
     options: [{ id: 1, text: 'Blue' }, { id: 2, text: 'Type something.', free: true }] },
 })
 
-function surface(prompt, check, status = 200, screenReply = false) {
+function surface(prompt, check, status = 200, screenReply = false, terminalOnly = false) {
   const states = new WeakMap()
   const card = `.bridge-dock[data-bridge-kind="${prompt.kind}"]`
   return {
     about: prompts[prompt.kind],
-    landmark: `${card} .bridge-head`,
-    expect: { 'ask-answer': status, ...(screenReply && { menu: 200 }) },
+    landmark: terminalOnly ? '.ask-bar' : `${card} .bridge-head`,
+    expect: terminalOnly ? {} : { 'ask-answer': status, ...(screenReply && { menu: 200 }) },
     async prepare(page, ctx) {
       // Each width and surface gets a private draft store, just like a new fixture conversation.
       const prefs = prefsStore()
@@ -97,6 +97,7 @@ function surface(prompt, check, status = 200, screenReply = false) {
           await blocked
         } else if (body.choice === 'handoff' || body.choice === 'revise' || body.choice === 'deny' && !prompt.agent) {
           active = null
+          if (body.choice !== 'handoff') fallback = { state: 'Working', approval: null, plan: null, attention: null }
         } else {
           next()
         }
@@ -112,6 +113,7 @@ function surface(prompt, check, status = 200, screenReply = false) {
         await page.getByRole('button', { name: 'Open terminal', exact: true }).click()
         const bar = page.locator('.ask-bar')
         await bar.getByText(prompts[prompt.kind], { exact: true }).waitFor()
+        if (terminalOnly) return
         await bar.getByRole('button', { name: prompt.kind === 'ask' ? 'Answer in chat' : 'Review in chat' }).click()
         await section.waitFor()
         await check(page, section, states.get(page), ctx)
@@ -154,6 +156,9 @@ async function noticeFits(page, text) {
 const helperStates = new WeakMap()
 
 module.exports = {
+  'bridge-terminal-bar': surface(main, undefined, 200, false, true),
+  'bridge-terminal-bar-ask': surface(ask, undefined, 200, false, true),
+  'bridge-terminal-bar-plan': surface(plan, undefined, 200, false, true),
   'bridge-quick-reply': {
     about: 'Deny a permission from a pinned chat and focus that chat’s Quick Reply',
     landmark: '.side-pin-quick .bridge-head',
@@ -322,6 +327,7 @@ module.exports = {
     await composer.fill('Existing draft.')
     assert.equal(await card.locator('.bridge-feedback').count(), 0)
     await card.getByRole('button', { name: 'Deny', exact: true }).press('Enter')
+    await card.waitFor({ state: 'hidden' })
     await noticeFits(page, denyNotice)
     await focused(page, '.composer textarea')
     assert.equal(await composer.inputValue(), 'Existing draft.')
@@ -373,6 +379,7 @@ module.exports = {
     await card.getByLabel('Plan', { exact: true }).waitFor()
     assert.equal(await card.locator('.plan-feedback').count(), 0)
     await card.getByRole('button', { name: 'Keep planning', exact: true }).press('Enter')
+    await card.waitFor({ state: 'hidden' })
     await noticeFits(page, reviseNotice)
     await focused(page, '.composer textarea')
     assert.equal(await composer.inputValue(), 'Existing plan draft.')

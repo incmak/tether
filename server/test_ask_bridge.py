@@ -863,6 +863,7 @@ class HookTests(unittest.TestCase):
 
     def test_hook_process_must_be_live_descendant(self):
         with patch.object(agents, 'process_start', return_value='child-start'), \
+                patch.object(bridge.procinfo, 'stat_fields', return_value=['S', *['0'] * 18, 'child-start']), \
                 patch.object(bridge.procinfo, 'parent', side_effect=lambda pid: {456: 124, 124: 123, 123: 1}[pid]):
             self.assertEqual(bridge.hook_process(456, 123), 'child-start')
             with self.assertRaises(ValueError):
@@ -1082,7 +1083,7 @@ class RouteTests(unittest.TestCase):
             before = server.read_screen_status(ENTRY)['holdEpoch']
             signature = server.change_signature(ENTRY)
             with patch.object(server.subprocess, 'run') as run:
-                self.assertEqual(self.post('/mobile/api/key', {'key': 'Enter'})[0], 200)
+                self.assertEqual(self.post('/mobile/api/key', {'key': 'Enter', 'holdEpoch': before})[0], 200)
                 run.assert_called_once()
             main = self.register()
             self.assertNotEqual(server.change_signature(ENTRY), signature)
@@ -1091,6 +1092,7 @@ class RouteTests(unittest.TestCase):
             self.assertNotEqual(answered, before)
             self.assertEqual(self.post('/mobile/api/key', {'key': 'Enter', 'holdEpoch': answered})[0], 409)
             self.store.retire(ENTRY, main)
+            self.alive.return_value = False
             fresh = server.read_screen_status(ENTRY)['holdEpoch']
             self.assertNotEqual(fresh, answered)
             for path, body, target in self.screen_requests():
@@ -1099,7 +1101,7 @@ class RouteTests(unittest.TestCase):
                     route = '/mobile/api/' + path
                     self.assertEqual(self.post(route, dict(body, holdEpoch=before)), stale)
                     self.assertEqual(self.post(route, dict(body, holdEpoch=answered)), stale)
-                    self.assertEqual(self.post(route, body), stale)
+                    self.assertEqual(self.post(route, body), (409, {'error': str(bridge.HoldEpochChanged(missing=True))}))
                     write.assert_not_called()
                     self.assertEqual(self.post(route, dict(body, holdEpoch=fresh))[0], 200)
                     write.assert_called_once()
@@ -1114,7 +1116,7 @@ class RouteTests(unittest.TestCase):
         child = self.register(fixture('subagent-bash'))
         self.assertEqual(epoch(), start)
         with patch.object(server, 'picker_choose') as picker:
-            self.assertEqual(self.post('/mobile/api/pick', {'row': 0, 'then': 'Space'})[0], 200)
+            self.assertEqual(self.post('/mobile/api/pick', {'row': 0, 'then': 'Space', 'holdEpoch': start})[0], 200)
             picker.assert_called_once()
         self.store.retire(ENTRY, child)
         self.assertEqual(epoch(), start)
@@ -1290,6 +1292,8 @@ class HttpRoundtripTests(unittest.TestCase):
                                 self.assertEqual((process.returncode, stderr), (0, ''))
                                 self.assertEqual(json.loads(stdout), output({'behavior': 'allow',
                                                                              'updatedPermissions': BASH['permission_suggestions']}))
+                                self.alive.return_value = False
+                                store.attention(entry)
                                 self.assertEqual(store.records[card['id']]['state'], 'retired')
                                 self.assertEqual(len(answered), 2)
                                 self.assertEqual(*answered)

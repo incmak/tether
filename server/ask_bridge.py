@@ -67,11 +67,15 @@ def identity(entry):
 
 
 def process_alive(pid, started):
-    from agents import process_start
     try:
-        return bool(started and process_start(pid) == started)
-    except (OSError, ValueError, IndexError):
+        if not started:
+            return False
+        fields = procinfo.stat_fields(pid)
+        return fields[19] == started and fields[0] != 'Z'
+    except (FileNotFoundError, ProcessLookupError):
         return False
+    except (OSError, ValueError, IndexError, KeyError, subprocess.SubprocessError):
+        return True  # An unreadable process record is not proof that the hook exited.
 
 
 def hook_process(pid, owner):
@@ -399,8 +403,11 @@ class ScreenReplyBlocked(RuntimeError):
 
 
 class HoldEpochChanged(RuntimeError):
-    def __init__(self):
-        super().__init__('A permission request was answered after this screen was shown. Review the screen and try again.')
+    def __init__(self, *, missing=False):
+        super().__init__(
+            'Tether changed since this screen was shown. Reload the page, then try again.' if missing
+            else 'A permission request was answered after this screen was shown. Review the screen and try again.'
+        )
 
 
 class Pending:
@@ -417,18 +424,23 @@ class Pending:
 
     def epoch(self, pane):
         with self.lock:
-            return f'{self.boot}:{self.hold_counts.get(pane, 0)}'
+            return self.epoch_locked(pane)
+
+    def epoch_locked(self, pane):
+        return f'{self.boot}:{self.hold_counts.get(pane, 0)}'
 
     def held(self, pane):
         with self.lock:
             return self.hold_counts.get(pane, 0) > 0
 
     def check_epoch(self, pane, body):
+        required = enabled()
         with self.lock:
-            count = self.hold_counts.get(pane, 0)
-            if body.get('holdEpoch') == f'{self.boot}:{count}' or count == 0 and 'holdEpoch' not in body:
+            if body.get('holdEpoch') == self.epoch_locked(pane):
                 return
-        raise HoldEpochChanged()
+            if not required and not self.hold_counts.get(pane) and 'holdEpoch' not in body:
+                return
+        raise HoldEpochChanged(missing=required and 'holdEpoch' not in body)
 
     def advance_hold(self, item):
         # Use the same main-agent rule as screen_reply. The caller holds the record lock.
@@ -436,17 +448,27 @@ class Pending:
             pane = item['identity'][0]
             self.hold_counts[pane] = self.hold_counts.get(pane, 0) + 1
 
-    def mark_retired(self, item):
-        if item['state'] == 'retired':
+    def close(self, item, *, hook_retired=False):
+        if hook_retired:
+            item['hook_retired'] = True
+        if item['state'] == 'answered':
+            keep = ('identity', 'nonce', 'agent', 'pid', 'started', 'expires', 'receipt', 'hook_retired')
+            closing = {key: item[key] for key in keep if key in item}
+            item.clear()
+            item.update(closing, state='closing')
             return
+        self.mark_retired(item)
+
+    def mark_retired(self, item):
         now = self.monotonic()
         self.advance_hold(item)
         receipt = item.get('receipt')
         if receipt:
             self.receipts[item['nonce']] = (now + 60, receipt)
         bound_identity, nonce = item['identity'], item['nonce']
+        hook_retired = item.get('hook_retired', False)
         item.clear()
-        item.update(identity=bound_identity, nonce=nonce, state='retired', expires=now + 60)
+        item.update(identity=bound_identity, nonce=nonce, state='retired', expires=now + 60, hook_retired=hook_retired)
 
     def dead_processes(self, entry=None):
         pane = entry['id'] if entry is not None else None
@@ -464,8 +486,11 @@ class Pending:
                     self.advance_hold(item)
                 self.records.pop(key)
                 continue
-            if item['state'] != 'retired' and (item['lease'] <= now or dead.get(key) is item):
-                self.mark_retired(item)
+            if item['state'] != 'retired':
+                if dead.get(key) is item:
+                    self.mark_retired(item)
+                elif item['state'] != 'closing' and item['lease'] <= now:
+                    self.close(item)
             if item['state'] == 'retired':
                 retired.append(key)
         for key in retired[:-MAX_PENDING]:
@@ -550,7 +575,7 @@ class Pending:
                     and event['agent'] == agent
                     # Claude changes the input of a finished plan (to {}) and question (adds answers).
                     and (item['kind'] != 'permission' or event['digest'] == item['input_digest']) for event in resolved)):
-                self.mark_retired(item)
+                self.close(item)
                 continue
             if agent is not None or screen_at is None or screen_at < item['registered_mono'] + 2:
                 continue
@@ -558,7 +583,7 @@ class Pending:
             if screen_at <= last:
                 continue  # a concurrent status read can finish out of order
             if spinner is True and first is not None and screen_at >= first + 1:
-                self.mark_retired(item)
+                self.close(item)
             else:
                 item['spinner'] = ((screen_at if first is None else first) if spinner is True else None, screen_at)
 
@@ -569,11 +594,11 @@ class Pending:
             item = self.lookup(entry, body)
             self.resolve(entry, lifecycle)
             state = item['state']
-            if state != 'retired':
+            if state in ('pending', 'answered'):
                 item['lease'] = self.monotonic() + LEASE_SECONDS
             if state == 'answered':
                 return {'state': state, 'decision': item['decision']}
-            return {'state': state}
+            return {'state': 'retired' if state == 'closing' else state}
 
     def retire(self, entry, body):
         dead, lifecycle = self.dead_processes(entry), self.lifecycle(entry)
@@ -581,12 +606,11 @@ class Pending:
             self.prune(dead)
             item = self.lookup(entry, body)
             self.resolve(entry, lifecycle)
-            if item['state'] == 'retired':
+            if item['state'] in ('retired', 'closing'):
                 if not item.get('hook_retired'):
                     raise Conflict()
             else:
-                self.mark_retired(item)
-                item['hook_retired'] = True
+                self.close(item, hook_retired=True)
             return {'state': 'retired'}
 
     def answer(self, entry, body):
@@ -621,14 +645,17 @@ class Pending:
             return result
 
     def attention(self, entry, *, spinner=None, screen_at=None):
+        return self.screen_attention(entry, spinner=spinner, screen_at=screen_at)[0]
+
+    def screen_attention(self, entry, *, spinner=None, screen_at=None):
         dead, lifecycle = self.dead_processes(entry), self.lifecycle(entry)
         with self.lock:
             self.prune(dead)
             self.resolve(entry, lifecycle, spinner=spinner, screen_at=screen_at)
-            matching = [(key, item) for key, item in self.records.items()
-                        if item['identity'] == identity(entry) and item['state'] == 'pending']
+            records = [(key, item) for key, item in self.records.items() if item['identity'] == identity(entry)]
+            matching = [(key, item) for key, item in records if item['state'] == 'pending']
             if not matching:
-                return None
+                return None, any(item['state'] in ('answered', 'closing') for _, item in records)
             key, item = matching[0]  # Insertions are serialized in registration order.
             item = item.copy()
         kind, display = item['kind'], item['display']
@@ -642,19 +669,36 @@ class Pending:
                 result['plan'] += '\n\n**Shortened. View the full plan in the terminal.**'
         else:
             result['detail'] = permission_detail(item['tool'], display, item['truncated'], item['mcp_server'])
-        return json.loads(json.dumps(result))
+        return json.loads(json.dumps(result)), False
+
+    def sample_epoch(self, entry):
+        dead = self.dead_processes(entry)
+        with self.lock:
+            self.prune(dead)
+            return self.epoch_locked(entry['id'])
+
+    def has_request(self, entry):
+        with self.lock:
+            return any(item['identity'] == identity(entry) and item['state'] != 'retired'
+                       for item in self.records.values())
 
 
 pending = Pending()
+_reserved_panes = ContextVar('ask_bridge_reserved_panes', default=frozenset())
 
 
 @contextmanager
-def screen_reply(entry):
+def screen_reply(entry, *, possible_claude=False):
     """Reserve this pane during a screen write without holding the record lock."""
-    if entry.get('agent') != 'claude':
+    if entry.get('agent') != 'claude' and not possible_claude:
         yield
         return
     store, pane = pending, entry['id']
+    reserved = _reserved_panes.get()
+    reservation = (store, pane)
+    if reservation in reserved:
+        yield
+        return
     dead = store.dead_processes(entry)
     with store.lock:
         store.prune(dead)
@@ -663,9 +707,11 @@ def screen_reply(entry):
                 for item in store.records.values()):
             raise ScreenReplyBlocked()
         store.screen_actions.add(pane)
+    token = _reserved_panes.set(reserved | {reservation})
     try:
         yield
     finally:
+        _reserved_panes.reset(token)
         with store.lock:
             store.screen_actions.remove(pane)
 
@@ -683,7 +729,7 @@ def status_sample(entry):
         sample[2] = screen
 
     try:
-        yield pending.epoch(entry['id']), observe
+        yield pending.sample_epoch(entry), observe
     finally:
         _screen_sample.reset(token)
 
@@ -691,11 +737,13 @@ def status_sample(entry):
 def overlay(entry, status, *, spinner=None, screen_at=None):
     if not enabled():
         with pending.lock:
-            for item in pending.records.values():
-                if item['state'] != 'retired':
-                    pending.advance_hold(item)
-            pending.records.clear()
-            pending.receipts.clear()
+            for key, item in list(pending.records.items()):
+                if item['state'] == 'answered':
+                    pending.close(item)
+                elif item['state'] != 'closing':
+                    if item['state'] == 'pending':
+                        pending.advance_hold(item)
+                    pending.records.pop(key)
         return status
     sample = _screen_sample.get()
     if sample and sample[0] is entry and sample[2] is not None:
@@ -703,9 +751,17 @@ def overlay(entry, status, *, spinner=None, screen_at=None):
         screen_at = sample[1]
         spinner = (status['state'] == 'Working' and not status.get('attention')
                    and claude_screen_working(sample[2]) is True)
-    ask = pending.attention(entry, spinner=spinner, screen_at=screen_at)
+    ask, answering = pending.screen_attention(entry, spinner=spinner, screen_at=screen_at)
     if not ask:
-        return status
+        if not answering:
+            return status
+        result = dict(status, approval=None, attention=None)
+        for key in ('plan', 'menu', 'picker', 'dialog', 'heads_up'):
+            if key in result:
+                result[key] = None
+        if result['state'] in ('Approval', 'Input needed'):
+            result['state'] = 'Working'
+        return result
     text = {'ask': 'Claude has questions for you.', 'plan': 'Claude has a plan for you to review.'}
     return dict(status, state='Input needed', approval=None, attention={
         'id': ask['id'], 'reason': 'prompt',

@@ -376,7 +376,7 @@ export function LiveSheet({ api, pane, show, taskDetails, crons, scheduled, onCl
   const stop = async (task: string) => {
     if (!window.confirm('Stop this shell?')) return
     setStopping(task); setStopError('')
-    try { await api('stop-task', { session: pane.id, task }); await refresh() }
+    try { await api('stop-task', { session: pane.id, thread: state?.thread, holdEpoch: state?.holdEpoch, task }); await refresh() }
     catch (error) { setStopError(error instanceof Error ? error.message : 'Could not stop this shell.') }
     finally { setStopping(null) }
   }

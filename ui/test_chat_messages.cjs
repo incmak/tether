@@ -116,3 +116,15 @@ for (const invalid of [null, [], { id: 'call', status: 'unsupported' }]) {
 const [badAdvisorFields] = chatMessages({ messages: [{ ...advisor, advisor: { ...advisor.advisor, model: {}, ended: null } }] })
 same(badAdvisorFields.advisor, advisor.advisor)
 console.log('Advisor metadata keeps its identity when valid and drops malformed fields')
+
+for (const [ask, answer] of [
+  [{ id: 'permission', nonce: 'a', kind: 'permission', agent: null }, { choice: 'deny' }],
+  [{ id: 'plan', nonce: 'b', kind: 'plan', agent: null }, { choice: 'revise' }],
+]) {
+  const notice = { id: ask.id, nonce: ask.nonce, thread: 'chat', text: api.bridgeReplyNotice(ask, answer) }
+  assert.ok(notice.text)
+  const answered = { thread: 'chat', state: 'Working', approval: null, attention: null, plan: null }
+  assert.equal(api.bridgeNoticeMatches(notice, answered), true)
+  assert.equal(api.bridgeNoticeMatches(notice, { ...answered, approval: { id: 'native' } }), false)
+}
+console.log('Deny and Keep planning notices match the answered hook status')

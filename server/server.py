@@ -1123,11 +1123,11 @@ def name_in_tmux(pane, name):
     subprocess.run([paths.TMUX, *command], capture_output=True, timeout=5)
 
 
-def name_together(pane, name, from_session, keep_session=False):
+def name_together(pane, name, from_session, keep_session=False, *, entries=None):
     """Keep one name per pane: the agent gets `/rename NAME`, and in a tmux session with only this pane the session
     and the pane share the name too unless keep_session is set. from_session: the user renamed the session
     (else the pane). Returns a note or ''."""
-    entries = sessions()
+    entries = sessions() if entries is None else entries
     entry = next((e for e in entries if e['id'] == pane), None)
     if not entry or not name:
         return ''
@@ -1140,6 +1140,31 @@ def name_together(pane, name, from_session, keep_session=False):
     if from_session and not alone:
         return ''
     return rename_agent(entry, name)
+
+
+@contextmanager
+def name_write(entries, pane, body):
+    entry = next((entry for entry in entries if entry['id'] == pane), None)
+    if entry is None:
+        yield
+        return
+    with screen_write(entry, body):
+        if entry.get('agent') == 'claude' and ask_bridge.enabled() and body.get('thread') != entry.get('thread'):
+            raise ask_bridge.HoldEpochChanged()
+        yield
+
+
+def resume_in_new_window(after, cwd, name, command):
+    pane = new_window_after(after, subprocess.run, cwd=cwd)
+    subprocess.run([paths.TMUX, 'set-option', '-p', '-t', pane, '@chat_name', name, ';',
+                    'set-option', '-p', '-t', pane, '@chat_name_at', str(int(time.time() * 1000)), ';',
+                    'set-option', '-p', '-t', pane, '@chat_name_auto', name],  # the chat's first prompt
+                   check=True, capture_output=True, timeout=5)
+    subprocess.run([paths.TMUX, 'send-keys', '-t', pane, '-l', command],
+                   check=True, capture_output=True, timeout=5)
+    subprocess.run([paths.TMUX, 'send-keys', '-t', pane, 'Enter'],
+                   check=True, capture_output=True, timeout=5)
+    return pane
 
 
 PANEL_WRITE = ContextVar('panel_write', default=None)
@@ -1930,11 +1955,12 @@ def _require_writable(config):
 def submit_locked(message, config, *, user=False, exact=False):
     """submit for a caller that holds SEND_LOCK already."""
     _require_writable(config)
-    wrapped, marker = (message, None) if exact else continuations.prepare(config, message)
-    if marker:
-        continuations.stage(config, wrapped, marker)
-    started = time.time()
-    terminal_submit(config, wrapped)
+    with ask_bridge.screen_reply(config):
+        wrapped, marker = (message, None) if exact else continuations.prepare(config, message)
+        if marker:
+            continuations.stage(config, wrapped, marker)
+        started = time.time()
+        terminal_submit(config, wrapped)
     pane, thread = config['id'], helper_tabs.verified_thread(config)
     TASK_SEND_AT[pane] = time.monotonic()
     if user:
@@ -1994,13 +2020,13 @@ def review_send(config, message, state=None, *, receipt=False, held=False):
     """Deliver a review around a quiet Claude draft, preserving ordinary send guards."""
     _require_writable(config)
     config = dict(config, _review=True)
-    # held: the caller holds SEND_LOCK already. A receipt needs the lock from its save to the send.
-    lock = SEND_LOCK if receipt and not held else nullcontext()
+    # Hold the lock and reservation through the draft restore, including failure cleanup.
+    lock = nullcontext() if held else SEND_LOCK
     prompt = injected_prompts.track_send(config, message, 'review') if receipt else nullcontext(message)
-    with lock, prompt as delivery:
+    with lock, ask_bridge.screen_reply(config), prompt as delivery:
         stashed = stash_quiet_draft(config) if config.get('agent') == 'claude' else None
         try:
-            result = send_text(config, delivery, state, held=receipt or held)
+            result = send_text(config, delivery, state, held=True)
         except Exception as exc:
             try:
                 if 'reached the agent input' in str(exc):
@@ -2020,8 +2046,8 @@ def review_send(config, message, state=None, *, receipt=False, held=False):
             if isinstance(exc, (OSError, subprocess.SubprocessError)):
                 raise RuntimeError('Could not deliver the review message.') from exc
             raise
-    if stashed:
-        restore_check(config, stashed)
+        if stashed:
+            restore_check(config, stashed)
     return result
 
 
@@ -2798,7 +2824,7 @@ class Handler(BaseHTTPRequestHandler):
             elif path == '/mobile/api/footer':
                 config = choose(parse_qs(urlsplit(self.path).query).get('session', [None])[0])
                 pane = config.get('id') if config['agent'] == 'claude' else None
-                epoch = ask_bridge.pending.epoch(pane) if pane is not None else None
+                epoch = ask_bridge.pending.sample_epoch(config) if pane is not None else None
                 screen_read_at = time.time()  # before capture: hooks during the read still win
                 screen = capture(config, styled=True) if config['agent'] == 'claude' else ''
                 result = footer.parse(screen) if config['agent'] == 'claude' else {}
@@ -2827,6 +2853,8 @@ class Handler(BaseHTTPRequestHandler):
                     metrics = agents.claude_metrics(config.get('thread'))
                     result = claude_hooks.overlay(config, result, screen_read_at=screen_read_at, metrics=metrics)
                     result['heads_up'] = footer.card_note(result.get('heads_up'), config.get('thread'), screen=screen)
+                    if ask_bridge.enabled() and ask_bridge.pending.has_request(config):
+                        result['heads_up'] = None
                     result['model'] = agents.claude_model(config.get('thread'), metrics=metrics)
                     result['advisor'] = claude_advisor.tab_state(claude_advisor.pane_mark(config.get('id')), result['model'])
                 if epoch is not None:
@@ -2841,7 +2869,12 @@ class Handler(BaseHTTPRequestHandler):
                     self.respond(400, {'error': str(exc)})
             elif path == '/mobile/api/live':
                 config = choose(parse_qs(urlsplit(self.path).query).get('session', [None])[0])
-                self.respond(200, live_state.for_thread(config.get('thread')) if config['agent'] == 'claude' else {'goal': live_state.codex_goal(config), 'tasks': []})
+                if config['agent'] == 'claude':
+                    epoch = ask_bridge.pending.sample_epoch(config)
+                    result = dict(live_state.for_thread(config.get('thread')), thread=config.get('thread'), holdEpoch=epoch)
+                else:
+                    result = {'goal': live_state.codex_goal(config), 'tasks': []}
+                self.respond(200, result)
             elif path == '/mobile/api/accounts':
                 try:
                     self.respond(200, saved_accounts.snapshot())
@@ -3002,7 +3035,9 @@ class Handler(BaseHTTPRequestHandler):
             elif path == '/mobile/api/subagents':
                 query = parse_qs(urlsplit(self.path).query)
                 config = choose(query.get('session', [None])[0])
-                self.respond(200, subagents.listing(config))
+                epoch = ask_bridge.pending.sample_epoch(config) if config['agent'] == 'claude' else None
+                result = subagents.listing(config)
+                self.respond(200, dict(result, thread=config.get('thread'), holdEpoch=epoch) if epoch is not None else result)
             elif path == '/mobile/api/subagent':
                 query = parse_qs(urlsplit(self.path).query)
                 config = choose(query.get('session', [None])[0])
@@ -3434,12 +3469,16 @@ class Handler(BaseHTTPRequestHandler):
                 return
             if self.path.startswith('/mobile/api/login/'):
                 action, agent = self.path.rsplit('/', 1)[1], body.get('agent')
+                runner = login_flow.runner
                 if action == 'start':
-                    result = login_flow.runner.start(agent, body.get('method'), body.get('email'))
-                elif action == 'code':
-                    result = login_flow.runner.code(agent, body.get('code'))
+                    result = runner.start(agent, body.get('method'), body.get('email'))
                 else:
-                    result = login_flow.runner.cancel(agent)
+                    with SEND_LOCK, runner.lock:
+                        target = runner.guard_entry(agent)
+                        with screen_write(target, body) if target else nullcontext():
+                            if target and ask_bridge.enabled() and body.get('flowId') != target['id']:
+                                raise ask_bridge.HoldEpochChanged()
+                            result = runner.code(agent, body.get('code')) if action == 'code' else runner.cancel(agent)
                 self.respond(200, result)
                 return
             if self.path == '/mobile/api/prefs':
@@ -3477,7 +3516,11 @@ class Handler(BaseHTTPRequestHandler):
                 config = choose(body.get('session'))
                 if config['agent'] != 'claude':
                     raise ValueError('Select a Claude conversation.')
-                self.respond(200, live_state.stop_task(config.get('thread'), body.get('task')))
+                with SEND_LOCK, screen_write(config, body):
+                    if ask_bridge.enabled() and body.get('thread') != config.get('thread'):
+                        raise ask_bridge.HoldEpochChanged()
+                    result = live_state.stop_task(config.get('thread'), body.get('task'))
+                self.respond(200, result)
                 return
             if self.path == '/mobile/api/shell':
                 command = body.get('command')
@@ -3499,14 +3542,16 @@ class Handler(BaseHTTPRequestHandler):
                 # One hold of SEND_LOCK from the read of the old names to the record: an undo (undo_api, which holds it
                 # too) cannot run between them.
                 with SEND_LOCK:
-                    was = undo.session_of(pane)
-                    pane_was = undo.name_state(pane)
-                    result = subprocess.run([paths.TMUX, 'rename-session', '-t', pane, name], capture_output=True, text=True, timeout=5)
-                    if not result.returncode:
-                        note = name_together(pane, name, from_session=True)
-                        if was:
-                            undo.record_session_name(was[0], was[1], name)
-                        undo.record_pane_name(pane, pane_was, (undo.name_state(pane) or {}).get('@chat_name', ''))
+                    entries = sessions()
+                    with name_write(entries, pane, body):
+                        was = undo.session_of(pane)
+                        pane_was = undo.name_state(pane)
+                        result = subprocess.run([paths.TMUX, 'rename-session', '-t', pane, name], capture_output=True, text=True, timeout=5)
+                        if not result.returncode:
+                            note = name_together(pane, name, from_session=True, entries=entries)
+                            if was:
+                                undo.record_session_name(was[0], was[1], name)
+                            undo.record_pane_name(pane, pane_was, (undo.name_state(pane) or {}).get('@chat_name', ''))
                 if result.returncode:
                     self.respond(409, {'error': 'That name is already used.' if 'duplicate' in result.stderr else 'Could not rename the session.'})
                     return
@@ -3582,17 +3627,19 @@ class Handler(BaseHTTPRequestHandler):
                                          ';', 'set-option', '-p', '-t', pane, auto_stacks.NAME_BY, 'cleared'])
                 command += [';', 'set-option', '-p', '-t', pane, '-u', '@chat_name_auto']  # the placeholder ends
                 with SEND_LOCK:
-                    name_was = undo.name_state(pane)
-                    session_was = undo.session_of(pane)
-                    result = subprocess.run([paths.TMUX, *command], capture_output=True, text=True, timeout=5)
-                    if result.returncode:
-                        raise RuntimeError('Could not rename the pane. It may have closed.')
-                    name_in_tmux(pane, name)
-                    note = name_together(pane, name, from_session=False, keep_session=keep_session)
-                    undo.record_pane_name(pane, name_was, name)
-                    session_now = undo.session_of(pane)
-                    if session_was and session_now and session_now[1] != session_was[1]:
-                        undo.record_session_name(session_was[0], session_was[1], session_now[1])
+                    entries = sessions()
+                    with name_write(entries, pane, body):
+                        name_was = undo.name_state(pane)
+                        session_was = undo.session_of(pane)
+                        result = subprocess.run([paths.TMUX, *command], capture_output=True, text=True, timeout=5)
+                        if result.returncode:
+                            raise RuntimeError('Could not rename the pane. It may have closed.')
+                        name_in_tmux(pane, name)
+                        note = name_together(pane, name, from_session=False, keep_session=keep_session, entries=entries)
+                        undo.record_pane_name(pane, name_was, name)
+                        session_now = undo.session_of(pane)
+                        if session_was and session_now and session_now[1] != session_was[1]:
+                            undo.record_session_name(session_was[0], session_was[1], session_now[1])
                 self.respond(200, {'pane': pane, 'name': name, **({'note': note} if note else {})})
                 return
             if self.path == tab_brief.PATH:
@@ -3863,15 +3910,7 @@ class Handler(BaseHTTPRequestHandler):
                             pane = resume_session(name, cwd, chat['id'], run=subprocess.run, agent=agent, profile=profile)
                         else:
                             name = chat['title'][:60]
-                            pane = new_window_after(body['after'], subprocess.run, cwd=cwd)
-                            subprocess.run([paths.TMUX, 'set-option', '-p', '-t', pane, '@chat_name', name, ';',
-                                            'set-option', '-p', '-t', pane, '@chat_name_at', str(int(time.time() * 1000)), ';',
-                                            'set-option', '-p', '-t', pane, '@chat_name_auto', name],  # the chat's first prompt
-                                           check=True, capture_output=True, timeout=5)
-                            subprocess.run([paths.TMUX, 'send-keys', '-t', pane, '-l', command],
-                                           check=True, capture_output=True, timeout=5)
-                            subprocess.run([paths.TMUX, 'send-keys', '-t', pane, 'Enter'],
-                                           check=True, capture_output=True, timeout=5)
+                            pane = resume_in_new_window(body['after'], cwd, name, command)
                     except RuntimeError as exc:
                         if 'already exists' not in str(exc):
                             raise
@@ -3914,12 +3953,19 @@ class Handler(BaseHTTPRequestHandler):
                 if not isinstance(label, str) or not label.strip():
                     raise ValueError('Refresh the page, then choose the model again.')
             config = choose(body.get('session'))
-            if (self.path != '/mobile/api/subagent-stop' or 'thread' in body) and body.get('thread') != config.get('thread'):
+            legacy_stop = self.path == '/mobile/api/subagent-stop' and 'thread' not in body and not (
+                config['agent'] == 'claude' and ask_bridge.enabled())
+            if not legacy_stop and body.get('thread') != config.get('thread'):
                 self.respond(409, {'error': 'This session changed conversations. Reload its tab before sending.'})
                 return
             if self.path == '/mobile/api/message' and config['agent'] == 'shell' and body.get('mode') == 'shell':
-                with SEND_LOCK:
-                    shell_submit(config, message.strip())
+                with SEND_LOCK, ask_bridge.screen_reply(config, possible_claude=True):
+                    # The pane may have launched an agent while this request waited for SEND_LOCK.
+                    live = next((entry for entry in fresh_sessions() if entry['id'] == config['id']), None)
+                    if (not live or live['agent'] != 'shell' or live.get('pane_start') != config.get('pane_start')):
+                        self.respond(409, {'error': 'The shell changed. Reload its tab before sending.'})
+                        return
+                    shell_submit(live, message.strip())
                 self.respond(200, {'accepted': True, 'delivery': 'shell'})
                 return
             if self.path == '/mobile/api/start':
@@ -3933,12 +3979,12 @@ class Handler(BaseHTTPRequestHandler):
             if not config.get('writable'):
                 raise RuntimeError('Messaging is unavailable for this session.')
             if self.path == '/mobile/api/subagent-stop':
-                with SEND_LOCK:
+                with SEND_LOCK, screen_write(config, body):
                     result = subagent_stop.stop(config, body.get('id'))
                 self.respond(200, result)
                 return
             if self.path in ('/mobile/api/model-options', '/mobile/api/model'):
-                with SEND_LOCK:
+                with SEND_LOCK, screen_write(config, body):
                     if self.path == '/mobile/api/model-options':
                         result = model_picker.options(config)
                     else:
@@ -3954,7 +4000,7 @@ class Handler(BaseHTTPRequestHandler):
             if self.path == '/mobile/api/mode':
                 if config['agent'] != 'claude':
                     raise ValueError('Modes are for Claude sessions.')
-                with SEND_LOCK:
+                with SEND_LOCK, screen_write(config, body):
                     verify(config)
                     def read_mode():
                         return footer.parse(capture(config, styled=True))
@@ -4056,12 +4102,12 @@ class Handler(BaseHTTPRequestHandler):
                 self.respond(200, {'accepted': True})
                 return
             if self.path == '/mobile/api/unqueue':
-                with SEND_LOCK:
+                with SEND_LOCK, screen_write(config, body):
                     text = unqueue(config)
                 self.respond(200, {'text': text})
                 return
             if self.path == '/mobile/api/clear-draft':
-                with SEND_LOCK:
+                with SEND_LOCK, screen_write(config, body):
                     terminal_clear_draft(config)
                 self.respond(200, {'accepted': True})
                 return

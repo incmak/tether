@@ -11,6 +11,7 @@ messaging. It gets no approval authority; targets that wait on the user are skip
 """
 import subprocess
 
+from ask_bridge import ScreenReplyBlocked
 from terminal_input import DraftError
 
 MAX_TEXT = 20000
@@ -74,6 +75,8 @@ def send_one(pane, entry, text, status, send, thread=None, bound=False):
         delivery = send(entry, text, state)
     except DraftError:
         return row(pane, entry, 'skipped', 'Its input box has an unsent draft.')
+    except ScreenReplyBlocked as exc:
+        return row(pane, entry, 'skipped', str(exc))
     except RuntimeError as exc:
         message = str(exc)
         # submit() refuses these before it pastes anything, so nothing was typed.

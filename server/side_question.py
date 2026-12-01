@@ -12,6 +12,7 @@ import subprocess
 import threading
 import time
 
+from ask_bridge import ScreenReplyBlocked, screen_reply
 import detection_rules
 import paths
 
@@ -127,7 +128,7 @@ def copy_answer(entry, shown, run=subprocess.run, sleep=time.sleep, capture=None
     import terminal_input as terminal
     capture = capture or terminal.capture
     verify = verify or terminal.verify
-    with SEND_LOCK:
+    with SEND_LOCK, screen_reply(entry):
         verify(entry, run)
         frame = capture(entry, run, styled=True)
         found = detect(terminal.prompt_actions.plain(frame), frame)
@@ -158,6 +159,11 @@ def copy_answer(entry, shown, run=subprocess.run, sleep=time.sleep, capture=None
 def _fetch(entry, state, copy, save):
     try:
         answer = copy(entry, state['shown'])
+    except ScreenReplyBlocked:
+        with LOCK:
+            state['fetching'] = False
+            state['tries'] -= 1
+        return  # Keep the next copy attempt for when the hold is gone.
     except (OSError, RuntimeError, subprocess.SubprocessError):
         answer = None
     with LOCK:

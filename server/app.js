@@ -1005,18 +1005,19 @@ function paintModelSheet() {
 }
 async function openModelSheet() {
   if (!selected || modelSheet.open) return;
-  const session = selected, conversation = thread;
+  const session = selected, conversation = thread, epoch = holdEpoch;
   modelBase = null; modelChoice = effortChoice = null;
   msModels.replaceChildren(); msEfforts.replaceChildren(); msEffort.hidden = true; msApply.disabled = true;
   msNote.textContent = 'Reading the model list… this takes a few seconds.';
   document.querySelector('#ms-scope').textContent = '';
   modelSheet.showModal();
   try {
-    const data = await modelRequest('/mobile/api/model-options', {session, thread: conversation});
+    const data = await modelRequest('/mobile/api/model-options', {session, thread: conversation, holdEpoch: epoch});
     if (!modelSheet.open) return;
     const current = data.models.find(model => model.current) || data.models[0];
     // Row ids are list positions. The label lets the server refuse when the row now holds another model.
-    modelBase = {model: current?.id, effort: data.current_effort || null, labels: new Map(data.models.map(model => [model.id, model.label]))};
+    modelBase = {session, thread: conversation, holdEpoch: epoch, model: current?.id, effort: data.current_effort || null,
+      labels: new Map(data.models.map(model => [model.id, model.label]))};
     modelsWithoutEffort = new Set(data.models.filter(model => model.effort === false).map(model => model.id));
     modelChoice = modelBase.model; effortChoice = modelBase.effort;
     for (const model of data.models) {
@@ -1040,11 +1041,11 @@ async function openModelSheet() {
 }
 msApply.addEventListener('click', async () => {
   if (!modelBase) return;
-  const session = selected, conversation = thread;
   msApply.disabled = true; msNote.textContent = 'Applying… the agent is being switched.';
   try {
     // active: an effort change for the current model must not switch to another model when the list is old.
-    const data = await modelRequest('/mobile/api/model', {session, thread: conversation, model: modelChoice,
+    const data = await modelRequest('/mobile/api/model', {session: modelBase.session, thread: modelBase.thread,
+      holdEpoch: modelBase.holdEpoch, model: modelChoice,
       label: modelBase.labels.get(modelChoice), active: modelChoice === modelBase.model,
       effort: effortChoice && effortChoice !== modelBase.effort && !modelsWithoutEffort.has(modelChoice) ? effortChoice : null});
     modelSheet.close(); showNotice(data.message || 'Model changed.', true); refresh();
@@ -1098,7 +1099,7 @@ clearDraftButton.addEventListener('click', async () => {
   clearDraftButton.disabled = true;
   try {
     const response = await fetch('/mobile/api/clear-draft', {method: 'POST', headers: {'Content-Type': 'application/json', 'X-Codex-Mobile': '1'},
-      body: JSON.stringify({session: selected, thread})});
+      body: JSON.stringify({session: selected, thread, holdEpoch})});
     const data = await response.json();
     if (!response.ok) throw new Error(data.error || 'Could not clear the draft.');
     showNotice('Agent draft cleared. Send your message again.', true);
@@ -1431,7 +1432,7 @@ document.querySelector('#rename-session').addEventListener('click', async () => 
   if (!name || name === button.dataset.tmuxSession) return;
   try {
     const response = await fetch('/mobile/api/rename', {method: 'POST', headers: {'Content-Type': 'application/json', 'X-Codex-Mobile': '1'},
-      body: JSON.stringify({pane: selected, name})});
+      body: JSON.stringify({pane: selected, name, thread, holdEpoch})});
     const data = await response.json();
     if (!response.ok) throw new Error(data.error || 'Could not rename the session.');
     tabSignature = ''; await refreshTabs(); showNotice('Renamed to ' + name, true);
