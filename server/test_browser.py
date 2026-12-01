@@ -12,6 +12,7 @@ from unittest.mock import patch
 
 import browser
 import browser_api
+import prefs_sync
 
 
 class FakeChrome:
@@ -181,6 +182,17 @@ class InputTests(unittest.TestCase):
 
 
 class LaunchTests(unittest.TestCase):
+    def test_launch_passes_the_synced_time_zone_to_chromium(self):
+        with tempfile.TemporaryDirectory() as folder, patch.dict(os.environ, {'TZ': 'Etc/UTC'}), \
+                patch.object(prefs_sync, 'FILE', Path(folder) / 'prefs.json'), \
+                patch.object(browser.os, 'posix_spawn', return_value=321) as spawn:
+            prefs_sync.save({'timeZone': 'America/Los_Angeles'})
+            _, read_fd, write_fd = browser.launch('/fixture/chrome', Path(folder) / 'profile')
+            os.close(read_fd)
+            os.close(write_fd)
+            self.assertEqual(spawn.call_args.args[2]['TZ'], 'America/Los_Angeles')
+            self.assertEqual(os.environ['TZ'], 'Etc/UTC')
+
     def test_stderr_defaults_to_devnull(self):
         with tempfile.TemporaryDirectory() as folder, patch.dict(os.environ), \
                 patch.object(browser.os, 'posix_spawn', return_value=321) as spawn:
