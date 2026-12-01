@@ -10,6 +10,7 @@ const live = '/browser/live/display-fixture/'
 const panels = ['.browser-sheet[open] .browser-panel', 'section.panel[aria-label="Browser"] .browser-panel:visible']
 const deviceSelector = '.browser-bar button[aria-label^="Device:"]'
 const menuSelector = '.browser-menu.end:has([aria-label="Picture"])'
+const dockedMenuMin = 220
 
 async function checkDisplayWords(menu) {
   const splitWords = await menu.locator('button > span').evaluateAll(labels => {
@@ -31,6 +32,54 @@ async function checkDisplayWords(menu) {
   assert(await menu.evaluate(box => box.scrollWidth <= box.clientWidth + 1), 'Display menu must fit without horizontal scroll')
 }
 
+async function checkDisplayBounds(menu, minWidth = 0) {
+  const { width, inViewport, clipped } = await menu.evaluate(box => {
+    const menuRect = box.getBoundingClientRect()
+    const viewport = { left: 0, top: 0, right: innerWidth, bottom: innerHeight }
+    const contains = (outer, inner) => inner.left >= outer.left && inner.right <= outer.right
+      && inner.top >= outer.top && inner.bottom <= outer.bottom
+    const clipped = [...box.querySelectorAll('[role="menuitemradio"]')].filter(row => {
+      const bounds = row.getBoundingClientRect()
+      return !contains(menuRect, bounds) || !contains(viewport, bounds)
+    }).map(row => row.textContent.trim())
+    return { width: menuRect.width, inViewport: contains(viewport, menuRect), clipped }
+  })
+  assert(width >= minWidth, `Display menu must be at least ${minWidth} px wide (was ${Math.round(width)} px)`)
+  assert(inViewport, 'Display menu must stay inside the viewport')
+  assert.deepEqual(clipped, [], 'Every Display option must fit inside the menu and the viewport')
+}
+
+async function checkNarrowDock(page, panel, menu, trigger) {
+  const divider = page.getByRole('separator', { name: 'Resize the panel column', exact: true })
+  await page.keyboard.press('Escape')
+  await menu.waitFor({ state: 'hidden' })
+  await divider.press('Shift+ArrowRight')
+  await divider.press('Shift+ArrowRight')
+  await trigger.press('Enter')
+  const width = await panel.evaluate(box => box.offsetWidth)
+  assert(width < dockedMenuMin, `Resize must exercise a narrow dock (was ${width} px)`)
+  assert.equal(await page.evaluate(() => innerWidth), 1280)
+  await checkDisplayBounds(menu, dockedMenuMin)
+  await checkDisplayWords(menu)
+
+  // Move the dock by the same amount on both edges while the menu stays open.
+  const offset = 24
+  const left = await menu.evaluate(box => box.getBoundingClientRect().left)
+  await panel.evaluate((box, px) => { box.style.translate = `${px}px` }, offset)
+  assert.equal(await panel.evaluate(box => box.offsetWidth), width)
+  await page.waitForFunction(({ selector, expected }) => {
+    const box = document.querySelector(selector)
+    return box && Math.abs(box.getBoundingClientRect().left - expected) < 1
+  }, { selector: menuSelector, expected: left + offset }, { timeout: 3000 }).catch(cause => {
+    throw new Error('Display menu must follow a dock that moves without resizing', { cause })
+  })
+  await panel.evaluate(box => box.style.removeProperty('translate'))
+
+  await page.keyboard.press('Escape')
+  await divider.press('Enter')
+  await trigger.press('Enter')
+}
+
 function displaySurfaces({ before = false } = {}) {
   const surfaces = {}
   for (const [state, label] of [['whole-window', 'Whole Chrome window'], ['watch-only', 'Watch-only agent tab']]) {
@@ -49,6 +98,7 @@ function displaySurfaces({ before = false } = {}) {
           browsers: [{ id: 'test', available: true }, { id: 'signed', available: true }],
         } }))
         await page.route('**/mobile/api/browser/show', route => route.fulfill({ json: { ok: true } }))
+        await page.route('**/mobile/api/browser/bookmarks*', route => route.fulfill({ json: { bookmarks: [] } }))
         await page.route('**/mobile/api/browser/window-view', route => {
           windowView = route.request().postDataJSON().enabled
           return route.fulfill({ json: { window_view: windowView } })
@@ -60,7 +110,7 @@ function displaySurfaces({ before = false } = {}) {
       surfaces[`browser-display-${state}-${theme}`] = {
         about: `${label} Display menu in ${theme} mode`,
         landmark: panels.map(panel => `${panel} ${before ? deviceSelector : menuSelector}`).join(', '),
-        expect: { 'browser/tabs': 200, 'browser/show': 200, ...(whole ? { 'browser/window-view': 200 } : {}) },
+        expect: { 'browser/tabs': 200, ...(whole ? { 'browser/window-view': 200 } : {}) },
         prepare: before ? undefined : prepare,
         async open(page, ctx) {
           // The origin/main baseline driver opens recipes without the pre-navigation hook.
@@ -107,12 +157,8 @@ function displaySurfaces({ before = false } = {}) {
           assert.equal(await menu.getByRole('menuitemradio', { disabled: true }).count(), presets.length)
           assert.equal(await picture.getByRole('menuitemradio', { disabled: false }).count(), 3)
           assert.equal(await picture.getByRole('menuitemradio', { disabled: true }).count(), 0)
+          await checkDisplayBounds(menu)
           await checkDisplayWords(menu)
-          const box = await menu.boundingBox()
-          for (const row of await menu.getByRole('menuitemradio').all()) {
-            const bounds = await row.boundingBox()
-            assert(bounds && bounds.y >= box.y && bounds.y + bounds.height <= box.y + box.height)
-          }
           const sharp = picture.getByRole('menuitemradio', { name: /^Sharp text/ })
           const low = picture.getByRole('menuitemradio', { name: /^Low data/ })
           const trigger = panel.getByRole('button', { name: /^Display:/ })
@@ -129,6 +175,7 @@ function displaySurfaces({ before = false } = {}) {
           assert.equal(await low.getAttribute('aria-checked'), 'true')
           await sharp.press('Enter')
           await panel.getByRole('button', { name: 'Display: Desktop · Sharp text' }).press('Enter')
+          if (!ctx.phone && ctx.width === 1280) await checkNarrowDock(page, panel, menu, trigger)
           await page.mouse.move(1, 1)
         },
       }

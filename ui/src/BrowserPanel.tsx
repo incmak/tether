@@ -113,11 +113,9 @@ async function supportsSharpPicture() {
 function openDockedDisplay(menu: HTMLElement, bar: HTMLElement, maxHeight: number) {
   const gap = 4, edge = 8, inset = 6
   const trigger = menu.previousElementSibling
-  const place = () => {
-    const barBox = bar.getBoundingClientRect()
-    const width = menu.offsetWidth
-    const besideLeft = barBox.left - gap - width
-    const opensBeside = width > barBox.width - 2 * inset + 1 && besideLeft >= edge
+  const place = (barBox: DOMRect) => {
+    const initialWidth = menu.offsetWidth
+    const opensBeside = initialWidth > barBox.width - 2 * inset + 1 && barBox.left - gap - initialWidth >= edge
     const below = innerHeight - barBox.bottom - gap - edge
     const above = barBox.top - gap - edge
     const height = Math.min(maxHeight, menu.scrollHeight + (menu.offsetHeight - menu.clientHeight))
@@ -125,10 +123,11 @@ function openDockedDisplay(menu: HTMLElement, bar: HTMLElement, maxHeight: numbe
     const roomByBar = opensAbove ? above : below
     const room = opensBeside ? innerHeight - 2 * edge : roomByBar
     menu.style.maxHeight = `${Math.max(0, Math.min(maxHeight, room))}px`
+    const width = menu.offsetWidth
     const dockLeft = Math.max(edge, Math.min(barBox.right - inset - width, innerWidth - width - edge))
     const triggerTop = trigger?.getBoundingClientRect().top ?? barBox.top
     const besideTop = Math.max(edge, Math.min(triggerTop, innerHeight - menu.offsetHeight - edge))
-    const left = opensBeside ? besideLeft : dockLeft
+    const left = opensBeside ? barBox.left - gap - width : dockLeft
     const top = opensBeside ? besideTop : barBox.bottom + gap
     menu.style.left = `${left}px`
     menu.style.top = opensAbove ? 'auto' : `${top}px`
@@ -136,14 +135,25 @@ function openDockedDisplay(menu: HTMLElement, bar: HTMLElement, maxHeight: numbe
     if (menu.contains(document.activeElement)) document.activeElement?.scrollIntoView({ block: 'nearest' })
   }
   menu.showPopover()
-  place()
+  let barBox = bar.getBoundingClientRect()
+  let viewWidth = innerWidth, viewHeight = innerHeight
+  place(barBox)
   menu.querySelector<HTMLElement>('[data-initial-focus]')?.focus()
-  const observer = new ResizeObserver(place)
-  observer.observe(bar)
-  window.addEventListener('resize', place)
+  // A dock can move without resizing. Follow the toolbar while the menu is open.
+  const follow = () => {
+    const next = bar.getBoundingClientRect()
+    if (next.x !== barBox.x || next.y !== barBox.y || next.width !== barBox.width || next.height !== barBox.height
+      || innerWidth !== viewWidth || innerHeight !== viewHeight) {
+      barBox = next
+      viewWidth = innerWidth
+      viewHeight = innerHeight
+      place(barBox)
+    }
+    frame = requestAnimationFrame(follow)
+  }
+  let frame = requestAnimationFrame(follow)
   return () => {
-    observer.disconnect()
-    window.removeEventListener('resize', place)
+    cancelAnimationFrame(frame)
     if (menu.matches(':popover-open')) menu.hidePopover()
   }
 }
