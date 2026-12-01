@@ -1059,19 +1059,39 @@ def _name_forms(text):
     format characters (accents, enclosing circles, zero-width spaces)."""
     forms = {text, fold_marks(text)}
     forms |= {unicodedata.normalize('NFKC', form) for form in tuple(forms)}
-    forms |= {''.join(char for char in unicodedata.normalize('NFKD', form)
-                      if unicodedata.category(char)[0] != 'M' and unicodedata.category(char) != 'Cf')
-              for form in tuple(forms)}
+    forms |= {_bare(form) for form in tuple(forms)}
     return forms
 
 
+def _bare(text):
+    return ''.join(char for char in unicodedata.normalize('NFKD', text)
+                   if unicodedata.category(char)[0] != 'M' and unicodedata.category(char) != 'Cf')
+
+
+# One spoken word has several spellings: "O.K.", "OK" and "okay"; "all right" and "alright".
+SPOKEN_SPELLINGS = {'okay': 'ok', 'allright': 'alright'}
+# drop_yes reads a symbol as a gap. A symbol can draw a letter that NFKC does not map (negative squared or
+# circled letters, regional indicators) or be a whole topic name (an emoji).
+NAME_SYMBOLS = frozenset(('Sc', 'Sk', 'Sm', 'So', 'Co', 'Cn', 'Cs'))
+
+
 def _name_words(text):
-    return {word for form in _name_forms(text) for word in norm(form).split()}
+    """The words of each name form, each two neighbours written together ("O K" as "ok"), and one spelling
+    for each word in SPOKEN_SPELLINGS."""
+    words = set()
+    for form in _name_forms(text):
+        parts = norm(form).split()
+        words.update(parts, map(''.join, zip(parts, parts[1:])))
+    return words | {SPOKEN_SPELLINGS[word] for word in words if word in SPOKEN_SPELLINGS}
 
 
 def drop_answer_names_other(text, pending, topics):
-    """True when an answer word could name another saved topic, in any form of the answer or the title."""
+    """True when an answer word could name another saved topic, in any form of the answer or the title, or when
+    another topic is saved and the answer keeps a symbol after every fold."""
     others = [topic for topic in topics if topic['id'] != pending.target[0]]
+    if others and any(unicodedata.category(char) in NAME_SYMBOLS
+                      for char in _bare(unicodedata.normalize('NFKC', fold_marks(text)))):
+        return True
     forms = _name_forms(text)
     words = _name_words(text)
     for candidate in words.union(*(form.split() for form in forms)):
@@ -3017,8 +3037,8 @@ def runtime_types():
             readback_debt = getattr(self.session, 'readback_debt', False) or (run is not None and run.readback_debt)
             topics = None
             if name == 'drop_notes' and proposal is not None and proposal.name == 'drop_notes':
-                try:
-                    topics = friday_notes.listing(strict=True)['topics']
+                try:  # Every stored topic: the user can name a sent topic after it leaves the list.
+                    topics = friday_notes.listing(strict=True, scope='stored')['topics']
                 except (friday_notes.NotesError, OSError):
                     pass
             reason = check_tool(params.function_name, params.arguments,

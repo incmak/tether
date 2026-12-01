@@ -1182,6 +1182,19 @@ class FridayRulesTests(unittest.TestCase):
                 (('Cafe\u0301 Ops',), 'Yes, café, delete it.', True),
                 (('Ops IT',), 'Yes, \u24be\u200b\u24c9, go ahead.', True),
                 (('Café Ops',), 'Yes, delete it.', False),
+                # drop_yes reads a symbol as a gap; these draw letters that NFKC does not map.
+                (('IT',), 'Yes, \U0001F178\U0001F183, go ahead.', True),
+                (('Ops IT',), 'Yes, \U0001F158\U0001F163, go ahead.', True),
+                (('IT',), 'Yes, \U0001F1EE\U0001F1F9, go ahead.', True),
+                ((), 'Yes, \U0001F178\U0001F183, go ahead.', False),
+                (('Release Notes',), 'yes that\u00b4s it', False),
+                # One spoken word, another spelling or spacing.
+                (('OK',), 'Okay, go ahead.', True),
+                (('Okay',), 'OK', True),
+                (('O.K.',), 'OK', True),
+                (('All Right',), 'Alright, go ahead', True),
+                (('Alright',), 'All right, go ahead', True),
+                (('Release Notes',), 'Okay, go ahead.', False),
                 (('Good Start', 'Good Ending'), 'Yes, good, delete it', True),
                 (('Yes',), 'Yes', True),
                 (('Yes',), 'yeah', False),
@@ -4270,7 +4283,9 @@ class FridayAPITests(unittest.IsolatedAsyncioTestCase):
         call = ('drop_notes', {'topic': 'auth'}, {'dropped': 'topic', 'topic': 'Auth'})
         for title, answer in (('Sounds Good', 'Yes, good, delete it'), ('Ship It', 'Yes, delete it.'),
                               ('Café Ops', 'Yes, \u24b8\u24b6\u24bb\u24ba\u0301, delete it.'),
-                              ('Ops IT', 'Yes, \u24be\u200b\u24c9, go ahead.')):
+                              ('Ops IT', 'Yes, \u24be\u200b\u24c9, go ahead.'),
+                              ('IT', 'Yes, \U0001F178\U0001F183, go ahead.'), ('OK', 'Okay, go ahead.'),
+                              ('All Right', 'Alright, go ahead')):
             with self.subTest(title=title, answer=answer), TemporaryDirectory() as root, \
                     patch.object(notes.paths, 'friday_notes', return_value=Path(root)), patch('sys.stderr'):
                 notes.hold('Auth', ['Rotate the key.'])
@@ -4300,6 +4315,26 @@ class FridayAPITests(unittest.IsolatedAsyncioTestCase):
             confirmed, frames = await self.answer_drop_readback(session, frames, 'Yes', call)
             self.assertEqual(frames.count(('dispatch', 'drop_notes')), 1)
             self.assertEqual(confirmed.last_dispatch['id'], auth['id'])
+
+    async def test_drop_consent_checks_sent_topic_names(self):
+        notes = friday.friday_notes
+        call = ('drop_notes', {'topic': 'auth'}, {'dropped': 'topic', 'topic': 'Auth'})
+        for age in (60, notes.SENT_AGE + 60):  # in the list, and gone from it but still stored
+            with self.subTest(age=age), TemporaryDirectory() as root, \
+                    patch.object(notes.paths, 'friday_notes', return_value=Path(root)), patch('sys.stderr'):
+                notes.hold('Auth', ['Rotate the key.'])
+                notes.hold('IT', ['Tell the team.'])
+                path = Path(root) / 'notes.json'
+                data = json.loads(path.read_text())
+                sent = next(topic for topic in data['topics'] if topic['title'] == 'IT')
+                sent.update(state='sent', sent_at=100 - age, sent_to='Docs')  # tool_flow's clock starts at 100
+                path.write_text(json.dumps(data))
+                session, frames = await self.tool_flow('Drop the auth notes', [('', 1, [call])])
+                _, frames = await self.answer_drop_readback(session, frames, 'Yes, delete IT.', call)
+                self.assertNotIn(('dispatch', 'drop_notes'), frames)
+                self.assertEqual([f.text for f in frames if isinstance(f, self.rt.TTSSpeakFrame)],
+                                 ['Not deleted yet. Should I delete Auth and its note? '
+                                  'Your answer could name another topic. Just yes or no?'])
 
     async def test_drop_consent_dispatches_when_the_answer_names_no_other_topic(self):
         notes = friday.friday_notes
