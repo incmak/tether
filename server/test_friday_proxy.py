@@ -50,7 +50,7 @@ def old_worker():
 class FridayProxyTests(unittest.TestCase):
     def setUp(self):
         self.logs = self.enterContext(redirect_stderr(io.StringIO()))
-        self.enterContext(patch.object(friday_proxy, '_last_stores_status', None))
+        self.enterContext(patch.object(friday_proxy, '_last_stores_line', None))
 
     def test_compare(self):
         ours = {'notes': '/server/notes', 'cache': '/server/cache'}
@@ -172,7 +172,7 @@ class FridayProxyTests(unittest.TestCase):
                 value = handler('GET', friday_proxy.AGENT)
                 upstream_health = reply({**healthy, 'stores': stores, 'future': '/private/data'})
                 with patch('urllib.request.urlopen', side_effect=[upstream_health, stores_response]) as upstream, \
-                        patch.object(friday_proxy, '_last_stores_status', None):
+                        patch.object(friday_proxy, '_last_stores_line', None):
                     server.Handler.do_GET(value)
                 value.respond.assert_called_once_with(200, split if state == 'split' else {**healthy, 'stores': state})
                 self.assertNotIn('/', json.dumps(value.respond.call_args.args[1]))
@@ -192,22 +192,26 @@ class FridayProxyTests(unittest.TestCase):
             self.assertEqual(upstream.call_args.args[0].selector, '/health')
             self.assertEqual(upstream.call_args.kwargs['timeout'], 1)
 
-    def test_logs_each_status_change_once(self):
+    def test_logs_each_line_change_once(self):
         ours = {'notes': '/server/notes', 'cache': '/server/cache'}
         split = {'notes': '/worker/notes', 'cache': '/worker/cache'}
+        moved = {'notes': '/elsewhere/notes', 'cache': '/server/cache'}
+        answers = [
+            (200, {'stores': ours}), (200, {'stores': ours}), (200, {'stores': split}), (200, {'stores': split}),
+            (200, {'stores': moved}), (404, {}), (404, {}), (503, {}), (200, {'stores': ours}),
+        ]
         with patch.object(paths, 'shared_roots', return_value=ours), \
-                patch.object(friday_proxy, '_request', side_effect=[
-                    (200, {'stores': ours}), (200, {'stores': ours}), (200, {'stores': split}),
-                    (200, {'stores': split}), (404, {}), (200, {'stores': ours}),
-                ]) as request:
-            for _ in range(6):
+                patch.object(friday_proxy, '_request', side_effect=answers) as request:
+            for _ in answers:
                 friday_proxy.check_stores()
-        self.assertEqual(request.call_args_list, [call('GET', '/stores', timeout=0.5)] * 6)
+        self.assertEqual(request.call_args_list, [call('GET', '/stores', timeout=0.5)] * len(answers))
         self.assertEqual(self.logs.getvalue().splitlines(), [
             'Friday stores: same',
             'Friday stores: split (cache): server /server/cache, worker /worker/cache, '
             '(notes): server /server/notes, worker /worker/notes',
+            'Friday stores: split (notes): server /server/notes, worker /elsewhere/notes',
             'Friday stores: unchecked (status 404)',
+            'Friday stores: unchecked (status 503)',
             'Friday stores: same',
         ])
 
@@ -257,7 +261,7 @@ with HTTPServer(('127.0.0.1', 0), Worker) as worker:
         env = {'PATH': os.defpath, 'HOME': str(home), 'NO_PROXY': '127.0.0.1'}
         with patch.dict(os.environ, env, clear=True), patch.multiple(
                 paths, TETHER=home / '.tether', CONFIG=home / '.config/mobile-tmux',
-                CACHE=home / '.cache/mobile-tmux'), patch.object(friday_proxy, '_last_stores_status', None), \
+                CACHE=home / '.cache/mobile-tmux'), patch.object(friday_proxy, '_last_stores_line', None), \
                 redirect_stderr(io.StringIO()):
             for override, expected in [
                 ({}, {'ok': True, 'stores': 'same'}),

@@ -53,8 +53,10 @@ export interface AgentEvents {
 export async function agentReady(): Promise<{ ok: boolean; error?: string }> {
   try {
     const response = await fetch('/mobile/api/live/agent', { credentials: 'same-origin', signal: AbortSignal.timeout(2500) })
+    // Only the Friday check itself (a 200 answer) explains why Friday is off. A sign-in or server error stays silent.
+    if (!response.ok) return { ok: false }
     const data = await response.json() as { ok?: boolean; error?: unknown } | null
-    if (response.ok && data?.ok === true) return { ok: true }
+    if (data?.ok === true) return { ok: true }
     const error = data?.error
     return typeof error === 'string' && error ? { ok: false, error } : { ok: false }
   } catch { return { ok: false } }

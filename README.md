@@ -443,6 +443,7 @@ Check which copy runs with `systemctl status tether-friday.service` and `systemc
 
 The server and the Friday worker must resolve the same data folders.
 If you set `MOBILE_TMUX_HOME`, `MOBILE_TMUX_CONFIG`, `MOBILE_TMUX_CACHE`, `TETHER_HOME` or `TETHER_FRIDAY_NOTES` for one unit, set the same value for the other.
+`HOME` and the unit's `User=` move all four folders, so keep them the same too.
 Live mode checks the folders at each start.
 On a mismatch, Live mode uses the basic voice and says why.
 The server log names both paths.

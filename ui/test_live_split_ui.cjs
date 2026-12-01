@@ -37,7 +37,7 @@ export class LiveVoice {
 }
 `
 
-async function exercise(browser, code, width, split) {
+async function exercise(browser, code, width, answer) {
   const context = await browser.newContext({
     viewport: { width, height: 844 }, serviceWorkers: 'block', colorScheme: 'dark', reducedMotion: 'reduce',
   })
@@ -53,7 +53,7 @@ async function exercise(browser, code, width, split) {
       switch (url.pathname) {
         case '/': return route.fulfill({ contentType: 'text/html', body: '<!doctype html><div id="root"></div>' })
         case '/mobile/api/live/agent':
-          return route.fulfill({ json: split ? { ok: false, stores: 'split', error: splitError } : { ok: false } })
+          return route.fulfill({ status: answer.status, json: answer.json })
         case '/mobile/api/live/offer':
           offers.push(request.method())
           return route.fulfill({ status: 500 })
@@ -74,13 +74,13 @@ async function exercise(browser, code, width, split) {
     const alert = page.getByRole('alert')
     const expected = `${splitError} Using the basic voice instead.`
     await page.waitForFunction(() => typeof window.startBasicVoice === 'function')
-    if (split) assert.equal(await alert.innerText(), expected)
+    if (answer.notice) assert.equal(await alert.innerText(), expected)
     else assert.equal(await alert.count(), 0)
 
     await page.evaluate(() => window.startBasicVoice())
     const send = page.getByRole('button', { name: 'Send now' })
     await send.waitFor()
-    if (split) {
+    if (answer.notice) {
       assert.equal(await alert.innerText(), expected)
       const box = await alert.boundingBox()
       assert.ok(box && box.x >= 0 && box.x + box.width <= width, 'The alert fits the viewport')
@@ -94,11 +94,19 @@ async function exercise(browser, code, width, split) {
       assert.deepEqual(reports, [])
     }
     assert.deepEqual(offers, [], 'Fallback sends no Friday offer')
-    console.log(`Live ${split ? 'split warning and basic voice' : 'silent fallback'} passed at ${width}px`)
+    console.log(`Live ${answer.name} passed at ${width}px`)
   } finally {
     await context.close()
   }
 }
+
+// Only a 200 answer from the Friday check may show its reason. Error answers keep the silent fallback, as before B509.
+const answers = [
+  { name: 'split warning and basic voice', status: 200, json: { ok: false, stores: 'split', error: splitError }, notice: true },
+  { name: 'silent fallback', status: 200, json: { ok: false }, notice: false },
+  { name: 'signed-out 401 stays silent', status: 401, json: { error: 'Sign in required.' }, notice: false },
+  { name: 'server error 502 stays silent', status: 502, json: { error: 'Friday worker failed.' }, notice: false },
+]
 
 async function main() {
   const { outputFiles: [code] } = await esbuild.build({
@@ -122,8 +130,7 @@ async function main() {
   const browser = await getBrowser({ local: true })
   try {
     for (const width of [320, 1280]) {
-      await exercise(browser, code.text, width, true)
-      await exercise(browser, code.text, width, false)
+      for (const answer of answers) await exercise(browser, code.text, width, answer)
     }
   } finally {
     await browser.close()

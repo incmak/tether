@@ -14,7 +14,7 @@ AGENT = '/mobile/api/live/agent'
 LIMIT = 64 * 1024
 STORES_TIMEOUT = 0.5
 STORE_WORDS = {'notes': 'notes', 'tether': 'Tether data', 'config': 'settings', 'cache': 'cache'}
-_last_stores_status = None
+_last_stores_line = None
 
 
 def handles(path):
@@ -44,7 +44,7 @@ def compare(ours, theirs):
 
 
 def check_stores():
-    global _last_stores_status
+    global _last_stores_line
     ours = paths.shared_roots()
     status, names = 'unchecked', []
     try:
@@ -66,14 +66,15 @@ def check_stores():
             theirs = body.get('stores') if isinstance(body, dict) else None
             status, names = compare(ours, theirs)
             detail = 'malformed'
-    if status != _last_stores_status:
-        _last_stores_status = status
-        message = f'Friday stores: {status}'
-        if status == 'split':
-            details = ', '.join(f'({name}): server {ours[name]}, worker {theirs[name]}' for name in names)
-            message += ' ' + details.replace('\r', r'\r').replace('\n', r'\n')
-        elif status == 'unchecked':
-            message += f' ({detail})'
+    message = f'Friday stores: {status}'
+    if status == 'split':
+        details = ', '.join(f'({name}): server {ours[name]}, worker {theirs[name]}' for name in names)
+        message += ' ' + details.replace('\r', r'\r').replace('\n', r'\n')
+    elif status == 'unchecked':
+        message += f' ({detail})'
+    # Log each change of the whole line, so a new split folder or a new reason is in the journal too.
+    if message != _last_stores_line:
+        _last_stores_line = message
         print(message, file=sys.stderr, flush=True)
     return status, names
 
