@@ -4,17 +4,17 @@ import { StickyNote, X } from 'lucide-react'
 import { errorText, type Api } from './api'
 import { chipLabel, NOTES_PATH as PATH, type HeldTopic } from './fridayNotes'
 import { HeldDraft } from './HeldDraft'
+import { followNote } from './heldNoteFocus'
 type HeldNote = HeldTopic['notes'][number]
+type FocusPlan = { topic?: { id: string; before: HeldNote[]; wanted: number[] }; keys: string[] }
 
 // A note is armed by what it says, not by its place: a refresh can shift places under the finger.
 // Twins (one batch can save the same text twice, with the same time) differ by their copy number.
-// List the note's key first, then lower copy numbers in case a refresh removed an earlier twin.
-const twinKeys = (topicId: string, notes: HeldNote[], index: number) => {
+const noteKey = (topicId: string, notes: HeldNote[], index: number) => {
   const note = notes[index]
   const copy = notes.slice(0, index).filter(other => other.at === note.at && other.text === note.text).length
-  return Array.from({ length: copy + 1 }, (_, offset) => `${topicId}\n${note.at}\n${copy - offset}\n${note.text}`)
+  return `${topicId}\n${note.at}\n${copy}\n${note.text}`
 }
-const noteKey = (topicId: string, notes: HeldNote[], index: number) => twinKeys(topicId, notes, index)[0]
 const clearKey = (topic: HeldTopic) => `${topic.id}\nclear`
 const FOCUSABLE = 'button:not(:disabled), [href], input, select, textarea, [tabindex]:not([tabindex="-1"])'
 
@@ -30,8 +30,8 @@ export function HeldNotes({ api, topics, refresh, onEmpty, show }: Props) {
   const chip = useRef<HTMLButtonElement>(null)
   const root = useRef<HTMLDivElement>(null)
   const sheet = useRef<HTMLDivElement>(null)
-  // Where focus goes after a remove: the first of these keys still on screen, else the sheet.
-  const focusNext = useRef<string[] | null>(null)
+  // After a remove, follow a note through the refresh before trying the fallback keys.
+  const focusNext = useRef<FocusPlan | null>(null)
   // True while focus is on the chip or in the sheet; both unmount with the last note (no blur event then).
   const focusInside = useRef(false)
   const sheetId = useId()
@@ -55,18 +55,27 @@ export function HeldNotes({ api, topics, refresh, onEmpty, show }: Props) {
 
   useLayoutEffect(() => {
     if (busy) return
+    const plan = focusNext.current
+    focusNext.current = null
     if (!topics.length) {
-      if (focusNext.current || focusInside.current) onEmpty?.()
-      focusNext.current = null; focusInside.current = false
+      if (plan || focusInside.current) onEmpty?.()
+      focusInside.current = false
       return
     }
-    const keys = focusNext.current
-    if (!keys) return
-    focusNext.current = null
+    if (!plan) return
+    let keys = plan.keys
+    const wanted = plan.topic
+    if (wanted) {
+      const topic = topics.find(item => item.id === wanted.id)
+      if (topic) {
+        const index = followNote(wanted.before, topic.notes, wanted.wanted)
+        if (index >= 0) keys = [noteKey(topic.id, topic.notes, index), ...keys]
+      }
+    }
     const buttons = [...(sheet.current?.querySelectorAll<HTMLElement>('[data-key]') ?? [])]
     const target = keys.map(key => buttons.find(button => button.dataset.key === key)).find(Boolean)
     ;(target ?? sheet.current)?.focus()
-  }, [shape, busy, topics.length, onEmpty])
+  }, [busy, topics, onEmpty])
 
   // A new request waits for a list that has its revision; a refresh is asked for once.
   useEffect(() => {
@@ -118,20 +127,22 @@ export function HeldNotes({ api, topics, refresh, onEmpty, show }: Props) {
   if (!topics.length) return null
   const { lead, count } = chipLabel(topics)
 
-  // Focus order after a remove: the next note, the one before, this topic's clear button, then the next topics.
-  function afterRemove(topicIndex: number, noteIndex?: number) {
+  // Focus order after a remove: later notes, earlier notes, this topic's clear button, then the other topics.
+  function afterRemove(topicIndex: number, noteIndex?: number): FocusPlan {
     const topic = topics[topicIndex]
-    const keys: string[] = []
+    const plan: FocusPlan = { keys: [] }
     if (noteIndex !== undefined) {
-      const rest = topic.notes.filter((_, i) => i !== noteIndex)
-      const nextIndex = noteIndex < rest.length ? noteIndex : noteIndex - 1
-      if (rest[nextIndex]) keys.push(...twinKeys(topic.id, rest, nextIndex), clearKey(topic))
+      const wanted: number[] = []
+      for (let i = noteIndex + 1; i < topic.notes.length; i++) wanted.push(i)
+      for (let i = noteIndex - 1; i >= 0; i--) wanted.push(i)
+      plan.topic = { id: topic.id, before: topic.notes, wanted }
+      plan.keys.push(clearKey(topic))
     }
     for (const other of [...topics.slice(topicIndex + 1), ...topics.slice(0, topicIndex).reverse()]) {
-      if (other.notes[0]) keys.push(noteKey(other.id, other.notes, 0))
-      keys.push(clearKey(other))
+      if (other.notes[0]) plan.keys.push(noteKey(other.id, other.notes, 0))
+      plan.keys.push(clearKey(other))
     }
-    return keys
+    return plan
   }
 
   async function remove(topicIndex: number, noteIndex?: number) {
@@ -145,14 +156,14 @@ export function HeldNotes({ api, topics, refresh, onEmpty, show }: Props) {
         ? { id: topic.id, count: topic.notes.length, texts: topic.notes.map(item => item.text) }
         : { id: topic.id, note: noteIndex + 1, text: topic.notes[noteIndex].text })
       setArming({ key: '', shape: '' }); setProblem('')
-      focusNext.current = next
     } catch (failure) {
       // A failed delete disarms too: the next delete starts again from one tap that only arms.
       setArming({ key: '', shape: '' }); setProblem(errorText(failure))
-      // The tapped button was disabled while busy; bring focus back to it, or its neighbour if it is gone.
-      const own = noteIndex === undefined ? [key] : twinKeys(topic.id, topic.notes, noteIndex)
-      focusNext.current = [...own, ...next]
+      // The tapped button was disabled while busy. Try it first if it survived.
+      if (next.topic && noteIndex !== undefined) next.topic.wanted.unshift(noteIndex)
+      else next.keys.unshift(key)
     } finally {
+      focusNext.current = next
       await refresh()
       setBusy(false)
     }

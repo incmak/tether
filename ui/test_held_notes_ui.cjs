@@ -46,6 +46,7 @@ const two = [
 const twins = [topic('T1', 'Urgent Call Spec', [note('Ring twice.', 1), note('Ring twice.', 1), note('Use Twilio.', 2)])]
 const apart = [topic('T1', 'Urgent Call Spec', [note('Ring twice.', 1), note('Use Twilio.', 1), note('Ring twice.', 1)])]
 const shiftedTwins = [topic('T1', 'Urgent Call Spec', [note('Ring twice.', 1), note('Call Ana.', 1), note('Ring twice.', 1), note('Use Twilio.', 2)])]
+const threeTwins = [note('Twin', 1), note('Between', 2), note('Twin', 1), note('After', 3), note('Twin', 1), note('End', 4)]
 const long = [topic('T1', 'Urgent Call Spec', Array.from({ length: 14 }, (_, n) => note(`Note ${n + 1}: ring for 30 seconds, then fall back to a push.`, n)))]
 
 async function main() {
@@ -175,6 +176,35 @@ async function main() {
       const shiftedNextFocus = await page.evaluate(() => document.activeElement?.getAttribute('aria-label'))
       check(`a successful removal focuses the next twin after its copy number changes at ${width}`,
         shiftedNextFocus === 'Remove note 1', shiftedNextFocus)
+
+      for (const { name, removed, tapped, refused, label, text } of [
+        { name: 'a 409 follows the tapped middle twin when the first twin is gone',
+          removed: [0], tapped: 3, refused: true, label: 'Remove note 2', text: 'Twin' },
+        { name: 'a 409 focuses After when the tapped middle twin is gone',
+          removed: [2], tapped: 3, refused: true, label: 'Remove note 3', text: 'After' },
+        { name: 'a successful removal follows the next twin when the first twin is also gone',
+          removed: [0, 1], tapped: 2, refused: false, label: 'Remove note 1', text: 'Twin' },
+      ]) {
+        await open([topic('T1', 'Urgent Call Spec', threeTwins)], size)
+        const remaining = threeTwins.filter((_, index) => !removed.includes(index))
+        await page.evaluate(({ listing, refused }) => {
+          window.onDrop = () => {
+            window.listing = listing
+            if (refused) throw new Error('Those notes changed. Look at the list again.')
+            return { ok: true }
+          }
+        }, { listing: [topic('T1', 'Urgent Call Spec', remaining)], refused })
+        await page.getByRole('button', { name: `Remove note ${tapped}`, exact: true }).click()
+        await page.getByRole('button', { name: `Confirm: remove note ${tapped}`, exact: true }).click()
+        if (refused) await page.getByRole('alert').waitFor()
+        await page.locator('.live-held-remove').nth(remaining.length).waitFor({ state: 'detached' })
+        await page.locator('.live-held-remove:not(:disabled)').first().waitFor()
+        const focused = await page.evaluate(() => ({
+          label: document.activeElement?.getAttribute('aria-label'),
+          text: document.activeElement?.closest('li')?.querySelector('span')?.textContent,
+        }))
+        check(`${name} at ${width}`, focused.label === label && focused.text === text, JSON.stringify(focused))
+      }
     }
 
     // 3. Clear topic posts the id and the note count the user saw.

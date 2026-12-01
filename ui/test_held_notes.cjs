@@ -18,11 +18,89 @@ function load(file, imports = {}, globals = {}) {
 
 const imports = { './api': { errorText: error => error.message } }
 const { chipLabel, closeDraft, dropNotes, editPrompt, makePrompt, sendPrompt } = load('fridayNotes.ts', imports)
+const { followNote } = load('heldNoteFocus.ts')
 const docs = { id: 'T1', title: 'Docs', chat: '', state: 'open', notes: [{ text: 'Keep this.', at: 100 }] }
 const api = {
   id: 'T2', title: 'API', chat: '', state: 'open',
   notes: [{ text: 'Use port 8080.', at: 101 }, { text: 'Keep the route.', at: 102 }],
 }
+
+const twin = { at: 1, text: 'Twin' }
+const between = { at: 2, text: 'Between' }
+const afterTwin = { at: 3, text: 'After' }
+const end = { at: 4, text: 'End' }
+const threeTwins = [twin, between, twin, afterTwin, twin, end]
+
+test('a refused removal follows the middle twin after the first twin is removed', () => {
+  assert.equal(followNote(threeTwins, [between, twin, afterTwin, twin, end], [2, 3, 4, 5, 1, 0]), 1)
+})
+
+test('a refused removal follows After when the tapped middle twin is gone', () => {
+  assert.equal(followNote(threeTwins, [twin, between, afterTwin, twin, end], [2, 3, 4, 5, 1, 0]), 2)
+})
+
+test('a successful removal of Between follows the next twin even if the first twin is also gone', () => {
+  assert.equal(followNote(threeTwins, [twin, afterTwin, twin, end], [2, 3, 4, 5, 0]), 0)
+})
+
+test('a new note with the same text at a different time cannot stand in for an old note', () => {
+  assert.equal(followNote([twin], [{ ...twin, at: 2 }], [0]), -1)
+})
+
+test('followNote agrees with every possible fit over lists of up to six notes', () => {
+  const start = performance.now()
+  const alphabet = ['A', 'B', 'C'].map((text, at) => ({ at, text }))
+  const appended = { at: 999, text: 'N' }
+  const firstWantedPlace = (fit, wanted) => wanted.map(index => fit.indexOf(index)).find(index => index >= 0) ?? -1
+  let cases = 0
+  for (let length = 1; length <= 6; length++) {
+    const identities = Array.from({ length }, (_, index) => index)
+    const subsets = Array.from({ length: 2 ** length }, (_, mask) => identities.filter(index => mask & (1 << index)))
+    for (let encoding = 0; encoding < 3 ** length; encoding++) {
+      const before = identities.map(index => alphabet[Math.floor(encoding / (3 ** index)) % 3])
+      const notesAt = fit => fit.map(index => before[index])
+      const key = notes => notes.map(note => note.text).join('')
+      const fitsByPrefix = new Map()
+      // Enumerate every subsequence of old identities. Twins can produce the same prefix.
+      for (const fit of subsets) {
+        const prefix = key(notesAt(fit))
+        if (!fitsByPrefix.has(prefix)) fitsByPrefix.set(prefix, [])
+        fitsByPrefix.get(prefix).push(fit)
+      }
+      for (const tapped of identities) {
+        const next = [...identities.slice(tapped + 1), ...identities.slice(0, tapped).reverse()]
+        const retry = [tapped, ...next]
+        const tappedBit = 1 << tapped
+        for (let mask = 0; mask < subsets.length; mask++) {
+          if (!(mask & tappedBit)) continue
+          const withTapped = subsets[mask]
+          const withoutTapped = subsets[mask ^ tappedBit]
+          const variants = [[withTapped, retry], [withoutTapped, retry], [withoutTapped, next]]
+          // Append in one of the three variants, rotating through them as the cases advance.
+          const appendTo = (cases / 3) % 3
+          for (const [variant, [kept, wanted]] of variants.entries()) {
+            const after = notesAt(kept)
+            const fits = fitsByPrefix.get(key(after))
+            if (variant === appendTo) after.push(appended)
+            let expected = -1
+            for (const index of wanted) {
+              expected = Math.max(...fits.map(fit => fit.indexOf(index)))
+              if (expected >= 0) break
+            }
+            const actual = followNote(before, after, wanted)
+            if (actual !== expected) assert.equal(actual, expected, `${key(before)} -> ${key(after)}, wanted ${wanted}, kept ${kept}`)
+            const answer = firstWantedPlace(fits[0], wanted)
+            if (fits.every(fit => firstWantedPlace(fit, wanted) === answer)) {
+              assert.equal(actual, firstWantedPlace(kept, wanted))
+            }
+            cases++
+          }
+        }
+      }
+    }
+  }
+  console.log(`followNote exhaustive: ${cases} cases in ${(performance.now() - start).toFixed(1)} ms`)
+})
 
 test('one topic shows its title and note count', () => {
   const { lead, count } = chipLabel([api])

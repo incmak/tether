@@ -8,6 +8,7 @@ import re
 import tempfile
 import time
 import unicodedata
+from typing import NamedTuple
 from urllib.parse import parse_qs, urlsplit
 
 try:
@@ -230,22 +231,30 @@ def public(topic):
     return result
 
 
-# A topic name is a list of tokens. Letters and numbers start words. Symbols start symbol runs.
-# Marks continue either kind of token. Skip format characters in words and keep them within
-# symbol runs to preserve sequences such as emoji with ZWJ. Drop trailing format characters
-# except for tags through CANCEL TAG, which complete an emoji tag sequence such as a flag.
-# Ignore marks and format characters without a preceding token. Drop variation selectors everywhere.
-# All other characters separate tokens. Punctuation cannot distinguish names with tokens, so C#
-# equals C and Release! equals Release?, just as URGENT-call spec equals Urgent Call Spec.
-# This also lets spoken हिन्दी नोट्स match typed हिन्दी  नोट्स!.
+class Forms(NamedTuple):
+    words: str
+    full: str
+    symbols: tuple[str, ...]
+
+
+# A topic name is a list of tokens. Letters and numbers start words. Symbols, unassigned,
+# private-use and surrogate characters start symbol runs so they can distinguish names.
+# Marks continue either token. A mark without a token starts a symbol run. Keep punctuation
+# directly before that mark so keycaps such as #⃣ and *⃣ stay distinct.
+# Spaces and control characters separate tokens. Punctuation also separates tokens except
+# before a mark as above. This lets URGENT-call spec match Urgent Call Spec and spoken
+# हिन्दी नोट्स match typed हिन्दी  नोट्स!. As a result C# equals C and Release! equals Release?.
+# Drop variation selectors so text and emoji presentation match. Skip format characters in words
+# so optional joiners do not change the word. Keep them within symbol runs to preserve sequences
+# such as emoji with ZWJ. Ignore format characters outside tokens and drop them at the end of a
+# symbol run, where they join nothing, except tags through CANCEL TAG, which complete a sequence.
 # With no tokens, collapse whitespace in the text with selectors removed. If that is empty,
 # collapse whitespace in the original NFKC casefolded text. Only a blank name gives an empty form.
-def _forms(name) -> tuple[str, str]:
+def _forms(name) -> Forms:
     folded = unicodedata.normalize('NFKC', name).casefold()
     text = ''.join(char for char in unicodedata.normalize('NFKC', folded)
                    if not ('\ufe00' <= char <= '\ufe0f' or '\U000e0100' <= char <= '\U000e01ef'))
-    words, tokens, token = [], [], []
-    kinds = {'L': 'word', 'N': 'word', 'S': 'symbol'}
+    words, tokens, symbols, token = [], [], [], []
     kind = None
 
     def finish_token():
@@ -260,37 +269,43 @@ def _forms(name) -> tuple[str, str]:
         tokens.append(value)
         if kind == 'word':
             words.append(value)
+        else:
+            symbols.append(value)
         token.clear()
 
-    for char in text:
+    for index, char in enumerate(text):
         category = unicodedata.category(char)
         if category == 'Cf':
             if kind == 'symbol':
                 token.append(char)
             continue
         if category.startswith('M'):
-            if token:
-                token.append(char)
+            if not token:
+                kind = 'symbol'
+                if index and unicodedata.category(text[index - 1]).startswith('P'):
+                    token.append(text[index - 1])
+            token.append(char)
             continue
-        next_kind = kinds.get(category[0])
+        if category[0] in 'ZP' or category == 'Cc':
+            finish_token()
+            kind = None
+            continue
+        next_kind = 'word' if category[0] in 'LN' else 'symbol'
         if next_kind != kind:
             finish_token()
             kind = next_kind
-        if kind:
-            token.append(char)
+        token.append(char)
     finish_token()
     full = ' '.join(tokens) if tokens else ' '.join(text.split()) or ' '.join(folded.split())
-    return ' '.join(words), full
+    return Forms(' '.join(words), full, tuple(symbols))
 
 
-def _same_name(title, name):
-    words, full = _forms(name)
-    title_words, title_full = _forms(title)
-    return title_words == words if words and words == full else title_full == full
+def _same_name(title: Forms, name: Forms):
+    return title.words == name.words if name.words and name.words == name.full else title.full == name.full
 
 
 def find(topics, name, *, open_only=True, match_sent=False):
-    words, full = _forms(name)
+    words, full, symbols = _forms(name)
     if not full:
         return None
     spoken = bool(words) and words == full
@@ -298,18 +313,23 @@ def find(topics, name, *, open_only=True, match_sent=False):
     for topic in topics:
         if open_only and topic['state'] != 'open':
             continue
-        title_words, title_full = _forms(topic['title'])
+        title_words, title_full, _ = _forms(topic['title'])
         title = title_words if spoken else title_full
         if title == full:
             exact.append((topic, title_full))
         elif (topic['state'] == 'open' or match_sent) and words and title_words and (
-                f' {full} ' in f' {title} ' or f' {title} ' in f' {full} '):
+                f' {full} ' in f' {title} ' or f' {title} ' in f' {full} ') and (
+                not symbols or all(symbol in title_full.split(' ') for symbol in symbols)):
             matches.append(topic)
     if exact:
         exact = [match for match in exact if match[1] == full] or exact
         matches = [topic for topic, _ in exact]
         if not match_sent and len({title_full for _, title_full in exact}) == 1:
             return matches[0]
+    return _single_match(matches)
+
+
+def _single_match(matches):
     if len(matches) > 1:
         titles = ', '.join(topic['title'] for topic in matches)
         raise NotesError(f'Several topics match: {titles}. Which one?')
@@ -499,6 +519,22 @@ def friday_target(handler, *, draft_runtime):
         handler.respond(503, {'error': 'Live chats could not be read.'})
 
 
+def _draft_topic(topics, name):
+    opened = [item for item in topics if _open_chat(item['draft'])]
+    closed = [item for item in topics if item['draft']['state'] == 'closed']
+    wanted = _forms(name)
+    titles = [(item, _forms(item['title'])) for item in opened + closed]
+    matches = [(item, form) for item, form in titles if form.full == wanted.full]
+    if not matches and wanted.words and wanted.words == wanted.full:
+        matches = [(item, form) for item, form in titles if _same_name(form, wanted)]
+        if len({form.full for _, form in matches}) > 1:
+            return _single_match([item for item, _ in matches])
+    if matches:
+        return _single_match([item for item, _ in matches if _open_chat(item['draft'])] or
+                             [item for item, _ in matches])
+    return find(opened, name, open_only=False, match_sent=True)
+
+
 def get(handler, *, draft_runtime):
     import friday_drafts
 
@@ -517,12 +553,7 @@ def get(handler, *, draft_runtime):
         if name:
             topics = result['topics']
             if scope == 'draft':
-                opened = [item for item in topics if _open_chat(item['draft'])]
-                exact = [item for item in opened if _same_name(item['title'], name)]
-                # An exact repeat of a close must never close a different topic by partial match.
-                closed = [item for item in topics if item['draft']['state'] == 'closed'
-                          and _same_name(item['title'], name)]
-                topic = find(exact or closed or opened, name, open_only=False, match_sent=True)
+                topic = _draft_topic(topics, name)
             else:
                 topic = find(topics, name, open_only=scope == 'open')
             if topic is None:

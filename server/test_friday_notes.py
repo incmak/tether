@@ -131,12 +131,15 @@ class FridayNotesTests(unittest.TestCase):
     def test_name_match_does_not_partially_match_a_title_without_words(self):
         self.assertIsNone(notes.find([self.hold('???')], 'release ???'))
 
-    def test_name_match_appends_when_a_longer_name_contains_the_title(self):
-        saved = self.hold('Release', ['First.'])
-        self.assertEqual(self.hold('Release 🚀', ['Second.'])['id'], saved['id'])
-        self.assertEqual(self.hold('Release 🛑', ['Third.'])['id'], saved['id'])
-        topic, = notes.listing(NOW)['topics']
-        self.assertEqual([note['text'] for note in topic['notes']], ['First.', 'Second.', 'Third.'])
+    def test_name_match_keeps_each_named_symbol_with_a_plain_title_present(self):
+        self.hold('Release')
+        self.hold('Release 🚀')
+        self.hold('Release 🛑')
+        topics = notes.listing(NOW)['topics']
+        self.assertEqual(len(topics), 3)
+        for name, expected in (('Release 🛑', 'T3'), ('release', 'T1'), ('Release 🚀', 'T2')):
+            with self.subTest(name=name):
+                self.assertEqual(notes.find(topics, name)['id'], expected)
 
     def test_name_match_refuses_ambiguous_spoken_names(self):
         launch = self.hold('Release 🚀')
@@ -195,6 +198,63 @@ class FridayNotesTests(unittest.TestCase):
     def test_name_match_ignores_symbols_in_titles_for_spoken_names(self):
         saved = self.hold('Release 🚀 plan')
         self.assertEqual(notes.find([saved], 'release plan'), saved)
+
+    def test_name_match_keeps_punctuation_keycaps_after_words(self):
+        first = self.hold('Release #️⃣')
+        self.hold('Release *️⃣')
+        topics = notes.listing(NOW)['topics']
+        self.assertEqual(len(topics), 2)
+        self.assertEqual(notes.find(topics, 'Release #️⃣'), first)
+
+    def test_name_match_keeps_marks_after_spaces(self):
+        acute = self.hold('Release ´')
+        diaeresis = self.hold('Release ¨')
+        topics = notes.listing(NOW)['topics']
+        self.assertEqual(len(topics), 2)
+        self.assertEqual(notes.find(topics, 'Release ´'), acute)
+        self.assertEqual(notes.find(topics, 'Release ¨'), diaeresis)
+
+    def test_name_match_keeps_new_emoji_and_private_use_characters(self):
+        self.hold('Release')
+        emoji = self.hold('Release 🫩')
+        self.hold('Release \ue000')
+        topics = notes.listing(NOW)['topics']
+        self.assertEqual(len(topics), 3)
+        self.assertEqual(notes.find(topics, 'Release 🫩'), emoji)
+
+    def test_name_match_distinguishes_symbol_only_keycaps(self):
+        self.hold('#️⃣')
+        self.hold('*️⃣')
+        self.assertEqual(len(notes.listing(NOW)['topics']), 2)
+
+    def test_name_match_distinguishes_a_digit_keycap_from_a_digit(self):
+        self.hold('Release 1️⃣')
+        self.hold('Release 1')
+        self.assertEqual(len(notes.listing(NOW)['topics']), 2)
+
+    def test_name_match_requires_the_named_symbol_in_a_partial_title(self):
+        self.hold('Release')
+        self.hold('Release 🚀 plan')
+        self.assertEqual(len(notes.listing(NOW)['topics']), 2)
+
+    def test_name_match_accepts_a_shorter_title_with_the_named_symbol(self):
+        saved = self.hold('Release 🚀')
+        self.assertEqual(self.hold('Release 🚀 plan')['id'], saved['id'])
+        self.assertEqual(len(notes.listing(NOW)['topics']), 1)
+
+    def test_name_match_accepts_a_longer_title_with_the_named_symbol(self):
+        saved = self.hold('Release 🚀 plan')
+        self.assertEqual(notes.find([saved], 'Release 🚀'), saved)
+
+    def test_name_match_accepts_a_partial_words_only_title(self):
+        saved = self.hold('Release')
+        self.assertEqual(self.hold('Release plan')['id'], saved['id'])
+        self.assertEqual(len(notes.listing(NOW)['topics']), 1)
+
+    def test_name_match_accepts_an_unambiguous_spoken_name_for_a_decorated_title(self):
+        saved = self.hold('Release 🚀')
+        self.assertEqual(self.hold('release', ['More.'])['id'], saved['id'])
+        self.assertEqual(len(notes.listing(NOW)['topics']), 1)
 
     def test_ambiguous_containment_refuses_writes_and_exact_match_wins(self):
         first = self.hold('API Server')
