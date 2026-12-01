@@ -22,6 +22,7 @@ import unicodedata
 
 import agents
 import audit
+import commit_gate
 import continuations
 import helper_tabs
 import injected_prompts
@@ -168,7 +169,7 @@ def _sanitize(row):
         row['counts'] = _clean_reviewer_counts(row['counts'])
     approved = row.pop('approved_state', None)
     if (_is_link(row) and isinstance(approved, dict)
-            and approved.keys() - {'folder', 'at'} == {'commit', 'dirty', 'mark'}
+            and approved.keys() - {'folder', 'at', 'git_dir'} == {'commit', 'dirty', 'mark'}
             and (approved['commit'] is None or isinstance(approved['commit'], str))
             and (approved['dirty'] is None or type(approved['dirty']) is bool)
             and (approved['mark'] is None or isinstance(approved['mark'], str))
@@ -177,6 +178,9 @@ def _sanitize(row):
                  (type(approved['at']) is int or type(approved['at']) is float and math.isfinite(approved['at']))
                  and approved['at'] >= 0)):
         # Older approvals used a different digest. Keep their commit and dirty state.
+        if 'git_dir' in approved and not _is_git_dir(approved['git_dir']):
+            approved = dict(approved)
+            approved.pop('git_dir')
         folder = row.get('review_folder')
         row['approved_state'] = approved if 'folder' in approved else {
             **approved, 'mark': None, 'folder': folder if isinstance(folder, str) else None}
@@ -193,6 +197,9 @@ def _sanitize(row):
     for field in ('review_folder', 'follow_up_folder', 'approved_folder'):
         if not isinstance(row.get(field), str):
             row.pop(field, None)
+    for folder, identity in (('review_folder', 'review_git_dir'), ('follow_up_folder', 'follow_up_git_dir')):
+        if folder not in row or not _is_git_dir(row.get(identity)):
+            row.pop(identity, None)
     for field in ('review_repo', 'approved_repo'):
         if not _is_repo(row.get(field)):
             row.pop(field, None)
@@ -722,6 +729,11 @@ def _is_repo(value):
             and type(value['dev']) is int and type(value['ino']) is int)
 
 
+def _is_git_dir(value):
+    return (isinstance(value, dict) and value.keys() == {'path', 'dev', 'ino'}
+            and commit_gate.git_dir_key(value) is not None)
+
+
 def approved_commits():
     """{worker: {reviewer: {'commit': full hash, 'at': Unix seconds, 'folder': worktree or None, 'repo': identity or
     None}}} for approvals bound to a commit with a clean tree. 'folder' is the worktree whose clean HEAD the approval
@@ -1080,13 +1092,13 @@ def _follow_up_change(link, worker, scope):
     if before is None:  # older links may only have the review's binding
         commit = link.get('approved_dirty') or link.get('review_commit')
         before = dict(commit=commit, dirty=False if commit and link.get('review_clean') else None,
-                      folder=link.get('review_folder'))
+                      folder=link.get('review_folder'), git_dir=link.get('review_git_dir'))
     folder, at = before.get('folder'), before.get('at')
     fields = ('commit', 'dirty', 'mark')
     if (at is None or scope is None) and all(before.get(field) is None for field in fields):
         return False, None  # no verdict baseline
     # With no saved folder, resolve it as the verdict's HEAD read did: the usual request rule.
-    entry = dict(_review_entry(worker, folder), review_after=at) if folder else worker
+    entry = dict(_review_entry(worker, folder, before.get('git_dir')), review_after=at) if folder else worker
     live = _call(scope, entry)
     if not isinstance(live, dict) or not isinstance(live.get('commit'), str):
         return None, None
@@ -1217,19 +1229,44 @@ def _call(callback, entry):
         return None
 
 
-def _review_entry(worker, folder):
+def _review_entry(worker, folder, git_dir=None):
     """Pass the request's folder to a Git lookup without changing the live pane entry."""
-    return dict(worker, review_folder=folder) if isinstance(folder, str) and folder else worker
+    if isinstance(folder, str) and folder:
+        entry = dict(worker, review_folder=folder)
+        if _is_git_dir(git_dir):
+            entry['review_git_dir'] = dict(git_dir)
+        else:
+            entry.pop('review_git_dir', None)
+        return entry
+    if 'review_git_dir' in worker:
+        return {key: value for key, value in worker.items() if key != 'review_git_dir'}
+    return worker
+
+
+def _save_follow_up_folder(link, target):
+    link['follow_up_folder'] = target['folder']
+    if _is_git_dir(target.get('git_dir')):
+        link['follow_up_git_dir'] = dict(target['git_dir'])
+    else:
+        link.pop('follow_up_git_dir', None)
 
 
 def _verdict_state(link, worker, scope, commit=None, verified_folder=None):
     """Read the verdict's worktree before delivery can start another worker turn. When the scope read fails, keep the
     approved commit and the worktree that the HEAD read just verified, so a later commit there is still a change."""
-    folder = link.get('review_folder') or verified_folder
-    live = _call(scope, _review_entry(worker, folder))
+    bound_folder = link.get('review_folder')
+    folder = bound_folder or verified_folder
+    git_dir = link.get('review_git_dir') if bound_folder else None
+    live = _call(scope, _review_entry(worker, folder, git_dir))
     live = live if isinstance(live, dict) else {}
-    return dict(commit=live.get('commit') or commit, dirty=live.get('dirty'), mark=live.get('mark'),
-                folder=folder or live.get('folder'))
+    verdict = dict(commit=live.get('commit') or commit, dirty=live.get('dirty'), mark=live.get('mark'),
+                   folder=folder or live.get('folder'))
+    if _is_git_dir(live.get('git_dir')):
+        git_dir = live['git_dir']
+    # Keep the bound identity when Git could not read the scope.
+    if _is_git_dir(git_dir):
+        verdict['git_dir'] = dict(git_dir)
+    return verdict
 
 
 def _request_text(value):
@@ -1879,7 +1916,7 @@ def _step(link, cap, snapshot, entries, status, send, last_reply, awaiting, clea
                     link['stale_commit'] = stale
                     link['stale_unreadable'] = bool(stale) and current is None
                     if verdict is not None and verdict['folder']:
-                        link['follow_up_folder'] = verdict['folder']
+                        _save_follow_up_folder(link, verdict)
                     _record_round(cap, link, 'stale_rounds')
                     link['seen_working'] = True
                     link['awaiting'] = False
@@ -2072,19 +2109,21 @@ def _step(link, cap, snapshot, entries, status, send, last_reply, awaiting, clea
                 return link
             folder = target.get('folder')
             if folder:
-                link['follow_up_folder'] = folder
+                _save_follow_up_folder(link, target)
             if (approved_dirty and folder == approved.get('folder', link.get('review_folder'))
                     and target['commit'] != approved_dirty and target.get('dirty') is False):
                 link['confirm_commit'] = approved_dirty
         if _turn_ended_on_limit(worker):
             link.pop('confirm_commit', None)
             link.pop('follow_up_folder', None)
+            link.pop('follow_up_git_dir', None)
             link['seen_working'] = False
             return link
         if _at_cap(cap) or cap.get('unreadable'):
             _pause_at_limit(cap, link)
             link.pop('confirm_commit', None)
             link.pop('follow_up_folder', None)
+            link.pop('follow_up_git_dir', None)
             link['seen_working'] = False
             return link
         reviewer_state = status(reviewer)['state']
@@ -2100,11 +2139,15 @@ def _step(link, cap, snapshot, entries, status, send, last_reply, awaiting, clea
                 if now < link['scope_retry_at'] <= now + SCOPE_BACKOFF[-1]:
                     return link
             if target is None:
-                target = _call(scope, _review_entry(worker, link.get('follow_up_folder')))
+                target = _call(scope, _review_entry(worker, link.get('follow_up_folder'), link.get('follow_up_git_dir')))
             target = target if isinstance(target, dict) and isinstance(target.get('commit'), str) else None
             if target is not None and isinstance(target.get('folder'), str):
                 # B368: the repository of this folder, read now, before the request names the commit and folder.
                 target = {**target, 'repo': review_scope.repo_identity(target['folder'])}
+                if _is_git_dir(target.get('git_dir')):
+                    expected = commit_gate.git_dir_key(target['git_dir'])
+                    if commit_gate.live_git_dir_key(target['folder']) != expected:
+                        target = None
             if target is None and was_bound:
                 now = time.time()
                 since = min(link.get('scope_since', now), now)  # a clock moved back must not stretch the wait
@@ -2117,9 +2160,9 @@ def _step(link, cap, snapshot, entries, status, send, last_reply, awaiting, clea
                     return link
                 # Still unreadable. A timeout does not show that an approval is for the current commit: the review
                 # stops and the user decides. The user's next prompt restarts reviews without the old binding.
-                for key in ('review_commit', 'review_clean', 'review_folder', 'review_repo', 'stale_commit',
-                            'stale_delivered',
-                            'stale_unreadable', 'confirm_commit', 'follow_up_folder', *SCOPE_RETRY_FIELDS):
+                for key in ('review_commit', 'review_clean', 'review_folder', 'review_repo', 'review_git_dir',
+                            'stale_commit', 'stale_delivered', 'stale_unreadable', 'confirm_commit',
+                            'follow_up_folder', 'follow_up_git_dir', *SCOPE_RETRY_FIELDS):
                     link.pop(key, None)
                 cap['unreadable'] = True
                 link['seen_working'] = False
@@ -2179,6 +2222,9 @@ def _step(link, cap, snapshot, entries, status, send, last_reply, awaiting, clea
                     f"Its last reply:\n\n{last_reply(worker)[:1500]}\n\nTranscript: {worker.get('transcript', '')}")
             before = _digest(last_reply(reviewer))
             mark = work_mark(_review_entry(worker, target and target.get('folder'))) if work_mark is not None else None
+            if (target is not None and _is_git_dir(target.get('git_dir'))
+                    and commit_gate.live_git_dir_key(target['folder']) != commit_gate.git_dir_key(target['git_dir'])):
+                return link  # B524: the worktree was replaced during the reads above; the next tick reads it again
             if not _linked(link, snapshot, entries):
                 return link  # stopped or replaced during the reads above: no request for a link that is gone
             try:
@@ -2198,10 +2244,12 @@ def _step(link, cap, snapshot, entries, status, send, last_reply, awaiting, clea
             link.pop('stale_unreadable', None)
             link.pop('confirm_commit', None)
             link.pop('follow_up_folder', None)
+            link.pop('follow_up_git_dir', None)
             for key in SCOPE_RETRY_FIELDS:
                 link.pop(key, None)
             link.pop('review_folder', None)
             link.pop('review_repo', None)
+            link.pop('review_git_dir', None)
             if target is not None:
                 link['review_commit'] = target['commit']
                 link['review_clean'] = target.get('dirty') is False
@@ -2209,6 +2257,8 @@ def _step(link, cap, snapshot, entries, status, send, last_reply, awaiting, clea
                     link['review_folder'] = target['folder']
                     if _is_repo(target.get('repo')):
                         link['review_repo'] = deepcopy(target['repo'])
+                    if _is_git_dir(target.get('git_dir')):
+                        link['review_git_dir'] = dict(target['git_dir'])
                 if (correction := link.get('stale_correction')) and correction['now'] in (None, target['commit']):
                     link['stale_correction'] = {**correction, 'requested': True}
             else:

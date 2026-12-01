@@ -74,6 +74,12 @@ class ReviewFolderTests(unittest.TestCase):
         return (json.dumps({'event': 'check', 'via': 'commit-msg', 'source': 'claude', 'session': SESSION,
                             'at': 101, **self.work_check, **fields}) + '\n').encode()
 
+    def replace_worktree(self, folder):
+        head = self.git('rev-parse', 'HEAD', cwd=folder)
+        self.git('worktree', 'move', str(folder), str(folder.with_name(folder.name + '-moved')))
+        self.git('worktree', 'add', '-qb', folder.name.replace(' ', '-') + '-replacement', str(folder), 'main')
+        self.assertNotEqual(self.git('rev-parse', 'HEAD', cwd=folder), head)
+
     def test_aborted_new_request_uses_older_landed_worktree(self):
         self.entry['agent'] = 'codex'
         self.log.write_bytes(self.line(source='codex') + self.line(source='codex', at=102,
@@ -126,18 +132,148 @@ class ReviewFolderTests(unittest.TestCase):
         row, = server.review_gate_records()['claude', SESSION]
         deadline = float('inf')
         self.assertIs(server._review_gate_landed(row, deadline=deadline), True)
-        self.git('worktree', 'move', str(self.work), str(self.work.parent / 'moved'))
-        self.git('worktree', 'add', '-qb', 'replacement', str(self.work), 'work')
+        self.replace_worktree(self.work)
         # Git kept the original metadata directory intact. Stat alone still finds the old inode.
         identity = self.work_check['git_dir']
         self.assertEqual(Path(identity['path']).stat().st_ino, identity['ino'])
-        with patch.object(server.commit_gate, '_git', wraps=server.commit_gate._git) as git:
-            self.assertIsNone(server._review_gate_landed(row, deadline=deadline))
-            self.assertEqual(server.review_folder(self.entry), str(self.work))
-            git.assert_not_called()
-        with patch.object(server, 'REVIEW_GATE_LANDED', {}):
-            self.assertIsNone(server._review_gate_landed(row, deadline=deadline))
-            self.assertEqual(server.review_folder(self.entry), str(self.work))
+        for cache in (server.REVIEW_GATE_LANDED, {}):
+            with self.subTest(warm=bool(cache)), patch.object(server, 'REVIEW_GATE_LANDED', cache):
+                with patch.object(server.commit_gate, '_git', wraps=server.commit_gate._git) as git:
+                    self.assertIsNone(server._review_gate_landed(row, deadline=deadline))
+                    self.assertEqual(server.review_folder(self.entry), str(self.work))
+                    if cache:
+                        git.assert_not_called()
+                self.assertIsNone(server.review_scope_of(self.entry))
+
+    def test_scope_rejects_replacement_during_first_read(self):
+        read = review_scope.fingerprint
+        follow_up = {**self.entry, 'review_after': 100, 'review_folder': str(self.start)}
+        for warm in (False, True):
+            for entry in (self.entry, follow_up):
+                for light in (False, True):
+                    with self.subTest(warm=warm, follow_up=entry is follow_up, light=light):
+                        name = f'work-{warm}-{entry is follow_up}-{light}'
+                        folder = self.work.parent / name
+                        self.git('worktree', 'add', '-qb', name, str(folder), 'work')
+                        check = self.gate_fields(folder, 'Landed change')
+                        self.git('commit', '-qm', 'Landed change', '--allow-empty', cwd=folder)
+                        self.log.write_bytes(self.line(**check))
+
+                        def replace_then_read(path):
+                            self.assertEqual(path, str(folder))
+                            self.replace_worktree(folder)
+                            return read(path)
+
+                        with patch.object(server, 'REVIEW_GATE_LANDED', {}) as landed:
+                            if warm:
+                                self.assertEqual(server.review_folder(entry), str(folder))
+                                row, = server.review_gate_records()['claude', SESSION]
+                                self.assertIn(row['cache_key'], landed)
+                            with patch.object(review_scope, 'fingerprint', side_effect=replace_then_read):
+                                self.assertIsNone(server.review_scope_of(entry, light=light))
+
+    def test_cached_scope_rejects_replacement_after_fingerprint(self):
+        self.log.write_bytes(self.line())
+        read = review_scope.fingerprint
+
+        def read_then_replace(folder):
+            mark = read(folder)
+            self.replace_worktree(self.work)
+            return mark
+
+        with patch.object(server, 'REVIEW_SCOPES', {}) as cache:
+            original = server.review_scope_of(self.entry)
+            self.assertEqual(original['commit'], self.git('rev-parse', 'HEAD', cwd=self.work))
+            self.assertIn(self.entry['id'], cache)
+            with (patch.object(review_scope, 'fingerprint', side_effect=read_then_replace),
+                  patch.object(review_scope, 'scope', wraps=review_scope.scope) as scope):
+                self.assertIsNone(server.review_scope_of(self.entry))
+                scope.assert_not_called()
+            self.assertNotIn(self.entry['id'], cache)
+
+    def test_scope_cache_key_includes_worktree_identity(self):
+        entry = {**self.entry, 'review_folder': str(self.work)}
+        # Hold the work mark constant to isolate the identity part of the cache key.
+        with (patch.object(server, 'REVIEW_SCOPES', {}),
+              patch.object(review_scope, 'fingerprint', return_value='same')):
+            original = server.review_scope_of(entry)
+            self.replace_worktree(self.work)
+            replacement = server.review_scope_of(entry)
+            self.assertEqual(replacement['commit'], self.start_head)
+            self.assertNotEqual(replacement['git_dir'], original['git_dir'])
+
+    def test_scope_rejects_linked_worktree_in_place_of_main_checkout(self):
+        self.log.write_bytes(self.line(**self.start_check))
+        read = review_scope.fingerprint
+
+        def replace_then_read(folder):
+            self.assertEqual(folder, str(self.start))
+            moved = self.start.with_name('main-moved')
+            self.start.rename(moved)
+            self.git('worktree', 'add', '-qb', 'replacement', str(self.start), 'work', cwd=moved)
+            self.assertNotEqual(self.git('rev-parse', 'HEAD'), self.start_head)
+            return read(folder)
+
+        with patch.object(review_scope, 'fingerprint', side_effect=replace_then_read):
+            self.assertIsNone(server.review_scope_of(self.entry))
+
+    def test_uncertain_row_keeps_its_identity_during_scope_reads(self):
+        self.log.write_bytes(self.line(reflog=None))
+        row, = server.review_gate_records()['claude', SESSION]
+        self.assertIsNone(server.commit_gate.record_landed(row))
+        read = review_scope.fingerprint
+
+        def replace_then_read(folder):
+            self.replace_worktree(self.work)
+            return read(folder)
+
+        with patch.object(review_scope, 'fingerprint', side_effect=replace_then_read):
+            self.assertIsNone(server.review_scope_of(self.entry))
+
+    def test_scope_reports_identity_for_gate_rows_and_subdirectory_fallback(self):
+        self.log.write_bytes(self.line())
+        follow_up = {**self.entry, 'review_after': 100, 'review_folder': str(self.start)}
+        head = self.git('rev-parse', 'HEAD', cwd=self.work)
+        for entry in (self.entry, follow_up):
+            for light in (False, True):
+                with self.subTest(follow_up=entry is follow_up, light=light):
+                    scope = server.review_scope_of(entry, light=light)
+                    self.assertEqual(scope['commit'], head)
+                    self.assertEqual(scope.get('git_dir'), self.work_check['git_dir'])
+        legacy = json.loads(self.line())
+        del legacy['git_dir']
+        self.log.write_text(json.dumps(legacy) + '\n')
+        with self.subTest('legacy row'):
+            scope = server.review_scope_of(self.entry)
+            self.assertEqual(scope['commit'], head)
+            self.assertEqual(scope.get('git_dir'), self.work_check['git_dir'])
+        self.log.unlink()
+        subdir = self.work / 'subdir'
+        subdir.mkdir()
+        alias = self.work.with_name('subdir-alias')
+        alias.symlink_to(subdir, target_is_directory=True)
+        for folder in (subdir, alias):
+            with self.subTest(folder=folder):
+                scope = server.review_scope_of({**self.entry, 'cwd': str(folder)})
+                self.assertEqual(scope['commit'], head)
+                self.assertEqual(scope.get('git_dir'), self.work_check['git_dir'])
+        read = review_scope.fingerprint
+
+        def retarget_then_read(folder):
+            alias.unlink()
+            alias.symlink_to(self.start, target_is_directory=True)
+            return read(folder)
+
+        with (self.subTest('fallback changes worktree during read'),
+              patch.object(review_scope, 'fingerprint', side_effect=retarget_then_read)):
+            self.assertIsNone(server.review_scope_of({**self.entry, 'cwd': str(alias)}))
+
+    def test_bound_scope_uses_carried_identity(self):
+        entry = {**self.entry, 'review_folder': str(self.work), 'review_git_dir': self.work_check['git_dir']}
+        scope = server.review_scope_of(entry)
+        self.assertEqual(scope['commit'], self.git('rev-parse', 'HEAD', cwd=self.work))
+        self.replace_worktree(self.work)
+        self.assertIsNone(server.review_scope_of(entry))
 
     def test_failed_tree_lookup_selects_the_uncertain_row_before_an_older_confirmed_row(self):
         older = self.work.parent / 'older'
@@ -583,6 +719,7 @@ class ReviewFolderTests(unittest.TestCase):
                 patch.object(server.review_scope, 'ui_paths') as ui_paths:
             scope = server.HELPER_CLOSER.scope(self.entry)
         self.assertEqual(scope, dict(commit=self.start_head, dirty=False, folder=str(self.start),
-                                     mark=server.review_scope.fingerprint(self.start)))
+                                     mark=server.review_scope.fingerprint(self.start),
+                                     git_dir=self.start_check['git_dir']))
         checklist.assert_not_called()
         ui_paths.assert_not_called()

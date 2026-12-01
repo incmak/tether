@@ -1166,6 +1166,12 @@ def git_dir_key(identity):
     return path, dev, ino
 
 
+def live_git_dir_key(folder, *, deadline=None):
+    """Return the (path, dev, ino) of the Git directory Git resolves from folder, or None."""
+    path = _git_path(folder, '--absolute-git-dir', deadline=deadline)
+    return git_dir_key(_git_dir_identity(path)) if path is not None else None
+
+
 def cached_git_dir_matches(folder, key):
     """Check the live checkout's Git directory without starting Git."""
     path, _, _ = key

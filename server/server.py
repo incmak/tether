@@ -398,7 +398,7 @@ def _review_gate_landed(row, *, deadline):
     return landed
 
 
-def review_folder(entry):
+def _review_target(entry):
     """Resolve a bound request, a post-verdict scope, or a new request's folder.
 
     B369: the gate rows of the session are read newest first. A row whose commit Git proves did not land (False) is
@@ -407,7 +407,7 @@ def review_folder(entry):
     folder, after = entry.get('review_folder'), entry.get('review_after')
     follow_up = 'review_after' in entry
     if folder and not follow_up:
-        return folder
+        return folder, commit_gate.git_dir_key(entry.get('review_git_dir'))
     source = entry.get('agent')
     thread = helper_tabs._thread(entry)
     started = entry.get('process_start')
@@ -428,12 +428,18 @@ def review_folder(entry):
                 if _review_gate_landed(record, deadline=deadline) is False:
                     continue
                 if follow_up or review_scope.head(record['folder']):
-                    return record['folder']  # the scope read checks this exact worktree
+                    return record['folder'], commit_gate.git_dir_key(record.get('git_dir'))
                 break
-    return folder if after is not None else folder or agent_folder(entry)
+    if folder:
+        return folder, commit_gate.git_dir_key(entry.get('review_git_dir'))
+    return (folder if after is not None else agent_folder(entry)), None
 
 
-REVIEW_SCOPES = {}  # pane id -> ((folder, work mark), monotonic time, scope)
+def review_folder(entry):
+    return _review_target(entry)[0]
+
+
+REVIEW_SCOPES = {}  # pane id -> ((folder, git dir key, work mark), monotonic time, scope)
 REVIEW_SCOPE_AGE = 60
 
 
@@ -442,25 +448,35 @@ def review_scope_of(entry, *, light=False):
     again on each monitor tick. The checklist run and the UI listing then repeat only when the work changed
     (review_scope.fingerprint: commit, base, status, tracked, staged and untracked files), or after REVIEW_SCOPE_AGE
     seconds. Idle close reads an uncached scope without the review request metadata."""
-    folder = review_folder(entry)
+    folder, git_dir = _review_target(entry)
+    if git_dir is None and folder:
+        git_dir = commit_gate.live_git_dir_key(folder)
     mark = review_scope.fingerprint(folder)
+    pane_id = entry.get('id')
+    hit = False
     if light:
         found = review_scope.scope(folder, light=True)
-        return dict(found, mark=mark) if found is not None else None
-    key, now = (folder, mark), time.monotonic()
-    cached = REVIEW_SCOPES.get(entry.get('id'))
-    if mark is not None and cached is not None and cached[0] == key and now - cached[1] < REVIEW_SCOPE_AGE:
-        return dict(cached[2])
-    found = review_scope.scope(folder)
+    else:
+        key, now = (folder, git_dir, mark), time.monotonic()
+        cached = REVIEW_SCOPES.get(pane_id)
+        hit = mark is not None and cached is not None and cached[0] == key and now - cached[1] < REVIEW_SCOPE_AGE
+        found = cached[2] if hit else review_scope.scope(folder)
+    if git_dir is not None and commit_gate.live_git_dir_key(folder) != git_dir:
+        REVIEW_SCOPES.pop(pane_id, None)
+        return None
     if found is not None:
         found = dict(found, mark=mark)
+        if git_dir is not None:
+            found['git_dir'] = dict(zip(('path', 'dev', 'ino'), git_dir))
+    if light or hit:
+        return found
     for pane in [pane for pane, item in REVIEW_SCOPES.items() if now - item[1] >= REVIEW_SCOPE_AGE]:
         del REVIEW_SCOPES[pane]
     if (mark is not None and found is not None and isinstance(found.get('commit'), str)
             and type(found.get('dirty')) is bool):
-        REVIEW_SCOPES[entry.get('id')] = (key, now, dict(found))
+        REVIEW_SCOPES[pane_id] = (key, now, dict(found))
     else:
-        REVIEW_SCOPES.pop(entry.get('id'), None)
+        REVIEW_SCOPES.pop(pane_id, None)
     return found
 
 
