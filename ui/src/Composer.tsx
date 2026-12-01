@@ -72,6 +72,11 @@ const FILES_ACCEPT = ANDROID ? 'application/*,text/*' : undefined
 type OpenPicker = (options: { multiple: boolean }) => Promise<{ getFile(): Promise<File> }[]>
 const openPicker = () => ANDROID ? (window as unknown as { showOpenFilePicker?: OpenPicker }).showOpenFilePicker : undefined
 
+function attachmentItems(menu: HTMLElement) {
+  return [...menu.querySelectorAll<HTMLButtonElement>('button[role="menuitem"]:not(:disabled)')]
+    .filter(item => item.getClientRects().length > 0)
+}
+
 function sizeMessageInput(input: HTMLTextAreaElement) {
   input.style.height = 'auto'
   // A long tab name in the placeholder must not enlarge an empty message box.
@@ -133,8 +138,11 @@ function showMessageCaret(input: HTMLTextAreaElement) {
 
 export function Composer({ desktopCompact, onTerminalEscape, api, pane, thread, disabled, onSend, error, errorAction, draft, setDraft, recoverable, onRecover, working, onStop, micOk, chime, options, onTools, hint, handsFree, listenRequest, sent = [], keepInputFocus }: ComposerProps) {
   const host = useHost()
-  const [menu, setMenu] = useState(false)
-  useBackStep(menu, () => setMenu(false))
+  const [menu, setMenu] = useState<'first' | 'last' | false>(false)
+  const menuId = useId()
+  const attachButton = useRef<HTMLButtonElement>(null)
+  const closeMenu = () => { setMenu(false); attachButton.current?.focus({ preventScroll: true }) }
+  useBackStep(!!menu, closeMenu)
   const hintId = useId()
   const camera = useRef<HTMLInputElement>(null)
   const photos = useRef<HTMLInputElement>(null)
@@ -153,9 +161,28 @@ export function Composer({ desktopCompact, onTerminalEscape, api, pane, thread, 
     if (!menu || !box || !anchor) return
     const place = () => placeAttachLayer(box, anchor, innerHeight)
     place()
+    const items = attachmentItems(box)
+    items[menu === 'last' ? items.length - 1 : 0]?.focus()
     window.addEventListener('resize', place)
     return () => window.removeEventListener('resize', place)
   }, [menu])
+  function menuKey(event: React.KeyboardEvent<HTMLDivElement>) {
+    if (event.key === 'Escape' || event.key === 'Tab') {
+      if (event.key === 'Escape') { event.preventDefault(); event.stopPropagation() }
+      // Tab continues in either direction from the trigger.
+      closeMenu()
+      return
+    }
+    if (event.altKey || event.ctrlKey || event.metaKey || event.shiftKey ||
+        !['ArrowDown', 'ArrowUp', 'Home', 'End'].includes(event.key)) return
+    const items = attachmentItems(event.currentTarget)
+    const at = items.indexOf(event.target as HTMLButtonElement)
+    if (at < 0) return
+    event.preventDefault()
+    const next = event.key === 'Home' ? 0 : event.key === 'End' ? items.length - 1
+      : (at + (event.key === 'ArrowDown' ? 1 : -1) + items.length) % items.length
+    items[next].focus()
+  }
   // Start a "/" or "@" suggestion from the menu: "/" only works at the start, "@" goes after the text.
   function insertTrigger(mark: '@' | '/') {
     setMenu(false)
@@ -210,10 +237,7 @@ export function Composer({ desktopCompact, onTerminalEscape, api, pane, thread, 
   // A phone shows an idle, empty box as one pill row (+, the text field, the mic), as the Claude app does.
   // A tap opens the full box with the model and mode pills. Focus that moves into a sheet the box opened keeps it open.
   const [focused, setFocused] = useState(false)
-  // Close and Escape return focus to +, as a menu button does. Any other close (a tap outside, an action) can leave focus
-  // on <body>: a removed element fires no blur, so check focus after the sheet goes and collapse the idle box.
-  const attachButton = useRef<HTMLButtonElement>(null)
-  const closeMenu = () => { setMenu(false); attachButton.current?.focus({ preventScroll: true }) }
+  // A removed element fires no blur. Check focus after the sheet closes and collapse the idle box if focus left it.
   useEffect(() => {
     if (menu) return
     const frame = requestAnimationFrame(() => { if (!form.current?.contains(document.activeElement)) setFocused(false) })
@@ -257,7 +281,7 @@ export function Composer({ desktopCompact, onTerminalEscape, api, pane, thread, 
     return count
   }
   async function attachLatest() {
-    setMenu(false)
+    closeMenu()
     if (!canPickFolder()) { photos.current?.click(); return }
     try {
       const file = await latestScreenshot()
@@ -269,7 +293,7 @@ export function Composer({ desktopCompact, onTerminalEscape, api, pane, thread, 
   }
   const filesFallback = useRef(false)
   async function pickFiles() {
-    setMenu(false)
+    closeMenu()
     const open = openPicker()
     if (!open || filesFallback.current) { picker.current?.click(); return }
     // Step names show where it stops: the phone gives no other trace, and nothing reaches the server.
@@ -461,23 +485,29 @@ export function Composer({ desktopCompact, onTerminalEscape, api, pane, thread, 
       <input ref={picker} type="file" multiple accept={FILES_ACCEPT} hidden onChange={event => { const chosen = Array.from(event.target.files ?? []); event.target.value = ''; void attach(chosen) }} />
       <input ref={photos} type="file" multiple accept="image/*,video/*" hidden onChange={event => { const chosen = Array.from(event.target.files ?? []); event.target.value = ''; void attach(chosen) }} />
       <input ref={camera} type="file" accept="image/*" capture="environment" hidden onChange={event => { const chosen = Array.from(event.target.files ?? []); event.target.value = ''; void attach(chosen) }} />
-      <button ref={attachButton} type="button" className="icon-button attach" aria-label="Add photos and files" aria-expanded={menu} disabled={disabled || sending || !!uploading} onClick={() => setMenu(!menu)}><Plus size={21} /></button>
-      {menu && <div className="attach-layer" popover="manual" ref={layer}><div className="attach-backdrop" aria-hidden="true" onClick={() => setMenu(false)} /><div className="attach-menu" role="menu" aria-label="Add to message" onKeyDown={event => { if (event.key === 'Escape') { event.stopPropagation(); closeMenu() } }}>
+      <button ref={attachButton} type="button" className="icon-button attach" aria-label="Add photos and files" aria-haspopup="menu" aria-expanded={!!menu} aria-controls={menu ? menuId : undefined} disabled={disabled || sending || !!uploading}
+        onClick={() => { if (menu) closeMenu(); else setMenu('first') }}
+        onKeyDown={event => {
+          if (event.altKey || event.ctrlKey || event.metaKey || event.shiftKey || (event.key !== 'ArrowDown' && event.key !== 'ArrowUp')) return
+          event.preventDefault()
+          setMenu(event.key === 'ArrowDown' ? 'first' : 'last')
+        }}><Plus size={21} /></button>
+      {menu && <div className="attach-layer" popover="manual" ref={layer}><div className="attach-backdrop" aria-hidden="true" onClick={() => setMenu(false)} /><div id={menuId} className="attach-menu" role="menu" aria-label="Add to message" onKeyDown={menuKey}>
         <span className="attach-grip" aria-hidden="true" />
-        <div className="attach-head" role="none"><button role="menuitem" type="button" className="icon-button" aria-label="Close" onClick={closeMenu}><X size={22} /></button><h2 aria-hidden="true">Add to message</h2></div>
-        <div className="attach-tiles">
-          <button role="menuitem" type="button" onClick={() => { setMenu(false); camera.current?.click() }}><span><Camera size={24} /></span>Camera</button>
-          <button role="menuitem" type="button" onClick={() => { setMenu(false); photos.current?.click() }}><span><ImagePlus size={24} /></span>Photos</button>
-          <button role="menuitem" type="button" onClick={() => void pickFiles()}><span><Paperclip size={24} /></span>Files</button>
+        <div className="attach-head" role="none"><button role="menuitem" type="button" tabIndex={-1} className="icon-button" aria-label="Close" onClick={closeMenu}><X size={22} /></button><h2 aria-hidden="true">Add to message</h2></div>
+        <div className="attach-tiles" role="group" aria-label="Photos and files">
+          <button role="menuitem" type="button" tabIndex={-1} onClick={() => { closeMenu(); camera.current?.click() }}><span><Camera size={24} /></span>Camera</button>
+          <button role="menuitem" type="button" tabIndex={-1} onClick={() => { closeMenu(); photos.current?.click() }}><span><ImagePlus size={24} /></span>Photos</button>
+          <button role="menuitem" type="button" tabIndex={-1} onClick={() => void pickFiles()}><span><Paperclip size={24} /></span>Files</button>
         </div>
         <div className="attach-group" role="group" aria-label="Screenshots">
-          <button role="menuitem" type="button" onClick={() => void attachLatest()}><span className="attach-well"><Smartphone size={18} /></span><span className="attach-label">Latest screenshot</span></button>
-          {hasFolder && <button role="menuitem" type="button" onClick={() => void changeFolder()}><span className="attach-well"><FolderOpen size={18} /></span><span className="attach-label">Change screenshot folder</span><ChevronRight className="attach-chevron" size={18} /></button>}
+          <button role="menuitem" type="button" tabIndex={-1} onClick={() => void attachLatest()}><span className="attach-well"><Smartphone size={18} /></span><span className="attach-label">Latest screenshot</span></button>
+          {hasFolder && <button role="menuitem" type="button" tabIndex={-1} onClick={() => void changeFolder()}><span className="attach-well"><FolderOpen size={18} /></span><span className="attach-label">Change screenshot folder</span><ChevronRight className="attach-chevron" size={18} /></button>}
         </div>
         {pane.agent !== 'shell' && <div className="attach-group" role="group" aria-label="Context">
-          <button role="menuitem" type="button" onClick={() => insertTrigger('@')}><span className="attach-well"><AtSign size={18} /></span><span className="attach-label">Mention a file</span></button>
-          <button role="menuitem" type="button" onClick={() => insertTrigger('/')}><span className="attach-well"><Slash size={18} /></span><span className="attach-label">Commands & skills</span></button>
-          <button role="menuitem" type="button" onClick={() => { setMenu(false); onTools() }}><span className="attach-well"><Blocks size={18} /></span><span className="attach-label">Plugins & MCP</span><ChevronRight className="attach-chevron" size={18} /></button>
+          <button role="menuitem" type="button" tabIndex={-1} onClick={() => insertTrigger('@')}><span className="attach-well"><AtSign size={18} /></span><span className="attach-label">Mention a file</span></button>
+          <button role="menuitem" type="button" tabIndex={-1} onClick={() => insertTrigger('/')}><span className="attach-well"><Slash size={18} /></span><span className="attach-label">Commands & skills</span></button>
+          <button role="menuitem" type="button" tabIndex={-1} onClick={() => { closeMenu(); onTools() }}><span className="attach-well"><Blocks size={18} /></span><span className="attach-label">Plugins & MCP</span><ChevronRight className="attach-chevron" size={18} /></button>
         </div>}
       </div></div>}
     </div>}{!uploading && !listening && !transcribing && options}<span className="composer-status" aria-live="polite">{uploading || (listening ? `Recording ${Math.floor(seconds / 60)}:${String(seconds % 60).padStart(2, '0')}` : transcribing ? 'Converting…' : pane.agent === 'shell' ? 'Terminal input' : shellMode ? 'Shell mode' : '')}</span>{!draft && !files.length && !pastes.length && pane.agent !== 'shell' && !listening && !transcribing && !uploading && <span className="composer-keys" aria-hidden="true"><span><kbd>↵</kbd> send</span><span><kbd>⇧↵</kbd> new line</span><span><kbd>/</kbd> commands</span><span><kbd>!</kbd> shell</span></span>}</div><div>
