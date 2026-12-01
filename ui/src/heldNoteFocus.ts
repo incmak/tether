@@ -5,6 +5,15 @@ export type FitNote = { at: number; text: string }
 
 const sameNote = (first: FitNote, second: FitNote) => first.at === second.at && first.text === second.text
 
+// The length of the longest refreshed prefix that fits onto the old list.
+function fitLength(before: FitNote[], after: FitNote[]) {
+  let length = 0
+  for (let k = 0; k < before.length && length < after.length; k++) {
+    if (sameNote(before[k], after[length])) length++
+  }
+  return length
+}
+
 // The lists are for the same topic. Try the old indices in wanted order, or return -1.
 export function followNote(before: FitNote[], after: FitNote[], wanted: number[]): number {
   const left: number[] = []
@@ -25,4 +34,19 @@ export function followNote(before: FitNote[], after: FitNote[], wanted: number[]
     }
   }
   return -1
+}
+
+// Where focus goes after a drop of the note at `tapped`: its place in `after`, or -1.
+// Focus the tapped note if it is still there, else the nearest later note, else the nearest earlier one.
+export function placeAfterDrop(before: FitNote[], after: FitNote[], tapped: number, dropped: boolean): number {
+  const order: number[] = [tapped]
+  for (let k = tapped + 1; k < before.length; k++) order.push(k)
+  for (let k = tapped - 1; k >= 0; k--) order.push(k)
+  if (!dropped) return followNote(before, after, order)
+  // The server removed the note at the tapped place. Unless another client removed an earlier
+  // note first, that is the tapped note, so fit without it. If the refreshed list needs the
+  // tapped note to fit as far, it is still there: a later twin went instead.
+  const rest = before.filter((_, k) => k !== tapped)
+  if (fitLength(rest, after) < fitLength(before, after)) return followNote(before, after, order)
+  return followNote(rest, after, order.slice(1).map(k => k > tapped ? k - 1 : k))
 }

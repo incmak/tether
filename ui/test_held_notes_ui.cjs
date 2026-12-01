@@ -47,6 +47,7 @@ const twins = [topic('T1', 'Urgent Call Spec', [note('Ring twice.', 1), note('Ri
 const apart = [topic('T1', 'Urgent Call Spec', [note('Ring twice.', 1), note('Use Twilio.', 1), note('Ring twice.', 1)])]
 const shiftedTwins = [topic('T1', 'Urgent Call Spec', [note('Ring twice.', 1), note('Call Ana.', 1), note('Ring twice.', 1), note('Use Twilio.', 2)])]
 const threeTwins = [note('Twin', 1), note('Between', 2), note('Twin', 1), note('After', 3), note('Twin', 1), note('End', 4)]
+const exactTwins = [note('Twin', 1), note('Twin', 1), note('Twin', 1)]
 const long = [topic('T1', 'Urgent Call Spec', Array.from({ length: 14 }, (_, n) => note(`Note ${n + 1}: ring for 30 seconds, then fall back to a push.`, n)))]
 
 async function main() {
@@ -177,16 +178,24 @@ async function main() {
       check(`a successful removal focuses the next twin after its copy number changes at ${width}`,
         shiftedNextFocus === 'Remove note 1', shiftedNextFocus)
 
-      for (const { name, removed, tapped, refused, label, text } of [
+      for (const { name, removed, tapped, refused, label, text, notes = threeTwins, shot } of [
         { name: 'a 409 follows the tapped middle twin when the first twin is gone',
           removed: [0], tapped: 3, refused: true, label: 'Remove note 2', text: 'Twin' },
         { name: 'a 409 focuses After when the tapped middle twin is gone',
           removed: [2], tapped: 3, refused: true, label: 'Remove note 3', text: 'After' },
         { name: 'a successful removal follows the next twin when the first twin is also gone',
           removed: [0, 1], tapped: 2, refused: false, label: 'Remove note 1', text: 'Twin' },
+        { name: 'a successful removal of the first of three twins focuses the new first twin',
+          notes: exactTwins, removed: [0], tapped: 1, refused: false, label: 'Remove note 1', text: 'Twin', shot: 'three-twins-first' },
+        { name: 'a successful removal of the middle twin focuses the twin after it',
+          notes: exactTwins, removed: [1], tapped: 2, refused: false, label: 'Remove note 2', text: 'Twin' },
+        { name: 'a successful removal of the last twin focuses the twin before it',
+          notes: exactTwins, removed: [2], tapped: 3, refused: false, label: 'Remove note 2', text: 'Twin' },
+        { name: 'a 409 on the middle twin with no change keeps focus on it',
+          notes: exactTwins, removed: [], tapped: 2, refused: true, label: 'Remove note 2', text: 'Twin' },
       ]) {
-        await open([topic('T1', 'Urgent Call Spec', threeTwins)], size)
-        const remaining = threeTwins.filter((_, index) => !removed.includes(index))
+        await open([topic('T1', 'Urgent Call Spec', notes)], size)
+        const remaining = notes.filter((_, index) => !removed.includes(index))
         await page.evaluate(({ listing, refused }) => {
           window.onDrop = () => {
             window.listing = listing
@@ -204,6 +213,7 @@ async function main() {
           text: document.activeElement?.closest('li')?.querySelector('span')?.textContent,
         }))
         check(`${name} at ${width}`, focused.label === label && focused.text === text, JSON.stringify(focused))
+        if (shot) await page.screenshot({ path: path.join(SHOTS, `${shot}-${width}.png`) })
       }
     }
 

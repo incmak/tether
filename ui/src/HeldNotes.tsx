@@ -4,9 +4,9 @@ import { StickyNote, X } from 'lucide-react'
 import { errorText, type Api } from './api'
 import { chipLabel, NOTES_PATH as PATH, type HeldTopic } from './fridayNotes'
 import { HeldDraft } from './HeldDraft'
-import { followNote } from './heldNoteFocus'
+import { placeAfterDrop } from './heldNoteFocus'
 type HeldNote = HeldTopic['notes'][number]
-type FocusPlan = { topic?: { id: string; before: HeldNote[]; wanted: number[] }; keys: string[] }
+type FocusPlan = { topic?: { id: string; before: HeldNote[]; tapped: number; dropped: boolean }; keys: string[] }
 
 // A note is armed by what it says, not by its place: a refresh can shift places under the finger.
 // Twins (one batch can save the same text twice, with the same time) differ by their copy number.
@@ -68,7 +68,7 @@ export function HeldNotes({ api, topics, refresh, onEmpty, show }: Props) {
     if (wanted) {
       const topic = topics.find(item => item.id === wanted.id)
       if (topic) {
-        const index = followNote(wanted.before, topic.notes, wanted.wanted)
+        const index = placeAfterDrop(wanted.before, topic.notes, wanted.tapped, wanted.dropped)
         if (index >= 0) keys = [noteKey(topic.id, topic.notes, index), ...keys]
       }
     }
@@ -127,15 +127,13 @@ export function HeldNotes({ api, topics, refresh, onEmpty, show }: Props) {
   if (!topics.length) return null
   const { lead, count } = chipLabel(topics)
 
-  // Focus order after a remove: later notes, earlier notes, this topic's clear button, then the other topics.
+  // Focus order after a remove: the tapped note if it is still there, later notes, earlier notes,
+  // this topic's clear button, then the other topics.
   function afterRemove(topicIndex: number, noteIndex?: number): FocusPlan {
     const topic = topics[topicIndex]
     const plan: FocusPlan = { keys: [] }
     if (noteIndex !== undefined) {
-      const wanted: number[] = []
-      for (let i = noteIndex + 1; i < topic.notes.length; i++) wanted.push(i)
-      for (let i = noteIndex - 1; i >= 0; i--) wanted.push(i)
-      plan.topic = { id: topic.id, before: topic.notes, wanted }
+      plan.topic = { id: topic.id, before: topic.notes, tapped: noteIndex, dropped: true }
       plan.keys.push(clearKey(topic))
     }
     for (const other of [...topics.slice(topicIndex + 1), ...topics.slice(0, topicIndex).reverse()]) {
@@ -160,7 +158,7 @@ export function HeldNotes({ api, topics, refresh, onEmpty, show }: Props) {
       // A failed delete disarms too: the next delete starts again from one tap that only arms.
       setArming({ key: '', shape: '' }); setProblem(errorText(failure))
       // The tapped button was disabled while busy. Try it first if it survived.
-      if (next.topic && noteIndex !== undefined) next.topic.wanted.unshift(noteIndex)
+      if (next.topic) next.topic.dropped = false
       else next.keys.unshift(key)
     } finally {
       focusNext.current = next

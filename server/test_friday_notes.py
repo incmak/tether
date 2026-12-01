@@ -6,7 +6,9 @@ import json
 import os
 from pathlib import Path
 from stat import S_IMODE
+import sys
 from tempfile import TemporaryDirectory
+import unicodedata
 import unittest
 from unittest.mock import Mock, patch
 from urllib.parse import urlencode
@@ -206,6 +208,45 @@ class FridayNotesTests(unittest.TestCase):
         self.assertEqual(len(topics), 2)
         self.assertEqual(notes.find(topics, 'Release #️⃣'), first)
 
+    def test_name_match_keeps_digit_keycaps_separate_from_a_plain_title(self):
+        titles = ('Release', 'Release 1️⃣', 'Release 2️⃣')
+        for title in titles:
+            self.hold(title)
+        topics = notes.listing(NOW)['topics']
+        with self.subTest(action='hold'):
+            self.assertCountEqual([topic['title'] for topic in topics], titles)
+        for name in ('Release 1️⃣', 'Release'):
+            with self.subTest(name=name):
+                found = notes.find(topics, name)
+                self.assertEqual(found['title'] if found else None, name)
+
+    def test_name_match_keeps_enclosed_letters_separate_from_a_plain_title(self):
+        titles = ('Plan', 'Plan A⃝', 'Plan B⃝')
+        for title in titles:
+            self.hold(title)
+        self.assertCountEqual([topic['title'] for topic in notes.listing(NOW)['topics']], titles)
+
+    def test_name_match_refuses_an_ambiguous_spoken_stem_before_keycaps(self):
+        titles = ('Step1️⃣', 'Step2️⃣')
+        for title in titles:
+            self.hold(title)
+        topics = notes.listing(NOW)['topics']
+        with self.subTest(action='hold'):
+            self.assertCountEqual([topic['title'] for topic in topics], titles)
+        with self.subTest(name='step'), self.assertRaisesRegex(notes.NotesError, 'Several topics match'):
+            notes.find(topics, 'step')
+
+    def test_name_match_keeps_symbols_whose_normalized_spellings_use_letters(self):
+        titles = ('Release', 'Release ™', 'Release ℠', 'Release Ⓐ')
+        for title in titles:
+            self.hold(title)
+        topics = notes.listing(NOW)['topics']
+        with self.subTest(action='hold'):
+            self.assertCountEqual([topic['title'] for topic in topics], titles)
+        with self.subTest(name='Release ™'):
+            found = notes.find(topics, 'Release ™')
+            self.assertEqual(found['title'] if found else None, 'Release ™')
+
     def test_name_match_keeps_marks_after_spaces(self):
         acute = self.hold('Release ´')
         diaeresis = self.hold('Release ¨')
@@ -250,6 +291,36 @@ class FridayNotesTests(unittest.TestCase):
         saved = self.hold('Release')
         self.assertEqual(self.hold('Release plan')['id'], saved['id'])
         self.assertEqual(len(notes.listing(NOW)['topics']), 1)
+
+    def test_name_match_requires_symbols_in_a_shorter_title(self):
+        for spoken in ('Release 1', 'Release notes'):
+            folder = self.folder / spoken
+            with self.subTest(spoken=spoken), patch.dict(os.environ, {'TETHER_FRIDAY_NOTES': str(folder)}):
+                self.hold('Release 🚀')
+                self.hold(spoken)
+                topics = notes.listing(NOW)['topics']
+                self.assertCountEqual([topic['title'] for topic in topics], ['Release 🚀', spoken])
+
+    def test_name_match_normalizes_an_enclosed_number_to_the_plain_number(self):
+        plain = self.hold('Release 1')
+        self.assertEqual(self.hold('Release ①')['id'], plain['id'])
+        self.assertEqual([topic['title'] for topic in notes.listing(NOW)['topics']], ['Release 1'])
+
+    def test_name_match_preserves_unicode_symbols_and_detaches_enclosed_word_bases(self):
+        plain = {'title': 'Plan', 'state': 'open'}
+        for point in range(sys.maxunicode + 1):
+            char = chr(point)
+            category = unicodedata.category(char)
+            if category.startswith('S'):
+                with self.subTest(codepoint=f'U+{point:04X}', rule='symbol form'):
+                    form = notes._forms('plan ' + char)
+                    self.assertEqual((form.words, bool(form.symbols)), ('plan', True), form)
+                with self.subTest(codepoint=f'U+{point:04X}', rule='symbol lookup'):
+                    self.assertIsNone(notes.find([plain], 'Plan ' + char))
+            elif category == 'Me':
+                for base in ('a', '1'):
+                    with self.subTest(codepoint=f'U+{point:04X}', base=base):
+                        self.assertEqual(notes._forms('plan ' + base + char).words, 'plan')
 
     def test_name_match_accepts_an_unambiguous_spoken_name_for_a_decorated_title(self):
         saved = self.hold('Release 🚀')

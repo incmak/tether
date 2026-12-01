@@ -1130,6 +1130,14 @@ class DraftTests(unittest.TestCase):
         self.assertEqual(status, 404, result)
         self.assertIn('No topic matches ???.', result['error'])
 
+    def test_name_match_draft_scope_rejects_a_keycap_query_for_a_plain_title(self):
+        self.sign_in()
+        identifier = self.hold('Release')
+        self.change(identifier, draft=draft())
+        query = urlencode({'topic': 'Release 1️⃣', 'scope': 'draft'})
+        status, result = self.request('GET', '?' + query)
+        self.assertEqual(status, 404, result)
+
     def test_name_match_draft_scope_prefers_a_closed_full_match(self):
         self.sign_in()
         closed = self.hold('Release')

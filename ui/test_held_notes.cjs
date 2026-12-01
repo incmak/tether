@@ -18,7 +18,7 @@ function load(file, imports = {}, globals = {}) {
 
 const imports = { './api': { errorText: error => error.message } }
 const { chipLabel, closeDraft, dropNotes, editPrompt, makePrompt, sendPrompt } = load('fridayNotes.ts', imports)
-const { followNote } = load('heldNoteFocus.ts')
+const { followNote, placeAfterDrop } = load('heldNoteFocus.ts')
 const docs = { id: 'T1', title: 'Docs', chat: '', state: 'open', notes: [{ text: 'Keep this.', at: 100 }] }
 const api = {
   id: 'T2', title: 'API', chat: '', state: 'open',
@@ -47,60 +47,149 @@ test('a new note with the same text at a different time cannot stand in for an o
   assert.equal(followNote([twin], [{ ...twin, at: 2 }], [0]), -1)
 })
 
-test('followNote agrees with every possible fit over lists of up to six notes', () => {
-  const start = performance.now()
-  const alphabet = ['A', 'B', 'C'].map((text, at) => ({ at, text }))
-  const appended = { at: 999, text: 'N' }
-  const firstWantedPlace = (fit, wanted) => wanted.map(index => fit.indexOf(index)).find(index => index >= 0) ?? -1
-  let cases = 0
-  for (let length = 1; length <= 6; length++) {
+function order(tapped, length) {
+  const wanted = [tapped]
+  for (let index = tapped + 1; index < length; index++) wanted.push(index)
+  for (let index = tapped - 1; index >= 0; index--) wanted.push(index)
+  return wanted
+}
+
+const outcomesByKind = {
+  removal: ['success', 'no-answer'],
+  refusal: ['refused', 'no-answer'],
+  untouched: ['refused', 'no-answer'],
+}
+
+function focusFailures(rule, maxLength) {
+  const kinds = [{ at: 1, text: 'T' }, { at: 2, text: 'T' }, { at: 3, text: 'U' }]
+  const appendBefore = [null, { at: 8, text: 'T' }, { at: 8, text: 'U' }]
+  const appendAfter = [null, { at: 9, text: 'T' }, { at: 9, text: 'U' }]
+  const codes = new Map([...kinds, ...appendBefore.slice(1), ...appendAfter.slice(1)].map((note, index) => [note, index]))
+  const subsets = Array.from({ length: maxLength + 2 }, (_, size) => {
+    const positions = Array.from({ length: size }, (_, index) => index)
+    return Array.from({ length: 2 ** size }, (_, mask) => positions.filter(index => mask & (1 << index)))
+  })
+  let befores = 0, histories = 0
+  const counts = {
+    success: { groups: 0, agreed: 0, ambiguous: 0, failures: 0 },
+    refused: { groups: 0, agreed: 0, ambiguous: 0, failures: 0 },
+    'no-answer': { groups: 0, agreed: 0, ambiguous: 0, failures: 0 },
+  }
+  const failures = []
+  for (let length = 1; length <= maxLength; length++) {
     const identities = Array.from({ length }, (_, index) => index)
-    const subsets = Array.from({ length: 2 ** length }, (_, mask) => identities.filter(index => mask & (1 << index)))
-    for (let encoding = 0; encoding < 3 ** length; encoding++) {
-      const before = identities.map(index => alphabet[Math.floor(encoding / (3 ** index)) % 3])
-      const notesAt = fit => fit.map(index => before[index])
-      const key = notes => notes.map(note => note.text).join('')
-      const fitsByPrefix = new Map()
-      // Enumerate every subsequence of old identities. Twins can produce the same prefix.
-      for (const fit of subsets) {
-        const prefix = key(notesAt(fit))
-        if (!fitsByPrefix.has(prefix)) fitsByPrefix.set(prefix, [])
-        fitsByPrefix.get(prefix).push(fit)
-      }
+    for (let encoding = 0; encoding < kinds.length ** length; encoding++) {
+      const before = identities.map(index => kinds[Math.floor(encoding / (kinds.length ** index)) % kinds.length])
+      befores++
       for (const tapped of identities) {
-        const next = [...identities.slice(tapped + 1), ...identities.slice(0, tapped).reverse()]
-        const retry = [tapped, ...next]
-        const tappedBit = 1 << tapped
-        for (let mask = 0; mask < subsets.length; mask++) {
-          if (!(mask & tappedBit)) continue
-          const withTapped = subsets[mask]
-          const withoutTapped = subsets[mask ^ tappedBit]
-          const variants = [[withTapped, retry], [withoutTapped, retry], [withoutTapped, next]]
-          // Append in one of the three variants, rotating through them as the cases advance.
-          const appendTo = (cases / 3) % 3
-          for (const [variant, [kept, wanted]] of variants.entries()) {
-            const after = notesAt(kept)
-            const fits = fitsByPrefix.get(key(after))
-            if (variant === appendTo) after.push(appended)
-            let expected = -1
-            for (const index of wanted) {
-              expected = Math.max(...fits.map(fit => fit.indexOf(index)))
-              if (expected >= 0) break
+        const wanted = order(tapped, length)
+        const byObservation = new Map()
+        for (const keptBefore of subsets[length]) {
+          for (const addedBefore of appendBefore) {
+            // Identities are positions in this value table, even for exact twins.
+            const values = [...before, addedBefore]
+            const current = addedBefore ? [...keptBefore, length] : keptBefore
+            const contractResult = values[current[tapped]]?.text === before[tapped].text ? 'removal' : 'refusal'
+            for (const kind of [contractResult, 'untouched']) {
+              const remaining = kind === 'removal' ? current.filter((_, index) => index !== tapped) : current
+              for (const positions of subsets[remaining.length]) {
+                const keptAfter = positions.map(index => remaining[index])
+                const survivor = wanted.find(identity => keptAfter.includes(identity))
+                const truth = keptAfter.indexOf(survivor)
+                const keptValues = keptAfter.map(identity => values[identity])
+                for (const addedAfter of appendAfter) {
+                  const after = addedAfter ? [...keptValues, addedAfter] : keptValues
+                  const key = after.map(note => codes.get(note)).join('')
+                  for (const outcome of outcomesByKind[kind]) {
+                    const observation = `${outcome}:${key}`
+                    if (!byObservation.has(observation)) byObservation.set(observation, { after, outcome, truths: new Set() })
+                    byObservation.get(observation).truths.add(truth)
+                    histories++
+                  }
+                }
+              }
             }
-            const actual = followNote(before, after, wanted)
-            if (actual !== expected) assert.equal(actual, expected, `${key(before)} -> ${key(after)}, wanted ${wanted}, kept ${kept}`)
-            const answer = firstWantedPlace(fits[0], wanted)
-            if (fits.every(fit => firstWantedPlace(fit, wanted) === answer)) {
-              assert.equal(actual, firstWantedPlace(kept, wanted))
+          }
+        }
+        for (const { after, outcome, truths } of byObservation.values()) {
+          const count = counts[outcome]
+          count.groups++
+          if (truths.size === 1) count.agreed++
+          else count.ambiguous++
+          const actual = rule(before, after, tapped, outcome)
+          if (!truths.has(actual)) {
+            count.failures++
+            if (failures.length < 20) {
+              failures.push({ before, after, tapped, outcome, dropped: outcome === 'success', actual,
+                truths: [...truths].sort((a, b) => a - b) })
             }
-            cases++
           }
         }
       }
     }
   }
-  console.log(`followNote exhaustive: ${cases} cases in ${(performance.now() - start).toFixed(1)} ms`)
+  return { befores, histories, counts, failures }
+}
+
+test('placeAfterDrop agrees with the possible server drop histories', () => {
+  assert.equal(typeof placeAfterDrop, 'function', 'heldNoteFocus.ts must export placeAfterDrop')
+  const start = performance.now()
+  const { befores, histories, counts, failures } = focusFailures(
+    (b, a, t, o) => placeAfterDrop(b, a, t, o === 'success'), 5,
+  )
+  const elapsed = (performance.now() - start).toFixed(1)
+  console.log(`placeAfterDrop exhaustive: ${befores} befores, ${histories} histories in ${elapsed} ms`)
+  for (const [outcome, count] of Object.entries(counts)) {
+    console.log(`${outcome}: ${count.groups} groups, ${count.agreed} agreed, ${count.ambiguous} ambiguous, ${count.failures} failures`)
+  }
+  assert.deepEqual(Object.values(counts).map(count => count.failures), [0, 0, 0],
+    `Failing groups (showing ${failures.length}):\n${failures.map(failure => JSON.stringify(failure)).join('\n')}`)
 })
+
+test('the drop oracle rejects the dfecebc1 success rule', () => {
+  const { counts, failures } = focusFailures(
+    (b, a, t, o) => followNote(b, a, o === 'success' ? order(t, b.length).slice(1) : order(t, b.length)), 4,
+  )
+  assert.ok(counts.success.failures > 0)
+  const note = { at: 1, text: 'T' }
+  const sample = { before: [note, note, note], after: [note, note], tapped: 0, outcome: 'success',
+    dropped: true, actual: 1, truths: [0] }
+  assert.ok(failures.some(failure => JSON.stringify(failure) === JSON.stringify(sample)),
+    `Expected the first of three exact twins to fail: ${JSON.stringify(failures)}`)
+  console.log(`dfecebc1 success rule: ${JSON.stringify(Object.fromEntries(Object.entries(counts).map(([outcome, count]) => [outcome, count.failures])))}`)
+  console.log(`Sample: ${JSON.stringify(sample)}`)
+})
+
+test('the drop oracle rejects a failure path that skips the tapped note', () => {
+  const { counts, failures } = focusFailures(
+    (b, a, t, o) => o === 'success' ? placeAfterDrop(b, a, t, true) : followNote(b, a, order(t, b.length).slice(1)), 4,
+  )
+  assert.ok(counts.refused.failures > 0)
+  assert.ok(counts['no-answer'].failures > 0)
+  console.log(`Failure path skips the tapped note: ${JSON.stringify(Object.fromEntries(Object.entries(counts).map(([outcome, count]) => [outcome, count.failures])))}`)
+  console.log(`Sample: ${JSON.stringify(failures[0])}`)
+})
+
+const exactTwins = [twin, twin, twin]
+const twoTwins = [twin, twin]
+const nearTwins = [{ at: 3, text: 'A' }, { at: 1, text: 'T' }, { at: 2, text: 'T' }]
+for (const { name, before, after, tapped, dropped, expected } of [
+  { name: 'removing the first of three exact twins focuses the new first twin',
+    before: exactTwins, after: twoTwins, tapped: 0, dropped: true, expected: 0 },
+  { name: 'removing the middle of three exact twins focuses the next twin',
+    before: exactTwins, after: twoTwins, tapped: 1, dropped: true, expected: 1 },
+  { name: 'removing the last of three exact twins focuses the previous twin',
+    before: exactTwins, after: twoTwins, tapped: 2, dropped: true, expected: 1 },
+  { name: 'a refused removal keeps focus on the unchanged middle exact twin',
+    before: exactTwins, after: exactTwins, tapped: 1, dropped: false, expected: 1 },
+  { name: 'a successful drop that removed a later near twin keeps focus on the tapped note',
+    before: nearTwins, after: [nearTwins[1]], tapped: 1, dropped: true, expected: 0 },
+]) {
+  test(name, () => {
+    const actual = placeAfterDrop(before, after, tapped, dropped)
+    assert.equal(actual, expected, JSON.stringify({ before, after, tapped, dropped, expected, actual }))
+  })
+}
 
 test('one topic shows its title and note count', () => {
   const { lead, count } = chipLabel([api])

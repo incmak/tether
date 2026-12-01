@@ -237,10 +237,15 @@ class Forms(NamedTuple):
     symbols: tuple[str, ...]
 
 
-# A topic name is a list of tokens. Letters and numbers start words. Symbols, unassigned,
-# private-use and surrogate characters start symbol runs so they can distinguish names.
-# Marks continue either token. A mark without a token starts a symbol run. Keep punctuation
-# directly before that mark so keycaps such as #⃣ and *⃣ stay distinct.
+# A topic name is a list of tokens. The category of each character as typed decides its token,
+# before NFKC changes it. Letters and numbers start words. Symbols, unassigned, private-use and
+# surrogate characters start symbol runs so they can distinguish names. A typed symbol stays a
+# symbol even when NFKC spells it with letters, as with ™ or Ⓐ; drop the spaces in its spelling.
+# The symbol keeps the NFKC spelling, so Release ™ still equals Release TM as a full name.
+# Marks continue either token. An enclosing mark makes a symbol of what it encloses, so it moves
+# the last character of a word, with that character's marks, into a symbol run. This keeps
+# keycaps such as 1⃣ and enclosed letters such as A⃝ distinct. A mark without a token starts a
+# symbol run. Keep punctuation directly before that mark so keycaps such as #⃣ and *⃣ stay distinct.
 # Spaces and control characters separate tokens. Punctuation also separates tokens except
 # before a mark as above. This lets URGENT-call spec match Urgent Call Spec and spoken
 # हिन्दी नोट्स match typed हिन्दी  नोट्स!. As a result C# equals C and Release! equals Release?.
@@ -250,12 +255,17 @@ class Forms(NamedTuple):
 # symbol run, where they join nothing, except tags through CANCEL TAG, which complete a sequence.
 # With no tokens, collapse whitespace in the text with selectors removed. If that is empty,
 # collapse whitespace in the original NFKC casefolded text. Only a blank name gives an empty form.
+def _fold(text):
+    folded = unicodedata.normalize('NFKC', unicodedata.normalize('NFKC', text).casefold())
+    return ''.join(char for char in folded
+                   if not ('\ufe00' <= char <= '\ufe0f' or '\U000e0100' <= char <= '\U000e01ef'))
+
+
 def _forms(name) -> Forms:
     folded = unicodedata.normalize('NFKC', name).casefold()
-    text = ''.join(char for char in unicodedata.normalize('NFKC', folded)
-                   if not ('\ufe00' <= char <= '\ufe0f' or '\U000e0100' <= char <= '\U000e01ef'))
     words, tokens, symbols, token = [], [], [], []
     kind = None
+    previous = ''
 
     def finish_token():
         if not token:
@@ -273,30 +283,52 @@ def _forms(name) -> Forms:
             symbols.append(value)
         token.clear()
 
-    for index, char in enumerate(text):
-        category = unicodedata.category(char)
-        if category == 'Cf':
-            if kind == 'symbol':
-                token.append(char)
-            continue
-        if category.startswith('M'):
-            if not token:
+    for typed in name:
+        mapped = _fold(typed)
+        if unicodedata.category(typed).startswith('S') and (unit := ''.join(mapped.split())):
+            if kind != 'symbol':
+                finish_token()
                 kind = 'symbol'
-                if index and unicodedata.category(text[index - 1]).startswith('P'):
-                    token.append(text[index - 1])
-            token.append(char)
+            token.extend(unit)
+            previous = unit[-1]
             continue
-        if category[0] in 'ZP' or category == 'Cc':
-            finish_token()
-            kind = None
-            continue
-        next_kind = 'word' if category[0] in 'LN' else 'symbol'
-        if next_kind != kind:
-            finish_token()
-            kind = next_kind
-        token.append(char)
+        for char in mapped:
+            category = unicodedata.category(char)
+            if category == 'Cf':
+                if kind == 'symbol':
+                    token.append(char)
+            elif category.startswith('M'):
+                if not token:
+                    kind = 'symbol'
+                    if unicodedata.category(previous).startswith('P'):
+                        token.append(previous)
+                elif category == 'Me' and kind == 'word':
+                    base = len(token) - 1
+                    while base and unicodedata.category(token[base]).startswith('M'):
+                        base -= 1
+                    enclosed = token[base:]
+                    del token[base:]
+                    finish_token()
+                    token.extend(enclosed)
+                    kind = 'symbol'
+                token.append(char)
+            elif category[0] in 'ZP' or category == 'Cc':
+                finish_token()
+                kind = None
+            else:
+                next_kind = 'word' if category[0] in 'LN' else 'symbol'
+                if next_kind != kind:
+                    finish_token()
+                    kind = next_kind
+                token.append(char)
+            previous = char
     finish_token()
-    full = ' '.join(tokens) if tokens else ' '.join(text.split()) or ' '.join(folded.split())
+    if tokens:
+        full = ' '.join(tokens)
+    else:
+        text = ''.join(char for char in unicodedata.normalize('NFKC', folded)
+                       if not ('\ufe00' <= char <= '\ufe0f' or '\U000e0100' <= char <= '\U000e01ef'))
+        full = ' '.join(text.split()) or ' '.join(folded.split())
     return Forms(' '.join(words), full, tuple(symbols))
 
 
@@ -317,8 +349,10 @@ def find(topics, name, *, open_only=True, match_sent=False):
         title = title_words if spoken else title_full
         if title == full:
             exact.append((topic, title_full))
+        # A part of a name matches. A spoken name cannot say symbols, so it may be part of the title's words.
+        # A shorter title must keep its symbols: spoken Release 1 is not Release 1⃣ or Release 🚀.
         elif (topic['state'] == 'open' or match_sent) and words and title_words and (
-                f' {full} ' in f' {title} ' or f' {title} ' in f' {full} ') and (
+                f' {full} ' in f' {title} ' or f' {title_full} ' in f' {full} ') and (
                 not symbols or all(symbol in title_full.split(' ') for symbol in symbols)):
             matches.append(topic)
     if exact:
