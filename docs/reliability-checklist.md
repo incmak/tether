@@ -101,5 +101,5 @@ diff is ignored.
 ## R15: Files claims the final name without replacing it
 - Paths: `^server/files\.py$`
 - Text: `\bos\.(rename|replace)\(|\b(rename_noreplace|copy_item|copy_tree)\(`
-- Check: Run `test_files`. For Rename, Move, Copy and Duplicate, a writer at the regular or numbered path survives publication. A copy that fails during a nested write leaves no partial result. Check that Copy works across filesystems and a cross-filesystem Move preserves the source.
+- Check: Run `test_files`. For Rename, Move, Copy and Duplicate, a writer at the regular or numbered path survives publication. Copy and Duplicate preserve read-only folder modes. A nested write error leaves no partial result. Opening the destination reclaims a stage after the copy process stops and keeps one that is still active. Copy works across filesystems and a cross-filesystem Move preserves the source.
 - Incident: B710

@@ -4,8 +4,11 @@ import errno
 import io
 import json
 import os
+import select
 import shutil
+import stat
 import subprocess
+import sys
 import tempfile
 import unittest
 import zipfile
@@ -397,8 +400,9 @@ class FilesTests(unittest.TestCase):
                         def fail_leaf(fd, data):
                             if data == failing_data:
                                 write(fd, data[:2])
-                                added, = set(folder.iterdir()) - before
-                                self.assertTrue(added.name.startswith('.tether-copy-'))
+                                added = set(folder.iterdir()) - before
+                                self.assertEqual(len(added), 2)
+                                self.assertTrue(all(p.name.startswith('.tether-copy-') for p in added))
                                 raise OSError(errno.ENOSPC, 'test disk full')
                             write(fd, data)
 
@@ -424,28 +428,107 @@ class FilesTests(unittest.TestCase):
         self.assertEqual(set((self.root / 'proj').iterdir()), before)
 
     def test_staged_copy_stays_out_of_other_files_requests(self):
-        project = self.root / 'proj'
         write = files.write_all
+        items = files.stat_path('~')['items']
 
         def inspect_stage(fd, data):
+            if data != b'# hi\n':
+                write(fd, data)
+                return
             write(fd, data[:2])
-            stage, = (p for p in project.iterdir() if p.name.startswith('.tether-copy-'))
-            alias = project / 'working-copy'
+            stage, = (p for p in self.root.iterdir() if p.name.startswith('.tether-copy-') and p.is_dir())
+            alias = self.root / 'working-copy'
+            self.assertEqual(files.stat_path('~')['items'], items)
             alias.symlink_to(stage)
             try:
-                self.assertNotIn(stage.name, self.names('~/proj'))
-                self.assertNotIn(alias.name, self.names('~/proj'))
-                self.assertEqual(files.search('~/proj', stage.name, hidden=True)['hits'], [])
+                self.assertNotIn(stage.name, self.names())
+                self.assertNotIn(alias.name, self.names())
+                self.assertEqual(files.search('~', stage.name, hidden=True)['hits'], [])
                 self.assertEqual(files.size_of(['~/proj'])['files'], 2)
-                self.assertCode('missing', files.stat_path, f'~/proj/{stage.name}/item')
-                self.assertCode('missing', files.rename, '~/proj/working-copy/item', 'final.txt')
+                self.assertCode('missing', files.stat_path, f'~/{stage.name}/sub/notes.md')
+                self.assertCode('missing', files.rename, '~/working-copy/sub/notes.md', 'final.txt')
+                self.assertTrue(stage.is_dir(), 'listing must keep an active stage')
             finally:
                 alias.unlink()
             write(fd, data[2:])
 
         with mock.patch.object(files, 'write_all', side_effect=inspect_stage):
-            self.assertEqual(files.duplicate('~/proj/app.py')['name'], 'app (2).py')
-        self.assertEqual((project / 'app (2).py').read_bytes(), b'print(1)\n')
+            self.assertEqual(files.duplicate('~/proj')['name'], 'proj (2)')
+        self.assertEqual((self.root / 'proj (2)' / 'sub' / 'notes.md').read_bytes(), b'# hi\n')
+
+    def test_copy_and_duplicate_keep_read_only_root_modes(self):
+        target = self.root / 'dest'
+        target.mkdir()
+        for mode in (0o500, 0o555):
+            with self.subTest(mode=oct(mode)):
+                source = self.root / f'read-only-{mode:o}'
+                source.mkdir()
+                (source / 'leaf.txt').write_bytes(b'complete')
+                source.chmod(mode)
+                path = '~/' + source.name
+                copied = files.transfer([path], '~/dest', False)
+                self.assertEqual(copied['failed'], [])
+                duplicate = files.duplicate(path)
+                for folder in (source, target / source.name, self.root / duplicate['name']):
+                    self.assertEqual(stat.S_IMODE(folder.stat().st_mode), mode)
+                    self.assertEqual((folder / 'leaf.txt').read_bytes(), b'complete')
+
+    def test_folder_copy_does_not_flush_each_leaf(self):
+        with mock.patch.object(files.os, 'fsync', wraps=os.fsync) as flush:
+            files.duplicate('~/proj')
+        self.assertLessEqual(flush.call_count, 1)
+
+    def test_browsing_reclaims_interrupted_file_and_folder_copies(self):
+        program = """
+import os
+import sys
+import files
+
+def pause(fd, data):
+    os.write(fd, data[:2])
+    print('partial', flush=True)
+    sys.stdin.read(1)
+
+files.write_all = pause
+files.duplicate(sys.argv[1], sys.argv[2])
+"""
+        for path, folder in (('~/proj/app.py', self.root / 'proj'), ('~/proj', self.root)):
+            with self.subTest(path=path):
+                before = set(folder.iterdir())
+                with subprocess.Popen([sys.executable, '-c', program, path, str(self.root)],
+                                      cwd=Path(files.__file__).parent, stdin=subprocess.PIPE,
+                                      stdout=subprocess.PIPE, text=True) as worker:
+                    try:
+                        readable, _, _ = select.select([worker.stdout], [], [], 5)
+                        self.assertTrue(readable, 'copy did not reach its first write')
+                        self.assertEqual(worker.stdout.readline().strip(), 'partial')
+                        staged = set(folder.iterdir()) - before
+                        self.assertEqual(len(staged), 2)
+                        self.assertTrue(all(p.name.startswith('.tether-copy-') for p in staged))
+                        folder_text = files.shown(folder, self.root)
+                        for entry in staged:
+                            self.assertNotIn(entry.name, self.names(folder_text))
+                        self.assertEqual(set(folder.iterdir()) - before, staged, 'the worker still holds its lease')
+                    finally:
+                        worker.terminate()
+                        worker.wait(timeout=5)
+                self.assertEqual(set(folder.iterdir()) - before, staged)
+                self.names(folder_text)
+                self.assertEqual(set(folder.iterdir()), before)
+                self.assertEqual((self.root / 'proj' / 'app.py').read_bytes(), b'print(1)\n')
+
+    def test_stale_copy_lease_does_not_remove_a_replacement(self):
+        stage = self.root / ('.tether-copy-' + '1' * 32)
+        stage.write_bytes(b'old stage')
+        original = stage.stat()
+        lease = stage.with_name(stage.name + '.lease')
+        lease.write_bytes(f'tether-copy-v1 {original.st_dev} {original.st_ino}\n'.encode('ascii'))
+        lease.chmod(0o600)
+        stage.rename(self.root / 'old-stage')
+        stage.write_bytes(b'other writer')
+        self.names()
+        self.assertEqual(stage.read_bytes(), b'other writer')
+        self.assertFalse(lease.exists())
 
     def test_unsupported_exclusive_rename_fails_without_replacing(self):
         project = self.root / 'proj'
