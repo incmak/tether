@@ -1,6 +1,7 @@
 import unittest_isolated  # noqa: F401  (isolate before project fixtures)
+import builtins
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import nullcontext
+from contextlib import ExitStack, nullcontext
 import fcntl
 import io
 import json
@@ -46,18 +47,30 @@ class ProjectSettingsTests(unittest.TestCase):
         return body
 
     def overlapping_posts(self, first, second, *, second_pid=PID):
-        first_at_commit = threading.Event()
+        return self.overlap(lambda: self.post(*first), lambda: self.post(*second, pid=second_pid))
+
+    def overlap(self, first, second, *, creating_bundle=False):
+        first_ready = threading.Event()
         second_done_or_waiting = threading.Event()
         request = threading.local()
         metadata = self.folder / 'project.json'
-        replace, flock = os.replace, fcntl.flock
+        replace, flock, mkdir = os.replace, fcntl.flock, Path.mkdir
+
+        def wait_for_second():
+            if getattr(request, 'first', False) and not first_ready.is_set():
+                first_ready.set()
+                if not second_done_or_waiting.wait(WAIT):
+                    raise AssertionError('The overlapping operation did not reach the project.')
 
         def replace_after_overlap(source, target, *args, **kwargs):
-            if target == metadata and getattr(request, 'first', False) and not first_at_commit.is_set():
-                first_at_commit.set()
-                if not second_done_or_waiting.wait(WAIT):
-                    raise AssertionError('The overlapping request did not reach the settings write.')
+            if not creating_bundle and target == metadata:
+                wait_for_second()
             return replace(source, target, *args, **kwargs)
+
+        def mkdir_after_overlap(folder, *args, **kwargs):
+            if creating_bundle and folder == self.folder:
+                wait_for_second()
+            return mkdir(folder, *args, **kwargs)
 
         def report_lock_contention(fd, operation):
             if getattr(request, 'second', False) and operation in (fcntl.LOCK_EX, fcntl.LOCK_SH):
@@ -71,19 +84,20 @@ class ProjectSettingsTests(unittest.TestCase):
 
         def first_request():
             request.first = True
-            return self.post(*first)
+            return first()
 
         def second_request():
             request.second = True
             try:
-                return self.post(*second, pid=second_pid)
+                return second()
             finally:
                 second_done_or_waiting.set()
 
         with (patch.object(os, 'replace', replace_after_overlap),
+              patch.object(Path, 'mkdir', mkdir_after_overlap),
               patch.object(fcntl, 'flock', report_lock_contention), ThreadPoolExecutor(max_workers=2) as workers):
             earlier = workers.submit(first_request)
-            self.assertTrue(first_at_commit.wait(WAIT), 'The first request did not reach publication.')
+            self.assertTrue(first_ready.wait(WAIT), 'The first operation did not reach the checkpoint.')
             later = workers.submit(second_request)
             return earlier.result(WAIT), later.result(WAIT)
 
@@ -218,8 +232,110 @@ class ProjectSettingsTests(unittest.TestCase):
         saved, state = self.post('unpin', {'revision': 1, 'name': 'first.bin'})
         self.assertEqual((saved, state['revision'], state['pins']), (200, 2, []))
 
-    def exit_after_publication(self, name):
+    def assert_pin_publication_can_retry(self, route, fields, expected_names, *faults):
+        for name in ('copy.md', 'link.md', 'next.md'):
+            (self.home / name).write_text(f'Contents of {name}', encoding='utf-8')
+        self.assertEqual(self.post('pin', {'revision': 0, 'path': '~/copy.md', 'mode': 'copy'})[0], 200)
+        self.assertEqual(self.post('pin', {'revision': 1, 'path': '~/link.md', 'mode': 'link'})[0], 200)
+        before = self.state()
+        request = {'revision': before['revision'], **fields}
+        with ExitStack() as injected:
+            for fault in faults:
+                injected.enter_context(fault)
+            rejected, _ = self.post(route, request)
+
+        after = self.state()
+        saved, retried = self.post(route, request)
+        self.assertEqual((rejected, after['revision'], saved), (500, before['revision'], 200))
+        self.assertEqual(after['pins'], before['pins'])
+        self.assertEqual(retried['revision'], before['revision'] + 1)
+        self.assertEqual({pin['name'] for pin in retried['pins']}, expected_names)
+
+    def test_link_pin_publication_failure_can_retry_at_the_same_revision(self):
+        self.assert_pin_publication_can_retry('pin', {'path': '~/next.md', 'mode': 'link'},
+                                              {'copy.md', 'link.md', 'next.md'}, self.fail_publication('links.json'))
+
+    def test_link_unpin_publication_failure_can_retry_at_the_same_revision(self):
+        self.assert_pin_publication_can_retry('unpin', {'name': 'link.md'}, {'copy.md'},
+                                              self.fail_publication('links.json'))
+
+    def test_copy_pin_publication_failure_can_retry_at_the_same_revision(self):
+        target = self.folder / 'files' / 'next.md'
+        link, open_file = os.link, builtins.open
+
+        def fail_new_link(source, dest, *args, **kwargs):
+            if dest == target:
+                raise PermissionError('Injected copy publication failure')
+            return link(source, dest, *args, **kwargs)
+
+        def fail_new_open(file, mode='r', *args, **kwargs):
+            if file == target and 'x' in mode:
+                raise PermissionError('Injected copy publication failure')
+            return open_file(file, mode, *args, **kwargs)
+
+        # The released store opens the final name directly. B713 publishes a completed file.
+        self.assert_pin_publication_can_retry('pin', {'path': '~/next.md', 'mode': 'copy'},
+                                              {'copy.md', 'link.md', 'next.md'},
+                                              patch.object(os, 'link', fail_new_link),
+                                              patch.object(builtins, 'open', fail_new_open))
+
+    def test_copy_unpin_publication_failure_can_retry_at_the_same_revision(self):
+        target = self.folder / 'files' / 'copy.md'
+        unlink = Path.unlink
+
+        def fail_remove(path, *args, **kwargs):
+            if path == target:
+                raise PermissionError('Injected copy removal failure')
+            return unlink(path, *args, **kwargs)
+
+        self.assert_pin_publication_can_retry('unpin', {'name': 'copy.md'}, {'link.md'},
+                                              patch.object(Path, 'unlink', fail_remove))
+
+    def test_unpin_refuses_to_remove_a_file_changed_during_the_save(self):
+        (self.home / 'copy.md').write_bytes(b'Original bytes')
+        self.assertEqual(self.post('pin', {'revision': 0, 'path': '~/copy.md', 'mode': 'copy'})[0], 200)
+        copy = self.folder / 'files' / 'copy.md'
+        edited = b'Independent edit to the pinned copy'
+        checkpoints = {self.folder / name for name in ('.settings-undo.json', 'project.json')}
+        replace = os.replace
+
+        def edit_after_record(source, target, *args, **kwargs):
+            result = replace(source, target, *args, **kwargs)
+            if target in checkpoints:
+                # The released store publishes metadata first. B713 publishes its recovery record first.
+                copy.write_bytes(edited)
+                checkpoints.clear()
+            return result
+
+        with patch.object(os, 'replace', edit_after_record):
+            status, _ = self.post('unpin', {'revision': 1, 'name': 'copy.md'})
+        state = self.state()
+        retained = copy.read_bytes() if copy.exists() else None
+        self.assertEqual((status, state['revision'], retained), (409, 1, edited))
+        self.assertEqual([pin['name'] for pin in state['pins']], ['copy.md'])
+
+    def test_archive_waits_for_an_in_progress_save(self):
+        self.assertEqual(self.post('instructions', {'revision': 0, 'text': 'Original rules.'})[0], 200)
+        saved, _ = self.overlap(lambda: self.post('instructions', {'revision': 1, 'text': 'Replacement rules.'}),
+                                lambda: projects.archive(PID))
+        self.assertEqual(saved[0], 200, saved[1])
+        self.assertFalse(self.folder.exists())
+        self.assertTrue(projects.unarchive(PID))
+        state = self.state()
+        self.assertEqual((state['revision'], state['instructions']), (2, 'Replacement rules.\n'))
+
+    def test_unarchive_waits_for_a_save_creating_the_bundle(self):
+        self.assertEqual(self.post('instructions', {'revision': 0, 'text': 'Archived rules.'})[0], 200)
+        projects.archive(PID)
+        saved, restored = self.overlap(lambda: self.post('budget', {'revision': 0, 'chars': 2000}),
+                                       lambda: projects.unarchive(PID), creating_bundle=True)
+        self.assertEqual((saved[0], restored), (200, False))
+        state = self.state()
+        self.assertEqual((state['revision'], state['budget'], state['instructions']), (1, 2000, ''))
+
+    def exit_after_publication(self, name, method, *args):
         writer = '''
+import json
 import os
 from pathlib import Path
 import sys
@@ -240,15 +356,15 @@ def exit_after_publication(source, target, *args, **kwargs):
         os._exit(17)
 
 with patch.object(os, 'replace', exit_after_publication):
-    projects.set_instructions(pid, 'Replacement rules.', 1)
+    getattr(projects, sys.argv[4])(pid, *json.loads(sys.argv[5]))
 '''
-        crashed = subprocess.run([sys.executable, '-c', writer, str(paths.TETHER), PID, name],
+        crashed = subprocess.run([sys.executable, '-c', writer, str(paths.TETHER), PID, name, method, json.dumps(args)],
                                  cwd=Path(projects.__file__).resolve().parent, capture_output=True, text=True, timeout=WAIT)
         self.assertEqual(crashed.returncode, 17, crashed.stderr)
 
     def test_a_process_exit_during_an_instructions_save_recovers_a_whole_revision(self):
         self.assertEqual(self.post('instructions', {'revision': 0, 'text': 'Original rules.'})[0], 200)
-        self.exit_after_publication('INSTRUCTIONS.md')
+        self.exit_after_publication('INSTRUCTIONS.md', 'set_instructions', 'Replacement rules.', 1)
 
         preview = projects.render(PID, home=self.home)
         state = self.state()
@@ -260,10 +376,23 @@ with patch.object(os, 'replace', exit_after_publication):
 
     def test_a_process_exit_after_commit_preserves_the_committed_instructions(self):
         self.assertEqual(self.post('instructions', {'revision': 0, 'text': 'Original rules.'})[0], 200)
-        self.exit_after_publication('project.json')
+        self.exit_after_publication('project.json', 'set_instructions', 'Replacement rules.', 1)
 
         state = self.state()
         self.assertEqual((state['revision'], state['instructions']), (2, 'Replacement rules.\n'))
         self.assertIn('\n## Instructions\nReplacement rules.\n', state['preview'])
         saved, retried = self.post('budget', {'revision': 2, 'chars': 2000})
         self.assertEqual((saved, retried['revision'], retried['instructions']), (200, 3, 'Replacement rules.\n'))
+
+    def test_a_process_exit_after_link_publication_restores_the_original_links(self):
+        (self.home / 'first.md').write_text('First link', encoding='utf-8')
+        (self.home / 'second.md').write_text('Second link', encoding='utf-8')
+        self.assertEqual(self.post('pin', {'revision': 0, 'path': '~/first.md', 'mode': 'link'})[0], 200)
+        before = self.state()
+        self.exit_after_publication('links.json', 'pin', '~/second.md', 'link', 1, str(self.home))
+
+        state = self.state()
+        self.assertEqual((state['revision'], state['pins']), (1, before['pins']))
+        saved, retried = self.post('pin', {'revision': 1, 'path': '~/second.md', 'mode': 'link'})
+        self.assertEqual((saved, retried['revision']), (200, 2))
+        self.assertEqual({pin['name'] for pin in retried['pins']}, {'first.md', 'second.md'})
