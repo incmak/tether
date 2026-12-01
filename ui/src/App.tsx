@@ -787,12 +787,6 @@ function App() {
         setMenu(current => current === 'shortcuts' ? null : 'shortcuts')
         return
       }
-      // ? does the same when no text box or sheet has focus.
-      if (event.key === '?' && !typing && !event.ctrlKey && !event.metaKey && !event.altKey && !document.querySelector('dialog[open]')) {
-        event.preventDefault()
-        setMenu('shortcuts')
-        return
-      }
       // ⌥B opens the backlog sheet and ⌥⇧B the backlog page, also from a text field. ⌘B is the sidebar. Read event.code: Alt+B types ∫ on a Mac.
       if (event.altKey && !event.ctrlKey && !event.metaKey && event.code === 'KeyB' && !document.querySelector('dialog[open]')) {
         event.preventDefault()

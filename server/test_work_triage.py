@@ -88,6 +88,17 @@ class Import(Base):
         self.assertEqual(view, self.expected_lines())
         self.assertEqual(self.lines(self.ledger.rows()), self.expected_lines())
 
+    def test_archived_rows_sort_the_repeated_hour_by_written_offset(self):
+        first = datetime.fromisoformat('2026-11-01T05:30:00Z').timestamp()
+        second = datetime.fromisoformat('2026-11-01T06:30:00Z').timestamp()
+        with mock.patch.object(tether_zone, 'zone', return_value=ZoneInfo('America/New_York')):
+            self.ledger.archive.write_text(f'- {work_triage.stamp(second)} | T-002 | fixing | second\n'
+                                           '- 2026-11-01 01:15 | T-003 | fixing | old\n'
+                                           f'- {work_triage.stamp(first)} | T-001 | fixing | first\n')
+            self.assertEqual([r[3] for r in self.ledger.rows()], ['first', 'old', 'second'])
+        with mock.patch.object(tether_zone, 'zone', return_value=ZoneInfo('Etc/UTC')):
+            self.assertEqual([r[3] for r in self.ledger.rows()], ['old', 'first', 'second'])
+
     def test_import_makes_no_push(self):
         sent = []
         watcher = work_api.Watcher(lambda payload, urgent: sent.append(payload), every=0)

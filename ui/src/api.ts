@@ -180,13 +180,14 @@ export interface ChatMessage {
   time: string
   images?: number  // Claude: images inside this user message. GET message-image serves them by image_key.
   image_key?: string
+  agy_input?: string  // Fingerprint of the native prompt before display formatting.
 }
 // Chat data comes from the server and is not trusted. A message needs a role and text to render or to match a send.
 // Its optional fields must have their declared types, or the readers that walk them (tools, members) would throw.
 const MESSAGE_FIELDS: Record<string, 'string' | 'number' | 'boolean'> = {
   id: 'string', kind: 'string', quiet: 'string', watch: 'string', result: 'string', cron: 'string', title: 'string',
   count: 'string', time: 'string', image_key: 'string', cycles: 'number', images: 'number', schedule: 'boolean',
-  rearmed: 'boolean', reported: 'boolean',
+  rearmed: 'boolean', reported: 'boolean', agy_input: 'string',
 }
 const TOOL_FIELDS: Record<string, 'string' | 'number' | 'boolean'> = {
   is_error: 'boolean', status: 'string', images: 'number', description: 'string', started: 'string', ended: 'string',
@@ -375,11 +376,25 @@ export interface AutoResumeData { failed: number; tabs: { thread: string; agent:
 /** A group in a tmux session (session option @groups). `project` is its context bundle id, empty until made. */
 export interface GroupInfo { id: string; name: string; project: string }
 export interface SessionsData { sessions: Pane[]; default_thread: string | null; auto_resume?: AutoResumeData; groups?: Record<string, GroupInfo[]> }
+export interface AntigravityDelivery { after: number | null; since: number; key: string }
+
+function readDelivery(value: unknown): AntigravityDelivery | null {
+  if (!isObject(value)) return null
+  const { after, since, key } = value
+  if ((after !== null && (typeof after !== 'number' || !Number.isSafeInteger(after) || after < -1))
+    || typeof since !== 'number' || !Number.isSafeInteger(since) || since <= 0
+    || typeof key !== 'string' || !/^[a-f0-9]{64}$/.test(key)) return null
+  return { after, since, key }
+}
+
 export class ApiError extends Error {
   status: number
   draft: boolean  // the agent's own input box has text that blocks this action
   approval: boolean  // the action needs a passkey approval (approval.ts)
-  constructor(status: number, message: string, draft = false, approval = false) { super(message); this.status = status; this.draft = draft; this.approval = approval }
+  deliveryUnknown?: AntigravityDelivery | null
+  constructor(status: number, message: string, draft = false, approval = false, deliveryUnknown?: AntigravityDelivery | null) {
+    super(message); this.status = status; this.draft = draft; this.approval = approval; this.deliveryUnknown = deliveryUnknown
+  }
 }
 /** timeout: milliseconds before the request gives up (10 s). A broadcast types into many panes one after another, so it waits longer.
  *  priority: 'low' for background polls the current view does not wait on, so they do not compete with chat on a slow link (B67). */
@@ -402,7 +417,8 @@ export async function request<T>(path: string, body?: unknown, signal?: AbortSig
     return {}
   })
   if (init.method !== 'GET') announceUndo(response, data)
-  if (!response.ok) throw new ApiError(response.status, data.error || `Request failed (${response.status}). Please try again.`, data.draft === true, data.approval === 'required')
+  if (!response.ok) throw new ApiError(response.status, data.error || `Request failed (${response.status}). Please try again.`,
+    data.draft === true, data.approval === 'required', path === 'message' && data.delivery === 'unknown' ? readDelivery(data.evidence) : undefined)
   return data as T
 }
 

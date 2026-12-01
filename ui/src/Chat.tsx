@@ -18,7 +18,7 @@ import { MineBar, MINE_BAR_SPACE, startedLabel } from './MineBar'
 import { useTetherZone } from './zone'
 import { AssistantRuntimeProvider, ThreadPrimitive, useExternalStoreRuntime } from '@assistant-ui/react'
 import { ApiError, canFork, chatMessages, cleanChat, creditsLabel, cronsLabel, cronSummary, errorText, goalStatusLabel } from './api'
-import type { AdvisorCall, Api, Approval, AskBridge, Attention, ChatData, ChatMessage, Choice, DialogAction, Footer, Pane, PromptAction } from './api'
+import type { AdvisorCall, AntigravityDelivery, Api, Approval, AskBridge, Attention, ChatData, ChatMessage, Choice, DialogAction, Footer, Pane, PromptAction } from './api'
 import { usePolling } from './hooks'
 import { cacheChat, chatCache } from './chatCache'
 import { chatDraftKey, mergeDraftText, previousDrafts } from './chatDrafts'
@@ -193,13 +193,13 @@ const scrollByPane = new Map<string, { top: number; limit: number; bottom: boole
 const MODES: Record<string, string> = { default: 'Manual', accept: 'Accept edits', plan: 'Plan', auto: 'Auto' }
 const modeKey = (mode?: string | null) => (['accept', 'plan', 'auto', 'bypass'].find(key => (mode ?? '').toLowerCase().includes(key)) ?? 'default')
 // What the terminal is waiting for, as a drawer above the message box: the question, then each real option.
-interface Pending { id: number; text: string; key: string; seen: number; imagesSeen?: number; at: number; thread?: string | null; failed?: string; offline?: boolean; recoveredImageText?: boolean; terminal?: { lastId: string | null } }
-// Persist queued sends until delivery or 30 minutes, and keep recovered text until the user handles it.
+interface Pending { id: number; text: string; key: string; seen: number; imagesSeen?: number; at: number; thread?: string | null; failed?: string; offline?: boolean; recoveredImageText?: boolean; deliveryUnknown?: AntigravityDelivery | null; terminal?: { lastId: string | null } }
+// Ordinary queue entries expire. Keep uncertain sends and recovered text until they are resolved.
 const PENDING_KEY = 'tether.pending'
 const PENDING_TTL = 1800000
 const SLASH_CHECK = 3000
 const BTW_TIMEOUT = 10000
-const keepPending = (item: Pending) => (!item.terminal && item.recoveredImageText) || Date.now() - item.at < PENDING_TTL
+const keepPending = (item: Pending) => item.deliveryUnknown !== undefined || (!item.terminal && item.recoveredImageText) || Date.now() - item.at < PENDING_TTL
 function keepPendingOnLoad(item: Pending) {
   if (keepPending(item)) return true
   if (item.terminal || typeof item.text !== 'string') return false
@@ -244,6 +244,15 @@ function codexSendEvidence(data: ChatData | undefined, text: string) {
 }
 
 const changedThread = (item: Pending, data: ChatData) => item.thread != null && item.thread !== data.thread
+
+function antigravityReceipts(item: Pending, data: ChatData) {
+  const evidence = item.deliveryUnknown
+  if (!evidence || evidence.after === null || !item.thread || (item.thread !== data.thread && item.thread !== data.pending_thread)) return []
+  const { after, since, key } = evidence
+  return data.messages.filter(message => message.role === 'user' && !message.kind && message.agy_input === key
+    && /^\d+$/.test(message.id) && Number.isSafeInteger(Number(message.id)) && Number(message.id) > after
+    && /(?:Z|[+-]\d{2}:\d{2})$/.test(message.time) && Date.parse(message.time) >= since * 1000).map(message => message.id)
+}
 
 function afterTranscript(item: Pending, data: ChatData): Pending | null {
   const images = codexSendEvidence(data, item.text)
@@ -827,15 +836,17 @@ export function Chat({ inWorkspace, compactChrome = false, tablet = false, showT
   const newestNote = notes[notes.length - 1]
   const queued = pending.filter(item => !item.terminal && item !== bangItem)
   const notSent = queued.filter(item => item.failed).length
-  const waiting = queued.length - notSent
+  const uncertain = queued.filter(item => item.deliveryUnknown !== undefined).length
+  const waiting = queued.length - notSent - uncertain
   // Prompts in Claude's own input queue (the server sends them only mid-turn). One this message box sent already shows as its own bubble, so show only the rest:
   // sends from Friday, another device or the terminal.
-  const otherQueued = foreignQueued(data?.queued ?? [], queued.filter(item => !item.failed))
+  const otherQueued = foreignQueued(data?.queued ?? [], queued.filter(item => !item.failed && item.deliveryUnknown === undefined))
   const waitingAll = waiting + otherQueued.length
   // Claude's "edit queued" pulls back its whole queue. With more than one entry, the cancel button says so, without a
   // count: the server shows at most 50 entries.
   const cancelLabel = activePane.agent !== 'claude' ? 'Hide this queued message' : waitingAll > 1 ? 'Cancel all queued messages' : 'Cancel this queued message'
-  const queueLabel = [waitingAll ? `${waitingAll} queued` : '', notSent ? `${notSent} not sent` : ''].filter(Boolean).join(' · ')
+  const queueLabel = [waitingAll ? `${waitingAll} queued` : '', notSent ? `${notSent} not sent` : '',
+    uncertain ? `${uncertain} ${uncertain === 1 ? 'delivery' : 'deliveries'} unknown` : ''].filter(Boolean).join(' · ')
   const setPending = useCallback((update: (list: Pending[]) => Pending[]) => setPendingState(list => { const next = update(list); pendingByPane.set(pane.id, next); savePending(); return next }), [pane.id])
   const dataReceivedAt = useRef(0)
   useEffect(() => { dataReceivedAt.current = received && received !== cachedAtOpen.current ? Date.now() : 0 }, [received])
@@ -850,7 +861,22 @@ export function Chat({ inWorkspace, compactChrome = false, tablet = false, showT
       const cached = received === cachedAtOpen.current
       const card = data.attention || data.approval || data.plan
       const lastId = () => data.messages[data.messages.length - 1]?.id ?? null
+      const receipts = new Map<Pending, string[]>()
+      const candidates = new Map<string, number>()
+      if (!cached && data.agent === 'antigravity' && data.session === pane.id) {
+        for (const item of pending) {
+          if (!item.deliveryUnknown) continue
+          const ids = antigravityReceipts(item, data)
+          receipts.set(item, ids)
+          for (const id of ids) candidates.set(id, (candidates.get(id) ?? 0) + 1)
+        }
+      }
       left = pending.flatMap(item => {
+        if (item.deliveryUnknown !== undefined) {
+          const ids = receipts.get(item)
+          // The same receipt can fit more than one send of identical text. Keep those sends unresolved.
+          return ids?.length === 1 && candidates.get(ids[0]) === 1 ? [] : [item]
+        }
         if (cached && !keepPending(item)) return keepPendingOnLoad(item) ? [item] : []
         const next = afterTranscript(item, data)
         if (!next || !keepPending(next)) return []
@@ -882,7 +908,7 @@ export function Chat({ inWorkspace, compactChrome = false, tablet = false, showT
     // Recheck unresolved commands at their deadlines. Notes only need a timer for expiry.
     const deadline = Math.min(...left.flatMap(item => {
       if (item.terminal) return [item.at + PENDING_TTL]
-      if (item.failed || !slashCommand(item.text)) return []
+      if (item.failed || item.deliveryUnknown !== undefined || !slashCommand(item.text)) return []
       const deadlines = [item.at + SLASH_CHECK + 1]
       if (/^\/btw\s/.test(item.text.trim())) deadlines.push(item.at + BTW_TIMEOUT + 1)
       return deadlines.filter(at => at > now)
@@ -1114,21 +1140,25 @@ export function Chat({ inWorkspace, compactChrome = false, tablet = false, showT
     const thread = retryOf?.thread ?? data?.thread ?? null
     const accepted = await write('message', { session: pane.id, thread, message: text, ...(activePane.agent === 'shell' ? { mode: 'shell' } : {}) })
     const failure = lastFailure.current
+    const deliveryUnknown = activePane.agent !== 'antigravity' || !failure ? undefined
+      : failure instanceof ApiError ? failure.deliveryUnknown : null
     // No answer from the server (offline, timeout, server down): keep the message as a "Not sent" bubble with Retry, and clear the box.
-    const lost = !accepted && !!failure && (!(failure instanceof ApiError) || (failure.status >= 500 && !failure.draft))
-    if (lost) setSendError('')
-    if ((accepted || lost) && activePane.agent !== 'shell' && key) {
+    const lost = deliveryUnknown === undefined && !accepted && !!failure && (!(failure instanceof ApiError) || (failure.status >= 500 && !failure.draft))
+    const keep = lost || deliveryUnknown !== undefined
+    if (keep) setSendError('')
+    if ((accepted || keep) && activePane.agent !== 'shell' && key) {
       // eslint-disable-next-line react-hooks/purity -- The runtime invokes this send handler on message submission; these timestamps follow the awaited write, never render.
       const at = retryOf?.at ?? Date.now()
       const item = { ...retryOf, id: retryOf?.id ?? at, text, key, seen, imagesSeen: retryOf?.imagesSeen ?? images?.imageOnly,
-        thread, at, failed: lost ? errorText(failure) : undefined, offline: lost && !(failure instanceof ApiError) }
+        thread, at, deliveryUnknown, failed: lost ? errorText(failure) : undefined, offline: lost && !(failure instanceof ApiError) }
       setPending(list => {
         const queued = list.filter(other => !other.terminal)
         return retryOf ? queued.map(other => other.id === retryOf.id ? item : other) : [...queued, item]
       })
     }
-    if (accepted || lost) { sticky.current = true; setJump(false); hold.current = null; requestAnimationFrame(() => requestAnimationFrame(() => viewport.current?.scrollTo({ top: viewport.current.scrollHeight }))) }  // after the bubble renders
-    return accepted || (lost && activePane.agent !== 'shell')
+    if (deliveryUnknown !== undefined) void refresh()
+    if (accepted || keep) { sticky.current = true; setJump(false); hold.current = null; requestAnimationFrame(() => requestAnimationFrame(() => viewport.current?.scrollTo({ top: viewport.current.scrollHeight }))) }  // after the bubble renders
+    return accepted || (keep && activePane.agent !== 'shell')
   }
   // Retry a "Not sent" bubble. First reload the chat: if the message did arrive after all, the bubble just becomes a normal one.
   const [retrying, setRetrying] = useState<number | null>(null)
@@ -1558,10 +1588,10 @@ export function Chat({ inWorkspace, compactChrome = false, tablet = false, showT
       { id: 'action', label: data?.plan ? 'Review plan' : data?.approval ? `${agentNames[activePane.agent]} needs permission` : data?.attention?.reason === 'permissions' ? 'Permissions' : data?.attention?.reason === 'side' ? 'Side question' : data?.attention?.reason === 'dialog' ? data.attention.dialog?.title ?? 'Dialog' : data?.attention?.reason === 'panel' || data?.attention?.reason === 'info' ? `${agentNames[activePane.agent]} panel open` : `${agentNames[activePane.agent]} needs attention`, active: !!(data?.approval || data?.attention || data?.plan), content: <>{data && (data.approval != null || data.attention || data.plan) && <ChoiceDock key={(data.approval as Approval | null)?.id ?? data.attention?.id ?? 'choice'} approval={data.approval as Approval | null} attention={data.attention ?? null} plan={data.plan} agent={agentNames[activePane.agent]} disabled={!writable || acting} onChoose={choose} onKey={key => sendKey(key)} onOpenTerminal={openTerminal} permissionsTab={permissionsTab} onAction={action => promptAction(data.attention!, action)} onDialog={action => dialogAction(data.attention!, action)} onPick={pickRow} onAsk={askAnswer} onAskEngage={askEngage} onType={(text, loginUrl) => write('type', { session: activePane.id, thread: data?.thread ?? null, text, enter: true, ...loginUrl ? { login_url: loginUrl } : {} })} />}</> },
       { id: 'heads', label: '✦ Heads up', active: !!footer.heads_up, content: <>{footer.heads_up && <HeadsUp card={footer.heads_up} disabled={!writable || acting} onKey={headsUpKey} onChat={note => { setDraft(note); requestAnimationFrame(() => { const box = panelRef.current?.querySelector<HTMLTextAreaElement>('.composer textarea'); box?.focus(); box?.setSelectionRange(box.value.length, box.value.length) }) }} />}</> },
       { id: 'agents', label: `${background.length} agents running`, active: background.length > 0, content: <>{background.length > 0 && <div className="agents-strip"><ul>{background.map((agent, index) => <li key={index}><strong>{agent.name}</strong><span>{agent.task}</span><small>{agent.detail}</small></li>)}</ul></div>}</> },
-      { id: 'queue', label: queueLabel, active: queued.length + otherQueued.length > 0, content: <>      {queued.map(item => item.failed ? <div key={item.id} className="user-message pending-message failed-message"><span>{item.text}</span><small role="alert">{item.offline ? <><WifiOff size={12} />Not sent</> : <span className="failed-reason">Not sent: {item.failed}</span>}
-        <button type="button" className="failed-action" disabled={retrying !== null || !writable} onClick={() => void retry(item)}><RotateCcw size={13} />{retrying === item.id ? 'Sending…' : 'Retry'}</button>
+      { id: 'queue', label: queueLabel, active: queued.length + otherQueued.length > 0, content: <>      {queued.map(item => item.failed || item.deliveryUnknown !== undefined ? <div key={item.id} className="user-message pending-message failed-message"><span>{item.text}</span><small role="alert">{item.deliveryUnknown !== undefined ? <span className="failed-reason">Delivery unknown. Check the terminal.</span> : item.offline ? <><WifiOff size={12} />Not sent</> : <span className="failed-reason">Not sent: {item.failed}</span>}
+        {item.deliveryUnknown === undefined && <button type="button" className="failed-action" disabled={retrying !== null || !writable} onClick={() => void retry(item)}><RotateCcw size={13} />{retrying === item.id ? 'Sending…' : 'Retry'}</button>}
         <button type="button" className="failed-action" onClick={() => editFailed(item)}><Pencil size={13} />Edit</button>
-        <button type="button" aria-label="Delete this unsent message" onClick={() => setPending(list => list.filter(other => other.id !== item.id))}><X size={12} /></button></small></div>
+        <button type="button" aria-label={item.deliveryUnknown !== undefined ? 'Dismiss this message' : 'Delete this unsent message'} onClick={() => setPending(list => list.filter(other => other.id !== item.id))}><X size={12} /></button></small></div>
       : <div key={item.id} className="user-message pending-message"><SentContent {...sentContent(item.text, activePane.id)} /><small><Clock3 size={12} />{/^\/btw\s/.test(item.text.trim()) ? 'Asking…' : state === 'Working' ? 'Queued' : 'Sending…'}<button type="button" aria-label={cancelLabel} title={cancelLabel} onClick={() => void unqueue(item.id)}><X size={12} /></button></small></div>)}
         {otherQueued.map((entry, index) => <div key={`queued-${entry.id ?? index}`} className="user-message pending-message"><SentContent {...sentContent(entry.text, activePane.id)} /><small><Clock3 size={12} />Queued{activePane.agent === 'claude' && <button type="button" aria-label={cancelLabel} title={cancelLabel} onClick={() => void unqueue(null)}><X size={12} /></button>}</small></div>)}</> },
       { id: 'terminal-run', label: notes.length === 1 ? `${commandOf(notes[0].text)} ran in the terminal` : `${notes.length} commands ran in the terminal`, active: notes.length > 0, content: notes.map(item => {

@@ -1,5 +1,6 @@
 // Run against an existing build. Every request stays in the browser fixture.
 const assert = require('node:assert/strict')
+const { createHash } = require('node:crypto')
 const http = require('node:http')
 const path = require('node:path')
 const { getBrowser, emptyApiFixtures } = require('./browser_test_helper.cjs')
@@ -16,12 +17,13 @@ const record = (id, text, role = 'user') => ({ id, role, text, time: new Date().
 
 async function main() {
   const server = http.createServer((req, res) => { res.writeHead(404); res.end() })
-  const browser = await getBrowser({ local: true })
-  const context = await browser.newContext({ viewport: { width: 1280, height: 900 } })
+  const browser = await getBrowser()
+  let page
   try {
     await new Promise((resolve, reject) => { server.once('error', reject); server.listen(0, '127.0.0.1', resolve) })
     const origin = `http://127.0.0.1:${server.address().port}`
-    const page = await context.newPage()
+    page = await browser.contexts()[0].newPage()
+    await page.setViewportSize({ width: 1280, height: 900 })
     page.setDefaultTimeout(8000)
     const errors = []
     page.on('pageerror', error => errors.push(error.message))
@@ -30,6 +32,8 @@ async function main() {
     let retryMessages
     let currentThread = thread
     let currentAgent = 'codex'
+    let agyEvidence
+    let loseAgyResponse = false
     const stored = { '%45': [{ id: 1, text: draft, key: draft.slice(0, 80), seen: 0, thread }],
       '%46': [{ id: 2, text: draft, key: draft.slice(0, 80), seen: 0, thread: otherPane.thread }] }
     await page.addInitScript(initial => {
@@ -52,6 +56,11 @@ async function main() {
         if (endpoint === 'message') {
           const sent = request.postDataJSON()
           sends.push(sent)
+          if (currentAgent === 'antigravity') {
+            if (loseAgyResponse) return route.abort('failed')
+            return route.fulfill({ status: 503, json: { delivery: 'unknown', evidence: agyEvidence,
+              error: 'Delivery unknown. Check the Antigravity terminal before sending again.' } })
+          }
           // A broken transcript stays broken: the server answers the send but the chat still has no list.
           if (Array.isArray(messages)) messages = [...messages, record('retry', sent.message)]
           return route.fulfill({ json: { ok: true } })
@@ -171,10 +180,77 @@ async function main() {
       assert.equal(await page.getByText('Tether stopped').count(), 0, name)
     }
     console.log('A Codex image send posts and keeps the right queue when the transcript is an object or has bad entries')
-    assert.deepEqual(errors, [], 'No uncaught browser exceptions')
     console.log('Pending Codex sends preserve unsent text, retry only missing content, and reconcile within the original pane and thread')
+
+    const agy = 'agy-fixture'
+    const agyPrompt = 'Check the release logs. Report only errors.'
+    const agyKey = createHash('sha256').update(agyPrompt).digest('hex')
+    const since = Math.floor(Date.now() / 1000)
+    agyEvidence = { after: 4, since, key: agyKey }
+    const oldTime = new Date((since - 60) * 1000).toISOString()
+    const agyRecord = (id, time = new Date(since * 1000).toISOString()) => ({ ...record(id, agyPrompt), time, agy_input: agyKey })
+    const unknown = count => page.getByRole('button', { name: `${count} ${count === 1 ? 'delivery' : 'deliveries'} unknown`, exact: true })
+    const postAgy = async () => {
+      await page.locator('.composer textarea').fill(agyPrompt)
+      await page.getByRole('button', { name: 'Send message', exact: true }).click()
+      await unknown(1).waitFor()
+      await page.waitForFunction(() => document.querySelector('.composer textarea')?.value === '')
+    }
+    currentAgent = 'antigravity'
+    currentThread = agy
+    retryMessages = undefined
+    messages = [agyRecord('4', oldTime)]
+    await replacePending({})
+    await open()
+    const beforeAgy = sends.length
+    await postAgy()
+    const [saved] = (await readPending())[pane.id]
+    assert.equal(saved.text, agyPrompt)
+    assert.deepEqual(saved.deliveryUnknown, agyEvidence)
+
+    for (const scenario of [
+      { name: 'an old step', row: agyRecord('4') },
+      { name: 'an old time', row: agyRecord('5', oldTime) },
+      { name: 'another thread', row: agyRecord('5'), thread: 'other-agy-thread' },
+      { name: 'one receipt for identical sends', row: agyRecord('5'), count: 2 },
+      { name: 'a fresh exact receipt', row: agyRecord('5'), count: 0 },
+    ]) {
+      currentThread = scenario.thread ?? agy
+      const count = scenario.count ?? 1
+      const old = { ...saved, at: Date.now() - 31 * 60 * 1000 }
+      await replacePending({ [pane.id]: count === 2 ? [old, { ...old, id: old.id + 1 }] : [old] })
+      const marker = record(`state-${scenario.name}`, scenario.name, 'assistant')
+      messages = [scenario.row, marker]
+      await open()
+      await page.locator('.chat-page .chat-scroll').getByText(scenario.name, { exact: true }).waitFor()
+      if (count) await unknown(count).waitFor()
+      else await page.waitForFunction(id => !JSON.parse(localStorage.getItem('tether.pending') || '{}')[id], pane.id)
+      assert.equal((await readPending())[pane.id]?.length ?? 0, count, scenario.name)
+    }
+    assert.equal(sends.length, beforeAgy + 1, 'Reconciliation must never make another POST')
+
+    // A lost response gives the client no attempt evidence. Even an identical transcript row stays ambiguous.
+    loseAgyResponse = true
+    messages = []
+    await open()
+    await postAgy()
+    const [lost] = (await readPending())[pane.id]
+    assert.equal(lost.text, agyPrompt)
+    assert.equal(lost.deliveryUnknown, null)
+    messages = [agyRecord('5')]
+    await open()
+    assert.equal(await page.locator('.composer textarea').inputValue(), '')
+    await unknown(1).click()
+    await card.getByRole('alert').waitFor()
+    assert.match(await card.textContent(), /Delivery unknown\. Check the terminal\./)
+    assert.equal(await card.getByRole('button', { name: 'Retry', exact: true }).count(), 0)
+    await card.getByRole('button', { name: 'Edit', exact: true }).click()
+    assert.equal(await page.locator('.composer textarea').inputValue(), agyPrompt)
+    assert.equal(sends.length, beforeAgy + 2)
+    console.log('Antigravity pending sends require one fresh receipt in the original thread and preserve an unconfirmed network send')
+    assert.deepEqual(errors, [], 'No uncaught browser exceptions')
   } finally {
-    await context.close()
+    await page?.close()
     await browser.close()
     await new Promise(resolve => server.close(resolve))
   }

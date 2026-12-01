@@ -468,9 +468,10 @@ class BacklogObservedTests(unittest.TestCase):
             self.cli_add('In-process write')
         self.assertNotIn('B40', self.seen()['archived'])
         backlog.observe()
-        kinds = sorted((e['kind'], e['summary']) for e in self.entries() if (e.get('detail') or {}).get('observed'))
-        self.assertEqual(kinds, [('backlog.add', 'B40 added: Sneaked in (seen in the file)'),
-                                 ('backlog.done', 'B40 done: Sneaked in (seen in the file)')])
+        records = sorted((e['kind'], e['summary'], e['project']) for e in self.entries()
+                         if (e.get('detail') or {}).get('observed'))
+        self.assertEqual(records, [('backlog.add', 'B40 added: Sneaked in (seen in the file)', 'Build'),
+                                   ('backlog.done', 'B40 done: Sneaked in (seen in the file)', 'Build')])
 
     def test_replaced_backlog_lock_does_not_let_two_catch_ups_run(self):
         backlog.observe()
