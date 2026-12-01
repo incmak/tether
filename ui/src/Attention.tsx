@@ -6,7 +6,7 @@ import { ArchiveRestore, ArrowDownWideNarrow, ArrowUpNarrowWide, BellRing, Check
 import type { WaitOrder } from './prefs'
 import type { Api, Ask, Pane } from './api'
 import { ApiError, errorText } from './api'
-import type { Reminder } from './reminders'
+import type { Reminder, WallOffset } from './reminders'
 import { whenLabel } from './reminders'
 import { canFormat, fmtDate, fmtTime, tetherZone, tetherZoneConfirmed, useTetherZone, useTetherZoneConfirmed } from './zone'
 import { askAction, confirmStaleRule, LATE, splitToday, staleRuleQueue, stillWait, useNow } from './attention'
@@ -33,13 +33,13 @@ export interface WaitSort { order: WaitOrder; onOrder: (order: WaitOrder) => voi
 export interface ReviewEntry { label: string; onOpen: () => void }
 
 /** Due reminders: one row each, after the tabs. A row opens the Reminders sheet. */
-export interface DueReminders { items: Reminder[]; onOpen: () => void }
+export interface DueReminders { items: Reminder[]; reference?: WallOffset | null; onOpen: () => void }
 
 export function ReminderRows({ due, now, className, list = false }: { due: DueReminders; now: number; className: string; list?: boolean }) {
   useTetherZone()
   const catchup = className.startsWith('catchup')
   return <>{due.items.map(item => {
-    const when = `${item.late ? 'Late, was due' : 'Due'} ${whenLabel(item.due, now)}`
+    const when = `${item.late ? 'Late, was due' : 'Due'} ${whenLabel(item.due, now, item.due_local, due.reference)}`
     return <button key={item.id} type="button" className={className} title={item.text} aria-label={`Reminder: ${item.text}. ${when}`} onClick={due.onOpen}>
       <BellRing size={14} className={catchup ? 'catchup-icon' : 'waiting-review-icon'} aria-hidden="true" />
       <span className={catchup ? 'catchup-name' : 'waiting-name'}>{item.text}</span>

@@ -152,7 +152,7 @@ def serve_get(handler, store, action, query):
     if action == 'uploads' and handler.command == 'GET':
         answer(handler, 200, {'uploads': store.list_uploads()})
     elif action.startswith('uploads/') and handler.command == 'GET':
-        answer(handler, 200, {'upload': store.get_upload(action[8:])})
+        answer(handler, 200, store.get_upload(action[8:]))
     elif action == 'list' and handler.command == 'GET':
         one = lambda key, default='': query.get(key, [default])[0]
         if one('trash', '0') not in ('0', '1'):
@@ -221,7 +221,7 @@ def serve_upload_post(handler, store, action):
             raise ShareError(400, 'Send a JSON object.') from exc
         if not isinstance(body, dict):
             raise ShareError(400, 'Send a JSON object.')
-        upload = store.create_upload(body.get('name'), body.get('size'), body.get('mime', ''),
+        upload = store.create_upload(body.get('name'), body.get('size'), body.get('mime', ''), sha256=body.get('sha256'),
                                      **{key: body.get(key) for key in ('width', 'height', 'duration')})
         answer(handler, 200, {'upload': upload})
         return
@@ -229,7 +229,6 @@ def serve_upload_post(handler, store, action):
     if identifier.endswith('/cancel'):
         answer(handler, 200, store.cancel_upload(identifier[:-7]))
         return
-    store.get_upload(identifier)
     size = length(handler, 8 * CHUNK)
     if size == 0:
         raise ShareError(400, 'Send a chunk from 1 byte to 8 MiB.')
@@ -237,7 +236,8 @@ def serve_upload_post(handler, store, action):
     offsets = query.get('offset', [])
     if len(offsets) != 1 or not re.fullmatch(r'[0-9]{1,20}', offsets[0]):
         raise ShareError(400, 'Send a valid upload offset.')
-    result = store.append_upload(identifier, handler.rfile, size, int(offsets[0]))
+    result = store.append_upload(identifier, handler.rfile, size, int(offsets[0]),
+                                 sha256=handler.headers.get('X-Upload-SHA256'))
     if 'file' in result:
         share_previews.after_upload(store, result['file']['id'])
     answer(handler, 200, result)

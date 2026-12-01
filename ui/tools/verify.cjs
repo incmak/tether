@@ -17,6 +17,8 @@ const { displaySurfaces } = require('../responsive_tools/browser_display.cjs')
 
 const UI = path.resolve(__dirname, '..'), REPO = path.resolve(UI, '..')
 const HEIGHTS = { 320: 640, 1280: 800 }
+const workspaceSource = fs.readFileSync(path.join(UI, 'src/workspace.ts'), 'utf8')
+const WORKSPACE_QUERY = workspaceSource.match(/^export const WORKSPACE_QUERY\s*=\s*(['"])([^'"\n]+)\1/m)?.[2]
 // The test Tether starts no browser (it would be a second Chromium or the live container), so these two say so.
 const EXPECTED = { 'browser/agents': 503, 'browser/signed/access': 503 }
 const API = '/mobile/api/'
@@ -572,13 +574,15 @@ async function shoot(run, info, name, surface, width, folder, signal, height = H
   const notes = []
   let page, captured = false
   try {
+    if (!WORKSPACE_QUERY) throw new Error('Expected a literal WORKSPACE_QUERY in ui/src/workspace.ts.')
     page = await run.newPage()
     signal?.throwIfAborted()
     page.setDefaultTimeout(15000)
     await page.setViewportSize({ width, height })
     await page.emulateMedia({ reducedMotion: 'reduce', colorScheme: 'light' })
     await page.addInitScript(init, info.pane)
-    const ctx = { width, height, phone: width < 768, pane: info.pane, thread: info.thread, url: info.url }
+    const desktop = await page.evaluate(query => matchMedia(query).matches, WORKSPACE_QUERY)
+    const ctx = { width, height, phone: !desktop, pane: info.pane, thread: info.thread, url: info.url }
     const checkPage = async () => {
       if (await page.locator('.signin, form[action="/mobile/login"]').count()) throw new Error('the sign-in page opened')
       if (await page.locator('.crash-actions').count()) throw new Error('the crash screen is showing')

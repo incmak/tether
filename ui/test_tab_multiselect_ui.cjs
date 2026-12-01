@@ -166,7 +166,10 @@ async function main() {
     const nav = page.locator('.sidebar .session-groups')
     const row = name => nav.locator('.pane-children li.pane-row', { hasText: name })
     await row('Docs pass').waitFor()
-    check('each chat row has a × named Close <name>', await nav.getByRole('button', { name: 'Close Docs pass' }).count() === 1 && await nav.getByRole('button', { name: 'Close api' }).count() === 1)
+    const closeDocs = nav.locator('button.row-close[aria-label="Close Docs pass"]')
+    const closeApi = nav.locator('button.row-close[aria-label="Close api"]')
+    check('each idle chat row has a named × that is hidden in the compact panel', await closeDocs.count() === 1
+      && await closeApi.count() === 1 && !await closeDocs.isVisible() && !await closeApi.isVisible())
     await row('Docs pass').hover()
     check('row hover shows the ×', await opacity(nav.getByRole('button', { name: 'Close Docs pass' })) === 1)
         await nav.getByRole('button', { name: 'Close Docs pass' }).click()
@@ -174,7 +177,7 @@ async function main() {
     check('row × opens the same close question and does not switch chat', await openDialog().getByText('Close this tab?').count() === 1 && await tab('Login fix').getAttribute('aria-selected') === 'true')
     await openDialog().getByRole('button', { name: 'Cancel' }).click(); await openDialog().waitFor({ state: 'detached' })
     await row('Docs pass').locator('button').first().click({ modifiers: ['ControlOrMeta'] })
-    await nav.locator('.session-row', { has: page.getByRole('button', { name: 'Close api' }) }).locator('.session-main').click({ modifiers: ['ControlOrMeta'] })
+    await nav.locator('.session-main[data-select-pane="%5"]').click({ modifiers: ['ControlOrMeta'] })
     check('Ctrl/Cmd+click picks rows across sessions', await page.locator('.picked').count() >= 3 && (await bar.innerText()).includes('3 tabs selected'))
     await bar.getByRole('button', { name: 'Group…' }).click({ force: true })  // aria-disabled: it stays focusable and says why
     check('Group across sessions explains instead of opening', await openDialog().count() === 0 && (await bar.innerText()).includes('Choose tabs from one session'))
