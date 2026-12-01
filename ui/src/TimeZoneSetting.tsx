@@ -27,7 +27,7 @@ export function TimeZoneSetting({ onChange, rejectedZone }: { onChange: (zone: s
     <SelectMenu id="time-zone" label="Time zone" value={zone} options={options} onChange={onChange} triggerLabel={`${spoken(zone)} · ${offsetLabel(zone, clock)}`} searchLabel="Search time zones" emptyText="No time zone matches." />
     <div role="status">{rejectedZone && <p className="setting-note">Tether could not use {spoken(rejectedZone)} on the server.{rejectedZone === zone ? ' It will use the server’s zone once it reconnects.' : ` It still uses ${spoken(zone)}.`}</p>}</div>
     <p className="setting-note">Reminders, the daily summary, the daily ops report, the live browsers and every time Tether shows use this zone. It is {fmtTime(clock, { hour: 'numeric', minute: '2-digit' })} there now.</p>
-    <p className="setting-note">A live browser that is running keeps its old zone until it starts again. It starts again when you open it after a Tether restart, or after the browser was closed on all devices for 15 minutes with no agent using it.</p>
+    <p className="setting-note">A live browser that is running keeps its old zone. The new zone applies when Tether starts a new browser session: after a Tether restart, or when no device has shown the browser for 15 minutes and no agent uses it.</p>
     {device && device !== zone && <button type="button" className="secondary time-zone-device" onClick={applyDevice}>Use this device’s zone ({spoken(device)})</button>}
   </fieldset>
 }
