@@ -3472,16 +3472,12 @@ class Handler(BaseHTTPRequestHandler):
                 return
             if self.path.startswith('/mobile/api/login/'):
                 action, agent = self.path.rsplit('/', 1)[1], body.get('agent')
-                runner = login_flow.runner
                 if action == 'start':
-                    result = runner.start(agent, body.get('method'), body.get('email'))
+                    result = login_flow.runner.start(agent, body.get('method'), body.get('email'))
+                elif action == 'code':
+                    result = login_flow.runner.code(agent, body.get('code'))
                 else:
-                    with SEND_LOCK, runner.lock:
-                        target = runner.guard_entry(agent)
-                        with screen_write(target, body) if target else nullcontext():
-                            if target and ask_bridge.enabled() and body.get('flowId') != target['id']:
-                                raise ask_bridge.HoldEpochChanged()
-                            result = runner.code(agent, body.get('code')) if action == 'code' else runner.cancel(agent)
+                    result = login_flow.runner.cancel(agent)
                 self.respond(200, result)
                 return
             if self.path == '/mobile/api/prefs':

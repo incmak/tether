@@ -239,33 +239,6 @@ class PaneGuardTests(unittest.TestCase):
                                       dict(panel, holdEpoch=self.store.epoch(ENTRY['id'])))[0], 200)
             write.assert_called_once()
 
-    def test_claude_auth_code_and_cancel_use_the_dedicated_flow_epoch(self):
-        runner = server.login_flow.LoginRunner()
-        runner.flows['claude'] = {
-            'session': '$3', 'state': server.login_flow.empty('waiting_code'), 'submitted': False,
-        }
-        with patch.object(server.login_flow, 'runner', runner), patch.object(runner, 'update'), \
-                patch.object(runner, 'tmux') as tmux:
-            for action, body in (('code', {'code': 'literal'}), ('cancel', {})):
-                with self.subTest(action=action):
-                    route = '/mobile/api/login/' + action
-                    self.assertEqual(self.post(route, dict(body, agent='claude'))[0], 409)
-                    tmux.assert_not_called()
-                    state = runner.state('claude')
-                    auth_pane = dict(ENTRY, id=state['flowId'])
-                    handle = self.register(entry=auth_pane)
-                    held = dict(body, agent='claude', flowId=state['flowId'], holdEpoch=runner.state('claude')['holdEpoch'])
-                    self.assertEqual(self.post(route, held), (409, {'error': str(bridge.ScreenReplyBlocked())}))
-                    tmux.assert_not_called()
-                    self.store.retire(auth_pane, handle)
-                    state = runner.state('claude')
-                    scope = {'holdEpoch': state['holdEpoch'], 'flowId': state['flowId']}
-                    self.assertEqual(self.post(route, dict(body, agent='claude', **dict(scope, flowId='old-flow')))[0], 409)
-                    tmux.assert_not_called()
-                    self.assertEqual(self.post(route, dict(body, agent='claude', **scope))[0], 200)
-                    self.assertEqual(tmux.call_args.args[0], 'send-keys' if action == 'code' else 'kill-session')
-                    tmux.reset_mock()
-
     def test_message_and_review_do_not_write_under_hold(self):
         self.register()
         with patch.object(server, 'live_status', return_value={'state': 'Idle'}), \

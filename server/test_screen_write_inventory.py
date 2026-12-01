@@ -12,7 +12,7 @@ WRITES = {
     'continuations:start': ('C', 'Starts a continuation in a new shell pane.'),
     'delegate:launch_in': ('C', 'Launches an agent in a verified shell pane.'),
     'delegate:start': ('C', 'Launches an agent in a new shell pane.'),
-    'login_flow:LoginRunner.code': ('A', '/login/code, on the isolated auth pane.'),
+    'login_flow:LoginRunner.code': ('C', 'The dedicated sign-in process on its own tmux socket. It runs no conversation and no hook can hold it.'),
     'model_picker:press': ('A', '/model, /model-options, /subagent-stop'),
     'pane_view:key_commands': ('C', 'The live terminal passes through the user’s own typed bytes.'),
     'prompt_actions:Ledger.perform': ('A', '/prompt-action through PANEL_WRITE'),
