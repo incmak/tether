@@ -11,6 +11,26 @@ const panels = ['.browser-sheet[open] .browser-panel', 'section.panel[aria-label
 const deviceSelector = '.browser-bar button[aria-label^="Device:"]'
 const menuSelector = '.browser-menu.end:has([aria-label="Picture"])'
 
+async function checkDisplayWords(menu) {
+  const splitWords = await menu.locator('button > span').evaluateAll(labels => {
+    const split = new Set()
+    for (const label of labels) {
+      const walker = document.createTreeWalker(label, NodeFilter.SHOW_TEXT)
+      const range = document.createRange()
+      for (let node = walker.nextNode(); node; node = walker.nextNode()) {
+        for (const word of node.textContent.matchAll(/\S+/g)) {
+          range.setStart(node, word.index)
+          range.setEnd(node, word.index + word[0].length)
+          if (range.getClientRects().length > 1) split.add(word[0])
+        }
+      }
+    }
+    return [...split]
+  })
+  assert.deepEqual(splitWords, [], 'Display menu must wrap between words')
+  assert(await menu.evaluate(box => box.scrollWidth <= box.clientWidth + 1), 'Display menu must fit without horizontal scroll')
+}
+
 function displaySurfaces({ before = false } = {}) {
   const surfaces = {}
   for (const [state, label] of [['whole-window', 'Whole Chrome window'], ['watch-only', 'Watch-only agent tab']]) {
@@ -80,17 +100,36 @@ function displaySurfaces({ before = false } = {}) {
         },
         async ready(page, ctx) {
           if (before) return
-          const menu = page.locator(`${panels[ctx.phone ? 0 : 1]} ${menuSelector}`)
+          const panel = page.locator(panels[ctx.phone ? 0 : 1])
+          const menu = panel.locator(menuSelector)
           const picture = menu.getByRole('group', { name: 'Picture' })
           await picture.getByText('Less work for this device', { exact: true }).waitFor()
           assert.equal(await menu.getByRole('menuitemradio', { disabled: true }).count(), presets.length)
           assert.equal(await picture.getByRole('menuitemradio', { disabled: false }).count(), 3)
           assert.equal(await picture.getByRole('menuitemradio', { disabled: true }).count(), 0)
+          await checkDisplayWords(menu)
           const box = await menu.boundingBox()
           for (const row of await menu.getByRole('menuitemradio').all()) {
             const bounds = await row.boundingBox()
             assert(bounds && bounds.y >= box.y && bounds.y + bounds.height <= box.y + box.height)
           }
+          const sharp = picture.getByRole('menuitemradio', { name: /^Sharp text/ })
+          const low = picture.getByRole('menuitemradio', { name: /^Low data/ })
+          const trigger = panel.getByRole('button', { name: /^Display:/ })
+          assert(await sharp.evaluate(item => item === document.activeElement), 'focus the current picture option on open')
+          await page.keyboard.press('End')
+          assert(await low.evaluate(item => item === document.activeElement), 'End reaches the last picture option')
+          await page.keyboard.press('Escape')
+          await menu.waitFor({ state: 'hidden' })
+          assert(await trigger.evaluate(button => button === document.activeElement), 'Escape returns focus to Display')
+          await trigger.press('Enter')
+          await low.click()
+          await menu.waitFor({ state: 'hidden' })
+          await panel.getByRole('button', { name: 'Display: Desktop · Low data' }).press('Enter')
+          assert.equal(await low.getAttribute('aria-checked'), 'true')
+          await sharp.press('Enter')
+          await panel.getByRole('button', { name: 'Display: Desktop · Sharp text' }).press('Enter')
+          await page.mouse.move(1, 1)
         },
       }
     }
