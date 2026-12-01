@@ -47,6 +47,7 @@ async function checkDraftSaves(page, origin, check) {
   const editor = dialog.getByRole('textbox', { name: 'Backlog text' })
   const shot = name => page.screenshot({ path: path.join(SHOTS, `draft-${name}.png`) })
   const isWrite = request => request.method() === 'POST' && new URL(request.url()).pathname === BACKLOG_API
+  const alert = dialog.getByRole('alert').filter({ hasText: 'Not saved.' })
   const startWrite = async action => (await Promise.all([
     page.waitForRequest(isWrite, { timeout: 3000 }), action(),
   ]))[0]
@@ -54,13 +55,17 @@ async function checkDraftSaves(page, origin, check) {
 
   const scenario = async (name, width, holds, run, sheet = false) => {
     let current = { text: original, version: 'v1', limit: 50000 }
+    let committedBeforeReply
     const writes = [], gates = Array.from({ length: holds }, () => Promise.withResolvers())
     const serve = async route => {
       const request = route.request()
-      if (!isWrite(request)) return route.fulfill({ json: current })
+      if (!isWrite(request)) return committedBeforeReply
+        ? route.fulfill({ json: committedBeforeReply, headers: { 'x-fixture-poll': 'committed' } })
+        : route.fulfill({ json: current })
       const body = request.postDataJSON()
       const gate = gates[writes.push(body) - 1]
       const status = gate ? await gate.promise : 200
+      committedBeforeReply = undefined
       if (status === 409) current = { ...current, text: '- [ ] Saved by another tab #B1\n', version: 'external' }
       if (status !== 200 || body.version !== current.version) {
         return route.fulfill({ status: status === 200 ? 409 : status, json: { error: 'Fixture save refused.' } })
@@ -72,15 +77,20 @@ async function checkDraftSaves(page, origin, check) {
       gates[number - 1].resolve(status)
       assert.equal((await request.response()).status(), status)
     }
+    const commitBeforeReply = text => { committedBeforeReply = { ...current, text, version: 'v2' } }
 
     await page.route(endpoint, serve)
     try {
       await page.setViewportSize({ width, height: width === 320 ? 640 : 800 })
       await page.goto(`${origin}/chat/${sheet ? '' : '?go=backlog'}`, { waitUntil: 'load' })
-      if (sheet) await page.keyboard.press('Alt+KeyB')
+      if (sheet) {
+        const backlogButton = page.getByRole('button', { name: /^Backlog\b/ }).first()
+        if (!await backlogButton.isVisible()) await page.getByRole('button', { name: /^(Open sessions(?:\.|$)|(?:Sessions|Menu|Open menu|Home)$)/ }).first().click()
+        await backlogButton.click()
+      }
       await button('Edit as text').click()
       assert.equal(await editor.inputValue(), original)
-      await run({ finish, writes })
+      await run({ finish, writes, commitBeforeReply })
       check(name, true)
     } catch (error) {
       await shot(`failure-${name}`).catch(() => {})
@@ -112,10 +122,26 @@ async function checkDraftSaves(page, origin, check) {
     await shot('show-saved')
   })
 
-  await scenario('revert during autosave then Show checklist', 320, 2, async ({ finish, writes }) => {
+  await scenario('revert during a committed autosave and poll', 320, 2, async ({ finish, writes, commitBeforeReply }) => {
+    await page.evaluate(() => {
+      const json = Response.prototype.json
+      Response.prototype.json = function () {
+        const data = json.call(this)
+        if (this.headers.get('x-fixture-poll') === 'committed') void data.then(() => {
+          // The channel runs after the promise handlers that apply this poll in the editor.
+          const { port1, port2 } = new MessageChannel()
+          port1.onmessage = () => { document.documentElement.dataset.fixturePoll = 'read'; port1.close(); port2.close() }
+          port2.postMessage(null)
+        })
+        return data
+      }
+    })
     await editor.fill(firstText)
     const first = await startWrite(() => page.clock.runFor(800))
     await editor.fill(original)
+    commitBeforeReply(firstText)
+    await page.clock.runFor(3000)
+    await page.locator('html[data-fixture-poll="read"]').waitFor({ state: 'attached' })
     await button('Show checklist').press('Enter')
     assert.equal(await editor.inputValue(), original)
     const second = await startWrite(() => finish(1, first))
@@ -149,18 +175,61 @@ async function checkDraftSaves(page, origin, check) {
     const first = await startWrite(() => button('Show checklist').click())
     await editor.fill(original)
     await finish(1, first, 503)
-    const error = dialog.getByRole('alert').filter({ hasText: 'Not saved.' })
-    await error.waitFor()
-    // A poll must keep the error even when the unsent text matches the last known saved version.
-    await page.clock.runFor(3000)
-    assert.equal(await error.isVisible(), true)
+    await alert.waitFor()
     assert.equal(await editor.inputValue(), original)
     const second = await startWrite(() => button('Try now').press('Enter'))
     await finish(2, second)
-    await error.waitFor({ state: 'detached' })
+    await alert.waitFor({ state: 'detached' })
     await button('Show checklist').press('Enter')
     await editor.waitFor({ state: 'detached' })
     assert.deepEqual(writes, [{ text: firstText, version: 'v1' }, { text: original, version: 'v1' }])
+  })
+
+  await scenario('poll retries latest text after a 503', 320, 2, async ({ finish, writes }) => {
+    await editor.fill(firstText)
+    const first = await startWrite(() => page.clock.runFor(800))
+    await finish(1, first, 503)
+    await alert.waitFor()
+    await editor.fill(laterText)
+    const second = await startWrite(() => page.clock.runFor(3000))
+    assert.equal(await alert.isVisible(), true)
+    await finish(2, second)
+    await alert.waitFor({ state: 'detached' })
+    assert.equal(await editor.inputValue(), laterText)
+    assert.deepEqual(writes, [{ text: firstText, version: 'v1' }, { text: laterText, version: 'v1' }])
+  })
+
+  await scenario('opening another backlog search keeps the draft', 1280, 2, async ({ finish, writes }) => {
+    await editor.fill(firstText)
+    const first = await startWrite(() => page.clock.runFor(800))
+    await editor.fill(laterText)
+    await page.evaluate(() => window.dispatchEvent(new CustomEvent('tether:open-backlog', { detail: { query: 'B3' } })))
+    await finish(1, first, 409)
+    await dialog.getByRole('alertdialog', { name: /^The backlog changed/ }).waitFor({ timeout: 2500 })
+    assert.equal(await editor.inputValue(), laterText)
+    const second = await startWrite(() => button('Keep mine').click())
+    await finish(2, second)
+    await button('Show checklist').press('Enter')
+    await dialog.getByText('Typed second edit', { exact: true }).waitFor()
+    assert.equal(await dialog.getByRole('searchbox').inputValue(), 'B3')
+    assert.equal(await dialog.getByText('Review release notes', { exact: true }).count(), 0)
+    assert.deepEqual(writes, [{ text: firstText, version: 'v1' }, { text: laterText, version: 'external' }])
+  })
+
+  await scenario('oversized draft shows its limit after a 503', 320, 2, async ({ finish, writes }) => {
+    await editor.fill(firstText)
+    const first = await startWrite(() => page.clock.runFor(800))
+    await finish(1, first, 503)
+    await alert.waitFor()
+    await editor.fill(original + 'x'.repeat(50_001))
+    await dialog.getByText('Keep it under 50,000 characters.', { exact: true }).waitFor({ timeout: 2500 })
+    assert.equal(await button('Try now').count(), 0)
+    assert.equal(writes.length, 1)
+    await editor.fill(laterText)
+    const second = await startWrite(() => button('Try now').click())
+    await finish(2, second)
+    await alert.waitFor({ state: 'detached' })
+    assert.deepEqual(writes, [{ text: firstText, version: 'v1' }, { text: laterText, version: 'v1' }])
   })
 }
 

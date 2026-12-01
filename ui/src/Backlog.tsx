@@ -324,6 +324,7 @@ const STATUS_ICONS: Record<StatusFilter, LucideIcon> = { open: Inbox, doing: Tim
 
 export function Backlog({ api, guard: guardRef, active = true, panes = [], onOpenPane, layout = 'sheet', initialQuery = '' }: { api: Api; guard?: BacklogGuard; active?: boolean; panes?: Pane[]; onOpenPane?: (pane: Pane) => void; layout?: 'sheet' | 'page'; initialQuery?: string }) {
   const page = layout === 'page'
+  const [previousQuery, setPreviousQuery] = useState(initialQuery)
   const [view, setViewState] = useState(() => readView(initialQuery))
   const setView = (patch: Partial<View>) => setViewState(current => {
     const next = { ...current, ...patch }
@@ -349,6 +350,13 @@ export function Backlog({ api, guard: guardRef, active = true, panes = [], onOpe
   const [sent, setSent] = useState<{ label: string; pane: Pane | null } | null>(null)
   // The page's detail pane shows this item (itemKey). Beside the list on a wide screen; over it, with Back, on a narrow one.
   const [selected, setSelected] = useState<string | null>(null)
+  // A new Backlog link changes the checklist view while the text editor keeps its draft and any pending save.
+  if (initialQuery !== previousQuery) {
+    setPreviousQuery(initialQuery)
+    setViewState(readView(initialQuery))
+    setSelected(null)
+    setSendFor(null)
+  }
   const beside = useMedia(DETAIL_BESIDE)
   const detailHeading = useRef<HTMLHeadingElement>(null)
   const textBox = useRef<HTMLTextAreaElement>(null)
@@ -418,23 +426,6 @@ export function Backlog({ api, guard: guardRef, active = true, panes = [], onOpe
     }
   }, [api, fetchLatest, remember, setFailed])
 
-  const load = useCallback(async (signal: AbortSignal) => {
-    const started = saves.current
-    try {
-      const next = await fetchLatest(signal)
-      const now = latest.current
-      if (signal.aborted || started !== saves.current || working.current || draftSave.current || now.conflict) return
-      if (now.failed) { if (queue.current.length) void work(); return }
-      if (!current.current) { setError(''); remember(next); return }
-      if (next.version === current.current.version) return
-      if (now.draft === null) remember(next)
-      else if (now.draft === current.current.text) { remember(next); setDraft(next.text) }
-    } catch (failure) {
-      if (!signal.aborted && !current.current) setError(errorText(failure))
-    }
-  }, [fetchLatest, remember, setDraft, work])
-  usePanelPoll(load, POLL_MS, active)
-
   /** Show a checklist change now and save it in order. false: it cannot be made, and nothing changed. */
   const change = useCallback((made: Change, offer?: Undo) => {
     if (!current.current) return false
@@ -458,13 +449,13 @@ export function Backlog({ api, guard: guardRef, active = true, panes = [], onOpe
     const base = over ?? current.current
     if (!base || value === null || (conflict && !over) || keptLength(value) > base.limit) return Promise.resolve(false)
     if (value === base.text && !failed && !over) return Promise.resolve(true)
-    setSaving(true); setFailed('')
+    setSaving(true)
     saves.current += 1
     const pending = (async () => {
       try {
         const next = await api<Saved>(PATH, { text: value, version: base.version })
         saves.current += 1
-        remember(next); setConflict(null)
+        remember(next); setConflict(null); setFailed('')
         // The server numbered new items. Show the numbers only if this is still the same draft.
         if (latest.current.draft === value && next.text !== value) {
           const box = textBox.current
@@ -482,6 +473,27 @@ export function Backlog({ api, guard: guardRef, active = true, panes = [], onOpe
     draftSave.current = pending
     return pending
   }, [api, fetchLatest, remember, setConflict, setDraft, setFailed])
+
+  const load = useCallback(async (signal: AbortSignal) => {
+    const started = saves.current
+    try {
+      const next = await fetchLatest(signal)
+      const now = latest.current
+      if (signal.aborted || started !== saves.current || working.current || draftSave.current || now.conflict) return
+      if (now.failed) {
+        if (queue.current.length) void work()
+        else if (now.draft !== null) void saveDraft()
+        return
+      }
+      if (!current.current) { setError(''); remember(next); return }
+      if (next.version === current.current.version) return
+      if (now.draft === null) remember(next)
+      else if (now.draft === current.current.text) { remember(next); setDraft(next.text) }
+    } catch (failure) {
+      if (!signal.aborted && !current.current) setError(errorText(failure))
+    }
+  }, [fetchLatest, remember, saveDraft, setDraft, work])
+  usePanelPoll(load, POLL_MS, active)
 
   const finishDraft = useCallback(async (leave: () => void) => {
     for (;;) {
@@ -745,8 +757,9 @@ export function Backlog({ api, guard: guardRef, active = true, panes = [], onOpe
     else { setFailed(''); void work() }
   }
 
+  const sizeError = tooLong && saved ? `Keep it under ${saved.limit.toLocaleString()} characters.` : ''
   const status = !saved ? (error ? '' : 'Loading backlog…')
-    : tooLong ? `Keep it under ${saved.limit.toLocaleString()} characters.`
+    : sizeError ? sizeError
     : unsaved || saving ? 'Saving…'
     : !rows.length ? ''
     : plain ? `${allOpen.length} open · Saved`
@@ -790,13 +803,14 @@ export function Backlog({ api, guard: guardRef, active = true, panes = [], onOpe
     {undo && !inText && <div className="backlog-undo" role="status"><span>{undo.label}</span><button type="button" className="link-button" onClick={() => { const back = undo.change; setUndo(null); change(back) }}>Undo</button><button type="button" className="icon-button" aria-label="Dismiss" onClick={() => setUndo(null)}><X size={14} /></button></div>}
     {conflict ? <div className="confirm-box" role="alertdialog" aria-labelledby="backlog-conflict">
       <p id="backlog-conflict"><strong>The backlog changed while you were editing.</strong> An agent or another tab saved a newer version.</p>
+      {sizeError && <p className="error" role="status">{sizeError}</p>}
       <div className="sheet-buttons">
         <button type="button" className="secondary" disabled={saving} onClick={() => { remember(conflict); setDraft(conflict.text); setConflict(null); setFailed('') }}>Use the newer version</button>
-        <button type="button" className="secondary danger-text" disabled={saving} onClick={() => void saveDraft(conflict)}>Keep mine</button>
+        <button type="button" className="secondary danger-text" disabled={saving || tooLong} onClick={() => void saveDraft(conflict)}>Keep mine</button>
       </div>
     </div>
-    : failed && unsaved ? <p className="error" role="alert"><strong>Not saved.</strong> {failed}{!inText && ' Tether will keep trying.'} <button type="button" className="link-button" onClick={retry}>Try now</button></p>
-    : error ? <p className="error" role="alert">{error} <button type="button" className="link-button" onClick={() => setError('')}>Dismiss</button></p>
+    : !tooLong && failed && unsaved ? <p className="error" role="alert"><strong>Not saved.</strong> {failed} Tether will keep trying. <button type="button" className="link-button" disabled={saving} onClick={retry}>Try now</button></p>
+    : !tooLong && error ? <p className="error" role="alert">{error} <button type="button" className="link-button" onClick={() => setError('')}>Dismiss</button></p>
     : <p className={`backlog-status${tooLong ? ' error' : ''}${saved ? '' : ' loading'}`} role="status">{status}{!plain && saved && !inText && !overlay && <> · <button type="button" className="link-button" onClick={clearFilters}>Clear filters</button></>}</p>}
   </>
 
