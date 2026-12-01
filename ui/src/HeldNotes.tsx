@@ -8,11 +8,13 @@ type HeldNote = HeldTopic['notes'][number]
 
 // A note is armed by what it says, not by its place: a refresh can shift places under the finger.
 // Twins (one batch can save the same text twice, with the same time) differ by their copy number.
-const noteKey = (topicId: string, notes: HeldNote[], index: number) => {
+// List the note's key first, then lower copy numbers in case a refresh removed an earlier twin.
+const twinKeys = (topicId: string, notes: HeldNote[], index: number) => {
   const note = notes[index]
   const copy = notes.slice(0, index).filter(other => other.at === note.at && other.text === note.text).length
-  return `${topicId}\n${note.at}\n${copy}\n${note.text}`
+  return Array.from({ length: copy + 1 }, (_, offset) => `${topicId}\n${note.at}\n${copy - offset}\n${note.text}`)
 }
+const noteKey = (topicId: string, notes: HeldNote[], index: number) => twinKeys(topicId, notes, index)[0]
 const clearKey = (topic: HeldTopic) => `${topic.id}\nclear`
 const FOCUSABLE = 'button:not(:disabled), [href], input, select, textarea, [tabindex]:not([tabindex="-1"])'
 
@@ -123,7 +125,7 @@ export function HeldNotes({ api, topics, refresh, onEmpty, show }: Props) {
     if (noteIndex !== undefined) {
       const rest = topic.notes.filter((_, i) => i !== noteIndex)
       const nextIndex = noteIndex < rest.length ? noteIndex : noteIndex - 1
-      if (rest[nextIndex]) keys.push(noteKey(topic.id, rest, nextIndex), clearKey(topic))
+      if (rest[nextIndex]) keys.push(...twinKeys(topic.id, rest, nextIndex), clearKey(topic))
     }
     for (const other of [...topics.slice(topicIndex + 1), ...topics.slice(0, topicIndex).reverse()]) {
       if (other.notes[0]) keys.push(noteKey(other.id, other.notes, 0))
@@ -148,7 +150,8 @@ export function HeldNotes({ api, topics, refresh, onEmpty, show }: Props) {
       // A failed delete disarms too: the next delete starts again from one tap that only arms.
       setArming({ key: '', shape: '' }); setProblem(errorText(failure))
       // The tapped button was disabled while busy; bring focus back to it, or its neighbour if it is gone.
-      focusNext.current = [key, ...next]
+      const own = noteIndex === undefined ? [key] : twinKeys(topic.id, topic.notes, noteIndex)
+      focusNext.current = [...own, ...next]
     } finally {
       await refresh()
       setBusy(false)

@@ -230,45 +230,86 @@ def public(topic):
     return result
 
 
-# Match spoken names by whole Unicode words and keep symbols in names with no words.
-# This preserves the characters that distinguish titles, even when a name has no letters or numbers.
-def _normalized(name):
+# A topic name is a list of tokens. Letters and numbers start words. Symbols start symbol runs.
+# Marks continue either kind of token. Skip format characters in words and keep them within
+# symbol runs to preserve sequences such as emoji with ZWJ. Drop trailing format characters
+# except for tags through CANCEL TAG, which complete an emoji tag sequence such as a flag.
+# Ignore marks and format characters without a preceding token. Drop variation selectors everywhere.
+# All other characters separate tokens. Punctuation cannot distinguish names with tokens, so C#
+# equals C and Release! equals Release?, just as URGENT-call spec equals Urgent Call Spec.
+# This also lets spoken हिन्दी नोट्स match typed हिन्दी  नोट्स!.
+# With no tokens, collapse whitespace in the text with selectors removed. If that is empty,
+# collapse whitespace in the original NFKC casefolded text. Only a blank name gives an empty form.
+def _forms(name) -> tuple[str, str]:
     folded = unicodedata.normalize('NFKC', name).casefold()
     text = ''.join(char for char in unicodedata.normalize('NFKC', folded)
-                   if unicodedata.category(char) != 'Cf'
-                   and not ('\ufe00' <= char <= '\ufe0f' or '\U000e0100' <= char <= '\U000e01ef'))
-    words, word = [], []
+                   if not ('\ufe00' <= char <= '\ufe0f' or '\U000e0100' <= char <= '\U000e01ef'))
+    words, tokens, token = [], [], []
+    kinds = {'L': 'word', 'N': 'word', 'S': 'symbol'}
+    kind = None
+
+    def finish_token():
+        if not token:
+            return
+        while unicodedata.category(token[-1]) == 'Cf':
+            if token[-1] == '\U000e007f' and '\U000e0020' <= token[-2] <= '\U000e007e':
+                break
+            token.pop()
+        # Compose marks with their bases again after skipping format characters in words.
+        value = unicodedata.normalize('NFKC', ''.join(token))
+        tokens.append(value)
+        if kind == 'word':
+            words.append(value)
+        token.clear()
+
     for char in text:
-        category = unicodedata.category(char)[0]
-        if category in ('L', 'N') or (category == 'M' and word):
-            word.append(char)
-        elif word:
-            words.append(''.join(word))
-            word = []
-    if word:
-        words.append(''.join(word))
-    if words:
-        return ' '.join(words)
-    return ' '.join(text.split()) or ' '.join(folded.split())
+        category = unicodedata.category(char)
+        if category == 'Cf':
+            if kind == 'symbol':
+                token.append(char)
+            continue
+        if category.startswith('M'):
+            if token:
+                token.append(char)
+            continue
+        next_kind = kinds.get(category[0])
+        if next_kind != kind:
+            finish_token()
+            kind = next_kind
+        if kind:
+            token.append(char)
+    finish_token()
+    full = ' '.join(tokens) if tokens else ' '.join(text.split()) or ' '.join(folded.split())
+    return ' '.join(words), full
+
+
+def _same_name(title, name):
+    words, full = _forms(name)
+    title_words, title_full = _forms(title)
+    return title_words == words if words and words == full else title_full == full
 
 
 def find(topics, name, *, open_only=True, match_sent=False):
-    wanted = _normalized(name)
-    if not wanted:
+    words, full = _forms(name)
+    if not full:
         return None
+    spoken = bool(words) and words == full
     exact, matches = [], []
     for topic in topics:
         if open_only and topic['state'] != 'open':
             continue
-        title = _normalized(topic['title'])
-        if title == wanted:
-            if not match_sent:
-                return topic
-            exact.append(topic)
-        elif (topic['state'] == 'open' or match_sent) and wanted and title and (
-                f' {wanted} ' in f' {title} ' or f' {title} ' in f' {wanted} '):
+        title_words, title_full = _forms(topic['title'])
+        title = title_words if spoken else title_full
+        if title == full:
+            exact.append((topic, title_full))
+        elif (topic['state'] == 'open' or match_sent) and words and title_words and (
+                f' {full} ' in f' {title} ' or f' {title} ' in f' {full} '):
             matches.append(topic)
-    matches = exact or matches
+    if exact:
+        exact = [match for match in exact if match[1] == full] or exact
+        matches = [topic for topic, _ in exact]
+        if not match_sent and len({title_full for _, title_full in exact}) == 1:
+            return matches[0]
     if len(matches) > 1:
         titles = ', '.join(topic['title'] for topic in matches)
         raise NotesError(f'Several topics match: {titles}. Which one?')
@@ -477,10 +518,10 @@ def get(handler, *, draft_runtime):
             topics = result['topics']
             if scope == 'draft':
                 opened = [item for item in topics if _open_chat(item['draft'])]
-                exact = [item for item in opened if _normalized(item['title']) == _normalized(name)]
+                exact = [item for item in opened if _same_name(item['title'], name)]
                 # An exact repeat of a close must never close a different topic by partial match.
                 closed = [item for item in topics if item['draft']['state'] == 'closed'
-                          and _normalized(item['title']) == _normalized(name)]
+                          and _same_name(item['title'], name)]
                 topic = find(exact or closed or opened, name, open_only=False, match_sent=True)
             else:
                 topic = find(topics, name, open_only=scope == 'open')

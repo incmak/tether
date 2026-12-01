@@ -11,6 +11,7 @@ import unittest
 from unittest.mock import Mock, patch
 from urllib.parse import urlencode
 
+import friday_agent as friday
 import friday_notes as notes
 import paths
 import server
@@ -100,6 +101,100 @@ class FridayNotesTests(unittest.TestCase):
         ignorable = self.hold('\u200d')
         self.assertEqual(ignorable['id'], 'T2')
         self.assertEqual(notes.find([symbol, ignorable], '\u200d'), ignorable)
+
+    def test_name_match_distinguishes_symbols_in_titles_with_words(self):
+        launch = self.hold('Release 🚀')
+        stop = self.hold('Release 🛑')
+        topics = notes.listing(NOW)['topics']
+        self.assertEqual(len(topics), 2)
+        self.assertEqual(notes.find(topics, 'release 🚀'), launch)
+        self.assertEqual(notes.find(topics, 'Release 🛑'), stop)
+
+    def test_name_match_does_not_partially_match_punctuation_only_titles(self):
+        saved = self.hold('!!! ???')
+        topics = [dict(saved, draft=draft(), chat='Work Chat')]
+        resolve = Mock(return_value={'pane': '%42', 'thread': 'target-thread', 'name': 'Work Chat'})
+        args = {'topic': '???'}
+        with self.subTest(action='find'):
+            self.assertIsNone(notes.find(topics, '???'))
+        for proposal, proposal_args in ((friday.drop_readback_proposal, ()),
+                                        (friday.prompt_readback_proposal, (resolve,))):
+            with self.subTest(action=proposal.__name__):
+                with self.assertRaises(notes.NotesError) as error:
+                    proposal(args, 1, topics, *proposal_args)
+                self.assertEqual(error.exception.status, 404)
+                self.assertEqual(str(error.exception), 'No topic matches ???. Open topics: !!! ???.')
+        with self.subTest(action='hold'):
+            self.assertNotEqual(self.hold('???')['id'], saved['id'])
+            self.assertEqual(len(notes.listing(NOW)['topics']), 2)
+
+    def test_name_match_does_not_partially_match_a_title_without_words(self):
+        self.assertIsNone(notes.find([self.hold('???')], 'release ???'))
+
+    def test_name_match_appends_when_a_longer_name_contains_the_title(self):
+        saved = self.hold('Release', ['First.'])
+        self.assertEqual(self.hold('Release 🚀', ['Second.'])['id'], saved['id'])
+        self.assertEqual(self.hold('Release 🛑', ['Third.'])['id'], saved['id'])
+        topic, = notes.listing(NOW)['topics']
+        self.assertEqual([note['text'] for note in topic['notes']], ['First.', 'Second.', 'Third.'])
+
+    def test_name_match_refuses_ambiguous_spoken_names(self):
+        launch = self.hold('Release 🚀')
+        other = self.hold('Other')
+        # Seed the titles so a broken hold matcher cannot collapse the test fixture.
+        data = json.loads(self.path.read_text())
+        data['topics'][1]['title'] = 'Release 🛑'
+        self.path.write_text(json.dumps(data))
+        topics = [launch, dict(other, title='Release 🛑')]
+        message = r'^Several topics match: Release 🚀, Release 🛑\. Which one\?$'
+        for action, call in (
+            ('find', lambda: notes.find(topics, 'release')),
+            ('hold', lambda: self.hold('release', ['More.'])),
+            ('drop', lambda: notes.drop('release', now=NOW)),
+            ('readback', lambda: friday.drop_readback_proposal({'topic': 'release'}, 1, topics)),
+        ):
+            with self.subTest(action=action), self.assertRaisesRegex(notes.NotesError, message):
+                call()
+
+    def test_name_match_prefers_a_full_exact_match_over_a_spoken_match(self):
+        decorated = {'title': 'Release 🚀', 'state': 'open'}
+        plain = {'title': 'Release', 'state': 'open'}
+        self.assertIs(notes.find([decorated, plain], 'release'), plain)
+
+    def test_name_match_keeps_flag_tags(self):
+        wales = '🏴\U000e0067\U000e0062\U000e0077\U000e006c\U000e0073\U000e007f'
+        scotland = '🏴\U000e0067\U000e0062\U000e0073\U000e0063\U000e0074\U000e007f'
+        self.hold(wales)
+        self.hold(scotland)
+        topics = notes.listing(NOW)['topics']
+        self.assertEqual([topic['title'] for topic in topics], [wales, scotland])
+        self.assertEqual(notes.find(topics, wales + '\u200d')['title'], wales)
+        self.assertEqual(notes.find(topics, scotland + '\u200c')['title'], scotland)
+        self.assertIsNone(notes.find(topics, wales.removesuffix('\U000e007f')))
+
+    def test_name_match_keeps_joiners_inside_symbol_runs(self):
+        self.hold('👨\u200d💻')
+        self.hold('👨💻')
+        self.assertEqual(len(notes.listing(NOW)['topics']), 2)
+
+    def test_name_match_composes_marks_after_skipping_word_joiners(self):
+        saved = self.hold('e\u200d\u0301')
+        self.assertEqual(self.hold('é')['id'], saved['id'])
+        self.assertEqual(len(notes.listing(NOW)['topics']), 1)
+
+    def test_name_match_skips_non_joiners_inside_words(self):
+        saved = self.hold('می\u200cخواهم')
+        self.assertEqual(self.hold('میخواهم')['id'], saved['id'])
+        self.assertEqual(len(notes.listing(NOW)['topics']), 1)
+
+    def test_name_match_ignores_punctuation_when_a_name_has_tokens(self):
+        saved = self.hold('Release!')
+        self.assertEqual(self.hold('Release?')['id'], saved['id'])
+        self.assertEqual(len(notes.listing(NOW)['topics']), 1)
+
+    def test_name_match_ignores_symbols_in_titles_for_spoken_names(self):
+        saved = self.hold('Release 🚀 plan')
+        self.assertEqual(notes.find([saved], 'release plan'), saved)
 
     def test_ambiguous_containment_refuses_writes_and_exact_match_wins(self):
         first = self.hold('API Server')

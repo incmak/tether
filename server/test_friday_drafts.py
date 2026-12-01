@@ -1122,6 +1122,14 @@ class DraftTests(unittest.TestCase):
         self.assertEqual(status, 200, result)
         self.assertEqual([(item['id'], item['title']) for item in result['topics']], [(second, '???')])
 
+    def test_name_match_draft_scope_does_not_partially_match_punctuation(self):
+        self.sign_in()
+        identifier = self.hold('!!! ???')
+        self.change(identifier, draft=draft())
+        status, result = self.request('GET', '?topic=%3F%3F%3F&scope=draft')
+        self.assertEqual(status, 404, result)
+        self.assertIn('No topic matches ???.', result['error'])
+
     def friday_target(self, chat='Work Chat', *, token='test-friday', **kwargs):
         headers = kwargs.pop('extra_headers', {})
         if token is not None:

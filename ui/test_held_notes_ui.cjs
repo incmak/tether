@@ -45,6 +45,7 @@ const two = [
 ]
 const twins = [topic('T1', 'Urgent Call Spec', [note('Ring twice.', 1), note('Ring twice.', 1), note('Use Twilio.', 2)])]
 const apart = [topic('T1', 'Urgent Call Spec', [note('Ring twice.', 1), note('Use Twilio.', 1), note('Ring twice.', 1)])]
+const shiftedTwins = [topic('T1', 'Urgent Call Spec', [note('Ring twice.', 1), note('Call Ana.', 1), note('Ring twice.', 1), note('Use Twilio.', 2)])]
 const long = [topic('T1', 'Urgent Call Spec', Array.from({ length: 14 }, (_, n) => note(`Note ${n + 1}: ring for 30 seconds, then fall back to a push.`, n)))]
 
 async function main() {
@@ -142,6 +143,18 @@ async function main() {
       const failedFocus = await page.evaluate(() => document.activeElement?.getAttribute('aria-label'))
       check(`a 409 returns focus to twin note 2 at ${width}`, failedFocus === 'Remove note 2', failedFocus)
 
+      await open(shiftedTwins, size)
+      await page.evaluate(listing => { window.onDrop = () => { window.listing = listing; throw new Error('Those notes changed. Look at the list again.') } },
+        [topic('T1', 'Urgent Call Spec', shiftedTwins[0].notes.slice(1))])
+      await page.getByRole('button', { name: 'Remove note 3', exact: true }).click()
+      await page.getByRole('button', { name: 'Confirm: remove note 3', exact: true }).click()
+      await page.getByRole('alert').waitFor()
+      await page.locator('.live-held-remove').nth(3).waitFor({ state: 'detached' })
+      await page.locator('.live-held-remove:not(:disabled)').first().waitFor()
+      const shiftedFocus = await page.evaluate(() => document.activeElement?.getAttribute('aria-label'))
+      check(`a 409 focuses the twin after its copy number changes at ${width}`, shiftedFocus === 'Remove note 2', shiftedFocus)
+      await page.screenshot({ path: path.join(SHOTS, `shifted-twin-focus-${width}.png`) })
+
       await open(twins, size)
       const remaining = [topic('T1', 'Urgent Call Spec', twins[0].notes.slice(1))]
       await page.evaluate(listing => { window.onDrop = () => { window.listing = listing; return { ok: true } } }, remaining)
@@ -151,6 +164,17 @@ async function main() {
       await page.locator('.live-held-remove:not(:disabled)').first().waitFor()
       const successFocus = await page.evaluate(() => document.activeElement?.getAttribute('aria-label'))
       check(`a successful removal focuses the remaining twin at ${width}`, successFocus === 'Remove note 1', successFocus)
+
+      await open(shiftedTwins, size)
+      await page.evaluate(listing => { window.onDrop = () => { window.listing = listing; return { ok: true } } },
+        [topic('T1', 'Urgent Call Spec', shiftedTwins[0].notes.slice(2))])
+      await page.getByRole('button', { name: 'Remove note 2', exact: true }).click()
+      await page.getByRole('button', { name: 'Confirm: remove note 2', exact: true }).click()
+      await page.locator('.live-held-remove').nth(2).waitFor({ state: 'detached' })
+      await page.locator('.live-held-remove:not(:disabled)').first().waitFor()
+      const shiftedNextFocus = await page.evaluate(() => document.activeElement?.getAttribute('aria-label'))
+      check(`a successful removal focuses the next twin after its copy number changes at ${width}`,
+        shiftedNextFocus === 'Remove note 1', shiftedNextFocus)
     }
 
     // 3. Clear topic posts the id and the note count the user saw.
