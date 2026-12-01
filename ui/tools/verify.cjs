@@ -362,6 +362,7 @@ async function routeToServer(context, info, existing, reportFailure) {
 }
 
 function init(pane) {
+  if (window !== window.top) return // Preview frames have their own origins and storage.
   if ('serviceWorker' in navigator) navigator.serviceWorker.register = () => Promise.reject(new Error('The verify run turns off service workers'))
   localStorage.clear()
   localStorage.setItem('tmux-chat.prefs.synced', '1')

@@ -1,5 +1,6 @@
 """Real private-port Handler tests. The live server and tmux are never used."""
 import unittest_isolated  # noqa: F401  (B290: isolate before fixtures)
+import hashlib
 import http.client
 import io
 import json
@@ -17,6 +18,8 @@ import server
 import share_api
 import share_previews
 import share_store
+
+ABC_SHA256 = hashlib.sha256(b'abcdef').hexdigest()
 
 
 def drain_previews(test, timeout=10):
@@ -242,6 +245,8 @@ class ResumableAPITests(unittest.TestCase):
 
     def request(self, method, action, body=b'', headers=None):
         sent = {'Host': 'phone.test', 'Origin': 'http://phone.test', 'X-Codex-Mobile': '1', 'Content-Length': str(len(body))}
+        if method == 'POST' and action.startswith('uploads/'):
+            sent['X-Upload-SHA256'] = ABC_SHA256
         sent.update(headers or {})
         handler = FakeShareHandler(method, action, body, sent)
         self.assertTrue(share_api.dispatch(handler))
@@ -250,17 +255,108 @@ class ResumableAPITests(unittest.TestCase):
         return handler.status, json.loads(handler.wfile.getvalue())
 
     def create(self, name='note.txt', size=6, **values):
-        status, body = self.request('POST', 'uploads', json.dumps(dict(name=name, size=size, **values)).encode())
+        status, body = self.request('POST', 'uploads', json.dumps({'name': name, 'size': size, 'sha256': ABC_SHA256, **values}).encode())
         self.assertEqual(status, 200, body)
         self.assertEqual(set(body), {'upload'})
         return body['upload']
+
+    def test_resume_rejects_an_altered_suffix_and_accepts_identical_bytes(self):
+        for original, replacement, offset in ((b'field-packet', b'field-quartz', 6),
+                                              (b'\x00\x10first', b'\x00\x10other', 2)):
+            with self.subTest(offset=offset):
+                sha256 = hashlib.sha256(original).hexdigest()
+                headers = {'X-Upload-SHA256': sha256}
+                upload = self.create('same.dat', len(original), sha256=sha256)
+                route = 'uploads/' + upload['id']
+                self.assertEqual(self.request('POST', route + '?offset=0', original[:offset], headers)[0], 200)
+                share_api._store = None
+
+                chunk = f'{route}?offset={offset}'
+                replacement_headers = {'X-Upload-SHA256': hashlib.sha256(replacement).hexdigest()}
+                self.assertEqual(self.request('POST', chunk, replacement[offset:], replacement_headers)[0], 422)
+                self.assertEqual(self.request('POST', chunk, replacement[offset:], headers)[0], 422)
+                self.assertEqual(self.request('GET', route)[1]['upload']['offset'], offset)
+                self.assertEqual((self.root / 'incoming' / (upload['id'] + '.part')).read_bytes(), original[:offset])
+
+                status, result = self.request('POST', chunk, original[offset:], headers)
+                self.assertEqual((status, result['file']['id']), (200, upload['id']))
+                with self.store.connection() as db:
+                    self.assertEqual(self.store.object_path(self.store.row(db, upload['id'])).read_bytes(), original)
+
+    def test_lost_final_reply_can_be_read_and_retried_after_restart(self):
+        original = b'abcdef'
+        sha256 = hashlib.sha256(original).hexdigest()
+        upload = self.create(size=len(original), sha256=sha256)
+        route = 'uploads/' + upload['id']
+        headers = {'X-Upload-SHA256': sha256}
+        self.assertEqual(self.request('POST', route + '?offset=0', b'ab', headers)[0], 200)
+        final = route + '?offset=2'
+        answers = []
+        answer = share_api.answer
+
+        def drop_final_reply(handler, status, value):
+            if 'file' in value:
+                answers.append((status, value))
+                raise BrokenPipeError
+            return answer(handler, status, value)
+
+        handler = FakeShareHandler('POST', final, b'cdef', {
+            'Host': 'phone.test', 'Origin': 'http://phone.test', 'X-Codex-Mobile': '1',
+            'Content-Length': '4', **headers,
+        })
+        with patch.object(share_api, 'answer', side_effect=drop_final_reply):
+            self.assertTrue(share_api.dispatch(handler))
+        self.assertEqual(handler.wfile.getvalue(), b'')
+        self.assertEqual(len(answers), 1)
+        share_api._store = None
+
+        self.assertEqual(self.request('GET', route), answers[0])
+        self.assertEqual(self.request('POST', final, b'cdef', headers), answers[0])
+        self.assertEqual(self.request('POST', final, b'cdeg', headers)[0], 422)
+        self.assertEqual(self.request('GET', 'uploads'), (200, {'uploads': []}))
+        self.assertEqual(self.store.list()['usage']['count'], 1)
+        with self.assertRaises(share_store.ShareError) as denied:
+            self.store.get_upload(upload['id'], actor='someone')
+        self.assertEqual(denied.exception.status, 404)
+        self.store.rename(upload['id'], 'renamed.txt')
+        self.assertEqual(self.request('GET', route), answers[0])
+
+    def test_old_partial_upload_migrates_without_reusing_unverified_bytes(self):
+        identifier = 'a' * 32
+        part = self.root / 'incoming' / (identifier + '.part')
+        part.write_bytes(b'xx')
+        old_file = self.store.put(io.BytesIO(b'old'), 3, 'old.txt')
+        with self.store.connection(write=True) as db:
+            db.execute('DROP TABLE uploads')
+            db.execute('''CREATE TABLE uploads (
+                id TEXT PRIMARY KEY, owner_id TEXT NOT NULL, size INTEGER NOT NULL, expires REAL NOT NULL,
+                name TEXT, mime TEXT, width INTEGER, height INTEGER, duration REAL, offset INTEGER NOT NULL DEFAULT 0,
+                created TEXT, busy_until REAL NOT NULL DEFAULT 0, resumable INTEGER NOT NULL DEFAULT 0)''')
+            db.execute('''INSERT INTO uploads (id, owner_id, size, expires, name, mime, offset, created, resumable)
+                          VALUES (?, 'local', 6, ?, 'note.txt', 'text/plain', 2, ?, 1)''',
+                       (identifier, share_store.time.time() + 3600, share_store.stamp()))
+        share_api._store = None
+
+        route = 'uploads/' + identifier
+        status, pending = self.request('GET', route)
+        self.assertEqual((status, pending['upload']['offset'], pending['upload']['sha256']), (200, 2, None))
+        self.assertEqual(self.request('POST', route + '?offset=2', b'cdef', {'X-Upload-SHA256': None})[0], 400)
+        status, conflict = self.request('POST', route + '?offset=2', b'cdef')
+        self.assertEqual((status, conflict['offset'], part.read_bytes()), (409, 0, b'xx'))
+        self.assertEqual(self.request('POST', route + '?offset=0', b'ab')[0], 200)
+        share_api._store = None
+        status, result = self.request('POST', route + '?offset=2', b'cdef')
+        self.assertEqual((status, result['file']['id']), (200, identifier))
+        with self.store.connection() as db:
+            self.assertEqual(self.store.object_path(self.store.row(db, identifier)).read_bytes(), b'abcdef')
+            self.assertEqual(self.store.object_path(self.store.row(db, old_file['id'])).read_bytes(), b'old')
 
     def test_create_list_get_append_three_chunks_finalize_and_single_shot_dedupe(self):
         upload = self.create('../../note.txt', 6, mime='text/plain', width=10, height=20, duration=3)
         identifier = upload['id']
         self.assertEqual(upload['name'], 'note.txt')
         self.assertEqual(upload['offset'], 0)
-        self.assertEqual(set(upload), {'id', 'name', 'size', 'offset', 'mime', 'created', 'expires'})
+        self.assertEqual(upload['sha256'], ABC_SHA256)
         self.assertEqual(self.request('GET', 'uploads'), (200, {'uploads': [upload]}))
         self.assertEqual(self.request('GET', 'uploads/' + identifier), (200, {'upload': upload}))
         for offset, data in ((0, b'ab'), (2, b'cd'), (4, b'ef')):
@@ -271,7 +367,7 @@ class ResumableAPITests(unittest.TestCase):
         file = result['file']
         self.assertEqual((file['size'], file['mime'], file['width'], file['height'], file['duration']), (6, 'text/plain', 10, 20, 3))
         self.assertEqual(self.request('GET', 'uploads'), (200, {'uploads': []}))
-        self.assertEqual(self.request('GET', 'uploads/' + identifier)[0], 404)
+        self.assertEqual(self.request('GET', 'uploads/' + identifier), (200, result))
         status, result = self.request('POST', 'upload', b'abcdef', {'X-File-Name': 'copy.txt'})
         self.assertEqual(status, 200, result)
         with self.store.connection() as db:
@@ -303,7 +399,7 @@ class ResumableAPITests(unittest.TestCase):
             db.execute('UPDATE uploads SET busy_until=?', (share_store.time.time() + 120,))
         handler = FakeShareHandler('POST', 'uploads/' + identifier + '?offset=0', b'ab',
                                    {'Host': 'phone.test', 'Origin': 'http://phone.test',
-                                    'X-Codex-Mobile': '1', 'Content-Length': '2'})
+                                    'X-Codex-Mobile': '1', 'Content-Length': '2', 'X-Upload-SHA256': ABC_SHA256})
         share_api.dispatch(handler)
         self.assertEqual(handler.status, 409)
         self.assertEqual(json.loads(handler.wfile.getvalue())['offset'], 0)
@@ -342,7 +438,7 @@ class ResumableAPITests(unittest.TestCase):
             for headers in ({'Origin': None}, {'Origin': 'http://evil.test'}, {'X-Codex-Mobile': None}, {'X-Codex-Mobile': '0'}):
                 self.assertEqual(self.request(method, route, body, headers)[0], 403)
         self.assertEqual(len(self.store.list_uploads()), 1)
-        self.assertEqual(self.store.get_upload(identifier)['offset'], 0)
+        self.assertEqual(self.store.get_upload(identifier)['upload']['offset'], 0)
 
     def test_creation_validation_quota_and_ninth_session_limit(self):
         for body in (b'[]', b'null', b'{', b'{}', b'{"name":"x","size":true}',
@@ -350,12 +446,17 @@ class ResumableAPITests(unittest.TestCase):
             self.assertEqual(self.request('POST', 'uploads', body)[0], 400)
         body = json.dumps({'name': 'huge', 'size': self.store.max_bytes + 1}).encode()
         self.assertEqual(self.request('POST', 'uploads', body)[0], 413)
+        for sha256 in (None, 1, 'z' * 64, 'a' * 63):
+            body = json.dumps({'name': 'x', 'size': 6, 'sha256': sha256}).encode()
+            self.assertEqual(self.request('POST', 'uploads', body)[0], 400)
         self.create(size=6)
         with patch.object(self.store, 'quota', 10):
-            self.assertEqual(self.request('POST', 'uploads', b'{"name":"x","size":5}')[0], 507)
+            body = json.dumps({'name': 'x', 'size': 5, 'sha256': ABC_SHA256}).encode()
+            self.assertEqual(self.request('POST', 'uploads', body)[0], 507)
         for _ in range(7):
             self.create(size=1)
-        self.assertEqual(self.request('POST', 'uploads', b'{"name":"x","size":1}'),
+        body = json.dumps({'name': 'x', 'size': 1, 'sha256': ABC_SHA256}).encode()
+        self.assertEqual(self.request('POST', 'uploads', body),
                          (409, {'error': 'Finish or cancel an upload first.'}))
 
     def test_append_length_framing_offset_and_chunk_limits(self):
@@ -366,7 +467,7 @@ class ResumableAPITests(unittest.TestCase):
             self.assertEqual(self.request('POST', route + '?offset=0', b'a', headers)[0], expected)
         for query in ('', '?offset=-1', '?offset=abc', '?offset=', '?offset=0&offset=0', '?offset=' + '9' * 5000):
             self.assertEqual(self.request('POST', route + query, b'a')[0], 400)
-        self.assertEqual(self.store.get_upload(route[8:])['offset'], 0)
+        self.assertEqual(self.store.get_upload(route[8:])['upload']['offset'], 0)
 
     def test_single_shot_http_upload_works_with_three_idle_sessions(self):
         for _ in range(3):
