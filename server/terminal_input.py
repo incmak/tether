@@ -2086,7 +2086,7 @@ def antigravity_submit(entry, message, run):
     stamp, after = None, None
     if same_process and live['thread'] == thread:
         stamp, after, _ = antigravity.delivery_log(live['transcript'])
-    evidence = {'after': after, 'since': int(time.time()), 'key': antigravity.input_key(message)}
+    evidence = {'after': after, 'since': int(time.time()), 'key': antigravity.attempt_key(message)}
     try:
         run([paths.TMUX, 'send-keys', '-t', entry['id'], 'Enter'], check=True, capture_output=True, timeout=5)
         if after is not None:
@@ -2099,7 +2099,7 @@ def antigravity_submit(entry, message, run):
                     continue
                 if live['thread'] != thread and not (pending and live.get('pending_thread') == thread):
                     break
-                stamp, _, confirmed = antigravity.delivery_log(live['transcript'], stamp, **evidence)
+                stamp, _, confirmed = antigravity.delivery_log(live['transcript'], stamp, thread=live['thread'], **evidence)
                 if confirmed:
                     verify({**entry, **live, 'pending_conversation': False}, run)
                     return 'submitted'

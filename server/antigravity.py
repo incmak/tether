@@ -1,11 +1,14 @@
 """Antigravity live conversation identity, history, and official usage data."""
+from contextlib import closing, contextmanager, ExitStack
 from datetime import datetime, timezone
+from functools import cache
 import hashlib
 import json
 import math
 import os
 from pathlib import Path
 import re
+import sqlite3
 import stat
 import threading
 import time
@@ -276,6 +279,10 @@ def account_quota():
 
 
 USER_REQUEST = re.compile(r'\A<USER_REQUEST>(.*)</USER_REQUEST>(?:\s*<ADDITIONAL_METADATA>.*)?\s*\Z', re.DOTALL)
+REQUEST_OPEN = b'<USER_REQUEST>\n'
+REQUEST_CLOSE = b'\n</USER_REQUEST>\n<ADDITIONAL_METADATA>'
+EXPORT_HALF = 2048  # agy 1.5.21 keeps this many bytes at each end of the wrapped request.
+EXPORT_CUT = re.compile(rb'\n<truncated [0-9]+ bytes>\n')
 
 
 def user_request(content):
@@ -288,7 +295,122 @@ def input_key(text):
     return hashlib.sha256(text.strip().encode('utf-8', 'surrogatepass')).hexdigest()
 
 
-def delivery_log(path, previous=None, *, after=None, since=None, key=None):
+def attempt_key(text):
+    # agy expands a pasted tab to four spaces, independent of its column.
+    return input_key(text.replace('\t', '    '))
+
+
+def _varint(blob, offset):
+    value = 0
+    for shift in range(0, 64, 7):
+        if offset >= len(blob) or shift == 63 and blob[offset] > 1:
+            break
+        byte = blob[offset]
+        offset += 1
+        value |= (byte & 127) << shift
+        if byte < 128:
+            return value, offset
+    raise ValueError('Invalid native step field')
+
+
+def _field(blob, number, wire):
+    """Read one protobuf field from a native step. Refuse malformed or duplicate fields."""
+    if not isinstance(blob, bytes):
+        raise ValueError('Missing native step data')
+    offset, found = 0, None
+    while offset < len(blob):
+        tag, offset = _varint(blob, offset)
+        field, kind = tag >> 3, tag & 7
+        if not field or kind not in (0, 1, 2, 5):
+            raise ValueError('Invalid native step tag')
+        if kind == 0:
+            value, offset = _varint(blob, offset)
+        else:
+            if kind == 2:
+                size, offset = _varint(blob, offset)
+            else:
+                size = 8 if kind == 1 else 4
+            end = offset + size
+            if end > len(blob):
+                raise ValueError('Incomplete native step field')
+            value, offset = blob[offset:end], end
+        if field == number:
+            if kind != wire or found is not None:
+                raise ValueError('Unexpected native step field')
+            found = value
+    return found
+
+
+@contextmanager
+def full_user_inputs(thread):
+    """Open the conversation DB only for cut exports. Keep one read-only connection per scan."""
+    with ExitStack() as stack:
+        @cache
+        def connection():
+            if not isinstance(thread, str) or not re.fullmatch(r'[a-zA-Z0-9-]+', thread):
+                return None
+            uri = (ROOT / 'conversations' / (thread + '.db')).as_uri()
+            try:
+                return stack.enter_context(closing(sqlite3.connect(uri + '?mode=ro', uri=True, timeout=.05)))
+            except sqlite3.Error:
+                return None
+
+        def read(step, at):
+            try:
+                db = connection()
+                if db is None:
+                    return None
+                row = db.execute('SELECT metadata, step_payload FROM steps WHERE idx = ? AND step_type = 14 '
+                                 'AND step_format = 0 AND EXISTS (SELECT 1 FROM trajectory_meta WHERE cascade_id = ?)',
+                                 (step, thread)).fetchone()
+                if row is None:
+                    return None
+                # StepMetadata.created_at is field 1. UserInput in the step is field 19, with the full text in field 2.
+                stamp = datetime.fromisoformat(at)
+                seconds = _field(_field(row[0], 1, 2), 1, 0)
+                if stamp.tzinfo is None or stamp.timestamp() != seconds:
+                    return None
+                return _field(_field(row[1], 19, 2), 2, 2)
+            except (sqlite3.Error, OSError, ValueError, TypeError, OverflowError):
+                return None
+
+        yield read
+
+
+def native_input_key(record, read_full):
+    content = record.get('content')
+    truncated = record.get('truncated_fields', [])
+    if (not isinstance(content, str) or not isinstance(truncated, list)
+            or record.get('source', 'USER_EXPLICIT') != 'USER_EXPLICIT'):
+        return None
+    exported = content.encode('utf-8', 'surrogatepass')
+    # Go JSON replaces each invalid byte if an export cut falls inside a UTF-8 character.
+    cut = exported.startswith(REQUEST_OPEN) and any(
+        EXPORT_HALF <= marker.start() <= EXPORT_HALF + 6
+        and EXPORT_HALF <= len(exported) - marker.end() <= EXPORT_HALF + 6
+        for marker in EXPORT_CUT.finditer(exported))
+    if not cut:
+        return None if 'content' in truncated else input_key(user_request(content))
+    full = read_full(record['step_index'], record.get('created_at'))
+    _, closing_tag, metadata = exported.rpartition(REQUEST_CLOSE)
+    if full is None or not closing_tag:
+        return None
+    raw = REQUEST_OPEN + full + closing_tag + metadata
+    omitted = len(raw) - 2 * EXPORT_HALF
+    if omitted <= 0:
+        return None
+    projected = raw[:EXPORT_HALF] + f'\n<truncated {omitted} bytes>\n'.encode() + raw[-EXPORT_HALF:]
+    text = ''.join('\ufffd' if '\udc80' <= char <= '\udcff' else char
+                   for char in projected.decode('utf-8', 'surrogateescape'))
+    if text != content:
+        return None
+    try:
+        return input_key(full.decode('utf-8'))
+    except UnicodeError:
+        return None
+
+
+def delivery_log(path, previous=None, *, after=None, since=None, key=None, thread=None):
     """Read a stable export. A numbered step keeps its identity even when agy rewrites it."""
     from history import records
 
@@ -296,14 +418,15 @@ def delivery_log(path, previous=None, *, after=None, since=None, key=None):
         return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
 
     try:
-        with os.fdopen(os.open(path, os.O_RDONLY | os.O_NONBLOCK), 'rb') as log:
+        with (os.fdopen(os.open(path, os.O_RDONLY | os.O_NONBLOCK), 'rb') as log,
+              full_user_inputs(thread) as read_full):
             info = os.fstat(log.fileno())
             if not stat.S_ISREG(info.st_mode):
                 return None, None, False
             stamp = signature(info)
             if stamp == previous:
                 return stamp, None, False
-            latest, matches = -1, set()
+            latest, matches, unread = -1, set(), set()
             for _, record, complete, _ in records(log, 0, info.st_size):
                 if not complete:
                     return None, None, False
@@ -314,13 +437,16 @@ def delivery_log(path, previous=None, *, after=None, since=None, key=None):
                 if after is None or step <= after:
                     continue
                 matches.discard(step)  # Only the latest revision can supply a receipt.
-                content = record.get('content')
+                unread.discard(step)
                 if (record.get('type') == 'USER_INPUT' and record.get('source', 'USER_EXPLICIT') == 'USER_EXPLICIT'
-                        and isinstance(content, str) and input_key(user_request(content)) == key
                         and fresh_input_time(record.get('created_at'), since)):
-                    matches.add(step)
+                    received = native_input_key(record, read_full)
+                    if received is None:  # The full native step may commit after the export appears.
+                        unread.add(step)
+                    elif received == key:
+                        matches.add(step)
             if stamp == signature(os.stat(path)):
-                return stamp, latest, len(matches) == 1
+                return (None if unread else stamp), latest, not unread and len(matches) == 1
     except FileNotFoundError:
         return None, -1, False
     except (OSError, RecursionError):
@@ -358,34 +484,35 @@ def transcript_message(record, index, clean):
 
 def snapshot(entry, clean, read_records, normalize_usage):
     steps = {}
-    for index, record in read_records(entry['transcript']):
-        if not isinstance(record, dict):
-            continue
-        kind = record.get('type')
-        step = record.get('step_index')
-        numbered = type(step) is int
-        position = step if numbered else index
-        identifier = str(step) if numbered else f'row-{index}'
-        extras = []
-        if kind == 'CHECKPOINT':
-            extras.append(notice_item(f'{identifier}.c', record.get('created_at'), 'Context compacted.'))
-        elif kind == 'ERROR_MESSAGE':
-            text = str(record.get('content') or record.get('error') or '').strip()
-            if text:
-                extras.append(notice_item(f'{identifier}.e', record.get('created_at'), text))
-        if kind == 'PLANNER_RESPONSE' and isinstance(record.get('tool_calls'), list):
-            for number, call in enumerate(record['tool_calls']):
-                extras.append(activity_action(f'{identifier}.t{number}', record.get('created_at'), agy_tool_line(call)))
-        message = transcript_message(record, index, clean)
-        if message:
-            message['id'] = identifier
-            if numbered and kind == 'USER_INPUT' and record.get('source', 'USER_EXPLICIT') == 'USER_EXPLICIT':
-                message['agy_input'] = input_key(user_request(record['content']))
-        step_key = (position, not numbered)
-        if message or extras:
-            steps[step_key] = (message, extras)
-        else:
-            steps.pop(step_key, None)
+    with full_user_inputs(entry['thread']) as read_full:
+        for index, record in read_records(entry['transcript']):
+            if not isinstance(record, dict):
+                continue
+            kind = record.get('type')
+            step = record.get('step_index')
+            numbered = type(step) is int
+            position = step if numbered else index
+            identifier = str(step) if numbered else f'row-{index}'
+            extras = []
+            if kind == 'CHECKPOINT':
+                extras.append(notice_item(f'{identifier}.c', record.get('created_at'), 'Context compacted.'))
+            elif kind == 'ERROR_MESSAGE':
+                text = str(record.get('content') or record.get('error') or '').strip()
+                if text:
+                    extras.append(notice_item(f'{identifier}.e', record.get('created_at'), text))
+            if kind == 'PLANNER_RESPONSE' and isinstance(record.get('tool_calls'), list):
+                for number, call in enumerate(record['tool_calls']):
+                    extras.append(activity_action(f'{identifier}.t{number}', record.get('created_at'), agy_tool_line(call)))
+            message = transcript_message(record, index, clean)
+            if message:
+                message['id'] = identifier
+                if numbered and kind == 'USER_INPUT' and (key := native_input_key(record, read_full)):
+                    message['agy_input'] = key
+            step_key = (position, not numbered)
+            if message or extras:
+                steps[step_key] = (message, extras)
+            else:
+                steps.pop(step_key, None)
 
     timeline = [(position, message) for (position, _), (message, _) in steps.items() if message]
     next_position = max((position for position, _ in timeline), default=0) + 1

@@ -1917,8 +1917,8 @@ def submit_locked(message, config, *, user=False, exact=False):
     elif thread:
         key = (pane, thread)
         # Match the delivery to a transcript prompt, including its time. A later identical Mak prompt is independent.
-        delivery = (helper_tabs.digest(message.strip()), started, time.time() + 1)
-        TASK_AUTOMATED[key] = (*TASK_AUTOMATED.get(key, ())[-15:], delivery)
+        task_delivery = (helper_tabs.digest(message.strip()), started, time.time() + 1)
+        TASK_AUTOMATED[key] = (*TASK_AUTOMATED.get(key, ())[-15:], task_delivery)
     if marker:
         continuations.sent(config, marker)
     return delivery
