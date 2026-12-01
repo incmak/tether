@@ -1,4 +1,5 @@
 """Every tmux keyboard producer has a documented boundary."""
+import unittest_isolated  # noqa: F401
 import ast
 from pathlib import Path
 import unittest

@@ -2020,13 +2020,15 @@ def review_send(config, message, state=None, *, receipt=False, held=False):
     """Deliver a review around a quiet Claude draft, preserving ordinary send guards."""
     _require_writable(config)
     config = dict(config, _review=True)
-    # Hold the lock and reservation through the draft restore, including failure cleanup.
-    lock = nullcontext() if held else SEND_LOCK
+    # held: the caller holds SEND_LOCK already. A receipt needs the lock from its save to the send.
+    lock = SEND_LOCK if receipt and not held else nullcontext()
     prompt = injected_prompts.track_send(config, message, 'review') if receipt else nullcontext(message)
-    with lock, ask_bridge.screen_reply(config), prompt as delivery:
+    # The reservation never waits: it refuses. It covers the draft stash, the send, the failure cleanup and the restore.
+    # It is outside SEND_LOCK here so that the review claim keeps its place before the lock, as before.
+    with ask_bridge.screen_reply(config), lock, prompt as delivery:
         stashed = stash_quiet_draft(config) if config.get('agent') == 'claude' else None
         try:
-            result = send_text(config, delivery, state, held=True)
+            result = send_text(config, delivery, state, held=receipt or held)
         except Exception as exc:
             try:
                 if 'reached the agent input' in str(exc):
@@ -2870,8 +2872,9 @@ class Handler(BaseHTTPRequestHandler):
             elif path == '/mobile/api/live':
                 config = choose(parse_qs(urlsplit(self.path).query).get('session', [None])[0])
                 if config['agent'] == 'claude':
-                    epoch = ask_bridge.pending.sample_epoch(config)
-                    result = dict(live_state.for_thread(config.get('thread')), thread=config.get('thread'), holdEpoch=epoch)
+                    result = dict(live_state.for_thread(config.get('thread')), thread=config.get('thread'))
+                    if config.get('id'):
+                        result['holdEpoch'] = ask_bridge.pending.sample_epoch(config)
                 else:
                     result = {'goal': live_state.codex_goal(config), 'tasks': []}
                 self.respond(200, result)
@@ -3035,7 +3038,7 @@ class Handler(BaseHTTPRequestHandler):
             elif path == '/mobile/api/subagents':
                 query = parse_qs(urlsplit(self.path).query)
                 config = choose(query.get('session', [None])[0])
-                epoch = ask_bridge.pending.sample_epoch(config) if config['agent'] == 'claude' else None
+                epoch = ask_bridge.pending.sample_epoch(config) if config['agent'] == 'claude' and config.get('id') else None
                 result = subagents.listing(config)
                 self.respond(200, dict(result, thread=config.get('thread'), holdEpoch=epoch) if epoch is not None else result)
             elif path == '/mobile/api/subagent':
@@ -3516,11 +3519,8 @@ class Handler(BaseHTTPRequestHandler):
                 config = choose(body.get('session'))
                 if config['agent'] != 'claude':
                     raise ValueError('Select a Claude conversation.')
-                with SEND_LOCK, screen_write(config, body):
-                    if ask_bridge.enabled() and body.get('thread') != config.get('thread'):
-                        raise ask_bridge.HoldEpochChanged()
-                    result = live_state.stop_task(config.get('thread'), body.get('task'))
-                self.respond(200, result)
+                # No pane guard: this signals the task's own process group and sends nothing to the Claude screen.
+                self.respond(200, live_state.stop_task(config.get('thread'), body.get('task')))
                 return
             if self.path == '/mobile/api/shell':
                 command = body.get('command')

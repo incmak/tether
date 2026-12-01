@@ -1,4 +1,5 @@
 """Round 8 contracts at the bridge, HTTP handler, and notification boundaries."""
+import unittest_isolated  # noqa: F401
 from test_ask_bridge import (
     BASH, ENTRY, PLAN, SOCKET, fixture,
 )
@@ -182,7 +183,6 @@ class PaneGuardTests(unittest.TestCase):
             ('model-options', {}, server.model_picker, 'options'),
             ('unqueue', {}, server, 'unqueue'),
             ('clear-draft', {}, server, 'terminal_clear_draft'),
-            ('stop-task', {'task': 'test'}, server.live_state, 'stop_task'),
             ('subagent-stop', {'id': 'test'}, server.subagent_stop, 'stop'),
             ('task-tree/answer', {'pane': ENTRY['id'], 'digest': 'a' * 64, 'choice': 1}, server.task_tree_answer, 'answer'),
             ('rename', {'pane': ENTRY['id'], 'name': 'Fixture'}, server, 'rename_agent'),

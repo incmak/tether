@@ -911,7 +911,7 @@ function SessionList({ compact, now, activeOnly, matches, workMarks, items, reor
           <button type="button" className="swipe-delete" tabIndex={swiped === session.id ? 0 : -1} onClick={() => { setSwiped(null); onActions(session, true) }}><Trash2 size={18} />Delete</button>
         </span>
         <div data-panel-active={compact && active ? true : undefined} className={`session-row ${active && !multi ? 'selected' : ''} ${multi ? 'session-head' : ''}`}>
-          {renaming?.session === session.id ? <RenameRow key={renaming.pane} api={api} moved={renaming} onDone={onRenamed} /> : <button className={!multi && tabPick?.picked.has(session.panes[0].id) ? 'session-main picked' : 'session-main'} {...dragAs(multi ? DRAG_SESSION : DRAG_PANE, multi ? session.id : session.panes[0].id, { session: session.id })} data-select-pane={multi ? undefined : session.panes[0].id} aria-current={active && !multi ? 'page' : undefined} aria-expanded={multi && !filtered ? open : undefined} aria-describedby={countId} onMouseEnter={clipTitle} onTouchStart={event => onHold(event, { session: session.id }, session.name, () => onActions(session))} onClick={event => { if (swiped) { setSwiped(null); return } if (multi && !filtered) toggleOpen(); else if (multi) onOpen(target); else pickOr(event, target.id, () => onOpen(target)) }} onContextMenu={event => { event.preventDefault(); onActions(session, false, anchorOf(event)) }}>
+          {renaming?.session === session.id ? <RenameRow key={renaming.pane} api={api} moved={renaming} target={session.panes.find(item => item.id === renaming.pane)} onDone={onRenamed} /> : <button className={!multi && tabPick?.picked.has(session.panes[0].id) ? 'session-main picked' : 'session-main'} {...dragAs(multi ? DRAG_SESSION : DRAG_PANE, multi ? session.id : session.panes[0].id, { session: session.id })} data-select-pane={multi ? undefined : session.panes[0].id} aria-current={active && !multi ? 'page' : undefined} aria-expanded={multi && !filtered ? open : undefined} aria-describedby={countId} onMouseEnter={clipTitle} onTouchStart={event => onHold(event, { session: session.id }, session.name, () => onActions(session))} onClick={event => { if (swiped) { setSwiped(null); return } if (multi && !filtered) toggleOpen(); else if (multi) onOpen(target); else pickOr(event, target.id, () => onOpen(target)) }} onContextMenu={event => { event.preventDefault(); onActions(session, false, anchorOf(event)) }}>
             {multi && !filtered && <ChevronRight size={14} className="chevron" aria-hidden="true" />}
             {(!multi || compact) && dot(state)}
             {!compact && !multi && avatar(session.name)}
@@ -986,7 +986,7 @@ function SessionList({ compact, now, activeOnly, matches, workMarks, items, reor
 }
 
 // After a merge: name the session that now holds the moved panes. Enter saves; Esc or leaving the box keeps the name.
-function RenameRow({ api, moved, onDone }: { api: Api; moved: Moved; onDone: () => void }) {
+function RenameRow({ api, moved, target, onDone }: { api: Api; moved: Moved; target?: Pane; onDone: () => void }) {
   const [name, setName] = useState(moved.name)
   const [error, setError] = useState('')
   const [saving, setSaving] = useState(false)
@@ -996,7 +996,7 @@ function RenameRow({ api, moved, onDone }: { api: Api; moved: Moved; onDone: () 
     if (clean === moved.name) { onDone(); return }
     if (!SESSION_NAME.test(clean)) { setError(SESSION_NAME_HELP); return }
     setSaving(true)
-    api<{ note?: string }>('rename', { pane: moved.pane, name: clean }).then(saved => { if (saved.note) { setSaving(false); setError(`Saved. ${saved.note}`) } else onDone() }, failure => { setSaving(false); setError(errorText(failure)) })
+    api<{ note?: string }>('rename', { pane: moved.pane, name: clean, thread: target?.thread, holdEpoch: target?.holdEpoch }).then(saved => { if (saved.note) { setSaving(false); setError(`Saved. ${saved.note}`) } else onDone() }, failure => { setSaving(false); setError(errorText(failure)) })
   }
   return <form className="rename-row" onSubmit={save}>
     <input aria-label="Session name" value={name} readOnly={saving} autoFocus onFocus={event => event.currentTarget.select()} onChange={event => { setName(event.target.value); setError('') }}
