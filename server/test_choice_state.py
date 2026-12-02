@@ -131,6 +131,44 @@ class ChoiceStateTests(unittest.TestCase):
         self.assertEqual(found['options'][0]['text'], 'One')
         self.assertEqual(found['id'], self.attention(terminal.ANSI_SGR.sub('', screen), 'codex')['id'])
 
+    def test_numbered_prompt_refuses_a_heading_above_the_dialog(self):
+        fixtures = Path(__file__).with_name('fixtures')
+        dialog = (fixtures / 'codex_0.172.0_app_signin/calling-bullet.ansi').read_text()
+        untitled = dialog.replace(styled('GitHub', '1'), 'GitHub')
+        work = (fixtures / 'codex_0.170.0_working/working_tool.ansi').read_text().splitlines()
+        status = next(row for row in work if terminal.ANSI_SGR.sub('', row).startswith('• Working ('))
+        for outside in (status, '  ' + styled('A bold reply', '1')):
+            with self.subTest(row=terminal.ANSI_SGR.sub('', outside)):
+                screen = f'{outside}\x1b[0m\n\n{untitled}'
+                self.assertIsNone(choice_state.numbered_prompt(screen, 'codex'))
+
+    def test_numbered_prompt_refuses_hidden_choices(self):
+        fixtures = Path(__file__).with_name('fixtures')
+        for name in ('codex_0.169.0_model_menu.ansi', 'codex_0.170.0_menus/model-wide.ansi'):
+            with self.subTest(frame=name):
+                screen = (fixtures / name).read_text()
+                self.assertNotEqual(choice_state.parse(screen, 'codex')['more_below'], 0)
+                self.assertIsNone(choice_state.numbered_prompt(screen, 'codex'))
+        # A native sign-in frame also loses its identity if the viewport shows hidden rows.
+        model = (fixtures / 'codex_0.170.0_menus/model-wide.ansi').read_text().splitlines()
+        scroll = next(row for row in model if terminal.ANSI_SGR.sub('', row).strip() == '↓')
+        dialog = (fixtures / 'codex_0.172.0_app_signin/calling-bullet.ansi').read_text().splitlines()
+        screen = '\n'.join([*dialog[:-1], scroll, dialog[-1]])
+        self.assertNotEqual(choice_state.parse(screen, 'codex')['more_below'], 0)
+        self.assertIsNone(choice_state.numbered_prompt(screen, 'codex'))
+
+    def test_numbered_prompt_refuses_an_ellipsis_in_a_claude_question(self):
+        fixture = Path(__file__).with_name('fixtures') / 'claude_2.1.332_ask_ellipsis/screen.ansi'
+        screen = fixture.read_text()
+        self.assertTrue(choice_state.ask_current(screen)['ellipsis'])
+        self.assertIsNone(choice_state.numbered_prompt(screen, 'claude'))
+
+    def test_numbered_prompt_refuses_an_ellipsis_in_a_codex_header(self):
+        fixture = Path(__file__).with_name('fixtures') / 'codex_0.172.0_app_signin/calling-bullet.ansi'
+        screen = fixture.read_text().replace('GitHub', 'GitH…')
+        self.assertIsNotNone(choice_state.parse(screen, 'codex'))
+        self.assertIsNone(choice_state.numbered_prompt(screen, 'codex'))
+
     def test_codex_request_user_input_with_wrapped_details(self):
         for width in (23, 40, 80):
             with self.subTest(width=width):

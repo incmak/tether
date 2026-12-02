@@ -542,8 +542,8 @@ def deliver(pane, queue, events, *, lock, fresh, fresh_status, latest_outcome, s
             if state not in KNOWN:
                 held.append(event)
             elif event['kind'] == 'needs':
-                if state == 'Working':
-                    held.append(event)  # observe retires it after Working settles
+                if state in ('Idle', 'Working'):
+                    held.append(event)  # observe retires it after the state settles
                 elif prompt_identity(info) == event['token']:
                     live.append(event)
             elif state == 'Idle':
@@ -664,7 +664,7 @@ class Feed:
             return None
         worked = record['worked']
         first_turn = record['running_at_first_sight']
-        record.update(worked=None, running_at_first_sight=False)
+        record.update(worked=None, running_at_first_sight=False, sent_prompt=None)
         outcome = latest_outcome(entry)
         if record['first'] is not None:
             if _fingerprint(outcome) == record['first']:
@@ -739,11 +739,15 @@ class Feed:
             try:
                 info = status(entry)
                 event = self._event(entry, info, latest_outcome, now) if eligible else None
-                if pane in queued and _chat_known(entry) and info.get('state') == 'Working':
-                    keep_prompt = eligible and self.seen[pane]['sent_prompt'] is not None
-                    for queue in self.queues.values():
-                        queue['events'] = [old for old in queue['events']
-                                           if old['pane'] != pane or (keep_prompt and old['kind'] == 'needs')]
+                state = info.get('state')
+                if pane in queued and _chat_known(entry) and state in ('Working', 'Idle'):
+                    stale_kinds = FINISHED if state == 'Working' else ()
+                    if not eligible or self.seen[pane]['sent_prompt'] is None:
+                        stale_kinds += ('needs',)
+                    if stale_kinds:
+                        for queue in self.queues.values():
+                            queue['events'] = [old for old in queue['events']
+                                               if old['pane'] != pane or old['kind'] not in stale_kinds]
             except Exception:  # one odd pane must not stop the feed
                 continue
             if event is None:

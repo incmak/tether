@@ -1097,7 +1097,9 @@ def attention(entry, screen, working, now=None, login_screen=None, styled_screen
         frame = styled_screen or screen
         menu = verified_numbered_menu(entry, frame)
         revision = menu_digest(menu) if menu else None
-        menu_fingerprint = revision or menu_digest(choice_state.numbered_prompt(frame, entry['agent']) or {})
+        # A Claude question's alert identity stays the same if its transcript becomes readable.
+        menu_fingerprint = revision if entry['agent'] == 'codex' and revision else (
+            menu_digest(choice_state.numbered_prompt(frame, entry['agent']) or {}))
     elif ((entry['agent'] == 'claude' and (picker := claude_picker(screen, styled_screen)))
           or (entry['agent'] == 'codex' and (picker := choice_state.cursor_picker(styled_screen or screen, 'codex')))):
         reason, tail = 'picker', picker['text'].splitlines()
