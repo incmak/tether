@@ -3809,6 +3809,58 @@ class FridayAPITests(unittest.IsolatedAsyncioTestCase):
                 result, = [frame.result for frame in frames if isinstance(frame, self.rt.FunctionCallResultFrame)]
                 self.assertEqual(result, {'error': 'Use send_prompt for a drafted prompt.'})
 
+    def confirmed_new_chat(self, args, dispatch):
+        proposal = replace(friday.SendProposal.from_args('new_chat', args, 0), heard=True)
+        messages = [{'role': 'assistant', 'content': friday.send_readback(proposal)},
+                    {'role': 'user', 'content': 'Yes.'}]
+        session = SimpleNamespace(turn=1, pending_proposal=proposal,
+                                  rtvi=SimpleNamespace(handle_function_call=dispatch))
+        llm = self.rt.FridayLLM(session, friday.brain_config({}))
+        self.addAsyncCleanup(llm._client.close)
+        self.addAsyncCleanup(llm.cleanup)
+        self.addCleanup(llm._active_run.reset, llm._active_run.set(llm.prepare_run(messages)))
+        params = SimpleNamespace(function_name='new_chat', tool_call_id='create', arguments=args,
+                                 result_callback=AsyncMock())
+        return llm, messages, params
+
+    async def test_new_chat_consumes_consent_before_browser_dispatch(self):
+        args = {'name': 'Docs', 'agent': 'codex', 'project': 'site', 'prompt': 'Check the header.'}
+        dispatch = AsyncMock()
+        llm, _, params = self.confirmed_new_chat(args, dispatch)
+
+        async def check_consent(_):
+            self.assertIsNone(llm.session.pending_proposal)
+
+        dispatch.side_effect = check_consent
+        with patch.object(friday.friday_notes, 'listing', return_value={'topics': []}):
+            await llm.handle_browser_tool(params)
+        dispatch.assert_awaited_once_with(params)
+
+    async def test_new_chat_dispatch_failure_requires_fresh_consent(self):
+        args = {'name': 'Build', 'agent': 'claude', 'prompt': 'Compare the two build logs.'}
+        dispatch = AsyncMock(side_effect=[ConnectionError('Browser disconnected'), None])
+        llm, messages, params = self.confirmed_new_chat(args, dispatch)
+        retry = SimpleNamespace(function_name='new_chat', tool_call_id='retry', arguments=args,
+                                result_callback=AsyncMock())
+        with patch.object(friday.friday_notes, 'listing', return_value={'topics': []}):
+            with self.assertRaisesRegex(ConnectionError, 'Browser disconnected'):
+                await llm.handle_browser_tool(params)
+            with self.subTest(check='consent after transport error'):
+                self.assertIsNone(llm.session.pending_proposal)
+
+            # A second segment can repeat the yes while the old read-back is still in the consent window.
+            llm.session.turn += 1
+            messages.append({'role': 'user', 'content': 'Yes.'})
+            run = llm.prepare_run(messages)
+            self.assertFalse(run.used)
+            llm._active_run.set(run)
+            await llm.handle_browser_tool(retry)
+
+        dispatch.assert_awaited_once_with(params)
+        retry.result_callback.assert_awaited_once()
+        self.assertEqual(retry.result_callback.await_args.args[0],
+                         {'error': 'Not sent yet. Friday asked the user to confirm.'})
+
     async def test_new_chat_needs_a_new_yes_for_a_changed_request(self):
         args = {'name': 'Docs', 'agent': 'codex', 'project': 'site', 'prompt': 'Keep /Docs open.'}
         pending = replace(friday.SendProposal.from_args('new_chat', args, 0), heard=True)
