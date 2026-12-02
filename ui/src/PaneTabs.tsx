@@ -2,7 +2,7 @@ import { createPortal, flushSync } from 'react-dom'
 import { Fragment, forwardRef, useEffect, useImperativeHandle, useLayoutEffect, useRef, useState } from 'react'
 import type { CSSProperties } from 'react'
 import { useWords } from './words'
-import { Lightbulb, Network, Plus, X } from 'lucide-react'
+import { FolderPlus, Lightbulb, Network, Plus, X } from 'lucide-react'
 import { TaskDot, TaskFrom } from './TaskChips'
 import { moveTabFocus, openFromTab, restoreTabFocus } from './tabsKeyboard'
 import { isTaskAdvisor, taskChildren, taskState, taskStateLabel } from './taskTree'
@@ -21,6 +21,10 @@ import { groupOf, revealLeft, stripKey } from './groups'
 import type { Place, StackColor } from './groups'
 import { boxOf, createStripWheel, scrollsItself } from './stripScroll'
 import { scrollSideways } from './wheelSideways'
+import { PopMenu } from './PanelColumn'
+import { TabFitMenu } from './TabMenus'
+import type { TabFitChoice } from './TabMenus'
+import { WorkspaceTabCell, WorkspaceTabIcon } from './WorkspaceTab'
 
 // Put panes in the saved order. Panes not in the list (new splits) keep tmux order at the end.
 export function orderPanes(panes: Pane[], order: string[] | undefined) {
@@ -43,11 +47,12 @@ export interface StackTabs {
   color: StackColor
 }
 
-interface WorkspaceTabs {
+interface WorkspaceTabs extends TabFitChoice {
   slots: string[]
   focus: number
   guests: Pane[]
   swipe: boolean
+  onNewStack: (at: Anchor) => void
 }
 
 interface Props {
@@ -147,6 +152,7 @@ export const PaneTabs = forwardRef<HTMLDivElement, Props>(function PaneTabs({ se
   const setPreview = (next: string[] | null) => { previewNow.current = next; setPreviewState(next) }
   const [dragging, setDragging] = useState<string | null>(null)
   const [taskAt, setTaskAt] = useState<Anchor | null>(null)
+  const [rowMenu, setRowMenu] = useState<Anchor | null>(null)
   const [fresh, setFresh] = useState<string | null>(null)  // the tab a task just opened: it lands with a glow
   useEffect(() => { if (!fresh) return; const timer = window.setTimeout(() => setFresh(null), 1600); return () => window.clearTimeout(timer) }, [fresh])
   const stackRows = stacks?.map(stack => ({ ...stack, tabs: stack.expanded ? stack.place.panes.filter(item => !item.task) : [] }))
@@ -168,6 +174,7 @@ export const PaneTabs = forwardRef<HTMLDivElement, Props>(function PaneTabs({ se
   const positions = useRef<TabSnapshot | null>(null)
   const key = shared ? `${session.id}/workspace` : stacks ? `${session.id}/stacks` : stripKey(session.id, groupOf(pane, session.groups))
   const swipe = workspace?.swipe
+  const fit = workspace?.fit
   useEffect(() => {
     const box = strip.current
     const row = box?.parentElement
@@ -276,13 +283,15 @@ export const PaneTabs = forwardRef<HTMLDivElement, Props>(function PaneTabs({ se
     scrollByStrip.set(key, box.scrollLeft)
     // Resizing can temporarily give the strip its own row. Reveal after the header and strip settle.
     let width = box.clientWidth
+    let scrollWidth = box.scrollWidth
     let headerWidth = header?.getBoundingClientRect().width
     const observer = new ResizeObserver(() => {
       fitTools()
       updateCloseButtons()
       const nextHeaderWidth = header?.getBoundingClientRect().width
-      if ((box.clientWidth !== width || nextHeaderWidth !== headerWidth) && swipeScroll.get(box) === undefined) {
+      if ((box.clientWidth !== width || box.scrollWidth !== scrollWidth || nextHeaderWidth !== headerWidth) && swipeScroll.get(box) === undefined) {
         width = box.clientWidth
+        scrollWidth = box.scrollWidth
         headerWidth = nextHeaderWidth
         reveal()
       }
@@ -313,7 +322,7 @@ export const PaneTabs = forwardRef<HTMLDivElement, Props>(function PaneTabs({ se
       swipeScroll.delete(box)
       swipePositions.delete(box)
     }
-  }, [pane.id, order, stackOrder, stackPaneIds, key, shared])
+  }, [pane.id, order, stackOrder, stackPaneIds, key, shared, fit])
   const latest = useRef({ onReorder, onPaneActions, onDropGroup, fixedAdd, shared })
   latest.current = { onReorder, onPaneActions, onDropGroup, fixedAdd, shared }
 
@@ -430,7 +439,10 @@ export const PaneTabs = forwardRef<HTMLDivElement, Props>(function PaneTabs({ se
           if (commit && state.moved && order && order.join() !== state.centers.map(item => item.id).join()) latest.current.onReorder(order)
           setPreview(null)
         })
-        if (commit && !state.moved && state.touch) latest.current.onPaneActions(state.id)
+        if (commit && !state.moved && state.touch) {
+          const bounds = state.tab.getBoundingClientRect()
+          latest.current.onPaneActions(state.id, latest.current.shared ? { x: bounds.left, y: bounds.bottom + 4 } : undefined)
+        }
       }
       settle(state.tab, true)
     }
@@ -521,7 +533,12 @@ export const PaneTabs = forwardRef<HTMLDivElement, Props>(function PaneTabs({ se
   const byId = new Map([...tasks, ...guests].map(item => [item.id, item]))
   const shown = preview ? preview.flatMap(id => { const item = byId.get(id); return item ? [item] : [] }) : tasks
   const addTab = <>
-    <button className="tab-add" aria-label={`${words.newRight} with a task`} title={`${words.newRight} with a task`} aria-haspopup="dialog" aria-expanded={!!taskAt}
+    <button type="button" className="tab-add" aria-label={`${words.newRight} with a task`} title={`${words.newRight} with a task`} aria-haspopup="dialog" aria-expanded={!!taskAt}
+      onKeyDown={workspace ? event => {
+        if (event.key !== 'ContextMenu' && !(event.shiftKey && event.key === 'F10')) return
+        event.preventDefault()
+        setRowMenu(anchorOf(event))
+      } : undefined}
       onClick={event => { const box = event.currentTarget.getBoundingClientRect(); setTaskAt({ x: box.right - 360, y: box.bottom + 6 }) }}><Plus size={16} /></button>
     {taskAt && createPortal(<NewTask api={api} pane={pane} at={taskAt} micOk={micOk} chime={chime} onClose={() => setTaskAt(null)} onEmpty={() => { setTaskAt(null); onSplit('right') }}
       onCreated={(id, made) => { setTaskAt(null); setFresh(id); onUpdate(); if (made) onNotice(worktreeNotice(made)) }}
@@ -530,7 +547,6 @@ export const PaneTabs = forwardRef<HTMLDivElement, Props>(function PaneTabs({ se
   </>
   const renderTabs = (items: Pane[]) => {
     const tabStop = items.some(item => item.id === tabFocus) ? tabFocus : items.find(item => item.id === pane.id)?.id ?? items[0]?.id
-    const Cell = cells ? 'div' : Fragment
     return (preview && items.some(item => item.id === preview[0]) ? shown : items).map(item => {
       const active = item.id === pane.id
       const picked = !!pick?.picked.has(item.id)
@@ -546,14 +562,14 @@ export const PaneTabs = forwardRef<HTMLDivElement, Props>(function PaneTabs({ se
       const count = children.length > 0 && <span className="task-count" aria-hidden="true">{children.length}</span>
       const label = <>
         {slots.map(slot => <span key={slot} className="tab-slot-number" data-focused={slot === workspace?.focus || undefined} aria-hidden="true">{slot + 1}</span>)}
-        <TaskDot state={state} label={advising ? 'Advising' : undefined} />{advisor && <Lightbulb size={14} className="tab-advisor" aria-hidden="true" />}
+        {shared ? <WorkspaceTabIcon pane={item} state={state} /> : <TaskDot state={state} label={advising ? 'Advising' : undefined} />}
+        {advisor && <Lightbulb size={14} className="tab-advisor" aria-hidden="true" />}
         <span className="pane-tab-name">{title}</span>{index && <span className="pane-index">{index}</span>}{item.coordinator && <Network size={12} className="tab-coordinator" aria-hidden="true" />}
         {cells ? (item.from || count) && <span className="stack-tab-chips">
           {item.from && <span className="stack-tab-from">{from}</span>}{count}
         </span> : <>{from}{count}</>}
       </>
-      const cellProps = shared ? { className: 'stack-tab workspace-tab-cell', 'data-current': active || undefined } : stacks ? { className: 'stack-tab' } : {}
-      return <Cell key={item.id} {...cellProps}><button data-pane={item.id} data-select-pane={item.id} role="tab" aria-controls={panelId} aria-selected={active} aria-keyshortcuts={pick ? 'Delete' : undefined} className={[active ? 'active' : '', picked ? 'picked' : '', dragging === item.id ? 'dragging' : '', fresh === item.id ? 'task-new' : '', advisor ? 'advisor-tab' : '', advising ? 'advising' : ''].filter(Boolean).join(' ')}
+      const content = <><button data-pane={item.id} data-select-pane={item.id} role="tab" aria-controls={panelId} aria-selected={active} aria-keyshortcuts={pick ? 'Delete' : undefined} className={[active ? 'active' : '', picked ? 'picked' : '', dragging === item.id ? 'dragging' : '', fresh === item.id ? 'task-new' : '', advisor ? 'advisor-tab' : '', advising ? 'advising' : ''].filter(Boolean).join(' ')}
       aria-label={accessible} title={cells ? accessible : undefined}
       tabIndex={item.id === tabStop ? 0 : -1} onFocus={() => setTabFocus(item.id)}
       onClick={event => {
@@ -582,8 +598,13 @@ export const PaneTabs = forwardRef<HTMLDivElement, Props>(function PaneTabs({ se
     {/* A sibling, not inside the tab: a tab holds no other control. It sits over the tab's right edge (App.css). Not a
         Tab stop: the focused tab's Delete key does the same. Hidden while tabs are dragged, so it never lags behind. */}
     {pick && !preview && <button type="button" className={item.id === pane.id ? 'tab-close current' : 'tab-close'} data-close-for={item.id} data-ui="Close tab" tabIndex={-1} aria-label={`Close ${paneTitle(item)}`} title={`Close ${words.pane} (Delete)`}
-      onClick={event => pick.onCloseTab(item.id, anchorOf(event))}><X size={14} aria-hidden="true" /></button>}
-    </Cell> })
+      onClick={event => pick.onCloseTab(item.id, anchorOf(event))}
+      onContextMenu={shared ? event => { event.preventDefault(); onPaneActions(item.id, anchorOf(event)) } : undefined}><X size={14} aria-hidden="true" /></button>}
+    </>
+    if (shared) return <WorkspaceTabCell key={item.id} current={active}>{content}</WorkspaceTabCell>
+    if (stacks) return <div key={item.id} className="stack-tab">{content}</div>
+    return <Fragment key={item.id}>{content}</Fragment>
+    })
   }
   // While tabs are reordered, each tab draws its own highlight again.
   const tabList = <div className={['pane-tabs', !shared && !preview && ids.includes(pane.id) ? 'has-pill' : '', pick ? 'closable' : '', stacks ? 'stack-tabs' : ''].filter(Boolean).join(' ')}
@@ -602,5 +623,21 @@ export const PaneTabs = forwardRef<HTMLDivElement, Props>(function PaneTabs({ se
     {guests.length > 0 && <div className="workspace-guests" role="tablist" aria-label="Tabs from other sessions">{renderTabs(guests)}</div>}
     {!fixedAdd && addTab}
   </div>
-  return fixedAdd ? <div className={shared ? 'chat-tab-strip workspace-tabs' : 'chat-tab-strip'} data-strip-scroll={swipe || undefined}>{tabList}{addTab}</div> : tabList
+  if (!fixedAdd) return tabList
+  return <div className={shared ? 'chat-tab-strip workspace-tabs' : 'chat-tab-strip'} data-strip-scroll={swipe || undefined} data-tab-fit={fit}
+    onContextMenu={workspace ? event => {
+      if (event.defaultPrevented || rowMenu) return
+      event.preventDefault()
+      setRowMenu(anchorOf(event))
+    } : undefined}>
+    {tabList}{addTab}
+    {workspace && rowMenu && <PopMenu at={rowMenu} label="Tab row" onClose={() => setRowMenu(null)}>
+      <div className="action-list" role="menu" aria-label="Tab row actions">
+        <button type="button" role="menuitem" onClick={() => { setRowMenu(null); setTaskAt(rowMenu) }}><Plus size={16} />New tab</button>
+        <button type="button" role="menuitem" onClick={() => { setRowMenu(null); workspace.onNewStack(rowMenu) }}><FolderPlus size={16} />New stack</button>
+        <hr role="separator" />
+        <TabFitMenu fit={workspace.fit} onFit={fit => { workspace.onFit(fit); setRowMenu(null) }} />
+      </div>
+    </PopMenu>}
+  </div>
 })

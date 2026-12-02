@@ -58,7 +58,7 @@ function readableSessions(count, bothChips, workspace = false) {
   return { sessions, groups }
 }
 
-async function mockStacks(page, { count = 1, theme, titles = TITLES, rejectColor = false, openStacks = [], extraStacks = 0, onlyPrimary = false, readable, twoLoose = false, sidebar = false } = {}) {
+async function mockStacks(page, { count = 1, theme, titles = TITLES, rejectColor = false, openStacks = [], extraStacks = 0, onlyPrimary = false, readable, twoLoose = false, sidebar = false, prefsOverrides = {} } = {}) {
   const session = titles.map((name, index) => pane(index + 1, name, { group: 'primary' }))
   if (!onlyPrimary) {
     session.push(
@@ -82,7 +82,7 @@ async function mockStacks(page, { count = 1, theme, titles = TITLES, rejectColor
   if (readable) desktop.guests = desktop.panes.slice(1)
   const preferences = {
     selected: '%1', theme, voiceOff: false, voiceSound: false, sideMode: 'sessions', recentStrip: false,
-    layout: { desktop },
+    layout: { desktop }, ...prefsOverrides,
   }
   const prefs = prefsStore({ prefs: preferences })
   const actions = []
@@ -93,7 +93,7 @@ async function mockStacks(page, { count = 1, theme, titles = TITLES, rejectColor
   }
   await page.addInitScript(({ preferences, now, opened }) => {
     localStorage.setItem('tmux-chat.prefs.synced', '1')
-    localStorage.setItem('tmux-chat.prefs.v1', JSON.stringify(preferences))
+    if (!localStorage.getItem('tmux-chat.prefs.v1')) localStorage.setItem('tmux-chat.prefs.v1', JSON.stringify(preferences))
     localStorage.setItem('tether.backlog.seen', '1')
     localStorage.setItem('tether.tablet.sessions-panel', 'closed')
     opened.forEach((ids, slot) => {

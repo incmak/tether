@@ -2,7 +2,7 @@
 const assert = require('node:assert/strict')
 const { test } = require('node:test')
 const { getBrowser } = require('./browser_test_helper.cjs')
-const { open, pill, tab } = require('./test_stack_groups_ui.cjs')
+const { checkStackPaint, open, pill, tab } = require('./test_stack_groups_ui.cjs')
 
 const viewport = { width: 1366, height: 800 }
 const workspaceTabs = '.workspace > .workspace-tabs'
@@ -137,4 +137,117 @@ test('touch tablet landscape and 320 px phone keep their compact shell', async t
       await context.close()
     }
   }
+})
+
+test('Squeeze fits the whole workspace before scrolling and preserves the active label and icon', async t => {
+  const browser = await getBrowser()
+  t.after(() => browser.close())
+  for (const [width, sidebar] of [[1366, false], [1200, true], [1024, false], [800, false]]) {
+    await t.test(`${width}px${sidebar ? ' with sidebar' : ''}`, async () => {
+      const { page, context, errors } = await fixture(browser, { viewport: { width: Math.max(width, 1024), height: 768 }, sidebar, count: 2 })
+      try {
+        const row = page.locator(workspaceTabs)
+        const strip = row.locator('.pane-tabs')
+        const current = row.locator('.workspace-tab-cell[data-current]')
+        await current.waitFor()
+        if (sidebar) await page.locator('.with-rail .sidebar').waitFor()
+        assert.equal(await row.getAttribute('data-tab-fit'), 'squeeze')
+        assert.equal((await current.boundingBox()).width, 176)
+        assert.ok(await current.getByRole('button', { name: /Close Lead integration/ }).isVisible())
+        const icon = tab(row, '%1').locator('.workspace-tab-icon')
+        assert.equal(await icon.locator('.lucide-bot').count(), 1)
+        assert.equal(await icon.locator('.task-dot').count(), 1)
+        const actualWidth = width === 800 ? width : (await row.boundingBox()).width
+        const paint = await checkStackPaint(page, [actualWidth])
+        assert.equal(paint.checked, 16)
+        assert.deepEqual(paint.failures, [])
+        assert.deepEqual(paint.shortNames, [])
+        const sizes = await row.locator('.workspace-tab-cell:not([data-current])').evaluateAll(cells => cells.map(cell => {
+          const name = cell.querySelector('.pane-tab-name'), close = cell.querySelector('.tab-close')
+          return { width: cell.getBoundingClientRect().width, name: getComputedStyle(name).display, close: getComputedStyle(close).display }
+        }))
+        assert.ok(sizes.every(cell => cell.width >= 38 && cell.width <= 200))
+        assert.ok(Math.max(...sizes.map(c => c.width)) - Math.min(...sizes.map(c => c.width)) < 1, 'all inactive tabs share space equally')
+        assert.ok(sizes.every(cell => (cell.width >= 66) === (cell.name !== 'none')))
+        assert.ok(sizes.every(cell => (cell.width >= 110) === (cell.close !== 'none')))
+        assert.ok(await row.locator('.workspace-stack-pill').evaluateAll(pills => pills.every(el => el.getBoundingClientRect().width >= 40)))
+        const view = await strip.evaluate(el => ({ view: el.clientWidth, full: el.scrollWidth }))
+        if (width === 1366) assert.equal(view.full, view.view, 'the 16 tabs fit in the wide workspace')
+        if (width === 800) {
+          assert.ok(view.full > view.view, 'floors require scrolling at 800px')
+          await tab(row, '%17').click()
+          await page.waitForFunction(selector => {
+            const box = document.querySelector(selector + ' .pane-tabs')
+            const active = box?.querySelector('.workspace-tab-cell[data-current]:has([data-pane="%17"])')
+            if (!active) return false
+            const a = active.getBoundingClientRect(), b = box.getBoundingClientRect()
+            return a.left >= b.left - 1 && a.right <= b.right + 1 && box.scrollLeft > 0
+          }, workspaceTabs)
+        }
+        assert.deepEqual(errors, [])
+      } finally {
+        await context.close()
+      }
+    })
+  }
+})
+
+test('tab fit changes from the row, keyboard and touch tab menus, and Sidebar & chat settings', async t => {
+  const browser = await getBrowser()
+  t.after(() => browser.close())
+  const { page, context, errors } = await fixture(browser)
+  t.after(() => context.close())
+  const row = page.locator(workspaceTabs)
+  const choice = text => page.getByRole('menuitemradio', { name: text })
+  await row.waitFor()
+  const { width } = await row.boundingBox()
+  await row.click({ button: 'right', position: { x: width - 2, y: 16 } })
+  const rowMenu = page.getByRole('dialog', { name: 'Tab row' })
+  await rowMenu.getByRole('menuitem', { name: 'New tab', exact: true }).waitFor()
+  await rowMenu.getByRole('menuitem', { name: 'New stack', exact: true }).waitFor()
+  assert.equal(await choice('Squeeze to fit').getAttribute('aria-checked'), 'true')
+  await choice('Scroll sideways').click()
+  assert.equal(await row.getAttribute('data-tab-fit'), 'scroll')
+  assert.ok(await row.locator('.workspace-tab-cell').evaluateAll(cells => cells.every(cell => cell.getBoundingClientRect().width === 150)))
+  await page.reload()
+  assert.equal(await row.getAttribute('data-tab-fit'), 'scroll')
+  const add = row.locator('.tab-add')
+  await add.click({ button: 'right' })
+  await choice('Scroll sideways').waitFor()
+  assert.equal(await choice('Scroll sideways').getAttribute('aria-checked'), 'true')
+  await page.keyboard.press('Escape')
+  await rowMenu.waitFor({ state: 'hidden' })
+
+  const selected = tab(row, '%1')
+  await selected.focus()
+  await selected.press('Shift+F10')
+  await choice('Squeeze to fit').click()
+  assert.equal(await row.getAttribute('data-tab-fit'), 'squeeze')
+  await selected.press('ContextMenu')
+  await choice('Scroll sideways').focus()
+  await page.keyboard.press('Enter')
+  assert.equal(await row.getAttribute('data-tab-fit'), 'scroll')
+
+  const touch = (type, locator) => locator.evaluate((button, type) => {
+    const rect = button.getBoundingClientRect()
+    const finger = new Touch({ identifier: 0, target: button, clientX: rect.left + 10, clientY: rect.top + 10 })
+    button.dispatchEvent(new TouchEvent(type, { bubbles: true, cancelable: true, touches: type === 'touchend' ? [] : [finger], changedTouches: [finger] }))
+  }, type)
+  await touch('touchstart', selected)
+  await row.locator('[data-tab-dragging]').waitFor()
+  await touch('touchend', selected)
+  await choice('Squeeze to fit').click()
+  assert.equal(await row.getAttribute('data-tab-fit'), 'squeeze')
+
+  await page.locator('.desktop-rail-settings').click()
+  const settings = page.getByRole('dialog', { name: 'Settings' })
+  await settings.getByRole('button', { name: 'Sidebar & chat' }).first().click()
+  const fit = settings.getByRole('group', { name: 'When tabs do not fit' })
+  const squeeze = fit.getByRole('radio', { name: 'Squeeze' })
+  assert.ok(await squeeze.isChecked())
+  await fit.getByRole('radio', { name: 'Scroll' }).check()
+  await settings.getByRole('button', { name: 'Close settings' }).click()
+  await page.reload()
+  assert.equal(await row.getAttribute('data-tab-fit'), 'scroll')
+  assert.deepEqual(errors, [])
 })
