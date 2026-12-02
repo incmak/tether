@@ -1082,7 +1082,9 @@ def ask_questions(part):
     for item in ((part.get('input') or {}).get('questions') or [])[:4]:
         if not isinstance(item, dict) or not text(item.get('question'), 2000):
             continue
-        options = [{'label': text(option.get('label'), 300), 'description': text(option.get('description'), 1000)}
+        options = [{'label': text(option.get('label'), 300), 'description': text(option.get('description'), 1000),
+                    **({'preview': preview} if isinstance(preview := option.get('preview'), str) and preview.strip()
+                       else {})}
                    for option in (item.get('options') or [])[:8] if isinstance(option, dict) and text(option.get('label'), 300)]
         questions.append({'question': text(item.get('question'), 2000), 'header': text(item.get('header'), 60),
                           'multi': bool(item.get('multiSelect')), 'options': options})

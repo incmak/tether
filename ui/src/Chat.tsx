@@ -27,6 +27,7 @@ import { useBackStep } from './backNav'
 import type { Anchor } from './hooks'
 import { AgentIcon, PlanUsage, agentNames, chatTitle } from './Sidebar'
 import { GroupBar } from './Groups'
+import { useFollowStack } from './stackOpen'
 import type { GroupHooks } from './Groups'
 import { groupOf, groupPanes, placeName } from './groups'
 import { profileName } from './provider'
@@ -49,6 +50,7 @@ import type { OfficeFile } from './OfficeViewer'
 import type { ToolSummary } from './api'
 import { StatusStack } from './StatusStack'
 import { PaneTabs, movePill } from './PaneTabs'
+import type { StackTabs } from './PaneTabs'
 import { HEADER, PARENTS, SKIP, STRIPS, boxOf, createStripWheel, scrollsItself } from './stripScroll'
 import { scrollSideways } from './wheelSideways'
 import { WorktreeMark } from './Worktree'
@@ -89,7 +91,7 @@ import { restoreReadingAnchor, takeReadingAnchor } from './readingAnchor'
 import type { ReadingAnchor } from './readingAnchor'
 
 
-interface ChatProps { inWorkspace: boolean; compactChrome?: boolean; tablet?: boolean; showTabs?: boolean; liveReplyPreview: boolean; /** Desktop: a trackpad swipe over the stack row or tab strip scrolls it, not Back/Forward (Settings). */ headerSwipe?: boolean; pane: Pane; session: Session | undefined; api: Api; onMenu: () => void; onUpdate: () => void; drafts: Drafts; editDraft: (key: string, edit: DraftEdit) => void; recoverDraft: (key: string, previous: string) => void; onOpenPane: (pane: Pane) => void; onSessionActions: (at?: Anchor) => void; onPaneActions: (pane: string, at?: Anchor) => void; onSplit: (direction: 'right' | 'down') => void; onFork: () => void; onContinued: (id: string) => void; onReorder: (ids: string[]) => void; micOk: boolean; chime: boolean; readAloud: boolean; handsFree: boolean; slot?: SlotControls; running?: number; sidePin?: SidePinControls; allPanes: Pane[]; headerExtra?: ReactNode; statusChips?: ReactNode; askBar?: ReactNode; groupHooks?: GroupHooks; onDropGroup?: (pane: string, group: string) => void; onBacklogAdd?: (text: string, pane: Pane) => void; /** The × close and multi-select on the tab strip (tabSelection.ts). */ tabPick?: TabPickControls }
+interface ChatProps { inWorkspace: boolean; compactChrome?: boolean; tablet?: boolean; showTabs?: boolean; liveReplyPreview: boolean; /** Desktop: a trackpad swipe over the stack row or tab strip scrolls it, not Back/Forward (Settings). */ headerSwipe?: boolean; pane: Pane; session: Session | undefined; api: Api; onMenu: () => void; onUpdate: () => void; drafts: Drafts; editDraft: (key: string, edit: DraftEdit) => void; recoverDraft: (key: string, previous: string) => void; onOpenPane: (pane: Pane) => void; onSessionActions: (at?: Anchor) => void; onPaneActions: (pane: string, at?: Anchor) => void; onSplit: (direction: 'right' | 'down') => void; onFork: () => void; onContinued: (id: string) => void; onReorder: (ids: string[]) => void; micOk: boolean; chime: boolean; readAloud: boolean; handsFree: boolean; slot?: SlotControls; sidePanel?: string; running?: number; sidePin?: SidePinControls; allPanes: Pane[]; headerExtra?: ReactNode; statusChips?: ReactNode; askBar?: ReactNode; groupHooks?: GroupHooks; onDropGroup?: (pane: string, group: string) => void; onBacklogAdd?: (text: string, pane: Pane) => void; /** The × close and multi-select on the tab strip (tabSelection.ts). */ tabPick?: TabPickControls }
 /** Desktop workspace controls for a Chat shown in a slot next to other slots. */
 export interface SlotControls { index: number; zoomed: boolean; onZoom: () => void; onClose?: () => void; onPick?: () => void; onDragStart?: (event: React.DragEvent) => void; onSwapTo?: (to: number) => void }
 export interface SidePinControls { pinned: boolean; index: number; total: number; note: string; onToggle(): void; onNote(text: string): void; onStep(dir: 1 | -1): void }
@@ -296,7 +298,7 @@ function useSteadyPreview(text: string | undefined) {
   return text && preview.ready ? text : undefined
 }
 
-export function Chat({ inWorkspace, compactChrome = false, tablet = false, showTabs = true, liveReplyPreview, headerSwipe = false, pane, session, api, onMenu, onUpdate, drafts, editDraft, recoverDraft, onOpenPane, onSessionActions, onPaneActions, onSplit, onFork, onContinued, onReorder, micOk, chime, readAloud, handsFree, slot, running = 0, sidePin, allPanes, headerExtra, statusChips, askBar, groupHooks, onDropGroup, onBacklogAdd, tabPick }: ChatProps) {
+export function Chat({ inWorkspace, compactChrome = false, tablet = false, showTabs = true, liveReplyPreview, headerSwipe = false, pane, session, api, onMenu, onUpdate, drafts, editDraft, recoverDraft, onOpenPane, onSessionActions, onPaneActions, onSplit, onFork, onContinued, onReorder, micOk, chime, readAloud, handsFree, slot, sidePanel, running = 0, sidePin, allPanes, headerExtra, statusChips, askBar, groupHooks, onDropGroup, onBacklogAdd, tabPick }: ChatProps) {
   useTetherZone()
   const desktopCompact = compactChrome && !tablet
   const agentBrowser = useAgentBrowser(api)
@@ -426,7 +428,10 @@ export function Chat({ inWorkspace, compactChrome = false, tablet = false, showT
   const grouped = !!session?.groups?.length
   const task = taskOf(pane, session?.panes ?? allPanes)
   const children = taskChildren(task, session?.panes ?? allPanes)
-  const groupName = placeName(groupOf(task, session?.groups), session?.groups)
+  const group = groupOf(task, session?.groups)
+  useFollowStack(pane, group, desktopCompact && grouped && showTabs && !!groupHooks,
+    sidePanel ? `panel.${sidePanel}` : `slot.${slot?.index ?? 0}`)
+  const groupName = placeName(group, session?.groups)
   const panes = view?.panes ?? []
   const ready = data !== undefined
   const [, setPrefetched] = useState(0)
@@ -1429,13 +1434,13 @@ export function Chat({ inWorkspace, compactChrome = false, tablet = false, showT
   useLayoutEffect(() => { tellRef.current = (text, thread) => thread !== data?.thread || !writable || ownAnswer || data?.approval ? Promise.resolve(false) : send(text) })
   const tell = useCallback((text: string, thread: string) => tellRef.current(text, thread), [])
   const feedback = useReplyFeedback(api, activePane.agent === 'shell' ? null : data?.thread, writable ? tell : undefined)
-  const renderTabs = (source: Session, onStackDrag?: (over: HTMLElement | null) => void) =>
+  const renderTabs = (source: Session, stacks?: StackTabs[]) =>
     <PaneTabs ref={tabs} panelId={term ? undefined : tabPanelId} session={source} pane={task} onOpenPane={onOpenPane} onPaneActions={onPaneActions}
-      onSplit={onSplit} onReorder={onReorder} onDropGroup={onDropGroup} onStackDrag={onStackDrag} fixedAdd={desktopCompact}
+      onSplit={onSplit} onReorder={onReorder} onDropGroup={onDropGroup} stacks={stacks} fixedAdd={desktopCompact}
       pick={tabPick} api={api} onUpdate={onUpdate} micOk={micOk} chime={chime} onNotice={setToast} />
   const tabStrip = session && view && (grouped && groupHooks
-      ? <GroupBar compact={compactChrome} desktop={desktopCompact} api={api} session={session} pane={pane} hooks={groupHooks} onOpenPane={onOpenPane} onUpdate={onUpdate} onNotice={setToast}>
-          {onStackDrag => showTabs && renderTabs(view, onStackDrag)}
+      ? <GroupBar compact={compactChrome} desktop={desktopCompact} showTabs={showTabs} api={api} session={session} pane={pane} hooks={groupHooks} onOpenPane={onOpenPane} onUpdate={onUpdate} onNotice={setToast}>
+          {stacks => showTabs && renderTabs(stacks ? session : view, stacks)}
         </GroupBar>
       : showTabs && renderTabs(session))
   const location = typeof activePane.worktree === 'string' && activePane.worktree
@@ -1614,6 +1619,8 @@ export function Chat({ inWorkspace, compactChrome = false, tablet = false, showT
       ...agentBrowserItems(api, agentBrowser, activePane.id),
       { id: 'update', label: 'Update ready', active: !!footer.update, content: <>{footer.update && <div className="cli-update" role="status"><RefreshCw size={16} /><span><strong>Claude Code update ready</strong><small>{footer.update.replace(/^[^\w/]+\s*/, '')}</small></span><button type="button" className="secondary" disabled={!writable || state === 'Working'} onClick={() => void send('/restart')}>Restart</button></div>}</> },
     ]} />
+    {/* A helper's question sits above the notice tray: the tray tucks under the composer's top edge. */}
+    {pane.id === task.id && <TaskNeeds api={api} task={task} children={children} onOpen={onOpenPane} onUpdate={onUpdate} />}
     {/* Notice cards and the work line, after T3 Code's banner stack and status line (see Notices.tsx). */}
     <NoticeStack items={[
       ...(data && !writable ? [{ id: 'read-only', group: 'environment' as const, variant: 'info' as const, icon: <Info size={15} />, title: 'This pane is read-only.' }] : []),
@@ -1656,7 +1663,6 @@ export function Chat({ inWorkspace, compactChrome = false, tablet = false, showT
       currentLabel={model} currentEffort={footer.effort} advisor={footer.advisor} onClose={() => setModelSheet(false)}
       onApplied={(message, shown) => { if (!shown) setToast(message); readFooter.current() }}
       onContinue={activePane.agent === 'claude' || activePane.agent === 'codex' ? () => { setModelSheet(false); setContinueSheet(true) } : undefined} />}
-    {pane.id === task.id && <TaskNeeds api={api} task={task} children={children} onOpen={onOpenPane} onUpdate={onUpdate} />}
     {activePane.agent === 'antigravity' && data?.usage?.billing === 'Gemini API key' && <p className="agy-billing">Gemini API key · usage in Google AI Studio</p>}
     <Composer key={draftMount} keepInputFocus={keepComposerFocus} desktopCompact={desktopCompact} recoverable={recoverable} onRecover={previous => recoverDraft(draftKey, previous)}
       onTerminalEscape={() => void sendKey('Escape')} options={activePane.agent === 'shell' ? undefined : <span className="composer-pills">

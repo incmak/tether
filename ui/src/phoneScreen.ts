@@ -1,15 +1,16 @@
 import type { Screen } from './Rail'
 
-// The phone's screen switch (tab bar). Chats and Terminals are the open chat's two views.
+export type WorkspaceScreen = Extract<Screen, 'chats' | 'terminals'>
+export type WorkspaceDestination = { screen: WorkspaceScreen; pane?: string; focus?: boolean }
+type Destination = Screen | WorkspaceDestination
 
-export const toggleButton = () => document.querySelector<HTMLButtonElement>('.app-shell .chat-panel .terminal-toggle')
+export const isWorkspaceScreen = (screen: Screen): screen is WorkspaceScreen => screen === 'chats' || screen === 'terminals'
 
-/** Show a screen. Chats and Terminals switch the open chat's terminal view to match. */
-export function choosePhoneScreen(next: Screen, setScreen: (screen: Screen) => void) {
-  setScreen(next)
-  if (next === 'home' || next === 'files' || next === 'share') return
-  setTimeout(() => {
-    const toggle = toggleButton()
-    if (toggle && (toggle.getAttribute('aria-pressed') === 'true') !== (next === 'terminals')) toggle.click()
-  }, 0)
+export function screenDestination(screen: Screen, pane?: string, focus = false): Destination {
+  return isWorkspaceScreen(screen) ? { screen, pane, focus } : screen
+}
+
+/** Compact Files and Share return to the active workspace via the same destination as the rail. */
+export function choosePhoneScreen(screen: Screen, setScreen: (destination: Destination) => void) {
+  setScreen(screenDestination(screen))
 }
