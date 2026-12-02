@@ -1185,6 +1185,19 @@ def live_git_dir_key(folder, *, deadline=None):
     return git_dir_key(_git_dir_identity(path)) if path is not None else None
 
 
+def _gitfile_target(dot_git):
+    """The Git directory that a 'gitdir: ' file names (joined to the file's folder when relative), or None for any
+    other content. A directory raises IsADirectoryError; an unreadable file raises OSError."""
+    with open(dot_git, 'rb', opener=lambda name, mode: os.open(name, mode | os.O_NONBLOCK)) as source:
+        data = source.read((1 << 20) + 1)
+    if not data.startswith(b'gitdir: ') or len(data) > (1 << 20):
+        return None
+    target = data.removeprefix(b'gitdir: ').rstrip(b'\r\n')
+    if not target or b'\0' in target:
+        return None
+    return os.path.join(os.path.dirname(dot_git), os.fsdecode(target))
+
+
 def cached_git_dir_matches(folder, key):
     """Check the live checkout's Git directory without starting Git."""
     path, _, _ = key
@@ -1193,23 +1206,49 @@ def cached_git_dir_matches(folder, key):
         # A linked worktree can move while its metadata directory keeps the same inode.
         # Check the gitfile in the live folder before trusting the cached inode.
         try:
-            with open(dot_git, 'rb', opener=lambda name, mode: os.open(name, mode | os.O_NONBLOCK)) as source:
-                data = source.read((1 << 20) + 1)
+            live = _gitfile_target(dot_git)
         except IsADirectoryError:  # A symlink or a non-canonical folder path to a .git directory.
             if os.path.realpath(dot_git) != path:
                 return False
         except (OSError, ValueError):
             return False
         else:
-            if not data.startswith(b'gitdir: ') or len(data) > (1 << 20):
-                return False
-            target = data.removeprefix(b'gitdir: ').rstrip(b'\r\n')
-            if not target or b'\0' in target:
-                return False
-            live = os.path.join(os.path.dirname(dot_git), os.fsdecode(target))
-            if live != path and os.path.realpath(live) != path:
+            if live is None or live != path and os.path.realpath(live) != path:
                 return False
     return git_dir_key(_git_dir_identity(path)) == key
+
+
+def checkout_before(path, root):
+    """B524: read before a Git call from path, the checkout that Git should find strictly below root. Returns the
+    first folder from path up to, not including, root that has a .git entry, with the real path, dev and ino of the
+    Git directory that entry names (the .git directory, or the target of a 'gitdir: ' file). Returns None when no
+    folder below root has one, or when that entry or its Git directory cannot be read. path and root are real paths.
+    After the call, the caller requires that Git found this folder and the same Git directory: a checkout swapped in
+    after this read has another inode and does not match."""
+    below = root.rstrip(os.sep) + os.sep
+    folder = path
+    while folder.startswith(below):
+        dot_git = os.path.join(folder, '.git')
+        try:
+            info = os.stat(dot_git, follow_symlinks=False)
+        except FileNotFoundError:
+            folder = os.path.dirname(folder)
+            continue
+        except (OSError, ValueError):
+            return None
+        try:
+            if stat_module.S_ISDIR(info.st_mode):
+                git_dir = dot_git
+            elif stat_module.S_ISREG(info.st_mode):
+                git_dir = _gitfile_target(dot_git)
+            else:
+                return None
+            git_dir = git_dir and os.path.realpath(git_dir)
+        except (OSError, ValueError):
+            return None
+        key = git_dir_key(_git_dir_identity(git_dir)) if git_dir else None
+        return (folder, key) if key is not None else None
+    return None
 
 
 def _head_reflog_position(folder):

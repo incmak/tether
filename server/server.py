@@ -446,8 +446,9 @@ def _fallback_git_dir(path, row):
     """B524: the identity that binds the agent folder after the selected row's HEAD read failed, for example between a
     worktree move and the add of its replacement. A folder outside the row's folder (after symlinks) gets None, and
     review_scope_of reads its identity. A folder under it keeps the row's identity, unless one Git call finds a
-    checkout whose top-level folder is strictly below the row's folder (a nested repository or linked worktree) and
-    reads its Git directory: the folder then keeps that checkout's identity, so a later swap at that path is not bound.
+    checkout whose top-level folder is strictly below the row's folder (a nested repository or linked worktree), the
+    same folder and Git directory (path, dev, ino) were read before that call, and the row's folder still holds the
+    row's identity after it. The folder then keeps that checkout's identity, so a later swap at that path is not bound.
     A top-level folder at or above the row's folder is not a distinct checkout: after a move, Git can resolve the
     row's old path to the parent checkout."""
     try:
@@ -458,14 +459,21 @@ def _fallback_git_dir(path, row):
     if path != root and not path.startswith(below):
         return None
     row_key = commit_gate.git_dir_key(row.get('git_dir'))
+    # B524 round 6: read the nested Git directory before the Git call and require the same one after it, so a
+    # checkout swapped in after Git answers (another inode) is not carried. Then require that the row's folder still
+    # holds the row's identity: a repository made at the old path after the row moved is not in the row's worktree.
+    before = commit_gate.checkout_before(path, root)
     found = commit_gate.live_checkout(path)
-    if found is None or found[1] is None:
+    if before is None or found is None or found[1] is None:
         return row_key
     try:
-        nested = os.path.realpath(found[0]).startswith(below)
+        same = (os.path.realpath(found[0]) == before[0] and os.path.realpath(found[1][0]) == before[1][0]
+                and found[1][1:] == before[1][1:])
     except (OSError, TypeError, ValueError):
         return row_key
-    return found[1] if nested else row_key
+    if not same or row_key is not None and not commit_gate.cached_git_dir_matches(row['folder'], row_key):
+        return row_key
+    return found[1]
 
 
 def review_folder(entry):
