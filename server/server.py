@@ -406,6 +406,7 @@ def _review_target(entry):
     in its hook, or one that Git cannot confirm, keeps the request on that worktree and its current HEAD."""
     folder, after = entry.get('review_folder'), entry.get('review_after')
     follow_up = 'review_after' in entry
+    unread = None
     if folder and not follow_up:
         return folder, commit_gate.git_dir_key(entry.get('review_git_dir'))
     source = entry.get('agent')
@@ -429,10 +430,27 @@ def _review_target(entry):
                     continue
                 if follow_up or review_scope.head(record['folder']):
                     return record['folder'], commit_gate.git_dir_key(record.get('git_dir'))
+                unread = record
                 break
     if folder:
         return folder, commit_gate.git_dir_key(entry.get('review_git_dir'))
-    return (folder if after is not None else agent_folder(entry)), None
+    if after is not None:
+        return folder, None
+    fallback = agent_folder(entry)
+    # B524: the selected row's HEAD read failed, for example between a worktree move and the add of its replacement.
+    # A fallback inside that row's worktree is checked against the row's identity, not against what is there now.
+    if unread is not None and fallback and _within(fallback, unread['folder']):
+        return fallback, commit_gate.git_dir_key(unread.get('git_dir'))
+    return fallback, None
+
+
+def _within(path, root):
+    """Whether path is root or inside it, after symlinks. A missing path resolves by its text."""
+    try:
+        path, root = os.path.realpath(path), os.path.realpath(root)
+    except (OSError, TypeError, ValueError):
+        return False
+    return path == root or path.startswith(root.rstrip(os.sep) + os.sep)
 
 
 def review_folder(entry):

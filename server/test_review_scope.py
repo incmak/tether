@@ -74,9 +74,11 @@ class ReviewFolderTests(unittest.TestCase):
         return (json.dumps({'event': 'check', 'via': 'commit-msg', 'source': 'claude', 'session': SESSION,
                             'at': 101, **self.work_check, **fields}) + '\n').encode()
 
-    def replace_worktree(self, folder):
+    def replace_worktree(self, folder, *, during_move=None):
         head = self.git('rev-parse', 'HEAD', cwd=folder)
         self.git('worktree', 'move', str(folder), str(folder.with_name(folder.name + '-moved')))
+        if during_move is not None:
+            during_move()
         self.git('worktree', 'add', '-qb', folder.name.replace(' ', '-') + '-replacement', str(folder), 'main')
         self.assertNotEqual(self.git('rev-parse', 'HEAD', cwd=folder), head)
 
@@ -171,6 +173,63 @@ class ReviewFolderTests(unittest.TestCase):
                                 self.assertIn(row['cache_key'], landed)
                             with patch.object(review_scope, 'fingerprint', side_effect=replace_then_read):
                                 self.assertIsNone(server.review_scope_of(entry, light=light))
+
+    def test_failed_row_head_read_keeps_row_identity_for_the_fallback(self):
+        read_head = review_scope.head
+        for kind in ('worktree', 'subdir', 'symlink'):
+            for lookup in (server._review_target, server.review_scope_of):
+                # Each lookup gets its own worktree so it crosses a real move and add.
+                with self.subTest(fallback=kind, lookup=lookup.__name__):
+                    name = f'{kind}-{lookup.__name__}'
+                    folder = self.work.parent / name
+                    self.git('worktree', 'add', '-qb', name, str(folder), 'work')
+                    check = self.gate_fields(folder, 'Landed change')
+                    self.git('commit', '-qm', 'Landed change', '--allow-empty', cwd=folder)
+                    self.log.write_bytes(self.line(**check))
+                    row_key = server.commit_gate.git_dir_key(check['git_dir'])
+                    subdir = folder / 'subdir'
+                    subdir.mkdir()
+                    alias = folder.with_name(f'{name}-alias')
+                    alias.symlink_to(folder, target_is_directory=True)
+                    fallback = {'worktree': folder, 'subdir': subdir, 'symlink': alias}[kind]
+                    entry = {**self.entry, 'cwd': str(fallback)}
+                    gap_reads = []
+
+                    def head(path):
+                        if path != str(folder) or gap_reads:
+                            return read_head(path)
+                        self.replace_worktree(folder, during_move=lambda: gap_reads.append(read_head(path)))
+                        subdir.mkdir()
+                        return gap_reads[0]
+
+                    with patch.object(review_scope, 'head', side_effect=head):
+                        found = lookup(entry)
+                    self.assertEqual(gap_reads, [None])
+                    replacement_key = server.commit_gate.live_git_dir_key(str(fallback))
+                    self.assertIsNotNone(replacement_key)
+                    self.assertNotEqual(replacement_key, row_key)
+                    if lookup is server._review_target:
+                        self.assertEqual(found, (str(fallback), row_key))
+                    else:
+                        self.assertIsNone(found)
+
+    def test_failed_row_head_read_outside_fallback_keeps_path_scope(self):
+        folder = self.start / 'nested worktree'
+        self.git('worktree', 'add', '-qb', 'nested', str(folder))
+        check = self.gate_fields(folder, 'Nested change')
+        self.git('commit', '-qm', 'Nested change', '--allow-empty', cwd=folder)
+        self.log.write_bytes(self.line(**check))
+        self.git('worktree', 'move', str(folder), str(self.work.parent / 'moved-nested'))
+        self.assertIsNone(review_scope.head(str(folder)))
+
+        for fallback in (self.work, self.start):
+            with self.subTest(fallback=fallback):
+                entry = {**self.entry, 'cwd': str(fallback)}
+                with patch.object(review_scope, 'head', wraps=review_scope.head) as head:
+                    scope = server.review_scope_of(entry)
+                head.assert_any_call(str(folder))
+                self.assertIsNotNone(scope)
+                self.assertEqual(scope['commit'], self.git('rev-parse', 'HEAD', cwd=fallback))
 
     def test_cached_scope_rejects_replacement_after_fingerprint(self):
         self.log.write_bytes(self.line())

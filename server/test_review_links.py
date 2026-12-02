@@ -8552,9 +8552,11 @@ class ApprovalTurnWorktreeTests(ApprovalTurnFixture):
         rows = review_links._read()
         return next(row for row in rows if row.get("reviewer") == self.reviewer["id"])
 
-    def replace_reviewed_worktree(self):
+    def replace_reviewed_worktree(self, *, during_move=None):
         before = self.git("rev-parse", "HEAD", cwd=self.reviewed)
         self.git("worktree", "move", str(self.reviewed), str(self.root / "moved"))
+        if during_move is not None:
+            during_move()
         self.git("worktree", "add", "-qb", "replacement", str(self.reviewed), "main")
         replacement = self.git("rev-parse", "HEAD", cwd=self.reviewed)
         self.assertNotEqual(replacement, before)
@@ -8604,6 +8606,36 @@ class ApprovalTurnWorktreeTests(ApprovalTurnFixture):
             self.assertEqual(self.saved_link().get("review_commit"), approved)
             self.assertEqual(self.send.call_count, 2)
             self.assertNotIn(replacement, self.send.call_args.args[1])
+
+    def test_first_request_is_unbound_when_row_head_read_crosses_replacement(self):
+        folder = str(self.reviewed)
+        self.worker["cwd"] = folder
+        row, = server.review_gate_records()["claude", WORKER_THREAD]
+        row_key = commit_gate.git_dir_key(row["git_dir"])
+        read_head = review_scope.head
+        gap_reads = []
+        replacement = None
+
+        def head(path):
+            nonlocal replacement
+            if path != folder or gap_reads:
+                return read_head(path)
+            replacement = self.replace_reviewed_worktree(during_move=lambda: gap_reads.append(read_head(path)))
+            return gap_reads[0]
+
+        with patch.object(review_scope, "head", side_effect=head):
+            self.worker_turn()
+        self.assertEqual(gap_reads, [None])
+        replacement_key = commit_gate.live_git_dir_key(folder)
+        self.assertIsNotNone(replacement_key)
+        self.assertNotEqual(replacement_key, row_key)
+        self.send.assert_called_once()
+        self.assertNotIn("Commit under review:", self.send.call_args.args[1])
+        link = self.saved_link()
+        self.assertNotIn("review_commit", link)
+        self.assertNotIn("review_git_dir", link)
+        self.deliver_approval(replacement)
+        self.assertNotIn("approved_commit", self.saved_link())
 
     def test_first_request_is_unbound_when_repo_read_crosses_replacement(self):
         head = self.git("rev-parse", "HEAD", cwd=self.reviewed)
