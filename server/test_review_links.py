@@ -8544,19 +8544,25 @@ class ServerWatcherTests(unittest.TestCase):
             git('checkout', '-q', '--', '.')  # the working copy equals the commit again
             git('push', '-q', 'origin', 'HEAD:main')
             self.assertEqual(review_scope.ui_paths(folder), [])
-            (folder / 'ui/package-lock.json').write_text('{}\n')
-            self.assertEqual(review_scope.ui_paths(folder), ['ui/package-lock.json'])
+            for name in ('ui/pnpm-workspace.yaml', 'ui/.pnpmfile.cjs', 'ui/.pnpmfile.mjs', 'ui/.npmrc'):
+                with self.subTest(name=name):
+                    config = folder / name
+                    config.write_text('\n')
+                    self.assertEqual(review_scope.ui_paths(folder), [name])
+                    config.unlink()
+            (folder / 'ui/pnpm-lock.yaml').write_text('{}\n')
+            self.assertEqual(review_scope.ui_paths(folder), ['ui/pnpm-lock.yaml'])
             git('add', '-A')
             git('commit', '-q', '-m', 'Lock')
-            self.assertEqual(review_scope.ui_paths(folder), ['ui/package-lock.json'])
+            self.assertEqual(review_scope.ui_paths(folder), ['ui/pnpm-lock.yaml'])
             # Review round 4, finding 1: the commit holds the UI change; a staged revert must not hide it.
-            git('rm', '-q', '-f', 'ui/package-lock.json')
-            self.assertEqual(review_scope.ui_paths(folder), ['ui/package-lock.json'])
+            git('rm', '-q', '-f', 'ui/pnpm-lock.yaml')
+            self.assertEqual(review_scope.ui_paths(folder), ['ui/pnpm-lock.yaml'])
             git('reset', '-q', '--hard')
             # Review round 4, finding 3: the React layouts import the server's manifest.
             (folder / 'server').mkdir(exist_ok=True)
             (folder / 'server/ui_manifest.json').write_text('{}\n')
-            self.assertEqual(review_scope.ui_paths(folder), ['server/ui_manifest.json', 'ui/package-lock.json'])
+            self.assertEqual(review_scope.ui_paths(folder), ['server/ui_manifest.json', 'ui/pnpm-lock.yaml'])
 
     def test_fingerprint_changes_for_a_tracked_edit_when_git_converts_the_text(self):
         # Review round 4, finding 2: with a textconv driver the diff, and so the digest, stayed the same.

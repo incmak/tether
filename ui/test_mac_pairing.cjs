@@ -1,10 +1,10 @@
 // Fixture-only MacPairing test (B232): the extension zip download step, its error states, keyboard use and layout.
 // No Tether server: Vite renders the component, and every /mobile/ request is answered by this page's routes.
 const assert = require('node:assert/strict')
-const { mkdirSync } = require('node:fs')
+const { mkdirSync, mkdtempSync, rmSync } = require('node:fs')
 const { resolve } = require('node:path')
 const ts = require('typescript')
-const { getBrowser } = require('./browser_test_helper.cjs')
+const { getBrowser, warmViteFixture } = require('./browser_test_helper.cjs')
 
 const ZIP = '/mobile/api/browser/extension/download'
 const NAME = 'tether-extension-1.0.0.zip'
@@ -13,6 +13,7 @@ const SHOTS = process.env.SHOTS || ''
 async function main() {
   const { createServer } = await import('vite')
   if (SHOTS) mkdirSync(SHOTS, { recursive: true })
+  const cacheDir = mkdtempSync(resolve(__dirname, 'node_modules', '.vite-pairing-'))
   let browser, server
   const fixture = `
     import React from 'react'; import {createRoot} from 'react-dom/client';
@@ -27,7 +28,9 @@ async function main() {
     createRoot(document.getElementById('root')).render(<div className="browser-panel"><MacPairing api={api} connected={!!window.fixtureConnected}/></div>);
   `
   try {
-    server = await createServer({ root: __dirname, logLevel: 'error', optimizeDeps: { entries: [] }, server: { host: '127.0.0.1', port: 0 }, plugins: [{
+    server = await createServer({ root: __dirname, cacheDir, logLevel: 'error',
+      optimizeDeps: { entries: [], include: ['react', 'react-dom', 'react-dom/client', 'react/jsx-runtime', 'lucide-react'] },
+      server: { host: '127.0.0.1', port: 0 }, plugins: [{
       name: 'pairing-fixture',
       resolveId(id) { if (id.endsWith('/pairing-fixture.jsx')) return '\0pairing-fixture.jsx' },
       load(id) {
@@ -45,6 +48,9 @@ async function main() {
     }] })
     await server.listen()
     const origin = `http://127.0.0.1:${server.httpServer.address().port}`
+    await warmViteFixture(origin, [
+      '/chat/pairing-fixture.jsx', '/chat/src/index.css?import', '/chat/src/App.css?import', '/chat/src/BrowserPanel.css?import',
+    ])
     // Local Chromium: the shared browser cannot reach this host's loopback Vite server.
     browser = await getBrowser({ local: true })
 
@@ -167,6 +173,7 @@ async function main() {
   } finally {
     if (browser) await browser.close().catch(() => {})
     if (server) await server.close().catch(() => {})
+    rmSync(cacheDir, { recursive: true, force: true })
   }
 }
 

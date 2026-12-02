@@ -81,7 +81,7 @@ async function testConnections() {
   const later = await local.newContext()
   assert.equal(later.listenerCount('console'), 1)
   chromium.launch = async () => { throw new Error('missing') }
-  await assert.rejects(getBrowser, /npx playwright-core install --with-deps chromium/)
+  await assert.rejects(getBrowser, /pnpm exec playwright-core install --with-deps chromium/)
   console.log('Browser helper: shared connection, no secret leak, local fallback, and explicit failure pass (mocked browsers)')
 
   guardCrashScreen(later)

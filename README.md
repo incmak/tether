@@ -34,12 +34,12 @@ They do not show the current React UI.
 
 - Linux, or macOS with Homebrew Python. On macOS, the installer uses a LaunchAgent. Testing covers Claude Code on one Mac.
 - Python 3.11 or newer.
-- Node.js 22 and npm for development UI builds. Release archives include the built UI.
+- Node.js 22 and pnpm 12.21.0 for development UI builds. Release archives include the built UI.
 - `tmux` and at least one installed agent: Claude Code, Codex CLI, or Antigravity.
 - On Linux, a systemd user session for the installer. The installer needs no root.
 - Optional: [`ttyd`](https://github.com/tsl0922/ttyd) for the interactive terminal, and `pywebpush` for push notifications.
 
-The core server uses only the Python standard library. Release installs need no Node or npm.
+The core server uses only the Python standard library. Release installs need no Node.js or pnpm.
 
 ## Set up with Claude Code or Codex
 

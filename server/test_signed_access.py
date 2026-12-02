@@ -825,7 +825,7 @@ const {chromium} = require('playwright-core');
 
 
 @unittest.skipUnless(shutil.which('google-chrome') and shutil.which('node') and playwright_modules(),
-                     'Google Chrome, node, and ui/npm ci are required')
+                     'Google Chrome, node, and pnpm install --frozen-lockfile in ui/ are required')
 class RealSignedAccessTests(Requests, unittest.TestCase):
     def test_allow_playwright_navigation_end_and_token_refusal(self):
         from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer

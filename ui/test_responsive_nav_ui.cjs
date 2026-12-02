@@ -143,6 +143,7 @@ async function main() {
         if (document.documentElement.scrollWidth > innerWidth) out.push('page horizontal scroll')
         if (!el.matches('.app-shell') && el.scrollWidth > el.clientWidth+1) out.push(`root overflow ${el.scrollWidth}/${el.clientWidth}`)
         const controls = [...el.querySelectorAll(el.matches('.app-shell') ? '.panel-close, .panel-reopen, .panel-grip, .app-rail button' : 'button, [role=option], input, select, textarea, a[href]')].filter(visible)
+        const undersized = area => area.width < 24 || area.height < 24
         for (const n of controls) {
           const r=n.getBoundingClientRect(), s=getComputedStyle(n)
           // Off-screen items in scroll lists are intentionally reachable by scrolling.
@@ -155,14 +156,14 @@ async function main() {
           if (n.matches('.panel-grip')) continue // 12px existing divider needs dedicated layout space; see report.
           const pseudo=getComputedStyle(n,'::before'), hitWidth=parseFloat(pseudo.width)||r.width, hitHeight=parseFloat(pseudo.height)||r.height
           if(n.tagName==='INPUT' && n.closest('label')?.getBoundingClientRect().height>=24) continue
-          // Desktop history uses the 24px spacing exception for its four 22px targets.
-          if (n.matches('.app-rail-history .history-step') && r.width === 22 && r.height === 22) {
+          // WCAG 2.5.8 measures the spacing of desktop history targets from their actual centers.
+          if (n.matches('.app-rail-history .history-step') && undersized(r)) {
             const x = r.x + r.width / 2, y = r.y + r.height / 2
             if (controls.every(other => {
               if (other === n) return true
               const area = other.getBoundingClientRect()
-              if (other.matches('.app-rail-history .history-step') && area.width === 22 && area.height === 22) {
-                return Math.hypot(x - area.x - 11, y - area.y - 11) >= 24
+              if (undersized(area)) {
+                return Math.hypot(x - area.x - area.width / 2, y - area.y - area.height / 2) >= 24
               }
               const dx = Math.max(area.left - x, 0, x - area.right)
               const dy = Math.max(area.top - y, 0, y - area.bottom)

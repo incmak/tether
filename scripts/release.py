@@ -217,10 +217,11 @@ def bump_version(worktree, version, tag):
 def local_checks(worktree):
     env = dict(os.environ, SHELL='/bin/bash', TETHER_REAL_BROWSER_TEST='1')
     # The Python tests load ui/src TypeScript, so install the UI packages first.
-    run(['npm', 'ci'], worktree / 'ui', timeout=1200)
+    run(['pnpm', 'install', '--frozen-lockfile'], worktree / 'ui', timeout=1200)
     run(['python3', '-m', 'unittest', 'discover', '-q'], worktree / 'server',
         env=env, timeout=1200)
-    run(['/bin/bash', '-c', 'npx tsc -b && npx eslint . && npm run build'],
+    run(['pnpm', 'store', 'status'], worktree / 'ui', stdin=subprocess.DEVNULL, timeout=30)
+    run(['/bin/bash', '-c', 'pnpm exec tsc -b && pnpm exec eslint . && pnpm run build'],
         worktree / 'ui', timeout=1200)
 
 

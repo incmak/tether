@@ -278,11 +278,13 @@ def service_file(name, description, command, environment, oneshot=False, priorit
 
 
 def needs_build(repo):
-    dist = repo / 'ui/dist'
+    ui = repo / 'ui'
+    dist = ui / 'dist'
     if not (dist / 'index.html').is_file():
         return True
     stamp = max(path.stat().st_mtime_ns for path in dist.rglob('*') if path.is_file())
-    return any(path.stat().st_mtime_ns > stamp for path in (repo / 'ui/src').rglob('*') if path.is_file())
+    inputs = (ui / 'package.json', ui / 'pnpm-lock.yaml', ui / 'pnpm-workspace.yaml', *(ui / 'src').rglob('*'))
+    return any(path.stat().st_mtime_ns > stamp for path in inputs if path.is_file())
 
 
 def parser():
@@ -456,6 +458,7 @@ def make_plan(args, repo=ROOT, home=None):
     legacy_config = {unit: legacy_settings(unit, units_dir) for unit in LEGACY_UNITS
                      if unit in legacy and not args.uninstall and (args.replace_legacy or options['voice'])}
     commands = []
+    ui_build_commands = []
     files = {}
     if args.uninstall:
         installed = [name for name in unit_names
@@ -487,9 +490,18 @@ def make_plan(args, repo=ROOT, home=None):
               'Run: pkg install ttyd, or use --no-terminal.' if TERMUX else 'Install ttyd on PATH or use --no-terminal.')
         build = needs_build(repo) if options['build_ui'] is None else options['build_ui']
         check('UI build', build or (repo / 'ui/dist/index.html').is_file(),
-              'Build ui/dist with npm, or use --build-ui after installing Node.js and npm.')
-        check('node/npm', not build or bool(shutil.which('node') and shutil.which('npm')),
-              'Run: pkg install nodejs' if TERMUX else 'Install Node.js and npm to build the UI; no usable dist exists or a build was requested.')
+              'Build ui/dist with pnpm, or use --build-ui after installing Node.js.')
+        if build:
+            pnpm = []
+            if shutil.which('pnpm'):
+                pnpm = ['pnpm']
+            elif shutil.which('npm'):
+                package_manager = json.loads((repo / 'ui/package.json').read_text())['packageManager']
+                pnpm = ['npm', 'exec', '--yes', f'--package={package_manager}', '--', 'pnpm']
+            if pnpm:
+                ui_build_commands = [[*pnpm, 'install', '--frozen-lockfile'], [*pnpm, 'run', 'build']]
+        check('node/pnpm', not build or (shutil.which('node') and ui_build_commands),
+              'Run: pkg install nodejs.' if TERMUX else 'Install Node.js to build the UI.')
         try:
             taken = occupied_ports()
         except OSError:
@@ -578,8 +590,7 @@ def make_plan(args, repo=ROOT, home=None):
                         break
                 files[UNIT_NAMES[2]] = service_file(UNIT_NAMES[2], 'Tether voice worker',
                     [vpython, service_repo / 'server/transcribe_worker.py'], voice_env, priority=True)
-        if build:
-            commands.extend([['npm', 'ci'], ['npm', 'run', 'build']])
+        commands.extend(ui_build_commands)
         files[UNIT_NAMES[0]] = service_file(UNIT_NAMES[0], 'Tether chat',
             [server_python, service_repo / 'server/server.py'], env, priority=True)
         if options['terminal']:
@@ -711,7 +722,8 @@ def make_plan(args, repo=ROOT, home=None):
     return dict(cli_link=cli_link, warnings=warnings, version=VERSION, action='uninstall' if args.uninstall else 'install', repo=str(service_repo), build_repo=str(repo),
                 options=options, reused_saved_choices=sorted(set(reused)), checks=checks,
                 legacy_units=legacy, legacy_action='disable and stop' if args.replace_legacy and not args.uninstall else 'leave untouched',
-                units=files, units_dir=str(units_dir), commands=commands, hooks=hooks, state_file=str(state_file),
+                units=files, units_dir=str(units_dir), commands=commands, ui_build_commands=ui_build_commands,
+                hooks=hooks, state_file=str(state_file),
                 remove_units=[name for name in unit_names if name not in files and
                               (units_dir / runit_name(name) if TERMUX else unit_path(units_dir, name)).exists()],
                 url=f'http://{"127.0.0.1" if options["host"] in ("localhost", "0.0.0.0") else options["host"]}:{options["port"]}/chat/' if not args.uninstall else None,
@@ -791,8 +803,9 @@ def apply_plan(plan, home=None):
         if DARWIN and command[:2] == ['launchctl', 'bootstrap']:
             launchd_bootstrap(command, stdout=sys.stderr)
             continue
-        # Keep stdout machine-readable for --apply --json, including pip/npm logs.
-        run(command, cwd=Path(plan.get('build_repo', plan['repo'])) / 'ui' if command[0] == 'npm' else None, stdout=sys.stderr)
+        # Keep stdout machine-readable for --apply --json, including pip and pnpm logs.
+        cwd = Path(plan['build_repo']) / 'ui' if command in plan['ui_build_commands'] else None
+        run(command, cwd=cwd, stdout=sys.stderr)
     if not written:
         if DARWIN or TERMUX:
             write_units(plan, units_dir)
@@ -907,7 +920,7 @@ def print_plan(plan, verbose=False):
     for name in plan['remove_units']:
         print(f'Remove {folder / runit_name(name) if TERMUX else unit_path(folder, name)}')
     for command in plan['commands']:
-        print(shlex.join(command) + (' (in ui/)' if command[0] == 'npm' else ''))
+        print(shlex.join(command) + (' (in ui/)' if command in plan['ui_build_commands'] else ''))
     for hook in plan['hooks']:
         print(f'Hook {hook["path"]}: {hook["action"]}')
     print(f'{"Remove" if plan["action"] == "uninstall" else "Save choices to"} {plan["state_file"]}')

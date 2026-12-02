@@ -84,7 +84,7 @@ class ManifestTests(unittest.TestCase):
 
 @unittest.skipUnless(
     os.environ.get('CI') or os.environ.get('GITHUB_ACTIONS') or browser_dependencies_available(),
-    'Node and ui/npm ci are required (typescript not found)',
+    'Node and pnpm install --frozen-lockfile in ui/ are required (typescript not found)',
 )
 class BrowserManifestTests(unittest.TestCase):
     def test_builtins_match_the_browser_and_validate_as_custom_fixtures(self):

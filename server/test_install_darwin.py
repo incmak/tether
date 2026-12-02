@@ -142,13 +142,30 @@ class DarwinInstallTests(unittest.TestCase):
     def test_defer_restart_writes_after_package_and_build_commands(self):
         plan = self.plan('--defer-restart', '--voice', '--push', '--build-ui')
         self.assertFalse(any(command[0] in ('launchctl', 'systemctl') for command in plan['commands']))
-        self.assertEqual(plan['commands'][-2:], [['npm', 'ci'], ['npm', 'run', 'build']])
+        self.assertEqual(plan['commands'][-2:], [['pnpm', 'install', '--frozen-lockfile'], ['pnpm', 'run', 'build']])
         self.run.side_effect = lambda *args, **kwargs: self.assertFalse(self.units.exists())
         self.apply(plan)
         self.assertTrue((self.units / 'local.tether.voice.plist').is_file())
         self.assertTrue(self.state.is_file())
         self.assertEqual(self.plist(plan, 'tether-voice.service')['EnvironmentVariables']['PATH'],
                          '/usr/bin:/bin:/opt/homebrew/bin:/usr/local/bin')
+
+    def test_build_with_npm_only_and_missing_package_managers(self):
+        ui = self.repo / 'ui'
+        pin = 'pnpm@12.20.0'
+        (ui / 'package.json').write_text(json.dumps({'packageManager': pin}))
+        prefix = ['npm', 'exec', '--yes', f'--package={pin}', '--', 'pnpm']
+        with mock.patch.object(installer.shutil, 'which',
+                               side_effect=lambda name: None if name == 'pnpm' else f'/mock/bin/{name}'):
+            self.apply(self.plan('--defer-restart', '--build-ui'))
+        self.assertEqual(self.run.call_args_list, [
+            mock.call([*prefix, 'install', '--frozen-lockfile'], cwd=ui, stdout=sys.stderr),
+            mock.call([*prefix, 'run', 'build'], cwd=ui, stdout=sys.stderr),
+        ])
+        with mock.patch.object(installer.shutil, 'which',
+                               side_effect=lambda name: None if name in ('pnpm', 'npm') else f'/mock/bin/{name}'):
+            with self.assertRaisesRegex(ValueError, r'Install Node\.js to build the UI\.'):
+                self.apply(self.plan('--defer-restart', '--build-ui'))
 
     def test_uninstall_boots_out_installed_units_and_removes_plists_and_state(self):
         plan = self.plan('--voice', '--updates', 'auto')

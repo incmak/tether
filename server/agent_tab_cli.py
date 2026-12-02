@@ -19,6 +19,8 @@ GONE = 4
 NEEDS_INPUT = 5
 NO_TURN = 6
 POLL = 2
+# Allow 120 s for Git, 60 s for dependencies, and 10 s for the request to finish.
+WORKTREE_TIMEOUT = 190
 
 
 class Parser(argparse.ArgumentParser):
@@ -148,9 +150,16 @@ def main(argv=None):
         seconds = body.pop('timeout') if waiting else None
         opener, request = connection(body)
         if not waiting:
-            with opener.open(request, timeout=150 if 'worktree' in body else 60 if body['action'] == 'send' else 30) as response:
+            timeout = WORKTREE_TIMEOUT if 'worktree' in body else 60 if body['action'] == 'send' else 30
+            with opener.open(request, timeout=timeout) as response:
                 result = json.loads(response.read(262144))
             print(json.dumps(result))
+            for dep in (result.get('worktree') or {}).get('deps', []):
+                # A linked install prints only its hint; its detail holds the tool's own output lines.
+                if dep['status'] != 'linked' or dep.get('hint'):
+                    summary = dep.get('hint') or ' '.join(dep['detail'].splitlines()[:1])
+                    directory = json.dumps(dep['dir'], ensure_ascii=False)
+                    print(f'Worktree dependencies in {directory}: {dep["status"]}. {summary}', file=sys.stderr)
             return FINISHED
         deadline = time.monotonic() + seconds
         state, error = None, None

@@ -3,12 +3,13 @@
   "private": true,
   "version": "0.0.0",
   "type": "module",
+  "packageManager": "pnpm@12.21.0",
   "scripts": {
     "dev": "vite",
     "build": "tsc -b && vite build",
     "lint": "eslint .",
     "preview": "vite preview",
-    "test:ui": "npm run build && node run_ui_tests.cjs"
+    "test:ui": "pnpm run build && node run_ui_tests.cjs"
   },
   "dependencies": {
     "@aiden0z/pptx-renderer": "^1.4.0",
@@ -52,6 +53,7 @@
     "eslint": "^10.14.0",
     "eslint-plugin-react-hooks": "^7.1.1",
     "eslint-plugin-react-refresh": "^0.5.7",
+    "esbuild": "0.25.12",
     "globals": "^16.0.0",
     "playwright-core": "1.56.1",
     "tailwindcss": "^4.3.3",

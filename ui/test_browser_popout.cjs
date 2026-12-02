@@ -85,7 +85,7 @@ async function run() {
   const requests = []
   let prefs
   try {
-    const html = await readFile(path.join(DIST, 'index.html'), 'utf8').catch(() => { throw new Error('Run npm run build in ui/ first.') })
+    const html = await readFile(path.join(DIST, 'index.html'), 'utf8').catch(() => { throw new Error('Run pnpm run build in ui/ first.') })
     const index = html.replace('<head>', `<head><script>(${pictureStream.toString()})()</script>`)
     server = http.createServer(async (req, res) => {
       const url = new URL(req.url, 'http://127.0.0.1')

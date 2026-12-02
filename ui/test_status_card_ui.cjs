@@ -1,6 +1,6 @@
 // The coordinator's "[Tether status]" prompt as a status card (StatusCard.tsx), and the other prompts Tether or Claude Code
 // type into a tab (coordinator rules, an interrupted turn), against an existing build. Every API request stays in this
-// page's fixtures; no terminal is touched. Run: cd ui && npm run test:ui (or node test_status_card_ui.cjs after a build).
+// page's fixtures; no terminal is touched. Run: cd ui && pnpm run test:ui (or node test_status_card_ui.cjs after a build).
 const http = require('node:http')
 const fs = require('node:fs/promises')
 const path = require('node:path')

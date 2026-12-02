@@ -41,13 +41,13 @@ class InstallTests(unittest.TestCase):
                   '    print("active")\n'
                   'if pathlib.Path(sys.argv[0]).name == "systemctl" and "show" in sys.argv:\n'
                   '    print("0")\n'
-                  'if pathlib.Path(sys.argv[0]).name == "npm" and "build" in sys.argv:\n'
+                  'if pathlib.Path(sys.argv[0]).name in ("pnpm", "npm") and "build" in sys.argv:\n'
                   '    pathlib.Path("dist").mkdir(exist_ok=True)\n'
                   '    pathlib.Path("dist/index.html").write_text("built")\n'
                   '    print("build output")\n'
                   'if pathlib.Path(sys.argv[0]).name == "systemctl" and any(arg in sys.argv for arg in ("enable", "restart", "daemon-reload", "disable")):\n'
                   '    print("service output")\n')
-        for name in ('systemctl', 'npm', 'node', 'tmux', 'ttyd'):
+        for name in ('systemctl', 'pnpm', 'npm', 'node', 'tmux', 'ttyd'):
             path = self.bin / name
             path.write_text(script)
             path.chmod(0o755)
@@ -456,26 +456,47 @@ class InstallTests(unittest.TestCase):
         self.assertEqual(before, len(self.calls()))
         self.assertFalse((self.home / '.config').exists())
 
-    def test_missing_dist_builds_and_missing_npm_is_clear(self):
+    def test_missing_dist_prefers_pnpm_and_reports_missing_node_tools(self):
         (self.repo / 'ui/dist/index.html').unlink()
         plan = self.plan()
-        self.assertIn(['npm', 'ci'], plan['commands'])
+        self.assertIn(['pnpm', 'install', '--frozen-lockfile'], plan['commands'])
         self.apply(plan)
         self.assertTrue((self.repo / 'ui/dist/index.html').exists())
+        (self.bin / 'pnpm').unlink()
         (self.bin / 'npm').unlink()
         (self.repo / 'ui/dist/index.html').unlink()
-        with self.assertRaisesRegex(ValueError, 'Node.js and npm'):
+        with self.assertRaisesRegex(ValueError, r'Install Node\.js to build the UI\.'):
             self.apply(self.plan())
         with self.assertRaisesRegex(ValueError, 'ui/dist'):
             self.apply(self.plan('--no-build-ui'))
 
-    def test_auto_build_detects_newer_source_after_install(self):
+    def test_build_with_npm_only_uses_manifest_pin_and_ui_cwd(self):
+        (self.bin / 'pnpm').unlink()
+        ui = self.repo / 'ui'
+        pin = 'pnpm@12.20.0'
+        (ui / 'package.json').write_text(json.dumps({'packageManager': pin}))
+        plan = self.plan('--build-ui')
+        prefix = ['npm', 'exec', '--yes', f'--package={pin}', '--', 'pnpm']
+        commands = [[*prefix, 'install', '--frozen-lockfile'], [*prefix, 'run', 'build']]
+        with contextlib.redirect_stdout(io.StringIO()) as output:
+            installer.print_plan(plan)
+        with mock.patch.object(installer, 'run', wraps=installer.run) as run:
+            self.apply(plan)
+        self.assertEqual(run.call_args_list[:2], [mock.call(command, cwd=ui, stdout=sys.stderr)
+                                                for command in commands])
+        self.assertEqual([line for line in output.getvalue().splitlines() if line.endswith(' (in ui/)')],
+                         [' '.join(command) + ' (in ui/)' for command in commands])
+
+    def test_auto_build_detects_newer_source_or_dependency_inputs_after_install(self):
         self.apply(self.plan())
-        source = self.repo / 'ui/src/main.tsx'
-        source.write_text('new source')
-        stamp = (self.repo / 'ui/dist/index.html').stat().st_mtime_ns + 1000000
-        os.utime(source, ns=(stamp, stamp))
-        self.assertIn(['npm', 'run', 'build'], self.plan()['commands'])
+        stamp = (self.repo / 'ui/dist/index.html').stat().st_mtime_ns
+        for name in ('src/main.tsx', 'package.json', 'pnpm-lock.yaml', 'pnpm-workspace.yaml'):
+            with self.subTest(name=name):
+                source = self.repo / 'ui' / name
+                source.write_text('new input')
+                os.utime(source, ns=(stamp + 1000000, stamp + 1000000))
+                self.assertIn(['pnpm', 'run', 'build'], self.plan()['commands'])
+                os.utime(source, ns=(stamp, stamp))
 
     def test_hooks_preserve_existing_status_lines_and_invalid_json(self):
         claude = self.home / '.claude/settings.json'
@@ -794,10 +815,10 @@ class InstallTests(unittest.TestCase):
             self.apply(plan)
         self.assertFalse(next(check['ok'] for check in plan['checks'] if check['name'] == 'chat port'))
 
-    def test_uninstall_does_not_require_tmux_or_npm(self):
+    def test_uninstall_does_not_require_tmux_or_pnpm(self):
         self.apply(self.plan())
         (self.bin / 'tmux').unlink()
-        (self.bin / 'npm').unlink()
+        (self.bin / 'pnpm').unlink()
         self.apply(self.plan('--uninstall'))
 
     def test_cli_json_and_old_entry_point(self):

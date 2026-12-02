@@ -1,7 +1,7 @@
 // Upkeep (src/Upkeep.tsx) against a build, with fixture data only: the clean-up sheet (B211) and the daily ops report
 // in Settings (B212). It checks loading, empty and error states, that each removal is one tap on one item, Undo, the
 // candidate Add and Dismiss, the postmortem sheet, keyboard reach, and no sideways scroll at 320 and 1280 px.
-// Run: cd ui && npm run test:ui (or DIST=<build> SHOTS=<folder> node test_upkeep_ui.cjs).
+// Run: cd ui && pnpm run test:ui (or DIST=<build> SHOTS=<folder> node test_upkeep_ui.cjs).
 const fs = require('node:fs/promises')
 const path = require('node:path')
 const { getBrowser, emptyApiFixtures } = require('./browser_test_helper.cjs')

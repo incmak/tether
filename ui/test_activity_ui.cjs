@@ -1,6 +1,6 @@
 // Activity time (Settings › Usage tracking) and the activity ping against an existing build. Every API request stays
 // in this page's fixtures; no terminal is touched and nothing is published.
-// Run: cd ui && npm run test:ui (or node test_activity_ui.cjs against an existing build).
+// Run: cd ui && pnpm run test:ui (or node test_activity_ui.cjs against an existing build).
 const http = require('node:http')
 const fs = require('node:fs/promises')
 const path = require('node:path')

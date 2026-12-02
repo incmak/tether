@@ -2,8 +2,8 @@
 
 A phone-first chat interface for the tmux panes on your server.
 
-- Dev: `npm install`, then `npm run dev`. Open the printed URL at `/chat/`.
-- Build: `npm run build`. Type check: `npx tsc -b`.
+- Dev: `pnpm install --frozen-lockfile`, then `pnpm run dev`. Open the printed URL at `/chat/`.
+- Build: `pnpm run build`. Type check: `pnpm exec tsc -b`.
 - Production: Tailscale Serve serves `dist/` at `/chat/` on the server origin.
 
 The dev server proxies `/mobile` to `http://127.0.0.1:7683` and preserves the Host header. Production uses the same-origin `/mobile/api/` backend and its HttpOnly authentication cookie. Sign in at `/mobile/login`, then open `/chat/` again.

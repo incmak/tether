@@ -339,10 +339,9 @@ class FakeContainer:
 class BrowserInContainerTests(unittest.TestCase):
     def setUp(self):
         self.fake = WindowChrome()
-        self.addCleanup(self.fake.close)  # runs after stop(): the reader blocked in os.read needs EOF (B149)
         self.container = FakeContainer(self.fake)
         self.browser = browser.Browser(container=self.container)
-        self.addCleanup(self.browser.stop)
+        self.addCleanup(self.fake.close_browser, self.browser)
 
     def test_tabs_open_fullscreen_and_the_desktop_page_fills_the_window(self):
         state = self.browser.list_tabs()
@@ -495,13 +494,12 @@ class BrowserInContainerTests(unittest.TestCase):
 
     def test_signed_container_reports_its_port_and_uses_saved_tabs(self):
         fake = WindowChrome()
-        self.addCleanup(fake.close)
         container = FakeContainer(fake, persistent=True)
         container.live_port = browser_container.SIGNED_LIVE_PORT
         container.run_id = 'signed-run'
         signed = browser.Browser(signed=True, container=container)
-        state = signed.list_tabs()
         try:
+            state = signed.list_tabs()
             self.assertEqual((state['live_port'], state['live_run']), (browser_container.SIGNED_LIVE_PORT, 'signed-run'))
             test = self.browser.list_tabs()
             self.assertEqual((test['live_port'], test['live_run']), (browser_container.LIVE_PORT, 'fixture-run'))
@@ -509,7 +507,7 @@ class BrowserInContainerTests(unittest.TestCase):
             self.assertFalse(fake.sent('Target.createBrowserContext'))
             self.assertEqual(fake.sent('Browser.setDownloadBehavior')[0]['params'], {'behavior': 'deny'})
         finally:
-            signed.stop()
+            fake.close_browser(signed)
         self.assertTrue(fake.sent('Browser.close'))
 
     def test_show_brings_the_tab_to_the_front(self):
@@ -523,7 +521,7 @@ class BrowserInContainerTests(unittest.TestCase):
 
     def test_show_clears_fit_only_in_whole_window_view(self):
         signed = browser.Browser(signed=True, container=self.container)
-        self.addCleanup(signed.stop)
+        self.addCleanup(self.fake.close_browser, signed)
         first = signed.list_tabs()['tabs'][0]['id']
         second = signed.new_tab()['id']
         self.fake.screen_size = (470, 1260)
@@ -543,7 +541,7 @@ class BrowserInContainerTests(unittest.TestCase):
 
     def test_fit_drops_stale_geometry_after_a_window_view_round_trip(self):
         signed = browser.Browser(signed=True, container=self.container)
-        self.addCleanup(signed.stop)
+        self.addCleanup(self.fake.close_browser, signed)
         tab = signed.tab(signed.list_tabs()['tabs'][0]['id'])
         self.fake.screen_size = (470, 1260)
         self.fake.window_size = (500, 1260)
@@ -583,7 +581,7 @@ class BrowserInContainerTests(unittest.TestCase):
 
     def test_stop_ends_the_container_without_closing_chrome_first(self):
         self.browser.list_tabs()
-        self.browser.stop()
+        self.fake.close_browser(self.browser)
         self.assertEqual(self.container.stopped, 1)
         self.assertFalse(self.fake.sent('Browser.close'))
         self.assertFalse(self.browser.running())
@@ -592,9 +590,8 @@ class BrowserInContainerTests(unittest.TestCase):
 class LocalBrowserUnchangedTests(unittest.TestCase):
     def test_no_live_key_and_no_fullscreen_without_a_container(self):
         fake = WindowChrome()
-        self.addCleanup(fake.close)
         local = browser.Browser(launcher=fake.launcher, chrome_finder=lambda: '/fake/chrome', profile=Path('/nonexistent/p'))
-        self.addCleanup(local.stop)
+        self.addCleanup(fake.close_browser, local)
         self.assertNotIn('live', local.list_tabs())
         self.assertFalse(fake.sent('Browser.setWindowBounds'))
         self.assertFalse(fake.sent('Emulation.clearDeviceMetricsOverride'))

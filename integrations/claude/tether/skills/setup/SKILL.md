@@ -66,7 +66,7 @@ Only when the user chooses “I want to develop Tether”, ask where to use or c
 Offer `~/tether`, preserve existing files, and reuse an existing Tether checkout when selected.
 Otherwise clone `https://github.com/incmak/tether.git` there.
 Use that checkout's `install.py --plan --json` and `--apply --json`.
-Keep its default UI build choice; development needs Node and npm.
+Keep its default UI build choice. Development needs Node.js and pnpm 12.21.0.
 Use `git pull` and reapply for checkout updates. Release installs update with `tether update`.
 
 ## Ask once for choices

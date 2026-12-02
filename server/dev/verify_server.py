@@ -704,7 +704,7 @@ def exit_on_launcher_eof():
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__.split('\n\n')[0])
-    parser.add_argument('--dist', help='the built UI to serve at /chat/ (npm run build -- --outDir DIR)')
+    parser.add_argument('--dist', help='the built UI to serve at /chat/ (pnpm run build --outDir DIR)')
     parser.add_argument('--until-stdin-closes', action='store_true', help='stop when stdin closes')
     parser.add_argument('--root', type=Path, help='use a private fixture root and tmux server owned by the test watcher')
     parser.add_argument('--serve', metavar='ROOT', help=argparse.SUPPRESS)
@@ -725,7 +725,7 @@ def main():
         raise SystemExit('verify_server: tmux is not installed.')
     tmux = str(Path(tmux).resolve())
     if not (dist / 'index.html').is_file():
-        raise SystemExit(f'verify_server: no built UI in {dist}. Run: cd ui && npm run build -- --outDir DIR, then pass --dist DIR.')
+        raise SystemExit(f'verify_server: no built UI in {dist}. Run: cd ui && pnpm run build --outDir DIR, then pass --dist DIR.')
 
     # A signal only sets a flag. A resource created by an in-progress call is still registered before cleanup.
     cancelled = False

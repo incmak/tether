@@ -3,7 +3,7 @@
 // inside this page, not in a browser tab; Back comes home; the framed Tether's own host menu can send you home.
 // In the frame, Settings › Notifications offers the server's own window, where the browser lets it ask (B187).
 // Every API request stays in this page's fixtures.
-// Run: cd ui && npm run test:ui (or DIST=<build> node test_host_view_ui.cjs).
+// Run: cd ui && pnpm run test:ui (or DIST=<build> node test_host_view_ui.cjs).
 const fs = require('node:fs/promises')
 const path = require('node:path')
 const { getBrowser, shotsDir, emptyApiFixtures } = require('./browser_test_helper.cjs')

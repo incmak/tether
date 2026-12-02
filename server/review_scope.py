@@ -19,9 +19,10 @@ TIMEOUT = 5
 READ_CHUNK_SIZE = 64 * 1024
 HASH = re.compile(r'[0-9a-f]{40}|[0-9a-f]{64}')  # SHA-1 or SHA-256 repositories
 UI_PATH = re.compile(
-    r'^ui/(src|public)/|^ui/(index\.html|vite\.config\.ts|package\.json|package-lock\.json)$'
+    r'^ui/(src|public)/|^ui/(index\.html|vite\.config\.ts|package\.json|pnpm-lock\.yaml|pnpm-workspace\.yaml|'
+    r'\.pnpmfile\.[cm]js|\.npmrc)$'
     r'|^server/(index\.html|app\.js|ui_manifest\.json)$')
-# The lock file too: `npm ci` builds from it. server/ui_manifest.json: ui/src/layouts.ts imports it.
+# The lockfile and pnpm config control the install. ui/src/layouts.ts imports the server manifest.
 UI_SPECS = ('ui', 'server/index.html', 'server/app.js', 'server/ui_manifest.json')
 BASE_REF = ('rev-parse', '--verify', '--quiet', 'origin/main')  # Verify the ref before trying to read its commit.
 CHECKER = Path(__file__).resolve().with_name('reliability_checklist.py')

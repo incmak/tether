@@ -121,8 +121,28 @@ class TermuxInstallTests(unittest.TestCase):
         with mock.patch.object(installer.shutil, 'which', return_value=None):
             checks = self.checks(self.plan('--terminal', '--build-ui'))
         for name, fix in (('Python >= 3.11', 'Run: pkg install python'), ('tmux', 'Run: pkg install tmux'),
-                          ('ttyd', 'Run: pkg install ttyd, or use --no-terminal.'), ('node/npm', 'Run: pkg install nodejs')):
+                          ('ttyd', 'Run: pkg install ttyd, or use --no-terminal.'),
+                          ('node/pnpm', 'Run: pkg install nodejs.')):
             self.assertEqual(checks[name]['fix'], fix)
+
+    def test_ui_build_package_managers_and_cwd(self):
+        ui = self.repo / 'ui'
+        pin = 'pnpm@12.20.0'
+        (ui / 'package.json').write_text(json.dumps({'packageManager': pin}))
+        for missing, prefix in (((), ['pnpm']),
+                                (('pnpm',), ['npm', 'exec', '--yes', f'--package={pin}', '--', 'pnpm'])):
+            with self.subTest(missing=missing), mock.patch.object(installer.shutil, 'which',
+                    side_effect=lambda name: None if name in missing else f'/mock/bin/{name}'):
+                self.run.reset_mock()
+                self.apply(self.plan('--defer-restart', '--build-ui'))
+                self.assertEqual(self.run.call_args_list, [
+                    mock.call([*prefix, 'install', '--frozen-lockfile'], cwd=ui, stdout=sys.stderr),
+                    mock.call([*prefix, 'run', 'build'], cwd=ui, stdout=sys.stderr),
+                ])
+        with mock.patch.object(installer.shutil, 'which',
+                               side_effect=lambda name: None if name in ('pnpm', 'npm') else f'/mock/bin/{name}'):
+            with self.assertRaisesRegex(ValueError, r'pkg install nodejs'):
+                self.apply(self.plan('--defer-restart', '--build-ui'))
 
     def test_closed_socket_table_is_not_a_failed_check(self):
         self.ports.side_effect = PermissionError('Android')

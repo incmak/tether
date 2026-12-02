@@ -26,6 +26,7 @@ import review_gate  # noqa: E402
 import verification  # noqa: E402  (scripts/verification.py)
 
 STAMP = '.build-commit'
+DEPS_STAMP = '.deps-verified'
 RECORD = '.live-commit'
 PENDING = '.live-commit.pending'
 LOCK = '.deploy-lock'
@@ -195,7 +196,8 @@ def observe_deploy(build: Path, target: Path, repo: Path, warn, has_shots: bool)
         # The same files for which a review asks for screenshots (server/review_scope.py UI_PATH).
         paths = verification.git(repo, 'diff', '--name-only', '-z', '--no-ext-diff', live, built, '--',
                                  'ui/src', 'ui/public', 'ui/index.html', 'ui/vite.config.ts', 'ui/package.json',
-                                 'ui/package-lock.json', 'server/ui_manifest.json',
+                                 'ui/pnpm-lock.yaml', 'ui/pnpm-workspace.yaml', 'ui/.pnpmfile.cjs', 'ui/.pnpmfile.mjs',
+                                 'ui/.npmrc', 'server/ui_manifest.json',
                                  'server/index.html', 'server/app.js')
         if paths:
             count = paths.count('\0')
@@ -216,6 +218,9 @@ def install(build: Path, target: Path, repo: Path, force: bool, dry_run: bool, w
     try:
         stamp = read_json(build / STAMP, 'The build stamp')
         warnings = check(stamp, target, repo)
+        if not (build / DEPS_STAMP).is_file():
+            raise Refused(f'The build has no {DEPS_STAMP}, so its dependency store is unverified. '
+                          'In ui/, run `pnpm install --force`, then `pnpm store status`, then rebuild.')
     except Refused as error:
         guard_error = error
         warnings = []
@@ -280,7 +285,8 @@ def copy_build(build: Path, target: Path, entry: Path) -> int:
     # Stage on the destination filesystem so each replacement is atomic.
     with tempfile.TemporaryDirectory(prefix='.ui-deploy-', dir=target.parent) as folder:
         stage = Path(folder)
-        files = [path for path in build.rglob('*') if path.is_file() and path.relative_to(build) != Path(STAMP)]
+        files = [path for path in build.rglob('*') if path.is_file()
+                 and path.relative_to(build).as_posix() not in {STAMP, DEPS_STAMP}]
         for source in files:
             relative = source.relative_to(build)
             staged = stage / relative

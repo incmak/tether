@@ -216,8 +216,8 @@ function managedChild(command, args, options) {
 async function build(temp, signal) {
   const dist = path.join(temp, 'dist')
   console.log('Build: current sources into a temporary folder')
-  if (!fs.existsSync(path.join(UI, 'node_modules'))) throw new Error('ui/node_modules is missing. Run: cd ui && npm ci')
-  const { child, done, diagnostic } = managedChild('npm', ['run', 'build', '--', '--outDir', dist, '--emptyOutDir'],
+  if (!fs.existsSync(path.join(UI, 'node_modules'))) throw new Error('ui/node_modules is missing. Run: cd ui && pnpm install --frozen-lockfile')
+  const { child, done, diagnostic } = managedChild('pnpm', ['run', 'build', '--outDir', dist, '--emptyOutDir'],
     { cwd: UI, detached: true, stdio: ['ignore', 'pipe', 'pipe'] })
   let stdout = '', finished = false
   child.stdout.on('data', data => { stdout = (stdout + data).slice(-8000) })

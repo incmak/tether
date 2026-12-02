@@ -1,0 +1,21 @@
+# Keep the store shared across worktrees, including in workspace-only sandboxes.
+storeDir: ${HOME}/.local/share/pnpm/store
+# pnpm 12.21 copies packages with install scripts, even when denied.
+# Share one copy of their binaries across worktrees.
+virtualStoreType: global
+
+allowBuilds:
+  esbuild: false # The platform binary is an optional dependency.
+  onnxruntime-node: false # The tarball includes the CPU binaries. The script downloads CUDA.
+  protobufjs: false # The script only checks the dependent's version range.
+  sharp: false # Use the prebuilt sharp and libvips optional dependencies.
+
+packageExtensions:
+  # Transformers imports this directly but only onnxruntime-web declares it.
+  '@huggingface/transformers@3.8.1':
+    dependencies:
+      onnxruntime-common: 1.22.0-dev.20250409-89f8206ba4
+  # The browser bundle imports events, which client-js previously hoisted.
+  '@pipecat-ai/small-webrtc-transport@1.11.0':
+    dependencies:
+      events: 3.3.0

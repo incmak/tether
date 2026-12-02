@@ -60,11 +60,10 @@ def main():
     chrome = browser.find_chrome()
     if not chrome:
         raise RuntimeError('Chromium: find_chrome() returned no binary')
-    modules = sorted((Path.home() / '.npm/_npx').glob('*/node_modules'))
-    # The first npx cache can belong to another tool; use an existing Playwright cache without installing anything.
-    node_path = os.environ.get('NODE_PATH') or next((str(path) for path in modules if (path / 'playwright-core').is_dir()), '')
-    if not node_path:
-        raise RuntimeError('Playwright: no ~/.npm/_npx/*/node_modules directory')
+    modules = Path(__file__).resolve().parents[2] / 'ui/node_modules'
+    node_path = os.environ.get('NODE_PATH') or str(modules)
+    if node_path == str(modules) and not (modules / 'playwright-core').is_dir():
+        raise RuntimeError('Playwright: run pnpm install --frozen-lockfile in ui/')
     node = None
     proxy = real = None
     with tempfile.TemporaryDirectory(prefix='tether-agent-e2e-') as folder:
