@@ -52,7 +52,7 @@ class WorktreeTests(unittest.TestCase):
             with self.subTest(folder=folder):
                 made = worktrees.create(str(folder), branch)
                 path = self.base / worktrees.slug(branch)
-                self.assertEqual(made, {'branch': branch, 'path': str(path)})
+                self.assertEqual(made, {'branch': branch, 'path': str(path), 'deps': []})
                 self.assertEqual(self.git(path, 'rev-parse', 'HEAD'), self.git(self.repo, 'rev-parse', 'HEAD'))
                 self.assertEqual(self.git(path, 'branch', '--show-current'), branch)
         self.assertEqual(worktrees.slug('feature/foo'), 'feature-foo')
@@ -85,8 +85,26 @@ class WorktreeTests(unittest.TestCase):
         self.refusal('a;', '"a;" ends in ";", which tmux cannot store. Choose another branch name.')
         self.assertFalse(self.base.exists())
         made = worktrees.create(str(self.repo), 'b;c')
-        self.assertEqual(made, {'branch': 'b;c', 'path': str(self.base / 'b-c')})
+        self.assertEqual(made, {'branch': 'b;c', 'path': str(self.base / 'b-c'), 'deps': []})
         self.assertEqual(self.git(made['path'], 'branch', '--show-current'), 'b;c')
+
+    def test_dependency_setup_failure_keeps_worktree_and_branch(self):
+        branch = 'feature/deps-fail'
+        path = self.base / 'feature-deps-fail'
+
+        def install(directory):
+            self.assertEqual(directory, path)
+            self.assertTrue((directory / '.git').is_file())
+            raise RuntimeError('dependency setup failed')
+
+        with patch.object(worktrees.worktree_deps, 'install', side_effect=install) as setup, \
+                self.assertLogs('worktree_deps', level='WARNING'):
+            made = worktrees.create(str(self.repo), branch)
+        setup.assert_called_once_with(path)
+        self.assertEqual(made['path'], str(path))
+        self.assertEqual(made['branch'], branch)
+        self.assertEqual(made['deps'][0]['status'], 'failed')
+        self.assertEqual(self.git(path, 'branch', '--show-current'), branch)
 
     def test_existing_branch_path_and_dangling_symlink_change_nothing(self):
         self.refusal('main', 'Branch "main" already exists.')

@@ -885,7 +885,22 @@ class CLITests(unittest.TestCase):
             with self.subTest(branch=branch):
                 self.assertEqual(cli.main(['start', '--worktree', branch, 'task']), 0)
                 self.assertEqual(self.payload()['worktree'], branch)
-                self.assertEqual(self.opener.open.call_args.kwargs, {'timeout': 150})
+                self.assertEqual(self.opener.open.call_args.kwargs, {'timeout': 330})
+
+    def test_worktree_dependency_summaries_keep_stdout_json(self):
+        response = {'pane': '%13', 'name': 'task', 'worktree': {'branch': 'feature/foo', 'deps': [
+            {'dir': '.', 'status': 'linked', 'detail': 'linked packages'},
+            {'dir': 'ui', 'status': 'cold', 'detail': 'Run `pnpm install --frozen-lockfile`.\nlog line'},
+            {'dir': 'api', 'status': 'skipped', 'detail': 'uv is not on PATH'},
+        ]}}
+        self.opener.open.return_value.__enter__.return_value.read.return_value = json.dumps(response).encode()
+
+        self.assertEqual(cli.main(['start', '--worktree', 'feature/foo', 'task']), 0)
+        self.assertEqual(json.loads(self.stdout.getvalue()), response)
+        self.assertEqual(self.stderr.getvalue().splitlines(), [
+            'Worktree dependencies in "ui": cold. Run `pnpm install --frozen-lockfile`.',
+            'Worktree dependencies in "api": skipped. uv is not on PATH',
+        ])
 
     def setUp(self):
         self.enterContext(patch.dict(os.environ, {'TMUX_PANE': '%12', 'MOBILE_TMUX_PORT': '12345'}))

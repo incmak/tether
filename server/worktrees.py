@@ -5,6 +5,8 @@ from pathlib import Path
 import re
 import subprocess
 
+import worktree_deps
+
 CHECK_TIMEOUT = 5
 ADD_TIMEOUT = 120
 
@@ -73,7 +75,11 @@ def create(folder, branch):
     if added.returncode:
         lines = added.stderr.strip().splitlines()
         raise RuntimeError('Could not create the worktree: ' + (lines[-1] if lines else 'git failed.'))
-    return {'branch': branch, 'path': str(path)}
+    try:
+        deps = worktree_deps.install(path)
+    except Exception as exc:
+        deps = worktree_deps.failed(exc)
+    return {'branch': branch, 'path': str(path), 'deps': deps}
 
 
 def from_body(body, folder):

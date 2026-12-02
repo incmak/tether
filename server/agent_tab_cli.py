@@ -19,6 +19,8 @@ GONE = 4
 NEEDS_INPUT = 5
 NO_TURN = 6
 POLL = 2
+# Git can take 120 seconds and dependency setup can take another 180.
+WORKTREE_TIMEOUT = 330
 
 
 class Parser(argparse.ArgumentParser):
@@ -148,9 +150,15 @@ def main(argv=None):
         seconds = body.pop('timeout') if waiting else None
         opener, request = connection(body)
         if not waiting:
-            with opener.open(request, timeout=150 if 'worktree' in body else 60 if body['action'] == 'send' else 30) as response:
+            timeout = WORKTREE_TIMEOUT if 'worktree' in body else 60 if body['action'] == 'send' else 30
+            with opener.open(request, timeout=timeout) as response:
                 result = json.loads(response.read(262144))
             print(json.dumps(result))
+            for dep in (result.get('worktree') or {}).get('deps', []):
+                if dep['status'] != 'linked':
+                    summary = ' '.join(dep['detail'].splitlines()[:1])
+                    directory = json.dumps(dep['dir'], ensure_ascii=False)
+                    print(f'Worktree dependencies in {directory}: {dep["status"]}. {summary}', file=sys.stderr)
             return FINISHED
         deadline = time.monotonic() + seconds
         state, error = None, None
