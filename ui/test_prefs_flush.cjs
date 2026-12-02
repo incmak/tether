@@ -1797,3 +1797,94 @@ for (const order of ['B rejected first', 'A retried first']) for (const [key, in
     assert.deepEqual(plain(current[key]), replacement, 'reload keeps B’s rejected value')
   })
 }
+
+function mergingServer(initial) {
+  let stored = { prefs: initial, version: 1 }
+  return {
+    get: () => stored,
+    post: changes => {
+      const prefs = { ...stored.prefs, ...changes }
+      if (changes.drafts) {
+        const drafts = { ...(stored.prefs.drafts ?? {}) }
+        for (const [id, draft] of Object.entries(changes.drafts)) {
+          if (!drafts[id] || draft.at >= drafts[id].at) drafts[id] = draft
+        }
+        prefs.drafts = drafts
+      }
+      return (stored = { prefs, version: stored.version + 1 })
+    },
+  }
+}
+
+for (const bEdits of ['another conversation', 'the same conversation']) {
+  test(`a held drafts edit survives another tab saving a draft in ${bEdits}`, async () => {
+    const tabs = storage({ tabs: true })
+    const x = '%1:x-thread'
+    const y = '%2:y-thread'
+    const server = mergingServer({ drafts: { [x]: { text: 'Last synced draft', at: 1 } } })
+    const long = 'x'.repeat(20_001)
+    const tooLong = changes => Object.values(changes.drafts ?? {}).some(draft => draft.text.length > 20_000)
+    const aStorage = tabs.tab()
+    const { setItem } = aStorage
+    let atQuota = false
+    aStorage.setItem = (storageKey, value) => {
+      if (atQuota && storageKey === rejectedKey) throw new DOMException('Quota reached', 'QuotaExceededError')
+      setItem(storageKey, value)
+    }
+    const a = prefsHarness(undefined, server.get, changes => {
+      if (tooLong(changes)) {
+        atQuota = true
+        throw new api.ApiError(400, 'Invalid preference: drafts.')
+      }
+      return server.post(changes)
+    }, aStorage)
+    const b = prefsHarness(undefined, server.get, changes => {
+      if (tooLong(changes)) throw new api.ApiError(400, 'Invalid preference: drafts.')
+      return server.post(changes)
+    }, tabs.tab())
+    const [, updateA] = await a.pull()
+    const [, updateB] = await b.pull()
+    updateA(current => ({ drafts: { ...current.drafts, [x]: { text: long, at: 2 } } }))
+    await a.flush()
+    await settle()
+    assert.equal('drafts' in JSON.parse(aStorage.getItem(pendingKey) ?? '{}'), true, 'the queue holds A’s rejected drafts')
+    assert.equal(aStorage.getItem(rejectedKey), null, 'the marker write failed')
+
+    const bId = bEdits === 'another conversation' ? y : x
+    updateB(current => ({ drafts: { ...current.drafts, [bId]: { text: 'B draft', at: 3 } } }))
+    await settle()
+    await b.flush()
+    await settle()
+    atQuota = false
+    await a.pull()
+    await settle()
+    server.post({ drafts: { '%3:z-thread': { text: 'Other device', at: 4 } } })
+    await a.pull()
+    await b.pull()
+    await settle()
+    const c = prefsHarness(undefined, server.get, server.post, tabs.tab())
+    const [cNow] = await c.pull()
+    await settle()
+
+    const disk = JSON.parse(aStorage.getItem(prefsKey)).drafts
+    const marked = (JSON.parse(aStorage.getItem(rejectedKey) ?? '{}').keys ?? []).includes('drafts')
+    if (bEdits === 'another conversation') {
+      assert.equal(disk[x]?.text === long, true, 'disk keeps A’s long draft')
+      assert.equal(a.render()[0].drafts[x]?.text === long, true, 'A keeps its long draft')
+      assert.equal(cNow.drafts[x]?.text === long, true, 'C keeps A’s long draft')
+      assert.equal(disk[y]?.text, 'B draft', 'disk keeps B’s draft')
+      assert.equal(cNow.drafts[y]?.text, 'B draft', 'C keeps B’s draft')
+      assert.equal(marked, true, 'disk holds the drafts marker')
+      assert.equal('drafts' in JSON.parse(aStorage.getItem(pendingKey) ?? '{}'), false, 'the queue no longer holds drafts')
+    } else {
+      assert.equal(disk[x]?.text, 'B draft', 'disk shows B’s newer draft')
+      assert.equal(a.render()[0].drafts[x]?.text, 'B draft', 'A shows B’s newer draft')
+      assert.equal(b.render()[0].drafts[x]?.text, 'B draft', 'B shows its newer draft')
+      assert.equal(cNow.drafts[x]?.text, 'B draft', 'C shows B’s newer draft')
+      assert.equal(server.get().prefs.drafts[x]?.text, 'B draft', 'the server shows B’s newer draft')
+      assert.equal(cNow.drafts['%3:z-thread']?.text, 'Other device', 'C shows the other device’s draft')
+      assert.equal(marked, false, 'disk has no drafts marker')
+      assert.equal(aStorage.getItem(pendingKey), null, 'the queue is empty')
+    }
+  })
+}
