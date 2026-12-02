@@ -19,6 +19,10 @@ const w = window as any
 w.listing = []; w.calls = []; w.failListing = false; w.onDrop = () => ({ ok: true })
 const api: any = async (path: string, body?: unknown) => {
   if (path === NOTES_PATH) {
+    if (w.holdListing) {
+      w.holdListing = false
+      return new Promise(resolve => { w.releaseListing = topics => resolve({ topics }) })
+    }
     if (w.failListing) throw new Error('Listing unavailable.')
     return { topics: w.listing }
   }
@@ -378,6 +382,21 @@ async function main() {
           start: [t1([A, B]), t2zy], tapped: 'clear', rest: [t2y], expected: ['BODY', 'Y'] },
         { name: 'clearing a topic focuses Z when it stays the next topic’s first note',
           start: [t1([A, B]), t2zy], tapped: 'clear', rest: [t2zy], expected: ['BODY', 'Z'] },
+        { name: 'dropping B focuses C when a different refresh shows C during the drop refresh',
+          start: [t1([A, B])], tapped: 2, wait: [['list', [t1([A, C])]]], rest: [t1([A, C])], expected: ['BODY', 'BODY', 'C'] },
+        { name: 'dropping A focuses B when a different refresh shows B during the drop refresh',
+          start: [t1([A])], tapped: 1, wait: [['list', [t1([B])]]], rest: [t1([B])], expected: ['BODY', 'BODY', 'B'] },
+        { name: 'dropping twin 2 focuses X when a different refresh shows X during the drop refresh',
+          start: [t1([T, T])], tapped: 2, wait: [['list', [t1([T, X])]]], rest: [t1([T, X])], expected: ['BODY', 'BODY', 'X'] },
+        { name: 'clearing a topic focuses Y when a different refresh removes Z during the drop refresh',
+          start: [t1([A, B]), t2zy], tapped: 'clear', wait: [['list', [t2y]]], rest: [t2y], expected: ['BODY', 'BODY', 'Y'] },
+        { name: 'control: dropping B focuses A when only the held drop refresh shows C',
+          start: [t1([A, B])], tapped: 2, wait: [], rest: [t1([A, C])], expected: ['BODY', 'A'] },
+        { name: 'control: a failed drop keeps focus on B when a refresh shows C during the drop refresh',
+          start: [t1([A, B])], tapped: 2, wait: [['list', [t1([A, B, C])]]], fail: true, rest: [t1([A, B, C])],
+          expected: ['BODY', 'BODY', 'B'] },
+        { name: 'focus moved during the drop refresh stays on the outside control',
+          start: [t1([A, B, C])], tapped: 1, wait: ['other'], rest: [t1([B, C])], expected: ['BODY', 'other', 'other'] },
       ]
       const focus = () => page.evaluate(() => {
         const at = document.activeElement
@@ -497,7 +516,7 @@ async function main() {
           checkFocus(name, width, steps, actual, expected, label)
         }
 
-        for (const { name, start, tapped, moves = [], fail = false, rest, expected, label, alert } of inFlight) {
+        for (const { name, start, tapped, moves = [], wait, fail = false, rest, expected, label, alert } of inFlight) {
           await open(start, size)
           await page.evaluate(rest => {
             window.onDrop = () => new Promise((resolve, reject) => {
@@ -520,7 +539,7 @@ async function main() {
           await frame()
           const steps = [tapped === 'clear' ? 'confirm Clear topic and hold the response' : `confirm Remove note ${tapped} and hold the response`]
           const actual = [await focus()]
-          for (const move of moves) {
+          const runMove = async move => {
             const [action, listing] = Array.isArray(move) ? move : [move]
             switch (action) {
               case 'other':
@@ -545,12 +564,21 @@ async function main() {
             actual.push(await focus())
           }
 
-          await page.evaluate(fail => window.release(fail), fail)
+          for (const move of moves) await runMove(move)
+          await page.evaluate(({ fail, hold }) => {
+            if (hold) window.holdListing = true
+            window.release(fail)
+          }, { fail, hold: !!wait })
+          if (wait) {
+            await page.waitForFunction(() => typeof window.releaseListing === 'function')
+            for (const move of wait) await runMove(move)
+            await page.evaluate(listing => window.releaseListing(listing), rest)
+          }
           const count = rest.reduce((total, topic) => total + topic.notes.length, 0)
           await page.waitForFunction(count => !document.querySelector('.live-held-remove:disabled')
             && (count ? document.querySelectorAll('.live-held-sheet li').length === count : !document.querySelector('.live-held-chip')), count)
           await frame()
-          steps.push(fail ? 'release the failed drop' : 'release the successful drop')
+          steps.push(wait ? 'release the held listing' : fail ? 'release the failed drop' : 'release the successful drop')
           actual.push(await focus())
           checkFocus(name, width, steps, actual, expected, label)
           if (alert) {
@@ -558,6 +586,16 @@ async function main() {
             check(`a failed drop shows the timeout alert at ${width}`, message.length === 1 && message[0] === alert, JSON.stringify(message))
           }
         }
+
+        await open([t1([A, B])], size)
+        await page.evaluate(listing => { window.onDrop = () => { window.listing = listing; return { ok: true } } }, [t1([A, C])])
+        await removeButton(2).click()
+        await page.getByRole('button', { name: 'Confirm: remove note 2', exact: true }).click()
+        await waitForNotes([A, C])
+        await page.locator('.live-held-remove:not(:disabled)').first().waitFor()
+        await frame()
+        checkFocus('control: an immediate drop of B focuses A when its refresh shows C', width,
+          ['drop note 2 with an immediate response and listing'], [await focus()], ['A'], 'Remove note 1')
       }
     }
 

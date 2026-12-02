@@ -26,7 +26,7 @@ const FOCUSABLE = 'button:not(:disabled), [href], input, select, textarea, [tabi
 
 // `show` asks to put one draft on screen: Friday sends it with a send read-back and when a draft is ready.
 type Shown = { id: string; rev: number; at: number }
-type Props = { api: Api; topics: HeldTopic[]; refresh: () => Promise<void>; onEmpty?: () => void; show?: Shown | null }
+type Props = { api: Api; topics: HeldTopic[]; refresh: (mark?: (topics: HeldTopic[]) => void) => Promise<void>; onEmpty?: () => void; show?: Shown | null }
 
 export function HeldNotes({ api, topics, refresh, onEmpty, show }: Props) {
   const [open, setOpen] = useState(false)
@@ -39,6 +39,7 @@ export function HeldNotes({ api, topics, refresh, onEmpty, show }: Props) {
   // After a remove, follow a note through the refresh before trying the fallback keys.
   const focusNext = useRef<FocusPlan | null>(null)
   const inFlight = useRef<FocusPlan | null>(null)
+  const dropListing = useRef<HeldTopic[] | null>(null)
   // True while focus is on the chip or in the sheet; both unmount with the last note (no blur event then).
   const focusInside = useRef(false)
   // The note button that had focus last, with the list it was in. Anything else in the widget that takes focus clears it.
@@ -63,14 +64,18 @@ export function HeldNotes({ api, topics, refresh, onEmpty, show }: Props) {
   if (open && !topics.length) { setOpen(false); setProblem('') }
 
   useLayoutEffect(() => {
-    const dropping = inFlight.current?.topic
-    if (dropping) {
-      const topic = topics.find(item => item.id === dropping.id)
-      if (topic) dropping.before = withAppended(dropping.before, topic.notes)
+    if (busy) {
+      const dropping = inFlight.current?.topic
+      if (dropping && topics !== dropListing.current) {
+        const topic = topics.find(item => item.id === dropping.id)
+        if (topic) dropping.before = withAppended(dropping.before, topic.notes)
+      }
+      return
     }
-    if (busy) return
     let plan = focusNext.current
     focusNext.current = null
+    inFlight.current = null
+    dropListing.current = null
     // Focus that moved during the drop stays where it went. When the drop removed that element (the draft of a
     // cleared topic, Close with the last note), focus fell to the page with no blur, so the plan applies after all.
     if (plan?.moved) {
@@ -213,10 +218,9 @@ export function HeldNotes({ api, topics, refresh, onEmpty, show }: Props) {
       if (next.topic) next.topic.dropped = false
       else next.keys.unshift(key)
     } finally {
-      // The drop's own refresh is too late to add to the list the user saw.
-      inFlight.current = null
+      // Keep other lists shown before the plan applies and skip the drop's own list.
       focusNext.current = next
-      await refresh()
+      await refresh(list => { dropListing.current = list })
       document.removeEventListener('focusin', onMove)
       next.moved = moved
       setBusy(false)

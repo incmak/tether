@@ -186,8 +186,14 @@ export function useHeldNotes(api: Api) {
   const [topics, setTopics] = useState<HeldTopic[]>([])
   const live = useRef(true)
   // The chip keeps the last list when a read fails; the sheet shows errors from its own actions.
-  const refresh = useCallback(() => api<{ topics: HeldTopic[] }>(PATH)
-    .then(({ topics: all }) => { if (live.current) setTopics(all.filter(topic => topic.state === 'open' && topic.notes.length)) })
+  const refresh = useCallback((mark?: (topics: HeldTopic[]) => void) => api<{ topics: HeldTopic[] }>(PATH)
+    .then(({ topics: all }) => {
+      if (live.current) {
+        const list = all.filter(topic => topic.state === 'open' && topic.notes.length)
+        mark?.(list)
+        setTopics(list)
+      }
+    })
     .catch(() => undefined), [api])
   useEffect(() => {
     live.current = true
