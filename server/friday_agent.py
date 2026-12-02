@@ -120,6 +120,7 @@ SYSTEM_PROMPT = (
     'Pass when as YYYY-MM-DD HH:MM; use 10:00 when no time is given, and the next day for after a date. '
     'Read back the dates in the confirmation. '
     'For new_chat, pass project when the user names one; if the tool asks which project, ask the user and do not guess. '
+    'When new_chat has a prompt, call the tool first to read it back. On yes, call it again with the same name, agent, project, and prompt. '
     'Topic notes keep things for later, across trims and calls. When the user says keep this, note that, hold it, remember this for a topic or chat, don\'t send yet, or send them together later, call hold_note with a short topic and the user\'s own words; this is not a send. '
     'Remember with a date or time is reminder_add, not hold_note. '
     'The state field topic_notes holds every saved note; answer from it or call read_notes. '
@@ -158,9 +159,9 @@ APPROVAL_NEGATION = re.compile(r"\b(?:not|never)\b", re.I)
 # An extra guard only: every drop still needs a heard read-back and a yes.
 DROP_NEGATION = re.compile(r"\b(?:not|never|no|none|nothing|neither|nor|dont|cant|wont|cannot)\b|n['’]t\b", re.I)
 SEND_TOOLS = ('send_to_chat', 'backlog_send')
-DELIVERY_TOOLS = (*SEND_TOOLS, 'send_prompt')
+DELIVERY_TOOLS = (*SEND_TOOLS, 'send_prompt', 'new_chat')
 CONSENT_TOOLS = (*DELIVERY_TOOLS, 'drop_notes')
-ACTION_TOOLS = (*CONSENT_TOOLS, 'answer_approval', 'new_chat', 'switch_chat', 'show_chat', 'show_session',
+ACTION_TOOLS = (*CONSENT_TOOLS, 'answer_approval', 'switch_chat', 'show_chat', 'show_session',
                 'backlog_add', 'open_panel', 'reminder_add', 'hold_note', 'make_prompt', 'edit_prompt', 'close_draft')
 READBACK_REQUIRED = 'Read the prompt back and ask the user to confirm before sending.'
 SEND_CHAT_REQUIRED = 'Name the chat to send to.'
@@ -565,14 +566,18 @@ class SendProposal:
 
     @classmethod
     def from_args(cls, name, args, turn, *, target=()):
+        if name == 'new_chat':
+            return cls(name, args.get('name') or '', args['prompt'], turn,
+                       target=(args['agent'], args.get('project') or ''))
         key = {'send_to_chat': 'prompt', 'backlog_send': 'item', 'answer_approval': 'decision'}[name]
         return cls(name, str(args.get('chat') or ''), str(args.get(key) or ''), turn,
                    attach=name == 'send_to_chat' and bool(args.get('attach_call')), target=target)
 
     @property
     def key(self):
-        payload = self.payload if self.name == 'send_prompt' else same_text(self.payload)
-        return self.name, self.chat.strip().casefold(), payload, self.attach, self.target
+        chat = self.chat if self.name == 'new_chat' else self.chat.strip().casefold()
+        payload = self.payload if self.name in ('send_prompt', 'new_chat') else same_text(self.payload)
+        return self.name, chat, payload, self.attach, self.target
 
     def live(self, user_turn):
         return 1 <= user_turn - self.turn <= 2
@@ -655,6 +660,12 @@ def send_readback(proposal):
                 f'{skill}{summary}The full draft is on screen, {len(proposal.payload)} characters.{PROMPT_READBACK_END}')
     # The whole name: "Release . Staging" and "Release . Production" must sound different.
     chat = ' '.join(proposal.chat.replace(' . ', ', ').split())
+    if proposal.name == 'new_chat':
+        agent, project = proposal.target
+        title = f' named {chat}' if chat else ''
+        location = f'the {project.strip()} project' if project.strip() else 'the current project'
+        return (f'{SEND_READBACK_START}Should I start a {agent.capitalize()} chat{title} in {location} with this prompt? '
+                f'{proposal.payload}\nSay yes to start it, or no.')
     if proposal.name == 'answer_approval':
         decision = proposal.payload
         return f'{APPROVAL_READBACK_START[decision]} Should I {decision} {chat}{SEND_READBACK_QUESTION_END}'
@@ -858,6 +869,7 @@ DROP_YES_WORDS = YES_WORDS - {'send'}
 # "Yes, send it to docs", "Yes to hold off" and "Yes, the Good chat" all get a fresh read-back (fail-safe).
 SEND_YES_ALLOWED = YES_WORDS | (YES_FILLER - {'to', 'the', 'chat', 'session', 'tab'})
 PROMPT_YES_WORDS = YES_WORDS - {'send'}
+NEW_CHAT_YES_ALLOWED = SEND_YES_ALLOWED | {'start'}
 DROP_YES_ALLOWED = DROP_YES_WORDS | (YES_FILLER - {'to', 'chat', 'session', 'tab'}) | frozenset(
     'delete drop remove clear them'.split())
 
@@ -928,6 +940,8 @@ def confirms(proposal, text):
         return drop_yes(text)
     if proposal.name == 'send_prompt':
         return plain_yes(text, PROMPT_YES_WORDS)
+    if proposal.name == 'new_chat':
+        return plain_yes(text, PROMPT_YES_WORDS, NEW_CHAT_YES_ALLOWED)
     if proposal.name != 'answer_approval':
         return plain_yes(text, allowed=SEND_YES_ALLOWED)
     if QUESTION_MARK.search(text) or APPROVAL_NEGATION.search(text) or proposal.payload not in APPROVAL_CONFIRM_WORDS:
@@ -938,7 +952,7 @@ def confirms(proposal, text):
 
 
 def declines(proposal, text):
-    if proposal.name in ('drop_notes', 'send_prompt'):
+    if proposal.name in ('drop_notes', 'send_prompt', 'new_chat'):
         return bool(APPROVAL_NO.search(text.replace('\u2019', "'")))
     if proposal.name != 'answer_approval':
         return bool(APPROVAL_NO.search(text))
@@ -960,6 +974,8 @@ def confirmed_args(name, args, last_user_text, previous_assistant, pending=None,
     """
     if name not in (*CONSENT_TOOLS, 'answer_approval') or not isinstance(args, dict) or pending is None:
         return args
+    if name == 'new_chat':
+        return args  # check_tool compares the exact request, including the prompt.
     consent = confirms(pending, last_user_text)
     if not (consent and pending.live(user_turn)
             and pending.heard and pending.follows(previous_assistant) and name == pending.name):
@@ -1052,6 +1068,11 @@ def hotword_text(names):
     return '/'.join(entries)
 
 
+def new_chat_has_prompt(args):
+    prompt = args.get('prompt')
+    return isinstance(prompt, str) and any(char != '\ufeff' and not char.isspace() for char in prompt)
+
+
 def check_tool(name, args, source, last_user_text, used, previous_assistant='', pending=None, user_turn=0,
                *, suggestions=(), readback_debt=False, drop_followup=False, draft_topics=None,
                draft_refusal=_DRAFT_CHECK_INLINE):
@@ -1069,6 +1090,7 @@ def check_tool(name, args, source, last_user_text, used, previous_assistant='', 
     live_send = live and pending.name in DELIVERY_TOOLS
     follows_readback = live_send and pending.follows(previous_assistant)
     has_proposal = follows_readback and pending.heard
+    prompted_chat = name == 'new_chat' and new_chat_has_prompt(args)
     # A drop read-back is a separate proposal kind: its yes never counts for a send, nor a send's yes for it.
     follows_drop = live and pending.name == 'drop_notes' and pending.follows(previous_assistant)
     attach = name == 'send_to_chat' and bool(args.get('attach_call'))
@@ -1077,10 +1099,13 @@ def check_tool(name, args, source, last_user_text, used, previous_assistant='', 
     if (source == 'speech' and name in DELIVERY_TOOLS and live_send
             and (follows_readback or (not pending.heard and not previous_assistant.strip()))
             and declines(pending, last_user_text)):
+        if pending.name == 'new_chat':
+            return 'The user declined the new chat.'
         return DRAFT_SEND_DECLINED if name == 'send_prompt' else 'The user declined the proposed send.'
     if source == 'speech' and name == 'drop_notes' and follows_drop and declines(pending, last_user_text):
         return 'The user declined the delete.'
-    if name in DELIVERY_TOOLS and used.intersection(DELIVERY_TOOLS):
+    if (name in DELIVERY_TOOLS and (name != 'new_chat' or prompted_chat or name in used)
+            and used.intersection(DELIVERY_TOOLS)):
         return 'Only one send is allowed per spoken turn.'
     if name in ('answer_approval', 'backlog_add', 'reminder_add') and name in used:
         return 'Only one ' + name + ' is allowed per spoken turn.'
@@ -1178,6 +1203,22 @@ def check_tool(name, args, source, last_user_text, used, previous_assistant='', 
             draft_refusal = draft_bypass(args.get('prompt', ''), draft_topics)
         if draft_refusal is not None:
             return draft_refusal
+    if name == 'new_chat':
+        prompt = args.get('prompt')
+        if prompt is not None and not isinstance(prompt, str):
+            return 'Provide the first prompt as text.'
+        if not prompted_chat:
+            if live and pending.name == name:
+                return 'Ask the user before starting this chat without its proposed prompt.'
+            return None
+        if args.get('agent') not in ('claude', 'codex'):
+            return 'Choose Claude or Codex for the new chat.'
+        if any(value is not None and not isinstance(value, str)
+               for value in (args.get('name'), args.get('project'))):
+            return 'Provide the chat name and project as text.'
+        if not (has_proposal and pending.name == name and confirms(pending, last_user_text)
+                and pending.key == SendProposal.from_args(name, args, user_turn).key):
+            return READBACK_REQUIRED
     if name == 'send_to_chat' and re.search(
             r'\bwhat\s+(?:was|is|did)\b.*\b(?:response|reply|answer|say)\b|\bdid it (?:reply|answer|finish)\b',
             str(args.get('prompt', '')), re.I | re.S):
@@ -1245,6 +1286,7 @@ def tool_schemas():
           'reply_id': {'type': 'string', 'description': 'reply_id from the previous part; send it with offset.'}},
          ['chat']),
         ('new_chat', 'Create a chat only when the user asks for a new chat or session. Never pass drafted text. '
+         'When a prompt is present, Friday reads it aloud and needs a yes before creating the chat. '
          'Created chats go to the tmux session "Friday chats", one tab each.',
          {'name': string, 'agent': {'type': 'string', 'enum': ['claude', 'codex']}, 'prompt': string,
           'project': {'type': 'string', 'description': "Project name or folder the chat works in. Omit to use the current chat's project. If the tool returns 'Which project?', ask the user."}}, ['name', 'agent']),
@@ -2833,7 +2875,7 @@ def runtime_types():
                 if (active_run is not self.tool_run or turn != getattr(self.session, 'turn', None)
                         or self._browser_deadlines_closed or getattr(self.session, 'close_task', None) is not None):
                     reason = 'This spoken request is no longer current.'
-                elif (name == 'send_to_chat' and proposal is not None and not run.declined
+                elif (name in ('send_to_chat', 'new_chat') and proposal is not None and not run.declined
                       and proposal is not getattr(self.session, 'pending_proposal', None)):
                     reason = 'The send confirmation changed. Ask again.'
                 else:
@@ -2914,12 +2956,17 @@ def runtime_types():
                     return
                 await params.result_callback({'error': reason})
                 return
+            prompted_chat = name == 'new_chat' and new_chat_has_prompt(params.arguments)
             if run:
-                run.used.add(params.function_name)
-                if name in ('drop_notes', 'send_prompt'):
+                if name != 'new_chat' or prompted_chat:
+                    run.used.add(name)
+                if name in ('drop_notes', 'send_prompt') or prompted_chat:
                     # Consume the grant before dispatch, including across split speech runs.
                     self.session.pending_proposal = None
             args = params.arguments
+            if name == 'new_chat' and not prompted_chat and args.get('prompt'):
+                # Send an empty value if Python classified the prompt as whitespace.
+                params.arguments = dict(args, prompt='')
             call_turn_count = 0
             if params.function_name == 'send_to_chat' and 'attach_call' in args:
                 params.arguments = dict(args)
