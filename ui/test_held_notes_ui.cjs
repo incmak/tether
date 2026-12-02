@@ -17,8 +17,13 @@ import { HeldNotes } from './HeldNotes'
 import { NOTES_PATH, useHeldNotes } from './fridayNotes'
 const w = window as any
 w.listing = []; w.calls = []; w.onDrop = () => ({ ok: true })
+w.reads = 0; w.readDone = new Set(); w.receipts = []
+w.onList = () => ({ topics: w.listing })
 const api: any = async (path: string, body?: unknown) => {
-  if (path === NOTES_PATH) return { topics: w.listing }
+  if (path === NOTES_PATH) {
+    const read = ++w.reads
+    try { return await w.onList() } finally { w.readDone.add(read) }
+  }
   w.calls.push([path, body])
   return w.onDrop(body)
 }
@@ -26,7 +31,17 @@ const focusControls = () => document.getElementById('talk')?.focus()
 function Harness() {
   const notes = useHeldNotes(api)
   const [show, setShow] = useState(null)
-  useEffect(() => { w.refresh = notes.refresh; w.setShow = setShow }, [notes.refresh])
+  useEffect(() => {
+    w.refresh = notes.refresh
+    w.showDraft = ({ id, rev }) => {
+      const read = w.reads + 1
+      setShow({ id, rev, onShown: () => {
+        const text = document.querySelector('[data-shown="true"] .live-held-draft-text')
+        w.receipts.push({ id, rev, text: text?.textContent })
+      } })
+      return read
+    }
+  }, [notes.refresh])
   return <HeldNotes api={api} topics={notes.topics} refresh={notes.refresh} onEmpty={focusControls} show={show} />
 }
 createRoot(document.getElementById('root')!).render(<Harness />)
@@ -183,14 +198,22 @@ async function main() {
     const rev = n => ({ rev: n, text: `Version ${n}. ` + 'Ring for 30 seconds, then push. '.repeat(30), skill: '/feature-dev', summary: 'S.', at: now + n })
     const drafted = (state, revs) => [topic('T9', 'Other', long[0].notes),
       { ...topic('T1', 'Urgent Call Spec', two[0].notes), draft: { state, error: null, chat: null, asked_close: false, revisions: revs.map(rev) } }]
-    for (const size of [[320, 640], [1280, 900]]) {
-      await open(drafted('drafting', [1]), size)
+    const requestDraft = (id, rev) => page.evaluate(args => window.showDraft(args), { id, rev })
+    const readDone = read => page.waitForFunction(read => window.readDone.has(read), read)
+    const receipts = () => page.evaluate(() => window.receipts)
+    const afterLayout = () => page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))))
+    const closeSheet = async () => {
       await page.keyboard.press('Escape')
       await page.locator('.live-held-sheet').waitFor({ state: 'detached' })
-      // The read-back names version 2 before the list has it: nothing opens yet.
-      await page.evaluate(() => window.setShow({ id: 'T1', rev: 2, at: 1 }))
-      await page.evaluate(() => window.refresh())
-      check(`show waits for its revision at ${size[0]}`, await page.locator('.live-held-sheet').count() === 0)
+    }
+    for (const size of [[320, 640], [1280, 900]]) {
+      await open(drafted('drafting', [1, 2]), size)
+      await closeSheet()
+      // The revision is present, but Friday is still drafting it.
+      await readDone(await requestDraft('T1', 2))
+      await afterLayout()
+      check(`a drafting revision does not open the sheet at ${size[0]}`, await page.locator('.live-held-sheet').count() === 0)
+      check(`a drafting revision sends no receipt at ${size[0]}`, (await receipts()).length === 0)
       await setListing(drafted('ready', [1, 2]))
       await page.locator('.live-held-sheet').waitFor()
       const block = page.locator('.live-held-draft[data-draft="T1"]')
@@ -201,17 +224,95 @@ async function main() {
       })
       check(`show scrolls the draft into view at ${size[0]}`, seen)
       check(`the draft text is the new revision at ${size[0]}`, (await block.locator('.live-held-draft-text').textContent()).startsWith('Version 2.'))
+      await page.waitForFunction(() => window.receipts.length === 1)
+      const [receipt] = await receipts()
+      check(`receipt names the draft drawn at ${size[0]}`, receipt.id === 'T1' && receipt.rev === 2 && receipt.text === rev(2).text)
       await page.screenshot({ path: path.join(SHOTS, `show-draft-${size[0]}.png`) })
+
+      // A failed request cannot use a matching draft from the last successful read.
+      await page.evaluate(() => { window.onList = () => { throw new Error('Refresh failed.') } })
+      await readDone(await requestDraft('T1', 2))
+      await page.evaluate(() => { window.onList = () => ({ topics: window.listing }) })
+      await setListing(drafted('ready', [1, 2]))
+      check(`a failed request sends no receipt at ${size[0]}`, (await receipts()).length === 1)
+
+      // Dismiss the sheet before this request loads. A late read must leave it closed.
+      await page.evaluate(list => {
+        window.onList = () => new Promise(resolve => {
+          window.finishList = () => { window.listing = list; resolve({ topics: list }) }
+        })
+      }, drafted('ready', [1, 2, 3]))
+      const delayed = await requestDraft('T1', 3)
+      await page.waitForFunction(() => typeof window.finishList === 'function')
+      await closeSheet()
+      await page.evaluate(() => { window.finishList(); window.onList = () => ({ topics: window.listing }) })
+      await readDone(delayed)
+      check(`a late refresh leaves the dismissed sheet closed at ${size[0]}`, await page.locator('.live-held-sheet').count() === 0)
+      await requestDraft('T1', 3)
+      await page.waitForFunction(() => window.receipts.length === 2)
+      check(`only the fresh offer gets a receipt after close at ${size[0]}`, (await receipts())[1].text === rev(3).text)
+
       // Closed again, a later refresh does not reopen it: one open per request.
-      await page.keyboard.press('Escape')
-      await page.locator('.live-held-sheet').waitFor({ state: 'detached' })
-      await setListing(drafted('ready', [1, 2, 3]))
-      await page.evaluate(() => window.refresh())
+      await closeSheet()
+      await setListing(drafted('ready', [1, 2, 3, 4]))
       check(`a refresh after close keeps the sheet closed at ${size[0]}`, await page.locator('.live-held-sheet').count() === 0)
       // A request for a topic that is not in the list never opens the sheet.
-      await page.evaluate(() => window.setShow({ id: 'gone', rev: 1, at: 2 }))
-      await page.evaluate(() => window.refresh())
+      await readDone(await requestDraft('gone', 1))
       check(`show for an unknown topic opens nothing at ${size[0]}`, await page.locator('.live-held-sheet').count() === 0)
+      await readDone(await requestDraft('T1', 3))
+      check(`a newer revision sends no receipt for an older one at ${size[0]}`, (await receipts()).length === 2)
+
+      // The collapsed call keeps the sheet mounted inside a hidden stage.
+      await open(drafted('ready', [1, 2]).slice(-1), size)
+      await closeSheet()
+      const stage = page.locator('.live-center')
+      await stage.evaluate(el => { el.style.display = 'none' })
+      await requestDraft('T1', 2)
+      const shownText = page.locator('[data-shown="true"] .live-held-draft-text')
+      await shownText.waitFor({ state: 'attached' })
+      await afterLayout()
+      check(`hidden draft text sends no receipt at ${size[0]}`, !(await shownText.isVisible()) && (await receipts()).length === 0)
+      await stage.evaluate(el => { el.style.display = '' })
+      await page.waitForFunction(() => window.receipts.length === 1)
+      check(`the same request gets a receipt when the text appears at ${size[0]}`, (await receipts())[0].text === rev(2).text)
+    }
+
+    // 7. A second refresh takes over the open request, regardless of when the first fetch settles.
+    for (const size of [[320, 640], [1280, 900]]) {
+      for (const newerFirst of [false, true]) {
+        const label = `${newerFirst ? 'newer first' : 'older first'} at ${size[0]}`
+        await open(drafted('ready', [1]), size)
+        await closeSheet()
+        await page.evaluate(() => {
+          window.readsPending = []
+          window.onList = () => new Promise(resolve => window.readsPending.push(resolve))
+        })
+        const answer = (index, topics) => page.evaluate(({ index, topics }) => window.readsPending[index]({ topics }), { index, topics })
+        const first = await requestDraft('T1', 2)
+        await page.waitForFunction(() => window.readsPending.length === 1)
+        const second = await page.evaluate(() => { void window.refresh(); return window.reads })
+        await page.waitForFunction(() => window.readsPending.length === 2)
+        if (!newerFirst) {
+          await answer(0, drafted('ready', [1, 2]))
+          await readDone(first)
+          await afterLayout()
+          check(`the superseded response cannot open the sheet, ${label}`, await page.locator('.live-held-sheet').count() === 0)
+          check(`the superseded response sends no receipt, ${label}`, (await receipts()).length === 0)
+        }
+        await answer(1, drafted('ready', [1, 2]))
+        await readDone(second)
+        await page.waitForFunction(() => window.receipts.length > 0).catch(() => {})
+        const [receipt] = await receipts()
+        check(`the newer refresh opens the matching draft and sends a receipt, ${label}`, receipt?.rev === 2 && receipt.text === rev(2).text)
+        if (newerFirst) {
+          await answer(0, drafted('ready', [1]))
+          await readDone(first)
+          await afterLayout()
+          const text = page.locator('.live-held-draft-text')
+          check(`the late response keeps the newer draft on screen, ${label}`, await text.count() === 1 && await text.textContent() === rev(2).text)
+        }
+        check(`two refreshes produce one receipt, ${label}`, (await receipts()).length === 1)
+      }
     }
   } catch (error) {
     failed++
