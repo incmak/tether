@@ -358,10 +358,15 @@ def _preview_ask_options(rows, item_row):
     chat = re.fullmatch(r'(  |❯ )Chat about this', tail[-1])
     if not chat or len(options) < 2:
         return None
+    marked = [option for option in options if option['selected']]
+    if len(marked) != 1:
+        return None
+    if chat[1] == '❯ ':
+        # Claude 2.1.334 keeps the mark on the option whose preview the box still shows while the cursor is on
+        # "Chat about this" (live capture q1-chat-120). That mark is the preview, not the cursor.
+        marked[0].update(selected=False, previewed=True)
     options.append({'id': len(options) + 1, 'label': 'Chat about this', 'text': 'Chat about this', 'description': '',
                     'selected': chat[1] == '❯ ', 'kind': 'chat'})
-    if sum(option['selected'] for option in options) != 1:
-        return None
     return options
 
 

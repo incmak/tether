@@ -315,13 +315,18 @@ class PreviewAskTests(unittest.TestCase):
         self.assertEqual(current['options'][-2]['kind'], 'free')
         self.assertTrue(terminal.verified_numbered_menu(self.entry('mixed'), frame)['options'][-2]['free'])
 
-    def test_chat_can_hold_the_only_cursor(self):
-        # This capture draws the same cursor on the option and the chat row. Keeping
-        # only the chat marker exercises the unnumbered row without that ambiguity.
-        frame = self.frame('q1-chat-120').replace('❯\x1b[38;5;246m 2.', ' \x1b[38;5;246m 2.')
-        current = choice_state.ask_current(frame)
+    def test_chat_cursor_keeps_the_previewed_option_mark(self):
+        # Live 2.1.334 capture: with the cursor on "Chat about this", option 2 keeps its mark because the box
+        # still shows its preview. Only the chat row is selected.
+        current = choice_state.ask_current(self.frame('q1-chat-120'))
         self.assertIsNotNone(current)
         self.assertEqual([item['kind'] for item in current['options'] if item['selected']], ['chat'])
+        self.assertEqual([item['id'] for item in current['options'] if item.get('previewed')], [2])
+        menu = terminal.verified_numbered_menu(self.entry('chrome'), self.frame('q1-chat-120'))
+        self.assertTrue(menu['options'][-1]['selected'])
+        # A chat cursor without the preview mark was never seen: refuse it.
+        frame = self.frame('q1-chat-120').replace('❯\x1b[38;5;246m 2.', ' \x1b[38;5;246m 2.')
+        self.assertIsNone(choice_state.ask_current(frame))
 
     def test_refuses_incomplete_or_ambiguous_layout(self):
         frame = self.frame('q1-120')
@@ -329,7 +334,7 @@ class PreviewAskTests(unittest.TestCase):
             ('garbled', self.frame('q1-22')),
             ('outside box', frame.replace('│ \x1b[39mClick', 'X \x1b[39mClick')),
             ('missing notes', '\n'.join(row for row in frame.splitlines() if 'Notes:' not in row)),
-            ('two cursors', self.frame('q1-chat-120')),
+            ('two option marks', frame.replace(' \x1b[38;5;246m 2.', '❯\x1b[38;5;246m 2.', 1)),
             ('different hint', frame.replace('n to add notes · Tab', 'n to add notes ·• Tab')),
         ):
             with self.subTest(reason=reason):
