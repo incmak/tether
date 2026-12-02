@@ -1181,6 +1181,13 @@ def _joined(text):
     return joined | set(map(_spoken, joined))
 
 
+def _form_words(text):
+    """Every word of every form of the text, as written, also with SPOKEN_SPELLINGS applied: "Audit Nowcasting"
+    gives "audit" and "nowcasting", never "auditnowcasting"."""
+    words = {word for form in _name_forms(text) for word in norm(form).split()}
+    return words | set(map(_spoken, words))
+
+
 def drop_answer_names_other(text, pending, topics):
     """True when another topic is saved and the answer could name it.
 
@@ -1191,8 +1198,9 @@ def drop_answer_names_other(text, pending, topics):
     split where its case changes or a digit starts or ends ("DoItNow" as "Do It Now"), and where a title word splits
     fully into answer words ("yesplease" as "yes please", "rights" as "right s"). Any other title word written
     without spaces or case changes ("doitnowplease") has no known word ends, so two or more neighbouring answer words
-    inside it also name it ("do it now"). One word does not ("it" in "Commit", "yes" in "Yesterday"), and neither do
-    words that start or end with the "s" of "that's" ("sit" in "Visit", "its" in "Credits").
+    inside it also name it ("do it now"). They must sit inside one title word as written: "it now" across the space
+    of "Audit Nowcasting" does not name it. One word does not ("it" in "Commit", "yes" in "Yesterday"), and neither
+    do words that start or end with the "s" of "that's" ("sit" in "Visit", "its" in "Credits").
     """
     others = [topic for topic in topics if topic['id'] != pending.target[0]]
     if not others:
@@ -1214,7 +1222,8 @@ def drop_answer_names_other(text, pending, topics):
         except friday_notes.NotesError:
             return True
     title_runs = {run for _, runs, _ in titles for run, _, _ in runs}
-    return any(run in title_runs or inner and any(run in title for title in joined) for run, _, inner in runs)
+    words = set().union(*(_form_words(topic['title']) for topic in others))
+    return any(run in title_runs or inner and any(run in word for word in words) for run, _, inner in runs)
 
 
 APPROVAL_ANSWERS = frozenset('approve approved yes yeah yep yup ok okay sure allow alright'.split())

@@ -1248,6 +1248,15 @@ class FridayRulesTests(unittest.TestCase):
                 # no known word ends, so one answer word inside it is not a name.
                 (('ITOPS',), 'Yes, delete IT.', False),
                 (('deletenotes',), 'Yes, delete it.', False),
+                # Answer words inside a title must sit inside one title word as written, not across a word end.
+                (('Audit Nowcasting',), 'Yes, do it now', False),
+                (('Commit Nowhere',), 'Yes, do it now', False),
+                (('Bandit Nowcast',), 'Yes, do it now.', False),
+                (('Eyes Gopher',), 'Yes, go ahead.', False),
+                (('audit-nowcasting',), 'Yes, do it now', False),
+                # Written together, the word ends are unknown; case is no reliable word end ("aDOiTnowx").
+                (('AuditNowcasting',), 'Yes, do it now', True),
+                (('aDOiTnowx',), 'Yes, do it now', True),
                 (('Yes',), 'Yes', True),
                 (('Yes',), 'yeah', False),
                 (('Yes',), 'okay', False),
@@ -4571,6 +4580,24 @@ class FridayAPITests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual([f.text for f in frames if isinstance(f, self.rt.TTSSpeakFrame)],
                                  ['Not deleted yet. Should I delete Auth and its note? '
                                   'Your answer could name another topic. Just yes or no?'])
+
+    async def test_drop_consent_dispatches_when_answer_words_only_span_a_title_word_end(self):
+        notes = friday.friday_notes
+        texts = ['Keep the route.', 'Rotate the key!']
+        for title, answer in (('Audit Nowcasting', 'Yes, do it now'), ('Commit Nowhere', 'Yes, do it now'),
+                              ('Bandit Nowcast', 'Yes, do it now.'), ('Eyes Gopher', 'Yes, go ahead.')):
+            for ask, fields, grants in (('Drop note 2 from auth', {'note': 2}, {'text': texts[1]}),
+                                        ('Drop the auth notes', {}, {'count': 2, 'texts': texts})):
+                with self.subTest(title=title, ask=ask), TemporaryDirectory() as root, \
+                        patch.object(notes.paths, 'friday_notes', return_value=Path(root)), patch('sys.stderr'):
+                    auth = notes.hold('Auth', texts)
+                    notes.hold(title, ['Tell the team.'])
+                    args = dict(fields, topic='auth')
+                    call = ('drop_notes', args, {'dropped': 'note' if fields else 'topic', 'topic': 'Auth'})
+                    session, readback = await self.tool_flow(ask, [('', 1, [call])])
+                    confirmed, frames = await self.answer_drop_readback(session, readback, answer, call)
+                    self.assertEqual(frames.count(('dispatch', 'drop_notes')), 1)
+                    self.assertEqual(confirmed.last_dispatch, dict(args, id=auth['id'], **grants))
 
     async def test_drop_consent_dispatches_when_the_answer_names_no_other_topic(self):
         notes = friday.friday_notes
