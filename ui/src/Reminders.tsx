@@ -2,7 +2,7 @@ import { useEffect, useId, useMemo, useRef, useState } from 'react'
 import type { FormEvent } from 'react'
 import { AlarmClock, BellRing, Check, ChevronRight, ClipboardList, Pencil, Repeat as RepeatIcon, RotateCcw, SquareTerminal, Trash2, Undo2, X } from 'lucide-react'
 import type { Api } from './api'
-import { CLOCK_CHANGED, clockMark, errorText, markedServerTime, noResponse, serverNow, type ClockMark } from './api'
+import { CLOCK_CHANGED, errorText, noResponse, serverNow } from './api'
 import type { Pane } from './api'
 import { useModal } from './hooks'
 import { Bone } from './Skeleton'
@@ -14,7 +14,7 @@ import { TodosPanel } from './Todos'
 import { useTasks } from './tasks'
 import { useTetherZone } from './zone'
 import { OutboxFeedback } from './OutboxFeedback'
-import { isClockRefusal, useOutbox, useOutboxNotice } from './outbox'
+import { isClockRefusal, pickSessionId, useOutbox, useOutboxNotice, type PickClick } from './outbox'
 import './Reminders.css'
 
 type Polled = ReturnType<typeof useReminders>
@@ -23,14 +23,13 @@ const nowSeconds = () => serverNow() / 1000
 const WHO: Record<string, string> = { you: '', codex: 'Codex', claude: 'Claude', antigravity: 'Antigravity' }
 const byLabel = (by: string) => by === 'you' ? '' : `Set by ${WHO[by.split(':')[0]] || by}`
 
-/** A quick pick keeps a mark of the click until the text changes. A reply that shows the estimate was wrong at the
- *  click corrects "In 1 h" and "Tomorrow"; a device clock change or a slow reply after the click does not move them. */
-export interface When { text: string; picked?: ClockMark }
+/** Keep the click and its server-time estimate until the text changes. */
+export interface When { text: string; picked?: PickClick & { at: number } }
 const EMPTY: When = { text: '' }
 
 const pickedSchedule = (when: When, zone: string, reference?: WallOffset | null): Schedule | null =>
   when.picked === undefined ? null
-    : quickPicks(markedServerTime(when.picked) / 1000, zone, reference).find(pick => pick.typed === when.text)?.schedule ?? null
+    : quickPicks(when.picked.at, zone, reference).find(pick => pick.typed === when.text)?.schedule ?? null
 
 function useSchedule(api: Api, when: When, now: number, onClock: (now: number) => void, zone: string, reference?: WallOffset | null) {
   const request = useMemo(() => pickedSchedule(when, zone, reference) ?? parseWhen(when.text, now, zone, reference),
@@ -71,11 +70,7 @@ function useSchedule(api: Api, when: When, now: number, onClock: (now: number) =
     ? { when: new Date(nextClockTime * 1000).toISOString(), zone: wallZone }
     : request
   // A reply can correct the clock between render and submit. Refresh typed instants and keep previewed wall times.
-  const save = (submittedAt: number) => {
-    const picked = pickedSchedule(when, zone, reference)
-    if (picked) return picked
-    return body && 'due' in body ? parseWhen(when.text, submittedAt, zone, reference) ?? body : body
-  }
+  const save = (submittedAt: number) => body && 'due' in body ? parseWhen(when.text, submittedAt, zone, reference) ?? body : body
   return { time, save, invalid: !!when.text.trim() && request === null,
     pending: wallTime !== null && resolved === undefined, unavailable: resolved?.unavailable,
     error: resolved?.error, retry: () => setAttempt(value => value + 1) }
@@ -101,7 +96,9 @@ function WhenField({ id, when, onChange, schedule, now, label, picks }: {
     {error && <button type="button" className="secondary sm" onClick={() => { retry(); input.current?.focus() }}>Retry time check</button>}
     {picks && <div className="reminder-picks" role="group" aria-label="Quick times">
       {picks.map(pick => <button key={pick.label} type="button" className="secondary sm reminder-pick"
-        aria-pressed={when.picked !== undefined && value === pick.typed} onClick={() => onChange({ text: pick.typed, picked: clockMark() })}>{pick.label}</button>)}
+        aria-pressed={when.picked !== undefined && value === pick.typed} onClick={() => onChange({
+          text: pick.typed, picked: { steady: performance.now(), session: pickSessionId(), at: nowSeconds() },
+        })}>{pick.label}</button>)}
     </div>}
   </div>
 }
@@ -312,30 +309,25 @@ export function RemindersSheet({ api, polled, panes, current, onOpenPane, onOpen
   const zoneName = reminderZoneLabel(zone, now, reference)
   const schedule = useSchedule(api, when, now, setNow, zone, reference)
   const at = schedule.time?.due ?? null
-  const ready = !!text.trim() && (at !== null ? at > now : schedule.unavailable) && choiceValid(repeat)
+  const picked = when.picked
+  const ready = !!text.trim() && (picked || (at !== null ? at > now : schedule.unavailable)) && choiceValid(repeat)
   const add = async (event: FormEvent) => {
     event.preventDefault()
     if (!ready || saving) return
     const submittedAt = nowSeconds()
-    const timing = schedule.save(submittedAt)
+    const timing = picked ? { pick: when.text, picked_at: picked.at, zone } : schedule.save(submittedAt)
     const due = timing && 'due' in timing ? timing.due : at
-    if (due !== null && due <= submittedAt) { setNow(submittedAt); return }
+    if (!picked && due !== null && due <= submittedAt) { setNow(submittedAt); return }
     setSaving(true); setProblem(''); setNotice('')
     try {
       const link = linkTab && current ? { pane: current.id, thread: current.thread || undefined } : undefined
-      const result = await act(api, 'add', { text: text.trim(), ...timing, link, repeat: repeatBody(repeat) }, text.trim())
+      const click = picked && { session: picked.session, steady: picked.steady }
+      const result = await act(api, 'add', { text: text.trim(), ...timing, link, repeat: repeatBody(repeat) }, text.trim(), click)
       if (result.queued) setNotice('Saved on this device. Tether sends it when the server answers. It cannot remind you until then.')
       setText(''); setWhen(EMPTY); setRepeat(NO_REPEAT); setLinkTab(false)
       textRef.current?.focus()
     } catch (error) {
-      if (isClockRefusal(error)) {
-        const correctedAt = nowSeconds()
-        setNow(correctedAt)
-        if (when.picked !== undefined) {
-          const corrected = { text: when.text, picked: clockMark() }
-          setWhen(current => current === when ? corrected : current)
-        }
-      }
+      if (isClockRefusal(error)) setNow(nowSeconds())
       setProblem(errorText(error))
     } finally { setSaving(false) }
   }

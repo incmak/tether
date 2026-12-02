@@ -404,7 +404,7 @@ export class ApiError extends Error {
 }
 /** timeout: milliseconds before the request gives up (10 s). A broadcast types into many panes one after another, so it waits longer.
  *  priority: 'low' for background polls the current view does not wait on, so they do not compete with chat on a slow link (B67). */
-type Operation = { id: string; created: number }
+type Operation = { id: string; created: number; pickAge?: number }
 export type Api = <T>(path: string, body?: unknown, signal?: AbortSignal, method?: 'DELETE', timeout?: number, priority?: RequestPriority, op?: Operation) => Promise<T>
 export async function request<T>(path: string, body?: unknown, signal?: AbortSignal, method?: 'DELETE', timeout = 10000, priority?: RequestPriority, op?: Operation): Promise<T> {
   const raw = typeof Blob !== 'undefined' && body instanceof Blob  // background uploads send the image bytes as is
@@ -416,6 +416,7 @@ export async function request<T>(path: string, body?: unknown, signal?: AbortSig
       'X-Codex-Mobile': '1',
       'X-Tether-Client': 'web',
       ...(op && { 'X-Tether-Op': op.id, 'X-Tether-Op-Created': String(op.created) }),
+      ...(op?.pickAge !== undefined && { 'X-Tether-Pick-Age': String(op.pickAge) }),
     },
     body: body === undefined ? undefined : raw ? body : JSON.stringify(body),
     signal: signal ? AbortSignal.any([signal, AbortSignal.timeout(timeout)]) : AbortSignal.timeout(timeout),
@@ -532,27 +533,6 @@ let offsetRange: [number, number] | null = null
 
 export function serverNow() {
   return Date.now() + serverClockOffset
-}
-
-/** A steady clock that a device clock change does not move. */
-const steadyNow = () => typeof performance === 'undefined' ? Date.now() : performance.now()
-
-/** A device moment with the server-time estimate of that moment. */
-export interface ClockMark { device: number; steady: number; offset: number }
-
-export function clockMark(): ClockMark {
-  return { device: Date.now(), steady: steadyNow(), offset: serverClockOffset }
-}
-
-/** A change of the device clock and the change of the offset it causes cancel out to within this margin. */
-const SAME_MOMENT_MS = 2000
-
-/** The server time of a marked moment. A reply that shows the estimate was wrong at the mark corrects it. A device
- *  clock change after the mark also moves the offset, but the estimate at the mark was right, so the mark keeps it. */
-export function markedServerTime(mark: ClockMark) {
-  const change = serverClockOffset - mark.offset
-  const deviceChange = Date.now() - mark.device - (steadyNow() - mark.steady)
-  return mark.device + (Math.abs(change + deviceChange) <= SAME_MOMENT_MS ? mark.offset : serverClockOffset)
 }
 
 /** The server wrote the Date header, cut to the second, between the send and the receipt. A reply that agrees with the

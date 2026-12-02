@@ -5,7 +5,7 @@ import { parse as parseDate } from 'chrono-node'
 import type { Api } from './api'
 import type { MenuOption } from './SelectMenu'
 import { usePolling } from './hooks'
-import { REMINDERS_CHANGED, writeOutbox } from './outbox'
+import { REMINDERS_CHANGED, writeOutbox, type PickClick } from './outbox'
 import { offsetMinutes, pickZone, tetherZone, zoneParts } from './zone'
 
 export type ReminderState = 'scheduled' | 'due' | 'done'
@@ -261,8 +261,8 @@ export function groupReminders(list: Reminder[]): Groups {
 
 export const announce = () => window.dispatchEvent(new Event(REMINDERS_CHANGED))
 
-export function act(api: Api, action: Action, body: Record<string, unknown>, label: string) {
-  return writeOutbox<{ reminder: Reminder | null }>(api, `${PATH}/${action}`, body, label)
+export function act(api: Api, action: Action, body: Record<string, unknown>, label: string, click?: PickClick) {
+  return writeOutbox<{ reminder: Reminder | null }>(api, `${PATH}/${action}`, body, label, click)
 }
 
 function isListing(data: Listing | undefined): data is Listing {

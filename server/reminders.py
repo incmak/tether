@@ -802,15 +802,49 @@ def _local_time(at, tz):
     return {'zone': tz.key, 'offset': int(offset.total_seconds())}
 
 
+def _request_zone(body):
+    name = body['zone'] if 'zone' in body else tether_zone.name()
+    if not tether_zone.valid(name):
+        raise ReminderError('Pick a valid time zone.')
+    return ZoneInfo(name)
+
+
 def _wall_due(body, now):
     when = body.get('when')
     if not isinstance(when, str):
         raise ReminderError('Pick a time.')
-    name = body['zone'] if 'zone' in body else tether_zone.name()
-    if not tether_zone.valid(name):
-        raise ReminderError('Pick a valid time zone.')
-    tz = ZoneInfo(name)
+    tz = _request_zone(body)
     return parse_when(when, now, tz=tz), tz
+
+
+def _pick_due(body, headers, now):
+    error = 'Pick a time again.'
+    pick = body['pick']
+    if pick not in ('in 1 hour', 'today 18:00', 'tomorrow 10:00') or 'due' in body or 'when' in body:
+        raise ReminderError(error)
+    picked_at = body.get('picked_at')
+    if type(picked_at) not in (int, float) or not -inf < picked_at < inf:
+        raise ReminderError(error)
+    age = headers.get('X-Tether-Pick-Age')
+    if age is None:
+        click = op_log.client_created(picked_at, now)
+        if click is None:
+            raise ReminderError(error)
+    else:
+        if not re.fullmatch(r'[0-9]+', age):
+            raise ReminderError(error)
+        try:
+            age_ms = int(age.lstrip('0') or '0')
+        except ValueError:
+            raise ReminderError(error) from None
+        if age_ms > op_log.MAX_AGE * 1000:
+            raise ReminderError(error)
+        click = now - age_ms / 1000
+    tz = _request_zone(body)
+    if pick == 'today 18:00':
+        wall = datetime.fromtimestamp(click, tz).replace(tzinfo=None, hour=18, minute=0, second=0, microsecond=0)
+        return tether_zone.wall_times(wall, tz)[0], tz
+    return parse_when(pick, click, tz=tz), tz
 
 
 def get(handler):
@@ -826,7 +860,7 @@ def get(handler):
 
 
 def serve(handler, body):
-    """Resolve {when, zone?} for preview, add, edit, or a snooze to a wall time."""
+    """Resolve wall times and add quick picks from their click time."""
     action = handler.path.split('?', 1)[0][len(PREFIX) + 1:]
     import backlog
     from projects import ProjectError
@@ -837,14 +871,20 @@ def serve(handler, body):
             return 200, {'due': due, 'due_local': _local_time(due, tz)}
         request = body
         tz = None
-        if action in ('add', 'edit') and 'due' not in body and 'when' in body:
+        is_pick = action == 'add' and 'pick' in body
+        if is_pick:
+            due, tz = _pick_due(body, getattr(handler, 'headers', {}), now)
+            request = dict(body, due=due)
+        elif action in ('add', 'edit') and 'due' not in body and 'when' in body:
             # A queued bare clock time is relative to submission. Keep the original body for the receipt hash.
             due, tz = _wall_due(body, op.created if op else now)
             request = dict(body, due=due)
         zone = tz.key if tz else None
         if action == 'add':
+            # A queued add whose time passed while offline is saved as sent late, for typed times and quick picks.
             result = add(request.get('text'), request.get('due'), 'you', request.get('link'), now=now,
-                         repeat=request.get('repeat'), created=request.get('created') if op else None, zone=zone, store=store)
+                         repeat=request.get('repeat'), created=request.get('created') if op else None,
+                         zone=zone, store=store)
         elif action == 'restore':
             result = restore(body.get('id'), now, store=store)
         elif action in ACTIONS:

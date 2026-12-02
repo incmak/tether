@@ -13,6 +13,7 @@ const TOMORROW = Date.parse('2026-11-19T04:30:00Z') / 1000
 const KOLKATA = 'Asia/Kolkata'
 const KOLKATA_LABEL = 'UTC+05:30'
 const KOLKATA_TOMORROW = { when: '2026-11-19T10:00:00', zone: KOLKATA }
+const pickBody = (text, pick, picked_at, extra = {}) => ({ text, pick, picked_at, zone: KOLKATA, repeat: null, ...extra })
 const KOLKATA_TIMES = {
   [KOLKATA_TOMORROW.when]: ['2026-11-19T04:30:00Z', 19800],
   '2026-11-20T10:00:00': ['2026-11-20T04:30:00Z', 19800],
@@ -138,6 +139,16 @@ async function open(t, browser, origin, viewport, {
           if (!match) return reject(400, 'Unexpected wall time in fixture')
           time = { due: Date.parse(match[0]) / 1000, due_local: { zone, offset: match[1] } }
         }
+        if (action === 'add' && 'pick' in body) {
+          // The UI tests check the request. Supply a saved time for the rows that render its reply.
+          const offset = nowLocal?.offset ?? 19800
+          const local = new Date((now + offset) * 1000)
+          const tomorrow = body.pick === 'tomorrow 10:00'
+          local.setUTCDate(local.getUTCDate() + Number(tomorrow))
+          local.setUTCHours(tomorrow ? 10 : 18, 0, 0, 0)
+          time = { due: body.pick === 'in 1 hour' ? now + 3600 : local.getTime() / 1000 - offset,
+            due_local: { zone, offset } }
+        }
         if (action === 'resolve') return route.fulfill({ json: time })
         if (action === 'done' || action === 'snooze') {
           if (!Number.isInteger(body.occ)) return reject(400, MISSING_OCC)
@@ -220,6 +231,19 @@ async function open(t, browser, origin, viewport, {
     localStorage.setItem('tmux-chat.prefs.synced', '1')
     localStorage.setItem('tmux-chat.prefs.v1', JSON.stringify({ theme, voiceOff: true, voiceSound: false,
       selected, look: { layout, surface: 'flat', backdrop: 'ember' } }))
+    // Measure the browser's elapsed time at the click and fetch events, including time spent in the UI.
+    const pickAges = window.fixturePickAges = new Map()
+    let pickSteady
+    document.addEventListener('click', event => {
+      if (event.target instanceof Element && event.target.closest('button.reminder-pick')) pickSteady = performance.now()
+    }, true)
+    const fetch = window.fetch
+    window.fetch = (input, init) => {
+      if (input === '/mobile/api/reminders/add' && pickSteady !== undefined) {
+        pickAges.set(init.headers['X-Tether-Op'], performance.now() - pickSteady)
+      }
+      return fetch(input, init)
+    }
     if (browserZone) {
       // Keep the older browser rules in this regression after Chromium updates its time-zone data.
       Intl.DateTimeFormat = new Proxy(Intl.DateTimeFormat, {
@@ -239,7 +263,7 @@ async function open(t, browser, origin, viewport, {
   return { page, sheet, releasePrefsSave }
 }
 
-async function post(page, action, trigger, status = 200) {
+async function postRequest(page, action, trigger, status = 200) {
   const [response] = await Promise.all([
     page.waitForResponse(response => new URL(response.url()).pathname === `${API}reminders/${action}`, { timeout: 5000 }),
     trigger(),
@@ -248,12 +272,17 @@ async function post(page, action, trigger, status = 200) {
   assert.equal(request.method(), 'POST')
   assert.equal(request.headers()['x-codex-mobile'], '1')
   assert.equal(response.status(), status)
-  const body = request.postDataJSON()
   if (action === 'resolve') {
     assert.equal(request.headers()['x-tether-op'], undefined)
-    return body
+  } else {
+    assert.match(request.headers()['x-tether-op'], /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/)
   }
-  assert.match(request.headers()['x-tether-op'], /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/)
+  return request
+}
+
+async function post(page, action, trigger, status = 200) {
+  const request = await postRequest(page, action, trigger, status)
+  const body = request.postDataJSON()
   if (action !== 'add') return body
   const { created, ...reminder } = body
   // The operation time is the server-time estimate: the device clock plus the offset from the last dated reply.
@@ -261,6 +290,30 @@ async function post(page, action, trigger, status = 200) {
   assert.ok(Number.isFinite(created) && Math.abs(now - created) < 60)
   assert.equal(request.headers()['x-tether-op-created'], String(created))
   return reminder
+}
+
+async function assertPick(page, request, expected, advanced) {
+  const { created, ...body } = request.postDataJSON()
+  assert.deepEqual(body, expected)
+  assert.ok(Number.isFinite(created))
+  assert.equal(request.headers()['x-tether-op-created'], String(created))
+  const header = request.headers()['x-tether-pick-age']
+  if (advanced === null) {
+    assert.equal(header, undefined)
+  } else {
+    assert.match(header, /^[0-9]+$/)
+    if (advanced !== undefined) {
+      const elapsed = await page.evaluate(op => window.fixturePickAges.get(op), request.headers()['x-tether-op'])
+      assert.ok(elapsed >= advanced, `Browser measured ${elapsed} ms after advancing ${advanced} ms`)
+      assert.ok(Math.abs(Number(header) - elapsed) <= 1000, `Pick age ${header} ms, browser measured ${elapsed} ms`)
+    }
+  }
+}
+
+async function postPick(page, trigger, body, advanced, status = 200) {
+  const request = await postRequest(page, 'add', trigger, status)
+  await assertPick(page, request, body, advanced)
+  return request
 }
 
 function fixtureWrite(page, action, body) {
@@ -315,12 +368,14 @@ test('Reminders in Chromium', async t => {
       await button(sheet, 'Tomorrow 10:00').click()
       await sheet.getByText(`Thu 19 Nov 2026, 10:00 ${KOLKATA_LABEL}`, { exact: true }).waitFor()
       assert.equal(await when.inputValue(), 'tomorrow 10:00')
-      assert.deepEqual(await post(page, 'add', () => add.click()), { text: 'Send the invoice', ...KOLKATA_TOMORROW, repeat: null })
+      await postPick(page, () => add.click(), pickBody('Send the invoice', 'tomorrow 10:00', NOW))
       await sheet.getByText('Send the invoice', { exact: true }).waitFor()
       await text.fill('Check the deployment')
       await button(sheet, 'Tomorrow 10:00').click()
       await link.check()
-      assert.deepEqual(await post(page, 'add', () => add.click()), { text: 'Check the deployment', ...KOLKATA_TOMORROW, link: { pane: PANE.id, thread: PANE.thread }, repeat: null })
+      await postPick(page, () => add.click(), pickBody('Check the deployment', 'tomorrow 10:00', NOW, {
+        link: { pane: PANE.id, thread: PANE.thread },
+      }))
       const linked = sheet.getByRole('listitem').filter({ hasText: 'Check the deployment' })
       await button(linked, 'Deploy check').click()
       await sheet.waitFor({ state: 'hidden' })
@@ -453,9 +508,8 @@ test('Reminders in Chromium', async t => {
     await button(sheet, 'Repeat: Never').focus()
     for (const key of ['Enter', 'ArrowDown', 'ArrowDown', 'Enter']) await page.keyboard.press(key)
     await button(sheet, 'Repeat: Every weekday').and(page.locator('[aria-expanded="false"]')).waitFor()
-    assert.deepEqual(await post(page, 'add', () => button(sheet, 'Add reminder').click()), {
-      text: 'Check weekday reports', ...KOLKATA_TOMORROW, repeat: 'weekday',
-    })
+    await postPick(page, () => button(sheet, 'Add reminder').click(),
+      pickBody('Check weekday reports', 'tomorrow 10:00', NOW, { repeat: 'weekday' }))
     const row = sheet.getByRole('listitem').filter({ hasText: 'Check weekday reports' })
     const label = row.locator('.reminder-repeat')
     await label.waitFor()
@@ -483,9 +537,8 @@ test('Reminders in Chromium', async t => {
     await button(sheet, 'Repeat unit: weeks').click()
     await sheet.getByRole('listbox', { name: 'Repeat unit' }).getByRole('option', { name: 'months' }).click()
     assert.equal(await hint.textContent(), 'Every 3 months on the 19th')
-    assert.deepEqual(await post(page, 'add', () => button(sheet, 'Add reminder').click()), {
-      text: 'Pay the quarterly tax', ...KOLKATA_TOMORROW, repeat: { every: 'month', interval: 3 },
-    })
+    await postPick(page, () => button(sheet, 'Add reminder').click(),
+      pickBody('Pay the quarterly tax', 'tomorrow 10:00', NOW, { repeat: { every: 'month', interval: 3 } }))
     const label = sheet.getByRole('listitem').filter({ hasText: 'Pay the quarterly tax' }).locator('.reminder-repeat')
     await label.waitFor()
     assert.match(await label.ariaSnapshot(), /Repeats:\s+Every 3 months on the 19th/)
@@ -649,9 +702,9 @@ test('Reminders in Chromium', async t => {
     assert.ok(layout.content <= layout.form)
   })
 
-  for (const [label, clickTime, expected, eveningBefore] of [
-    ['In 1 h', Date.parse('2026-11-18T11:29:00Z') / 1000, { due: Date.parse('2026-11-18T12:29:00Z') / 1000 }, true],
-    ['Tomorrow 10:00', Date.parse('2026-11-18T18:29:00Z') / 1000, KOLKATA_TOMORROW, false],
+  for (const [label, pick, clickTime, eveningBefore] of [
+    ['In 1 h', 'in 1 hour', Date.parse('2026-11-18T11:29:00Z') / 1000, true],
+    ['Tomorrow 10:00', 'tomorrow 10:00', Date.parse('2026-11-18T18:29:00Z') / 1000, false],
   ]) {
     await t.test(`${label} keeps its picked instant across the sheet clock refresh`, async t => {
       const { page, sheet } = await open(t, browser, origin, phone, { now: clickTime })
@@ -663,28 +716,27 @@ test('Reminders in Chromium', async t => {
       await page.clock.fastForward(120000)
       // Crossing 17:00 or midnight changes the evening pick only after the sheet reads the new time.
       await evening.waitFor({ state: eveningBefore ? 'hidden' : 'visible' })
-      assert.deepEqual(await post(page, 'add', () => button(sheet, 'Add reminder').click()), {
-        text: 'Keep the time I picked', ...expected, repeat: null,
-      })
+      await postPick(page, () => button(sheet, 'Add reminder').click(),
+        pickBody('Keep the time I picked', pick, clickTime), 120000)
     })
   }
 
-  for (const [label, now, skew, expected] of [
-    ['In 1 h', NOW, 14400, { due: NOW + 3600 }],
-    ['Tomorrow 10:00', Date.parse('2026-11-18T17:30:00Z') / 1000, 10800, KOLKATA_TOMORROW],
+  for (const [label, pick, now, skew] of [
+    ['In 1 h', 'in 1 hour', NOW, 14400],
+    ['Tomorrow 10:00', 'tomorrow 10:00', Date.parse('2026-11-18T17:30:00Z') / 1000, 10800],
   ]) {
-    await t.test(`${label} follows a server clock correction that arrives after the pick`, async t => {
+    await t.test(`${label} keeps its click data through a server clock correction`, async t => {
       // The device clock is ahead and no reply has stated the server time yet, so the first estimate is the device clock.
       const dated = { at: null }
       const { page, sheet } = await open(t, browser, origin, phone, { now, skew, dated })
       await sheet.getByRole('textbox', { name: 'Remind me to' }).fill('Use the corrected clock')
       await button(sheet, label).click()
+      await page.clock.fastForward(3000)
       dated.at = now
       await page.evaluate(() => window.dispatchEvent(new Event('tether-reminders-changed')))
       await page.waitForFunction(offset => Number(localStorage.getItem('tether.server-clock-offset')) === offset, -skew * 1000)
-      assert.deepEqual(await post(page, 'add', () => button(sheet, 'Add reminder').click()), {
-        text: 'Use the corrected clock', ...expected, repeat: null,
-      })
+      await postPick(page, () => button(sheet, 'Add reminder').click(),
+        pickBody('Use the corrected clock', pick, now + skew), 3000)
     })
   }
 
@@ -693,18 +745,15 @@ test('Reminders in Chromium', async t => {
     const { page, sheet } = await open(t, browser, origin, phone, { now: NOW, dated })
     await page.waitForFunction(() => localStorage.getItem('tether.server-clock-offset') === '0')
     dated.at = null
-    // The device clock runs from NOW, so Date and the steady clock move together, as on a real device.
-    await page.clock.setSystemTime(new Date(NOW * 1000))
     await sheet.getByRole('textbox', { name: 'Remind me to' }).fill('Keep the time I picked')
     await button(sheet, 'In 1 h').click()
-    const device = await page.evaluate(() => Date.now())
-    await page.clock.setSystemTime(new Date(device - 1_800_000))
-    dated.at = Math.floor(device / 1000)
+    await page.clock.setSystemTime(new Date(NOW * 1000 - 1_800_000))
+    await page.clock.fastForward(5000)
+    dated.at = NOW + 5
     await page.evaluate(() => window.dispatchEvent(new Event('tether-reminders-changed')))
     await page.waitForFunction(() => Number(localStorage.getItem('tether.server-clock-offset')) > 1_700_000)
-    const { due, ...rest } = await post(page, 'add', () => button(sheet, 'Add reminder').click())
-    assert.deepEqual(rest, { text: 'Keep the time I picked', repeat: null })
-    assert.ok(Math.abs(due - (NOW + 3600)) <= 5, `due ${due - NOW} s after the pick, expected 3600`)
+    await postPick(page, () => button(sheet, 'Add reminder').click(),
+      pickBody('Keep the time I picked', 'in 1 hour', NOW), 5000)
   })
 
   await t.test('Tomorrow 10:00 picked after midnight keeps its day when a slow reply written before midnight arrives', async t => {
@@ -725,13 +774,66 @@ test('Reminders in Chromium', async t => {
     await sheet.getByRole('textbox', { name: 'Remind me to' }).fill('Keep the day I picked')
     await button(sheet, 'Tomorrow 10:00').click()
     await page.clock.setFixedTime(new Date((before + 5) * 1000))
+    await page.clock.fastForward(2000)
     dated.at = before + 1
     dated.hold = null
     release()
     await slow
-    assert.deepEqual(await post(page, 'add', () => button(sheet, 'Add reminder').click()), {
-      text: 'Keep the day I picked', when: '2026-11-20T10:00:00', zone: KOLKATA, repeat: null,
-    })
+    await postPick(page, () => button(sheet, 'Add reminder').click(),
+      pickBody('Keep the day I picked', 'tomorrow 10:00', before + 3), 2000)
+  })
+
+  await t.test('An offline quick pick sends a fresh age in the same page and omits it after reload', async t => {
+    const { page, sheet } = await open(t, browser, origin, phone)
+    const body = pickBody('Send my offline pick', 'in 1 hour', NOW)
+    const path = `${API}reminders/add`
+    const matches = request => new URL(request.url()).pathname === path
+    let offline = true
+    await page.route(`**${path}`, route => offline ? route.abort('internetdisconnected') : route.fallback())
+    await sheet.getByRole('textbox', { name: 'Remind me to' }).fill(body.text)
+    await button(sheet, 'In 1 h').click()
+    const firstFailed = page.waitForEvent('requestfailed', matches)
+    await button(sheet, 'Add reminder').click()
+    await sheet.getByRole('status').filter({ hasText: 'Saved on this device.' }).waitFor()
+    const first = await firstFailed
+    await assertPick(page, first, body, 0)
+
+    await page.clock.fastForward(5000)
+    const retryFailed = page.waitForEvent('requestfailed', matches)
+    await page.evaluate(() => window.dispatchEvent(new Event('online')))
+    const retry = await retryFailed
+    await assertPick(page, retry, body, 5000)
+    assert.equal(retry.postData(), first.postData())
+    assert.equal(retry.headers()['x-tether-op'], first.headers()['x-tether-op'])
+
+    page.once('framenavigated', () => { offline = false })
+    const replayed = page.waitForResponse(response => matches(response.request()))
+    await page.reload()
+    const reply = await replayed
+    assert.equal(reply.status(), 200)
+    const replay = reply.request()
+    await assertPick(page, replay, body, null)
+    assert.equal(replay.postData(), first.postData())
+    assert.equal(replay.headers()['x-tether-op'], first.headers()['x-tether-op'])
+  })
+
+  await t.test('A clock refusal keeps the original picked_at on the next submit', async t => {
+    const skew = 3 * 3600
+    const { page, sheet } = await open(t, browser, origin, phone, { skew, dated: { at: null } })
+    const body = pickBody('Keep my pick after a refusal', 'in 1 hour', NOW + skew)
+    await page.route(`**${API}reminders/add`, route => route.fulfill({
+      status: 409, headers: { Date: new Date(NOW * 1000).toUTCString(), 'Cache-Control': 'no-store' },
+      json: { code: 'clock-ahead', error: 'The clock on this device is ahead of Tether.' },
+    }), { times: 1 })
+    await sheet.getByRole('textbox', { name: 'Remind me to' }).fill(body.text)
+    await button(sheet, 'In 1 h').click()
+    const submit = button(sheet, 'Add reminder')
+    const first = await postPick(page, () => submit.click(), body, 0, 409)
+    await sheet.getByRole('alert').filter({ hasText: 'Tether has corrected it.' }).waitFor()
+    await page.clock.fastForward(5000)
+    const second = await postPick(page, () => submit.click(), body, 5000)
+    assert.notEqual(second.headers()['x-tether-op'], first.headers()['x-tether-op'])
+    assert.equal(Number(second.headers()['x-tether-op-created']), NOW)
   })
 
   await t.test('sheet snooze sends durations for 10 min and 1 h and a wall time for Tomorrow', async t => {
@@ -877,21 +979,21 @@ test('Reminders in Chromium', async t => {
 
   await t.test('Havana wall-time picks and snooze use server times', async t => {
     const tonight = '2026-12-01T18:00:00', tomorrow = '2026-12-02T10:00:00'
+    const now = Date.parse('2026-12-01T16:00:00Z') / 1000
     const { page, sheet } = await open(t, browser, origin, phone, {
-      ...oldHavana, now: Date.parse('2026-12-01T16:00:00Z') / 1000,
+      ...oldHavana, now,
       wallTimes: { [tonight]: ['2026-12-01T22:00:00Z', -14400], [tomorrow]: ['2026-12-02T14:00:00Z', -14400] },
     })
     await sheet.getByRole('textbox', { name: 'When (UTC-04:00)' }).waitFor()
-    for (const [label, when, due, preview] of [
-      ['This evening 18:00', tonight, '2026-12-01T22:00:00.000Z', 'Tue 1 Dec 2026, 18:00 UTC-04:00'],
-      ['Tomorrow 10:00', tomorrow, '2026-12-02T14:00:00.000Z', 'Wed 2 Dec 2026, 10:00 UTC-04:00'],
+    for (const [label, pick, when, due, preview] of [
+      ['This evening 18:00', 'today 18:00', tonight, '2026-12-01T22:00:00.000Z', 'Tue 1 Dec 2026, 18:00 UTC-04:00'],
+      ['Tomorrow 10:00', 'tomorrow 10:00', tomorrow, '2026-12-02T14:00:00.000Z', 'Wed 2 Dec 2026, 10:00 UTC-04:00'],
     ]) {
       await sheet.getByRole('textbox', { name: 'Remind me to' }).fill(label + ' reminder')
       assert.deepEqual(await post(page, 'resolve', () => button(sheet, label).click()), { when, zone: havana })
       await sheet.getByText(preview, { exact: true }).waitFor()
-      assert.deepEqual(await post(page, 'add', () => button(sheet, 'Add reminder').click()), {
-        text: label + ' reminder', when, zone: havana, repeat: null,
-      })
+      await postPick(page, () => button(sheet, 'Add reminder').click(),
+        pickBody(label + ' reminder', pick, now, { zone: havana }))
       await sheet.getByRole('listitem').filter({ hasText: label + ' reminder' }).locator(`time[datetime="${due}"]`).waitFor()
     }
     await button(sheet, 'Snooze: This evening 18:00 reminder').click()

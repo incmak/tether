@@ -36,12 +36,15 @@ export function isClockRefusal(error: unknown): boolean {
   return error instanceof ApiError && error.status === 409 && (error.code === 'clock-ahead' || error.code === 'expired')
 }
 
+export interface PickClick { session: string; steady: number }
+
 export interface Entry {
   op: string
   path: Path
   body: Record<string, unknown>
   label: string
   created: number // Unix seconds, fixed for the life of the operation.
+  click?: PickClick
   attempts: number
   state: 'pending' | 'failed' | 'discarding'
   error?: string
@@ -64,6 +67,18 @@ const MAX_BACKOFF_MS = 8 * INTERVAL
 const LEASE_MS = 60_000 // Longer than a request's deadline. A closed tab's lease expires.
 const FIRST_SEND_MS = 30_000 // Longer than the 10 s request deadline, with time to finish the local transaction.
 let database: Promise<IDBDatabase> | undefined
+let pageSession: string | undefined
+
+export function pickSessionId() {
+  return pageSession ??= crypto.randomUUID()
+}
+
+function operation({ op, created, click }: Entry) {
+  // performance.now() and the stored click share a time origin only in the page that recorded it.
+  const pickAge = click && click.session === pickSessionId()
+    ? Math.max(0, Math.round(performance.now() - click.steady)) : undefined
+  return { id: op, created, pickAge }
+}
 
 function open() {
   if (database) return database
@@ -250,14 +265,14 @@ async function commitOutcome(entry: Entry, change: Entry | null, options: {
   return applied
 }
 
-export async function writeOutbox<T>(api: Api, path: Path, body: Record<string, unknown>, label: string) {
+export async function writeOutbox<T>(api: Api, path: Path, body: Record<string, unknown>, label: string, click?: PickClick) {
   if (!paths.includes(path)) throw new Error('This action cannot be saved offline.')
   const now = Date.now()
   // The server checks created against its clock. The estimate needs a new reply after a device clock change.
   const created = serverNow() / 1000
   const op = crypto.randomUUID()
   const payload = path === 'reminders/add' ? { ...body, created } : body
-  const pending: Entry = { op, path, body: payload, label, created, attempts: 0, state: 'pending' }
+  const pending: Entry = { op, path, body: payload, label, created, click, attempts: 0, state: 'pending' }
   const entry = { ...pending, sendingUntil: now + FIRST_SEND_MS }
   try {
     await transaction(ENTRIES, 'readwrite', tx => tx.objectStore(ENTRIES).add(entry), { resetOnFailure: true })
@@ -270,7 +285,7 @@ export async function writeOutbox<T>(api: Api, path: Path, body: Record<string, 
   let data: T | undefined
   let rejection: ApiError | undefined
   try {
-    data = await api<T>(path, payload, undefined, undefined, undefined, undefined, { id: op, created })
+    data = await api<T>(path, payload, undefined, undefined, undefined, undefined, operation(entry))
   } catch (error) {
     if (error instanceof ApiError && error.status >= 400 && error.status < 500) rejection = error
   }
@@ -386,7 +401,7 @@ async function replay(owner?: string) {
       // Recheck the allowlist even for entries read back from disk.
       if (!paths.includes(entry.path)) throw new ApiError(400, 'This action cannot be sent from the outbox.')
       const data = await request(entry.path, entry.body, undefined, undefined, undefined, undefined,
-        { id: entry.op, created: entry.created })
+        operation(entry))
       if (!validReply(entry, data)) throw new ApiError(200, UNCONFIRMED)
     } catch (failure) {
       if (noResponse(failure)) break

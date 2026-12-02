@@ -333,7 +333,7 @@ test('Offline outbox through Tether', { timeout: 600_000 }, async t => {
     const label = 'Send the wall-time reminder after reconnecting'
     offline(true)
     await sheet.getByRole('textbox', { name: 'Remind me to' }).fill(label)
-    await sheet.getByRole('button', { name: 'Tomorrow 10:00' }).click()
+    await sheet.getByRole('textbox', { name: /^When/ }).fill('tomorrow 10:00')
     await sheet.getByText('Tether checks this time when the server answers.', { exact: true }).waitFor()
     const first = page.waitForRequest(isPost(route))
     await sheet.getByRole('button', { name: 'Add reminder' }).click()
