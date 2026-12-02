@@ -36,7 +36,7 @@ import parser_store
 import antigravity
 import antigravity_provider
 from antigravity import snapshot as antigravity_snapshot, transcript_message as antigravity_message, window_active
-from terminal_input import NAME_HELP, valid_name, fork_chat, new_window_after, DraftError, card_key, menu_choose, picker_choose, unqueue, clear_draft as terminal_clear_draft, type_text, live_status, capture, capture_screen, submit as terminal_submit, respond_approval, plan_menu, start_agent, create_session, shell_snapshot, shell_submit, verify
+from terminal_input import NAME_HELP, valid_name, fork_chat, new_window_after, DeliveryUnknown, DraftError, card_key, menu_choose, picker_choose, unqueue, clear_draft as terminal_clear_draft, type_text, live_status, capture, capture_screen, submit as terminal_submit, respond_approval, plan_menu, start_agent, create_session, shell_snapshot, shell_submit, verify
 from quota_notices import error_message, merge as merge_quota_notices
 import tool_details
 import subagents
@@ -891,8 +891,28 @@ TMUX_WRITES = {coordinator.PATH, quick_tab.START_PATH, quick_tab.MOVE_PATH, '/mo
 
 
 def _web_draft(pane):
-    draft = (prefs_sync.load()['prefs'].get('drafts') or {}).get(pane)
-    return draft.get('text', '') if isinstance(draft, dict) and isinstance(draft.get('text'), str) else ''
+    """Closing a pane must warn about its current and recoverable drafts."""
+    drafts = prefs_sync.load()['prefs'].get('drafts', {})
+    latest_text, latest_at = '', 0
+    for key, draft in drafts.items():
+        if not isinstance(draft, dict) or not isinstance(draft.get('text'), str) or not draft['text'].strip():
+            continue
+        if key != pane:
+            if not key.startswith('['):
+                continue
+            try:
+                scope = json.loads(key)
+            except (ValueError, RecursionError):
+                continue
+            if not (isinstance(scope, list) and scope and scope[0] == pane and
+                    (len(scope) == 2 and isinstance(scope[1], str) or
+                     len(scope) == 3 and scope[1] is None and isinstance(scope[2], str))):
+                continue
+        at = draft.get('at')
+        at = at if isinstance(at, (int, float)) else 0
+        if not latest_text or at >= latest_at:
+            latest_text, latest_at = draft['text'], at
+    return latest_text
 
 
 def undo_env():
@@ -1894,7 +1914,7 @@ def friday_draft_runtime():
 def submit(message, config=None, *, user=False):
     config = config or settings()
     with SEND_LOCK:
-        submit_locked(message, config, user=user)
+        return submit_locked(message, config, user=user)
 
 
 def _require_writable(config):
@@ -1909,7 +1929,7 @@ def submit_locked(message, config, *, user=False, exact=False):
     if marker:
         continuations.stage(config, wrapped, marker)
     started = time.time()
-    terminal_submit(config, wrapped)
+    delivery = terminal_submit(config, wrapped)
     pane, thread = config['id'], helper_tabs.verified_thread(config)
     TASK_SEND_AT[pane] = time.monotonic()
     if user:
@@ -1917,10 +1937,11 @@ def submit_locked(message, config, *, user=False, exact=False):
     elif thread:
         key = (pane, thread)
         # Match the delivery to a transcript prompt, including its time. A later identical Mak prompt is independent.
-        delivery = (helper_tabs.digest(message.strip()), started, time.time() + 1)
-        TASK_AUTOMATED[key] = (*TASK_AUTOMATED.get(key, ())[-15:], delivery)
+        task_delivery = (helper_tabs.digest(message.strip()), started, time.time() + 1)
+        TASK_AUTOMATED[key] = (*TASK_AUTOMATED.get(key, ())[-15:], task_delivery)
     if marker:
         continuations.sent(config, marker)
+    return delivery
 
 
 def task_user_delivery(entry):
@@ -1940,8 +1961,9 @@ def task_user_delivery(entry):
 
 
 def send_text(config, message, state=None, *, held=False, user=False, exact=False):
-    """The chat composer's guarded send to one pane. Returns 'queued' when the agent was working (it takes typed input
-    while busy; Tether keeps no queue of its own), else 'submitted'. held: the caller already holds SEND_LOCK.
+    """The chat composer's guarded send to one pane. Returns 'submitted' on native confirmation, else 'queued' if the
+    agent was working or 'submitted' if idle. Antigravity raises DeliveryUnknown if a prompt has no receipt.
+    held: the caller already holds SEND_LOCK.
     exact: deliver an approved text without the composer's normalization or added context."""
     state = state or live_status(config)['state']
     if not exact and config['agent'] == 'codex' and re.match(r'/ls(\s|$)', message.strip()):
@@ -1955,14 +1977,14 @@ def send_text(config, message, state=None, *, held=False, user=False, exact=Fals
         message = note + message.strip()
     if exact:
         with nullcontext() if held else SEND_LOCK:
-            submit_locked(message, config, user=user, exact=True)
+            delivery = submit_locked(message, config, user=user, exact=True)
     elif held:
-        submit_locked(message, config, user=user)
+        delivery = submit_locked(message, config, user=user)
     else:
-        submit(message, config, user=user)
+        delivery = submit(message, config, user=user)
     if wants_reply:  # Codex answers its slash commands on the terminal only
         threading.Thread(target=terminal_replies.record, args=(config, before, capture), daemon=True).start()
-    return 'queued' if state == 'Working' else 'submitted'
+    return 'queued' if state == 'Working' and delivery != 'submitted' else 'submitted'
 
 
 def review_send(config, message, state=None, *, receipt=False, held=False):
@@ -2122,6 +2144,10 @@ def chat_payload(config, shell_mode=False, limit=DEFAULT_WINDOW, preview=False):
     if earlier:
         data = dict(data, messages=messages[-limit:])
     result = dict(data, earlier=earlier + dropped, limit=limit, max_limit=MAX_WINDOW, started=thread_started.started(config), **state)
+    owner, started = config.get('owner_pid'), config.get('process_start')
+    if result.get('writable') and result.get('agent') != 'shell' and owner and started:
+        # The placeholder also identifies this process after its first thread id arrives.
+        result['pending_thread'] = agents.pending_thread(owner, started)
     if config['agent'] == 'claude' and state['state'] == 'Working':
         text = None
         try:
@@ -4036,7 +4062,11 @@ class Handler(BaseHTTPRequestHandler):
                 attention.STORE.clear(config['id'], config.get('thread'))
                 self.respond(200, {'accepted': True})
             else:
-                delivery = send_text(config, message, user=True)
+                try:
+                    delivery = send_text(config, message, user=True)
+                except DeliveryUnknown as exc:
+                    self.respond(503, {'error': str(exc), 'delivery': 'unknown', 'evidence': exc.evidence})
+                    return
                 attention.STORE.clear(config['id'], config.get('thread'))  # you answered the tab
                 self.respond(200, {'accepted': True, 'delivery': delivery})
         except undo.CloseInterrupted as exc:
@@ -4327,6 +4357,7 @@ if __name__ == '__main__':
         print('Mobile Tmux listening on http://%s:%d/mobile/ -- sign in with the token in %s' % (host, port, auth.TOKEN_FILE), flush=True)
         auth.token()
     threading.Thread(target=monitor_notices, daemon=True).start()
+    threading.Thread(target=friday_proxy.check_stores, name='friday-stores', daemon=True).start()
     REMINDERS.start()  # its own thread: a failing session scan never delays a reminder
     task_sources.start()
     threading.Thread(target=tmux_names.watch, daemon=True).start()  # tmux renames flow back into pane names

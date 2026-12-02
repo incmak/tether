@@ -5,7 +5,7 @@ const { readFile } = require('node:fs/promises')
 const http = require('node:http')
 const path = require('node:path')
 const { test } = require('node:test')
-const { getBrowser, serveLocal, prefsStore } = require('./browser_test_helper.cjs')
+const { getBrowser, serveLocal, prefsStore, emptyApiFixtures } = require('./browser_test_helper.cjs')
 
 const DIST = path.resolve(process.env.DIST || path.join(__dirname, 'dist'))
 const NOW = Date.parse('2026-11-18T06:30:00Z') / 1000
@@ -25,6 +25,8 @@ const STALE_OCC = 'This reminder changed after that notice. Open Reminders to se
 const PANE = { id: '%3', tmux_session: '$1', pane_name: 'Deploy check', label: 'project:0.3', agent: 'claude',
   dir: '/srv/project', state: 'Idle', writable: true, thread: 't3', approval: null, ask: null }
 const fixtures = {
+  'autonomy/review': emptyApiFixtures['autonomy/review'],
+  undo: emptyApiFixtures.undo,
   chat: { messages: [], busy: false, thread: PANE.thread, agent: PANE.agent, writable: true, session: PANE.id, earlier: 0, limit: 100, state: 'Idle' },
   footer: { observed: false, notices: [] },
   subagents: { main: { model: null, context: null, title: null }, agents: [], tasks: [] },

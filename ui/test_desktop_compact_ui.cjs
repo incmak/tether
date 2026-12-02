@@ -4,7 +4,7 @@ const http = require('node:http')
 const { mkdir, readFile } = require('node:fs/promises')
 const path = require('node:path')
 const { test } = require('node:test')
-const { getBrowser, prefsStore, shotsDir } = require('./browser_test_helper.cjs')
+const { getBrowser, prefsStore, shotsDir, emptyApiFixtures } = require('./browser_test_helper.cjs')
 
 const DIST = path.resolve(process.env.DIST || path.join(__dirname, 'dist'))
 const SHOTS = shotsDir('desktop-compact')
@@ -24,6 +24,9 @@ const BASE = [
 ]
 const limits = percent => ({ windows: [{ label: '7d', percent, resets_at: null }], reported_at: null })
 const replies = {
+  'autonomy/review': emptyApiFixtures['autonomy/review'],
+  'browser/bookmarks': { bookmarks: [] },
+  catalog: { commands: [], plugins: [], mcp: [], note: '' },
   'work/board': { revision: 1, projects: [{ name: 'Release', prefix: 'REL', folder: '/work', triage: '', work: '', feeds: [], jira: '', qaStatus: '', jiraUser: '' }], items: [], stages: [] },
   'projects/backlog': { text: '- [ ] Release notes #B1\n- [ ] Review deployment (claude · pane %2) #B2\n', version: '1', limit: 1000 },
   'side-shells': { shells: [] },

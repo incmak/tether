@@ -11,7 +11,6 @@ import subprocess
 import tempfile
 import threading
 import unittest
-from unittest.mock import patch
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
@@ -352,7 +351,9 @@ class TaskTreeSortTests(unittest.TestCase):
 
         delivery = threading.Thread(name='delivery', target=task, args=(deliver,), daemon=True)
         apply = threading.Thread(name='sort', target=task, args=(lambda: sort.replay(self.folder, run=hook),), daemon=True)
-        with patch.object(helpers, 'record_lock', record_lock), patch.object(agent_tabs.auth, 'session_value', return_value='fixture'):
+        with (patch.object(helpers, 'record_lock', record_lock),
+              patch.object(agent_tabs.auth, 'session_value', return_value='fixture'),
+              patch.object(agent_tabs.caller_pane, 'verify', autospec=True) as verify):
             delivery.start()
             self.assertTrue(reading.wait(2))
             apply.start()
@@ -360,6 +361,7 @@ class TaskTreeSortTests(unittest.TestCase):
                 lane.join(3)
                 self.assertFalse(lane.is_alive(), lane.name)
         self.assertEqual(failed, [])
+        verify.assert_called_once_with(handler, '%1')
         self.assertCountEqual(results, [200, 2])
         current = json.loads(self.tmux.options['%2']['@tether_helper'])
         self.assertEqual((current['kind'], current['helper_thread'], current['before']),

@@ -1,6 +1,6 @@
 // One viewport resize stands in for the Android IME. All API calls use fixtures.
 const http = require('node:http'), fs = require('node:fs/promises'), path = require('node:path')
-const { getBrowser } = require('./browser_test_helper.cjs')
+const { getBrowser, emptyApiFixtures } = require('./browser_test_helper.cjs')
 
 const DIST = path.resolve(process.env.DIST || path.join(__dirname, 'dist'))
 const SHOTS = process.env.SHOTS || '/tmp'
@@ -9,6 +9,8 @@ const phone = { width: 390, height: 844 }
 const keyboard = { ...phone, height: 544 }
 const pane = { id: '%1', tmux_session: '$1', label: 'project:0.1', pane_name: 'Keyboard state', agent: 'claude', dir: '/srv/project', state: 'Idle', writable: true, thread: 't1' }
 const fixtures = {
+  'autonomy/review': emptyApiFixtures['autonomy/review'],
+  reminders: emptyApiFixtures.reminders,
   sessions: { sessions: [pane], default_thread: 't1' },
   prefs: { prefs: {}, version: 1 },
   footer: { observed: true, model: 'Opus 5.5', mode: 'default', notices: [] },
