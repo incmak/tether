@@ -25,6 +25,8 @@ MIN_FREE = 20 * 1024**3
 UPLOAD_TTL = 24 * 3600
 TRASH_TTL = 30 * 24 * 3600
 THUMB_LIMIT = 512 * 1024
+UPLOAD_ID = re.compile(r'[0-9a-f]{32}')
+UPLOAD_SHA256 = re.compile(r'[0-9a-f]{64}')
 OFFICE = {'.doc', '.docx', '.xls', '.xlsx', '.ppt', '.pptx', '.odt', '.ods', '.odp', '.rtf'}
 
 
@@ -135,6 +137,20 @@ def metadata(values):
     return result
 
 
+def check_upload_sha256(value):
+    if not isinstance(value, str) or not UPLOAD_SHA256.fullmatch(value):
+        raise ShareError(400, 'Share needs a file checksum. Reload Tether and try again.')
+
+
+def upload_chunks(stream, size):
+    while size:
+        chunk = stream.read(min(CHUNK, size))
+        if not chunk or len(chunk) > size:
+            raise ShareError(400, 'The upload stopped before the declared length.')
+        size -= len(chunk)
+        yield chunk
+
+
 class Store:
     def __init__(self, root=None):
         self.root = Path(root or paths.SHARE).absolute()
@@ -165,13 +181,17 @@ class Store:
                 CREATE TABLE IF NOT EXISTS uploads (
                     id TEXT PRIMARY KEY, owner_id TEXT NOT NULL, size INTEGER NOT NULL, expires REAL NOT NULL);
             ''')
-            if 'source' not in {row['name'] for row in db.execute('PRAGMA table_info(files)')}:
-                db.execute('ALTER TABLE files ADD COLUMN source TEXT')
+            db.execute('BEGIN IMMEDIATE')
+            file_columns = {row['name'] for row in db.execute('PRAGMA table_info(files)')}
+            for name in ('source', 'upload_receipt'):
+                if name not in file_columns:
+                    db.execute('ALTER TABLE files ADD COLUMN ' + name + ' TEXT')
             columns = {row['name'] for row in db.execute('PRAGMA table_info(uploads)')}
             for name, definition in (
                     ('name', 'TEXT'), ('mime', 'TEXT'), ('width', 'INTEGER'), ('height', 'INTEGER'),
                     ('duration', 'REAL'), ('offset', 'INTEGER NOT NULL DEFAULT 0'), ('created', 'TEXT'),
-                    ('busy_until', 'REAL NOT NULL DEFAULT 0'), ('resumable', 'INTEGER NOT NULL DEFAULT 0')):
+                    ('busy_until', 'REAL NOT NULL DEFAULT 0'), ('resumable', 'INTEGER NOT NULL DEFAULT 0'),
+                    ('sha256', 'TEXT')):
                 if name not in columns:
                     db.execute('ALTER TABLE uploads ADD COLUMN ' + name + ' ' + definition)
         self.reconcile()
@@ -369,10 +389,10 @@ class Store:
 
     @staticmethod
     def public_upload(row):
-        return {key: row[key] for key in ('id', 'name', 'size', 'offset', 'mime', 'created', 'expires')}
+        return {key: row[key] for key in ('id', 'name', 'size', 'offset', 'mime', 'created', 'expires', 'sha256')}
 
     def _upload_row(self, db, identifier, actor):
-        if not isinstance(identifier, str) or not re.fullmatch(r'[0-9a-f]{32}', identifier):
+        if not isinstance(identifier, str) or not UPLOAD_ID.fullmatch(identifier):
             raise ShareError(404, 'That upload is not available.')
         row = db.execute('SELECT * FROM uploads WHERE id=? AND resumable=1', (identifier,)).fetchone()
         if row is None or row['expires'] <= time.time():
@@ -383,7 +403,7 @@ class Store:
             raise ShareError(404, 'That upload is not available.') from exc
         return row
 
-    def create_upload(self, name, size, mime='', actor=OWNER, **values):
+    def create_upload(self, name, size, mime='', actor=OWNER, *, sha256=None, **values):
         authorize(actor, {'owner_id': actor})
         if not isinstance(size, int) or isinstance(size, bool) or size < 0:
             raise ShareError(400, 'Send the file size in Content-Length.')
@@ -392,6 +412,7 @@ class Store:
         name, values = safe_name(name), metadata(values)
         if not isinstance(mime, str):
             raise ShareError(400, 'Send a MIME type.')
+        check_upload_sha256(sha256)
         identifier = uuid.uuid4().hex
         temp = self.root / 'incoming' / (identifier + '.part')
         try:
@@ -411,10 +432,10 @@ class Store:
                     os.fsync(target.fileno())
                 self._sync_dir(temp.parent)
                 db.execute('''INSERT INTO uploads
-                              (id,owner_id,size,expires,name,mime,width,height,duration,offset,created,busy_until,resumable)
-                              VALUES (?,?,?,?,?,?,?,?,?,0,?,0,1)''',
+                              (id,owner_id,size,expires,name,mime,width,height,duration,offset,created,busy_until,resumable,sha256)
+                              VALUES (?,?,?,?,?,?,?,?,?,0,?,0,1,?)''',
                            (identifier, actor, size, time.time() + UPLOAD_TTL, name, mime,
-                            values.get('width'), values.get('height'), values.get('duration'), stamp()))
+                            values.get('width'), values.get('height'), values.get('duration'), stamp(), sha256))
                 result = self.public_upload(self._upload_row(db, identifier, actor))
             return result
         except BaseException as exc:
@@ -434,56 +455,100 @@ class Store:
 
     def get_upload(self, identifier, actor=OWNER):
         with self.connection() as db:
-            return self.public_upload(self._upload_row(db, identifier, actor))
+            db.execute('BEGIN')  # Read the receipt and pending session from one snapshot.
+            receipt = self._upload_receipt(db, identifier, actor)
+            if receipt is not None:
+                return receipt['result']
+            return {'upload': self.public_upload(self._upload_row(db, identifier, actor))}
 
-    def append_upload(self, identifier, stream, size, offset, actor=OWNER):
+    @staticmethod
+    def _upload_receipt(db, identifier, actor):
+        if not isinstance(identifier, str) or not UPLOAD_ID.fullmatch(identifier):
+            return None
+        row = db.execute('SELECT upload_receipt FROM files WHERE id=? AND owner_id=?', (identifier, actor)).fetchone()
+        if actor == OWNER and row is not None and row['upload_receipt'] is not None:
+            return json.loads(row['upload_receipt'])
+        return None
+
+    @staticmethod
+    def _replay_upload(receipt, stream, size, offset, sha256):
+        result = receipt['result']
+        upload = result['upload']
+        if sha256 != upload['sha256']:
+            raise ShareError(422, 'Choose the same file to resume this upload.')
+        if offset != receipt['offset']:
+            raise UploadConflict('That upload has already finished.', upload['size'])
+        if offset + size != upload['size']:
+            raise ShareError(400, 'Send the complete final chunk again.')
+        digest = hashlib.sha256()
+        for chunk in upload_chunks(stream, size):
+            digest.update(chunk)
+        if digest.hexdigest() != receipt['chunk_sha256']:
+            raise ShareError(422, 'The final chunk differs from the one Share stored.')
+        return result
+
+    def append_upload(self, identifier, stream, size, offset, actor=OWNER, *, sha256=None):
         claim = time.time() + 120
         target = None
         committed = False
         completed = False
         try:
             with self.connection(write=True) as db:
-                row = self._upload_row(db, identifier, actor)
-                if offset != row['offset'] or row['busy_until'] > time.time():
-                    raise UploadConflict('Resume from the stored upload offset.', row['offset'])
+                receipt = self._upload_receipt(db, identifier, actor)
+                if receipt is None:
+                    row = self._upload_row(db, identifier, actor)
+                check_upload_sha256(sha256)
                 if not isinstance(size, int) or isinstance(size, bool) or not 1 <= size <= 8 * CHUNK:
                     raise ShareError(400, 'Send a chunk from 1 byte to 8 MiB.')
-                if not isinstance(offset, int) or isinstance(offset, bool) or offset < 0 or offset + size > row['size']:
-                    raise ShareError(400, 'That chunk exceeds the file size.')
-                temp = self.root / 'incoming' / (identifier + '.part')
-                target = os.fdopen(os.open(temp, os.O_RDWR | os.O_NOFOLLOW | os.O_NONBLOCK), 'r+b', buffering=0)
-                if not stat.S_ISREG(os.fstat(target.fileno()).st_mode):
-                    raise ShareError(404, 'That upload is not available.')
-                try:
-                    # A file lock also protects a writer whose lease expires during a slow read.
-                    fcntl.flock(target.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
-                except BlockingIOError as exc:
-                    raise UploadConflict('An upload chunk is already in progress.', row['offset']) from exc
-                if os.fstat(target.fileno()).st_size < offset:
-                    raise ShareError(404, 'That upload is not available.')
-                db.execute('UPDATE uploads SET busy_until=? WHERE id=?', (claim, identifier))
+                if not isinstance(offset, int) or isinstance(offset, bool) or offset < 0:
+                    raise ShareError(400, 'Send a valid upload offset.')
+                if receipt is None:
+                    expected = row['sha256']
+                    if expected is not None and sha256 != expected:
+                        raise ShareError(422, 'Choose the same file to resume this upload.')
+                    # A pre-upgrade prefix has no full-file identity. The first verified write starts at zero.
+                    stored_offset = row['offset'] if expected is not None else 0
+                    if offset != stored_offset or row['busy_until'] > time.time():
+                        raise UploadConflict('Resume from the stored upload offset.', stored_offset)
+                    if offset + size > row['size']:
+                        raise ShareError(400, 'That chunk exceeds the file size.')
+                    temp = self.root / 'incoming' / (identifier + '.part')
+                    target = os.fdopen(os.open(temp, os.O_RDWR | os.O_NOFOLLOW | os.O_NONBLOCK), 'r+b', buffering=0)
+                    if not stat.S_ISREG(os.fstat(target.fileno()).st_mode):
+                        raise ShareError(404, 'That upload is not available.')
+                    try:
+                        # A file lock also protects a writer whose lease expires during a slow read.
+                        fcntl.flock(target.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    except BlockingIOError as exc:
+                        raise UploadConflict('An upload chunk is already in progress.', stored_offset) from exc
+                    if os.fstat(target.fileno()).st_size < offset:
+                        raise ShareError(404, 'That upload is not available.')
+                    db.execute('UPDATE uploads SET busy_until=?, sha256=?, offset=? WHERE id=?',
+                               (claim, sha256, offset, identifier))
+            if receipt is not None:
+                return self._replay_upload(receipt, stream, size, offset, sha256)
             target.truncate(offset)
             target.seek(offset)
-            left = size
-            while left:
-                chunk = stream.read(min(CHUNK, left))
-                if not chunk or len(chunk) > left:
-                    raise ShareError(400, 'The upload stopped before the declared length.')
+            completed = offset + size == row['size']
+            chunk_digest = hashlib.sha256() if completed else None
+            for chunk in upload_chunks(stream, size):
+                if chunk_digest is not None:
+                    chunk_digest.update(chunk)
                 data = memoryview(chunk)
                 while data:
                     written = target.write(data)
                     if not written:
                         raise OSError('Short disk write')
                     data = data[written:]
-                left -= len(chunk)
             os.fsync(target.fileno())
-            completed = offset + size == row['size']
             if completed:
                 digest, head = hashlib.sha256(), bytearray()
                 target.seek(0)
                 while chunk := target.read(CHUNK):
                     digest.update(chunk)
                     head.extend(chunk[:max(0, 4096 - len(head))])
+                if digest.hexdigest() != sha256:
+                    raise ShareError(422, 'The uploaded bytes do not match this file. Discard the unfinished upload and add the file again.')
             with self.connection(write=True) as db:
                 current = self._upload_row(db, identifier, actor)
                 if current['busy_until'] != claim or current['offset'] != offset:
@@ -492,8 +557,10 @@ class Store:
                            (offset + size, time.time() + UPLOAD_TTL, identifier))
                 result = {'upload': self.public_upload(self._upload_row(db, identifier, actor))}
                 if completed:
-                    result['file'] = self._publish(db, identifier, actor, temp, digest.hexdigest(), row['size'],
+                    result['file'] = self._publish(db, identifier, actor, temp, sha256, row['size'],
                                                    row['name'], row['mime'], bytes(head), dict(row))
+                    receipt = {'result': result, 'offset': offset, 'chunk_sha256': chunk_digest.hexdigest()}
+                    db.execute('UPDATE files SET upload_receipt=? WHERE id=?', (json.dumps(receipt), identifier))
             committed = True
             return result
         except OSError as exc:

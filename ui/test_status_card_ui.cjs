@@ -4,7 +4,7 @@
 const http = require('node:http')
 const fs = require('node:fs/promises')
 const path = require('node:path')
-const { getBrowser, serveLocal, shotsDir } = require('./browser_test_helper.cjs')
+const { getBrowser, serveLocal, shotsDir, emptyApiFixtures } = require('./browser_test_helper.cjs')
 const { status, review } = require('../server/fixtures/injected_prompts/browser.json')
 
 const DIST = path.resolve(process.env.DIST || path.join(__dirname, 'dist'))
@@ -54,6 +54,7 @@ const panes = [
   pane('%55', 'Gone tab', { tmux_session: '$2' }),
 ]
 const fixture = {
+  reminders: emptyApiFixtures.reminders,
   undo: { entries: [], next_undo: null, next_redo: null, next_undo_label: null, next_redo_label: null },
   sessions: { sessions: panes, default_thread: 't%1' },
   chat: { messages, busy: false, thread: 't%1', agent: 'claude', writable: true, session: '%1', earlier: 0, limit: 100, state: 'Idle', approval: null },

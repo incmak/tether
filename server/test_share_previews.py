@@ -1,5 +1,6 @@
 """Optional preview tools, with isolated catalogs and temporary fake executables."""
 import unittest_isolated  # noqa: F401  (B290: isolate before fixtures)
+import hashlib
 import io
 import json
 import os
@@ -408,15 +409,17 @@ print(json.dumps([os.getpriority(os.PRIO_PROCESS, 0),
 
     def test_resumable_finalize_enqueues_only_the_finished_file(self):
         self.tool('ffmpeg')
+        sha256 = hashlib.sha256(b'abcd').hexdigest()
+        headers = {'X-Upload-SHA256': sha256}
         with patch.object(share_api, 'get_store', return_value=self.store), patch.object(previews, 'enqueue') as enqueue:
-            handler = Handler('POST', 'uploads', json.dumps({'name': 'clip.bin', 'size': 4}).encode())
+            handler = Handler('POST', 'uploads', json.dumps({'name': 'clip.bin', 'size': 4, 'sha256': sha256}).encode())
             share_api.dispatch(handler)
             identifier = json.loads(handler.wfile.getvalue())['upload']['id']
-            handler = Handler('POST', f'uploads/{identifier}?offset=0', b'ab')
+            handler = Handler('POST', f'uploads/{identifier}?offset=0', b'ab', headers)
             share_api.dispatch(handler)
             self.assertEqual(handler.status, 200)
             enqueue.assert_not_called()
-            handler = Handler('POST', f'uploads/{identifier}?offset=2', b'cd')
+            handler = Handler('POST', f'uploads/{identifier}?offset=2', b'cd', headers)
             share_api.dispatch(handler)
             self.assertEqual(handler.status, 200)
             enqueue.assert_called_once_with(self.store, json.loads(handler.wfile.getvalue())['file']['id'])

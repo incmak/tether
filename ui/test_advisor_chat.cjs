@@ -2,7 +2,7 @@
 const { strict: assert } = require('node:assert')
 const fs = require('node:fs/promises')
 const path = require('node:path')
-const { getBrowser } = require('./browser_test_helper.cjs')
+const { getBrowser, emptyApiFixtures } = require('./browser_test_helper.cjs')
 
 const DIST = path.resolve(process.env.DIST || path.join(__dirname, 'dist'))
 const ORIGIN = 'http://advisor.test'
@@ -40,6 +40,9 @@ async function main() {
       if (url.pathname.startsWith('/mobile/api/')) {
         const endpoint = url.pathname.slice('/mobile/api/'.length)
         const fixture = {
+          'autonomy/review': emptyApiFixtures['autonomy/review'],
+          reminders: emptyApiFixtures.reminders,
+          undo: emptyApiFixtures.undo,
           sessions: { sessions: [{ ...pane, state }], default_thread: pane.thread },
           chat: { ...pane, session: pane.id, state, busy: state === 'Working', messages, earlier: 0, limit: 100 },
           footer: { observed: true, notices: [] },

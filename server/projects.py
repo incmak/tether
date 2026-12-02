@@ -9,15 +9,20 @@ paths.TETHER/projects/<id>/:
 render() builds the text an agent gets at start, resume, clear and compact. Built-in guidance has its own
 allowance. The project budget covers the remaining content, and the whole prompt has a hard cap.
 Rename, cd, split and close do not change the id. A bundle folder exists only after the first write."""
+import errno
+import fcntl
+import hashlib
 import json
 import os
 import re
 import secrets
 import shlex
 import shutil
+import stat
 import subprocess
 import sys
 import time
+from contextlib import contextmanager, suppress
 from pathlib import Path
 
 import files
@@ -30,10 +35,14 @@ BUDGET = 4000
 BUDGET_MIN, BUDGET_MAX = 1000, 10000  # 10,000 is the limit of a Claude Code hook's output
 INSTRUCTIONS_LIMIT = 20000
 NOTE_LIMIT = 100000
+NOTE_BYTES = 4 * NOTE_LIMIT  # max UTF-8 bytes in an editable note
 COPY_LIMIT = 1024 * 1024
 PINS_LIMIT = 50
 NEWEST = 5
 EXCERPT = 600
+SETTINGS_JOURNAL = '.settings-undo.json'
+SETTINGS_PREVIOUS = '.settings-previous'
+SETTINGS_NEXT = '.settings-next'
 
 
 class ProjectError(Exception):
@@ -78,14 +87,22 @@ def session_project(session_id, run=subprocess.run):
 
 # ---- files on disk ----
 
-def _write(path, text):
+def _write(path, text, *, before_replace=None, create=False):
     """Write a file in one step: a reader sees the old file or the new one."""
-    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    if before_replace is None:
+        path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     temp = path.with_name(f'.{path.name}.{secrets.token_hex(4)}.tmp')
     try:
         with open(temp, 'x', encoding='utf-8') as out:
             out.write(text)
-        os.replace(temp, path)
+            out.flush()
+            if create:
+                os.link(temp, path)  # Refuse to replace any existing name.
+            else:
+                if before_replace is not None:
+                    before_replace()
+                os.replace(temp, path)
+            return os.fstat(out.fileno())
     finally:
         temp.unlink(missing_ok=True)
 
@@ -125,42 +142,178 @@ def _save_meta(pid, data):
     _write(bundle(pid) / 'project.json', json.dumps(data, indent=2) + '\n')
 
 
-def _changed(pid, revision=None, **fields):
-    """Save fields and count one more revision. A stale revision (another tab saved first) is refused."""
-    data = meta(pid)
+def _next_meta(data, revision, archive_name=None, **fields):
+    """Check the base revision while the caller holds the bundle lock."""
     if revision is not None and revision != data['revision']:
         raise ProjectError(409, 'The project changed in another tab. Reload it and try again.')
-    data.update(fields, revision=data['revision'] + 1)
-    _save_meta(pid, data)
-    return data
+    if archive_name:
+        fields['name'] = archive_name
+    return dict(data, **fields, revision=data['revision'] + 1)
+
+
+def _file_id(path):
+    try:
+        info = path.lstat()
+    except FileNotFoundError:
+        return None
+    return [info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns]
+
+
+def _clear_settings_journal(folder):
+    # Remove the intent first. Without it, neither scratch file is needed for recovery.
+    (folder / SETTINGS_JOURNAL).unlink(missing_ok=True)
+    (folder / SETTINGS_PREVIOUS).unlink(missing_ok=True)
+    (folder / SETTINGS_NEXT).unlink(missing_ok=True)
+
+
+def _recover_settings(folder, revision, *, writing):
+    """Resolve an interrupted side-file update using project.json as the commit record."""
+    try:
+        with os.fdopen(os.open(folder / SETTINGS_JOURNAL, files.READ_FLAGS), 'rb') as source:
+            if not stat.S_ISREG(os.fstat(source.fileno()).st_mode):
+                raise OSError('Invalid project settings journal')
+            change = json.loads(source.read(4096))
+    except FileNotFoundError:
+        return
+    except (ValueError, UnicodeError) as exc:
+        raise OSError('Invalid project settings journal') from exc
+    if not isinstance(change, dict) or not isinstance(change.get('path'), str):
+        raise OSError('Invalid project settings journal')
+    parts = Path(change['path']).parts
+    if parts not in (('INSTRUCTIONS.md',), ('links.json',)) and not (
+        len(parts) == 2 and parts[0] == 'files' and parts[1] != '..'
+    ):
+        raise OSError('Invalid project settings journal path')
+    base = change.get('revision')
+    if not isinstance(base, int) or revision not in (base, base + 1) or not {'previous', 'next'} <= change.keys():
+        raise OSError('Invalid project settings journal revision')
+
+    target = folder.joinpath(*parts)
+    if revision == base and _file_id(target) == change['next']:
+        # Only undo this transaction's publication. If it never landed or a different
+        # file now occupies the name, leave that file alone.
+        if change['previous'] is None:
+            target.unlink(missing_ok=True)
+        else:
+            previous = folder / SETTINGS_PREVIOUS
+            if _file_id(previous) != change['previous']:
+                raise OSError('Missing project settings backup')
+            os.replace(previous, target)
+    try:
+        _clear_settings_journal(folder)
+    except OSError:
+        if writing:
+            raise  # Another write must wait until this intent is resolved and removed.
+
+
+@contextmanager
+def _settings_lock(pid, *, writing=True):
+    folder, lock = _settings_location(pid)
+    with _bundle_file_lock(lock):
+        if _physical_bundle(pid) != folder:
+            raise ProjectError(409, 'The project folder moved. Reload it and try again.')
+        data = meta(pid)
+        _recover_settings(folder, data['revision'], writing=writing)
+        yield data
+
+
+def _physical_bundle(pid):
+    return Path(os.path.realpath(bundle(pid)))
+
+
+def _settings_location(pid):
+    folder = _physical_bundle(pid)
+    if folder.parent == Path(os.path.realpath(root())) and ID.fullmatch(folder.name):
+        return folder, _note_lock_path(folder.name)
+    # Settings reached through two links still need the same lock. Upkeep
+    # keeps its established per-ID lock and refuses writes to linked notes.
+    key = hashlib.sha256(os.fsencode(folder)).hexdigest()
+    return folder, root() / '.note-locks' / f'settings-{key}'
+
+
+def _read_settings(pid, snapshot):
+    folder, lock = _settings_location(pid)
+    if not lock.exists():
+        # A legacy or empty bundle has no lock. If a first writer appears during
+        # the read, discard that snapshot and read again under its lock.
+        result = snapshot(meta(pid))
+        if not lock.exists() and _physical_bundle(pid) == folder:
+            return result
+    with _settings_lock(pid, writing=False) as data:
+        return snapshot(data)
+
+
+def _save_settings_file(pid, updated, target, body, *, create=False):
+    """Publish one side file and then its revision while the bundle lock is held."""
+    folder = bundle(pid)
+    target.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    _clear_settings_journal(folder)  # Scratch files can survive a process exit before the intent.
+    previous, staged = folder / SETTINGS_PREVIOUS, folder / SETTINGS_NEXT
+    before = _file_id(target)
+    if create and before is not None:
+        raise FileExistsError(errno.EEXIST, 'The pin name is already in use', target)
+    try:
+        if before is not None:
+            os.link(target, previous, follow_symlinks=False)
+        if body is not None:
+            with staged.open('xb') as out:
+                out.write(body)
+        change = {'revision': updated['revision'] - 1, 'path': str(target.relative_to(folder)),
+                  'previous': before, 'next': _file_id(staged)}
+        _write(folder / SETTINGS_JOURNAL, json.dumps(change) + '\n')
+        if _file_id(target) != before:
+            raise ProjectError(409, 'The project file changed. Reload it and try again.')
+        if body is None:
+            target.unlink()
+        elif create:
+            os.link(staged, target)  # Keep the copy invisible until it is complete.
+        else:
+            os.replace(staged, target)
+        _save_meta(pid, updated)
+    except (OSError, ProjectError):
+        revision = meta(pid)['revision']
+        if revision != updated['revision']:
+            _recover_settings(folder, revision, writing=True)
+            _clear_settings_journal(folder)
+            raise
+    with suppress(OSError):
+        _clear_settings_journal(folder)  # The revision is committed, even if cleanup must wait.
+    return updated
 
 
 def set_name(pid, name):
     """Keep the name the bundle shows in an archive. Not a revision: agents do not see it."""
-    if isinstance(name, str) and name and meta(pid)['name'] != name and bundle(pid).exists():
-        data = meta(pid)
-        data['name'] = name
-        _save_meta(pid, data)
+    if isinstance(name, str) and name and bundle(pid).exists():
+        with _settings_lock(pid, writing=False) as data:
+            if data['name'] != name and bundle(pid).exists():
+                _recover_settings(bundle(pid), data['revision'], writing=True)
+                data['name'] = name
+                _save_meta(pid, data)
 
 
 def instructions(pid):
-    return _read(bundle(pid) / 'INSTRUCTIONS.md')
+    return _read_settings(pid, lambda _: _read(bundle(pid) / 'INSTRUCTIONS.md'))
 
 
-def set_instructions(pid, text, revision):
+def set_instructions(pid, text, revision, *, archive_name=None):
     if not isinstance(text, str) or len(text) > INSTRUCTIONS_LIMIT:
         raise invalid(f'Instructions can have at most {INSTRUCTIONS_LIMIT:,} characters.')
     if not isinstance(revision, int):
         raise invalid('Reload the project and try again.')
-    data = _changed(pid, revision)
-    _write(bundle(pid) / 'INSTRUCTIONS.md', text.strip() + '\n' if text.strip() else '')
-    return data
+    text = text.strip()
+    body = (text + '\n' if text else '').encode('utf-8')
+    with _settings_lock(pid) as data:
+        updated = _next_meta(data, revision, archive_name)
+        return _save_settings_file(pid, updated, bundle(pid) / 'INSTRUCTIONS.md', body)
 
 
-def set_budget(pid, chars, revision):
+def set_budget(pid, chars, revision, *, archive_name=None):
     if not isinstance(chars, int) or not BUDGET_MIN <= chars <= BUDGET_MAX:
         raise invalid(f'Choose a size from {BUDGET_MIN:,} to {BUDGET_MAX:,} characters.')
-    return _changed(pid, revision, budget=chars)
+    with _settings_lock(pid) as data:
+        updated = _next_meta(data, revision, archive_name, budget=chars)
+        _save_meta(pid, updated)
+        return updated
 
 
 # ---- pinned files ----
@@ -175,6 +328,10 @@ def _links(pid):
 
 def pins(pid, home=None):
     """Every pin: copies in files/ first, then links. A link to a file that is gone says so."""
+    return _read_settings(pid, lambda _: _pins(pid, home))
+
+
+def _pins(pid, home):
     home = files.files_root(home)
     folder = bundle(pid) / 'files'
     found = []
@@ -189,7 +346,7 @@ def pins(pid, home=None):
     return found
 
 
-def pin(pid, path_text, mode, revision, home=None):
+def pin(pid, path_text, mode, revision, home=None, *, archive_name=None):
     """Pin a file from the Files explorer: a link to it, or a copy (at most 1 MB). Secret files are refused."""
     if mode not in ('link', 'copy'):
         raise invalid('Choose link or copy.')
@@ -200,49 +357,46 @@ def pin(pid, path_text, mode, revision, home=None):
         raise ProjectError(exc.status, str(exc)) from exc
     if is_dir:
         raise invalid('Pin a file, not a folder.')
-    current = pins(pid, home)
-    if len(current) >= PINS_LIMIT:
-        raise invalid(f'A project can pin at most {PINS_LIMIT} files.')
-    names = {item['name'] for item in current}
-    name = real.name
-    stem, dot, suffix = name.partition('.')
-    count = 2
-    while name in names:
-        name = f'{stem} {count}{dot}{suffix}'
-        count += 1
-    if mode == 'link':
-        if any(item['kind'] == 'link' and item['path'] == files.shown(real, home) for item in current):
-            raise invalid('That file is pinned already.')
-        data = _changed(pid, revision)
-        _write(bundle(pid) / 'links.json', json.dumps(_links(pid) + [{'name': name, 'path': str(real)}], indent=2) + '\n')
-        return data
-    fd = files.open_read(home, real)
-    with os.fdopen(fd, 'rb') as source:
-        body = source.read(COPY_LIMIT + 1)
-    if len(body) > COPY_LIMIT:
-        raise invalid('A copy can be at most 1 MB. Pin a link instead.')
-    data = _changed(pid, revision)
-    target = bundle(pid) / 'files' / name
-    target.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-    with open(target, 'xb') as out:
-        out.write(body)
-    return data
+    with _settings_lock(pid) as data:
+        updated = _next_meta(data, revision, archive_name)
+        current = _pins(pid, home)
+        if len(current) >= PINS_LIMIT:
+            raise invalid(f'A project can pin at most {PINS_LIMIT} files.')
+        names = {item['name'] for item in current}
+        name = real.name
+        stem, dot, suffix = name.partition('.')
+        count = 2
+        while name in names:
+            name = f'{stem} {count}{dot}{suffix}'
+            count += 1
+        if mode == 'link':
+            if any(item['kind'] == 'link' and item['path'] == files.shown(real, home) for item in current):
+                raise invalid('That file is pinned already.')
+            links = _links(pid) + [{'name': name, 'path': str(real)}]
+            body = (json.dumps(links, indent=2) + '\n').encode('utf-8')
+            return _save_settings_file(pid, updated, bundle(pid) / 'links.json', body)
+        fd = files.open_read(home, real)
+        with os.fdopen(fd, 'rb') as source:
+            body = source.read(COPY_LIMIT + 1)
+        if len(body) > COPY_LIMIT:
+            raise invalid('A copy can be at most 1 MB. Pin a link instead.')
+        return _save_settings_file(pid, updated, bundle(pid) / 'files' / name, body, create=True)
 
 
-def unpin(pid, name, revision):
+def unpin(pid, name, revision, *, archive_name=None):
     if not isinstance(name, str) or not name or '/' in name or name.startswith('.'):
         raise invalid('Choose a pinned file.')
-    links = _links(pid)
-    kept = [item for item in links if item['name'] != name]
-    copy = bundle(pid) / 'files' / name
-    if len(kept) == len(links) and not copy.is_file():
-        raise ProjectError(404, 'That pin is gone.')
-    data = _changed(pid, revision)
-    if len(kept) != len(links):
-        _write(bundle(pid) / 'links.json', json.dumps(kept, indent=2) + '\n')
-    else:
-        copy.unlink()
-    return data
+    with _settings_lock(pid) as data:
+        updated = _next_meta(data, revision, archive_name)
+        links = _links(pid)
+        kept = [item for item in links if item['name'] != name]
+        copy = bundle(pid) / 'files' / name
+        if len(kept) == len(links) and not copy.is_file():
+            raise ProjectError(404, 'That pin is gone.')
+        if len(kept) != len(links):
+            body = (json.dumps(kept, indent=2) + '\n').encode('utf-8')
+            return _save_settings_file(pid, updated, bundle(pid) / 'links.json', body)
+        return _save_settings_file(pid, updated, copy, None)
 
 
 # ---- notes ----
@@ -263,10 +417,20 @@ def _title(text, name):
     return name
 
 
+def _linked_note_folder(path):
+    folder = path.parent
+    return folder.parent.is_symlink() or folder.is_symlink()
+
+
 def _note(pid, name):
     if not isinstance(name, str) or not NOTE.fullmatch(name):
         raise invalid('Use a note name that ends in .md, with letters, digits, space, dot, dash or underscore.')
     return bundle(pid) / 'notes' / name
+
+
+def _require_writable_note_folder(path):
+    if _linked_note_folder(path):
+        raise invalid('The notes folder is a link. Open the file in its original folder.')
 
 
 def notes(pid):
@@ -283,44 +447,158 @@ def notes(pid):
     return sorted(found, key=lambda item: -item['mtime'])
 
 
+def _note_lock_path(pid):
+    return bundle(pid).parent / '.note-locks' / pid
+
+
+@contextmanager
+def note_write_lock(pid):
+    """Lock the bundle, including note changes by Upkeep. The lock stays put when a bundle moves."""
+    with _bundle_file_lock(_note_lock_path(pid)):
+        yield
+
+
+@contextmanager
+def _bundle_file_lock(path):
+    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    fd = os.open(path, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        yield
+    finally:
+        os.close(fd)
+
+
+def _note_identity(info):
+    return info.st_dev, info.st_ino, info.st_ctime_ns, info.st_mtime_ns, info.st_size
+
+
+def _note_revision(path, info, data):
+    stamp = repr(_note_identity(info)).encode('ascii')
+    return hashlib.sha256(os.fsencode(path) + b'\0' + stamp + b'\0' + data).hexdigest()
+
+
+def _note_conflict():
+    return ProjectError(409, 'The note changed or was deleted. Reopen it to check the latest version.')
+
+
+def _note_snapshot(path):
+    """Read one version of a regular file with an upper bound on the bytes we load."""
+    try:
+        fd = os.open(path, files.READ_FLAGS)
+    except OSError as exc:
+        if exc.errno in (errno.ENOENT, errno.ELOOP):
+            raise ProjectError(404, 'That note is gone.') from None
+        raise
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode):
+            raise ProjectError(404, 'That note is gone.')
+        with os.fdopen(fd, 'rb', closefd=False) as source:
+            data = source.read(NOTE_BYTES + 1)
+        if _note_identity(info) != _note_identity(os.fstat(fd)):
+            raise _note_conflict()
+        return info, data
+    finally:
+        os.close(fd)
+
+
+def _note_text(data):
+    # Keep universal newlines, as in _read. A lossy UTF-8 decode is for a read-only preview.
+    reason = None
+    try:
+        text = data.decode('utf-8')
+    except UnicodeDecodeError:
+        text = data.decode('utf-8', errors='replace')
+        reason = 'This note contains bytes outside UTF-8.'
+    text = text.replace('\r\n', '\n').replace('\r', '\n')
+    if len(data) > NOTE_BYTES or len(text) > NOTE_LIMIT:
+        reason = f'This note is longer than {NOTE_LIMIT:,} characters.'
+    return text[:NOTE_LIMIT], reason
+
+
 def read_note(pid, name):
     path = _note(pid, name)
-    if not path.is_file() or path.is_symlink():
-        raise ProjectError(404, 'That note is gone.')
-    return {'name': name, 'text': _read(path, NOTE_LIMIT)}
+    info, data = _note_snapshot(path)
+    text, reason = _note_text(data)
+    if not reason and _linked_note_folder(path):
+        reason = 'This note is in a linked folder.'
+    if reason:
+        return {'name': name, 'text': text, 'revision': None, 'read_only': reason}
+    return {'name': name, 'text': text, 'revision': _note_revision(path, info, data)}
 
 
-def write_note(pid, name, text):
+def _require_note_revision(path, revision):
+    try:
+        info, data = _note_snapshot(path)
+    except ProjectError as exc:
+        if exc.status == 404:
+            raise _note_conflict() from None
+        raise
+    if _note_revision(path, info, data) != revision or _note_text(data)[1]:
+        raise _note_conflict()
+    return info
+
+
+def _check_note_identity(path, before):
+    # Agents can also write directly. Check for changes once more after staging the write.
+    try:
+        current = path.lstat()
+    except FileNotFoundError:
+        raise _note_conflict() from None
+    if _note_identity(current) != _note_identity(before):
+        raise _note_conflict()
+
+
+def write_note(pid, name, text, revision=None):
+    """Create a new note, or replace exactly the revision the editor opened."""
     if not isinstance(text, str) or len(text) > NOTE_LIMIT:
         raise invalid(f'A note can have at most {NOTE_LIMIT:,} characters.')
     path = _note(pid, name)
-    if path.is_symlink():
-        raise invalid('That note is a link. Tether does not change it.')
-    _write(path, text)
-    return {'name': name}
+    data = text.encode('utf-8')
+    with note_write_lock(pid):
+        _require_writable_note_folder(path)
+        if revision is None:
+            try:
+                _write(path, text, create=True)
+            except FileExistsError:
+                raise _note_conflict() from None
+            return {'name': name}
+        before = _require_note_revision(path, revision)
+        after = _write(path, text, before_replace=lambda: _check_note_identity(path, before))
+        return {'name': name, 'revision': _note_revision(path, after, data)}
 
 
 def trash_name(name):
-    return f'{time.strftime("%Y%m%d-%H%M%S")}-{secrets.token_hex(2)}-{name}'
+    return f'{time.strftime("%Y%m%d-%H%M%S")}-{secrets.token_hex(8)}-{name}'
 
 
-def delete_note(pid, name):
-    """Move the note to notes/.trash/. Nothing is deleted for good."""
+def delete_note(pid, name, revision):
+    """Move the opened revision to notes/.trash/."""
     path = _note(pid, name)
-    if not path.is_file() or path.is_symlink():
-        raise ProjectError(404, 'That note is gone.')
-    trash = path.parent / '.trash'
-    trash.mkdir(mode=0o700, exist_ok=True)
-    kept = trash_name(name)
-    os.replace(path, trash / kept)
-    return {'name': name, 'trash': kept}
+    with note_write_lock(pid):
+        _require_writable_note_folder(path)
+        before = _require_note_revision(path, revision)
+        trash = path.parent / '.trash'
+        if trash.is_symlink():
+            raise invalid('The notes trash folder is a link. Tether cannot move the note there.')
+        trash.mkdir(mode=0o700, exist_ok=True)
+        kept = trash_name(name)
+        if os.path.lexists(trash / kept):
+            raise ProjectError(409, 'That name is in the notes trash already. Try again.')
+        _check_note_identity(path, before)
+        os.replace(path, trash / kept)
+        return {'name': name, 'trash': kept}
 
 
-def mark_seen(pid):
+def mark_seen(pid, *, archive_name=None):
     if bundle(pid).exists():
-        data = meta(pid)
-        data['seen'] = time.time()
-        _save_meta(pid, data)
+        with _settings_lock(pid) as data:
+            if bundle(pid).exists():
+                data['seen'] = time.time()
+                if archive_name:
+                    data['name'] = archive_name
+                _save_meta(pid, data)
 
 
 # ---- what an agent gets ----
@@ -372,8 +650,8 @@ def _note_parts(pid, level):
 def _group_parts(group, home):
     """A stack's identity and guidance, and its separate notes block in reading order."""
     gpid, name = group['pid'], group['name']
-    text = instructions(gpid).strip()
-    pinned = pins(gpid, home)
+    _, instructions_text, pinned = _settings_snapshot(gpid, home)
+    text = instructions_text.strip()
     folder = bundle(gpid)
     parts = [((1, 0), f'\n## Stack: {name}\nThis tab is in the stack "{name}" of this tmux session. '
               + ('The user wrote this guidance for agents in the stack. Follow it.\n' if text or pinned else '\n')
@@ -388,6 +666,10 @@ def _group_parts(group, home):
     return parts, _note_parts(gpid, 'Stack')
 
 
+def _settings_snapshot(pid, home):
+    return _read_settings(pid, lambda data: (data, _read(bundle(pid) / 'INSTRUCTIONS.md'), _pins(pid, home)))
+
+
 def render(pid, agent='claude', home=None, group=None, backlog_project=None):
     """The text an agent gets. Reading never makes the bundle folder.
     group: {'pid', 'name'} for a tab in a group (groups.py). Stack notes follow the project notes.
@@ -396,14 +678,14 @@ def render(pid, agent='claude', home=None, group=None, backlog_project=None):
     then older note titles. Output keeps its reading order.
     backlog_project: the agent's repository name (backlog.project_name). With it, the open backlog items for the inbox
     and that project are listed. The project preview has no tab, so it passes none."""
-    prompt, _ = _render(pid, meta(pid), home, group, backlog_project)
+    prompt, _ = _render(pid, _settings_snapshot(pid, home), home, group, backlog_project)
     return prompt
 
 
-def _render(pid, data, home, group=None, backlog_project=None):
+def _render(pid, settings, home, group=None, backlog_project=None):
     """Build the prompt and count the characters that do not use the project budget."""
-    text = instructions(pid).strip()
-    pinned = pins(pid, home)
+    data, instructions_text, pinned = settings
+    text = instructions_text.strip()
     folder = bundle(pid)
     heading = '# Tether project'
     intro = (('\nProject guidance from Tether. The user wrote it for every agent in this tmux session. Follow it.\n'
@@ -496,12 +778,13 @@ def _render(pid, data, home, group=None, backlog_project=None):
 
 def state(pid, home=None):
     """What the Project sheet shows."""
-    data = meta(pid)
-    preview, fixed_chars = _render(pid, data, home)
+    settings = _settings_snapshot(pid, home)
+    data, instructions_text, pinned = settings
+    preview, fixed_chars = _render(pid, settings, home)
     return {'id': pid, 'name': data['name'], 'revision': data['revision'], 'budget': data['budget'],
             'budget_min': BUDGET_MIN, 'budget_max': BUDGET_MAX,
-            'usable_budget_max': max(BUDGET_MIN, BUDGET_MAX - fixed_chars), 'instructions': instructions(pid),
-            'pins': pins(pid, home), 'notes': notes(pid), 'preview': preview,
+            'usable_budget_max': max(BUDGET_MIN, BUDGET_MAX - fixed_chars), 'instructions': instructions_text,
+            'pins': pinned, 'notes': notes(pid), 'preview': preview,
             'chars': len(preview) - fixed_chars, 'fixed_chars': fixed_chars,
             'folder': str(bundle(pid))}
 
@@ -509,7 +792,8 @@ def state(pid, home=None):
 def has_context(pid, home=None):
     """True when the person gave agents in the session something: instructions, a pin or a note.
     The Notes part that every project sends does not count."""
-    return bundle(pid).is_dir() and bool(instructions(pid).strip() or pins(pid, home) or notes(pid))
+    _, instructions_text, pinned = _settings_snapshot(pid, home)
+    return bool(instructions_text.strip() or pinned or notes(pid))
 
 
 def started_project(started):
@@ -537,9 +821,9 @@ def marks(run=subprocess.run, home=None):
         session_id, pid, pane, started = fields[:4]
         label, raw = fields[4:] if len(fields) == 6 else ('', '')
         if session_id not in out:
-            data = meta(pid)
+            data, instructions_text, pinned = _settings_snapshot(pid, home)
             out[session_id] = {'project': pid, 'revision': data['revision'], 'stale': [], 'moved': [],
-                               'context': has_context(pid, home)}
+                               'context': bool(instructions_text.strip() or pinned or notes(pid))}
         mark = out[session_id]
         expected = f'{pid}:{mark["revision"]}'
         gpid = next((g['project'] for g in groups.parse(raw) if g['id'] == label), '') if label else ''
@@ -558,20 +842,23 @@ def marks(run=subprocess.run, home=None):
 def unarchive(pid):
     """Move the newest archived bundle of pid back (an undo of the step that archived it). False when there is none
     or a live bundle has that id."""
-    folder = bundle(pid)
-    if folder.exists():
-        return False
-    found = sorted((root() / '.archive').glob(f'{pid}-*'))
-    if not found:
-        return False
-    shutil.move(str(found[-1]), str(folder))
-    return True
+    with _settings_lock(pid):
+        folder = bundle(pid)
+        if folder.exists():
+            return False
+        found = sorted((root() / '.archive').glob(f'{pid}-*'))
+        if not found:
+            return False
+        shutil.move(str(found[-1]), str(folder))
+        return True
 
 
 def archive(pid):
     """Move a bundle to projects/.archive/ (merge keeps the other one). It can be moved back."""
     folder = bundle(pid)
     if folder.exists():
-        target = root() / '.archive' / f'{pid}-{time.strftime("%Y%m%d-%H%M%S")}'
-        target.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-        shutil.move(str(folder), str(target))
+        with _settings_lock(pid):
+            if folder.exists():
+                target = root() / '.archive' / f'{pid}-{time.strftime("%Y%m%d-%H%M%S")}'
+                target.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+                shutil.move(str(folder), str(target))

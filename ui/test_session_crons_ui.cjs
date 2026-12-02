@@ -4,7 +4,7 @@ const http = require('node:http')
 const fs = require('node:fs/promises')
 const path = require('node:path')
 const assert = require('node:assert/strict')
-const { getBrowser, serveLocal, prefsStore } = require('./browser_test_helper.cjs')
+const { getBrowser, serveLocal, prefsStore, emptyApiFixtures } = require('./browser_test_helper.cjs')
 
 const DIST = path.resolve(process.env.DIST || path.join(__dirname, 'dist'))
 const now = Math.floor(Date.now() / 1000)
@@ -23,12 +23,13 @@ const messages = [
 const pane = { id: '%1', tmux_session: '$1', label: 'Cron test', agent: 'claude', dir: '/srv/project', state: 'Idle', writable: true,
   thread: 'cron-thread', crons: [{ ...job, next: now + 600 }] }
 const fixture = {
+  reminders: emptyApiFixtures.reminders,
   sessions: { sessions: [pane], default_thread: pane.thread },
   chat: { messages, busy: false, thread: pane.thread, agent: pane.agent, writable: true, session: pane.id, earlier: 0, limit: 100, state: 'Idle',
     scheduled: { c1: { at: iso(now - 1800), message: 'f3', result: 'Posted the reply to Faiz in the thread.\n\nNeeds you: no' } } },
   footer: { observed: true, model: 'Claude', mode: 'default', notices: [],
     crons: [{ ...job, next: now + 600, schedule: '13,43 * * * *', recurring: true }] },
-  live: {},
+  live: { goal: null, tasks: [] },
   'projects/marks': {}, 'projects/backlog': { text: '' },
   'work/board': { revision: 1, projects: [], items: [], stages: [] }, 'side-shells': { shells: [] },
   update: { current: '0.0.0', latest: '0.0.0', available: false }, host: { name: 'Test server', office: false },

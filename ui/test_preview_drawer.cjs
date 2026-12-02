@@ -3,10 +3,11 @@
 const http = require('node:http')
 const fs = require('node:fs/promises')
 const path = require('node:path')
-const { getBrowser, serveLocal, prefsStore } = require('./browser_test_helper.cjs')
+const { getBrowser, serveLocal, prefsStore, emptyApiFixtures } = require('./browser_test_helper.cjs')
 
 const DIST = path.resolve(process.env.DIST || path.join(__dirname, 'dist'))
 const SHOTS = process.env.SHOTS || ''
+const galleryOnly = process.argv.includes('--gallery')
 const REMOTE = 'https://claude.ai/artifact/AbCdEf123456'
 const ARTIFACT = { url: REMOTE, path: '/tmp/claude-1000/x/scratchpad/plan.html', title: 'Launch plan with a long title that has to wrap or cut' }
 // A preview port answers 401 with a page that tells the drawer (server/dev_previews.py).
@@ -16,6 +17,40 @@ const SERVERS = [{ port: 5174, name: 'node', folder: 'shop-with-a-long-folder-na
 const MANAGED = [{ port: 5174, name: 'node', folder: 'shop-with-a-long-folder-name-that-has-to-wrap-on-a-phone' }, { port: 8000, name: 'python3', folder: 'site' },
   { port: 5300, name: 'vite', folder: 'docs' }, { port: 5301, name: 'vite', folder: 'blog' }, { port: 9000, name: 'node', folder: 'api' }]
 const PAGE = '<!doctype html><meta charset="utf-8"><title>Page</title><body style="margin:0"><h1 id="made">Made by an agent</h1></body>'
+const PNG = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAACklEQVR4AWNgAAAAAgABc3UBGAAAAABJRU5ErkJggg==', 'base64')
+
+function galleryPage(kind) {
+  const images = (kind === 'trail' ? ['Trail', 'Bridge', 'Summit'] : ['Lighthouse', 'Horizon']).map(name => ({
+    name, path: `${kind}/${name.toLowerCase()}.png`,
+  }))
+  return `<!doctype html><meta charset="utf-8"><h1>Image gallery</h1>
+    <button id="outside">Try other folder</button>
+    ${kind === 'trail' ? '<a href="coast.html" id="coast">Open coastal gallery</a>' : ''}
+    <div style="height:1000px"></div>
+    ${images.map(image => `<p><a href="${image.path}">${image.name}</a></p>`).join('')}
+    <script>
+      const images = ${JSON.stringify(images)}
+      let clicked, ready = 0
+      addEventListener('message', event => {
+        if (event.source !== parent) return
+        if (event.data?.tetherPreview === 'gallery-ready') document.body.dataset.ready = ++ready
+        if (event.data?.tetherPreview === 'gallery-closed') clicked?.focus({ preventScroll: true })
+      })
+      const request = () => parent.postMessage({ tetherPreview: 'request-gallery' }, '*')
+      document.querySelectorAll('p > a').forEach((link, index) => link.onclick = event => {
+        if (!ready) return
+        event.preventDefault()
+        clicked = link
+        parent.postMessage({ tetherPreview: 'open-gallery', page: location.href, index, images }, '*')
+      })
+      document.querySelector('#outside').onclick = () => {
+        parent.postMessage({ tetherPreview: 'open-gallery', page: location.href, index: 0,
+          images: [{ path: '/mobile/preview/unrelated/token.png', name: 'Other folder' }] }, '*')
+        request()
+      }
+      request()
+    </script>`
+}
 
 function fixtures() {
   const pane = { id: '%1', tmux_session: '$1', label: 'Preview test', agent: 'claude', dir: '/srv/project', state: 'Idle',
@@ -24,9 +59,11 @@ function fixtures() {
     { id: 'm2', role: 'assistant', kind: 'actions', text: 'Artifact', count: 1, time: '2026-11-15T08:00:05Z',
       tools: [{ id: 't1', name: 'Artifact', title: 'Publish plan.html', is_error: false, status: 'complete', artifact: ARTIFACT }] },
     { id: 'm3', role: 'assistant', time: '2026-11-15T08:00:09Z',
-      text: `Done. Read [the plan](${REMOTE}), open \`site/index.html\` or \`site/broken.html\`, or run [the dev server](http://localhost:5173/app?tab=1#top).`
+      text: `Done. Read [the plan](${REMOTE}), open \`site/index.html\` or \`site/broken.html\`, then \`site/trail.html\` or \`site/coast.html\`, or run [the dev server](http://localhost:5173/app?tab=1#top).`
         + ' The shop runs on `http://127.0.0.1:3000/`, the old one on `localhost:5199`, and [the stale one](http://localhost:5180/) has ended. A new app is on `localhost:5200`. [No port](http://localhost/) is a plain link.' }]
   return {
+    reminders: emptyApiFixtures.reminders,
+    undo: emptyApiFixtures.undo,
     sessions: { sessions: [pane], default_thread: pane.thread },
     chat: { messages, busy: false, thread: pane.thread, agent: pane.agent, writable: true, session: pane.id, earlier: 0, limit: 100,
       state: 'Idle', approval: null, attention: null },
@@ -66,8 +103,9 @@ async function main() {
     browser = await getBrowser()
     const context = browser.contexts()[0]
     if (!context || context.pages().length >= 3) throw new Error('Shared browser has no context or already has three tabs')
-    for (const width of [320, 390, 768, 1280]) {
+    for (const width of galleryOnly ? [320, 1280] : [320, 390, 768, 1280]) {
       const name = `drawer-${width}`, errors = [], posts = [], pageErrors = [], frames = []
+      let unrelatedImageRequests = 0, holdGallery = null
       // One width waits past the time in which an ended frame means "the browser did not keep the cookie".
       const endedAfter = width === 390 ? 8300 : 50
       let released = 0
@@ -93,6 +131,15 @@ async function main() {
           frames.push(url.href)
           const delay = /^ended-(\d+)/.exec(url.searchParams.get('token'))
           return route.fulfill({ status: delay ? 401 : 200, contentType: 'text/html', body: delay ? ENDED(delay[1]) : PAGE })
+        }
+        if (url.pathname.startsWith('/mobile/preview/unrelated/')) unrelatedImageRequests++
+        if (url.pathname.startsWith('/mobile/preview/') && url.pathname.endsWith('.png')) {
+          return route.fulfill({ status: 200, contentType: 'image/png', body: PNG })
+        }
+        const gallery = /^\/mobile\/preview\/token123\/(trail|coast)\.html$/.exec(url.pathname)
+        if (gallery) {
+          if (holdGallery) await holdGallery
+          return route.fulfill({ contentType: 'text/html', body: galleryPage(gallery[1]), headers: { 'Content-Security-Policy': 'sandbox allow-scripts' } })
         }
         if (url.pathname.startsWith('/mobile/preview/')) return route.fulfill({ status: 200, contentType: 'text/html', body: PAGE, headers: { 'Content-Security-Policy': 'sandbox allow-scripts' } })
         if (url.pathname.includes('/api/')) {
@@ -170,6 +217,92 @@ async function main() {
         const closeDrawer = async () => {
           await page.keyboard.press('Escape')
           await page.waitForFunction(() => !document.querySelector('dialog.preview-drawer')?.open)
+        }
+
+        const checkGallery = async () => {
+          const galleryFrame = drawer.frameLocator('iframe')
+          const viewer = page.locator('dialog.image-viewer[open]')
+          const waitForThumbnailFocus = async link => {
+            // Another test tab can take foreground focus while these documents still have the correct active elements.
+            await page.waitForFunction(() => document.activeElement === document.querySelector('dialog.preview-drawer[open] iframe'))
+            const thumbnail = await link.elementHandle()
+            try {
+              const owner = await thumbnail.ownerFrame()
+              await owner.waitForFunction(node => node === document.activeElement, thumbnail)
+            } finally { await thumbnail.dispose() }
+          }
+          await page.getByRole('button', { name: 'Open site/trail.html' }).click()
+          const bridge = galleryFrame.getByRole('link', { name: 'Bridge', exact: true })
+          await drawer.locator('.preview-loading').waitFor({ state: 'detached' })
+          await bridge.click()
+          await viewer.getByText('2 / 3', { exact: true }).waitFor().catch(async error => {
+            if (!await bridge.count()) throw new Error('Opening the thumbnail replaced the gallery with the bare PNG')
+            throw error
+          })
+          await viewer.getByRole('button', { name: 'Next image' }).click()
+          await viewer.getByText('3 / 3', { exact: true }).waitFor()
+          if (!await viewer.getByRole('button', { name: 'Next image' }).isDisabled()) errors.push('gallery advances beyond the last image')
+          await page.keyboard.press('ArrowLeft')
+          await viewer.getByText('2 / 3', { exact: true }).waitFor()
+          await viewer.getByRole('button', { name: 'Previous image' }).click()
+          await viewer.getByText('1 / 3', { exact: true }).waitFor()
+          if (!await viewer.getByRole('button', { name: 'Previous image' }).isDisabled()) errors.push('gallery moves before the first image')
+          await page.keyboard.press('ArrowRight')
+          await viewer.getByText('2 / 3', { exact: true }).waitFor()
+          if (SHOTS) await page.screenshot({ path: path.join(SHOTS, `${name}-gallery.png`) })
+          await page.keyboard.press('Escape')
+          await viewer.waitFor({ state: 'hidden' })
+          await waitForThumbnailFocus(bridge)
+          await bridge.evaluate(link => { if (document.activeElement !== link || scrollY === 0) throw new Error('Gallery lost the opening link or its scroll position') })
+          await bridge.click()
+          await viewer.waitFor()
+          await page.evaluate(() => history.back())
+          await viewer.waitFor({ state: 'hidden' })
+          await bridge.waitFor()
+          await bridge.click()
+          await viewer.waitFor()
+          await page.waitForFunction(() => history.state?.layer === 2)
+          await page.evaluate(() => history.go(-2))
+          await drawer.waitFor({ state: 'hidden' })
+          await viewer.waitFor({ state: 'hidden' })
+
+          let releaseGallery
+          holdGallery = new Promise(resolve => { releaseGallery = resolve })
+          try {
+            await page.getByRole('button', { name: 'Open site/trail.html' }).click()
+            await drawer.locator('iframe').waitFor()
+            if (await viewer.count()) errors.push('reopening the same token restored the old viewer before the new iframe loaded')
+            if (await drawer.locator('.preview-loading').isHidden()) errors.push('reopening the same token reused its old loaded state')
+          } finally {
+            holdGallery = null
+            releaseGallery()
+          }
+          await galleryFrame.locator('body[data-ready]').waitFor()
+          await galleryFrame.getByRole('button', { name: 'Try other folder' }).click()
+          if (unrelatedImageRequests || await viewer.count()) errors.push('gallery accepted an image outside this preview')
+          await drawer.getByRole('button', { name: 'Reload' }).click()
+          await galleryFrame.locator('body[data-ready]').waitFor()
+          await bridge.click()
+          await viewer.getByText('2 / 3', { exact: true }).waitFor()
+          await viewer.getByRole('button', { name: 'Close viewer' }).click()
+          await bridge.waitFor()
+          await galleryFrame.getByRole('link', { name: 'Open coastal gallery', exact: true }).click()
+          await galleryFrame.locator('body[data-ready]').waitFor()
+          await galleryFrame.getByRole('link', { name: 'Lighthouse', exact: true }).click()
+          await viewer.getByText('1 / 2', { exact: true }).waitFor()
+          if (!await viewer.getByRole('button', { name: 'Previous image' }).isDisabled()) errors.push('gallery moves before the first image')
+          await viewer.getByRole('button', { name: 'Next image' }).click()
+          await viewer.getByText('Horizon', { exact: true }).waitFor()
+          await viewer.getByRole('button', { name: 'Close viewer' }).click()
+          await viewer.waitFor({ state: 'hidden' })
+          await waitForThumbnailFocus(galleryFrame.getByRole('link', { name: 'Lighthouse', exact: true }))
+          await drawer.getByRole('button', { name: 'Close', exact: true }).click()
+          await drawer.waitFor({ state: 'hidden' })
+        }
+        if (galleryOnly) {
+          await checkGallery()
+          check(name, [...errors, ...pageErrors])
+          continue
         }
 
         // 1. The artifact card under the tool group opens the local copy, and links to claude.ai.
@@ -253,6 +386,8 @@ async function main() {
         if (!await alert.getByRole('button', { name: 'Try again' }).count()) errors.push('the error has no retry')
         if (SHOTS) await page.screenshot({ path: path.join(SHOTS, `${name}-error.png`) })
         await closeDrawer()
+
+        if (width === 320 || width === 1280) await checkGallery()
 
         // 6. A link to a dev server opens the forwarded origin in the drawer, by keyboard too. No port: a plain link.
         const plain = page.getByRole('link', { name: 'No port' })
@@ -639,7 +774,7 @@ async function main() {
 
         const overflow = await page.evaluate(() => document.documentElement.scrollWidth - innerWidth)
         if (overflow > 0) errors.push(`the page scrolls sideways by ${overflow} px`)
-      } catch (error) { errors.push(error.message.split('\n')[0]) }
+      } catch (error) { errors.push(galleryOnly ? error.message : error.message.split('\n')[0]) }
       check(name, [...errors, ...pageErrors.map(text => `page error: ${text}`)])
     }
   } catch (error) { failed++; console.log(`FAIL setup: ${error.message}`) } finally {

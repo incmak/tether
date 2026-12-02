@@ -5,6 +5,55 @@ const path = require('node:path')
 const { execFileSync } = require('node:child_process')
 const { chromium } = require('playwright-core')
 
+const guardedContexts = new WeakSet()
+const allowedContexts = new WeakSet()
+const crashes = []
+let crashExitListener = false
+
+function guardCrashScreen(context) {
+  if (guardedContexts.has(context)) return
+  guardedContexts.add(context)
+  context.on('console', message => {
+    if (allowedContexts.has(context) || message.type() !== 'error') return
+    const text = message.text()
+    const prefix = 'Tether stopped:'
+    if (!text.startsWith(prefix)) return
+
+    const [error, ...stack] = text.slice(prefix.length).trimStart().split(/\r?\n/, 21)
+    const page = message.page()
+    const firstLine = `CrashScreen: ${error}`
+    const reason = [firstLine, `Page: ${page?.url() ?? '(unavailable)'}`, ...stack].join('\n')
+    fs.writeSync(2, `UI test failure: ${reason}\n`)
+    crashes.push(reason)
+    // A waiting Playwright call gets this reason. Leave other pages and contexts open.
+    page?.close({ reason }).catch(() => {})
+  })
+  if (!crashExitListener) {
+    crashExitListener = true
+    process.once('exit', () => {
+      if (!crashes.length) return
+      for (const reason of crashes) console.error(`UI test exit: ${reason.split('\n', 1)[0]}`)
+      process.exitCode = 1
+    })
+  }
+}
+
+function allowCrashScreen(target) {
+  allowedContexts.add(typeof target.context === 'function' ? target.context() : target)
+}
+
+function guardBrowser(browser) {
+  for (const context of browser.contexts()) guardCrashScreen(context)
+  const newContext = browser.newContext.bind(browser)
+  // Playwright's browser.newPage() also calls this.newContext().
+  browser.newContext = async (...args) => {
+    const context = await newContext(...args)
+    guardCrashScreen(context)
+    return context
+  }
+  return browser
+}
+
 function sharedEndpoint(env = process.env) {
   if (env.TETHER_CDP_URL) return { url: env.TETHER_CDP_URL, source: 'TETHER_CDP_URL' }
   // server/paths.py CONFIG and server/browser_cdp.py Proxy.url are authoritative.
@@ -28,10 +77,12 @@ async function getBrowser({ local = false } = {}) {
   const shared = local ? null : sharedEndpoint()
   if (shared) {
     console.log(`Browser: shared Chromium via ${shared.source}`)
-    try { return await chromium.connectOverCDP(shared.url, { timeout: 15000 }) } catch {
+    let browser
+    try { browser = await chromium.connectOverCDP(shared.url, { timeout: 15000 }) } catch {
       // Do not log the endpoint: its path contains a bearer token.
       throw new Error('Cannot connect to the shared Tether browser. Start Tether with its agent browser enabled, or fix TETHER_CDP_URL.')
     }
+    return guardBrowser(browser)
   }
   const choices = [{ label: 'Playwright Chromium', options: {} }, { label: 'system Chrome', options: { channel: 'chrome' } }]
   if (process.env.MOBILE_TMUX_CHROME) choices.unshift({ label: 'MOBILE_TMUX_CHROME', options: { executablePath: process.env.MOBILE_TMUX_CHROME } })
@@ -44,7 +95,7 @@ async function getBrowser({ local = false } = {}) {
   for (const choice of choices) {
     let browser
     try {
-      browser = await chromium.launch({ headless: true, timeout: 15000, ...choice.options })
+      browser = guardBrowser(await chromium.launch({ headless: true, timeout: 15000, ...choice.options }))
       await browser.newContext({ serviceWorkers: 'block' })
       console.log(`Browser: local headless ${choice.label}`)
       return browser
@@ -99,4 +150,11 @@ function prefsStore({ prefs = {}, version = 1, zone = 'UTC' } = {}) {
   return { get, post }
 }
 
-module.exports = { getBrowser, sharedEndpoint, serveLocal, shotsDir, prefsStore }
+// Empty server responses for tests that load these surfaces or run their background polls.
+const emptyApiFixtures = {
+  'autonomy/review': { due: false, reason: null, total: 0, new: 0, disputed: 0, last_review: 0, snoozed_until: 0, groups: [], skipped: [], check: { state: 'idle' } },
+  reminders: { reminders: [], deleted: [], now: 0, now_local: { zone: 'UTC', offset: 0 } },
+  undo: { entries: [], next_undo: null, next_redo: null, next_undo_label: null, next_redo_label: null },
+}
+
+module.exports = { getBrowser, guardCrashScreen, allowCrashScreen, sharedEndpoint, serveLocal, shotsDir, prefsStore, emptyApiFixtures }

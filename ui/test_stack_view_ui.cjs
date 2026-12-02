@@ -3,7 +3,7 @@
 const http = require('node:http')
 const fs = require('node:fs/promises')
 const path = require('node:path')
-const { getBrowser, shotsDir } = require('./browser_test_helper.cjs')
+const { getBrowser, shotsDir, emptyApiFixtures } = require('./browser_test_helper.cjs')
 
 const DIST = path.resolve(process.env.DIST || path.join(__dirname, 'dist'))
 const SHOTS = shotsDir('stack-view')
@@ -19,6 +19,9 @@ const many = {
 const few = { sessions: [pane('%1', 'Deploy fix'), pane('%2', 'Docs pass'), pane('%3', 'Review', { agent: 'codex' })], default_thread: 't1' }
 let sessions = many
 const fixture = {
+  'autonomy/review': emptyApiFixtures['autonomy/review'],
+  reminders: emptyApiFixtures.reminders,
+  undo: emptyApiFixtures.undo,
   chat: { messages: [], busy: false, thread: 't1', agent: 'claude', writable: true, session: '%1', earlier: 0, limit: 100, state: 'Idle', approval: null },
   footer: { observed: true, model: 'Opus 5.5', mode: 'default', notices: [] },
   subagents: { main: { model: null, context: null, title: null }, agents: [], tasks: [] },
@@ -92,13 +95,12 @@ async function main() {
       const off = new URL(location.href).searchParams.has('off')
       localStorage.setItem('tmux-chat.prefs.v1', JSON.stringify({ theme: 'system', voiceOff: true, voiceSound: false, sideMode: 'sessions', ...off ? { headerSwipe: false } : {} }))
     })
-    const TABS = '.chat-panel .pane-tabs', ROW = '.chat-panel .group-row', SIDE = '.sidebar .session-groups'
+    const TABS = '.chat-panel .pane-tabs', SIDE = '.sidebar .session-groups'
     const open = async (id, width = 1280, height = 800) => {
       await page.setViewportSize({ width, height })
       await page.goto(`${origin}/chat/?session=${encodeURIComponent(id)}`, { waitUntil: 'load' })
-      await page.locator('.chat-panel .group-row, .chat-panel .group-switch').locator('visible=true').first().waitFor()  // the stack row (desktop) or switcher (phone)
+      await page.locator('.chat-panel .group-switch:visible').first().waitFor()
       await page.waitForFunction(id => { const head = document.querySelector('.chat-panel'); return head && (document.querySelector(`[data-pane="${id}"][aria-selected="true"]`) || document.querySelector('.sidebar [aria-current="page"]')?.textContent?.length) }, id)
-      await page.waitForTimeout(150)
     }
     // The item lies fully inside its scroll box (1 px for rounding).
     const inView = (box, item) => page.evaluate(([box, item]) => {
@@ -107,66 +109,56 @@ async function main() {
       const a = strip.getBoundingClientRect(), b = element.getBoundingClientRect()
       return b.left >= a.left - 1 && b.right <= a.right + 1 && b.top >= a.top - 1 && b.bottom <= a.bottom + 1 ? true : `item ${Math.round(b.left)}..${Math.round(b.right)} x ${Math.round(b.top)}..${Math.round(b.bottom)}, box ${Math.round(a.left)}..${Math.round(a.right)} x ${Math.round(a.top)}..${Math.round(a.bottom)}`
     }, [box, item])
-    const scrolled = selector => page.locator(selector).first().evaluate(element => Math.round(element.scrollLeft))
-    const current = () => page.locator('.group-tab[aria-current="true"] .group-name').first().textContent()
-
-    // 1. The reported case: scroll the long stack row to its end, click the last stack. The row must not jump to the left.
-    await open('%2')
-    await page.locator(ROW).evaluate(element => { element.scrollLeft = element.scrollWidth })
-    const end = await scrolled(ROW)
-    await page.locator(`${ROW} .group-tab`, { hasText: 'Customer follow-ups' }).click()
-    await page.locator('[role="tab"][data-pane="%28"][aria-selected="true"], .chat-panel .group-tab[aria-current="true"]').first().waitFor()
-    await page.waitForTimeout(200)
-    check('a click on the last stack opens it', await current() === 'Customer follow-ups', await current())
-    const after = await scrolled(ROW)
-    check('the stack row keeps its place after the click (no jump to the left)', Math.abs(after - end) <= 1, `before ${end}, after ${after}`)
-    check('the open stack is fully in view', await inView(ROW, '.group-tab[aria-current="true"]') === true, String(await inView(ROW, '.group-tab[aria-current="true"]')))
-    await page.screenshot({ path: path.join(SHOTS, '1280-last-stack.png') })
-
-    // 2. A second case of the same kind: a stack in the middle, from a row scrolled to the start.
-    await page.locator(ROW).evaluate(element => { element.scrollLeft = 0 })
-    await page.locator(`${ROW} .group-tab`, { hasText: 'Ship' }).click()
-    await page.locator('.chat-panel .group-tab[aria-current="true"]', { hasText: 'Ship' }).waitFor()
-    const start = await scrolled(ROW)
-    const middle = page.locator(`${ROW} .group-tab`, { hasText: 'Backlog and planning' })
-    // Clear of the 24 px edge fade (revealLeft): scrollIntoViewIfNeeded can leave it under the fade, which counts as not in view.
-    await middle.evaluate(element => element.scrollIntoView({ inline: 'center', block: 'nearest' }))
-    const before = await scrolled(ROW)
-    await middle.click()
-    await page.locator('.chat-panel .group-tab[aria-current="true"]', { hasText: 'Backlog and planning' }).waitFor()
-    await page.waitForTimeout(200)
-    check('a click on a visible middle stack keeps the row still', Math.abs(await scrolled(ROW) - before) <= 1, `start ${start}, before ${before}, after ${await scrolled(ROW)}`)
-
-    // 3. Opening a tab from outside the row (a link, the sidebar, a key) brings its stack into view.
-    await open('%28')
-    check('a direct open of a tab in the last stack shows that stack', await inView(ROW, '.group-tab[aria-current="true"]') === true, String(await inView(ROW, '.group-tab[aria-current="true"]')))
-    await open('%12')
-    check('a direct open of the last tab of a long stack shows that tab in the tab strip', await inView(TABS, '[role="tab"][aria-selected="true"]') === true, String(await inView(TABS, '[role="tab"][aria-selected="true"]')))
-    check('and its stack in the stack row', await inView(ROW, '.group-tab[aria-current="true"]') === true)
-
-    // 3b. A narrower window keeps the open stack and tab in view (1500 -> 1000 px, and 1280 -> 1000 px).
-    for (const [wide, id] of [[1500, '%28'], [1280, '%12']]) {
-      await open(id, wide)
-      await page.setViewportSize({ width: 1000, height: 800 })
-      await page.waitForTimeout(250)
-      check(`${wide} -> 1000 px keeps the open stack in view (${id})`, await inView(ROW, '.group-tab[aria-current="true"]') === true, String(await inView(ROW, '.group-tab[aria-current="true"]')))
-      if (id === '%12') check(`${wide} -> 1000 px keeps the open tab in view`, await inView(TABS, '[role="tab"][aria-selected="true"]') === true, String(await inView(TABS, '[role="tab"][aria-selected="true"]')))
+    const switcher = page.locator('.chat-panel .group-switch')
+    const picker = page.getByRole('dialog', { name: 'Stacks', exact: true })
+    const current = () => switcher.locator('.group-name').textContent()
+    const switchTo = async name => {
+      await switcher.click()
+      await picker.getByRole('button', { name: new RegExp('^' + name) }).click()
+      await picker.waitFor({ state: 'hidden' })
+      await switcher.locator('.group-name').filter({ hasText: name }).waitFor()
     }
 
-    // 4. Each stack keeps its own tab strip place: a scroll in Ship does not move another stack's strip.
-    await page.locator(TABS).evaluate(element => { element.scrollLeft = 0 })
-    await page.locator(`${ROW} .group-tab`, { hasText: 'Release work' }).click()
-    await page.locator('.chat-panel .group-tab[aria-current="true"]', { hasText: 'Release work' }).waitFor()
-    await page.locator(`${ROW} .group-tab`, { hasText: 'Ship' }).click()
-    await page.locator('.chat-panel .group-tab[aria-current="true"]', { hasText: 'Ship' }).waitFor()
-    await page.waitForTimeout(150)
-    check('back in Ship, the open tab is still in view', await inView(TABS, '[role="tab"][aria-selected="true"]') === true, String(await inView(TABS, '[role="tab"][aria-selected="true"]')))
+    // Switch to a stack at the end and in the middle of a long picker.
+    await open('%2')
+    await switchTo('Customer follow-ups')
+    check('the last stack opens its tab', await current() === 'Customer follow-ups')
+    await page.screenshot({ path: path.join(SHOTS, '1280-last-stack.png') })
+    await switchTo('Ship')
+    await switchTo('Backlog and planning')
+    check('a middle stack opens its tab', await current() === 'Backlog and planning')
 
-    // 5. The sidebar shows the session's stacks like the header: same order, each stack's tabs under it.
+    await open('%28')
+    check('a direct open of a tab shows its stack in the switcher', await current() === 'Customer follow-ups')
+    await open('%12')
+    check('a direct open of the last tab of a long stack shows that tab in the tab strip', await inView(TABS, '[role="tab"][aria-selected="true"]') === true)
+    check('and its stack in the switcher', await current() === 'Ship')
+
+    for (const [wide, id, name] of [[1500, '%28', 'Customer follow-ups'], [1280, '%12', 'Ship']]) {
+      await open(id, wide)
+      await page.setViewportSize({ width: 1000, height: 800 })
+      await page.waitForFunction(() => {
+        const strip = document.querySelector('.pane-tabs')?.getBoundingClientRect()
+        const tab = document.querySelector('.pane-tabs [aria-selected=true]')?.getBoundingClientRect()
+        return innerWidth === 1000 && strip && tab && tab.left >= strip.left - 1 && tab.right <= strip.right + 1
+      })
+      check(`${wide} -> 1000 px keeps the open stack and tab in view`, await current() === name && await switcher.isVisible())
+    }
+
+    await page.locator(TABS).evaluate(element => { element.scrollLeft = 0 })
+    await switchTo('Release work')
+    await switchTo('Ship')
+    check('back in Ship, the open tab is still in view', await inView(TABS, '[role="tab"][aria-selected="true"]') === true)
+
+    // The sidebar and the picker use the same stack order.
     await open('%28', 1280, 700)
     const sideStacks = await page.locator(`${SIDE} .pane-stack-head .pane-child-name`).allTextContents()
-    const rowStacks = await page.locator(`${ROW} .group-tab .group-name`).allTextContents()
-    check('the sidebar lists the stacks in the header order', JSON.stringify(sideStacks) === JSON.stringify(rowStacks), `${sideStacks} / ${rowStacks}`)
+    await switcher.click()
+    await picker.waitFor()
+    const rowStacks = await picker.locator('button[data-group-drop] .group-name').allTextContents()
+    check('the sidebar lists the stacks in the picker order', JSON.stringify(sideStacks) === JSON.stringify(rowStacks), `${sideStacks} / ${rowStacks}`)
+    await page.keyboard.press('Escape')
+    await picker.waitFor({ state: 'hidden' })
     const stack = (name, side = SIDE) => page.locator(`${side} .pane-stack`, { has: page.locator('.pane-stack-head .pane-child-name', { hasText: name }) })
     const ship = stack('Ship')
     const shipFold = ship.locator('.pane-stack-fold')
@@ -192,12 +184,14 @@ async function main() {
     })
     check('every stack starts open with a unique list ID and a fold target of at least 24 px', sideStacks.length > 0 && openControls)
     await ship.locator('.pane-stack-head').focus()
-    await page.keyboard.press('Tab')
+    await page.keyboard.press('Shift+Tab')
     check('keyboard focus outlines the fold button', await shipFold.evaluate(button => button.matches(':focus-visible') && getComputedStyle(button).outlineWidth === '2px'))
     await page.keyboard.press('Space')
     await ship.locator('.pane-stack-fold[aria-expanded="false"]').waitFor()
-    check('folding Ship removes its tab rows and keeps its heading dot', await ship.locator('button[data-select-pane]').count() === 0
-      && await ship.locator('.pane-stack-head .state-dot').isVisible() && await page.locator(`[id="${await shipFold.getAttribute('aria-controls')}"]`).evaluate(list => list.hidden && list.children.length === 0)
+    check('folding idle Ship replaces its rows with a count', await ship.locator('button[data-select-pane]').count() === 0
+      && await ship.locator('.pane-stack-row > .group-count').textContent() === '12'
+      && !await ship.locator('.pane-stack-head .state-dot.idle').isVisible()
+      && await page.locator(`[id="${await shipFold.getAttribute('aria-controls')}"]`).evaluate(list => list.hidden && list.children.length === 0)
       && (await shipFold.getAttribute('aria-label')).startsWith('Show tabs of stack Ship'))
     check('Release work stays open', await stack('Release work').locator('.pane-stack-fold').getAttribute('aria-expanded') === 'true'
       && await stack('Release work').locator('button[data-select-pane]').count() === 1)
@@ -295,7 +289,7 @@ async function main() {
 
     // A stack heading opens that stack, like a stack in the header.
     await page.locator(`${SIDE} .pane-stack-head`, { hasText: 'Voice and dictation' }).click()
-    await page.locator('.chat-panel .group-tab[aria-current="true"]', { hasText: 'Voice and dictation' }).waitFor()
+    await switcher.locator('.group-name').filter({ hasText: 'Voice and dictation' }).waitFor()
     check('a sidebar stack heading opens its stack', await current() === 'Voice and dictation')
     // Alt+Down steps through tab rows only, never onto a heading.
     const rows = await page.evaluate(() => [...document.querySelectorAll('.sidebar .session-groups .pane-children button[data-select-pane]')].length)
@@ -313,7 +307,8 @@ async function main() {
       pane('%83', 'Task shell', { group: 'g00000002', agent: 'shell', thread: null, state: 'Unavailable', writable: false }),
     ] }
     await open('%88')
-    await page.getByRole('button', { name: 'Tether bugs, 1 tab', exact: true }).click({ button: 'right' })
+    await switcher.click()
+    await picker.getByRole('button', { name: 'Actions for Tether bugs', exact: true }).click()
     const stackDialog = page.getByRole('dialog', { name: 'Tether bugs' })
     await stackDialog.getByRole('button', { name: 'Close all tabs…' }).click()
     await stackDialog.getByRole('button', { name: 'Close 1 tab' }).click()

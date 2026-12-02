@@ -3,13 +3,16 @@
 const assert = require('node:assert/strict')
 const fs = require('node:fs/promises')
 const path = require('node:path')
-const { getBrowser } = require('./browser_test_helper.cjs')
+const { getBrowser, emptyApiFixtures } = require('./browser_test_helper.cjs')
 
 const DIST = path.resolve(process.env.DIST || path.join(__dirname, 'dist'))
 const ORIGIN = 'http://localhost:7813'
 const MIME = { '.html': 'text/html', '.js': 'text/javascript', '.css': 'text/css', '.svg': 'image/svg+xml', '.json': 'application/json' }
 const pane = { id: '%1', tmux_session: '$1', label: 'test:0.0', pane_name: 'Test chat', agent: 'claude', dir: '/srv/test', state: 'Idle', writable: true, thread: 't1', approval: null }
 const fixture = {
+  'autonomy/review': emptyApiFixtures['autonomy/review'],
+  reminders: emptyApiFixtures.reminders,
+  undo: emptyApiFixtures.undo,
   sessions: { sessions: [pane], default_thread: 't1' },
   chat: { messages: [], busy: false, thread: 't1', agent: 'claude', writable: true, session: '%1', earlier: 0, limit: 100, state: 'Idle', approval: null },
   footer: { observed: true, model: 'Opus 5.5', mode: 'default', notices: [] },
@@ -70,7 +73,8 @@ async function main() {
       await page.goto(`${ORIGIN}/chat/`)
       await page.locator('.chat-panel[data-pane="%1"]').first().waitFor()
       if (width < 800) await page.getByRole('button', { name: 'Open sessions', exact: true }).click()
-      await page.getByRole('button', { name: 'Settings', exact: true }).click()
+      const launcher = page.locator(width < 800 ? 'dialog.drawer[open]' : '.app-rail')
+      await launcher.getByRole('button', { name: 'Settings', exact: true }).click()
       await settings.waitFor()
     }
 

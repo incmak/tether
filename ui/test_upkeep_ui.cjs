@@ -4,7 +4,7 @@
 // Run: cd ui && npm run test:ui (or DIST=<build> SHOTS=<folder> node test_upkeep_ui.cjs).
 const fs = require('node:fs/promises')
 const path = require('node:path')
-const { getBrowser } = require('./browser_test_helper.cjs')
+const { getBrowser, emptyApiFixtures } = require('./browser_test_helper.cjs')
 
 const DIST = path.resolve(process.env.DIST || path.join(__dirname, 'dist'))
 const SHOTS = process.env.SHOTS || ''
@@ -27,7 +27,18 @@ const fresh = () => ({
       { id: 'c2c2c2c2', text: 'When a review pauses at the round limit, split the change before the next round.', kind: 'avoid', quote: '', tab: 'Ops report 2026-11-17', at: NOW - 2900, project: 'aaaaaaaaaaaa', project_name: 'tether' }] },
 })
 const noteText = '# Postmortem 2026-11-17: tether\n\n## Numbers\n- Commits: 14 (11 verified, 2 "Verified: none", 1 no stamp)\n- Deploys: 5 (5 verified)\n\n## Commits without verification\n- `4c1e9a0` 11:20 Tasks: one list (no Verified stamp; tether)\n\n## What to learn\n- One commit had no stamp: the commit was made from a second terminal that has no hook.\n'
+const autoReview = { agent: 'auto', model: 'auto', effort: 'auto' }
 const base = {
+  'autonomy/review': emptyApiFixtures['autonomy/review'],
+  reminders: emptyApiFixtures.reminders,
+  undo: emptyApiFixtures.undo,
+  autonomy: {
+    levels: ['Check-in', 'Guided', 'Standard', 'Trusted', 'Autopilot', 'Full auto'].map((name, level) => ({ level, name, summary: '' })),
+    global: 2, level: 2, source: 'global', project: null,
+    reviewers: { critical: autoReview, normal: autoReview, light: autoReview }, tiers: ['critical', 'normal', 'light'],
+    models: { claude: [], codex: [] }, efforts: ['low', 'medium', 'high', 'xhigh', 'max'],
+    learning: { enabled: true, global: [] },
+  },
   chat: { messages: [], busy: false, thread: '%1', agent: 'claude', writable: true, session: '%1', earlier: 0, limit: 100, state: 'Idle', approval: null },
   footer: { observed: true, model: 'Opus 5.5', mode: 'default', notices: [] }, subagents: { main: { model: null, context: null, title: null }, agents: [], tasks: [] },
   'projects/marks': {}, 'projects/backlog': { text: '' }, 'side-shells': { shells: [] }, update: { current: '0.0.0', latest: '0.0.0', available: false },
@@ -117,7 +128,8 @@ async function main() {
       await page.goto(`${ORIGIN}/chat/`)
       await page.locator('.chat-panel[data-pane="%1"]').first().waitFor()
       if (width < 800) await page.getByRole('button', { name: 'Open sessions', exact: true }).click()
-      await page.getByRole('button', { name: 'Settings', exact: true }).click()
+      const launcher = page.locator(width < 800 ? 'dialog.drawer[open]' : '.app-rail')
+      await launcher.getByRole('button', { name: 'Settings', exact: true }).click()
       await settings.getByRole('navigation', { name: 'Settings categories' })
         .getByRole('button', { name: /^Learning & upkeep/ }).click()
       await settings.getByRole('heading', { name: 'Learning & upkeep', exact: true }).waitFor()

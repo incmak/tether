@@ -7,7 +7,10 @@ Tether is a browser chat UI for Claude Code, Codex, and Antigravity in tmux, for
 - `server/`: Python standard-library server, agent adapters, fixtures, and tests.
 - `ui/`: React/Vite UI. Production builds go to `ui/dist`, served at `/chat/`.
 - `server/index.html` and `server/app.js`: legacy UI, served at `/mobile/chat/`.
-- Server checks: `cd server && python3 -m unittest discover -q`.
+- Server checks: `python3 scripts/run_tests.py server --jobs 8`, from the repository root.
+  It runs the same tests as `cd server && python3 -m unittest discover -q`, one new process for each test module, in about 3 minutes.
+  It fails when a module does not load the tests that discovery found.
+  CI runs the serial `discover` command. Run it too when you change test isolation or state that tests share: only one process shows leaks between modules.
   If you run a suite with `timeout`, add `-k 10s` so a leaked child cannot keep it alive after SIGTERM.
 - Run agent load tests, full test suites, builds and benchmarks in a low-weight scope.
   Use `systemd-run --user --scope --quiet --collect -p CPUWeight=20 -- COMMAND`.
@@ -37,7 +40,7 @@ A test that passes on one run and fails on another is a failure.
 - Do not add a sleep, a longer wait, or a retry to make a test pass.
 - Fix the cause: wait on a condition, isolate the state the test shares, or use a clock the test controls.
 - If you cannot fix it, delete the test. Give the reason in the commit message.
-- To find flaky tests, run `python3 scripts/run_tests.py server --label-flaky`. It runs each failed test once more, alone, and labels it `flaky` or `failed` in the report. The run still fails.
+- To find flaky tests, run `python3 scripts/run_tests.py server --jobs 8 --label-flaky`. It runs each failed test once more, alone, and labels it `flaky` or `failed` in the report. The run still fails.
 - This rule is for tests. Network steps in CI, such as a package download, can retry.
 
 ## Terminal screens change with each agent update

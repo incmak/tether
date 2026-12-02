@@ -9,12 +9,15 @@ try {
   const runner = path.join(dir, 'run_ui_tests.cjs')
   fs.copyFileSync(path.join(__dirname, 'run_ui_tests.cjs'), runner)
   fs.writeFileSync(path.join(dir, 'browser_test_helper.cjs'), '')
-  fs.writeFileSync(path.join(dir, 'test_unit.cjs'), 'throw new Error("unit file was selected")')
+  fs.writeFileSync(path.join(dir, 'test_unit.cjs'), 'console.log("unit file ran")')
 
-  const browserFiles = ['test_cold_load.cjs', 'test_responsive_files_ui.cjs', 'test_new_browser.cjs']
+  const wrappers = ['test_browser_live_view.cjs', 'test_responsive_tools_ui.cjs', 'test_extension_search.cjs']
+  const browserFiles = ['test_cold_load.cjs', 'test_responsive_files_ui.cjs', 'test_new_browser.cjs', ...wrappers]
   for (const name of browserFiles) {
-    fs.writeFileSync(path.join(dir, name), `
-      const { ${'getBrowser'} } = require('./browser_test_helper.cjs')
+    const header = wrappers.includes(name)
+      ? fs.readFileSync(path.join(__dirname, name), 'utf8').split(/\r?\n/, 1)[0]
+      : `const { ${'getBrowser'} } = require('./browser_test_helper.cjs')`
+    fs.writeFileSync(path.join(dir, name), `${header}
       const assert = require('node:assert/strict')
       assert.equal(process.env.TETHER_CDP_URL, '')
       assert.equal(process.env.MOBILE_TMUX_CONFIG, process.env.SHOTS)
@@ -38,7 +41,13 @@ try {
     assert.ok(result.stdout.includes(`=== ${name} ===\n${output}`), result.stdout)
     assert.equal(fs.readFileSync(path.join(shots, run, path.basename(name, '.cjs'), 'test.log'), 'utf8'), output)
   }
-  assert.ok(result.stdout.endsWith('FAIL test_responsive_files_ui.cjs: exit 7\n\nUI tests: 2 passed, 1 failed, 3 total\n'), result.stdout)
+  assert.ok(result.stdout.endsWith('FAIL test_responsive_files_ui.cjs: exit 7\n\nUI tests: 5 passed, 1 failed, 6 total\n'), result.stdout)
+
+  const unit = spawnSync(process.execPath, [runner, '--unit'], { cwd: dir, encoding: 'utf8', timeout: 10_000 })
+  assert.ifError(unit.error)
+  assert.equal(unit.status, 0, unit.stdout + unit.stderr)
+  assert.deepEqual([...unit.stdout.matchAll(/^=== (.+) ===$/gm)].map(match => match[1]), ['test_unit.cjs'])
+  assert.ok(unit.stdout.includes('unit file ran'))
   console.log('UI runner preserves selection, isolation, grouped output and failure status')
 } finally {
   fs.rmSync(dir, { recursive: true, force: true })

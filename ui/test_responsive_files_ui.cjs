@@ -3,7 +3,7 @@
 const http = require('node:http')
 const fs = require('node:fs/promises')
 const path = require('node:path')
-const { getBrowser, shotsDir } = require('./browser_test_helper.cjs')
+const { getBrowser, shotsDir, emptyApiFixtures } = require('./browser_test_helper.cjs')
 
 const DIST = path.resolve(process.env.DIST || path.join(__dirname, 'dist'))
 const SHOTS = shotsDir('responsive/files', process.env.PHASE || 'after')
@@ -35,6 +35,9 @@ const errorText = 'The_destination_is_not_writable_' + LONG.repeat(2)
 const usage = { used: 123456789012, quota: 9876543210123, count: 130 }
 const sharedFiles = entries.filter(e => !e.dir).slice(0, 4).map((e, i) => ({ id: 'share' + i, name: e.name, size: e.size, kind: i === 3 ? 'pdf' : 'text', mime: 'text/plain', created: new Date().toISOString(), modified: '2026-11-16', source: 'you', has_thumb: false }))
 const fixture = {
+  'autonomy/review': emptyApiFixtures['autonomy/review'],
+  reminders: emptyApiFixtures.reminders,
+  undo: emptyApiFixtures.undo,
   chat: { messages: [], busy: false, thread: 't3', agent: 'claude', writable: true, session: '%3', earlier: 0, limit: 100, state: 'Idle', approval: null },
   footer: { observed: true, model: 'Opus 5.5', mode: 'default', notices: [] },
   subagents: { main: { model: null, context: null, title: null }, agents: [], tasks: [] },
@@ -46,7 +49,7 @@ const fixture = {
 }
 
 async function main() {
-  let browser, page, server, failed = 0
+  let browser, page, server, pdfThumb, failed = 0
   const pageErrors = []
   const check = (name, ok, why = '') => { if (ok) console.log(`ok ${name}`); else { failed++; console.log(`FAIL ${name} ${why}`) } }
   try {
@@ -90,6 +93,13 @@ async function main() {
         if (key === 'files/raw' && /\.(docx|pptx)$/.test(url.searchParams.get('path') || '')) return route.fulfill({ contentType: 'application/octet-stream', body: await fs.readFile(path.join(FIXTURES, 'responsive.' + url.searchParams.get('path').split('.').pop())) })
         if (key === 'files/raw' && url.searchParams.get('path')?.endsWith('.xlsx')) return route.fulfill({ contentType: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet', body: officeBytes })
         if (key === 'share/raw/share3') return route.fulfill({ contentType: 'application/pdf', body: Buffer.from(pdf) })
+        if (key === 'share/thumb/share3') {
+          if (route.request().method() === 'POST') {
+            pdfThumb = route.request().postDataBuffer()
+            return respond({ file: { ...sharedFiles[3], has_thumb: true } })
+          }
+          return pdfThumb ? route.fulfill({ contentType: 'image/jpeg', body: pdfThumb }) : route.fulfill({ status: 404 })
+        }
         if (key === 'files/raw') return route.fulfill({ contentType: 'text/plain', body: '# A heading\n\n' + LONG + '\n\nA link: [example](https://example.com)' })
         if (key === 'files/upload' || key === 'share/upload') {
           if (uploadIndex++ === 0 || finishUploads) return route.fulfill({ status: 403, json: { error: errorText } })

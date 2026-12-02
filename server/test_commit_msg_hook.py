@@ -952,7 +952,7 @@ signal.signal(signal.SIGTERM, signal.SIG_IGN)
 time.sleep(20)
 ''')
 
-        self.install(gate=gate, python=sys.executable)
+        self.install(gate=gate, python=sys.executable, deadline=1)
         original_path = self.env['PATH']
         bin_dir = self.root / 'limited-bin'
         bin_dir.mkdir()
@@ -985,7 +985,7 @@ time.sleep(20)
                     self.script(self.hook, f'set -e\n{line}')
                 else:
                     self.hook.unlink()
-                    self.install()
+                    self.install(deadline=1)
                 start = time.monotonic()
                 self.commit('-m', 'the gate must fail open')
                 self.assertLess(time.monotonic() - start, 15)
@@ -1004,11 +1004,13 @@ time.sleep(20)
                 continue
             self.assertNotEqual(argv, [b'sleep', b'37', b''], f'timer survived the hook at {process}')
 
-    def test_cli_fails_open_after_five_seconds_without_the_wrapper(self):
+    def test_cli_fails_open_after_its_time_limit_without_the_wrapper(self):
+        self.assertEqual(commit_gate.CLI_SECONDS, 5)
         launcher = (
             'import runpy, sys, time\n'
             'main = runpy.run_path(sys.argv[1])["_main"]\n'
             'main.__globals__["commit_msg"] = lambda *args, **kwargs: time.sleep(60)\n'
+            'main.__globals__["CLI_SECONDS"] = 1\n'
             'sys.exit(main(["commit-msg", "unused"]))\n'
         )
         start = time.monotonic()

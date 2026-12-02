@@ -31,6 +31,9 @@ Run each command from the repository root:
 (cd ui && npm ci && npx tsc -b && npx eslint . && npm run build)
 ```
 
+For a faster local run of the same server tests, use `python3 scripts/run_tests.py server --jobs 8`.
+It runs each test module in its own process, 8 at a time.
+
 If you run a suite with `timeout`, add `-k 10s` so a leaked child cannot keep it alive after SIGTERM.
 
 Fork pull requests need no secrets for CI. First-time contributors may need the maintainer to approve the workflow run.
