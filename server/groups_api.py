@@ -17,7 +17,7 @@ import undo
 
 PREFIX = '/mobile/api/groups/'
 BODY_LIMIT = 16384
-WRITES = {PREFIX + name for name in ('create', 'rename', 'move', 'ungroup', 'remove', 'arrange', 'reorder', 'close')}  # server.py TMUX_WRITES
+WRITES = {PREFIX + name for name in ('create', 'rename', 'color', 'move', 'ungroup', 'remove', 'arrange', 'reorder', 'close')}  # server.py TMUX_WRITES
 
 
 def handles(path):
@@ -184,6 +184,8 @@ def post(handler, run=subprocess.run, sessions=lambda: [], *, fresh=None, status
         group_id = _group(body.get('group'))
         if name == 'rename':
             return {'group': undo.group_rename(session_id, group_id, body.get('name'), run)}
+        if name == 'color':
+            return {'group': groups.set_color(session_id, group_id, body.get('color'), run)}
         if name == 'ungroup':
             undo.group_ungroup(session_id, group_id, run, by_user=True)
         else:

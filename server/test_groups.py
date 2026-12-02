@@ -971,6 +971,29 @@ def run(argv, **kwargs):
         tmux_merge.break_out(self.a2, run=run)
         self.assertEqual(self.label(self.a2), '')
 
+    def test_color_route_preserves_colors_across_stack_writes(self):
+        run = self.run_tmux
+        docs = groups.create(self.a, 'Docs', run)
+        other = groups.create(self.a, 'Other', run)
+
+        def color(group, value, session=self.a):
+            handler = Handler(groups_api.PREFIX + 'color', {'session': session, 'group': group, 'color': value})
+            groups_api.post(handler, run)
+            return handler.status, handler.body
+
+        self.assertEqual(color(docs['id'], 'blue'), (200, {'group': dict(docs, color='blue')}))
+        self.assertEqual(color(other['id'], 'orange'), (200, {'group': dict(other, color='orange')}))
+        for invalid in ('teal', ['red'], None):
+            self.assertEqual(color(docs['id'], invalid)[0], 400)
+        self.assertEqual(color(docs['id'], 'red', self.b)[0], 404)
+        self.assertEqual(color('bad-id', 'red')[0], 400)
+
+        renamed = groups.rename(self.a, docs['id'], 'Guides', run)
+        self.assertEqual(renamed['color'], 'blue')
+        groups.reorder(self.a, [other['id'], docs['id']], run)
+        third = groups.create(self.a, 'Third', run)
+        self.assertEqual(groups.all_groups(run)[self.a], [dict(other, color='orange'), renamed, third])
+
     def test_http_routes(self):
         run = self.run_tmux
 
@@ -1043,6 +1066,17 @@ class CliAndServerTests(unittest.TestCase):
             create.assert_called_once()
         self.assertTrue(groups_api.WRITES <= server.TMUX_WRITES)
         self.assertIn('/mobile/api/groups/move', server.TMUX_WRITES)
+
+    def test_color_requires_the_same_write_headers_as_rename(self):
+        route = '/mobile/api/groups/color'
+        body = {'session': '$1', 'group': 'gaaaaaaaa', 'color': 'grey'}
+        with mock.patch.object(groups, 'set_color', return_value={'id': body['group'], 'color': 'grey'}) as save:
+            self.assertEqual(self.request(route, body, {'X-Codex-Mobile': ''})[0], 403)
+            self.assertEqual(self.request(route, body, {'Origin': 'http://evil.test'})[0], 403)
+            save.assert_not_called()
+            self.assertEqual(self.request(route, body)[0], 200)
+            save.assert_called_once()
+        self.assertIn(route, server.TMUX_WRITES)
 
     def test_split_checks_the_group_and_marks_each_placement_as_user_placed(self):
         with mock.patch.object(server, 'choose'), \
