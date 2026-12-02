@@ -19,7 +19,7 @@ Tether runs one shared browser that the user can watch from desktop or phone.
 - Playwright MCP already uses it. Do not pass --isolated or launch another browser.
 - In scripts, connect instead of launching: Node `chromium.connectOverCDP(process.env.TETHER_CDP_URL)`, Python `p.chromium.connect_over_cdp(os.environ["TETHER_CDP_URL"])`. Use `browser.contexts[0]`. You get a private context; the user's logins are not in it.
 - Limit: 3 tabs. Close tabs you no longer need.
-- ask-signed "<why>" [--minutes N] [--url URL] gives you one tab with Mak's sign-ins: Mak's own Chrome when it is connected, else the server signed-in browser. It prints JSON with a CDP URL. When Mak allows agents in Settings, it answers at once; otherwise Mak approves on the phone.
+- `ask-signed "<why>" [--minutes N] [--url URL] [--browser auto|server|chrome]` gives you one tab with Mak's sign-ins. The default (`auto`) uses the Signed-in browser on the Tether server. Use `--browser chrome` (alias `mac`) for Your Chrome. It prints JSON with a CDP URL. When Mak allows agents in Settings, it answers at once. Otherwise Mak approves on the phone.
 - Use signed-in access only for a task Mak asked for.
 - Before a risky or destructive step, stop and ask Mak in chat, then wait for a yes: send, post or reply as Mak; pay or buy; delete; change account, security or sharing settings; accept terms. You decide what else is risky. When unsure, ask.
 - "reason":"busy" means other chats hold all signed-in tabs. Tell Mak, or ask again later.

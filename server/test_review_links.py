@@ -6764,6 +6764,46 @@ class ReviewLinksTests(unittest.TestCase):
         self.assert_deferred_request(self.NEXT)
         self.assertEqual(self.saved_review_cap(), cap)
 
+    def test_idle_deferral_probe_waits_for_an_unconfirmed_gate_row_and_then_requests(self):
+        # B527: a gate row that cannot establish the worktree holds the request. The deferral stays until it can.
+        self.defer_between_polls('claude', 'commit')
+        self.head = self.NEXT
+        self.scope.side_effect = lambda entry: review_links.SCOPE_UNCONFIRMED
+
+        with own_time(review_links, time=Mock(return_value=self.notice_at + 1)) as wall:
+            self.observe(elapsed=0)
+            self.send.assert_not_called()
+            self.assertIn('deferred', self.links()[0])
+            self.assertIn('scope_retry_at', self.links()[0])
+
+            self.scope.side_effect = None
+            wall.return_value += 10
+            self.observe(elapsed=10)
+
+        self.assert_deferred_request(self.NEXT)
+
+    def test_unreadable_turn_does_not_pause_cap_when_an_unconfirmed_gate_row_times_out(self):
+        self.observe_working_during_deferral('commit')
+        self.change_deferred_work('commit')
+        rows = self.rows()
+        next(row for row in rows if row.get('reviewer') == '%12').update(scope_since=1, scope_ticks=4, scope_retry_at=61)
+        self.file.write_text(json.dumps(rows))
+        cap = self.saved_review_cap()
+        self.scope.side_effect = lambda entry: review_links.SCOPE_UNCONFIRMED
+
+        with own_time(review_links, time=Mock(return_value=100)):
+            self.observe(**{'%13': 'Idle'})
+            self.send.assert_not_called()
+            self.assertIn('deferred', self.links()[0])
+            self.assertTrue(self.links()[0]['seen_working'])
+            self.assertEqual(self.saved_review_cap(), cap)
+
+            self.scope.side_effect = None
+            self.observe(elapsed=review_links.DEFER_PROBE_GAP)
+
+        self.assert_deferred_request(self.NEXT)
+        self.assertEqual(self.saved_review_cap(), cap)
+
     def test_idle_deferral_probes_unchanged_work_immediately_and_throttles_later_reads(self):
         for wait in ('commit', 'change'):
             with self.subTest(wait=wait):
@@ -9539,7 +9579,7 @@ class ApprovalTurnFixture(unittest.TestCase):
         review_links.observe(
             [self.worker, self.reviewer], status, self.send,
             lambda entry: "Done." if entry["id"] == self.worker["id"] else "Ready.",
-            work_mark=self.work_mark, scope=self.scope, commit=self.commit, fresh=status,
+            alert=getattr(self, 'alert', None), work_mark=self.work_mark, scope=self.scope, commit=self.commit, fresh=status,
             review_reply=lambda entry, request_id: self.verdict,
             turn_source=lambda entry: self.turn_source, folder=getattr(self, 'folder', None),
         )
@@ -9707,7 +9747,7 @@ class ApprovalTurnWorktreeTests(ApprovalTurnFixture):
         self.assertTrue(self.reviewer_should_stay_open())
 
     # Round 2 worktree routing and partial Git read cases.
-    def test_request_during_a_pending_commit_names_the_previous_head_and_rejects_its_approval(self):
+    def test_pending_commit_waits_for_landing_before_requesting_approval(self):
         previous_head = self.git("rev-parse", "HEAD", cwd=self.reviewed)
         self.observe("Working")
         hooks = self.root / "hooks"
@@ -9733,21 +9773,108 @@ class ApprovalTurnWorktreeTests(ApprovalTurnFixture):
             self.assertEqual(row["git_pid"], git.pid)
             self.assertEqual(commit_gate.record_landed(row), "pending")
             self.observe()
-            self.assertEqual(self.send.call_count, 1)
-            self.assertEqual(self.send.call_args.args[0], self.reviewer)
-            with self.subTest(phase="request while the hook runs"):
-                self.assertIn(f"Commit under review: {previous_head} in {folder}", self.send.call_args.args[1])
+            self.send.assert_not_called()
 
         current_head = self.git("rev-parse", "HEAD", cwd=self.reviewed)
         self.assertNotEqual(current_head, previous_head)
         self.assertIs(commit_gate.record_landed(row), True)
-        sent_before = self.send.call_count
+        self.observe()  # same completed turn, now with proof of the landing
+        self.send.assert_called_once()
+        self.assertEqual(self.send.call_args.args[0], self.reviewer)
+        self.assertIn(f"Commit under review: {current_head} in {folder}", self.send.call_args.args[1])
         self.deliver_approval(previous_head)
-        self.assertTrue(all(call.args[0] == self.reviewer for call in self.send.call_args_list[sent_before:]))
+        self.send.assert_called_once()
         self.observe()
         self.assertEqual(self.send.call_count, 2)
         self.assertEqual(self.send.call_args.args[0], self.reviewer)
         self.assertIn(f"Commit under review: {current_head} in {folder}", self.send.call_args.args[1])
+        self.deliver_approval(current_head)
+        approved = review_links.approved_commits()[self.worker['id']][self.reviewer['id']]
+        self.assertEqual(approved['commit'], current_head)
+        self.assertEqual(approved['folder'], str(self.reviewed))
+
+    def test_unconfirmed_follow_up_retries_the_same_completion(self):
+        folder = self.another_worktree()
+        previous = self.approve_reviewed_worktree()
+        self.observe("Working")
+        self.record_gate_check(folder=str(folder))  # a legacy row cannot prove a landing
+        for _ in range(review_links.VERIFY_TICKS):
+            self.observe()
+        self.assertEqual(self.send.call_count, 2)
+        approved = review_links.approved_commits()[self.worker['id']][self.reviewer['id']]
+        self.assertEqual(approved['commit'], previous)
+        self.assertTrue(self.reviewer_should_stay_open())
+
+        head = self.commit_in(folder, "A confirmed follow-up")
+        for _ in range(2):
+            self.observe()
+        text = self.assert_follow_up_requested()
+        self.assertIn(f"Commit under review: {head} in {shlex.quote(str(folder))}", text)
+
+    def test_unconfirmed_request_needs_git_proof_before_retry_can_send(self):
+        folder = self.root / 'worktree without reflog'
+        self.git('init', '-q', '-b', 'main', str(folder))
+        self.git('config', 'core.logAllRefUpdates', 'false', cwd=folder)
+        self.git('commit', '--allow-empty', '-qm', 'Base without reflog', cwd=folder)
+        self.record_gate_check(folder=str(folder))  # legacy attempt with no landing proof
+        self.alert = Mock()
+
+        for count in (1, 2):  # a new user turn without Git proof still cannot send a request
+            self.worker_turn()
+            self.now += review_links.SCOPE_WAIT
+            self.observe()
+            self.send.assert_not_called()
+            self.assertFalse(self.reviewer_should_stay_open())  # the ordinary idle rules apply after the pause
+            self.assertEqual(self.alert.call_count, count)
+
+        self.observe('Working')
+        self.commit_in(folder, 'Commit still has no reflog')
+        self.observe()
+        self.now += review_links.SCOPE_WAIT
+        self.observe()
+        self.send.assert_not_called()
+        self.assertFalse(review_links.approved_commits())
+        self.assertTrue(any(row.get('unreadable') for row in json.loads(self.store.read_text())))
+
+        self.git('config', 'core.logAllRefUpdates', 'true', cwd=folder)
+        self.observe('Working')
+        head = self.commit_in(folder, 'Commit with landing evidence')
+        self.observe()
+        self.send.assert_called_once()
+        self.assertEqual(self.send.call_args.args[0], self.reviewer)
+        self.assertIn(f'Commit under review: {head} in {shlex.quote(str(folder))}', self.send.call_args.args[1])
+        recovery = (
+            'Review needs you',
+            '“B286 test”: Tether could not verify the latest Git commit attempt. '
+            'Enable the HEAD reflog in the worktree you want reviewed. '
+            'Make sure the Tether commit gate reads the final commit message. '
+            'Make a new commit there. Then answer in that tab to retry the review.',
+            self.worker['id'],
+        )
+        self.assertEqual([notice.args for notice in self.alert.call_args_list], [recovery] * 3)
+
+    def test_bound_approval_uses_its_worktree_after_a_newer_unconfirmed_row(self):
+        self.worker_turn()
+        previous = self.git('rev-parse', 'HEAD', cwd=self.reviewed)
+        self.assertIn(f'Commit under review: {previous}', self.send.call_args.args[1])
+        self.record_gate_check(folder=str(self.another_worktree()))
+        self.deliver_approval(previous)
+        self.assertEqual(self.send.call_count, 2)
+        self.assertEqual(self.send.call_args.args[0], self.worker)
+        approved = review_links.approved_commits()[self.worker['id']][self.reviewer['id']]
+        self.assertEqual(approved['commit'], previous)
+        self.assertEqual(approved['folder'], str(self.reviewed))
+
+    def test_unbound_approval_cannot_use_an_unconfirmed_gate_row(self):
+        with patch.object(self, 'scope', return_value=None):
+            self.worker_turn()
+        self.send.assert_called_once()
+        self.assertNotIn('Commit under review:', self.send.call_args.args[1])
+        self.record_gate_check(folder=str(self.another_worktree()))
+        self.verdict = 'APPROVED'
+        self.observe()
+        self.send.assert_called_once()
+        self.assertFalse(review_links.approved_commits())
 
     def test_request_names_worktree_with_detected_edit(self):
         self.git("merge", "--ff-only", "reviewed")
