@@ -2,7 +2,7 @@ import { useEffect, useId, useMemo, useRef, useState } from 'react'
 import type { FormEvent } from 'react'
 import { AlarmClock, BellRing, Check, ChevronRight, ClipboardList, Pencil, Repeat as RepeatIcon, RotateCcw, SquareTerminal, Trash2, Undo2, X } from 'lucide-react'
 import type { Api } from './api'
-import { CLOCK_CHANGED, errorText, noResponse, serverNow, serverTimeAt } from './api'
+import { CLOCK_CHANGED, clockMark, errorText, markedServerTime, noResponse, serverNow, type ClockMark } from './api'
 import type { Pane } from './api'
 import { useModal } from './hooks'
 import { Bone } from './Skeleton'
@@ -23,14 +23,14 @@ const nowSeconds = () => serverNow() / 1000
 const WHO: Record<string, string> = { you: '', codex: 'Codex', claude: 'Claude', antigravity: 'Antigravity' }
 const byLabel = (by: string) => by === 'you' ? '' : `Set by ${WHO[by.split(':')[0]] || by}`
 
-/** A quick pick keeps the device moment of the click until the text changes. Its time is read from that moment on
- *  the current server-time estimate, so a reply that corrects the clock also corrects "In 1 h" and "Tomorrow". */
-export interface When { text: string; picked?: number }
+/** A quick pick keeps a mark of the click until the text changes. A reply that shows the estimate was wrong at the
+ *  click corrects "In 1 h" and "Tomorrow"; a device clock change or a slow reply after the click does not move them. */
+export interface When { text: string; picked?: ClockMark }
 const EMPTY: When = { text: '' }
 
 const pickedSchedule = (when: When, zone: string, reference?: WallOffset | null): Schedule | null =>
   when.picked === undefined ? null
-    : quickPicks(serverTimeAt(when.picked) / 1000, zone, reference).find(pick => pick.typed === when.text)?.schedule ?? null
+    : quickPicks(markedServerTime(when.picked) / 1000, zone, reference).find(pick => pick.typed === when.text)?.schedule ?? null
 
 function useSchedule(api: Api, when: When, now: number, onClock: (now: number) => void, zone: string, reference?: WallOffset | null) {
   const request = useMemo(() => pickedSchedule(when, zone, reference) ?? parseWhen(when.text, now, zone, reference),
@@ -101,7 +101,7 @@ function WhenField({ id, when, onChange, schedule, now, label, picks }: {
     {error && <button type="button" className="secondary sm" onClick={() => { retry(); input.current?.focus() }}>Retry time check</button>}
     {picks && <div className="reminder-picks" role="group" aria-label="Quick times">
       {picks.map(pick => <button key={pick.label} type="button" className="secondary sm reminder-pick"
-        aria-pressed={when.picked !== undefined && value === pick.typed} onClick={() => onChange({ text: pick.typed, picked: Date.now() })}>{pick.label}</button>)}
+        aria-pressed={when.picked !== undefined && value === pick.typed} onClick={() => onChange({ text: pick.typed, picked: clockMark() })}>{pick.label}</button>)}
     </div>}
   </div>
 }
@@ -332,7 +332,7 @@ export function RemindersSheet({ api, polled, panes, current, onOpenPane, onOpen
         const correctedAt = nowSeconds()
         setNow(correctedAt)
         if (when.picked !== undefined) {
-          const corrected = { text: when.text, picked: Date.now() }
+          const corrected = { text: when.text, picked: clockMark() }
           setWhen(current => current === when ? corrected : current)
         }
       }

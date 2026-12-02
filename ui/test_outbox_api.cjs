@@ -162,8 +162,69 @@ test('A reply that moves the server-time estimate by more than a second announce
   const dated = at => Response.json({}, { headers: { Date: new Date(at).toUTCString(), 'Cache-Control': 'no-store' } })
   response = dated(device + 4 * 3_600_000)
   await client.request('reminders')
-  assert.equal(client.serverTimeAt(device - 1000), device + 4 * 3_600_000 - 1000)
+  assert.equal(client.serverNow(), device + 4 * 3_600_000)
   response = dated(device + 4 * 3_600_000)
   await client.request('reminders')
   assert.deepEqual(events.filter(type => type === client.CLOCK_CHANGED), [client.CLOCK_CHANGED])
+})
+
+function clockedApi(clock) {
+  let response
+  const events = []
+  const client = api(async () => {
+    const reply = response
+    if (clock.delay) { clock.device += clock.delay; clock.steady += clock.delay }
+    return reply
+  }, true, AbortSignal, {
+    Date: { now: () => clock.device, parse: Date.parse }, performance: { now: () => clock.steady },
+    localStorage: { getItem: () => null, setItem: () => {} },
+    window: { dispatchEvent: event => events.push(event.type) }, Event: class { constructor(type) { this.type = type } },
+  })
+  const reply = async (at, delay = 0) => {
+    response = Response.json({}, { headers: { Date: new Date(at).toUTCString(), 'Cache-Control': 'no-store' } })
+    clock.delay = delay
+    await client.request('reminders')
+    clock.delay = 0
+  }
+  return { client, events, reply }
+}
+
+test('A device clock change after a mark does not move the server time of the mark', async () => {
+  const server = Date.UTC(2026, 10, 18, 6, 30)
+  const clock = { device: server, steady: 0 }
+  const { client, events, reply } = clockedApi(clock)
+  await reply(server)
+  const mark = client.clockMark()
+  // The device clock goes back 30 minutes, 5 seconds after the click.
+  clock.device = server - 1_800_000 + 5000
+  clock.steady = 5000
+  assert.equal(client.markedServerTime(mark), server)
+  await reply(server + 5000)
+  assert.equal(client.serverNow(), server + 5000)
+  assert.deepEqual(events.filter(type => type === client.CLOCK_CHANGED), [client.CLOCK_CHANGED])
+  assert.equal(client.markedServerTime(mark), server)
+})
+
+test('A reply that shows the estimate was wrong at a mark corrects the mark', async () => {
+  const device = Date.UTC(2026, 10, 18, 6, 30)
+  const clock = { device, steady: 0 }
+  const { client, reply } = clockedApi(clock)
+  const mark = client.clockMark()
+  clock.device += 2000
+  clock.steady += 2000
+  await reply(device + 2000 - 4 * 3_600_000)
+  assert.equal(client.markedServerTime(mark), device - 4 * 3_600_000)
+})
+
+test('A slow reply that agrees with the earlier replies keeps the estimate', async () => {
+  const server = Date.UTC(2026, 10, 18, 18, 29, 58)
+  const clock = { device: server, steady: 0 }
+  const { client, events, reply } = clockedApi(clock)
+  await reply(server)
+  // Sent at 23:59:59 in Kolkata, written at 23:59:59, received 4 seconds later, after midnight.
+  clock.device += 1000
+  clock.steady += 1000
+  await reply(server + 1000, 4000)
+  assert.equal(client.serverNow(), clock.device)
+  assert.deepEqual(events.filter(type => type === client.CLOCK_CHANGED), [])
 })

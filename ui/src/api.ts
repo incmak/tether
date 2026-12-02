@@ -527,13 +527,46 @@ try {
   if (Number.isFinite(stored)) serverClockOffset = stored
 } catch { /* A response can still supply the offset. */ }
 
+/** The offsets that every reply since the last disagreement allows, in ms. Null until the first dated reply. */
+let offsetRange: [number, number] | null = null
+
 export function serverNow() {
-  return serverTimeAt(Date.now())
+  return Date.now() + serverClockOffset
 }
 
-/** The server time of a device moment, on the current estimate. A later reply can correct it. */
-export function serverTimeAt(device: number) {
-  return device + serverClockOffset
+/** A steady clock that a device clock change does not move. */
+const steadyNow = () => typeof performance === 'undefined' ? Date.now() : performance.now()
+
+/** A device moment with the server-time estimate of that moment. */
+export interface ClockMark { device: number; steady: number; offset: number }
+
+export function clockMark(): ClockMark {
+  return { device: Date.now(), steady: steadyNow(), offset: serverClockOffset }
+}
+
+/** A change of the device clock and the change of the offset it causes cancel out to within this margin. */
+const SAME_MOMENT_MS = 2000
+
+/** The server time of a marked moment. A reply that shows the estimate was wrong at the mark corrects it. A device
+ *  clock change after the mark also moves the offset, but the estimate at the mark was right, so the mark keeps it. */
+export function markedServerTime(mark: ClockMark) {
+  const change = serverClockOffset - mark.offset
+  const deviceChange = Date.now() - mark.device - (steadyNow() - mark.steady)
+  return mark.device + (Math.abs(change + deviceChange) <= SAME_MOMENT_MS ? mark.offset : serverClockOffset)
+}
+
+/** The server wrote the Date header, cut to the second, between the send and the receipt. A reply that agrees with the
+ *  earlier ones only narrows the range, so a slow reply does not move the estimate. A reply that disagrees, after a
+ *  device or server clock change, starts a new range. */
+function learnServerTime(serverTime: number, sent: number, received: number) {
+  const low = serverTime - received, high = serverTime + 1000 - sent
+  const agrees = offsetRange !== null && low <= offsetRange[1] && high >= offsetRange[0]
+  offsetRange = agrees && offsetRange ? [Math.max(low, offsetRange[0]), Math.min(high, offsetRange[1])] : [low, high]
+  const previous = serverClockOffset
+  if (previous < offsetRange[0] || previous > offsetRange[1]) serverClockOffset = agrees
+    ? Math.min(Math.max(previous, offsetRange[0]), offsetRange[1]) : low
+  try { localStorage.setItem(SERVER_CLOCK_OFFSET, String(serverClockOffset)) } catch { /* Keep the offset in memory. */ }
+  if (Math.abs(serverClockOffset - previous) > 1000 && typeof window !== 'undefined') window.dispatchEvent(new Event(CLOCK_CHANGED))
 }
 
 /** Sent when a reply moves the server-time estimate by more than a second. */
@@ -552,6 +585,7 @@ function announceApiSuccess() {
 
 async function apiResponse(path: string, init: RequestInit, caller?: AbortSignal, announce = true) {
   let response: Response
+  const sent = Date.now()
   try {
     response = await reach(`/mobile/api/${path}`, init)
   } catch (error) {
@@ -560,10 +594,7 @@ async function apiResponse(path: string, init: RequestInit, caller?: AbortSignal
   const serverTime = Date.parse(response.headers.get('Date') ?? '')
   // A reply from the HTTP cache has an old Date. Tether marks its live API replies no-store or no-cache.
   if (Number.isFinite(serverTime) && /no-store|no-cache/.test(response.headers.get('Cache-Control') ?? '')) {
-    const previous = serverClockOffset
-    serverClockOffset = serverTime - Date.now()
-    try { localStorage.setItem(SERVER_CLOCK_OFFSET, String(serverClockOffset)) } catch { /* Keep the offset in memory. */ }
-    if (Math.abs(serverClockOffset - previous) > 1000 && typeof window !== 'undefined') window.dispatchEvent(new Event(CLOCK_CHANGED))
+    learnServerTime(serverTime, sent, Date.now())
   }
   if (announce && (response.ok || response.status === 304)) announceApiSuccess()
   return response

@@ -118,7 +118,9 @@ async function open(t, browser, origin, viewport, {
         const first = ++reads === 1
         if (first && loadGate) await loadGate
         if (first && failFirst) return route.fulfill({ status: 503, json: { error: 'Reminders fixture unavailable' } })
-        // dated.at: the server time this list reply states, or null for a reply without a usable Date.
+        // dated.hold: a promise that holds this list reply in flight. dated.at: the server time the reply states, read
+        // after the hold, or null for a reply without a usable Date.
+        if (dated?.hold) await dated.hold
         const at = dated ? dated.at : skew ? now : null
         const headers = at !== null ? { Date: new Date(at * 1000).toUTCString(), 'Cache-Control': 'no-store' } : undefined
         return route.fulfill({ headers, json: { reminders: [...live.values()], deleted: [...deleted.values()], now, now_local: nowLocal } })
@@ -683,6 +685,52 @@ test('Reminders in Chromium', async t => {
       })
     })
   }
+
+  await t.test('In 1 h keeps the picked time when the device clock goes back and a reply corrects the estimate', async t => {
+    const dated = { at: NOW }
+    const { page, sheet } = await open(t, browser, origin, phone, { now: NOW, dated })
+    await page.waitForFunction(() => localStorage.getItem('tether.server-clock-offset') === '0')
+    dated.at = null
+    // The device clock runs from NOW, so Date and the steady clock move together, as on a real device.
+    await page.clock.setSystemTime(new Date(NOW * 1000))
+    await sheet.getByRole('textbox', { name: 'Remind me to' }).fill('Keep the time I picked')
+    await button(sheet, 'In 1 h').click()
+    const device = await page.evaluate(() => Date.now())
+    await page.clock.setSystemTime(new Date(device - 1_800_000))
+    dated.at = Math.floor(device / 1000)
+    await page.evaluate(() => window.dispatchEvent(new Event('tether-reminders-changed')))
+    await page.waitForFunction(() => Number(localStorage.getItem('tether.server-clock-offset')) > 1_700_000)
+    const { due, ...rest } = await post(page, 'add', () => button(sheet, 'Add reminder').click())
+    assert.deepEqual(rest, { text: 'Keep the time I picked', repeat: null })
+    assert.ok(Math.abs(due - (NOW + 3600)) <= 5, `due ${due - NOW} s after the pick, expected 3600`)
+  })
+
+  await t.test('Tomorrow 10:00 picked after midnight keeps its day when a slow reply written before midnight arrives', async t => {
+    const before = Date.parse('2026-11-18T18:29:58Z') / 1000
+    let release
+    const dated = { at: before }
+    const { page, sheet } = await open(t, browser, origin, phone, { now: before, dated })
+    await page.waitForFunction(() => localStorage.getItem('tether.server-clock-offset') === '0')
+    dated.at = null
+    dated.hold = new Promise(resolve => { release = resolve })
+    await page.clock.setFixedTime(new Date((before + 1) * 1000))
+    const sent = page.waitForRequest(request => new URL(request.url()).pathname === `${API}reminders`)
+    const slow = page.waitForResponse(response => new URL(response.url()).pathname === `${API}reminders`)
+    await page.evaluate(() => window.dispatchEvent(new Event('tether-reminders-changed')))
+    await sent
+    // The click is at 00:00:01 in Kolkata, so Tomorrow is 20 November.
+    await page.clock.setFixedTime(new Date((before + 3) * 1000))
+    await sheet.getByRole('textbox', { name: 'Remind me to' }).fill('Keep the day I picked')
+    await button(sheet, 'Tomorrow 10:00').click()
+    await page.clock.setFixedTime(new Date((before + 5) * 1000))
+    dated.at = before + 1
+    dated.hold = null
+    release()
+    await slow
+    assert.deepEqual(await post(page, 'add', () => button(sheet, 'Add reminder').click()), {
+      text: 'Keep the day I picked', when: '2026-11-20T10:00:00', zone: KOLKATA, repeat: null,
+    })
+  })
 
   await t.test('sheet snooze sends durations for 10 min and 1 h and a wall time for Tomorrow', async t => {
     const next = reminder('R5', 'Review the log', { state: 'due', due: NOW - 300, occ: 7 })
