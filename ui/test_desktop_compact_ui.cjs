@@ -673,7 +673,7 @@ test('compact chat keeps its controls and composer inside the slot', async t => 
   const menu = bar.locator('.keys-menu')
 
   await visible(field.and(page.locator(':enabled')))
-  assert.equal(await bar.locator('.group-switch').textContent(), 'Release checks')
+  assert.equal(await bar.locator('.stack-pill[title="Holds the open chat"] .group-name').textContent(), 'Release checks')
   assert.equal(await first.locator('.group-row').count(), 0)
   await visible(bar.locator('.agent-status-chip'))
   await visible(bar.locator('.pins-status-chip'))
@@ -888,7 +888,7 @@ test('slot, tab and stack drags keep their own actions', async t => {
   assert.deepEqual(await ids(), ['%1', '%2'])
   await drag(first.locator('.chat-title'), other)
   assert.deepEqual(await ids(), ['%1', '%2'])
-  await drag(first.locator('.group-switch'), other)
+  await drag(first.locator('.stack-pill[title="Holds the open chat"]'), other)
   assert.deepEqual(await ids(), ['%1', '%2'])
 
   const saveOrder = page.waitForRequest(request => request.method() === 'POST' &&
@@ -897,15 +897,11 @@ test('slot, tab and stack drags keep their own actions', async t => {
   const order = (await saveOrder).postDataJSON().changes.paneOrder.$1
   assert.ok(order.indexOf('%2') < order.indexOf('%1'), JSON.stringify(order))
 
-  const groupMenu = page.getByRole('dialog', { name: 'Stacks', exact: true })
-  await move(tab('%3'), 1)
-  await page.mouse.down()
-  await move(first.locator('.group-switch'))
-  await visible(groupMenu)
-  const group = groupMenu.locator('button[data-group-drop=build]')
-  await move(group)
-  await page.mouse.up()
-  await hidden(groupMenu)
+  const group = first.locator('.stack-pill[data-group-drop="build"]')
+  await visible(group)
+  const savedMove = page.waitForResponse('**/mobile/api/groups/move')
+  await drag(tab('%3'), group)
+  assert.equal((await savedMove).status(), 200)
   assert.deepEqual(actions.find(action => action.endpoint === 'groups/move'), { endpoint: 'groups/move', session: '$1', pane: '%3', group: 'build' })
   assert.deepEqual(await ids(), ['%1', '%2'])
 
