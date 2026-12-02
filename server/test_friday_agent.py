@@ -3964,6 +3964,30 @@ class FridayAPITests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(frames.count(('dispatch', 'think_say')), 1)
         self.assertEqual(session.last_dispatch, dict(expected, ticket='test-ticket'))
 
+    async def test_thinking_say_sends_only_unsent_speech_after_an_interrupted_acknowledgment(self):
+        await self.check_thinking_say_after_interruption({'ok': True}, 'B')
+
+    async def test_thinking_say_keeps_unsent_speech_after_a_failure(self):
+        await self.check_thinking_say_after_interruption({'error': 'Could not relay.'}, 'A B')
+
+    async def check_thinking_say_after_interruption(self, first_result, next_text):
+        first = {'role': 'user', 'content': 'A'}
+        history = [{'role': 'assistant', 'content': 'What would you like to discuss?'}, first]
+        grant = dict(id='T1', pane='%12', thread='actual-thread', role=friday.THINK_ROLE)
+        live = dict(grant, state='ready', role_ok=True)
+        sent = []
+
+        def record_result(args):
+            sent.append(args['text'])
+            return first_result if len(sent) == 1 else {'ok': True}
+
+        with patch.object(friday, 'resolve_think_grant', return_value=live), patch.object(
+                friday, 'mint_think_ticket', return_value='test-ticket'):
+            _, frames = await self.tool_flow(history, [('', 1, [('think_say', {'text': 'A'}, record_result)]),
+                ('', 1, [('think_say', {'text': next_text}, record_result)])], think_grant=grant, next_speech='B')
+        self.assertEqual(frames.count(('dispatch', 'think_say')), 2)
+        self.assertEqual(sent, ['A', next_text])
+
     async def test_thinking_say_checks_controls_in_either_utterance(self):
         grant = dict(id='T1', pane='%12', thread='actual-thread', role=friday.THINK_ROLE)
         live = dict(grant, state='ready', role_ok=True)
@@ -3981,14 +4005,15 @@ class FridayAPITests(unittest.IsolatedAsyncioTestCase):
                     self.assertNotIn(('dispatch', 'think_say'), frames)
                     errors = [f.result for f in frames if isinstance(f, self.rt.FunctionCallResultFrame)
                               and f.function_name == 'think_say']
-                    stays_active = control == 'Read all of it.'
-                    expected = ('The user asked Friday to act on the thinking chat.' if stays_active
-                                or control == 'Close the thinking chat.' else friday.NO_THINK_GRANT)
+                    closes = control == 'Close the thinking chat.' and words[-1] == control
+                    stays_active = control == 'Read all of it.' or control == 'Close the thinking chat.' and not closes
+                    expected = ('The user asked Friday to act on the thinking chat.'
+                                if stays_active or closes else friday.NO_THINK_GRANT)
                     self.assertEqual(errors, [{'error': expected}])
                     self.assertIs(session.think_grant, grant if stays_active else None)
                     self.assertEqual(frames.count(('page', {'t': 'thinking', 'd': None})), int(not stays_active))
                     if control == 'Close the thinking chat.':
-                        self.assertIn(('dispatch', 'think_close'), frames)
+                        self.assertEqual(('dispatch', 'think_close') in frames, closes)
 
     async def test_thinking_say_excludes_speech_before_start_or_resume_without_an_acknowledgment(self):
         target = dict(id='T1', pane='%12', thread='actual-thread', role=friday.THINK_ROLE)
@@ -4107,6 +4132,30 @@ class FridayAPITests(unittest.IsolatedAsyncioTestCase):
         _, frames = await self.tool_flow(history, [('', 1, [close])], think_grant=grant,
             think_close_question=friday.ThinkCloseQuestion(expected, delivered=True))
         self.assertIn(('dispatch', 'think_close'), frames)
+
+    async def test_thinking_close_uses_only_the_final_utterance_after_its_question(self):
+        target = dict(id='T1', pane='%12', thread='actual-thread', state='ready', role_ok=True)
+        close = ('think_close', {}, {'ok': True})
+        for first, last, closes in (('Yes.', 'No, keep it open.', False),
+                                    ('Go ahead.', 'Wait, do not close it.', False),
+                                    ('No.', 'Yes.', True)):
+            for close_only in (False, True):
+                with self.subTest(first=first, last=last, close_only=close_only), patch.object(
+                        friday, 'resolve_think_grant', return_value=target) as resolve:
+                    question = friday.ThinkCloseQuestion(('T1', '%12', 'actual-thread'), delivered=True)
+                    grant = dict(id='T1', pane='%12', thread='actual-thread', role=friday.THINK_ROLE)
+                    if close_only:
+                        grant['close_only'] = question
+                    history = [{'role': 'assistant', 'content': friday.THINK_CLOSE_QUESTION},
+                               {'role': 'user', 'content': first}, {'role': 'user', 'content': last}]
+                    session, frames = await self.tool_flow(history, [('', 1, [close])], think_grant=grant,
+                                                           think_close_question=question)
+                    self.assertEqual(('dispatch', 'think_close') in frames, closes)
+                    if not closes:
+                        resolve.assert_not_called()
+                        result, = [frame.result for frame in frames if isinstance(frame, self.rt.FunctionCallResultFrame)]
+                        self.assertEqual(result, {'error': friday.THINK_CLOSE_REFUSAL})
+                    self.assertIs(session.think_grant, None if closes or close_only else grant)
 
     async def test_model_close_confirmation_requires_a_grant_and_successful_close(self):
         grant = dict(id='T1', pane='%12', thread='actual-thread', role=friday.THINK_ROLE)

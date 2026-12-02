@@ -1261,9 +1261,9 @@ def check_tool(name, args, source, last_user_text, used, previous_assistant='', 
             if args.get('skill') is not None and args['skill'] not in friday_think.PLANNING_SKILLS:
                 return 'Choose an allowed planning skill.'
         if name == 'think_close':
-            asked = any_utterance(user_texts, last_user_text, lambda words: think_close_requested(words, think_title))
-            yes = not live and any_utterance(user_texts, last_user_text,
-                                             lambda words: think_close_confirmed(words, previous_assistant))
+            words = user_texts[-1] if user_texts else last_user_text
+            asked = think_close_requested(words, think_title)
+            yes = not live and think_close_confirmed(words, previous_assistant)
             if name in used or not (asked or yes):
                 return THINK_CLOSE_REFUSAL
             if not think_grant or (think_grant.get('close_only') and not yes):
@@ -2767,6 +2767,8 @@ def runtime_types():
                 run.succeeded_action = True
                 if call.name in ('think_start', 'think_say', 'think_close'):
                     run.think_succeeded = True
+                if call.name == 'think_say':
+                    call.grant['speech_boundary'] = call.last_user_message
                 if call.name == 'think_close':
                     await self.session.clear_think_grant(call.grant)
             elif run.source == 'speech':
@@ -3300,6 +3302,7 @@ def runtime_types():
                 close_question = None
                 grant = getattr(self.session, 'think_grant', None)
                 spoken = []
+                last_user_message = None
                 if self.run_source == 'speech':
                     self.user_turn += 1
                     close_reply = self._think_close_reply
@@ -3311,15 +3314,18 @@ def runtime_types():
                     boundary = grant.get('speech_boundary') if grant else None
                     speech_start = next((j + 1 for j in range(len(messages) - 1, i, -1)
                                          if messages[j] is boundary), i + 1)
-                    spoken = [m['content'].strip() for m in messages[speech_start:]
-                              if is_real_user(m) and isinstance(m.get('content'), str)
-                              and m['content'].strip() and not m['content'].startswith(EVENT_PREFIX)]
+                    speech_messages = [m for m in messages[speech_start:]
+                                       if is_real_user(m) and isinstance(m.get('content'), str)
+                                       and m['content'].strip() and not m['content'].startswith(EVENT_PREFIX)]
+                    spoken = [m['content'].strip() for m in speech_messages]
+                    if speech_messages:
+                        last_user_message = speech_messages[-1]
                     self.last_user_text = ' '.join(spoken)
                     if close_question:
                         close_question.answered = True
                     if (grant and (close_only := grant.get('close_only'))
-                            and (close_question is not close_only or not any_utterance(
-                                spoken, self.last_user_text, lambda words: think_close_confirmed(words, previous)))):
+                            and (close_question is not close_only or not think_close_confirmed(
+                                spoken[-1] if spoken else self.last_user_text, previous))):
                         self.session.think_grant = None
                     live = proposal is not None and proposal.live(self.user_turn)
                     if not live or (not proposal.follows(previous) and (proposal.heard or previous)):
@@ -3341,6 +3347,7 @@ def runtime_types():
                                            and not confirms(proposal, self.last_user_text))
                 self.tool_run = SimpleNamespace(source=self.run_source,
                     last_user_text=self.last_user_text, user_texts=tuple(spoken), used=set(),
+                    last_user_message=last_user_message,
                     drop_followup=drop_followup,
                     previous_assistant=previous,
                     think_close_question=close_question,
@@ -3379,8 +3386,9 @@ def runtime_types():
             after_question = False
             if name == 'think_close' and run and run.source == 'speech':
                 run.think_close_attempted = True
-                after_question = any_utterance(getattr(run, 'user_texts', ()), run.last_user_text,
-                                               lambda words: think_close_confirmed(words, run.previous_assistant))
+                user_texts = getattr(run, 'user_texts', ())
+                words = user_texts[-1] if user_texts else run.last_user_text
+                after_question = think_close_confirmed(words, run.previous_assistant)
             tool_grant = getattr(self.session, 'think_grant', None)
             if run and name == 'think_close':
                 tool_grant = run.think_grant
@@ -3634,7 +3642,8 @@ def runtime_types():
                     params.arguments['prompt'] = prompt + transcript
             if run and response:
                 run.pending[params.tool_call_id] = SimpleNamespace(
-                    name=params.function_name, args=args, response=response, call_turn_count=call_turn_count, grant=grant)
+                    name=params.function_name, args=args, response=response, call_turn_count=call_turn_count, grant=grant,
+                    last_user_message=getattr(run, 'last_user_message', None))
                 response.tool_output = True
                 self.record_llm_ttft(response)
                 filler = READ_FILLERS.get(params.function_name)
