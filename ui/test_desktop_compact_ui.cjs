@@ -673,7 +673,7 @@ test('compact chat keeps its controls and composer inside the slot', async t => 
   const menu = bar.locator('.keys-menu')
 
   await visible(field.and(page.locator(':enabled')))
-  assert.equal(await bar.locator('.group-switch').textContent(), 'Release checks')
+  assert.equal(await bar.locator('.stack-pill[title="Holds the open chat"] .group-name').textContent(), 'Release checks')
   assert.equal(await first.locator('.group-row').count(), 0)
   await visible(bar.locator('.agent-status-chip'))
   await visible(bar.locator('.pins-status-chip'))
@@ -881,14 +881,21 @@ test('slot, tab and stack drags keep their own actions', async t => {
     const { x, y } = await centre(locator)
     await page.mouse.move(x, y, { steps })
   }
-  const drag = async (from, to) => { await move(from, 1); await page.mouse.down(); await move(to); await page.mouse.up() }
+  const drag = async (from, to) => {
+    await to.scrollIntoViewIfNeeded()
+    await from.scrollIntoViewIfNeeded()
+    await move(from, 1)
+    await page.mouse.down()
+    await move(to)
+    await page.mouse.up()
+  }
   await visible(tab('%1'))
   await visible(other)
   await drag(tab('%1'), other)
   assert.deepEqual(await ids(), ['%1', '%2'])
   await drag(first.locator('.chat-title'), other)
   assert.deepEqual(await ids(), ['%1', '%2'])
-  await drag(first.locator('.group-switch'), other)
+  await drag(first.locator('.stack-pill[title="Holds the open chat"]'), other)
   assert.deepEqual(await ids(), ['%1', '%2'])
 
   const saveOrder = page.waitForRequest(request => request.method() === 'POST' &&
@@ -897,15 +904,11 @@ test('slot, tab and stack drags keep their own actions', async t => {
   const order = (await saveOrder).postDataJSON().changes.paneOrder.$1
   assert.ok(order.indexOf('%2') < order.indexOf('%1'), JSON.stringify(order))
 
-  const groupMenu = page.getByRole('dialog', { name: 'Stacks', exact: true })
-  await move(tab('%3'), 1)
-  await page.mouse.down()
-  await move(first.locator('.group-switch'))
-  await visible(groupMenu)
-  const group = groupMenu.locator('button[data-group-drop=build]')
-  await move(group)
-  await page.mouse.up()
-  await hidden(groupMenu)
+  const group = first.locator('.stack-pill[data-group-drop="build"]')
+  await visible(group)
+  const savedMove = page.waitForResponse('**/mobile/api/groups/move')
+  await drag(tab('%3'), group)
+  assert.equal((await savedMove).status(), 200)
   assert.deepEqual(actions.find(action => action.endpoint === 'groups/move'), { endpoint: 'groups/move', session: '$1', pane: '%3', group: 'build' })
   assert.deepEqual(await ids(), ['%1', '%2'])
 
@@ -1217,14 +1220,20 @@ test('Zed tab strip centres fitting tabs and reaches both ends in one and two sl
   t.after(() => server.close())
   const browser = await getBrowser()
   t.after(() => browser.close())
-  const fourth = makePane(6, 'Read the deployment checklist', { group: 'release' })
-  for (const { slots, tabs, sessions, fits } of [
-    { slots: 1, tabs: 3, sessions: BASE },
-    { slots: 2, tabs: 4, sessions: [...BASE, fourth] },
-    { slots: 1, tabs: 2, sessions: BASE.filter(pane => pane.id !== '%3'), fits: true },
+  const extraTabs = Array.from({ length: 4 }, (_, index) =>
+    makePane(index + 6, `Deployment checklist ${index + 1}`, { group: 'release' }))
+  // Leave spare space at 1280 px after the tabs take equal widths and the pills take their full widths.
+  const fitTitles = { '%1': 'Release plan', '%2': 'Runbook' }
+  const fitSessions = BASE.filter(pane => pane.id !== '%3')
+    .map(pane => ({ ...pane, pane_name: fitTitles[pane.id] ?? pane.pane_name }))
+  for (const { slots, tabs, sessions, fits, width = 1280 } of [
+    { slots: 1, tabs: 7, sessions: [...BASE, ...extraTabs] },
+    { slots: 2, tabs: 4, sessions: [...BASE, extraTabs[0]] },
+    { slots: 1, tabs: 2, sessions: fitSessions, fits: true },
+    { slots: 2, tabs: 2, sessions: fitSessions, fits: true, width: 1920 },
   ]) {
     await t.test(`${slots} slot(s), ${tabs} tabs`, async test => {
-      const context = await browser.newContext({ viewport: { width: 1280, height: 800 }, reducedMotion: 'reduce', serviceWorkers: 'block' })
+      const context = await browser.newContext({ viewport: { width, height: 800 }, reducedMotion: 'reduce', serviceWorkers: 'block' })
       test.after(() => context.close())
       const { page, errors } = await fixture(context, server, { sessions, preferences: {
         look: { layout: 'zed', surface: 'flat', backdrop: 'ember' },
@@ -1243,23 +1252,25 @@ test('Zed tab strip centres fitting tabs and reaches both ends in one and two sl
 
       const bounds = () => strip.evaluate(list => {
         const { left, right } = list.getBoundingClientRect()
-        const items = list.querySelectorAll('[role="tab"]')
-        const first = items[0].getBoundingClientRect()
-        const last = items[items.length - 1].getBoundingClientRect()
-        const pill = list.querySelector('.pane-tab-pill').getBoundingClientRect()
+        const controls = [...list.querySelectorAll('.stack-pill, [role="tab"]')]
+        const first = controls[0].getBoundingClientRect()
+        const last = controls.at(-1).getBoundingClientRect()
+        const active = list.querySelector('[aria-selected="true"]').getBoundingClientRect()
+        const indicator = list.querySelector('.pane-tab-pill').getBoundingClientRect()
         return {
           startGap: first.left - left,
           endGap: right - last.right,
           scrollLeft: list.scrollLeft,
           overflow: list.scrollWidth - list.clientWidth,
-          pillOffset: pill.left - first.left,
-          pillWidthDelta: pill.width - first.width,
+          pillAtEachEnd: controls[0].matches('.stack-pill') && controls.at(-1).matches('.stack-pill'),
+          pillOffset: indicator.left - active.left,
+          pillWidthDelta: indicator.width - active.width,
         }
       })
 
       if (fits) {
-        // Give the naturally sized strip extra room so start alignment cannot pass this check.
-        await slot.locator('.chat-tab-strip').evaluate(strip => { strip.style.flexGrow = '1' })
+        // Give the whole stack row extra room so start alignment cannot pass this check.
+        await slot.locator('.chat-header-tabs').evaluate(row => { row.style.flexBasis = '100%' })
         await page.waitForFunction(list => {
           const pill = list.querySelector('.pane-tab-pill').getBoundingClientRect()
           const active = list.querySelector('[aria-selected="true"]').getBoundingClientRect()
@@ -1269,15 +1280,15 @@ test('Zed tab strip centres fitting tabs and reaches both ends in one and two sl
       await page.evaluate(() => document.fonts.ready)
       const start = await bounds()
       test.diagnostic(JSON.stringify(start))
-      assert.ok(Math.abs(start.pillOffset) <= 1 && Math.abs(start.pillWidthDelta) <= 1, 'the pill covers the active tab')
+      assert.ok(Math.abs(start.pillOffset) <= 1 && Math.abs(start.pillWidthDelta) <= 1, 'the indicator covers the active tab')
       if (fits) {
         assert.equal(start.overflow, 0)
-        assert.ok(start.startGap > 1, 'the fitting tabs have space on both sides')
-        assert.ok(Math.abs(start.startGap - start.endGap) <= 1, 'fitting tabs stay centred')
+        assert.ok(start.startGap > 1, 'the fitting row has space on both sides')
+        assert.ok(Math.abs(start.startGap - start.endGap) <= 1, 'the row of pills and tabs stays centred')
       } else {
-        assert.ok(start.overflow > 0, 'the tabs overflow the strip')
+        assert.ok(start.overflow > 0, 'the row overflows the strip')
         assert.equal(start.scrollLeft, 0)
-        assert.ok(start.startGap >= -0.5, 'the first tab is inside the start edge')
+        assert.ok(start.startGap >= -0.5, 'the first control is inside the start edge')
 
         const { x, y, width, height } = await strip.boundingBox()
         await page.mouse.move(x + width / 2, y + height / 2)
@@ -1285,13 +1296,18 @@ test('Zed tab strip centres fitting tabs and reaches both ends in one and two sl
         await page.waitForFunction(list => list.scrollLeft >= list.scrollWidth - list.clientWidth - 1, await strip.elementHandle())
         const end = await bounds()
         test.diagnostic('Scrolled to end ' + JSON.stringify(end))
-        assert.ok(end.scrollLeft > 0 && end.endGap >= -1, 'the last tab scrolls fully into view')
+        assert.ok(end.scrollLeft > 0 && end.endGap >= -1, 'the last control scrolls fully into view')
+
+        await page.mouse.wheel(0, -start.overflow - 1)
+        await page.waitForFunction(list => list.scrollLeft === 0, await strip.elementHandle())
+        assert.ok((await bounds()).startGap >= -0.5, 'the first control scrolls fully into view again')
 
         await first.press('End')
         assert.ok(await last.evaluate(tab => document.activeElement === tab), 'End focuses the last tab')
         await last.press('Home')
         assert.ok(await first.evaluate(tab => document.activeElement === tab), 'Home focuses the first tab')
       }
+      assert.ok(start.pillAtEachEnd, 'the measured row starts and ends with a stack pill')
       assert.deepEqual(errors, [])
     })
   }

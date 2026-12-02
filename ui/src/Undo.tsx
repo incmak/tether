@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
-import { History, Redo2, Undo2, X } from 'lucide-react'
+import { ArrowUpRight, History, Redo2, Undo2, X } from 'lucide-react'
 import { UNDO_EVENT, errorText } from './api'
-import type { Api, RestartOffer, SessionsData, UndoStep } from './api'
+import type { Api, RestartOffer, SessionsData, StartedTab, UndoStep } from './api'
 import { useModal } from './hooks'
 import { IS_MAC } from './keys'
 import { PREFS_PULL_EVENT } from './prefs'
@@ -26,8 +26,17 @@ export interface UndoEntry {
 interface HistoryData { entries: UndoEntry[]; next_undo: string | null; next_redo: string | null; next_undo_label: string | null; next_redo_label: string | null }
 interface Action { label: string; run: () => void }
 /** restart: the toast asks for a tab restart. It stays until the person acts or dismisses it, and lays out on two rows. */
-interface Toast { text: string; action?: Action; second?: Action; at: number; restart?: boolean }
+interface Toast { text: string; action?: Action; second?: Action; at: number; restart?: boolean; started?: StartedTab }
 interface Restarted { started: boolean; warning?: string }
+
+/** The toast text. A tab that New task started shows its name in bold. Step labels quote names in backticks
+ *  (server/undo.py _q) without escaping, so only the exact label for the known name is rewritten; any other label
+ *  shows as the server wrote it. */
+function ToastText({ toast }: { toast: Toast }) {
+  const name = toast.started?.name
+  if (name && toast.text === `Started tab \`${name}\``) return <>Started tab <strong className="undo-name"><bdi>{name}</bdi></strong></>
+  return <>{toast.text}</>
+}
 
 /** The toast text after a move to a session with another project (spec-move-chats §5). */
 function restartText(offer: RestartOffer) {
@@ -113,8 +122,11 @@ function HistorySheet({ api, busy, onRun, onClose, version }: { api: Api; busy: 
   </dialog>
 }
 
-/** The toast, the keys, the confirm dialog and the History sheet. onChanged: reload the session list after a step ran. */
-export function UndoCenter({ api, onChanged, history, onHistory }: { api: Api; onChanged: () => void; history: boolean; onHistory: (open: boolean) => void }) {
+/** The toast, the keys, the confirm dialog and the History sheet. onChanged: reload the session list after a step ran.
+ *  onOpenPane: open a tab that a step started in the background; current: the open tab, which needs no Open. */
+export function UndoCenter({ api, onChanged, history, onHistory, onOpenPane, current }: {
+  api: Api; onChanged: () => void; history: boolean; onHistory: (open: boolean) => void; onOpenPane?: (pane: string) => void; current?: string | null
+}) {
   const [toast, setToast] = useState<Toast | null>(null)
   const [ask, setAsk] = useState<Ask | null>(null)
   const [busy, setBusy] = useState(false)
@@ -193,7 +205,7 @@ export function UndoCenter({ api, onChanged, history, onHistory }: { api: Api; o
       const offer = step.restart
       if (offer) {
         setToast({ text: restartText(offer), at: Date.now(), action: { label: 'Restart', run: () => void restart(offer) }, second: undo, restart: true })
-      } else if (undo) setToast({ text: step.label, at: Date.now(), action: undo })
+      } else if (undo) setToast({ text: step.label, at: Date.now(), action: undo, started: step.started })
       setVersion(value => value + 1)
     }
     window.addEventListener(UNDO_EVENT, onStep)
@@ -248,7 +260,10 @@ export function UndoCenter({ api, onChanged, history, onHistory }: { api: Api; o
     <div className="undo-toast-region" role="status" aria-live="polite" aria-atomic="true">
       {toast && <div key={toast.at} className={toast.restart ? 'toast undo-toast undo-toast-restart' : 'toast undo-toast'} onPointerEnter={() => setHeld(true)} onPointerLeave={() => setHeld(false)}
         onFocus={() => setHeld(true)} onBlur={() => setHeld(false)}>
-        <span className="undo-toast-text">{toast.text}</span>
+        <span className="undo-toast-text"><ToastText toast={toast} /></span>
+        {toast.started && onOpenPane && toast.started.pane !== current && <button type="button" className="undo-toast-open"
+          aria-label={toast.started.name ? `Open ${toast.started.name}` : 'Open the new tab'}
+          onClick={() => { const pane = toast.started!.pane; setHeld(false); setToast(null); onOpenPane(pane) }}>Open<ArrowUpRight size={15} aria-hidden="true" /></button>}
         {toast.action && <button type="button" className="undo-toast-action" disabled={busy} onClick={() => { const action = toast.action!; setHeld(false); action.run() }}>{busy && toast.action.label === 'Restart' ? 'Restarting…' : toast.action.label}</button>}
         {toast.second && <button type="button" className="undo-toast-action" disabled={busy} onClick={() => { const action = toast.second!; setHeld(false); action.run() }}>{toast.second.label}</button>}
         <button type="button" className="undo-toast-more" aria-label="Undo history" title="Undo history" onClick={() => { setHeld(false); setToast(null); onHistory(true) }}><History size={16} aria-hidden="true" /></button>
