@@ -313,7 +313,7 @@ def _preview_ask_options(rows, item_row):
     bottom = '└' + top[1] + '┘'
     box_width = terminal_columns(top[0])
     options = []
-    clipped = False
+    clipped = None
     for index, (text, _) in enumerate(rows):
         width = 0
         for cut, char in enumerate(text):
@@ -325,12 +325,18 @@ def _preview_ask_options(rows, item_row):
         if width > column or '\t' in text[:cut]:
             return None
         left, right = text[:cut].rstrip(), text[cut:]
-        if clipped:
+        # Claude marks a cut preview with one "✂ N lines hidden" row just above the bottom edge. In a narrow pane
+        # the marker wraps: "├─── ✂ ─── N lines" and then "hidden ┤". A marker anywhere else is refused.
+        if clipped == 'wrapped':
             if right != 'hidden ┤':
                 return None
-            clipped = False
-        elif clip := re.fullmatch(r'├─+ ✂ ─+ \d+ lines( hidden ┤)?', right):
-            clipped = clip[1] is None
+            clipped = 'done'
+        elif clipped == 'done':
+            if right != bottom:
+                return None
+        elif index and (re.fullmatch(r'├─+ ✂ ─+ \d+ lines', right) or
+                        re.fullmatch(r'├─+ ✂ ─+ \d+ lines hidden ─*┤', right) and terminal_columns(right) == box_width):
+            clipped = 'done' if right.endswith('┤') else 'wrapped'
         elif not (right == bottom or index == 0 and right == top[0]
                   or right[:1] == right[-1:] == '│' and terminal_columns(right) == box_width):
             return None  # every row down to the bottom edge has both side walls, aligned with the corners

@@ -357,6 +357,34 @@ class PreviewAskTests(unittest.TestCase):
                 with self.subTest(name=name, reason=reason):
                     self.assertIsNone(choice_state.ask_current('\n'.join(rows[:at] + [changed] + rows[at + 1:])))
 
+    def test_refuses_a_clip_marker_that_is_not_just_above_the_bottom_edge(self):
+        # B776 review round 2: the "✂ N lines hidden" row may only sit right above the bottom edge.
+        for name, inside in (('q1-120', 'Click (Factory 1)'), ('mixed-q1-120', '(Blue pill)')):
+            frame = self.frame(name)
+            rows = frame.split('\n')
+            at = next(i for i, row in enumerate(rows) if inside in row)
+            plain = terminal.ANSI_SGR.sub('', rows[at]).rstrip()
+            column = plain.index('│')
+            width = len(plain) - column
+            marker = '├─── ✂ ─── 5 lines hidden '
+            single = plain[:column] + marker + '─' * (width - len(marker) - 1) + '┤'
+            wrapped = [plain[:column] + '├─── ✂ ─── 5 lines', plain[:column] + 'hidden ┤']
+            # Inserted above a content row, so a box row (not the bottom edge) follows the marker.
+            for reason, changed in (('single row mid-box', rows[:at] + [single] + rows[at:]),
+                                    ('wrapped mid-box', rows[:at] + wrapped + rows[at:])):
+                with self.subTest(name=name, reason=reason):
+                    self.assertIsNone(choice_state.ask_current('\n'.join(changed)))
+        # The real narrow captures keep the marker right above the bottom edge and still read.
+        for name in ('q1-44', 'q1-22'):
+            rows = self.frame(name).split('\n')
+            self.assertTrue(any('✂' in row for row in rows))
+        self.assertIsNotNone(choice_state.ask_current(self.frame('q1-44')))
+        # Moving the real wrapped marker up by one row is refused.
+        rows = self.frame('q1-44').split('\n')
+        at = next(i for i, row in enumerate(rows) if '✂' in row)
+        moved = rows[:at - 1] + rows[at:at + 2] + [rows[at - 1]] + rows[at + 2:]
+        self.assertIsNone(choice_state.ask_current('\n'.join(moved)))
+
     def test_refuses_labels_that_read_the_same(self):
         # The screen shows labels only, so two labels equal after whitespace cannot be told apart.
         frame = (self.frame('q1-120').replace('One open at a time', 'Pill color' + ' ' * 8, 1)
