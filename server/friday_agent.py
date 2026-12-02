@@ -198,6 +198,7 @@ THINK_RESUME_READBACK_START = 'Pick up the thinking chat about '
 NO_THINK_GRANT = 'No thinking chat is open.'
 THINK_ALREADY_ACTIVE = 'The thinking chat is already active in this call.'
 THINK_OWN_WORDS = 'Friday must pass your own words.'
+THINK_ALREADY_SENT = 'That was already sent to the thinking chat.'
 THINK_ROLE = friday_think.agents.FRIDAY_THINK_ROLE
 THINK_CLOSE_QUESTION = friday_think.THINK_CLOSE_QUESTION
 THINK_CLOSE_FILLER = r'(?:friday|please|ok|okay|well|uh|um|so|like|yeah|you know|kind of|kinda)'
@@ -1204,9 +1205,17 @@ def any_utterance(texts, joined, test):
     return test(joined) or any(test(text) for text in texts)
 
 
+def speech_after_boundary(messages, boundary):
+    for index in range(len(messages) - 1, -1, -1):
+        if messages[index] is boundary:
+            return messages[index + 1:]
+    return messages
+
+
 def check_tool(name, args, source, last_user_text, used, previous_assistant='', pending=None, user_turn=0,
                *, suggestions=(), readback_debt=False, drop_followup=False, draft_topics=None,
-               draft_refusal=_DRAFT_CHECK_INLINE, think_grant=None, think_title='', user_texts=()):
+               draft_refusal=_DRAFT_CHECK_INLINE, think_grant=None, think_title='', user_texts=(),
+               think_unsent_text=None):
     """Return a refusal or pause at _DRAFT_CHECK_REQUIRED for a caller that reads the store asynchronously."""
     guarded_action = name in ACTION_TOOLS and name != 'open_panel'
     if source == 'event' and guarded_action:
@@ -1261,9 +1270,11 @@ def check_tool(name, args, source, last_user_text, used, previous_assistant='', 
                 return NO_THINK_GRANT
             if live or 'think_resume' in used:
                 return 'Answer the pending read-back before relaying.'
+            if think_unsent_text == '':
+                return THINK_ALREADY_SENT
             text = args.get('text')
-            words = last_user_text
-            if not isinstance(text, str) or not norm(words) or norm(text) != norm(words):
+            words = norm(text) if isinstance(text, str) else ''
+            if not words or words not in (norm(last_user_text), norm(think_unsent_text or '')):
                 return THINK_OWN_WORDS
             if any_utterance(user_texts, last_user_text, lambda words: (
                     leaves_think_relay(words, think_title) or think_close_confirmed(words, previous_assistant)
@@ -2763,7 +2774,9 @@ def runtime_types():
 
         async def finish_browser_tool(self, frame):
             batch = self.tool_batches.get(frame.tool_call_id)
-            run = (batch.run if batch is not None else None) if frame.function_name == 'think_close' else self.tool_run
+            run = self.tool_run
+            if frame.function_name in ('think_say', 'think_close'):
+                run = batch.run if batch is not None else None
             if not run or (isinstance(frame, FunctionCallResultFrame)
                            and frame.properties and not frame.properties.is_final):
                 return None
@@ -2803,7 +2816,7 @@ def runtime_types():
                 self.readback_budget.reset(run.proposal)
                 self.session.pending_proposal = None
                 self.session.readback_debt = False
-            if not ack:
+            if not ack or (call.name == 'think_say' and run is not self.tool_run):
                 return None
             think_changed = False
             if call.name == 'think_start' and getattr(self.session, 'close_task', None) is None:
@@ -3316,7 +3329,7 @@ def runtime_types():
                 close_question = None
                 grant = getattr(self.session, 'think_grant', None)
                 spoken = []
-                last_user_message = None
+                speech_messages = []
                 if self.run_source == 'speech':
                     self.user_turn += 1
                     close_reply = self._think_close_reply
@@ -3326,14 +3339,10 @@ def runtime_types():
                         # Keep the consumed marker so a second answer cannot use the unrecorded-model fallback.
                         self._think_close_reply = (messages[i], ThinkCloseQuestion(None))
                     boundary = grant.get('speech_boundary') if grant else None
-                    speech_start = next((j + 1 for j in range(len(messages) - 1, i, -1)
-                                         if messages[j] is boundary), i + 1)
-                    speech_messages = [m for m in messages[speech_start:]
+                    speech_messages = [m for m in speech_after_boundary(messages[i + 1:], boundary)
                                        if is_real_user(m) and isinstance(m.get('content'), str)
                                        and m['content'].strip() and not m['content'].startswith(EVENT_PREFIX)]
                     spoken = [m['content'].strip() for m in speech_messages]
-                    if speech_messages:
-                        last_user_message = speech_messages[-1]
                     self.last_user_text = ' '.join(spoken)
                     if close_question:
                         close_question.answered = True
@@ -3361,7 +3370,7 @@ def runtime_types():
                                            and not confirms(proposal, self.last_user_text))
                 self.tool_run = SimpleNamespace(source=self.run_source,
                     last_user_text=self.last_user_text, user_texts=tuple(spoken), used=set(),
-                    last_user_message=last_user_message,
+                    speech_messages=speech_messages,
                     drop_followup=drop_followup,
                     previous_assistant=previous,
                     think_close_question=close_question,
@@ -3416,13 +3425,17 @@ def runtime_types():
             def authorize(draft_refusal):
                 # A later turn clearing the debt does not authorize an older tool call.
                 readback_debt = getattr(self.session, 'readback_debt', False) or (run is not None and run.readback_debt)
+                unsent_text = None
+                if name == 'think_say' and run and tool_grant:
+                    unsent = speech_after_boundary(run.speech_messages, tool_grant.get('speech_boundary'))
+                    unsent_text = ' '.join(message['content'].strip() for message in unsent)
                 return check_tool(name, params.arguments,
                     run.source if run else None, run.last_user_text if run else '',
                     run.used if run else set(), run.previous_assistant if run else '',
                     proposal, run.user_turn if run else 0, suggestions=run.suggestions if run else (),
                     readback_debt=readback_debt, drop_followup=getattr(run, 'drop_followup', False),
                     draft_refusal=draft_refusal, think_grant=tool_grant, think_title=think_title,
-                    user_texts=getattr(run, 'user_texts', ()) if run else ())
+                    user_texts=getattr(run, 'user_texts', ()) if run else (), think_unsent_text=unsent_text)
 
             response = self._active_response.get()
             reason = authorize(_DRAFT_CHECK_REQUIRED)
@@ -3535,6 +3548,12 @@ def runtime_types():
                                   else FunctionCallResultProperties(run_llm=False))
                     await params.result_callback({'error': reason}, properties=properties)
                     return
+                if reason == THINK_ALREADY_SENT:
+                    speak = run is self.tool_run and (not response or response.turn == getattr(self.session, 'turn', None))
+                    properties = (FridaySpokenToolResult(run_llm=False, text=reason) if speak
+                                  else FunctionCallResultProperties(run_llm=False))
+                    await params.result_callback({'error': reason}, properties=properties)
+                    return
                 if name == 'think_close' and run and run.source == 'speech':
                     question = run.think_close_question
                     if (reason == THINK_CLOSE_NO_GRANT and after_question
@@ -3553,6 +3572,7 @@ def runtime_types():
                     self.session.pending_proposal = None
             args = params.arguments
             grant = None
+            last_user_message = None
             if name in ('think_start', 'think_resume', 'think_say', 'think_close', 'think_read'):
                 try:
                     if name == 'think_start':
@@ -3611,11 +3631,17 @@ def runtime_types():
                     if name == 'think_close':
                         params.arguments = close_args
                     elif name == 'think_say':
+                        # A browser result can move the boundary while the target is verified.
+                        unsent = speech_after_boundary(run.speech_messages, grant.get('speech_boundary'))
+                        if not unsent:
+                            raise friday_notes.NotesError(THINK_ALREADY_SENT, 409)
                         if target['state'] != 'ready' or grant['pane'] is None:
                             raise friday_notes.NotesError(friday_think.BUSY, 409)
                         if self.session.pending_proposal is not None:
                             raise friday_notes.NotesError('Answer the pending read-back before relaying.', 409)
-                        args = dict(text=run.last_user_text, **({'skill': args['skill']} if args.get('skill') else {}))
+                        last_user_message = unsent[-1]
+                        text = ' '.join(message['content'].strip() for message in unsent)
+                        args = dict(text=text, **({'skill': args['skill']} if args.get('skill') else {}))
                         params.arguments = dict(args, id=target['id'], pane=target['pane'], thread=target['thread'])
                     elif name == 'think_read':
                         result = await asyncio.to_thread(friday_think.read_reply, target['id'], args['which'])
@@ -3675,7 +3701,7 @@ def runtime_types():
             if run and response:
                 run.pending[params.tool_call_id] = SimpleNamespace(
                     name=params.function_name, args=args, response=response, call_turn_count=call_turn_count, grant=grant,
-                    last_user_message=getattr(run, 'last_user_message', None))
+                    last_user_message=last_user_message)
                 response.tool_output = True
                 self.record_llm_ttft(response)
                 filler = READ_FILLERS.get(params.function_name)
