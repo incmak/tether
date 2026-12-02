@@ -464,8 +464,9 @@ class PreviewAskTests(unittest.TestCase):
 
     def test_refuses_labels_that_read_the_same(self):
         # The screen shows labels only, so two labels equal after whitespace cannot be told apart.
-        frame = (self.frame('q1-120').replace('One open at a time', 'Pill color' + ' ' * 8, 1)
-                 .replace('(Recommended)', ' ' * 13, 1).replace('Many open, like Chrome', 'Pill color' + ' ' * 12, 1))
+        # Option 1 keeps its wrapped second row: "Pill" + "color" joins to the same label as option 2.
+        frame = (self.frame('q1-120').replace('One open at a time', 'Pill' + ' ' * 14, 1)
+                 .replace('(Recommended)', 'color' + ' ' * 8, 1).replace('Many open, like Chrome', 'Pill color' + ' ' * 12, 1))
         current = choice_state.ask_current(frame)
         self.assertEqual([item['label'] for item in current['options'][:2]], ['Pill color', 'Pill color'])
         options = self.asks['chrome']['questions'][0]['options']
@@ -536,6 +537,105 @@ class PreviewAskTests(unittest.TestCase):
             'selected': True,
             'blocks': [(question['question'], question['options'][0]['label']) for question in questions],
         })
+        # Live 2.1.334: one multi-select question reviews without the "│" gutter, at both widths.
+        for name in ('multi-review-120', 'multi-review-47'):
+            with self.subTest(name=name):
+                self.assertEqual(choice_state.ask_review(self.frame(name)),
+                                 {'selected': True, 'blocks': [('Pick any fruits.', 'Apple')]})
+
+    def test_single_multiselect_question_verifies_at_both_widths(self):
+        # The final Submit of this question was written live at 120 and 47 columns (B776 review of 3c1849f8).
+        for name in ('multi-120', 'multi-47'):
+            with self.subTest(name=name):
+                menu = terminal.verified_numbered_menu(self.entry('multi'), self.frame(name))
+                self.assertTrue(menu and menu['multi'])
+                self.assertEqual([terminal.picker_row_key(item) for item in menu['options'] if item['kind'] == 'option'],
+                                 ['Apple\nRed.', 'Pear\nGreen.', 'Plum\nPurple.'])
+
+    def test_option_column_taller_than_the_box(self):
+        # Live 2.1.334: the options and the box are separate columns. Options run on below the box, and the
+        # Notes row can sit beside an option (tall4-*, wrap3-*).
+        for ask, names in (('tall', ('tall4-120', 'tall4-opt2-120', 'tall4-opt3-120', 'tall4-opt4-120', 'tall4-chat-120',
+                                     'tall4-opt1-47', 'tall4-opt2-47', 'tall4-opt3-47', 'tall4-opt4-47', 'tall4-chat-47')),
+                           ('wrap', ('wrap3-120', 'wrap3-opt3-120'))):
+            expected = self.asks[ask]['questions'][0]['options']
+            for name in names:
+                with self.subTest(name=name):
+                    frame = self.frame(name)
+                    menu = terminal.verified_numbered_menu(self.entry(ask), frame)
+                    self.assertIsNotNone(menu)
+                    self.assertEqual([item['text'] for item in menu['options']],
+                                     [option['label'] for option in expected] + ['Chat about this'])
+                    self.assertEqual([item.get('preview', '') for item in menu['options'][:-1]],
+                                     [option.get('preview', '') for option in expected])
+                    cursor = 'chat' if '-chat-' in name else re.search(r'opt(\d)', name)[1] if 'opt' in name else '1'
+                    selected = [item for item in menu['options'] if item['selected']]
+                    self.assertEqual(len(selected), 1)
+                    self.assertEqual(selected[0]['kind'] if cursor == 'chat' else str(selected[0]['id']), cursor)
+
+    def test_refuses_a_wrapped_label_drawn_without_its_number_on_the_first_row(self):
+        # Live 2.1.334 at 47 columns draws "❯   A very long option" then " 1.label that has to". No guess.
+        for name in ('wrap3-47', 'wrap3-opt3-47'):
+            with self.subTest(name=name):
+                self.assertIsNone(choice_state.ask_current(self.frame(name)))
+
+    def test_refuses_a_box_without_a_content_row(self):
+        # B776 review of 3c1849f8: Claude always draws a content row ("No preview available" when there is none).
+        for name, ask in (('mixed-q1-120', 'mixed'), ('long-120', 'long'), ('tall4-opt4-120', 'tall'), ('tall4-opt4-47', 'tall')):
+            frame = self.frame(name)
+            self.assertTrue(terminal.verified_numbered_menu(self.entry(ask), frame))
+            rows = frame.split('\n')
+            plain = [terminal.ANSI_SGR.sub('', row).rstrip() for row in rows]
+            top = next(i for i, row in enumerate(plain) if '┌' in row)
+            column = plain[top].index('┌')
+            rule = next(i for i in range(top, len(plain)) if re.fullmatch(r'─{3,}', plain[i]))
+            content = [i for i in range(top, rule) if plain[i][column:column + 1] == '│']
+            self.assertTrue(content)
+            # Clear the box cells of each content row; keep the option column.
+            changed = [plain[i][:column].rstrip() if i in content else row for i, row in enumerate(rows)]
+            # Or drop those cells from the right column only, so the bottom edge sits right under the top edge.
+            lefts = [row[:column] for row in plain[top:rule]]
+            rights = [row[column:] for i, row in enumerate(plain[top:rule], top) if i not in content]
+            rights += [''] * (len(lefts) - len(rights))
+            closed = rows[:top] + [(left.ljust(column) + right).rstrip() for left, right in zip(lefts, rights)] + rows[rule:]
+            for reason, frame_ in (('cleared', changed), ('removed', closed)):
+                with self.subTest(name=name, reason=reason):
+                    self.assertIsNone(choice_state.ask_current('\n'.join(frame_)))
+
+    def test_refuses_the_notes_column_out_of_place(self):
+        frame = self.frame('tall4-opt4-120')
+        rows = frame.split('\n')
+        plain = [terminal.ANSI_SGR.sub('', row).rstrip() for row in rows]
+        notes = next(i for i, row in enumerate(plain) if 'Notes:' in row)
+        huge = next(i for i, row in enumerate(plain) if '4. Huge' in row)
+        column = plain[notes].index('Notes:')
+        for reason, changed in (
+            ('no gap above notes', rows[:huge] + [plain[huge].ljust(column) + 'Notes: press n to add notes'] + rows[huge + 1:notes] + rows[notes + 1:]),
+            ('two gap rows', rows[:notes] + [''] + rows[notes:]),
+            ('option after the option column ended', rows[:notes] + ['  5. Extra'] + rows[notes + 1:]),
+            ('text after notes', rows[:notes + 1] + [' ' * column + 'more'] + rows[notes + 1:]),
+        ):
+            with self.subTest(reason=reason):
+                self.assertNotEqual(changed, rows)
+                self.assertIsNone(choice_state.ask_current('\n'.join(changed)))
+
+    def test_menu_choose_reaches_an_option_without_a_preview(self):
+        # B776 review of 3c1849f8: a shorter preview must not stop the answer. Replay the live Down steps.
+        for width in ('120', '47'):
+            frames = [self.frame('tall4-120' if width == '120' else 'tall4-opt1-47')] + [
+                self.frame(f'tall4-opt{n}-{width}') for n in (2, 3, 4)]
+            entry = self.entry('tall')
+            revision = terminal.menu_digest(terminal.verified_numbered_menu(entry, frames[0]))
+            with self.subTest(width=width), patch.object(terminal, 'verify'):
+                sent = []
+
+                def run(argv, **kwargs):
+                    if argv[1] == 'send-keys':
+                        sent.extend(argv[4:])
+                    return subprocess.CompletedProcess(argv, 0, frames[min(sent.count('Down'), 3)])
+
+                terminal.menu_choose(entry, 4, label='Huge', run=run, sleep=lambda _: None, revision=revision)
+                self.assertEqual(sent, ['Down', 'Down', 'Down', 'Enter'])
 
 
 if __name__ == '__main__':

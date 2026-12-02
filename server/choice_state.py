@@ -305,16 +305,30 @@ def terminal_columns(text):
 
 
 def _preview_ask_options(rows, item_row):
-    """Read the option column without using the contents of the preview box."""
+    """Read the option column without using the contents of the preview box.
+
+    Claude 2.1.334 draws two columns side by side. The left column holds the options. The right column, from the
+    first option's row, holds the preview box, one blank row, then "Notes: press n to add notes" (wrapped when
+    narrow). Either column can be the taller one (live captures tall4-*, wrap3-*), so each column is checked on
+    its own down to the full-width rule above "Chat about this".
+    """
     top = re.search(r'┌(─+)┐$', rows[0][0])
     if not top or not item_row.fullmatch(rows[0][0][:top.start()].rstrip()):
         return None
     column = terminal_columns(rows[0][0][:top.start()])
     bottom = '└' + top[1] + '┘'
     box_width = terminal_columns(top[0])
+    rule = next((i for i, (text, _) in enumerate(rows) if re.fullmatch(r'─{3,}', text)), None)
+    if rule is None:
+        return None
+    tail = [text for text, _ in rows[rule + 1:] if text]
+    chat = re.fullmatch(r'(  |❯ )Chat about this', tail[0]) if len(tail) == 1 else None
+    if not chat:
+        return None
     options = []
-    clipped, hidden = None, 0
-    for index, (text, _) in enumerate(rows):
+    # Right column states: box (walls until the bottom edge), gap (the one blank row), notes, done.
+    state, walls, clipped, hidden, notes, left_done = 'box', 0, None, 0, [], False
+    for index, (text, _) in enumerate(rows[:rule]):
         width = 0
         for cut, char in enumerate(text):
             if width >= column:
@@ -325,26 +339,51 @@ def _preview_ask_options(rows, item_row):
         if width > column or '\t' in text[:cut]:
             return None
         left, right = text[:cut].rstrip(), text[cut:]
-        # Claude 2.1.334 marks a preview cut by two or more lines with one "├─── ✂ ─── N lines hidden ───┤" row
-        # (exactly three dashes each side of ✂; live captures long-120, q1-44, q1-47) just above the bottom edge. When that row is wider than the box it wraps: "├─── ✂ ─── N lines", then "hidden ┤".
-        # A marker anywhere else, a wrap that was not needed, or a count under two is refused.
-        if clipped == 'wrapped':
-            if right != 'hidden ┤':
+        if state == 'box':
+            # Claude 2.1.334 marks a preview cut by two or more lines with one "├─── ✂ ─── N lines hidden ───┤" row
+            # (exactly three dashes each side of ✂; live captures long-120, q1-44, q1-47) just above the bottom edge. When that row is wider than the box it wraps: "├─── ✂ ─── N lines", then "hidden ┤".
+            # A marker anywhere else, a wrap that was not needed, or a count under two is refused.
+            if index == 0:
+                pass  # the top edge, matched above
+            elif clipped == 'wrapped':
+                if right != 'hidden ┤':
+                    return None
+                clipped = 'done'
+            elif clipped == 'done':
+                if right != bottom:
+                    return None
+                state = 'gap'
+            elif walls and (clip := re.fullmatch(r'├─── ✂ ─── ([1-9][0-9]{0,5}) lines( hidden ─*┤)?', right)) and int(clip[1]) >= 2 and (
+                    terminal_columns(right) == box_width if clip[2]
+                    # Wrapped only when the one-row marker cannot fit the box.
+                    else terminal_columns(right + ' hidden ┤') > box_width):
+                clipped = 'done' if clip[2] else 'wrapped'
+                hidden = int(clip[1])
+            elif right == bottom:
+                if not walls:
+                    return None  # Claude always draws at least one content row (live "No preview available")
+                state = 'gap'
+            elif right[:1] == right[-1:] == '│' and terminal_columns(right) == box_width:
+                walls += 1  # every row down to the bottom edge has both side walls, aligned with the corners
+            else:
                 return None
-            clipped = 'done'
-        elif clipped == 'done':
-            if right != bottom:
+        elif state == 'gap':
+            if right:
                 return None
-        elif index and (clip := re.fullmatch(r'├─── ✂ ─── ([1-9][0-9]{0,5}) lines( hidden ─*┤)?', right)) and int(clip[1]) >= 2 and (
-                terminal_columns(right) == box_width if clip[2]
-                # Wrapped only when the one-row marker cannot fit the box.
-                else terminal_columns(right + ' hidden ┤') > box_width):
-            clipped = 'done' if clip[2] else 'wrapped'
-            hidden = int(clip[1])
-        elif not (right == bottom or index == 0 and right == top[0]
-                  or right[:1] == right[-1:] == '│' and terminal_columns(right) == box_width):
-            return None  # every row down to the bottom edge has both side walls, aligned with the corners
-        if match := item_row.fullmatch(left):
+            state = 'notes'
+        elif state == 'notes':
+            if not notes and not right.startswith('Notes:'):
+                return None
+            if right:
+                notes.append(right)
+            elif notes:
+                state = 'done'
+        elif right:
+            return None
+        if left_done:
+            if left:
+                return None
+        elif match := item_row.fullmatch(left):
             if match['box'] or match['id'] != str(len(options) + 1):
                 return None
             label = ' '.join(match['label'].split())
@@ -355,20 +394,12 @@ def _preview_ask_options(rows, item_row):
             options[-1].update(label=label, text=label)
         elif left:
             return None
-        if right == bottom:
-            break
-    else:
-        return None
-    tail = [text for text, _ in rows[index + 1:] if text]
-    if len(tail) < 3 or not re.fullmatch(r'─{3,}', tail[-2]):
-        return None
-    notes = tail[:-2]
-    if (not all(text.startswith(' ' * column) for text in notes)
-            or not notes[0][column:].startswith('Notes:')
+        else:
+            left_done = True  # the option column has ended; nothing may follow it on the left
+    if (state not in ('notes', 'done') or not notes
             or ' '.join(word for text in notes for word in text.split()) != 'Notes: press n to add notes'):
         return None
-    chat = re.fullmatch(r'(  |❯ )Chat about this', tail[-1])
-    if not chat or len(options) < 2:
+    if len(options) < 2:
         return None
     marked = [option for option in options if option['selected']]
     if len(marked) != 1:

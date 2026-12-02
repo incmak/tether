@@ -118,5 +118,83 @@
     ]
    }
   ]
+ },
+ "tall": {
+  "questions": [
+   {
+    "header": "Size",
+    "question": "Which pill size?",
+    "multiSelect": false,
+    "options": [
+     {
+      "label": "Small",
+      "description": "Compact pills.",
+      "preview": "(s)"
+     },
+     {
+      "label": "Medium",
+      "description": "Default pills.",
+      "preview": "(m)"
+     },
+     {
+      "label": "Large",
+      "description": "Big pills.",
+      "preview": "(L)"
+     },
+     {
+      "label": "Huge",
+      "description": "Huge pills, no preview."
+     }
+    ]
+   }
+  ]
+ },
+ "wrap": {
+  "questions": [
+   {
+    "header": "Wrap",
+    "question": "Which wrapped label?",
+    "multiSelect": false,
+    "options": [
+     {
+      "label": "A very long option label that has to wrap onto more than one line in the narrow left column",
+      "description": "Long.",
+      "preview": "one"
+     },
+     {
+      "label": "Short",
+      "description": "Short.",
+      "preview": "two"
+     },
+     {
+      "label": "Plain",
+      "description": "No preview."
+     }
+    ]
+   }
+  ]
+ },
+ "multi": {
+  "questions": [
+   {
+    "header": "Pick",
+    "question": "Pick any fruits.",
+    "multiSelect": true,
+    "options": [
+     {
+      "label": "Apple",
+      "description": "Red."
+     },
+     {
+      "label": "Pear",
+      "description": "Green."
+     },
+     {
+      "label": "Plum",
+      "description": "Purple."
+     }
+    ]
+   }
+  ]
  }
 }
