@@ -8617,7 +8617,7 @@ class ApprovalTurnFixture(unittest.TestCase):
         review_links.observe(
             [self.worker, self.reviewer], status, self.send,
             lambda entry: "Done." if entry["id"] == self.worker["id"] else "Ready.",
-            work_mark=self.work_mark, scope=self.scope, commit=self.commit, fresh=status,
+            alert=getattr(self, 'alert', None), work_mark=self.work_mark, scope=self.scope, commit=self.commit, fresh=status,
             review_reply=lambda entry, request_id: self.verdict,
             turn_source=lambda entry: self.turn_source, folder=getattr(self, 'folder', None),
         )
@@ -8822,16 +8822,17 @@ class ApprovalTurnWorktreeTests(ApprovalTurnFixture):
         self.git("commit", "-qm", "Nested change", "--allow-empty", cwd=nested)
         nested_head = self.git("rev-parse", "HEAD", cwd=nested)
         self.gate_log.write_text("", encoding="utf-8")
-        self.record_gate_check(**self.gate_fields(outer, unborn=True))
+        self.record_gate_check(**self.gate_fields(outer, "Outer change", unborn=True))
+        self.git("commit", "-qm", "Outer change", "--allow-empty", cwd=outer)
         self.worker["cwd"] = str(nested)
         read_head = review_scope.head
         row_reads = []
 
         def head(path):
-            result = read_head(path)
-            if path == str(outer):
-                row_reads.append(result)
-            return result
+            if path == str(outer) and not row_reads:
+                row_reads.append(None)
+                return None
+            return read_head(path)
 
         with patch.object(review_scope, "head", side_effect=head):
             self.worker_turn()
@@ -8896,7 +8897,8 @@ class ApprovalTurnWorktreeTests(ApprovalTurnFixture):
         self.git("commit", "-qm", "Nested change", "--allow-empty", cwd=nested)
         nested_head = self.git("rev-parse", "HEAD", cwd=nested)
         self.gate_log.write_text("", encoding="utf-8")
-        self.record_gate_check(**self.gate_fields(outer, unborn=True))
+        self.record_gate_check(**self.gate_fields(outer, "Outer change", unborn=True))
+        self.git("commit", "-qm", "Outer change", "--allow-empty", cwd=outer)
         self.worker["cwd"] = str(nested)
         read_head = review_scope.head
         read_checkout = commit_gate.live_checkout
@@ -8904,10 +8906,10 @@ class ApprovalTurnWorktreeTests(ApprovalTurnFixture):
         replacement_head = None
 
         def head(path):
-            result = read_head(path)
-            if path == str(outer):
-                row_reads.append(result)
-            return result
+            if path == str(outer) and not row_reads:
+                row_reads.append(None)
+                return None
+            return read_head(path)
 
         def checkout(path):
             nonlocal replacement_head
@@ -8992,7 +8994,8 @@ class ApprovalTurnWorktreeTests(ApprovalTurnFixture):
         self.git("commit", "-qm", "Nested change", "--allow-empty", cwd=nested)
         nested_head = self.git("rev-parse", "HEAD", cwd=nested)
         self.gate_log.write_text("", encoding="utf-8")
-        self.record_gate_check(**self.gate_fields(outer, unborn=True))
+        self.record_gate_check(**self.gate_fields(outer, "Outer change", unborn=True))
+        self.git("commit", "-qm", "Outer change", "--allow-empty", cwd=outer)
         self.worker["cwd"] = str(nested)
         row_key = commit_gate.live_git_dir_key(str(outer))
         old_key = commit_gate.live_git_dir_key(str(nested))
@@ -9004,10 +9007,10 @@ class ApprovalTurnWorktreeTests(ApprovalTurnFixture):
         git_reads = []
 
         def head(path):
-            result = read_head(path)
-            if path == str(outer):
-                row_reads.append(result)
-            return result
+            if path == str(outer) and not row_reads:
+                row_reads.append(None)
+                return None
+            return read_head(path)
 
         def git(folder, *args, **kwargs):
             result = read_git(folder, *args, **kwargs)
@@ -9049,7 +9052,8 @@ class ApprovalTurnWorktreeTests(ApprovalTurnFixture):
         self.git("commit", "-qm", "Nested change", "--allow-empty", cwd=nested)
         nested_head = self.git("rev-parse", "HEAD", cwd=nested)
         self.gate_log.write_text("", encoding="utf-8")
-        self.record_gate_check(**self.gate_fields(outer, unborn=True))
+        self.record_gate_check(**self.gate_fields(outer, "Outer change", unborn=True))
+        self.git("commit", "-qm", "Outer change", "--allow-empty", cwd=outer)
         self.worker["cwd"] = str(nested)
         row_key = commit_gate.live_git_dir_key(str(outer))
         old_key = commit_gate.live_git_dir_key(str(nested))
@@ -9060,10 +9064,10 @@ class ApprovalTurnWorktreeTests(ApprovalTurnFixture):
         row_reads, snapshots = [], []
 
         def head(path):
-            result = read_head(path)
-            if path == str(outer):
-                row_reads.append(result)
-            return result
+            if path == str(outer) and not row_reads:
+                row_reads.append(None)
+                return None
+            return read_head(path)
 
         def read_then_swap(dot_git):
             result = read_entry(dot_git)
@@ -9117,16 +9121,17 @@ class ApprovalTurnWorktreeTests(ApprovalTurnFixture):
                 expected_head = self.git("rev-parse", "HEAD", cwd=checkout)
                 expected_key = commit_gate.live_git_dir_key(str(checkout))
                 self.assertIsNotNone(expected_key)
-                self.record_gate_check(**self.gate_fields(outer, unborn=True))
+                self.record_gate_check(**self.gate_fields(outer, "Outer change", unborn=True))
+                self.git("commit", "-qm", "Outer change", "--allow-empty", cwd=outer)
                 self.worker["cwd"] = str(sub)
                 self.send.reset_mock()
                 row_reads = []
 
                 def head(path):
-                    result = read_head(path)
-                    if path == str(outer):
-                        row_reads.append(result)
-                    return result
+                    if path == str(outer) and not row_reads:
+                        row_reads.append(None)
+                        return None
+                    return read_head(path)
 
                 with (patch.object(review_links, "FILE", self.root / f"links-{layout}.json"),
                       patch.object(review_links, "_last_sent", {}),
@@ -9219,9 +9224,14 @@ class ApprovalTurnWorktreeTests(ApprovalTurnFixture):
         self.assertEqual(self.send.call_count, 0)
         self.assertNotIn("review_commit", self.saved_link())
         self.observe()
-        self.assertEqual(self.send.call_count, 1)
-        self.assertNotIn("Commit under review:", self.send.call_args.args[1])
+        self.send.assert_not_called()
         self.assertNotIn("review_commit", self.saved_link())
+        self.assertIn("scope_retry_at", self.saved_link())
+        replacement = self.commit_in(self.reviewed, "Confirmed work in the replacement")
+        self.observe()
+        self.send.assert_called_once()
+        self.assertIn(f"Commit under review: {replacement} in {shlex.quote(str(self.reviewed))}",
+                      self.send.call_args.args[1])
         self.deliver_approval(head)
         self.assertNotIn("approved_commit", self.saved_link())
 
@@ -9472,7 +9482,7 @@ class ApprovalTurnWorktreeTests(ApprovalTurnFixture):
         self.assertTrue(self.reviewer_should_stay_open())
 
     # Round 2 worktree routing and partial Git read cases.
-    def test_request_during_a_pending_commit_names_the_previous_head_and_rejects_its_approval(self):
+    def test_pending_commit_waits_for_landing_before_requesting_approval(self):
         previous_head = self.git("rev-parse", "HEAD", cwd=self.reviewed)
         self.observe("Working")
         hooks = self.root / "hooks"
@@ -9498,21 +9508,108 @@ class ApprovalTurnWorktreeTests(ApprovalTurnFixture):
             self.assertEqual(row["git_pid"], git.pid)
             self.assertEqual(commit_gate.record_landed(row), "pending")
             self.observe()
-            self.assertEqual(self.send.call_count, 1)
-            self.assertEqual(self.send.call_args.args[0], self.reviewer)
-            with self.subTest(phase="request while the hook runs"):
-                self.assertIn(f"Commit under review: {previous_head} in {folder}", self.send.call_args.args[1])
+            self.send.assert_not_called()
 
         current_head = self.git("rev-parse", "HEAD", cwd=self.reviewed)
         self.assertNotEqual(current_head, previous_head)
         self.assertIs(commit_gate.record_landed(row), True)
-        sent_before = self.send.call_count
+        self.observe()  # same completed turn, now with proof of the landing
+        self.send.assert_called_once()
+        self.assertEqual(self.send.call_args.args[0], self.reviewer)
+        self.assertIn(f"Commit under review: {current_head} in {folder}", self.send.call_args.args[1])
         self.deliver_approval(previous_head)
-        self.assertTrue(all(call.args[0] == self.reviewer for call in self.send.call_args_list[sent_before:]))
+        self.send.assert_called_once()
         self.observe()
         self.assertEqual(self.send.call_count, 2)
         self.assertEqual(self.send.call_args.args[0], self.reviewer)
         self.assertIn(f"Commit under review: {current_head} in {folder}", self.send.call_args.args[1])
+        self.deliver_approval(current_head)
+        approved = review_links.approved_commits()[self.worker['id']][self.reviewer['id']]
+        self.assertEqual(approved['commit'], current_head)
+        self.assertEqual(approved['folder'], str(self.reviewed))
+
+    def test_unconfirmed_follow_up_retries_the_same_completion(self):
+        folder = self.another_worktree()
+        previous = self.approve_reviewed_worktree()
+        self.observe("Working")
+        self.record_gate_check(folder=str(folder))  # a legacy row cannot prove a landing
+        for _ in range(review_links.VERIFY_TICKS):
+            self.observe()
+        self.assertEqual(self.send.call_count, 2)
+        approved = review_links.approved_commits()[self.worker['id']][self.reviewer['id']]
+        self.assertEqual(approved['commit'], previous)
+        self.assertTrue(self.reviewer_should_stay_open())
+
+        head = self.commit_in(folder, "A confirmed follow-up")
+        for _ in range(2):
+            self.observe()
+        text = self.assert_follow_up_requested()
+        self.assertIn(f"Commit under review: {head} in {shlex.quote(str(folder))}", text)
+
+    def test_unconfirmed_request_needs_git_proof_before_retry_can_send(self):
+        folder = self.root / 'worktree without reflog'
+        self.git('init', '-q', '-b', 'main', str(folder))
+        self.git('config', 'core.logAllRefUpdates', 'false', cwd=folder)
+        self.git('commit', '--allow-empty', '-qm', 'Base without reflog', cwd=folder)
+        self.record_gate_check(folder=str(folder))  # legacy attempt with no landing proof
+        self.alert = Mock()
+
+        for count in (1, 2):  # a new user turn without Git proof still cannot send a request
+            self.worker_turn()
+            self.now += review_links.SCOPE_WAIT
+            self.observe()
+            self.send.assert_not_called()
+            self.assertFalse(self.reviewer_should_stay_open())  # the ordinary idle rules apply after the pause
+            self.assertEqual(self.alert.call_count, count)
+
+        self.observe('Working')
+        self.commit_in(folder, 'Commit still has no reflog')
+        self.observe()
+        self.now += review_links.SCOPE_WAIT
+        self.observe()
+        self.send.assert_not_called()
+        self.assertFalse(review_links.approved_commits())
+        self.assertTrue(any(row.get('unreadable') for row in json.loads(self.store.read_text())))
+
+        self.git('config', 'core.logAllRefUpdates', 'true', cwd=folder)
+        self.observe('Working')
+        head = self.commit_in(folder, 'Commit with landing evidence')
+        self.observe()
+        self.send.assert_called_once()
+        self.assertEqual(self.send.call_args.args[0], self.reviewer)
+        self.assertIn(f'Commit under review: {head} in {shlex.quote(str(folder))}', self.send.call_args.args[1])
+        recovery = (
+            'Review needs you',
+            '“B286 test”: Tether could not verify the latest Git commit attempt. '
+            'Enable the HEAD reflog in the worktree you want reviewed. '
+            'Make sure the Tether commit gate reads the final commit message. '
+            'Make a new commit there. Then answer in that tab to retry the review.',
+            self.worker['id'],
+        )
+        self.assertEqual([notice.args for notice in self.alert.call_args_list], [recovery] * 3)
+
+    def test_bound_approval_uses_its_worktree_after_a_newer_unconfirmed_row(self):
+        self.worker_turn()
+        previous = self.git('rev-parse', 'HEAD', cwd=self.reviewed)
+        self.assertIn(f'Commit under review: {previous}', self.send.call_args.args[1])
+        self.record_gate_check(folder=str(self.another_worktree()))
+        self.deliver_approval(previous)
+        self.assertEqual(self.send.call_count, 2)
+        self.assertEqual(self.send.call_args.args[0], self.worker)
+        approved = review_links.approved_commits()[self.worker['id']][self.reviewer['id']]
+        self.assertEqual(approved['commit'], previous)
+        self.assertEqual(approved['folder'], str(self.reviewed))
+
+    def test_unbound_approval_cannot_use_an_unconfirmed_gate_row(self):
+        with patch.object(self, 'scope', return_value=None):
+            self.worker_turn()
+        self.send.assert_called_once()
+        self.assertNotIn('Commit under review:', self.send.call_args.args[1])
+        self.record_gate_check(folder=str(self.another_worktree()))
+        self.verdict = 'APPROVED'
+        self.observe()
+        self.send.assert_called_once()
+        self.assertFalse(review_links.approved_commits())
 
     def test_request_names_worktree_with_detected_edit(self):
         self.git("merge", "--ff-only", "reviewed")

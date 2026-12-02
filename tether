@@ -485,7 +485,8 @@ def main(argv=None):
     args = parser.parse_args(argv)
     if args.command == 'tools':
         server = Path(__file__).resolve().parent / 'server'
-        for script in sorted(server.glob('agent_*_cli.py')):
+        commands = [*server.glob('agent_*_cli.py'), server / 'worktree_release_cli.py']
+        for script in sorted(commands):
             module = ast.parse(script.read_text(encoding='utf-8'), filename=str(script))
             doc = ast.get_docstring(module) or ''
             purpose = re.split(r'(?<=[.!?])\s+', ' '.join(doc.split()), maxsplit=1)[0]

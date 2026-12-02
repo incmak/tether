@@ -55,9 +55,10 @@ UPGRADE_PAUSE = 'upgrade'
 UPGRADE_ERROR = 'The review state from the upgrade needs attention. Stop any existing review link, then link the tabs again in the browser.'
 DELIVERY_ERROR = 'Review feedback is being delivered. Try linking again.'
 VERIFY_TICKS = 5  # ticks to wait for readable Git state at approval or after its follow-up
-SCOPE_WAIT = 60  # seconds from the first failed scope read before a bound review pauses
+SCOPE_WAIT = 60  # seconds from the first failed scope read before the review pauses
 SCOPE_BACKOFF = (2, 4, 8, 15)
 SCOPE_RETRY_FIELDS = ('scope_ticks', 'scope_since', 'scope_retry_at')
+SCOPE_UNCONFIRMED = object()  # A gate row exists but cannot establish a worktree for this request.
 NAMED = re.compile(r'APPROVED[\s:,.(`*\u2013\u2014-]*(?:for\s+)?(?:commit\s+)?[`*]*([0-9a-f]{7,64})\b', re.I)
 MENTIONED_COMMIT = re.compile(r'\bcommit\s+[`*]*([0-9a-f]{7,64})\b', re.I)
 FULL = re.compile(r'[0-9a-f]{40}|[0-9a-f]{64}')  # a short hash can match two commits; only a full one names a commit
@@ -684,8 +685,8 @@ def unreviewed_work(worker, reviewer, scope):
     if (open_follow_up or any(link.get(key) for key in ('seen_working', 'awaiting', 'stalled', 'request_id'))
             or any(key.startswith('stale_') for key in link)):
         return True
-    changed, _ = _follow_up_change(link, worker, scope)
-    return changed is True or changed is None and _replaced(link)
+    changed, target = _follow_up_change(link, worker, scope)
+    return changed is True or target is SCOPE_UNCONFIRMED or changed is None and _replaced(link)
 
 
 def _replaced(link):
@@ -1113,6 +1114,8 @@ def _follow_up_change(link, worker, scope):
     # With no saved folder, resolve it as the verdict's HEAD read did: the usual request rule.
     entry = dict(_review_entry(worker, folder, before.get('git_dir')), review_after=at) if folder else worker
     live = _call(scope, entry)
+    if live is SCOPE_UNCONFIRMED:
+        return None, live
     if not isinstance(live, dict) or not isinstance(live.get('commit'), str):
         return None, None
     dirty, mark, before_mark = live.get('dirty'), live.get('mark'), before.get('mark')
@@ -1126,6 +1129,30 @@ def _follow_up_change(link, worker, scope):
     if not changed and any(before.get(field) is None for field in fields):
         return None, None
     return changed, live
+
+
+def _wait_for_scope(link, cap, reply_effect, *, unconfirmed=False):
+    """Retry this completion with bounded backoff, then pause if there is still no scope."""
+    now = time.time()
+    since = min(link.get('scope_since', now), now)  # A clock rollback must not stretch the wait.
+    deadline = since + SCOPE_WAIT
+    if now < deadline:
+        # A legacy count has no timestamp. Start a fresh wait on its first failed read.
+        failures = link.get('scope_ticks', 0) if 'scope_since' in link else 0
+        delay = SCOPE_BACKOFF[min(failures, len(SCOPE_BACKOFF) - 1)]
+        link.update(scope_ticks=failures + 1, scope_since=since, scope_retry_at=min(now + delay, deadline))
+    else:
+        # A timeout supplies no approval proof. A later user turn retries the scope read.
+        for key in ('review_commit', 'review_clean', 'review_folder', 'review_repo', 'review_git_dir',
+                    'stale_commit', 'stale_delivered', 'stale_unreadable', 'confirm_commit',
+                    'follow_up_folder', 'follow_up_git_dir', *SCOPE_RETRY_FIELDS):
+            link.pop(key, None)
+        cap['unreadable'] = True
+        link['seen_working'] = False
+        if unconfirmed:
+            _clear_follow_up(link)
+            reply_effect['unconfirmed_scope'] = True
+    return link
 
 
 def _clear_follow_up(link):
@@ -1266,11 +1293,14 @@ def _save_follow_up_folder(link, target):
 
 def _verdict_state(link, worker, scope, commit=None, verified_folder=None):
     """Read the verdict's worktree before delivery can start another worker turn. When the scope read fails, keep the
-    approved commit and the worktree that the HEAD read just verified, so a later commit there is still a change."""
+    approved commit and the worktree that the HEAD read just verified, so a later commit there is still a change.
+    An unconfirmed gate row gives no verdict scope."""
     bound_folder = link.get('review_folder')
     folder = bound_folder or verified_folder
     git_dir = link.get('review_git_dir') if bound_folder else None
     live = _call(scope, _review_entry(worker, folder, git_dir))
+    if live is SCOPE_UNCONFIRMED:
+        return None
     live = live if isinstance(live, dict) else {}
     verdict = dict(commit=live.get('commit') or commit, dirty=live.get('dirty'), mark=live.get('mark'),
                    folder=folder or live.get('folder'))
@@ -1934,7 +1964,9 @@ def _step(link, cap, snapshot, entries, status, send, last_reply, awaiting, clea
                     verdict = _verdict_state(link, worker, scope,
                                              current if current and current == (bound or named) else None,
                                              verified_folder)
-                    if (bound or named) and verdict['commit'] is not None and verdict['commit'] != (bound or named):
+                    if verdict is None:
+                        stale = bound or named or ''
+                    elif (bound or named) and verdict['commit'] is not None and verdict['commit'] != (bound or named):
                         stale = bound or named
                 if bound or named:
                     # The cached state can be old. Refresh it after the Git reads and before the send.
@@ -2074,7 +2106,7 @@ def _step(link, cap, snapshot, entries, status, send, last_reply, awaiting, clea
                             elif paused_now:
                                 reply_effect['alert'] = (_findings_preview(reply), limit)
                         link['awaiting'] = False
-                if forwarded:
+                if forwarded and verdict is not None:
                     # Preserve the last delivered verdict while a newer request waits for its own verdict.
                     link['approved_state'] = dict(verdict, at=cap['feedback_turn']['sent_at'])
                 if forwarded and reply:
@@ -2095,6 +2127,11 @@ def _step(link, cap, snapshot, entries, status, send, last_reply, awaiting, clea
     elif state == 'Idle' and (link['seen_working'] or link.get('approved_turn') or source == 'review-grant'):
         if source == 'review-grant':
             link['seen_working'] = True  # This turn can start and end between polls.
+        if 'scope_retry_at' in link:
+            now = time.time()
+            # A clock rollback can put the saved retry farther away than any backoff we set.
+            if now < link['scope_retry_at'] <= now + SCOPE_BACKOFF[-1]:
+                return link
         target = None
         if link.get('approved_turn'):
             approved = link.get('approved_state') or {}
@@ -2111,6 +2148,11 @@ def _step(link, cap, snapshot, entries, status, send, last_reply, awaiting, clea
             if not (observed_finish or new_finish or new_reply or link.get('confirm_ticks')):
                 return link
             changed, target = _follow_up_change(link, worker, scope)
+            if target is SCOPE_UNCONFIRMED:
+                return _wait_for_scope(link, cap, reply_effect, unconfirmed=True)
+            if target is not None:
+                for key in SCOPE_RETRY_FIELDS:
+                    link.pop(key, None)
             if changed is None:
                 link['confirm_ticks'] = link.get('confirm_ticks', 0) + 1
                 if link['confirm_ticks'] < VERIFY_TICKS:
@@ -2166,13 +2208,10 @@ def _step(link, cap, snapshot, entries, status, send, last_reply, awaiting, clea
         delivered = False
         if reviewer.get('writable'):
             was_bound = 'review_commit' in link or 'follow_up_folder' in link
-            if was_bound and 'scope_retry_at' in link:
-                now = time.time()
-                # A clock rollback can put the saved retry farther away than any backoff we set.
-                if now < link['scope_retry_at'] <= now + SCOPE_BACKOFF[-1]:
-                    return link
             if target is None:
                 target = _call(scope, _review_entry(worker, link.get('follow_up_folder'), link.get('follow_up_git_dir')))
+            if target is SCOPE_UNCONFIRMED:
+                return _wait_for_scope(link, cap, reply_effect, unconfirmed=True)
             target = target if isinstance(target, dict) and isinstance(target.get('commit'), str) else None
             if target is not None and isinstance(target.get('folder'), str):
                 # B368: the repository of this folder, read now, before the request names the commit and folder.
@@ -2182,24 +2221,7 @@ def _step(link, cap, snapshot, entries, status, send, last_reply, awaiting, clea
                     if commit_gate.live_git_dir_key(target['folder']) != expected:
                         target = None
             if target is None and was_bound:
-                now = time.time()
-                since = min(link.get('scope_since', now), now)  # a clock moved back must not stretch the wait
-                deadline = since + SCOPE_WAIT
-                if now < deadline:
-                    # A legacy count has no timestamp. Start a fresh wait on its first failed read.
-                    failures = link.get('scope_ticks', 0) if 'scope_since' in link else 0
-                    delay = SCOPE_BACKOFF[min(failures, len(SCOPE_BACKOFF) - 1)]
-                    link.update(scope_ticks=failures + 1, scope_since=since, scope_retry_at=min(now + delay, deadline))
-                    return link
-                # Still unreadable. A timeout does not show that an approval is for the current commit: the review
-                # stops and the user decides. The user's next prompt restarts reviews without the old binding.
-                for key in ('review_commit', 'review_clean', 'review_folder', 'review_repo', 'review_git_dir',
-                            'stale_commit', 'stale_delivered', 'stale_unreadable', 'confirm_commit',
-                            'follow_up_folder', 'follow_up_git_dir', *SCOPE_RETRY_FIELDS):
-                    link.pop(key, None)
-                cap['unreadable'] = True
-                link['seen_working'] = False
-                return link
+                return _wait_for_scope(link, cap, reply_effect)
             stale = link.get('stale_commit')
             if isinstance(stale, str) and stale and link.get('stale_unreadable'):
                 if link.get('stale_delivered'):
@@ -2494,9 +2516,15 @@ def observe(entries, status, send, last_reply, *, alert=None, work_mark=None, re
                 notify(key, _cap_alert(merged, *reply_effect.get('alert', ()),
                                        unreadable=updated.get('stale_unreadable', False)))
             elif merged.get('unreadable') and not snapshot.get('unreadable'):
-                notify(key, ('Review needs you',
-                             f'“{name}”: Tether cannot read the commit in the folder of that tab, so it cannot '
-                             'tie the review to a commit. Answer in that tab to restart reviews.'))
+                if reply_effect.get('unconfirmed_scope'):
+                    message = ('Tether could not verify the latest Git commit attempt. '
+                               'Enable the HEAD reflog in the worktree you want reviewed. '
+                               'Make sure the Tether commit gate reads the final commit message. '
+                               'Make a new commit there. Then answer in that tab to retry the review.')
+                else:
+                    message = ('Tether cannot read the commit in the folder of that tab, so it cannot tie the review '
+                               'to a commit. Answer in that tab to restart reviews.')
+                notify(key, ('Review needs you', f'“{name}”: {message}'))
             elif updated.get('stalled') and not current.get('stalled'):
                 reviewer = link['reviewer']
                 print(f"review stalled: worker={key[0]} reviewer={reviewer} name={name}", file=sys.stderr, flush=True)

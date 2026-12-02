@@ -401,9 +401,8 @@ def _review_gate_landed(row, *, deadline):
 def _review_target(entry):
     """Resolve a bound request, a post-verdict scope, or a new request's folder.
 
-    B369: the gate rows of the session are read newest first. A row whose commit Git proves did not land (False) is
-    skipped. A confirmed, pending or uncertain row selects its folder, as every row did before B369: a commit still
-    in its hook, or one that Git cannot confirm, keeps the request on that worktree and its current HEAD."""
+    A confirmed landing can select its folder. Skip a proven abort. When the newest eligible row is pending or
+    uncertain, hold the request: neither that row nor an older worktree establishes where the work landed."""
     folder, after = entry.get('review_folder'), entry.get('review_after')
     follow_up = 'review_after' in entry
     unread = None
@@ -426,8 +425,11 @@ def _review_target(entry):
             for record in review_gate_records().get((source, thread), ()):
                 if not record['at'] > threshold:
                     break
-                if _review_gate_landed(record, deadline=deadline) is False:
+                landed = _review_gate_landed(record, deadline=deadline)
+                if landed is False:
                     continue
+                if landed is not True:
+                    return review_links.SCOPE_UNCONFIRMED, None
                 if follow_up or review_scope.head(record['folder']):
                     return record['folder'], commit_gate.git_dir_key(record.get('git_dir'))
                 unread = record
@@ -492,7 +494,8 @@ def _fallback_git_dir(path, row):
 
 
 def review_folder(entry):
-    return _review_target(entry)[0]
+    folder, _ = _review_target(entry)
+    return None if folder is review_links.SCOPE_UNCONFIRMED else folder
 
 
 REVIEW_SCOPES = {}  # pane id -> ((folder, git dir key, work mark), monotonic time, scope)
@@ -505,6 +508,8 @@ def review_scope_of(entry, *, light=False):
     (review_scope.fingerprint: commit, base, status, tracked, staged and untracked files), or after REVIEW_SCOPE_AGE
     seconds. Idle close reads an uncached scope without the review request metadata."""
     folder, git_dir = _review_target(entry)
+    if folder is review_links.SCOPE_UNCONFIRMED:
+        return folder
     # B524: a known identity must still match after the reads; an identity Git cannot read then is not verified, so
     # the scope is unreadable. With none known, read one now; when Git cannot read it either (a Git without
     # --path-format, as for rows with no identity), the scope keeps the path-only behavior of 4af0c5a3.

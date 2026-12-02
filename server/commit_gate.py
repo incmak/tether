@@ -15,8 +15,8 @@ The person sets the mode in Settings. Nothing else changes it.
 The installed Git commit-msg hook checks the final message file for Claude, Codex and terminal commits.
 It logs one verdict and skips merges, replays that invoke the hook, and fixup, squash and amend! commits.
 The hook records the index tree, HEAD, the HEAD reflog position, the per-worktree Git directory and the Git
-process identity before Git makes the commit. Review binding skips a row only when Git proves the commit did
-not land. Pending and uncertain rows keep their worktree. To confirm a landing, Git must show a commit-making
+process identity before Git makes the commit. Review binding skips proven aborts and waits on pending or uncertain
+rows. Only a confirmed landing can select a worktree. To confirm a landing, Git must show a commit-making
 reflog entry in that worktree and a commit that matches the row's tree, parents, message HMAC and recorded dates.
 The new commit must be HEAD now or be the old HEAD of a later entry.
 The hook checks ordinary amendments. Claude's PreToolUse check can defer to the hook.
