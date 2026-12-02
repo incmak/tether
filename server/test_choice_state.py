@@ -142,6 +142,30 @@ class ChoiceStateTests(unittest.TestCase):
                 screen = f'{outside}\x1b[0m\n\n{untitled}'
                 self.assertIsNone(choice_state.numbered_prompt(screen, 'codex'))
 
+    def test_numbered_prompt_requires_the_sign_in_layout(self):
+        fixture = Path(__file__).with_name('fixtures') / 'codex_0.172.0_app_signin/calling-bullet.ansi'
+        captured = fixture.read_text()
+        title = '  ' + styled('GitHub', '1')
+        # Start at the title so a missing style cannot change the five visible header rows.
+        dialog = captured[captured.index(title):]
+        self.assertIsNotNone(choice_state.numbered_prompt(dialog, 'codex'))
+        edits = (
+            ('footer', '\x1b[0;2m close', '\x1b[0;2m back'),
+            ('title style', title, '  GitHub'),
+            ('title indent', title, title[1:]),
+            ('description', 'Sign in to GitHub on ChatGPT to use it in Codex.', 'Choose your workspace to continue.'),
+            ('URL label', styled('URL', '2'), styled('Link', '2')),
+            ('URL scheme', 'https://example.invalid/', 'http://example.invalid/'),
+            ('instructions', 'then return here.', 'then close this window.'),
+            ('choices', '2. Back', '2. Cancel'),
+        )
+        for part, original, replacement in edits:
+            with self.subTest(part=part):
+                screen = dialog.replace(original, replacement, 1)
+                self.assertNotEqual(screen, dialog)
+                self.assertIsNotNone(choice_state.parse(screen, 'codex'))
+                self.assertIsNone(choice_state.numbered_prompt(screen, 'codex'))
+
     def test_numbered_prompt_refuses_hidden_choices(self):
         fixtures = Path(__file__).with_name('fixtures')
         for name in ('codex_0.169.0_model_menu.ansi', 'codex_0.170.0_menus/model-wide.ansi'):
