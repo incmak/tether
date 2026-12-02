@@ -889,8 +889,10 @@ class CLITests(unittest.TestCase):
 
     def test_worktree_dependency_summaries_keep_stdout_json(self):
         response = {'pane': '%13', 'name': 'task', 'worktree': {'branch': 'feature/foo', 'deps': [
-            {'dir': '.', 'status': 'linked', 'detail': ''},
+            {'dir': '.', 'status': 'linked', 'hint': '',
+             'detail': '✓ Lockfile passes supply-chain policies (verified 2h ago)\nAlready up to date'},
             {'dir': 'web', 'status': 'linked',
+             'hint': 'Install scripts did not run. Run `pnpm install --frozen-lockfile` in web if the project needs them.',
              'detail': 'Install scripts did not run. Run `pnpm install --frozen-lockfile` in web if the project needs them.\nlog line'},
             {'dir': 'ui', 'status': 'cold', 'detail': 'Run `pnpm install --frozen-lockfile`.\nlog line'},
             {'dir': 'api', 'status': 'skipped', 'detail': 'uv is not on PATH'},

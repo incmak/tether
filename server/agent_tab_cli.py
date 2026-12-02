@@ -155,8 +155,9 @@ def main(argv=None):
                 result = json.loads(response.read(262144))
             print(json.dumps(result))
             for dep in (result.get('worktree') or {}).get('deps', []):
-                if dep['status'] != 'linked' or dep['detail']:
-                    summary = ' '.join(dep['detail'].splitlines()[:1])
+                # A linked install prints only its hint; its detail holds the tool's own output lines.
+                if dep['status'] != 'linked' or dep.get('hint'):
+                    summary = dep.get('hint') or ' '.join(dep['detail'].splitlines()[:1])
                     directory = json.dumps(dep['dir'], ensure_ascii=False)
                     print(f'Worktree dependencies in {directory}: {dep["status"]}. {summary}', file=sys.stderr)
             return FINISHED

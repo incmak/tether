@@ -44,11 +44,12 @@ def _run(args, folder, deadline, env, *, merge_stderr=False):
     return subprocess.CompletedProcess(args, process.returncode, output, errors)
 
 
-def _result(folder, manager, status, detail, start, output=b'', extra=''):
+def _result(folder, manager, status, detail, start, output=b'', extra='', hint=''):
+    # detail carries the tool output too; hint is the one line an agent must act on after a linked install.
     lines = output.decode(errors='replace').strip().splitlines()[-20:]
     return {'dir': str(folder), 'manager': manager, 'status': status,
             'seconds': time.monotonic() - start,
-            'detail': '\n'.join(part for part in (detail, extra, *lines) if part)}
+            'detail': '\n'.join(part for part in (detail, extra, *lines) if part), 'hint': hint}
 
 
 def _targets(tracked):
@@ -173,10 +174,10 @@ def _install(worktree, directory, manager, extra, deadline):
 
     output = run.stdout
     if run.returncode == 0:
-        detail = ''
+        hint = ''
         if manager == 'pnpm' and _pnpm_needs_scripts(binary, folder, deadline, env):
-            detail = f'Install scripts did not run. Run `pnpm install --frozen-lockfile` in {folder} if the project needs them.'
-        return _result(directory, manager, 'linked', detail, start, output, extra)
+            hint = f'Install scripts did not run. Run `pnpm install --frozen-lockfile` in {folder} if the project needs them.'
+        return _result(directory, manager, 'linked', hint, start, output, extra, hint)
     diagnostic = output.decode(errors='replace').lower()
     if manager == 'uv' and ('--no-build' in diagnostic or 'building source distributions is disabled' in diagnostic):
         return _result(directory, manager, 'failed', 'A dependency needs a source build. Run `uv sync --frozen`.',

@@ -118,8 +118,10 @@ class WorktreeDepsTests(unittest.TestCase):
             result, = worktree_deps.install(self.repo)
         self.assertEqual(result['status'], 'linked', result['detail'])
         self.assertEqual(list(self.repo.glob('*-ran')), [])
-        self.assertIn(f'Install scripts did not run. Run `pnpm install --frozen-lockfile` in {self.repo} '
-                      'if the project needs them.', result['detail'])
+        hint = (f'Install scripts did not run. Run `pnpm install --frozen-lockfile` in {self.repo} '
+                'if the project needs them.')
+        self.assertEqual(result['hint'], hint)
+        self.assertIn(hint, result['detail'])
 
     @unittest.skipUnless(REAL_PNPM, 'pnpm is not installed')
     def test_real_pnpm_reports_allowed_workspace_builds(self):
@@ -137,6 +139,9 @@ class WorktreeDepsTests(unittest.TestCase):
                 result, = worktree_deps.install(self.repo)
                 self.assertEqual(result['status'], 'linked', result['detail'])
                 self.assertEqual('Install scripts did not run.' in result['detail'], expected)
+                self.assertEqual(bool(result['hint']), expected)
+                # pnpm prints its own lines on every install; they stay in detail and never become a hint.
+                self.assertTrue(result['detail'])
 
     def test_tracked_lockfiles_and_workspace_coverage(self):
         self.lockfiles('uv.lock', 'ui/pnpm-lock.yaml', 'ui/package-lock.json', 'ui/pnpm-workspace.yaml',
