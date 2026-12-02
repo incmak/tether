@@ -3697,7 +3697,8 @@ class FridayAPITests(unittest.IsolatedAsyncioTestCase):
                 'function': {'name': 'list_chats', 'arguments': '{}'}}
 
     async def tool_flow(self, user, responses, proposal=None, *, aggregate=False, trim=False, think_grant=None,
-                        think_close_question=None, before_tool_calls=None, next_speech=None, late_result_at=None):
+                        think_close_question=None, before_tool_calls=None, next_speech=None, late_result_at=None,
+                        after_tool_calls=None):
         """Drive Pipecat completions and return the downstream frame and dispatch order."""
         from pipecat.processors.aggregators.llm_context import LLMContext
         from pipecat.processors.aggregators.llm_response_universal import LLMAssistantAggregator
@@ -3763,6 +3764,11 @@ class FridayAPITests(unittest.IsolatedAsyncioTestCase):
                 function_name=data.function_name, tool_call_id=data.tool_call_id,
                 arguments=data.args, result=result))
 
+        async def finish_deferred():
+            nonlocal deferred_result
+            data, deferred_result = deferred_result, None
+            await finish_dispatch(data)
+
         async def dispatch(message, **kwargs):
             nonlocal deferred_result
             data = message.data
@@ -3794,7 +3800,7 @@ class FridayAPITests(unittest.IsolatedAsyncioTestCase):
                         yield self.chunk(content=chunk)
                 if calls and before_tool_calls is not None:
                     before_tool_calls(session)
-                if calls and deferred_result is not None:
+                if calls and deferred_result is not None and late_result_at != 'manual':
                     data, deferred_result = deferred_result, None
                     if late_result_at == 'dispatch':
                         refresh = session.refresh_think_grant
@@ -3813,12 +3819,13 @@ class FridayAPITests(unittest.IsolatedAsyncioTestCase):
             return AsyncMock(return_value=chunks())
 
         try:
+            speech_turns = (next_speech,) if isinstance(next_speech, str) else next_speech or ()
             with patch.object(FrameProcessor, 'push_frame', push), patch.object(
                     friday.time, 'time', side_effect=lambda: elapsed[0]):
                 for number, (text, delay, calls) in enumerate(responses):
-                    if number == 1 and next_speech is not None:
+                    if 0 < number <= len(speech_turns):
                         session.new_turn()
-                        context.add_message({'role': 'user', 'content': next_speech})
+                        context.add_message({'role': 'user', 'content': speech_turns[number - 1]})
                     current = []
                     for index, (name, args, result) in enumerate(calls):
                         llm.register_function(name, llm.handle_browser_tool, cancel_on_interruption=False)
@@ -3827,6 +3834,8 @@ class FridayAPITests(unittest.IsolatedAsyncioTestCase):
                         browser_results[ident] = result
                     with patch.object(llm, 'get_chat_completions', completion(text, current, delay)):
                         await llm.process_frame(self.rt.LLMContextFrame(context), direction)
+                    if after_tool_calls is not None:
+                        await after_tool_calls(number, session, finish_deferred)
                     if assistant is not None:
                         continue
                     reads = [(ident, name, args) for ident, name, args in current if name == 'read_last_reply'
@@ -3962,7 +3971,7 @@ class FridayAPITests(unittest.IsolatedAsyncioTestCase):
         mint.assert_called_once_with('start', offer)
         self.assertIn(('dispatch', 'think_start'), frames)
 
-    async def test_thinking_say_ticket_binds_verified_identity_and_spoken_words(self):
+    async def test_think_say_ticket_binds_verified_identity_and_spoken_words(self):
         grant = dict(id='T1', pane=None, thread=None, role=friday.THINK_ROLE)
         live = dict(id='T1', pane='%12', thread='actual-thread', state='ready', role_ok=True)
         args = dict(id='T4', pane='%10', thread='wrong', text='Discuss the switch.', skill='/grilling',
@@ -3980,7 +3989,7 @@ class FridayAPITests(unittest.IsolatedAsyncioTestCase):
         self.assertIn(('dispatch', 'think_say'), frames)
         self.assertEqual(session.last_dispatch, dict(expected, ticket='server-say'))
 
-    async def test_thinking_say_relays_both_utterances_after_an_interruption(self):
+    async def test_think_say_relays_both_utterances_after_an_interruption(self):
         first, current = 'Keep the NORTH window!', 'Use the south window too.'
         history = [{'role': 'user', 'content': text} for text in (first, current)]
         grant = dict(id='T1', pane='%12', thread='actual-thread', role=friday.THINK_ROLE)
@@ -3995,10 +4004,10 @@ class FridayAPITests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(frames.count(('dispatch', 'think_say')), 1)
         self.assertEqual(session.last_dispatch, dict(expected, ticket='test-ticket'))
 
-    async def test_thinking_say_sends_only_unsent_speech_after_an_interrupted_acknowledgment(self):
+    async def test_think_say_sends_only_unsent_speech_after_an_interrupted_acknowledgment(self):
         await self.check_thinking_say_after_interruption({'ok': True}, 'B')
 
-    async def test_thinking_say_keeps_unsent_speech_after_a_failure(self):
+    async def test_think_say_keeps_unsent_speech_after_a_failure(self):
         await self.check_thinking_say_after_interruption({'error': 'Could not relay.'}, 'A B')
 
     async def check_thinking_say_after_interruption(self, first_result, next_text):
@@ -4034,7 +4043,7 @@ class FridayAPITests(unittest.IsolatedAsyncioTestCase):
         results = {f.tool_call_id: f for f in frames if isinstance(f, self.rt.FunctionCallResultFrame)}
         return session, frames, sent, results, runs[0]
 
-    async def test_thinking_say_skips_speech_confirmed_after_the_next_run_starts(self):
+    async def test_think_say_skips_speech_confirmed_after_the_next_run_starts(self):
         for phase, model_text in (('check', 'A B'), ('check', 'b'), ('dispatch', 'A B')):
             with self.subTest(phase=phase, model_text=model_text):
                 session, frames, sent, results, first_run = await self.late_thinking_say(
@@ -4048,7 +4057,7 @@ class FridayAPITests(unittest.IsolatedAsyncioTestCase):
                 self.assertIsNone(results['0-0'].run_llm)
                 self.assertEqual(session.think_grant['speech_boundary']['content'], 'B')
 
-    async def test_thinking_say_keeps_speech_that_fails_after_the_next_run_starts(self):
+    async def test_think_say_keeps_speech_that_fails_after_the_next_run_starts(self):
         error = 'Could not relay.'
         session, frames, sent, results, first_run = await self.late_thinking_say({'error': error}, 'A B')
         self.assertEqual(sent, ['A', 'A B'])
@@ -4060,7 +4069,7 @@ class FridayAPITests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(session.llm.tool_run.failed_action)
         self.assertIsNone(results['0-0'].run_llm)
 
-    async def test_thinking_say_clears_the_grant_when_a_late_result_says_the_chat_is_gone(self):
+    async def test_think_say_clears_the_grant_when_a_late_result_says_the_chat_is_gone(self):
         error = friday.friday_think.GONE
         for result in ({'error': error}, TimeoutError(error)):
             with self.subTest(result=result):
@@ -4072,7 +4081,7 @@ class FridayAPITests(unittest.IsolatedAsyncioTestCase):
                 self.assertIsNone(session.think_grant)
                 self.assertEqual(frames.count(('page', {'t': 'thinking', 'd': None})), 1)
 
-    async def test_thinking_say_refuses_when_a_late_success_leaves_no_unsent_speech(self):
+    async def test_think_say_refuses_when_a_late_success_leaves_no_unsent_speech(self):
         for phase in ('check', 'dispatch'):
             with self.subTest(phase=phase):
                 # A new context starts a run but adds no words after A.
@@ -4084,7 +4093,104 @@ class FridayAPITests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual([f.text for f in frames if isinstance(f, self.rt.TTSSpeakFrame)],
                                  ['That was already sent to the thinking chat.'])
 
-    async def test_thinking_say_checks_controls_in_either_utterance(self):
+    async def overlapping_thinking_say(self, speech_turns, model_texts, after_tool_calls, *, aggregate=True, mint=None):
+        grant = dict(id='T1', pane='%12', thread='actual-thread', role=friday.THINK_ROLE)
+        live = dict(grant, state='ready', role_ok=True)
+        sent = []
+
+        def success(args):
+            sent.append(args['text'])
+            return {'ok': True}
+
+        responses = [('', 1, [('think_say', {'text': text}, success)]) for text in model_texts]
+        with patch.object(friday, 'resolve_think_grant', return_value=live), patch.object(
+                friday, 'mint_think_ticket', return_value='test-ticket', side_effect=mint):
+            session, frames = await self.tool_flow('A', responses, think_grant=grant, aggregate=aggregate,
+                next_speech=speech_turns, late_result_at='manual', after_tool_calls=after_tool_calls)
+        dispatches = frames.count(('dispatch', 'think_say'))
+        spoken = [f.text for f in frames if isinstance(f, self.rt.TTSSpeakFrame)]
+        return session, dispatches, sent, spoken
+
+    async def test_think_say_rechecks_speech_after_ticket_minting(self):
+        loop = asyncio.get_running_loop()
+        for speech, mint_text, next_text, line in (
+                ('B', 'A B', 'B C', 'The words to send changed. Try again in a moment.'),
+                (' ', 'A', 'C', 'That was already sent to the thinking chat.')):
+            with self.subTest(speech=speech):
+                deliver_first = None
+                sent_during_mint = []
+                first_dispatch = None
+
+                async def after_tools(number, session, finish_first):
+                    nonlocal deliver_first, first_dispatch
+                    if number == 0:
+                        deliver_first = finish_first
+                        first_dispatch = session.last_dispatch
+                        # Force an older dispatched call to remain while the next call mints.
+                        session.think_grant.pop('relay_inflight', None)
+                    elif number == 1:
+                        self.assertEqual(sent_during_mint, [mint_text])
+                        self.assertIs(session.last_dispatch, first_dispatch)
+
+                def mint(action, args):
+                    if deliver_first is not None and args['text'] == mint_text:
+                        sent_during_mint.append(args['text'])
+                        asyncio.run_coroutine_threadsafe(deliver_first(), loop).result()
+                    return 'test-ticket'
+
+                _, dispatches, sent, spoken = await self.overlapping_thinking_say(
+                    (speech, 'C'), ('A', mint_text, next_text), after_tools, aggregate=False, mint=mint)
+                self.assertEqual(dispatches, 2)
+                self.assertEqual(sent, ['A', next_text])
+                self.assertIn(line, spoken)
+
+    async def test_think_say_refuses_while_a_relay_is_in_flight(self):
+        async def after_tools(number, session, finish_first):
+            if number == 1:
+                self.assertEqual(session.last_dispatch['text'], 'A')
+                await finish_first()
+
+        for aggregate, while_sending, after_success in ((False, 'A B', 'B C'), (True, 'B', 'C')):
+            with self.subTest(aggregate=aggregate):
+                _, dispatches, sent, spoken = await self.overlapping_thinking_say(
+                    ('B', 'C'), ('A', while_sending, after_success), after_tools, aggregate=aggregate)
+                self.assertEqual(dispatches, 2)
+                self.assertEqual(sent, ['A', 'B C'])
+                self.assertIn('Still sending your last words to Claude. I can send the rest on your next turn.', spoken)
+
+    async def test_think_say_out_of_order_success_keeps_the_newer_boundary(self):
+        async def after_tools(number, session, finish_first):
+            if number == 0:
+                session.think_grant.pop('relay_inflight', None)
+            elif number == 1:
+                await finish_first()
+                self.assertEqual(session.think_grant['speech_boundary']['content'], 'B')
+
+        _, dispatches, sent, _ = await self.overlapping_thinking_say(
+            ('B', 'C'), ('A', 'A B', 'C'), after_tools)
+        self.assertEqual(dispatches, 3)
+        self.assertEqual(sent, ['A B', 'A', 'C'])
+
+    async def test_think_say_browser_timeout_holds_relay_until_late_success(self):
+        async def after_tools(number, session, finish_first):
+            llm = session.llm
+            if number == 0:
+                deadline = llm.browser_deadlines['0-0']
+                deadline.task.cancel()
+                with patch.object(llm, 'browser_deadline', AsyncMock()):
+                    await llm.expire_browser_tool('0-0', deadline, llm.tool_run)
+            elif number == 1:
+                self.assertIsNone(session.think_grant.get('speech_boundary'))
+                await finish_first()
+
+        _, dispatches, sent, spoken = await self.overlapping_thinking_say(
+            ('B', 'C'), ('A', 'B', 'B C'), after_tools)
+        self.assertEqual(dispatches, 2)
+        self.assertEqual(sent, ['A', 'B C'])
+        self.assertEqual(spoken, [friday.BROWSER_TIMEOUT_ACTION,
+            'Still sending your last words to Claude. I can send the rest on your next turn.', 'Asking Claude.'])
+
+    async def test_think_say_checks_controls_in_either_utterance(self):
         grant = dict(id='T1', pane='%12', thread='actual-thread', role=friday.THINK_ROLE)
         live = dict(grant, state='ready', role_ok=True)
         ideas = 'Use the south window.'
@@ -4111,7 +4217,7 @@ class FridayAPITests(unittest.IsolatedAsyncioTestCase):
                     if control == 'Close the thinking chat.':
                         self.assertEqual(('dispatch', 'think_close') in frames, closes)
 
-    async def test_thinking_say_excludes_speech_before_start_or_resume_without_an_acknowledgment(self):
+    async def test_think_say_excludes_speech_before_start_or_resume_without_an_acknowledgment(self):
         target = dict(id='T1', pane='%12', thread='actual-thread', role=friday.THINK_ROLE)
         live = dict(target, state='ready', role_ok=True)
         for name, args, result, binding, speech in (

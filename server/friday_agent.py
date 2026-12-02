@@ -199,6 +199,8 @@ NO_THINK_GRANT = 'No thinking chat is open.'
 THINK_ALREADY_ACTIVE = 'The thinking chat is already active in this call.'
 THINK_OWN_WORDS = 'Friday must pass your own words.'
 THINK_ALREADY_SENT = 'That was already sent to the thinking chat.'
+THINK_RELAY_IN_FLIGHT = 'Still sending your last words to Claude. I can send the rest on your next turn.'
+THINK_RELAY_CHANGED = 'The words to send changed. Try again in a moment.'
 THINK_ROLE = friday_think.agents.FRIDAY_THINK_ROLE
 THINK_CLOSE_QUESTION = friday_think.THINK_CLOSE_QUESTION
 THINK_CLOSE_FILLER = r'(?:friday|please|ok|okay|well|uh|um|so|like|yeah|you know|kind of|kinda)'
@@ -2640,6 +2642,13 @@ def runtime_types():
         task: asyncio.Task | None = None
 
     @dataclass
+    class ThinkRelay:
+        tool_call_id: str
+        last_user_message: dict
+        seq: int = 0
+        timed_out: bool = False
+
+    @dataclass
     class ToolBatch:
         pending: set[str]
         run: SimpleNamespace | None
@@ -2719,6 +2728,12 @@ def runtime_types():
                 del self._timed_out_browser_ids[next(iter(self._timed_out_browser_ids))]
             if run is not None:
                 run.browser_timed_out = True
+            if name == 'think_say':
+                grant = self.session.think_grant
+                relay = grant.get('relay_inflight') if grant else None
+                if relay is not None and relay.tool_call_id == tool_call_id:
+                    # Keep the relay reserved until the browser confirms its outcome.
+                    relay.timed_out = True
             batch = self.tool_batches.get(tool_call_id)
             siblings_pending = batch is not None and len(batch.pending) > 1
             last_in_turn = batch is not None and same_turn and not siblings_pending
@@ -2772,6 +2787,20 @@ def runtime_types():
 
             await super().process_frame(frame, direction)
 
+        def finish_think_relay(self, grant, relay, *, success=False):
+            if grant is not self.session.think_grant:
+                return
+            if grant.get('relay_inflight') is relay:
+                del grant['relay_inflight']
+            if success and relay.seq > grant.get('boundary_seq', 0):
+                grant['boundary_seq'] = relay.seq
+                grant['speech_boundary'] = relay.last_user_message
+                speech = speech_after_boundary(grant.get('relay_speech', []), relay.last_user_message)
+                if speech:
+                    grant['relay_speech'] = speech
+                else:
+                    grant.pop('relay_speech', None)
+
         async def finish_browser_tool(self, frame):
             batch = self.tool_batches.get(frame.tool_call_id)
             run = self.tool_run
@@ -2789,13 +2818,13 @@ def runtime_types():
                 return None
             result = frame.result if isinstance(frame, FunctionCallResultFrame) and not frame.error else None
             ack = action_ack(call.name, call.args, result, call_turn_count=call.call_turn_count)
+            if call.name == 'think_say':
+                self.finish_think_relay(call.grant, call.relay, success=bool(ack))
             # A partial reminder batch succeeds for the items it saved and still needs a follow-up.
             if ack or (call.name == 'reminder_add' and action_ok(result) and result.get('set')):
                 run.succeeded_action = True
                 if call.name in ('think_start', 'think_say', 'think_close'):
                     run.think_succeeded = True
-                if call.name == 'think_say':
-                    call.grant['speech_boundary'] = call.last_user_message
                 if call.name == 'think_close':
                     await self.session.clear_think_grant(call.grant)
             elif run.source == 'speech':
@@ -2932,11 +2961,16 @@ def runtime_types():
                 frame.run_llm = False
 
         async def push_frame(self, frame, direction=FrameDirection.DOWNSTREAM):
-            if (isinstance(frame, FunctionCallResultFrame)
-                    and frame.tool_call_id in self._timed_out_browser_ids):
-                print(f'Friday dropped late browser tool result {frame.function_name} {frame.tool_call_id}',
-                      file=sys.stderr, flush=True)
-                return
+            if isinstance(frame, FunctionCallResultFrame):
+                grant = self.session.think_grant if frame.function_name == 'think_say' else None
+                relay = grant.get('relay_inflight') if grant else None
+                late_relay = relay is not None and relay.timed_out and relay.tool_call_id == frame.tool_call_id
+                if late_relay and (frame.properties is None or frame.properties.is_final):
+                    self.finish_think_relay(grant, relay, success=not frame.error and action_ok(frame.result))
+                if late_relay or frame.tool_call_id in self._timed_out_browser_ids:
+                    print(f'Friday dropped late browser tool result {frame.function_name} {frame.tool_call_id}',
+                          file=sys.stderr, flush=True)
+                    return
             response = self._active_response.get()
             speech = None
             if direction == FrameDirection.DOWNSTREAM:
@@ -3304,6 +3338,10 @@ def runtime_types():
             return params
 
         def set_think_grant(self, grant, title):
+            old_grant = self.session.think_grant
+            if old_grant is not None and old_grant is not grant:
+                old_grant.pop('relay_inflight', None)
+                old_grant.pop('relay_speech', None)
             # Keep the last user message by identity. If context trimming removes it,
             # every earlier user message is gone as well.
             grant['speech_boundary'] = next((message for message in reversed(self.session.context.get_messages())
@@ -3368,6 +3406,10 @@ def runtime_types():
                                            and all(word != 'read' or (i > 0 and words[i - 1] == 'have')
                                                    for i, word in enumerate(words))
                                            and not confirms(proposal, self.last_user_text))
+                    if grant and (carried := grant.get('relay_speech')):
+                        # A spoken refusal can separate two user messages in the context.
+                        carried_ids = {id(message) for message in carried}
+                        speech_messages = carried + [m for m in speech_messages if id(m) not in carried_ids]
                 self.tool_run = SimpleNamespace(source=self.run_source,
                     last_user_text=self.last_user_text, user_texts=tuple(spoken), used=set(),
                     speech_messages=speech_messages,
@@ -3572,7 +3614,7 @@ def runtime_types():
                     self.session.pending_proposal = None
             args = params.arguments
             grant = None
-            last_user_message = None
+            relay = None
             if name in ('think_start', 'think_resume', 'think_say', 'think_close', 'think_read'):
                 try:
                     if name == 'think_start':
@@ -3633,16 +3675,20 @@ def runtime_types():
                     elif name == 'think_say':
                         # A browser result can move the boundary while the target is verified.
                         unsent = speech_after_boundary(run.speech_messages, grant.get('speech_boundary'))
+                        if grant.get('relay_inflight') is not None:
+                            grant['relay_speech'] = unsent
+                            raise friday_notes.NotesError(THINK_RELAY_IN_FLIGHT, 409)
                         if not unsent:
                             raise friday_notes.NotesError(THINK_ALREADY_SENT, 409)
                         if target['state'] != 'ready' or grant['pane'] is None:
                             raise friday_notes.NotesError(friday_think.BUSY, 409)
                         if self.session.pending_proposal is not None:
                             raise friday_notes.NotesError('Answer the pending read-back before relaying.', 409)
-                        last_user_message = unsent[-1]
                         text = ' '.join(message['content'].strip() for message in unsent)
                         args = dict(text=text, **({'skill': args['skill']} if args.get('skill') else {}))
                         params.arguments = dict(args, id=target['id'], pane=target['pane'], thread=target['thread'])
+                        relay = grant['relay_inflight'] = ThinkRelay(params.tool_call_id, unsent[-1])
+                        grant['relay_speech'] = unsent
                     elif name == 'think_read':
                         result = await asyncio.to_thread(friday_think.read_reply, target['id'], args['which'])
                         if run and run.source == 'speech':
@@ -3661,13 +3707,24 @@ def runtime_types():
                         await params.result_callback({'ok': True, **result})
                         return
                     if name in ('think_start', 'think_say'):
-                        ticket = await asyncio.to_thread(mint_think_ticket, name.removeprefix('think_'), params.arguments)
-                        if (run is not self.tool_run or (response and response.turn != self.session.turn)
-                                or getattr(self.session, 'close_task', None) is not None
-                                or self.session.pending_proposal is not None
-                                or (name == 'think_say' and grant is not self.session.think_grant)):
-                            raise friday_notes.NotesError(friday_think.GONE, 409)
-                        params.arguments = dict(params.arguments, ticket=ticket)
+                        try:
+                            ticket = await asyncio.to_thread(mint_think_ticket, name.removeprefix('think_'), params.arguments)
+                            if (run is not self.tool_run or (response and response.turn != self.session.turn)
+                                    or getattr(self.session, 'close_task', None) is not None
+                                    or self.session.pending_proposal is not None
+                                    or (relay is not None and grant is not self.session.think_grant)):
+                                raise friday_notes.NotesError(friday_think.GONE, 409)
+                            if relay is not None:
+                                current = speech_after_boundary(run.speech_messages, grant.get('speech_boundary'))
+                                if not current:
+                                    raise friday_notes.NotesError(THINK_ALREADY_SENT, 409)
+                                if current != unsent:
+                                    raise friday_notes.NotesError(THINK_RELAY_CHANGED, 409)
+                                relay.seq = grant['relay_seq'] = grant.get('relay_seq', 0) + 1
+                            params.arguments = dict(params.arguments, ticket=ticket)
+                        finally:
+                            if relay is not None and not relay.seq:
+                                self.finish_think_relay(grant, relay)
                 except (friday_notes.NotesError, OSError) as exc:
                     if run and name in ACTION_TOOLS:
                         run.failed_action = True
@@ -3701,7 +3758,7 @@ def runtime_types():
             if run and response:
                 run.pending[params.tool_call_id] = SimpleNamespace(
                     name=params.function_name, args=args, response=response, call_turn_count=call_turn_count, grant=grant,
-                    last_user_message=last_user_message)
+                    relay=relay)
                 response.tool_output = True
                 self.record_llm_ttft(response)
                 filler = READ_FILLERS.get(params.function_name)
@@ -3722,6 +3779,8 @@ def runtime_types():
             except (Exception, asyncio.CancelledError):
                 if self.browser_deadlines.get(tool_call_id) is deadline:
                     del self.browser_deadlines[tool_call_id]
+                if relay is not None:
+                    self.finish_think_relay(grant, relay)
                 raise
             if self.browser_deadlines.get(tool_call_id) is deadline:
                 create_task = self.create_task if self._task_manager is not None else asyncio.create_task
@@ -4179,6 +4238,8 @@ class Session:
         if grant is not None and self.think_grant is grant:
             if gone and (question := grant.get('close_only')):
                 question.changed = True
+            grant.pop('relay_inflight', None)
+            grant.pop('relay_speech', None)
             self.think_grant = None
             await self.send_thinking_state()
 
