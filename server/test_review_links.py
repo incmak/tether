@@ -22,8 +22,10 @@ import unittest
 from unittest.mock import ANY, Mock, patch
 from uuid import uuid4
 
+import agent_tabs
 import audit
 import commit_gate
+import delegate
 import helper_close
 import injected_prompts
 import review_links
@@ -1407,6 +1409,181 @@ class ReviewLinksTests(unittest.TestCase):
         cap.update(fields)
         self.file.write_text(json.dumps(rows))
         return cap
+
+    def send_grant_and_stop_review(self):
+        self.capped_worker(limit=5, grant_rounds=3, paused=True)
+        token = review_links.grantable()['%13']['token']
+        review_links.grant('%13', WORKER_THREAD, token)
+        self.observe()
+        self.send.assert_called_once()
+        worker, prompt, _ = self.send.call_args.args
+        self.assertEqual(worker, self.worker)
+        self.assertIn('Mak allowed 2 more review rounds', prompt)
+        sent_at = self.links()[0]['feedback_turn']['sent_at']
+        self.assertTrue(review_links.remove('%13', '%12'))
+        self.send.reset_mock()
+        self.turn_source = server.review_turn_source
+        self.scope = Mock(return_value={'commit': 'a' * 40, 'dirty': False})
+        return sent_at, prompt
+
+    def replacement_reviewer(self, *, new_tab):
+        reviewer = dict(self.reviewer, id='%21', thread=PARENT_THREAD)
+        self.entries = [self.worker, reviewer]
+        self.states['%21'] = 'Idle'
+        if new_tab:
+            with (patch.object(delegate, 'new_window_after', return_value='%21'),
+                  patch.object(delegate, 'write_prompt', return_value=self.file.parent / 'review.txt')):
+                delegate.start(self.worker, {'agent': 'claude', 'review': 'new', 'message': ''},
+                               str(self.file.parent), run=Mock())
+        else:
+            with patch.object(agent_tabs, 'live_status', self.status):
+                agent_tabs.link_pair({'worker': '%13', 'reviewer': '%21'}, self.entries, self.reply)
+        return reviewer
+
+    def assert_grant_review_requested(self, reviewer, *, limit=7, mak_grants=1):
+        self.send.assert_called_once()
+        target, message, state = self.send.call_args.args
+        self.assertEqual((target, state), (reviewer, 'Idle'))
+        self.assertRegex(message, REVIEW_REQUEST)
+        self.assertIn('a' * 40, message)
+        link, = self.links()
+        self.assertEqual((link.get('limit'), link.get('mak_grants')), (limit, mak_grants))
+        self.assertNotIn('feedback_turn', link)
+        self.assertNotIn('review_prompts', link)
+        self.assertNotIn('review_turn_at', link)
+        self.assertTrue(link['awaiting'])
+
+    def test_grant_reviews_after_worker_starts_a_new_reviewer_mid_turn(self):
+        sent, prompt = self.send_grant_and_stop_review()
+        transcript = Path(self.worker['transcript'])
+
+        def record(role, text, offset):
+            return dict(codex(role, text), timestamp=datetime.fromtimestamp(int(sent) + offset, timezone.utc).isoformat())
+
+        write_records(transcript, [record('user', prompt, 1)])
+        self.states['%13'] = 'Working'
+        reviewer = self.replacement_reviewer(new_tab=True)
+        write_records(transcript, [record('assistant', 'Ready for review.', 2)], mode='a')
+        with injected_prompts.track_send(self.worker, 'A later Tether relay.', 'tether') as delivery:
+            write_records(transcript, [record('user', delivery, 3), record('assistant', 'Still ready.', 4)], mode='a')
+        self.assertEqual(self.turn_source(self.worker), ('tether', int(sent) + 3, int(sent) + 4))
+        self.observe(**{'%13': 'Idle'})
+        self.assert_grant_review_requested(reviewer)
+        self.observe()
+        self.send.assert_called_once()
+
+    def test_grant_reviews_after_worker_links_an_existing_reviewer_mid_turn(self):
+        self.worker.update(agent='claude', registry='/r')
+        sent, _ = self.send_grant_and_stop_review()
+        self.states['%13'] = 'Working'
+        reviewer = self.replacement_reviewer(new_tab=False)
+        self.assertFalse(self.links()[0]['seen_working'])  # No watcher tick saw this link Working.
+        started = int(sent) + 1
+        write_records(Path(self.worker['transcript']), [
+            claude('user', 'A scheduled prompt.', source='scheduled',
+                   timestamp=datetime.fromtimestamp(started, timezone.utc).isoformat()),
+            claude_final('Done.') | {'timestamp': datetime.fromtimestamp(started + 1, timezone.utc).isoformat()},
+            CLAUDE_DONE,
+        ])
+        self.assertEqual(self.turn_source(self.worker), ('background', started, started + 1))
+        self.observe(**{'%13': 'Idle'})
+        self.assert_grant_review_requested(reviewer)
+
+    def test_grant_does_not_review_the_old_commit_without_post_grant_work(self):
+        self.worker.update(agent='claude', registry='/r')
+        sent, _ = self.send_grant_and_stop_review()
+        self.replacement_reviewer(new_tab=True)
+        transcript = Path(self.worker['transcript'])
+        started = int(sent) - 20
+        for finished in (started + 1, int(sent) + 1):
+            with self.subTest(finished=finished):
+                write_records(transcript, [
+                    claude('user', 'Old work.', timestamp=datetime.fromtimestamp(started, timezone.utc).isoformat()),
+                    claude_final('Done.') | {'timestamp': datetime.fromtimestamp(finished, timezone.utc).isoformat()},
+                    CLAUDE_DONE,
+                ])
+                self.assertEqual(self.turn_source(self.worker), ('user', started, finished))
+                self.observe()
+                self.send.assert_not_called()
+                self.assertEqual(self.links()[0]['review_prompts'], [['review-grant', sent]])
+
+        write_records(transcript, [])
+        self.assertEqual(self.turn_source(self.worker), ('unknown', None, None))
+        self.observe()
+        self.send.assert_not_called()
+        self.scope.assert_not_called()
+        self.assertEqual(self.links()[0]['review_prompts'], [['review-grant', sent]])
+        self.assertEqual(self.links()[0]['feedback_turn'], {'phase': 'pending', 'sent_at': sent})
+
+    def test_grant_waits_on_a_finish_without_a_start_until_work_is_observed(self):
+        self.worker.update(agent='claude', registry='/r')
+        sent, _ = self.send_grant_and_stop_review()
+        reviewer = self.replacement_reviewer(new_tab=True)
+        transcript = Path(self.worker['transcript'])
+        finished = int(sent) + 1
+        reply = claude_final('Done.') | {'timestamp': datetime.fromtimestamp(finished, timezone.utc).isoformat()}
+        write_records(transcript, [reply, CLAUDE_DONE])
+        self.assertEqual(self.turn_source(self.worker), ('unknown', None, finished))
+        self.observe()
+        self.send.assert_not_called()
+        self.assertEqual(self.links()[0]['review_prompts'], [['review-grant', sent]])
+
+        self.observe(**{'%13': 'Working'})
+        wakeup = {'type': 'system', 'subtype': 'scheduled_wakeup'}
+        write_records(transcript, [wakeup, reply, CLAUDE_DONE])
+        self.assertEqual(self.turn_source(self.worker), ('background', None, finished))
+        self.observe(**{'%13': 'Idle'})
+        self.send.assert_not_called()  # The worker went idle but the transcript still shows the same finish.
+        self.assertEqual(self.links()[0]['feedback_turn'], {'phase': 'working', 'sent_at': sent})
+
+        finished += 2
+        reply['timestamp'] = datetime.fromtimestamp(finished, timezone.utc).isoformat()
+        write_records(transcript, [wakeup, reply, CLAUDE_DONE])
+        self.assertEqual(self.turn_source(self.worker), ('background', None, finished))
+        self.observe()
+        self.assert_grant_review_requested(reviewer)
+
+    def test_mak_prompt_after_grant_restarts_the_cap_and_requests_review(self):
+        self.worker.update(agent='claude', registry='/r')
+        sent, _ = self.send_grant_and_stop_review()
+        reviewer = self.replacement_reviewer(new_tab=True)
+        self.observe(**{'%13': 'Working'})
+        old_cap, = (row for row in self.rows() if row.get('cap'))
+        self.assertTrue(old_cap['counts'])
+        started = int(sent) + 1
+        write_records(Path(self.worker['transcript']), [
+            claude('user', 'Start the review over.', timestamp=datetime.fromtimestamp(started, timezone.utc).isoformat()),
+            claude_final('Done.') | {'timestamp': datetime.fromtimestamp(started + 1, timezone.utc).isoformat()},
+            CLAUDE_DONE,
+        ])
+        self.assertEqual(self.turn_source(self.worker), ('user', started, started + 1))
+        self.observe(**{'%13': 'Idle'})
+        self.assert_grant_review_requested(reviewer, limit=None, mak_grants=None)
+        cap, = (row for row in self.rows() if row.get('cap'))
+        self.assertNotEqual(cap['cap_reset'], old_cap['cap_reset'])
+        self.assertFalse(cap.get('counts'))
+        self.assertNotIn('grant_rounds', cap)
+
+    def test_grant_stuck_in_the_store_resumes_when_the_watcher_restarts(self):
+        sent, finished = 1000, 1010
+        # An earlier backend already read this completion and kept the grant pending.
+        self.file.write_text(json.dumps([
+            dict(worker='%13', worker_thread=WORKER_THREAD, reviewer='%12', reviewer_thread=THREAD,
+                 name='Fix the bug', agent='codex', created=1005, seen_working=True),
+            dict(cap=True, worker='%13', worker_thread=WORKER_THREAD, name='Fix the bug', limit=7,
+                 grant_rounds=5, mak_grants=1, counts={f'%12:{THREAD}': {'rounds': 5}},
+                 feedback_turn={'phase': 'pending', 'sent_at': sent}, review_prompts=[['review-grant', sent]],
+                 review_turn_at=finished),
+        ]))
+        spec = importlib.util.spec_from_file_location('restarted_review_links', review_links.__file__)
+        restarted = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(restarted)
+        restarted.FILE = self.file
+        with own_time(restarted, time=self.clock, monotonic=self.clock):
+            restarted.observe(self.entries, self.status, self.send, self.reply,
+                              turn_source=lambda _: ('tether', 1007, finished),
+                              scope=lambda _: {'commit': 'a' * 40, 'dirty': False})
+        self.assert_grant_review_requested(self.reviewer)
 
     def test_mak_grants_rounds_six_through_nine_in_two_steps(self):
         self.capped_worker(limit=5, grant_rounds=3, paused=True)
@@ -8440,7 +8617,7 @@ class ApprovalTurnFixture(unittest.TestCase):
         review_links.observe(
             [self.worker, self.reviewer], status, self.send,
             lambda entry: "Done." if entry["id"] == self.worker["id"] else "Ready.",
-            work_mark=self.work_mark, scope=self.scope, commit=self.commit, fresh=status,
+            alert=getattr(self, 'alert', None), work_mark=self.work_mark, scope=self.scope, commit=self.commit, fresh=status,
             review_reply=lambda entry, request_id: self.verdict,
             turn_source=lambda entry: self.turn_source, folder=getattr(self, 'folder', None),
         )
@@ -8608,7 +8785,7 @@ class ApprovalTurnWorktreeTests(ApprovalTurnFixture):
         self.assertTrue(self.reviewer_should_stay_open())
 
     # Round 2 worktree routing and partial Git read cases.
-    def test_request_during_a_pending_commit_names_the_previous_head_and_rejects_its_approval(self):
+    def test_pending_commit_waits_for_landing_before_requesting_approval(self):
         previous_head = self.git("rev-parse", "HEAD", cwd=self.reviewed)
         self.observe("Working")
         hooks = self.root / "hooks"
@@ -8634,21 +8811,108 @@ class ApprovalTurnWorktreeTests(ApprovalTurnFixture):
             self.assertEqual(row["git_pid"], git.pid)
             self.assertEqual(commit_gate.record_landed(row), "pending")
             self.observe()
-            self.assertEqual(self.send.call_count, 1)
-            self.assertEqual(self.send.call_args.args[0], self.reviewer)
-            with self.subTest(phase="request while the hook runs"):
-                self.assertIn(f"Commit under review: {previous_head} in {folder}", self.send.call_args.args[1])
+            self.send.assert_not_called()
 
         current_head = self.git("rev-parse", "HEAD", cwd=self.reviewed)
         self.assertNotEqual(current_head, previous_head)
         self.assertIs(commit_gate.record_landed(row), True)
-        sent_before = self.send.call_count
+        self.observe()  # same completed turn, now with proof of the landing
+        self.send.assert_called_once()
+        self.assertEqual(self.send.call_args.args[0], self.reviewer)
+        self.assertIn(f"Commit under review: {current_head} in {folder}", self.send.call_args.args[1])
         self.deliver_approval(previous_head)
-        self.assertTrue(all(call.args[0] == self.reviewer for call in self.send.call_args_list[sent_before:]))
+        self.send.assert_called_once()
         self.observe()
         self.assertEqual(self.send.call_count, 2)
         self.assertEqual(self.send.call_args.args[0], self.reviewer)
         self.assertIn(f"Commit under review: {current_head} in {folder}", self.send.call_args.args[1])
+        self.deliver_approval(current_head)
+        approved = review_links.approved_commits()[self.worker['id']][self.reviewer['id']]
+        self.assertEqual(approved['commit'], current_head)
+        self.assertEqual(approved['folder'], str(self.reviewed))
+
+    def test_unconfirmed_follow_up_retries_the_same_completion(self):
+        folder = self.another_worktree()
+        previous = self.approve_reviewed_worktree()
+        self.observe("Working")
+        self.record_gate_check(folder=str(folder))  # a legacy row cannot prove a landing
+        for _ in range(review_links.VERIFY_TICKS):
+            self.observe()
+        self.assertEqual(self.send.call_count, 2)
+        approved = review_links.approved_commits()[self.worker['id']][self.reviewer['id']]
+        self.assertEqual(approved['commit'], previous)
+        self.assertTrue(self.reviewer_should_stay_open())
+
+        head = self.commit_in(folder, "A confirmed follow-up")
+        for _ in range(2):
+            self.observe()
+        text = self.assert_follow_up_requested()
+        self.assertIn(f"Commit under review: {head} in {shlex.quote(str(folder))}", text)
+
+    def test_unconfirmed_request_needs_git_proof_before_retry_can_send(self):
+        folder = self.root / 'worktree without reflog'
+        self.git('init', '-q', '-b', 'main', str(folder))
+        self.git('config', 'core.logAllRefUpdates', 'false', cwd=folder)
+        self.git('commit', '--allow-empty', '-qm', 'Base without reflog', cwd=folder)
+        self.record_gate_check(folder=str(folder))  # legacy attempt with no landing proof
+        self.alert = Mock()
+
+        for count in (1, 2):  # a new user turn without Git proof still cannot send a request
+            self.worker_turn()
+            self.now += review_links.SCOPE_WAIT
+            self.observe()
+            self.send.assert_not_called()
+            self.assertFalse(self.reviewer_should_stay_open())  # the ordinary idle rules apply after the pause
+            self.assertEqual(self.alert.call_count, count)
+
+        self.observe('Working')
+        self.commit_in(folder, 'Commit still has no reflog')
+        self.observe()
+        self.now += review_links.SCOPE_WAIT
+        self.observe()
+        self.send.assert_not_called()
+        self.assertFalse(review_links.approved_commits())
+        self.assertTrue(any(row.get('unreadable') for row in json.loads(self.store.read_text())))
+
+        self.git('config', 'core.logAllRefUpdates', 'true', cwd=folder)
+        self.observe('Working')
+        head = self.commit_in(folder, 'Commit with landing evidence')
+        self.observe()
+        self.send.assert_called_once()
+        self.assertEqual(self.send.call_args.args[0], self.reviewer)
+        self.assertIn(f'Commit under review: {head} in {shlex.quote(str(folder))}', self.send.call_args.args[1])
+        recovery = (
+            'Review needs you',
+            '“B286 test”: Tether could not verify the latest Git commit attempt. '
+            'Enable the HEAD reflog in the worktree you want reviewed. '
+            'Make sure the Tether commit gate reads the final commit message. '
+            'Make a new commit there. Then answer in that tab to retry the review.',
+            self.worker['id'],
+        )
+        self.assertEqual([notice.args for notice in self.alert.call_args_list], [recovery] * 3)
+
+    def test_bound_approval_uses_its_worktree_after_a_newer_unconfirmed_row(self):
+        self.worker_turn()
+        previous = self.git('rev-parse', 'HEAD', cwd=self.reviewed)
+        self.assertIn(f'Commit under review: {previous}', self.send.call_args.args[1])
+        self.record_gate_check(folder=str(self.another_worktree()))
+        self.deliver_approval(previous)
+        self.assertEqual(self.send.call_count, 2)
+        self.assertEqual(self.send.call_args.args[0], self.worker)
+        approved = review_links.approved_commits()[self.worker['id']][self.reviewer['id']]
+        self.assertEqual(approved['commit'], previous)
+        self.assertEqual(approved['folder'], str(self.reviewed))
+
+    def test_unbound_approval_cannot_use_an_unconfirmed_gate_row(self):
+        with patch.object(self, 'scope', return_value=None):
+            self.worker_turn()
+        self.send.assert_called_once()
+        self.assertNotIn('Commit under review:', self.send.call_args.args[1])
+        self.record_gate_check(folder=str(self.another_worktree()))
+        self.verdict = 'APPROVED'
+        self.observe()
+        self.send.assert_called_once()
+        self.assertFalse(review_links.approved_commits())
 
     def test_request_names_worktree_with_detected_edit(self):
         self.git("merge", "--ff-only", "reviewed")
