@@ -214,6 +214,14 @@ async function main() {
       await afterLayout()
       check(`a drafting revision does not open the sheet at ${size[0]}`, await page.locator('.live-held-sheet').count() === 0)
       check(`a drafting revision sends no receipt at ${size[0]}`, (await receipts()).length === 0)
+
+      // A ready list can still lag behind the requested revision.
+      await open(drafted('ready', [1]), size)
+      await closeSheet()
+      await readDone(await requestDraft('T1', 2))
+      await afterLayout()
+      check(`an older ready revision keeps the sheet closed at ${size[0]}`, await page.locator('.live-held-sheet').count() === 0)
+      check(`an older ready revision sends no receipt at ${size[0]}`, (await receipts()).length === 0)
       await setListing(drafted('ready', [1, 2]))
       await page.locator('.live-held-sheet').waitFor()
       const block = page.locator('.live-held-draft[data-draft="T1"]')
