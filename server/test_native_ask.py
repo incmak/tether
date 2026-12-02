@@ -543,6 +543,38 @@ class PreviewAskTests(unittest.TestCase):
                 self.assertEqual(choice_state.ask_review(self.frame(name)),
                                  {'selected': True, 'blocks': [('Pick any fruits.', 'Apple')]})
 
+    def test_submit_of_a_wrapped_multiselect_question_reads_the_guttered_review(self):
+        # B776 review of 55b31a70: a single multi-select question that wraps reviews with the "│" gutter. Live
+        # 2.1.334 captures at 120 and 47 columns; the same Submit was written live and Claude recorded the answer.
+        question = self.asks['multiwrap']['questions'][0]['question']
+        for width in ('120', '47'):
+            review = self.frame(f'multiwrap-{width}-review')
+            with self.subTest(width=width):
+                self.assertEqual(choice_state.ask_review(review), {'selected': True, 'blocks': [(question, 'Apple')]})
+                submit = self.frame(f'multiwrap-submit-{width}')
+                entry = self.entry('multiwrap')
+                menu = terminal.verified_numbered_menu(entry, submit)
+                self.assertTrue(menu and menu['multi'] and menu['control']['kind'] == 'submit')
+                self.assertEqual([terminal.picker_row_key(item) for item in menu['options'] if item.get('checked')],
+                                 ['Apple\nRed.'])
+                for redraw, keys in ((review, ['Enter', 'Enter']),
+                                     # A review that names another answer: send nothing after the first Enter.
+                                     (review.replace('→ Apple', '→ Pear'), ['Enter'])):
+                    sent = []
+
+                    def run(argv, **kwargs):
+                        if argv[1] == 'send-keys':
+                            sent.extend(argv[4:])
+                        return subprocess.CompletedProcess(argv, 0, redraw if sent else submit)
+
+                    with patch.object(terminal, 'verify'):
+                        try:
+                            terminal.picker_choose(entry, None, ['Apple\nRed.'], then='Enter', run=run,
+                                                   sleep=lambda _: None, revision=terminal.menu_digest(menu))
+                        except terminal.MenuChanged:
+                            self.assertEqual(keys, ['Enter'])
+                    self.assertEqual(sent, keys)
+
     def test_single_multiselect_question_verifies_at_both_widths(self):
         # The final Submit of this question was written live at 120 and 47 columns (B776 review of 3c1849f8).
         for name in ('multi-120', 'multi-47'):

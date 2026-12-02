@@ -196,5 +196,28 @@
     ]
    }
   ]
+ },
+ "multiwrap": {
+  "questions": [
+   {
+    "header": "Fruits",
+    "question": "Which fruits should the weekly order include for the team kitchen? Pick every fruit that should be on the list, because the order goes out on Friday morning and cannot change after that.",
+    "multiSelect": true,
+    "options": [
+     {
+      "label": "Apple",
+      "description": "Red."
+     },
+     {
+      "label": "Pear",
+      "description": "Green."
+     },
+     {
+      "label": "Plum",
+      "description": "Purple."
+     }
+    ]
+   }
+  ]
  }
 }
