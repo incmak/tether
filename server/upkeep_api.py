@@ -1,5 +1,5 @@
 """HTTP routes for the clean-up list (prune.py, B211) and the daily ops report (ops_agent.py, B212), and the one
-call that runs both and the worktree sweep (sweep.py, B210) from the server's monitor loop.
+call that runs them, the worktree sweep and the worktree release report from the server's monitor loop.
 
   GET  /mobile/api/upkeep/prune       the flagged lessons and notes, and what can be undone
   POST /mobile/api/upkeep/prune       {action: remove, kind, project, id, mark} | {action: keep, kind: lesson|note,
@@ -21,6 +21,7 @@ import ops_agent
 import projects
 import prune
 import sweep
+import worktree_release
 
 PREFIX = '/mobile/api/upkeep/'
 BODY_LIMIT = 4096
@@ -113,16 +114,18 @@ def post(handler):
 
 
 class Upkeep:
-    """The three periodic jobs, called on every tick of the server's monitor loop. Each decides itself when it is due,
+    """Periodic jobs called on every tick of the server's monitor loop. Each decides itself when it is due,
     and one that fails never stops the others or the monitor."""
 
     def __init__(self, notify, delivery):
         self.sweeper = sweep.Sweeper(notify, delivery)
+        self.reporter = worktree_release.Reporter()
         self.pruner = prune.Pruner(notify, delivery)
         self.ops = ops_agent.OPS
 
     def observe(self, entries, folder_of, status, run=subprocess.run, lock=None, sessions=None):
         for name, work in (('worktree sweep', lambda: self.sweeper.observe(entries, folder_of, status, run)),
+                           ('worktree release report', lambda: self.reporter.observe(run)),
                            ('clean-up check', self.pruner.observe),
                            ('ops report', lambda: self.ops.observe(entries, folder_of, run, lock, sessions))):
             try:
