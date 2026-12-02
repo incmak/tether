@@ -17,7 +17,7 @@ import { holdReadAloud, speakable } from './speech'
 import { BACKLOG_PATH } from './backlogNews'
 import { addReminders, listReminders } from './fridayReminders'
 import { closeDraft, createDraftWatch, dropNotes, editPrompt, holdNotes, makePrompt, readNotes, sendPrompt, useHeldNotes } from './fridayNotes'
-import { HeldNotes } from './HeldNotes'
+import { HeldNotes, type HeldDraftRequest } from './HeldNotes'
 import { parseBacklog, type Item } from './backlogItems'
 import { itemPrompt } from './backlogSend'
 import { reportVoice } from './voiceLog'
@@ -273,7 +273,7 @@ export function Live({ api, panes, attention, selected, commands, acts, onShowPa
   const [attempt, setAttempt] = useState(0)  // Start again after a start that gave up runs the start effect again
   const [stopped, setStopped] = useState(false)
   const notes = useHeldNotes(api)
-  const [shownDraft, setShownDraft] = useState<{ id: string; rev: number; at: number } | null>(null)
+  const [shownDraft, setShownDraft] = useState<HeldDraftRequest | null>(null)
   const draftWatches = useRef<ReturnType<typeof createDraftWatch> | null>(null)
   const held = useRef(notes.refresh)
   held.current = notes.refresh
@@ -683,8 +683,8 @@ export function Live({ api, panes, attention, selected, commands, acts, onShowPa
     const { release: releaseReadAloud, ready: readAloudReady } = holdReadAloud()
     let gone = false
     const watches = createDraftWatch(live.current.api, (text, show) => {
-      void held.current()
-      if (show) setShownDraft({ ...show, at: Date.now() })
+      if (show) setShownDraft(show)
+      else void held.current()
       if (agent.current) agent.current.say(text)
       else flow.current.announce(ASSISTANT, text)
     })
@@ -738,7 +738,9 @@ export function Live({ api, panes, attention, selected, commands, acts, onShowPa
         onBotText: (text, fresh) => lines.current.reply({ who: ASSISTANT, text }, fresh),
         onMetrics: metrics => console.debug('Friday turn', metrics),
         onVoice: kind => { if (!gone) setVoiceKind(kind) },
-        onShowDraft: show => { if (!gone && agent.current === friday) setShownDraft({ ...show, at: Date.now() }) },
+        onShowDraft: ({ id, rev }, onShown) => {
+          if (!gone && agent.current === friday) setShownDraft({ id, rev, onShown })
+        },
         onApprovalBinding: () => {
           if (!gone && agent.current === friday && live.current.chatFacts) friday.state(live.current.chatFacts)
         },

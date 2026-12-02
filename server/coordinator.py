@@ -542,7 +542,9 @@ def deliver(pane, queue, events, *, lock, fresh, fresh_status, latest_outcome, s
             if state not in KNOWN:
                 held.append(event)
             elif event['kind'] == 'needs':
-                if prompt_identity(info) == event['token']:
+                if state in ('Idle', 'Working'):
+                    held.append(event)  # observe retires it after the state settles
+                elif prompt_identity(info) == event['token']:
                     live.append(event)
             elif state == 'Idle':
                 outcome = latest_outcome(tab)
@@ -647,9 +649,10 @@ class Feed:
             record['state'], record['prompt'], record['since'] = state, prompt, now
         if state == 'Working':
             record['worked'] = record['worked'] if record['worked'] is not None else now
-            record['sent_prompt'] = None
-            return None
         if now - record['since'] < SETTLE:
+            return None
+        if state == 'Working':
+            record['sent_prompt'] = None
             return None
         if prompt:
             if record['sent_prompt'] == prompt:
@@ -661,7 +664,7 @@ class Feed:
             return None
         worked = record['worked']
         first_turn = record['running_at_first_sight']
-        record.update(worked=None, running_at_first_sight=False)
+        record.update(worked=None, running_at_first_sight=False, sent_prompt=None)
         outcome = latest_outcome(entry)
         if record['first'] is not None:
             if _fingerprint(outcome) == record['first']:
@@ -735,12 +738,16 @@ class Feed:
                 continue    # reviewers and advisors report to the tab they help
             try:
                 info = status(entry)
-                if pane in queued and _chat_known(entry) and info.get('state') == 'Working':
-                    for queue in self.queues.values():
-                        queue['events'] = [old for old in queue['events'] if old['pane'] != pane]
-                if not eligible:
-                    continue
-                event = self._event(entry, info, latest_outcome, now)
+                event = self._event(entry, info, latest_outcome, now) if eligible else None
+                state = info.get('state')
+                if pane in queued and _chat_known(entry) and state in ('Working', 'Idle'):
+                    stale_kinds = FINISHED if state == 'Working' else ()
+                    if not eligible or self.seen[pane]['sent_prompt'] is None:
+                        stale_kinds += ('needs',)
+                    if stale_kinds:
+                        for queue in self.queues.values():
+                            queue['events'] = [old for old in queue['events']
+                                               if old['pane'] != pane or old['kind'] not in stale_kinds]
             except Exception:  # one odd pane must not stop the feed
                 continue
             if event is None:
