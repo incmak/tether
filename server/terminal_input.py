@@ -603,8 +603,10 @@ def verified_numbered_menu(entry, frame):
         return None
     preview = current.get('preview')
     if preview:
-        if (not any(item.get('preview') for item in expected['options'])
-                or [normalize(item['label']) for item in expected['options']]
+        labels = [normalize(item['label']) for item in expected['options']]
+        # The screen shows labels only (no descriptions), so two labels that read the same cannot be told apart.
+        if (not any(item.get('preview') for item in expected['options']) or len(set(labels)) != len(labels)
+                or labels
                 != [normalize(item['text']) for item in options[:-1]]):
             return None
     elif ([(normalize(item['label']), normalize(item['description'])) for item in expected['options']]

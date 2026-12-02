@@ -341,6 +341,32 @@ class PreviewAskTests(unittest.TestCase):
                 self.assertNotEqual(changed, frame)
                 self.assertIsNone(choice_state.ask_current(changed))
 
+    def test_refuses_a_box_with_a_missing_or_shifted_wall(self):
+        # Review of 01cd922d: a broken box must not pass as the preview layout.
+        for name, inside in (('q1-120', 'Click (Factory 1)'), ('mixed-q1-120', '(Blue pill)'), ('q1-44', 'Audit…')):
+            frame = self.frame(name)
+            self.assertIsNotNone(choice_state.ask_current(frame))
+            rows = frame.split('\n')
+            at = next(i for i, row in enumerate(rows) if inside in row)
+            plain = terminal.ANSI_SGR.sub('', rows[at]).rstrip()
+            self.assertTrue(plain.endswith('│'))
+            self.assertIsNotNone(choice_state.ask_current('\n'.join(rows[:at] + [plain] + rows[at + 1:])))
+            for reason, changed in (('no right wall', plain[:-1] + ' '), ('wall moved left', plain[:-2] + '│'),
+                                    ('wall moved right', plain[:-1] + ' │'),
+                                    ('no left wall', plain.replace('│', ' ', 1))):
+                with self.subTest(name=name, reason=reason):
+                    self.assertIsNone(choice_state.ask_current('\n'.join(rows[:at] + [changed] + rows[at + 1:])))
+
+    def test_refuses_labels_that_read_the_same(self):
+        # The screen shows labels only, so two labels equal after whitespace cannot be told apart.
+        frame = (self.frame('q1-120').replace('One open at a time', 'Pill color' + ' ' * 8, 1)
+                 .replace('(Recommended)', ' ' * 13, 1).replace('Many open, like Chrome', 'Pill color' + ' ' * 12, 1))
+        current = choice_state.ask_current(frame)
+        self.assertEqual([item['label'] for item in current['options'][:2]], ['Pill color', 'Pill color'])
+        options = self.asks['chrome']['questions'][0]['options']
+        options[0]['label'], options[1]['label'] = 'Pill color', 'Pill  color'
+        self.assertIsNone(terminal.verified_numbered_menu(self.entry('chrome'), frame))
+
     def test_refuses_transcript_mismatches(self):
         frame = self.frame('q1-120')
         entry = self.entry('chrome')

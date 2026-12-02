@@ -311,6 +311,7 @@ def _preview_ask_options(rows, item_row):
         return None
     column = terminal_columns(rows[0][0][:top.start()])
     bottom = '└' + top[1] + '┘'
+    box_width = terminal_columns(top[0])
     options = []
     clipped = False
     for index, (text, _) in enumerate(rows):
@@ -330,8 +331,9 @@ def _preview_ask_options(rows, item_row):
             clipped = False
         elif clip := re.fullmatch(r'├─+ ✂ ─+ \d+ lines( hidden ┤)?', right):
             clipped = clip[1] is None
-        elif right and not (right == bottom or index == 0 and right == top[0] or re.fullmatch(r'│.*│', right)):
-            return None
+        elif not (right == bottom or index == 0 and right == top[0]
+                  or right[:1] == right[-1:] == '│' and terminal_columns(right) == box_width):
+            return None  # every row down to the bottom edge has both side walls, aligned with the corners
         if match := item_row.fullmatch(left):
             if match['box'] or match['id'] != str(len(options) + 1):
                 return None

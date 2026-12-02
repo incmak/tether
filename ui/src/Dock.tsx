@@ -110,7 +110,7 @@ export function ChoiceDock({ approval, attention, plan, agent, disabled, onChoos
   // The message box of this pane: the desktop workspace can show several.
   const focusBox = () => { if (onFocusReply) onFocusReply(); else root.current?.closest('.chat-panel')?.querySelector<HTMLTextAreaElement>('.composer textarea')?.focus() }
   // "Chat about this" closes the question so the user can talk it through: put them in the message box after it.
-  const chat = (option: Choice) => !approval && option.text === 'Chat about this'
+  const chat = (option: Choice) => !approval && (option.kind ? option.kind === 'chat' : option.text === 'Chat about this')
   const optionRows = options.map((option, at) => ({ option, at, key: `row-${at}` }))
     .filter(({ option }) => !numberedMulti || (!option.free && !chat(option)))
   const pick = async (option: Choice) => {
