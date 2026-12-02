@@ -1,6 +1,7 @@
 // Settings › Command history, against an existing build. All API requests stay in the fixtures.
 // Run from ui/: DIST=/tmp/b515-dist node test_command_history_ui.cjs
 const assert = require('node:assert/strict')
+const { createHash } = require('node:crypto')
 const fs = require('node:fs/promises')
 const http = require('node:http')
 const path = require('node:path')
@@ -10,6 +11,7 @@ const DIST = path.resolve(process.env.DIST || path.join(__dirname, 'dist'))
 const SHOTS = shotsDir('command-history')
 const sizes = [[320, 640], [1280, 900]]
 const zone = 'America/New_York'
+const cachedZone = 'Asia/Tokyo'
 // The clocks change on this day. The date range must span 25 hours in Tether's zone.
 const now = Date.parse('2026-11-01T18:00:00Z')
 const pane = { id: '%1', tmux_session: '$1', label: 'project:0.0', pane_name: 'History test', agent: 'claude', dir: '/srv/project', state: 'Idle', writable: true, thread: 't1', approval: null }
@@ -39,15 +41,35 @@ const entries = [
   { id: 'typed', time: now - 3000, channel: 'typed', text: 'Open the notes.' },
   { id: 'older', time: now - 4000, channel: 'dictation', text: 'Check the calendar.' },
 ]
-const exchangeDelete = {
-  entries: [entries[1], entries[0]].map(({ id, time }) => ({ id, time })),
-  expect: 2,
+const projectEntries = [
+  { ...entries[0], project: 'Home' },
+  entries[1],
+  { ...entries[2], project: 'Studio' },
+  { ...entries[3], project: 'Studio' },
+]
+const reusedEntries = [
+  entries[2],
+  { ...entries[3], id: entries[2].id },
+  { ...entries[2], time: now - 5000, text: 'Find the invoice.' },
+]
+
+function confirmation(records) {
+  const lines = [...records]
+    .sort((a, b) => a.time - b.time || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0))
+    .map(({ time, id }) => `${time}:${id}`)
+  return createHash('sha256').update(lines.join('\n')).digest('hex')
 }
 
-const localDate = new Intl.DateTimeFormat('sv-SE', { timeZone: zone, year: 'numeric', month: '2-digit', day: '2-digit' })
-function expectedDay() {
+const allConfirm = confirmation(entries)
+const exchangeDelete = {
+  entries: [entries[1], entries[0]].map(({ id, time }) => ({ id, time })),
+  confirm: confirmation(entries.slice(0, 2)),
+}
+
+function expectedDay(timeZone = zone) {
+  const localDate = new Intl.DateTimeFormat('sv-SE', { timeZone, year: 'numeric', month: '2-digit', day: '2-digit' })
   const today = localDate.format(now)
-  // Find the UTC hours where the local date changes. New York's offsets are whole hours.
+  // Find the UTC hours where the local date changes. Both fixture zones use whole-hour offsets.
   const hour = 60 * 60 * 1000
   let from = now, next = now
   while (localDate.format(from - hour) === today) from -= hour
@@ -55,14 +77,8 @@ function expectedDay() {
   return { today, scope: { from, to: next - 1 } }
 }
 
-function historyFixture({ projects = false, empty = false, singleExchange = false, failGet = false, failDelete = false, conflict = false, paginate = false } = {}) {
-  const initial = empty ? [] : singleExchange ? entries.slice(0, 2) : entries
-  let all = initial.map(entry => ({ ...entry }))
-  if (projects) {
-    all[0].project = 'Home'
-    all[2].project = 'Studio'
-    all[3].project = 'Studio'
-  }
+function historyFixture({ records = entries, failGet = false, failDelete = false, conflict = false, pageSize = 0 } = {}) {
+  let all = records.map(entry => ({ ...entry }))
   const requests = []
   function respond(method, endpoint, params, body) {
     requests.push({ method, endpoint, params, body })
@@ -75,13 +91,15 @@ function historyFixture({ projects = false, empty = false, singleExchange = fals
       const project = params.get('project')
       const matches = all.filter(entry => (!word || matchesWord(entry, word)) && (!project || entry.project === project))
       const result = { entries: matches, next: null }
-      if (paginate && !word && !project) {
+      if (pageSize && matches.length > pageSize && !word && !project) {
+        const boundary = matches[pageSize - 1]
+        const cursor = `${boundary.time}:${boundary.id}`
         if (!params.has('before')) {
-          result.entries = matches.slice(0, 3)
-          result.next = result.entries.at(-1).id
-        } else if (params.get('before') === 'typed') {
+          result.entries = matches.slice(0, pageSize)
+          result.next = cursor
+        } else if (params.get('before') === cursor) {
           // Repeat a boundary entry to prove that Load more deduplicates it.
-          result.entries = matches.slice(2)
+          result.entries = matches.slice(pageSize - 1)
         } else {
           return { status: 400, json: { error: 'Unexpected cursor.' } }
         }
@@ -104,24 +122,26 @@ function historyFixture({ projects = false, empty = false, singleExchange = fals
       return { status: 400, json: { error: 'Expected a JSON deletion scope.' } }
     }
     const deleting = endpoint === 'command-history/delete'
-    const { expect, ...scope } = body
-    if (deleting ? !Number.isInteger(expect) || expect < 0 : 'expect' in body) {
-      return { status: 400, json: { error: 'Expected a confirmed count on delete only.' } }
+    const { confirm, ...scope } = body
+    if (deleting ? typeof confirm !== 'string' || !/^[0-9a-f]{64}$/.test(confirm) : 'confirm' in body) {
+      return { status: 400, json: { error: 'Expected a confirmation token on delete only.' } }
     }
     const match = scopeMatcher(scope)
     if (!match) return { status: 400, json: { error: 'Expected exactly one deletion scope.' } }
     if (deleting && conflict) {
-      conflict = false
       const changed = all.find(match)
       if (scope.entries) changed.time += 1
+      else if (conflict === 'replace') all = all.map(entry => entry === changed ? { ...entry, id: 'replacement' } : entry)
       else all = all.filter(entry => entry !== changed)
+      conflict = false
     }
     const matches = all.filter(match)
-    if (!deleting) return { json: { matches: matches.length } }
-    if (failDelete) return { status: 503, json: { error: 'Fixture delete failure.' } }
-    if (matches.length !== expect) {
+    const token = confirmation(matches)
+    if (!deleting) return { json: { matches: matches.length, confirm: token } }
+    if (confirm !== token) {
       return { status: 409, json: { error: 'The history changed. Check the count and delete again.', matches: matches.length } }
     }
+    if (failDelete) return { status: 503, json: { error: 'Fixture delete failure.' } }
     all = all.filter(entry => !matches.includes(entry))
     return { json: { removed: matches.length } }
   }
@@ -221,12 +241,12 @@ async function main() {
       unexpected.add(`${request.method()} ${url.origin}${url.pathname}`)
       return route.abort('blockedbyclient')
     })
-    await page.addInitScript(() => {
+    await page.addInitScript(timeZone => {
       if ('serviceWorker' in navigator) navigator.serviceWorker.register = () => Promise.reject(new Error('off'))
       localStorage.clear()
       localStorage.setItem('tmux-chat.prefs.synced', '1')
-      localStorage.setItem('tmux-chat.prefs.v1', JSON.stringify({ selected: '%1', theme: 'light', voiceOff: true, voiceSound: false }))
-    })
+      localStorage.setItem('tmux-chat.prefs.v1', JSON.stringify({ selected: '%1', theme: 'light', voiceOff: true, voiceSound: false, timeZone }))
+    }, cachedZone)
 
     const settings = page.locator('dialog.preferences[open]')
     const section = settings.locator('section.command-history')
@@ -331,7 +351,7 @@ async function main() {
         await focused(rowTrash)
         assert.deepEqual(bodies('delete'), [])
       })
-      await check('inline Delete posts both entries by ID and time with the confirmed count', {}, async () => {
+      await check('inline Delete posts both entries by ID and time with their confirmation token', {}, async () => {
         const question = await rowQuestion()
         await question.getByRole('button', { name: 'Delete', exact: true }).click()
         await status('Deleted 2 entries.')
@@ -361,7 +381,7 @@ async function main() {
         assert.deepEqual(bodies('delete'), [exchangeDelete])
         assert.equal(await notice.count(), 0)
       })
-      await check('deleting the only exchange returns focus to the history heading', { singleExchange: true }, async () => {
+      await check('deleting the only exchange returns focus to the history heading', { records: entries.slice(0, 2) }, async () => {
         const question = await rowQuestion()
         assert.equal(await rows.count(), 1)
         const button = question.getByRole('button', { name: 'Delete', exact: true })
@@ -403,15 +423,24 @@ async function main() {
         assert.equal(await submit.isEnabled(), true)
       })
       let pendingZone
-      await check('Days waits for the confirmed Tether zone before counting', {}, async () => {
+      await check('Days switches from the cached date to the confirmed Tether date and counts its bounds', {}, async () => {
         await pendingZone.requested
         await openBulk()
+        const from = dialog.getByLabel('From', { exact: true })
+        const to = dialog.getByLabel('To', { exact: true })
+        const cachedDay = expectedDay(cachedZone).today
+        const { today, scope } = expectedDay()
+        assert.notEqual(cachedDay, today)
         await dialog.getByText('Loading Tether’s time zone…', { exact: true }).waitFor()
+        assert.equal(await from.inputValue(), cachedDay)
+        assert.equal(await to.inputValue(), cachedDay)
         assert.equal(await submit.isDisabled(), true)
         assert.deepEqual(bodies('count'), [])
         pendingZone.release()
         await dialog.getByText('4 entries will be deleted.', { exact: true }).waitFor()
-        assert.deepEqual(bodies('count'), [expectedDay().scope])
+        assert.equal(await from.inputValue(), today)
+        assert.equal(await to.inputValue(), today)
+        assert.deepEqual(bodies('count'), [scope])
       // Hold every prefs answer: the answer to a prefs POST confirms the zone too (prefs.ts rememberZone).
       }, () => { pendingZone = holdResponse('prefs', '*') })
       await check('A word opens from bank search, trims whitespace, and disables deletion for zero matches', {}, async () => {
@@ -443,6 +472,23 @@ async function main() {
         await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => resolve())))
         assert.deepEqual(bodies('delete'), [])
         assert.equal(await dialog.isVisible(), true)
+      })
+      await check('adding spaces to the same keyword recounts and enables Delete again', {}, async () => {
+        await openBulk()
+        await dialog.getByRole('radio', { name: 'A word' }).check()
+        await keyword.fill('reminder')
+        const counted = dialog.getByText('2 entries will be deleted.', { exact: true })
+        await counted.waitFor()
+        assert.equal(await submit.isEnabled(), true)
+        const recount = holdResponse('command-history/count')
+        await keyword.fill(' reminder ')
+        await recount.requested
+        await dialog.getByText('Counting…', { exact: true }).waitFor()
+        assert.equal(await submit.isDisabled(), true)
+        assert.deepEqual(bodies('count').filter(body => 'keyword' in body), [{ keyword: 'reminder' }, { keyword: 'reminder' }])
+        recount.release()
+        await counted.waitFor()
+        assert.equal(await submit.isEnabled(), true)
       })
       await check('search and keyword placeholders meet 4.5:1 contrast', {}, async () => {
         async function contrast(input, name) {
@@ -478,7 +524,7 @@ async function main() {
         assert.equal(await submit.isDisabled(), true)
         assert.deepEqual(bodies('count'), [expectedDay().scope])
       })
-      await check('A project counts the selected name and disables the picker during delete', { projects: true }, async () => {
+      await check('A project counts the selected name and disables the picker during delete', { records: projectEntries }, async () => {
         await exchange.waitFor()
         await openBulk()
         await dialog.getByRole('radio', { name: 'A project' }).check()
@@ -494,12 +540,12 @@ async function main() {
         await submit.click()
         await deletion.requested
         assert.equal(await picker.isDisabled(), true)
-        assert.deepEqual(bodies('delete'), [{ project: 'Studio', expect: 2 }])
+        assert.deepEqual(bodies('delete'), [{ project: 'Studio', confirm: confirmation(projectEntries.slice(2)) }])
         deletion.release()
         await dialog.waitFor({ state: 'hidden' })
         await status('Deleted 2 entries.')
       })
-      await check('Everything posts the confirmed count and returns focus to the history heading when empty', {}, async () => {
+      await check('Everything posts its confirmation token and returns focus to the history heading when empty', {}, async () => {
         await exchange.waitFor()
         await openBulk()
         await dialog.getByRole('radio', { name: 'Everything' }).check()
@@ -515,7 +561,7 @@ async function main() {
         await section.getByText('No commands yet', { exact: true }).waitFor()
         await focused(heading)
         assert.equal(await heading.getAttribute('tabindex'), '-1')
-        assert.deepEqual(bodies('delete'), [{ ...scope, expect: 4 }])
+        assert.deepEqual(bodies('delete'), [{ ...scope, confirm: allConfirm }])
         assert.deepEqual(reads(), [{ facets: '1' }, { facets: '1' }])
       })
       await check('bulk delete 409 shows the alert and recounts without deleting or closing', { conflict: true }, async () => {
@@ -533,20 +579,48 @@ async function main() {
         assert.equal(await dialog.isVisible(), true)
         assert.equal(await notice.count(), 0)
         assert.deepEqual(bodies('count').slice(-2), [{ all: true }, { all: true }])
-        assert.deepEqual(bodies('delete'), [{ all: true, expect: 4 }])
+        assert.deepEqual(bodies('delete'), [{ all: true, confirm: allConfirm }])
+      })
+      await check('replacing the one Studio record rejects the old token and recounts one entry', {
+        records: projectEntries.slice(0, 3), conflict: 'replace',
+      }, async () => {
+        const scope = { project: 'Studio' }
+        const counted = dialog.getByText('1 entry will be deleted.', { exact: true })
+        await openBulk()
+        await dialog.getByRole('radio', { name: 'A project' }).check()
+        await dialog.getByRole('button', { name: /^Project: Home/ }).click()
+        await dialog.getByRole('option', { name: /^Studio/ }).click()
+        await counted.waitFor()
+        assert.deepEqual(bodies('count').filter(body => body.project === 'Studio'), [scope])
+
+        const recount = holdResponse('command-history/count')
+        const response = page.waitForResponse(response =>
+          response.request().method() === 'POST' && new URL(response.url()).pathname === '/mobile/api/command-history/delete')
+        await submit.click()
+        const rejected = await response
+        assert.equal(rejected.status(), 409)
+        assert.equal((await rejected.json()).matches, 1)
+        await dialog.getByRole('alert').getByText(/The history changed since the count/).waitFor()
+        await recount.requested
+        assert.deepEqual(bodies('count').filter(body => body.project === 'Studio'), [scope, scope])
+        assert.deepEqual(bodies('delete'), [{ ...scope, confirm: confirmation(projectEntries.slice(2, 3)) }])
+        recount.release()
+        await counted.waitFor()
+        assert.equal(await submit.isEnabled(), true)
+        assert.equal(await notice.count(), 0)
       })
       await check('bulk delete 503 leaves the alert and dialog open, then Escape closes only that dialog', { failDelete: true }, async () => {
         await exchange.waitFor()
         await openBulk()
         await dialog.getByRole('button', { name: 'Delete 4 entries', exact: true }).click()
         await dialog.getByRole('alert').filter({ hasText: 'Could not delete.' }).waitFor()
-        assert.deepEqual(bodies('delete'), [{ ...expectedDay().scope, expect: 4 }])
+        assert.deepEqual(bodies('delete'), [{ ...expectedDay().scope, confirm: allConfirm }])
         await page.keyboard.press('Escape')
         await dialog.waitFor({ state: 'hidden' })
         assert.equal(await settings.isVisible(), true)
         assert.equal(await exchange.isVisible(), true)
       })
-      await check('empty store hides search and bulk Delete', { empty: true }, async () => {
+      await check('empty store hides search and bulk Delete', { records: [] }, async () => {
         await section.getByText('No commands yet', { exact: true }).waitFor()
         assert.equal(await search.isVisible(), false)
         assert.equal(await bulk.isVisible(), false)
@@ -561,16 +635,52 @@ async function main() {
         assert.deepEqual(reads(), [{ facets: '1' }, { facets: '1' }])
         assert.equal(await alert.count(), 0)
       })
-      await check('Load more sends the cursor and appends rows without duplicates', { paginate: true }, async () => {
+      await check('Load more sends the cursor and appends rows without duplicates', { pageSize: 3 }, async () => {
         await exchange.waitFor()
         assert.equal(await rows.count(), 2)
         await section.getByRole('button', { name: 'Load more', exact: true }).click()
         await section.getByText('Check the calendar.', { exact: true }).waitFor()
-        assert.deepEqual(reads(), [{ facets: '1' }, { before: 'typed' }])
+        assert.deepEqual(reads(), [{ facets: '1' }, { before: `${entries[2].time}:${entries[2].id}` }])
         assert.deepEqual(await rows.locator('.history-words').allTextContents(), [
           'Set a reminder.', 'Your reminder is set.', 'Open the notes.', 'Check the calendar.',
         ])
         assert.equal(await rows.count(), 3)
+      })
+      await check('reused ids open one question and delete only the selected record', { records: reusedEntries.slice(0, 2) }, async () => {
+        const [selected, kept] = reusedEntries
+        const target = rows.filter({ hasText: selected.text })
+        const questions = section.getByRole('group', { name: /^Delete this .*\?$/ })
+        await target.waitFor()
+        assert.equal(await rows.count(), 2)
+        assert.deepEqual(await rows.locator('.history-words').allTextContents(), [selected.text, kept.text])
+        await target.getByRole('button', { name: /^Delete this / }).click()
+        assert.equal(await questions.count(), 1)
+        const reload = holdResponse('command-history', 'GET')
+        await target.getByRole('group').getByRole('button', { name: 'Delete', exact: true }).click()
+        await status('Deleted 1 entry.')
+        await reload.requested
+        assert.deepEqual(bodies('delete'), [{
+          entries: [{ id: selected.id, time: selected.time }],
+          confirm: confirmation([selected]),
+        }])
+        assert.equal(await rows.count(), 1)
+        assert.deepEqual(await rows.locator('.history-words').allTextContents(), [kept.text])
+        reload.release()
+      })
+      await check('Load more adds a reused id with a new time and skips the repeated record', {
+        records: reusedEntries, pageSize: 2,
+      }, async () => {
+        const [first, boundary, added] = reusedEntries
+        const more = section.getByRole('button', { name: 'Load more', exact: true })
+        const words = rows.locator('.history-words')
+        await more.waitFor()
+        assert.equal(await rows.count(), 2)
+        assert.deepEqual(await words.allTextContents(), [first.text, boundary.text])
+        await more.click()
+        await section.getByText(added.text, { exact: true }).waitFor()
+        assert.deepEqual(reads(), [{ facets: '1' }, { before: `${boundary.time}:${boundary.id}` }])
+        assert.equal(await rows.count(), 3)
+        assert.deepEqual(await words.allTextContents(), [first.text, boundary.text, added.text])
       })
     }
     assert.deepEqual([...unexpected], [], 'Requests outside the fixtures')

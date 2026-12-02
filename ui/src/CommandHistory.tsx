@@ -8,7 +8,7 @@ import { useModal } from './hooks'
 import { SelectMenu } from './SelectMenu'
 import { SkeletonRows } from './Skeleton'
 import { dayKey, fmtDate, fmtDateTime, fmtTime, sameDay, useTetherZone, useTetherZoneConfirmed, zonedTime, zoneParts } from './zone'
-import { dayEdge, exchanges, type Exchange, type HistoryEntry } from './commandHistory'
+import { confirmation, dayEdge, exchanges, recordKey, type Exchange, type HistoryEntry } from './commandHistory'
 import './ActivityLog.css'
 import './CommandHistory.css'
 
@@ -61,7 +61,7 @@ function Row({ exchange, asking, busy, error, onAsk, onCancel, onDelete }: {
   return <li className="audit-row history-row" data-asking={asking || undefined}>
     <time className="audit-time" dateTime={date.toISOString()} title={fmtDateTime(date)}>{fmtTime(date, { hour: 'numeric', minute: '2-digit' })}</time>
     <div className="audit-text history-text" id={labelId}>
-      {exchange.entries.map(entry => <p key={entry.id} className={entry.text ? 'history-said' : 'history-answer'}>
+      {exchange.entries.map(entry => <p key={recordKey(entry)} className={entry.text ? 'history-said' : 'history-answer'}>
         <span className="history-who">{entry.text ? 'You' : entry.source === 'friday' || entry.channel === 'conversation' ? ASSISTANT : 'Answer'}</span>
         <span className="history-words">{entry.text || entry.answer || <i>No words</i>}</span>
       </p>)}
@@ -91,17 +91,20 @@ function DeleteDialog({ api, zone, zoneReady, facets, start, onClose, onDeleted 
   const today = dayKey(now, zone)
   const projects = facets?.projects ?? []
   const [mode, setMode] = useState<Mode>(start.mode)
-  const [from, setFrom] = useState(today)
-  const [to, setTo] = useState(today)
+  // Empty means today in Tether's zone, worked out at each render: the default follows the zone once the server
+  // confirms it. A day the person picks stays as picked.
+  const [fromPick, setFrom] = useState('')
+  const [toPick, setTo] = useState('')
+  const from = fromPick || today, to = toPick || today
   const [project, setProject] = useState(start.project || projects[0]?.name || '')
   const [keyword, setKeyword] = useState(start.keyword)
-  const [count, setCount] = useState<{ key: string; matches?: number; error?: string } | null>(null)
-  const [recount, setRecount] = useState(0)
+  // A count answers one round. Each change starts a new round and asks again, even when the scope comes out the same
+  // (Days → Everything → Days, or spaces around a word), so an earlier answer never stands for a later choice.
+  const [count, setCount] = useState<{ key: string; round: number; matches?: number; confirm?: string; error?: string } | null>(null)
+  const [round, setRound] = useState(0)
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState('')
-  // Every change of what to delete drops the last count, so a count never carries over to another choice,
-  // even one that matches an earlier choice (Days → Everything → Days).
-  const change = <T,>(set: (value: T) => void) => (value: T) => { setCount(null); setError(''); set(value) }
+  const change = <T,>(set: (value: T) => void) => (value: T) => { setRound(value => value + 1); setError(''); set(value) }
   const modal = useModal(true, () => { if (!busy) onClose() })
   const ids = { title: useId(), text: useId(), noProject: useId() }
 
@@ -125,26 +128,27 @@ function DeleteDialog({ api, zone, zoneReady, facets, start, onClose, onDeleted 
     if (!scope) return
     const controller = new AbortController()
     const timer = setTimeout(() => {
-      api<{ matches: number }>('command-history/count', scope, controller.signal).then(
-        answer => setCount({ key, matches: answer.matches }),
-        failure => { if (!controller.signal.aborted) setCount({ key, error: failed(failure) }) })
+      api<{ matches: number; confirm: string }>('command-history/count', scope, controller.signal).then(
+        answer => setCount({ key, round, matches: answer.matches, confirm: answer.confirm }),
+        failure => { if (!controller.signal.aborted) setCount({ key, round, error: failed(failure) }) })
     }, mode === 'keyword' ? 250 : 0)
     return () => { clearTimeout(timer); controller.abort() }
   // scope is derived from key; key changes whenever scope does.
   // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [api, key, mode, recount])
-  const counted = count?.key === key ? count : null
+  }, [api, key, mode, round])
+  const counted = count?.key === key && count.round === round ? count : null
   const matches = counted?.matches
 
   async function go() {
-    if (!scope || !matches || busy) return
+    if (!scope || !matches || !counted?.confirm || busy) return
     setBusy(true); setError('')
     try {
-      // The server deletes only while the same number of entries match: see command_history._delete.
-      const answer = await api<{ removed: number }>('command-history/delete', { ...scope, expect: matches })
+      // The token names the records that were counted; the server deletes only while exactly those match
+      // (command_history._delete).
+      const answer = await api<{ removed: number }>('command-history/delete', { ...scope, confirm: counted.confirm })
       onDeleted(answer.removed)
     } catch (failure) {
-      if (changed(failure)) { setCount(null); setRecount(value => value + 1) }
+      if (changed(failure)) setRound(value => value + 1)
       setError(changed(failure) ? 'The history changed since the count. Check the new count, then delete again.' : failed(failure))
       setBusy(false)
     }
@@ -248,7 +252,7 @@ export function CommandHistory({ api }: { api: Api }) {
     try {
       const answer = await api<HistoryPage>(path(live.next))
       setPage(current => current && current.query === list && current.next === live.next
-        ? { ...current, entries: [...current.entries, ...rows(answer).filter(entry => !current.entries.some(old => old.id === entry.id))], next: answer.next ?? null }
+        ? { ...current, entries: [...current.entries, ...rows(answer).filter(entry => !current.entries.some(old => recordKey(old) === recordKey(entry)))], next: answer.next ?? null }
         : current)
       setMore('')
     } catch (failure) { setMore(failed(failure)) }
@@ -263,10 +267,10 @@ export function CommandHistory({ api }: { api: Api }) {
   async function deleteOne(exchange: Exchange, at: number) {
     setAsking({ key: exchange.key, busy: true, error: '' })
     try {
-      // Each shown record by id and time, with the count: the server deletes these and nothing else.
+      // Each shown record by id and time, with their token: the server deletes these and nothing else.
       const shown = exchange.entries.map(entry => ({ id: entry.id, time: entry.time }))
-      const answer = await api<{ removed: number }>('command-history/delete', { entries: shown, expect: shown.length })
-      setPage(current => current && { ...current, entries: current.entries.filter(entry => !exchange.entries.some(gone => gone.id === entry.id)) })
+      const answer = await api<{ removed: number }>('command-history/delete', { entries: shown, confirm: confirmation(exchange.entries) })
+      setPage(current => current && { ...current, entries: current.entries.filter(entry => !exchange.entries.some(gone => recordKey(gone) === recordKey(entry))) })
       deleted(answer.removed)
       // Focus moves to the delete button of the row that took this one's place, so several rows go one after another.
       requestAnimationFrame(() => {

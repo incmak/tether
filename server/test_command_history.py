@@ -141,16 +141,26 @@ class StoreTests(HistoryFixture):
                 self.assertEqual(self.directory.stat().st_mode & 0o777, 0o750)
                 self.assertEqual(month.read_bytes(), raw)
 
-    def test_delete_refuses_when_the_confirmed_count_changed(self):
+    def test_delete_refuses_when_the_confirmed_records_changed(self):
+        studio = history._project_selector('Studio')
         history.append(entry('studio-1', project='Studio'))
-        for expect in (0, 2):
-            with self.subTest(expect=expect), self.assertRaises(history.Changed) as changed:
-                history._delete(history._project_selector('Studio'), expect=expect)
-            self.assertEqual(changed.exception.matches, 1)
+        seen = history.preview(studio)
+        self.assertEqual(seen['matches'], 1)
+        # The same number of matches, but another record: the token no longer fits.
+        history._delete(history._ids_selector(['studio-1']))
+        self.now.return_value += 1
+        replacement = history.append(entry('studio-2', project='Studio'))
+        with self.assertRaises(history.Changed) as changed:
+            history._delete(studio, confirm=seen['confirm'])
+        self.assertEqual(changed.exception.matches, 1)
+        self.assertEqual(history.search()['entries'], [replacement])
+        history.append(entry('studio-3', project='Studio'))
+        history.append(entry('other-01'))
+        # A token for the Studio records does not confirm a delete of all records.
         with self.assertRaises(history.Changed):
-            history._delete(None, all_entries=True, expect=2)
-        self.assertEqual(len(history.search()['entries']), 1)
-        self.assertEqual(history._delete(history._project_selector('Studio'), expect=1), 1)
+            history._delete(None, all_entries=True, confirm=history.preview(studio)['confirm'])
+        self.assertEqual(history._delete(studio, confirm=history.preview(studio)['confirm']), 2)
+        self.assertEqual([saved['id'] for saved in history.search()['entries']], ['other-01'])
 
     def test_entries_selector_keeps_a_reused_id_from_another_month(self):
         self.now.return_value = stamp(2026, 8)
@@ -161,7 +171,8 @@ class StoreTests(HistoryFixture):
             file.write(json.dumps(november).encode() + b'\n')
         shown = {'entries': [{'id': 'reused-id', 'time': november['time']}]}
         self.assertEqual(history.count(history._delete_selector(dict(shown))), 1)
-        self.assertEqual(history._delete(history._delete_selector(dict(shown)), expect=1), 1)
+        token = history.confirmation([(november['time'], 'reused-id')])
+        self.assertEqual(history._delete(history._delete_selector(dict(shown)), confirm=token), 1)
         self.assertEqual(history.search()['entries'], [august])
 
     def test_append_after_truncated_line_keeps_the_next_entry_readable(self):
@@ -282,6 +293,12 @@ class RouteTests(HistoryFixture):
         handler.send_response.assert_called_once()
         return handler.send_response.call_args.args[0], json.loads(handler.wfile.getvalue())
 
+    def confirmed(self, payload):
+        """The payload with the token that a count of it gives, as the UI sends it."""
+        status, seen = self.request(history.COUNT_PATH, payload, self.browser)
+        self.assertEqual(status, 200)
+        return dict(payload, confirm=seen['confirm'])
+
     def test_friday_route_appends_with_forced_channel_and_source_and_touches_no_other_handler(self):
         body = {'id': 'friday-001', 'answer': 'The build is ready.', 'result': {'status': 'answered'},
                 'call': 'call', 'turn': 2, 'route': {'task': 'Build'}, 'project': 'Tether'}
@@ -386,7 +403,7 @@ class RouteTests(HistoryFixture):
                         {'keyword': 'BUILD'}, {'all': True}):
             with self.subTest(kind=tuple(payload)):
                 history.append(entry(project='Tether'))
-                self.assertEqual(self.request(history.DELETE_PATH, dict(payload, expect=1), self.browser),
+                self.assertEqual(self.request(history.DELETE_PATH, self.confirmed(payload), self.browser),
                                  (200, {'removed': 1}))
                 self.assertEqual(history.search()['entries'], [])
 
@@ -412,23 +429,26 @@ class RouteTests(HistoryFixture):
                 before = snapshot()
                 with patch.object(history, 'NamedTemporaryFile', side_effect=AssertionError('count wrote a file')):
                     status, count = self.request(history.COUNT_PATH, payload, self.browser)
-                self.assertEqual((status, count), (200, {'matches': expected}))
+                self.assertEqual((status, count['matches']), (200, expected))
                 self.assertEqual(snapshot(), before)
-                self.assertEqual(self.request(history.DELETE_PATH, dict(payload, expect=count['matches']), self.browser),
+                self.assertEqual(self.request(history.DELETE_PATH, dict(payload, confirm=count['confirm']), self.browser),
                                  (200, {'removed': count['matches']}))
 
-    def test_browser_delete_needs_the_confirmed_count_and_refuses_a_changed_one(self):
+    def test_browser_delete_needs_the_confirmation_token_and_refuses_changed_records(self):
         history.append(entry('studio-1', project='Studio'))
-        for expect in (None, True, -1, '1', 1.0):
-            with self.subTest(expect=expect):
-                body = {'project': 'Studio'} if expect is None else {'project': 'Studio', 'expect': expect}
+        for confirm in (None, True, 1, 'abc', 'A' * 64, '0' * 63):
+            with self.subTest(confirm=confirm):
+                body = {'project': 'Studio'} if confirm is None else {'project': 'Studio', 'confirm': confirm}
                 self.assertEqual(self.request(history.DELETE_PATH, body, self.browser)[0], 400)
-        self.assertEqual(self.request(history.COUNT_PATH, {'project': 'Studio', 'expect': 1}, self.browser)[0], 400)
+        seen = self.request(history.COUNT_PATH, {'project': 'Studio'}, self.browser)[1]
+        self.assertEqual(seen['matches'], 1)
+        self.assertEqual(self.request(history.COUNT_PATH, {'project': 'Studio', 'confirm': seen['confirm']},
+                                      self.browser)[0], 400)
         history.append(entry('studio-2', project='Studio'))
-        self.assertEqual(self.request(history.DELETE_PATH, {'project': 'Studio', 'expect': 1}, self.browser),
+        self.assertEqual(self.request(history.DELETE_PATH, {'project': 'Studio', 'confirm': seen['confirm']}, self.browser),
                          (409, {'error': 'The history changed. Check the count and delete again.', 'matches': 2}))
         self.assertEqual(len(history.search()['entries']), 2)
-        self.assertEqual(self.request(history.DELETE_PATH, {'project': 'Studio', 'expect': 2}, self.browser),
+        self.assertEqual(self.request(history.DELETE_PATH, self.confirmed({'project': 'Studio'}), self.browser),
                          (200, {'removed': 2}))
         for payload in ({'entries': 'x'}, {'entries': [{'id': 'studio-1'}]}, {'entries': [{'id': 'bad', 'time': 1}]},
                         {'entries': [{'id': 'studio-1', 'time': True}]}, {'entries': [{'id': 'studio-1', 'time': 1, 'x': 1}]},
@@ -439,6 +459,6 @@ class RouteTests(HistoryFixture):
     def test_browser_count_and_delete_report_storage_errors(self):
         history.append(entry())
         with patch.object(history, '_lines', side_effect=OSError):
-            for path, body in ((history.COUNT_PATH, {'all': True}), (history.DELETE_PATH, {'all': True, 'expect': 1})):
+            for path, body in ((history.COUNT_PATH, {'all': True}), (history.DELETE_PATH, {'all': True, 'confirm': '0' * 64})):
                 self.assertEqual(self.request(path, body, self.browser),
                                  (503, {'error': 'Command history is unavailable.'}))

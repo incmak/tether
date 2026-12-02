@@ -3,6 +3,7 @@ from collections import Counter
 from contextlib import contextmanager
 from datetime import datetime, timezone
 import fcntl
+from hashlib import sha256
 from heapq import nlargest
 import hmac
 import json
@@ -29,6 +30,7 @@ COUNT_PATH = PATH + '/count'
 FRIDAY_HEADER = 'X-Tether-Friday'
 MAX_BYTES = 16 * 1024
 ID = re.compile(r'[A-Za-z0-9_-]{8,64}')
+CONFIRM = re.compile(r'[0-9a-f]{64}')
 MONTH_FILE = re.compile(r'history-[0-9]{4}-(?:0[1-9]|1[0-2])\.jsonl')
 FRIDAY_KEYS = {'id', 'text', 'answer', 'call', 'turn', 'route', 'result', 'project'}
 ENTRY_KEYS = FRIDAY_KEYS | {'time', 'channel', 'source', 'device'}
@@ -77,7 +79,7 @@ def _reading():
 
 
 class Changed(Exception):
-    """The entries a delete would remove are no longer the number the person confirmed."""
+    """The entries a delete would remove are no longer the ones the person confirmed."""
 
     def __init__(self, matches):
         super().__init__(matches)
@@ -247,25 +249,39 @@ def facets():
             'oldest': oldest, 'newest': newest}
 
 
-def _count(directory, matches):
-    return sum(1 for path in _month_files(directory) for _, entry in _lines(path)
-               if entry is not None and (matches is None or matches(entry)))
+def _matching(directory, matches):
+    return [_entry_key(entry) for path in _month_files(directory) for _, entry in _lines(path)
+            if entry is not None and (matches is None or matches(entry))]
+
+
+def confirmation(keys):
+    """The token that names exactly these records: SHA-256 of their sorted "time:id" lines.
+
+    The UI shows the count and sends this token back with the delete; ui/src/commandHistory.ts makes the same token
+    for the records of one row."""
+    return sha256('\n'.join(f'{moment}:{entry_id}' for moment, entry_id in sorted(keys)).encode()).hexdigest()
+
+
+def preview(matches):
+    """How many entries a delete with this selector would remove, and the token that confirms exactly those.
+    Reads only; None counts every entry."""
+    with _reading() as directory:
+        keys = _matching(directory, matches) if directory else []
+    return {'matches': len(keys), 'confirm': confirmation(keys)}
 
 
 def count(matches):
-    """How many entries a delete with this selector would remove. Reads only; None counts every entry."""
-    with _reading() as directory:
-        return _count(directory, matches) if directory else 0
+    return preview(matches)['matches']
 
 
-def _delete(matches, *, all_entries=False, expect=None):
+def _delete(matches, *, all_entries=False, confirm=None):
     removed = 0
     with _locked() as directory:
-        # The person confirmed a number. If entries came or went since that count, delete nothing.
-        if expect is not None:
-            found = _count(directory, None if all_entries else matches)
-            if found != expect:
-                raise Changed(found)
+        # The person confirmed these records. If any came, went or changed since, delete nothing.
+        if confirm is not None:
+            keys = _matching(directory, None if all_entries else matches)
+            if not hmac.compare_digest(confirmation(keys), confirm):
+                raise Changed(len(keys))
         for path in _month_files(directory):
             if all_entries:
                 removed += sum(entry is not None for _, entry in _lines(path))
@@ -447,14 +463,14 @@ def post(handler):
     try:
         body = _body(handler)
         if handler.path == COUNT_PATH:
-            result = {'matches': count(_delete_selector(body))}
+            result = preview(_delete_selector(body))
         else:
-            # A browser delete names the count the person saw: see _delete.
-            expect = body.pop('expect', None)
-            if type(expect) is not int or expect < 0:
-                raise ValueError('Send the confirmed count.')
+            # A browser delete names the records the person saw: see _delete.
+            confirm = body.pop('confirm', None)
+            if not isinstance(confirm, str) or not CONFIRM.fullmatch(confirm):
+                raise ValueError('Send the confirmation token.')
             matches = _delete_selector(body)
-            result = {'removed': _delete(matches, all_entries=matches is None, expect=expect)}
+            result = {'removed': _delete(matches, all_entries=matches is None, confirm=confirm)}
     except Changed as changed:
         handler.respond(409, {'error': 'The history changed. Check the count and delete again.',
                               'matches': changed.matches})

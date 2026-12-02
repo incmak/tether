@@ -1,3 +1,4 @@
+import { Sha256 } from './sha256'
 import { zonedTime } from './zone'
 
 // Command history data (server: command_history.py) and the pure helpers of CommandHistory.tsx.
@@ -6,6 +7,18 @@ export interface HistoryEntry {
   text?: string; answer?: string; call?: string; turn?: number; project?: string; device?: string
   route?: { kind?: string; task?: string; target?: string }
   result?: { status?: string; reason?: string }
+}
+
+/** A record's identity: an id can come back in another month, so the time is part of it (as on the server). */
+export const recordKey = (entry: Pick<HistoryEntry, 'id' | 'time'>) => `${entry.time}:${entry.id}`
+
+/** The token that names exactly these records, the same as command_history.confirmation on the server:
+ *  SHA-256 of the "time:id" lines sorted by time, then id. */
+export function confirmation(entries: Pick<HistoryEntry, 'id' | 'time'>[]) {
+  const lines = [...entries].sort((a, b) => a.time - b.time || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0)).map(recordKey)
+  const hash = new Sha256()
+  hash.update(new TextEncoder().encode(lines.join('\n')))
+  return hash.hex()
 }
 
 /** One turn: your words and the answers that share its call and turn. Entries without a turn stand alone. */
@@ -17,7 +30,7 @@ export function exchanges(entries: HistoryEntry[]) {
     const turn = entry.call && entry.turn !== undefined ? `${entry.call}:${entry.turn}` : ''
     const group = turn ? byTurn.get(turn) : undefined
     if (group) { group.entries.push(entry); group.time = Math.max(group.time, entry.time); continue }
-    const fresh = { key: turn || entry.id, time: entry.time, entries: [entry] }
+    const fresh = { key: turn || recordKey(entry), time: entry.time, entries: [entry] }
     if (turn) byTurn.set(turn, fresh)
     groups.push(fresh)
   }
