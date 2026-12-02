@@ -44,7 +44,7 @@ diff is ignored.
 
 ## R5: No build writes into the live UI folder
 - Paths: `^ui/(vite\.config\.ts|package\.json)$|^scripts/|^\.github/|^README\.md$|^AGENTS\.md$`
-- Text: `outDir|emptyOutDir|ui/dist|npm run build|vite build`
+- Text: `outDir|emptyOutDir|ui/dist|pnpm run build|vite build`
 - Check: A build goes to a separate folder in a clean checkout. Only `scripts/deploy-ui.py` writes `ui/dist`. A build in the main checkout is live at once.
 - Incident: 2026-11-05 a build during a merge broke the live UI; guard in commit cc7ae50
 

@@ -16,8 +16,7 @@ from test_browser import make
 class CaptureTests(unittest.TestCase):
     def setUp(self):
         self.fake, self.browser = make()
-        self.addCleanup(self.fake.close)
-        self.addCleanup(self.browser.stop)
+        self.addCleanup(self.fake.close_browser, self.browser)
         self.browser.list_tabs()
         self.tab = self.browser.watch('T1', 2560, 1600, (1280, 800))
 

@@ -1,6 +1,6 @@
 // Search from anywhere: the #search link the extension opens, and the search menu's last rows — add the query to the
 // backlog (with Undo) and start a new tab for it (Tether's place, the default after 3 s with a later Move, the picker).
-// Every API request stays in this page's fixtures. Run: npm run build -- --outDir <dir>, then DIST=<dir> node test_quick_create_ui.cjs
+// Every API request stays in this page's fixtures. Run: pnpm run build --outDir <dir>, then DIST=<dir> node test_quick_create_ui.cjs
 const http = require('node:http')
 const fs = require('node:fs/promises')
 const path = require('node:path')
@@ -67,7 +67,7 @@ async function main() {
       if (url.pathname.includes('/api/')) {
         const endpoint = url.pathname.split('/api/')[1]
         const body = request.method() === 'POST' ? request.postDataJSON() : null
-        if (endpoint.startsWith('quick-tab/') || (endpoint === 'projects/backlog' && body)) calls.push({ endpoint, body, at: Date.now() })
+        if (endpoint.startsWith('quick-tab/') || (endpoint === 'projects/backlog' && body)) calls.push({ endpoint, body, request })
         if (endpoint === 'projects/backlog') {
           if (body) {
             const next = Math.max(saved.next_id, ...[...body.text.matchAll(/#B(\d+)/g)].map(match => Number(match[1]) + 1))
@@ -185,11 +185,13 @@ async function main() {
     await page.keyboard.press('Enter')
     await toast.getByText('Choosing a place for “Tune the reverb”…').waitFor()
     await toast.getByText('Started “Tune the reverb” in General · Triage.').waitFor()
-    const waited = calls.find(call => call.endpoint === 'quick-tab/start').at - calls.find(call => call.endpoint === 'quick-tab/route').at
-    check('the default start waits about 3 s', waited >= 2900 && waited < 4400, `${waited} ms`)
     check('the default start has no place', calls.find(call => call.endpoint === 'quick-tab/start').body.default === true)
     check('the toast says why', await toast.getByText('Tether took too long to choose, so the tab started in the default place.').isVisible())
     await toast.getByRole('button', { name: 'Move to tether · Audio stack' }).waitFor()
+    // Both responses are in. Measure browser dispatch times before the fixture's request handling.
+    const startTime = endpoint => calls.find(call => call.endpoint === endpoint).request.timing().startTime
+    const waited = startTime('quick-tab/start') - startTime('quick-tab/route')
+    check('the default start waits about 3 s', waited >= 2900 && waited < 4400, `${Math.round(waited)} ms`)
     await page.screenshot({ path: path.join(SHOTS, 'toast-late-1280.png') })
     await toast.getByRole('button', { name: 'Move to tether · Audio stack' }).click()
     await toast.getByText('Moved “Tune the reverb” to tether · Audio stack.').waitFor()

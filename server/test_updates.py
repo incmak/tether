@@ -137,10 +137,13 @@ class DiscoveryTests(unittest.TestCase):
 
     def test_release_actions_are_pinned(self):
         workflow = (ROOT / '.github/workflows/release.yml').read_text()
-        actions = [line.strip() for line in workflow.splitlines() if 'uses:' in line]
-        self.assertEqual(len(actions), 4)
-        for action in actions:
-            self.assertRegex(action, r'^- uses: actions/[a-z-]+@[0-9a-f]{40} # v\d+\.\d+\.\d+$')
+        uses = [line.strip().removeprefix('- uses: ') for line in workflow.splitlines() if 'uses:' in line]
+        self.assertCountEqual([spec.split('@', 1)[0] for spec in uses], [
+            'actions/checkout', 'actions/setup-node', 'actions/upload-artifact',
+            'actions/download-artifact', 'pnpm/action-setup',
+        ])
+        for spec in uses:
+            self.assertRegex(spec, r'^[a-z-]+/[a-z-]+@[0-9a-f]{40} # v\d+\.\d+\.\d+$')
 
     def test_banner_refetches_only_checking_and_stops(self):
         # Run the real component with fake React, requests, storage, and timers.

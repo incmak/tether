@@ -1,5 +1,5 @@
 // The sidebar search finds sessions by tab title, stack, branch and custom group, and shows only the matching tabs.
-// Every API request stays in this page's fixtures. Run: npm run build -- --outDir <dir>, then DIST=<dir> node test_sidebar_search_ui.cjs
+// Every API request stays in this page's fixtures. Run: pnpm run build --outDir <dir>, then DIST=<dir> node test_sidebar_search_ui.cjs
 const http = require('node:http')
 const fs = require('node:fs/promises')
 const path = require('node:path')

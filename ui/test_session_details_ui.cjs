@@ -1,6 +1,6 @@
 // The Session details drawer: its sections, hidden empty rows, the AI description (write, edit, clear), rename,
 // and its links to Files, the backlog, plan usage and the model picker. Every API request uses fixtures.
-// Run: npm run build -- --outDir <dir>, then DIST=<dir> node test_session_details_ui.cjs. Request routes serve the build.
+// Run: pnpm run build --outDir <dir>, then DIST=<dir> node test_session_details_ui.cjs. Request routes serve the build.
 const fs = require('node:fs/promises')
 const path = require('node:path')
 const { getBrowser, shotsDir, prefsStore, emptyApiFixtures } = require('./browser_test_helper.cjs')

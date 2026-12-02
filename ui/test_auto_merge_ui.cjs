@@ -1,5 +1,5 @@
 // Auto-merge in Settings › Commit & merge (AutoMerge.tsx), against an existing build. Every API request stays in this page's
-// fixtures; no terminal and no repository is touched. Run: cd ui && npm run test:ui (or node test_auto_merge_ui.cjs after a build).
+// fixtures; no terminal and no repository is touched. Run: cd ui && pnpm run test:ui (or node test_auto_merge_ui.cjs after a build).
 const http = require('node:http')
 const fs = require('node:fs/promises')
 const path = require('node:path')

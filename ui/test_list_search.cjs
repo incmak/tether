@@ -1,4 +1,4 @@
-// List search against a real UI build. Run npm run build in ui/ first, or set DIST.
+// List search against a real UI build. Run pnpm run build in ui/ first, or set DIST.
 // The fixture intercepts every request, including writes, so it never reaches a terminal.
 const assert = require('node:assert/strict')
 const fs = require('node:fs/promises')

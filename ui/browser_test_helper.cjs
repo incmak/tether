@@ -103,7 +103,16 @@ async function getBrowser({ local = false } = {}) {
       if (browser) await browser.close().catch(() => {})
     }
   }
-  throw new Error('No usable Chromium. Run npm ci, then npx playwright-core install --with-deps chromium in ui/, or start Tether with its agent browser enabled.')
+  throw new Error('No usable Chromium. In ui/, run pnpm install --frozen-lockfile, then pnpm exec playwright-core install --with-deps chromium. Or start Tether with its agent browser enabled.')
+}
+
+// Finish cold Vite transforms before a fixture starts timing browser actions.
+async function warmViteFixture(origin, files) {
+  await Promise.all(files.map(async file => {
+    const response = await fetch(new URL(file, origin))
+    if (!response.ok) throw new Error(`Could not warm ${file}: ${response.status}`)
+    await response.arrayBuffer()
+  }))
 }
 
 // The shared browser runs in a container and cannot reach this host's loopback (by design, B89).
@@ -157,4 +166,4 @@ const emptyApiFixtures = {
   undo: { entries: [], next_undo: null, next_redo: null, next_undo_label: null, next_redo_label: null },
 }
 
-module.exports = { getBrowser, guardCrashScreen, allowCrashScreen, sharedEndpoint, serveLocal, shotsDir, prefsStore, emptyApiFixtures }
+module.exports = { getBrowser, guardCrashScreen, allowCrashScreen, sharedEndpoint, warmViteFixture, serveLocal, shotsDir, prefsStore, emptyApiFixtures }

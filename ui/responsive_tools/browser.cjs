@@ -78,6 +78,8 @@ async function main() {
     const context = browser.contexts()[0]
     page = await context.newPage()
     page.setDefaultTimeout(10000)
+    // Keep the animated Allow sheen out of the control label bounds.
+    await page.emulateMedia({ reducedMotion: 'reduce' })
     page.on('pageerror', error => check('page error', false, error.message))
     await page.routeWebSocket('**/*', socket => socket.close())
     const prefs = prefsStore()

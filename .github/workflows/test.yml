@@ -19,6 +19,9 @@ jobs:
       - uses: actions/setup-python@v7
         with:
           python-version: '3.12'
+      - uses: pnpm/action-setup@v6
+        with:
+          package_json_file: ui/package.json
       - uses: actions/setup-node@v7
         with:
           node-version: '22'
@@ -29,7 +32,7 @@ jobs:
             sudo apt-get install -y --no-install-recommends tmux
           fi
       # The Python tests load ui/src TypeScript, so install the UI packages first.
-      - run: cd ui && npm ci
+      - run: cd ui && pnpm install --frozen-lockfile
       - run: cd server && python3 -m unittest discover -q
       - run: cd scripts && python3 -m unittest discover -q
       - name: Upload server Chrome stderr
@@ -47,10 +50,13 @@ jobs:
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v6
+        with:
+          package_json_file: ui/package.json
       - uses: actions/setup-node@v7
         with:
           node-version: '22'
-      - run: cd ui && npm ci && npx tsc -b && npx eslint . && npm run build
+      - run: cd ui && pnpm install --frozen-lockfile && pnpm exec tsc -b && pnpm exec eslint . && pnpm run build
       - run: cd ui && node run_ui_tests.cjs --unit
   browser:
     # Match the OS supported by the pinned Playwright browser/dependency bundle.
@@ -59,22 +65,28 @@ jobs:
     timeout-minutes: 16
     steps:
       - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v6
+        with:
+          package_json_file: ui/package.json
       - uses: actions/setup-node@v7
+        env:
+          # setup-node looks up the store from the repository root.
+          PNPM_CONFIG_STORE_DIR: ${HOME}/.local/share/pnpm/store
         with:
           node-version: '22'
-          cache: npm
-          cache-dependency-path: ui/package-lock.json
-      - run: cd ui && npm ci && npm run build
+          cache: pnpm
+          cache-dependency-path: ui/pnpm-lock.yaml
+      - run: cd ui && pnpm install --frozen-lockfile && pnpm run build
       - uses: actions/cache@v4
         with:
           path: ~/.cache/ms-playwright
-          key: chromium-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('ui/package-lock.json') }}
+          key: chromium-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('ui/pnpm-lock.yaml') }}
       - name: Install test Chromium
         shell: bash
         run: |
           cd ui
           for attempt in 1 2 3; do
-            if npx playwright-core install --only-shell chromium; then
+            if pnpm exec playwright-core install --only-shell chromium; then
               break
             fi
             if [ "$attempt" -eq 3 ]; then
@@ -99,7 +111,7 @@ jobs:
           chrome=$(ls -d ~/.cache/ms-playwright/chromium_headless_shell-*/chrome-*/headless_shell | sort | tail -1)
           test -x "$chrome"
           if ldd "$chrome" | grep 'not found'; then
-            echo "The runner image lacks Chromium libraries (above). Restore 'npx playwright-core install-deps chromium'."
+            echo "The runner image lacks Chromium libraries (above). Restore 'pnpm exec playwright-core install-deps chromium'."
             exit 1
           fi
           cd server
@@ -111,7 +123,7 @@ jobs:
       - name: Install Chrome for Testing for the extension check
         shell: bash
         run: |
-          chrome=$(npx --yes @puppeteer/browsers@3.2.6 install chrome@147.0.7727.15 \
+          chrome=$(pnpm --reporter silent dlx @puppeteer/browsers@3.2.6 install chrome@147.0.7727.15 \
             --path "$RUNNER_TEMP/tether-test-chrome" --format '{{path}}')
           test -x "$chrome"
           echo "TETHER_EXTENSION_CHROME=$chrome" >> "$GITHUB_ENV"

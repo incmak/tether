@@ -69,7 +69,7 @@ const readline = require('readline');
 @unittest.skipUnless(os.environ.get('TETHER_REAL_BROWSER_TEST') == '1',
                      'Set TETHER_REAL_BROWSER_TEST=1 to run the real Chromium test')
 @unittest.skipUnless(browser.find_chrome() and shutil.which('node') and playwright_modules(),
-                     'Chromium, node, and ui/npm ci are required')
+                     'Chromium, node, and pnpm install --frozen-lockfile in ui/ are required')
 class RealBridgeDeviceTests(unittest.TestCase):
     def setUp(self):
         self.folder = tempfile.TemporaryDirectory(prefix='tether-device-test-')

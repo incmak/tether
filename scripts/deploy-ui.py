@@ -195,7 +195,7 @@ def observe_deploy(build: Path, target: Path, repo: Path, warn, has_shots: bool)
         # The same files for which a review asks for screenshots (server/review_scope.py UI_PATH).
         paths = verification.git(repo, 'diff', '--name-only', '-z', '--no-ext-diff', live, built, '--',
                                  'ui/src', 'ui/public', 'ui/index.html', 'ui/vite.config.ts', 'ui/package.json',
-                                 'ui/package-lock.json', 'server/ui_manifest.json',
+                                 'ui/pnpm-lock.yaml', 'ui/pnpm-workspace.yaml', 'server/ui_manifest.json',
                                  'server/index.html', 'server/app.js')
         if paths:
             count = paths.count('\0')

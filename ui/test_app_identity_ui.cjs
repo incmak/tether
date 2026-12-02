@@ -1,7 +1,7 @@
 // Installed app name and icon (Settings › Appearance, src/AppIdentity.tsx, server/app_identity.py) against an existing
 // build: the setting loads, previews the name and colour, saves both, renders at 320 px and 1280 px without overflow,
 // and names the save in a status line. The installed identity updates the page title and icon, plus the phone's sidebar brand. Every API request stays in this page's fixtures.
-// Run: cd ui && npm run test:ui (or DIST=<build> node test_app_identity_ui.cjs).
+// Run: cd ui && pnpm run test:ui (or DIST=<build> node test_app_identity_ui.cjs).
 const http = require('node:http')
 const fs = require('node:fs/promises')
 const path = require('node:path')

@@ -892,6 +892,8 @@ async function fitResizes(browser, check) {
 
 async function fitLayouts(browser) {
   const failures = []
+  // These controls swap panels in place. Each step waits for the expected panel state.
+  const toggleOptions = { timeout: 1500, noWaitAfter: true }
   let cases = 0
   const check = async (label, run) => {
     try { await run() } catch (error) {
@@ -944,7 +946,7 @@ async function fitLayouts(browser) {
             await page.waitForFunction(width => document.documentElement.clientWidth === width, width)
           }
           for (const open of [true, false]) {
-            if (open !== await inbox.isVisible()) await inboxToggle.click({ timeout: 1500 })
+            if (open !== await inbox.isVisible()) await inboxToggle.click(toggleOptions)
             await inbox.waitFor({ state: open ? 'visible' : 'hidden' })
             await panelGripsReady(page)
             const label = `${layout} ${surface} ${width}px, inbox ${open ? 'open' : 'closed'}${oversized ? ', saved 640px' : ''}`
@@ -979,17 +981,17 @@ async function fitLayouts(browser) {
               const reopen = name === 'Sessions' ? sidebar : name === 'Needs you' ? inboxToggle : page.locator(`.panel-reopen[title="Open ${name}"]`)
               await panel.waitFor()
               await check(`${label}: Close ${name}`, async () => {
-                await close.click({ timeout: 1500 })
+                await close.click(toggleOptions)
                 await panel.waitFor({ state: 'hidden', timeout: 1500 })
-                await reopen.click({ timeout: 1500 })
+                await reopen.click(toggleOptions)
                 await panel.waitFor({ timeout: 1500 })
               })
             }
             if (open) {
               await check(`${label}: inbox header close`, async () => {
-                await inbox.getByRole('button', { name: /^Hide Needs you/ }).click({ timeout: 1500 })
+                await inbox.getByRole('button', { name: /^Hide Needs you/ }).click(toggleOptions)
                 await inbox.waitFor({ state: 'hidden', timeout: 1500 })
-                await inboxToggle.click({ timeout: 1500 })
+                await inboxToggle.click(toggleOptions)
                 await inbox.waitFor({ timeout: 1500 })
               })
             }
@@ -999,7 +1001,7 @@ async function fitLayouts(browser) {
           await check(`${layout} ${surface}: fit preserves saved sizes`, async () => assert.deepEqual(
             await savedPanelSizes(page), saved.panelSizes))
           await page.setViewportSize({ width: 3300, height: 700 })
-          if (!await inbox.isVisible()) await inboxToggle.click({ timeout: 1500 })
+          if (!await inbox.isVisible()) await inboxToggle.click(toggleOptions)
           const columns = custom || layout === 'status' ? [...labels, 'Needs you'] : ['Sessions', 'Needs you']
           await check(`${layout} ${surface}: saved widths return at 3300px`, () => page.waitForFunction(selectors =>
             selectors.every(selector => document.querySelector(selector)?.getBoundingClientRect().width === 640),
@@ -1007,7 +1009,7 @@ async function fitLayouts(browser) {
         }
         if (!oversized && custom === customA) {
           await page.setViewportSize({ width: 900, height: 700 })
-          if (!await inbox.isVisible()) await inboxToggle.click({ timeout: 1500 })
+          if (!await inbox.isVisible()) await inboxToggle.click(toggleOptions)
           await panelGripsReady(page)
           const grip = page.getByRole('separator', { name: 'Resize Waiting on you', exact: true })
           await check('custom:fit-left 900px: live pointer drag and release keep the shell inside', async () => {

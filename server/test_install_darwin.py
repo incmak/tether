@@ -142,7 +142,7 @@ class DarwinInstallTests(unittest.TestCase):
     def test_defer_restart_writes_after_package_and_build_commands(self):
         plan = self.plan('--defer-restart', '--voice', '--push', '--build-ui')
         self.assertFalse(any(command[0] in ('launchctl', 'systemctl') for command in plan['commands']))
-        self.assertEqual(plan['commands'][-2:], [['npm', 'ci'], ['npm', 'run', 'build']])
+        self.assertEqual(plan['commands'][-2:], [['pnpm', 'install', '--frozen-lockfile'], ['pnpm', 'run', 'build']])
         self.run.side_effect = lambda *args, **kwargs: self.assertFalse(self.units.exists())
         self.apply(plan)
         self.assertTrue((self.units / 'local.tether.voice.plist').is_file())

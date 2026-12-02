@@ -508,8 +508,9 @@ class ScreenshotProofTest(GuardCase):
 
     def test_build_config_change_alone_warns_like_the_review_request(self):
         # Review round 2, finding 4: the review asks for screenshots for ui/vite.config.ts; the deploy was silent.
-        # Round 3, finding 2: the lock file alone changes what `npm ci` builds.
-        for name in ('ui/vite.config.ts', 'ui/package.json', 'ui/package-lock.json', 'server/ui_manifest.json'):
+        # The lockfile and pnpm config can each change what the build uses.
+        for name in ('ui/vite.config.ts', 'ui/package.json', 'ui/pnpm-lock.yaml', 'ui/pnpm-workspace.yaml',
+                     'server/ui_manifest.json'):
             with self.subTest(name=name):
                 self.set_live(self.git('rev-parse', 'HEAD'))
                 (self.repo / name).write_text(f'changed {name}\n')

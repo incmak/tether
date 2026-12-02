@@ -15,12 +15,18 @@ jobs:
         run: |
           test "$GITHUB_REF_NAME" = "v$(cat VERSION)"
           python3 -c 'import re; assert re.fullmatch(r"\d+\.\d+\.\d+(?:-rc\.?\d+)?", open("VERSION").read().strip())'
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+        with:
+          package_json_file: ui/package.json
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        env:
+          # setup-node looks up the store from the repository root.
+          PNPM_CONFIG_STORE_DIR: ${HOME}/.local/share/pnpm/store
         with:
           node-version: '22'
-          cache: npm
-          cache-dependency-path: ui/package-lock.json
-      - run: cd ui && npm ci && npm run build
+          cache: pnpm
+          cache-dependency-path: ui/pnpm-lock.yaml
+      - run: cd ui && pnpm install --frozen-lockfile && pnpm run build
       - name: Package tagged tree and built UI
         shell: bash
         run: |

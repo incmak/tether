@@ -87,6 +87,18 @@ class FakeChrome:
                 os.close(self.from_chrome_r)
                 os.close(self.to_chrome_w)
 
+    def close_browser(self, driver):
+        connection = driver.conn
+        try:
+            driver.stop()
+        finally:
+            self.close()
+        if connection is not None:
+            # Drain the reader before another fixture can reuse its pipe descriptor.
+            connection.reader.join(timeout=3)
+            if connection.reader.is_alive():
+                raise AssertionError('Fake Chrome reader did not exit after its peer closed')
+
 
 def make(**kwargs):
     fake = FakeChrome()
@@ -228,7 +240,7 @@ class FakePipeTests(unittest.TestCase):
         self.fake, self.browser = make()
 
     def tearDown(self):
-        self.fake.close()
+        self.fake.close_browser(self.browser)
 
     def test_lazy_start_adopts_first_tab_and_sets_desktop(self):
         self.assertEqual(self.fake.commands, [])
@@ -365,8 +377,7 @@ class FakePipeTests(unittest.TestCase):
 
     def test_signed_grant_popup_stays_agent_owned_in_both_adoption_orders(self):
         fake, real = make(signed=True)
-        self.addCleanup(fake.close)
-        self.addCleanup(real.stop)
+        self.addCleanup(fake.close_browser, real)
         access = signed_access.Access(real, lambda *args: None, clock=lambda: 0)
         real.list_tabs()
         opener = real.new_tab()['id']
@@ -710,7 +721,7 @@ class RouteTests(unittest.TestCase):
         self.fake, self.browser = make()
 
     def tearDown(self):
-        self.fake.close()
+        self.fake.close_browser(self.browser)
 
     def test_tabs_waits_for_popup_version_only_in_a_running_container(self):
         container = object()

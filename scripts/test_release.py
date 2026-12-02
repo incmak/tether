@@ -85,7 +85,7 @@ class ReleaseTest(unittest.TestCase):
             result = self.ci_responses.pop(0) if len(self.ci_responses) > 1 else self.ci_responses[0]
             return json.dumps([{'workflow_runs': result}])
         if args[0] != 'git':
-            return None  # npm ci, the tests and the UI build
+            return None  # Dependency install, tests and UI build
         for start in [key for key in self.hooks if list(key) == args[:len(key)]]:
             self.hooks.pop(start)(args, cwd)
         result = subprocess.run(args, cwd=cwd, text=True, capture_output=True)  # as release.run, but quiet
@@ -150,9 +150,9 @@ class ReleaseTest(unittest.TestCase):
         self.assertEqual(git(self.origin, 'log', '-1', '--format=%B', 'main').strip(),
                          f'Release 0.0.2\n\n{release.VERIFIED}')
         self.assertEqual([args for args in self.commands if args[0] != 'git'], [
-            ('npm', 'ci'),
+            ('pnpm', 'install', '--frozen-lockfile'),
             ('python3', '-m', 'unittest', 'discover', '-q'),
-            ('/bin/bash', '-c', 'npx tsc -b && npx eslint . && npm run build'),
+            ('/bin/bash', '-c', 'pnpm exec tsc -b && pnpm exec eslint . && pnpm run build'),
         ])
 
     def test_main_moves_during_the_run_then_the_next_run_works(self):

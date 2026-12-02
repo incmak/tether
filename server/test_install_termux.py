@@ -121,7 +121,8 @@ class TermuxInstallTests(unittest.TestCase):
         with mock.patch.object(installer.shutil, 'which', return_value=None):
             checks = self.checks(self.plan('--terminal', '--build-ui'))
         for name, fix in (('Python >= 3.11', 'Run: pkg install python'), ('tmux', 'Run: pkg install tmux'),
-                          ('ttyd', 'Run: pkg install ttyd, or use --no-terminal.'), ('node/npm', 'Run: pkg install nodejs')):
+                          ('ttyd', 'Run: pkg install ttyd, or use --no-terminal.'),
+                          ('node/pnpm', 'Run: pkg install nodejs. Install pnpm 12.21.0.')):
             self.assertEqual(checks[name]['fix'], fix)
 
     def test_closed_socket_table_is_not_a_failed_check(self):

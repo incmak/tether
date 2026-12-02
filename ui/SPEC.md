@@ -80,7 +80,7 @@ Warm, calm, readable — like the Claude app, without any Anthropic/Claude logos
 
 ## Done when
 
-- `npm run build` passes with no TypeScript errors, and `npx tsc -b` is clean.
+- `pnpm run build` passes with no TypeScript errors, and `pnpm exec tsc -b` is clean.
 - Remove the Vite starter files/assets you don't use.
-- Short `README.md`: how to dev (`npm run dev`), build, and that production is served by Tailscale Serve at `/chat/`.
+- Short `README.md`: how to dev (`pnpm run dev`), build, and that production is served by Tailscale Serve at `/chat/`.
 - Do NOT start long-running servers and leave them running. Do NOT call POST endpoints against the real backend (they type into the user's real terminals). GET calls for checking shapes are fine.

@@ -21,14 +21,14 @@ Contributors use forks. Only the maintainer merges changes into this repository.
 | Check | Environment | Commands |
 | --- | --- | --- |
 | `server` | Linux, Python 3.12, tmux | Python unittest discovery. |
-| `ui` | Node.js 22, npm | Install locked dependencies, check TypeScript, run ESLint, and build the UI. |
+| `ui` | Node.js 22, pnpm 12.21.0 | Install locked dependencies, check TypeScript, run ESLint, and build the UI. |
 
-Use Linux with Python 3.12, tmux, Node.js 22, and npm to run the same checks locally.
+Use Linux with Python 3.12, tmux, Node.js 22, and pnpm 12.21.0 to run the same checks locally.
 Run each command from the repository root:
 
 ```bash
 (cd server && python3 -m unittest discover -q)
-(cd ui && npm ci && npx tsc -b && npx eslint . && npm run build)
+(cd ui && pnpm install --frozen-lockfile && pnpm exec tsc -b && pnpm exec eslint . && pnpm run build)
 ```
 
 For a faster local run of the same server tests, use `python3 scripts/run_tests.py server --jobs 8`.

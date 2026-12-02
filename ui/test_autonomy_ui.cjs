@@ -1,5 +1,5 @@
 // Autonomy settings and the action deck against an existing build. Every API request stays in this page's fixtures; no terminal is touched.
-// Run: cd ui && npm run test:ui (or node test_agent_map.cjs against an existing build).
+// Run: cd ui && pnpm run test:ui (or node test_agent_map.cjs against an existing build).
 const http = require('node:http')
 const fs = require('node:fs/promises')
 const path = require('node:path')

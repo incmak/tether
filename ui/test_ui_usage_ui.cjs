@@ -1,7 +1,7 @@
 // UI usage (Settings › Usage tracking › UI usage, src/uiUsage.ts, server/ui_usage.py) against an existing build: the
 // page logs clicks, opened dialogs and seen controls without names or paths, the report renders at 320 px and 1280 px,
 // the switch saves the pref, and Clear asks first. Every API request stays in this page's fixtures.
-// Run: cd ui && npm run test:ui (or node test_ui_usage_ui.cjs against an existing build).
+// Run: cd ui && pnpm run test:ui (or node test_ui_usage_ui.cjs against an existing build).
 const http = require('node:http')
 const fs = require('node:fs/promises')
 const path = require('node:path')

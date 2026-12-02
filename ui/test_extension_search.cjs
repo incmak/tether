@@ -1,6 +1,6 @@
 // @browser-test
 // Runs the built UI and the unpacked extension in a fresh, headless Chrome for Testing.
-// Build with npm run build. Set MOBILE_TMUX_CHROME to use an existing Chrome for Testing.
+// Build with pnpm run build. Set MOBILE_TMUX_CHROME to use an existing Chrome for Testing.
 const assert = require('node:assert/strict')
 const { execFileSync, spawn } = require('node:child_process')
 const { on, once } = require('node:events')

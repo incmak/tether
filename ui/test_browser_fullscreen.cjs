@@ -1,7 +1,7 @@
 const assert = require('node:assert/strict')
 const { mkdtempSync, rmSync } = require('node:fs')
 const { join } = require('node:path')
-const { getBrowser } = require('./browser_test_helper.cjs')
+const { getBrowser, warmViteFixture } = require('./browser_test_helper.cjs')
 
 const fixture = `
   import React, { useEffect, useState } from 'react';
@@ -113,6 +113,7 @@ async function main() {
     }] })
     await server.listen()
     const url = `http://127.0.0.1:${server.httpServer.address().port}/chat/fullscreen-fixture/`
+    await warmViteFixture(url, ['/chat/fullscreen-fixture.js', '/chat/src/index.css?import', '/chat/src/App.css?import'])
     browser = await getBrowser({ local: true })
     let passed = 0
     async function scenario(name, test, { panel = 'normal', mode = 'accept', saved, frame } = {}) {

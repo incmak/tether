@@ -1,5 +1,5 @@
 // The backlog page, its search and filters, the ⌥B keys, and backlog results in search (⌥Space), against an existing build.
-// Every API request stays in this page's fixtures. Run: npm run build -- --outDir <dir>, then DIST=<dir> node test_backlog_ui.cjs
+// Every API request stays in this page's fixtures. Run: pnpm run build --outDir <dir>, then DIST=<dir> node test_backlog_ui.cjs
 const assert = require('node:assert/strict')
 const http = require('node:http')
 const fs = require('node:fs/promises')

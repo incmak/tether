@@ -2,7 +2,7 @@
 // (arrows, Enter, Esc, Backspace), the breadcrumb, wheel and touch zoom, a token that moves phase, the live region, the
 // loading, empty and error states, and no sideways scroll from 320 px. With SHOTS set (or by default) it saves
 // screenshots of all four levels at 390, 1280, 1920 and 3840 px wide, light and dark.
-// Run: cd ui && npm run test:ui (or DIST=<build> node test_factory_ui.cjs).
+// Run: cd ui && pnpm run test:ui (or DIST=<build> node test_factory_ui.cjs).
 const fs = require('node:fs/promises')
 const path = require('node:path')
 const { getBrowser, emptyApiFixtures } = require('./browser_test_helper.cjs')

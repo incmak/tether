@@ -1,5 +1,5 @@
 // Trust a folder for Codex (B82) against an existing build. Every API request stays in this page's fixtures; no terminal
-// or config file is touched. Run: cd ui && npm run build && node test_codex_trust_ui.cjs
+// or config file is touched. Run: cd ui && pnpm run build && node test_codex_trust_ui.cjs
 const http = require('node:http')
 const fs = require('node:fs/promises')
 const path = require('node:path')

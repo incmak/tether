@@ -132,22 +132,24 @@ async function main() {
       await page.getByRole('button',{name:'Settings',exact:true}).first().click()
       await page.locator('dialog.preferences[open]').waitFor()
       await audit(`${width}-index`)
-      for(const category of ['Appearance','Sessions & chat','Voice & alerts','Agents & browser','Keyboard shortcuts','About & system']){
-        const nav=page.locator('nav.preferences-nav:visible').getByRole('button',{name:new RegExp(category.replace('&','&'))})
+      for(const category of ['appearance','workspace','voice','notifications','agents','helpers','gates','upkeep','browser','usage','shortcuts','system']){
+        const nav=page.locator(`nav.preferences-nav:visible button[data-group="${category}"]`)
         if(await nav.count()===0)await page.getByRole('button',{name:'All settings',exact:true}).click()
-        await page.locator('nav.preferences-nav:visible').getByRole('button',{name:new RegExp(category)}).click()
+        await nav.click()
         await page.waitForTimeout(200)
-        await audit(`${width}-${category.split(' ')[0]}`)
-        if(category==='Agents & browser'){
+        await audit(`${width}-${category}`)
+        if(category==='agents'){
           await page.getByRole('button',{name:'Review change'}).click()
           await page.locator('.setup-review').scrollIntoViewIfNeeded();await audit(`${width}-setup-review`)
+        }
+        if(category==='helpers'){
           for(const role of ['advisor','critical']){
             await page.locator(`#helper-row-${role}`).click();const sheet=page.locator('dialog.helper-sheet[open]');await sheet.waitFor();
             const b=await sheet.boundingBox();if(b.x<0||b.y<0||b.x+b.width>width+1||b.y+b.height>height+1)failures.push(`${width}-${role} dialog outside viewport`);
             await audit(`${width}-helper-${role}`);await page.keyboard.press('Escape');await sheet.waitFor({state:'detached'})
           }
         }
-        if(category==='Appearance'){
+        if(category==='appearance'){
           await page.locator('input[name="look-surface"][value="glass"]').check({force:true})
           await page.locator('input[name="look-backdrop"][value="photo"]').check({force:true})
           await page.locator('.look-photos').scrollIntoViewIfNeeded();await audit(`${width}-photo`)
