@@ -41,7 +41,6 @@ ORIGINALS = [
     ('terminal_input', ('common', 'MENU_HINT_START'), 'MENU_HINT_START', (r'^\s*enter\b'), re.I),
     ('terminal_input', ('common', 'PARTIAL_PICKER_HINT'), 'PARTIAL_PICKER_HINT', (r'\bEnter\s+to\b'), re.I),
     ('terminal_input', ('claude', 'PLAN_MENU_OPTION'), 'PLAN_MENU_OPTION', (r'\bkeep planning\b|tell Claude what to change'), re.I),
-    ('terminal_input', ('antigravity', 'AGY_BUSY'), 'AGY_BUSY', (r'esc to cancel|Loading\.\.\.|Working'), 0),
     ('needs', ('common', 'GENERIC'), 'GENERIC', (r'^(?:Do you want to proceed\?|Would you like to proceed\?|Permission rule .*|Requesting permission for:?)$'), re.I),
     ('model_picker', ('common', 'MODEL_NUMBERED'), 'NUMBERED', (r'^\s*(?P<mark>[❯›>↓↑]?)\s*(?P<number>\d+)[.)]\s+(?P<body>\S.*)$'), 0),
     ('model_picker', ('common', 'MODEL_LEVEL_IN_NAME'), 'LEVEL_IN_NAME', (r'\((?:minimal|low|medium|high|xhigh)\)\s*$'), re.I),
@@ -118,8 +117,6 @@ class ShippedRulesTests(unittest.TestCase):
                               (terminal_replies.SPINNER, 'esc to interrupt')]:
             with self.subTest(pattern=pattern.pattern):
                 self.assertIsNotNone(pattern.search(text))
-        self.assertIsNone(terminal.AGY_BUSY.search('working'))
-        self.assertIsNotNone(terminal.AGY_BUSY.search('Working'))
 
     def test_numbered_and_trust_approvals(self):
         for screen in ('Do you want to proceed?\n❯ 1. Yes\n  2. No',

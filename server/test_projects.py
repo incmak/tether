@@ -256,7 +256,7 @@ class ProjectTests(unittest.TestCase):
 
     def _content(self, group=None):
         """The rendered text and the part of it that uses the project budget."""
-        prompt, fixed = projects._render(PID, projects.meta(PID), self.home, group)
+        prompt, fixed = projects._render(PID, projects._settings_snapshot(PID, self.home), self.home, group)
         return prompt, len(prompt) - fixed
 
     def test_long_instructions_leave_room_for_the_stack_identity(self):

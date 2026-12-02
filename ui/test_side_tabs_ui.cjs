@@ -3,7 +3,7 @@ const assert = require('node:assert/strict')
 const http = require('node:http')
 const fs = require('node:fs/promises')
 const path = require('node:path')
-const { getBrowser, serveLocal, prefsStore } = require('./browser_test_helper.cjs')
+const { getBrowser, serveLocal, prefsStore, emptyApiFixtures } = require('./browser_test_helper.cjs')
 
 const DIST = path.resolve(process.env.DIST || path.join(__dirname, 'dist'))
 const AGENTS = '.agent-bubble:not(.side-pin-bubble)'
@@ -26,6 +26,7 @@ const messages = Array.from({ length: 40 }, (_, i) => ({
   time: '2026-11-11T08:00:00Z',
 }))
 const fixture = {
+  'autonomy/review': emptyApiFixtures['autonomy/review'],
   sessions: { sessions: panes, default_thread: 't1' },
   chat: { messages, busy: false, thread: 't1', agent: 'claude', writable: true, session: '%1', earlier: 0, limit: 100, state: 'Idle', approval: null },
   footer: { observed: true, model: 'Claude', mode: 'default', notices: [] },

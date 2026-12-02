@@ -10,8 +10,9 @@ import { backfillThumb, cancelUpload, CHUNK, inspect, listShare, listUploads, pu
 import './Share.css'
 import { wheelSideways } from './wheelSideways'
 import { fmtDate, useTetherZone, zonedTime, zoneParts } from './zone'
+import { loadLazyModule } from './staleChunk'
 
-const PdfView = lazy(() => import('./SharePdfView').then(m => ({ default: m.PdfView })))
+const PdfView = lazy(() => loadLazyModule(import('./SharePdfView')).then(m => ({ default: m.PdfView })))
 
 const DAY = 864e5
 const time = (file: ShareFile) => Date.parse(file.created)

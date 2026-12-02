@@ -2,7 +2,7 @@
 const assert = require('node:assert/strict')
 const http = require('node:http')
 const path = require('node:path')
-const { getBrowser } = require('./browser_test_helper.cjs')
+const { getBrowser, emptyApiFixtures } = require('./browser_test_helper.cjs')
 
 const dist = path.resolve(process.env.DIST || path.join(__dirname, 'dist'))
 const thread = 'terminal-note-fixture'
@@ -53,6 +53,8 @@ async function main() {
           return route.fulfill({ json: chat })
         }
         const responses = {
+          'autonomy/review': emptyApiFixtures['autonomy/review'],
+          reminders: emptyApiFixtures.reminders,
           sessions: { sessions: [{ ...pane, agent: chat.agent, thread: chat.thread, state: chat.state }], default_thread: chat.thread },
           prefs: { prefs: {}, version: 1 }, 'work/board': { revision: 1, projects: [], items: [], stages: [] },
           'projects/marks': {}, 'projects/backlog': { text: '' }, 'side-shells': { shells: [] },

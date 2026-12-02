@@ -1,14 +1,20 @@
 """Antigravity live conversation identity, history, and official usage data."""
+from contextlib import closing, contextmanager, ExitStack
 from datetime import datetime, timezone
+from functools import cache
 import hashlib
 import json
+import math
 import os
 from pathlib import Path
 import re
+import sqlite3
+import stat
 import threading
 import time
 
 from activity import merge as merge_activity, notice as notice_item, action as activity_action, group_actions
+from antigravity_catalog import object_value
 from antigravity_provider import BILLING, GEMINI_KEY
 import paths
 import procinfo
@@ -116,6 +122,10 @@ def locked_elsewhere(pids):
     return held
 
 
+def pending_thread(pid, started):
+    return f'pending-{pid}-{started}'
+
+
 def live_entry(pids, cwd=None):
     for pid in pids:
         try:
@@ -127,8 +137,9 @@ def live_entry(pids, cwd=None):
             if not re.fullmatch(r'[a-zA-Z0-9-]+', conversation):
                 continue
             transcript = ROOT / 'brain' / conversation / '.system_generated/logs/transcript.jsonl'
+            started = process_start(pid)
             return {'thread': conversation, 'transcript': str(transcript), 'owner_pid': pid,
-                    'writable': True, 'process_start': process_start(pid)}
+                    'writable': True, 'process_start': started, 'pending_thread': pending_thread(pid, started)}
         except OSError:
             continue
     owner = owner_pid(pids)
@@ -170,7 +181,7 @@ def live_entry(pids, cwd=None):
     if owner:
         try:
             started = process_start(owner)
-            pending = 'pending-' + str(owner) + '-' + started
+            pending = pending_thread(owner, started)
             return {'thread': pending, 'transcript': str(ROOT / 'brain' / pending / '.system_generated/logs/transcript.jsonl'),
                     'owner_pid': owner, 'process_start': started, 'writable': True, 'pending_conversation': True}
         except OSError:
@@ -260,11 +271,192 @@ def account_quota():
     for path in sorted(CACHE.glob('*-*-*-*-*.json'), key=modified, reverse=True):  # newest report first: the first with a quota wins
         try:
             data = json.loads(path.read_text())
-        except (OSError, ValueError):
+        except (OSError, ValueError, RecursionError):
             continue
-        if isinstance(data, dict) and data.get('quota'):
-            return {'quota': data['quota']}
+        if quota := object_value(object_value(data).get('quota')):
+            return {'quota': quota}
     return {}
+
+
+USER_REQUEST = re.compile(r'\A<USER_REQUEST>(.*)</USER_REQUEST>(?:\s*<ADDITIONAL_METADATA>.*)?\s*\Z', re.DOTALL)
+REQUEST_OPEN = b'<USER_REQUEST>\n'
+REQUEST_CLOSE = b'\n</USER_REQUEST>\n<ADDITIONAL_METADATA>'
+EXPORT_HALF = 2048  # agy 1.5.21 keeps this many bytes at each end of the wrapped request.
+EXPORT_CUT = re.compile(rb'\n<truncated [0-9]+ bytes>\n')
+
+
+def user_request(content):
+    content = content.strip()
+    match = USER_REQUEST.fullmatch(content)
+    return match[1].strip() if match else content
+
+
+def attempt_key(text):
+    # agy can preserve pasted tabs or expand each to four spaces. Use the same key for both forms.
+    normalized = text.replace('\t', '    ').strip()
+    return hashlib.sha256(normalized.encode('utf-8', 'surrogatepass')).hexdigest()
+
+
+def _varint(blob, offset):
+    value = 0
+    for shift in range(0, 64, 7):
+        if offset >= len(blob) or shift == 63 and blob[offset] > 1:
+            break
+        byte = blob[offset]
+        offset += 1
+        value |= (byte & 127) << shift
+        if byte < 128:
+            return value, offset
+    raise ValueError('Invalid native step field')
+
+
+def _field(blob, number, wire):
+    """Read one protobuf field from a native step. Refuse malformed or duplicate fields."""
+    if not isinstance(blob, bytes):
+        raise ValueError('Missing native step data')
+    offset, found = 0, None
+    while offset < len(blob):
+        tag, offset = _varint(blob, offset)
+        field, kind = tag >> 3, tag & 7
+        if not field or kind not in (0, 1, 2, 5):
+            raise ValueError('Invalid native step tag')
+        if kind == 0:
+            value, offset = _varint(blob, offset)
+        else:
+            if kind == 2:
+                size, offset = _varint(blob, offset)
+            else:
+                size = 8 if kind == 1 else 4
+            end = offset + size
+            if end > len(blob):
+                raise ValueError('Incomplete native step field')
+            value, offset = blob[offset:end], end
+        if field == number:
+            if kind != wire or found is not None:
+                raise ValueError('Unexpected native step field')
+            found = value
+    return found
+
+
+@contextmanager
+def full_user_inputs(thread):
+    """Open the conversation DB only for cut exports. Keep one read-only connection per scan."""
+    with ExitStack() as stack:
+        @cache
+        def connection():
+            if not isinstance(thread, str) or not re.fullmatch(r'[a-zA-Z0-9-]+', thread):
+                return None
+            uri = (ROOT / 'conversations' / (thread + '.db')).as_uri()
+            try:
+                return stack.enter_context(closing(sqlite3.connect(uri + '?mode=ro', uri=True, timeout=.05)))
+            except sqlite3.Error:
+                return None
+
+        def read(step, at):
+            try:
+                db = connection()
+                if db is None:
+                    return None
+                row = db.execute('SELECT metadata, step_payload FROM steps WHERE idx = ? AND step_type = 14 '
+                                 'AND step_format = 0 AND EXISTS (SELECT 1 FROM trajectory_meta WHERE cascade_id = ?)',
+                                 (step, thread)).fetchone()
+                if row is None:
+                    return None
+                # StepMetadata.created_at is field 1. UserInput in the step is field 19, with the full text in field 2.
+                stamp = datetime.fromisoformat(at)
+                seconds = _field(_field(row[0], 1, 2), 1, 0)
+                if stamp.tzinfo is None or stamp.timestamp() != seconds:
+                    return None
+                return _field(_field(row[1], 19, 2), 2, 2)
+            except (sqlite3.Error, OSError, ValueError, TypeError, OverflowError):
+                return None
+
+        yield read
+
+
+def native_input_key(record, read_full):
+    content = record.get('content')
+    truncated = record.get('truncated_fields', [])
+    if (not isinstance(content, str) or not isinstance(truncated, list)
+            or record.get('source', 'USER_EXPLICIT') != 'USER_EXPLICIT'):
+        return None
+    exported = content.encode('utf-8', 'surrogatepass')
+    # Go JSON replaces each invalid byte if an export cut falls inside a UTF-8 character.
+    cut = exported.startswith(REQUEST_OPEN) and any(
+        EXPORT_HALF <= marker.start() <= EXPORT_HALF + 6
+        and EXPORT_HALF <= len(exported) - marker.end() <= EXPORT_HALF + 6
+        for marker in EXPORT_CUT.finditer(exported))
+    if not cut:
+        return None if 'content' in truncated else attempt_key(user_request(content))
+    full = read_full(record['step_index'], record.get('created_at'))
+    _, closing_tag, metadata = exported.rpartition(REQUEST_CLOSE)
+    if full is None or not closing_tag:
+        return None
+    raw = REQUEST_OPEN + full + closing_tag + metadata
+    omitted = len(raw) - 2 * EXPORT_HALF
+    if omitted <= 0:
+        return None
+    projected = raw[:EXPORT_HALF] + f'\n<truncated {omitted} bytes>\n'.encode() + raw[-EXPORT_HALF:]
+    text = ''.join('\ufffd' if '\udc80' <= char <= '\udcff' else char
+                   for char in projected.decode('utf-8', 'surrogateescape'))
+    if text != content:
+        return None
+    try:
+        return attempt_key(full.decode('utf-8'))
+    except UnicodeError:
+        return None
+
+
+def delivery_log(path, previous=None, *, after=None, since=None, key=None, thread=None):
+    """Read a stable export. A numbered step keeps its identity even when agy rewrites it."""
+    from history import records
+
+    def signature(info):
+        return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
+
+    try:
+        with (os.fdopen(os.open(path, os.O_RDONLY | os.O_NONBLOCK), 'rb') as log,
+              full_user_inputs(thread) as read_full):
+            info = os.fstat(log.fileno())
+            if not stat.S_ISREG(info.st_mode):
+                return None, None, False
+            stamp = signature(info)
+            if stamp == previous:
+                return stamp, None, False
+            latest, matches, unread = -1, set(), set()
+            for _, record, complete, _ in records(log, 0, info.st_size):
+                if not complete:
+                    return None, None, False
+                step = record.get('step_index') if isinstance(record, dict) else None
+                if type(step) is not int:
+                    continue
+                latest = max(latest, step)
+                if after is None or step <= after:
+                    continue
+                matches.discard(step)  # Only the latest revision can supply a receipt.
+                unread.discard(step)
+                if (record.get('type') == 'USER_INPUT' and record.get('source', 'USER_EXPLICIT') == 'USER_EXPLICIT'
+                        and fresh_input_time(record.get('created_at'), since)):
+                    received = native_input_key(record, read_full)
+                    if received is None:  # The full native step may commit after the export appears.
+                        unread.add(step)
+                    elif received == key:
+                        matches.add(step)
+            if stamp == signature(os.stat(path)):
+                return (None if unread else stamp), latest, not unread and len(matches) == 1
+    except FileNotFoundError:
+        return None, -1, False
+    except (OSError, RecursionError):
+        pass
+    return None, None, False
+
+
+def fresh_input_time(value, since):
+    try:
+        stamp = datetime.fromisoformat(value)
+        return stamp.tzinfo is not None and stamp.timestamp() >= since
+    except (TypeError, ValueError, OverflowError, OSError):
+        return False
 
 
 def transcript_message(record, index, clean):
@@ -276,10 +468,9 @@ def transcript_message(record, index, clean):
     if not isinstance(content, str) or not content.strip():
         return None
     if kind == 'USER_INPUT':
-        user_request = re.search(r'<USER_REQUEST>(.*?)</USER_REQUEST>', content, re.DOTALL)
-        if user_request:
-            content = user_request.group(1).strip()
-        else:
+        content = user_request(content)
+        # Preserve the display for older exports that omit the request wrapper.
+        if not record['content'].lstrip().startswith('<USER_REQUEST>'):
             content = content.split('<ADDITIONAL_METADATA>', 1)[0].strip()
     content = clean(content)
     if not content.strip():
@@ -289,69 +480,99 @@ def transcript_message(record, index, clean):
 
 
 def snapshot(entry, clean, read_records, normalize_usage):
-    messages, positions, extras = {}, {}, []
-    for index, record in read_records(entry['transcript']):
-        kind = record.get('type')
-        step = record.get('step_index', index)
-        position = step if isinstance(step, int) else index
-        if kind == 'CHECKPOINT':
-            extras.append((position, notice_item(f'{step}.c', record.get('created_at'), 'Context compacted.')))
-        elif kind == 'ERROR_MESSAGE':
-            text = str(record.get('content') or record.get('error') or '').strip()
-            if text:
-                extras.append((position, notice_item(f'{step}.e', record.get('created_at'), text)))
-        if kind == 'PLANNER_RESPONSE' and isinstance(record.get('tool_calls'), list):
-            for number, call in enumerate(record['tool_calls']):
-                extras.append((position, activity_action(f'{step}.t{number}', record.get('created_at'), agy_tool_line(call))))
-        message = transcript_message(record, index, clean)
-        if message is None:
-            continue
-        key = message['id']
-        positions[key] = record.get('step_index') if isinstance(record.get('step_index'), int) else index
-        messages[key] = message
+    steps = {}
+    with full_user_inputs(entry['thread']) as read_full:
+        for index, record in read_records(entry['transcript']):
+            if not isinstance(record, dict):
+                continue
+            kind = record.get('type')
+            step = record.get('step_index')
+            numbered = type(step) is int
+            position = step if numbered else index
+            identifier = str(step) if numbered else f'row-{index}'
+            extras = []
+            if kind == 'CHECKPOINT':
+                extras.append(notice_item(f'{identifier}.c', record.get('created_at'), 'Context compacted.'))
+            elif kind == 'ERROR_MESSAGE':
+                text = str(record.get('content') or record.get('error') or '').strip()
+                if text:
+                    extras.append(notice_item(f'{identifier}.e', record.get('created_at'), text))
+            if kind == 'PLANNER_RESPONSE' and isinstance(record.get('tool_calls'), list):
+                for number, call in enumerate(record['tool_calls']):
+                    extras.append(activity_action(f'{identifier}.t{number}', record.get('created_at'), agy_tool_line(call)))
+            message = transcript_message(record, index, clean)
+            if message:
+                message['id'] = identifier
+                if numbered and kind == 'USER_INPUT' and (key := native_input_key(record, read_full)):
+                    message['agy_input'] = key
+            step_key = (position, not numbered)
+            if message or extras:
+                steps[step_key] = (message, extras)
+            else:
+                steps.pop(step_key, None)
+
+    timeline = [(position, message) for (position, _), (message, _) in steps.items() if message]
+    next_position = max((position for position, _ in timeline), default=0) + 1
+    for notice in saved_notices(entry['thread']):
+        position = notice.get('step_index')
+        timeline.append((position if position is not None else next_position, notice))
+    timeline.extend((position, extra) for (position, _), (_, extras) in steps.items() for extra in extras)
+    timeline.sort(key=lambda item: item[0])
+
     metrics = {}
     try:
         metrics = json.loads((CACHE / (entry['thread'] + '.json')).read_text())
-    except (OSError, ValueError):
+    except (OSError, ValueError, RecursionError):
         pass
-    if not isinstance(metrics, dict):
-        metrics = {}
+    metrics = object_value(metrics)
     busy = current_report(entry, metrics=metrics).get('agent_state') in BUSY_STATES
+    usage = snapshot_usage(entry, metrics, normalize_usage)
+    return {'messages': group_actions(merge_activity([message for _, message in timeline])), 'busy': busy, 'usage': usage,
+            'thread': entry['thread'], 'agent': 'antigravity', 'session': entry['id'], 'writable': entry['writable'],
+            'pending_thread': entry.get('pending_thread'), 'messaging_note': ''}
+
+
+def finite_number(value):
+    try:
+        return value if type(value) in (int, float) and math.isfinite(value) else None
+    except OverflowError:
+        return None
+
+
+def context_percent(value):
+    try:
+        return finite_number(float(value)) if isinstance(value, str) else finite_number(value)
+    except ValueError:
+        return None
+
+
+def snapshot_usage(entry, metrics, normalize_usage):
     key_mode = entry.get('agy_credential') == GEMINI_KEY
-    if not key_mode and not metrics.get('quota'):  # without the status hook, use the latest account report
-        metrics = dict(metrics, **account_quota())
-    context = metrics.get('context_window', {})
+    quotas = {} if key_mode else object_value(metrics.get('quota')) or object_value(account_quota().get('quota'))
+    context = object_value(metrics.get('context_window'))
     windows = []
-    model = metrics.get('model', {})
-    model_name = (str(model.get('id', '')) + ' ' + str(model.get('display_name', ''))).lower()
-    bucket = bucket_for(model_name)
-    quotas = {} if key_mode else metrics.get('quota', {})
+    model = object_value(metrics.get('model'))
+    names = [model[field] for field in ('display_name', 'id') if isinstance(model.get(field), str) and model[field]]
+    model_name = ' '.join(names)
     for name, quota in quotas.items():
         if not isinstance(quota, dict):
             continue
         reset = quota.get('reset_time')
         try:
-            reset = datetime.fromisoformat(reset.replace('Z', '+00:00')).timestamp() if isinstance(reset, str) else reset
-        except ValueError:
+            reset = datetime.fromisoformat(reset.replace('Z', '+00:00')).timestamp() if isinstance(reset, str) else finite_number(reset)
+        except (ValueError, OverflowError, OSError):
             reset = None
-        fraction = quota.get('remaining_fraction')
+        fraction = finite_number(quota.get('remaining_fraction'))
         period = 'weekly' if 'week' in name.lower() else 'five_hour' if any(s in name.lower() for s in ('5h', 'five-hour', 'five_hour')) else None
-        windows.append({'label': name, 'percent': (1 - fraction) * 100 if isinstance(fraction, (float, int)) else None,
+        windows.append({'label': name, 'percent': (1 - fraction) * 100 if fraction is not None and 0 <= fraction <= 1 else None,
                         'resets_at': reset, 'period': period, 'active': window_active(name, model_name)})
-    timeline = [(positions[key], message) for key, message in messages.items()]
-    for notice in saved_notices(entry['thread']):
-        position = notice.get('step_index')
-        timeline.append((position if position is not None else max(positions.values(), default=0) + 1, notice))
-    timeline.extend(extras)
-    timeline.sort(key=lambda item: item[0])
-    usage = dict(normalize_usage({'percent': context.get('used_percentage'), 'tokens': context.get('total_input_tokens'),
-                                  'limit': context.get('context_window_size')}, windows, metrics.get('reported_at')),
-                 model=model.get('display_name') or model.get('id') or '')
+    usage = dict(normalize_usage({'percent': context_percent(context.get('used_percentage')),
+                                  'tokens': finite_number(context.get('total_input_tokens')),
+                                  'limit': finite_number(context.get('context_window_size'))},
+                                 windows, finite_number(metrics.get('reported_at'))), model=next(iter(names), ''))
     if key_mode:
         usage['billing'] = BILLING
-    return {'messages': group_actions(merge_activity([message for _, message in timeline])), 'busy': busy, 'usage': usage,
-            'thread': entry['thread'], 'agent': 'antigravity', 'session': entry['id'], 'writable': entry['writable'],
-            'messaging_note': ''}
+    return usage
 
 
 def process_start(pid):
