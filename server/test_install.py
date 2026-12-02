@@ -41,13 +41,13 @@ class InstallTests(unittest.TestCase):
                   '    print("active")\n'
                   'if pathlib.Path(sys.argv[0]).name == "systemctl" and "show" in sys.argv:\n'
                   '    print("0")\n'
-                  'if pathlib.Path(sys.argv[0]).name == "pnpm" and "build" in sys.argv:\n'
+                  'if pathlib.Path(sys.argv[0]).name in ("pnpm", "npm") and "build" in sys.argv:\n'
                   '    pathlib.Path("dist").mkdir(exist_ok=True)\n'
                   '    pathlib.Path("dist/index.html").write_text("built")\n'
                   '    print("build output")\n'
                   'if pathlib.Path(sys.argv[0]).name == "systemctl" and any(arg in sys.argv for arg in ("enable", "restart", "daemon-reload", "disable")):\n'
                   '    print("service output")\n')
-        for name in ('systemctl', 'pnpm', 'node', 'tmux', 'ttyd'):
+        for name in ('systemctl', 'pnpm', 'npm', 'node', 'tmux', 'ttyd'):
             path = self.bin / name
             path.write_text(script)
             path.chmod(0o755)
@@ -456,18 +456,36 @@ class InstallTests(unittest.TestCase):
         self.assertEqual(before, len(self.calls()))
         self.assertFalse((self.home / '.config').exists())
 
-    def test_missing_dist_builds_and_missing_pnpm_is_clear(self):
+    def test_missing_dist_prefers_pnpm_and_reports_missing_node_tools(self):
         (self.repo / 'ui/dist/index.html').unlink()
         plan = self.plan()
         self.assertIn(['pnpm', 'install', '--frozen-lockfile'], plan['commands'])
         self.apply(plan)
         self.assertTrue((self.repo / 'ui/dist/index.html').exists())
         (self.bin / 'pnpm').unlink()
+        (self.bin / 'npm').unlink()
         (self.repo / 'ui/dist/index.html').unlink()
-        with self.assertRaisesRegex(ValueError, 'Node.js and pnpm'):
+        with self.assertRaisesRegex(ValueError, r'Install Node\.js to build the UI\.'):
             self.apply(self.plan())
         with self.assertRaisesRegex(ValueError, 'ui/dist'):
             self.apply(self.plan('--no-build-ui'))
+
+    def test_build_with_npm_only_uses_manifest_pin_and_ui_cwd(self):
+        (self.bin / 'pnpm').unlink()
+        ui = self.repo / 'ui'
+        pin = 'pnpm@12.20.0'
+        (ui / 'package.json').write_text(json.dumps({'packageManager': pin}))
+        plan = self.plan('--build-ui')
+        prefix = ['npm', 'exec', '--yes', f'--package={pin}', '--', 'pnpm']
+        commands = [[*prefix, 'install', '--frozen-lockfile'], [*prefix, 'run', 'build']]
+        with contextlib.redirect_stdout(io.StringIO()) as output:
+            installer.print_plan(plan)
+        with mock.patch.object(installer, 'run', wraps=installer.run) as run:
+            self.apply(plan)
+        self.assertEqual(run.call_args_list[:2], [mock.call(command, cwd=ui, stdout=sys.stderr)
+                                                for command in commands])
+        self.assertEqual([line for line in output.getvalue().splitlines() if line.endswith(' (in ui/)')],
+                         [' '.join(command) + ' (in ui/)' for command in commands])
 
     def test_auto_build_detects_newer_source_or_dependency_inputs_after_install(self):
         self.apply(self.plan())
