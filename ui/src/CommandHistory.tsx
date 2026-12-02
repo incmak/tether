@@ -1,13 +1,13 @@
 import { useCallback, useEffect, useId, useRef, useState } from 'react'
 import { FolderOpen, Mic, RotateCw, Search, Trash2, X } from 'lucide-react'
-import { errorText } from './api'
+import { ApiError, errorText } from './api'
 import type { Api } from './api'
 import { ASSISTANT } from './assistant'
 import { useNow } from './attention'
 import { useModal } from './hooks'
 import { SelectMenu } from './SelectMenu'
 import { SkeletonRows } from './Skeleton'
-import { dayKey, fmtDate, fmtDateTime, fmtTime, sameDay, useTetherZone, zonedTime, zoneParts } from './zone'
+import { dayKey, fmtDate, fmtDateTime, fmtTime, sameDay, useTetherZone, useTetherZoneConfirmed, zonedTime, zoneParts } from './zone'
 import { dayEdge, exchanges, type Exchange, type HistoryEntry } from './commandHistory'
 import './ActivityLog.css'
 import './CommandHistory.css'
@@ -26,6 +26,8 @@ const ANY = ''
 const CHANNEL: Record<HistoryEntry['channel'], string> = { conversation: 'Voice call', dictation: 'Dictation', typed: 'Typed' }
 const plural = (count: number, one = 'entry', many = 'entries') => `${count.toLocaleString()} ${count === 1 ? one : many}`
 const failed = (failure: unknown) => errorText(failure) || 'The server did not answer.'
+/** The server refused a delete because the entries changed since the count the person saw (409). */
+const changed = (failure: unknown) => failure instanceof ApiError && failure.status === 409
 /** The entries of a page; an older server or a proxy can answer without the list. */
 const rows = (page: HistoryPage) => Array.isArray(page?.entries) ? page.entries.filter(entry => entry && typeof entry.id === 'string' && typeof entry.time === 'number') : []
 
@@ -81,8 +83,8 @@ function Row({ exchange, asking, busy, error, onAsk, onCancel, onDelete }: {
 }
 
 /** The bulk delete: choose what, see how many entries match, then delete. */
-function DeleteDialog({ api, zone, facets, start, onClose, onDeleted }: {
-  api: Api; zone: string; facets: Facets | null; start: { mode: Mode; keyword: string; project: string }
+function DeleteDialog({ api, zone, zoneReady, facets, start, onClose, onDeleted }: {
+  api: Api; zone: string; zoneReady: boolean; facets: Facets | null; start: { mode: Mode; keyword: string; project: string }
   onClose: () => void; onDeleted: (removed: number) => void
 }) {
   const now = useNow() * 1000
@@ -94,15 +96,21 @@ function DeleteDialog({ api, zone, facets, start, onClose, onDeleted }: {
   const [project, setProject] = useState(start.project || projects[0]?.name || '')
   const [keyword, setKeyword] = useState(start.keyword)
   const [count, setCount] = useState<{ key: string; matches?: number; error?: string } | null>(null)
+  const [recount, setRecount] = useState(0)
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState('')
+  // Every change of what to delete drops the last count, so a count never carries over to another choice,
+  // even one that matches an earlier choice (Days → Everything → Days).
+  const change = <T,>(set: (value: T) => void) => (value: T) => { setCount(null); setError(''); set(value) }
   const modal = useModal(true, () => { if (!busy) onClose() })
   const ids = { title: useId(), text: useId(), noProject: useId() }
 
   let scope: Scope | null = null, problem = ''
   if (mode === 'range') {
     const first = dayEdge(from, zone), last = dayEdge(to, zone, true)
-    if (first === undefined || last === undefined) problem = 'Choose both days.'
+    // Days count in Tether's time zone. Until the server confirms it, the zone is this browser's guess.
+    if (!zoneReady) problem = 'Loading Tether’s time zone…'
+    else if (first === undefined || last === undefined) problem = 'Choose both days.'
     else if (first > last) problem = 'The first day must come before the last day.'
     else scope = { from: first, to: last }
   } else if (mode === 'project') {
@@ -124,7 +132,7 @@ function DeleteDialog({ api, zone, facets, start, onClose, onDeleted }: {
     return () => { clearTimeout(timer); controller.abort() }
   // scope is derived from key; key changes whenever scope does.
   // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [api, key, mode])
+  }, [api, key, mode, recount])
   const counted = count?.key === key ? count : null
   const matches = counted?.matches
 
@@ -132,10 +140,12 @@ function DeleteDialog({ api, zone, facets, start, onClose, onDeleted }: {
     if (!scope || !matches || busy) return
     setBusy(true); setError('')
     try {
-      const answer = await api<{ removed: number }>('command-history/delete', scope)
+      // The server deletes only while the same number of entries match: see command_history._delete.
+      const answer = await api<{ removed: number }>('command-history/delete', { ...scope, expect: matches })
       onDeleted(answer.removed)
     } catch (failure) {
-      setError(failed(failure))
+      if (changed(failure)) { setCount(null); setRecount(value => value + 1) }
+      setError(changed(failure) ? 'The history changed since the count. Check the new count, then delete again.' : failed(failure))
       setBusy(false)
     }
   }
@@ -143,27 +153,27 @@ function DeleteDialog({ api, zone, facets, start, onClose, onDeleted }: {
   const choices: [Mode, string][] = [['range', 'Days'], ['project', 'A project'], ['keyword', 'A word'], ['all', 'Everything']]
   const button = !scope || matches === undefined ? 'Delete' : mode === 'all' ? `Delete all ${plural(matches)}` : `Delete ${plural(matches)}`
   return <dialog {...modal} onCancel={event => { event.stopPropagation(); modal.onCancel(event) }} className="sheet history-dialog" aria-labelledby={ids.title} aria-describedby={ids.text}>
-    <form className="confirm-box" onSubmit={event => { event.preventDefault(); void go() }}>
+    <div className="confirm-box">
       <h2 id={ids.title}>Delete history</h2>
       <p id={ids.text}>Deleted entries are gone for good. There is no undo.</p>
       <fieldset className="history-modes" disabled={busy}>
         <legend>What to delete</legend>
         {choices.map(([value, label]) => <label key={value}>
-          <input type="radio" name="history-mode" value={value} checked={mode === value} onChange={() => { setMode(value); setError('') }} />
+          <input type="radio" name="history-mode" value={value} checked={mode === value} onChange={() => change(setMode)(value)} />
           {label}
         </label>)}
       </fieldset>
       {mode === 'range' && <fieldset className="history-range" disabled={busy}>
         <legend className="visually-hidden">Days in Tether's time zone</legend>
-        <label><span>From</span><input type="date" value={from} max={to || today} onChange={event => setFrom(event.target.value)} required /></label>
-        <label><span>To</span><input type="date" value={to} min={from || undefined} max={today} onChange={event => setTo(event.target.value)} required /></label>
+        <label><span>From</span><input type="date" value={from} max={to || today} onChange={event => change(setFrom)(event.target.value)} required /></label>
+        <label><span>To</span><input type="date" value={to} min={from || undefined} max={today} onChange={event => change(setTo)(event.target.value)} required /></label>
       </fieldset>}
       {mode === 'project' && (projects.length
         ? <SelectMenu label="Project" value={project} icon={<FolderOpen size={14} aria-hidden="true" />} className="sm-field audit-filter" minWidth={220} searchLabel="Find a project"
-            onChange={setProject} options={projects.map(item => ({ value: item.name, label: `${item.name} · ${plural(item.count)}` }))} />
+            disabled={busy} onChange={change(setProject)} options={projects.map(item => ({ value: item.name, label: `${item.name} · ${plural(item.count)}` }))} />
         : <p className="setting-note" id={ids.noProject}>No entry names a project yet. Entries without a project can be deleted by day, by word, one at a time, or all at once.</p>)}
       {mode === 'keyword' && <label className="history-keyword"><span>Word or text</span>
-        <input type="text" value={keyword} autoComplete="off" disabled={busy} onChange={event => setKeyword(event.target.value)} placeholder="For example: reminder" />
+        <input type="text" value={keyword} autoComplete="off" disabled={busy} onChange={event => change(setKeyword)(event.target.value)} placeholder="For example: reminder" />
         <small className="setting-note">Matches part of a word, in your words, the answers and the targets. Case does not matter.</small>
       </label>}
       <p className="history-count" role="status" aria-live="polite">{problem
@@ -174,15 +184,16 @@ function DeleteDialog({ api, zone, facets, start, onClose, onDeleted }: {
       {error && <p className="error" role="alert">Could not delete. {error}</p>}
       <div className="sheet-buttons">
         <button type="button" className="secondary" disabled={busy} onClick={onClose}>Cancel</button>
-        <button type="submit" className="danger" disabled={busy || !matches}>{busy ? 'Deleting…' : button}</button>
+        <button type="button" className="danger" disabled={busy || !matches} onClick={() => void go()}>{busy ? 'Deleting…' : button}</button>
       </div>
-    </form>
+    </div>
   </dialog>
 }
 
 /** The history list with search, a project filter and the delete controls. */
 export function CommandHistory({ api }: { api: Api }) {
   const zone = useTetherZone()
+  const zoneReady = useTetherZoneConfirmed()
   const now = useNow() * 1000
   const [text, setText] = useState('')
   const [query, setQuery] = useState('')
@@ -197,6 +208,13 @@ export function CommandHistory({ api }: { api: Api }) {
   const [notice, setNotice] = useState('')
   const [reload, setReload] = useState(0)
   const heading = useRef<HTMLHeadingElement>(null)
+  // After a delete, the control that had focus can leave the page (the last row, or the tools of an empty list).
+  // Then focus goes to the heading instead of the page body.
+  const refocus = useRef(false)
+  useEffect(() => {
+    if (!refocus.current) return
+    if (!document.activeElement || document.activeElement === document.body) { heading.current?.focus(); refocus.current = false }
+  })
 
   useEffect(() => { const timer = setTimeout(() => setQuery(text.trim()), 250); return () => clearTimeout(timer) }, [text])
   const path = useCallback((before?: string) => {
@@ -237,6 +255,7 @@ export function CommandHistory({ api }: { api: Api }) {
   }
 
   function deleted(removed: number) {
+    refocus.current = true
     setNotice(removed ? `Deleted ${plural(removed)}.` : 'Nothing was deleted: no entry matched any more.')
     setAsking(null)
     setReload(value => value + 1)
@@ -244,7 +263,9 @@ export function CommandHistory({ api }: { api: Api }) {
   async function deleteOne(exchange: Exchange, at: number) {
     setAsking({ key: exchange.key, busy: true, error: '' })
     try {
-      const answer = await api<{ removed: number }>('command-history/delete', { ids: exchange.entries.map(entry => entry.id) })
+      // Each shown record by id and time, with the count: the server deletes these and nothing else.
+      const shown = exchange.entries.map(entry => ({ id: entry.id, time: entry.time }))
+      const answer = await api<{ removed: number }>('command-history/delete', { entries: shown, expect: shown.length })
       setPage(current => current && { ...current, entries: current.entries.filter(entry => !exchange.entries.some(gone => gone.id === entry.id)) })
       deleted(answer.removed)
       // Focus moves to the delete button of the row that took this one's place, so several rows go one after another.
@@ -254,7 +275,8 @@ export function CommandHistory({ api }: { api: Api }) {
         if (next) next.focus(); else heading.current?.focus()
       })
     } catch (failure) {
-      setAsking({ key: exchange.key, busy: false, error: failed(failure) })
+      if (changed(failure)) setReload(value => value + 1)
+      setAsking({ key: exchange.key, busy: false, error: changed(failure) ? 'This entry changed on the server. The list is reloading.' : failed(failure) })
     }
   }
 
@@ -263,7 +285,7 @@ export function CommandHistory({ api }: { api: Api }) {
   const projects = facets?.projects ?? []
   const groups = live ? exchanges(live.entries) : []
   const total = facets?.total ?? 0
-  const openDialog = () => setDialog({ mode: query ? 'keyword' : project ? 'project' : 'range', keyword: query, project })
+  const openDialog = () => { refocus.current = false; setDialog({ mode: query ? 'keyword' : project ? 'project' : 'range', keyword: query, project }) }
 
   let body
   if (!live && error) body = <div className="audit-state" role="alert"><p className="error">Could not load the command history. {error}</p><button type="button" className="secondary" onClick={() => setReload(value => value + 1)}><RotateCw size={15} aria-hidden="true" />Retry</button></div>
@@ -287,7 +309,7 @@ export function CommandHistory({ api }: { api: Api }) {
       <h4>{dayHeading(day[0].time, now, zone)}</h4>
       <ul className="audit-list">{day.map(exchange => <Row key={exchange.key} exchange={exchange}
         asking={asking?.key === exchange.key} busy={asking?.key === exchange.key && asking.busy} error={asking?.key === exchange.key ? asking.error : ''}
-        onAsk={() => { setNotice(''); setAsking({ key: exchange.key, busy: false, error: '' }) }} onCancel={() => setAsking(null)} onDelete={() => void deleteOne(exchange, groups.indexOf(exchange))} />)}</ul>
+        onAsk={() => { refocus.current = false; setNotice(''); setAsking({ key: exchange.key, busy: false, error: '' }) }} onCancel={() => setAsking(null)} onDelete={() => void deleteOne(exchange, groups.indexOf(exchange))} />)}</ul>
     </li>)}</ol>
     {more && more !== 'loading' && <p className="error" role="alert">Could not load more. {more}</p>}
     {live.next ? <button type="button" className="secondary audit-more" disabled={more === 'loading'} onClick={() => void loadMore()}>{more === 'loading' ? 'Loading…' : more ? 'Try again' : 'Load more'}</button>
@@ -311,6 +333,6 @@ export function CommandHistory({ api }: { api: Api }) {
     </div>}
     <p className={notice ? 'history-notice' : 'visually-hidden'} role="status">{notice || (live ? `${plural(groups.length, 'exchange', 'exchanges')}${live.next ? ' or more' : ''}` : '')}</p>
     {body}
-    {dialog && <DeleteDialog api={api} zone={zone} facets={facets} start={dialog} onClose={() => setDialog(null)} onDeleted={removed => { setDialog(null); deleted(removed) }} />}
+    {dialog && <DeleteDialog api={api} zone={zone} zoneReady={zoneReady} facets={facets} start={dialog} onClose={() => setDialog(null)} onDeleted={removed => { setDialog(null); deleted(removed) }} />}
   </section>
 }

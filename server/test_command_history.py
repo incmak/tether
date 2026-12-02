@@ -119,15 +119,50 @@ class StoreTests(HistoryFixture):
     def test_empty_facets(self):
         self.assertEqual(history.facets(), {'total': 0, 'projects': [], 'oldest': None, 'newest': None})
 
-    def test_count_reads_without_changing_the_store(self):
+    def test_count_and_facets_leave_a_missing_store_missing(self):
         self.assertEqual(history.count(None), 0)
-        self.directory.mkdir(exist_ok=True)
+        self.assertEqual(history.facets()['total'], 0)
+        self.assertFalse(self.directory.exists())
+
+    def test_count_and_facets_change_nothing_in_an_existing_store(self):
+        self.directory.mkdir(mode=0o750)
+        self.directory.chmod(0o750)
         month = self.directory / 'history-2026-11.jsonl'
         raw = json.dumps(entry(time=self.now.return_value)).encode() + b'\n'
         month.write_bytes(raw)
-        self.assertEqual(history.count(None), 1)
-        self.assertEqual(sorted(path.name for path in self.directory.iterdir() if path.name != '.lock'), [month.name])
-        self.assertEqual(month.read_bytes(), raw)
+        for with_lock in (False, True):
+            with self.subTest(with_lock=with_lock):
+                if with_lock:
+                    (self.directory / '.lock').touch(mode=0o600)
+                names = sorted(path.name for path in self.directory.iterdir())
+                self.assertEqual(history.count(None), 1)
+                self.assertEqual(history.facets()['total'], 1)
+                self.assertEqual(sorted(path.name for path in self.directory.iterdir()), names)
+                self.assertEqual(self.directory.stat().st_mode & 0o777, 0o750)
+                self.assertEqual(month.read_bytes(), raw)
+
+    def test_delete_refuses_when_the_confirmed_count_changed(self):
+        history.append(entry('studio-1', project='Studio'))
+        for expect in (0, 2):
+            with self.subTest(expect=expect), self.assertRaises(history.Changed) as changed:
+                history._delete(history._project_selector('Studio'), expect=expect)
+            self.assertEqual(changed.exception.matches, 1)
+        with self.assertRaises(history.Changed):
+            history._delete(None, all_entries=True, expect=2)
+        self.assertEqual(len(history.search()['entries']), 1)
+        self.assertEqual(history._delete(history._project_selector('Studio'), expect=1), 1)
+
+    def test_entries_selector_keeps_a_reused_id_from_another_month(self):
+        self.now.return_value = stamp(2026, 8)
+        august = history.append(entry('reused-id', text='Old words.'))
+        self.now.return_value = stamp(2026, 11)
+        with (self.directory / 'history-2026-11.jsonl').open('ab') as file:
+            november = dict(august, time=self.now.return_value, text='New words.')
+            file.write(json.dumps(november).encode() + b'\n')
+        shown = {'entries': [{'id': 'reused-id', 'time': november['time']}]}
+        self.assertEqual(history.count(history._delete_selector(dict(shown))), 1)
+        self.assertEqual(history._delete(history._delete_selector(dict(shown)), expect=1), 1)
+        self.assertEqual(history.search()['entries'], [august])
 
     def test_append_after_truncated_line_keeps_the_next_entry_readable(self):
         history.append(entry())
@@ -351,7 +386,8 @@ class RouteTests(HistoryFixture):
                         {'keyword': 'BUILD'}, {'all': True}):
             with self.subTest(kind=tuple(payload)):
                 history.append(entry(project='Tether'))
-                self.assertEqual(self.request(history.DELETE_PATH, payload, self.browser), (200, {'removed': 1}))
+                self.assertEqual(self.request(history.DELETE_PATH, dict(payload, expect=1), self.browser),
+                                 (200, {'removed': 1}))
                 self.assertEqual(history.search()['entries'], [])
 
     def test_browser_count_matches_each_delete_without_changing_files(self):
@@ -378,12 +414,31 @@ class RouteTests(HistoryFixture):
                     status, count = self.request(history.COUNT_PATH, payload, self.browser)
                 self.assertEqual((status, count), (200, {'matches': expected}))
                 self.assertEqual(snapshot(), before)
-                self.assertEqual(self.request(history.DELETE_PATH, payload, self.browser),
+                self.assertEqual(self.request(history.DELETE_PATH, dict(payload, expect=count['matches']), self.browser),
                                  (200, {'removed': count['matches']}))
+
+    def test_browser_delete_needs_the_confirmed_count_and_refuses_a_changed_one(self):
+        history.append(entry('studio-1', project='Studio'))
+        for expect in (None, True, -1, '1', 1.0):
+            with self.subTest(expect=expect):
+                body = {'project': 'Studio'} if expect is None else {'project': 'Studio', 'expect': expect}
+                self.assertEqual(self.request(history.DELETE_PATH, body, self.browser)[0], 400)
+        self.assertEqual(self.request(history.COUNT_PATH, {'project': 'Studio', 'expect': 1}, self.browser)[0], 400)
+        history.append(entry('studio-2', project='Studio'))
+        self.assertEqual(self.request(history.DELETE_PATH, {'project': 'Studio', 'expect': 1}, self.browser),
+                         (409, {'error': 'The history changed. Check the count and delete again.', 'matches': 2}))
+        self.assertEqual(len(history.search()['entries']), 2)
+        self.assertEqual(self.request(history.DELETE_PATH, {'project': 'Studio', 'expect': 2}, self.browser),
+                         (200, {'removed': 2}))
+        for payload in ({'entries': 'x'}, {'entries': [{'id': 'studio-1'}]}, {'entries': [{'id': 'bad', 'time': 1}]},
+                        {'entries': [{'id': 'studio-1', 'time': True}]}, {'entries': [{'id': 'studio-1', 'time': 1, 'x': 1}]},
+                        {'entries': [{'id': 'studio-1', 'time': 1}] * 501}):
+            with self.subTest(payload=str(payload)[:40]):
+                self.assertEqual(self.request(history.COUNT_PATH, payload, self.browser)[0], 400)
 
     def test_browser_count_and_delete_report_storage_errors(self):
         history.append(entry())
         with patch.object(history, '_lines', side_effect=OSError):
-            for path in (history.COUNT_PATH, history.DELETE_PATH):
-                self.assertEqual(self.request(path, {'all': True}, self.browser),
+            for path, body in ((history.COUNT_PATH, {'all': True}), (history.DELETE_PATH, {'all': True, 'expect': 1})):
+                self.assertEqual(self.request(path, body, self.browser),
                                  (503, {'error': 'Command history is unavailable.'}))

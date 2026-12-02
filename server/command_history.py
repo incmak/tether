@@ -55,6 +55,35 @@ def _locked():
             os.close(fd)
 
 
+@contextmanager
+def _reading():
+    """Hold the store for readers that must not change it: no new folder, no mode change, no new lock file.
+
+    Every writer runs in this process under LOCK and creates `.lock` before it writes, so a store without `.lock`
+    has no writer, and LOCK alone keeps the read whole."""
+    with LOCK:
+        directory = paths.CONFIG / 'command'
+        try:
+            fd = os.open(directory / '.lock', os.O_RDONLY)
+        except FileNotFoundError:
+            fd = None
+        try:
+            if fd is not None:
+                fcntl.flock(fd, fcntl.LOCK_SH)
+            yield directory if directory.is_dir() else None
+        finally:
+            if fd is not None:
+                os.close(fd)
+
+
+class Changed(Exception):
+    """The entries a delete would remove are no longer the number the person confirmed."""
+
+    def __init__(self, matches):
+        super().__init__(matches)
+        self.matches = matches
+
+
 def _valid_id(value):
     return isinstance(value, str) and ID.fullmatch(value) is not None
 
@@ -199,8 +228,8 @@ def facets():
     projects = Counter()
     total = 0
     oldest = newest = None
-    with _locked() as directory:
-        for path in _month_files(directory):
+    with _reading() as directory:
+        for path in _month_files(directory) if directory else ():
             for _, entry in _lines(path):
                 if entry is None:
                     continue
@@ -225,13 +254,18 @@ def _count(directory, matches):
 
 def count(matches):
     """How many entries a delete with this selector would remove. Reads only; None counts every entry."""
-    with _locked() as directory:
-        return _count(directory, matches)
+    with _reading() as directory:
+        return _count(directory, matches) if directory else 0
 
 
-def _delete(matches, *, all_entries=False):
+def _delete(matches, *, all_entries=False, expect=None):
     removed = 0
     with _locked() as directory:
+        # The person confirmed a number. If entries came or went since that count, delete nothing.
+        if expect is not None:
+            found = _count(directory, None if all_entries else matches)
+            if found != expect:
+                raise Changed(found)
         for path in _month_files(directory):
             if all_entries:
                 removed += sum(entry is not None for _, entry in _lines(path))
@@ -257,6 +291,16 @@ def _delete(matches, *, all_entries=False):
                         os.unlink(output.name)
             removed += count
     return removed
+
+
+def _entries_selector(items):
+    # Each shown record by its id and time, so a reused id in another month stays.
+    if (not isinstance(items, list) or len(items) > 500
+            or not all(isinstance(item, dict) and item.keys() == {'id', 'time'} and _valid_id(item['id'])
+                       and type(item['time']) is int for item in items)):
+        raise ValueError('Invalid history entries.')
+    keys = {(item['time'], item['id']) for item in items}
+    return lambda entry: _entry_key(entry) in keys
 
 
 def _ids_selector(ids):
@@ -386,6 +430,8 @@ def _delete_selector(body):
         if not isinstance(ids, list) or len(ids) > 500 or not all(map(_valid_id, ids)):
             raise ValueError('Invalid history ids.')
         return _ids_selector(ids)
+    if fields == {'entries'}:
+        return _entries_selector(body['entries'])
     if fields == {'from', 'to'}:
         return _range_selector(body['from'], body['to'])
     if fields == {'project'}:
@@ -399,11 +445,19 @@ def _delete_selector(body):
 
 def post(handler):
     try:
-        matches = _delete_selector(_body(handler))
+        body = _body(handler)
         if handler.path == COUNT_PATH:
-            result = {'matches': count(matches)}
+            result = {'matches': count(_delete_selector(body))}
         else:
-            result = {'removed': delete_all() if matches is None else _delete(matches)}
+            # A browser delete names the count the person saw: see _delete.
+            expect = body.pop('expect', None)
+            if type(expect) is not int or expect < 0:
+                raise ValueError('Send the confirmed count.')
+            matches = _delete_selector(body)
+            result = {'removed': _delete(matches, all_entries=matches is None, expect=expect)}
+    except Changed as changed:
+        handler.respond(409, {'error': 'The history changed. Check the count and delete again.',
+                              'matches': changed.matches})
     except (ValueError, RecursionError):
         handler.respond(400, {'error': 'Invalid history delete.'})
     except OSError:

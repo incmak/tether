@@ -39,6 +39,10 @@ const entries = [
   { id: 'typed', time: now - 3000, channel: 'typed', text: 'Open the notes.' },
   { id: 'older', time: now - 4000, channel: 'dictation', text: 'Check the calendar.' },
 ]
+const exchangeDelete = {
+  entries: [entries[1], entries[0]].map(({ id, time }) => ({ id, time })),
+  expect: 2,
+}
 
 const localDate = new Intl.DateTimeFormat('sv-SE', { timeZone: zone, year: 'numeric', month: '2-digit', day: '2-digit' })
 function expectedDay() {
@@ -51,8 +55,9 @@ function expectedDay() {
   return { today, scope: { from, to: next - 1 } }
 }
 
-function historyFixture({ projects = false, empty = false, failGet = false, failDelete = false, paginate = false } = {}) {
-  let all = empty ? [] : entries.map(entry => ({ ...entry }))
+function historyFixture({ projects = false, empty = false, singleExchange = false, failGet = false, failDelete = false, conflict = false, paginate = false } = {}) {
+  const initial = empty ? [] : singleExchange ? entries.slice(0, 2) : entries
+  let all = initial.map(entry => ({ ...entry }))
   if (projects) {
     all[0].project = 'Home'
     all[2].project = 'Studio'
@@ -95,15 +100,30 @@ function historyFixture({ projects = false, empty = false, failGet = false, fail
     if (method !== 'POST' || !['command-history/count', 'command-history/delete'].includes(endpoint)) {
       return { status: 405, json: { error: 'Unexpected history request.' } }
     }
-    const match = scopeMatcher(body)
+    if (!body || typeof body !== 'object') {
+      return { status: 400, json: { error: 'Expected a JSON deletion scope.' } }
+    }
+    const deleting = endpoint === 'command-history/delete'
+    const { expect, ...scope } = body
+    if (deleting ? !Number.isInteger(expect) || expect < 0 : 'expect' in body) {
+      return { status: 400, json: { error: 'Expected a confirmed count on delete only.' } }
+    }
+    const match = scopeMatcher(scope)
     if (!match) return { status: 400, json: { error: 'Expected exactly one deletion scope.' } }
+    if (deleting && conflict) {
+      conflict = false
+      const changed = all.find(match)
+      if (scope.entries) changed.time += 1
+      else all = all.filter(entry => entry !== changed)
+    }
     const matches = all.filter(match)
-    if (endpoint === 'command-history/count') return { json: { matches: matches.length } }
+    if (!deleting) return { json: { matches: matches.length } }
     if (failDelete) return { status: 503, json: { error: 'Fixture delete failure.' } }
-    // One entry in the bulk scope disappears between count and delete.
-    const gone = body.all ? matches.slice(1) : matches
+    if (matches.length !== expect) {
+      return { status: 409, json: { error: 'The history changed. Check the count and delete again.', matches: matches.length } }
+    }
     all = all.filter(entry => !matches.includes(entry))
-    return { json: { removed: gone.length } }
+    return { json: { removed: matches.length } }
   }
   return { respond, requests }
 }
@@ -114,13 +134,24 @@ function matchesWord(entry, word) {
 }
 
 function scopeMatcher(body) {
-  if (!body || typeof body !== 'object') return
   const keys = Object.keys(body).sort().join(',')
-  if (keys === 'ids' && Array.isArray(body.ids)) return entry => body.ids.includes(entry.id)
+  if (keys === 'entries' && Array.isArray(body.entries)) {
+    return entry => body.entries.some(shown => shown.id === entry.id && shown.time === entry.time)
+  }
   if (keys === 'from,to' && Number.isFinite(body.from) && Number.isFinite(body.to)) return entry => body.from <= entry.time && entry.time <= body.to
   if (keys === 'project' && typeof body.project === 'string') return entry => entry.project === body.project
   if (keys === 'keyword' && typeof body.keyword === 'string') return entry => matchesWord(entry, body.keyword.toLowerCase())
   if (keys === 'all' && body.all === true) return () => true
+}
+
+function luminance(color) {
+  const rgb = /^rgb\((\d+), (\d+), (\d+)\)$/.exec(color)
+  assert.ok(rgb, `Expected an opaque RGB color, got ${color}`)
+  const [red, green, blue] = rgb.slice(1).map(channel => {
+    const value = Number(channel) / 255
+    return value <= 0.04045 ? value / 12.92 : ((value + 0.055) / 1.055) ** 2.4
+  })
+  return 0.2126 * red + 0.7152 * green + 0.0722 * blue
 }
 
 function assetServer() {
@@ -146,7 +177,7 @@ async function main() {
   const pageErrors = [], unexpected = new Set()
   const prefs = prefsStore({ zone })
   const server = assetServer()
-  let browser, context, page, history, failed = 0
+  let browser, context, page, history, held, failed = 0
   try {
     await fs.mkdir(SHOTS, { recursive: true })
     await new Promise((resolve, reject) => { server.once('error', reject); server.listen(0, '127.0.0.1', resolve) })
@@ -165,12 +196,22 @@ async function main() {
       if (url.origin === origin && url.pathname.startsWith('/mobile/api/')) {
         const endpoint = url.pathname.slice('/mobile/api/'.length)
         const method = request.method()
+        const pending = held?.endpoint === endpoint && (held.method === method || held.method === '*') ? held : null
         if (endpoint.startsWith('command-history')) {
           const body = method === 'POST' ? request.postDataJSON() : undefined
-          return route.fulfill(history.respond(method, endpoint, url.searchParams, body))
+          const response = history.respond(method, endpoint, url.searchParams, body)
+          if (pending) await pending.wait()
+          return route.fulfill(response)
         }
-        if (endpoint === 'prefs' && method === 'GET') return route.fulfill({ json: prefs.get() })
-        if (endpoint === 'prefs' && method === 'POST') return route.fulfill({ json: prefs.post(request.postDataJSON()) })
+        if (endpoint === 'prefs' && method === 'GET') {
+          if (pending) await pending.wait()
+          return route.fulfill({ json: prefs.get() })
+        }
+        if (endpoint === 'prefs' && method === 'POST') {
+          const body = request.postDataJSON()
+          if (pending) await pending.wait()
+          return route.fulfill({ json: prefs.post(body) })
+        }
         if (endpoint === 'ui-usage' && method === 'POST') return route.fulfill({ json: { gen: '' } })
         if (endpoint === 'stream' && method === 'GET') return route.fulfill({ status: 204, body: '' })
         if (method === 'GET') return route.fulfill({ json: fixture[endpoint] || {} })
@@ -194,10 +235,13 @@ async function main() {
     const search = section.getByRole('searchbox', { name: 'Search the command history' })
     const bulk = section.getByRole('button', { name: 'Delete…', exact: true })
     const dialog = page.getByRole('dialog', { name: 'Delete history', exact: true })
-    const submit = dialog.locator('button[type="submit"]')
+    const submit = dialog.locator('.sheet-buttons button.danger')
+    const heading = section.getByRole('heading', { name: 'Command history', exact: true, level: 3 })
+    const keyword = dialog.getByRole('textbox', { name: /^Word or text/ })
     const rowTrash = exchange.getByRole('button', { name: 'Delete this exchange', exact: true })
     const shot = name => page.screenshot({ path: path.join(SHOTS, `${name}.png`) })
-    const status = text => section.getByRole('status').getByText(text, { exact: true }).waitFor()
+    const notice = section.locator('.history-notice')
+    const status = text => notice.getByText(text, { exact: true }).waitFor()
     const bodies = endpoint => history.requests.filter(request => request.endpoint === `command-history/${endpoint}`).map(request => request.body)
     const reads = () => history.requests.filter(request => request.method === 'GET' && request.endpoint === 'command-history').map(request => Object.fromEntries(request.params))
     async function open(width, options) {
@@ -222,11 +266,30 @@ async function main() {
     async function focused(locator) {
       await locator.and(page.locator(':focus')).waitFor()
     }
+    function holdResponse(endpoint, method = 'POST') {
+      assert.equal(held, undefined, 'Release the previous response first')
+      const { promise, resolve } = Promise.withResolvers()
+      const { promise: observed, resolve: observe } = Promise.withResolvers()
+      const requested = page.waitForRequest(async request => {
+        if ((method !== '*' && request.method() !== method) || new URL(request.url()).pathname !== `/mobile/api/${endpoint}`) return false
+        // The browser can emit the request event before the route records it.
+        await observed
+        return true
+      })
+      requested.catch(() => {}) // The check may fail before it waits for the request.
+      function release() {
+        if (held?.release === release) held = undefined
+        resolve()
+      }
+      held = { endpoint, method, release, wait: () => { observe(); return promise } }
+      return { release, requested }
+    }
 
     for (const [width, height] of sizes) {
       await page.setViewportSize({ width, height })
-      async function check(name, options, run) {
+      async function check(name, options, run, beforeOpen) {
         try {
+          if (beforeOpen) beforeOpen()
           await open(width, options)
           await run()
           console.log(`ok ${width} ${name}`)
@@ -235,6 +298,8 @@ async function main() {
           failed++
           console.error(`FAIL ${width} ${name}\n${error.stack || error}`)
           await shot(`failure-${width}-${failed}`).catch(() => {})
+        } finally {
+          held?.release()
         }
       }
 
@@ -266,13 +331,13 @@ async function main() {
         await focused(rowTrash)
         assert.deepEqual(bodies('delete'), [])
       })
-      await check('inline Delete posts both IDs and reports two deleted entries', {}, async () => {
+      await check('inline Delete posts both entries by ID and time with the confirmed count', {}, async () => {
         const question = await rowQuestion()
         await question.getByRole('button', { name: 'Delete', exact: true }).click()
         await status('Deleted 2 entries.')
         await section.getByText('Open the notes.', { exact: true }).waitFor()
         assert.equal(await exchange.count(), 0)
-        assert.deepEqual(bodies('delete'), [{ ids: ['question', 'answer'] }])
+        assert.deepEqual(bodies('delete'), [exchangeDelete])
       })
       await check('inline delete 503 shows the row alert and preserves the exchange', { failDelete: true }, async () => {
         const question = await rowQuestion()
@@ -280,7 +345,33 @@ async function main() {
         const alert = exchange.getByRole('alert').filter({ hasText: 'Could not delete.' })
         await alert.waitFor()
         assert.equal(await exchange.locator('.history-words').count(), 2)
-        assert.deepEqual(bodies('delete'), [{ ids: ['question', 'answer'] }])
+        assert.deepEqual(bodies('delete'), [exchangeDelete])
+      })
+      await check('inline delete 409 shows the row alert and reloads the list', { conflict: true }, async () => {
+        const question = await rowQuestion()
+        const reload = holdResponse('command-history', 'GET')
+        await question.getByRole('button', { name: 'Delete', exact: true }).click()
+        await question.getByRole('alert').getByText(/This entry changed on the server\. The list is reloading\./).waitFor()
+        await reload.requested
+        const response = page.waitForResponse(response =>
+          response.request().method() === 'GET' && new URL(response.url()).pathname === '/mobile/api/command-history')
+        reload.release()
+        assert.equal((await response).ok(), true)
+        assert.deepEqual(reads(), [{ facets: '1' }, { facets: '1' }])
+        assert.deepEqual(bodies('delete'), [exchangeDelete])
+        assert.equal(await notice.count(), 0)
+      })
+      await check('deleting the only exchange returns focus to the history heading', { singleExchange: true }, async () => {
+        const question = await rowQuestion()
+        assert.equal(await rows.count(), 1)
+        const button = question.getByRole('button', { name: 'Delete', exact: true })
+        await button.focus()
+        await button.press('Enter')
+        await status('Deleted 2 entries.')
+        await section.getByText('No commands yet', { exact: true }).waitFor()
+        await focused(heading)
+        assert.equal(await heading.getAttribute('tabindex'), '-1')
+        assert.deepEqual(reads(), [{ facets: '1' }, { facets: '1' }])
       })
       await check('Days defaults to today and counts the inclusive Tether-zone range', {}, async () => {
         await exchange.waitFor()
@@ -293,13 +384,42 @@ async function main() {
         assert.deepEqual(bodies('count'), [scope])
         await shot(`bulk-days-${width}`)
       })
+      await check('returning to Days waits for a fresh count before enabling Delete', {}, async () => {
+        await openBulk()
+        const days = dialog.getByRole('radio', { name: 'Days' })
+        await dialog.getByText('4 entries will be deleted.', { exact: true }).waitFor()
+        await dialog.getByRole('radio', { name: 'Everything' }).check()
+        await dialog.getByRole('button', { name: 'Delete all 4 entries', exact: true }).waitFor()
+        const recount = holdResponse('command-history/count')
+        await days.check()
+        await recount.requested
+        await dialog.getByText('Counting…', { exact: true }).waitFor()
+        assert.equal(await submit.isDisabled(), true)
+        assert.equal(await dialog.getByText(/entr(?:y|ies) will be deleted\./).count(), 0)
+        const { scope } = expectedDay()
+        assert.deepEqual(bodies('count'), [scope, { all: true }, scope])
+        recount.release()
+        await dialog.getByText('4 entries will be deleted.', { exact: true }).waitFor()
+        assert.equal(await submit.isEnabled(), true)
+      })
+      let pendingZone
+      await check('Days waits for the confirmed Tether zone before counting', {}, async () => {
+        await pendingZone.requested
+        await openBulk()
+        await dialog.getByText('Loading Tether’s time zone…', { exact: true }).waitFor()
+        assert.equal(await submit.isDisabled(), true)
+        assert.deepEqual(bodies('count'), [])
+        pendingZone.release()
+        await dialog.getByText('4 entries will be deleted.', { exact: true }).waitFor()
+        assert.deepEqual(bodies('count'), [expectedDay().scope])
+      // Hold every prefs answer: the answer to a prefs POST confirms the zone too (prefs.ts rememberZone).
+      }, () => { pendingZone = holdResponse('prefs', '*') })
       await check('A word opens from bank search, trims whitespace, and disables deletion for zero matches', {}, async () => {
         await exchange.waitFor()
         await search.fill('bank')
         await section.getByText('No matching commands', { exact: true }).waitFor()
         await openBulk()
         assert.equal(await dialog.getByRole('radio', { name: 'A word' }).isChecked(), true)
-        const keyword = dialog.getByRole('textbox', { name: /^Word or text/ })
         assert.equal(await keyword.inputValue(), 'bank')
         const noMatch = dialog.getByText('No entry matches. Nothing to delete.', { exact: true })
         await noMatch.waitFor()
@@ -312,6 +432,43 @@ async function main() {
         assert.deepEqual(bodies('count'), [{ keyword: 'bank' }, { keyword: 'reminder' }, { keyword: 'bank' }])
         assert.equal(await submit.isDisabled(), true)
       })
+      await check('Enter in the keyword field with a positive count sends no delete', {}, async () => {
+        await openBulk()
+        await dialog.getByRole('radio', { name: 'A word' }).check()
+        await keyword.fill('reminder')
+        await dialog.getByText('2 entries will be deleted.', { exact: true }).waitFor()
+        assert.equal(await submit.isEnabled(), true)
+        await keyword.press('Enter')
+        // Let the browser process the key's default action and any request it sends.
+        await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => resolve())))
+        assert.deepEqual(bodies('delete'), [])
+        assert.equal(await dialog.isVisible(), true)
+      })
+      await check('search and keyword placeholders meet 4.5:1 contrast', {}, async () => {
+        async function contrast(input, name) {
+          const { foreground, background } = await input.evaluate(element => {
+            const foreground = getComputedStyle(element, '::placeholder').color
+            let background = getComputedStyle(element).backgroundColor
+            // Search is transparent and takes the background of its enclosing label.
+            while (background === 'rgba(0, 0, 0, 0)' && element.parentElement) {
+              element = element.parentElement
+              background = getComputedStyle(element).backgroundColor
+            }
+            return { foreground, background }
+          })
+          const light = luminance(foreground)
+          const dark = luminance(background)
+          const ratio = (Math.max(light, dark) + 0.05) / (Math.min(light, dark) + 0.05)
+          assert.ok(ratio >= 4.5, `${name} placeholder contrast is ${ratio.toFixed(2)}:1`)
+          return ratio.toFixed(2)
+        }
+        await exchange.waitFor()
+        const searchRatio = await contrast(search, 'Search')
+        await openBulk()
+        await dialog.getByRole('radio', { name: 'A word' }).check()
+        const keywordRatio = await contrast(keyword, 'Keyword')
+        console.log(`contrast ${width} search ${searchRatio}:1, keyword ${keywordRatio}:1`)
+      })
       await check('A project without project facets explains why Delete is disabled', {}, async () => {
         await exchange.waitFor()
         await openBulk()
@@ -321,7 +478,7 @@ async function main() {
         assert.equal(await submit.isDisabled(), true)
         assert.deepEqual(bodies('count'), [expectedDay().scope])
       })
-      await check('A project counts the selected project name', { projects: true }, async () => {
+      await check('A project counts the selected name and disables the picker during delete', { projects: true }, async () => {
         await exchange.waitFor()
         await openBulk()
         await dialog.getByRole('radio', { name: 'A project' }).check()
@@ -331,8 +488,18 @@ async function main() {
         await dialog.getByRole('option', { name: /^Studio/ }).click()
         await dialog.getByText('2 entries will be deleted.', { exact: true }).waitFor()
         assert.deepEqual(bodies('count').slice(-2), [{ project: 'Home' }, { project: 'Studio' }])
+        const picker = dialog.getByRole('button', { name: /^Project: Studio/ })
+        assert.equal(await picker.isEnabled(), true)
+        const deletion = holdResponse('command-history/delete')
+        await submit.click()
+        await deletion.requested
+        assert.equal(await picker.isDisabled(), true)
+        assert.deepEqual(bodies('delete'), [{ project: 'Studio', expect: 2 }])
+        deletion.release()
+        await dialog.waitFor({ state: 'hidden' })
+        await status('Deleted 2 entries.')
       })
-      await check('Everything counts all entries, posts the same scope, and displays the server removed number', {}, async () => {
+      await check('Everything posts the confirmed count and returns focus to the history heading when empty', {}, async () => {
         await exchange.waitFor()
         await openBulk()
         await dialog.getByRole('radio', { name: 'Everything' }).check()
@@ -341,17 +508,39 @@ async function main() {
         const scope = bodies('count').at(-1)
         assert.deepEqual(scope, { all: true })
         await shot(`bulk-all-${width}`)
-        await deleteAll.click()
+        await deleteAll.focus()
+        await deleteAll.press('Enter')
         await dialog.waitFor({ state: 'hidden' })
-        await status('Deleted 3 entries.')
-        assert.deepEqual(bodies('delete'), [scope])
+        await status('Deleted 4 entries.')
+        await section.getByText('No commands yet', { exact: true }).waitFor()
+        await focused(heading)
+        assert.equal(await heading.getAttribute('tabindex'), '-1')
+        assert.deepEqual(bodies('delete'), [{ ...scope, expect: 4 }])
+        assert.deepEqual(reads(), [{ facets: '1' }, { facets: '1' }])
+      })
+      await check('bulk delete 409 shows the alert and recounts without deleting or closing', { conflict: true }, async () => {
+        await openBulk()
+        await dialog.getByRole('radio', { name: 'Everything' }).check()
+        await dialog.getByText('4 entries will be deleted.', { exact: true }).waitFor()
+        const recount = holdResponse('command-history/count')
+        await submit.click()
+        await dialog.getByRole('alert').getByText(/The history changed since the count\. Check the new count, then delete again\./).waitFor()
+        await recount.requested
+        await dialog.getByText('Counting…', { exact: true }).waitFor()
+        assert.equal(await submit.isDisabled(), true)
+        recount.release()
+        await dialog.getByText('3 entries will be deleted.', { exact: true }).waitFor()
+        assert.equal(await dialog.isVisible(), true)
+        assert.equal(await notice.count(), 0)
+        assert.deepEqual(bodies('count').slice(-2), [{ all: true }, { all: true }])
+        assert.deepEqual(bodies('delete'), [{ all: true, expect: 4 }])
       })
       await check('bulk delete 503 leaves the alert and dialog open, then Escape closes only that dialog', { failDelete: true }, async () => {
         await exchange.waitFor()
         await openBulk()
         await dialog.getByRole('button', { name: 'Delete 4 entries', exact: true }).click()
         await dialog.getByRole('alert').filter({ hasText: 'Could not delete.' }).waitFor()
-        assert.deepEqual(bodies('delete'), [bodies('count').at(-1)])
+        assert.deepEqual(bodies('delete'), [{ ...expectedDay().scope, expect: 4 }])
         await page.keyboard.press('Escape')
         await dialog.waitFor({ state: 'hidden' })
         assert.equal(await settings.isVisible(), true)
