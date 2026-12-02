@@ -1,7 +1,8 @@
 """Groups: named sets of tabs (tmux panes) inside one tmux session, each with its own agent context.
 
 The session option @groups holds the list, in order, empty groups included:
-  [{"id": "g1a2b3c4d", "name": "Home dashboard", "project": "<12-hex projects.py id or empty>", "auto": true}]
+  [{"id": "g1a2b3c4d", "name": "Home dashboard", "project": "<12-hex projects.py id or empty>", "color": "blue"}]
+"color" is optional. The laptop derives a color from the id until the user picks one.
 "auto" is true for a stack Tether made (auto_stacks.py). Tether removes such a stack when its last tab closes or moves
 out, and dissolves it when only its main session ("root") is left: the root goes to Unstacked (drop_if_alone).
 "by": "user" marks a stack the user made or renamed (groups_api.py): a rename clears "auto" and sets it. Tether
@@ -34,6 +35,7 @@ SESSION = re.compile(r'\$[0-9]+')
 PANE = re.compile(r'%[0-9]+')
 NAME_LIMIT = 40
 RESERVED = {'unstacked', 'main'}  # names for the tabs in no stack; Main is the old name
+COLORS = frozenset(('grey', 'blue', 'red', 'yellow', 'green', 'pink', 'purple', 'cyan', 'orange'))
 _THREADS = threading.RLock()
 _depth = 0
 
@@ -103,6 +105,10 @@ def clean_name(value):
     return name
 
 
+def _color(value):
+    return value if isinstance(value, str) and value in COLORS else None
+
+
 def _valid(item):
     if not isinstance(item, dict) or not isinstance(item.get('id'), str) or not GROUP.fullmatch(item['id']):
         return None
@@ -113,6 +119,8 @@ def _valid(item):
     project = item.get('project')
     group = {'id': item['id'], 'name': name,
              'project': project if isinstance(project, str) and projects.ID.fullmatch(project) else ''}
+    if color := _color(item.get('color')):
+        group['color'] = color
     if item.get('auto') is True:
         group['auto'] = True  # Tether made it
         if isinstance(item.get('root'), str) and PANE.fullmatch(item['root']):
@@ -166,9 +174,13 @@ def _maker(group):
 def write(session_id, groups, run=subprocess.run):
     """Save the list. An empty list unsets @groups, so the session looks as it did before groups."""
     if groups:
-        value = json.dumps([dict({'id': g['id'], 'name': g['name'], 'project': g.get('project') or ''}, **_maker(g))
-                            for g in groups])
-        _check(_tmux(run, 'set-option', '-t', session_id, '@groups', value))
+        stored = []
+        for group in groups:
+            item = dict({'id': group['id'], 'name': group['name'], 'project': group.get('project') or ''}, **_maker(group))
+            if color := _color(group.get('color')):
+                item['color'] = color
+            stored.append(item)
+        _check(_tmux(run, 'set-option', '-t', session_id, '@groups', json.dumps(stored)))
     else:
         _check(_tmux(run, 'set-option', '-u', '-t', session_id, '@groups'))
 
@@ -284,6 +296,18 @@ def rename(session_id, group_id, name, run=subprocess.run, by_user=True):
         write(session_id, groups, run)
     if group['project']:
         projects.set_name(group['project'], name)  # the name an archive shows
+    return group
+
+
+def set_color(session_id, group_id, color, run=subprocess.run):
+    if not _color(color):
+        raise GroupError(400, 'Choose a stack color.')
+    with LOCK():
+        groups = read(session_id, run)
+        group = _find(groups, group_id)
+        if group.get('color') != color:
+            group['color'] = color
+            write(session_id, groups, run)
     return group
 
 
@@ -717,7 +741,7 @@ def merged(target, source):
         remap[group['id']] = group_id
         names.add(name.lower())
         ids.add(group_id)
-        out.append(dict({'id': group_id, 'name': name, 'project': group['project']}, **_maker(group)))
+        out.append(dict(group, id=group_id, name=name))
     return out, remap
 
 
