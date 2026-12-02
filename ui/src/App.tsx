@@ -1338,7 +1338,7 @@ function App() {
     {quick.toast}
     {menu === 'shortcuts' && <Shortcuts onClose={() => setMenu(null)} />}
     <UndoCenter api={api} onChanged={() => void refresh()} history={undoHistory} onHistory={setUndoHistory} current={pane?.id}
-      onOpenPane={id => { const target = panes.find(item => item.id === id); if (target) openPane(target); else openById(id) }} />
+      onOpenPane={id => { if (screen !== 'chats') chooseScreen('chats'); const target = panes.find(item => item.id === id); if (target) openPane(target); else openById(id) }} />
     {workSheet && <WorkSheet api={api} board={work.data} error={work.error} panes={panes} answers={decisionAnswers} start={workSheet} find={workFind} onRefresh={work.refresh} onOpen={openPane} onClose={() => { setWorkSheet(false); setWorkFind(undefined) }}
       onBacklog={query => setBacklog({ mode: 'page', query })} />}
     {factory && <Factory api={api} panes={data?.sessions} groups={data?.groups} onOpen={openPane} onClose={() => setFactory(false)} />}

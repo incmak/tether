@@ -90,6 +90,8 @@ async function main() {
         const endpoint = url.pathname.slice('/mobile/api/'.length)
         if (endpoint === 'stream') return route.fulfill({ status: 204, body: '' })
         if (endpoint.startsWith('chat')) return route.fulfill({ json: fixture.chat })
+        // The phone Files screen: an empty folder.
+        if (endpoint.startsWith('files')) return route.fulfill({ json: { path: '/srv/project', parent: null, entries: [], hits: [], truncated: false, places: [] } })
         if (endpoint === 'undo' && request.method() === 'GET') return route.fulfill({ json: history() })
         // New task: the server starts the tab and names the step (undo_api.headers); the page stays where it was.
         if (endpoint === 'delegate') return route.fulfill({ json: delegated,
@@ -322,6 +324,21 @@ async function main() {
       await step('Redo: ').tap().catch(() => step('Redo: ').click())
       await page.waitForFunction(() => document.querySelector('.undo-toast')?.textContent?.includes('Redid'))
       check(`${width}px: the ⋯ menu Redo redoes it`, posts.at(-1).action === 'redo' && entries[1].state === 'done')
+
+      // Open from the toast shows the started tab's chat, also from another screen. A backtick in the name comes doubled.
+      await page.locator('.phone-tabbar button', { hasText: 'Files' }).click()
+      await page.locator('.phone-tabbar button[aria-current="page"]', { hasText: 'Files' }).waitFor()
+      await page.evaluate(() => window.dispatchEvent(new CustomEvent('tether-undo-step', { detail: { id: 'u000000000009',
+        label: 'Started tab `Fix ``PATH`` lookup`', started: { pane: '%2', name: 'Fix `PATH` lookup' } } })))
+      const phoneStarted = toast.filter({ hasText: 'Started tab' })
+      await phoneStarted.waitFor({ state: 'visible' })
+      check(`${width}px: a name with backticks shows whole, in bold`, await phoneStarted.locator('.undo-name').textContent() === 'Fix `PATH` lookup', await phoneStarted.textContent())
+      const phoneBox = await phoneStarted.boundingBox()
+      check(`${width}px: the started-tab toast fits the screen`, phoneBox && phoneBox.x >= 0 && phoneBox.x + phoneBox.width <= width, JSON.stringify(phoneBox))
+      await phoneStarted.getByRole('button', { name: 'Open Fix `PATH` lookup' }).click()
+      await page.locator('.chat-panel[data-pane="%2"]').waitFor({ state: 'visible' })
+      check(`${width}px: Open from Files shows the started tab's chat`, await toast.count() === 0
+        && await page.locator('.phone-tabbar button[aria-current="page"]', { hasText: 'Chats' }).count() === 1)
     }
     check('no page errors', !pageErrors.length, pageErrors.join('; '))
   } catch (error) {

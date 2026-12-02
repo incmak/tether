@@ -2206,7 +2206,7 @@ button.live-chip:active { background: var(--line); }
 /* Open: the tab New task started in the background. The main action, so it is the one filled button. */
 .undo-toast .undo-toast-open { display: inline-flex; align-items: center; gap: 4px; min-height: 36px; margin: 0 4px; padding: 0 12px; border: 0; border-radius: var(--radius);
   background: var(--accent-fill); color: var(--accent-text); font: inherit; font-weight: 600; cursor: pointer; }
-.undo-toast .undo-toast-open:hover { filter: brightness(1.06); }
+.undo-toast .undo-toast-open:hover { background: var(--accent-hover); }
 @media (pointer: coarse) { .undo-toast .undo-toast-open { min-height: 44px; } }
 .undo-toast button { flex: none; min-width: 44px; min-height: 44px; }
 .undo-toast-action { padding: 0 12px; border: 0; border-radius: var(--radius); background: none; color: var(--accent-ink); font: inherit; font-weight: 600; cursor: pointer; }

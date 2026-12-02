@@ -61,7 +61,9 @@ def _show(run, target, fmt):
 
 
 def _q(name):
-    return f'`{name}`' if name else 'a tab'
+    """A name in backticks for a step label. A backtick inside the name is doubled, so the page can find the name's end
+    (ui/src/Undo.tsx StepLabel)."""
+    return f'`{name.replace("`", "``")}`' if name else 'a tab'
 
 
 # ---------------------------------------------------------------- recording wrappers (who acts: undo_store.acting)

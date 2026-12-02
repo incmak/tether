@@ -29,15 +29,17 @@ interface Action { label: string; run: () => void }
 interface Toast { text: string; action?: Action; second?: Action; at: number; restart?: boolean; started?: StartedTab }
 interface Restarted { started: boolean; warning?: string }
 
-// Step labels quote names in backticks (server/undo.py _q): "Started tab `Fix the rail`".
-const NAME = /`([^`]+)`/g
+// Step labels quote names in backticks (server/undo.py _q): "Started tab `Fix the rail`". A backtick inside a name
+// comes doubled: "Started tab `Fix ``PATH`` lookup`".
+const NAME = /`((?:[^`]|``)+)`/g
+const unquote = (name: string) => name.replace(/``/g, '`')
 /** A step label with each quoted name in bold, for the toast, the confirm dialog and History. */
 function StepLabel({ text }: { text: string }) {
   const parts = text.split(NAME)
-  return <>{parts.map((part, index) => index % 2 ? <strong key={index} className="undo-name"><bdi>{part}</bdi></strong> : part)}</>
+  return <>{parts.map((part, index) => index % 2 ? <strong key={index} className="undo-name"><bdi>{unquote(part)}</bdi></strong> : part)}</>
 }
-/** The same label for an accessible name: curly quotes instead of backticks. */
-const spoken = (text: string) => text.replace(NAME, '“$1”')
+/** The same label as plain text (rail, menus, accessible names): curly quotes instead of backticks. */
+const spoken = (text: string) => text.replace(NAME, (_, name: string) => `“${unquote(name)}”`)
 
 /** The toast text after a move to a session with another project (spec-move-chats §5). */
 function restartText(offer: RestartOffer) {
