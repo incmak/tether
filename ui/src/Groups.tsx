@@ -168,7 +168,7 @@ export function GroupBar({ api, session, pane, hooks, onOpenPane, onUpdate, onNo
     const stacks = [...named, unstacked].map(place => {
       const holdsChat = current === place.id
       const expanded = place.panes.length > 0 && (holdsChat || open.has(place.id))
-      const color = stackColor(place.id)
+      const color = stackColor(place.id, groups?.find(group => group.id === place.id)?.color)
       const count = place.panes.filter(item => needsYou(item.state)).length
       const label = `${place.name}, ${tabCount(place.panes.length)}, ${needsCount(count)}, ${expanded ? 'open' : 'closed'}`
       return { place, expanded, color, pill: <button type="button" className={dragged === place.id ? 'stack-pill dragging' : 'stack-pill'}
@@ -312,10 +312,10 @@ export function GroupMenu({ api, session, place, order, at, from, hooks, desktop
       : <div className="action-list">
           {desktop && group && <div className="stack-colors" role="group" aria-label="Stack color">
             {STACK_COLORS.map(color => {
-              const chosen = color === stackColor(group.id)
+              const chosen = color === stackColor(group.id, group.color)
               const label = color[0].toUpperCase() + color.slice(1)
               return <button type="button" key={color} aria-label={label} title={label} aria-pressed={chosen} disabled={pending}
-                aria-disabled="true">
+                onClick={() => { if (group.color !== color) void run(() => api('groups/color', { session: session.id, group: group.id, color })) }}>
                 <span data-stack-color={color} aria-hidden="true">{chosen && <Check size={12} strokeWidth={2.5} />}</span>
               </button>
             })}

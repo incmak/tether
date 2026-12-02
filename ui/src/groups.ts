@@ -12,8 +12,9 @@ export const STACK_COLORS = ['grey', 'blue', 'red', 'yellow', 'green', 'pink', '
 export type StackColor = typeof STACK_COLORS[number]
 
 /** An unsaved color follows the stack id, even when its name or position changes. */
-export function stackColor(id: string): StackColor {
+export function stackColor(id: string, saved?: StackColor): StackColor {
   if (!id) return 'grey'
+  if (saved && STACK_COLORS.includes(saved)) return saved
   let hash = 2166136261
   for (const char of id) hash = Math.imul(hash ^ char.charCodeAt(0), 16777619)
   return STACK_COLORS[1 + (hash >>> 0) % (STACK_COLORS.length - 1)]

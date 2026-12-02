@@ -24,7 +24,7 @@ const pane = (id, name, fields = {}) => ({
   thread: `fixture-${id}`, state: 'Idle', agent: 'claude', dir: '/work', writable: true, ...fields,
 })
 
-async function mockStacks(page, { count = 1, theme, titles = TITLES } = {}) {
+async function mockStacks(page, { count = 1, theme, titles = TITLES, rejectColor = false } = {}) {
   const session = titles.map((name, index) => pane(index + 1, name, { group: 'primary' }))
   session.push(
     pane(8, 'Loose notes', { finished: NOW - 20 }),
@@ -77,6 +77,13 @@ async function mockStacks(page, { count = 1, theme, titles = TITLES } = {}) {
         const data = request.postDataJSON()
         actions.push({ endpoint, ...data })
         groups = data.groups.map(id => groups.find(group => group.id === id))
+        return json({ ok: true })
+      }
+      case 'groups/color': {
+        const data = request.postDataJSON()
+        actions.push({ endpoint, ...data })
+        if (rejectColor) return route.fulfill({ status: 409, json: { error: 'The stack changed.' } })
+        groups.find(group => group.id === data.group).color = data.color
         return json({ ok: true })
       }
       case 'groups/move': {
@@ -336,6 +343,33 @@ if (require.main === module) {
     assert.equal(await mainMenu.getByRole('button', { name: 'Rename stack' }).count(), 0)
     assert.equal(await mainMenu.getByRole('group', { name: 'Stack color' }).count(), 0)
     assert.equal(await pill(box, '').getAttribute('draggable'), null)
+  })
+
+  test('color choice posts the stack color and the pill updates', async t => {
+    const { page, box, actions } = await fixture(t)
+    const factory = pill(box, 'factory')
+    await factory.click({ button: 'right' })
+    const menu = stackMenu(page)
+    const swatches = menu.getByRole('group', { name: 'Stack color' }).getByRole('button')
+    assert.equal(await swatches.count(), 9)
+    const green = menu.getByRole('button', { name: 'Green' })
+    await green.click()
+    await menu.waitFor({ state: 'hidden' })
+    await visible(box.locator('.tab-stack[data-stack-color="green"] > .stack-pill'))
+    assert.equal(await background(factory), 'rgb(24, 128, 56)')
+    assert.deepEqual(actions, [{ endpoint: 'groups/color', session: '$1', group: 'factory', color: 'green' }])
+  })
+
+  test('a rejected color keeps the saved fill and shows the error in the menu', async t => {
+    const { page, box } = await fixture(t, { rejectColor: true })
+    const factory = pill(box, 'factory')
+    const saved = await background(factory)
+    await factory.click({ button: 'right' })
+    const menu = stackMenu(page)
+    await menu.getByRole('button', { name: 'Blue' }).click()
+    await visible(menu.getByText('The stack changed.'))
+    assert.equal(await background(factory), saved)
+    assert.equal(await menu.getByRole('button', { name: 'Purple' }).getAttribute('aria-pressed'), 'true')
   })
 
   test('pill dragging reorders stacks without changing their colors', async t => {
