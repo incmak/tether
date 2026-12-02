@@ -1332,6 +1332,9 @@ def _idle_source(link, cap, turn_read):
     source, started_at, finished_at = turn_read
     pending = cap.get('review_prompts', [])
     feedback = cap.get('feedback_turn')
+    grant_marker = ['review-grant', feedback['sent_at']] if feedback else None
+    if grant_marker not in pending:
+        grant_marker = None
     observed = ('restart' in cap or link['seen_working'] or
                 feedback and feedback['phase'] == 'working'
                 and any([kind, feedback['sent_at']] in pending for kind in ('review-correction', 'review-grant')))
@@ -1348,6 +1351,8 @@ def _idle_source(link, cap, turn_read):
         for index, marker in enumerate(pending):
             if source != _prompt_kind(marker) and not (clipped and not link.get('worker_busy_send')):
                 continue
+            if clipped and marker == grant_marker and feedback['phase'] != 'working':
+                continue  # A new link can have seen_working set before it has observed a turn.
             if (not isinstance(marker, str) and
                     (turn_at is not None and turn_at < marker[1]
                      or finished_at is not None and finished_at < marker[1])):
@@ -1359,15 +1364,26 @@ def _idle_source(link, cap, turn_read):
             cap['review_prompts'] = pending
         else:
             cap.pop('review_prompts', None)
-    if not pending and cap.get('paused') != UPGRADE_PAUSE:
-        cap.pop('review_turn_at', None)
-    elif pending and finished_at is not None and fresh:
-        cap['review_turn_at'] = finished_at
     if feedback:
         sent_at = feedback['sent_at']
         after_send = ((turn_at is None or turn_at >= sent_at) and
                       (finished_at is None or finished_at >= sent_at))
-        if after_send and source in ('review-feedback', 'review-summary', 'review-correction', 'review-grant'):
+        if grant_marker is not None:
+            # A start time comes from a prompt with a reply. An old watcher may already have recorded its finish.
+            later_turn = _is_time(started_at) and (finished_at is None or finished_at >= started_at)
+            if after_send and (source == 'review-grant' or later_turn or feedback['phase'] == 'working' and fresh):
+                cap.pop('feedback_turn')
+                pending = [marker for marker in pending if marker != grant_marker]
+                if pending:
+                    cap['review_prompts'] = pending
+                else:
+                    cap.pop('review_prompts', None)
+                if source == 'user' and started_at is not None:
+                    cap.setdefault('restart', _restart_state(cap))
+                elif not unbound and source not in ('review-summary', 'review-notice'):
+                    # Reuse the between-polls grant path for a link that never saw the worker Working.
+                    source = 'review-grant'
+        elif after_send and source in ('review-feedback', 'review-summary', 'review-correction', 'review-grant'):
             cap.pop('feedback_turn')
         elif feedback['phase'] == 'queued':
             # An idle tick can be the end of the turn that was already running when we queued feedback.
@@ -1384,6 +1400,10 @@ def _idle_source(link, cap, turn_read):
                 cap.setdefault('restart', _restart_state(cap))
             elif source == 'user' or clipped:
                 source = 'review-feedback'
+    if not pending and cap.get('paused') != UPGRADE_PAUSE:
+        cap.pop('review_turn_at', None)
+    elif pending and finished_at is not None and fresh:
+        cap['review_turn_at'] = finished_at
     if cap.get('paused') == UPGRADE_PAUSE:
         # Only a new user prompt can release an upgrade pause. An old turn may still be running at migration.
         if source == 'unknown' or (source == 'user' and started_at is not None
