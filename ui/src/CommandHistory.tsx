@@ -8,7 +8,7 @@ import { useModal } from './hooks'
 import { SelectMenu } from './SelectMenu'
 import { SkeletonRows } from './Skeleton'
 import { dayKey, fmtDate, fmtDateTime, fmtTime, sameDay, useTetherZone, useTetherZoneConfirmed, zonedTime, zoneParts } from './zone'
-import { confirmation, dayEdge, exchanges, recordKey, type Exchange, type HistoryEntry } from './commandHistory'
+import { confirmation, dayEdge, exchanges, recordKey, rowRecords, type Exchange, type HistoryEntry } from './commandHistory'
 import './ActivityLog.css'
 import './CommandHistory.css'
 
@@ -91,11 +91,11 @@ function DeleteDialog({ api, zone, zoneReady, facets, start, onClose, onDeleted 
   const today = dayKey(now, zone)
   const projects = facets?.projects ?? []
   const [mode, setMode] = useState<Mode>(start.mode)
-  // Empty means today in Tether's zone, worked out at each render: the default follows the zone once the server
-  // confirms it. A day the person picks stays as picked.
-  const [fromPick, setFrom] = useState('')
-  const [toPick, setTo] = useState('')
-  const from = fromPick || today, to = toPick || today
+  // Null means not touched: today in Tether's zone, worked out at each render, so it follows the zone once the server
+  // confirms it. A picked day stays, and a cleared field stays empty.
+  const [fromPick, setFrom] = useState<string | null>(null)
+  const [toPick, setTo] = useState<string | null>(null)
+  const from = fromPick ?? today, to = toPick ?? today
   const [project, setProject] = useState(start.project || projects[0]?.name || '')
   const [keyword, setKeyword] = useState(start.keyword)
   // A count answers one round. Each change starts a new round and asks again, even when the scope comes out the same
@@ -207,6 +207,8 @@ export function CommandHistory({ api }: { api: Api }) {
   // The load error and the Load more state belong to one query; a new query starts without them.
   const [failure, setFailure] = useState<{ key: string; text: string } | null>(null)
   const [moreState, setMoreState] = useState<{ key: string; state: string } | null>(null)
+  // The open row question, for one row and its exact records (rowRecords): if Load more or a reload changes the
+  // row's records, the question closes instead of growing to cover records the person did not see.
   const [asking, setAsking] = useState<{ key: string; busy: boolean; error: string } | null>(null)
   const [dialog, setDialog] = useState<{ mode: Mode; keyword: string; project: string } | null>(null)
   const [notice, setNotice] = useState('')
@@ -265,11 +267,14 @@ export function CommandHistory({ api }: { api: Api }) {
     setReload(value => value + 1)
   }
   async function deleteOne(exchange: Exchange, at: number) {
-    setAsking({ key: exchange.key, busy: true, error: '' })
+    const records = rowRecords(exchange)
+    const confirm = confirmation(exchange.entries)
+    if (!confirm) { setAsking({ key: records, busy: false, error: 'This entry came without its check. Reload the list, then try again.' }); return }
+    setAsking({ key: records, busy: true, error: '' })
     try {
       // Each shown record by id and time, with their token: the server deletes these and nothing else.
       const shown = exchange.entries.map(entry => ({ id: entry.id, time: entry.time }))
-      const answer = await api<{ removed: number }>('command-history/delete', { entries: shown, confirm: confirmation(exchange.entries) })
+      const answer = await api<{ removed: number }>('command-history/delete', { entries: shown, confirm })
       setPage(current => current && { ...current, entries: current.entries.filter(entry => !exchange.entries.some(gone => recordKey(gone) === recordKey(entry))) })
       deleted(answer.removed)
       // Focus moves to the delete button of the row that took this one's place, so several rows go one after another.
@@ -279,8 +284,9 @@ export function CommandHistory({ api }: { api: Api }) {
         if (next) next.focus(); else heading.current?.focus()
       })
     } catch (failure) {
-      if (changed(failure)) setReload(value => value + 1)
-      setAsking({ key: exchange.key, busy: false, error: changed(failure) ? 'This entry changed on the server. The list is reloading.' : failed(failure) })
+      // The reload can change the row's records; the question then closes, so the page status says it too.
+      if (changed(failure)) { setNotice('That entry changed on the server, so nothing was deleted. Check it, then delete again.'); setReload(value => value + 1) }
+      setAsking({ key: records, busy: false, error: changed(failure) ? 'This entry changed on the server. The list is reloading.' : failed(failure) })
     }
   }
 
@@ -312,8 +318,8 @@ export function CommandHistory({ api }: { api: Api }) {
     }, []).map(day => <li key={day[0].key} className="audit-day">
       <h4>{dayHeading(day[0].time, now, zone)}</h4>
       <ul className="audit-list">{day.map(exchange => <Row key={exchange.key} exchange={exchange}
-        asking={asking?.key === exchange.key} busy={asking?.key === exchange.key && asking.busy} error={asking?.key === exchange.key ? asking.error : ''}
-        onAsk={() => { refocus.current = false; setNotice(''); setAsking({ key: exchange.key, busy: false, error: '' }) }} onCancel={() => setAsking(null)} onDelete={() => void deleteOne(exchange, groups.indexOf(exchange))} />)}</ul>
+        asking={asking?.key === rowRecords(exchange)} busy={asking?.key === rowRecords(exchange) && asking.busy} error={asking?.key === rowRecords(exchange) ? asking.error : ''}
+        onAsk={() => { refocus.current = false; setNotice(''); setAsking({ key: rowRecords(exchange), busy: false, error: '' }) }} onCancel={() => setAsking(null)} onDelete={() => void deleteOne(exchange, groups.indexOf(exchange))} />)}</ul>
     </li>)}</ol>
     {more && more !== 'loading' && <p className="error" role="alert">Could not load more. {more}</p>}
     {live.next ? <button type="button" className="secondary audit-more" disabled={more === 'loading'} onClick={() => void loadMore()}>{more === 'loading' ? 'Loading…' : more ? 'Try again' : 'Load more'}</button>

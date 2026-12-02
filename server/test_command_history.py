@@ -162,6 +162,27 @@ class StoreTests(HistoryFixture):
         self.assertEqual(history._delete(studio, confirm=history.preview(studio)['confirm']), 2)
         self.assertEqual([saved['id'] for saved in history.search()['entries']], ['other-01'])
 
+    def test_token_refuses_a_record_saved_again_with_the_same_time_and_id(self):
+        first = history.append(entry('same-key-1', text='First words.'))
+        seen = history.preview(history._ids_selector(['same-key-1']))
+        history._delete(history._ids_selector(['same-key-1']))
+        month = self.directory / 'history-2026-11.jsonl'
+        with month.open('ab') as file:
+            file.write(json.dumps(dict(first, text='Other words.')).encode() + b'\n')
+        with self.assertRaises(history.Changed) as changed:
+            history._delete(history._ids_selector(['same-key-1']), confirm=seen['confirm'])
+        self.assertEqual(changed.exception.matches, 1)
+        self.assertEqual(history.search()['entries'][0]['text'], 'Other words.')
+
+    def test_search_tokens_are_the_line_tokens_that_confirm_a_row(self):
+        saved = history.append(entry('row-0001'))
+        [shown] = history.search(tokens=True)['entries']
+        self.assertEqual(shown, dict(saved, token=shown['token']))
+        raw = (self.directory / 'history-2026-11.jsonl').read_bytes().splitlines()[0]
+        self.assertEqual(shown['token'], history.line_token(raw))
+        self.assertEqual(history.preview(history._ids_selector(['row-0001']))['confirm'],
+                         history.confirmation([shown['token']]))
+
     def test_entries_selector_keeps_a_reused_id_from_another_month(self):
         self.now.return_value = stamp(2026, 8)
         august = history.append(entry('reused-id', text='Old words.'))
@@ -171,7 +192,7 @@ class StoreTests(HistoryFixture):
             file.write(json.dumps(november).encode() + b'\n')
         shown = {'entries': [{'id': 'reused-id', 'time': november['time']}]}
         self.assertEqual(history.count(history._delete_selector(dict(shown))), 1)
-        token = history.confirmation([(november['time'], 'reused-id')])
+        token = history.confirmation([history.line_token(json.dumps(november).encode())])
         self.assertEqual(history._delete(history._delete_selector(dict(shown)), confirm=token), 1)
         self.assertEqual(history.search()['entries'], [august])
 
@@ -293,6 +314,18 @@ class RouteTests(HistoryFixture):
         handler.send_response.assert_called_once()
         return handler.send_response.call_args.args[0], json.loads(handler.wfile.getvalue())
 
+    def tokened(self, *entries):
+        """The entries as GET answers them: each with the token of its stored line."""
+        lines = {}
+        for path in self.directory.glob('history-*.jsonl'):
+            for raw in path.read_bytes().splitlines():
+                try:
+                    saved = json.loads(raw)
+                except ValueError:
+                    continue
+                lines[(saved.get('time'), saved.get('id'))] = history.line_token(raw)
+        return [dict(item, token=lines[(item['time'], item['id'])]) for item in entries]
+
     def confirmed(self, payload):
         """The payload with the token that a count of it gives, as the UI sends it."""
         status, seen = self.request(history.COUNT_PATH, payload, self.browser)
@@ -357,14 +390,14 @@ class RouteTests(HistoryFixture):
         saved = history.append(entry(project='Tether', result={'status': 'refused'}))
         self.assertEqual(self.request(history.PATH + '?q=BUILD&channel=typed&failed=1&project=Tether',
                                       headers=self.browser, method='GET'),
-                         (200, {'entries': [saved], 'next': None}))
+                         (200, {'entries': self.tokened(saved), 'next': None}))
         self.assertEqual(self.request(history.PATH + '?before=invalid', headers=self.browser, method='GET')[0], 400)
 
     def test_browser_search_treats_blank_filters_as_no_filter(self):
         saved = history.append(entry(project='Tether'))
         self.assertEqual(self.request(history.PATH + '?q=&channel=&failed=&project=&before=',
                                       headers=self.browser, method='GET'),
-                         (200, {'entries': [saved], 'next': None}))
+                         (200, {'entries': self.tokened(saved), 'next': None}))
 
     def test_browser_requests_facets_separately_from_the_filtered_page(self):
         self.now.return_value = stamp(2026, 10)
@@ -378,7 +411,7 @@ class RouteTests(HistoryFixture):
         with (self.directory / 'history-2026-10.jsonl').open('ab') as file:
             file.write(b'corrupt\n')
         query = '?q=build&channel=typed&failed=1&project=beta&before=' + str(newest['time']) + ':nov-other'
-        page = {'entries': [oldest], 'next': None}
+        page = {'entries': self.tokened(oldest), 'next': None}
         summary = {'total': 6, 'oldest': oldest['time'], 'newest': newest['time'],
                    'projects': [{'name': 'alpha', 'count': 1}, {'name': 'beta', 'count': 2},
                                 {'name': 'Zulu', 'count': 1}]}

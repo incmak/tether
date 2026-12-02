@@ -201,7 +201,7 @@ def _cursor(before):
     return int(stamp), entry_id
 
 
-def search(query='', channel=None, failed=False, project=None, before=None, limit=50):
+def search(query='', channel=None, failed=False, project=None, before=None, limit=50, tokens=False):
     older_than = _cursor(before) if before is not None else None
     limit = min(limit, 50)
     if limit <= 0:
@@ -218,7 +218,9 @@ def search(query='', channel=None, failed=False, project=None, before=None, limi
     entries = []
     with _locked() as directory:
         for path in _month_files(directory):
-            candidates = (entry for _, entry in _lines(path) if entry is not None and matches(entry))
+            # With tokens, each entry carries the token of its stored line, for a row delete (see confirmation).
+            candidates = ((dict(entry, token=line_token(raw)) if tokens else entry)
+                          for raw, entry in _lines(path) if entry is not None and matches(entry))
             entries.extend(nlargest(limit + 1 - len(entries), candidates, key=_entry_key))
             if len(entries) > limit:
                 moment, entry_id = _entry_key(entries[limit - 1])
@@ -249,17 +251,23 @@ def facets():
             'oldest': oldest, 'newest': newest}
 
 
+def line_token(raw):
+    """SHA-256 of one stored line, without its line end. Any change of the record, even its words under the same
+    time and id, gives another token."""
+    return sha256(raw.rstrip(b'\r\n')).hexdigest()
+
+
 def _matching(directory, matches):
-    return [_entry_key(entry) for path in _month_files(directory) for _, entry in _lines(path)
+    return [line_token(raw) for path in _month_files(directory) for raw, entry in _lines(path)
             if entry is not None and (matches is None or matches(entry))]
 
 
-def confirmation(keys):
-    """The token that names exactly these records: SHA-256 of their sorted "time:id" lines.
+def confirmation(tokens):
+    """The token that confirms exactly these stored lines: SHA-256 of their sorted line tokens, one per line.
 
     The UI shows the count and sends this token back with the delete; ui/src/commandHistory.ts makes the same token
-    for the records of one row."""
-    return sha256('\n'.join(f'{moment}:{entry_id}' for moment, entry_id in sorted(keys)).encode()).hexdigest()
+    from the line tokens of one row's entries (GET answers carry them)."""
+    return sha256('\n'.join(sorted(tokens)).encode()).hexdigest()
 
 
 def preview(matches):
@@ -424,7 +432,7 @@ def get(handler):
     param = lambda name, default=None: query.get(name, [default])[0]
     try:
         result = search(query=param('q', ''), channel=param('channel') or None, failed=param('failed') == '1',
-                        project=param('project') or None, before=param('before') or None)
+                        project=param('project') or None, before=param('before') or None, tokens=True)
         if param('facets') == '1':
             result['facets'] = facets()
     except ValueError:

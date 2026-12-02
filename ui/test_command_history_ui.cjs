@@ -53,12 +53,10 @@ const reusedEntries = [
   { ...entries[2], time: now - 5000, text: 'Find the invoice.' },
 ]
 
-function confirmation(records) {
-  const lines = [...records]
-    .sort((a, b) => a.time - b.time || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0))
-    .map(({ time, id }) => `${time}:${id}`)
-  return createHash('sha256').update(lines.join('\n')).digest('hex')
-}
+const sha256 = text => createHash('sha256').update(text).digest('hex')
+// The fixture stores each record as this JSON line, without a line end.
+const lineToken = record => sha256(JSON.stringify(record))
+const confirmation = records => sha256(records.map(lineToken).sort().join('\n'))
 
 const allConfirm = confirmation(entries)
 const exchangeDelete = {
@@ -77,9 +75,12 @@ function expectedDay(timeZone = zone) {
   return { today, scope: { from, to: next - 1 } }
 }
 
-function historyFixture({ records = entries, failGet = false, failDelete = false, conflict = false, pageSize = 0 } = {}) {
+function historyFixture({ records = entries, failGet = false, failDelete = false, conflict = false, pageSize = 0, omitTokenFor } = {}) {
   let all = records.map(entry => ({ ...entry }))
   const requests = []
+  function replaceWords({ id, time }, text) {
+    all = all.map(entry => entry.id === id && entry.time === time ? { ...entry, text } : entry)
+  }
   function respond(method, endpoint, params, body) {
     requests.push({ method, endpoint, params, body })
     if (method === 'GET' && endpoint === 'command-history') {
@@ -113,6 +114,7 @@ function historyFixture({ records = entries, failGet = false, failDelete = false
           newest: all[0]?.time ?? null,
         }
       }
+      result.entries = result.entries.map(entry => entry.id === omitTokenFor ? entry : { ...entry, token: lineToken(entry) })
       return { json: result }
     }
     if (method !== 'POST' || !['command-history/count', 'command-history/delete'].includes(endpoint)) {
@@ -131,7 +133,6 @@ function historyFixture({ records = entries, failGet = false, failDelete = false
     if (deleting && conflict) {
       const changed = all.find(match)
       if (scope.entries) changed.time += 1
-      else if (conflict === 'replace') all = all.map(entry => entry === changed ? { ...entry, id: 'replacement' } : entry)
       else all = all.filter(entry => entry !== changed)
       conflict = false
     }
@@ -145,7 +146,7 @@ function historyFixture({ records = entries, failGet = false, failDelete = false
     all = all.filter(entry => !matches.includes(entry))
     return { json: { removed: matches.length } }
   }
-  return { respond, requests }
+  return { respond, requests, replaceWords }
 }
 
 function matchesWord(entry, word) {
@@ -262,8 +263,11 @@ async function main() {
     const shot = name => page.screenshot({ path: path.join(SHOTS, `${name}.png`) })
     const notice = section.locator('.history-notice')
     const status = text => notice.getByText(text, { exact: true }).waitFor()
+    const questions = section.getByRole('group', { name: /^Delete this .*\?$/ })
     const bodies = endpoint => history.requests.filter(request => request.endpoint === `command-history/${endpoint}`).map(request => request.body)
     const reads = () => history.requests.filter(request => request.method === 'GET' && request.endpoint === 'command-history').map(request => Object.fromEntries(request.params))
+    const historyResponse = (method, endpoint) => page.waitForResponse(response =>
+      response.request().method() === method && new URL(response.url()).pathname === `/mobile/api/${endpoint}`)
     async function open(width, options) {
       history = historyFixture(options)
       await page.goto(`${origin}/chat/?session=%251`, { waitUntil: 'load' })
@@ -373,13 +377,39 @@ async function main() {
         await question.getByRole('button', { name: 'Delete', exact: true }).click()
         await question.getByRole('alert').getByText(/This entry changed on the server\. The list is reloading\./).waitFor()
         await reload.requested
-        const response = page.waitForResponse(response =>
-          response.request().method() === 'GET' && new URL(response.url()).pathname === '/mobile/api/command-history')
+        const response = historyResponse('GET', 'command-history')
         reload.release()
         assert.equal((await response).ok(), true)
+        await question.waitFor({ state: 'hidden' })
+        await focused(rowTrash)
         assert.deepEqual(reads(), [{ facets: '1' }, { facets: '1' }])
         assert.deepEqual(bodies('delete'), [exchangeDelete])
-        assert.equal(await notice.count(), 0)
+        await notice.getByText('That entry changed on the server, so nothing was deleted. Check it, then delete again.', { exact: true }).waitFor()
+      })
+      await check('inline delete rejects a text replacement under the same id and time', {}, async () => {
+        const question = await rowQuestion()
+        const replacement = 'Set a timer instead.'
+        history.replaceWords(entries[1], replacement)
+        const reload = holdResponse('command-history', 'GET')
+        const response = historyResponse('POST', 'command-history/delete')
+        await question.getByRole('button', { name: 'Delete', exact: true }).click()
+        const rejected = await response
+        assert.equal(rejected.status(), 409)
+        assert.equal((await rejected.json()).matches, 2)
+        await question.getByRole('alert').getByText(/This entry changed on the server/).waitFor()
+        await reload.requested
+        assert.deepEqual(bodies('delete'), [exchangeDelete])
+        reload.release()
+        await rows.filter({ hasText: replacement }).getByText('Your reminder is set.', { exact: true }).waitFor()
+        // The stored line changed, so the question for the old words closes; the page status keeps the reason.
+        await question.waitFor({ state: 'hidden' })
+        await notice.getByText('That entry changed on the server, so nothing was deleted. Check it, then delete again.', { exact: true }).waitFor()
+      })
+      await check('a missing line token shows the row alert and sends no delete', { omitTokenFor: 'question' }, async () => {
+        const question = await rowQuestion()
+        await question.getByRole('button', { name: 'Delete', exact: true }).click()
+        await question.getByRole('alert').getByText('Could not delete. This entry came without its check. Reload the list, then try again.', { exact: true }).waitFor()
+        assert.deepEqual(bodies('delete'), [])
       })
       await check('deleting the only exchange returns focus to the history heading', { records: entries.slice(0, 2) }, async () => {
         const question = await rowQuestion()
@@ -443,6 +473,27 @@ async function main() {
         assert.deepEqual(bodies('count'), [scope])
       // Hold every prefs answer: the answer to a prefs POST confirms the zone too (prefs.ts rememberZone).
       }, () => { pendingZone = holdResponse('prefs', '*') })
+      await check('clearing the edited From day keeps it empty and sends no count', {}, async () => {
+        await openBulk()
+        const from = dialog.getByLabel('From', { exact: true })
+        const counted = dialog.getByText('4 entries will be deleted.', { exact: true })
+        await counted.waitFor()
+        const recount = holdResponse('command-history/count')
+        await from.fill('2026-10-31')
+        await recount.requested
+        const counts = bodies('count')
+        const { scope } = expectedDay()
+        assert.deepEqual(counts, [scope, { ...scope, from: Date.parse('2026-10-31T04:00:00Z') }])
+        recount.release()
+        await counted.waitFor()
+        await from.fill('')
+        await dialog.getByRole('status').getByText('Choose both days.', { exact: true }).waitFor()
+        assert.equal(await from.inputValue(), '')
+        assert.equal(await submit.isDisabled(), true)
+        // Give the range count's zero-delay timer a turn before checking for an absent request.
+        await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => setTimeout(resolve, 0))))
+        assert.deepEqual(bodies('count'), counts)
+      })
       await check('A word opens from bank search, trims whitespace, and disables deletion for zero matches', {}, async () => {
         await exchange.waitFor()
         await search.fill('bank')
@@ -581,8 +632,8 @@ async function main() {
         assert.deepEqual(bodies('count').slice(-2), [{ all: true }, { all: true }])
         assert.deepEqual(bodies('delete'), [{ all: true, confirm: allConfirm }])
       })
-      await check('replacing the one Studio record rejects the old token and recounts one entry', {
-        records: projectEntries.slice(0, 3), conflict: 'replace',
+      await check('bulk delete rejects a text replacement under the same id and time and recounts one entry', {
+        records: projectEntries.slice(0, 3),
       }, async () => {
         const scope = { project: 'Studio' }
         const counted = dialog.getByText('1 entry will be deleted.', { exact: true })
@@ -593,9 +644,9 @@ async function main() {
         await counted.waitFor()
         assert.deepEqual(bodies('count').filter(body => body.project === 'Studio'), [scope])
 
+        history.replaceWords(projectEntries[2], 'Open the revised notes.')
         const recount = holdResponse('command-history/count')
-        const response = page.waitForResponse(response =>
-          response.request().method() === 'POST' && new URL(response.url()).pathname === '/mobile/api/command-history/delete')
+        const response = historyResponse('POST', 'command-history/delete')
         await submit.click()
         const rejected = await response
         assert.equal(rejected.status(), 409)
@@ -646,10 +697,43 @@ async function main() {
         ])
         assert.equal(await rows.count(), 3)
       })
+      await check('Load more closes the answer row question and returns focus to its trash button', { pageSize: 1 }, async () => {
+        const answerRow = rows.filter({ hasText: 'Your reminder is set.' })
+        await answerRow.getByRole('button', { name: 'Delete this entry', exact: true }).click()
+        await focused(answerRow.getByRole('button', { name: 'Cancel', exact: true }))
+        assert.deepEqual(await answerRow.locator('.history-words').allTextContents(), ['Your reminder is set.'])
+        await section.getByRole('button', { name: 'Load more', exact: true }).click()
+        await answerRow.getByText('Set a reminder.', { exact: true }).waitFor()
+        await questions.waitFor({ state: 'hidden' })
+        await focused(rowTrash)
+        assert.deepEqual(reads(), [{ facets: '1' }, { before: `${entries[0].time}:${entries[0].id}` }])
+        assert.deepEqual(bodies('delete'), [])
+      })
+      const collisionTime = 1793555999000
+      await check('a record and a turn with matching key parts have separate rows and questions', {
+        records: [
+          { ...entries[2], time: collisionTime, id: '12345678' },
+          { ...entries[0], time: collisionTime - 1000, call: String(collisionTime), turn: 12345678 },
+          { ...entries[1], time: collisionTime - 2000, call: String(collisionTime), turn: 12345678 },
+        ],
+      }, async () => {
+        const standalone = rows.filter({ hasText: 'Open the notes.' })
+        await exchange.waitFor()
+        assert.equal(await rows.count(), 2)
+        assert.deepEqual(await standalone.locator('.history-words').allTextContents(), ['Open the notes.'])
+        assert.deepEqual(await exchange.locator('.history-words').allTextContents(), ['Set a reminder.', 'Your reminder is set.'])
+        await standalone.getByRole('button', { name: 'Delete this entry', exact: true }).click()
+        assert.equal(await questions.count(), 1)
+        assert.equal(await standalone.getByRole('group', { name: 'Delete this entry?' }).count(), 1)
+        assert.equal(await rowTrash.isVisible(), true)
+        await standalone.getByRole('button', { name: 'Cancel', exact: true }).click()
+        await rowQuestion()
+        assert.equal(await questions.count(), 1)
+        assert.equal(await standalone.getByRole('button', { name: 'Delete this entry', exact: true }).isVisible(), true)
+      })
       await check('reused ids open one question and delete only the selected record', { records: reusedEntries.slice(0, 2) }, async () => {
         const [selected, kept] = reusedEntries
         const target = rows.filter({ hasText: selected.text })
-        const questions = section.getByRole('group', { name: /^Delete this .*\?$/ })
         await target.waitFor()
         assert.equal(await rows.count(), 2)
         assert.deepEqual(await rows.locator('.history-words').allTextContents(), [selected.text, kept.text])
