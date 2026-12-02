@@ -1,5 +1,6 @@
 """Quiet, fail-open agent hook capture and read-only live state."""
 import json
+import math
 import os
 from pathlib import Path
 import re
@@ -18,10 +19,66 @@ MODES = {'default': '', 'plan': '⏸ plan mode on', 'acceptEdits': '⏵⏵ accep
          'bypassPermissions': '⏵⏵ bypass permissions on'}
 # Slow thinking/replies can take many minutes; bound missed turn events at 30m.
 TURN_MAX_AGE = 1800
+LINEAGE_DEPTH = 32
+LINEAGE_HISTORY = 8
 
 
 def valid_session(session):
     return isinstance(session, str) and re.fullmatch(r'[a-zA-Z0-9-]+', session)
+
+
+def valid_process_identity(pid, started):
+    return (type(pid) is int and pid > 1 and isinstance(started, str)
+            and re.fullmatch(r'[0-9]+(?:\.[0-9]{6})?', started) is not None)
+
+
+def valid_lineage(lineage):
+    if not isinstance(lineage, list) or len(lineage) > LINEAGE_HISTORY:
+        return False
+    for item in lineage:
+        if not isinstance(item, dict):
+            return False
+        at, chain = item.get('at'), item.get('chain')
+        if (type(at) not in (int, float) or type(at) is float and not math.isfinite(at)
+                or not isinstance(chain, list) or not 0 < len(chain) <= LINEAGE_DEPTH):
+            return False
+        if not all(isinstance(pair, list) and len(pair) == 2 and valid_process_identity(*pair) for pair in chain):
+            return False
+    return True
+
+
+def process_lineage():
+    chain = []
+    try:
+        if sys.flags.isolated:
+            here = str(Path(__file__).resolve().parent)
+            if here not in sys.path:
+                sys.path.insert(0, here)  # python -I omits the script's folder.
+        import procinfo
+        if procinfo.DARWIN:  # The parent reader starts ps on macOS.
+            return chain
+        pid = os.getppid()
+        for _ in range(LINEAGE_DEPTH):
+            if pid <= 1:
+                break
+            started = procinfo.start_ticks(pid)
+            if not valid_process_identity(pid, started):
+                break
+            chain.append([pid, started])
+            pid = procinfo.parent(pid)
+    except Exception:
+        pass  # Keep the pairs read before the process lookup failed.
+    return chain
+
+
+def update_lineage(state, now):
+    lineage = state.get('lineage', [])
+    if not valid_lineage(lineage):
+        state.pop('lineage')
+        lineage = []
+    chain = process_lineage()
+    if chain and (not lineage or chain != lineage[-1]['chain']):
+        state['lineage'] = (lineage + [{'at': now, 'chain': chain}])[-LINEAGE_HISTORY:]
 
 
 def short(value):
@@ -214,6 +271,7 @@ def capture(data, now=None, agent='claude'):
             state = {'session_id': session}
         state['agent'] = agent
         update(state, data, now)
+        update_lineage(state, now)
         temporary = folder / (session + '.' + str(os.getpid()) + '.tmp')
         try:
             with os.fdopen(os.open(temporary, os.O_CREAT | os.O_TRUNC | os.O_WRONLY, 0o600), 'w') as stream:

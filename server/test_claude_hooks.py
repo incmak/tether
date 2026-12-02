@@ -13,6 +13,7 @@ from unittest.mock import Mock, patch
 import claude_hooks
 import footer
 import paths
+import procinfo
 import server
 from agent_browser_cli import note
 from own_time import own_time
@@ -40,6 +41,54 @@ class HookTests(unittest.TestCase):
 
     def read(self, now=110):
         return claude_hooks.overlay(self.config, self.screen, now)
+
+    def test_capture_records_changed_lineage_for_both_agents(self):
+        chain = [[43, '2345'], [42, '1234']]
+        with patch.object(procinfo, 'DARWIN', False), patch.object(os, 'getppid', return_value=43), \
+                patch.object(procinfo, 'parent', side_effect={43: 42, 42: 1}.__getitem__), \
+                patch.object(procinfo, 'start_ticks', side_effect={43: '2345', 42: '1234'}.__getitem__) as start:
+            for agent in ('claude', 'codex'):
+                with self.subTest(agent=agent):
+                    target = self.cache / f'hooks/{agent}-1.json'
+                    start.side_effect = {43: '2345', 42: '1234'}.__getitem__
+                    for event, at in (('SessionStart', 100), ('PreToolUse', 101), ('Stop', 102)):
+                        claude_hooks.capture(dict(session_id=agent + '-1', hook_event_name=event), at, agent=agent)
+                    self.assertEqual(json.loads(target.read_text())['lineage'], [{'at': 100, 'chain': chain}])
+                    start.side_effect = {43: '3456', 42: '1234'}.__getitem__
+                    claude_hooks.capture(dict(session_id=agent + '-1', hook_event_name='SessionStart'), 103, agent=agent)
+                    self.assertEqual(json.loads(target.read_text())['lineage'], [
+                        {'at': 100, 'chain': chain}, {'at': 103, 'chain': [[43, '3456'], [42, '1234']]}])
+
+    def test_capture_bounds_lineage_walk_and_history_and_replaces_malformed_history(self):
+        target = self.cache / 'hooks/abc123.json'
+        target.parent.mkdir()
+        target.write_text(json.dumps({'session_id': 'abc123', 'lineage': [{'chain': 'broken'}]}))
+        with patch.object(procinfo, 'DARWIN', False), patch.object(os, 'getppid', return_value=50), \
+                patch.object(procinfo, 'parent', side_effect=lambda pid: pid - 1), \
+                patch.object(procinfo, 'start_ticks') as start:
+            for at in range(100, 110):
+                start.side_effect = lambda pid, at=at: str(at + pid)
+                self.feed('Stop', at)
+                if at == 100:
+                    self.assertEqual(json.loads(target.read_text())['lineage'], [
+                        {'at': 100, 'chain': [[pid, str(100 + pid)] for pid in range(50, 18, -1)]}])
+        self.assertEqual(json.loads(target.read_text())['lineage'], [
+            {'at': at, 'chain': [[pid, str(at + pid)] for pid in range(50, 18, -1)]} for at in range(102, 110)])
+
+    def test_capture_keeps_writing_state_when_lineage_walk_fails(self):
+        target = self.cache / 'hooks/abc123.json'
+        with patch.object(procinfo, 'DARWIN', False), patch.object(os, 'getppid', return_value=43), \
+                patch.object(procinfo, 'parent', return_value=42), \
+                patch.object(procinfo, 'start_ticks', side_effect=OSError('cannot read stat')) as start:
+            self.feed('UserPromptSubmit')
+            state = json.loads(target.read_text())
+            self.assertNotIn('lineage', state)
+            self.assertTrue(state['busy'])
+            start.side_effect = ['2345', ValueError('invalid stat')]
+            self.feed('Stop', 101)
+            state = json.loads(target.read_text())
+            self.assertEqual(state['lineage'], [{'at': 101, 'chain': [[43, '2345']]}])
+            self.assertFalse(state['busy'])
 
     def test_turn_tool_and_mode_contract(self):
         self.screen.update(spinner=None, running=None)
