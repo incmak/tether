@@ -1071,7 +1071,22 @@ def _name_forms(text):
     forms = {text, fold_marks(text)}
     forms |= {unicodedata.normalize('NFKC', form) for form in tuple(forms)}
     forms |= {_bare(form) for form in tuple(forms)}
+    forms |= {_case_split(form) for form in tuple(forms)}
     return forms
+
+
+def _case_split(text):
+    """Text with a space between the words of a joined name: "DoItNow" as "Do It Now", "HTTPServer" as
+    "HTTP Server", "Go2Ahead" as "Go 2 Ahead"."""
+    out = []
+    for index, char in enumerate(text):
+        before = text[index - 1] if index else ''
+        after = text[index + 1:index + 2]
+        if (before.islower() and char.isupper() or before.isupper() and char.isupper() and after.islower()
+                or before.isalnum() and char.isalnum() and before.isalpha() != char.isalpha()):
+            out.append(' ')
+        out.append(char)
+    return ''.join(out)
 
 
 def _bare(text):
@@ -1103,20 +1118,51 @@ def _name_chars(text):
     return {char for form in _name_forms(text) for char in form if not char.isspace()}
 
 
-def _name_words(text):
-    """The words of each name form, each two neighbours written together ("O K" as "ok"), and one spelling
-    for each word in SPOKEN_SPELLINGS."""
-    words = set()
+def _spoken(joined):
+    """joined with each SPOKEN_SPELLINGS spelling replaced. The result is at least half as long as joined."""
+    for spelling, canonical in SPOKEN_SPELLINGS.items():
+        joined = joined.replace(spelling, canonical)
+    return joined
+
+
+def _name_runs(text, longest):
+    """Each run of neighbouring words in a form of the text, written together ("do it now" as "doitnow"), as
+    (run, words, inner). words is the number of words. inner is True for a run of two or more words that does not
+    start or end with a lone "s" (the end of "that's"). Each run also counts with SPOKEN_SPELLINGS applied ("o k"
+    and "okay" as "ok"). A run of three or more words stops once it is longer than twice longest: a spoken spelling
+    at most halves a run, so a longer run cannot match a run of longest characters."""
+    runs = set()
     for form in _name_forms(text):
         parts = norm(form).split()
-        words.update(parts, map(''.join, zip(parts, parts[1:])))
-    return words | {SPOKEN_SPELLINGS[word] for word in words if word in SPOKEN_SPELLINGS}
+        for start, first in enumerate(parts):
+            joined = ''
+            for count, part in enumerate(parts[start:], 1):
+                joined += part
+                if count > 2 and len(joined) > 2 * longest:
+                    break
+                inner = count > 1 and 's' not in (first, part)
+                runs.update({(joined, count, inner), (_spoken(joined), count, inner)})
+    return runs
+
+
+def _joined(text):
+    """Every form of the text with its words written together, also with SPOKEN_SPELLINGS applied."""
+    joined = {''.join(norm(form).split()) for form in _name_forms(text)}
+    return joined | set(map(_spoken, joined))
 
 
 def drop_answer_names_other(text, pending, topics):
-    """True when another topic is saved and the answer could name it: a form of the answer holds a character that is
-    not plain (see PLAIN_ANSWER_MARKS), shares a character with a title that has no letter or digit ("?!"), or has a
-    word that could name the title in any of its forms."""
+    """True when another topic is saved and the answer could name it.
+
+    The answer could name a title when a form of the answer holds a character that is not plain (see
+    PLAIN_ANSWER_MARKS) or shares a character with a title that has no letter or digit ("?!"). It could also name a
+    title when neighbouring answer words, written together, equal neighbouring title words written together, in any
+    number on each side ("good" in "Sounds Good", "do it now" as "DoItNow", "yes" as "Y.E.S."). A title is also
+    split where its case changes or a digit starts or ends ("DoItNow" as "Do It Now"). A title written without
+    spaces or case changes ("doitnowplease") has no known word ends, so two or more neighbouring answer words
+    inside it also name it ("do it now"). One word does not ("it" in "Commit", "yes" in "Yesterday"), and neither do
+    words that start or end with the "s" of "that's" ("sit" in "Visit", "its" in "Credits").
+    """
     others = [topic for topic in topics if topic['id'] != pending.target[0]]
     if not others:
         return False
@@ -1124,16 +1170,20 @@ def drop_answer_names_other(text, pending, topics):
     if not all(map(_plain_answer_char, ''.join(forms))):
         return True
     chars = _name_chars(text)
-    if any(not _name_words(topic['title']) and chars & _name_chars(topic['title']) for topic in others):
+    letters = max(map(len, _joined(text)))
+    titles = [(topic, _name_runs(topic['title'], letters), _joined(topic['title'])) for topic in others]
+    if any(not runs and chars & _name_chars(topic['title']) for topic, runs, _ in titles):
         return True
-    words = _name_words(text)
-    for candidate in words.union(*(form.split() for form in forms)):
+    joined = set().union(*(title_joined for _, _, title_joined in titles))
+    runs = _name_runs(text, max(map(len, joined)))
+    for candidate in {run for run, count, _ in runs if count <= 2}.union(*(form.split() for form in forms)):
         try:
             if friday_notes.find(others, candidate, open_only=False, match_sent=True) is not None:
                 return True
         except friday_notes.NotesError:
             return True
-    return any(words.intersection(_name_words(topic['title'])) for topic in others)
+    title_runs = {run for _, runs, _ in titles for run, _, _ in runs}
+    return any(run in title_runs or inner and any(run in title for title in joined) for run, _, inner in runs)
 
 
 APPROVAL_ANSWERS = frozenset('approve approved yes yeah yep yup ok okay sure allow alright'.split())

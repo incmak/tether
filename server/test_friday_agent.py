@@ -1218,6 +1218,19 @@ class FridayRulesTests(unittest.TestCase):
                 (('Release Notes',), 'Yes\uff0cdelete it\uff01', False),
                 (('\uff01',), 'Yes\uff0cdelete it\uff01', True),
                 (('Good Start', 'Good Ending'), 'Yes, good, delete it', True),
+                # Title words written together, in any number: by case, in one case, as letters, or in part.
+                (('DoItNow',), 'Yes, do it now', True),
+                (('GoRightAhead',), 'Yes, Go Right Ahead, delete it', True),
+                (('doitnow',), 'Yes, do it now', True),
+                (('YesDeleteItNow',), 'Yes, delete it now.', True),
+                (('Y.E.S.',), 'Yes', True),
+                (('DeleteItNowPlease',), 'Yes, delete it.', True),
+                (('doitnowplease',), 'Yes, do it now', True),
+                (('okgoahead',), 'Okay, go ahead.', True),
+                (('Commit',), 'Yes, delete it.', False),
+                (('Yesterday',), 'Yes', False),
+                (('Site Visit',), 'Yes, that\u2019s it.', False),
+                (('Credits',), 'Yes, it\u2019s fine.', False),
                 (('Yes',), 'Yes', True),
                 (('Yes',), 'yeah', False),
                 (('Yes',), 'okay', False),
@@ -4454,6 +4467,31 @@ class FridayAPITests(unittest.IsolatedAsyncioTestCase):
                         self.assertEqual(frames.count(('dispatch', 'drop_notes')), 1)
                         self.assertEqual(confirmed.last_dispatch, dict(args, id=auth['id'], **grants))
 
+    async def test_drop_consent_naming_a_title_written_together_asks_for_plain_yes(self):
+        notes = friday.friday_notes
+        texts = ['Keep the route.', 'Rotate the key!']
+        for title, answer in (('DoItNow', 'Yes, do it now'), ('GoRightAhead', 'Yes, Go Right Ahead, delete it'),
+                              ('doitnow', 'Yes, do it now'), ('doitnowplease', 'Yes, do it now')):
+            for ask, fields, grants, wording in (
+                    ('Drop note 2 from auth', {'note': 2}, {'text': texts[1]},
+                     'Not deleted yet. Should I delete note 2 from Auth: Rotate the key?'),
+                    ('Drop the auth notes', {}, {'count': 2, 'texts': texts},
+                     'Not deleted yet. Should I delete Auth and all 2 of its notes?')):
+                with self.subTest(title=title, ask=ask), TemporaryDirectory() as root, \
+                        patch.object(notes.paths, 'friday_notes', return_value=Path(root)), patch('sys.stderr'):
+                    auth = notes.hold('Auth', texts)
+                    notes.hold(title, ['Tell the team.'])
+                    args = dict(fields, topic='auth')
+                    call = ('drop_notes', args, {'dropped': 'note' if fields else 'topic', 'topic': 'Auth'})
+                    session, readback = await self.tool_flow(ask, [('', 1, [call])])
+                    refused, frames = await self.answer_drop_readback(session, readback, answer, call)
+                    self.assertNotIn(('dispatch', 'drop_notes'), frames)
+                    self.assertEqual([f.text for f in frames if isinstance(f, self.rt.TTSSpeakFrame)],
+                                     [wording + ' Your answer could name another topic. Just yes or no?'])
+                    confirmed, frames = await self.answer_drop_readback(refused, frames, 'Yes', call)
+                    self.assertEqual(frames.count(('dispatch', 'drop_notes')), 1)
+                    self.assertEqual(confirmed.last_dispatch, dict(args, id=auth['id'], **grants))
+
     async def test_drop_consent_naming_part_of_another_topic_asks_for_plain_yes(self):
         notes = friday.friday_notes
         call = ('drop_notes', {'topic': 'auth'}, {'dropped': 'topic', 'topic': 'Auth'})
@@ -4519,7 +4557,8 @@ class FridayAPITests(unittest.IsolatedAsyncioTestCase):
         with TemporaryDirectory() as root, patch.object(notes.paths, 'friday_notes', return_value=Path(root)), \
                 patch('sys.stderr'):
             auth = notes.hold('Auth', ['Rotate the key.'])
-            notes.hold('Release Notes', ['Tell the team.'])
+            for title in ('Release Notes', 'Site Visit', 'Commit'):
+                notes.hold(title, ['Tell the team.'])
             session, readback = await self.tool_flow('Drop the auth notes', [('', 1, [call])])
             for answer in ('Yes, delete it.', 'Yes', 'Yes, that\u2019s it.', 'Yes. Go ahead!',
                            'Yes\uff0cdelete it\uff01'):
