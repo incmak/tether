@@ -283,6 +283,7 @@ def _read(frame, agent):
               'filter': filter_text, 'tabs': tabs, 'more_above': counts['↑'],
               'more_below': counts['↓'], 'hints': hints}
     return {'choice': choice, 'numbered': numbered,
+            'header': header,
             'text': '\n'.join(text for text, _ in rows[header_start + 1:end]).strip(),
             'hint': ' '.join(text.strip() for text, _ in rows[stop:end])}
 
@@ -291,6 +292,46 @@ def parse(frame, agent):
     """Return the active visible choice record, or None for uncertain frames."""
     found = _read(frame, agent)
     return found['choice'] if found is not None else None
+
+
+def numbered_prompt(frame, agent):
+    """Read complete prompt content for alerts, independently of the authority to answer."""
+    if agent == 'claude':
+        current = ask_current(frame)
+        if current is None or current['ellipsis']:
+            return None
+        options = [
+            {'id': item['id'], 'text': item['label'], 'detail': item['description'], 'free': item['kind'] == 'free'}
+            for item in current['options']
+        ]
+        return {'question': current['question'], 'options': options,
+                'menu_identity': [current['index'], current['total'], current['header']]}
+    if agent != 'codex':
+        return None
+
+    # Codex 0.172 app sign-in has its own title, description, URL, instructions, and footer.
+    # A bold line in the preceding chat cannot substitute for those rows.
+    found = _read(frame, agent)
+    if found is None or not found['numbered']:
+        return None
+    choice = found['choice']
+    if choice['more_above'] or choice['more_below']:
+        return None
+    if choice['hints'] != ['tab / ↑ ↓ move', 'enter select', 'esc close']:
+        return None
+    header = [row for row in found['header'] if row[0]]
+    if len(header) != 5 or not _heading(header[0]) or any(not re.match(r'^  \S', text) for text, _ in header):
+        return None
+    app, description, url_label, url, instruction = (text.strip() for text, _ in header)
+    if (description != f'Sign in to {app} on ChatGPT to use it in Codex.'
+            or url_label != 'URL' or not re.fullmatch(r'https://\S+', url)
+            or instruction != 'Sign in to this app in your browser, then return here.'
+            or [(item['id'], item['text']) for item in choice['items']] != [(1, 'Open sign-in URL'), (2, 'Back')]):
+        return None
+    question = ' '.join(text.strip() for text, _ in header)
+    if '…' in question or '...' in question or any(item.get('detail') for item in choice['items']):
+        return None
+    return {'question': question, 'options': choice['items']}
 
 
 def ask_current(frame):
