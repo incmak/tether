@@ -26,7 +26,7 @@ def fixture(*cases, **fields):
                  'cases': list(cases)}, **fields)
 
 
-def call(name, ident='c1', **args):
+def call(name, /, ident='c1', **args):
     return {'id': ident, 'type': 'function',
             'function': {'name': name, 'arguments': json.dumps(args)}}
 
@@ -82,6 +82,32 @@ class IntentEvalTests(unittest.TestCase):
                 self.assertEqual(result['passed'], 1, result['samples'])
                 if refusal := cases[ident]['expect'].get('refusal'):
                     self.assertEqual([item['blocked'] for item in result['samples'][0]['blocked']], [refusal])
+
+    def test_new_chat_scores_a_readback_and_the_confirmed_request(self):
+        args = {'name': 'Docs', 'agent': 'codex', 'project': 'site', 'prompt': 'Review the header.'}
+        proposal = friday.SendProposal.from_args('new_chat', args, 0)
+        patterns = {**args, 'prompt': r'Review the header\.'}
+        initial = case('new_chat', user='Start a Codex chat for docs.',
+                       expect={'tool': 'new_chat', 'readback_ok': True, 'args': patterns,
+                               'readback_chat': 'Docs', 'readback_tool': 'new_chat'})
+        confirmed = case('new_chat', id='confirmed-new-chat', user='Yes.',
+                         history=[assistant(friday.send_readback(proposal))],
+                         pending={'name': proposal.name, 'chat': proposal.chat, 'payload': proposal.payload,
+                                  'target': list(proposal.target)},
+                         expect={'tool': 'new_chat', 'args': patterns})
+        with TemporaryDirectory() as root:
+            path = Path(root) / 'cases.json'
+            path.write_text(json.dumps(fixture(initial, confirmed)), encoding='utf-8')
+            data = evaluation.load_fixture(path)
+        for example in data['cases']:
+            with self.subTest(id=example['id']):
+                result, _ = self.run_script(example, assistant(tool_calls=[call('new_chat', **args)]), data=data)
+                self.assertEqual(result['passed'], 1, result['fails'])
+                sample = result['samples'][0]
+                if example['id'] == initial['id']:
+                    self.assertIsNone(sample['action'])
+                else:
+                    self.assertEqual(sample['action']['args'], args)
 
     def test_text_reply_and_false_action_claim(self):
         example = case(expect={'tool': None, 'reply': 'it'})

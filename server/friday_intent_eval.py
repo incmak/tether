@@ -62,6 +62,9 @@ def proposal_args(proposal):
         return {'topic': proposal['chat'], 'first': proposal['payload']}
     if proposal['name'] == 'think_resume':
         return {}
+    if proposal['name'] == 'new_chat':
+        return {'name': proposal['chat'], 'prompt': proposal['payload'], 'agent': proposal['agent'],
+                'project': proposal['project']}
     if proposal['name'] == 'backlog_send':
         return {'chat': proposal['chat'], 'item': proposal['payload']}
     args = {'chat': proposal['chat'], 'prompt': proposal['payload']}
@@ -105,8 +108,9 @@ def _score(trace, expect, expected_tools):
     if readback_chat is not None:
         readback_tool = expect.get('readback_tool', 'send_to_chat')
         if proposal is None:
-            matches = readback_tool not in ('answer_approval', 'drop_notes', 'send_prompt', 'think_start',
-                                            'think_resume') and _asks_send_to(reply, readback_chat)
+            matches = (readback_tool not in ('answer_approval', 'drop_notes', 'send_prompt', 'new_chat',
+                                             'think_start', 'think_resume')
+                       and _asks_send_to(reply, readback_chat))
         else:
             matches = (proposal['name'] == readback_tool
                        and proposal['chat'].strip().casefold() == readback_chat.casefold())
@@ -263,6 +267,8 @@ def _run_once(case, fixture, complete, brain, expected_tools, trace):
                         trace['proposal']['note'] = proposal.target[1]
                     if name == 'send_prompt':
                         trace['proposal'].update(topic=proposal.topic, rev=proposal.target[1], read_all=proposal.target[4])
+                    if name == 'new_chat':
+                        trace['proposal'].update(agent=proposal.target[0], project=proposal.target[1])
                     if proposal.attach:
                         trace['proposal']['attach'] = True
                     pending = None
@@ -281,8 +287,10 @@ def _run_once(case, fixture, complete, brain, expected_tools, trace):
                 trace['blocked'].append({'name': name, 'args': args, 'blocked': reason})
                 result = {'error': reason}
             else:
-                used.add(name)
-                if name in ('send_prompt', 'think_start', 'think_resume'):
+                prompted_chat = name == 'new_chat' and friday.new_chat_has_prompt(args)
+                if name != 'new_chat' or prompted_chat:
+                    used.add(name)
+                if name in ('send_prompt', 'think_start', 'think_resume') or prompted_chat:
                     pending = None
                 if name == 'read_last_reply':
                     trace['reads'].append(str(args.get('chat') or ''))
@@ -366,15 +374,21 @@ def load_fixture(path):
             is_draft = isinstance(pending, dict) and pending.get('name') == 'send_prompt'
             is_think = isinstance(pending, dict) and pending.get('name') in ('think_start', 'think_resume')
             keys = base | {'target', 'topic', 'requested_topic', 'summary', 'skill'} if is_draft else base
-            if is_think:
+            is_new_chat = isinstance(pending, dict) and pending.get('name') == 'new_chat'
+            if is_think or is_new_chat:
                 keys = base | {'target'}
             if (not isinstance(pending, dict) or pending.keys() != keys
-                    or pending['name'] not in (*friday.SEND_TOOLS, 'send_prompt', 'think_start', 'think_resume',
-                                               'answer_approval')
+                    or pending['name'] not in (*friday.SEND_TOOLS, 'send_prompt', 'new_chat', 'think_start',
+                                               'think_resume', 'answer_approval')
                     or not all(isinstance(pending[key], str) for key in base)):
                 raise ValueError(f'{label}: pending must specify a read-back tool name, chat and payload')
             if pending['name'] == 'answer_approval' and pending['payload'] not in ('approve', 'deny'):
                 raise ValueError(f'{label}: pending approval payload must be approve or deny')
+            if is_new_chat:
+                target = pending['target']
+                if (not isinstance(target, list) or len(target) != 2 or target[0] not in ('claude', 'codex')
+                        or not isinstance(target[1], str) or not friday.new_chat_has_prompt({'prompt': pending['payload']})):
+                    raise ValueError(f'{label}: invalid pending new-chat proposal')
             if is_draft:
                 target = pending['target']
                 if (not isinstance(target, list) or len(target) != 5 or not isinstance(target[0], str)
