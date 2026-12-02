@@ -12,6 +12,7 @@ import time
 from pathlib import Path
 from urllib.parse import quote, urlsplit
 from uuid import uuid4
+import attention
 import injected_prompts
 import paths
 from notification_priority import classify
@@ -29,6 +30,8 @@ KEYS = paths.private_file('push_keys.json')
 STORE = paths.CACHE / 'push_subscriptions.json'
 MUTED = paths.CACHE / 'push_muted.json'
 SETTINGS = paths.CACHE / 'push_settings.json'
+TURNS = paths.CACHE / 'push_turns.json'
+TURN_RETENTION = 7 * 86400
 DEFAULT_DELIVERY = {'urgent': 'sound', 'important': 'sound', 'low': 'off'}
 PANE_LEVELS = ('all', 'important', 'urgent', 'off')
 PANE_ID = re.compile(r'^%\d{1,6}$')
@@ -38,12 +41,12 @@ LOCK = threading.Lock()
 
 
 def notification_title(entry):
-    """Session name plus the pane's own name, not the "session:0.1" label."""
+    """The pane's own name followed by the session name."""
     # tmux_session is the session id ("$0"); the name is the label without its ":W.P" pane position.
     session = re.sub(r':\d+\.\d+$', '', entry.get('label') or '')
     pane = entry.get('pane_name') or entry.get('agent_name') or ''
     if session and pane and pane != session:
-        return f'{session} · {pane}'
+        return f'{pane} · {session}'
     return pane or session or entry.get('label') or 'Agent'
 
 
@@ -350,14 +353,39 @@ class Notifier:
 
     MESSAGES = {'done': 'Finished', 'approval': 'Needs approval', 'input': 'Needs your input'}
 
-    def __init__(self, send, watching=lambda session: False, settle=4, minimum_work=5, clock=time.monotonic, muted=lambda: (), reply=lambda entry: '', context=None, levels=lambda: {}, delivery=lambda: DEFAULT_DELIVERY, finished_low=lambda entry: False, quiet=lambda entry: False):
+    def __init__(self, send, watching=lambda session: False, settle=4, minimum_work=5, clock=time.monotonic, muted=lambda: (), reply=lambda entry: '', context=None, levels=lambda: {}, delivery=lambda: DEFAULT_DELIVERY, finished_low=lambda entry: False):
         self.send, self.watching, self.settle, self.minimum_work, self.clock, self.muted = send, watching, settle, minimum_work, clock, muted
         self.reply, self.context, self.levels, self.delivery = reply, context, levels, delivery
         self.finished_low = finished_low
-        self.quiet = quiet
         self.seen = {}
+        self.turns_file = TURNS
+        self.turns = load(self.turns_file)
 
-    def observe(self, entry, status):
+    def user_delivery(self, entry):
+        self._turn_event(entry, 'user_at')
+
+    def _turn_event(self, entry, event):
+        """Record a user send or turn end and return the proof before this event."""
+        pane, thread = entry['id'], entry.get('thread')
+        with LOCK:
+            now = time.time()
+            cutoff = now - TURN_RETENTION
+            self.turns = {pane: turn for pane, turn in self.turns.items()
+                          if isinstance(turn, dict) and 'thread' in turn
+                          and all(type(turn.get(key)) in (int, float) for key in ('user_at', 'ended_at'))
+                          and max(turn['user_at'], turn['ended_at']) >= cutoff}
+            turn = self.turns.get(pane)
+            if turn is None or turn['thread'] != thread:
+                turn = self.turns[pane] = {'thread': thread, 'user_at': 0, 'ended_at': 0}
+            user_turn = turn['user_at'] > turn['ended_at']
+            turn[event] = now
+            try:
+                save(self.turns, self.turns_file)
+            except OSError as exc:
+                print(f'Could not save push turn history: {exc}', file=sys.stderr)
+            return user_turn
+
+    def observe(self, entry, status, *, opened_by_tab=False):
         if not isinstance(status, dict):
             return
         state, now = status.get('state'), self.clock()
@@ -377,16 +405,19 @@ class Notifier:
             kind = 'done'
         if state == 'Idle' and kind is None and record['worked'] is not None and now - record['since'] >= self.settle:
             record['worked'] = None  # a turn too short to be worth a notification
+            self._turn_event(entry, 'ended_at')
         if kind is None or now - record['since'] < self.settle or record['sent'] == (kind, token):
             return
         record['sent'] = (kind, token)
+        user_turn = False
         if kind == 'done':
             record['worked'] = None
+            user_turn = self._turn_event(entry, 'ended_at')
         if self.watching(entry['id']) or entry['id'] in self.muted():
             return
         reply, records, unknown = '', [], False
-        attention = status.get('attention') if isinstance(status.get('attention'), dict) else {}
-        if kind == 'done' or (kind == 'input' and not (attention.get('question') or attention.get('text'))):
+        ask = status.get('attention') if isinstance(status.get('attention'), dict) else {}
+        if kind == 'done' or (kind == 'input' and not (ask.get('question') or ask.get('text'))):
             try:
                 if self.context:
                     reply, records = self.context(entry)
@@ -397,24 +428,28 @@ class Notifier:
             except Exception:  # A broken transcript must not prevent delivery.
                 pass
         priority, preview = classify(kind, entry.get('agent'), records, reply, entry=entry, source_unknown=unknown)
-        if kind == 'done' and priority == 'important' and self.finished_low(entry):
+        if kind == 'done' and priority == 'important' and (self.finished_low(entry) or (opened_by_tab and not user_turn)):
             priority = 'low'
-        if priority != 'urgent' and self.quiet(entry):
-            return
         mode = self.delivery().get(priority, DEFAULT_DELIVERY[priority])
         if mode == 'off' or not allows(self.levels().get(entry['id'], 'all'), priority):
             return
         payload = {'title': notification_title(entry), 'body': self.MESSAGES[kind], 'tag': 'session-' + entry['id'],
                    'session': entry['id'], 'priority': priority, 'silent': mode == 'silent', 'url': '/mobile/#session=' + quote(entry['id'], safe='')}
         pending = status.get('approval') if kind == 'approval' and isinstance(status.get('approval'), dict) else {}
-        summary = approval_summary(pending.get('text'))
-        if kind in ('done', 'input'):
-            attention = status.get('attention') if isinstance(status.get('attention'), dict) else {}
-            summary = reply_summary(attention.get('question') or attention.get('text')) if kind == 'input' else ''
-            if not summary:
-                summary = reply_summary(preview)
-        if summary:
-            payload['body'] = self.MESSAGES[kind] + ': ' + summary  # say what it wants, not only that it waits
+        if kind == 'done':
+            if priority == 'urgent':
+                if urgent := attention.urgent_text(reply):
+                    payload['body'] = 'Urgent: ' + urgent
+                else:
+                    _, question = attention.reply_ask(reply)
+                    payload['body'] = 'Needs you: ' + question if question else 'Needs you'
+            elif summary := reply_summary(preview):
+                payload['body'] = summary
+        else:
+            summary = (approval_summary(pending.get('text')) if kind == 'approval'
+                       else reply_summary(ask.get('question') or ask.get('text')) or reply_summary(preview))
+            if summary:
+                payload['body'] += ': ' + summary
         quick = quick_approval(pending)
         if quick:
             # The service worker answers with this exact id; the server refuses it once the prompt on screen changes.
