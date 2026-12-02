@@ -409,6 +409,33 @@ class PreviewAskTests(unittest.TestCase):
             with self.subTest(count=count):
                 self.assertIsNone(choice_state.ask_current(frame.replace('52 lines', count + ' lines')))
 
+    def test_clip_marker_has_exactly_three_dashes_on_each_side(self):
+        # B776 review round 4: Claude 2.1.334 draws "├─── ✂ ─── N lines"; other dash runs are refused before any
+        # width test. Real captures: one row at 120 columns (long-120), wrapped at 44 and 47 columns.
+        long = self.frame('long-120')
+        self.assertIn('├─── ✂ ─── 38 lines hidden ─', terminal.ANSI_SGR.sub('', long))
+        menu = terminal.verified_numbered_menu(self.entry('long'), long)
+        self.assertEqual([item['text'] for item in menu['options']], ['Tall', 'Short', 'Chat about this'])
+        for name in ('q1-44', 'q1-47', 'long-120'):
+            frame = self.frame(name)
+            self.assertIsNotNone(choice_state.ask_current(frame))
+            for reason, changed in (('long left', frame.replace('├─── ✂', '├──── ✂')),
+                                    ('short left', frame.replace('├─── ✂', '├── ✂')),
+                                    ('long right', frame.replace('✂ ─── ', '✂ ──── ')),
+                                    ('short right', frame.replace('✂ ─── ', '✂ ── '))):
+                with self.subTest(name=name, reason=reason):
+                    self.assertNotEqual(changed, frame)
+                    self.assertIsNone(choice_state.ask_current(changed))
+        # A fake wrapped marker made wide with extra dashes, in frames where the real marker fits on one row.
+        for name in ('q1-120', 'mixed-q1-120', 'single-120'):
+            rows = self.frame(name).split('\n')
+            bottom = next(i for i, row in enumerate(rows) if '└' in row)
+            plain = terminal.ANSI_SGR.sub('', rows[bottom])
+            column = plain.index('└')
+            wide = [plain[:column] + '├' + '─' * 90 + ' ✂ ─── 5 lines', plain[:column] + 'hidden ┤']
+            with self.subTest(name=name, reason='padded wrap'):
+                self.assertIsNone(choice_state.ask_current('\n'.join(rows[:bottom] + wide + rows[bottom:])))
+
     def test_refuses_labels_that_read_the_same(self):
         # The screen shows labels only, so two labels equal after whitespace cannot be told apart.
         frame = (self.frame('q1-120').replace('One open at a time', 'Pill color' + ' ' * 8, 1)
