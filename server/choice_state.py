@@ -325,8 +325,9 @@ def _preview_ask_options(rows, item_row):
         if width > column or '\t' in text[:cut]:
             return None
         left, right = text[:cut].rstrip(), text[cut:]
-        # Claude marks a cut preview with one "✂ N lines hidden" row just above the bottom edge. In a narrow pane
-        # the marker wraps: "├─── ✂ ─── N lines" and then "hidden ┤". A marker anywhere else is refused.
+        # Claude 2.1.334 marks a preview cut by two or more lines with one "✂ N lines hidden" row just above the
+        # bottom edge. When that row is wider than the box it wraps: "├─── ✂ ─── N lines", then "hidden ┤".
+        # A marker anywhere else, a wrap that was not needed, or a count under two is refused.
         if clipped == 'wrapped':
             if right != 'hidden ┤':
                 return None
@@ -334,9 +335,11 @@ def _preview_ask_options(rows, item_row):
         elif clipped == 'done':
             if right != bottom:
                 return None
-        elif index and (re.fullmatch(r'├─+ ✂ ─+ \d+ lines', right) or
-                        re.fullmatch(r'├─+ ✂ ─+ \d+ lines hidden ─*┤', right) and terminal_columns(right) == box_width):
-            clipped = 'done' if right.endswith('┤') else 'wrapped'
+        elif index and (clip := re.fullmatch(r'├─+ ✂ ─+ (\d+) lines( hidden ─*┤)?', right)) and int(clip[1]) >= 2 and (
+                terminal_columns(right) == box_width if clip[2]
+                # Wrapped only when the one-row marker cannot fit the box.
+                else terminal_columns(right + ' hidden ┤') > box_width):
+            clipped = 'done' if clip[2] else 'wrapped'
         elif not (right == bottom or index == 0 and right == top[0]
                   or right[:1] == right[-1:] == '│' and terminal_columns(right) == box_width):
             return None  # every row down to the bottom edge has both side walls, aligned with the corners

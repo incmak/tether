@@ -385,6 +385,30 @@ class PreviewAskTests(unittest.TestCase):
         moved = rows[:at - 1] + rows[at:at + 2] + [rows[at - 1]] + rows[at + 2:]
         self.assertIsNone(choice_state.ask_current('\n'.join(moved)))
 
+    def test_refuses_a_wrapped_clip_marker_that_fits_on_one_row_or_hides_under_two_lines(self):
+        # B776 review round 3: the two-row marker only appears when the one-row marker is wider than the box,
+        # and Claude 2.1.334 marks a cut only when at least two lines are hidden.
+        for name in ('q1-120', 'mixed-q1-120', 'single-120'):
+            rows = self.frame(name).split('\n')
+            bottom = next(i for i, row in enumerate(rows) if '└' in row)
+            plain = terminal.ANSI_SGR.sub('', rows[bottom])
+            column = plain.index('└')
+            wrapped = [plain[:column] + '├─── ✂ ─── 5 lines', plain[:column] + 'hidden ┤']
+            with self.subTest(name=name):
+                self.assertIsNone(choice_state.ask_current('\n'.join(rows[:bottom] + wrapped + rows[bottom:])))
+        # The real narrow captures (44 and 47 columns) wrap the marker and still read and verify.
+        for name in ('q1-44', 'q1-47'):
+            with self.subTest(name=name):
+                self.assertIn('✂', self.frame(name))
+                self.assertTrue(terminal.verified_numbered_menu(self.entry('chrome'), self.frame(name)))
+        # A count under two is refused; the real count still reads.
+        frame = self.frame('q1-44')
+        self.assertIn('52 lines', frame)
+        self.assertIsNotNone(choice_state.ask_current(frame))
+        for count in ('0', '1'):
+            with self.subTest(count=count):
+                self.assertIsNone(choice_state.ask_current(frame.replace('52 lines', count + ' lines')))
+
     def test_refuses_labels_that_read_the_same(self):
         # The screen shows labels only, so two labels equal after whitespace cannot be told apart.
         frame = (self.frame('q1-120').replace('One open at a time', 'Pill color' + ' ' * 8, 1)
