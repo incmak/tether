@@ -194,11 +194,9 @@ button.compact-status-chip[aria-expanded=true] { background: var(--hover); }
   --stack-gap: 4px;
   display: grid;
   gap: var(--stack-gap);
-  /* Let a tab's worth of controls scroll at their minima before adding a second header row. */
+  /* Reserve one whole tab for the scroller. More stacks or tabs add scroll space, independent of the header. */
   contain: inline-size;
-  contain-intrinsic-inline-size: max(var(--stack-tab-min),
-    calc((var(--stack-tab-count) - 1) * var(--stack-tab-min) + var(--closed-pill-count) * var(--stack-pill-min)
-      + var(--stack-gap-count) * var(--stack-gap) + var(--open-pill-width, 0px)));
+  contain-intrinsic-inline-size: var(--stack-tab-min);
 }
 .tab-stack, .stack-tablist {
   display: grid;
@@ -291,6 +289,7 @@ button.compact-status-chip[aria-expanded=true] { background: var(--hover); }
   place-items: center;
   width: 18px;
   height: 18px;
+  border: 1px solid var(--muted);
   border-radius: 50%;
   background: var(--stack-color);
   color: var(--stack-ink);
@@ -298,7 +297,7 @@ button.compact-status-chip[aria-expanded=true] { background: var(--hover); }
 .sheet .stack-colors > button svg { width: 12px; height: 12px; }
 @media (forced-colors: active) {
   .tab-stack[data-open] { border-color: ButtonText; }
-  .stack-colors [data-stack-color] { forced-color-adjust: none; }
+  .stack-colors [data-stack-color] { forced-color-adjust: none; border-color: ButtonText; }
 }
 
 .with-rail .chat-tab-strip [role=tab] {

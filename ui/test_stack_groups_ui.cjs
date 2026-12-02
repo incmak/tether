@@ -24,7 +24,36 @@ const pane = (id, name, fields = {}) => ({
   thread: `fixture-${id}`, state: 'Idle', agent: 'claude', dir: '/work', writable: true, ...fields,
 })
 
-async function mockStacks(page, { count = 1, theme, titles = TITLES, rejectColor = false } = {}) {
+const matrixName = ({ shown, opened, closed }, slot) => `Matrix ${shown}-${opened}-${closed} slot ${slot + 1}`
+const matrixPane = slot => `%${slot * 100 + 10}`
+const matrixOther = index => `matrix-open-${index + 1}`
+const matrixOpen = matrix => ['primary', ...Array.from({ length: 3 }, (_, index) => matrixOther(index)), ...(matrix.closed === 0 ? [''] : [])]
+
+function matrixSessions(matrix, count) {
+  const sessions = [], groups = {}
+  const onlyUnstacked = matrix.opened === 1 && matrix.closed === 0
+  const namedOpen = matrix.opened - (matrix.closed === 0 && !onlyUnstacked ? 2 : 1)
+  for (let slot = 0; slot < count; slot++) {
+    const session = `$${slot + 1}`, first = slot * 100 + 1
+    const named = (id, name) => ({ id, name, project: '' })
+    const other = Array.from({ length: namedOpen }, (_, index) => named(matrixOther(index), `Open work ${index + 1}`))
+    const closed = Array.from({ length: Math.max(matrix.closed - 1, 0) }, (_, index) => named(`matrix-closed-${index}`, `Closed queue ${index + 1}`))
+    groups[session] = onlyUnstacked ? [] : [...other, ...closed, named('primary', GROUPS[0].name)]
+    const task = (id, title, group) => pane(id, title, { tmux_session: session, label: `${matrixName(matrix, slot)}:0.${id}`, group })
+    const target = onlyUnstacked ? '' : 'primary'
+    for (let index = 1; index < matrix.shown; index++) sessions.push(task(first + index, `Check ${index}`, target))
+    // Select the last tab in the shown stack so resizing must reveal it in an overflowing row.
+    sessions.push(task(first + 9, 'Compact layout', target))
+    const extra = onlyUnstacked ? [] : [...other.map(group => group.id), '']
+    extra.forEach((id, index) => {
+      sessions.push(task(first + 20 + index * 2, 'Review the integration handoff', id))
+      sessions.push(task(first + 21 + index * 2, 'Prepare the deployment checklist', id))
+    })
+  }
+  return { sessions, groups }
+}
+
+async function mockStacks(page, { count = 1, theme, titles = TITLES, rejectColor = false, openStacks = [], extraStacks = 0, matrix } = {}) {
   const session = titles.map((name, index) => pane(index + 1, name, { group: 'primary' }))
   session.push(
     pane(8, 'Loose notes', { finished: NOW - 20 }),
@@ -32,20 +61,31 @@ async function mockStacks(page, { count = 1, theme, titles = TITLES, rejectColor
     pane(10, 'Stack context', { group: 'factory', state: 'Working' }),
   )
   let groups = structuredClone(GROUPS)
+  for (let index = 1; index <= extraStacks; index++) {
+    groups.push({ id: `support-${index}`, name: `Support queue ${index}`, project: '' })
+  }
+  const desktop = { count, sidebar: false, inbox: false, panes: session.slice(0, count).map(item => item.id) }
+  if (matrix) {
+    desktop.panes = Array.from({ length: count }, (_, slot) => matrixPane(slot))
+    desktop.guests = desktop.panes.slice(1)
+  }
   const preferences = {
-    selected: '%1', theme, voiceOff: false, voiceSound: false, sideMode: 'sessions', recentStrip: false,
-    layout: { desktop: { count, sidebar: false, inbox: false, panes: session.slice(0, count).map(item => item.id) } },
+    selected: matrix ? matrixPane(0) : '%1', theme, voiceOff: false, voiceSound: false, sideMode: 'sessions', recentStrip: false,
+    layout: { desktop },
   }
   const prefs = prefsStore({ prefs: preferences })
   const actions = []
-  await page.addInitScript(({ preferences, now }) => {
+  const opened = matrix ? Array(count).fill(matrixOpen(matrix)) : [openStacks]
+  const sessionsData = () => matrix ? matrixSessions(matrix, count) : { sessions: session, groups: { $1: groups } }
+  await page.addInitScript(({ preferences, now, opened }) => {
     localStorage.setItem('tmux-chat.prefs.synced', '1')
     localStorage.setItem('tmux-chat.prefs.v1', JSON.stringify(preferences))
     localStorage.setItem('tether.backlog.seen', '1')
     localStorage.setItem('tether.tablet.sessions-panel', 'closed')
+    opened.forEach((ids, slot) => { if (ids.length) localStorage.setItem(`tether.openStacks.$${slot + 1}`, JSON.stringify(ids)) })
     Date.now = () => now * 1000
     if (navigator.connection) Object.defineProperty(navigator.connection, 'saveData', { value: true })
-  }, { preferences, now: NOW })
+  }, { preferences, now: NOW, opened })
   await page.route('**/mobile/api/**', route => {
     const request = route.request()
     const url = new URL(request.url())
@@ -53,7 +93,7 @@ async function mockStacks(page, { count = 1, theme, titles = TITLES, rejectColor
     const json = body => route.fulfill({ json: body })
     switch (endpoint) {
       case 'stream': return route.fulfill({ status: 204 })
-      case 'sessions': return json({ sessions: session, default_thread: 'fixture-1', groups: { $1: groups } })
+      case 'sessions': return json({ ...sessionsData(), default_thread: `fixture-${preferences.selected.slice(1)}` })
       case 'prefs': return json(request.method() === 'POST' ? prefs.post(request.postDataJSON()) : prefs.get())
       case 'layouts': return json({ layouts: [], errors: [] })
       case 'host': return json({ name: 'Fixture' })
@@ -69,7 +109,8 @@ async function mockStacks(page, { count = 1, theme, titles = TITLES, rejectColor
       case 'projects/backlog': return json({ text: '', version: '1', limit: 1000 })
       case 'work/board': return json({ revision: 1, projects: [], items: [], stages: [] })
       case 'chat': {
-        const chat = session.find(item => item.id === url.searchParams.get('session')) ?? session[0]
+        const { sessions } = sessionsData()
+        const chat = sessions.find(item => item.id === url.searchParams.get('session')) ?? sessions[0]
         return json({ session: chat.id, thread: chat.thread, agent: chat.agent, state: chat.state, writable: true, busy: false,
           earlier: 0, messages: [{ id: 'hello', role: 'assistant', text: MESSAGE }] })
       }
@@ -121,7 +162,7 @@ async function open(browser, { dist = DIST, tablet = false, viewport = WIDE, the
       return route.fulfill({ path: file, contentType: TYPES[path.extname(file)] || 'application/octet-stream' })
     })
     const actions = await mockStacks(page, { ...options, theme })
-    await page.goto(ORIGIN + '/chat/?session=%251', { waitUntil: 'domcontentloaded' })
+    await page.goto(`${ORIGIN}/chat/?session=${encodeURIComponent(options.matrix ? matrixPane(0) : '%1')}`, { waitUntil: 'domcontentloaded' })
     await visible(page.locator('.chat-page .chat-scroll').first().getByText(MESSAGE))
     await page.evaluate(() => document.fonts.ready)
     return { context, page, box: header(page), actions, errors }
@@ -135,34 +176,57 @@ async function open(browser, { dist = DIST, tablet = false, viewport = WIDE, the
 const descendingWidths = [1366, ...Array.from({ length: 68 }, (_, index) => 280 + index * 16).reverse()]
 const sweepWidths = [...descendingWidths, ...descendingWidths.slice(0, -1).reverse()]
 
-function sweep(page, checkHits = false) {
-  return page.evaluate(async ({ widths, checkHits }) => {
+async function sweep(page, mode = 'measure') {
+  if (mode === 'controls') await page.keyboard.press('Shift')
+  if (mode === 'hover') await page.exposeFunction('moveSweepPointer', (x, y) => page.mouse.move(x, y))
+  return page.evaluate(async ({ widths, mode }) => {
     const slots = [...document.querySelectorAll('.slots > .slot')]
     const grid = slots[0].parentElement
     const columns = getComputedStyle(grid).gridTemplateColumns.split(' ').length
     const headers = slots.map(slot => slot.querySelector('.chat-panel > .chat-header'))
     const columnDividers = [...grid.querySelectorAll(':scope > .slot-divider.vertical')]
     const result = []
-    let points = 0
-    const check = (control, width, index, strip) => {
-      if (strip.contains(control)) {
-        const view = strip.getBoundingClientRect()
-        const box = control.getBoundingClientRect()
-        if (box.left < view.left) strip.scrollLeft += Math.floor(box.left - view.left)
-        if (box.right > view.right) strip.scrollLeft += Math.ceil(box.right - view.right)
-      }
+    const points = { rest: 0, focus: 0, hover: 0 }
+    const settle = () => new Promise(resolve => {
+      // Observe after the app has mounted its own observer, which reveals the active tab on resize.
+      const observer = new ResizeObserver(() => { observer.disconnect(); resolve() })
+      observer.observe(slots[0])
+    })
+    const show = (control, strip) => {
+      if (!strip.contains(control)) return
+      const view = strip.getBoundingClientRect()
+      const box = control.getBoundingClientRect()
+      if (box.left < view.left) strip.scrollLeft += Math.floor(box.left - view.left)
+      if (box.right > view.right) strip.scrollLeft += Math.ceil(box.right - view.right)
+    }
+    const closeVisible = control => {
+      const style = getComputedStyle(control)
+      return style.visibility === 'visible' && style.display !== 'none' && style.pointerEvents !== 'none'
+    }
+    const check = (control, width, index, strip, state) => {
+      show(control, strip)
       const { left, right, top, bottom } = control.getBoundingClientRect()
       const x = (left + right) / 2, y = (top + bottom) / 2
-      for (const [atX, atY] of [[x, y], [left + 4, y], [right - 4, y], [x, top + 4], [x, bottom - 4]]) {
+      const view = strip.contains(control) ? strip.getBoundingClientRect() : null
+      const scroll = strip.scrollLeft
+      for (const [pointX, atY] of [[x, y], [left + 4, y], [right - 4, y], [x, top + 4], [x, bottom - 4]]) {
+        let atX = pointX
+        // An open pill can be wider than the strip. Scroll each sample into view in that case.
+        if (view && right - left > view.width) {
+          atX -= strip.scrollLeft - scroll
+          if (atX < view.left + 1) strip.scrollLeft += Math.floor(atX - view.left - 1)
+          if (atX > view.right - 1) strip.scrollLeft += Math.ceil(atX - view.right + 1)
+          atX = pointX - (strip.scrollLeft - scroll)
+        }
         const hit = document.elementFromPoint(atX, atY)?.closest('button')
         if (hit !== control) {
           const name = control.getAttribute('aria-label')
-          throw new Error(`${width}px, slot ${index + 1}: ${name} at ${atX},${atY} hit ${hit?.getAttribute('aria-label') || hit?.className || 'no button'}`)
+          throw new Error(`${width}px, slot ${index + 1}, ${state}: ${name} at ${atX},${atY} hit ${hit?.getAttribute('aria-label') || hit?.className || 'no button'}`)
         }
-        points++
+        points[state]++
       }
     }
-    for (const width of widths) {
+    const resize = width => {
       if (slots.length > 1) grid.style.gridTemplateColumns = `repeat(${columns}, ${width}px)`
       for (const slot of slots) { slot.style.inlineSize = `${width}px`; slot.style.flex = 'none' }
       // The app sizes these from the real column widths. Follow the synthetic widths here too.
@@ -171,38 +235,100 @@ function sweep(page, checkHits = false) {
       columnDividers.forEach((divider, index) => {
         divider.style.left = `${slots[index].getBoundingClientRect().right - gridLeft + (gap - divider.offsetWidth) / 2}px`
       })
-      await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)))
+    }
+    const alwaysVisible = tab => tab.ariaSelected === 'true' || tab.getBoundingClientRect().width >= 160
+    if (mode === 'hover') {
+      // Keep each tab under the real mouse across the sweep. Translating the whole app moves every layer
+      // together and leaves the slot, strip, and hit targets at the same relative positions.
+      const shell = slots[0].closest('.app-shell')
+      const translate = shell.style.translate
+      let x = 0, y = 0, target = 0
+      for (const [index, header] of headers.entries()) {
+        const strip = header.querySelector('.stack-tabs')
+        for (const close of strip.querySelectorAll('.tab-close:not(.current)')) {
+          const tab = close.previousElementSibling
+          const atX = Math.floor(innerWidth / 2) + (target++ % 2), atY = Math.floor(innerHeight / 2)
+          let entered = false
+          for (const width of widths) {
+            resize(width)
+            if (alwaysVisible(tab)) continue
+            show(tab, strip)
+            const box = tab.getBoundingClientRect()
+            x += Math.round(atX - (box.left + box.width / 2))
+            y += Math.round(atY - (box.top + box.height / 2))
+            shell.style.translate = `${x}px ${y}px`
+            if (!entered) {
+              await window.moveSweepPointer(atX, atY)
+              entered = true
+            }
+            if (document.elementFromPoint(atX, atY)?.closest('[role="tab"]') !== tab
+                || !tab.matches(':hover') || !closeVisible(close)) {
+              throw new Error(`${width}px, slot ${index + 1}: ${close.ariaLabel} is hidden on mouse hover`)
+            }
+            check(close, width, index, strip, 'hover')
+          }
+        }
+      }
+      shell.style.translate = translate
+      return { rows: result, points }
+    }
+    for (const width of widths) {
+      resize(width)
+      await settle()
       result.push(headers.map((header, index) => [slots[index].getBoundingClientRect().width, header.getBoundingClientRect().height]))
-      if (checkHits) {
+      if (mode === 'active') {
         headers.forEach((header, index) => {
-          const strip = header.querySelector('.stack-tabs')
-          const scroll = strip.scrollLeft
-          const visibleClose = control => {
-            const style = getComputedStyle(control)
-            return style.visibility === 'visible' && style.pointerEvents !== 'none'
+          const strip = header.querySelector('.pane-tabs').getBoundingClientRect()
+          const active = header.querySelector('[role="tab"][aria-selected="true"]').getBoundingClientRect()
+          if (active.left < strip.left - 1 || active.right > strip.right + 1) {
+            throw new Error(`${width}px, slot ${index + 1}: shown tab ${active.left}–${active.right} is clipped by ${strip.left}–${strip.right}`)
           }
-          for (const control of header.querySelectorAll('.stack-pill, [role="tab"], .tab-add, .tab-close')) {
-            if (control.classList.contains('tab-close') && !visibleClose(control)) continue
-            check(control, width, index, strip)
-          }
-          strip.scrollLeft = scroll
         })
+        continue
+      }
+      if (mode === 'measure') continue
+      for (const [index, header] of headers.entries()) {
+        const strip = header.querySelector('.stack-tabs')
+        const scroll = strip.scrollLeft
+        for (const control of header.querySelectorAll('.stack-pill, [role="tab"], .tab-add, .tab-close')) {
+          if (!control.classList.contains('tab-close')) {
+            check(control, width, index, strip, 'rest')
+            continue
+          }
+          const tab = control.previousElementSibling
+          const visibleAtRest = alwaysVisible(tab)
+          if (closeVisible(control) !== visibleAtRest) {
+            throw new Error(`${width}px, slot ${index + 1}: ${control.ariaLabel} has the wrong visibility at rest`)
+          }
+          if (visibleAtRest) {
+            check(control, width, index, strip, 'rest')
+          } else {
+            show(tab, strip)
+            tab.focus({ preventScroll: true })
+            if (!tab.matches(':focus-visible') || !closeVisible(control)) {
+              throw new Error(`${width}px, slot ${index + 1}: ${control.ariaLabel} is hidden on keyboard focus`)
+            }
+            check(control, width, index, strip, 'focus')
+            tab.blur()
+          }
+        }
+        strip.scrollLeft = scroll
       }
     }
     return { rows: result, points }
-  }, { widths: sweepWidths, checkHits })
+  }, { widths: sweepWidths, mode })
 }
 
-async function wrapWidths(browser, compareWith) {
+async function wrapWidths(browser, compareWith, options = {}) {
   const results = []
+  const openIds = ['primary', ...(options.openStacks ?? [])]
   for (const count of [1, 2, 3, 4]) {
-    // Tabs for every slot start in the same open stack.
-    const after = await open(browser, { count })
-    const before = await open(browser, { count, dist: compareWith })
+    const after = await open(browser, { ...options, count })
+    const before = await open(browser, { ...options, count, dist: compareWith })
     try {
       await visible(pill(after.box, 'primary'))
       for (const view of [before, after]) await visible(view.page.locator('.slots > .slot').nth(count - 1).locator('.chat-header-tabs'))
-      assert.deepEqual(await after.page.locator('.tab-stack[data-open] > .stack-pill').evaluateAll(items => items.map(item => item.dataset.groupDrop)), Array(count).fill('primary'))
+      assert.deepEqual(await after.page.locator('.tab-stack[data-open] > .stack-pill').evaluateAll(items => items.map(item => item.dataset.groupDrop)), Array(count).fill(openIds).flat())
       const [{ rows: baseline }, { rows: actual }] = await Promise.all([sweep(before.page), sweep(after.page)])
       const max = Math.max(...baseline.flat().map(([, height]) => height))
       assert.equal(max, 80, `main has a two-row header in the ${count}-slot layout`)
@@ -230,6 +356,37 @@ async function wrapWidths(browser, compareWith) {
     }
   }
   return results
+}
+
+async function refreshMatrix(view, matrix, count, grouped) {
+  await view.page.evaluate(({ count, opened }) => {
+    for (let slot = 0; slot < count; slot++) {
+      const key = `tether.openStacks.$${slot + 1}`, newValue = JSON.stringify(opened)
+      localStorage.setItem(key, newValue)
+      window.dispatchEvent(new StorageEvent('storage', { key, newValue }))
+    }
+    document.dispatchEvent(new Event('visibilitychange'))
+  }, { count, opened: matrixOpen(matrix) })
+  await view.page.waitForFunction(({ panes, grouped, shown, opened, closed, label }) => {
+    const headers = [...document.querySelectorAll('.slots > .slot .chat-panel > .chat-header')]
+    return headers.length === panes.length && headers.every((header, slot) => {
+      const strip = header.querySelector('.pane-tabs')
+      if (!strip?.ariaLabel.includes(label)) return false
+      const active = strip.querySelector('[role="tab"][aria-selected="true"]')
+      if (active?.dataset.pane !== panes[slot]) return false
+      if (!grouped) return strip.querySelectorAll('[role="tab"]').length === shown
+      if (!closed && opened === 1) {
+        return !strip.querySelector('.stack-pill') && strip.querySelectorAll('[role="tab"]').length === shown
+      }
+      return active.closest('.tab-stack')?.querySelectorAll('[role="tab"]').length === shown
+        && strip.querySelectorAll('.stack-pill[aria-expanded="true"]').length === opened
+        && strip.querySelectorAll('.stack-pill[aria-expanded="false"]').length === closed
+    })
+  }, {
+    ...matrix, grouped,
+    panes: Array.from({ length: count }, (_, slot) => matrixPane(slot)),
+    label: `Matrix ${matrix.shown}-${matrix.opened}-${matrix.closed} `,
+  })
 }
 
 async function fixture(t, options) {
@@ -300,6 +457,32 @@ if (require.main === module) {
     assert.equal(await primary.getAttribute('aria-expanded'), 'true')
   })
 
+  test('opening more stacks or adding closed pills keeps the laptop header on one row', async t => {
+    const browser = await getBrowser()
+    t.after(() => browser.close())
+    await t.test('open Factory and Unstacked', async t => {
+      const { context, box, errors } = await open(browser)
+      t.after(() => context.close())
+      await visible(pill(box, 'primary'))
+      assert.equal((await box.boundingBox()).height, 40)
+      for (const id of ['factory', '']) {
+        await pill(box, id).click()
+        assert.equal(await pill(box, id).getAttribute('aria-expanded'), 'true')
+      }
+      assert.equal(await box.locator('.tab-stack[data-open]').count(), 3)
+      assert.equal((await box.boundingBox()).height, 40, 'three open stacks keep one header row')
+      assert.deepEqual(errors, [])
+    })
+    await t.test('12 extra closed stacks', async t => {
+      const { context, box, errors } = await open(browser, { extraStacks: 12 })
+      t.after(() => context.close())
+      await visible(pill(box, 'primary'))
+      assert.equal(await box.locator('.stack-pill[aria-expanded="false"]').count(), 15)
+      assert.equal((await box.boundingBox()).height, 40, 'many closed pills keep one header row')
+      assert.deepEqual(errors, [])
+    })
+  })
+
   test('a chat opened from the rail reveals its closed stack and selected tab', async t => {
     const { page, box } = await fixture(t)
     await sizeSlot(page, 500)
@@ -358,6 +541,70 @@ if (require.main === module) {
     await visible(box.locator('.tab-stack[data-stack-color="green"] > .stack-pill'))
     assert.equal(await background(factory), 'rgb(24, 128, 56)')
     assert.deepEqual(actions, [{ endpoint: 'groups/color', session: '$1', group: 'factory', color: 'green' }])
+  })
+
+  test('every swatch ring and selected check mark contrasts in light and dark', async t => {
+    const browser = await getBrowser()
+    t.after(() => browser.close())
+    for (const theme of ['light', 'dark']) {
+      await t.test(theme, async t => {
+        const { context, page, box, errors } = await open(browser, { theme, viewport: { width: 1280, height: 800 } })
+        t.after(() => context.close())
+        const factory = pill(box, 'factory')
+        await factory.click({ button: 'right' })
+        const menu = stackMenu(page)
+        const swatches = menu.getByRole('group', { name: 'Stack color' }).getByRole('button')
+        await visible(swatches.first())
+        await page.mouse.move(0, 799)
+        const measure = items => items.evaluateAll(buttons => {
+          const luminance = rgb => {
+            const [r, g, b] = rgb.match(/\d+/g).map(value => {
+              const channel = Number(value) / 255
+              return channel <= 0.04045 ? channel / 12.92 : ((channel + 0.055) / 1.055) ** 2.4
+            })
+            return 0.2126 * r + 0.7152 * g + 0.0722 * b
+          }
+          const contrast = (first, second) => {
+            const [high, low] = [luminance(first), luminance(second)].sort((a, b) => b - a)
+            return (high + 0.05) / (low + 0.05)
+          }
+          return buttons.map(button => {
+            const swatch = button.querySelector('[data-stack-color]')
+            const disc = getComputedStyle(swatch)
+            const ring = disc.borderTopStyle === 'solid' && parseFloat(disc.borderTopWidth) > 0
+            const fill = getComputedStyle(button).backgroundColor
+            const adjacent = fill === 'rgba(0, 0, 0, 0)' ? getComputedStyle(button.closest('dialog')).backgroundColor : fill
+            const mark = swatch.querySelector('svg')
+            return {
+              name: button.ariaLabel,
+              ring: ring ? contrast(disc.borderTopColor, adjacent) : 0,
+              mark: mark ? contrast(getComputedStyle(mark).stroke, disc.backgroundColor) : 0,
+            }
+          })
+        })
+        const scores = await measure(swatches)
+        assert.equal(scores.length, 9)
+        const rings = scores.map(({ name, ring }) => `${name} ${ring.toFixed(2)}:1`)
+        t.diagnostic(`Rings: ${rings.join(', ')}`)
+        assert.deepEqual(scores.filter(({ ring }) => ring < 3), [], 'every swatch has a 3:1 ring')
+        const marks = []
+        for (const { name } of scores) {
+          const button = menu.getByRole('button', { name, exact: true })
+          if (await button.getAttribute('aria-pressed') !== 'true') {
+            await button.click()
+            await menu.waitFor({ state: 'hidden' })
+            await visible(box.locator(`.tab-stack[data-stack-color="${name.toLowerCase()}"] > .stack-pill[data-group-drop="factory"]`))
+            await factory.click({ button: 'right' })
+          }
+          assert.equal(await button.getAttribute('aria-pressed'), 'true')
+          const [{ mark }] = await measure(button)
+          assert.ok(mark >= 3, `${name} selected check mark has ${mark.toFixed(2)}:1 contrast`)
+          marks.push(`${name} ${mark.toFixed(2)}:1`)
+        }
+        t.diagnostic(`Check marks: ${marks.join(', ')}`)
+        assert.deepEqual(errors, [])
+      })
+    }
   })
 
   test('a rejected color keeps the saved fill and shows the error in the menu', async t => {
@@ -442,7 +689,8 @@ if (require.main === module) {
       return { width, titleWidth: title.width, gap: right - rightPadding - title.right }
     })
     // Both a long title and the layout's other narrow tab can use the space beside a hidden close button.
-    for (const button of [second, tab(box, '%3')]) {
+    for (const id of ['%2', '%3']) {
+      const button = tab(box, id)
       const idle = await geometry(button)
       assert.equal(idle.width, 96)
       assert.ok(idle.gap >= 0 && idle.gap <= 8, `title ends ${idle.gap}px before the normal right padding`)
@@ -450,6 +698,7 @@ if (require.main === module) {
       const hovered = await geometry(button)
       assert.equal(hovered.width, idle.width)
       assert.ok(hovered.titleWidth < idle.titleWidth, 'hover reserves room for the close button')
+      assert.ok(await reachable(box.locator(`[data-close-for="${id}"]`)), 'mouse hover exposes the close button')
       await page.mouse.move(5, 500)
     }
     const idle = await geometry(second)
@@ -484,25 +733,63 @@ if (require.main === module) {
     }
   })
 
-  test('shrinking and growing keeps the header within main’s height and each visible control clickable', { timeout: 240000 }, async t => {
+  test('the full stack matrix never adds a row and keeps the shown tab in view', { skip: !BASELINE, timeout: 540000 }, async t => {
     const browser = await getBrowser()
     t.after(() => browser.close())
-    if (BASELINE) {
-      const results = await wrapWidths(browser, path.resolve(BASELINE))
-      for (const result of results) t.diagnostic(JSON.stringify(result))
-      assert.ok(results.every(result => !result.wraps.length))
-    }
+    const cases = [2, 8].flatMap(shown =>
+      [1, 2, 3, 4].flatMap(opened => [0, 3, 12].map(closed => ({ shown, opened, closed }))))
     for (const count of [1, 2, 3, 4]) {
+      await t.test(`${count} slot(s)`, async t => {
+        const matrix = { shown: 2, opened: 1, closed: 0 }
+        const after = await open(browser, { count, matrix })
+        t.after(() => after.context.close())
+        const before = await open(browser, { count, matrix, dist: path.resolve(BASELINE) })
+        t.after(() => before.context.close())
+        let points = 0
+        for (const { shown, opened, closed } of cases) {
+          Object.assign(matrix, { shown, opened, closed })
+          await Promise.all([refreshMatrix(before, matrix, count, false), refreshMatrix(after, matrix, count, true)])
+          const [{ rows: baseline }, { rows: candidate }] = await Promise.all([sweep(before.page), sweep(after.page, 'active')])
+          for (const [step, row] of candidate.entries()) {
+            const direction = step < descendingWidths.length ? 'shrinking' : 'growing'
+            for (const [slot, [width, height]] of row.entries()) {
+              const [baseWidth, baseHeight] = baseline[step][slot]
+              assert.equal(width, sweepWidths[step])
+              assert.equal(width, baseWidth)
+              assert.ok(height <= baseHeight,
+                `${shown} tabs, ${opened} open, ${closed} closed, slot ${slot + 1} at ${width}px ${direction}: ${height}px vs ${baseHeight}px`)
+              points++
+            }
+          }
+        }
+        t.diagnostic(`${points} paired header heights and shown-tab visibility checks`)
+        assert.deepEqual(before.errors, [])
+        assert.deepEqual(after.errors, [])
+      })
+    }
+  })
+
+  test('shrinking and growing keeps each visible header control clickable', { timeout: 240000 }, async t => {
+    const browser = await getBrowser()
+    t.after(() => browser.close())
+    const fixtures = [
+      ...[1, 2, 3, 4].map(count => ({ count })),
+      { count: 1, openStacks: ['factory', ''] },
+    ]
+    for (const { count, openStacks } of fixtures) {
       // Each synthetic slot needs to remain inside the viewport for elementFromPoint.
-      const view = await open(browser, { count, viewport: { width: Math.min(count, 3) * 1400 + 100, height: 768 } })
+      const view = await open(browser, { count, openStacks, viewport: { width: Math.min(count, 3) * 1400 + 100, height: 768 } })
       try {
         await visible(view.page.locator('.slots > .slot').nth(count - 1).locator('.stack-tabs'))
-        const { rows, points } = await sweep(view.page, true)
+        const { rows, points } = await sweep(view.page, 'controls')
         for (const row of rows) for (const [width, height] of row) {
           assert.ok(height <= 80, `${width}px: ${height}px`)
           if (width >= (count === 1 ? 1064 : 1112)) assert.equal(height, 40)
         }
-        t.diagnostic(`${count} slots: ${points} center and edge hit checks`)
+        const { points: hovered } = await sweep(view.page, 'hover')
+        assert.ok(points.rest > 0 && points.focus > 0)
+        assert.equal(hovered.hover, points.focus, 'every hidden close button is tested on focus and hover')
+        t.diagnostic(`${count} slots, ${1 + (openStacks?.length ?? 0)} open: ${JSON.stringify({ ...points, hover: hovered.hover })} center and edge hit checks`)
         assert.deepEqual(view.errors, [])
       } finally { await view.context.close() }
     }

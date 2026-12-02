@@ -146,10 +146,7 @@ export const PaneTabs = forwardRef<HTMLDivElement, Props>(function PaneTabs({ se
       expanded ? 'max-content' : 'minmax(var(--stack-pill-min), max-content)',
       ...tabs.map(() => 'minmax(var(--stack-tab-min), max-content)'),
     ]).join(' '),
-    '--stack-tab-count': tasks.length,
-    '--closed-pill-count': stackRows.filter(stack => !stack.expanded).length,
-    '--stack-gap-count': stackRows.length + tasks.length - 1,
-  } as CSSProperties
+  }
   const positions = useRef<TabSnapshot | null>(null)
   const key = stacks ? `${session.id}/stacks` : stripKey(session.id, groupOf(pane, session.groups))
   // Before paint: restore the strip scroll and put the pill on the active tab. Tab sizes change with names and state dots.
@@ -158,13 +155,11 @@ export const PaneTabs = forwardRef<HTMLDivElement, Props>(function PaneTabs({ se
     if (!box) return
     const tabButtons = box.querySelectorAll<HTMLElement>('[role="tab"]')
     const openPills = [...box.querySelectorAll<HTMLElement>('.tab-stack[data-open] > .stack-pill')]
-    const sizeStacks = () => {
+    const updateCloseButtons = () => {
       if (!box.classList.contains('stack-tabs')) return
-      const pillWidth = openPills.reduce((sum, pill) => sum + pill.getBoundingClientRect().width, 0)
-      box.style.setProperty('--open-pill-width', `${pillWidth}px`)
       for (const tab of tabButtons) tab.parentElement?.toggleAttribute('data-wide-close', tab.getBoundingClientRect().width >= 160)
     }
-    sizeStacks()
+    updateCloseButtons()
     box.scrollLeft = scrollByStrip.get(key) ?? 0
     const tabIds = order.split(',')
     const previous = positions.current?.strip === key ? positions.current : undefined
@@ -218,7 +213,7 @@ export const PaneTabs = forwardRef<HTMLDivElement, Props>(function PaneTabs({ se
     // that changes size never pulls back a strip the user scrolled.
     let width = box.clientWidth
     const observer = new ResizeObserver(() => {
-      sizeStacks()
+      updateCloseButtons()
       if (box.clientWidth !== width && swipeScroll.get(box) === undefined) { width = box.clientWidth; reveal() }
       place()
     })

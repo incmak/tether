@@ -881,7 +881,14 @@ test('slot, tab and stack drags keep their own actions', async t => {
     const { x, y } = await centre(locator)
     await page.mouse.move(x, y, { steps })
   }
-  const drag = async (from, to) => { await move(from, 1); await page.mouse.down(); await move(to); await page.mouse.up() }
+  const drag = async (from, to) => {
+    await to.scrollIntoViewIfNeeded()
+    await from.scrollIntoViewIfNeeded()
+    await move(from, 1)
+    await page.mouse.down()
+    await move(to)
+    await page.mouse.up()
+  }
   await visible(tab('%1'))
   await visible(other)
   await drag(tab('%1'), other)
