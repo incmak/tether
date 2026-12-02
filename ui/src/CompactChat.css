@@ -190,13 +190,15 @@ button.compact-status-chip[aria-expanded=true] { background: var(--hover); }
 .with-rail .compact-chat .chat-tab-strip:has(.stack-tabs) { flex: 1 1 auto; }
 .pane-tabs.stack-tabs {
   --stack-tab-min: 96px;
-  --stack-pill-min: 56px;
-  --stack-gap: 4px;
-  display: grid;
-  gap: var(--stack-gap);
-  /* Reserve one whole tab for the scroller. More stacks or tabs add scroll space, independent of the header. */
+  /* Use at most one tab's minimum and the intrinsic width of the shown stack's plain tabs. */
   contain: inline-size;
-  contain-intrinsic-inline-size: var(--stack-tab-min);
+  contain-intrinsic-inline-size: min(var(--stack-tab-min), var(--shown-tabs-width, var(--stack-tab-min)));
+}
+.stack-tabs-row {
+  display: grid;
+  flex: none;
+  inline-size: fit-content;
+  gap: 4px;
 }
 .tab-stack, .stack-tablist {
   display: grid;

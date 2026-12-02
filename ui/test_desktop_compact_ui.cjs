@@ -1222,7 +1222,10 @@ test('Zed tab strip centres fitting tabs and reaches both ends in one and two sl
   t.after(() => browser.close())
   const extraTabs = Array.from({ length: 4 }, (_, index) =>
     makePane(index + 6, `Deployment checklist ${index + 1}`, { group: 'release' }))
+  // Leave spare space at 1280 px after the tabs take equal widths and the pills take their full widths.
+  const fitTitles = { '%1': 'Release plan', '%2': 'Runbook' }
   const fitSessions = BASE.filter(pane => pane.id !== '%3')
+    .map(pane => ({ ...pane, pane_name: fitTitles[pane.id] ?? pane.pane_name }))
   for (const { slots, tabs, sessions, fits, width = 1280 } of [
     { slots: 1, tabs: 7, sessions: [...BASE, ...extraTabs] },
     { slots: 2, tabs: 4, sessions: [...BASE, extraTabs[0]] },

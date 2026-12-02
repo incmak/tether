@@ -18,49 +18,59 @@ const GROUPS = [
   { id: 'checks', name: EMPTY_STACK, project: '' },
 ]
 const TITLES = ['Compact layout', 'Outbox', 'Release check', 'Rail fixes']
+const MIXED_TITLES = ['Outbox', 'Release readiness check', 'Rail fixes', 'Deployment checklist', 'API', 'Session handoff', 'Export audit']
 const TYPES = { '.html': 'text/html', '.js': 'text/javascript', '.css': 'text/css', '.woff2': 'font/woff2', '.svg': 'image/svg+xml' }
 const pane = (id, name, fields = {}) => ({
   id: `%${id}`, tmux_session: '$1', label: `Project:0.${id}`, pane_name: name,
   thread: `fixture-${id}`, state: 'Idle', agent: 'claude', dir: '/work', writable: true, ...fields,
 })
 
-const matrixName = ({ shown, opened, closed }, slot) => `Matrix ${shown}-${opened}-${closed} slot ${slot + 1}`
+const matrixKey = ({ shown, opened, closed, titleLength }) => `Matrix ${shown}-${opened}-${closed}${titleLength ? `-${titleLength}` : ''}`
+const matrixName = (matrix, slot) => `${matrixKey(matrix)} slot ${slot + 1}`
 const matrixPane = slot => `%${slot * 100 + 10}`
 const matrixOther = index => `matrix-open-${index + 1}`
 const matrixOpen = matrix => ['primary', ...Array.from({ length: 3 }, (_, index) => matrixOther(index)), ...(matrix.closed === 0 ? [''] : [])]
 
 function matrixSessions(matrix, count) {
   const sessions = [], groups = {}
-  const onlyUnstacked = matrix.opened === 1 && matrix.closed === 0
+  const onlyNamed = !!matrix.titleLength
+  const onlyUnstacked = !onlyNamed && matrix.opened === 1 && matrix.closed === 0
   const namedOpen = matrix.opened - (matrix.closed === 0 && !onlyUnstacked ? 2 : 1)
   for (let slot = 0; slot < count; slot++) {
     const session = `$${slot + 1}`, first = slot * 100 + 1
     const named = (id, name) => ({ id, name, project: '' })
-    const other = Array.from({ length: namedOpen }, (_, index) => named(matrixOther(index), `Open work ${index + 1}`))
-    const closed = Array.from({ length: Math.max(matrix.closed - 1, 0) }, (_, index) => named(`matrix-closed-${index}`, `Closed queue ${index + 1}`))
+    const other = Array.from({ length: onlyNamed ? 0 : namedOpen }, (_, index) => named(matrixOther(index), `Open work ${index + 1}`))
+    const closed = Array.from({ length: Math.max(matrix.closed - 1, 0) }, (_, index) => named(`matrix-closed-${index}`,
+      matrix.pillSizing && !index ? 'International deployment coordination' : `Closed queue ${index + 1}`))
     groups[session] = onlyUnstacked ? [] : [...other, ...closed, named('primary', GROUPS[0].name)]
-    const task = (id, title, group) => pane(id, title, { tmux_session: session, label: `${matrixName(matrix, slot)}:0.${id}`, group })
+    const task = (id, title, group, fields) => pane(id, title, { tmux_session: session, label: `${matrixName(matrix, slot)}:0.${id}`, group, ...fields })
     const target = onlyUnstacked ? '' : 'primary'
-    for (let index = 1; index < matrix.shown; index++) sessions.push(task(first + index, `Check ${index}`, target))
+    const title = (index, fallback) => onlyNamed ? (index ? `Q${index}` : 'QA').padEnd(matrix.titleLength, 'W') : fallback
+    for (let index = 1; index < matrix.shown; index++) {
+      sessions.push(task(first + index, title(index, matrix.pillSizing ? MIXED_TITLES[index - 1] : `Check ${index}`), target))
+    }
     // Select the last tab in the shown stack so resizing must reveal it in an overflowing row.
-    sessions.push(task(first + 9, 'Compact layout', target))
-    const extra = onlyUnstacked ? [] : [...other.map(group => group.id), '']
+    sessions.push(task(first + 9, title(0, 'Compact layout'), target))
+    const extra = onlyUnstacked || onlyNamed ? [] : [...other.map(group => group.id), '']
     extra.forEach((id, index) => {
       sessions.push(task(first + 20 + index * 2, 'Review the integration handoff', id))
-      sessions.push(task(first + 21 + index * 2, 'Prepare the deployment checklist', id))
+      if (!matrix.pillSizing) sessions.push(task(first + 21 + index * 2, 'Prepare the deployment checklist', id))
     })
+    if (matrix.pillSizing && closed.length) sessions.push(task(first + 40, 'Needs a decision', closed[0].id, { state: 'Approval' }))
   }
   return { sessions, groups }
 }
 
-async function mockStacks(page, { count = 1, theme, titles = TITLES, rejectColor = false, openStacks = [], extraStacks = 0, matrix } = {}) {
+async function mockStacks(page, { count = 1, theme, titles = TITLES, rejectColor = false, openStacks = [], extraStacks = 0, onlyPrimary = false, matrix } = {}) {
   const session = titles.map((name, index) => pane(index + 1, name, { group: 'primary' }))
-  session.push(
-    pane(8, 'Loose notes', { finished: NOW - 20 }),
-    pane(9, 'Factory results', { group: 'factory', state: 'Approval' }),
-    pane(10, 'Stack context', { group: 'factory', state: 'Working' }),
-  )
-  let groups = structuredClone(GROUPS)
+  if (!onlyPrimary) {
+    session.push(
+      pane(8, 'Loose notes', { finished: NOW - 20 }),
+      pane(9, 'Factory results', { group: 'factory', state: 'Approval' }),
+      pane(10, 'Stack context', { group: 'factory', state: 'Working' }),
+    )
+  }
+  let groups = structuredClone(onlyPrimary ? GROUPS.slice(0, 1) : GROUPS)
   for (let index = 1; index <= extraStacks; index++) {
     groups.push({ id: `support-${index}`, name: `Support queue ${index}`, project: '' })
   }
@@ -177,6 +187,7 @@ const descendingWidths = [1366, ...Array.from({ length: 68 }, (_, index) => 280 
 const sweepWidths = [...descendingWidths, ...descendingWidths.slice(0, -1).reverse()]
 
 async function sweep(page, mode = 'measure') {
+  if (mode === 'active') await page.bringToFront()
   if (mode === 'controls') await page.keyboard.press('Shift')
   if (mode === 'hover') await page.exposeFunction('moveSweepPointer', (x, y) => page.mouse.move(x, y))
   return page.evaluate(async ({ widths, mode }) => {
@@ -274,8 +285,10 @@ async function sweep(page, mode = 'measure') {
     }
     for (const width of widths) {
       resize(width)
-      await settle()
-      result.push(headers.map((header, index) => [slots[index].getBoundingClientRect().width, header.getBoundingClientRect().height]))
+      // A height-only read flushes CSS layout. The active and hit checks also need the app's resize observer.
+      if (mode !== 'measure') await settle()
+      result.push(headers.map((header, index) => [slots[index].getBoundingClientRect().width, header.getBoundingClientRect().height,
+        mode === 'active' ? parseFloat(getComputedStyle(header.querySelector('.pane-tabs')).containIntrinsicInlineSize) : null]))
       if (mode === 'active') {
         headers.forEach((header, index) => {
           const strip = header.querySelector('.pane-tabs').getBoundingClientRect()
@@ -367,7 +380,7 @@ async function refreshMatrix(view, matrix, count, grouped) {
     }
     document.dispatchEvent(new Event('visibilitychange'))
   }, { count, opened: matrixOpen(matrix) })
-  await view.page.waitForFunction(({ panes, grouped, shown, opened, closed, label }) => {
+  await view.page.waitForFunction(({ panes, grouped, shown, opened, closed, titleLength, label }) => {
     const headers = [...document.querySelectorAll('.slots > .slot .chat-panel > .chat-header')]
     return headers.length === panes.length && headers.every((header, slot) => {
       const strip = header.querySelector('.pane-tabs')
@@ -375,18 +388,30 @@ async function refreshMatrix(view, matrix, count, grouped) {
       const active = strip.querySelector('[role="tab"][aria-selected="true"]')
       if (active?.dataset.pane !== panes[slot]) return false
       if (!grouped) return strip.querySelectorAll('[role="tab"]').length === shown
-      if (!closed && opened === 1) {
+      if (!closed && opened === 1 && !titleLength) {
         return !strip.querySelector('.stack-pill') && strip.querySelectorAll('[role="tab"]').length === shown
       }
       return active.closest('.tab-stack')?.querySelectorAll('[role="tab"]').length === shown
         && strip.querySelectorAll('.stack-pill[aria-expanded="true"]').length === opened
-        && strip.querySelectorAll('.stack-pill[aria-expanded="false"]').length === closed
+        && strip.querySelectorAll('.stack-pill[aria-expanded="false"]').length === closed + (titleLength ? 1 : 0)
     })
   }, {
     ...matrix, grouped,
     panes: Array.from({ length: count }, (_, slot) => matrixPane(slot)),
-    label: `Matrix ${matrix.shown}-${matrix.opened}-${matrix.closed} `,
+    label: `${matrixKey(matrix)} `,
   })
+}
+
+function baselineTabWidths(view) {
+  return view.page.locator('.slots > .slot .chat-header-tabs .pane-tabs').evaluateAll(strips => strips.map(strip => {
+    const measure = strip.cloneNode(true)
+    measure.style.cssText = 'position:absolute; inline-size:max-content; block-size:0; visibility:hidden;'
+    measure.inert = true
+    strip.after(measure)
+    const width = measure.getBoundingClientRect().width
+    measure.remove()
+    return width
+  }))
 }
 
 async function fixture(t, options) {
@@ -657,7 +682,7 @@ if (require.main === module) {
     ])
   })
 
-  test('at and below minimum widths the active stack name stays full and close buttons follow tab width', async t => {
+  test('stack names stay full and close buttons follow tab width', async t => {
     const { page, box } = await fixture(t, {
       viewport: { width: 1740, height: 768 },
       titles: ['Compact layout', 'Update the production readiness report', 'Release check', 'Rail fixes'],
@@ -667,17 +692,18 @@ if (require.main === module) {
     const reachable = control => control.evaluate(node => getComputedStyle(node).pointerEvents !== 'none')
     assert.ok((await second.boundingBox()).width >= 160)
     assert.ok(await reachable(close))
+    const widths = await Promise.all([primary, pill(box, 'factory')].map(button => button.boundingBox().then(box => box.width)))
+    await sizeSlot(page, 1366)
     const fourth = tab(box, '%4')
-    const naturalWidth = (await fourth.boundingBox()).width
-    assert.ok(naturalWidth > 96 && naturalWidth < 160)
+    const narrowWidth = (await fourth.boundingBox()).width
+    assert.ok(narrowWidth > 96 && narrowWidth < 160)
     await fourth.hover()
-    assert.equal((await fourth.boundingBox()).width, naturalWidth)
+    assert.equal((await fourth.boundingBox()).width, narrowWidth)
     await page.mouse.move(5, 500)
-    const activePill = (await primary.boundingBox()).width
     await sizeSlot(page, 600)
-    assert.equal((await primary.boundingBox()).width, activePill)
+    assert.equal((await primary.boundingBox()).width, widths[0])
     assert.equal((await second.boundingBox()).width, 96)
-    assert.equal((await pill(box, 'factory').boundingBox()).width, 56)
+    assert.equal((await pill(box, 'factory').boundingBox()).width, widths[1])
     assert.equal(await pill(box, 'factory').getAttribute('title'), ATTENTION_STACK)
     assert.ok(await reachable(box.locator('[data-close-for="%1"]')))
     assert.ok(!await reachable(close))
@@ -733,6 +759,99 @@ if (require.main === module) {
     }
   })
 
+  test('a named stack with one short tab keeps the baseline header height', { skip: !BASELINE }, async t => {
+    const browser = await getBrowser()
+    t.after(() => browser.close())
+    for (const title of ['QA', 'API']) {
+      await t.test(title, async t => {
+        const fixture = { titles: [title], onlyPrimary: true }
+        const before = await open(browser, { ...fixture, dist: path.resolve(BASELINE) })
+        t.after(() => before.context.close())
+        const after = await open(browser, fixture)
+        t.after(() => after.context.close())
+        await visible(pill(after.box, 'primary'))
+        const [natural] = await baselineTabWidths(before)
+        assert.ok(natural < 96, `${title} has an intrinsic width of ${natural}px on the baseline`)
+        const [{ rows: baseline }, { rows: candidate }] = await Promise.all([sweep(before.page), sweep(after.page, 'active')])
+        for (const [index, [[width, height, reserve]]] of candidate.entries()) {
+          const [[baselineWidth, baselineHeight]] = baseline[index]
+          assert.equal(width, baselineWidth)
+          if (width === 504) assert.equal(baselineHeight, 40)
+          assert.ok(height <= baselineHeight, `${title} at ${width}px: ${height}px vs ${baselineHeight}px`)
+          if (width === 504) assert.ok(Math.abs(reserve - natural) <= 0.1, `${title} reserves ${reserve}px vs ${natural}px`)
+        }
+        assert.deepEqual(before.errors, [])
+        assert.deepEqual(after.errors, [])
+      })
+    }
+  })
+
+  test('pills keep their natural width while tabs share the available space', { timeout: 240000 }, async t => {
+    const browser = await getBrowser()
+    t.after(() => browser.close())
+    for (const count of [1, 2, 3, 4]) {
+      await t.test(`${count} slot(s)`, async t => {
+        const matrix = { shown: 4, opened: 1, closed: 3, pillSizing: true }
+        const view = await open(browser, { count, matrix })
+        t.after(() => view.context.close())
+        const strips = view.page.locator('.slots > .slot .stack-tabs')
+        let slots = 0, capped = 0, badges = 0, scrolling = 0
+        for (const total of [4, 2, 8]) {
+          for (const closed of [3, 0, 12]) {
+            // With zero closed pills, Unstacked is open and holds one of the requested tabs.
+            Object.assign(matrix, { shown: closed ? total : total - 1, opened: closed ? 1 : 2, closed })
+            await refreshMatrix(view, matrix, count, true)
+            for (const viewport of [1024, 1200, 1280, 1366]) {
+              await view.page.setViewportSize({ width: viewport, height: 768 })
+              const rows = await strips.evaluateAll(elements => elements.map(strip => {
+                const tabs = [...strip.querySelectorAll('[role="tab"]')].map(tab => tab.getBoundingClientRect().width)
+                const pills = [...strip.querySelectorAll('.stack-pill')].map(pill => {
+                  const label = pill.querySelector('.group-name'), badge = pill.querySelector('.stack-badge')
+                  const range = document.createRange()
+                  range.selectNodeContents(label)
+                  const natural = range.getBoundingClientRect().width
+                  const css = getComputedStyle(pill)
+                  const insets = [css.paddingLeft, css.paddingRight, css.borderLeftWidth, css.borderRightWidth]
+                    .reduce((sum, value) => sum + parseFloat(value), 0)
+                  const badgeWidth = badge ? badge.getBoundingClientRect().width + parseFloat(css.columnGap) : 0
+                  return { name: label.textContent, natural, label: label.getBoundingClientRect().width,
+                    whole: pill.getBoundingClientRect().width, insets: insets + badgeWidth,
+                    badge: !!badge, badgeClipped: badge && badge.scrollWidth > badge.clientWidth + 1 }
+                })
+                return { tabs, pills, overflowing: strip.scrollWidth > strip.clientWidth + 1,
+                  min: parseFloat(getComputedStyle(strip).getPropertyValue('--stack-tab-min')) }
+              }))
+              assert.equal(rows.length, count)
+              for (const [index, row] of rows.entries()) {
+                const label = `${viewport}px, ${total} tabs, ${closed} closed, slot ${index + 1}`
+                assert.equal(row.tabs.length, total, label)
+                assert.equal(row.pills.length, matrix.opened + closed, label)
+                for (const pill of row.pills) {
+                  const expected = Math.min(120, pill.natural)
+                  assert.ok(Math.abs(pill.label - expected) <= 1, `${label}: ${pill.name} shows ${pill.label}px of ${expected}px`)
+                  assert.ok(Math.abs(pill.whole - (expected + pill.insets)) <= 1, `${label}: ${pill.name} and badge fit`)
+                  assert.ok(!pill.badgeClipped, `${label}: ${pill.name} badge fits`)
+                  if (pill.natural > 121) capped++
+                  if (pill.badge) badges++
+                }
+                assert.ok(Math.max(...row.tabs) - Math.min(...row.tabs) <= 0.1, `${label}: tab widths ${row.tabs}`)
+                assert.ok(row.tabs.every(width => width >= row.min - 0.1), label)
+                if (row.overflowing) {
+                  assert.ok(row.tabs.every(width => Math.abs(width - row.min) <= 0.1), `${label}: scroll begins at minimum width`)
+                  scrolling++
+                }
+                slots++
+              }
+            }
+          }
+        }
+        assert.ok(capped && badges && scrolling, 'the matrix exercises capped names, badges and scrolling')
+        assert.deepEqual(view.errors, [])
+        t.diagnostic(`${slots} slot checks, ${capped} capped names, ${badges} badges, ${scrolling} scrolling rows`)
+      })
+    }
+  })
+
   test('the full stack matrix never adds a row and keeps the shown tab in view', { skip: !BASELINE, timeout: 540000 }, async t => {
     const browser = await getBrowser()
     t.after(() => browser.close())
@@ -741,10 +860,10 @@ if (require.main === module) {
     for (const count of [1, 2, 3, 4]) {
       await t.test(`${count} slot(s)`, async t => {
         const matrix = { shown: 2, opened: 1, closed: 0 }
-        const after = await open(browser, { count, matrix })
-        t.after(() => after.context.close())
         const before = await open(browser, { count, matrix, dist: path.resolve(BASELINE) })
         t.after(() => before.context.close())
+        const after = await open(browser, { count, matrix })
+        t.after(() => after.context.close())
         let points = 0
         for (const { shown, opened, closed } of cases) {
           Object.assign(matrix, { shown, opened, closed })
@@ -765,6 +884,43 @@ if (require.main === module) {
         t.diagnostic(`${points} paired header heights and shown-tab visibility checks`)
         assert.deepEqual(before.errors, [])
         assert.deepEqual(after.errors, [])
+      })
+    }
+  })
+
+  test('the shown-tab title matrix keeps the smaller intrinsic width and the baseline row limit', { skip: !BASELINE, timeout: 240000 }, async t => {
+    const browser = await getBrowser()
+    t.after(() => browser.close())
+    for (const count of [1, 2, 3, 4]) {
+      await t.test(`${count} slot(s)`, async t => {
+        const matrix = { shown: 1, opened: 1, closed: 0, titleLength: 2 }
+        const before = await open(browser, { count, matrix, dist: path.resolve(BASELINE) })
+        t.after(() => before.context.close())
+        const after = await open(browser, { count, matrix })
+        t.after(() => after.context.close())
+        let comparisons = 0
+        for (const shown of [1, 2, 8]) {
+          for (const titleLength of [2, 12, 40]) {
+            Object.assign(matrix, { shown, titleLength })
+            await Promise.all([refreshMatrix(before, matrix, count, false), refreshMatrix(after, matrix, count, true)])
+            const natural = await baselineTabWidths(before)
+            assert.equal(natural.length, count)
+            const [{ rows: baseline }, { rows: candidate }] = await Promise.all([sweep(before.page), sweep(after.page, 'active')])
+            for (const [step, row] of candidate.entries()) {
+              for (const [slot, [width, height, reserve]] of row.entries()) {
+                const [baseWidth, baseHeight] = baseline[step][slot]
+                const label = `${shown} tabs, ${titleLength} characters, slot ${slot + 1} at ${width}px step ${step + 1}`
+                assert.equal(width, baseWidth, label)
+                assert.ok(height <= baseHeight, `${label}: ${height}px vs ${baseHeight}px`)
+                assert.ok(Math.abs(reserve - Math.min(96, natural[slot])) <= 0.1, `${label}: ${reserve}px reserve vs ${natural[slot]}px baseline`)
+                comparisons++
+              }
+            }
+          }
+        }
+        assert.deepEqual(before.errors, [])
+        assert.deepEqual(after.errors, [])
+        t.diagnostic(`${comparisons} paired intrinsic, wrap and active visibility checks`)
       })
     }
   })

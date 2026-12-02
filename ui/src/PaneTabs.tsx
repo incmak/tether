@@ -74,6 +74,26 @@ const closedTabPositions = new Map<string, TabSnapshot>()
 const positionOf = (element: HTMLElement): TabPosition => ({ left: element.offsetLeft, top: element.offsetTop, width: element.offsetWidth, height: element.offsetHeight })
 const tabTransform = (position: TabPosition, dx = 0) => `translate(${position.left + dx}px, ${position.top}px)`
 
+// Measure the shown stack with the same flex strip that sizes plain desktop tabs.
+function measureShownTabs(strip: HTMLDivElement, shown: HTMLElement) {
+  const measure = document.createElement('div')
+  measure.className = strip.classList.contains('closable') ? 'pane-tabs closable' : 'pane-tabs'
+  measure.style.cssText = 'position:absolute; inline-size:max-content; block-size:0; visibility:hidden;'
+  measure.inert = true
+  for (const control of shown.querySelectorAll<HTMLElement>('[role="tab"], .tab-close')) {
+    const plain = control.cloneNode(true) as HTMLElement
+    plain.removeAttribute('id')
+    plain.removeAttribute('style')
+    const content = plain.querySelector('.stack-tab-content')
+    if (content) content.replaceWith(...content.childNodes)
+    measure.append(plain)
+  }
+  strip.parentElement?.append(measure)
+  const width = measure.getBoundingClientRect().width
+  measure.remove()
+  return width
+}
+
 /** Place the pill `progress` (0..1) of the way from the active tab to the tab `toId`. `ms` animates the move. */
 export function movePill(strip: HTMLElement | null, toId: string | null, progress: number, ms = 0) {
   const finishing = ms > 0
@@ -142,9 +162,9 @@ export const PaneTabs = forwardRef<HTMLDivElement, Props>(function PaneTabs({ se
   const order = ids.join()
   const stackOrder = stacks?.map(({ place }) => place.id).join()
   const stackTracks: CSSProperties | undefined = stackRows && {
-    gridTemplateColumns: stackRows.flatMap(({ expanded, tabs }) => [
-      expanded ? 'max-content' : 'minmax(var(--stack-pill-min), max-content)',
-      ...tabs.map(() => 'minmax(var(--stack-tab-min), max-content)'),
+    gridTemplateColumns: stackRows.flatMap(({ tabs }) => [
+      'max-content',
+      ...tabs.map(() => 'minmax(var(--stack-tab-min), 1fr)'),
     ]).join(' '),
   }
   const positions = useRef<TabSnapshot | null>(null)
@@ -155,10 +175,43 @@ export const PaneTabs = forwardRef<HTMLDivElement, Props>(function PaneTabs({ se
     if (!box) return
     const tabButtons = box.querySelectorAll<HTMLElement>('[role="tab"]')
     const openPills = [...box.querySelectorAll<HTMLElement>('.tab-stack[data-open] > .stack-pill')]
+    const active = box.querySelector<HTMLElement>('[aria-selected="true"]')
+    const shown = active?.closest<HTMLElement>('.stack-tablist')
+    const tabArea = shown && box.closest<HTMLElement>('.chat-header-tabs')
+    const tools = tabArea?.parentElement?.querySelector<HTMLElement>(':scope > .chat-header-tools')
+    const details = tools?.querySelector<HTMLElement>('.chat-title')
+    const minimum = shown ? parseFloat(getComputedStyle(box).getPropertyValue('--stack-tab-min')) : 0
+    let measuredStyle = ''
+    let naturalWidth = Infinity
+    const measureReserve = (force = false) => {
+      if (!shown || !active) return
+      const { paddingInlineStart, paddingInlineEnd, columnGap, fontFamily, fontSize, fontWeight } = getComputedStyle(active)
+      const style = [paddingInlineStart, paddingInlineEnd, columnGap, fontFamily, fontSize, fontWeight].join('|')
+      if (force || style !== measuredStyle) {
+        const width = measureShownTabs(box, shown)
+        if (width > 0) {
+          naturalWidth = width
+          measuredStyle = style
+          box.style.setProperty('--shown-tabs-width', `${width}px`)
+        }
+      }
+    }
+    const fitTools = () => {
+      if (!tabArea || !tools || !details) return
+      tools.style.removeProperty('max-width')
+      // Keep the natural wrap decision. On a shared row, the details label can make room for a full tab.
+      if (naturalWidth >= minimum || tools.offsetTop !== tabArea.offsetTop) return
+      const needed = minimum - box.getBoundingClientRect().width
+      const spare = details.getBoundingClientRect().width - parseFloat(getComputedStyle(details).minWidth)
+      if (needed > 0 && needed <= spare) tools.style.maxWidth = `${tools.getBoundingClientRect().width - needed}px`
+    }
+    const measureLabels = () => { measureReserve(true); fitTools() }
     const updateCloseButtons = () => {
       if (!box.classList.contains('stack-tabs')) return
       for (const tab of tabButtons) tab.parentElement?.toggleAttribute('data-wide-close', tab.getBoundingClientRect().width >= 160)
     }
+    measureReserve()
+    fitTools()
     updateCloseButtons()
     box.scrollLeft = scrollByStrip.get(key) ?? 0
     const tabIds = order.split(',')
@@ -213,15 +266,25 @@ export const PaneTabs = forwardRef<HTMLDivElement, Props>(function PaneTabs({ se
     // that changes size never pulls back a strip the user scrolled.
     let width = box.clientWidth
     const observer = new ResizeObserver(() => {
+      measureReserve()
+      fitTools()
       updateCloseButtons()
       if (box.clientWidth !== width && swipeScroll.get(box) === undefined) { width = box.clientWidth; reveal() }
       place()
     })
     observer.observe(box)  // A layout change can move the tabs (Zed centres them) without resizing any of them.
+    if (tabArea) observer.observe(tabArea)
     for (const control of [...tabButtons, ...openPills]) observer.observe(control)
+    const labelObserver = shown && new MutationObserver(measureLabels)
+    if (shown) {
+      labelObserver?.observe(shown, { subtree: true, childList: true, characterData: true, attributeFilter: ['class'] })
+      document.fonts.addEventListener('loadingdone', measureLabels)
+    }
     box.addEventListener('scroll', save, { passive: true })
     return () => {
-      observer.disconnect(); box.removeEventListener('scroll', save)
+      observer.disconnect(); labelObserver?.disconnect(); box.removeEventListener('scroll', save)
+      if (shown) document.fonts.removeEventListener('loadingdone', measureLabels)
+      tools?.style.removeProperty('max-width')
       animations.forEach(animation => animation.cancel())
       if (positions.current) {
         closedTabPositions.delete(pane.id)
@@ -486,16 +549,18 @@ export const PaneTabs = forwardRef<HTMLDivElement, Props>(function PaneTabs({ se
   }
   // While tabs are reordered, each tab draws its own highlight again.
   const tabList = <div className={['pane-tabs', preview ? '' : 'has-pill', pick ? 'closable' : '', stacks ? 'stack-tabs' : ''].filter(Boolean).join(' ')}
-    style={stackTracks} ref={strip} role={stacks ? 'group' : 'tablist'} aria-label={`${stacks ? 'Stacks' : 'Tasks'} in ${session.name}`} data-ui="Session tabs" data-select-scope="">
+    ref={strip} role={stacks ? 'group' : 'tablist'} aria-label={`${stacks ? 'Stacks' : 'Tasks'} in ${session.name}`} data-ui="Session tabs" data-select-scope="">
     <span className="pane-tab-pill" aria-hidden="true" />
-    {stackRows ? stackRows.map(({ place, pill, expanded, color, tabs }) => <div key={place.id} className="tab-stack" style={{ gridColumn: `span ${tabs.length + 1}` }}
-      data-stack-color={color} data-open={expanded || undefined}>
-      {pill}
-      {tabs.length > 0 && <div className="stack-tablist" role="tablist"
-        aria-label={tabs.some(item => item.id === pane.id) ? `Tasks in ${session.name}` : place.name} data-group-drop={place.id}>
-        {renderTabs(tabs)}
-      </div>}
-    </div>) : renderTabs(tasks)}
+    {stackRows ? <div className="stack-tabs-row" style={stackTracks}>
+      {stackRows.map(({ place, pill, expanded, color, tabs }) => <div key={place.id} className="tab-stack" style={{ gridColumn: `span ${tabs.length + 1}` }}
+        data-stack-color={color} data-open={expanded || undefined}>
+        {pill}
+        {tabs.length > 0 && <div className="stack-tablist" role="tablist"
+          aria-label={tabs.some(item => item.id === pane.id) ? `Tasks in ${session.name}` : place.name} data-group-drop={place.id}>
+          {renderTabs(tabs)}
+        </div>}
+      </div>)}
+    </div> : renderTabs(tasks)}
     {!fixedAdd && addTab}
   </div>
   return fixedAdd ? <div className="chat-tab-strip">{tabList}{addTab}</div> : tabList
