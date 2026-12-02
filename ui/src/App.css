@@ -2200,7 +2200,11 @@ button.live-chip:active { background: var(--line); }
 /* The buttons wrap below the text when the text would get less than 14em: a phone keeps the name readable. */
 .undo-toast { display: flex; flex-wrap: wrap; align-items: center; gap: 0 4px; max-width: 560px; margin: 0; padding: 6px 6px 6px 16px; pointer-events: auto; box-shadow: 0 6px 24px rgb(0 0 0 / 0.14); }
 .undo-toast-text { flex: 1 1 14em; min-width: 0; overflow-wrap: anywhere; padding: 6px 8px 6px 0; }
-.undo-toast-text + button { margin-left: auto; }
+/* The restart toast places its own buttons on a second row (below). */
+.undo-toast:not(.undo-toast-restart) .undo-toast-text + button { margin-left: auto; }
+/* When the history and close buttons wrap to their own row, they stay at the right edge. With an Open button they wrap
+   with it, at the left. */
+.undo-toast:not(.undo-toast-restart):not(:has(.undo-toast-open)) .undo-toast-more { margin-left: auto; }
 /* The name of a tab New task started: "Started tab Fix the rail", with the name in bold. */
 .undo-toast-text .undo-name { font-weight: 600; }
 /* Open: the tab New task started in the background. The main action, so it is the one filled button. */
@@ -2215,7 +2219,7 @@ button.live-chip:active { background: var(--line); }
 .undo-toast-more:hover { color: inherit; }
 .undo-toast :focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
 /* A restart offer (B326): the text and Dismiss on the first row, the actions on the second, so a 320 px screen fits them. */
-.undo-toast-restart { flex-wrap: wrap; width: min(440px, calc(100vw - 32px)); padding-top: 4px; }
+.undo-toast-restart { flex-wrap: wrap; row-gap: 4px; width: min(440px, calc(100vw - 32px)); padding-top: 4px; }
 .undo-toast-restart .undo-toast-text { flex: 1 1 calc(100% - 56px); padding: 8px 0; }
 .undo-toast-restart .undo-toast-close { order: 1; align-self: flex-start; }
 .undo-toast-restart .undo-toast-action { order: 2; }

@@ -339,6 +339,20 @@ async function main() {
       await page.locator('.chat-panel[data-pane="%2"]').waitFor({ state: 'visible' })
       check(`${width}px: Open from Files shows the started tab's chat`, await toast.count() === 0
         && await page.locator('.phone-tabbar button[aria-current="page"]', { hasText: 'Chats' }).count() === 1)
+
+      // From a terminal view, Open shows the new tab's chat, not its terminal: the chat or terminal view is kept per tab.
+      await page.locator('.phone-tabbar button', { hasText: 'Terminals' }).click()
+      await page.locator('.phone-tabbar button[aria-current="page"]', { hasText: 'Terminals' }).waitFor()
+      check(`${width}px: Terminals shows the terminal view of the open tab`, await page.locator('.chat-panel[data-pane="%2"] .terminal-toggle[aria-pressed="true"]').count() === 1)
+      await page.evaluate(() => window.dispatchEvent(new CustomEvent('tether-undo-step', { detail: { id: 'u00000000000a',
+        label: 'Started tab `Deploy fix`', started: { pane: '%1', name: 'Deploy fix' } } })))
+      const fromTerminal = toast.filter({ hasText: 'Started tab Deploy fix' })
+      await fromTerminal.waitFor({ state: 'visible' })
+      await fromTerminal.getByRole('button', { name: 'Open Deploy fix' }).click()
+      await page.locator('.chat-panel[data-pane="%1"]').waitFor({ state: 'visible' })
+      await page.locator('.phone-tabbar button[aria-current="page"]', { hasText: 'Chats' }).waitFor()
+      check(`${width}px: Open from Terminals shows the started tab's chat`, await toast.count() === 0
+        && await page.locator('.chat-panel[data-pane="%1"] .terminal-toggle[aria-pressed="false"]').count() === 1, await page.locator('.chat-panel[data-pane="%1"] .terminal-toggle').getAttribute('aria-pressed').catch(() => 'none'))
     }
     check('no page errors', !pageErrors.length, pageErrors.join('; '))
   } catch (error) {
