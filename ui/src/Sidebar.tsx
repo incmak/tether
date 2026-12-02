@@ -87,7 +87,7 @@ export function AgentIcon({ agent, icon, size = 16 }: { agent: Agent; icon?: str
 export const chatTitle = (pane: Pane, session?: { name: string }) => pane.pane_name || pane.agent_name || session?.name || pane.label
 
 // One tmux session with all its panes. "ESEF:0.1" is session ESEF, window 0, pane 1.
-export interface Session { id: string; name: string; panes: Pane[]; agent: Agent; state: string; dir: string; groups?: GroupInfo[] }
+export interface Session { id: string; name: string; panes: Pane[]; agent: Agent; state: string; dir: string; groups?: GroupInfo[]; unstackedAt?: number }
 
 export { needsYou, isDone } from './paneState'
 type Status = { kind: 'approval' | 'working' | 'done' | 'background' | 'unknown' | 'idle' | 'unavailable'; label: string; at: number }

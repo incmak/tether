@@ -175,7 +175,8 @@ def post(handler, run=subprocess.run, sessions=lambda: [], *, fresh=None, status
             return {'groups': groups.arrange(session_id, body.get('stacks', []), run, body.get('unstack', []),
                                              _threads(sessions))}
         if name == 'reorder':
-            return {'groups': groups.reorder(session_id, body.get('groups'), run)}
+            order, position = groups.reorder(session_id, body.get('groups'), run, include_position=True)
+            return {'groups': order, 'unstacked_at': position}
         if name == 'move':
             group_id = body.get('group')
             undo.group_move(session_id, _pane(body.get('pane')), None if group_id in (None, '') else _group(group_id), run,

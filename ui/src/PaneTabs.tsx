@@ -338,6 +338,7 @@ export const PaneTabs = forwardRef<HTMLDivElement, Props>(function PaneTabs({ se
     const lift = (state: Drag) => {
       state.centers = tabSiblings(state.tab).map(tab => ({ id: tab.dataset.pane!, x: tab.offsetLeft + tab.offsetWidth / 2 }))
       state.lifted = true
+      box.dataset.tabDragging = ''
       if (state.touch) navigator.vibrate?.(15)
       setDragging(state.id)
       setPreview(state.centers.map(item => item.id))
@@ -370,6 +371,7 @@ export const PaneTabs = forwardRef<HTMLDivElement, Props>(function PaneTabs({ se
     const finish = (commit: boolean) => {
       const state = drag.current
       drag.current = null
+      delete box.dataset.tabDragging
       if (!state) return
       window.clearTimeout(state.timer)
       if (commit && state.moved && !reduced() && performance.now() - state.lastAt < 80 && Math.abs(state.speed) > .4 && Math.sign(state.speed) === Math.sign(state.x - state.startX)) {
@@ -457,6 +459,7 @@ export const PaneTabs = forwardRef<HTMLDivElement, Props>(function PaneTabs({ se
     window.addEventListener('mouseup', mouseUp)
     return () => {
       if (drag.current) window.clearTimeout(drag.current.timer)
+      delete box.dataset.tabDragging
       window.clearTimeout(clickTimer)
       for (const [tab, timer] of timers) { window.clearTimeout(timer); tab.style.transition = ''; tab.style.transform = '' }
       if (drag.current) { drag.current.tab.style.transition = ''; drag.current.tab.style.transform = '' }

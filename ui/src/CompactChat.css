@@ -171,7 +171,7 @@ button.compact-status-chip[aria-expanded=true] { background: var(--hover); }
   --compact-bar-end: 8px;
 }
 .with-rail .compact-chat > .chat-header { --header-control: 32px; }
-.with-rail .compact-chat > .chat-header[draggable="true"] { --header-control: 30px; cursor: grab; }
+.with-rail .compact-chat > .chat-header[draggable="true"] { --header-control: 30px; cursor: default; }
 .with-rail .compact-chat :is(.chat-header-tabs, .chat-header-tools) { gap: 2px; }
 .with-rail .compact-chat .chat-header-tabs { padding-right: 8px; }
 .with-rail .compact-chat .chat-header-tabs:empty { display: none; }
@@ -292,7 +292,11 @@ button.compact-status-chip[aria-expanded=true] { background: var(--hover); }
   text-align: center;
   font-variant-numeric: tabular-nums;
 }
-.stack-pill[draggable="true"] { cursor: grab; }
+.with-rail .chat-tab-strip:has(.stack-tabs),
+.with-rail .chat-tab-strip:has(.stack-tabs) > .tab-add,
+.with-rail .pane-tabs.stack-tabs :is(.stack-pill, [role="tab"], .tab-close) { cursor: var(--stack-cursor, default); }
+.with-rail .chat-tab-strip:has(.stack-tabs[data-tab-dragging], .stack-tabs .stack-pill.dragging) { --stack-cursor: grabbing; }
+.with-rail .compact-chat > .chat-header[data-slot-dragging] { cursor: grabbing; }
 .pane-tabs .stack-pill.dragging { opacity: .55; border-color: transparent; }
 .stack-pill.drop-over, .compact-chat .chat-header .stack-pill:focus-visible {
   outline: 2px solid var(--stack-ink);
