@@ -2,7 +2,7 @@
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import nullcontext
 from datetime import datetime
-from functools import partial
+from functools import lru_cache, partial
 import gzip
 import html
 import hashlib
@@ -379,6 +379,49 @@ def review_gate_records():
     return records
 
 
+@lru_cache(maxsize=256)
+def _review_gate_lineage(path, size, mtime_ns, inode):
+    # The hook replaces the file by a rename, so the inode changes on each write even when size and mtime do not.
+    with open(path, 'rb', opener=lambda name, flags: os.open(name, flags | os.O_NONBLOCK)) as stream:
+        info = os.fstat(stream.fileno())
+        if not stat.S_ISREG(info.st_mode) or (info.st_size, info.st_mtime_ns, info.st_ino) != (size, mtime_ns, inode):
+            raise OSError('Hook state changed before it could be read')
+        state = json.load(stream)
+    if not isinstance(state, dict) or state.get('session_id') != path.stem:
+        return ()
+    lineage = state.get('lineage')
+    if not claude_hooks.valid_lineage(lineage):
+        return ()
+    return sorted(reversed(lineage), key=lambda item: item['at'], reverse=True)
+
+
+def review_gate_rows(entry, source, thread, threshold):
+    records = review_gate_records()
+    identity = (source, thread)
+    rows = {row['cache_key']: row for row in records.get(identity, ())}
+    owner = [entry.get('owner_pid'), entry.get('process_start')]
+    if not claude_hooks.valid_process_identity(*owner):
+        return list(rows.values())
+    for key, candidates in records.items():
+        if key == identity or candidates[0]['at'] <= threshold:
+            continue
+        path = paths.CACHE / 'hooks' / (key[1] + '.json')
+        try:
+            info = path.stat()
+            if not stat.S_ISREG(info.st_mode):
+                continue
+            lineage = _review_gate_lineage(path, info.st_size, info.st_mtime_ns, info.st_ino)
+        except (OSError, ValueError, RecursionError):
+            continue
+        for row in candidates:
+            if row['at'] <= threshold:
+                break
+            chain = next((item['chain'] for item in lineage if item['at'] <= row['at']), ())
+            if owner in chain:
+                rows.setdefault(row['cache_key'], row)
+    return sorted(rows.values(), key=lambda row: row['at'], reverse=True)
+
+
 def _review_gate_landed(row, *, deadline):
     """True, False, None or 'pending' (commit_gate.record_landed). Only a confirmed landing is cached."""
     if time.monotonic() >= deadline:
@@ -419,7 +462,7 @@ def _review_target(entry):
             threshold = started_ms / 1000 if started_ms is not None else None
         if threshold is not None:
             deadline = time.monotonic() + REVIEW_GATE_SECONDS
-            for record in review_gate_records().get((source, thread), ()):
+            for record in review_gate_rows(entry, source, thread, threshold):
                 if not record['at'] > threshold:
                     break
                 landed = _review_gate_landed(record, deadline=deadline)
