@@ -49,6 +49,7 @@ import type { OfficeFile } from './OfficeViewer'
 import type { ToolSummary } from './api'
 import { StatusStack } from './StatusStack'
 import { PaneTabs, movePill } from './PaneTabs'
+import type { StackTabs } from './PaneTabs'
 import { HEADER, PARENTS, SKIP, STRIPS, boxOf, createStripWheel, scrollsItself } from './stripScroll'
 import { scrollSideways } from './wheelSideways'
 import { WorktreeMark } from './Worktree'
@@ -1429,13 +1430,13 @@ export function Chat({ inWorkspace, compactChrome = false, tablet = false, showT
   useLayoutEffect(() => { tellRef.current = (text, thread) => thread !== data?.thread || !writable || ownAnswer || data?.approval ? Promise.resolve(false) : send(text) })
   const tell = useCallback((text: string, thread: string) => tellRef.current(text, thread), [])
   const feedback = useReplyFeedback(api, activePane.agent === 'shell' ? null : data?.thread, writable ? tell : undefined)
-  const renderTabs = (source: Session, onStackDrag?: (over: HTMLElement | null) => void) =>
+  const renderTabs = (source: Session, stacks?: StackTabs[]) =>
     <PaneTabs ref={tabs} panelId={term ? undefined : tabPanelId} session={source} pane={task} onOpenPane={onOpenPane} onPaneActions={onPaneActions}
-      onSplit={onSplit} onReorder={onReorder} onDropGroup={onDropGroup} onStackDrag={onStackDrag} fixedAdd={desktopCompact}
+      onSplit={onSplit} onReorder={onReorder} onDropGroup={onDropGroup} stacks={stacks} fixedAdd={desktopCompact}
       pick={tabPick} api={api} onUpdate={onUpdate} micOk={micOk} chime={chime} onNotice={setToast} />
   const tabStrip = session && view && (grouped && groupHooks
-      ? <GroupBar compact={compactChrome} desktop={desktopCompact} api={api} session={session} pane={pane} hooks={groupHooks} onOpenPane={onOpenPane} onUpdate={onUpdate} onNotice={setToast}>
-          {onStackDrag => showTabs && renderTabs(view, onStackDrag)}
+      ? <GroupBar compact={compactChrome} desktop={desktopCompact} showTabs={showTabs} api={api} session={session} pane={pane} hooks={groupHooks} onOpenPane={onOpenPane} onUpdate={onUpdate} onNotice={setToast}>
+          {stacks => showTabs && renderTabs(stacks ? session : view, stacks)}
         </GroupBar>
       : showTabs && renderTabs(session))
   const location = typeof activePane.worktree === 'string' && activePane.worktree

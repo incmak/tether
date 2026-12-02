@@ -1,4 +1,5 @@
 import { fmtDate, fmtTime, sameDay } from './zone'
+import type { StackColor } from './groups'
 
 export type Agent = 'claude' | 'codex' | 'antigravity' | 'shell'
 /** Omit browser for the existing test browser. Approved signed tabs use mode: 'agent'. */
@@ -374,7 +375,7 @@ export interface UsageAccount { email: string | null; plan: string | null }
 export interface UsageData { claude: UsageReport | null; codex: UsageReport | null; accounts?: { claude: UsageAccount | null; codex: UsageAccount | null }; live_errors?: { claude?: string; codex?: string } }
 export interface AutoResumeData { failed: number; tabs: { thread: string; agent: string; name: string; folder: string; error: string; state: string }[] }
 /** A group in a tmux session (session option @groups). `project` is its context bundle id, empty until made. */
-export interface GroupInfo { id: string; name: string; project: string }
+export interface GroupInfo { id: string; name: string; project: string; color?: StackColor }
 export interface SessionsData { sessions: Pane[]; default_thread: string | null; auto_resume?: AutoResumeData; groups?: Record<string, GroupInfo[]> }
 export interface AntigravityDelivery { after: number | null; since: number; key: string }
 
