@@ -184,9 +184,12 @@ class DeployGuardTest(GuardCase):
         proof = self.build / '.deps-verified'
         proof.unlink()
         for dry_run in (False, True):
-            with self.subTest(dry_run=dry_run), self.assertRaisesRegex(deploy_ui.Refused, 'no .deps-verified'):
-                self.deploy(dry_run=dry_run)
-            self.assert_untouched()
+            with self.subTest(dry_run=dry_run):
+                with self.assertRaisesRegex(deploy_ui.Refused, r'no \.deps-verified') as refusal:
+                    self.deploy(dry_run=dry_run)
+                self.assertIn('In ui/, run `pnpm install --force`, then `pnpm store status`, then rebuild.',
+                              str(refusal.exception))
+                self.assert_untouched()
         self.assertEqual(self.deploy(force=True), 2)
         self.assertEqual(self.record()['commit'], self.live)
         self.assertTrue(any(text.startswith('--force:') and 'no .deps-verified' in text for text in self.warnings))

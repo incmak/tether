@@ -155,7 +155,7 @@ def main(argv=None):
                 result = json.loads(response.read(262144))
             print(json.dumps(result))
             for dep in (result.get('worktree') or {}).get('deps', []):
-                if dep['status'] != 'linked':
+                if dep['status'] != 'linked' or dep['detail']:
                     summary = ' '.join(dep['detail'].splitlines()[:1])
                     directory = json.dumps(dep['dir'], ensure_ascii=False)
                     print(f'Worktree dependencies in {directory}: {dep["status"]}. {summary}', file=sys.stderr)

@@ -62,7 +62,7 @@ function dependencyStamp(root: string, warn: (message: string) => void) {
 
 let depsRoot = ''
 let depsStamp: ReturnType<typeof dependencyStamp> | undefined
-const depsVerified: Plugin = {
+export const depsVerified: Plugin = {
   name: 'deps-verified',
   apply: 'build',
   configResolved(config) { depsRoot = config.root },
