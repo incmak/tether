@@ -1,6 +1,6 @@
 import { moveIntoTask, taskOf } from './taskTree'
 import { Suspense, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react'
-import type { CSSProperties } from 'react'
+import type { CSSProperties, ReactNode } from 'react'
 import { flushSync } from 'react-dom'
 import { Terminal } from 'lucide-react'
 import { ApiError, canFork, errorText, request, requestIfChanged } from './api'
@@ -37,7 +37,8 @@ import { BacklogSheet } from './Backlog'
 import { RemindersSheet } from './Reminders'
 import { groupReminders, useReminders } from './reminders'
 import { BacklogAddSheet } from './BacklogAdd'
-import { orderPanes, reorderPanes } from './PaneTabs'
+import { orderPanes, PaneTabs, reorderPanes } from './PaneTabs'
+import type { StackTabs } from './PaneTabs'
 import { worktreeNotice } from './Worktree'
 import { NewTask } from './NewTask'
 import { isTabArchived, tabNeighbor, withTabArchived, withoutTab } from './tabArchive'
@@ -93,13 +94,14 @@ import { AgentsPage } from './AgentsView'
 import { Factory } from './Factory'
 import { choosePhoneScreen, isWorkspaceScreen, screenDestination, type WorkspaceDestination, type WorkspaceScreen } from './phoneScreen'
 import { WordsContext, wordsFor } from './words'
-import { GroupMenu } from './Groups'
+import { GroupBar, GroupMenu } from './Groups'
 import type { GroupHooks } from './Groups'
 import { groupOf, placesOf, stepPlace, tabFor } from './groups'
 import './App.css'
 import './CompactChat.css'
 import './screens.css'
 import './TitleBar.css'
+import './WorkspaceTabs.css'
 import { useTitlebarSides, useWindowControls } from './titlebar'
 import { PanelHandles } from './PanelHandles'
 import { decisions as workDecisions, itemsByPane, useWork } from './work'
@@ -1172,6 +1174,32 @@ function App() {
   // Only the wide workspace uses the look's grid and its choice of chat tabs.
   const lookGrid = !lookKeep && lookShown.id !== 'classic' && !!view && !home && !files && !share
   const showChatTabs = !lookGrid || layoutHas(lookShown, 'agents')
+  const sharedTabs = !!view && !!owner && showChatTabs && !home && !files && !share
+  const showPaneActions = (id: string, at?: Anchor) => { setMenuAt(view ? at : undefined); setPaneClose(false); setPaneActions(id) }
+  const reorderTabs = (session: Session, ids: string[]) => update(current => ({
+    paneOrder: { ...current.paneOrder, [session.id]: reorderPanes(
+      groupSessions(panes).find(item => item.id === session.id)?.panes ?? [], current.paneOrder[session.id], ids,
+    ) },
+  }))
+  let workspaceRow: ReactNode
+  if (sharedTabs && pane && view && owner) {
+    const shownTasks = slotPanes.map(item => taskOf(item, panes))
+    const guests = shownTasks.filter((item, index) => item.tmux_session !== owner.id && shownTasks.indexOf(item) === index)
+    const groupHooks = groupHooksFor(owner)
+    const openWorkspaceTab = (target: Pane) => {
+      const elsewhere = view.slots.indexOf(target.id)
+      if (elsewhere >= 0 && elsewhere !== view.focus) showInSlot(target.id, view.focus)
+      else openInSlot(target, view.focus)
+    }
+    const row = (stacks?: StackTabs[]) => <PaneTabs session={owner} pane={taskOf(pane, owner.panes)}
+      panelId={`workspace-slot-${view.focus}`} onOpenPane={openWorkspaceTab} onPaneActions={showPaneActions}
+      onSplit={direction => void split(direction, pane)} onReorder={ids => reorderTabs(owner, ids)}
+      onDropGroup={(id, group) => moveTabToStack(owner.id, id, group)} stacks={stacks} fixedAdd
+      workspace={{ slots: multi && !zoomed ? shownTasks.map(item => item.id) : [], focus: view.focus, guests, swipe: prefs.headerSwipe }}
+      pick={tabPickControls} api={api} onUpdate={() => void refresh()} micOk={!prefs.voiceOff} chime={prefs.voiceSound} onNotice={setNotice} />
+    workspaceRow = groupHooks ? <GroupBar key={owner.id} compact desktop showTabs api={api} session={owner} pane={pane}
+      hooks={groupHooks} onOpenPane={openWorkspaceTab} onUpdate={() => void refresh()} onNotice={setNotice}>{row}</GroupBar> : row()
+  }
   const chatFor = (target: Pane, slot?: SlotControls, chips = showTabletChips, sidePanel?: string) => {
     const owner = sessions.find(item => item.id === target.tmux_session)
     const at = livePins.findIndex(item => item.pane.id === target.id)
@@ -1180,10 +1208,10 @@ function App() {
     const ask = prefs.attention ? visibleAsk(target, now) ?? (target.ask?.later ? target.ask : null) : null
     const groupHooks = groupHooksFor(owner)
     const onDropGroup = owner ? (id: string, group: string) => moveTabToStack(owner.id, id, group) : undefined
-    return <Chat inWorkspace={desked} compactChrome={compactChrome} tablet={tablet} showTabs={showChatTabs} sidePanel={sidePanel} statusChips={chips && <>{agentControl(true)}{pinsControl(true)}</>}
+    return <Chat inWorkspace={desked} compactChrome={compactChrome} tablet={tablet} showTabs={showChatTabs} workspaceTools={sharedTabs && !sidePanel} sidePanel={sidePanel} statusChips={chips && <>{agentControl(true)}{pinsControl(true)}</>}
       onBacklogAdd={(text, from) => setBacklogAdd({ text, pane: from })} headerExtra={wide ? undefined : <OldestButton compact sort={waitSort} onDeck={() => setDeck(true)} items={waiting} sessions={sessions} selected={openId} onOpen={openPane} />}
       drafts={prefs.drafts} editDraft={setDraft} recoverDraft={recoverDraft}
-      groupHooks={groupHooks} onDropGroup={onDropGroup} askBar={ask && target.writable ? <AskChips api={api} pane={target} ask={ask} onDone={setNotice} onUpdate={() => void refresh()} /> : undefined} allPanes={panes} sidePin={sidePin} liveReplyPreview={prefs.liveReplyPreview} headerSwipe={prefs.headerSwipe} key={target.id} pane={target} session={owner} api={api} onMenu={() => setDrawer(true)} onUpdate={() => void refresh()} onOpenPane={slot ? (next: Pane) => openInSlot(next, slot.index) : openPane} onSessionActions={at => { if (owner) { setMenuAt(view ? at : undefined); setActionsDelete(false); setActions(owner.id) } }} onPaneActions={(id, at) => { setMenuAt(view ? at : undefined); setPaneClose(false); setPaneActions(id) }} tabPick={tabPickControls} onSplit={direction => void split(direction, target)} onFork={() => void fork(target)} onContinued={id => void openNewPane(id).catch(error => setNotice(errorText(error)))} onReorder={ids => { if (owner) update(current => ({ paneOrder: { ...current.paneOrder, [owner.id]: reorderPanes(groupSessions(panes).find(item => item.id === owner.id)!.panes, current.paneOrder[owner.id], ids) } })) }} micOk={!prefs.voiceOff} chime={prefs.voiceSound} readAloud={prefs.readAloud} handsFree={prefs.handsFree} slot={slot} running={running} />
+      groupHooks={groupHooks} onDropGroup={onDropGroup} askBar={ask && target.writable ? <AskChips api={api} pane={target} ask={ask} onDone={setNotice} onUpdate={() => void refresh()} /> : undefined} allPanes={panes} sidePin={sidePin} liveReplyPreview={prefs.liveReplyPreview} headerSwipe={prefs.headerSwipe} key={target.id} pane={target} session={owner} api={api} onMenu={() => setDrawer(true)} onUpdate={() => void refresh()} onOpenPane={slot ? (next: Pane) => openInSlot(next, slot.index) : openPane} onSessionActions={at => { if (owner) { setMenuAt(view ? at : undefined); setActionsDelete(false); setActions(owner.id) } }} onPaneActions={showPaneActions} tabPick={tabPickControls} onSplit={direction => void split(direction, target)} onFork={() => void fork(target)} onContinued={id => void openNewPane(id).catch(error => setNotice(errorText(error)))} onReorder={ids => { if (owner) reorderTabs(owner, ids) }} micOk={!prefs.voiceOff} chime={prefs.voiceSound} readAloud={prefs.readAloud} handsFree={prefs.handsFree} slot={slot} running={running} />
   }
   // Panel sizes and closed panels (PanelHandles.tsx), per layout on this device. Only the wide workspace uses them.
   const panelsOn = wide && !!view && !home && !files && !share
@@ -1295,7 +1323,7 @@ function App() {
       <Sidebar {...sidebarProps} compact={compactChrome} onDropStack={view && !home ? moveTabToStack : undefined} />
     </aside>
     <dialog {...drawerModal} className="drawer" aria-label="Sessions" onClick={event => { const box = event.currentTarget.getBoundingClientRect(); if (event.target === event.currentTarget && (event.clientX > box.right || event.clientX < box.left || event.clientY < box.top || event.clientY > box.bottom)) setDrawer(false) }} onClose={() => setDrawerPresent(false)}>{(drawer || drawerPresent) && <Sidebar {...sidebarProps} onSharedUsage={onSharedUsage} onClose={() => setDrawer(false)} />}</dialog>
-    {pane && <Workspace bare={!view} layout={desk} slots={view ? slotPanes : [pane]} focus={view?.focus ?? 0} zoomed={!!view && zoomed && multi}
+    {pane && <Workspace bare={!view} layout={desk} slots={view ? slotPanes : [pane]} focus={view?.focus ?? 0} zoomed={!!view && zoomed && multi} tabs={workspaceRow}
       onFocus={focusSlot} onLayout={setDesk}
       renderSlot={view ? (target, index, shown) => chatFor(target, shown > 1 || (zoomed && multi) ? {
         index, zoomed, onZoom: toggleZoom, onClose: () => closeSlot(index), onPick: () => setPicking(index),

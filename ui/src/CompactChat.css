@@ -258,7 +258,7 @@ button.compact-status-chip[aria-expanded=true] { background: var(--hover); }
 .pane-tabs.closable .stack-tab > button.tab-close { justify-self: end; margin: 0 6px 0 0; }
 .pane-tabs.closable .stack-tab[data-wide-close] > button.tab-close { opacity: 1; pointer-events: auto; }
 .stack-tablist.drop-over { background: color-mix(in srgb, var(--stack-color) 18%, transparent); }
-.with-rail .compact-chat .pane-tabs .stack-pill {
+.with-rail :is(.compact-chat, .workspace-tabs) .pane-tabs .stack-pill {
   align-self: center;
   height: 24px;
   min-width: 0;

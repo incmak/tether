@@ -437,6 +437,22 @@ def run(argv, **kwargs):
             self.assertEqual(reorder([two['id'], invalid])[0], 400)
         self.assertEqual(reorder([two['id'], 'unstacked', 'unstacked'])[0], 400)
         self.assertEqual(reorder([two['id'], three['id'], four['id'], 'unstacked'])[1]['unstacked_at'], 3)
+        new = groups.create(self.a, 'New', run)
+        layouts, positions = groups.list_layouts(run)
+        self.assertEqual((layouts[self.a], positions[self.a]), ([two, three, four, new], 3))
+
+    def test_resume_adds_saved_stacks_on_each_side_of_unstacked(self):
+        run = self.run_tmux
+        left = groups.create(self.a, 'Left', run)
+        right = groups.create(self.a, 'Right', run)
+        current = groups.create(self.b, 'Current', run)
+        groups.restore(self.b, json.dumps([left, 'unstacked', right]), run)
+        layouts, positions = groups.list_layouts(run)
+        self.assertEqual((layouts[self.b], positions[self.b]), ([current, left, right], 2))
+        legacy = groups.create(self.a, 'Legacy', run)
+        groups.restore(self.b, json.dumps([legacy]), run)
+        layouts, positions = groups.list_layouts(run)
+        self.assertEqual((layouts[self.b], positions[self.b]), ([current, left, legacy, right], 3))
 
     def test_pane_session_and_check_group(self):
         run = self.run_tmux
