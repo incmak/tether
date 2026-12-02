@@ -8849,18 +8849,47 @@ class ApprovalTurnWorktreeTests(ApprovalTurnFixture):
         text = self.assert_follow_up_requested()
         self.assertIn(f"Commit under review: {head} in {shlex.quote(str(folder))}", text)
 
-    def test_unconfirmed_first_request_pauses_without_a_generic_request(self):
+    def test_unconfirmed_request_needs_git_proof_before_retry_can_send(self):
+        folder = self.root / 'worktree without reflog'
+        self.git('init', '-q', '-b', 'main', str(folder))
+        self.git('config', 'core.logAllRefUpdates', 'false', cwd=folder)
+        self.git('commit', '--allow-empty', '-qm', 'Base without reflog', cwd=folder)
+        self.record_gate_check(folder=str(folder))  # legacy attempt with no landing proof
         self.alert = Mock()
-        self.record_gate_check(folder=str(self.another_worktree()))
-        self.worker_turn()
+
+        for count in (1, 2):  # a new user turn without Git proof still cannot send a request
+            self.worker_turn()
+            self.now += review_links.SCOPE_WAIT
+            self.observe()
+            self.send.assert_not_called()
+            self.assertFalse(self.reviewer_should_stay_open())  # the ordinary idle rules apply after the pause
+            self.assertEqual(self.alert.call_count, count)
+
+        self.observe('Working')
+        self.commit_in(folder, 'Commit still has no reflog')
+        self.observe()
         self.now += review_links.SCOPE_WAIT
         self.observe()
         self.send.assert_not_called()
         self.assertFalse(review_links.approved_commits())
         self.assertTrue(any(row.get('unreadable') for row in json.loads(self.store.read_text())))
-        self.alert.assert_called_once_with('Review needs you',
-            '“B286 test”: Tether could not verify the latest Git commit attempt. Answer in that tab to restart reviews.',
-            self.worker['id'])
+
+        self.git('config', 'core.logAllRefUpdates', 'true', cwd=folder)
+        self.observe('Working')
+        head = self.commit_in(folder, 'Commit with landing evidence')
+        self.observe()
+        self.send.assert_called_once()
+        self.assertEqual(self.send.call_args.args[0], self.reviewer)
+        self.assertIn(f'Commit under review: {head} in {shlex.quote(str(folder))}', self.send.call_args.args[1])
+        recovery = (
+            'Review needs you',
+            '“B286 test”: Tether could not verify the latest Git commit attempt. '
+            'Enable the HEAD reflog in the worktree you want reviewed. '
+            'Make sure the Tether commit gate reads the final commit message. '
+            'Make a new commit there. Then answer in that tab to retry the review.',
+            self.worker['id'],
+        )
+        self.assertEqual([notice.args for notice in self.alert.call_args_list], [recovery] * 3)
 
     def test_bound_approval_uses_its_worktree_after_a_newer_unconfirmed_row(self):
         self.worker_turn()

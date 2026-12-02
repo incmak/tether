@@ -1117,7 +1117,7 @@ def _wait_for_scope(link, cap, reply_effect, *, unconfirmed=False):
         delay = SCOPE_BACKOFF[min(failures, len(SCOPE_BACKOFF) - 1)]
         link.update(scope_ticks=failures + 1, scope_since=since, scope_retry_at=min(now + delay, deadline))
     else:
-        # A timeout supplies no approval proof. The user's next prompt can restart reviews.
+        # A timeout supplies no approval proof. A later user turn retries the scope read.
         for key in ('review_commit', 'review_clean', 'review_folder', 'review_repo', 'stale_commit',
                     'stale_delivered', 'stale_unreadable', 'confirm_commit', 'follow_up_folder', *SCOPE_RETRY_FIELDS):
             link.pop(key, None)
@@ -2453,10 +2453,14 @@ def observe(entries, status, send, last_reply, *, alert=None, work_mark=None, re
                                        unreadable=updated.get('stale_unreadable', False)))
             elif merged.get('unreadable') and not snapshot.get('unreadable'):
                 if reply_effect.get('unconfirmed_scope'):
-                    reason = 'Tether could not verify the latest Git commit attempt.'
+                    message = ('Tether could not verify the latest Git commit attempt. '
+                               'Enable the HEAD reflog in the worktree you want reviewed. '
+                               'Make sure the Tether commit gate reads the final commit message. '
+                               'Make a new commit there. Then answer in that tab to retry the review.')
                 else:
-                    reason = 'Tether cannot read the commit in the folder of that tab, so it cannot tie the review to a commit.'
-                notify(key, ('Review needs you', f'“{name}”: {reason} Answer in that tab to restart reviews.'))
+                    message = ('Tether cannot read the commit in the folder of that tab, so it cannot tie the review '
+                               'to a commit. Answer in that tab to restart reviews.')
+                notify(key, ('Review needs you', f'“{name}”: {message}'))
             elif updated.get('stalled') and not current.get('stalled'):
                 reviewer = link['reviewer']
                 print(f"review stalled: worker={key[0]} reviewer={reviewer} name={name}", file=sys.stderr, flush=True)
