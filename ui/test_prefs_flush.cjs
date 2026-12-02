@@ -144,6 +144,13 @@ async function testFlush(error, newer, expected, retries, warns) {
     forgetRejections() {},
     restoreRejected() {},
     setZoneRejection() {},
+    appliedVersion: () => 1,
+    staleReply: () => false,
+    owns: () => true,
+    catchUp() {},
+    held: { current: {} },
+    localRejections: { current: { keys: new Set() } },
+    USER_CONTENT: new Set(),
     requestStored: async body => {
       calls.push(plain(body))
       // The sent batch stays on disk until the server answers, so closing the page mid-request loses nothing.
@@ -1184,3 +1191,563 @@ test('prefs flush keeps the sent batch on disk and preserves newer changes when 
   testFlush(new api.ApiError(400, 'Rejected body'), {}, {}, 0, 1),
   testFlush(new Error('Offline'), { theme: 'light' }, { waitingOrder: 'newest', theme: 'light' }, 1, 0),
 ]))
+
+for (const [key, initial, accepted, rejected] of [
+  ['sidePins', [{ pane: '%1', note: 'Initial' }], [{ pane: '%1', note: 'Accepted' }], [{ pane: '%1', note: 'x'.repeat(61) }]],
+  ['hosts', [], [{ name: 'Accepted', url: 'https://example.test' }], [{ name: 'x'.repeat(41), url: 'https://example.test' }]],
+]) {
+  test(`B517 review: an older successful ${key} POST leaves a newer rejection protected`, async () => {
+    const tabs = storage({ tabs: true })
+    const server = sharedPrefs({ [key]: initial })
+    const reply = Promise.withResolvers()
+    const b = prefsHarness(undefined, server.get, changes => {
+      const response = server.post(changes)
+      return reply.promise.then(() => response)
+    }, tabs.tab())
+    const a = prefsHarness(undefined, server.get, () => {
+      throw new api.ApiError(400, `Invalid preference: ${key}.`)
+    }, tabs.tab())
+    const [, updateB] = await b.pull()
+    const [, updateA] = await a.pull()
+    updateB(() => ({ [key]: accepted }))
+    const savingB = b.flush()
+    await settle()
+    updateA(() => ({ [key]: rejected }))
+    await a.flush()
+    await settle()
+    assert.deepEqual(a.saved()[key], rejected, 'the rejected value is still on disk')
+    assert.deepEqual(JSON.parse(a.localStorage.getItem(rejectedKey)).keys, [key], 'A wrote a rejection marker')
+    assert.equal(a.localStorage.getItem(pendingKey), null, 'A already removed its rejected entry from the queue')
+    reply.resolve()
+    await savingB
+    await settle()
+    const reload = prefsHarness(undefined, server.get, server.post, tabs.tab())
+    const [current] = await reload.pull()
+    assert.deepEqual(plain(current[key]), rejected, 'reload preserves the newer local-only value after B gets its older success')
+  })
+}
+
+test('B517 review: an older rejected setting cannot replace a newer queued setting', async () => {
+  const tabs = storage({ tabs: true })
+  const server = sharedPrefs({ timeZone: 'America/New_York' })
+  const reply = Promise.withResolvers()
+  const b = prefsHarness(undefined, server.get, () => reply.promise, tabs.tab())
+  const a = prefsHarness(undefined, server.get, server.post, tabs.tab())
+  const [, updateB] = await b.pull()
+  const [, updateA] = await a.pull()
+  updateB(() => ({ timeZone: 'Invalid/Zone' }))
+  const savingB = b.flush()
+  await settle()
+  updateA(() => ({ timeZone: 'Pacific/Auckland' }))
+  await settle()
+  reply.reject(new api.ApiError(400, 'Invalid preference: timeZone.'))
+  await savingB
+  await settle()
+  const queuedZone = JSON.parse(a.queued()).timeZone
+  const zoneBeforeSave = a.saved().timeZone
+  await a.flush()
+  const zoneAfterSave = a.saved().timeZone
+  assert.deepEqual({ queuedZone, zoneBeforeSave, zoneAfterSave }, {
+    queuedZone: 'Pacific/Auckland', zoneBeforeSave: 'Pacific/Auckland', zoneAfterSave: 'Pacific/Auckland',
+  })
+})
+
+test('B517 review: a late unrelated POST snapshot cannot roll back a newer synced pin note', async () => {
+  const tabs = storage({ tabs: true })
+  const initial = [{ pane: '%1', note: 'Initial note' }]
+  const edited = [{ pane: '%1', note: 'Newer synced note' }]
+  const server = sharedPrefs({ sidePins: initial, theme: 'light' })
+  const reply = Promise.withResolvers()
+  const a = prefsHarness(undefined, server.get, changes => {
+    const response = server.post(changes)
+    return reply.promise.then(() => response)
+  }, tabs.tab())
+  const b = prefsHarness(undefined, server.get, server.post, tabs.tab())
+  const [, updateA] = await a.pull()
+  const [, updateB] = await b.pull()
+  updateA(() => ({ theme: 'dark' }))
+  const savingA = a.flush()
+  await settle()
+  updateB(() => ({ sidePins: edited }))
+  await b.flush()
+  await settle()
+  assert.deepEqual(plain(a.render()[0].sidePins), edited, 'A has adopted B’s edit before it receives its old response')
+  assert.deepEqual(JSON.parse(b.queued()), { theme: 'dark' }, 'B has settled and removed its pins from the queue')
+  reply.resolve()
+  await savingA
+  await settle()
+  await b.pull()
+  assert.deepEqual({
+    server: server.get().prefs.sidePins, disk: b.saved().sidePins, current: plain(b.render()[0].sidePins),
+  }, { server: edited, disk: edited, current: edited })
+})
+
+test('B517 review: marker quota failure cannot expose a rejected pin note to another tab', async () => {
+  const tabs = storage({ tabs: true })
+  const initial = [{ pane: '%1', note: 'Last synced note' }]
+  const edited = [{ pane: '%1', note: 'x'.repeat(61) }]
+  const server = sharedPrefs({ sidePins: initial })
+  const aStorage = tabs.tab()
+  const { setItem } = aStorage
+  let atQuota = false
+  aStorage.setItem = (key, value) => {
+    if (atQuota && key === rejectedKey) throw new DOMException('Quota reached', 'QuotaExceededError')
+    setItem(key, value)
+  }
+  const a = prefsHarness(undefined, server.get, () => {
+    atQuota = true
+    throw new api.ApiError(400, 'Invalid preference: sidePins.')
+  }, aStorage)
+  const b = prefsHarness(undefined, server.get, server.post, tabs.tab())
+  const [, updateA] = await a.pull()
+  await b.pull()
+  updateA(() => ({ sidePins: edited }))
+  await a.flush()
+  await settle()
+  assert.deepEqual(a.saved().sidePins, edited, 'A still has the edit after the marker write fails')
+  assert.equal(aStorage.getItem(rejectedKey), null, 'the marker write failed')
+  atQuota = false
+  server.post({ theme: 'dark' })
+  await b.pull()
+  await settle()
+  assert.deepEqual(a.saved().sidePins, edited, 'B must preserve the edit before A can retry the marker write')
+})
+
+for (const [key, initial, accepted, rejected] of [
+  ['sidePins', [{ pane: '%1', note: 'Initial' }], [{ pane: '%1', note: 'Accepted' }], [{ pane: '%1', note: 'x'.repeat(61) }]],
+  ['hosts', [], [{ name: 'Accepted', url: 'https://example.test' }], [{ name: 'x'.repeat(41), url: 'https://example.test' }]],
+]) {
+  test(`a debounced ${key} save keeps the newer rejected edit`, async () => {
+    const tabs = storage({ tabs: true })
+    const server = sharedPrefs({ [key]: initial })
+    const reply = Promise.withResolvers()
+    const b = prefsHarness(undefined, server.get, changes => {
+      const response = server.post(changes)
+      return reply.promise.then(() => response)
+    }, tabs.tab())
+    const a = prefsHarness(undefined, server.get, () => {
+      throw new api.ApiError(400, `Invalid preference: ${key}.`)
+    }, tabs.tab())
+    const [, updateB] = await b.pull()
+    const [, updateA] = await a.pull()
+    updateB(() => ({ [key]: accepted }))
+    await settle()
+    updateA(() => ({ [key]: rejected }))
+    await settle()
+    const savingB = b.flush()
+    await a.flush()
+    await settle()
+    assert.deepEqual(JSON.parse(a.localStorage.getItem(rejectedKey) ?? '{}').keys, [key], 'A marks its rejected edit before B hears back')
+    reply.resolve()
+    await savingB
+    await settle()
+
+    const [current] = await prefsHarness(undefined, server.get, server.post, tabs.tab()).pull()
+    assert.deepEqual(plain(current[key]), rejected, 'reload keeps the newer rejected edit')
+  })
+}
+
+test('a late theme save keeps pins edited before the theme was sent', async () => {
+  const tabs = storage({ tabs: true })
+  const initial = [{ pane: '%1', note: 'Initial note' }]
+  const edited = [{ pane: '%1', note: 'Newer synced note' }]
+  const server = sharedPrefs({ sidePins: initial, theme: 'light' })
+  const reply = Promise.withResolvers()
+  const a = prefsHarness(undefined, server.get, changes => {
+    const response = server.post(changes)
+    return reply.promise.then(() => response)
+  }, tabs.tab())
+  const b = prefsHarness(undefined, server.get, server.post, tabs.tab())
+  const [, updateA] = await a.pull()
+  const [, updateB] = await b.pull()
+  updateA(() => ({ theme: 'dark' }))
+  updateB(() => ({ sidePins: edited }))
+  await settle()
+  const savingA = a.flush()
+  await b.flush()
+  await settle()
+  reply.resolve()
+  await savingA
+  await settle()
+
+  assert.deepEqual(server.get().prefs.sidePins, edited, 'the server keeps the newer pins')
+  assert.deepEqual(b.saved().sidePins, edited, 'disk keeps the newer pins after the late POST reply')
+  assert.deepEqual(plain(b.render()[0].sidePins), edited, 'B keeps showing the newer pins')
+  const [currentA] = await a.pull()
+  assert.deepEqual(plain(currentA.sidePins), edited, 'A shows the newer pins after a fresh pull')
+})
+
+test('a late pull keeps pins saved by another tab', async () => {
+  const tabs = storage({ tabs: true })
+  const initial = [{ pane: '%1', note: 'Initial note' }]
+  const edited = [{ pane: '%1', note: 'Newer synced note' }]
+  const server = sharedPrefs({ sidePins: initial, theme: 'light' })
+  const reply = Promise.withResolvers()
+  let holdNextGet = false
+  const a = prefsHarness(undefined, () => {
+    const response = server.get()
+    if (!holdNextGet) return response
+    holdNextGet = false
+    return reply.promise.then(() => response)
+  }, server.post, tabs.tab())
+  const b = prefsHarness(undefined, server.get, server.post, tabs.tab())
+  await a.pull()
+  const [, updateB] = await b.pull()
+  server.post({ theme: 'dark' })
+  holdNextGet = true
+  await a.pull()
+  assert.equal(holdNextGet, false, 'A starts the held GET before B saves')
+  updateB(() => ({ sidePins: edited }))
+  await b.flush()
+  await settle()
+  reply.resolve()
+  await settle()
+
+  assert.deepEqual(b.saved().sidePins, edited, 'disk keeps the newer pins after the late GET reply')
+  assert.deepEqual(plain(b.render()[0].sidePins), edited, 'B keeps showing the newer pins')
+  const [currentA] = await a.pull()
+  assert.deepEqual(plain(currentA.sidePins), edited, 'A shows the newer pins after a fresh pull')
+})
+
+test('a tab takes the rejected pin note before adding another pin', async () => {
+  const tabs = storage({ tabs: true })
+  const rejected = [{ pane: '%1', note: 'x'.repeat(61) }]
+  const expected = [...rejected, { pane: '%2' }]
+  const server = sharedPrefs({ sidePins: [{ pane: '%1', note: 'Initial' }] })
+  const reply = Promise.withResolvers()
+  const b = prefsHarness(undefined, server.get, changes => {
+    const response = server.post(changes)
+    return changes.sidePins.length === 1 ? reply.promise.then(() => response) : response
+  }, tabs.tab())
+  const a = prefsHarness(undefined, server.get, () => {
+    throw new api.ApiError(400, 'Invalid preference: sidePins.')
+  }, tabs.tab())
+  const [, updateB] = await b.pull()
+  const [, updateA] = await a.pull()
+  updateB(() => ({ sidePins: [{ pane: '%1', note: 'Accepted' }] }))
+  const savingB = b.flush()
+  await settle()
+  updateA(() => ({ sidePins: rejected }))
+  await a.flush()
+  await settle()
+  reply.resolve()
+  await savingB
+  await settle()
+
+  assert.deepEqual(plain(b.render()[0].sidePins), rejected, 'B takes the newer rejected note after its older save settles')
+  updateB(current => ({ sidePins: [...current.sidePins, { pane: '%2' }] }))
+  await b.flush()
+  await settle()
+  assert.deepEqual(server.get().prefs.sidePins, expected, 'B saves the long note and the added pin')
+  const [current] = await prefsHarness(undefined, server.get, server.post, tabs.tab()).pull()
+  assert.deepEqual(plain(current.sidePins), expected, 'reload keeps the long note and the added pin')
+})
+
+for (const [key, initial, rejected] of [
+  ['sidePins', [{ pane: '%1', note: 'Last synced note' }], [{ pane: '%1', note: 'x'.repeat(61) }]],
+  ['hosts', [], [{ name: 'x'.repeat(41), url: 'https://example.test' }]],
+]) {
+  test(`a rejected ${key} edit stays queued until its marker can be written`, async () => {
+    const tabs = storage({ tabs: true })
+    const server = sharedPrefs({ [key]: initial })
+    const aStorage = tabs.tab()
+    const { setItem } = aStorage
+    let atQuota = false
+    aStorage.setItem = (storageKey, value) => {
+      if (atQuota && storageKey === rejectedKey) throw new DOMException('Quota reached', 'QuotaExceededError')
+      setItem(storageKey, value)
+    }
+    let posts = 0
+    const a = prefsHarness(undefined, server.get, changes => {
+      if (!(key in changes)) return server.post(changes)
+      posts++
+      atQuota = true
+      throw new api.ApiError(400, `Invalid preference: ${key}.`)
+    }, aStorage)
+    const b = prefsHarness(undefined, server.get, server.post, tabs.tab())
+    const [, updateA] = await a.pull()
+    await b.pull()
+    updateA(() => ({ [key]: rejected }))
+    await a.flush()
+    await settle()
+    const held = JSON.parse(b.queued() ?? '{}')
+    assert.deepEqual(held[key], rejected, 'the queue keeps the rejected edit while the marker write fails')
+    await a.pull()
+    assert.equal(posts, 1, 'A does not send the held key again')
+
+    atQuota = false
+    await a.pull()
+    assert.ok(JSON.parse(aStorage.getItem(rejectedKey) ?? '{}').keys?.includes(key), 'pull writes the marker after quota clears')
+    assert.equal(Object.hasOwn(JSON.parse(a.queued() ?? '{}'), key), false, 'the queue drops the key after the marker is written')
+  })
+}
+
+test('tabs settle competing edits to the same preference', async t => {
+  const values = [
+    ['sidePins', [{ pane: '%1', note: 'Initial' }], [{ pane: '%1', note: 'A note' }], [{ pane: '%1', note: 'B note' }]],
+    ['theme', 'light', 'dark', 'system'],
+    ['timeZone', 'America/New_York', 'Europe/Paris', 'Pacific/Auckland'],
+  ]
+  for (const [key, initial, editA, editB] of values) {
+    for (const timing of ['before-send', 'in-flight']) {
+      for (const outcomeB of ['queued', 'saved', 'rejected']) {
+        for (const outcomeA of ['success', 'rejected']) {
+          const cell = `${key}, ${timing}, B ${outcomeB}, A ${outcomeA}`
+          await t.test(cell, async () => {
+            const tabs = storage({ tabs: true })
+            const server = sharedPrefs({ [key]: initial })
+            const reply = Promise.withResolvers()
+            const a = prefsHarness(undefined, server.get, changes => {
+              if (outcomeA === 'rejected') return reply.promise
+              const response = server.post(changes)
+              return reply.promise.then(() => response)
+            }, tabs.tab())
+            const b = prefsHarness(undefined, server.get, changes => {
+              if (outcomeB === 'rejected') throw new api.ApiError(400, `Invalid preference: ${key}.`)
+              return server.post(changes)
+            }, tabs.tab())
+            const [, updateA] = await a.pull()
+            const [, updateB] = await b.pull()
+            updateA(() => ({ [key]: editA }))
+            await settle()
+            if (timing === 'before-send') {
+              updateB(() => ({ [key]: editB }))
+              await settle()
+            }
+            const savingA = a.flush()
+            if (timing === 'in-flight') {
+              updateB(() => ({ [key]: editB }))
+              await settle()
+            }
+            if (outcomeB !== 'queued') {
+              await b.flush()
+              await settle()
+            }
+            if (outcomeA === 'success') reply.resolve()
+            else reply.reject(new api.ApiError(400, `Invalid preference: ${key}.`))
+            await savingA
+            await settle()
+            if (outcomeB === 'queued') {
+              await b.flush()
+              await settle()
+            }
+            const [currentA] = await a.pull()
+            const [currentB] = await b.pull()
+            const [currentC] = await prefsHarness(undefined, server.get, server.post, tabs.tab()).pull()
+
+            const content = key === 'sidePins'
+            const acceptedB = outcomeB !== 'rejected'
+            const expected = acceptedB || content ? editB : outcomeA === 'success' ? editA : initial
+            const onServer = server.get().prefs[key]
+            const markers = JSON.parse(a.localStorage.getItem(rejectedKey) ?? '{}').keys ?? []
+            assert.deepEqual(a.saved()[key], expected, `${cell}: disk value`)
+            assert.deepEqual(plain(currentA[key]), expected, `${cell}: A's value`)
+            assert.deepEqual(plain(currentB[key]), expected, `${cell}: B's value`)
+            assert.deepEqual(plain(currentC[key]), expected, `${cell}: C's value after reload`)
+            if (acceptedB) assert.deepEqual(onServer, editB, `${cell}: server value`)
+            assert.deepEqual(markers, content && JSON.stringify(expected) !== JSON.stringify(onServer) ? [key] : [],
+              `${cell}: shared markers`)
+            assert.equal(a.queued(), null, `${cell}: shared queue is empty`)
+          })
+        }
+      }
+    }
+  }
+})
+
+for (const [key, initial, rejected, replacement, external] of [
+  ['sidePins', [{ pane: '%1', note: 'Last synced note' }], [{ pane: '%1', note: 'x'.repeat(61) }],
+    [{ pane: '%2', note: 'B pin' }], [{ pane: '%3', note: 'Other device' }]],
+  ['hosts', [], [{ name: 'x'.repeat(41), url: 'https://example.test' }],
+    [{ name: 'B host', url: 'https://b.example.test' }], [{ name: 'Other device', url: 'https://c.example.test' }]],
+]) {
+  test(`another tab replaces a held ${key} edit`, async () => {
+    const tabs = storage({ tabs: true })
+    const server = sharedPrefs({ [key]: initial })
+    const aStorage = tabs.tab()
+    const { setItem } = aStorage
+    let atQuota = false
+    aStorage.setItem = (storageKey, value) => {
+      if (atQuota && storageKey === rejectedKey) throw new DOMException('Quota reached', 'QuotaExceededError')
+      setItem(storageKey, value)
+    }
+    const a = prefsHarness(undefined, server.get, () => {
+      atQuota = true
+      throw new api.ApiError(400, `Invalid preference: ${key}.`)
+    }, aStorage)
+    const b = prefsHarness(undefined, server.get, server.post, tabs.tab())
+    const [, updateA] = await a.pull()
+    const [, updateB] = await b.pull()
+    updateA(() => ({ [key]: rejected }))
+    await a.flush()
+    await settle()
+    assert.deepEqual(JSON.parse(a.queued() ?? '{}')[key], rejected, 'the queue holds the rejected edit')
+    assert.equal(aStorage.getItem(rejectedKey), null, 'the marker write failed')
+
+    updateB(() => ({ [key]: replacement }))
+    await b.flush()
+    await settle()
+    atQuota = false
+    await a.pull()
+    await settle()
+    assert.ok(!JSON.parse(aStorage.getItem(rejectedKey) ?? '{}').keys?.includes(key), 'the replacement has no rejection marker')
+    assert.equal(Object.hasOwn(JSON.parse(a.queued() ?? '{}'), key), false, 'the queue no longer holds the key')
+    assert.deepEqual(a.saved()[key], replacement, 'disk keeps B’s replacement')
+    assert.deepEqual(server.get().prefs[key], replacement, 'the server keeps B’s replacement')
+    assert.deepEqual(plain(a.render()[0][key]), replacement, 'A shows B’s replacement')
+
+    server.post({ [key]: external })
+    await a.pull()
+    await settle()
+    assert.deepEqual(a.saved()[key], external, 'disk takes the other device’s edit')
+    assert.deepEqual(plain(a.render()[0][key]), external, 'A shows the other device’s edit')
+  })
+}
+
+test('tabs accept a server version reset', async () => {
+  const tabs = storage({ tabs: true })
+  const versionKey = 'tmux-chat.prefs.version'
+  let server = sharedPrefs({ theme: 'light' })
+  server.post({ theme: 'system' })
+  server.post({ theme: 'dark' })
+  server.post({ theme: 'light' })
+  server.post({ theme: 'dark' })
+  const get = () => server.get()
+  const post = changes => server.post(changes)
+  const a = prefsHarness(undefined, get, post, tabs.tab())
+  const b = prefsHarness(undefined, get, post, tabs.tab())
+  await a.pull()
+  const [, updateB] = await b.pull()
+  assert.equal(a.localStorage.getItem(versionKey), '5')
+
+  server = sharedPrefs({ theme: 'system' })
+  await a.pull()
+  await settle()
+  assert.equal(a.saved().theme, 'system', 'disk applies the reset')
+  assert.equal(a.render()[0].theme, 'system', 'A applies the reset')
+  assert.equal(b.render()[0].theme, 'system', 'B sees the reset')
+  assert.equal(a.localStorage.getItem(versionKey), '1')
+
+  updateB(() => ({ theme: 'light' }))
+  await b.flush()
+  await settle()
+  assert.equal(server.get().version, 2)
+  assert.equal(a.saved().theme, 'light', 'disk takes the new edit')
+  assert.equal(a.render()[0].theme, 'light', 'A shows the new edit')
+  assert.equal(b.render()[0].theme, 'light', 'B shows the new edit')
+})
+
+test('a late restore keeps pins saved by another tab', async () => {
+  const tabs = storage({ tabs: true })
+  const versionKey = 'tmux-chat.prefs.version'
+  const initial = [{ pane: '%1', note: 'Initial' }]
+  const edited = [{ pane: '%1', note: 'B note' }]
+  const server = sharedPrefs({ sidePins: initial, theme: 'light' })
+  const b = prefsHarness(undefined, server.get, server.post, tabs.tab())
+  const [, updateB] = await b.pull()
+  assert.equal(b.localStorage.getItem(versionKey), '1')
+
+  const reply = Promise.withResolvers()
+  let gets = 0
+  const a = prefsHarness(undefined, () => {
+    gets++
+    if (gets === 1) throw new TypeError('Failed to fetch')
+    const response = server.get()
+    return gets === 2 ? reply.promise.then(() => response) : response
+  }, () => {
+    throw new api.ApiError(400, 'Invalid preference: theme.')
+  }, tabs.tab())
+  const [, updateA] = await a.pull()
+  assert.equal(gets, 1, 'A only tried its initial GET')
+  updateA(() => ({ theme: 'dark' }))
+  const savingA = a.flush()
+  await settle()
+  assert.equal(gets, 2, 'A starts the held restore GET before B saves')
+
+  updateB(() => ({ sidePins: edited }))
+  await b.flush()
+  await settle()
+  assert.equal(b.localStorage.getItem(versionKey), '2')
+  reply.resolve()
+  await savingA
+  await settle()
+  assert.deepEqual(b.saved().sidePins, edited, 'disk keeps the newer pins')
+  assert.deepEqual(plain(b.render()[0].sidePins), edited, 'B keeps the newer pins')
+  assert.equal(b.localStorage.getItem(versionKey), '2', 'the restore GET leaves the newer version')
+
+  const [currentA] = await a.pull()
+  await settle()
+  assert.equal(currentA.theme, 'light', 'the fresh GET restores the theme')
+  assert.deepEqual(plain(currentA.sidePins), edited, 'the fresh GET keeps the newer pins')
+  assert.ok(!JSON.parse(a.localStorage.getItem(rejectedKey) ?? '{}').keys?.includes('theme'), 'the fresh GET clears the theme marker')
+})
+
+test('a rejected setting leaves the queue when its marker write fails', async () => {
+  const tabs = storage({ tabs: true })
+  const server = sharedPrefs({ theme: 'light' })
+  const b = prefsHarness(undefined, server.get, server.post, tabs.tab())
+  await b.pull()
+
+  const aStorage = tabs.tab()
+  const { setItem } = aStorage
+  let atQuota = false
+  aStorage.setItem = (key, value) => {
+    if (atQuota && key === rejectedKey) throw new DOMException('Quota reached', 'QuotaExceededError')
+    setItem(key, value)
+  }
+  const reply = Promise.withResolvers()
+  let gets = 0
+  const a = prefsHarness(undefined, () => {
+    gets++
+    if (gets === 1) throw new TypeError('Failed to fetch')
+    return reply.promise.then(server.get)
+  }, () => {
+    atQuota = true
+    throw new api.ApiError(400, 'Invalid preference: theme.')
+  }, aStorage)
+  const [, updateA] = await a.pull()
+  assert.equal(gets, 1, 'A only tried its initial GET')
+  updateA(() => ({ theme: 'dark' }))
+  const savingA = a.flush()
+  await settle()
+  assert.equal(gets, 2, 'A starts the held restore GET')
+  assert.equal(Object.hasOwn(JSON.parse(a.queued() ?? '{}'), 'theme'), false, 'the queue does not hold the rejected theme')
+
+  atQuota = false
+  reply.resolve()
+  await savingA
+  await settle()
+  assert.equal(a.render()[0].theme, 'light', 'A shows the restored theme')
+  assert.equal(b.render()[0].theme, 'light', 'B takes the restored theme')
+  assert.equal(b.saved().theme, 'light', 'disk holds the restored theme')
+  assert.ok(!JSON.parse(aStorage.getItem(rejectedKey) ?? '{}').keys?.includes('theme'), 'no theme marker remains')
+  assert.equal(a.queued(), null, 'the queue is empty')
+})
+
+test('an older rejected zone shows no notice after another tab edits it', async () => {
+  const tabs = storage({ tabs: true })
+  const server = sharedPrefs({ timeZone: 'America/New_York' })
+  const reply = Promise.withResolvers()
+  const b = prefsHarness(undefined, server.get, () => reply.promise, tabs.tab())
+  const a = prefsHarness(undefined, server.get, server.post, tabs.tab())
+  const [, updateB] = await b.pull()
+  const [, updateA] = await a.pull()
+  updateB(() => ({ timeZone: 'Invalid/Zone' }))
+  const savingB = b.flush()
+  await settle()
+  updateA(() => ({ timeZone: 'Pacific/Auckland' }))
+  await settle()
+  reply.reject(new api.ApiError(400, 'Invalid preference: timeZone.'))
+  await savingB
+  await settle()
+  assert.equal(b.render()[2], undefined, 'B shows no zone notice')
+  assert.equal(b.render()[0].timeZone, 'Pacific/Auckland', 'B takes the newer queued zone')
+  assert.ok(!JSON.parse(b.localStorage.getItem(rejectedKey) ?? '{}').keys?.includes('timeZone'), 'the newer zone has no rejection marker')
+  const queuedZone = JSON.parse(a.queued()).timeZone
+  const zoneBeforeSave = a.saved().timeZone
+  await a.flush()
+  const zoneAfterSave = a.saved().timeZone
+  assert.deepEqual({ queuedZone, zoneBeforeSave, zoneAfterSave }, {
+    queuedZone: 'Pacific/Auckland', zoneBeforeSave: 'Pacific/Auckland', zoneAfterSave: 'Pacific/Auckland',
+  })
+})

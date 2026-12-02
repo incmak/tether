@@ -255,6 +255,20 @@ export function savePending(pending: Shared, before: Shared = {}): Shared {
 
 interface Stored { prefs: Shared; version: number; zone?: string }
 
+// The server version that a tab of this browser applied last.
+const VERSION_KEY = 'tmux-chat.prefs.version'
+function appliedVersion(): number | undefined {
+  try {
+    const version = Number(localStorage.getItem(VERSION_KEY) ?? NaN)
+    return Number.isFinite(version) ? version : undefined
+  } catch { return undefined }
+}
+// Another tab applied a newer server copy while this request was out. A lower version with no change meanwhile is a server reset.
+function staleReply(stored: Stored, before: number | undefined) {
+  const now = appliedVersion()
+  return now !== undefined && now !== before && stored.version < now
+}
+
 function isPlainObject(value: unknown) {
   return value !== null && typeof value === 'object' && Object.getPrototypeOf(value) === Object.prototype
 }
@@ -353,8 +367,29 @@ export function usePrefs() {
   const pendingBaseline = useRef<Shared>({ ...pending.current })
   const busy = useRef(false)
   const sending = useRef<Shared>({})  // sent, no answer yet; kept on disk until the server takes it
+  // Rejected content whose marker write failed. It stays queued, so other tabs keep skipping it. This tab does not send it.
+  const held = useRef<Shared>({})
+  // Keys that another tab wrote while this tab queued or sent them. This tab takes the stored value once its request settles.
+  const missed = useRef(new Set<SharedKey>())
   const persist = useCallback(() => {
-    pendingBaseline.current = savePending({ ...sending.current, ...pending.current }, pendingBaseline.current)
+    let marks = localRejections.current
+    // A held key that a tab of this browser stored again since is that newer value: it needs no marker and no hold.
+    const heldKeys = Object.keys(held.current) as SharedKey[]
+    if (heldKeys.length) {
+      let disk: Prefs | undefined
+      try { disk = normalizePrefs(readStoredObject(KEY)) } catch { /* storage blocked: keep the hold */ }
+      for (const key of heldKeys) {
+        if (!disk || !differs(disk[key], held.current[key])) continue
+        delete held.current[key]
+        marks = localRejections.current = { ...changeRejections(marks, { remove: [key] }), unsaved: marks.unsaved }
+      }
+    }
+    // Retry a marker write that failed. Once the marker is stored, its key can leave the queue.
+    if (marks.unsaved?.size) marks = localRejections.current = saveRejections(marks, {})
+    for (const key of Object.keys(held.current) as SharedKey[]) {
+      if (!(marks.unsaved?.has(key) && marks.keys.has(key))) delete held.current[key]
+    }
+    pendingBaseline.current = savePending({ ...held.current, ...sending.current, ...pending.current }, pendingBaseline.current)
   }, [])
   const timer = useRef(0)
   const flushRef = useRef<() => Promise<void>>(async () => {})
@@ -363,18 +398,45 @@ export function usePrefs() {
     if (keys.length) localRejections.current = saveRejections(localRejections.current, { remove: keys })
   }, [])
 
+  // No other tab stored the key since this tab did: while a key is queued or sent here, latest keeps this tab's value.
+  // A server reply acts only on owned keys. Drafts merge per entry, so they always count. Blocked storage counts too.
+  const owns = useCallback((key: SharedKey) => {
+    if (key === 'drafts') return true
+    try { return !differs(normalizePrefs(readStoredObject(KEY))[key], latest.current[key]) } catch { return true }
+  }, [])
+
+  // Take the stored value of each key another tab wrote while this tab queued or sent it.
+  const catchUp = useCallback(() => {
+    const keys = [...missed.current].filter(key => !(key in pending.current) && !(key in sending.current))
+    if (!keys.length) return
+    for (const key of keys) missed.current.delete(key)
+    let stored: Prefs
+    try { stored = normalizePrefs(readStoredObject(KEY)) } catch { return }
+    const current = latest.current
+    const adopted = Object.fromEntries(keys.filter(key => differs(stored[key], current[key])).map(key => [key, stored[key]]))
+    if (!Object.keys(adopted).length) return
+    latest.current = { ...current, ...adopted }
+    setPrefs(latest.current)
+  }, [])
+
   const mergeLocal = useCallback((incoming: Shared) => {
-    if (!Object.keys(incoming).length) return
+    const keys = SYNCED.filter(key => key in incoming)
+    if (!keys.length) return
     const current = latest.current
     const next = { ...current, ...incoming }
-    if (!SYNCED.some(key => differs(next[key], current[key]))) return
+    // Disk can hold an older server value for a key this tab already has, such as another tab's revert of a rejected
+    // setting. Each incoming key is free (not queued, not marked), so write it where disk differs, not only where memory does.
+    let disk: Partial<Prefs> = current
+    try { disk = normalizePrefs(readStoredObject(KEY)) } catch { /* storage blocked: compare with memory */ }
+    store(next, { ...next, ...Object.fromEntries(keys.map(key => [key, disk[key]])) })
+    if (!keys.some(key => differs(next[key], current[key]))) return
     latest.current = next
-    store(next, current)
     setPrefs(next)
   }, [])
 
   const apply = useCallback((stored: Stored, fromPull = false) => {
     lastStored.current = stored
+    try { localStorage.setItem(VERSION_KEY, String(stored.version)) } catch { /* storage blocked */ }
     localRejections.current = loadRejections(localRejections.current)
     const rejected = localRejections.current.keys
     // A key another tab has not saved yet keeps its local value. That tab's save or rejection marker settles it.
@@ -406,7 +468,8 @@ export function usePrefs() {
   }, [forgetRejections, mergeLocal, persist])
 
   const restoreRejected = useCallback(async (changes: Shared) => {
-    const keys = SYNCED.filter(key => key in changes && !(key in pending.current))
+    // A key another tab stored after this tab sent it is that tab's newer value: no marker, no revert, no zone notice.
+    const keys = SYNCED.filter(key => key in changes && !(key in pending.current) && owns(key))
     const stored = lastStored.current
     const settings = keys.filter(key => !USER_CONTENT.has(key))
     const keepLocal = stored ? keys.filter(key => USER_CONTENT.has(key)) : keys
@@ -420,12 +483,14 @@ export function usePrefs() {
       forgetRejections(settings)
       return
     }
+    const before = appliedVersion()
     try {
       const serverCopy = await requestStored()
+      if (staleReply(serverCopy, before)) return  // the markers stay; the next pull restores
       rememberZone(serverCopy)
       apply(serverCopy, true)
     } catch { /* offline: keep this device's copy until the next successful pull */ }
-  }, [apply, forgetRejections, mergeLocal, rememberZone])
+  }, [apply, forgetRejections, mergeLocal, owns, rememberZone])
 
   const flush = useCallback(async function flush() {
     if (busy.current || !Object.keys(pending.current).length) return
@@ -438,11 +503,16 @@ export function usePrefs() {
       setZoneRejection(undefined)
     }
     if (changes.drafts) changes.drafts = keptDrafts(changes.drafts)
+    const before = appliedVersion()
     try {
       const stored = await requestStored({ changes })
-      forgetRejections(SYNCED.filter(key => key in changes))
-      rememberZone(stored)
-      apply(stored)
+      // A marker on a key that another tab stored since belongs to that tab's newer value.
+      forgetRejections(SYNCED.filter(key => key in changes && owns(key)))
+      // A stale copy only settles this tab's queue. lastStored stays behind, so the next pull applies the newer copy.
+      if (!staleReply(stored, before)) {
+        rememberZone(stored)
+        apply(stored)
+      }
       sending.current = {}
       persist()
     } catch (error) {
@@ -452,21 +522,31 @@ export function usePrefs() {
       if (rejected !== null && error instanceof ApiError) console.warn('Preference save rejected:', error.status, error.message)
       // Mark a rejected key before it leaves the shared queue, so another tab always sees one of the two.
       const restoring = rejected !== null ? restoreRejected(changes) : undefined
+      // Content whose marker storage refused stays queued instead.
+      const marks = localRejections.current
+      for (const key of SYNCED) {
+        if (key in changes && !(key in pending.current) && USER_CONTENT.has(key) && marks.unsaved?.has(key) && marks.keys.has(key)) {
+          Object.assign(held.current, { [key]: changes[key] })
+        }
+      }
       persist()
       await restoring
     }
+    catchUp()
     busy.current = false
     if (Object.keys(pending.current).length) timer.current = window.setTimeout(flush, 2000)
-  }, [apply, forgetRejections, persist, rememberZone, restoreRejected])
+  }, [apply, catchUp, forgetRejections, owns, persist, rememberZone, restoreRejected])
   useLayoutEffect(() => { flushRef.current = flush }, [flush])
 
   const pull = useCallback(async () => {
+    if (localRejections.current.unsaved?.size) persist()
     if (busy.current) return
     if (Object.keys(pending.current).length) { void flush(); return }
     const requestedAtVersion = lastStored.current?.version
+    const before = appliedVersion()
     try {
       const stored = await requestStored()
-      if (lastStored.current?.version !== requestedAtVersion) return
+      if (lastStored.current?.version !== requestedAtVersion || staleReply(stored, before)) return
       // A queued local write can defer the shared prefs, but the server's fallback zone is still usable.
       rememberZone(stored)
       if (busy.current || Object.keys(pending.current).length) return
@@ -505,7 +585,11 @@ export function usePrefs() {
       const adopted: Partial<Prefs> = {}
       for (const key of changedKeys(from, to)) {
         // Keep this chat open and let this tab's own writes finish.
-        if (key === 'selected' || (key !== 'drafts' && (key in pending.current || key in sending.current))) continue
+        if (key === 'selected') continue
+        if (key !== 'drafts' && (key in pending.current || key in sending.current)) {
+          missed.current.add(key as SharedKey)
+          continue
+        }
         const value = key === 'drafts' ? mergeDrafts(current.drafts, to.drafts) : to[key]
         if (differs(current[key], value)) Object.assign(adopted, { [key]: value })
       }
