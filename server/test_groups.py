@@ -409,6 +409,35 @@ def run(argv, **kwargs):
         for bad in ([], 'g1', ['%1'], [one['id']] * 51):
             self.assertEqual(self.status(lambda: groups.reorder(self.a, bad, run)), 400)
 
+    def test_reorder_route_saves_unstacked_with_the_session_order(self):
+        run = self.run_tmux
+        one, two, three = (groups.create(self.a, name, run) for name in ('One', 'Two', 'Three'))
+        other = groups.create(self.b, 'Other', run)
+
+        def reorder(ids):
+            handler = Handler(groups_api.PREFIX + 'reorder', {'session': self.a, 'groups': ids})
+            groups_api.post(handler, run)
+            return handler.status, handler.body
+
+        self.assertEqual(reorder([two['id'], 'unstacked', 'gffffffff', three['id']]),
+                         (200, {'groups': [two, three, one], 'unstacked_at': 1}))
+        self.assertEqual(groups.all_groups(run), {self.a: [two, three, one], self.b: [other]})
+        self.assertEqual(groups.list_layouts(run)[1], {self.a: 1})
+        self.assertEqual(reorder(['unstacked', one['id'], two['id'], three['id']])[1]['unstacked_at'], 0)
+        self.assertEqual(reorder([one['id'], two['id'], 'unstacked', three['id']])[1]['unstacked_at'], 2)
+        groups.ungroup(self.a, one['id'], run)
+        four = groups.create(self.a, 'Four', run)
+        self.assertEqual(groups.list_layouts(run), ({self.a: [two, three, four], self.b: [other]}, {self.a: 1}))
+        stored = self.tmux('show-options', '-v', '-t', self.a, '@groups').stdout
+        restored = self.tmux('new-session', '-dP', '-F', '#{session_id}', '-s', 'restored').stdout.strip()
+        groups.restore(restored, stored, run)
+        self.assertEqual(groups.list_layouts(run)[1], {self.a: 1, restored: 1})
+        self.assertEqual(reorder(['unstacked', 'gffffffff'])[0], 404)
+        for invalid in ('Unstacked', '', 'unstacked/../', None, ['unstacked']):
+            self.assertEqual(reorder([two['id'], invalid])[0], 400)
+        self.assertEqual(reorder([two['id'], 'unstacked', 'unstacked'])[0], 400)
+        self.assertEqual(reorder([two['id'], three['id'], four['id'], 'unstacked'])[1]['unstacked_at'], 3)
+
     def test_pane_session_and_check_group(self):
         run = self.run_tmux
         docs = groups.create(self.a, 'Docs', run)
@@ -1105,12 +1134,13 @@ class CliAndServerTests(unittest.TestCase):
                 mock.patch.object(server.review_links, 'reviewed_by', return_value={}), \
                 mock.patch.object(server.review_links, 'paused', return_value={}), \
                 mock.patch.object(server.auto_resume, 'notice', return_value={'failed': []}), \
-                mock.patch.object(server.groups, 'all_groups', return_value=found):
+                mock.patch.object(server.groups, 'list_layouts', return_value=(found, {'$1': 0})):
             server.LISTING_CACHE.update(generation=None)  # a new list on each call, not the one-second shared one
             handler.do_GET()
             listing = json.loads(handler.respond.call_args.args[1])
             self.assertEqual((listing['groups'], listing['sessions'][0]['group']), (found, 'gaaaaaaaa'))
-            with mock.patch.object(server.groups, 'all_groups', side_effect=OSError):
+            self.assertEqual(listing['unstacked_at'], {'$1': 0})
+            with mock.patch.object(server.groups, 'list_layouts', side_effect=OSError):
                 server.LISTING_CACHE.update(generation=None)
                 handler.do_GET()
             self.assertNotIn('groups', json.loads(handler.respond.call_args.args[1]))

@@ -1005,11 +1005,13 @@ def build_listing():
     task_tree.annotate_done(rows, by_id, options, task_user_prompt_at)
     listing = {'sessions': rows, 'default_thread': settings()['thread']}
     try:
-        found_groups = groups.all_groups()
+        found_groups, unstacked_at = groups.list_layouts()
     except Exception:  # a group read error must not hide the session list
-        found_groups = {}
+        found_groups, unstacked_at = {}, {}
     if found_groups:
         listing['groups'] = found_groups
+    if unstacked_at:
+        listing['unstacked_at'] = unstacked_at
     resume_notice = auto_resume.notice()
     if resume_notice['failed']:
         listing['auto_resume'] = resume_notice

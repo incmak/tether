@@ -314,8 +314,8 @@ function App() {
     const selectedTask = panes.find(item => item.id === prefs.selected)?.task ?? prefs.selected
     const hidden = new Set(panes.filter(item => item.id !== prefs.selected && item.id !== selectedTask && isTabArchived(item, prefs.archivedTabs)).map(item => item.id))
     return groupSessions(panes, item => hidden.has(item.id) || (!!item.task && hidden.has(item.task)))
-      .map(item => ({ ...item, panes: orderPanes(item.panes, prefs.paneOrder[item.id]), groups: data?.groups?.[item.id] }))
-  }, [panes, data?.groups, prefs.archivedTabs, prefs.selected, prefs.paneOrder])
+      .map(item => ({ ...item, panes: orderPanes(item.panes, prefs.paneOrder[item.id]), groups: data?.groups?.[item.id], unstackedAt: data?.unstacked_at?.[item.id] }))
+  }, [panes, data?.groups, data?.unstacked_at, prefs.archivedTabs, prefs.selected, prefs.paneOrder])
   const archivedTabs = useMemo(() => groupSessions(panes).flatMap(session => session.panes.filter(item => isTabArchived(item, prefs.archivedTabs) && item.id !== prefs.selected)), [panes, prefs.archivedTabs, prefs.selected])
   const livePins = useMemo(() => prefs.sidePins.flatMap(pin => { const pane = panes.find(item => item.id === pin.pane && item.agent !== 'shell'); return pane ? [{ pin, pane }] : [] }), [prefs.sidePins, panes])
   const pinKeys = useRef<(dir: 1 | -1) => boolean>(() => false)

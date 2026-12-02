@@ -44,6 +44,7 @@ const STATE_DOT = { needs: 'approval', done: 'done', working: 'working', idle: '
 const STATE_WORD = { needs: 'needs you', done: 'done', working: 'working', idle: '' } as const
 const tabCount = (count: number) => `${count} ${count === 1 ? 'tab' : 'tabs'}`
 const needsCount = (count: number) => `${count} ${count === 1 ? 'tab needs' : 'tabs need'} you`
+const orderToken = (id: string) => id || 'unstacked' // reserved by groups.py for the reorder route
 
 /**
  * The laptop puts stacks inside the tab strip. The other layouts switch one stack at a time.
@@ -65,14 +66,20 @@ export function GroupBar({ api, session, pane, hooks, onOpenPane, onUpdate, onNo
   // Drag a stack to reorder it, like a tab (a mouse drags at once; the stack menu has Move left and Move right too).
   // `order` is the stack order shown while a drag runs and until the saved order comes back.
   const [dragged, setDragged] = useState<string | null>(null)
+  const dragId = useRef<string | null>(null)
   const [preview, setPreview] = useState<{ ids: string[]; base: string } | null>(null)
   const [error, setError] = useState('')
-  const saved = (groups ?? []).map(group => group.id).join()
+  const inStrip = !!desktop && showTabs
+  const all = useMemo(() => placesOf(session.panes, groups), [session.panes, groups])
+  const named = all.filter(place => place.id)
+  const unstacked = all.find(place => !place.id) ?? { id: '', name: 'Unstacked', panes: [] }
+  const savedPlaces = [...named]
+  if (inStrip) savedPlaces.splice(session.unstackedAt ?? named.length, 0, unstacked)
+  const savedIds = savedPlaces.map(place => place.id)
+  const saved = savedIds.join()
   const order = preview?.base === saved ? preview.ids : null  // a saved or outside change of the order ends the preview
   const setOrder = (ids: string[] | null) => setPreview(ids && { ids, base: saved })
-  const all = useMemo(() => placesOf(session.panes, groups), [session.panes, groups])
   const { seen, selected } = hooks
-  const inStrip = !!desktop && showTabs
   const open = useOpenStacks(session.id, inStrip)
   // Before paint: restore the row's scroll, then show the open stack fully. A click on a stack in view keeps the row still.
   const row = useRef<HTMLElement>(null)
@@ -98,25 +105,28 @@ export function GroupBar({ api, session, pane, hooks, onOpenPane, onUpdate, onNo
     return () => { box.removeEventListener('scroll', save); observer.disconnect() }
   }, [session.id, current, shown, compact])
   if (!inStrip && !shown) return <>{children()}</>
-  const places = order ? [...all.filter(place => !place.id), ...order.flatMap(id => all.filter(place => place.id === id))] : all
+  const ids = order ?? savedIds
+  const ordered = ids.map(id => savedPlaces.find(place => place.id === id)!)
+  const places = inStrip ? ordered : [...all.filter(place => !place.id), ...ordered]
   const over = (event: React.DragEvent<HTMLButtonElement>, target: Place) => {
-    if (!dragged || !target.id) return
+    const moving = dragId.current
+    if (moving === null || !ids.includes(moving)) return
     event.preventDefault()
     event.dataTransfer.dropEffect = 'move'
-    if (target.id === dragged) return
+    if (target.id === moving) return
     const box = event.currentTarget.getBoundingClientRect()
-    const ids = places.filter(place => place.id && place.id !== dragged).map(place => place.id)
+    const rest = ids.filter(id => id !== moving)
     const after = event.clientX > box.left + box.width / 2
-    const at = ids.indexOf(target.id) + (after ? 1 : 0)
-    const next = [...ids.slice(0, at), dragged, ...ids.slice(at)]
-    if (next.join() !== places.filter(place => place.id).map(place => place.id).join()) setOrder(next)
+    const at = rest.indexOf(target.id) + (after ? 1 : 0)
+    const next = [...rest.slice(0, at), moving, ...rest.slice(at)]
+    if (next.join() !== ids.join()) setOrder(next)
   }
   const drop = () => {
-    const ids = order
+    dragId.current = null
     setDragged(null)
-    if (!ids || ids.join() === saved) { setOrder(null); return }
+    if (!order || order.join() === saved) { setOrder(null); return }
     setError('')
-    api('groups/reorder', { session: session.id, groups: ids }).then(onUpdate, failure => {
+    api('groups/reorder', { session: session.id, groups: order.map(orderToken) }).then(onUpdate, failure => {
       setOrder(null)
       setError(errorText(failure))
       if (desktop) onNotice(errorText(failure))
@@ -130,17 +140,17 @@ export function GroupBar({ api, session, pane, hooks, onOpenPane, onUpdate, onNo
     else setMenu({ place, at })  // an empty group: its menu offers "Start a tab here"
   }
   const waiting = waitingElsewhere(places, current)
-  const movable = places.filter(place => place.id).length > 1  // two named stacks can swap, with or without Unstacked
-  const stackDrag = (place: Place): React.ButtonHTMLAttributes<HTMLButtonElement> => place.id && movable ? {
+  const stackDrag = (place: Place): React.ButtonHTMLAttributes<HTMLButtonElement> => (inStrip || !!place.id) && ids.length > 1 ? {
     draggable: true,
     onDragStart: event => {
       event.dataTransfer.effectAllowed = 'move'
       event.dataTransfer.setData('text/plain', place.name)
+      dragId.current = place.id
       setDragged(place.id)
     },
     onDragOver: event => over(event, place),
-    onDrop: event => { if (dragged) { event.preventDefault(); drop() } },
-    onDragEnd: () => { if (dragged) { setDragged(null); setOrder(null) } },
+    onDrop: event => { if (dragId.current !== null) { event.preventDefault(); drop() } },
+    onDragEnd: () => { if (dragId.current !== null) { dragId.current = null; setDragged(null); setOrder(null) } },
   } : {}
   const actions = (place: Place, event: React.MouseEvent | React.KeyboardEvent) => {
     event.preventDefault()
@@ -159,13 +169,10 @@ export function GroupBar({ api, session, pane, hooks, onOpenPane, onUpdate, onNo
       <span className="group-count" aria-hidden="true">{place.panes.length}</span>
     </button>
   }
-  const named = places.filter(place => place.id)
-  const ids = named.map(place => place.id)
   const groupMenu = menu && <GroupMenu api={api} session={session} place={menu.place} order={ids}
     at={menu.at} from={pane} hooks={hooks} desktop={inStrip} onClose={() => setMenu(null)} onDone={() => { setMenu(null); onUpdate() }} />
   if (inStrip) {
-    const unstacked = places.find(place => !place.id) ?? { id: '', name: 'Unstacked', panes: [] }
-    const stacks = [...named, unstacked].map(place => {
+    const stacks = places.map(place => {
       const expanded = place.panes.length > 0 && open.has(place.id)
       const showsChat = !expanded && current === place.id
       const color = stackColor(place.id, groups?.find(group => group.id === place.id)?.color)
@@ -286,7 +293,7 @@ export function GroupMenu({ api, session, place, order, at, from, hooks, desktop
     const next = [...ids]
     next.splice(index, 1)
     next.splice(index + by, 0, place.id)
-    void run(() => api('groups/reorder', { session: session.id, groups: next }))
+    void run(() => api('groups/reorder', { session: session.id, groups: next.map(orderToken) }))
   }
   // Agents that a close would stop in the middle of a turn, or that wait on you.
   const busy = all.filter(item => closeBucket(item) === 'working')
@@ -323,12 +330,12 @@ export function GroupMenu({ api, session, place, order, at, from, hooks, desktop
           <button disabled={pending} onClick={() => { onClose(); hooks.onStart(place.id, from) }}><Plus size={18} />{desktop ? 'Start a tab here' : 'New tab here'}</button>
           {group && <>
             <button disabled={pending} onClick={() => setMode('rename')}><Pencil size={18} />Rename stack</button>
-            {ids.length > 1 && <>
-              <button disabled={pending || index <= 0} onClick={() => shift(-1)}>{at ? <ArrowLeft size={18} /> : <ArrowUp size={18} />}{at ? 'Move left' : 'Move up'}</button>
-              <button disabled={pending || index >= ids.length - 1} onClick={() => shift(1)}>{at ? <ArrowRight size={18} /> : <ArrowDown size={18} />}{at ? 'Move right' : 'Move down'}</button>
-            </>}
-            <button disabled={pending} onClick={() => { onClose(); hooks.onContext(group) }}><ScrollText size={18} />Stack context</button>
           </>}
+          {index >= 0 && ids.length > 1 && <>
+            <button disabled={pending || index === 0} onClick={() => shift(-1)}>{at ? <ArrowLeft size={18} /> : <ArrowUp size={18} />}{at ? 'Move left' : 'Move up'}</button>
+            <button disabled={pending || index === ids.length - 1} onClick={() => shift(1)}>{at ? <ArrowRight size={18} /> : <ArrowDown size={18} />}{at ? 'Move right' : 'Move down'}</button>
+          </>}
+          {group && <button disabled={pending} onClick={() => { onClose(); hooks.onContext(group) }}><ScrollText size={18} />Stack context</button>}
           {desktop && <>
             <hr />
             <button disabled={pending} onClick={() => { onClose(); hooks.onNewStack(from, at) }}><Plus size={18} />New stack…</button>

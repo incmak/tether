@@ -88,7 +88,7 @@ function matrixSessions(matrix, count) {
   return { sessions, groups }
 }
 
-async function mockStacks(page, { count = 1, theme, titles = TITLES, rejectColor = false, openStacks = [], extraStacks = 0, onlyPrimary = false, matrix, readable } = {}) {
+async function mockStacks(page, { count = 1, theme, titles = TITLES, rejectColor = false, openStacks = [], extraStacks = 0, onlyPrimary = false, matrix, readable, twoLoose = false, sidebar = false } = {}) {
   const session = titles.map((name, index) => pane(index + 1, name, { group: 'primary' }))
   if (!onlyPrimary) {
     session.push(
@@ -97,11 +97,13 @@ async function mockStacks(page, { count = 1, theme, titles = TITLES, rejectColor
       pane(10, 'Stack context', { group: 'factory', state: 'Working' }),
     )
   }
+  if (twoLoose) session.push(pane(11, 'Spare terminal'))
   let groups = structuredClone(onlyPrimary ? GROUPS.slice(0, 1) : GROUPS)
+  let unstackedAt
   for (let index = 1; index <= extraStacks; index++) {
     groups.push({ id: `support-${index}`, name: `Support queue ${index}`, project: '' })
   }
-  const desktop = { count, sidebar: false, inbox: false, panes: session.slice(0, count).map(item => item.id) }
+  const desktop = { count, sidebar, inbox: false, panes: session.slice(0, count).map(item => item.id) }
   if (matrix) {
     desktop.panes = Array.from({ length: count }, (_, slot) => matrixPane(slot))
   } else if (readable) {
@@ -118,7 +120,7 @@ async function mockStacks(page, { count = 1, theme, titles = TITLES, rejectColor
   const sessionsData = () => {
     if (matrix) return matrixSessions(matrix, count)
     if (readable) return readableSessions(count, readable === 'both-chips')
-    return { sessions: session, groups: { $1: groups } }
+    return { sessions: session, groups: { $1: groups }, unstacked_at: { $1: unstackedAt } }
   }
   await page.addInitScript(({ preferences, now, opened }) => {
     localStorage.setItem('tmux-chat.prefs.synced', '1')
@@ -163,8 +165,11 @@ async function mockStacks(page, { count = 1, theme, titles = TITLES, rejectColor
       case 'groups/reorder': {
         const data = request.postDataJSON()
         actions.push({ endpoint, ...data })
-        groups = data.groups.map(id => groups.find(group => group.id === id))
-        return json({ ok: true })
+        const position = data.groups.indexOf('unstacked')
+        if (position >= 0) unstackedAt = position
+        groups = [...data.groups.flatMap(id => groups.filter(group => group.id === id)),
+          ...groups.filter(group => !data.groups.includes(group.id))]
+        return json({ groups, unstacked_at: unstackedAt })
       }
       case 'groups/color': {
         const data = request.postDataJSON()
@@ -197,9 +202,9 @@ const pill = (box, id) => box.locator(`.stack-pill[data-group-drop="${id}"]`)
 const tab = (box, id) => box.locator(`[role="tab"][data-pane="${id}"]`)
 const visible = locator => locator.waitFor({ state: 'visible' })
 
-async function open(browser, { dist = DIST, tablet = false, viewport = WIDE, theme = 'light', ...options } = {}) {
+async function open(browser, { dist = DIST, tablet = false, viewport = WIDE, theme = 'light', reducedMotion = 'reduce', ...options } = {}) {
   const context = await browser.newContext({
-    viewport, colorScheme: theme, hasTouch: tablet, isMobile: tablet, reducedMotion: 'reduce', serviceWorkers: 'block',
+    viewport, colorScheme: theme, hasTouch: tablet, isMobile: tablet, reducedMotion, serviceWorkers: 'block',
   })
   const page = await context.newPage()
   page.setDefaultTimeout(7000)
@@ -766,7 +771,8 @@ if (require.main === module) {
     await visible(mainMenu.getByRole('button', { name: 'Suggest stacks…' }))
     assert.equal(await mainMenu.getByRole('button', { name: 'Rename stack' }).count(), 0)
     assert.equal(await mainMenu.getByRole('group', { name: 'Stack color' }).count(), 0)
-    assert.equal(await pill(box, '').getAttribute('draggable'), null)
+    await visible(mainMenu.getByRole('button', { name: 'Move left' }))
+    assert.equal(await pill(box, '').getAttribute('draggable'), 'true')
   })
 
   test('color choice posts the stack color and the pill updates', async t => {
@@ -868,8 +874,107 @@ if (require.main === module) {
     await checks.dragTo(factory, { targetPosition: { x: 4, y: 12 } })
     assert.equal((await saved).status(), 200)
     assert.deepEqual(await pillIds(box), ['primary', 'checks', 'factory', ''])
-    assert.deepEqual(actions, [{ endpoint: 'groups/reorder', session: '$1', groups: ['primary', 'checks', 'factory'] }])
+    assert.deepEqual(actions, [{ endpoint: 'groups/reorder', session: '$1', groups: ['primary', 'checks', 'factory', 'unstacked'] }])
     assert.equal(await background(checks), before)
+  })
+
+  test('stack tabs, pills and the row use an arrow except during a tab drag', async t => {
+    const { page, box } = await fixture(t, { twoLoose: true, openStacks: ['primary', ''],
+      viewport: { width: 2200, height: 768 }, reducedMotion: 'no-preference' })
+    const cursor = locator => locator.evaluate(node => getComputedStyle(node).cursor)
+    const dragged = tab(box, '%8')
+    const controls = [pill(box, 'factory'), dragged, box.locator('.stack-tabs'), box.locator('.tab-add')]
+    for (const item of controls) assert.equal(await cursor(item), 'default')
+    const { x, y, width, height } = await tab(box, '%11').boundingBox()
+    await dragged.hover()
+    await page.mouse.down()
+    try {
+      await page.mouse.move(x + width * .3, y + height / 2, { steps: 6 })
+      await box.locator('[role="tab"].dragging').waitFor()
+      for (const item of controls) assert.equal(await cursor(item), 'grabbing')
+      await box.locator('.stack-tabs').evaluate(strip => {
+        window.addEventListener('mouseup', () => {
+          strip.dataset.cursorAtRelease = getComputedStyle(strip).cursor
+        }, { once: true })
+      })
+    } finally {
+      await page.mouse.up()
+    }
+    assert.equal(await box.locator('.stack-tabs').getAttribute('data-cursor-at-release'), 'default')
+    await box.locator('[role="tab"].dragging').waitFor({ state: 'detached' })
+    for (const item of controls) assert.equal(await cursor(item), 'default')
+  })
+
+  test('Unstacked reorders across reload by dragging and from its menu', async t => {
+    const { page, box, actions } = await fixture(t)
+    const loose = pill(box, ''), factory = pill(box, 'factory')
+    assert.equal(await loose.getAttribute('draggable'), 'true')
+    const saved = page.waitForResponse('**/mobile/api/groups/reorder')
+    await loose.dragTo(factory, { targetPosition: { x: 4, y: 12 } })
+    assert.equal((await saved).status(), 200)
+    assert.deepEqual(actions, [{ endpoint: 'groups/reorder', session: '$1', groups: ['primary', 'unstacked', 'factory', 'checks'] }])
+    await page.reload()
+    await loose.waitFor()
+    assert.deepEqual(await pillIds(box), ['primary', '', 'factory', 'checks'])
+    await loose.press('Shift+F10')
+    const moved = page.waitForResponse('**/mobile/api/groups/reorder')
+    await stackMenu(page, 'Unstacked').getByRole('button', { name: 'Move left' }).click()
+    assert.equal((await moved).status(), 200)
+    await page.waitForFunction(() => document.querySelector('.stack-pill')?.dataset.groupDrop === '')
+  })
+
+  test('slot headers use an arrow except during a slot swap', async t => {
+    const { page, box } = await fixture(t, { count: 2 })
+    const slots = page.locator('.slots > .slot')
+    const headers = slots.locator('.chat-header')
+    const cursors = () => headers.evaluateAll(items => items.map(item => getComputedStyle(item).cursor))
+    const panes = () => slots.locator('.chat-panel').evaluateAll(items => items.map(item => item.dataset.pane))
+    const before = await panes()
+    assert.deepEqual(await cursors(), ['default', 'default'])
+    const start = await box.locator('.slot-badge').boundingBox()
+    const target = await slots.nth(1).boundingBox()
+    await page.mouse.move(start.x + start.width / 2, start.y + start.height / 2)
+    await page.mouse.down()
+    try {
+      await page.mouse.move(start.x + 30, start.y + 30, { steps: 4 })
+      await headers.first().and(page.locator('[data-slot-dragging]')).waitFor()
+      assert.deepEqual(await cursors(), ['grabbing', 'default'])
+      await page.mouse.move(target.x + target.width / 2, target.y + target.height / 2, { steps: 8 })
+    } finally {
+      await page.mouse.up()
+    }
+    await page.waitForFunction(pane => document.querySelector('.slots > .slot:first-child .chat-panel')?.dataset.pane === pane, before[1])
+    assert.deepEqual(await panes(), [...before].reverse())
+    assert.equal(await headers.and(page.locator('[data-slot-dragging]')).count(), 0)
+    assert.deepEqual(await cursors(), ['default', 'default'])
+  })
+
+  test('tabs drag within Unstacked and into and out of a named stack', async t => {
+    const { page, box, actions } = await fixture(t, { twoLoose: true, openStacks: ['primary', ''],
+      viewport: { width: 2200, height: 768 } })
+    const loose = box.getByRole('tablist', { name: 'Unstacked' })
+    const dragTab = async (id, target, ratio = .5) => {
+      const { x, y, width, height } = await target.boundingBox()
+      await tab(box, id).hover()
+      await page.mouse.down()
+      await page.mouse.move(x + width * ratio, y + height / 2, { steps: 6 })
+      await page.mouse.up()
+    }
+    await dragTab('%8', tab(loose, '%11'), .8)
+    assert.deepEqual(await loose.getByRole('tab').evaluateAll(items => items.map(item => item.dataset.pane)), ['%11', '%8'])
+    const intoStack = page.waitForResponse('**/mobile/api/groups/move')
+    await dragTab('%8', pill(box, 'factory'))
+    assert.equal((await intoStack).status(), 200)
+    await pill(box, 'factory').click()
+    await visible(tab(box.getByRole('tablist', { name: ATTENTION_STACK }), '%8'))
+    const intoLoose = page.waitForResponse('**/mobile/api/groups/move')
+    await dragTab('%8', pill(box, ''))
+    assert.equal((await intoLoose).status(), 200)
+    await visible(tab(loose, '%8'))
+    assert.deepEqual(actions, [
+      { endpoint: 'groups/move', session: '$1', pane: '%8', group: 'factory' },
+      { endpoint: 'groups/move', session: '$1', pane: '%8', group: null },
+    ])
   })
 
   test('tab drops on a pill and between tabs move the tab into the target stack', async t => {

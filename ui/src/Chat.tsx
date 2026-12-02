@@ -1466,8 +1466,12 @@ export function Chat({ inWorkspace, compactChrome = false, tablet = false, showT
         // A drag started by a child keeps its own payload. A button can also start a native drag on its ancestor.
         if (event.target !== event.currentTarget && !(event.target as Element).matches('.slot-badge')) return
         if (headerFromControl.current || headerFromTouch.current || headerTouch.current) event.preventDefault()
-        else slot?.onDragStart?.(event)
+        else if (slot?.onDragStart) {
+          event.currentTarget.dataset.slotDragging = ''
+          slot.onDragStart(event)
+        }
       }}
+      onDragEnd={event => { delete event.currentTarget.dataset.slotDragging }}
       onTouchStart={headerStart} onTouchMove={headerMove} onTouchEnd={headerEnd} onTouchCancel={event => headerEnd(event, true)}
       onClickCapture={event => { if (headerDragged.current && event.detail !== 0) { event.preventDefault(); event.stopPropagation() } }}>
       <button className="icon-button mobile-menu" onClick={onMenu} aria-label={running ? `Open sessions. ${running} agents running or waiting` : 'Open sessions'}><Menu />{running > 0 && <span className="menu-count" aria-hidden="true">{running}</span>}</button>
