@@ -39,6 +39,7 @@ That commit must copy the tree, parents, message and author date, and carry a ha
 attempt's process lifetime (Linux dates a process from its creation, which can precede an exec of git).
 The gate assumes one HEAD-moving git operation per deferred call, so several HEAD moves in one call (for example,
 amend, reset and re-merge) can still mix."""
+import errno
 import fcntl
 import hashlib
 import hmac
@@ -1185,17 +1186,23 @@ def live_git_dir_key(folder, *, deadline=None):
     return git_dir_key(_git_dir_identity(path)) if path is not None else None
 
 
-def _gitfile_target(dot_git):
-    """The Git directory that a 'gitdir: ' file names (joined to the file's folder when relative), or None for any
-    other content. A directory raises IsADirectoryError; an unreadable file raises OSError."""
-    with open(dot_git, 'rb', opener=lambda name, mode: os.open(name, mode | os.O_NONBLOCK)) as source:
-        data = source.read((1 << 20) + 1)
+def _parse_gitfile(dot_git, data):
+    """The Git directory that 'gitdir: ' content names, joined to the folder of dot_git when relative (Git joins it
+    there also when dot_git is a symlink), or None for any other content."""
     if not data.startswith(b'gitdir: ') or len(data) > (1 << 20):
         return None
     target = data.removeprefix(b'gitdir: ').rstrip(b'\r\n')
     if not target or b'\0' in target:
         return None
     return os.path.join(os.path.dirname(dot_git), os.fsdecode(target))
+
+
+def _gitfile_target(dot_git):
+    """The Git directory that a 'gitdir: ' file names (joined to the file's folder when relative), or None for any
+    other content. A directory raises IsADirectoryError; an unreadable file raises OSError."""
+    with open(dot_git, 'rb', opener=lambda name, mode: os.open(name, mode | os.O_NONBLOCK)) as source:
+        data = source.read((1 << 20) + 1)
+    return _parse_gitfile(dot_git, data)
 
 
 def cached_git_dir_matches(folder, key):
@@ -1218,37 +1225,154 @@ def cached_git_dir_matches(folder, key):
     return git_dir_key(_git_dir_identity(path)) == key
 
 
-def checkout_before(path, root):
-    """B524: read before a Git call from path, the checkout that Git should find strictly below root. Returns the
-    first folder from path up to, not including, root that has a .git entry, with the real path, dev and ino of the
-    Git directory that entry names (the .git directory, or the target of a 'gitdir: ' file). Returns None when no
-    folder below root has one, or when that entry or its Git directory cannot be read. path and root are real paths.
-    After the call, the caller requires that Git found this folder and the same Git directory: a checkout swapped in
-    after this read has another inode and does not match."""
+_ENTRY_OPEN = os.O_RDONLY | os.O_NONBLOCK | getattr(os, 'O_CLOEXEC', 0)
+
+
+def _opened_identity(path, fd):
+    """(real path, dev, ino) of the directory open at fd, or None when it is not a directory or path no longer names
+    it. The identity comes from the open file; the real path is only checked against it."""
+    info = os.fstat(fd)
+    if not stat_module.S_ISDIR(info.st_mode):
+        return None
+    real = os.path.realpath(path)
+    named = os.stat(real)
+    if (named.st_dev, named.st_ino) != (info.st_dev, info.st_ino):
+        return None
+    return real, info.st_dev, info.st_ino
+
+
+_ABSENT = (FileNotFoundError, PermissionError, NotADirectoryError)
+
+
+def _valid_head(fd):
+    """Git 2.43's validate_headref for the HEAD in the directory open at fd: a symlink whose target starts with
+    'refs/', or a file that starts with 'ref:', optional spaces and 'refs/', or with 40 hex digits. A HEAD that is
+    absent or that this user cannot read is not valid, as for Git (a stat or open that fails)."""
+    try:
+        info = os.stat('HEAD', dir_fd=fd, follow_symlinks=False)
+        if stat_module.S_ISLNK(info.st_mode):
+            return os.fsencode(os.readlink('HEAD', dir_fd=fd))[:255].startswith(b'refs/')
+        head = os.open('HEAD', _ENTRY_OPEN | getattr(os, 'O_NOFOLLOW', 0), dir_fd=fd)
+    except _ABSENT:
+        return False
+    except OSError as error:
+        if error.errno == errno.ELOOP:
+            return False
+        raise
+    try:
+        data = os.read(head, 255)
+    except _ABSENT:
+        return False
+    finally:
+        os.close(head)
+    text = data.split(b'\0', 1)[0]
+    if text.startswith(b'ref:') and text[4:].lstrip(b' \t\n\r').startswith(b'refs/'):
+        return True
+    return len(data) >= 40 and all(byte in b'0123456789abcdefABCDEF' for byte in data[:40])
+
+
+def _git_markers(fd):
+    """What Git 2.43's is_git_directory checks in the directory open at fd: 'HEAD' for a valid HEAD, 'commondir'
+    when a commondir file exists (its common directory is not read), and 'objects' and 'refs' when Git can enter
+    them (access X_OK, symlinks followed)."""
+    found = ['HEAD'] if _valid_head(fd) else []
+    try:
+        os.stat('commondir', dir_fd=fd)
+        found.append('commondir')
+    except _ABSENT:
+        pass
+    except OSError as error:
+        if error.errno != errno.ELOOP:
+            raise
+    for name in ('objects', 'refs'):
+        if os.access not in os.supports_dir_fd or os.access(name, os.X_OK, dir_fd=fd):
+            found.append(name)
+    return tuple(found)
+
+
+def _read_git_entry(dot_git):
+    """One observation of a .git entry as Git reads it (a symlink is followed). Returns None when the entry is absent
+    or a dangling symlink (Git skips both). Otherwise (kind, identity, markers):
+    - ('dir', identity, markers) for a directory, with the _GIT_MARKERS it holds;
+    - ('file', identity of the Git directory a 'gitdir: ' file names, or None, ()) for a regular file;
+    - ('other', (dev, ino), ()) for another type, which is not opened;
+    - ('unreadable', None, ()).
+    An identity is (real path, dev, ino) of an open directory. The file stays open while its Git directory is opened,
+    and must still be the entry at dot_git afterwards, so a gitfile replaced between the reads does not match."""
+    try:
+        seen = os.stat(dot_git)
+    except FileNotFoundError:
+        return None
+    except (OSError, ValueError):
+        return 'unreadable', None, ()
+    if not (stat_module.S_ISDIR(seen.st_mode) or stat_module.S_ISREG(seen.st_mode)):
+        return 'other', (seen.st_dev, seen.st_ino), ()
+    try:
+        fd = os.open(dot_git, _ENTRY_OPEN)
+    except (OSError, ValueError):
+        return 'unreadable', None, ()
+    try:
+        info = os.fstat(fd)
+        if (info.st_dev, info.st_ino, stat_module.S_IFMT(info.st_mode)) != (
+                seen.st_dev, seen.st_ino, stat_module.S_IFMT(seen.st_mode)):
+            return 'unreadable', None, ()
+        if stat_module.S_ISDIR(info.st_mode):
+            return 'dir', _opened_identity(dot_git, fd), _git_markers(fd)
+        data = b''
+        while len(data) <= 1 << 20:
+            chunk = os.read(fd, (1 << 20) + 1 - len(data))
+            if not chunk:
+                break
+            data += chunk
+        target = _parse_gitfile(dot_git, data)
+        if target is None:
+            return 'file', None, ()
+        try:
+            git_dir = os.open(target, _ENTRY_OPEN | getattr(os, 'O_DIRECTORY', 0))
+        except (OSError, ValueError):
+            return 'file', None, ()
+        try:
+            identity = _opened_identity(target, git_dir)
+        finally:
+            os.close(git_dir)
+        named = os.stat(dot_git)
+        if (named.st_dev, named.st_ino) != (info.st_dev, info.st_ino):
+            return 'unreadable', None, ()
+        return 'file', identity, ()
+    except (OSError, ValueError):
+        return 'unreadable', None, ()
+    finally:
+        os.close(fd)
+
+
+def passed_over(entry):
+    """True for a .git entry from checkout_entries that Git 2.43 skips during discovery: a directory without a valid
+    HEAD, or without objects and refs that Git can enter, or an entry that is not a directory or a regular file. A
+    directory with a valid HEAD and a commondir file counts as a Git directory (its common directory is not read).
+    A regular file is never passed over: Git uses a valid gitfile and stops on any other. An entry this user cannot
+    open is not passed over: Git still uses a .git directory that it can enter but not list."""
+    kind, identity, markers = entry
+    if kind == 'other':
+        return identity is not None
+    if kind != 'dir' or identity is None:
+        return False
+    return not ('HEAD' in markers and ('commondir' in markers or {'objects', 'refs'} <= set(markers)))
+
+
+def checkout_entries(path, root):
+    """B524: one observation, before a Git call, of each .git entry in the folders from path up to, not including,
+    root (path and root are real paths), as {folder: entry} (see _read_git_entry). Git decides which folder is the
+    checkout. After the call, the caller requires an entry that names the Git directory Git found (path, dev, ino), so
+    a checkout swapped in after this read (another inode) does not match."""
     below = root.rstrip(os.sep) + os.sep
+    entries = {}
     folder = path
-    while folder.startswith(below):
-        dot_git = os.path.join(folder, '.git')
-        try:
-            info = os.stat(dot_git, follow_symlinks=False)
-        except FileNotFoundError:
-            folder = os.path.dirname(folder)
-            continue
-        except (OSError, ValueError):
-            return None
-        try:
-            if stat_module.S_ISDIR(info.st_mode):
-                git_dir = dot_git
-            elif stat_module.S_ISREG(info.st_mode):
-                git_dir = _gitfile_target(dot_git)
-            else:
-                return None
-            git_dir = git_dir and os.path.realpath(git_dir)
-        except (OSError, ValueError):
-            return None
-        key = git_dir_key(_git_dir_identity(git_dir)) if git_dir else None
-        return (folder, key) if key is not None else None
-    return None
+    while folder != root and folder.startswith(below):
+        entry = _read_git_entry(os.path.join(folder, '.git'))
+        if entry is not None:
+            entries[folder] = entry
+        folder = os.path.dirname(folder)
+    return entries
 
 
 def _head_reflog_position(folder):

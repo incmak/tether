@@ -9041,6 +9041,109 @@ class ApprovalTurnWorktreeTests(ApprovalTurnFixture):
         self.deliver_approval(replacement_head)
         self.assertNotIn("approved_commit", self.saved_link())
 
+    def test_first_request_is_unbound_when_entry_swaps_after_its_read(self):
+        outer = self.root / "outer"
+        nested = outer / "nested"
+        self.git("init", "-q", str(outer))
+        self.git("init", "-q", str(nested))
+        self.git("commit", "-qm", "Nested change", "--allow-empty", cwd=nested)
+        nested_head = self.git("rev-parse", "HEAD", cwd=nested)
+        self.gate_log.write_text("", encoding="utf-8")
+        self.record_gate_check(**self.gate_fields(outer, unborn=True))
+        self.worker["cwd"] = str(nested)
+        row_key = commit_gate.live_git_dir_key(str(outer))
+        old_key = commit_gate.live_git_dir_key(str(nested))
+        self.assertIsNotNone(row_key)
+        self.assertIsNotNone(old_key)
+        read_head = review_scope.head
+        read_entry = commit_gate._read_git_entry
+        row_reads, snapshots = [], []
+
+        def head(path):
+            result = read_head(path)
+            if path == str(outer):
+                row_reads.append(result)
+            return result
+
+        def read_then_swap(dot_git):
+            result = read_entry(dot_git)
+            if dot_git == str(nested / ".git") and not snapshots:
+                snapshots.append(result[1])
+                nested.rename(outer / "moved-nested")
+                self.git("init", "-q", str(nested))
+                self.git("commit", "-qm", "Replacement nested", "--allow-empty", cwd=nested)
+            return result
+
+        with (patch.object(review_scope, "head", side_effect=head),
+              patch.object(commit_gate, "_read_git_entry", side_effect=read_then_swap)):
+            self.worker_turn()
+        self.assertIn(None, row_reads, "Expected a failed HEAD read for the gate row")
+        self.assertEqual(snapshots, [old_key])
+        self.assertEqual(commit_gate.live_git_dir_key(str(outer)), row_key)
+        new_key = commit_gate.live_git_dir_key(str(nested))
+        self.assertIsNotNone(new_key)
+        self.assertEqual(new_key[0], old_key[0])
+        self.assertNotEqual(new_key[2], old_key[2])
+        replacement = self.git("rev-parse", "HEAD", cwd=nested)
+        self.assertNotEqual(replacement, nested_head)
+        self.send.assert_called_once()
+        self.assertEqual(self.send.call_args.args[0], self.reviewer)
+        self.assertNotIn("Commit under review:", self.send.call_args.args[1])
+        link = self.saved_link()
+        self.assertNotIn("review_commit", link)
+        self.assertNotIn("review_git_dir", link)
+        self.deliver_approval(replacement)
+        self.assertNotIn("approved_commit", self.saved_link())
+
+    def test_first_request_binds_nested_checkout_with_symlinked_git(self):
+        read_head = review_scope.head
+        for layout in ("symlink", "empty-directory"):
+            with self.subTest(layout=layout):
+                outer = self.root / f"outer-{layout}"
+                nested = outer / "nested"
+                sub = nested / "sub"
+                self.git("init", "-q", str(outer))
+                self.git("init", "-q", str(nested))
+                self.git("commit", "-qm", "Nested change", "--allow-empty", cwd=nested)
+                sub.mkdir()
+                checkout = nested
+                if layout == "symlink":
+                    checkout = self.root / "outside"
+                    self.git("init", "-q", str(checkout))
+                    self.git("commit", "-qm", "Outside change", "--allow-empty", cwd=checkout)
+                    (sub / ".git").symlink_to(checkout / ".git", target_is_directory=True)
+                else:
+                    (sub / ".git").mkdir()
+                expected_head = self.git("rev-parse", "HEAD", cwd=checkout)
+                expected_key = commit_gate.live_git_dir_key(str(checkout))
+                self.assertIsNotNone(expected_key)
+                self.record_gate_check(**self.gate_fields(outer, unborn=True))
+                self.worker["cwd"] = str(sub)
+                self.send.reset_mock()
+                row_reads = []
+
+                def head(path):
+                    result = read_head(path)
+                    if path == str(outer):
+                        row_reads.append(result)
+                    return result
+
+                with (patch.object(review_links, "FILE", self.root / f"links-{layout}.json"),
+                      patch.object(review_links, "_last_sent", {}),
+                      patch.object(review_scope, "head", side_effect=head)):
+                    review_links.add(worker=self.worker["id"], reviewer=self.reviewer["id"],
+                                     worker_thread=WORKER_THREAD, reviewer_thread=THREAD,
+                                     name="B286 test", agent="claude")
+                    self.worker_turn()
+                    link = self.saved_link()
+                self.assertIn(None, row_reads, "Expected a failed HEAD read for the gate row")
+                self.send.assert_called_once()
+                self.assertEqual(self.send.call_args.args[0], self.reviewer)
+                self.assertIn(f"Commit under review: {expected_head} in {shlex.quote(str(sub))}",
+                              self.send.call_args.args[1])
+                self.assertEqual(link["review_commit"], expected_head)
+                self.assertEqual(link["review_git_dir"], dict(zip(("path", "dev", "ino"), expected_key)))
+
     def test_first_request_is_unbound_when_repo_read_crosses_replacement(self):
         head = self.git("rev-parse", "HEAD", cwd=self.reviewed)
         read = server.review_scope.repo_identity

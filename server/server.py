@@ -446,11 +446,12 @@ def _fallback_git_dir(path, row):
     """B524: the identity that binds the agent folder after the selected row's HEAD read failed, for example between a
     worktree move and the add of its replacement. A folder outside the row's folder (after symlinks) gets None, and
     review_scope_of reads its identity. A folder under it keeps the row's identity, unless one Git call finds a
-    checkout whose top-level folder is strictly below the row's folder (a nested repository or linked worktree), the
-    same folder and Git directory (path, dev, ino) were read before that call, and the row's folder still holds the
-    row's identity after it. The folder then keeps that checkout's identity, so a later swap at that path is not bound.
-    A top-level folder at or above the row's folder is not a distinct checkout: after a move, Git can resolve the
-    row's old path to the parent checkout."""
+    checkout whose top-level folder is strictly below the row's folder (a nested repository or linked worktree), a
+    read before that call found the same Git directory (path, dev, ino) at a .git entry from the path up, each .git
+    entry below that one is one Git passes over (commit_gate.passed_over) and is the same after the call, and the
+    row's folder still holds the row's identity after it. The folder then keeps that checkout's identity, so a
+    later swap at that path is not bound. A top-level folder at or above the row's folder is not a distinct checkout:
+    after a move, Git can resolve the row's old path to the parent checkout."""
     try:
         path, root = os.path.realpath(path), os.path.realpath(row['folder'])
     except (OSError, TypeError, ValueError):
@@ -459,19 +460,33 @@ def _fallback_git_dir(path, row):
     if path != root and not path.startswith(below):
         return None
     row_key = commit_gate.git_dir_key(row.get('git_dir'))
-    # B524 round 6: read the nested Git directory before the Git call and require the same one after it, so a
-    # checkout swapped in after Git answers (another inode) is not carried. Then require that the row's folder still
-    # holds the row's identity: a repository made at the old path after the row moved is not in the row's worktree.
-    before = commit_gate.checkout_before(path, root)
+    # B524: read each .git entry below the row's folder once before the Git call, and let Git decide which folder is
+    # the checkout. An entry must name the Git directory Git found, so a checkout swapped in after the read (another
+    # inode) is not carried. Each entry Git passed over must be one that cannot be a Git directory, the same after the
+    # call, so a real repository moved away for the call and back pins the row. Then the row's folder must still hold
+    # the row's identity: a repository made at the old path after the row moved is not in the row's worktree.
+    before = commit_gate.checkout_entries(path, root)
     found = commit_gate.live_checkout(path)
-    if before is None or found is None or found[1] is None:
+    if found is None or found[1] is None:
         return row_key
     try:
-        same = (os.path.realpath(found[0]) == before[0] and os.path.realpath(found[1][0]) == before[1][0]
-                and found[1][1:] == before[1][1:])
+        top, git_dir = os.path.realpath(found[0]), (os.path.realpath(found[1][0]), *found[1][1:])
     except (OSError, TypeError, ValueError):
         return row_key
-    if not same or row_key is not None and not commit_gate.cached_git_dir_matches(row['folder'], row_key):
+    if not top.startswith(below) or path != top and not path.startswith(top + os.sep):
+        return row_key
+    # Git starts from the deepest folder whose entry names its Git directory. With core.worktree, Git's top-level
+    # folder can be another folder.
+    named = [folder for folder, item in before.items() if item[0] in ('dir', 'file') and item[1] == git_dir]
+    if not named:
+        return row_key
+    home = max(named, key=len)
+    passed = {folder: item for folder, item in before.items() if folder.startswith(home + os.sep)}
+    if not all(commit_gate.passed_over(item) for item in passed.values()):
+        return row_key
+    if commit_gate.checkout_entries(path, home) != passed:
+        return row_key
+    if row_key is not None and not commit_gate.cached_git_dir_matches(row['folder'], row_key):
         return row_key
     return found[1]
 
