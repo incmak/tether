@@ -28,7 +28,7 @@ const fixture = {
 
 // A small model of server/undo.py: entries newest last.
 const now = () => Date.now() / 1000
-let entries, posts, armed = false
+let entries, posts, armed = false, delegated = { pane: '%2', name: 'Docs pass' }
 function reset() {
   posts = []
   entries = [
@@ -91,6 +91,9 @@ async function main() {
         if (endpoint === 'stream') return route.fulfill({ status: 204, body: '' })
         if (endpoint.startsWith('chat')) return route.fulfill({ json: fixture.chat })
         if (endpoint === 'undo' && request.method() === 'GET') return route.fulfill({ json: history() })
+        // New task: the server starts the tab and names the step (undo_api.headers); the page stays where it was.
+        if (endpoint === 'delegate') return route.fulfill({ json: delegated,
+          headers: { 'X-Tether-Undo': 'u000000000009', 'X-Tether-Undo-Label': encodeURIComponent(`Started tab \`${delegated.name}\``) } })
         if (endpoint === 'undo') { const answer = runUndo(request.postDataJSON()); return route.fulfill({ status: answer.status, json: answer.json }) }
         if (endpoint === 'prefs' && request.method() === 'POST' && armed &&
             Object.values(request.postDataJSON()?.changes?.drafts ?? {}).some(draft => typeof draft?.text === 'string' && draft.text.length > 0)) {
@@ -135,7 +138,7 @@ async function main() {
     check('toast region is a polite live region', await region.getAttribute('aria-live') === 'polite' && await region.getAttribute('role') === 'status')
     const historyUndo = page.locator('.app-rail .history-buttons [aria-label^="Undo: "]')
     await historyUndo.waitFor()
-    check('rail shows Undo with the next step', (await historyUndo.getAttribute('aria-label')) === 'Undo: Moved tab `Docs pass` to stack `API`', await historyUndo.getAttribute('aria-label'))
+    check('rail shows Undo with the next step', (await historyUndo.getAttribute('aria-label')) === 'Undo: Moved tab “Docs pass” to stack “API”', await historyUndo.getAttribute('aria-label'))
 
     // A step from a request: typing saves a draft (prefs), whose answer names a step. The toast offers Undo.
     const box = page.locator('form.composer textarea').first()
@@ -143,7 +146,8 @@ async function main() {
     await box.click()
     await page.keyboard.type('half a prompt')
     await toast.waitFor({ state: 'visible' })
-    check('a recorded step shows its toast with Undo', (await toast.textContent()).includes('Reordered tabs `a` & “b”') && await toast.getByRole('button', { name: 'Undo', exact: true }).count() === 1, await toast.textContent())
+    check('a recorded step shows its toast with Undo', (await toast.textContent()).includes('Reordered tabs a & “b”') && await toast.locator('.undo-name').textContent() === 'a' && await toast.getByRole('button', { name: 'Undo', exact: true }).count() === 1, await toast.textContent())
+    check('a step that started no tab offers no Open', await toast.locator('.undo-toast-open').count() === 0)
 
     // In the composer, the key undoes text, not a Tether step.
     await page.keyboard.press(`${mod}+z`)
@@ -173,7 +177,7 @@ async function main() {
     await page.keyboard.press(`${mod}+z`)
     const dialog = page.locator('dialog.undo-confirm')
     await dialog.waitFor({ state: 'visible' })
-    check('critical step opens an alert dialog', await dialog.getAttribute('role') === 'alertdialog' && (await dialog.locator('h2').textContent()).includes('Undo “Started tab `Helper`”?'))
+    check('critical step opens an alert dialog', await dialog.getAttribute('role') === 'alertdialog' && (await dialog.locator('h2').textContent()).includes('Undo “Started tab Helper”?'))
     check('the dialog names the effects', (await dialog.textContent()).includes('Claude in it stops') && (await dialog.textContent()).includes('unfinished work is lost'))
     check('focus starts on Cancel', await page.evaluate(() => document.activeElement?.textContent) === 'Cancel')
     for (let i = 0; i < 4; i++) await page.keyboard.press('Tab')
@@ -229,9 +233,31 @@ async function main() {
     check('shortcuts sheet lists undo and redo', shortcuts.includes('Undo the last tab, session or stack step') && shortcuts.includes('Redo it'))
     await page.keyboard.press('Escape')
 
+    // New task starts a tab in the background: the toast names it in bold and offers Open, which opens that tab.
+    const startTask = async text => {
+      await page.locator('.tab-add:visible').first().click()
+      await page.locator('dialog.task-pop[open] textarea').fill(text)
+      await page.locator('dialog.task-pop[open] .task-create').click()
+      await page.locator('dialog.task-pop').waitFor({ state: 'detached' })
+    }
+    await startTask('Write the docs')
+    const started = toast.filter({ hasText: 'Started tab Docs pass' })
+    await started.waitFor({ state: 'visible' })
+    check('the started-tab toast shows the name in bold, without backticks', await started.locator('.undo-name').textContent() === 'Docs pass' && !(await started.textContent()).includes('`'), await started.textContent())
+    const openButton = started.getByRole('button', { name: 'Open Docs pass' })
+    check('the started-tab toast offers Open and Undo', await openButton.count() === 1 && await started.getByRole('button', { name: 'Undo', exact: true }).count() === 1)
+    await openButton.click()
+    await page.locator('.chat-panel[data-pane="%2"]').waitFor()
+    check('Open opens the started tab and closes the toast', await toast.count() === 0)
+    // From the tab it started, there is nothing to open.
+    await startTask('Check the docs')
+    await started.waitFor({ state: 'visible' })
+    check('the toast offers no Open for the tab already open', await started.locator('.undo-toast-open').count() === 0 && await started.getByRole('button', { name: 'Undo', exact: true }).count() === 1)
+    await started.getByRole('button', { name: 'Dismiss' }).click()
+
     // The command menu names the newest step and runs it; then it offers Redo for that step.
     await open(1280, 900)
-    const STEP = 'Moved tab `Docs pass` to stack `API`'
+    const STEP = 'Moved tab “Docs pass” to stack “API”'
     const menuRow = name => page.locator('dialog.command-menu [role="option"]').filter({ hasText: name })
     const openMenu = async words => { await away(); await page.keyboard.press(`${mod}+k`); await page.locator('dialog.command-menu input').fill(words) }
     await page.waitForFunction(() => document.querySelector('.app-rail .history-buttons [aria-label^="Undo: "]'))

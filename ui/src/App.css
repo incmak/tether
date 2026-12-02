@@ -2197,8 +2197,17 @@ button.live-chip:active { background: var(--line); }
 
 /* Undo (Undo.tsx): the toast with Undo or Redo, the confirm dialog and the History sheet. */
 .undo-toast-region { position: fixed; left: 50%; bottom: 110px; transform: translateX(-50%); z-index: 21; width: max-content; max-width: calc(100% - 32px); pointer-events: none; }
-.undo-toast { display: flex; align-items: center; gap: 4px; margin: 0; padding: 6px 6px 6px 16px; pointer-events: auto; box-shadow: 0 6px 24px rgb(0 0 0 / 0.14); }
-.undo-toast-text { flex: 1 1 auto; min-width: 0; overflow-wrap: anywhere; padding-right: 8px; }
+/* The buttons wrap below the text when the text would get less than 14em: a phone keeps the name readable. */
+.undo-toast { display: flex; flex-wrap: wrap; align-items: center; gap: 0 4px; max-width: 560px; margin: 0; padding: 6px 6px 6px 16px; pointer-events: auto; box-shadow: 0 6px 24px rgb(0 0 0 / 0.14); }
+.undo-toast-text { flex: 1 1 14em; min-width: 0; overflow-wrap: anywhere; padding: 6px 8px 6px 0; }
+.undo-toast-text + button { margin-left: auto; }
+/* A quoted name in a step label: "Started tab Fix the rail", with the name in bold. */
+.undo-toast-text .undo-name, .undo-row-label .undo-name, .undo-confirm .undo-name { font-weight: 600; }
+/* Open: the tab New task started in the background. The main action, so it is the one filled button. */
+.undo-toast .undo-toast-open { display: inline-flex; align-items: center; gap: 4px; min-height: 36px; margin: 0 4px; padding: 0 12px; border: 0; border-radius: var(--radius);
+  background: var(--accent-fill); color: var(--accent-text); font: inherit; font-weight: 600; cursor: pointer; }
+.undo-toast .undo-toast-open:hover { filter: brightness(1.06); }
+@media (pointer: coarse) { .undo-toast .undo-toast-open { min-height: 44px; } }
 .undo-toast button { flex: none; min-width: 44px; min-height: 44px; }
 .undo-toast-action { padding: 0 12px; border: 0; border-radius: var(--radius); background: none; color: var(--accent-ink); font: inherit; font-weight: 600; cursor: pointer; }
 .undo-toast-action:hover { background: color-mix(in srgb, var(--accent) 10%, transparent); }

@@ -416,7 +416,7 @@ export async function request<T>(path: string, body?: unknown, signal?: AbortSig
     if (response.ok && path.split('?')[0] === 'footer') throw error
     return {}
   })
-  if (init.method !== 'GET') announceUndo(response, data)
+  if (init.method !== 'GET') announceUndo(response, data, path)
   if (!response.ok) throw new ApiError(response.status, data.error || `Request failed (${response.status}). Please try again.`,
     data.draft === true, data.approval === 'required', path === 'message' && data.delivery === 'unknown' ? readDelivery(data.evidence) : undefined)
   return data as T
@@ -427,7 +427,9 @@ export async function request<T>(path: string, body?: unknown, signal?: AbortSig
 export interface RestartOffer { pane: string; thread: string | null; project: string; name: string; session: string }
 /** A step the server recorded in the undo history (undo_api.headers): the page offers Undo in a toast (Undo.tsx).
  *  id is '' when a move needs a restart but the server recorded no undo step. */
-export interface UndoStep { id: string; label: string; restart?: RestartOffer }
+export interface UndoStep { id: string; label: string; restart?: RestartOffer; started?: StartedTab }
+/** A tab that New task (or Send to a new tab) started in the background: the toast offers Open. */
+export interface StartedTab { pane: string; name: string }
 export const UNDO_EVENT = 'tether-undo-step'
 function restartOffer(data: unknown): RestartOffer | undefined {
   const offer = (data as { restart?: Partial<RestartOffer> } | null)?.restart
@@ -435,14 +437,21 @@ function restartOffer(data: unknown): RestartOffer | undefined {
   return { pane: offer.pane, thread: typeof offer.thread === 'string' && offer.thread ? offer.thread : null,
     project: typeof offer.project === 'string' ? offer.project : '', name: offer.name, session: offer.session }
 }
-function announceUndo(response: Response, data: unknown) {
+/** Only delegate starts a tab and leaves the person where they were; the other start routes open the new tab. */
+function startedTab(path: string, response: Response, data: unknown): StartedTab | undefined {
+  if (!response.ok || path !== 'delegate') return undefined
+  const { pane, name } = (data ?? {}) as { pane?: unknown; name?: unknown }
+  return typeof pane === 'string' && /^%\d+$/.test(pane) ? { pane, name: typeof name === 'string' ? name : '' } : undefined
+}
+function announceUndo(response: Response, data: unknown, path: string) {
   if (typeof window === 'undefined') return
   const id = response.headers.get('X-Tether-Undo') ?? ''
   const restart = response.ok ? restartOffer(data) : undefined
   if (!id && !restart) return
+  const started = id ? startedTab(path, response, data) : undefined
   let label = ''
   try { label = decodeURIComponent(response.headers.get('X-Tether-Undo-Label') ?? '') } catch { /* a bad label: use the plain one */ }
-  window.dispatchEvent(new CustomEvent<UndoStep>(UNDO_EVENT, { detail: { id, label: label || 'Last step', ...(restart && { restart }) } }))
+  window.dispatchEvent(new CustomEvent<UndoStep>(UNDO_EVENT, { detail: { id, label: label || 'Last step', ...(restart && { restart }), ...(started && { started }) } }))
 }
 /** A GET that the server can answer with 304 Not Modified. It sends the ETag of the last answer and returns the last
  *  data again when nothing changed, so a poll of an unchanged list moves no body bytes. `last` holds the state per caller. */

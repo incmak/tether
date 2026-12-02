@@ -305,12 +305,14 @@ export function NewTask({ api, kind = 'tab', pane, session, at, micOk, chime, ma
               <AgentIcon agent={choice} size={14} />{agentNames[choice]}
             </button>)}
           </div>
+          {/* The native select lies over its label: the button is as wide as the chosen model, not the longest one. */}
           {choices.length > 0 && <label className="task-model" title="Model for the new tab">
+            <span className="task-model-name" aria-hidden="true">{choices.find(item => item.id === model)?.label ?? 'Default'}</span>
+            <ChevronDown size={13} aria-hidden="true" />
             <select aria-label={`${agentNames[worker]} model`} value={model} disabled={pending} onChange={event => { const value = event.target.value; setPicked(current => ({ ...current, [worker]: value })) }}>
               <option value="">Default</option>
               {choices.map(item => <option key={item.id} value={item.id}>{item.label}</option>)}
             </select>
-            <ChevronDown size={13} aria-hidden="true" />
           </label>}
           <span className="composer-status" aria-live="polite">{listening ? <><span className="task-rec-word">Recording </span>{Math.floor(seconds / 60)}:{String(seconds % 60).padStart(2, '0')}</> : transcribing ? 'Converting…' : ''}</span>
           {micOk && canRecord && !shell && (transcribing

@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
-import { History, Redo2, Undo2, X } from 'lucide-react'
+import { ArrowUpRight, History, Redo2, Undo2, X } from 'lucide-react'
 import { UNDO_EVENT, errorText } from './api'
-import type { Api, RestartOffer, SessionsData, UndoStep } from './api'
+import type { Api, RestartOffer, SessionsData, StartedTab, UndoStep } from './api'
 import { useModal } from './hooks'
 import { IS_MAC } from './keys'
 import { PREFS_PULL_EVENT } from './prefs'
@@ -26,8 +26,18 @@ export interface UndoEntry {
 interface HistoryData { entries: UndoEntry[]; next_undo: string | null; next_redo: string | null; next_undo_label: string | null; next_redo_label: string | null }
 interface Action { label: string; run: () => void }
 /** restart: the toast asks for a tab restart. It stays until the person acts or dismisses it, and lays out on two rows. */
-interface Toast { text: string; action?: Action; second?: Action; at: number; restart?: boolean }
+interface Toast { text: string; action?: Action; second?: Action; at: number; restart?: boolean; started?: StartedTab }
 interface Restarted { started: boolean; warning?: string }
+
+// Step labels quote names in backticks (server/undo.py _q): "Started tab `Fix the rail`".
+const NAME = /`([^`]+)`/g
+/** A step label with each quoted name in bold, for the toast, the confirm dialog and History. */
+function StepLabel({ text }: { text: string }) {
+  const parts = text.split(NAME)
+  return <>{parts.map((part, index) => index % 2 ? <strong key={index} className="undo-name"><bdi>{part}</bdi></strong> : part)}</>
+}
+/** The same label for an accessible name: curly quotes instead of backticks. */
+const spoken = (text: string) => text.replace(NAME, '“$1”')
 
 /** The toast text after a move to a session with another project (spec-move-chats §5). */
 function restartText(offer: RestartOffer) {
@@ -69,7 +79,7 @@ function Confirm({ ask, busy, onYes, onClose }: { ask: Ask; busy: boolean; onYes
   useReturnFocus()
   const verb = ask.direction === 'undo' ? 'Undo' : 'Redo'
   return <dialog {...modal} className="sheet undo-confirm" role="alertdialog" aria-labelledby="undo-confirm-title" aria-describedby={ask.changed ? 'undo-confirm-changed undo-confirm-effects' : 'undo-confirm-effects'}>
-    <div className="sheet-heading"><h2 id="undo-confirm-title">{verb} “{ask.label}”?</h2></div>
+    <div className="sheet-heading"><h2 id="undo-confirm-title">{verb} “<StepLabel text={ask.label} />”?</h2></div>
     {ask.changed && <p id="undo-confirm-changed" className="hint undo-changed">What this does changed since you looked. Check it again.</p>}
     <ul id="undo-confirm-effects" className="undo-effects">{ask.effects.map(line => <li key={line}>{line}</li>)}</ul>
     <div className="sheet-buttons">
@@ -100,12 +110,12 @@ function HistorySheet({ api, busy, onRun, onClose, version }: { api: Api; busy: 
       const direction: Direction | null = entry.state === 'done' ? 'undo' : entry.redo ? 'redo' : null
       return <li key={entry.id} className={entry.state === 'undone' ? 'undone' : undefined}>
         <div className="undo-row-text">
-          <span className="undo-row-label">{entry.label}</span>
+          <span className="undo-row-label"><StepLabel text={entry.label} /></span>
           <small>{whoText(entry.who)} · {timeText(entry.at)}{entry.state === 'undone' ? ' · undone' : ''}</small>
           {direction && entry.why && <small className="undo-why">{entry.why}</small>}
         </div>
         {direction && <button type="button" className="secondary" disabled={busy || !!entry.why}
-          aria-label={`${direction === 'undo' ? 'Undo' : 'Redo'} ${entry.label}`} onClick={() => onRun(direction, entry.id)}>
+          aria-label={`${direction === 'undo' ? 'Undo' : 'Redo'} ${spoken(entry.label)}`} onClick={() => onRun(direction, entry.id)}>
           {direction === 'undo' ? <Undo2 size={15} aria-hidden="true" /> : <Redo2 size={15} aria-hidden="true" />}{direction === 'undo' ? 'Undo' : 'Redo'}
         </button>}
       </li>
@@ -113,8 +123,11 @@ function HistorySheet({ api, busy, onRun, onClose, version }: { api: Api; busy: 
   </dialog>
 }
 
-/** The toast, the keys, the confirm dialog and the History sheet. onChanged: reload the session list after a step ran. */
-export function UndoCenter({ api, onChanged, history, onHistory }: { api: Api; onChanged: () => void; history: boolean; onHistory: (open: boolean) => void }) {
+/** The toast, the keys, the confirm dialog and the History sheet. onChanged: reload the session list after a step ran.
+ *  onOpenPane: open a tab that a step started in the background; current: the open tab, which needs no Open. */
+export function UndoCenter({ api, onChanged, history, onHistory, onOpenPane, current }: {
+  api: Api; onChanged: () => void; history: boolean; onHistory: (open: boolean) => void; onOpenPane?: (pane: string) => void; current?: string | null
+}) {
   const [toast, setToast] = useState<Toast | null>(null)
   const [ask, setAsk] = useState<Ask | null>(null)
   const [busy, setBusy] = useState(false)
@@ -193,7 +206,7 @@ export function UndoCenter({ api, onChanged, history, onHistory }: { api: Api; o
       const offer = step.restart
       if (offer) {
         setToast({ text: restartText(offer), at: Date.now(), action: { label: 'Restart', run: () => void restart(offer) }, second: undo, restart: true })
-      } else if (undo) setToast({ text: step.label, at: Date.now(), action: undo })
+      } else if (undo) setToast({ text: step.label, at: Date.now(), action: undo, started: step.started })
       setVersion(value => value + 1)
     }
     window.addEventListener(UNDO_EVENT, onStep)
@@ -214,7 +227,8 @@ export function UndoCenter({ api, onChanged, history, onHistory }: { api: Api; o
       stop.abort()
       stop = new AbortController()
       latest.current.api<HistoryData>('undo?brief=1', undefined, stop.signal, undefined, 10000, 'low')
-        .then(found => setUndoNext({ undo: found.next_undo_label, redo: found.next_redo_label }), () => { /* offline: keep the last state */ })
+        // The rail buttons, the command menu and the ⋯ menu show the label as text: quote names, no backticks.
+        .then(found => setUndoNext({ undo: found.next_undo_label && spoken(found.next_undo_label), redo: found.next_redo_label && spoken(found.next_redo_label) }), () => { /* offline: keep the last state */ })
     }
     read()
     const visible = () => { if (document.visibilityState === 'visible') read() }
@@ -248,7 +262,10 @@ export function UndoCenter({ api, onChanged, history, onHistory }: { api: Api; o
     <div className="undo-toast-region" role="status" aria-live="polite" aria-atomic="true">
       {toast && <div key={toast.at} className={toast.restart ? 'toast undo-toast undo-toast-restart' : 'toast undo-toast'} onPointerEnter={() => setHeld(true)} onPointerLeave={() => setHeld(false)}
         onFocus={() => setHeld(true)} onBlur={() => setHeld(false)}>
-        <span className="undo-toast-text">{toast.text}</span>
+        <span className="undo-toast-text"><StepLabel text={toast.text} /></span>
+        {toast.started && onOpenPane && toast.started.pane !== current && <button type="button" className="undo-toast-open"
+          aria-label={toast.started.name ? `Open ${toast.started.name}` : 'Open the new tab'}
+          onClick={() => { const pane = toast.started!.pane; setHeld(false); setToast(null); onOpenPane(pane) }}>Open<ArrowUpRight size={15} aria-hidden="true" /></button>}
         {toast.action && <button type="button" className="undo-toast-action" disabled={busy} onClick={() => { const action = toast.action!; setHeld(false); action.run() }}>{busy && toast.action.label === 'Restart' ? 'Restarting…' : toast.action.label}</button>}
         {toast.second && <button type="button" className="undo-toast-action" disabled={busy} onClick={() => { const action = toast.second!; setHeld(false); action.run() }}>{toast.second.label}</button>}
         <button type="button" className="undo-toast-more" aria-label="Undo history" title="Undo history" onClick={() => { setHeld(false); setToast(null); onHistory(true) }}><History size={16} aria-hidden="true" /></button>
