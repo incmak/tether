@@ -1125,14 +1125,44 @@ def _spoken(joined):
     return joined
 
 
-def _name_runs(text, longest):
+def _answer_cuts(word):
+    """The places where word splits in some reading of the whole word as answer words (DROP_YES_ALLOWED): 3 in
+    "yesplease", 5 in "rights" and "thanks", 1 in "sok" ("s ok"). Empty when no such reading exists ("commit",
+    "yesterday"). Every reading counts, so the cost stays linear in the word."""
+    size, longest = len(word), max(map(len, DROP_YES_ALLOWED))
+    ahead, behind = {0}, {size}
+    for end in range(1, size + 1):
+        if any(begin in ahead and word[begin:end] in DROP_YES_ALLOWED for begin in range(max(0, end - longest), end)):
+            ahead.add(end)
+    for begin in range(size - 1, -1, -1):
+        if any(end in behind and word[begin:end] in DROP_YES_ALLOWED
+               for end in range(begin + 1, min(size, begin + longest) + 1)):
+            behind.add(begin)
+    return sorted(ahead & behind - {0, size}) if size in ahead else []
+
+
+def _answer_split(form):
+    """form with a space at each cut of _answer_cuts in each word: "yesplease" as "yes please", "OKGOAHEAD" as
+    "ok go ahead". Only titles are read this way: an answer holds only answer words already."""
+    words = []
+    for word in norm(form).split():
+        cuts = [0, *_answer_cuts(word), len(word)]
+        words += [word[start:end] for start, end in zip(cuts, cuts[1:])]
+    return ' '.join(words)
+
+
+def _name_runs(text, longest, split=False):
     """Each run of neighbouring words in a form of the text, written together ("do it now" as "doitnow"), as
     (run, words, inner). words is the number of words. inner is True for a run of two or more words that does not
     start or end with a lone "s" (the end of "that's"). Each run also counts with SPOKEN_SPELLINGS applied ("o k"
     and "okay" as "ok"). A run of three or more words stops once it is longer than twice longest: a spoken spelling
-    at most halves a run, so a longer run cannot match a run of longest characters."""
+    at most halves a run, so a longer run cannot match a run of longest characters. With split, each form also
+    counts with its words split into answer words (_answer_split)."""
     runs = set()
-    for form in _name_forms(text):
+    forms = _name_forms(text)
+    if split:
+        forms |= set(map(_answer_split, forms))
+    for form in forms:
         parts = norm(form).split()
         for start, first in enumerate(parts):
             joined = ''
@@ -1158,8 +1188,9 @@ def drop_answer_names_other(text, pending, topics):
     PLAIN_ANSWER_MARKS) or shares a character with a title that has no letter or digit ("?!"). It could also name a
     title when neighbouring answer words, written together, equal neighbouring title words written together, in any
     number on each side ("good" in "Sounds Good", "do it now" as "DoItNow", "yes" as "Y.E.S."). A title is also
-    split where its case changes or a digit starts or ends ("DoItNow" as "Do It Now"). A title written without
-    spaces or case changes ("doitnowplease") has no known word ends, so two or more neighbouring answer words
+    split where its case changes or a digit starts or ends ("DoItNow" as "Do It Now"), and where a title word splits
+    fully into answer words ("yesplease" as "yes please", "rights" as "right s"). Any other title word written
+    without spaces or case changes ("doitnowplease") has no known word ends, so two or more neighbouring answer words
     inside it also name it ("do it now"). One word does not ("it" in "Commit", "yes" in "Yesterday"), and neither do
     words that start or end with the "s" of "that's" ("sit" in "Visit", "its" in "Credits").
     """
@@ -1171,7 +1202,7 @@ def drop_answer_names_other(text, pending, topics):
         return True
     chars = _name_chars(text)
     letters = max(map(len, _joined(text)))
-    titles = [(topic, _name_runs(topic['title'], letters), _joined(topic['title'])) for topic in others]
+    titles = [(topic, _name_runs(topic['title'], letters, split=True), _joined(topic['title'])) for topic in others]
     if any(not runs and chars & _name_chars(topic['title']) for topic, runs, _ in titles):
         return True
     joined = set().union(*(title_joined for _, _, title_joined in titles))

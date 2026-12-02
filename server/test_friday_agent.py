@@ -1227,10 +1227,27 @@ class FridayRulesTests(unittest.TestCase):
                 (('DeleteItNowPlease',), 'Yes, delete it.', True),
                 (('doitnowplease',), 'Yes, do it now', True),
                 (('okgoahead',), 'Okay, go ahead.', True),
+                # A title word that splits fully into answer words counts as those words with spaces.
+                (('yesplease',), 'Yes', True),
+                (('YESPLEASE',), 'Yes', True),
+                (('ＹＥＳＰＬＥＡＳＥ',), 'Yes', True),
+                (('yesplease notes',), 'Yes', True),
+                (('okgoahead',), 'OK', True),
+                (('Auth OKGOAHEAD',), 'OK', True),
+                (('sok',), 'OK', True),
+                (('SS',), 'Yes, that’s it.', True),
+                (('rights',), "Yes, that's right.", True),
+                (('goods',), 'Yes, sounds good.', True),
+                (('nowthen',), 'Yes, do it now.', True),
+                (('yesplease',), 'Yeah', False),
                 (('Commit',), 'Yes, delete it.', False),
                 (('Yesterday',), 'Yes', False),
                 (('Site Visit',), 'Yes, that\u2019s it.', False),
                 (('Credits',), 'Yes, it\u2019s fine.', False),
+                # Mak chose this limit (2026-12-02): a title word that also holds a word outside the answer set has
+                # no known word ends, so one answer word inside it is not a name.
+                (('ITOPS',), 'Yes, delete IT.', False),
+                (('deletenotes',), 'Yes, delete it.', False),
                 (('Yes',), 'Yes', True),
                 (('Yes',), 'yeah', False),
                 (('Yes',), 'okay', False),
@@ -4470,8 +4487,12 @@ class FridayAPITests(unittest.IsolatedAsyncioTestCase):
     async def test_drop_consent_naming_a_title_written_together_asks_for_plain_yes(self):
         notes = friday.friday_notes
         texts = ['Keep the route.', 'Rotate the key!']
-        for title, answer in (('DoItNow', 'Yes, do it now'), ('GoRightAhead', 'Yes, Go Right Ahead, delete it'),
-                              ('doitnow', 'Yes, do it now'), ('doitnowplease', 'Yes, do it now')):
+        # The last word is the plain yes: "Yes" names yesplease too, so that store needs "Yeah".
+        for title, answer, plain in (
+                ('DoItNow', 'Yes, do it now', 'Yes'), ('GoRightAhead', 'Yes, Go Right Ahead, delete it', 'Yes'),
+                ('doitnow', 'Yes, do it now', 'Yes'), ('doitnowplease', 'Yes, do it now', 'Yes'),
+                ('yesplease', 'Yes', 'Yeah'), ('OKGOAHEAD', 'OK', 'Yes'), ('rights', "Yes, that's right.", 'Yes'),
+                ('nowthen', 'Yes, do it now.', 'Yes')):
             for ask, fields, grants, wording in (
                     ('Drop note 2 from auth', {'note': 2}, {'text': texts[1]},
                      'Not deleted yet. Should I delete note 2 from Auth: Rotate the key?'),
@@ -4488,7 +4509,7 @@ class FridayAPITests(unittest.IsolatedAsyncioTestCase):
                     self.assertNotIn(('dispatch', 'drop_notes'), frames)
                     self.assertEqual([f.text for f in frames if isinstance(f, self.rt.TTSSpeakFrame)],
                                      [wording + ' Your answer could name another topic. Just yes or no?'])
-                    confirmed, frames = await self.answer_drop_readback(refused, frames, 'Yes', call)
+                    confirmed, frames = await self.answer_drop_readback(refused, frames, plain, call)
                     self.assertEqual(frames.count(('dispatch', 'drop_notes')), 1)
                     self.assertEqual(confirmed.last_dispatch, dict(args, id=auth['id'], **grants))
 
