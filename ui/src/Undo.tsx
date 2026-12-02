@@ -29,17 +29,14 @@ interface Action { label: string; run: () => void }
 interface Toast { text: string; action?: Action; second?: Action; at: number; restart?: boolean; started?: StartedTab }
 interface Restarted { started: boolean; warning?: string }
 
-// Step labels quote names in backticks (server/undo.py _q): "Started tab `Fix the rail`". A backtick inside a name
-// comes doubled: "Started tab `Fix ``PATH`` lookup`".
-const NAME = /`((?:[^`]|``)+)`/g
-const unquote = (name: string) => name.replace(/``/g, '`')
-/** A step label with each quoted name in bold, for the toast, the confirm dialog and History. */
-function StepLabel({ text }: { text: string }) {
-  const parts = text.split(NAME)
-  return <>{parts.map((part, index) => index % 2 ? <strong key={index} className="undo-name"><bdi>{unquote(part)}</bdi></strong> : part)}</>
+/** The toast text. A tab that New task started shows its name in bold. Step labels quote names in backticks
+ *  (server/undo.py _q) without escaping, so only the exact label for the known name is rewritten; any other label
+ *  shows as the server wrote it. */
+function ToastText({ toast }: { toast: Toast }) {
+  const name = toast.started?.name
+  if (name && toast.text === `Started tab \`${name}\``) return <>Started tab <strong className="undo-name"><bdi>{name}</bdi></strong></>
+  return <>{toast.text}</>
 }
-/** The same label as plain text (rail, menus, accessible names): curly quotes instead of backticks. */
-const spoken = (text: string) => text.replace(NAME, (_, name: string) => `“${unquote(name)}”`)
 
 /** The toast text after a move to a session with another project (spec-move-chats §5). */
 function restartText(offer: RestartOffer) {
@@ -81,7 +78,7 @@ function Confirm({ ask, busy, onYes, onClose }: { ask: Ask; busy: boolean; onYes
   useReturnFocus()
   const verb = ask.direction === 'undo' ? 'Undo' : 'Redo'
   return <dialog {...modal} className="sheet undo-confirm" role="alertdialog" aria-labelledby="undo-confirm-title" aria-describedby={ask.changed ? 'undo-confirm-changed undo-confirm-effects' : 'undo-confirm-effects'}>
-    <div className="sheet-heading"><h2 id="undo-confirm-title">{verb} “<StepLabel text={ask.label} />”?</h2></div>
+    <div className="sheet-heading"><h2 id="undo-confirm-title">{verb} “{ask.label}”?</h2></div>
     {ask.changed && <p id="undo-confirm-changed" className="hint undo-changed">What this does changed since you looked. Check it again.</p>}
     <ul id="undo-confirm-effects" className="undo-effects">{ask.effects.map(line => <li key={line}>{line}</li>)}</ul>
     <div className="sheet-buttons">
@@ -112,12 +109,12 @@ function HistorySheet({ api, busy, onRun, onClose, version }: { api: Api; busy: 
       const direction: Direction | null = entry.state === 'done' ? 'undo' : entry.redo ? 'redo' : null
       return <li key={entry.id} className={entry.state === 'undone' ? 'undone' : undefined}>
         <div className="undo-row-text">
-          <span className="undo-row-label"><StepLabel text={entry.label} /></span>
+          <span className="undo-row-label">{entry.label}</span>
           <small>{whoText(entry.who)} · {timeText(entry.at)}{entry.state === 'undone' ? ' · undone' : ''}</small>
           {direction && entry.why && <small className="undo-why">{entry.why}</small>}
         </div>
         {direction && <button type="button" className="secondary" disabled={busy || !!entry.why}
-          aria-label={`${direction === 'undo' ? 'Undo' : 'Redo'} ${spoken(entry.label)}`} onClick={() => onRun(direction, entry.id)}>
+          aria-label={`${direction === 'undo' ? 'Undo' : 'Redo'} ${entry.label}`} onClick={() => onRun(direction, entry.id)}>
           {direction === 'undo' ? <Undo2 size={15} aria-hidden="true" /> : <Redo2 size={15} aria-hidden="true" />}{direction === 'undo' ? 'Undo' : 'Redo'}
         </button>}
       </li>
@@ -229,8 +226,7 @@ export function UndoCenter({ api, onChanged, history, onHistory, onOpenPane, cur
       stop.abort()
       stop = new AbortController()
       latest.current.api<HistoryData>('undo?brief=1', undefined, stop.signal, undefined, 10000, 'low')
-        // The rail buttons, the command menu and the ⋯ menu show the label as text: quote names, no backticks.
-        .then(found => setUndoNext({ undo: found.next_undo_label && spoken(found.next_undo_label), redo: found.next_redo_label && spoken(found.next_redo_label) }), () => { /* offline: keep the last state */ })
+        .then(found => setUndoNext({ undo: found.next_undo_label, redo: found.next_redo_label }), () => { /* offline: keep the last state */ })
     }
     read()
     const visible = () => { if (document.visibilityState === 'visible') read() }
@@ -264,7 +260,7 @@ export function UndoCenter({ api, onChanged, history, onHistory, onOpenPane, cur
     <div className="undo-toast-region" role="status" aria-live="polite" aria-atomic="true">
       {toast && <div key={toast.at} className={toast.restart ? 'toast undo-toast undo-toast-restart' : 'toast undo-toast'} onPointerEnter={() => setHeld(true)} onPointerLeave={() => setHeld(false)}
         onFocus={() => setHeld(true)} onBlur={() => setHeld(false)}>
-        <span className="undo-toast-text"><StepLabel text={toast.text} /></span>
+        <span className="undo-toast-text"><ToastText toast={toast} /></span>
         {toast.started && onOpenPane && toast.started.pane !== current && <button type="button" className="undo-toast-open"
           aria-label={toast.started.name ? `Open ${toast.started.name}` : 'Open the new tab'}
           onClick={() => { const pane = toast.started!.pane; setHeld(false); setToast(null); onOpenPane(pane) }}>Open<ArrowUpRight size={15} aria-hidden="true" /></button>}

@@ -635,17 +635,6 @@ class NameTests(TmuxBase):
         with self.assertRaisesRegex(undo.Refused, 'renamed to `Agent name`'):
             self.undo()
 
-    def test_name_with_backticks_doubles_them_in_the_label(self):
-        # The page finds the end of a quoted name only when the backticks inside it are doubled (Undo.tsx StepLabel).
-        run = self.run_tmux
-        before = undo.name_state(self.a2, run)
-        self.tmux('set-option', '-p', '-t', self.a2, '@chat_name', 'Fix `PATH` lookup')
-        self.tmux('set-option', '-p', '-t', self.a2, '@chat_name_by', 'user')
-        undo.record_pane_name(self.a2, before, 'Fix `PATH` lookup', run)
-        self.assertEqual(undo_store.entries()[-1]['label'], 'Named tab `Fix ``PATH`` lookup`')
-        self.assertEqual(undo._q('`'), '````')
-        self.assertEqual(undo._q(''), 'a tab')
-
     def test_session_name_undo_and_taken_name(self):
         self.tmux('rename-session', '-t', self.a + ':', 'gamma')
         undo.record_session_name(self.a, 'alpha', 'gamma')

@@ -314,10 +314,13 @@ export function NewTask({ api, kind = 'tab', pane, session, at, micOk, chime, ma
               {choices.map(item => <option key={item.id} value={item.id}>{item.label}</option>)}
             </select>
           </label>}
-          <span className="composer-status" aria-live="polite">{listening ? <><span className="task-rec-word">Recording </span>{Math.floor(seconds / 60)}:{String(seconds % 60).padStart(2, '0')}</> : transcribing ? 'Converting…' : ''}</span>
-          {micOk && canRecord && !shell && (transcribing
-            ? <button type="button" className="icon-button mic active" aria-label="Stop converting and keep the live text" disabled={pending} onClick={() => dictation.cancelConverting()}><X size={19} /></button>
-            : <button type="button" className={`icon-button mic ${listening ? 'active' : ''}`} aria-label={listening ? 'Stop recording' : 'Start voice input'} aria-pressed={listening} aria-keyshortcuts="Alt+V" title={`${listening ? 'Stop recording' : 'Voice input'} (${keyLabel('⌥V')})`} disabled={pending} onClick={() => void dictation.toggle()}>{listening ? <Square size={18} /> : <Mic size={20} />}</button>)}
+          {/* The voice status and the mic stay together: when the row wraps, they move to the next row as one. */}
+          <span className="task-voice">
+            <span className="composer-status" aria-live="polite">{listening ? <><span className="task-rec-word">Recording </span>{Math.floor(seconds / 60)}:{String(seconds % 60).padStart(2, '0')}</> : transcribing ? 'Converting…' : ''}</span>
+            {micOk && canRecord && !shell && (transcribing
+              ? <button type="button" className="icon-button mic active" aria-label="Stop converting and keep the live text" disabled={pending} onClick={() => dictation.cancelConverting()}><X size={19} /></button>
+              : <button type="button" className={`icon-button mic ${listening ? 'active' : ''}`} aria-label={listening ? 'Stop recording' : 'Start voice input'} aria-pressed={listening} aria-keyshortcuts="Alt+V" title={`${listening ? 'Stop recording' : 'Voice input'} (${keyLabel('⌥V')})`} disabled={pending} onClick={() => void dictation.toggle()}>{listening ? <Square size={18} /> : <Mic size={20} />}</button>)}
+          </span>
         </div>
       </div>
       {kind !== 'tab' && branch === null && <FolderField api={api} value={folder} start={startFolder} note={kind === 'session' ? savedFolder ? 'Default' : 'Home' : 'This tab’s'} disabled={pending} onChange={value => { setFolder(value); setError('') }} />}

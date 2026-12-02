@@ -140,7 +140,7 @@ async function main() {
     check('toast region is a polite live region', await region.getAttribute('aria-live') === 'polite' && await region.getAttribute('role') === 'status')
     const historyUndo = page.locator('.app-rail .history-buttons [aria-label^="Undo: "]')
     await historyUndo.waitFor()
-    check('rail shows Undo with the next step', (await historyUndo.getAttribute('aria-label')) === 'Undo: Moved tab “Docs pass” to stack “API”', await historyUndo.getAttribute('aria-label'))
+    check('rail shows Undo with the next step', (await historyUndo.getAttribute('aria-label')) === 'Undo: Moved tab `Docs pass` to stack `API`', await historyUndo.getAttribute('aria-label'))
 
     // A step from a request: typing saves a draft (prefs), whose answer names a step. The toast offers Undo.
     const box = page.locator('form.composer textarea').first()
@@ -148,7 +148,7 @@ async function main() {
     await box.click()
     await page.keyboard.type('half a prompt')
     await toast.waitFor({ state: 'visible' })
-    check('a recorded step shows its toast with Undo', (await toast.textContent()).includes('Reordered tabs a & “b”') && await toast.locator('.undo-name').textContent() === 'a' && await toast.getByRole('button', { name: 'Undo', exact: true }).count() === 1, await toast.textContent())
+    check('a recorded step shows its toast with Undo', (await toast.textContent()).includes('Reordered tabs `a` & “b”') && await toast.getByRole('button', { name: 'Undo', exact: true }).count() === 1, await toast.textContent())
     check('a step that started no tab offers no Open', await toast.locator('.undo-toast-open').count() === 0)
 
     // In the composer, the key undoes text, not a Tether step.
@@ -179,7 +179,7 @@ async function main() {
     await page.keyboard.press(`${mod}+z`)
     const dialog = page.locator('dialog.undo-confirm')
     await dialog.waitFor({ state: 'visible' })
-    check('critical step opens an alert dialog', await dialog.getAttribute('role') === 'alertdialog' && (await dialog.locator('h2').textContent()).includes('Undo “Started tab Helper”?'))
+    check('critical step opens an alert dialog', await dialog.getAttribute('role') === 'alertdialog' && (await dialog.locator('h2').textContent()).includes('Undo “Started tab `Helper`”?'))
     check('the dialog names the effects', (await dialog.textContent()).includes('Claude in it stops') && (await dialog.textContent()).includes('unfinished work is lost'))
     check('focus starts on Cancel', await page.evaluate(() => document.activeElement?.textContent) === 'Cancel')
     for (let i = 0; i < 4; i++) await page.keyboard.press('Tab')
@@ -259,7 +259,7 @@ async function main() {
 
     // The command menu names the newest step and runs it; then it offers Redo for that step.
     await open(1280, 900)
-    const STEP = 'Moved tab “Docs pass” to stack “API”'
+    const STEP = 'Moved tab `Docs pass` to stack `API`'
     const menuRow = name => page.locator('dialog.command-menu [role="option"]').filter({ hasText: name })
     const openMenu = async words => { await away(); await page.keyboard.press(`${mod}+k`); await page.locator('dialog.command-menu input').fill(words) }
     await page.waitForFunction(() => document.querySelector('.app-rail .history-buttons [aria-label^="Undo: "]'))
@@ -325,11 +325,11 @@ async function main() {
       await page.waitForFunction(() => document.querySelector('.undo-toast')?.textContent?.includes('Redid'))
       check(`${width}px: the ⋯ menu Redo redoes it`, posts.at(-1).action === 'redo' && entries[1].state === 'done')
 
-      // Open from the toast shows the started tab's chat, also from another screen. A backtick in the name comes doubled.
+      // Open from the toast shows the started tab's chat, also from another screen. A name with backticks shows whole.
       await page.locator('.phone-tabbar button', { hasText: 'Files' }).click()
       await page.locator('.phone-tabbar button[aria-current="page"]', { hasText: 'Files' }).waitFor()
       await page.evaluate(() => window.dispatchEvent(new CustomEvent('tether-undo-step', { detail: { id: 'u000000000009',
-        label: 'Started tab `Fix ``PATH`` lookup`', started: { pane: '%2', name: 'Fix `PATH` lookup' } } })))
+        label: 'Started tab `Fix `PATH` lookup`', started: { pane: '%2', name: 'Fix `PATH` lookup' } } })))
       const phoneStarted = toast.filter({ hasText: 'Started tab' })
       await phoneStarted.waitFor({ state: 'visible' })
       check(`${width}px: a name with backticks shows whole, in bold`, await phoneStarted.locator('.undo-name').textContent() === 'Fix `PATH` lookup', await phoneStarted.textContent())

@@ -42,8 +42,6 @@ const fixture = {
   'share/uploads': { uploads: [] },
 }
 const STEP = 'Moved tab `Docs pass` to stack `API`'
-// The page shows the label with curly quotes in place of the backticks (Undo.tsx spoken).
-const SHOWN = 'Moved tab “Docs pass” to stack “API”'
 const prefKey = 'tmux-chat.prefs.v1'
 const chatUrl = origin + '/chat/?session=%251'
 
@@ -156,11 +154,11 @@ async function desktop(browser) {
     const current = name => strip.locator('.recent-open[aria-current="true"]').getByText(name, { exact: true }).waitFor()
 
     await page.goto(chatUrl)
-    await group.getByRole('button', { name: 'Undo: ' + SHOWN, exact: true }).waitFor()
+    await group.getByRole('button', { name: 'Undo: ' + STEP, exact: true }).waitFor()
     assert.equal(await rail.getByRole('button', { name: /^(Back|Forward|Undo|Redo)(:|$)/ }).count(), 4)
     assert.deepEqual(await group.getByRole('button').evaluateAll(buttons => buttons.map(button => [button.getAttribute('aria-label'), button.title, button.disabled])), [
       ['Back', 'Back  Alt ←', false], ['Forward', 'Forward  Alt →', false],
-      ['Undo: ' + SHOWN, 'Undo: ' + SHOWN + '  Ctrl Z', false], ['Redo', 'Nothing to redo', false],
+      ['Undo: ' + STEP, 'Undo: ' + STEP + '  Ctrl Z', false], ['Redo', 'Nothing to redo', false],
     ])
     assert.equal(await rail.locator(':scope > .desktop-rail-panel + .history-buttons').count(), 1)
     assert.equal(await page.locator('.workspace-bar, .status-bar').count(), 0)
@@ -171,9 +169,9 @@ async function desktop(browser) {
     assert.equal(await page.locator('#recent-tabs').count(), 0)
     assert.equal(await choices.count(), 0, 'The workspace has no layout buttons by default')
 
-    await group.getByRole('button', { name: 'Undo: ' + SHOWN, exact: true }).click()
-    await group.getByRole('button', { name: 'Redo: ' + SHOWN, exact: true }).click()
-    await group.getByRole('button', { name: 'Undo: ' + SHOWN, exact: true }).waitFor()
+    await group.getByRole('button', { name: 'Undo: ' + STEP, exact: true }).click()
+    await group.getByRole('button', { name: 'Redo: ' + STEP, exact: true }).click()
+    await group.getByRole('button', { name: 'Undo: ' + STEP, exact: true }).waitFor()
     assert.deepEqual(writes.filter(write => write.path.endsWith('/undo')).map(write => JSON.parse(write.body).action), ['undo', 'redo'])
     const sidebarToggle = rail.getByRole('button', { name: 'Sessions panel', exact: true })
     await sidebarToggle.click()
