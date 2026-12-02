@@ -82,6 +82,7 @@ class GuardCase(unittest.TestCase):
         (self.target / 'index.html').write_text('old entry')
         self.warnings = []
         self.log = root / 'DEPLOYED.md'
+        (self.build / '.deps-verified').write_text(json.dumps({'pnpmVersion': '12.21.0', 'time': '2026-12-02T00:00:00Z'}))
 
     def git(self, *args):
         return subprocess.run(['git', '-C', str(self.repo), '-c', 'user.email=t@example.invalid', '-c', 'user.name=t',
@@ -176,6 +177,19 @@ class DeployGuardTest(GuardCase):
         self.assert_untouched()
         self.assertEqual(self.deploy(force=True), 2)
         self.assertFalse((self.target / '.live-commit').exists())
+
+    def test_missing_dependency_stamp_is_refused_unless_forced(self):
+        self.set_live(self.base)
+        self.stamp(self.live)
+        proof = self.build / '.deps-verified'
+        proof.unlink()
+        for dry_run in (False, True):
+            with self.subTest(dry_run=dry_run), self.assertRaisesRegex(deploy_ui.Refused, 'no .deps-verified'):
+                self.deploy(dry_run=dry_run)
+            self.assert_untouched()
+        self.assertEqual(self.deploy(force=True), 2)
+        self.assertEqual(self.record()['commit'], self.live)
+        self.assertTrue(any(text.startswith('--force:') and 'no .deps-verified' in text for text in self.warnings))
 
     def test_dry_run_checks_without_installing(self):
         self.set_live(self.live)
@@ -510,7 +524,7 @@ class ScreenshotProofTest(GuardCase):
         # Review round 2, finding 4: the review asks for screenshots for ui/vite.config.ts; the deploy was silent.
         # The lockfile and pnpm config can each change what the build uses.
         for name in ('ui/vite.config.ts', 'ui/package.json', 'ui/pnpm-lock.yaml', 'ui/pnpm-workspace.yaml',
-                     'server/ui_manifest.json'):
+                     'ui/.pnpmfile.cjs', 'ui/.pnpmfile.mjs', 'ui/.npmrc', 'server/ui_manifest.json'):
             with self.subTest(name=name):
                 self.set_live(self.git('rev-parse', 'HEAD'))
                 (self.repo / name).write_text(f'changed {name}\n')

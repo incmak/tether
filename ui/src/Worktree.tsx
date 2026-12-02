@@ -7,8 +7,8 @@ import './Worktree.css'
 /** What the server made: the new branch and the folder of its worktree (server/worktrees.py). */
 export interface MadeWorktree { branch: string; path: string }
 export const worktreeNotice = (made: MadeWorktree) => `Worktree ready at ${made.path}`
-// git worktree add can take far longer than a normal request (server/worktrees.py ADD_TIMEOUT is 120 s).
-export const WORKTREE_TIMEOUT = 130000
+// Allow 120 s for git worktree add, 60 s for dependency setup, and 10 s for the request to finish.
+export const WORKTREE_TIMEOUT = 190000
 
 // The folder name for a branch. Keep this rule equal to slug() in server/worktrees.py.
 export const worktreeSlug = (branch: string) => branch.replace(/[^A-Za-z0-9._-]+/g, '-').replace(/^[-.]+|[-.]+$/g, '')

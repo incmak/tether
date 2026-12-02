@@ -84,10 +84,10 @@ class ReleaseTest(unittest.TestCase):
                 return json.dumps([{'jobs': self.failed_jobs}])
             result = self.ci_responses.pop(0) if len(self.ci_responses) > 1 else self.ci_responses[0]
             return json.dumps([{'workflow_runs': result}])
-        if args[0] != 'git':
-            return None  # Dependency install, tests and UI build
         for start in [key for key in self.hooks if list(key) == args[:len(key)]]:
             self.hooks.pop(start)(args, cwd)
+        if args[0] != 'git':
+            return None  # Dependency install, store status, tests and UI build
         result = subprocess.run(args, cwd=cwd, text=True, capture_output=True)  # as release.run, but quiet
         if result.returncode:
             raise RuntimeError(f"{' '.join(args)} failed: {result.stderr.strip()}")
@@ -152,8 +152,18 @@ class ReleaseTest(unittest.TestCase):
         self.assertEqual([args for args in self.commands if args[0] != 'git'], [
             ('pnpm', 'install', '--frozen-lockfile'),
             ('python3', '-m', 'unittest', 'discover', '-q'),
+            ('pnpm', 'store', 'status'),
             ('/bin/bash', '-c', 'pnpm exec tsc -b && pnpm exec eslint . && pnpm run build'),
         ])
+
+    def test_modified_dependency_store_stops_the_release_before_the_build(self):
+        self.hooks[('pnpm', 'store', 'status')] = self.refuse
+        before = git(self.origin, 'rev-parse', 'main')
+        self.assertEqual(self.release('0.0.2'), 1)
+        self.assertIn('pnpm store status', self.errors)
+        self.assertFalse(any(args[0] == '/bin/bash' for args in self.commands))
+        self.assertEqual(git(self.origin, 'rev-parse', 'main'), before)
+        self.assertEqual(git(self.origin, 'tag', '--list'), '')
 
     def test_main_moves_during_the_run_then_the_next_run_works(self):
         self.hooks[('git', 'commit')] = self.move_main

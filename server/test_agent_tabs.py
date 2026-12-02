@@ -885,7 +885,7 @@ class CLITests(unittest.TestCase):
             with self.subTest(branch=branch):
                 self.assertEqual(cli.main(['start', '--worktree', branch, 'task']), 0)
                 self.assertEqual(self.payload()['worktree'], branch)
-                self.assertEqual(self.opener.open.call_args.kwargs, {'timeout': 330})
+                self.assertEqual(self.opener.open.call_args.kwargs, {'timeout': cli.WORKTREE_TIMEOUT})
 
     def test_worktree_dependency_summaries_keep_stdout_json(self):
         response = {'pane': '%13', 'name': 'task', 'worktree': {'branch': 'feature/foo', 'deps': [

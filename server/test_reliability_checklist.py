@@ -91,6 +91,9 @@ class ParseTests(unittest.TestCase):
         self.assertEqual(ids({'server/urgent_ping.py': ["return base_url + '/mobile/#session=' + pane"]}), ['R2'])
         self.assertEqual(ids({'server/project_launch.py': ["args += ['--add-dir', folder]"]}), ['R3'])
         self.assertEqual(ids({'server/test_share_api.py': ['self.assertTrue(done)']}), ['R4'])
+        for command in ('npm run build', 'pnpm run build', 'pnpm build'):
+            with self.subTest(command=command):
+                self.assertEqual(ids({'scripts/build.sh': [f'cd ui && {command}']}), ['R5'])
         self.assertEqual(ids({'ui/src/Composer.tsx': ['const label = "Send"'], 'server/push.py': ['count += 1'],
                               'README.md': ['Tether is a browser chat UI.']}), [])
 

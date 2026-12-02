@@ -1,4 +1,5 @@
 """Link dependencies for a new worktree from the server user's caches."""
+import json
 import logging
 import os
 from pathlib import Path
@@ -8,10 +9,15 @@ import subprocess
 import time
 
 LOG = logging.getLogger(__name__)
-INSTALL_TIMEOUT = 90
-TOTAL_TIMEOUT = 180
+INSTALL_TIMEOUT = 45
+TOTAL_TIMEOUT = 60
 LOCKFILES = {'pnpm-lock.yaml', 'pnpm-workspace.yaml', 'package-lock.json', 'uv.lock'}
 COMMANDS = {'pnpm': ('install', '--frozen-lockfile'), 'uv': ('sync', '--frozen')}
+INSTALL_FLAGS = {'pnpm': ('--ignore-scripts', '--ignore-pnpmfile'),
+                 'uv': ('--no-install-project', '--no-install-workspace', '--no-build')}
+PACKAGE_ENV = ('PATH', 'HOME', 'USER', 'LOGNAME', 'LANG', 'LC_ALL', 'TMPDIR',
+               'XDG_DATA_HOME', 'XDG_CACHE_HOME', 'XDG_CONFIG_HOME')
+PNPM_SCRIPTS = {'preinstall', 'install', 'postinstall', 'prepare'}
 STORES = {'pnpm': ('store', 'path'), 'uv': ('cache', 'dir')}
 COLD_MESSAGES = {
     'pnpm': ('err_pnpm_no_offline_',),
@@ -100,17 +106,43 @@ def _store_issue(store, folder, manager):
     return ''
 
 
+def _pnpm_needs_scripts(binary, folder, deadline, env):
+    try:
+        package = json.loads((folder / 'package.json').read_text())
+        scripts = package.get('scripts') if isinstance(package, dict) else None
+        if isinstance(scripts, dict) and PNPM_SCRIPTS.intersection(scripts):
+            return True
+    except (OSError, ValueError):
+        pass
+    if not (folder / 'pnpm-workspace.yaml').is_file():
+        return False
+    # Let pnpm read the YAML, including inline maps and lists.
+    try:
+        probe = _run([binary, 'config', 'list', '--location', 'project', '--json', '--ignore-pnpmfile'],
+                     folder, deadline, env)
+        config = json.loads(probe.stdout) if probe.returncode == 0 else None
+    except (OSError, ValueError, subprocess.TimeoutExpired):
+        return False
+    if not isinstance(config, dict):
+        return False
+    builds = config.get('allowBuilds')
+    only_built = config.get('onlyBuiltDependencies')
+    return ((isinstance(builds, dict) and any(value is True for value in builds.values()))
+            or (isinstance(only_built, list) and bool(only_built)))
+
+
 def _install(worktree, directory, manager, extra, deadline):
     start = time.monotonic()
     if manager == 'npm':
         return _result(directory, manager, 'npm',
-                       'migration candidate: npm copies packages per worktree; move to pnpm', start)
+                       'npm keeps a full copy of packages in each worktree; no shared store.', start)
     binary = shutil.which(manager)
     if not binary:
         return _result(directory, manager, 'skipped', f'{manager} is not on PATH', start, extra=extra)
 
     folder = worktree / directory
-    env = dict(os.environ, NO_COLOR='1')
+    env = {key: os.environ[key] for key in PACKAGE_ENV if key in os.environ}
+    env['NO_COLOR'] = '1'
     if manager == 'uv':
         env['UV_LINK_MODE'] = 'hardlink'
     else:
@@ -130,7 +162,7 @@ def _install(worktree, directory, manager, extra, deadline):
         issue = _store_issue(store, folder, manager)
         if issue:
             return _result(directory, manager, 'skipped', issue, start, extra=extra)
-        command = [binary, *COMMANDS[manager], '--offline']
+        command = [binary, *COMMANDS[manager], '--offline', *INSTALL_FLAGS[manager]]
         run = _run(command, folder, min(deadline, time.monotonic() + INSTALL_TIMEOUT), env, merge_stderr=True)
     except subprocess.TimeoutExpired as exc:
         return _result(directory, manager, 'timeout', f'{manager} dependency setup timed out',
@@ -141,8 +173,14 @@ def _install(worktree, directory, manager, extra, deadline):
 
     output = run.stdout
     if run.returncode == 0:
-        return _result(directory, manager, 'linked', '', start, output, extra)
+        detail = ''
+        if manager == 'pnpm' and _pnpm_needs_scripts(binary, folder, deadline, env):
+            detail = f'Install scripts did not run. Run `pnpm install --frozen-lockfile` in {folder} if the project needs them.'
+        return _result(directory, manager, 'linked', detail, start, output, extra)
     diagnostic = output.decode(errors='replace').lower()
+    if manager == 'uv' and ('--no-build' in diagnostic or 'building source distributions is disabled' in diagnostic):
+        return _result(directory, manager, 'failed', 'A dependency needs a source build. Run `uv sync --frozen`.',
+                       start, output, extra)
     if any(message in diagnostic for message in COLD_MESSAGES[manager]):
         retry = ' '.join((manager, *COMMANDS[manager]))
         return _result(directory, manager, 'cold', f'Store is cold. Run `{retry}`.', start, output, extra)

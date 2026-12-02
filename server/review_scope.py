@@ -19,7 +19,8 @@ TIMEOUT = 5
 READ_CHUNK_SIZE = 64 * 1024
 HASH = re.compile(r'[0-9a-f]{40}|[0-9a-f]{64}')  # SHA-1 or SHA-256 repositories
 UI_PATH = re.compile(
-    r'^ui/(src|public)/|^ui/(index\.html|vite\.config\.ts|package\.json|pnpm-lock\.yaml|pnpm-workspace\.yaml)$'
+    r'^ui/(src|public)/|^ui/(index\.html|vite\.config\.ts|package\.json|pnpm-lock\.yaml|pnpm-workspace\.yaml|'
+    r'\.pnpmfile\.[cm]js|\.npmrc)$'
     r'|^server/(index\.html|app\.js|ui_manifest\.json)$')
 # The lockfile and pnpm config control the install. ui/src/layouts.ts imports the server manifest.
 UI_SPECS = ('ui', 'server/index.html', 'server/app.js', 'server/ui_manifest.json')

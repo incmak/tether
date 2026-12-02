@@ -220,6 +220,7 @@ def local_checks(worktree):
     run(['pnpm', 'install', '--frozen-lockfile'], worktree / 'ui', timeout=1200)
     run(['python3', '-m', 'unittest', 'discover', '-q'], worktree / 'server',
         env=env, timeout=1200)
+    run(['pnpm', 'store', 'status'], worktree / 'ui', stdin=subprocess.DEVNULL, timeout=30)
     run(['/bin/bash', '-c', 'pnpm exec tsc -b && pnpm exec eslint . && pnpm run build'],
         worktree / 'ui', timeout=1200)
 

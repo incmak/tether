@@ -19,8 +19,8 @@ GONE = 4
 NEEDS_INPUT = 5
 NO_TURN = 6
 POLL = 2
-# Git can take 120 seconds and dependency setup can take another 180.
-WORKTREE_TIMEOUT = 330
+# Allow 120 s for Git, 60 s for dependencies, and 10 s for the request to finish.
+WORKTREE_TIMEOUT = 190
 
 
 class Parser(argparse.ArgumentParser):

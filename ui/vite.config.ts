@@ -1,8 +1,8 @@
 import { defineConfig, type Plugin } from 'vite'
 import react from '@vitejs/plugin-react'
 import tailwindcss from '@tailwindcss/vite'
-import { execFileSync } from 'node:child_process'
-import { copyFileSync, existsSync, mkdirSync, readdirSync, readFileSync, statSync, writeFileSync } from 'node:fs'
+import { execFileSync, spawnSync } from 'node:child_process'
+import { copyFileSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { createRequire } from 'node:module'
 import { dirname, extname, resolve } from 'node:path'
 import { brotliCompressSync, constants } from 'node:zlib'
@@ -39,6 +39,42 @@ const commitStamp: Plugin = {
   apply: 'build',
   configResolved(config) { stamp = buildStamp(config.root) },
   writeBundle(options) { if (options.dir && stamp) writeFileSync(resolve(options.dir, '.build-commit'), JSON.stringify(stamp) + '\n') },
+}
+
+const packageEnv = ['PATH', 'HOME', 'USER', 'LOGNAME', 'LANG', 'LC_ALL', 'TMPDIR',
+  'XDG_DATA_HOME', 'XDG_CACHE_HOME', 'XDG_CONFIG_HOME']
+
+function dependencyStamp(root: string, warn: (message: string) => void) {
+  const env: NodeJS.ProcessEnv = { NO_COLOR: '1' }
+  for (const key of packageEnv) if (process.env[key] !== undefined) env[key] = process.env[key]
+  function pnpm(args: string[]) {
+    const result = spawnSync('pnpm', args, { cwd: root, env, encoding: 'utf8',
+      stdio: ['ignore', 'pipe', 'pipe'], timeout: 15_000, killSignal: 'SIGKILL' })
+    if (result.status === 0) return result.stdout.trim()
+    const error = result.error?.message || result.stderr.trim() || result.stdout.trim() || `exit status ${result.status}`
+    warn(`pnpm ${args.join(' ')} failed: ${error.split(/\r?\n/, 1)[0]}`)
+    return null
+  }
+  if (pnpm(['store', 'status']) === null) return null
+  const pnpmVersion = pnpm(['--version'])
+  return pnpmVersion === null ? null : { pnpmVersion, time: new Date().toISOString() }
+}
+
+let depsRoot = ''
+let depsStamp: ReturnType<typeof dependencyStamp> | undefined
+const depsVerified: Plugin = {
+  name: 'deps-verified',
+  apply: 'build',
+  configResolved(config) { depsRoot = config.root },
+  buildStart() { depsStamp = undefined },
+  writeBundle(options) {
+    if (!options.dir) return
+    // Check after bundling, and reuse the result if the build writes more than one output.
+    if (depsStamp === undefined) depsStamp = dependencyStamp(depsRoot, message => this.warn(message))
+    const file = resolve(options.dir, '.deps-verified')
+    if (depsStamp) writeFileSync(file, JSON.stringify(depsStamp) + '\n')
+    else rmSync(file, { force: true })  // Also clear proof from builds that preserve their output folder.
+  },
 }
 
 // Copy from the installed versions so dev and production use the same local assets.
@@ -185,7 +221,7 @@ const usageWords: Plugin = {
 
 export default defineConfig({
   base: '/chat/',
-  plugins: [liveGuard, commitStamp, react(), tailwindcss(), vadAssets, bodyStylesheet, panelManifest, brotliAssets, usageWords],
+  plugins: [liveGuard, commitStamp, depsVerified, react(), tailwindcss(), vadAssets, bodyStylesheet, panelManifest, brotliAssets, usageWords],
   build: {
     rollupOptions: { output: { manualChunks: (id, { getModuleInfo }) => vendorChunk(id, getModuleInfo, vendorSeen) } },
   },

@@ -8544,10 +8544,12 @@ class ServerWatcherTests(unittest.TestCase):
             git('checkout', '-q', '--', '.')  # the working copy equals the commit again
             git('push', '-q', 'origin', 'HEAD:main')
             self.assertEqual(review_scope.ui_paths(folder), [])
-            config = folder / 'ui/pnpm-workspace.yaml'
-            config.write_text('allowBuilds: {}\n')
-            self.assertEqual(review_scope.ui_paths(folder), ['ui/pnpm-workspace.yaml'])
-            config.unlink()
+            for name in ('ui/pnpm-workspace.yaml', 'ui/.pnpmfile.cjs', 'ui/.pnpmfile.mjs', 'ui/.npmrc'):
+                with self.subTest(name=name):
+                    config = folder / name
+                    config.write_text('\n')
+                    self.assertEqual(review_scope.ui_paths(folder), [name])
+                    config.unlink()
             (folder / 'ui/pnpm-lock.yaml').write_text('{}\n')
             self.assertEqual(review_scope.ui_paths(folder), ['ui/pnpm-lock.yaml'])
             git('add', '-A')
