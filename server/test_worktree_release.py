@@ -6,6 +6,7 @@ import json
 import os
 from pathlib import Path
 import re
+import shutil
 import subprocess
 import tempfile
 import threading
@@ -444,6 +445,31 @@ class WorktreeReleaseTest(unittest.TestCase):
                     activity = release.Activity(seeds=self.seeds.copy())
                     activity.read_tmux(run)
                     self.assertEqual(self.rows(activity=activity)[wt]['bucket'], expected)
+
+    @unittest.skipUnless(shutil.which('tmux'), 'tmux is not installed')
+    def test_tmux_pane_path_reads_without_utf8_locale_or_term(self):
+        wt = self.delivered()
+        socket = self.home / 'tmux-test.sock'
+        env = {key: value for key, value in os.environ.items() if key not in ('TERM', 'TMUX', 'LANG', 'LC_CTYPE')}
+        env['LC_ALL'] = 'C'
+        subprocess.run(['tmux', '-S', str(socket), '-f', '/dev/null', 'new-session', '-d', '-c', str(wt), 'sleep 60'],
+                       check=True, env=env, timeout=10)
+        self.addCleanup(subprocess.run, ['tmux', '-S', str(socket), 'kill-server'], env=env, capture_output=True,
+                        timeout=10)
+        def run(args, **kwargs):
+            # A client with TMUX set assumes UTF-8. The server process has no TMUX: drop it, as there.
+            if str(socket) not in args:
+                return subprocess.CompletedProcess(args, 1, b'', b'no server running')
+            return subprocess.run(args, **{**kwargs, 'env': {key: value for key, value in kwargs['env'].items()
+                                                             if key != 'TMUX'}})
+
+        with patch.dict(os.environ, env, clear=True), patch.object(release.paths, 'TMUX', shutil.which('tmux')), \
+                patch.dict(os.environ, {'TMUX': f'{socket},1,0'}):
+            activity = release.Activity(seeds=self.seeds.copy())
+            activity.read_tmux(run)
+        self.assertEqual(activity.errors, [])
+        self.assertIn(wt.resolve(), {path.resolve() for path in activity.seeds})
+        self.assertEqual(self.rows(activity=activity)[wt]['bucket'], 'held:in-use')
 
     def test_nested_worktree_is_classified_separately(self):
         parent = self.linked('parent')

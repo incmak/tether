@@ -321,7 +321,9 @@ class Activity:
                 self.errors.append(f'Cannot find tmux server sockets: {exc}')
         for socket in sorted(sockets):
             try:
-                result = run([paths.TMUX, '-N', '-S', str(socket), 'list-panes', '-a', '-F',
+                # -u: a client without UTF-8 (LC_ALL=C and no TERM, as in a systemd service) gets each
+                # tab of the format printed as '_', so no row would parse and every worktree would hold.
+                result = run([paths.TMUX, '-N', '-S', str(socket), '-u', 'list-panes', '-a', '-F',
                               '#{pane_id}\t#{pane_current_path}'], capture_output=True, timeout=5,
                              env={**os.environ, 'LC_ALL': 'C'})
                 if result.returncode:
