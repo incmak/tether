@@ -240,6 +240,8 @@ PROMPT_SEND_CUE = 'Not sent. Say yes to send it, or no.'
 APPROVAL_READBACK_START = {'approve': 'Not approved yet.', 'deny': 'Not denied yet.'}
 DRAFT_SEND_DECLINED = 'The user declined the send.'
 DRAFT_GRANT_FIELDS = ('id', 'rev', 'pane', 'thread')
+_DRAFT_CHECK_INLINE = object()
+_DRAFT_CHECK_REQUIRED = object()
 SUGGESTED_REPLY = re.compile(
     r'\b(?:reply|answer|say|send)\s+(?:"([^"]{1,80})"|“([^”]{1,80})”'
     r"|'((?:[^']|(?<=\w)'(?=\w)){1,80})'(?!\w)|‘((?:[^’]|(?<=\w)’(?=\w)){1,80})’(?!\w))", re.I)
@@ -814,13 +816,22 @@ def draft_bypass(prompt, topics=None):
         except (friday_notes.NotesError, OSError):
             return 'Saved topic notes could not be read.'
     text = norm(str(prompt))
+    if not text:
+        return None
+    # A copy of 120 or more characters can lose a space at each cut end. Check every 118-character window.
+    width = 118
+    windows = {text[i:i + width] for i in range(len(text) - width + 1)}
     for topic in topics:
         if draft := topic['draft']:
             for revision in draft['revisions']:
                 saved = norm(revision['text'])
-                # Every 118-character window at every offset: a copy of 120 or more characters is caught even when
-                # norm() strips a space it cut at each end. A draft shorter than one window is guarded as a whole.
-                if saved and any(saved[i:i + 118] in text for i in range(max(len(saved) - 117, 1))):
+                # A draft shorter than one window is guarded as a whole.
+                if len(saved) < width:
+                    matches = bool(saved) and saved in text
+                else:
+                    matches = bool(windows) and any(saved[i:i + width] in windows
+                                                    for i in range(len(saved) - width + 1))
+                if matches:
                     return 'Use send_prompt for a drafted prompt.'
     return None
 
@@ -1195,8 +1206,8 @@ def any_utterance(texts, joined, test):
 
 def check_tool(name, args, source, last_user_text, used, previous_assistant='', pending=None, user_turn=0,
                *, suggestions=(), readback_debt=False, drop_followup=False, draft_topics=None,
-               think_grant=None, think_title='', user_texts=()):
-    """Return a short refusal, without changing the originating turn's state."""
+               draft_refusal=_DRAFT_CHECK_INLINE, think_grant=None, think_title='', user_texts=()):
+    """Return a refusal or pause at _DRAFT_CHECK_REQUIRED for a caller that reads the store asynchronously."""
     guarded_action = name in ACTION_TOOLS and name != 'open_panel'
     if source == 'event' and guarded_action:
         return 'Event runs only report news; do not take actions.'
@@ -1377,8 +1388,11 @@ def check_tool(name, args, source, last_user_text, used, previous_assistant='', 
             if answer is not None and answer != decision:
                 return ambiguous
             return APPROVAL_CONFIRM_REQUIRED
-    if name in ('send_to_chat', 'new_chat') and (refusal := draft_bypass(args.get('prompt', ''), draft_topics)):
-        return refusal
+    if name in ('send_to_chat', 'new_chat'):
+        if draft_refusal is _DRAFT_CHECK_INLINE:
+            draft_refusal = draft_bypass(args.get('prompt', ''), draft_topics)
+        if draft_refusal is not None:
+            return draft_refusal
     if name == 'send_to_chat' and re.search(
             r'\bwhat\s+(?:was|is|did)\b.*\b(?:response|reply|answer|say)\b|\bdid it (?:reply|answer|finish)\b',
             str(args.get('prompt', '')), re.I | re.S):
@@ -3399,16 +3413,34 @@ def runtime_types():
                 # The answer may have dropped the grant. It still cannot authorize a read on this turn.
                 tool_grant = run.think_grant
 
-            # A later turn clearing the debt does not authorize an older tool call.
-            readback_debt = getattr(self.session, 'readback_debt', False) or (run is not None and run.readback_debt)
-            reason = check_tool(params.function_name, params.arguments,
-                run.source if run else None, run.last_user_text if run else '',
-                run.used if run else set(), run.previous_assistant if run else '',
-                proposal, run.user_turn if run else 0, suggestions=run.suggestions if run else (),
-                readback_debt=readback_debt, drop_followup=getattr(run, 'drop_followup', False),
-                think_grant=tool_grant, think_title=think_title,
-                user_texts=getattr(run, 'user_texts', ()) if run else ())
+            def authorize(draft_refusal):
+                # A later turn clearing the debt does not authorize an older tool call.
+                readback_debt = getattr(self.session, 'readback_debt', False) or (run is not None and run.readback_debt)
+                return check_tool(name, params.arguments,
+                    run.source if run else None, run.last_user_text if run else '',
+                    run.used if run else set(), run.previous_assistant if run else '',
+                    proposal, run.user_turn if run else 0, suggestions=run.suggestions if run else (),
+                    readback_debt=readback_debt, drop_followup=getattr(run, 'drop_followup', False),
+                    draft_refusal=draft_refusal, think_grant=tool_grant, think_title=think_title,
+                    user_texts=getattr(run, 'user_texts', ()) if run else ())
+
             response = self._active_response.get()
+            reason = authorize(_DRAFT_CHECK_REQUIRED)
+            if reason is _DRAFT_CHECK_REQUIRED:
+                # The call keeps the consent and send budget of its originating run.
+                # Compare the live state on each side of the worker call.
+                active_run = self.tool_run
+                turn = getattr(self.session, 'turn', None)
+                draft_refusal = await asyncio.to_thread(draft_bypass, params.arguments.get('prompt', ''))
+                if (active_run is not self.tool_run or turn != getattr(self.session, 'turn', None)
+                        or self._browser_deadlines_closed or getattr(self.session, 'close_task', None) is not None):
+                    reason = 'This spoken request is no longer current.'
+                elif (name == 'send_to_chat' and proposal is not None and not run.declined
+                      and proposal is not getattr(self.session, 'pending_proposal', None)):
+                    reason = 'The send confirmation changed. Ask again.'
+                else:
+                    # Another call can use the send slot while the worker checks the draft.
+                    reason = authorize(draft_refusal)
             if name == 'think_say' and run and run.readback_spoken:
                 reason = 'Answer the pending read-back before relaying.'
             if run and getattr(run, 'queued_think_read', False):
