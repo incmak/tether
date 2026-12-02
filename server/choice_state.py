@@ -5,6 +5,7 @@ index into items, not an input-focus claim. A bare overflow arrow has count -1
 (present, count unknown). No transcript or title supplies missing screen state.
 """
 import re
+import unicodedata
 
 
 SGR = re.compile(r'\x1b\[([0-9;:]*)m')
@@ -293,6 +294,77 @@ def parse(frame, agent):
     return found['choice'] if found is not None else None
 
 
+def _cell_width(char):
+    if unicodedata.combining(char) or unicodedata.category(char) in ('Cf', 'Mn', 'Me'):
+        return 0
+    return 2 if unicodedata.east_asian_width(char) in ('W', 'F') else 1
+
+
+def terminal_columns(text):
+    return sum(_cell_width(char) for char in text)
+
+
+def _preview_ask_options(rows, item_row):
+    """Read the option column without using the contents of the preview box."""
+    top = re.search(r'┌(─+)┐$', rows[0][0])
+    if not top or not item_row.fullmatch(rows[0][0][:top.start()].rstrip()):
+        return None
+    column = terminal_columns(rows[0][0][:top.start()])
+    bottom = '└' + top[1] + '┘'
+    options = []
+    clipped = False
+    for index, (text, _) in enumerate(rows):
+        width = 0
+        for cut, char in enumerate(text):
+            if width >= column:
+                break
+            width += _cell_width(char)
+        else:
+            cut = len(text)
+        if width > column or '\t' in text[:cut]:
+            return None
+        left, right = text[:cut].rstrip(), text[cut:]
+        if clipped:
+            if right != 'hidden ┤':
+                return None
+            clipped = False
+        elif clip := re.fullmatch(r'├─+ ✂ ─+ \d+ lines( hidden ┤)?', right):
+            clipped = clip[1] is None
+        elif right and not (right == bottom or index == 0 and right == top[0] or re.fullmatch(r'│.*│', right)):
+            return None
+        if match := item_row.fullmatch(left):
+            if match['box'] or match['id'] != str(len(options) + 1):
+                return None
+            label = ' '.join(match['label'].split())
+            options.append({'id': len(options) + 1, 'label': label, 'text': label, 'description': '',
+                            'selected': bool(match['cursor']), 'kind': 'option'})
+        elif options and re.fullmatch(r' {4}\S.*', left):
+            label = options[-1]['label'] + ' ' + ' '.join(left.split())
+            options[-1].update(label=label, text=label)
+        elif left:
+            return None
+        if right == bottom:
+            break
+    else:
+        return None
+    tail = [text for text, _ in rows[index + 1:] if text]
+    if len(tail) < 3 or not re.fullmatch(r'─{3,}', tail[-2]):
+        return None
+    notes = tail[:-2]
+    if (not all(text.startswith(' ' * column) for text in notes)
+            or not notes[0][column:].startswith('Notes:')
+            or ' '.join(word for text in notes for word in text.split()) != 'Notes: press n to add notes'):
+        return None
+    chat = re.fullmatch(r'(  |❯ )Chat about this', tail[-1])
+    if not chat or len(options) < 2:
+        return None
+    options.append({'id': len(options) + 1, 'label': 'Chat about this', 'text': 'Chat about this', 'description': '',
+                    'selected': chat[1] == '❯ ', 'kind': 'chat'})
+    if sum(option['selected'] for option in options) != 1:
+        return None
+    return options
+
+
 def ask_current(frame):
     """Claude's native question from a structurally complete frame.
 
@@ -304,17 +376,21 @@ def ask_current(frame):
     footer = _footer(rows)
     if footer is None:
         return None
-    stop, _, hints = footer
+    stop, end, hints = footer
     hint = ' '.join(hints)
     legacy = hint == 'Enter to select ↑/↓ to navigate Esc to cancel'
-    if not legacy and hint not in ('Enter to select ↑/↓ to navigate ctrl+g to edit in Vim Esc to cancel',
+    preview_hint = ' '.join(text.strip() for text, _ in rows[stop:end])
+    preview_start = 'Enter to select · ↑/↓ to navigate · n to add notes · '
+    preview_single = preview_hint == preview_start + 'Esc to cancel'
+    preview = preview_single or preview_hint == preview_start + 'Tab to switch questions · Esc to cancel'
+    if not (legacy or preview) and hint not in ('Enter to select ↑/↓ to navigate ctrl+g to edit in Vim Esc to cancel',
                                    'Enter to select Tab/Arrow keys to navigate Esc to cancel',
                                    # Claude 2.1.330, an ask of several questions, cursor on the free or Next row.
                                    'Enter to select Tab/Arrow keys to navigate ctrl+g to edit in Vim Esc to cancel'):
         return None
     pattern = r'\s*←\s+(.+?)\s+✔ Submit\s+→\s*'
     chips = [(i, re.fullmatch(pattern, text) or
-              (legacy and re.fullmatch(r'\s*(☐ [^☐☒←→]+?)\s*', text)))
+              ((legacy or preview_single) and re.fullmatch(r'\s*(☐ [^☐☒←→]+?)\s*', text)))
              for i, (text, _) in enumerate(rows[:stop])]
     chips = [(i, match) for i, match in chips if match]
     if len(chips) != 1:
@@ -334,12 +410,14 @@ def ask_current(frame):
         tabs.append({'label': label, 'active': bare_tab or _emphasis(styles[start:end]),
                      'answered': match[1] == '☒'})
     active = [i for i, tab in enumerate(tabs) if tab['active']]
-    if not 1 <= len(tabs) <= 4 or len(active) != 1:
+    if (not 1 <= len(tabs) <= 4 or len(active) != 1
+            or preview and (preview_single != bare_tab or preview_single != (len(tabs) == 1))):
         return None
     # Require the whole chip row, not a partial label before the first chip.
     if not re.fullmatch(r'(?:[☐☒]\s+[^☐☒]+\s*)+', chip[1]):
         return None
-    item_row = re.compile(r'^\s*(?P<cursor>❯\s+)?(?P<id>\d+)\.\s+'
+    item_start = r'(?:  |(?P<cursor>❯ ))' if preview else r'\s*(?P<cursor>❯\s+)?'
+    item_row = re.compile(item_start + r'(?P<id>\d+)\.\s+'
                           r'(?P<text>(?:(?P<box>\[[ ✔]\])\s+)?(?P<label>\S.*))$')
     first = next((i for i in range(top + 1, stop) if item_row.fullmatch(rows[i][0])), None)
     if first is None:
@@ -347,16 +425,44 @@ def ask_current(frame):
     block = [(text, styles) for text, styles in rows[top + 1:first] if text.strip()]
     lines = [text.strip() for text, _ in block]
     # Claude 2.1.330 draws a dim "│" gutter in column 0 of each row of a question that wraps. It is not question
-    # text. A bold or indented "│", or a single row, is the question's own text and stays.
-    if len(block) > 1 and all(re.match(r'│(?: |$)', text) and styles and styles[0]['dim'] and not styles[0]['bold']
-                                   for text, styles in block):
+    # text. The preview layout also draws that gutter on a single question row.
+    if (preview or len(block) > 1) and all(
+            re.match(r'│(?: |$)', text) and styles and styles[0]['dim'] and not styles[0]['bold']
+            for text, styles in block):
         lines = [text[1:].strip() for text, _ in block]
     question = ' '.join(line for line in lines if line)
     if not question or any(RULE.fullmatch(text) or CHAT.match(text)
                            for text, _ in rows[top + 1:first] if text.strip()):
         return None
+    if preview:
+        options = _preview_ask_options(rows[first:stop], item_row)
+        if options is None:
+            return None
+        control, multi = None, False
+    else:
+        plain = _plain_ask_options(rows[first:stop], item_row)
+        if plain is None:
+            return None
+        options, control, multi = plain
+    index = active[0]
+    if control and (not multi or bare_tab or control['kind'] != ('next' if index + 1 < len(tabs) else 'submit')):
+        return None
+    if any(tab['label'] == '…' for tab in tabs) and not (len(tabs) == 1 and control):
+        return None  # Claude 2.1.330 at 22 columns clips the sole chip. Writes still require the full question.
+    # Only the transcript can distinguish a literal ellipsis from clipped text.
+    numbered = options[:-1] if preview else options[:-2]
+    visible_text = [o['label'] for o in numbered] if preview else [
+        question, *(tab['label'] for tab in tabs), *(o[field] for o in numbered for field in ('label', 'description'))]
+    return {'index': index, 'total': len(tabs), 'header': tabs[index]['label'],
+            'question': question, 'multi': multi, 'options': options, 'tabs': tabs, 'control': control,
+            **({'preview': True} if preview else {}),
+            'ellipsis': any('…' in value or '...' in value for value in visible_text),
+            'keys': [str(o['id']) for o in numbered] + ['Up', 'Down', 'Left', 'Right', 'Tab', 'Enter', 'Escape']}
+
+
+def _plain_ask_options(rows, item_row):
     options, divider, control = [], False, None
-    for text, styles in rows[first:stop]:
+    for text, styles in rows:
         if not text.strip():
             continue
         if re.fullmatch(r'\s*─{3,}\s*', text):
@@ -392,19 +498,7 @@ def ask_current(frame):
     if any(('checked' in o) != multi for o in options[:-1]):
         return None
     options[-2]['kind'], options[-1]['kind'] = 'free', 'chat'
-    index = active[0]
-    if control and (not multi or bare_tab or control['kind'] != ('next' if index + 1 < len(tabs) else 'submit')):
-        return None
-    if any(tab['label'] == '…' for tab in tabs) and not (len(tabs) == 1 and control):
-        return None  # Claude 2.1.330 at 22 columns clips the sole chip. Writes still require the full question.
-    # Only the transcript can distinguish a literal ellipsis from clipped text.
-    visible_text = [question, *(tab['label'] for tab in tabs)]
-    visible_text.extend(option[field] for option in options[:-2] for field in ('label', 'description'))
-    return {'index': index, 'total': len(tabs), 'header': tabs[index]['label'],
-            'question': question, 'multi': multi, 'options': options, 'tabs': tabs, 'control': control,
-            'ellipsis': any('…' in value or '...' in value for value in visible_text),
-            'keys': [str(o['id']) for o in options[:-2]] +
-                    ['Up', 'Down', 'Left', 'Right', 'Tab', 'Enter', 'Escape']}
+    return options, control, multi
 
 
 def ask_review(frame):
@@ -423,15 +517,18 @@ def ask_review(frame):
     selected = buttons == ('❯ 1. Submit answers', '  2. Cancel')
     if not selected and buttons != ('  1. Submit answers', '❯ 2. Cancel'):
         return None
-    blocks = []
+    blocks, gutter = [], False
     for text, _ in rows[rule + 3:-2]:
-        if text.startswith(' ● '):
-            blocks.append([[text[3:]], []])
+        if text.startswith((' ● ', ' │ ● ')):
+            gutter = text.startswith(' │ ● ')
+            blocks.append([[text[5:] if gutter else text[3:]], []])
+        elif gutter and not blocks[-1][1] and re.fullmatch(r' │   \S.*', text):
+            blocks[-1][0].append(text[5:])
         elif text.startswith('   → '):
             if not blocks or blocks[-1][1]:
                 return {'selected': selected, 'blocks': []}
             blocks[-1][1].append(text[5:])
-        elif re.fullmatch(r'   \S.*', text) and blocks:
+        elif re.fullmatch(r'   \S.*', text) and blocks and (not gutter or blocks[-1][1]):
             (blocks[-1][1] or blocks[-1][0]).append(text[3:])
         else:
             return {'selected': selected, 'blocks': []}

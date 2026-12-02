@@ -11,7 +11,6 @@ import stat
 import subprocess
 import threading
 import time
-import unicodedata
 import uuid
 
 from antigravity import process_start, ROOT as AGY_ROOT, CACHE as AGY_CACHE, capture_notices, current_report, BUSY_STATES
@@ -27,6 +26,7 @@ import procinfo
 import window_size
 import prompt_actions
 import choice_state
+from choice_state import terminal_columns as _terminal_columns
 import claude_hooks
 import permissions_dialog
 import uploads
@@ -465,15 +465,6 @@ def menu_lines(lines, limit=80):
 MENU_HINT_START = detection_rules.pattern('common', 'MENU_HINT_START')
 
 
-def _terminal_columns(text):
-    columns = 0
-    for char in text:
-        if unicodedata.combining(char) or unicodedata.category(char) in ('Cf', 'Mn', 'Me'):
-            continue
-        columns += 2 if unicodedata.east_asian_width(char) in ('W', 'F') else 1
-    return columns
-
-
 def claude_input_box(lines, row):
     """Distinguish a ruled draft from a menu whose key hint follows its closing rule.
 
@@ -564,7 +555,7 @@ def _agent_version(entry):
 def menu_refusal(entry, *, helper=False, check=False):
     agent = entry['agent']
     version = _agent_version(entry)
-    name, captured = {'claude': ('Claude Code', '2.1.316, 2.1.318, 2.1.329 and 2.1.330'),
+    name, captured = {'claude': ('Claude Code', '2.1.316, 2.1.318, 2.1.329, 2.1.330 and 2.1.334'),
                       'codex': ('Codex', '0.169.0 and 0.170.0')}.get(agent, (agent, ''))
     if version:
         detail = f' {name} {version} may have changed the screen.'
@@ -608,12 +599,21 @@ def verified_numbered_menu(entry, frame):
     # At 22 columns a single chip can be clipped to …, while the question and all options are still visible.
     if (expected['multi'] != current['multi']
             or (headers != visible_headers and visible_headers != ['…'])
-            or normalize(expected['question']) != current['question']
-            or [(normalize(item['label']), normalize(item['description'])) for item in expected['options']]
-            != [(item['text'], item['detail']) for item in options[:-2]]):
+            or normalize(expected['question']) != current['question']):
+        return None
+    preview = current.get('preview')
+    if preview:
+        if (not any(item.get('preview') for item in expected['options'])
+                or [normalize(item['label']) for item in expected['options']]
+                != [normalize(item['text']) for item in options[:-1]]):
+            return None
+    elif ([(normalize(item['label']), normalize(item['description'])) for item in expected['options']]
+          != [(item['text'], item['detail']) for item in options[:-2]]):
         return None
     for item, source in zip(options, expected['options']):
         item.update(text=source['label'], detail=source['description'])
+        if preview:
+            item['preview'] = source.get('preview', '')
     return {'question': expected['question'], 'options': options, 'multi': current['multi'],
             'menu_identity': [current['index'], current['total'], headers[current['index']], ask['id']],
             'control': current['control'], 'ask': ask}

@@ -1,0 +1,101 @@
+{
+ "chrome": {
+  "questions": [
+   {
+    "question": "Rebuild stacks as Chrome tab groups: each stack is a pill filled with its own color (Chrome's 9 colors, auto-picked, change by right-click), and a colored line runs under the open stack's tabs. No dropdown button, no '+2' fold. How should pills open?",
+    "header": "Open mode",
+    "multiSelect": false,
+    "options": [
+     {
+      "label": "One open at a time (Recommended)",
+      "description": "Click a pill: that stack opens and the open one closes. Keeps the tab row short and works like stacks do today.",
+      "preview": "(Parent of all 1) lets start…  B649…  [Compact tablet… ×]  Audit…  (Factory 1) (Tether UI 2) (Unstacked 39)  +\n ═══════════════ blue line under the open stack ═══════════════\n\nClick (Factory 1): Factory opens, Parent of all closes:\n\n(Parent of all 1) (Factory 1) Factory tab  (Tether UI 2) (Unstacked 39)  +\n                   ═══ green ═══"
+     },
+     {
+      "label": "Many open, like Chrome",
+      "description": "Click a pill: only that stack opens or closes. Several stacks can show their tabs at once. The row fills up faster.",
+      "preview": "(Parent of all 1) lets start…  B649…  [Compact… ×]  (Factory 1) Factory tab  (Tether UI 2)  (Unstacked 39)  +\n ═════════════ blue ═════════════════════          ═══ green ═══\n\nClick (Tether UI 2): it opens too; the others stay as they are."
+     }
+    ]
+   },
+   {
+    "question": "Unstacked holds about 39 tabs. In the Chrome-style row, how should those tabs look?",
+    "header": "Unstacked",
+    "multiSelect": false,
+    "options": [
+     {
+      "label": "Grey pill (Recommended)",
+      "description": "Unstacked is a grey pill like the other stacks. Its 39 tabs show only when you open it.",
+      "preview": "(Parent of all 1) tab  tab  [tab ×]  (Factory 1) (Tether UI 2) (Unstacked 39)  +\n                                                              grey pill"
+     },
+     {
+      "label": "Loose tabs, no pill",
+      "description": "As Chrome shows tabs that are not in a group: no label, always shown. The 39 tabs then share the row with the open stack."
+     }
+    ]
+   }
+  ]
+ },
+ "single": {
+  "questions": [
+   {
+    "header": "Layout",
+    "question": "Which layout should the settings page use?",
+    "multiSelect": false,
+    "options": [
+     {
+      "label": "Sidebar",
+      "description": "Sections in a left column.",
+      "preview": "+------+-----------+\n| Gen  | Name: ___ |\n| Keys | Theme: [] |\n+------+-----------+"
+     },
+     {
+      "label": "Tabs",
+      "description": "Sections as tabs on top.",
+      "preview": "[General] [Keys] [Theme]\n------------------------\nName: ___"
+     },
+     {
+      "label": "Single long page with every section stacked one after another",
+      "description": "One scrolling page.",
+      "preview": "General\n  Name: ___\nKeys\n  ...\nTheme\n  ..."
+     }
+    ]
+   }
+  ]
+ },
+ "mixed": {
+  "questions": [
+   {
+    "header": "Color",
+    "question": "Pick a pill color.",
+    "multiSelect": false,
+    "options": [
+     {
+      "label": "Blue",
+      "description": "Calm default.",
+      "preview": "(Blue pill)"
+     },
+     {
+      "label": "Green",
+      "description": "Matches success.",
+      "preview": "(Green pill)"
+     }
+    ]
+   },
+   {
+    "header": "Size",
+    "question": "How big should pills be?",
+    "multiSelect": false,
+    "options": [
+     {
+      "label": "Small",
+      "description": "20 px high."
+     },
+     {
+      "label": "Large",
+      "description": "28 px high."
+     }
+    ]
+   }
+  ]
+ }
+}

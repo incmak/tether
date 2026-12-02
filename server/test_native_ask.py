@@ -255,5 +255,152 @@ class EllipsisAskTests(unittest.TestCase):
         self.assertEqual(current['question'], self.question['question'])
 
 
+class PreviewAskTests(unittest.TestCase):
+    DIR = Path(__file__).parent / 'fixtures/claude_2.1.334_ask_preview'
+
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.transcripts = Path(temp.name)
+        self.asks = json.loads((self.DIR / 'asks.json').read_text())
+
+    def frame(self, name):
+        return (self.DIR / f'{name}.ansi').read_text()
+
+    def entry(self, name):
+        transcript = self.transcripts / f'{name}.jsonl'
+        record = {'type': 'assistant', 'message': {'role': 'assistant', 'content': [
+            {'type': 'tool_use', 'id': f'tool-{name}', 'name': 'AskUserQuestion', 'input': self.asks[name]}]}}
+        transcript.write_text(json.dumps(record) + '\n')
+        return {'id': '%preview', 'agent': 'claude', 'transcript': str(transcript)}
+
+    def test_preview_captures_match_the_transcript(self):
+        for fixture, ask, index, cursor in (
+            ('q1-120', 'chrome', 0, 1), ('q1-80', 'chrome', 0, 1),
+            ('q1-60', 'chrome', 0, 1), ('q1-44', 'chrome', 0, 1),
+            ('q1-opt2-120', 'chrome', 0, 2), ('q2-120', 'chrome', 1, 1),
+            ('q2-opt2-120', 'chrome', 1, 2), ('after-q1-120', 'chrome', 1, 1),
+            ('single-120', 'single', 0, 1), ('single-opt3-120', 'single', 0, 3),
+            ('mixed-q1-120', 'mixed', 0, 1),
+        ):
+            with self.subTest(fixture=fixture):
+                frame = self.frame(fixture)
+                expected = self.asks[ask]['questions'][index]
+                labels = [option['label'] for option in expected['options']]
+                current = choice_state.ask_current(frame)
+                self.assertIsNotNone(current)
+                self.assertEqual((current['index'], current['question']), (index, expected['question']))
+                self.assertEqual(current['header'], expected['header'])
+                self.assertTrue(current['preview'])
+                self.assertFalse(current['ellipsis'])
+                self.assertEqual([item['label'] for item in current['options']], labels + ['Chat about this'])
+                self.assertEqual([item['id'] for item in current['options'] if item['selected']], [cursor])
+                self.assertTrue(all(item['description'] == '' for item in current['options']))
+                self.assertEqual([int(key) for key in current['keys'] if key.isdecimal()],
+                                 list(range(1, len(labels) + 1)))
+                menu = terminal.verified_numbered_menu(self.entry(ask), frame)
+                self.assertIsNotNone(menu)
+                self.assertEqual([item['text'] for item in menu['options']], labels + ['Chat about this'])
+                self.assertEqual((menu['options'][-1]['kind'], menu['options'][-1]['id']), ('chat', len(labels) + 1))
+                self.assertEqual([item['detail'] for item in menu['options'][:-1]],
+                                 [option['description'] for option in expected['options']])
+                self.assertEqual([item['preview'] for item in menu['options'][:-1]],
+                                 [option.get('preview', '') for option in expected['options']])
+                self.assertTrue(terminal.menu_digest(menu))
+
+    def test_plain_question_in_mixed_ask_still_has_free_answer(self):
+        frame = self.frame('mixed-q2-120')
+        current = choice_state.ask_current(frame)
+        self.assertFalse(current.get('preview'))
+        self.assertEqual(current['options'][-2]['kind'], 'free')
+        self.assertTrue(terminal.verified_numbered_menu(self.entry('mixed'), frame)['options'][-2]['free'])
+
+    def test_chat_can_hold_the_only_cursor(self):
+        # This capture draws the same cursor on the option and the chat row. Keeping
+        # only the chat marker exercises the unnumbered row without that ambiguity.
+        frame = self.frame('q1-chat-120').replace('❯\x1b[38;5;246m 2.', ' \x1b[38;5;246m 2.')
+        current = choice_state.ask_current(frame)
+        self.assertIsNotNone(current)
+        self.assertEqual([item['kind'] for item in current['options'] if item['selected']], ['chat'])
+
+    def test_refuses_incomplete_or_ambiguous_layout(self):
+        frame = self.frame('q1-120')
+        for reason, changed in (
+            ('garbled', self.frame('q1-22')),
+            ('outside box', frame.replace('│ \x1b[39mClick', 'X \x1b[39mClick')),
+            ('missing notes', '\n'.join(row for row in frame.splitlines() if 'Notes:' not in row)),
+            ('two cursors', self.frame('q1-chat-120')),
+            ('different hint', frame.replace('n to add notes · Tab', 'n to add notes ·• Tab')),
+        ):
+            with self.subTest(reason=reason):
+                self.assertNotEqual(changed, frame)
+                self.assertIsNone(choice_state.ask_current(changed))
+
+    def test_refuses_transcript_mismatches(self):
+        frame = self.frame('q1-120')
+        entry = self.entry('chrome')
+        changed = frame.replace('Many open, like Chrome', 'Many open, like Chromx')
+        self.assertIsNotNone(choice_state.ask_current(changed))
+        self.assertIsNone(terminal.verified_numbered_menu(entry, changed))
+        # A preview on another question cannot authorize the preview layout here.
+        for option in self.asks['chrome']['questions'][0]['options']:
+            del option['preview']
+        self.assertIsNone(terminal.verified_numbered_menu(self.entry('chrome'), frame))
+
+    def test_wide_label_keeps_the_box_aligned_and_flags_literal_ellipsis(self):
+        label = '設…  AB'
+        frame = self.frame('single-120').replace('Sidebar', label)
+        expected = self.asks['single']['questions'][0]['options'][0]
+        expected['label'] = label
+        current = choice_state.ask_current(frame)
+        self.assertTrue(current['ellipsis'])
+        self.assertEqual(current['options'][0]['label'], '設… AB')
+        menu = terminal.verified_numbered_menu(self.entry('single'), frame)
+        self.assertEqual(menu['options'][0]['text'], label)
+
+    def test_attention_publishes_the_verified_preview_menu(self):
+        entry = self.entry('mixed')
+        frame = self.frame('mixed-q1-120')
+        plain = terminal.ANSI_SGR.sub('', frame)
+        with patch.dict(terminal._attention_seen, clear=True):
+            terminal.attention(entry, plain, False, now=0, styled_screen=frame)
+            found = terminal.attention(entry, plain, False, now=4, styled_screen=frame)
+        self.assertEqual(found['menu_verified'], terminal.menu_digest(terminal.verified_numbered_menu(entry, frame)))
+        self.assertEqual(found['options'][0]['preview'], '(Blue pill)')
+        self.assertTrue(found['ask_current']['preview'])
+
+    def test_menu_choose_checks_the_cursor_before_enter(self):
+        frame = self.frame('q1-120')
+        focused = self.frame('q1-opt2-120')
+        entry = self.entry('chrome')
+        revision = terminal.menu_digest(terminal.verified_numbered_menu(entry, frame))
+        for redraw, keys in ((focused, ['Down', 'Enter']), (frame, ['Down'])):
+            with self.subTest(keys=keys), patch.object(terminal, 'verify'):
+                sent = []
+
+                def run(argv, **kwargs):
+                    if argv[1] == 'send-keys':
+                        sent.extend(argv[4:])
+                    return subprocess.CompletedProcess(argv, 0, redraw if sent else frame)
+
+                def choose():
+                    terminal.menu_choose(entry, 2, label='Many open, like Chrome', run=run,
+                                         sleep=lambda _: None, revision=revision)
+
+                if 'Enter' in keys:
+                    choose()
+                else:
+                    with self.assertRaisesRegex(RuntimeError, 'The cursor did not move'):
+                        choose()
+                self.assertEqual(sent, keys)
+
+    def test_review_reads_gutter_questions_and_answers(self):
+        questions = self.asks['chrome']['questions']
+        self.assertEqual(choice_state.ask_review(self.frame('review-120')), {
+            'selected': True,
+            'blocks': [(question['question'], question['options'][0]['label']) for question in questions],
+        })
+
+
 if __name__ == '__main__':
     unittest.main()
