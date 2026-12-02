@@ -3,7 +3,7 @@
 const http = require('node:http')
 const fs = require('node:fs/promises')
 const path = require('node:path')
-const { getBrowser, serveLocal, prefsStore } = require('./browser_test_helper.cjs')
+const { getBrowser, serveLocal, prefsStore, emptyApiFixtures } = require('./browser_test_helper.cjs')
 
 const DIST = path.resolve(process.env.DIST || path.join(__dirname, 'dist'))
 const PICKER = { id: 'picker-1', reason: 'picker', title: 'Rewind', subtitle: 'Restore the code and the chat to the point before…', text: 'Rewind',
@@ -25,6 +25,8 @@ const HEADINGS = { picker: 'Rewind', multi: 'Select tools', menu: 'Select Model 
 function fixtures(attention, agent) {
   const pane = { id: '%1', tmux_session: '$1', label: 'Pick test', agent, dir: '/srv/project', state: 'Idle', writable: true, thread: 'pick-thread', approval: null }
   return {
+    reminders: emptyApiFixtures.reminders,
+    undo: emptyApiFixtures.undo,
     sessions: { sessions: [pane], default_thread: pane.thread },
     chat: { messages: [{ id: 'm1', role: 'user', text: 'Start.', time: '2026-11-17T08:00:00Z' }], busy: false, thread: pane.thread, agent, writable: true, session: pane.id, earlier: 0, limit: 100, state: 'Idle', approval: null, attention },
     footer: { observed: true, model: agent, mode: 'default', notices: [] },

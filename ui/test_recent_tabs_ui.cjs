@@ -4,7 +4,7 @@ const { readFileSync } = require('node:fs')
 const path = require('node:path')
 const { runInNewContext } = require('node:vm')
 const ts = require('typescript')
-const { getBrowser, prefsStore } = require('./browser_test_helper.cjs')
+const { getBrowser, prefsStore, emptyApiFixtures } = require('./browser_test_helper.cjs')
 
 const panelEdges = {}
 runInNewContext(ts.transpileModule(readFileSync(path.join(__dirname, 'src/panelEdges.ts'), 'utf8'), {
@@ -23,6 +23,7 @@ const panes = names.map((pane_name, index) => ({
 }))
 const secrets = { on: false, expires_at: null }
 const fixture = {
+  'autonomy/review': emptyApiFixtures['autonomy/review'],
   footer: { observed: false, notices: [] },
   subagents: { main: { model: null, context: null, title: null }, agents: [], tasks: [] },
   catalog: { commands: [], plugins: [], mcp: [], note: '' },

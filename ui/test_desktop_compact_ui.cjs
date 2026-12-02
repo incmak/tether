@@ -4,7 +4,7 @@ const http = require('node:http')
 const { mkdir, readFile } = require('node:fs/promises')
 const path = require('node:path')
 const { test } = require('node:test')
-const { getBrowser, prefsStore, shotsDir } = require('./browser_test_helper.cjs')
+const { getBrowser, prefsStore, shotsDir, emptyApiFixtures } = require('./browser_test_helper.cjs')
 
 const DIST = path.resolve(process.env.DIST || path.join(__dirname, 'dist'))
 const SHOTS = shotsDir('desktop-compact')
@@ -24,6 +24,9 @@ const BASE = [
 ]
 const limits = percent => ({ windows: [{ label: '7d', percent, resets_at: null }], reported_at: null })
 const replies = {
+  'autonomy/review': emptyApiFixtures['autonomy/review'],
+  'browser/bookmarks': { bookmarks: [] },
+  catalog: { commands: [], plugins: [], mcp: [], note: '' },
   'work/board': { revision: 1, projects: [{ name: 'Release', prefix: 'REL', folder: '/work', triage: '', work: '', feeds: [], jira: '', qaStatus: '', jiraUser: '' }], items: [], stages: [] },
   'projects/backlog': { text: '- [ ] Release notes #B1\n- [ ] Review deployment (claude · pane %2) #B2\n', version: '1', limit: 1000 },
   'side-shells': { shells: [] },
@@ -85,6 +88,12 @@ async function fixture(context, server, options = {}) {
     localStorage.setItem('tether.backlog.seen', '1')
     if (navigator.connection) Object.defineProperty(navigator.connection, 'saveData', { value: true })
   }, preferences)
+  if (options.overlay) await page.addInitScript(({ left, right, height }) => {
+    const overlay = Object.assign(new EventTarget(), { visible: true,
+      getTitlebarAreaRect: () => new DOMRect(left, 0, innerWidth - left - right, height),
+    })
+    Object.defineProperty(navigator, 'windowControlsOverlay', { value: overlay })
+  }, options.overlay)
   await page.routeWebSocket('**/*', socket => socket.close())
   await page.route('**/*', async route => {
     const url = new URL(route.request().url())
@@ -154,9 +163,15 @@ async function fixture(context, server, options = {}) {
       }
       return json(history())
     }
-    return json(replies[endpoint] ?? {})
+    return json(options.replies?.[endpoint] ?? replies[endpoint] ?? {})
   })
   await page.goto(origin + '/chat/?session=%251', { waitUntil: 'domcontentloaded' })
+  if (options.overlay) await page.evaluate(() => {
+    // Match the installed-window stylesheet with the fixture overlay geometry.
+    for (const sheet of document.styleSheets) for (const rule of sheet.cssRules) {
+      if (rule instanceof CSSMediaRule && rule.conditionText === '(display-mode: window-controls-overlay)') rule.media.mediaText = 'all'
+    }
+  })
   return { page, errors, actions, requests }
 }
 
@@ -168,6 +183,96 @@ async function capture(page, name) {
   await page.evaluate(() => document.fonts.ready)
   await page.screenshot({ path: path.join(SHOTS, name + '.png'), animations: 'disabled' })
 }
+
+test('every desktop rail control and badge fits inside the rail', async t => {
+  const server = await serverForTest()
+  t.after(() => server.close())
+  const browser = await getBrowser()
+  t.after(() => browser.close())
+  const failures = []
+  for (const count of [9, 99, 100]) {
+    const rows = Array.from({ length: count }, (_, index) => index + 2)
+    const sessions = [makePane(1, 'Current chat'), ...rows.map(id => makePane(id, `Waiting chat ${id}`, {
+      ask: { pane: `%${id}`, thread: `fixture-${id}`, since: now - id, next: 'Check the plan', kind: 'question' },
+    }))]
+    const context = await browser.newContext({ viewport: { width: 1366, height: 768 }, serviceWorkers: 'block' })
+    try {
+      const { page, errors } = await fixture(context, server, { sessions, preferences: { attention: true }, replies: {
+        'projects/backlog': { ...replies['projects/backlog'], text: rows.map(id => `- [ ] Fixture item (claude · pane %2) #B${id}`).join('\n') },
+        reminders: { now, reminders: rows.map(id => ({ ...replies.reminders.reminders[0], id: `R${id}` })) },
+        'work/board': { ...replies['work/board'], items: rows.map(id => ({ id: `REL-${id}`, project: 'Release',
+          title: `Decision ${id}`, stage: 'needs', updated: now - id, tabs: [], refs: [], history: [],
+          ask: { id: `ask-${id}`, at: now - id, q: 'Approve the plan?', options: ['Yes', 'No'] },
+        })) },
+      } })
+      const rail = page.locator('.app-rail')
+      const sessionsPanel = rail.getByRole('button', { name: 'Sessions panel', exact: true })
+      const inset = async () => {
+        const [box, button] = await Promise.all([rail.boundingBox(), sessionsPanel.boundingBox()])
+        return { top: button.y - box.y, side: Math.max(button.x - box.x, box.x + box.width - button.x - button.width) }
+      }
+      await visible(sessionsPanel)
+      const openInset = await inset()
+      t.diagnostic(`1366×768, Sessions open, top ${openInset.top}px, side ${openInset.side}px`)
+      if (openInset.top < openInset.side) failures.push(`Sessions open: ${JSON.stringify(openInset)}`)
+      await sessionsPanel.click()
+      const badges = [/^Sessions panel,/, /^Home,/, /^Needs you,/, /^Backlog,/, /^Reminders,/, /^Work board,/, /^Open the oldest waiting tab,/]
+      for (const name of badges) {
+        const badge = rail.getByRole('button', { name }).locator('.desktop-rail-badge')
+        await visible(badge.filter({ hasText: count > 99 ? /^99\+$/ : new RegExp(`^${count}$`) }))
+      }
+      for (const [width, height] of [[1366, 768], [1280, 720]]) {
+        await page.setViewportSize({ width, height })
+        const geometry = await rail.evaluate(nav => {
+          const rail = nav.getBoundingClientRect()
+          const bounds = [...nav.querySelectorAll('button, [role=status], .desktop-rail-badge')].map(element => {
+            const box = element.getBoundingClientRect()
+            const { left, top, right } = element.closest('button')?.getBoundingClientRect() ?? box
+            return { name: element.closest('button')?.ariaLabel ?? element.ariaLabel,
+              badge: element.matches('.desktop-rail-badge'),
+              insets: [box.left - rail.left, rail.right - box.right, box.top - rail.top],
+              inButton: box.left >= left && box.right <= right && box.top >= top,
+            }
+          })
+          return { bounds, badgeRight: Math.min(...bounds.filter(item => item.badge).map(item => item.insets[1])) }
+        })
+        const label = `${width}×${height} count ${count}`
+        t.diagnostic(`${label}, minimum badge right inset ${geometry.badgeRight}px`)
+        for (const { name, badge, insets, inButton } of geometry.bounds) {
+          if (!inButton || insets.some(px => px < 4)) failures.push(`${label}: ${name}${badge ? ' badge' : ''} ${insets.join(', ')} px`)
+        }
+        const [first] = geometry.bounds
+        if (first.insets[2] < Math.max(...first.insets.slice(0, 2))) failures.push(`${label}: Sessions top is smaller than its side inset`)
+      }
+      assert.deepEqual(errors, [])
+    } finally {
+      await context.close()
+    }
+  }
+  assert.deepEqual(failures, [])
+})
+
+test('installed window keeps the same Sessions top inset below its controls', async t => {
+  const server = await serverForTest()
+  t.after(() => server.close())
+  const browser = await getBrowser()
+  t.after(() => browser.close())
+  const context = await browser.newContext({ viewport: { width: 1366, height: 768 }, serviceWorkers: 'block' })
+  t.after(() => context.close())
+  const overlay = { left: 96, right: 180, height: 38 }
+  const { page, errors } = await fixture(context, server, { overlay })
+  const rail = page.locator('.app-rail[data-wco="l"]')
+  const row = rail.locator('.desktop-rail-panel')
+  const button = row.getByRole('button', { name: 'Sessions panel', exact: true })
+  await visible(button)
+  const [railBox, rowBox, buttonBox] = await Promise.all([rail.boundingBox(), row.boundingBox(), button.boundingBox()])
+  const top = buttonBox.y - railBox.y
+  const side = railBox.x + railBox.width - buttonBox.x - buttonBox.width
+  t.diagnostic(`1366×768 installed window, top ${top}px, overlay ${overlay.height}px, side ${side}px`)
+  assert.equal(rowBox.height, overlay.height + 40)
+  assert.ok(top - overlay.height >= side)
+  assert.deepEqual(errors, [])
+})
 
 test('desktop rail owns workspace, tools, status and shortcuts', async t => {
   await mkdir(SHOTS, { recursive: true })
@@ -195,16 +300,17 @@ test('desktop rail owns workspace, tools, status and shortcuts', async t => {
     const { width, height } = item.getBoundingClientRect()
     return [width, height]
   }))
-  assert.ok(itemSizes.every(([width, height]) => width === 36 && height === 34))
+  assert.deepEqual(itemSizes[0], [36, 32])
+  assert.ok(itemSizes.slice(1).every(([width, height]) => width === 36 && height === 34))
   const history = await rail.locator('.app-rail-history button').evaluateAll(buttons => buttons.map(el => {
     const { x, y, width, height } = el.getBoundingClientRect()
     return { x, y, width, height }
   }))
-  assert.deepEqual(history.map(({width,height}) => [width,height]), Array(4).fill([22,22]))
+  assert.deepEqual(history.map(({width,height}) => [width,height]), Array(4).fill([15,22]))
   assert.equal(history[1].x - history[0].x, 24)
   assert.equal(history[2].y - history[0].y, 24)
   const sidebarToggle = button(/^Sessions panel/)
-  const usage = button('Plan usage, highest 84% used')
+  const usage = button(/^Codex: 7-day 16% left/)
   await visible(usage)
   await sidebarToggle.click()
   await hidden(sidebar)
@@ -317,7 +423,7 @@ test('desktop rail owns workspace, tools, status and shortcuts', async t => {
   await visible(running.getByText('Check the revised production runbook'))
   await close(page, running)
   await visible(usage)
-  assert.equal(await usage.getAttribute('title'), 'Claude 7d 63% · Codex 7d 84%')
+  assert.equal(await usage.getAttribute('title'), await usage.getAttribute('aria-label'))
   await usage.click()
   const usageDialog = page.getByRole('dialog', { name: 'Plan usage' })
   await visible(usageDialog)
@@ -439,6 +545,111 @@ test('connection alert stays on the desktop rail with Sessions closed', async t 
   assert.deepEqual(errors, [])
   await page.unrouteAll({ behavior: 'wait' })
   await page.close()
+})
+
+test('rail usage lists only reported models and gives their lowest allowance, color and age', async t => {
+  const server = await serverForTest()
+  t.after(() => server.close())
+  const browser = await getBrowser()
+  t.after(() => browser.close())
+  const report = (percent, reported = now - 180) => ({ ...limits(percent), reported_at: reported })
+  const claude = report(69)
+  claude.windows.unshift({ label: '5h', percent: 20, resets_at: now + 1800 })
+  claude.windows[1].resets_at = now + 2 * 86400
+  const cases = [
+    [{ claude: { windows: [], reported_at: now }, codex: null }, []],
+    [{ claude, codex: null }, [['Claude', 31, '--done', /Updated 3 min ago/]]],
+    [{ claude: report(75), codex: report(92) }, [['Claude', 25, '--attention'], ['Codex', 8, '--error']]],
+    [{ claude: report(75, new Date((now - 7 * 3600) * 1000).toISOString()), codex: report(92, null) },
+      [['Claude', 25, '--muted', /Last report 7 hours ago/], ['Codex', 8, '--muted', /Last report time unavailable/]]],
+  ]
+  for (const [usage, expected] of cases) {
+    const context = await browser.newContext({ viewport: { width: 1366, height: 768 }, serviceWorkers: 'block' })
+    try {
+      const { page, errors } = await fixture(context, server, { replies: { usage } })
+      const rail = page.locator('.app-rail')
+      const meters = rail.locator('.desktop-rail-usage[data-tone]')
+      const sheet = page.getByRole('dialog', { name: 'Plan usage', exact: true })
+      if (!expected.length) {
+        const fallback = rail.getByRole('button', { name: 'Plan usage', exact: true })
+        await fallback.click()
+        await visible(sheet.getByText('No report yet.', { exact: false }).first())
+      }
+      for (const [name, left, color, updated] of expected) {
+        const meter = rail.getByRole('button', { name: new RegExp(`^${name}: .* ${left}% left`) })
+        await visible(meter)
+        assert.equal(await meter.locator('strong').textContent(), `${left}%`)
+        assert.equal(await meter.locator('small').textContent(), name)
+        const label = await meter.getAttribute('aria-label')
+        assert.equal(await meter.getAttribute('title'), label)
+        if (updated) assert.match(label, updated)
+        if (usage === cases[1][0]) assert.match(label, /5-hour 80% left, resets \d\d:\d\d\. 7-day 31% left, resets \w{3} \d\d:\d\d/)
+        const meterBar = await meter.locator('.meter-bar').evaluate((bar, color) => {
+          const fill = bar.firstElementChild
+          const reference = document.createElement('span')
+          reference.style.backgroundColor = `var(${color})`
+          bar.append(reference)
+          const colorsMatch = getComputedStyle(fill).backgroundColor === getComputedStyle(reference).backgroundColor
+          reference.remove()
+          return [Math.round(fill.getBoundingClientRect().width / bar.getBoundingClientRect().width * 100), colorsMatch]
+        }, color)
+        assert.deepEqual(meterBar, [left, true])
+        await meter.click()
+        await visible(sheet.getByText(`${100 - left}% used · ${left}% left`, { exact: true }))
+        await close(page, sheet)
+      }
+      assert.equal(await meters.count(), expected.length)
+      assert.deepEqual(errors, [])
+    } finally {
+      await context.close()
+    }
+  }
+})
+
+test('rail usage geometry keeps Work board reachable at both laptop sizes and under window controls', async t => {
+  const server = await serverForTest()
+  t.after(() => server.close())
+  const browser = await getBrowser()
+  t.after(() => browser.close())
+  const overlay = { left: 96, right: 180, height: 38 }
+  const counts = []
+  for (const [width, height, titlebar] of [[1366, 768], [1280, 720], [1366, 768, overlay], [1280, 720, overlay]]) {
+    const context = await browser.newContext({ viewport: { width, height }, serviceWorkers: 'block' })
+    try {
+      const { page, errors } = await fixture(context, server, { overlay: titlebar })
+      const rail = page.locator(titlebar ? '.app-rail[data-wco="l"]' : '.app-rail')
+      const usage = rail.locator('.desktop-rail-usage').filter({ hasNotText: '–' })
+      await visible(usage.first())
+      counts.push(await usage.count())
+      const geometry = await rail.evaluate(el => {
+        const rect = selector => el.querySelector(selector).getBoundingClientRect()
+        const rail = el.getBoundingClientRect()
+        const top = rect('.desktop-rail-panel'), history = rect('.app-rail-history')
+        const scroll = el.querySelector('.desktop-rail-scroll')
+        const area = scroll.getBoundingClientRect(), bottom = rect('.desktop-rail-bottom')
+        const controls = [...el.querySelectorAll('.desktop-rail-bottom > *')].map(item => item.getBoundingClientRect())
+        return {
+          railHeight: rail.height, scrollHeight: area.height, scrollRoom: bottom.top - area.top,
+          hiddenScroll: scroll.scrollHeight - scroll.clientHeight, bottomHeight: bottom.height,
+          overlap: top.bottom > history.top || history.bottom > area.top || area.bottom > bottom.top ||
+            controls.some((box, index) => index > 0 && controls[index - 1].bottom > box.top),
+          inset: Math.min(...controls.flatMap(box => [box.left - rail.left, rail.right - box.right, box.top - rail.top, rail.bottom - box.bottom])),
+        }
+      })
+      const label = width + '×' + height + (titlebar ? ' installed overlay' : ' browser')
+      t.diagnostic(label + ' ' + JSON.stringify(geometry))
+      assert.equal(geometry.overlap, false, label)
+      assert.ok(geometry.inset >= 4, label)
+      const board = rail.getByRole('button', { name: /^Work board/ })
+      await board.click()
+      await visible(page.locator('dialog.work-sheet'))
+      await close(page, page.locator('dialog.work-sheet'))
+      assert.deepEqual(errors, [])
+    } finally {
+      await context.close()
+    }
+  }
+  assert.deepEqual(counts, [2, 2, 2, 2])
 })
 
 test('compact chat keeps its controls and composer inside the slot', async t => {

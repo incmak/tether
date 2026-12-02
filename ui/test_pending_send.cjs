@@ -3,7 +3,7 @@ const assert = require('node:assert/strict')
 const { createHash } = require('node:crypto')
 const http = require('node:http')
 const path = require('node:path')
-const { getBrowser } = require('./browser_test_helper.cjs')
+const { getBrowser, emptyApiFixtures } = require('./browser_test_helper.cjs')
 
 const dist = path.resolve(process.env.DIST || path.join(__dirname, 'dist'))
 const thread = 'codex-fixture'
@@ -66,6 +66,8 @@ async function main() {
           return route.fulfill({ json: { ok: true } })
         }
         const responses = {
+          'autonomy/review': emptyApiFixtures['autonomy/review'],
+          reminders: emptyApiFixtures.reminders,
           sessions: { sessions: [{ ...pane, agent: currentAgent, thread: currentThread }, otherPane], default_thread: currentThread },
           chat: { messages: retryMessages && !url.searchParams.has('preview') ? retryMessages : messages,
             busy: false, thread: currentThread, agent: currentAgent, writable: true,

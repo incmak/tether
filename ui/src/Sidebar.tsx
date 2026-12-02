@@ -33,7 +33,7 @@ import type { Prefs } from './prefs'
 import { DRAG_CHAT, DRAG_PANE, DRAG_SESSION } from './workspace'
 import { resumeChat, resumeInNewSession, useChatHistory, useRemovedChat } from './ChatPicker'
 import type { ResumeTarget } from './ChatPicker'
-import { contextWarning, usePlanUsage, useSharedUsage } from './usage'
+import { contextWarning, percentLeft, usePlanUsage, useSharedUsage } from './usage'
 import { useHost } from './host'
 import { HostMenu } from './HostMenu'
 import { UpdateBanner } from './UpdateBanner'
@@ -49,6 +49,7 @@ import { HOLD_MS } from './gesture'
 import { exactField, field, matchSessions, searchWords } from './search'
 import type { SearchEntry, SessionMatch } from './search'
 import { fmtDateTime, useTetherZone } from './zone'
+import { loadLazyModule } from './staleChunk'
 import './SidebarCompact.css'
 
 // The avatars layout variant (layouts.css) shows a round avatar per session and tab: up to two initials, a colour from the name.
@@ -63,7 +64,7 @@ export const PANE_ICONS = { bug: Bug, flask: FlaskConical, palette: Palette, roc
   server: Server, shield: Shield, wrench: Wrench, mic: Mic, branch: GitBranch, file: FileText, search: Search, sparkles: Sparkles, zap: Zap,
   cpu: Cpu, layout: LayoutDashboard, chat: MessageSquare, chart: BarChart3 } as const
 type PaneIcon = keyof typeof PANE_ICONS
-const LucideIcon = lazy(() => import('lucide-react/dynamic').then(module => ({ default: module.DynamicIcon })))
+const LucideIcon = lazy(() => loadLazyModule(import('lucide-react/dynamic')).then(module => ({ default: module.DynamicIcon })))
 // Claude gets an asterisk, like the ✳ Claude Code shows in its own title. icon: the pane's own icon, when it has one.
 // A tab with session cron jobs (Claude's CronCreate) shows a clock; its name, schedule and next run are in the tooltip
 // and in the row's accessible name.
@@ -1169,9 +1170,10 @@ export function UsageSheet({ data, api, onDone, onClose, error, pending }: { dat
     <AccountLogin agent={agent} api={api} account={data.accounts?.[agent]} onDone={reload} />
     {agent === 'codex' && <CodexProviderSwitch api={api} />}
     {report?.windows.length ? [...report.windows.map(window => {
-      const percent = Math.max(0, Math.min(100, Math.round(window.percent)))
+      const left = percentLeft(window.percent)
+      const percent = 100 - left
       return <div key={window.label} className="usage-row">
-        <div><strong>{WINDOW_NAMES[window.label] ?? window.label}</strong><span>{percent}% used</span></div>
+        <div><strong>{WINDOW_NAMES[window.label] ?? window.label}</strong><span>{percent}% used · {left}% left</span></div>
         <span className={`meter-bar ${percent >= 90 ? 'high' : percent >= 70 ? 'warn' : ''}`} aria-hidden="true"><span style={{ width: `${percent}%` }} /></span>
         <small>{window.resets_at ? `Resets ${when(window.resets_at)} (in ${resetsIn(window.resets_at)})` : 'Reset time not reported'}</small>
       </div>

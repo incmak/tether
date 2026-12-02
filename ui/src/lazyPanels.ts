@@ -1,4 +1,5 @@
 import { lazy } from 'react'
+import { loadLazyModule } from './staleChunk'
 
 // Panels that render only after a tap: Files (desktop and phone), Share and Live mode. Each is its own chunk, so the
 // first load on a slow network does not download them (B26). Vite's `vite:preloadError` covers a chunk that a deploy
@@ -10,10 +11,10 @@ export const loaders = {
   live: () => import('./Live'),
 }
 
-export const Explorer = lazy(() => loaders.explorer().then(module => ({ default: module.Explorer })))
-export const ExplorerPhone = lazy(() => loaders.explorerPhone().then(module => ({ default: module.ExplorerPhone })))
-export const Share = lazy(() => loaders.share().then(module => ({ default: module.Share })))
-export const Live = lazy(() => loaders.live().then(module => ({ default: module.Live })))
+export const Explorer = lazy(() => loadLazyModule(loaders.explorer()).then(module => ({ default: module.Explorer })))
+export const ExplorerPhone = lazy(() => loadLazyModule(loaders.explorerPhone()).then(module => ({ default: module.ExplorerPhone })))
+export const Share = lazy(() => loadLazyModule(loaders.share()).then(module => ({ default: module.Share })))
+export const Live = lazy(() => loadLazyModule(loaders.live()).then(module => ({ default: module.Live })))
 
 type Idle = (run: () => void) => void
 const whenIdle: Idle = run => {

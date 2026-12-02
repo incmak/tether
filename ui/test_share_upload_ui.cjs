@@ -5,7 +5,7 @@ const { createHash } = require('node:crypto')
 const http = require('node:http')
 const fs = require('node:fs/promises')
 const path = require('node:path')
-const { getBrowser, serveLocal, prefsStore } = require('./browser_test_helper.cjs')
+const { getBrowser, serveLocal, prefsStore, emptyApiFixtures } = require('./browser_test_helper.cjs')
 
 const API = '**/mobile/api/share/'
 const common = Buffer.alloc(72 * 1024, 65)
@@ -280,6 +280,7 @@ async function run() {
   const pane = { id: '%3', tmux_session: '$1', label: 'Fixture', pane_name: 'Fixture', agent: 'claude',
     dir: '/project', state: 'Idle', writable: true, thread: 't3', approval: null }
   const fixture = {
+    reminders: emptyApiFixtures.reminders,
     sessions: { sessions: [pane], default_thread: pane.thread },
     chat: { messages: [], busy: false, session: pane.id, agent: pane.agent, thread: pane.thread, writable: true,
       state: 'Idle', approval: null, earlier: 0, limit: 100 },
