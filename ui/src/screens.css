@@ -97,17 +97,19 @@
 .desktop-rail-bottom {
   flex: none;
   display: grid;
-  grid-template-rows: repeat(5, 34px);
   gap: 2px;
   margin-top: auto;
 }
-.desktop-rail-connection { grid-row: 1; color: var(--attention); }
-.app-rail .desktop-rail-oldest { grid-row: 2; background: var(--attention); color: var(--bg); }
+.desktop-rail-connection { color: var(--attention); }
+.app-rail .desktop-rail-oldest { background: var(--attention); color: var(--bg); }
 .app-rail .desktop-rail-oldest:hover { background: var(--attention); color: var(--bg); filter: brightness(1.08); }
 .desktop-rail-oldest .desktop-rail-badge { background: var(--bg); color: var(--attention); }
-.desktop-rail-running { grid-row: 3; font-size: 12px; font-weight: 600; font-variant-numeric: tabular-nums; }
-.desktop-rail-usage { grid-row: 4; font-size: 12px; font-weight: 600; font-variant-numeric: tabular-nums; }
-.desktop-rail-settings { grid-row: 5; }
+.desktop-rail-running, .desktop-rail-usage { font-size: 12px; font-weight: 600; font-variant-numeric: tabular-nums; }
+.desktop-rail-usage[data-tone] { display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 2px; line-height: 1; color: var(--text); }
+.desktop-rail-usage > .meter-bar { width: 26px; height: 3px; }
+.desktop-rail-usage > .meter-bar.normal > span { background: var(--done); }
+.desktop-rail-usage > small { max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 9px; font-weight: 500; color: var(--muted); }
+.desktop-rail-usage[data-tone="stale"] > strong { color: var(--muted); }
 .sheet.popover.desktop-rail-menu { width: 240px; }
 .desktop-rail-menu .layout-switch { justify-content: space-between; }
 .sheet.popover.desktop-rail-menu .layout-switch button { justify-content: center; }
