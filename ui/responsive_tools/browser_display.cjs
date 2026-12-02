@@ -80,6 +80,24 @@ async function checkNarrowDock(page, panel, menu, trigger) {
   await trigger.press('Enter')
 }
 
+async function openDockedBrowser(page) {
+  const railPanels = page.getByRole('navigation', { name: 'Tether', exact: true })
+    .getByRole('button', { name: /^Panels(?:,|$)/ })
+  const toolbarBrowser = page.getByRole('group', { name: 'Panels', exact: true })
+    .getByRole('button', { name: 'Browser', exact: true })
+  await railPanels.or(toolbarBrowser).first().waitFor({ state: 'visible' })
+
+  // Older baseline builds have a toolbar instead of the rail's Panels popover.
+  const popover = await railPanels.isVisible() ? page.getByRole('dialog', { name: 'Panels', exact: true }) : null
+  if (popover) await railPanels.click()
+  const toggle = popover ? popover.getByRole('button', { name: 'Browser', exact: true }) : toolbarBrowser
+  if (await toggle.getAttribute('aria-pressed') !== 'true') await toggle.click()
+  if (popover) {
+    await page.keyboard.press('Escape')
+    await popover.waitFor({ state: 'hidden' })
+  }
+}
+
 function displaySurfaces({ before = false } = {}) {
   const surfaces = {}
   for (const [state, label] of [['whole-window', 'Whole Chrome window'], ['watch-only', 'Watch-only agent tab']]) {
@@ -125,8 +143,7 @@ function displaySurfaces({ before = false } = {}) {
             await page.evaluate(detail => window.dispatchEvent(new CustomEvent('tether-browser-watch', { detail })),
               { tab: tab.id, browser: which, pane: ctx.pane })
           } else {
-            const toggle = page.getByRole('group', { name: 'Panels', exact: true }).getByRole('button', { name: 'Browser', exact: true })
-            if (await toggle.getAttribute('aria-pressed') !== 'true') await toggle.click()
+            await openDockedBrowser(page)
           }
           const panel = page.locator(panels[ctx.phone ? 0 : 1])
           const browser = panel.getByRole('button', { name: /^Browser:/ })
@@ -135,6 +152,7 @@ function displaySurfaces({ before = false } = {}) {
             await browser.click()
             await panel.getByRole('menuitemradio', { name: new RegExp(`^${label} browser`) }).click()
           }
+          await panel.getByRole('button', { name: `Browser: ${label}`, exact: true }).waitFor({ state: 'visible' })
           if (whole) {
             await panel.getByRole('button', { name: 'Show the whole Chrome window' }).click()
             await panel.getByRole('button', { name: 'Show the whole Chrome window', pressed: true }).waitFor()
