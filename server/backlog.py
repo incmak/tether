@@ -48,7 +48,7 @@ ID = re.compile(r'(?<!\s)\s+#B([0-9]+)\s*$')  # every item ends with its ID, lik
 ID_QUERY = re.compile(r'#?[Bb]([0-9]+)')
 STATUS = re.compile(r'\s+- (?:Doing|Done):')
 PANE_HINT = re.compile(r'pane (%[0-9]+)')
-ARCHIVE_STAMP = re.compile(r' \(moved [0-9]{4}-[0-9]{2}-[0-9]{2} [0-9]{2}:[0-9]{2}\)$')
+ARCHIVE_STAMP = re.compile(rf' \(moved {tether_zone.STAMP_PATTERN}\)$')
 WORKTREE = re.compile(r'gitdir:\s*(.+?)/\.git/worktrees/')
 _SEEN = 'backlog-seen.json'
 _observed_files = None
@@ -203,7 +203,7 @@ def _archive(text, everything=False):
         moved, lines, drop = _finished(text, everything)  # the list must fit: this week's finished items move too
     if not moved:
         return text
-    stamp = tether_zone.stamp()
+    stamp = tether_zone.stamp_exact()
     out, last = [], None
     for section, block in moved:
         if section != last:

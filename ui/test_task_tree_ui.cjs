@@ -2,7 +2,7 @@
 const { strict: assert } = require('node:assert')
 const fs = require('node:fs/promises')
 const path = require('node:path')
-const { getBrowser } = require('./browser_test_helper.cjs')
+const { getBrowser, emptyApiFixtures } = require('./browser_test_helper.cjs')
 
 const taskName = 'B446 Task tree'
 const reviewName = 'B446 review'
@@ -21,6 +21,10 @@ function fixture(id = '%1', thread = 'root-thread') {
   })
   const child = { task: id, task_depth: 1 }
   return {
+    'autonomy/review': emptyApiFixtures['autonomy/review'],
+    catalog: { commands: [], plugins: [], mcp: [], note: '' },
+    reminders: emptyApiFixtures.reminders,
+    undo: emptyApiFixtures.undo,
     sessions: [
       make(id, taskName, { thread, state: 'Working' }),
       make('%81', separateName, { helper: true, owner: id, from: { pane: id, name: taskName, live: true } }),

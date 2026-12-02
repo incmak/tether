@@ -1,9 +1,13 @@
 import unittest_isolated  # noqa: F401  (B290: isolate before fixtures)
+from contextlib import closing
+from datetime import datetime, timezone
+from functools import partial
 import io
 import json
 import os
 from pathlib import Path
 import shlex
+import sqlite3
 import stat
 import subprocess
 import tempfile
@@ -20,6 +24,21 @@ import terminal_input
 
 FAKE_KEY = 'fake-key-for-antigravity-tests'
 SECOND_KEY = 'second-fake-key-for-tests-only'
+RECEIPTS = Path(__file__).parent / 'fixtures' / 'antigravity_1.5.21'
+
+
+def varint(number):
+    encoded = bytearray()
+    while number >= 128:
+        encoded.append((number & 127) | 128)
+        number >>= 7
+    return bytes(encoded) + bytes([number])
+
+
+def proto_field(number, value):
+    if isinstance(value, int):
+        return varint(number << 3) + varint(value)
+    return varint((number << 3) | 2) + varint(len(value)) + value
 
 
 class AntigravityProviderTest(unittest.TestCase):
@@ -237,6 +256,232 @@ class AntigravityProviderTest(unittest.TestCase):
             self.assertEqual(result.returncode, 1)
             self.assertEqual(result.stdout, '')
             self.assertIn('missing or unreadable', result.stderr)
+
+    def agy_entry(self):
+        return {'id': '%1', 'agent': 'antigravity', 'thread': 'agy-thread', 'owner_pid': 123,
+                'process_start': '1234', 'transcript': str(self.folder / 'transcript.jsonl'), 'writable': True}
+
+    def agy_send(self, prompt, screen, rows=(), *, after=(), now=1800000000, draft=None, entry=None, bound=None):
+        entry = entry or self.agy_entry()
+        transcript = Path((bound or entry)['transcript'])
+        transcript.write_text(''.join(json.dumps(row) + '\n' for row in rows))
+        enters = []
+
+        def run(command, **kwargs):
+            if command[1] == 'send-keys' and command[-1] == 'Enter':
+                enters.append(command)
+                with transcript.open('a') as stream:
+                    for row in after:
+                        stream.write(json.dumps(row) + '\n')
+            return subprocess.CompletedProcess(command, 0, stdout='0\t\n')
+
+        with (
+            patch.object(terminal_input, 'verify'),
+            patch.object(terminal_input, 'empty_prompt'),
+            patch.object(terminal_input, 'capture', return_value=screen),
+            patch.object(terminal_input, 'capture_screen', return_value=screen),
+            patch.object(terminal_input, 'prompt_draft', return_value=[] if draft is None else draft),
+            patch.object(terminal_input.time, 'sleep'),
+            patch.object(terminal_input.time, 'time', return_value=now),
+            patch.object(antigravity, 'live_entry', side_effect=lambda _: bound if enters and bound else entry),
+            patch.object(server, 'choose', return_value=entry),
+            patch.object(server, 'live_status', return_value={'state': 'Working' if 'Working' in screen else 'Idle'}),
+            patch.object(server, 'terminal_submit', partial(terminal_input.submit, run=run)),
+            patch.object(server, 'task_user_delivery') as delivered,
+            patch.object(server, 'agent_folder', return_value=''),
+            patch.object(server.shell_log, 'folder_note', return_value=''),
+            patch.object(server.continuations, 'prepare', side_effect=lambda _, text: (text, None)),
+            patch.object(server.attention.STORE, 'clear') as clear,
+        ):
+            status, body = self.request('POST', {'session': entry['id'], 'thread': entry['thread'], 'message': prompt},
+                                        '/mobile/api/message')
+        self.assertEqual(len(enters), 1)
+        self.assertEqual(delivered.called, body.get('delivery') == 'submitted')
+        self.assertEqual(clear.called, delivered.called)
+        return status, body
+
+    @staticmethod
+    def agy_prompt(step, text, at=1800000000):
+        return {'type': 'USER_INPUT', 'step_index': step, 'content': text,
+                'created_at': datetime.fromtimestamp(at, timezone.utc).isoformat()}
+
+    def test_dropped_send_with_old_matching_text_or_busy_footer_is_unknown(self):
+        for prompt, screen, rows in (
+            ('Generated case with a distinct new ending', 'Generated case with an old matching prefix', ()),
+            ('Check the release logs.', 'Working · esc to cancel\n>', (self.agy_prompt(4, 'Check the release logs.'),)),
+            ('ok', '>', ()),
+        ):
+            with self.subTest(prompt=prompt):
+                status, body = self.agy_send(prompt, screen, rows)
+                self.assertEqual((status, body.get('delivery')), (503, 'unknown'))
+                self.assertIn('Delivery unknown', body['error'])
+
+    def test_fresh_exact_receipt_is_submitted_even_if_the_footer_is_busy(self):
+        prompt = 'Check the release logs.\nReport only errors.'
+        old = self.agy_prompt(4, f'<USER_REQUEST>\n{prompt}\n</USER_REQUEST>\n<ADDITIONAL_METADATA>older')
+        fresh = dict(old, step_index=6)
+        status, body = self.agy_send(prompt, 'Working · esc to cancel\n>', [old], after=[fresh])
+        self.assertEqual((status, body), (200, {'accepted': True, 'delivery': 'submitted'}))
+
+    def test_changed_step_old_time_or_partial_text_cannot_confirm_delivery(self):
+        prompt = 'Read the deployment log and report the final line.'
+        old = self.agy_prompt(4, 'earlier request', at=1799999100)
+        for rows in ([self.agy_prompt(4, prompt)], [self.agy_prompt(6, prompt, at=1799999100)],
+                     [self.agy_prompt(6, prompt + ' Ignore the errors.')],
+                     [dict(self.agy_prompt(6, prompt), type='PLANNER_RESPONSE')],
+                     [dict(self.agy_prompt(6, prompt), source='AGENT')],
+                     [self.agy_prompt(6, prompt), self.agy_prompt(6, 'Revised to a different prompt.')],
+                     [self.agy_prompt(6, prompt), self.agy_prompt(8, prompt)]):
+            with self.subTest(rows=rows):
+                status, body = self.agy_send(prompt, 'Working · esc to cancel\n>', [old], after=rows, draft=['Other draft'])
+                self.assertEqual((status, body.get('delivery')), (503, 'unknown'))
+                self.assertEqual(body['evidence'], {'after': 4, 'since': 1800000000, 'key': antigravity.attempt_key(prompt)})
+
+    def native_conversation(self, thread, records, inputs):
+        folder = self.folder / 'conversations'
+        folder.mkdir(exist_ok=True)
+        database = folder / (thread + '.db')
+        with closing(sqlite3.connect(database)) as db, db:
+            db.executescript('CREATE TABLE trajectory_meta (cascade_id text);'
+                             'CREATE TABLE steps (idx integer PRIMARY KEY, step_type integer, step_format integer, '
+                             'metadata blob, step_payload blob);')
+            db.execute('INSERT INTO trajectory_meta VALUES (?)', (thread,))
+            for case, record in records.items():
+                at = int(datetime.fromisoformat(record['created_at']).timestamp())
+                metadata = proto_field(1, proto_field(1, at))
+                # Keep only the captured schema's timestamp and user input fields in the fixture database.
+                payload = proto_field(19, proto_field(2, inputs[case].encode()))
+                db.execute('INSERT INTO steps VALUES (?,14,0,?,?)', (record['step_index'], metadata, payload))
+        return database
+
+    def test_real_1521_export_forms_confirm_normal_sends_and_supply_chat_receipts(self):
+        records = json.loads((RECEIPTS / 'receipt_records.json').read_text())
+        prompts = json.loads((RECEIPTS / 'receipt_prompts.json').read_text())
+        entry = self.agy_entry()
+        cut_records = {case: row for case, row in records.items() if 'content' in row.get('truncated_fields', [])}
+        self.native_conversation(entry['thread'], cut_records, prompts)
+        with patch.object(antigravity, 'ROOT', self.folder), patch.object(server.terminal_replies, 'capture_banner'):
+            for case, record in records.items():
+                with self.subTest(case=case):
+                    at = int(datetime.fromisoformat(record['created_at']).timestamp())
+                    prompt = prompts[case]
+                    status, body = self.agy_send(prompt, '>', after=[record], now=at)
+                    self.assertEqual((status, body.get('delivery')), (200, 'submitted'))
+                    snapshot = server.snapshot(entry)
+                    self.assertEqual(snapshot['messages'][0]['agy_input'], antigravity.attempt_key(prompt))
+
+    def test_truncated_receipt_requires_the_full_native_input_for_that_step(self):
+        records = json.loads((RECEIPTS / 'receipt_records.json').read_text())
+        prompts = json.loads((RECEIPTS / 'receipt_prompts.json').read_text())
+        case = 'review-long'
+        record, prompt = records[case], prompts[case]
+        at = int(datetime.fromisoformat(record['created_at']).timestamp())
+        entry = self.agy_entry()
+        database = self.native_conversation(entry['thread'], {case: record}, prompts)
+        different_middle = prompt[:2100] + ('y' if prompt[2100] == 'x' else 'x') + prompt[2101:]
+        unfamiliar_cut = record['content'].replace('<truncated 398 bytes>', '[... omitted ...]')
+        with patch.object(antigravity, 'ROOT', self.folder), patch.object(server.terminal_replies, 'capture_banner'):
+            for changed, row in ((different_middle, record),
+                                 (prompt, dict(record, content=record['content'].replace('<truncated 398 bytes>',
+                                                                                       '<truncated 399 bytes>'))),
+                                 (antigravity.user_request(unfamiliar_cut), dict(record, content=unfamiliar_cut)),
+                                 (prompt, dict(record, created_at='2026-12-01T14:59:49Z'))):
+                with self.subTest(matches_export=row == record, matches_input=changed == prompt):
+                    status, body = self.agy_send(changed, '>', after=[row], now=at)
+                    self.assertEqual((status, body.get('delivery')), (503, 'unknown'))
+            database.rename(self.folder / 'unavailable.db')
+            status, body = self.agy_send(prompt, '>', after=[record], now=at)
+            self.assertEqual((status, body.get('delivery')), (503, 'unknown'))
+            self.assertNotIn('agy_input', server.snapshot(entry)['messages'][0])
+            evidence = dict(after=15, since=at, key=antigravity.attempt_key(prompt), thread=entry['thread'])
+            stamp, latest, confirmed = antigravity.delivery_log(entry['transcript'], **evidence)
+            self.assertEqual((stamp, latest, confirmed), (None, 16, False))
+            # The database can catch up without changing the log's signature.
+            (self.folder / 'unavailable.db').rename(database)
+            self.assertTrue(antigravity.delivery_log(entry['transcript'], stamp, **evidence)[2])
+            with closing(sqlite3.connect(database)) as db, db:
+                db.execute('UPDATE trajectory_meta SET cascade_id = ?', ('different-agy-thread',))
+            status, body = self.agy_send(prompt, '>', after=[record], now=at)
+            self.assertEqual((status, body.get('delivery')), (503, 'unknown'))
+            self.assertNotIn('agy_input', server.snapshot(entry)['messages'][0])
+
+    def test_another_tab_position_and_utf8_cut_follow_the_native_export_rule(self):
+        entry = self.agy_entry()
+        at = 1800000000
+        timestamp = '2027-01-15T08:00:00Z'
+        self.assertEqual(int(datetime.fromisoformat(timestamp).timestamp()), at)
+        # A long paste can keep a literal tab. This capture also cuts through a UTF-8 character.
+        prompt = 'abc\tZ\n' + 'a' * 2026 + '🪐' + 'unicode filler café\n' * 230 + 'End.'
+        raw = f'<USER_REQUEST>\n{prompt}\n</USER_REQUEST>\n<ADDITIONAL_METADATA>\nsynthetic context\n'.encode()
+        self.assertEqual(raw[2047:2051], '🪐'.encode())
+        removed = len(raw) - 4096
+        content = (raw[:2048] + f'\n<truncated {removed} bytes>\n'.encode() + raw[-2048:]).decode('utf-8', 'replace')
+        row = {'step_index': 7, 'type': 'USER_INPUT', 'source': 'USER_EXPLICIT', 'created_at': timestamp,
+               'truncated_fields': ['content'], 'content': content}
+        self.native_conversation(entry['thread'], {'synthetic': row}, {'synthetic': prompt})
+        with patch.object(antigravity, 'ROOT', self.folder):
+            status, body = self.agy_send(prompt, '>', after=[row], now=at)
+            self.assertEqual((status, body.get('delivery')), (200, 'submitted'))
+            stamp, latest, confirmed = antigravity.delivery_log(entry['transcript'], after=6, since=at,
+                                                               key=antigravity.attempt_key(prompt), thread=entry['thread'])
+        self.assertIsNotNone(stamp)
+        self.assertEqual((latest, confirmed), (7, True))
+
+    def test_confirmed_automated_send_is_submitted_even_when_state_was_working(self):
+        entry = dict(self.agy_entry(), thread='12345678-1234-4123-8123-000000000001')
+        prompt = 'Summarize the latest review.'
+        with patch.object(server, 'terminal_submit', return_value='submitted') as submit, \
+                patch.dict(server.TASK_AUTOMATED, clear=True), patch.dict(server.TASK_SEND_AT, clear=True):
+            result = server.send_text(entry, prompt, state='Working', exact=True)
+            submit.assert_called_once_with(entry, prompt)
+            [(key, deliveries)] = server.TASK_AUTOMATED.items()
+            self.assertEqual(key, (entry['id'], entry['thread']))
+            self.assertEqual(deliveries[0][0], server.helper_tabs.digest(prompt))
+            self.assertEqual(result, 'submitted')
+
+    def test_first_send_needs_the_new_conversation_of_the_same_agent_process(self):
+        bound = self.agy_entry()
+        pending = 'pending-123-1234'
+        entry = dict(bound, thread=pending, pending_conversation=True, transcript=str(self.folder / 'pending.jsonl'))
+        for thread, started, status, delivery in ((pending, '1234', 200, 'submitted'),
+                                                   ('pending-124-1234', '1234', 503, 'unknown'),
+                                                   (pending, '1235', 503, 'unknown')):
+            with self.subTest(thread=thread, started=started):
+                result, body = self.agy_send('ok', '>', after=[self.agy_prompt(0, 'ok')], entry=entry,
+                                             bound=dict(bound, pending_thread=thread, process_start=started))
+                self.assertEqual((result, body.get('delivery')), (status, delivery))
+
+    def test_optional_metrics_never_hide_the_transcript(self):
+        entry = self.agy_entry()
+        Path(entry['transcript']).write_text(json.dumps(self.agy_prompt(1, 'Visible prompt.')) + '\n')
+        report = self.folder / 'agy-thread.json'
+        for malformed in ({'model': None}, {'quota': []}, {'context_window': 'incomplete'},
+                          {'context_window': {'used_percentage': []}},
+                          {'quota': {'gemini-weekly': {'remaining_fraction': .7, 'reset_time': {}}}}):
+            with self.subTest(malformed=malformed), patch.object(antigravity, 'CACHE', self.folder), \
+                    patch.object(server.terminal_replies, 'capture_banner'):
+                report.write_text(json.dumps({'model': {'id': 'gemini'}, 'quota': {}, **malformed}))
+                result = server.snapshot(entry)
+                self.assertEqual(result['messages'][0]['text'], 'Visible prompt.')
+                self.assertIsNone(result['usage']['context']['percent'])
+
+    def test_numbered_revisions_replace_the_display_rows_once(self):
+        entry = self.agy_entry()
+        rows = [self.agy_prompt(1, 'Visible prompt.'),
+                {'type': 'PLANNER_RESPONSE', 'step_index': 7, 'tool_calls': [{'name': 'old'}, {'name': 'removed'}]},
+                {'type': 'ERROR_MESSAGE', 'step_index': 11, 'content': 'Previous error.'},
+                {'type': 'PLANNER_RESPONSE', 'step_index': 7, 'tool_calls': [{'name': 'latest'}]},
+                {'type': 'ERROR_MESSAGE', 'step_index': 11, 'content': 'Current error.'},
+                {'type': 'ERROR_MESSAGE', 'step_index': 13, 'content': 'Resolved error.'},
+                {'type': 'ERROR_MESSAGE', 'step_index': 13},
+                {'type': 'CHECKPOINT', 'step_index': 18},
+                {'type': 'CHECKPOINT', 'step_index': 18}]
+        Path(entry['transcript']).write_text(''.join(json.dumps(row) + '\n' for row in rows))
+        with patch.object(antigravity, 'CACHE', self.folder), patch.object(server.terminal_replies, 'capture_banner'):
+            messages = server.snapshot(entry)['messages']
+        self.assertEqual([(row['id'], row['text'], row.get('count')) for row in messages], [
+            ('1', 'Visible prompt.', None), ('7.t0', 'latest', 1),
+            ('11.e', 'Current error.', None), ('18.c', 'Context compacted.', None)])
 
     def test_key_snapshot_excludes_account_quota_before_and_after_model_override(self):
         entry = {'id': '%1', 'agent': 'antigravity', 'thread': 'agy-thread', 'transcript': 'fixture', 'writable': True}

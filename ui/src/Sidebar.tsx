@@ -49,6 +49,7 @@ import { HOLD_MS } from './gesture'
 import { exactField, field, matchSessions, searchWords } from './search'
 import type { SearchEntry, SessionMatch } from './search'
 import { fmtDateTime, useTetherZone } from './zone'
+import { loadLazyModule } from './staleChunk'
 import './SidebarCompact.css'
 
 // The avatars layout variant (layouts.css) shows a round avatar per session and tab: up to two initials, a colour from the name.
@@ -63,7 +64,7 @@ export const PANE_ICONS = { bug: Bug, flask: FlaskConical, palette: Palette, roc
   server: Server, shield: Shield, wrench: Wrench, mic: Mic, branch: GitBranch, file: FileText, search: Search, sparkles: Sparkles, zap: Zap,
   cpu: Cpu, layout: LayoutDashboard, chat: MessageSquare, chart: BarChart3 } as const
 type PaneIcon = keyof typeof PANE_ICONS
-const LucideIcon = lazy(() => import('lucide-react/dynamic').then(module => ({ default: module.DynamicIcon })))
+const LucideIcon = lazy(() => loadLazyModule(import('lucide-react/dynamic')).then(module => ({ default: module.DynamicIcon })))
 // Claude gets an asterisk, like the ✳ Claude Code shows in its own title. icon: the pane's own icon, when it has one.
 // A tab with session cron jobs (Claude's CronCreate) shows a clock; its name, schedule and next run are in the tooltip
 // and in the row's accessible name.

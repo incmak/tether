@@ -307,8 +307,8 @@ class Cli(Base):
         state = json.loads((paths.CACHE / 'advisor' / f'{PID}-1.json').read_text())
         self.assertEqual(state, {'main': {'pane': '%11', 'agent': 'claude', 'model': 'fable', 'effort': 'high'}})
         log = paths.TETHER / 'projects' / PID / 'advisor-log.md'
-        self.assertRegex(log.read_text(), r'^- \d{4}-\d\d-\d\d \d\d:\d\d \[decided\] Q: Which option\? '
-                                         r'-> A: Use the tested option\. \(claude fable\)\n$')
+        self.assertRegex(log.read_text(), r'^- \d{4}-\d\d-\d\d \d\d:\d\d [+-]\d{4} \[decided\] '
+                                         r'Q: Which option\? -> A: Use the tested option\. \(claude fable\)\n$')
         self.assertEqual(log.stat().st_mode & 0o777, 0o600)
 
     def test_audit_ask_goal_over_forty_characters_ends_with_an_ellipsis(self):

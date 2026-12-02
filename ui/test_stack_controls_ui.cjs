@@ -2,7 +2,7 @@
 // Unstacked, and the New stack popover with its folder picker. Every API request stays in this page's fixtures.
 const fs = require('node:fs/promises')
 const path = require('node:path')
-const { getBrowser, shotsDir } = require('./browser_test_helper.cjs')
+const { getBrowser, shotsDir, emptyApiFixtures } = require('./browser_test_helper.cjs')
 
 const DIST = path.resolve(process.env.DIST || path.join(__dirname, 'dist'))
 const MIME = { '.html': 'text/html', '.js': 'text/javascript', '.css': 'text/css', '.svg': 'image/svg+xml', '.png': 'image/png', '.json': 'application/json', '.webmanifest': 'application/manifest+json' }
@@ -10,6 +10,9 @@ const SHOTS = shotsDir('create-popovers')
 const pane = (id, name, group) => ({ id, tmux_session: '$1', label: `project:0.${id.slice(1)}`, pane_name: name, agent: 'claude', dir: '/srv/project', state: 'Idle', writable: true, thread: `t${id.slice(1)}`, approval: null, ask: null, ...(group ? { group } : {}) })
 const stacks = [{ id: 'g00000001', name: 'Alpha', project: '' }, { id: 'g00000002', name: 'Beta', project: '' }, { id: 'g00000003', name: 'Gamma', project: '' }]
 const fixture = {
+  'autonomy/review': emptyApiFixtures['autonomy/review'],
+  reminders: emptyApiFixtures.reminders,
+  undo: emptyApiFixtures.undo,
   sessions: { sessions: [pane('%1', 'Loose tab'), pane('%2', 'Login fix', 'g00000001'), pane('%3', 'Login review', 'g00000002'), pane('%4', 'Docs pass', 'g00000003')], default_thread: 't2', groups: { $1: stacks } },
   chat: { messages: [], busy: false, thread: 't2', agent: 'claude', writable: true, session: '%2', earlier: 0, limit: 100, state: 'Idle', approval: null },
   footer: { observed: true, model: 'Opus 5.5', mode: 'default', notices: [] },

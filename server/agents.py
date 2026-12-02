@@ -427,8 +427,12 @@ def match_unresolved_codex(connection, entries, taken=frozenset(), loaded=None):
             entry.update(thread=rows[0][0], transcript=rows[0][1], thread_cwd=rows[0][2], candidates=[row[:2] for row in rows])
 
 
+def pending_thread(owner, started):
+    return f'pending-{owner}-{started}'
+
+
 def pending_codex(entry):
-    pending = 'pending-' + str(entry['owner_pid']) + '-' + str(entry['process_start'])
+    pending = pending_thread(entry['owner_pid'], entry['process_start'])
     entry.update(thread=pending, transcript=str(HOME / '.codex/sessions/pending' / (pending + '.jsonl')), pending_conversation=True)
     entry.pop('thread_cwd', None)
 
@@ -686,7 +690,7 @@ def discover(config, run, *, repair_zoom=True):
                     entry['agent_name'] = ' '.join(live['name'].split())
                     entry['agent_named_at'] = live.get('nameSince') if isinstance(live.get('nameSince'), int) else 0
             elif agent == 'claude':
-                pending = 'pending-' + str(owner) + '-' + started
+                pending = pending_thread(owner, started)
                 transcript = HOME / '.claude/projects' / 'pending' / (pending + '.jsonl')
                 entry.update(agent='claude', thread=pending, transcript=str(transcript),
                              writable=True, owner_pid=owner, process_start=started,

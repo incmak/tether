@@ -3,7 +3,7 @@
 const http = require('node:http')
 const fs = require('node:fs/promises')
 const path = require('node:path')
-const { getBrowser, serveLocal, prefsStore } = require('./browser_test_helper.cjs')
+const { getBrowser, serveLocal, prefsStore, emptyApiFixtures } = require('./browser_test_helper.cjs')
 
 const DIST = path.resolve(process.env.DIST || path.join(__dirname, 'dist'))
 const SHOTS = process.env.SHOTS || ''
@@ -62,6 +62,8 @@ function fixtures() {
       text: `Done. Read [the plan](${REMOTE}), open \`site/index.html\` or \`site/broken.html\`, then \`site/trail.html\` or \`site/coast.html\`, or run [the dev server](http://localhost:5173/app?tab=1#top).`
         + ' The shop runs on `http://127.0.0.1:3000/`, the old one on `localhost:5199`, and [the stale one](http://localhost:5180/) has ended. A new app is on `localhost:5200`. [No port](http://localhost/) is a plain link.' }]
   return {
+    reminders: emptyApiFixtures.reminders,
+    undo: emptyApiFixtures.undo,
     sessions: { sessions: [pane], default_thread: pane.thread },
     chat: { messages, busy: false, thread: pane.thread, agent: pane.agent, writable: true, session: pane.id, earlier: 0, limit: 100,
       state: 'Idle', approval: null, attention: null },

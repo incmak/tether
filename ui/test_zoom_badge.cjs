@@ -3,12 +3,15 @@
 const { strict: assert } = require('node:assert')
 const fs = require('node:fs')
 const path = require('node:path')
-const { getBrowser } = require('./browser_test_helper.cjs')
+const { getBrowser, emptyApiFixtures } = require('./browser_test_helper.cjs')
 const DIST = path.resolve(process.env.DIST || path.join(__dirname, 'dist'))
 const ORIGIN = 'http://tether.test'
 const SHOTS = process.env.SHOTS
 const pane = { id: '%1', tmux_session: '$1', label: 'Zoom test', agent: 'claude', dir: '/srv/project', state: 'Idle', writable: true, thread: 'zoom-thread', approval: null }
 const fixtures = {
+  'autonomy/review': emptyApiFixtures['autonomy/review'],
+  reminders: emptyApiFixtures.reminders,
+  undo: emptyApiFixtures.undo,
   sessions: { sessions: [pane], default_thread: pane.thread },
   chat: { messages: Array.from({ length: 30 }, (_, i) => ({ id: `message-${i}`, role: i % 2 ? 'assistant' : 'user', text: `History item ${i + 1}. A fixture conversation with enough text to scroll.`, time: '2026-11-11T08:00:00Z' })), busy: false, thread: pane.thread, agent: 'claude', writable: true, session: '%1', earlier: 0, limit: 100, state: 'Idle', approval: null },
   footer: { observed: true, model: 'Claude', mode: 'default', notices: [] },
