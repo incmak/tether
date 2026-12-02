@@ -115,7 +115,9 @@ async function openFixture(page, width, { linkedPane, shellPane, sideChat } = {}
       footer: { observed: true, notices: [] }, subagents: { agents: [], tasks: [] },
     }[endpoint] ?? {})
   })
-  await page.clock.install()
+  // Poll timers can advance without changing the wall time used for seen stamps.
+  let time = Date.parse('2026-01-01T10:00:00Z')
+  await page.clock.setFixedTime(time)
   const url = new URL('/chat/', ORIGIN)
   if (linkedPane) url.searchParams.set('session', linkedPane)
   await page.goto(url.href)
@@ -133,9 +135,11 @@ async function openFixture(page, width, { linkedPane, shellPane, sideChat } = {}
     await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))))
   }
   async function finish(id) {
-    const finish = await page.evaluate(() => Date.now() / 1000)
-    await report(id, { finished: finish })
-    return finish
+    time += 1000
+    await page.clock.setFixedTime(time)
+    const finished = time / 1000
+    await report(id, { finished })
+    return finished
   }
   return { finish, report }
 }
