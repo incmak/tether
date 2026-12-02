@@ -1,4 +1,5 @@
 """Private JSONL command history and its browser and Friday routes."""
+from collections import Counter
 from contextlib import contextmanager
 from datetime import datetime, timezone
 import fcntl
@@ -24,6 +25,7 @@ except ImportError:
 PATH = '/mobile/api/command-history'
 FRIDAY_PATH = PATH + '/friday'
 DELETE_PATH = PATH + '/delete'
+COUNT_PATH = PATH + '/count'
 FRIDAY_HEADER = 'X-Tether-Friday'
 MAX_BYTES = 16 * 1024
 ID = re.compile(r'[A-Za-z0-9_-]{8,64}')
@@ -193,6 +195,40 @@ def search(query='', channel=None, failed=False, project=None, before=None, limi
     return {'entries': entries, 'next': None}
 
 
+def facets():
+    projects = Counter()
+    total = 0
+    oldest = newest = None
+    with _locked() as directory:
+        for path in _month_files(directory):
+            for _, entry in _lines(path):
+                if entry is None:
+                    continue
+                total += 1
+                project = entry.get('project')
+                if project:
+                    projects[project] += 1
+                moment = entry['time']
+                if oldest is None or moment < oldest:
+                    oldest = moment
+                if newest is None or moment > newest:
+                    newest = moment
+    return {'total': total, 'projects': [{'name': name, 'count': projects[name]}
+                                         for name in sorted(projects, key=str.casefold)],
+            'oldest': oldest, 'newest': newest}
+
+
+def _count(directory, matches):
+    return sum(1 for path in _month_files(directory) for _, entry in _lines(path)
+               if entry is not None and (matches is None or matches(entry)))
+
+
+def count(matches):
+    """How many entries a delete with this selector would remove. Reads only; None counts every entry."""
+    with _locked() as directory:
+        return _count(directory, matches)
+
+
 def _delete(matches, *, all_entries=False):
     removed = 0
     with _locked() as directory:
@@ -223,27 +259,44 @@ def _delete(matches, *, all_entries=False):
     return removed
 
 
-def delete_ids(ids):
+def _ids_selector(ids):
     ids = set(ids)
-    return _delete(lambda entry: entry['id'] in ids)
+    return lambda entry: entry['id'] in ids
+
+
+def _range_selector(start_ms, end_ms):
+    if type(start_ms) is not int or type(end_ms) is not int or start_ms > end_ms:
+        raise ValueError('Invalid date range.')
+    return lambda entry: start_ms <= entry['time'] <= end_ms
+
+
+def _project_selector(project):
+    if not isinstance(project, str):
+        raise ValueError('Invalid project.')
+    return lambda entry: entry.get('project') == project
+
+
+def _keyword_selector(word):
+    if not isinstance(word, str) or not word.strip():
+        raise ValueError('Enter a keyword.')
+    word = word.strip().casefold()
+    return lambda entry: _matches(entry, word)
+
+
+def delete_ids(ids):
+    return _delete(_ids_selector(ids))
 
 
 def delete_range(start_ms, end_ms):
-    if type(start_ms) is not int or type(end_ms) is not int or start_ms > end_ms:
-        raise ValueError('Invalid date range.')
-    return _delete(lambda entry: start_ms <= entry['time'] <= end_ms)
+    return _delete(_range_selector(start_ms, end_ms))
 
 
 def delete_project(project):
-    if not isinstance(project, str):
-        raise ValueError('Invalid project.')
-    return _delete(lambda entry: entry.get('project') == project)
+    return _delete(_project_selector(project))
 
 
 def delete_keyword(word):
-    if not isinstance(word, str) or not word.strip():
-        raise ValueError('Enter a keyword.')
-    return _delete(lambda entry: _matches(entry, word.casefold()))
+    return _delete(_keyword_selector(word))
 
 
 def delete_all():
@@ -312,6 +365,8 @@ def get(handler):
     try:
         result = search(query=param('q', ''), channel=param('channel') or None, failed=param('failed') == '1',
                         project=param('project') or None, before=param('before') or None)
+        if param('facets') == '1':
+            result['facets'] = facets()
     except ValueError:
         handler.respond(400, {'error': 'Invalid history search.'})
     except OSError:
@@ -321,31 +376,37 @@ def get(handler):
 
 
 def handles(path):
-    return path == DELETE_PATH
+    return path in (DELETE_PATH, COUNT_PATH)
+
+
+def _delete_selector(body):
+    fields = body.keys()
+    if fields == {'ids'}:
+        ids = body['ids']
+        if not isinstance(ids, list) or len(ids) > 500 or not all(map(_valid_id, ids)):
+            raise ValueError('Invalid history ids.')
+        return _ids_selector(ids)
+    if fields == {'from', 'to'}:
+        return _range_selector(body['from'], body['to'])
+    if fields == {'project'}:
+        return _project_selector(body['project'])
+    if fields == {'keyword'}:
+        return _keyword_selector(body['keyword'])
+    if fields == {'all'} and body['all'] is True:
+        return None
+    raise ValueError('Choose one way to delete history.')
 
 
 def post(handler):
     try:
-        body = _body(handler)
-        fields = body.keys()
-        if fields == {'ids'}:
-            ids = body['ids']
-            if not isinstance(ids, list) or len(ids) > 500 or not all(map(_valid_id, ids)):
-                raise ValueError('Invalid history ids.')
-            removed = delete_ids(ids)
-        elif fields == {'from', 'to'}:
-            removed = delete_range(body['from'], body['to'])
-        elif fields == {'project'}:
-            removed = delete_project(body['project'])
-        elif fields == {'keyword'}:
-            removed = delete_keyword(body['keyword'])
-        elif fields == {'all'} and body['all'] is True:
-            removed = delete_all()
+        matches = _delete_selector(_body(handler))
+        if handler.path == COUNT_PATH:
+            result = {'matches': count(matches)}
         else:
-            raise ValueError('Choose one way to delete history.')
+            result = {'removed': delete_all() if matches is None else _delete(matches)}
     except (ValueError, RecursionError):
         handler.respond(400, {'error': 'Invalid history delete.'})
     except OSError:
         handler.respond(503, {'error': 'Command history is unavailable.'})
     else:
-        handler.respond(200, {'removed': removed})
+        handler.respond(200, result)

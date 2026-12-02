@@ -116,6 +116,19 @@ class StoreTests(HistoryFixture):
         with self.assertRaises(ValueError):
             history.search(before='invalid')
 
+    def test_empty_facets(self):
+        self.assertEqual(history.facets(), {'total': 0, 'projects': [], 'oldest': None, 'newest': None})
+
+    def test_count_reads_without_changing_the_store(self):
+        self.assertEqual(history.count(None), 0)
+        self.directory.mkdir(exist_ok=True)
+        month = self.directory / 'history-2026-11.jsonl'
+        raw = json.dumps(entry(time=self.now.return_value)).encode() + b'\n'
+        month.write_bytes(raw)
+        self.assertEqual(history.count(None), 1)
+        self.assertEqual(sorted(path.name for path in self.directory.iterdir() if path.name != '.lock'), [month.name])
+        self.assertEqual(month.read_bytes(), raw)
+
     def test_append_after_truncated_line_keeps_the_next_entry_readable(self):
         history.append(entry())
         path = self.directory / 'history-2026-11.jsonl'
@@ -142,7 +155,7 @@ class StoreTests(HistoryFixture):
         self.assertEqual(history.delete_range(start['time'], end['time']), 2)
         self.assertFalse(old.exists())
         self.assertEqual(history.delete_project('A'), 1)
-        self.assertEqual(history.delete_keyword('DOCUMENT'), 2)
+        self.assertEqual(history.delete_keyword('\tDOCUMENT  '), 2)
         self.assertEqual(self.ids(), ['project-a'])
         self.assertEqual(stat.S_IMODE((self.directory / 'history-2026-11.jsonl').stat().st_mode), 0o600)
         self.assertEqual(history.delete_all(), 1)
@@ -272,19 +285,23 @@ class RouteTests(HistoryFixture):
             self.assertEqual(self.request(history.FRIDAY_PATH, body, self.friday)[0], 503)
         self.assertEqual(history.search()['entries'], [])
 
-    def test_friday_token_cannot_read_delete_or_send_a_message_even_in_proxy_mode(self):
+    def test_friday_token_cannot_read_count_delete_or_send_a_message_even_in_proxy_mode(self):
         for mode in ('token', 'proxy'):
             with self.subTest(mode=mode), patch.object(auth, 'MODE', mode):
                 for path, method, body in ((history.PATH + '?q=hi', 'GET', None),
+                                           (history.COUNT_PATH, 'POST', {'all': True}),
                                            (history.DELETE_PATH, 'POST', {'all': True}),
                                            ('/mobile/api/message', 'POST', {'text': 'hi'})):
                     self.assertEqual(self.request(path, body, self.friday, method=method)[0], 403)
 
-    def test_browser_search_and_deletes_require_the_normal_browser_credentials(self):
+    def test_browser_search_count_and_deletes_require_the_normal_browser_credentials(self):
         self.assertEqual(self.request(history.PATH, method='GET')[0], 401)
-        self.assertEqual(self.request(history.DELETE_PATH, {'all': True})[0], 401)
-        for change in ({'Origin': ''}, {'Origin': 'https://elsewhere.test'}, {'X-Codex-Mobile': ''}):
-            self.assertEqual(self.request(history.DELETE_PATH, {'all': True}, self.browser | change)[0], 403)
+        for path in (history.DELETE_PATH, history.COUNT_PATH):
+            self.assertEqual(self.request(path, {'all': True}, self.browser | {'Cookie': ''})[0], 401)
+            for change in ({'Origin': ''}, {'Origin': 'https://elsewhere.test'}, {'X-Codex-Mobile': ''}):
+                self.assertEqual(self.request(path, {'all': True}, self.browser | change)[0], 403)
+            self.assertEqual(self.request(path, {'all': True}, self.browser | self.friday),
+                             (403, {'error': 'Friday access refused.'}))
         saved = history.append(entry(project='Tether', result={'status': 'refused'}))
         self.assertEqual(self.request(history.PATH + '?q=BUILD&channel=typed&failed=1&project=Tether',
                                       headers=self.browser, method='GET'),
@@ -297,12 +314,38 @@ class RouteTests(HistoryFixture):
                                       headers=self.browser, method='GET'),
                          (200, {'entries': [saved], 'next': None}))
 
+    def test_browser_requests_facets_separately_from_the_filtered_page(self):
+        self.now.return_value = stamp(2026, 10)
+        oldest = history.append(entry('oct-beta', project='beta', result={'status': 'refused'}))
+        history.append(entry('oct-zulu', project='Zulu'))
+        self.now.return_value = stamp(2026, 11)
+        history.append(entry('nov-alpha', project='alpha', channel='dictation'))
+        history.append(entry('nov-beta', project='beta', text='Run the tests.'))
+        history.append(entry('nov-empty', project=''))
+        newest = history.append(entry('nov-other'))
+        with (self.directory / 'history-2026-10.jsonl').open('ab') as file:
+            file.write(b'corrupt\n')
+        query = '?q=build&channel=typed&failed=1&project=beta&before=' + str(newest['time']) + ':nov-other'
+        page = {'entries': [oldest], 'next': None}
+        summary = {'total': 6, 'oldest': oldest['time'], 'newest': newest['time'],
+                   'projects': [{'name': 'alpha', 'count': 1}, {'name': 'beta', 'count': 2},
+                                {'name': 'Zulu', 'count': 1}]}
+        for flag in ('', '&facets=0', '&facets=1'):
+            with self.subTest(flag=flag), self.assertLogs(history.LOG, level='WARNING'):
+                expected = dict(page, facets=summary) if flag == '&facets=1' else page
+                self.assertEqual(self.request(history.PATH + query + flag, headers=self.browser, method='GET'),
+                                 (200, expected))
+
     def test_browser_delete_accepts_each_operation_and_rejects_mixed_or_malformed_operations(self):
         history.append(entry(project='Tether'))
         for payload in ({'ids': ['entry-000'] * 501}, {'ids': ['bad']}, {'ids': 'entry-000'},
-                        {'from': True, 'to': 5}, {'from': 6, 'to': 5}, {'from': 0}, {'project': ['Tether']},
+                        {'from': True, 'to': 5}, {'from': 6, 'to': 5}, {'from': 0, 'to': 1.5}, {'from': 0},
+                        {'project': ['Tether']},
                         {'keyword': ' '}, {'all': False}, {'all': 1}, {'all': True, 'keyword': 'build'}, {}):
-            self.assertEqual(self.request(history.DELETE_PATH, payload, self.browser)[0], 400)
+            with self.subTest(payload=payload):
+                expected = (400, {'error': 'Invalid history delete.'})
+                self.assertEqual(self.request(history.DELETE_PATH, payload, self.browser), expected)
+                self.assertEqual(self.request(history.COUNT_PATH, payload, self.browser), expected)
         time = self.now.return_value
         for payload in ({'ids': ['entry-000']}, {'from': time, 'to': time}, {'project': 'Tether'},
                         {'keyword': 'BUILD'}, {'all': True}):
@@ -310,3 +353,37 @@ class RouteTests(HistoryFixture):
                 history.append(entry(project='Tether'))
                 self.assertEqual(self.request(history.DELETE_PATH, payload, self.browser), (200, {'removed': 1}))
                 self.assertEqual(history.search()['entries'], [])
+
+    def test_browser_count_matches_each_delete_without_changing_files(self):
+        self.now.return_value = stamp(2026, 10)
+        start = history.append(entry('range-001'))['time']
+        self.now.return_value = stamp(2026, 11)
+        end = history.append(entry('range-002'))['time']
+        self.now.return_value += 1
+        history.append(entry('remove-id'))
+        history.append(entry('project-A', project='A'))
+        history.append(entry('project-a', project='a'))
+        history.append(entry('keyword-1', text='Alpha'))
+        history.append(entry('keyword-2', route={'task': 'ALPHA'}))
+
+        def snapshot():
+            return {path.name: path.read_bytes() for path in self.directory.iterdir()}
+
+        for payload, expected in (({'ids': []}, 0), ({'ids': ['remove-id', 'unmatched', 'remove-id']}, 1),
+                                  ({'from': start, 'to': end}, 2), ({'project': 'A'}, 1),
+                                  ({'keyword': ' alpha '}, 2), ({'all': True}, 1)):
+            with self.subTest(payload=payload):
+                before = snapshot()
+                with patch.object(history, 'NamedTemporaryFile', side_effect=AssertionError('count wrote a file')):
+                    status, count = self.request(history.COUNT_PATH, payload, self.browser)
+                self.assertEqual((status, count), (200, {'matches': expected}))
+                self.assertEqual(snapshot(), before)
+                self.assertEqual(self.request(history.DELETE_PATH, payload, self.browser),
+                                 (200, {'removed': count['matches']}))
+
+    def test_browser_count_and_delete_report_storage_errors(self):
+        history.append(entry())
+        with patch.object(history, '_lines', side_effect=OSError):
+            for path in (history.COUNT_PATH, history.DELETE_PATH):
+                self.assertEqual(self.request(path, {'all': True}, self.browser),
+                                 (503, {'error': 'Command history is unavailable.'}))

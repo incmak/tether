@@ -1,0 +1,316 @@
+import { useCallback, useEffect, useId, useRef, useState } from 'react'
+import { FolderOpen, Mic, RotateCw, Search, Trash2, X } from 'lucide-react'
+import { errorText } from './api'
+import type { Api } from './api'
+import { ASSISTANT } from './assistant'
+import { useNow } from './attention'
+import { useModal } from './hooks'
+import { SelectMenu } from './SelectMenu'
+import { SkeletonRows } from './Skeleton'
+import { dayKey, fmtDate, fmtDateTime, fmtTime, sameDay, useTetherZone, zonedTime, zoneParts } from './zone'
+import { dayEdge, exchanges, type Exchange, type HistoryEntry } from './commandHistory'
+import './ActivityLog.css'
+import './CommandHistory.css'
+
+// Settings › Command history (B515; server: command_history.py). What you said to the assistant and what it answered,
+// newest first, with search and five ways to delete: one exchange, a date range, a project, a word, or all.
+// The server keeps everything until you delete it and never stores audio. The list and its delete controls do not
+// depend on Settings, so the Command center (B218) can mount this component as its history.
+interface Facets { total: number; projects: { name: string; count: number }[]; oldest: number | null; newest: number | null }
+interface HistoryPage { entries: HistoryEntry[]; next: string | null; facets?: Facets }
+/** What a bulk delete removes. The body goes to `command-history/count` first and then to `command-history/delete`. */
+type Scope = { from: number; to: number } | { project: string } | { keyword: string } | { all: true }
+type Mode = 'range' | 'project' | 'keyword' | 'all'
+
+const ANY = ''
+const CHANNEL: Record<HistoryEntry['channel'], string> = { conversation: 'Voice call', dictation: 'Dictation', typed: 'Typed' }
+const plural = (count: number, one = 'entry', many = 'entries') => `${count.toLocaleString()} ${count === 1 ? one : many}`
+const failed = (failure: unknown) => errorText(failure) || 'The server did not answer.'
+/** The entries of a page; an older server or a proxy can answer without the list. */
+const rows = (page: HistoryPage) => Array.isArray(page?.entries) ? page.entries.filter(entry => entry && typeof entry.id === 'string' && typeof entry.time === 'number') : []
+
+function dayHeading(at: number, now: number, zone: string) {
+  if (sameDay(at, now, zone)) return 'Today'
+  const { year, month, date } = zoneParts(now, zone)
+  if (sameDay(at, zonedTime(year, month, date - 1, 0, 0, zone), zone)) return 'Yesterday'
+  return fmtDate(at, { weekday: 'short', day: 'numeric', month: 'short', year: zoneParts(at, zone).year === year ? undefined : 'numeric' })
+}
+
+function Row({ exchange, asking, busy, error, onAsk, onCancel, onDelete }: {
+  exchange: Exchange; asking: boolean; busy: boolean; error: string
+  onAsk: () => void; onCancel: () => void; onDelete: () => void
+}) {
+  const first = exchange.entries[0]
+  const date = new Date(first.time)
+  const cancel = useRef<HTMLButtonElement>(null)
+  const ask = useRef<HTMLButtonElement>(null)
+  const wasAsking = useRef(false)
+  // Focus follows the question: to Cancel when it opens, back to the delete button when it closes.
+  useEffect(() => {
+    if (asking) cancel.current?.focus()
+    else if (wasAsking.current) ask.current?.focus()
+    wasAsking.current = asking
+  }, [asking])
+  const what = exchange.entries.length === 1 ? 'entry' : 'exchange'
+  const outcome = exchange.entries.map(entry => entry.result).find(result => result?.status === 'refused' || result?.status === 'cancelled')
+  const target = exchange.entries.map(entry => entry.route?.target || entry.route?.task).find(Boolean)
+  const project = exchange.entries.map(entry => entry.project).find(Boolean)
+  const labelId = useId()
+  return <li className="audit-row history-row" data-asking={asking || undefined}>
+    <time className="audit-time" dateTime={date.toISOString()} title={fmtDateTime(date)}>{fmtTime(date, { hour: 'numeric', minute: '2-digit' })}</time>
+    <div className="audit-text history-text" id={labelId}>
+      {exchange.entries.map(entry => <p key={entry.id} className={entry.text ? 'history-said' : 'history-answer'}>
+        <span className="history-who">{entry.text ? 'You' : entry.source === 'friday' || entry.channel === 'conversation' ? ASSISTANT : 'Answer'}</span>
+        <span className="history-words">{entry.text || entry.answer || <i>No words</i>}</span>
+      </p>)}
+      <small className="audit-meta">
+        <span>{first.channel === 'conversation' && <Mic size={12} aria-hidden="true" />}{CHANNEL[first.channel] ?? first.channel}</span>
+        {project && <span><FolderOpen size={12} aria-hidden="true" />{project}</span>}
+        {target && <span>To {target}</span>}
+        {outcome && <span className="history-failed">{outcome.status === 'refused' ? 'Refused' : 'Cancelled'}{outcome.reason ? `: ${outcome.reason}` : ''}</span>}
+      </small>
+      {asking && <div className="history-ask" role="group" aria-label={`Delete this ${what}?`}>
+        <span>Delete this {what} for good?</span>
+        <button ref={cancel} type="button" className="secondary" disabled={busy} onClick={onCancel}>Cancel</button>
+        <button type="button" className="danger" disabled={busy} onClick={onDelete}>{busy ? 'Deleting…' : 'Delete'}</button>
+        {error && <p className="error" role="alert">Could not delete. {error}</p>}
+      </div>}
+    </div>
+    {!asking && <button ref={ask} type="button" className="icon-button history-delete" aria-label={`Delete this ${what}`} aria-describedby={labelId} title={`Delete this ${what}`} onClick={onAsk}><Trash2 size={16} aria-hidden="true" /></button>}
+  </li>
+}
+
+/** The bulk delete: choose what, see how many entries match, then delete. */
+function DeleteDialog({ api, zone, facets, start, onClose, onDeleted }: {
+  api: Api; zone: string; facets: Facets | null; start: { mode: Mode; keyword: string; project: string }
+  onClose: () => void; onDeleted: (removed: number) => void
+}) {
+  const now = useNow() * 1000
+  const today = dayKey(now, zone)
+  const projects = facets?.projects ?? []
+  const [mode, setMode] = useState<Mode>(start.mode)
+  const [from, setFrom] = useState(today)
+  const [to, setTo] = useState(today)
+  const [project, setProject] = useState(start.project || projects[0]?.name || '')
+  const [keyword, setKeyword] = useState(start.keyword)
+  const [count, setCount] = useState<{ key: string; matches?: number; error?: string } | null>(null)
+  const [busy, setBusy] = useState(false)
+  const [error, setError] = useState('')
+  const modal = useModal(true, () => { if (!busy) onClose() })
+  const ids = { title: useId(), text: useId(), noProject: useId() }
+
+  let scope: Scope | null = null, problem = ''
+  if (mode === 'range') {
+    const first = dayEdge(from, zone), last = dayEdge(to, zone, true)
+    if (first === undefined || last === undefined) problem = 'Choose both days.'
+    else if (first > last) problem = 'The first day must come before the last day.'
+    else scope = { from: first, to: last }
+  } else if (mode === 'project') {
+    if (project) scope = { project }; else problem = 'No entry names a project yet.'
+  } else if (mode === 'keyword') {
+    if (keyword.trim()) scope = { keyword: keyword.trim() }; else problem = 'Enter a word.'
+  } else scope = { all: true }
+  const key = scope ? JSON.stringify(scope) : ''
+
+  // Count what the delete would remove. Typing waits 250 ms; an old answer never shows under a new choice.
+  useEffect(() => {
+    if (!scope) return
+    const controller = new AbortController()
+    const timer = setTimeout(() => {
+      api<{ matches: number }>('command-history/count', scope, controller.signal).then(
+        answer => setCount({ key, matches: answer.matches }),
+        failure => { if (!controller.signal.aborted) setCount({ key, error: failed(failure) }) })
+    }, mode === 'keyword' ? 250 : 0)
+    return () => { clearTimeout(timer); controller.abort() }
+  // scope is derived from key; key changes whenever scope does.
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [api, key, mode])
+  const counted = count?.key === key ? count : null
+  const matches = counted?.matches
+
+  async function go() {
+    if (!scope || !matches || busy) return
+    setBusy(true); setError('')
+    try {
+      const answer = await api<{ removed: number }>('command-history/delete', scope)
+      onDeleted(answer.removed)
+    } catch (failure) {
+      setError(failed(failure))
+      setBusy(false)
+    }
+  }
+
+  const choices: [Mode, string][] = [['range', 'Days'], ['project', 'A project'], ['keyword', 'A word'], ['all', 'Everything']]
+  const button = !scope || matches === undefined ? 'Delete' : mode === 'all' ? `Delete all ${plural(matches)}` : `Delete ${plural(matches)}`
+  return <dialog {...modal} onCancel={event => { event.stopPropagation(); modal.onCancel(event) }} className="sheet history-dialog" aria-labelledby={ids.title} aria-describedby={ids.text}>
+    <form className="confirm-box" onSubmit={event => { event.preventDefault(); void go() }}>
+      <h2 id={ids.title}>Delete history</h2>
+      <p id={ids.text}>Deleted entries are gone for good. There is no undo.</p>
+      <fieldset className="history-modes" disabled={busy}>
+        <legend>What to delete</legend>
+        {choices.map(([value, label]) => <label key={value}>
+          <input type="radio" name="history-mode" value={value} checked={mode === value} onChange={() => { setMode(value); setError('') }} />
+          {label}
+        </label>)}
+      </fieldset>
+      {mode === 'range' && <fieldset className="history-range" disabled={busy}>
+        <legend className="visually-hidden">Days in Tether's time zone</legend>
+        <label><span>From</span><input type="date" value={from} max={to || today} onChange={event => setFrom(event.target.value)} required /></label>
+        <label><span>To</span><input type="date" value={to} min={from || undefined} max={today} onChange={event => setTo(event.target.value)} required /></label>
+      </fieldset>}
+      {mode === 'project' && (projects.length
+        ? <SelectMenu label="Project" value={project} icon={<FolderOpen size={14} aria-hidden="true" />} className="sm-field audit-filter" minWidth={220} searchLabel="Find a project"
+            onChange={setProject} options={projects.map(item => ({ value: item.name, label: `${item.name} · ${plural(item.count)}` }))} />
+        : <p className="setting-note" id={ids.noProject}>No entry names a project yet. Entries without a project can be deleted by day, by word, one at a time, or all at once.</p>)}
+      {mode === 'keyword' && <label className="history-keyword"><span>Word or text</span>
+        <input type="text" value={keyword} autoComplete="off" disabled={busy} onChange={event => setKeyword(event.target.value)} placeholder="For example: reminder" />
+        <small className="setting-note">Matches part of a word, in your words, the answers and the targets. Case does not matter.</small>
+      </label>}
+      <p className="history-count" role="status" aria-live="polite">{problem
+        || (counted?.error ? `Could not count the entries. ${counted.error}`
+          : matches === undefined ? 'Counting…'
+            : matches === 0 ? 'No entry matches. Nothing to delete.'
+              : `${plural(matches)} will be deleted.`)}</p>
+      {error && <p className="error" role="alert">Could not delete. {error}</p>}
+      <div className="sheet-buttons">
+        <button type="button" className="secondary" disabled={busy} onClick={onClose}>Cancel</button>
+        <button type="submit" className="danger" disabled={busy || !matches}>{busy ? 'Deleting…' : button}</button>
+      </div>
+    </form>
+  </dialog>
+}
+
+/** The history list with search, a project filter and the delete controls. */
+export function CommandHistory({ api }: { api: Api }) {
+  const zone = useTetherZone()
+  const now = useNow() * 1000
+  const [text, setText] = useState('')
+  const [query, setQuery] = useState('')
+  const [project, setProject] = useState(ANY)
+  const [page, setPage] = useState<{ query: string; entries: HistoryEntry[]; next: string | null } | null>(null)
+  const [facets, setFacets] = useState<Facets | null>(null)
+  // The load error and the Load more state belong to one query; a new query starts without them.
+  const [failure, setFailure] = useState<{ key: string; text: string } | null>(null)
+  const [moreState, setMoreState] = useState<{ key: string; state: string } | null>(null)
+  const [asking, setAsking] = useState<{ key: string; busy: boolean; error: string } | null>(null)
+  const [dialog, setDialog] = useState<{ mode: Mode; keyword: string; project: string } | null>(null)
+  const [notice, setNotice] = useState('')
+  const [reload, setReload] = useState(0)
+  const heading = useRef<HTMLHeadingElement>(null)
+
+  useEffect(() => { const timer = setTimeout(() => setQuery(text.trim()), 250); return () => clearTimeout(timer) }, [text])
+  const path = useCallback((before?: string) => {
+    const params = new URLSearchParams()
+    if (query) params.set('q', query)
+    if (project) params.set('project', project)
+    if (before) params.set('before', before); else params.set('facets', '1')
+    return `command-history?${params}`
+  }, [query, project])
+  // A reload (Retry, after a delete) asks again for the same list and keeps it on screen until the answer comes.
+  const list = `${query}\n${project}`
+  const key = `${list}\n${reload}`
+
+  useEffect(() => {
+    const controller = new AbortController()
+    api<HistoryPage>(path(), undefined, controller.signal).then(answer => {
+      setPage({ query: list, entries: rows(answer), next: answer.next ?? null })
+      setFailure(null)
+      if (answer.facets && Array.isArray(answer.facets.projects)) setFacets(answer.facets)
+    }, reason => { if (!controller.signal.aborted) setFailure({ key, text: failed(reason) }) })
+    return () => controller.abort()
+  }, [api, path, list, key])
+
+  const live = page?.query === list ? page : null
+  const error = failure?.key === key ? failure.text : ''
+  const more = moreState?.key === key ? moreState.state : ''
+  const setMore = (state: string) => setMoreState({ key, state })
+  async function loadMore() {
+    if (!live?.next || more === 'loading') return
+    setMore('loading')
+    try {
+      const answer = await api<HistoryPage>(path(live.next))
+      setPage(current => current && current.query === list && current.next === live.next
+        ? { ...current, entries: [...current.entries, ...rows(answer).filter(entry => !current.entries.some(old => old.id === entry.id))], next: answer.next ?? null }
+        : current)
+      setMore('')
+    } catch (failure) { setMore(failed(failure)) }
+  }
+
+  function deleted(removed: number) {
+    setNotice(removed ? `Deleted ${plural(removed)}.` : 'Nothing was deleted: no entry matched any more.')
+    setAsking(null)
+    setReload(value => value + 1)
+  }
+  async function deleteOne(exchange: Exchange, at: number) {
+    setAsking({ key: exchange.key, busy: true, error: '' })
+    try {
+      const answer = await api<{ removed: number }>('command-history/delete', { ids: exchange.entries.map(entry => entry.id) })
+      setPage(current => current && { ...current, entries: current.entries.filter(entry => !exchange.entries.some(gone => gone.id === entry.id)) })
+      deleted(answer.removed)
+      // Focus moves to the delete button of the row that took this one's place, so several rows go one after another.
+      requestAnimationFrame(() => {
+        const buttons = heading.current?.closest('section')?.querySelectorAll<HTMLButtonElement>('.history-delete')
+        const next = buttons?.[Math.min(at, buttons.length - 1)]
+        if (next) next.focus(); else heading.current?.focus()
+      })
+    } catch (failure) {
+      setAsking({ key: exchange.key, busy: false, error: failed(failure) })
+    }
+  }
+
+  const filtered = !!query || !!project
+  const clear = () => { setText(''); setQuery(''); setProject(ANY) }
+  const projects = facets?.projects ?? []
+  const groups = live ? exchanges(live.entries) : []
+  const total = facets?.total ?? 0
+  const openDialog = () => setDialog({ mode: query ? 'keyword' : project ? 'project' : 'range', keyword: query, project })
+
+  let body
+  if (!live && error) body = <div className="audit-state" role="alert"><p className="error">Could not load the command history. {error}</p><button type="button" className="secondary" onClick={() => setReload(value => value + 1)}><RotateCw size={15} aria-hidden="true" />Retry</button></div>
+  else if (!live) body = <SkeletonRows count={5} label="Loading the command history" className="audit-skeleton" icon={false} />
+  else if (!groups.length && !filtered) body = <div className="audit-state audit-empty">
+    <h4>No commands yet</h4>
+    <p>When you talk to {ASSISTANT}, each thing you say and each answer shows here.</p>
+  </div>
+  else if (!groups.length) body = <div className="audit-state audit-empty" role="status">
+    <h4>No matching commands</h4>
+    <p>{query ? `No command or answer contains “${query}”.` : 'No command matches this filter.'}</p>
+    <button type="button" className="secondary" onClick={clear}>Clear search</button>
+  </div>
+  else body = <>
+    {error && <p className="error audit-stale" role="alert">Could not refresh. {error} <button type="button" className="link-button" onClick={() => setReload(value => value + 1)}>Retry</button></p>}
+    <ol className="audit-days">{groups.reduce<Exchange[][]>((days, exchange) => {
+      const last = days[days.length - 1]
+      if (last && sameDay(last[0].time, exchange.time, zone)) last.push(exchange); else days.push([exchange])
+      return days
+    }, []).map(day => <li key={day[0].key} className="audit-day">
+      <h4>{dayHeading(day[0].time, now, zone)}</h4>
+      <ul className="audit-list">{day.map(exchange => <Row key={exchange.key} exchange={exchange}
+        asking={asking?.key === exchange.key} busy={asking?.key === exchange.key && asking.busy} error={asking?.key === exchange.key ? asking.error : ''}
+        onAsk={() => { setNotice(''); setAsking({ key: exchange.key, busy: false, error: '' }) }} onCancel={() => setAsking(null)} onDelete={() => void deleteOne(exchange, groups.indexOf(exchange))} />)}</ul>
+    </li>)}</ol>
+    {more && more !== 'loading' && <p className="error" role="alert">Could not load more. {more}</p>}
+    {live.next ? <button type="button" className="secondary audit-more" disabled={more === 'loading'} onClick={() => void loadMore()}>{more === 'loading' ? 'Loading…' : more ? 'Try again' : 'Load more'}</button>
+      : <p className="setting-note audit-end">{filtered ? 'End of the matching commands.' : 'That is all of your command history.'}</p>}
+  </>
+
+  const since = facets?.oldest ? fmtDate(facets.oldest, { day: 'numeric', month: 'short', year: zoneParts(facets.oldest, zone).year === zoneParts(now, zone).year ? undefined : 'numeric' }) : ''
+  return <section className="settings-group activity-log command-history" aria-labelledby="settings-command-history">
+    <h3 id="settings-command-history" ref={heading} tabIndex={-1}>Command history</h3>
+    <p className="setting-note">Newest first. Tether keeps your words and {ASSISTANT}'s answers on this server until you delete them. It never stores audio.{total ? ` ${plural(total)}${since ? ` since ${since}` : ''}.` : ''}</p>
+    {!(live && !filtered && !text && !groups.length) && <div className="audit-tools">
+      <label className="audit-search"><Search size={15} aria-hidden="true" /><span className="visually-hidden">Search the command history</span>
+        <input type="search" placeholder="Search history…" value={text} autoComplete="off" onChange={event => setText(event.target.value)} />
+      </label>
+      {projects.length > 0 && <div className="audit-filters">
+        <SelectMenu label="Project" value={project} icon={<FolderOpen size={14} aria-hidden="true" />} className="sm-field audit-filter" minWidth={200} searchLabel="Find a project" triggerLabel={project || 'All projects'}
+          onChange={setProject} options={[{ value: ANY, label: 'All projects' }, ...projects.map(item => ({ value: item.name, label: item.name }))]} />
+      </div>}
+      {(filtered || text) && <button type="button" className="link-button audit-clear" onClick={clear}><X size={14} aria-hidden="true" />Clear search</button>}
+      <button type="button" className="secondary history-bulk" disabled={!total} onClick={openDialog}><Trash2 size={15} aria-hidden="true" />Delete…</button>
+    </div>}
+    <p className={notice ? 'history-notice' : 'visually-hidden'} role="status">{notice || (live ? `${plural(groups.length, 'exchange', 'exchanges')}${live.next ? ' or more' : ''}` : '')}</p>
+    {body}
+    {dialog && <DeleteDialog api={api} zone={zone} facets={facets} start={dialog} onClose={() => setDialog(null)} onDeleted={removed => { setDialog(null); deleted(removed) }} />}
+  </section>
+}

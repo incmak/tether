@@ -31,6 +31,7 @@ import { ActivitySettings } from './ActivityTime'
 import { UiUsageSettings } from './UiUsage'
 import { AppIdentitySettings } from './AppIdentity'
 import { ActivityLog } from './ActivityLog'
+import { CommandHistory } from './CommandHistory'
 import { TimeZoneSetting } from './TimeZoneSetting'
 import './Settings.css'
 import { ASSISTANT } from './assistant'
@@ -128,6 +129,7 @@ export function Settings({ api, prefs, update, rejectedZone, onReload, onClose, 
       item('hands-free', 'voice', 'Hands-free', 'automatic mic voice conversation silence pause handsfree', <Toggle title="Hands-free" note="Start the mic after speech. Pause two seconds to send." scope="This device" checked={prefs.readAloud && prefs.handsFree && !prefs.voiceOff} disabled={!prefs.readAloud || prefs.voiceOff} onChange={handsFree => update(() => ({ handsFree }))} />),
     ] : []),
     item('friday-acts', 'voice', `${ASSISTANT} can act in Tether`, 'friday live assistant voice call act agency open show switch go to chat session tab panel screen window navigate', <Toggle title={`${ASSISTANT} can act in Tether`} note={`When you ask, ${ASSISTANT} opens chats, sessions and panels on your screen. Off: ${ASSISTANT} leaves your screen as it is.`} checked={prefs.fridayActs} onChange={fridayActs => update(() => ({ fridayActs }))} />),
+    item('command-history', 'voice', 'Command history', 'command history friday assistant voice call said spoken typed words answers transcript delete remove erase clear forget privacy search', <CommandHistory api={api} />),
     item('notifications', 'notifications', 'Push notifications', 'alerts permissions approvals urgent important background delivery sound silent test', <section className="preferences-nested"><Notifications api={api} /></section>),
     item('autonomy', 'agents', 'Autonomy level', 'automation autopilot full auto ask questions check-in guided trusted level urgent', <Field scope="This server"><GlobalAutonomy api={api} /></Field>),
     item('autonomy-setup', 'agents', 'Setup', 'setup install hook teams briskbot urgent ping notification approve', <Field scope="This server"><AutonomySetup api={api} /></Field>),
