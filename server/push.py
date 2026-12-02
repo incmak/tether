@@ -30,9 +30,6 @@ KEYS = paths.private_file('push_keys.json')
 STORE = paths.CACHE / 'push_subscriptions.json'
 MUTED = paths.CACHE / 'push_muted.json'
 SETTINGS = paths.CACHE / 'push_settings.json'
-TURNS = paths.CACHE / 'push_turns.json'
-TURN_RETENTION = 7 * 86400
-TURN_SENDS = 32
 DEFAULT_DELIVERY = {'urgent': 'sound', 'important': 'sound', 'low': 'off'}
 PANE_LEVELS = ('all', 'important', 'urgent', 'off')
 PANE_ID = re.compile(r'^%\d{1,6}$')
@@ -354,85 +351,19 @@ class Notifier:
 
     MESSAGES = {'done': 'Finished', 'approval': 'Needs approval', 'input': 'Needs your input'}
 
-    def __init__(self, send, watching=lambda session: False, settle=4, minimum_work=5, clock=time.monotonic, muted=lambda: (), reply=lambda entry: '', context=None, levels=lambda: {}, delivery=lambda: DEFAULT_DELIVERY, finished_low=lambda entry: False, finished_at=lambda entry: None):
+    def __init__(self, send, watching=lambda session: False, settle=4, minimum_work=5, clock=time.monotonic, muted=lambda: (), reply=lambda entry: '', context=None, levels=lambda: {}, delivery=lambda: DEFAULT_DELIVERY, finished_low=lambda entry: False):
         self.send, self.watching, self.settle, self.minimum_work, self.clock, self.muted = send, watching, settle, minimum_work, clock, muted
         self.reply, self.context, self.levels, self.delivery = reply, context, levels, delivery
         self.finished_low = finished_low
-        self.finished_at = finished_at  # Unix time of the transcript's latest reply, or None
         self.seen = {}
-        self.turns_file = TURNS
-        self.turns = load(self.turns_file)
-
-    @staticmethod
-    def _valid_turn(turn, cutoff):
-        return (isinstance(turn, dict) and 'thread' in turn and type(turn.get('ended_at')) in (int, float)
-                and isinstance(turn.get('sends'), list) and all(type(sent) in (int, float) for sent in turn['sends'])
-                and max([turn['ended_at'], *turn['sends']]) >= cutoff)
-
-    def _turn(self, entry, now):
-        """The pane's proof for its current conversation: Mak's sends after the last turn end. Call with LOCK held."""
-        cutoff = now - TURN_RETENTION
-        self.turns = {pane: turn for pane, turn in self.turns.items() if self._valid_turn(turn, cutoff)}
-        turn = self.turns.get(entry['id'])
-        if turn is None or turn['thread'] != entry.get('thread'):
-            turn = self.turns[entry['id']] = {'thread': entry.get('thread'), 'sends': [], 'ended_at': 0}
-        return turn
-
-    def _save_turns(self):
-        try:
-            save(self.turns, self.turns_file)
-        except OSError as exc:
-            print(f'Could not save push turn history: {exc}', file=sys.stderr)
-
-    def user_delivery(self, entry):
-        with LOCK:
-            now = time.time()
-            turn = self._turn(entry, now)
-            turn['sends'] = [*turn['sends'], now][-TURN_SENDS:]
-            self._save_turns()
-
-    def _turn_end(self, entry, at):
-        """End the turn at Unix time at. Return whether Mak sent a message to the tab during it.
-        A send after at, such as one during the settle window, stays for the next turn."""
-        with LOCK:
-            turn = self._turn(entry, time.time())
-            user_turn = any(turn['ended_at'] < sent <= at for sent in turn['sends'])
-            turn['ended_at'] = max(turn['ended_at'], at)
-            turn['sends'] = [sent for sent in turn['sends'] if sent > turn['ended_at']]
-            self._save_turns()
-            return user_turn
-
-    def _reconcile(self, entry):
-        """The first usable status after a restart is Idle, so this notifier did not see the last turn end.
-        A reply written at or after a saved send shows that the turn with that send ended."""
-        with LOCK:
-            turn = self.turns.get(entry['id'])
-            if not (self._valid_turn(turn, time.time() - TURN_RETENTION) and turn['thread'] == entry.get('thread')
-                    and turn['sends']):
-                return
-            first = min(turn['sends'])
-        try:
-            finished = self.finished_at(entry)
-        except Exception:  # an unreadable transcript keeps the proof
-            return
-        if type(finished) in (int, float) and finished >= first:
-            self._turn_end(entry, finished)
 
     def observe(self, entry, status, *, opened_by_tab=False):
         if not isinstance(status, dict):
             return
         state, now = status.get('state'), self.clock()
-        record = self.seen.get(entry['id'])
-        if record is None:
-            record = self.seen[entry['id']] = {'state': state, 'since': now, 'since_at': time.time(), 'worked': None,
-                                               'sent': None, 'reconcile': True}
-        if record['reconcile'] and state in ('Idle', 'Working', 'Approval', 'Input needed'):
-            # Only Idle before any turn activity means a turn ended unseen. Unavailable and other states wait.
-            record['reconcile'] = False
-            if state == 'Idle':
-                self._reconcile(entry)
+        record = self.seen.setdefault(entry['id'], {'state': state, 'since': now, 'worked': None, 'sent': None})
         if state != record['state']:
-            record['state'], record['since'], record['since_at'] = state, now, time.time()
+            record['state'], record['since'] = state, now
         if state == 'Working':
             record['worked'] = record['worked'] if record['worked'] is not None else now
             record['sent'] = None
@@ -446,14 +377,11 @@ class Notifier:
             kind = 'done'
         if state == 'Idle' and kind is None and record['worked'] is not None and now - record['since'] >= self.settle:
             record['worked'] = None  # a turn too short to be worth a notification
-            self._turn_end(entry, record['since_at'])
         if kind is None or now - record['since'] < self.settle or record['sent'] == (kind, token):
             return
         record['sent'] = (kind, token)
-        user_turn = False
         if kind == 'done':
             record['worked'] = None
-            user_turn = self._turn_end(entry, record['since_at'])
         if self.watching(entry['id']) or entry['id'] in self.muted():
             return
         reply, records, unknown = '', [], False
@@ -469,7 +397,7 @@ class Notifier:
             except Exception:  # A broken transcript must not prevent delivery.
                 pass
         priority, preview = classify(kind, entry.get('agent'), records, reply, entry=entry, source_unknown=unknown)
-        if kind == 'done' and priority == 'important' and (self.finished_low(entry) or (opened_by_tab and not user_turn)):
+        if kind == 'done' and priority == 'important' and (self.finished_low(entry) or opened_by_tab):
             priority = 'low'
         mode = self.delivery().get(priority, DEFAULT_DELIVERY[priority])
         if mode == 'off' or not allows(self.levels().get(entry['id'], 'all'), priority):

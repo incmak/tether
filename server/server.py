@@ -251,8 +251,7 @@ def deliver_reminder_push(reminder):
 REMINDERS = reminders.Ticker({'push': deliver_reminder_push, 'ping': urgent_ping.remind})
 NOTIFIER = push.Notifier(notify, watching, levels=push.pane_levels, delivery=push.delivery_settings,
                         context=lambda entry: notification_context(entry),
-                        finished_low=lambda entry: review_links.in_parent_stage(entry['id'], entry.get('thread')),
-                        finished_at=lambda entry: notification_finished_at(entry))
+                        finished_low=lambda entry: review_links.in_parent_stage(entry['id'], entry.get('thread')))
 WORK_WATCHER = work_api.Watcher(notify, delivery=push.delivery_settings)
 # The worktree sweep (B210), the weekly clean-up check (B211) and the daily ops report (B212).
 UPKEEP = upkeep_api.Upkeep(notify, push.delivery_settings)
@@ -1648,18 +1647,6 @@ def notification_context(entry):
     return notification_reply(entry, records), records
 
 
-def notification_finished_at(entry):
-    """Unix time of the transcript's latest reply, or None."""
-    records = notification_records(entry, require_read=True)
-    if entry.get('agent') == 'antigravity':
-        # Antigravity steps carry created_at, not timestamp, and exports rewrite old steps out of order.
-        latest = max((agents.iso_ms(record.get('created_at')) for index, record in enumerate(records)
-                      if (message := antigravity_message(record, index, lambda text: text))
-                      and message['role'] == 'assistant'), default=0)
-        return latest / 1000 if latest else None
-    return notification_priority.turn_source(entry.get('agent'), records, distinguish_missing=True, with_time=True)[2]
-
-
 def notification_version(entry):
     """The transcript's size and change time.
 
@@ -1953,7 +1940,6 @@ def submit_locked(message, config, *, user=False, exact=False):
 
 def task_user_delivery(entry):
     """Clear a conversation’s manual Done mark after a user message reaches it."""
-    NOTIFIER.user_delivery(entry)
     pane, thread = entry['id'], helper_tabs.verified_thread(entry)
     TASK_SEND_AT[pane] = time.monotonic()
     if not thread:

@@ -235,10 +235,6 @@ class OpenedTabPushTests(unittest.TestCase):
         self.send = Mock()
         self.clock = Mock(return_value=1_800_000_000)
         self.entry = {'id': '%1', 'agent': 'antigravity', 'thread': None, 'owner_pid': 1, 'writable': True}
-        folder = self.enterContext(tempfile.TemporaryDirectory())
-        self.turns = Path(folder) / 'push_turns.json'
-        self.enterContext(patch.object(push, 'TURNS', self.turns))
-        self.enterContext(own_time(push, time=self.clock))
         self.enterContext(patch.multiple(server, NOTIFIER=self.notifier(), TASK_SEND_AT={}, TASK_USER_AT={}))
         self.status = self.enterContext(patch.object(server, 'shared_status'))
         self.run = self.enterContext(patch.object(server.subprocess, 'run'))
@@ -291,110 +287,17 @@ class OpenedTabPushTests(unittest.TestCase):
         self.finish()
         self.send.assert_not_called()
 
-    def test_mak_send_proof_ends_with_the_turn(self):
-        self.observe('Working')
-        server.task_user_delivery(self.entry)
-        self.finish()
-        self.observe('Working')
-        self.finish()
-        self.assertEqual(self.deliveries(), [('important', False), ('low', False)])
-
-    def test_mak_send_survives_notifier_restart(self):
-        self.entry['thread'] = '12345678-1234-1234-1234-123456789abc'
-        self.observe('Working')
-        server.task_user_delivery(self.entry)
-        server.NOTIFIER = self.notifier()
-        self.observe('Working')
-        self.finish()
-        server.NOTIFIER = self.notifier()
-        self.observe('Working')
-        self.finish()
-        self.assertEqual(self.deliveries(), [('important', False), ('low', False)])
-
-    def test_send_in_the_settle_window_belongs_to_the_next_turn(self):
-        server.NOTIFIER = self.notifier(settle=4)  # the default settle window
-        self.observe('Working')
-        self.finish()  # the agent turn is Idle; the settle window is still open
-        self.send.assert_not_called()
-        self.clock.return_value += 2
-        server.task_user_delivery(self.entry)  # Mak writes before the window closes
-        self.finish(duration=2)
-        self.observe('Working')
-        self.finish()
-        self.finish(duration=4)
-        self.assertEqual(self.deliveries(), [('low', False), ('important', False)])
-
-    def test_restart_that_first_sees_idle_ends_the_turn_mak_started(self):
-        self.entry['thread'] = '12345678-1234-1234-1234-123456789abc'
-        for label, reply_after_send, expected in (('reply after the send', 3, 'low'),
-                                                  ('reply before the send', -3, 'important'),
-                                                  ('no reply time', None, 'important')):
-            with self.subTest(label):
-                self.turns.unlink(missing_ok=True)
+    def test_mak_send_to_an_opened_tab_does_not_raise_its_finish(self):
+        # Only the tab's opener decides; Mak gets these finishes with Low delivery on.
+        for steer in (False, True):
+            with self.subTest(steer=steer):
                 self.send.reset_mock()
-                server.NOTIFIER = self.notifier()
-                self.observe('Working')
-                self.clock.return_value += 1
-                sent = self.clock.return_value
                 server.task_user_delivery(self.entry)
-                finished = Mock(return_value=None if reply_after_send is None else sent + reply_after_send)
-                self.clock.return_value += 6
-                server.NOTIFIER = self.notifier(finished_at=finished)  # the backend restarts after the turn ended
-                self.observe('Idle')
-                finished.assert_called_once_with(self.entry)
                 self.observe('Working')
+                if steer:
+                    server.task_user_delivery(self.entry)
                 self.finish()
-                self.assertEqual(self.deliveries(), [(expected, False)])
-
-    def test_sends_in_two_consecutive_turns_each_prove_their_turn(self):
-        server.NOTIFIER = self.notifier(settle=4)
-        self.observe('Working')
-        server.task_user_delivery(self.entry)  # Mak steers the running turn
-        self.finish()  # Idle; the settle window is open
-        self.clock.return_value += 2
-        server.task_user_delivery(self.entry)  # Mak's next message, before the window closes
-        self.finish(duration=2)
-        self.observe('Working')
-        self.finish()
-        self.finish(duration=4)
-        self.assertEqual(self.deliveries(), [('important', False), ('important', False)])
-
-    def test_restart_reconciles_on_the_first_idle_after_unavailable(self):
-        self.entry['thread'] = '12345678-1234-1234-1234-123456789abc'
-        self.observe('Working')
-        server.task_user_delivery(self.entry)
-        sent = self.clock.return_value
-        finished = Mock(return_value=sent + 3)
-        self.clock.return_value += 6
-        server.NOTIFIER = self.notifier(finished_at=finished)
-        self.observe('Unavailable')
-        finished.assert_not_called()
-        self.clock.return_value += 1
-        self.observe('Idle')
-        finished.assert_called_once_with(self.entry)
-        self.observe('Working')
-        self.finish()
-        self.observe('Working')
-        self.finish()
-        self.assertEqual(self.deliveries(), [('low', False), ('low', False)])
-        finished.assert_called_once()
-
-    def test_restart_that_first_sees_a_turn_running_does_not_reconcile(self):
-        self.observe('Working')
-        server.task_user_delivery(self.entry)
-        finished = Mock(return_value=self.clock.return_value + 3)
-        for state in ('Working', 'Approval', 'Input needed'):
-            with self.subTest(state=state):
-                server.NOTIFIER = self.notifier(finished_at=finished)
-                self.observe(state)
-                self.observe('Idle')
-        finished.assert_not_called()
-
-    def test_first_idle_reads_the_transcript_only_for_pending_proof(self):
-        finished = Mock(return_value=None)
-        server.NOTIFIER = self.notifier(finished_at=finished)
-        self.observe('Idle')
-        finished.assert_not_called()
+                self.assertEqual(self.deliveries(), [('low', False)])
 
     def test_opened_tab_keeps_urgent_notifications(self):
         server.NOTIFIER = self.notifier(reply=lambda _: 'Work continues.\nNext: Choose a branch.\nNeeds you: yes')
@@ -403,63 +306,6 @@ class OpenedTabPushTests(unittest.TestCase):
             self.finish(state=state)
         self.assertEqual(self.deliveries(), [('urgent', True)] * 3)
         self.assertEqual(self.send.call_args.args[0]['body'], 'Needs you: Choose a branch.')
-
-    def test_short_dropped_turn_consumes_mak_send(self):
-        self.observe('Working')
-        server.task_user_delivery(self.entry)
-        self.finish(duration=1)
-        self.send.assert_not_called()
-        self.observe('Working')
-        self.finish()
-        self.assertEqual(self.deliveries(), [('low', False)])
-
-    def test_watched_or_muted_turn_consumes_mak_send(self):
-        for option, skipped, allowed in (('watching', True, False), ('muted', ('%1',), ())):
-            with self.subTest(option=option):
-                suppress = Mock(return_value=skipped)
-                server.NOTIFIER = self.notifier(**{option: suppress})
-                self.send.reset_mock()
-                self.clock.return_value += 1
-                self.observe('Working')
-                server.task_user_delivery(self.entry)
-                self.finish()
-                self.send.assert_not_called()
-                suppress.return_value = allowed
-                self.observe('Working')
-                self.finish()
-                self.assertEqual(self.deliveries(), [('low', False)])
-
-    def test_thread_change_does_not_carry_mak_send_proof(self):
-        first = '12345678-1234-1234-1234-123456789abc'
-        second = '12345678-1234-1234-1234-123456789def'
-        for before, after in ((first, second), (first, None), (None, first)):
-            with self.subTest(before=before, after=after):
-                server.NOTIFIER = self.notifier()
-                self.send.reset_mock()
-                self.clock.return_value += 1
-                self.entry['thread'] = before
-                server.task_user_delivery(self.entry)
-                self.entry['thread'] = after
-                self.observe('Working')
-                self.finish()
-                self.assertEqual(self.deliveries(), [('low', False)])
-
-    def test_turn_store_discards_old_or_malformed_proof(self):
-        now = self.clock.return_value
-        for contents in ('{truncated', json.dumps({
-                '%1': {'thread': None, 'sends': [now - 8 * 86400], 'ended_at': 0},
-                '%3': {'thread': None, 'sends': [now - 8 * 86400], 'ended_at': 0},
-                '%4': {'thread': None, 'sends': ['bad'], 'ended_at': 0},
-                '%5': {'thread': None, 'user_at': now, 'ended_at': 0},
-        })):
-            with self.subTest(contents=contents):
-                self.turns.write_text(contents)
-                server.NOTIFIER = self.notifier()
-                self.send.reset_mock()
-                self.observe('Working')
-                self.finish()
-                self.assertEqual(self.deliveries(), [('low', False)])
-                self.assertEqual(set(push.load(self.turns)), {'%1'})
 
     def test_tmux_read_failure_clears_previous_opened_tabs(self):
         self.observe('Working')
