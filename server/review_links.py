@@ -1370,8 +1370,8 @@ def _idle_source(link, cap, turn_read):
                       (finished_at is None or finished_at >= sent_at))
         if grant_marker is not None:
             # A start time comes from a prompt with a reply. An old watcher may already have recorded its finish.
-            later_turn = _is_time(started_at) and (finished_at is None or finished_at >= started_at)
-            if after_send and (source == 'review-grant' or later_turn or feedback['phase'] == 'working' and fresh):
+            if after_send and (source == 'review-grant' or _is_time(started_at)
+                               or feedback['phase'] == 'working' and fresh):
                 cap.pop('feedback_turn')
                 pending = [marker for marker in pending if marker != grant_marker]
                 if pending:

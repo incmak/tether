@@ -1440,16 +1440,17 @@ class ReviewLinksTests(unittest.TestCase):
                 agent_tabs.link_pair({'worker': '%13', 'reviewer': '%21'}, self.entries, self.reply)
         return reviewer
 
-    def assert_grant_review_requested(self, reviewer):
+    def assert_grant_review_requested(self, reviewer, *, limit=7, mak_grants=1):
         self.send.assert_called_once()
         target, message, state = self.send.call_args.args
         self.assertEqual((target, state), (reviewer, 'Idle'))
         self.assertRegex(message, REVIEW_REQUEST)
         self.assertIn('a' * 40, message)
         link, = self.links()
-        self.assertEqual((link['limit'], link['mak_grants']), (7, 1))
+        self.assertEqual((link.get('limit'), link.get('mak_grants')), (limit, mak_grants))
         self.assertNotIn('feedback_turn', link)
         self.assertNotIn('review_prompts', link)
+        self.assertNotIn('review_turn_at', link)
         self.assertTrue(link['awaiting'])
 
     def test_grant_reviews_after_worker_starts_a_new_reviewer_mid_turn(self):
@@ -1489,8 +1490,24 @@ class ReviewLinksTests(unittest.TestCase):
         self.assert_grant_review_requested(reviewer)
 
     def test_grant_does_not_review_the_old_commit_without_post_grant_work(self):
+        self.worker.update(agent='claude', registry='/r')
         sent, _ = self.send_grant_and_stop_review()
         self.replacement_reviewer(new_tab=True)
+        transcript = Path(self.worker['transcript'])
+        started = int(sent) - 20
+        for finished in (started + 1, int(sent) + 1):
+            with self.subTest(finished=finished):
+                write_records(transcript, [
+                    claude('user', 'Old work.', timestamp=datetime.fromtimestamp(started, timezone.utc).isoformat()),
+                    claude_final('Done.') | {'timestamp': datetime.fromtimestamp(finished, timezone.utc).isoformat()},
+                    CLAUDE_DONE,
+                ])
+                self.assertEqual(self.turn_source(self.worker), ('user', started, finished))
+                self.observe()
+                self.send.assert_not_called()
+                self.assertEqual(self.links()[0]['review_prompts'], [['review-grant', sent]])
+
+        write_records(transcript, [])
         self.assertEqual(self.turn_source(self.worker), ('unknown', None, None))
         self.observe()
         self.send.assert_not_called()
@@ -1499,21 +1516,53 @@ class ReviewLinksTests(unittest.TestCase):
         self.assertEqual(self.links()[0]['feedback_turn'], {'phase': 'pending', 'sent_at': sent})
 
     def test_grant_waits_on_a_finish_without_a_start_until_work_is_observed(self):
+        self.worker.update(agent='claude', registry='/r')
         sent, _ = self.send_grant_and_stop_review()
         reviewer = self.replacement_reviewer(new_tab=True)
         transcript = Path(self.worker['transcript'])
-        for offset, observed in ((1, False), (3, True)):
-            if observed:
-                self.observe(**{'%13': 'Working'})
-            finished = int(sent) + offset
-            write_records(transcript, [dict(codex('assistant', 'The prompt is outside this transcript.'),
-                                            timestamp=datetime.fromtimestamp(finished, timezone.utc).isoformat())])
-            self.assertEqual(self.turn_source(self.worker), ('unknown', None, finished))
-            self.observe(**{'%13': 'Idle'})
-            if not observed:
-                self.send.assert_not_called()
-                self.assertEqual(self.links()[0]['review_prompts'], [['review-grant', sent]])
+        finished = int(sent) + 1
+        reply = claude_final('Done.') | {'timestamp': datetime.fromtimestamp(finished, timezone.utc).isoformat()}
+        write_records(transcript, [reply, CLAUDE_DONE])
+        self.assertEqual(self.turn_source(self.worker), ('unknown', None, finished))
+        self.observe()
+        self.send.assert_not_called()
+        self.assertEqual(self.links()[0]['review_prompts'], [['review-grant', sent]])
+
+        self.observe(**{'%13': 'Working'})
+        wakeup = {'type': 'system', 'subtype': 'scheduled_wakeup'}
+        write_records(transcript, [wakeup, reply, CLAUDE_DONE])
+        self.assertEqual(self.turn_source(self.worker), ('background', None, finished))
+        self.observe(**{'%13': 'Idle'})
+        self.send.assert_not_called()  # The worker went idle but the transcript still shows the same finish.
+        self.assertEqual(self.links()[0]['feedback_turn'], {'phase': 'working', 'sent_at': sent})
+
+        finished += 2
+        reply['timestamp'] = datetime.fromtimestamp(finished, timezone.utc).isoformat()
+        write_records(transcript, [wakeup, reply, CLAUDE_DONE])
+        self.assertEqual(self.turn_source(self.worker), ('background', None, finished))
+        self.observe()
         self.assert_grant_review_requested(reviewer)
+
+    def test_mak_prompt_after_grant_restarts_the_cap_and_requests_review(self):
+        self.worker.update(agent='claude', registry='/r')
+        sent, _ = self.send_grant_and_stop_review()
+        reviewer = self.replacement_reviewer(new_tab=True)
+        self.observe(**{'%13': 'Working'})
+        old_cap, = (row for row in self.rows() if row.get('cap'))
+        self.assertTrue(old_cap['counts'])
+        started = int(sent) + 1
+        write_records(Path(self.worker['transcript']), [
+            claude('user', 'Start the review over.', timestamp=datetime.fromtimestamp(started, timezone.utc).isoformat()),
+            claude_final('Done.') | {'timestamp': datetime.fromtimestamp(started + 1, timezone.utc).isoformat()},
+            CLAUDE_DONE,
+        ])
+        self.assertEqual(self.turn_source(self.worker), ('user', started, started + 1))
+        self.observe(**{'%13': 'Idle'})
+        self.assert_grant_review_requested(reviewer, limit=None, mak_grants=None)
+        cap, = (row for row in self.rows() if row.get('cap'))
+        self.assertNotEqual(cap['cap_reset'], old_cap['cap_reset'])
+        self.assertFalse(cap.get('counts'))
+        self.assertNotIn('grant_rounds', cap)
 
     def test_grant_stuck_in_the_store_resumes_when_the_watcher_restarts(self):
         sent, finished = 1000, 1010
