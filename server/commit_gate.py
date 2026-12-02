@@ -1138,6 +1138,11 @@ def _tree(folder):
     return root if os.path.isabs(root) else None
 
 
+def live_worktree_root(folder):
+    """The top-level folder of the worktree Git resolves from folder now, or None when Git cannot tell."""
+    return _tree(folder)
+
+
 def _git_path(folder, *args, deadline=None):
     shown = _git(folder, 'rev-parse', '--path-format=absolute', *args, text=False, deadline=deadline)
     if shown is None or shown.returncode != 0:

@@ -8637,6 +8637,38 @@ class ApprovalTurnWorktreeTests(ApprovalTurnFixture):
         self.deliver_approval(replacement)
         self.assertNotIn("approved_commit", self.saved_link())
 
+    def test_first_request_binds_nested_checkout_when_row_head_read_fails(self):
+        outer = self.root / "outer"
+        nested = outer / "nested"
+        self.git("init", "-q", str(outer))
+        self.git("init", "-q", str(nested))
+        self.git("commit", "-qm", "Nested change", "--allow-empty", cwd=nested)
+        nested_head = self.git("rev-parse", "HEAD", cwd=nested)
+        self.gate_log.write_text("", encoding="utf-8")
+        self.record_gate_check(**self.gate_fields(outer, unborn=True))
+        self.worker["cwd"] = str(nested)
+        read_head = review_scope.head
+        row_reads = []
+
+        def head(path):
+            result = read_head(path)
+            if path == str(outer):
+                row_reads.append(result)
+            return result
+
+        with patch.object(review_scope, "head", side_effect=head):
+            self.worker_turn()
+        self.assertIn(None, row_reads, "Expected a failed HEAD read for the gate row")
+        self.send.assert_called_once()
+        self.assertEqual(self.send.call_args.args[0], self.reviewer)
+        self.assertIn(f"Commit under review: {nested_head} in {shlex.quote(str(nested))}",
+                      self.send.call_args.args[1])
+        link = self.saved_link()
+        self.assertEqual(link["review_commit"], nested_head)
+        key = commit_gate.live_git_dir_key(str(nested))
+        self.assertIsNotNone(key)
+        self.assertEqual(link["review_git_dir"], dict(zip(("path", "dev", "ino"), key)))
+
     def test_first_request_is_unbound_when_repo_read_crosses_replacement(self):
         head = self.git("rev-parse", "HEAD", cwd=self.reviewed)
         read = server.review_scope.repo_identity

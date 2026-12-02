@@ -438,19 +438,29 @@ def _review_target(entry):
         return folder, None
     fallback = agent_folder(entry)
     # B524: the selected row's HEAD read failed, for example between a worktree move and the add of its replacement.
-    # A fallback inside that row's worktree is checked against the row's identity, not against what is there now.
-    if unread is not None and fallback and _within(fallback, unread['folder']):
+    # A fallback in that row's worktree is checked against the row's identity, not against what is there now.
+    if unread is not None and fallback and _in_row_worktree(fallback, unread['folder']):
         return fallback, commit_gate.git_dir_key(unread.get('git_dir'))
     return fallback, None
 
 
-def _within(path, root):
-    """Whether path is root or inside it, after symlinks. A missing path resolves by its text."""
+def _in_row_worktree(path, root):
+    """Whether path is in the worktree at root, after symlinks. A path under root that is its own Git checkout (a
+    nested repository or linked worktree) is not. When Git cannot read the top-level folder (a moved worktree), a path
+    under root is: the row's identity then decides, as it does for a replacement whose top-level folder is root."""
     try:
         path, root = os.path.realpath(path), os.path.realpath(root)
     except (OSError, TypeError, ValueError):
         return False
-    return path == root or path.startswith(root.rstrip(os.sep) + os.sep)
+    if path != root and not path.startswith(root.rstrip(os.sep) + os.sep):
+        return False
+    top = commit_gate.live_worktree_root(path)
+    if top is None:
+        return True
+    try:
+        return os.path.realpath(top) == root
+    except (OSError, TypeError, ValueError):
+        return True
 
 
 def review_folder(entry):
