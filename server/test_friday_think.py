@@ -34,6 +34,8 @@ class ThinkingTests(unittest.TestCase):
         self.enterContext(patch.object(paths, 'TETHER', self.root / 'tether'))
         self.enterContext(patch.object(paths, 'CLAUDE_JSON', self.root / 'claude.json'))
         self.enterContext(patch.object(think, '_last_sweep', float('-inf')))
+        self.enterContext(patch.object(think, '_tickets', {}))
+        self.enterContext(patch.object(think, '_ticket_outcomes', {}))
         self.enterContext(patch.object(drafts.helper_close.groups, 'closing', return_value=nullcontext()))
         self.enterContext(patch.object(drafts.helper_close.auto_resume, 'forget_pane'))
         self.enterContext(patch.object(drafts.helper_close, 'release_reviews'))
@@ -665,6 +667,35 @@ class ThinkingTests(unittest.TestCase):
     def assert_ticket_refused(self, action, body):
         self.assertEqual(self.request('POST', '/' + action, body),
                          (403, {'error': 'Friday did not approve this message.'}))
+
+    def test_resolve_revokes_an_unused_ticket_and_requires_friday_auth(self):
+        self.ready()
+        fields = dict(id='T1', pane=PANE, thread=THREAD, text='Add a lamp.')
+        approved = dict(ticket=self.mint('say', fields))
+        self.assertEqual(self.ticket('resolve', approved, token=None)[0], 403)
+        self.assertEqual(self.ticket('resolve', approved), (200, {'outcome': 'revoked'}))
+        self.assert_ticket_refused('say', dict(fields, **approved))
+        self.assertEqual(self.ticket('resolve', approved), (200, {'outcome': 'unknown'}))
+
+    def test_resolve_reports_pending_and_the_outcome_of_say(self):
+        self.ready()
+        for raises, outcome in ((False, 'accepted'), (True, 'failed')):
+            with self.subTest(outcome=outcome):
+                fields = dict(id='T1', pane=PANE, thread=THREAD, text=f'Add a {outcome} lamp.')
+                approved = dict(ticket=self.mint('say', fields))
+
+                def say(*args, **kwargs):
+                    self.assertEqual(self.ticket('resolve', approved), (200, {'outcome': 'pending'}))
+                    self.assert_ticket_refused('say', dict(fields, **approved))
+                    if raises:
+                        raise OSError('Could not say the words.')
+                    return {'id': 'T1', 'n': 2, 'state': 'thinking'}
+
+                with patch.object(think, 'say', side_effect=say):
+                    self.assertEqual(self.request('POST', '/say', dict(fields, **approved))[0], 503 if raises else 200)
+                self.assertEqual(self.ticket('resolve', approved), (200, {'outcome': outcome}))
+                self.advance(think.TICKET_TTL)
+                self.assertEqual(self.ticket('resolve', approved), (200, {'outcome': 'unknown'}))
 
     def test_start_ticket_binds_all_fields_and_is_single_use_with_expiry(self):
         fields = dict(title='Office', first='Keep the window.')

@@ -48,6 +48,7 @@ STORE_ERROR = 'Saved thinking chats could not be read.'
 TICKET_REFUSED = 'Friday did not approve this message.'
 TICKET_TTL = 120
 _tickets = {}
+_ticket_outcomes = {}
 _ticket_lock = threading.Lock()
 THINK_RULES = """You are Mak's thinking partner. Mak talks by voice through Friday, a voice assistant; each user turn is Mak's words
 as heard by speech-to-text, so expect transcription errors and ask when a word is unclear. Answer like a sharp
@@ -672,6 +673,8 @@ def _ticket_fields(action, body):
 def _prune_tickets(now):
     for ticket in [key for key, entry in _tickets.items() if entry[2] <= now]:
         del _tickets[ticket]
+    for ticket in [key for key, (_, expires) in _ticket_outcomes.items() if expires <= now]:
+        del _ticket_outcomes[ticket]
 
 
 def _mint_ticket(action, fields, runtime):
@@ -686,10 +689,22 @@ def _mint_ticket(action, fields, runtime):
 
 def _consume_ticket(ticket, action, fields, runtime):
     with _ticket_lock:
-        _prune_tickets(runtime.monotonic())
+        now = runtime.monotonic()
+        _prune_tickets(now)
         entry = _tickets.pop(ticket, None) if isinstance(ticket, str) else None
-    if entry is None or entry[:2] != (action, fields):
-        raise notes.NotesError(TICKET_REFUSED, 403)
+        matches = entry is not None and entry[:2] == (action, fields)
+        if entry is not None and entry[0] == 'say':
+            _ticket_outcomes[ticket] = ('pending' if matches else 'failed', now + TICKET_TTL)
+        if not matches:
+            raise notes.NotesError(TICKET_REFUSED, 403)
+
+
+def _resolve_ticket(ticket, runtime):
+    with _ticket_lock:
+        _prune_tickets(runtime.monotonic())
+        if _tickets.pop(ticket, None) is not None:
+            return 'revoked'
+        return _ticket_outcomes.get(ticket, ('unknown', None))[0]
 
 
 def friday_ticket(handler, *, runtime_factory):
@@ -705,10 +720,16 @@ def friday_ticket(handler, *, runtime_factory):
         if len(raw) != size:
             raise ValueError('Incomplete request.')
         body = json.loads(raw)
-        if not isinstance(body, dict) or (action := body.get('action')) not in ('start', 'say'):
-            raise ValueError('Use a start or say action.')
-        fields = _ticket_fields(action, body)
+        if not isinstance(body, dict) or (action := body.get('action')) not in ('start', 'say', 'resolve'):
+            raise ValueError('Use a start, say or resolve action.')
         runtime = runtime_factory()
+        if action == 'resolve':
+            ticket = body.get('ticket')
+            if not isinstance(ticket, str) or not ticket:
+                raise ValueError('Use a ticket.')
+            handler.respond(200, {'outcome': _resolve_ticket(ticket, runtime)})
+            return
+        fields = _ticket_fields(action, body)
         if action == 'start':
             title, first, chat, skill = fields
             _start_title(title)
@@ -777,9 +798,19 @@ def serve(handler, body, *, runtime):
             raise notes.NotesError('Use a JSON object.')
         if action in ('start', 'say'):
             fields = _ticket_fields(action, body)
-            _consume_ticket(body.get('ticket'), action, fields, runtime)
-            write = start if action == 'start' else say
-            result = write(*fields, runtime=runtime)
+            ticket = body.get('ticket')
+            _consume_ticket(ticket, action, fields, runtime)
+            if action == 'start':
+                result = start(*fields, runtime=runtime)
+            else:
+                outcome = 'failed'
+                try:
+                    result = say(*fields, runtime=runtime)
+                    outcome = 'accepted'
+                finally:
+                    with _ticket_lock:
+                        if ticket in _ticket_outcomes:
+                            _ticket_outcomes[ticket] = (outcome, _ticket_outcomes[ticket][1])
         elif action in ('close', 'asked'):
             ident = _identifier(body.get('id'))
             if action == 'asked':

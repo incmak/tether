@@ -4008,25 +4008,42 @@ class FridayAPITests(unittest.IsolatedAsyncioTestCase):
         await self.check_thinking_say_after_interruption({'ok': True}, 'B')
 
     async def test_think_say_keeps_unsent_speech_after_a_failure(self):
-        await self.check_thinking_say_after_interruption({'error': 'Could not relay.'}, 'A B')
+        await self.check_thinking_say_after_interruption({'error': 'Could not relay.'}, 'A B', outcome='failed')
 
-    async def check_thinking_say_after_interruption(self, first_result, next_text):
+    async def test_think_say_uses_the_ticket_when_the_browser_reply_is_lost(self):
+        await self.check_thinking_say_after_interruption({'error': 'Failed to fetch'}, 'B', outcome='accepted')
+
+    async def test_think_say_retries_the_words_only_after_revocation(self):
+        await self.check_thinking_say_after_interruption({'error': 'Failed to fetch'}, 'A B', outcome='revoked')
+
+    async def check_thinking_say_after_interruption(self, first_result, next_text, *, outcome=None):
         first = {'role': 'user', 'content': 'A'}
         history = [{'role': 'assistant', 'content': 'What would you like to discuss?'}, first]
         grant = dict(id='T1', pane='%12', thread='actual-thread', role=friday.THINK_ROLE)
         live = dict(grant, state='ready', role_ok=True)
-        sent = []
+        dispatched, sent = [], []
 
         def record_result(args):
+            dispatched.append(args['text'])
+            if len(dispatched) == 1:
+                if outcome in (None, 'accepted'):
+                    sent.append(args['text'])
+                return first_result
             sent.append(args['text'])
-            return first_result if len(sent) == 1 else {'ok': True}
+            return {'ok': True}
 
         with patch.object(friday, 'resolve_think_grant', return_value=live), patch.object(
-                friday, 'mint_think_ticket', return_value='test-ticket'):
+                friday, 'mint_think_ticket', side_effect=['first-ticket', 'second-ticket']), patch.object(
+                friday, 'resolve_think_ticket', return_value=outcome) as resolve:
             _, frames = await self.tool_flow(history, [('', 1, [('think_say', {'text': 'A'}, record_result)]),
                 ('', 1, [('think_say', {'text': next_text}, record_result)])], think_grant=grant, next_speech='B')
         self.assertEqual(frames.count(('dispatch', 'think_say')), 2)
-        self.assertEqual(sent, ['A', next_text])
+        self.assertEqual(dispatched, ['A', next_text])
+        self.assertEqual(sent, ['A', 'B'] if outcome in (None, 'accepted') else ['A B'])
+        if outcome is None:
+            resolve.assert_not_called()
+        else:
+            resolve.assert_called_once_with('first-ticket')
 
     async def late_thinking_say(self, first_result, next_text, *, late_result_at='check', next_speech='B'):
         first = {'role': 'user', 'content': 'A'}
@@ -4036,7 +4053,8 @@ class FridayAPITests(unittest.IsolatedAsyncioTestCase):
         responses = [('', 1, [('think_say', {'text': 'A'}, first_result)]),
                      ('', 1, [('think_say', {'text': next_text}, {'ok': True})])]
         with patch.object(friday, 'resolve_think_grant', return_value=live), patch.object(
-                friday, 'mint_think_ticket', return_value='test-ticket') as mint:
+                friday, 'mint_think_ticket', return_value='test-ticket') as mint, patch.object(
+                friday, 'resolve_think_ticket', return_value='failed'):
             session, frames = await self.tool_flow([first], responses, think_grant=grant, next_speech=next_speech,
                 late_result_at=late_result_at, before_tool_calls=lambda session: runs.append(session.llm.tool_run))
         sent = [call.args[1]['text'] for call in mint.call_args_list]
@@ -4156,7 +4174,7 @@ class FridayAPITests(unittest.IsolatedAsyncioTestCase):
                     ('B', 'C'), ('A', while_sending, after_success), after_tools, aggregate=aggregate)
                 self.assertEqual(dispatches, 2)
                 self.assertEqual(sent, ['A', 'B C'])
-                self.assertIn('Still sending your last words to Claude. I can send the rest on your next turn.', spoken)
+                self.assertIn(friday.THINK_RELAY_IN_FLIGHT, spoken)
 
     async def test_think_say_out_of_order_success_keeps_the_newer_boundary(self):
         async def after_tools(number, session, finish_first):
@@ -4171,24 +4189,89 @@ class FridayAPITests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(dispatches, 3)
         self.assertEqual(sent, ['A B', 'A', 'C'])
 
-    async def test_think_say_browser_timeout_holds_relay_until_late_success(self):
+    async def test_think_say_browser_timeout_recovers_accepted_words_without_a_browser_reply(self):
         async def after_tools(number, session, finish_first):
             llm = session.llm
             if number == 0:
+                self.assertEqual(session.last_dispatch['text'], 'A')
                 deadline = llm.browser_deadlines['0-0']
                 deadline.task.cancel()
                 with patch.object(llm, 'browser_deadline', AsyncMock()):
                     await llm.expire_browser_tool('0-0', deadline, llm.tool_run)
-            elif number == 1:
-                self.assertIsNone(session.think_grant.get('speech_boundary'))
-                await finish_first()
+                self.assertEqual(session.think_grant['speech_boundary']['content'], 'A')
 
-        _, dispatches, sent, spoken = await self.overlapping_thinking_say(
-            ('B', 'C'), ('A', 'B', 'B C'), after_tools)
+        with patch.object(friday, 'resolve_think_ticket', return_value='accepted') as resolve:
+            _, dispatches, sent, spoken = await self.overlapping_thinking_say(('B',), ('A', 'B'), after_tools)
+        resolve.assert_called_once_with('test-ticket')
         self.assertEqual(dispatches, 2)
-        self.assertEqual(sent, ['A', 'B C'])
-        self.assertEqual(spoken, [friday.BROWSER_TIMEOUT_ACTION,
-            'Still sending your last words to Claude. I can send the rest on your next turn.', 'Asking Claude.'])
+        self.assertEqual(sent, ['B'])
+        self.assertEqual(spoken, ['Asking Claude.', 'Asking Claude.'])
+
+    async def test_think_say_holds_uncertain_words_until_a_later_resolve_answers(self):
+        for uncertain in ('pending', 'unknown', friday.friday_notes.NotesError('Unavailable.', 503)):
+            with self.subTest(uncertain=uncertain):
+                grant = dict(id='T1', pane='%12', thread='actual-thread', role=friday.THINK_ROLE)
+                live = dict(grant, state='ready', role_ok=True)
+                dispatched = []
+
+                def lose_reply(args):
+                    dispatched.append(args['text'])
+                    return {'error': 'Failed to fetch'}
+
+                def succeed(args):
+                    dispatched.append(args['text'])
+                    return {'ok': True}
+
+                async def after_tools(number, session, finish_first):
+                    if number < 2:
+                        self.assertIsNone(grant.get('speech_boundary'))
+                        self.assertEqual(grant['relay_inflight'].ticket, 'first-ticket')
+                        self.assertEqual(dispatched, ['A'])
+
+                with patch.object(friday, 'resolve_think_grant', return_value=live), patch.object(
+                        friday, 'mint_think_ticket', side_effect=['first-ticket', 'second-ticket']), patch.object(
+                        friday, 'resolve_think_ticket', side_effect=[uncertain, uncertain, 'accepted']) as resolve:
+                    _, frames = await self.tool_flow('A', [('', 1, [('think_say', {'text': 'A'}, lose_reply)]),
+                        ('', 1, [('think_say', {'text': 'A B'}, succeed)]),
+                        ('', 1, [('think_say', {'text': 'A B C'}, succeed)])],
+                        think_grant=grant, next_speech=('B', 'C'), after_tool_calls=after_tools)
+                self.assertEqual(resolve.call_args_list, [call('first-ticket')] * 3)
+                self.assertEqual(dispatched, ['A', 'B C'])
+                self.assertIn(friday.THINK_RELAY_IN_FLIGHT,
+                              [f.text for f in frames if isinstance(f, self.rt.TTSSpeakFrame)])
+
+    async def test_think_say_checks_carried_controls_and_exits_for_stop_or_talk(self):
+        for control, exits in (('Read all of it.', False), ('Stop the thinking chat.', True), ('Talk to you.', True)):
+            with self.subTest(control=control):
+                grant = dict(id='T1', pane='%12', thread='actual-thread', role=friday.THINK_ROLE,
+                             relay_speech=[{'role': 'user', 'content': control}])
+                live = dict(grant, state='ready', role_ok=True)
+                with patch.object(friday, 'resolve_think_grant', return_value=live), patch.object(
+                        friday, 'mint_think_ticket') as mint:
+                    session, frames = await self.tool_flow('B', [('', 1, [('think_say', {'text': 'B'}, {'ok': True})])],
+                                                           think_grant=grant)
+                mint.assert_not_called()
+                self.assertNotIn(('dispatch', 'think_say'), frames)
+                self.assertIs(session.think_grant, None if exits else grant)
+
+    async def test_think_say_checks_the_final_join_after_the_boundary_moves(self):
+        grant = dict(id='T1', pane='%12', thread='actual-thread', role=friday.THINK_ROLE)
+        live = dict(grant, state='ready', role_ok=True)
+        first = {'role': 'user', 'content': 'A.'}
+
+        def move_boundary_at_dispatch(session):
+            async def refresh():
+                grant['speech_boundary'] = first
+                return grant, live
+
+            session.refresh_think_grant = refresh
+
+        words = [first, {'role': 'user', 'content': 'Read all'}, {'role': 'user', 'content': 'of it.'}]
+        with patch.object(friday, 'mint_think_ticket') as mint:
+            _, frames = await self.tool_flow(words, [('', 1, [('think_say', {'text': 'A. Read all of it.'}, {'ok': True})])],
+                                             think_grant=grant, before_tool_calls=move_boundary_at_dispatch)
+        mint.assert_not_called()
+        self.assertNotIn(('dispatch', 'think_say'), frames)
 
     async def test_think_say_checks_controls_in_either_utterance(self):
         grant = dict(id='T1', pane='%12', thread='actual-thread', role=friday.THINK_ROLE)
@@ -4693,7 +4776,8 @@ class FridayAPITests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn(('dispatch', 'think_say'), frames)
         self.assertIn(('page', {'t': 'thinking', 'd': None}), frames)
         self.assertIn(friday.friday_think.GONE, [frame.text for frame in frames if isinstance(frame, self.rt.TTSSpeakFrame)])
-        with patch.object(friday, 'resolve_think_grant', return_value=live):
+        with patch.object(friday, 'resolve_think_grant', return_value=live), patch.object(
+                friday, 'resolve_think_ticket', return_value='failed'):
             session, frames = await self.tool_flow('Try a STANDING desk.', [('', 1, [
                 ('think_say', args, {'error': friday.friday_think.GONE})])], think_grant=grant)
         self.assertIsNone(session.think_grant)
