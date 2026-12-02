@@ -337,6 +337,19 @@ async function main() {
         await toast.waitFor({ state: 'detached' })
       }
 
+      // The settings toast (LevelUndo.tsx) uses the same classes: text, an optional Undo, then Dismiss at the right edge.
+      for (const withUndo of [false, true]) {
+        const edge = await page.evaluate(withUndo => {
+          const region = document.createElement('div'); region.className = 'undo-toast-region'
+          region.innerHTML = `<div class="toast undo-toast"><span class="undo-toast-text">Codex level is now 3</span>${withUndo ? '<button type="button" class="undo-toast-action">Undo</button>' : ''}<button type="button" class="icon-button undo-toast-close" aria-label="Dismiss">×</button></div>`
+          document.body.append(region)
+          const box = region.firstElementChild.getBoundingClientRect(), close = region.querySelector('.undo-toast-close').getBoundingClientRect()
+          region.remove()
+          return box.right - close.right
+        }, withUndo)
+        check(`${width}px: a settings toast keeps Dismiss at the right edge${withUndo ? ' after Undo' : ''}`, edge < 12, String(edge))
+      }
+
       // Open from the toast shows the started tab's chat, also from another screen. A name with backticks shows whole.
       await page.locator('.phone-tabbar button', { hasText: 'Files' }).click()
       await page.locator('.phone-tabbar button[aria-current="page"]', { hasText: 'Files' }).waitFor()

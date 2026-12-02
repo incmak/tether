@@ -2201,10 +2201,11 @@ button.live-chip:active { background: var(--line); }
 .undo-toast { display: flex; flex-wrap: wrap; align-items: center; gap: 0 4px; max-width: 560px; margin: 0; padding: 6px 6px 6px 16px; pointer-events: auto; box-shadow: 0 6px 24px rgb(0 0 0 / 0.14); }
 .undo-toast-text { flex: 1 1 14em; min-width: 0; overflow-wrap: anywhere; padding: 6px 8px 6px 0; }
 /* The restart toast places its own buttons on a second row (below). */
-/* Undo sits at the right of the text. History and Dismiss form one group that wraps as a unit and keeps to the right
+/* Whatever follows the text sits at its right (Undo, or Dismiss alone in a settings toast, LevelUndo.tsx); Open keeps
+   its own margin. History and Dismiss form one group that wraps as a unit and keeps to the right
    edge. On one row the text takes the free space, so these margins are 0 there. The restart toast places its own
    buttons (below). */
-.undo-toast:not(.undo-toast-restart) .undo-toast-text + .undo-toast-action { margin-left: auto; }
+.undo-toast:not(.undo-toast-restart) .undo-toast-text + :not(.undo-toast-open) { margin-left: auto; }
 .undo-toast-tools { display: flex; flex: none; align-items: center; gap: 4px; margin-left: auto; }
 .undo-toast-restart .undo-toast-tools { display: contents; }
 /* The name of a tab New task started: "Started tab Fix the rail", with the name in bold. */
