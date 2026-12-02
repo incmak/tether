@@ -74,29 +74,6 @@ const closedTabPositions = new Map<string, TabSnapshot>()
 const positionOf = (element: HTMLElement): TabPosition => ({ left: element.offsetLeft, top: element.offsetTop, width: element.offsetWidth, height: element.offsetHeight })
 const tabTransform = (position: TabPosition, dx = 0) => `translate(${position.left + dx}px, ${position.top}px)`
 
-// Measure the shown stack with the same flex strip that sizes plain desktop tabs.
-function measureShownTabs(strip: HTMLDivElement, shown: HTMLElement) {
-  const measure = document.createElement('div')
-  measure.className = strip.classList.contains('closable') ? 'pane-tabs closable' : 'pane-tabs'
-  measure.style.cssText = 'position:absolute; inline-size:max-content; block-size:0; visibility:hidden;'
-  measure.inert = true
-  for (const control of shown.querySelectorAll<HTMLElement>('[role="tab"], .tab-close')) {
-    const plain = control.cloneNode(true) as HTMLElement
-    plain.removeAttribute('id')
-    plain.removeAttribute('style')
-    const content = plain.querySelector('.stack-tab-content')
-    if (content) {
-      for (const wrapper of content.querySelectorAll('.stack-tab-chips, .stack-tab-from')) wrapper.replaceWith(...wrapper.childNodes)
-      content.replaceWith(...content.childNodes)
-    }
-    measure.append(plain)
-  }
-  strip.parentElement?.append(measure)
-  const width = measure.getBoundingClientRect().width
-  measure.remove()
-  return width
-}
-
 /** Place the pill `progress` (0..1) of the way from the active tab to the tab `toId`. `ms` animates the move. */
 export function movePill(strip: HTMLElement | null, toId: string | null, progress: number, ms = 0) {
   const finishing = ms > 0
@@ -168,7 +145,7 @@ export const PaneTabs = forwardRef<HTMLDivElement, Props>(function PaneTabs({ se
   const stackTracks: CSSProperties | undefined = stackRows && {
     gridTemplateColumns: stackRows.flatMap(({ tabs }) => [
       'max-content',
-      ...tabs.map(() => 'minmax(var(--stack-tab-min), 1fr)'),
+      ...tabs.map(() => 'minmax(var(--stack-tab-floor), 1fr)'),
     ]).join(' '),
   }
   const positions = useRef<TabSnapshot | null>(null)
@@ -180,43 +157,33 @@ export const PaneTabs = forwardRef<HTMLDivElement, Props>(function PaneTabs({ se
     const tabButtons = box.querySelectorAll<HTMLElement>('[role="tab"]')
     const openPills = [...box.querySelectorAll<HTMLElement>('.tab-stack[data-open] > .stack-pill')]
     const active = box.querySelector<HTMLElement>('[aria-selected="true"]')
-    const shown = active?.closest<HTMLElement>('.stack-tablist')
     const grouped = box.classList.contains('stack-tabs')
     const tabArea = grouped ? box.closest<HTMLElement>('.chat-header-tabs') : null
-    const tools = tabArea?.parentElement?.querySelector<HTMLElement>(':scope > .chat-header-tools')
+    const header = tabArea?.parentElement
+    const tools = header?.querySelector<HTMLElement>(':scope > .chat-header-tools')
     const details = tools?.querySelector<HTMLElement>('.chat-title')
-    const minimum = grouped ? parseFloat(getComputedStyle(box).getPropertyValue('--stack-tab-min')) : 0
-    let measuredStyle = ''
-    let naturalWidth = active ? Infinity : 0
-    if (grouped && !active) box.style.setProperty('--shown-tabs-width', '0px')
-    const measureReserve = (force = false) => {
-      if (!shown || !active) return
-      const { paddingInlineStart, paddingInlineEnd, columnGap, fontFamily, fontSize, fontWeight } = getComputedStyle(active)
-      const style = [paddingInlineStart, paddingInlineEnd, columnGap, fontFamily, fontSize, fontWeight].join('|')
-      if (force || style !== measuredStyle) {
-        const width = measureShownTabs(box, shown)
-        if (width > 0) {
-          naturalWidth = width
-          measuredStyle = style
-          box.style.setProperty('--shown-tabs-width', `${width}px`)
-        }
-      }
-    }
     const fitTools = () => {
-      if (!tabArea || !tools || !details) return
+      if (!header || !tabArea || !tools || !details) return
+      const scroll = box.scrollLeft
       tools.style.removeProperty('max-width')
-      // Keep the natural wrap decision. On a shared row, the details label can make room for a full tab.
-      if (naturalWidth >= minimum || tools.offsetTop !== tabArea.offsetTop) return
-      const needed = minimum - box.getBoundingClientRect().width
-      const spare = details.getBoundingClientRect().width - parseFloat(getComputedStyle(details).minWidth)
-      if (needed > 0 && needed <= spare) tools.style.maxWidth = `${tools.getBoundingClientRect().width - needed}px`
+      // Even if the natural layout wrapped, try one line with the details label shortened first.
+      const css = getComputedStyle(header)
+      const insets = parseFloat(css.paddingInlineStart) + parseFloat(css.paddingInlineEnd)
+        + parseFloat(css.borderInlineStartWidth) + parseFloat(css.borderInlineEndWidth)
+      const chrome = tabArea.getBoundingClientRect().width - box.getBoundingClientRect().width
+      const minimum = parseFloat(getComputedStyle(box).getPropertyValue('--stack-tab-min'))
+      const room = header.getBoundingClientRect().width - insets - chrome - minimum - (parseFloat(css.columnGap) || 0)
+      const natural = tools.getBoundingClientRect().width
+      const spare = Math.max(0, details.getBoundingClientRect().width - parseFloat(getComputedStyle(details).minWidth))
+      if (room < natural && room >= natural - spare) tools.style.maxWidth = `${room}px`
+      box.toggleAttribute('data-tools-wrap', tools.offsetTop !== tabArea.offsetTop)
+      // Measuring the natural toolbar can borrow the whole row and clamp the strip's scroll.
+      if (box.scrollLeft !== scroll) box.scrollLeft = scroll
     }
-    const measureLabels = () => { measureReserve(true); fitTools() }
     const updateCloseButtons = () => {
       if (!grouped) return
       for (const tab of tabButtons) tab.parentElement?.toggleAttribute('data-wide-close', tab.getBoundingClientRect().width >= 160)
     }
-    measureReserve()
     fitTools()
     updateCloseButtons()
     box.scrollLeft = scrollByStrip.get(key) ?? 0
@@ -268,28 +235,34 @@ export const PaneTabs = forwardRef<HTMLDivElement, Props>(function PaneTabs({ se
       box.querySelector<HTMLElement>('[aria-selected="true"]')?.focus({ preventScroll: true })
     }
     scrollByStrip.set(key, box.scrollLeft)
-    // A narrower strip must not push the open tab out of view. Only the strip's own width counts, so a tab
-    // that changes size never pulls back a strip the user scrolled.
+    // Resizing can temporarily give the strip its own row. Reveal after the header and strip settle.
     let width = box.clientWidth
+    let headerWidth = header?.getBoundingClientRect().width
     const observer = new ResizeObserver(() => {
-      measureReserve()
       fitTools()
       updateCloseButtons()
-      if (box.clientWidth !== width && swipeScroll.get(box) === undefined) { width = box.clientWidth; reveal() }
+      const nextHeaderWidth = header?.getBoundingClientRect().width
+      if ((box.clientWidth !== width || nextHeaderWidth !== headerWidth) && swipeScroll.get(box) === undefined) {
+        width = box.clientWidth
+        headerWidth = nextHeaderWidth
+        reveal()
+      }
       place()
     })
     observer.observe(box)  // A layout change can move the tabs (Zed centres them) without resizing any of them.
-    if (tabArea) observer.observe(tabArea)
+    if (header) observer.observe(header)
+    if (tools) observer.observe(tools)
+    if (details) observer.observe(details)
     for (const control of [...tabButtons, ...openPills]) observer.observe(control)
-    const labelObserver = shown && new MutationObserver(measureLabels)
-    if (shown) {
-      labelObserver?.observe(shown, { subtree: true, childList: true, characterData: true, attributeFilter: ['class'] })
-      document.fonts.addEventListener('loadingdone', measureLabels)
+    const labelObserver = tools && new MutationObserver(fitTools)
+    if (tools) {
+      labelObserver?.observe(tools, { subtree: true, childList: true, characterData: true })
+      document.fonts.addEventListener('loadingdone', fitTools)
     }
     box.addEventListener('scroll', save, { passive: true })
     return () => {
       observer.disconnect(); labelObserver?.disconnect(); box.removeEventListener('scroll', save)
-      if (shown) document.fonts.removeEventListener('loadingdone', measureLabels)
+      if (tools) document.fonts.removeEventListener('loadingdone', fitTools)
       tools?.style.removeProperty('max-width')
       animations.forEach(animation => animation.cancel())
       if (positions.current) {

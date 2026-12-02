@@ -8,6 +8,7 @@ const DIST = path.resolve(process.env.DIST || path.join(__dirname, 'dist'))
 const BASELINE = process.env.STACK_GROUPS_BASELINE_DIST
 const ORIGIN = 'http://stack-groups.test'
 const WIDE = { width: 1366, height: 768 }
+const READABLE_TAB = 150
 const NOW = 1796045400
 const MESSAGE = 'The stack fixture is ready.'
 const ATTENTION_STACK = 'Factory and coordinator'
@@ -221,11 +222,11 @@ async function open(browser, { dist = DIST, tablet = false, viewport = WIDE, the
 const descendingWidths = [1366, ...Array.from({ length: 68 }, (_, index) => 280 + index * 16).reverse()]
 const sweepWidths = [...descendingWidths, ...descendingWidths.slice(0, -1).reverse()]
 
-async function sweep(page, mode = 'measure') {
+async function sweep(page, mode = 'measure', widths = sweepWidths) {
   if (mode === 'active') await page.bringToFront()
   if (mode === 'controls') await page.keyboard.press('Shift')
   if (mode === 'hover') await page.exposeFunction('moveSweepPointer', (x, y) => page.mouse.move(x, y))
-  return page.evaluate(async ({ widths, mode }) => {
+  return page.evaluate(async ({ widths, mode, readable }) => {
     const slots = [...document.querySelectorAll('.slots > .slot')]
     const grid = slots[0].parentElement
     const columns = getComputedStyle(grid).gridTemplateColumns.split(' ').length
@@ -282,6 +283,39 @@ async function sweep(page, mode = 'measure') {
         divider.style.left = `${slots[index].getBoundingClientRect().right - gridLeft + (gap - divider.offsetWidth) / 2}px`
       })
     }
+    const validStackSize = (header, strip, active, label) => {
+      const tabs = header.querySelector('.chat-header-tabs')
+      const tools = header.querySelector('.chat-header-tools')
+      const close = active.parentElement.querySelector('.tab-close')
+      const bounds = strip.getBoundingClientRect()
+      if (close) {
+        const control = close.getBoundingClientRect()
+        assert(control.left >= bounds.left - 1 && control.right <= bounds.right + 1, label + ': clipped close control')
+      }
+      const size = parseFloat(getComputedStyle(strip).containIntrinsicInlineSize)
+      assert(size === readable, label + ': header reserve ' + size)
+      const wrapped = tabs.offsetTop !== tools.offsetTop
+      assert(header.offsetHeight === (wrapped ? 80 : 40), label + ': expected one or two rows')
+      const padding = element => {
+        const style = getComputedStyle(element)
+        return ['paddingInlineStart', 'paddingInlineEnd', 'borderInlineStartWidth', 'borderInlineEndWidth']
+          .reduce((sum, key) => sum + parseFloat(style[key]), 0)
+      }
+      const fixed = [...tools.children].filter(node => node.offsetWidth && getComputedStyle(node).position !== 'absolute')
+      const toolMinimum = fixed.reduce((size, tool) => {
+        const style = getComputedStyle(tool)
+        const width = tool.matches('.chat-title') ? parseFloat(style.minWidth) : tool.getBoundingClientRect().width
+        return size + width + parseFloat(style.marginInlineStart) + parseFloat(style.marginInlineEnd)
+      }, padding(tools) + (fixed.length - 1) * (parseFloat(getComputedStyle(tools).columnGap) || 0))
+      const tabsOverhead = tabs.getBoundingClientRect().width - bounds.width
+      const capacity = header.getBoundingClientRect().width - padding(header) - tabsOverhead - toolMinimum
+      // Browser layout aligns to 1/64 CSS px. Keep the tolerance below one pixel at the wrap boundary.
+      assert(wrapped ? capacity < readable + .05 : capacity >= readable - .05,
+        label + ': wraps ' + wrapped + ' with ' + capacity + 'px available')
+      const floor = wrapped ? Math.min(readable, bounds.width) : readable
+      assert(active.getBoundingClientRect().width >= floor - .05, label + ': tab below the ' + floor + 'px floor')
+    }
+    const assert = (condition, error) => { if (!condition) throw new Error(error) }
     const alwaysVisible = tab => tab.ariaSelected === 'true' || tab.getBoundingClientRect().width >= 160
     if (mode === 'hover') {
       // Keep each tab under the real mouse across the sweep. Translating the whole app moves every layer
@@ -297,6 +331,7 @@ async function sweep(page, mode = 'measure') {
           let entered = false
           for (const width of widths) {
             resize(width)
+            await settle()
             if (alwaysVisible(tab)) continue
             show(tab, strip)
             const box = tab.getBoundingClientRect()
@@ -326,11 +361,14 @@ async function sweep(page, mode = 'measure') {
         mode === 'active' ? parseFloat(getComputedStyle(header.querySelector('.pane-tabs')).containIntrinsicInlineSize) : null]))
       if (mode === 'active') {
         headers.forEach((header, index) => {
-          const strip = header.querySelector('.pane-tabs').getBoundingClientRect()
-          const active = header.querySelector('[role="tab"][aria-selected="true"]').getBoundingClientRect()
-          if (active.left < strip.left - 1 || active.right > strip.right + 1) {
-            throw new Error(`${width}px, slot ${index + 1}: shown tab ${active.left}–${active.right} is clipped by ${strip.left}–${strip.right}`)
+          const strip = header.querySelector('.pane-tabs')
+          const active = header.querySelector('[role="tab"][aria-selected="true"]')
+          const view = strip.getBoundingClientRect(), tab = active.getBoundingClientRect()
+          const label = `${width}px, slot ${index + 1}`
+          if (tab.left < view.left - 1 || tab.right > view.right + 1) {
+            throw new Error(`${label}: shown tab ${tab.left}–${tab.right} is clipped by ${view.left}–${view.right}`)
           }
+          if (strip.classList.contains('stack-tabs')) validStackSize(header, strip, active, label)
         })
         continue
       }
@@ -364,31 +402,32 @@ async function sweep(page, mode = 'measure') {
       }
     }
     return { rows: result, points }
-  }, { widths: sweepWidths, mode })
+  }, { widths, mode, readable: READABLE_TAB })
 }
 
 async function wrapWidths(browser, compareWith, options = {}) {
+  const { widths = sweepWidths, ...fixture } = options
   const results = []
   const openIds = ['primary', ...(options.openStacks ?? [])]
   for (const count of [1, 2, 3, 4]) {
-    const after = await open(browser, { ...options, count })
-    const before = await open(browser, { ...options, count, dist: compareWith })
+    const after = await open(browser, { ...fixture, count })
+    const before = await open(browser, { ...fixture, count, dist: compareWith })
     try {
       await visible(pill(after.box, 'primary'))
       for (const view of [before, after]) await visible(view.page.locator('.slots > .slot').nth(count - 1).locator('.chat-header-tabs'))
       assert.deepEqual(await after.page.locator('.tab-stack[data-open] > .stack-pill').evaluateAll(items => items.map(item => item.dataset.groupDrop)), Array(count).fill(openIds).flat())
-      const [{ rows: baseline }, { rows: actual }] = await Promise.all([sweep(before.page), sweep(after.page)])
+      const [{ rows: baseline }, { rows: actual }] = await Promise.all([sweep(before.page, 'measure', widths), sweep(after.page, 'active', widths)])
       const max = Math.max(...baseline.flat().map(([, height]) => height))
       assert.equal(max, 80, `main has a two-row header in the ${count}-slot layout`)
       const early = { shrinking: new Set(), growing: new Set() }
-      for (let step = 0; step < sweepWidths.length; step++) {
+      for (let step = 0; step < widths.length; step++) {
         for (let i = 0; i < count; i++) {
           const [width, height] = actual[step][i]
           const [baseWidth, baseHeight] = baseline[step][i]
-          assert.equal(width, sweepWidths[step], 'measured slot width')
+          assert.equal(width, widths[step], 'measured slot width')
           assert.equal(width, baseWidth, 'same width on main')
           assert.ok(height <= max, `${count} slots, slot ${i + 1} at ${width}px has ${height}px (maximum ${max}px)`)
-          if (height > baseHeight) early[step < descendingWidths.length ? 'shrinking' : 'growing'].add(width)
+          if (height > baseHeight) early[step === 0 || width < widths[step - 1] ? 'shrinking' : 'growing'].add(width)
         }
       }
       assert.deepEqual(before.errors, [])
@@ -438,19 +477,19 @@ async function refreshMatrix(view, matrix, count, grouped) {
   })
 }
 
-function baselineTabWidths(view) {
-  return view.page.locator('.slots > .slot .chat-header-tabs .pane-tabs').evaluateAll(strips => strips.map(strip => {
-    // A baseline with stack pills already measures this width in a plain tab strip.
-    if (strip.classList.contains('stack-tabs')) return parseFloat(strip.style.getPropertyValue('--shown-tabs-width'))
-    const measure = strip.cloneNode(true)
-    measure.style.cssText = 'position:absolute; inline-size:max-content; block-size:0; visibility:hidden;'
-    measure.inert = true
-    strip.after(measure)
-    const width = measure.getBoundingClientRect().width
-    measure.remove()
-    return width
-  }))
+function compareWraps(baseline, candidate, widths, early) {
+  for (const [index, row] of candidate.entries()) {
+    for (const [slot, [width, height]] of row.entries()) {
+      const [baseWidth, baseHeight] = baseline[index][slot]
+      assert.equal(width, widths[index])
+      assert.equal(baseWidth, width)
+      assert.ok(height === 40 || height === 80, `${width}px, slot ${slot + 1}: ${height}px header`)
+      if (height > baseHeight) early.add(width)
+    }
+  }
 }
+
+const reportWraps = early => `Earlier wraps vs. 3491d2d0 (slot widths): ${[...early].sort((a, b) => a - b).join(', ') || 'none'}`
 
 async function fixture(t, options) {
   const browser = await getBrowser()
@@ -474,10 +513,22 @@ async function sizeSlot(page, width) {
 }
 
 async function checkStackPaint(page) {
-  return page.evaluate(widths => {
+  return page.evaluate(async widths => {
     const slot = document.querySelector('.slots > .slot')
     const cells = [...slot.querySelectorAll('.stack-tab')]
-    const failures = []
+    const failures = [], shortNames = []
+    const canvas = document.createElement('canvas').getContext('2d')
+    const names = cells.map(cell => {
+      const name = cell.querySelector('.pane-tab-name'), node = name.firstChild
+      const range = document.createRange()
+      range.selectNodeContents(node)
+      const full = range.getBoundingClientRect().width
+      const style = getComputedStyle(name)
+      canvas.font = `${style.fontWeight} ${style.fontSize} ${style.fontFamily}`
+      range.setEnd(node, Math.min(12, node.length))
+      const prefix = range.getBoundingClientRect().width + canvas.measureText('…').width
+      return { name, required: Math.min(full, prefix) }
+    })
     const crosses = (rect, bounds) => rect.left < bounds.left - .5 || rect.right > bounds.right + .5
       || rect.top < bounds.top - .5 || rect.bottom > bounds.bottom + .5
     const visibleRect = (rect, element, cell) => {
@@ -494,6 +545,14 @@ async function checkStackPaint(page) {
     for (const width of widths) {
       slot.style.inlineSize = `${width}px`
       slot.style.flex = 'none'
+      await new Promise(resolve => {
+        const observer = new ResizeObserver(() => { observer.disconnect(); resolve() })
+        observer.observe(slot)
+      })
+      for (const { name, required } of names) {
+        const widthInTab = name.getBoundingClientRect().width
+        if (widthInTab + .05 < required) shortNames.push(`${width}px: ${name.textContent} gets ${widthInTab}px of ${required}px`)
+      }
       for (const cell of cells) {
         const bounds = cell.getBoundingClientRect()
         const walk = document.createTreeWalker(cell, NodeFilter.SHOW_ELEMENT | NodeFilter.SHOW_TEXT)
@@ -511,7 +570,7 @@ async function checkStackPaint(page) {
         }
       }
     }
-    return { failures: failures.slice(0, 6), checked: widths.length * cells.length }
+    return { failures: failures.slice(0, 6), shortNames: shortNames.slice(0, 6), checked: widths.length * cells.length }
   }, sweepWidths)
 }
 
@@ -591,13 +650,14 @@ if (require.main === module) {
     assert.equal(await primary.getAttribute('aria-expanded'), 'false')
   })
 
-  test('stack tab content stays in its cell as the row shrinks and grows', async t => {
+  test('stack tabs contain the paint and show twelve characters as the row shrinks and grows', async t => {
     const { page, box } = await fixture(t, { readable: true })
     await tab(box, '%6').waitFor({ state: 'attached' })
-    const { failures, checked } = await checkStackPaint(page)
+    const { failures, shortNames, checked } = await checkStackPaint(page)
     assert.deepEqual(failures, [])
+    assert.deepEqual(shortNames, [])
     assert.equal(checked, sweepWidths.length * 6)
-    t.diagnostic(`${checked} cells checked with element and text rects`)
+    t.diagnostic(`${checked} cells checked for element and text paint and the first twelve characters`)
   })
 
   test('a tab keeps its name ahead of optional chips and exposes the full label', async t => {
@@ -844,7 +904,7 @@ if (require.main === module) {
   test('stack names stay full and close buttons follow tab width', async t => {
     const { page, box } = await fixture(t, {
       viewport: { width: 1740, height: 768 },
-      titles: ['Compact layout', 'Update the production readiness report', 'Release check', 'Rail fixes'],
+      titles: ['Compact layout', 'Update the production readiness report', 'Release candidate readiness', 'Rail fixes'],
     })
     const primary = pill(box, 'primary'), second = tab(box, '%2')
     const close = box.locator('[data-close-for="%2"]')
@@ -855,13 +915,12 @@ if (require.main === module) {
     await sizeSlot(page, 1366)
     const fourth = tab(box, '%4')
     const narrowWidth = (await fourth.boundingBox()).width
-    assert.ok(narrowWidth > 96 && narrowWidth < 160)
     await fourth.hover()
     assert.equal((await fourth.boundingBox()).width, narrowWidth)
     await page.mouse.move(5, 500)
     await sizeSlot(page, 600)
     assert.equal((await primary.boundingBox()).width, widths[0])
-    assert.equal((await second.boundingBox()).width, 96)
+    assert.equal((await second.boundingBox()).width, READABLE_TAB)
     assert.equal((await pill(box, 'factory').boundingBox()).width, widths[1])
     assert.equal(await pill(box, 'factory').getAttribute('title'), ATTENTION_STACK)
     assert.ok(await reachable(box.locator('[data-close-for="%1"]')))
@@ -877,7 +936,7 @@ if (require.main === module) {
     for (const id of ['%2', '%3']) {
       const button = tab(box, id)
       const idle = await geometry(button)
-      assert.equal(idle.width, 96)
+      assert.equal(idle.width, READABLE_TAB)
       assert.ok(idle.gap >= 0 && idle.gap <= 8, `title ends ${idle.gap}px before the normal right padding`)
       await button.hover()
       const hovered = await geometry(button)
@@ -894,8 +953,7 @@ if (require.main === module) {
     const focused = await geometry(second)
     assert.equal(focused.width, idle.width)
     assert.ok(focused.titleWidth < idle.titleWidth)
-    const center = await close.boundingBox()
-    await page.mouse.click(center.x + center.width / 2, center.y + center.height / 2)
+    await close.click()
     const dialog = page.getByRole('dialog', { name: 'Update the production readiness report', exact: true })
     await visible(dialog.getByRole('alertdialog', { name: /^Close this tab\?/ }))
   })
@@ -918,7 +976,7 @@ if (require.main === module) {
     }
   })
 
-  test('a named stack with one short tab keeps the baseline header height', { skip: !BASELINE }, async t => {
+  test('a named stack with one short tab reserves a full readable tab', { skip: !BASELINE }, async t => {
     const browser = await getBrowser()
     t.after(() => browser.close())
     for (const title of ['QA', 'API']) {
@@ -929,19 +987,27 @@ if (require.main === module) {
         const after = await open(browser, fixture)
         t.after(() => after.context.close())
         await visible(pill(after.box, 'primary'))
-        const [natural] = await baselineTabWidths(before)
-        assert.ok(natural < 96, `${title} has an intrinsic width of ${natural}px on the baseline`)
-        const [{ rows: baseline }, { rows: candidate }] = await Promise.all([sweep(before.page), sweep(after.page, 'active')])
-        for (const [index, [[width, height, reserve]]] of candidate.entries()) {
-          const [[baselineWidth, baselineHeight]] = baseline[index]
-          assert.equal(width, baselineWidth)
-          if (width === 504) assert.equal(baselineHeight, 40)
-          assert.ok(height <= baselineHeight, `${title} at ${width}px: ${height}px vs ${baselineHeight}px`)
-          if (width === 504) assert.ok(Math.abs(reserve - natural) <= 0.1, `${title} reserves ${reserve}px vs ${natural}px`)
-        }
+        // 176 px exercises a wrapped strip that cannot hold the regular tab width.
+        const widths = [176, ...sweepWidths]
+        const [{ rows: baseline }, { rows: candidate }] = await Promise.all([sweep(before.page, 'measure', widths), sweep(after.page, 'active', widths)])
+        const early = new Set()
+        compareWraps(baseline, candidate, widths, early)
+        t.diagnostic(reportWraps(early))
         assert.deepEqual(before.errors, [])
         assert.deepEqual(after.errors, [])
       })
+    }
+  })
+
+  test('reports every earlier wrap for the six-tab fixture', { skip: !BASELINE, timeout: 240000 }, async t => {
+    const browser = await getBrowser()
+    t.after(() => browser.close())
+    const widths = Array.from({ length: 1366 - 280 + 1 }, (_, index) => 1366 - index)
+    const layouts = await wrapWidths(browser, path.resolve(BASELINE), { widths, readable: true })
+    for (const { count, wraps, candidateFirstRow, max } of layouts) {
+      assert.equal(max, 80)
+      assert.ok(candidateFirstRow < 520, `${count} slot(s): the label can shrink before wrapping`)
+      t.diagnostic(`${count} slot(s) — ${reportWraps(wraps)}`)
     }
   })
 
@@ -1011,7 +1077,7 @@ if (require.main === module) {
     }
   })
 
-  test('the full stack matrix never adds a row and keeps the shown tab in view', { skip: !BASELINE, timeout: 540000 }, async t => {
+  test('the full stack matrix wraps only when a readable tab cannot share the toolbar row', { skip: !BASELINE, timeout: 540000 }, async t => {
     const browser = await getBrowser()
     t.after(() => browser.close())
     const cases = [2, 8].flatMap(shown =>
@@ -1023,31 +1089,22 @@ if (require.main === module) {
         t.after(() => before.context.close())
         const after = await open(browser, { count, matrix })
         t.after(() => after.context.close())
-        let points = 0
+        const early = new Set()
         for (const { shown, opened, closed } of cases) {
           Object.assign(matrix, { shown, opened, closed })
           await Promise.all([refreshMatrix(before, matrix, count, false), refreshMatrix(after, matrix, count, true)])
           const [{ rows: baseline }, { rows: candidate }] = await Promise.all([sweep(before.page), sweep(after.page, 'active')])
-          for (const [step, row] of candidate.entries()) {
-            const direction = step < descendingWidths.length ? 'shrinking' : 'growing'
-            for (const [slot, [width, height]] of row.entries()) {
-              const [baseWidth, baseHeight] = baseline[step][slot]
-              assert.equal(width, sweepWidths[step])
-              assert.equal(width, baseWidth)
-              assert.ok(height <= baseHeight,
-                `${shown} tabs, ${opened} open, ${closed} closed, slot ${slot + 1} at ${width}px ${direction}: ${height}px vs ${baseHeight}px`)
-              points++
-            }
-          }
+          compareWraps(baseline, candidate, sweepWidths, early)
         }
-        t.diagnostic(`${points} paired header heights and shown-tab visibility checks`)
+        t.diagnostic(`${cases.length * count * sweepWidths.length} paired header heights and shown-tab visibility checks`)
+        t.diagnostic(reportWraps(early))
         assert.deepEqual(before.errors, [])
         assert.deepEqual(after.errors, [])
       })
     }
   })
 
-  test('the shown-tab title matrix keeps the smaller intrinsic width and the baseline row limit', { skip: !BASELINE, timeout: 240000 }, async t => {
+  test('the shown-tab title matrix keeps the same readable reserve for each name length', { skip: !BASELINE, timeout: 240000 }, async t => {
     const browser = await getBrowser()
     t.after(() => browser.close())
     for (const count of [1, 2, 3, 4]) {
@@ -1057,29 +1114,19 @@ if (require.main === module) {
         t.after(() => before.context.close())
         const after = await open(browser, { count, matrix })
         t.after(() => after.context.close())
-        let comparisons = 0
+        const early = new Set()
         for (const shown of [1, 2, 8]) {
           for (const titleLength of [2, 12, 40]) {
             Object.assign(matrix, { shown, titleLength })
             await Promise.all([refreshMatrix(before, matrix, count, false), refreshMatrix(after, matrix, count, true)])
-            const natural = await baselineTabWidths(before)
-            assert.equal(natural.length, count)
             const [{ rows: baseline }, { rows: candidate }] = await Promise.all([sweep(before.page), sweep(after.page, 'active')])
-            for (const [step, row] of candidate.entries()) {
-              for (const [slot, [width, height, reserve]] of row.entries()) {
-                const [baseWidth, baseHeight] = baseline[step][slot]
-                const label = `${shown} tabs, ${titleLength} characters, slot ${slot + 1} at ${width}px step ${step + 1}`
-                assert.equal(width, baseWidth, label)
-                assert.ok(height <= baseHeight, `${label}: ${height}px vs ${baseHeight}px`)
-                assert.ok(Math.abs(reserve - Math.min(96, natural[slot])) <= 0.1, `${label}: ${reserve}px reserve vs ${natural[slot]}px baseline`)
-                comparisons++
-              }
-            }
+            compareWraps(baseline, candidate, sweepWidths, early)
           }
         }
         assert.deepEqual(before.errors, [])
         assert.deepEqual(after.errors, [])
-        t.diagnostic(`${comparisons} paired intrinsic, wrap and active visibility checks`)
+        t.diagnostic(`${9 * count * sweepWidths.length} paired intrinsic, wrap and active visibility checks`)
+        t.diagnostic(reportWraps(early))
       })
     }
   })

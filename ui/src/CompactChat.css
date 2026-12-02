@@ -189,17 +189,18 @@ button.compact-status-chip[aria-expanded=true] { background: var(--hover); }
 .compact-chat .chat-header-tabs:has(.stack-tabs) { flex-basis: min-content; }
 .with-rail .compact-chat .chat-tab-strip:has(.stack-tabs) { flex: 1 1 auto; }
 .pane-tabs.stack-tabs {
-  --stack-tab-min: 96px;
-  /* Use at most one tab's minimum and the intrinsic width of the shown stack's plain tabs. */
-  contain: inline-size;
-  contain-intrinsic-inline-size: min(var(--stack-tab-min), var(--shown-tabs-width, var(--stack-tab-min)));
+  --stack-tab-min: 150px;
+  container-type: inline-size;
+  contain-intrinsic-inline-size: var(--stack-tab-min);
 }
 .stack-tabs-row {
+  --stack-tab-floor: var(--stack-tab-min);
   display: grid;
   flex: none;
   inline-size: fit-content;
   gap: 4px;
 }
+.stack-tabs[data-tools-wrap] .stack-tabs-row { --stack-tab-floor: min(var(--stack-tab-min), 100cqi); }
 .tab-stack, .stack-tablist {
   display: grid;
   grid-template-columns: subgrid;
