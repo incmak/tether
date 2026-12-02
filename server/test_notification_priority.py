@@ -348,9 +348,22 @@ class DeliveryTests(unittest.TestCase):
                     transcript.write_text(''.join(json.dumps(record) + '\n' for record in records))
                     entry = {'id': '%7', 'agent': agent, 'transcript': str(transcript)}
                     self.assertEqual(server.notification_finished_at(entry), 1767225605.0)
+            agy = Path(folder) / 'antigravity.jsonl'
+            steps = [{'type': 'USER_INPUT', 'step_index': 1, 'content': '<USER_REQUEST>Go.</USER_REQUEST>',
+                      'created_at': '2026-01-01T00:00:01Z'},
+                     {'type': 'PLANNER_RESPONSE', 'step_index': 3, 'content': 'Done.',
+                      'created_at': '2026-01-01T00:00:05.250Z'},
+                     {'type': 'PLANNER_RESPONSE', 'step_index': 2, 'content': 'Working on it.',
+                      'created_at': '2026-01-01T00:00:03Z'},
+                     {'type': 'USER_INPUT', 'step_index': 4, 'content': '<USER_REQUEST>Next.</USER_REQUEST>',
+                      'created_at': '2026-01-01T00:00:09Z'}]
+            agy.write_text(''.join(json.dumps(step) + '\n' for step in steps))
+            self.assertEqual(server.notification_finished_at({'id': '%7', 'agent': 'antigravity', 'transcript': str(agy)}),
+                             1767225605.25)
             empty = Path(folder) / 'empty.jsonl'
             empty.write_text('')
-            self.assertIsNone(server.notification_finished_at({'id': '%7', 'agent': 'claude', 'transcript': str(empty)}))
+            for agent in ('claude', 'codex', 'antigravity'):
+                self.assertIsNone(server.notification_finished_at({'id': '%7', 'agent': agent, 'transcript': str(empty)}))
             with self.assertRaises(injected_prompts.ReceiptsUnreadable):
                 server.notification_finished_at({'id': '%7', 'agent': 'claude', 'transcript': str(Path(folder) / 'gone.jsonl')})
 

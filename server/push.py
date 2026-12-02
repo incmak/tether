@@ -32,6 +32,7 @@ MUTED = paths.CACHE / 'push_muted.json'
 SETTINGS = paths.CACHE / 'push_settings.json'
 TURNS = paths.CACHE / 'push_turns.json'
 TURN_RETENTION = 7 * 86400
+TURN_SENDS = 32
 DEFAULT_DELIVERY = {'urgent': 'sound', 'important': 'sound', 'low': 'off'}
 PANE_LEVELS = ('all', 'important', 'urgent', 'off')
 PANE_ID = re.compile(r'^%\d{1,6}$')
@@ -364,17 +365,17 @@ class Notifier:
 
     @staticmethod
     def _valid_turn(turn, cutoff):
-        return (isinstance(turn, dict) and 'thread' in turn
-                and all(type(turn.get(key)) in (int, float) for key in ('user_at', 'ended_at'))
-                and max(turn['user_at'], turn['ended_at']) >= cutoff)
+        return (isinstance(turn, dict) and 'thread' in turn and type(turn.get('ended_at')) in (int, float)
+                and isinstance(turn.get('sends'), list) and all(type(sent) in (int, float) for sent in turn['sends'])
+                and max([turn['ended_at'], *turn['sends']]) >= cutoff)
 
     def _turn(self, entry, now):
-        """The pane's proof for its current conversation. Call with LOCK held."""
+        """The pane's proof for its current conversation: Mak's sends after the last turn end. Call with LOCK held."""
         cutoff = now - TURN_RETENTION
         self.turns = {pane: turn for pane, turn in self.turns.items() if self._valid_turn(turn, cutoff)}
         turn = self.turns.get(entry['id'])
         if turn is None or turn['thread'] != entry.get('thread'):
-            turn = self.turns[entry['id']] = {'thread': entry.get('thread'), 'user_at': 0, 'ended_at': 0}
+            turn = self.turns[entry['id']] = {'thread': entry.get('thread'), 'sends': [], 'ended_at': 0}
         return turn
 
     def _save_turns(self):
@@ -386,33 +387,35 @@ class Notifier:
     def user_delivery(self, entry):
         with LOCK:
             now = time.time()
-            self._turn(entry, now)['user_at'] = now
+            turn = self._turn(entry, now)
+            turn['sends'] = [*turn['sends'], now][-TURN_SENDS:]
             self._save_turns()
 
     def _turn_end(self, entry, at):
         """End the turn at Unix time at. Return whether Mak sent a message to the tab during it.
-        A message after at, such as one sent while the notifier waits out the settle window, belongs to the next turn."""
+        A send after at, such as one during the settle window, stays for the next turn."""
         with LOCK:
             turn = self._turn(entry, time.time())
-            user_turn = turn['ended_at'] < turn['user_at'] <= at
+            user_turn = any(turn['ended_at'] < sent <= at for sent in turn['sends'])
             turn['ended_at'] = max(turn['ended_at'], at)
+            turn['sends'] = [sent for sent in turn['sends'] if sent > turn['ended_at']]
             self._save_turns()
             return user_turn
 
-    def _first_seen_idle(self, entry):
-        """A notifier that first sees a tab Idle, after a restart, did not see its last turn end.
-        A reply written after Mak's saved send shows that turn ended, so the send cannot prove a later turn."""
+    def _reconcile(self, entry):
+        """The first usable status after a restart is Idle, so this notifier did not see the last turn end.
+        A reply written at or after a saved send shows that the turn with that send ended."""
         with LOCK:
             turn = self.turns.get(entry['id'])
             if not (self._valid_turn(turn, time.time() - TURN_RETENTION) and turn['thread'] == entry.get('thread')
-                    and turn['user_at'] > turn['ended_at']):
+                    and turn['sends']):
                 return
-            sent = turn['user_at']
+            first = min(turn['sends'])
         try:
             finished = self.finished_at(entry)
         except Exception:  # an unreadable transcript keeps the proof
             return
-        if type(finished) in (int, float) and finished >= sent:
+        if type(finished) in (int, float) and finished >= first:
             self._turn_end(entry, finished)
 
     def observe(self, entry, status, *, opened_by_tab=False):
@@ -421,9 +424,13 @@ class Notifier:
         state, now = status.get('state'), self.clock()
         record = self.seen.get(entry['id'])
         if record is None:
-            record = self.seen[entry['id']] = {'state': state, 'since': now, 'since_at': time.time(), 'worked': None, 'sent': None}
+            record = self.seen[entry['id']] = {'state': state, 'since': now, 'since_at': time.time(), 'worked': None,
+                                               'sent': None, 'reconcile': True}
+        if record['reconcile'] and state in ('Idle', 'Working', 'Approval', 'Input needed'):
+            # Only Idle before any turn activity means a turn ended unseen. Unavailable and other states wait.
+            record['reconcile'] = False
             if state == 'Idle':
-                self._first_seen_idle(entry)
+                self._reconcile(entry)
         if state != record['state']:
             record['state'], record['since'], record['since_at'] = state, now, time.time()
         if state == 'Working':

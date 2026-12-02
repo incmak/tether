@@ -1650,8 +1650,14 @@ def notification_context(entry):
 
 def notification_finished_at(entry):
     """Unix time of the transcript's latest reply, or None."""
-    return notification_priority.turn_source(entry.get('agent'), notification_records(entry, require_read=True),
-                                             distinguish_missing=True, with_time=True)[2]
+    records = notification_records(entry, require_read=True)
+    if entry.get('agent') == 'antigravity':
+        # Antigravity steps carry created_at, not timestamp, and exports rewrite old steps out of order.
+        latest = max((agents.iso_ms(record.get('created_at')) for index, record in enumerate(records)
+                      if (message := antigravity_message(record, index, lambda text: text))
+                      and message['role'] == 'assistant'), default=0)
+        return latest / 1000 if latest else None
+    return notification_priority.turn_source(entry.get('agent'), records, distinguish_missing=True, with_time=True)[2]
 
 
 def notification_version(entry):

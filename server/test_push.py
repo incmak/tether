@@ -346,6 +346,50 @@ class OpenedTabPushTests(unittest.TestCase):
                 self.finish()
                 self.assertEqual(self.deliveries(), [(expected, False)])
 
+    def test_sends_in_two_consecutive_turns_each_prove_their_turn(self):
+        server.NOTIFIER = self.notifier(settle=4)
+        self.observe('Working')
+        server.task_user_delivery(self.entry)  # Mak steers the running turn
+        self.finish()  # Idle; the settle window is open
+        self.clock.return_value += 2
+        server.task_user_delivery(self.entry)  # Mak's next message, before the window closes
+        self.finish(duration=2)
+        self.observe('Working')
+        self.finish()
+        self.finish(duration=4)
+        self.assertEqual(self.deliveries(), [('important', False), ('important', False)])
+
+    def test_restart_reconciles_on_the_first_idle_after_unavailable(self):
+        self.entry['thread'] = '12345678-1234-1234-1234-123456789abc'
+        self.observe('Working')
+        server.task_user_delivery(self.entry)
+        sent = self.clock.return_value
+        finished = Mock(return_value=sent + 3)
+        self.clock.return_value += 6
+        server.NOTIFIER = self.notifier(finished_at=finished)
+        self.observe('Unavailable')
+        finished.assert_not_called()
+        self.clock.return_value += 1
+        self.observe('Idle')
+        finished.assert_called_once_with(self.entry)
+        self.observe('Working')
+        self.finish()
+        self.observe('Working')
+        self.finish()
+        self.assertEqual(self.deliveries(), [('low', False), ('low', False)])
+        finished.assert_called_once()
+
+    def test_restart_that_first_sees_a_turn_running_does_not_reconcile(self):
+        self.observe('Working')
+        server.task_user_delivery(self.entry)
+        finished = Mock(return_value=self.clock.return_value + 3)
+        for state in ('Working', 'Approval', 'Input needed'):
+            with self.subTest(state=state):
+                server.NOTIFIER = self.notifier(finished_at=finished)
+                self.observe(state)
+                self.observe('Idle')
+        finished.assert_not_called()
+
     def test_first_idle_reads_the_transcript_only_for_pending_proof(self):
         finished = Mock(return_value=None)
         server.NOTIFIER = self.notifier(finished_at=finished)
@@ -403,9 +447,10 @@ class OpenedTabPushTests(unittest.TestCase):
     def test_turn_store_discards_old_or_malformed_proof(self):
         now = self.clock.return_value
         for contents in ('{truncated', json.dumps({
-                '%1': {'thread': None, 'user_at': now - 8 * 86400, 'ended_at': 0},
-                '%3': {'thread': None, 'user_at': now - 8 * 86400, 'ended_at': 0},
-                '%4': {'thread': None, 'user_at': 'bad', 'ended_at': 0},
+                '%1': {'thread': None, 'sends': [now - 8 * 86400], 'ended_at': 0},
+                '%3': {'thread': None, 'sends': [now - 8 * 86400], 'ended_at': 0},
+                '%4': {'thread': None, 'sends': ['bad'], 'ended_at': 0},
+                '%5': {'thread': None, 'user_at': now, 'ended_at': 0},
         })):
             with self.subTest(contents=contents):
                 self.turns.write_text(contents)
