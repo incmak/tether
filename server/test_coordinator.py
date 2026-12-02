@@ -14,17 +14,21 @@ from queue import Queue
 import tempfile
 import threading
 import time
+from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
 
 import agent_coordinator_cli as cli
 import audit
 import caller_pane
+import claude_hooks
 import coordinator
 import helper_tabs
 import history
 import injected_prompts
+from own_time import own_time
 import paths
+import terminal_input as terminal
 
 
 class Tmux:
@@ -1518,6 +1522,107 @@ class Feed(unittest.TestCase):
         self.assertEqual(self.world.sent, [])
         self.world.busy = False
         self.world.tick()
+        self.assertEqual(len(self.world.sent), 1)
+
+
+class PromptReplay(unittest.TestCase):
+    fixtures = Path(__file__).with_name('fixtures')
+    codex = fixtures / 'codex_0.172.0_app_signin'
+
+    def setUp(self):
+        self.enterContext(patch.object(terminal, '_attention_seen', {}))
+        self.enterContext(patch.object(terminal, 'capture_quota_notices'))
+        self.enterContext(patch.object(terminal, 'transcript_busy', return_value=True))
+        self.enterContext(patch.object(claude_hooks, 'codex_live', return_value=None))
+        self.enterContext(patch.object(terminal, 'claude_registry', return_value={'status': 'busy'}))
+        self.enterContext(own_time(terminal, monotonic=lambda: self.world.now))
+        self.start_feed()
+
+    def start_feed(self):
+        terminal._attention_seen.clear()
+        self.world = World()
+        self.world.act('%1', action='claim')
+        self.world.tick()
+
+    def poll(self, pane, frame, seconds=2):
+        entry = next(entry for entry in self.world.entries if entry['id'] == pane)
+
+        def capture(argv, **kwargs):
+            self.assertEqual(argv, [paths.TMUX, 'capture-pane', '-e', '-p', '-t', pane])
+            return SimpleNamespace(stdout=frame)
+
+        self.world.now += seconds
+        info = terminal.live_status(entry, capture)
+        self.world.states[pane] = info
+        self.world.tick(0)
+        return info
+
+    def replay(self, pane, frames, seconds, samples_per_frame=1, interval=2):
+        for index in range(seconds // interval):
+            self.poll(pane, frames[index // samples_per_frame % len(frames)], interval)
+
+    def test_codex_sign_in_reports_once_across_ten_minutes_of_redraws(self):
+        frames = [(self.codex / f'calling-{glyph}.ansi').read_text() for glyph in ('bullet', 'circle')]
+        # Fast polls see each flip. Polls that miss repaints can read the same glyph for several seconds.
+        for interval, samples_per_frame in ((3, 1), (2, 12)):
+            with self.subTest(interval=interval, samples_per_frame=samples_per_frame):
+                self.start_feed()
+                self.replay('%3', frames, 600, samples_per_frame, interval)
+                self.assertEqual(len(self.world.sent), 1)
+                _, report = self.world.sent[0]
+                self.assertIn('waits on the user: question: Sign in to this app in your browser', report)
+                next_prompt = frames[0].replace('GitHub', 'Example App')
+                self.replay('%3', [next_prompt], 50)
+                self.assertEqual(len(self.world.sent), 2)
+
+    def test_claude_question_reports_once_when_the_spinner_redraws(self):
+        lines = (self.fixtures / 'claude_2.1.329_ask/q2-120.ansi').read_text().splitlines()
+        # Keep the captured question and its top rule. Give it two redraws of the status row above the rule.
+        dialog = '\n'.join(lines[13:]) + '\n'
+        frames = [f'{glyph} Pondering… (12s)\n{dialog}' for glyph in ('✻', '✢')]
+        self.replay('%2', frames, 96, samples_per_frame=12)
+        self.assertEqual(len(self.world.sent), 1)
+        self.assertIn('tab 2` (%2) waits on the user: question:', self.world.sent[0][1])
+
+    def test_same_prompt_reports_again_after_settled_work(self):
+        frame = (self.codex / 'calling-bullet.ansi').read_text()
+        working = (self.fixtures / 'codex_0.170.0_working/working_tool.ansi').read_text()
+        self.replay('%3', [frame], 50)
+        self.assertEqual(len(self.world.sent), 1)
+        prompt = self.world.states['%3']['attention']
+        self.assertIs(prompt['menu_verified'], False)
+        self.assertNotIn('options', prompt)
+        # An incomplete repaint has no verified prompt identity. The open rollout still says Working.
+        partial = '\n'.join(frame.splitlines()[:-4])
+        info = self.poll('%3', partial)
+        self.assertEqual(info['state'], 'Working')
+        self.assertIsNone(coordinator.prompt_identity(info))
+        self.replay('%3', [frame], 50)
+        self.assertEqual(len(self.world.sent), 1)
+        self.assertEqual(self.poll('%3', working)['state'], 'Working')
+        self.assertEqual(self.poll('%3', working, coordinator.SETTLE + 1)['state'], 'Working')
+        self.replay('%3', [frame], 50)
+        self.assertEqual(len(self.world.sent), 2)
+        for _, report in self.world.sent:
+            self.assertIn('waits on the user: question: Sign in to this app in your browser', report)
+
+    def test_restart_seeds_the_open_prompt_without_an_alert(self):
+        frame = (self.codex / 'calling-bullet.ansi').read_text()
+        self.replay('%3', [frame], 50)
+        self.assertEqual(len(self.world.sent), 1)
+        self.world.feed = coordinator.Feed(clock=lambda: self.world.now)
+        terminal._attention_seen.clear()
+        self.replay('%3', [frame], 50)
+        self.assertEqual(len(self.world.sent), 1)
+
+    def test_a_queued_prompt_survives_one_working_read(self):
+        frame = (self.codex / 'calling-bullet.ansi').read_text()
+        working = (self.fixtures / 'codex_0.170.0_working/working_tool.ansi').read_text()
+        self.replay('%3', [frame], 10)
+        self.assertEqual(self.world.sent, [])
+        self.assertEqual(self.poll('%3', working, coordinator.JOIN)['state'], 'Working')
+        self.assertEqual(self.world.sent, [])
+        self.poll('%3', frame)
         self.assertEqual(len(self.world.sent), 1)
 
 

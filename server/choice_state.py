@@ -282,7 +282,9 @@ def _read(frame, agent):
     choice = {'selection': 'multi' if multi else 'single', 'items': items, 'focus': focus,
               'filter': filter_text, 'tabs': tabs, 'more_above': counts['↑'],
               'more_below': counts['↓'], 'hints': hints}
+    bounded_header = header_start >= 0 or (header and _heading(header[0]))
     return {'choice': choice, 'numbered': numbered,
+            'header': ' '.join(text for text, _ in header) if bounded_header else '',
             'text': '\n'.join(text for text, _ in rows[header_start + 1:end]).strip(),
             'hint': ' '.join(text.strip() for text, _ in rows[stop:end])}
 
@@ -291,6 +293,21 @@ def parse(frame, agent):
     """Return the active visible choice record, or None for uncertain frames."""
     found = _read(frame, agent)
     return found['choice'] if found is not None else None
+
+
+def numbered_prompt(frame, agent):
+    """Read the bounded content of a complete numbered menu for its alert identity."""
+    found = _read(frame, agent)
+    if found is None or not found['numbered'] or not found['header']:
+        return None
+    choice = found['choice']
+    if choice['more_above'] or choice['more_below']:
+        return None
+    question = ' '.join(found['header'].split())
+    if any('…' in text or '...' in text for text in
+           [question, *(item.get(field, '') for item in choice['items'] for field in ('text', 'detail'))]):
+        return None
+    return {'question': question, 'options': choice['items']}
 
 
 def ask_current(frame):

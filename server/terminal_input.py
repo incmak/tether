@@ -1074,6 +1074,8 @@ def attention(entry, screen, working, now=None, login_screen=None, styled_screen
     reason = None
     picker = None
     current = None
+    menu = revision = None
+    menu_fingerprint = None
     link = login_link(login_screen.splitlines() if login_screen is not None else lines, entry['agent'])
     tabs = next((index for index, line in enumerate(lines) if SETTINGS_TABS.match(line)), None) if entry['agent'] == 'claude' else None
     permissions = permissions_dialog.parse(screen, styled_screen) if entry['agent'] == 'claude' else None
@@ -1092,6 +1094,10 @@ def attention(entry, screen, working, now=None, login_screen=None, styled_screen
           # Submit or Next row, and in a narrow pane whose key hint wraps to a row that starts with "· ".
           or entry['agent'] == 'claude' and (current := choice_state.ask_current(styled_screen or screen))):
         reason = 'menu'
+        frame = styled_screen or screen
+        menu = verified_numbered_menu(entry, frame)
+        revision = menu_digest(menu) if menu else None
+        menu_fingerprint = revision or menu_digest(choice_state.numbered_prompt(frame, entry['agent']) or {})
     elif ((entry['agent'] == 'claude' and (picker := claude_picker(screen, styled_screen)))
           or (entry['agent'] == 'codex' and (picker := choice_state.cursor_picker(styled_screen or screen, 'codex')))):
         reason, tail = 'picker', picker['text'].splitlines()
@@ -1111,23 +1117,23 @@ def attention(entry, screen, working, now=None, login_screen=None, styled_screen
         return None
     # The cursor moves while the user answers; it must not restart the delay.
     text = '\n'.join(tail).strip('\n')
-    fingerprint = hashlib.sha256(('permissions' if reason == 'permissions' else 'dialog\0' + dialog['title'] if reason == 'dialog' else
-                                  reason + re.sub(r'[>❯›]|\s+', '', text)).encode()).hexdigest()
+    fingerprint = menu_fingerprint or hashlib.sha256(
+        ('permissions' if reason == 'permissions' else 'dialog\0' + dialog['title'] if reason == 'dialog' else
+         reason + re.sub(r'[>❯›]|\s+', '', text)).encode()).hexdigest()
+    # Complete menu chrome and a recognized dialog can be read on the first capture, including after restart.
+    immediate = reason == 'dialog' or menu_fingerprint is not None
     # Another dialog is another card; a panel or menu that redraws keeps its record.
     if (not seen or seen['reason'] != reason or seen['fingerprint'] != fingerprint and (not seen['shown'] or reason == 'dialog')):
         seen = _attention_seen[key] = {'fingerprint': fingerprint, 'first': now, 'last': now, 'reason': reason, 'shown': False, 'id': fingerprint}
-        if reason != 'dialog':
+        if not immediate:
             return None
-    # A dialog shows at once: only an open dialog has its rule row and its indented rows, so a redraw cannot look like one.
-    if reason != 'dialog' and not seen['shown'] and now - seen['first'] < ATTENTION_DELAY:
+    if not immediate and not seen['shown'] and now - seen['first'] < ATTENTION_DELAY:
         return None
     # Once shown, a panel that redraws (a /usage panel fills in, a clock ticks) stays up and keeps its id.
     # A menu takes the new id, because a new question needs a fresh card.
     seen.update(fingerprint=fingerprint, last=now, shown=True, id=fingerprint if reason in ('menu', 'picker') else seen['id'])
     found = {'id': seen['id'], 'text': text, 'reason': reason}
     if reason == 'menu':
-        menu = verified_numbered_menu(entry, styled_screen or screen)
-        revision = menu_digest(menu) if menu else None
         found['menu_verified'] = revision or False
         if revision:
             found.update(question=menu['question'], options=menu['options'])
