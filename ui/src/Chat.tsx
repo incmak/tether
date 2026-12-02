@@ -429,7 +429,7 @@ export function Chat({ inWorkspace, compactChrome = false, tablet = false, showT
   const task = taskOf(pane, session?.panes ?? allPanes)
   const children = taskChildren(task, session?.panes ?? allPanes)
   const group = groupOf(task, session?.groups)
-  useFollowStack(pane, desktopCompact && grouped && showTabs && groupHooks ? group : null,
+  useFollowStack(pane, group, desktopCompact && grouped && showTabs && !!groupHooks,
     sidePanel ? `panel.${sidePanel}` : `slot.${slot?.index ?? 0}`)
   const groupName = placeName(group, session?.groups)
   const panes = view?.panes ?? []

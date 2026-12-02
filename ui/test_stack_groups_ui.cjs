@@ -179,6 +179,13 @@ async function mockStacks(page, { count = 1, theme, titles = TITLES, rejectColor
         session.find(item => item.id === data.pane).group = data.group
         return json({ ok: true })
       }
+      case 'groups/ungroup': {
+        const data = request.postDataJSON()
+        actions.push({ endpoint, ...data })
+        groups = groups.filter(group => group.id !== data.group)
+        for (const item of session) if (item.group === data.group) item.group = ''
+        return json({ ok: true })
+      }
       default: return json({})
     }
   })
@@ -318,39 +325,29 @@ async function sweep(page, mode = 'measure', widths = sweepWidths) {
     const assert = (condition, error) => { if (!condition) throw new Error(error) }
     const alwaysVisible = tab => tab.ariaSelected === 'true' || tab.getBoundingClientRect().width >= 160
     if (mode === 'hover') {
-      // Keep each tab under the real mouse across the sweep. Translating the whole app moves every layer
-      // together and leaves the slot, strip, and hit targets at the same relative positions.
-      const shell = slots[0].closest('.app-shell')
-      const translate = shell.style.translate
-      let x = 0, y = 0, target = 0
-      for (const [index, header] of headers.entries()) {
-        const strip = header.querySelector('.stack-tabs')
-        for (const close of strip.querySelectorAll('.tab-close:not(.current)')) {
-          const tab = close.previousElementSibling
-          const atX = Math.floor(innerWidth / 2) + (target++ % 2), atY = Math.floor(innerHeight / 2)
-          let entered = false
-          for (const width of widths) {
-            resize(width)
-            await settle()
+      for (const width of widths) {
+        resize(width)
+        await settle()
+        for (const [index, header] of headers.entries()) {
+          const strip = header.querySelector('.stack-tabs')
+          const scroll = strip.scrollLeft
+          for (const close of strip.querySelectorAll('.tab-close:not(.current)')) {
+            const tab = close.previousElementSibling
             if (alwaysVisible(tab)) continue
             show(tab, strip)
             const box = tab.getBoundingClientRect()
-            x += Math.round(atX - (box.left + box.width / 2))
-            y += Math.round(atY - (box.top + box.height / 2))
-            shell.style.translate = `${x}px ${y}px`
-            if (!entered) {
-              await window.moveSweepPointer(atX, atY)
-              entered = true
-            }
+            const atX = box.left + box.width / 2, atY = box.top + box.height / 2
+            // Move the real pointer after the resize and scroll establish the tab position.
+            await window.moveSweepPointer(atX, atY)
             if (document.elementFromPoint(atX, atY)?.closest('[role="tab"]') !== tab
                 || !tab.matches(':hover') || !closeVisible(close)) {
               throw new Error(`${width}px, slot ${index + 1}: ${close.ariaLabel} is hidden on mouse hover`)
             }
             check(close, width, index, strip, 'hover')
           }
+          strip.scrollLeft = scroll
         }
       }
-      shell.style.translate = translate
       return { rows: result, points }
     }
     for (const width of widths) {
@@ -901,6 +898,48 @@ if (require.main === module) {
     ])
   })
 
+  test('the shown tab opens its destination when it changes stacks', async t => {
+    await t.test('drop the shown tab onto a closed pill', async t => {
+      const { page, box, actions } = await fixture(t, { viewport: { width: 1740, height: 768 } })
+      const primary = pill(box, 'primary'), factory = pill(box, 'factory')
+      const active = tab(box, '%1')
+      assert.equal(await active.getAttribute('aria-selected'), 'true')
+      assert.equal(await factory.getAttribute('aria-expanded'), 'false')
+      const target = await factory.boundingBox()
+      await active.hover()
+      await page.mouse.down()
+      await page.mouse.move(target.x + target.width / 2, target.y + target.height / 2, { steps: 5 })
+      const moved = page.waitForResponse('**/mobile/api/groups/move')
+      await page.mouse.up()
+      assert.equal((await moved).status(), 200)
+      await tab(box.locator('.stack-tablist[data-group-drop="primary"]'), '%1').waitFor({ state: 'detached' })
+      assert.equal(await factory.getAttribute('aria-expanded'), 'true')
+      assert.equal(await primary.getAttribute('aria-expanded'), 'true')
+      const destination = box.locator('.stack-tablist[data-group-drop="factory"]')
+      assert.equal(await tab(destination, '%1').getAttribute('aria-selected'), 'true')
+      assert.deepEqual(actions, [{ endpoint: 'groups/move', session: '$1', pane: '%1', group: 'factory' }])
+
+      await factory.click()
+      assert.equal(await factory.getAttribute('aria-expanded'), 'false')
+      await page.reload()
+      await visible(page.locator('.chat-panel[data-pane="%1"] .chat-scroll').first().getByText(MESSAGE))
+      assert.equal(await factory.getAttribute('aria-expanded'), 'false')
+      assert.equal(await active.count(), 0)
+    })
+
+    await t.test('unstack the shown tab', async t => {
+      const { page, box, actions } = await fixture(t)
+      const primary = pill(box, 'primary'), unstacked = pill(box, '')
+      assert.equal(await unstacked.getAttribute('aria-expanded'), 'false')
+      await primary.click({ button: 'right' })
+      await stackMenu(page, 'Parent of all').getByRole('button', { name: /^Unstack/ }).click()
+      await primary.waitFor({ state: 'detached' })
+      assert.equal(await unstacked.getAttribute('aria-expanded'), 'true')
+      assert.equal(await tab(box.locator('.stack-tablist[data-group-drop=""]'), '%1').getAttribute('aria-selected'), 'true')
+      assert.deepEqual(actions, [{ endpoint: 'groups/ungroup', session: '$1', group: 'primary' }])
+    })
+  })
+
   test('stack names stay full and close buttons follow tab width', async t => {
     const { page, box } = await fixture(t, {
       viewport: { width: 1740, height: 768 },
@@ -1131,14 +1170,18 @@ if (require.main === module) {
     }
   })
 
-  test('shrinking and growing keeps each visible header control clickable', { timeout: 240000 }, async t => {
+  test('shrinking and growing keeps each visible header control clickable', { timeout: 240000, concurrency: 3 }, async t => {
     const browser = await getBrowser()
     t.after(() => browser.close())
     const fixtures = [
-      ...[1, 2, 3, 4].map(count => ({ count })),
+      { count: 4 },
+      { count: 3 },
       { count: 1, openStacks: ['factory', ''] },
+      { count: 2 },
+      { count: 1 },
     ]
-    for (const { count, openStacks } of fixtures) {
+    // Start the layouts with the most controls first. Each layout has its own browser context.
+    await Promise.all(fixtures.map(({ count, openStacks }) => t.test(`${count} slots, ${1 + (openStacks?.length ?? 0)} open`, async t => {
       // Each synthetic slot needs to remain inside the viewport for elementFromPoint.
       const view = await open(browser, { count, openStacks, viewport: { width: Math.min(count, 3) * 1400 + 100, height: 768 } })
       try {
@@ -1151,10 +1194,10 @@ if (require.main === module) {
         const { points: hovered } = await sweep(view.page, 'hover')
         assert.ok(points.rest > 0 && points.focus > 0)
         assert.equal(hovered.hover, points.focus, 'every hidden close button is tested on focus and hover')
-        t.diagnostic(`${count} slots, ${1 + (openStacks?.length ?? 0)} open: ${JSON.stringify({ ...points, hover: hovered.hover })} center and edge hit checks`)
+        t.diagnostic(`${JSON.stringify({ ...points, hover: hovered.hover })} center and edge hit checks`)
         assert.deepEqual(view.errors, [])
       } finally { await view.context.close() }
-    }
+    })))
   })
 }
 

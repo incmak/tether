@@ -39,17 +39,17 @@ export function useOpenStacks(session: string, enabled: boolean) {
   return useMemo(() => new Set(decode(value)), [value])
 }
 
-/** Each chat view follows a new tab. Remember the tab on reload so an explicit collapse survives it. */
-export function useFollowStack({ id, tmux_session: session }: Pane, group: string | null, view: string) {
+/** Follow the shown tab into its stack. Remember its location on reload so an explicit collapse survives it. */
+export function useFollowStack({ id, tmux_session: session }: Pane, group: string, enabled: boolean, view: string) {
   useLayoutEffect(() => {
     const key = `tether.stackChat.${view}`
-    const shown = JSON.stringify([session, id])
+    const shown = JSON.stringify([session, id, group])
     let previous = shownByView.get(key)
     try { previous ??= sessionStorage.getItem(key) ?? '' } catch { /* Use the in-memory value. */ }
-    if (previous === shown || (group === null && !previous)) return
-    const next = group === null ? '' : shown
+    if (previous === shown || (!enabled && !previous)) return
+    const next = enabled ? shown : ''
     shownByView.set(key, next)
     try { sessionStorage.setItem(key, next) } catch { /* Keep it for this visit. */ }
-    if (group !== null) setStackOpen(session, group, true)
-  }, [session, id, group, view])
+    if (enabled) setStackOpen(session, group, true)
+  }, [session, id, group, enabled, view])
 }
