@@ -604,6 +604,11 @@ def verified_numbered_menu(entry, frame):
     preview = current.get('preview')
     if preview:
         labels = [normalize(item['label']) for item in expected['options']]
+        # A cut preview hides at most as many rows as its text can wrap into: one per character, plus one per line.
+        for item, source in zip(current['options'], expected['options']):
+            text = source.get('preview') or ''
+            if item.get('hidden') and item['hidden'] > len(text) + text.count('\n') + 1:
+                return None
         # The screen shows labels only (no descriptions), so two labels that read the same cannot be told apart.
         if (not any(item.get('preview') for item in expected['options']) or len(set(labels)) != len(labels)
                 or labels

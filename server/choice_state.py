@@ -313,7 +313,7 @@ def _preview_ask_options(rows, item_row):
     bottom = '└' + top[1] + '┘'
     box_width = terminal_columns(top[0])
     options = []
-    clipped = None
+    clipped, hidden = None, 0
     for index, (text, _) in enumerate(rows):
         width = 0
         for cut, char in enumerate(text):
@@ -335,11 +335,12 @@ def _preview_ask_options(rows, item_row):
         elif clipped == 'done':
             if right != bottom:
                 return None
-        elif index and (clip := re.fullmatch(r'├─── ✂ ─── ([1-9]\d*) lines( hidden ─*┤)?', right)) and int(clip[1]) >= 2 and (
+        elif index and (clip := re.fullmatch(r'├─── ✂ ─── ([1-9][0-9]{0,5}) lines( hidden ─*┤)?', right)) and int(clip[1]) >= 2 and (
                 terminal_columns(right) == box_width if clip[2]
                 # Wrapped only when the one-row marker cannot fit the box.
                 else terminal_columns(right + ' hidden ┤') > box_width):
             clipped = 'done' if clip[2] else 'wrapped'
+            hidden = int(clip[1])
         elif not (right == bottom or index == 0 and right == top[0]
                   or right[:1] == right[-1:] == '│' and terminal_columns(right) == box_width):
             return None  # every row down to the bottom edge has both side walls, aligned with the corners
@@ -376,6 +377,9 @@ def _preview_ask_options(rows, item_row):
         # Claude 2.1.334 keeps the mark on the option whose preview the box still shows while the cursor is on
         # "Chat about this" (live capture q1-chat-120). That mark is the preview, not the cursor.
         marked[0].update(selected=False, previewed=True)
+    if hidden:
+        # The box shows this option's preview. Only the transcript can tell whether the count is possible.
+        marked[0]['hidden'] = hidden
     options.append({'id': len(options) + 1, 'label': 'Chat about this', 'text': 'Chat about this', 'description': '',
                     'selected': chat[1] == '❯ ', 'kind': 'chat'})
     return options

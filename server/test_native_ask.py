@@ -2,6 +2,7 @@
 import unittest_isolated  # noqa: F401  (B290: isolate before fixtures)
 import io
 import json
+import re
 from pathlib import Path
 import subprocess
 import tempfile
@@ -435,6 +436,31 @@ class PreviewAskTests(unittest.TestCase):
             wide = [plain[:column] + '├' + '─' * 90 + ' ✂ ─── 5 lines', plain[:column] + 'hidden ┤']
             with self.subTest(name=name, reason='padded wrap'):
                 self.assertIsNone(choice_state.ask_current('\n'.join(rows[:bottom] + wide + rows[bottom:])))
+
+    def test_clip_count_is_a_plain_number_the_preview_can_produce(self):
+        # B776 review round 5: the hidden-line count is ASCII digits, and it cannot exceed what the shown option's
+        # preview can wrap into (its characters plus its lines), checked against the transcript.
+        for name in ('q1-120', 'mixed-q1-120'):
+            rows = self.frame(name).split('\n')
+            bottom = next(i for i, row in enumerate(rows) if '└' in row)
+            plain = terminal.ANSI_SGR.sub('', rows[bottom])
+            column = plain.index('└')
+            for count in ('9' * 69, '9' * 27):
+                wide = [plain[:column] + '├─── ✂ ─── ' + count + ' lines', plain[:column] + 'hidden ┤']
+                with self.subTest(name=name, digits=len(count)):
+                    self.assertIsNone(choice_state.ask_current('\n'.join(rows[:bottom] + wide + rows[bottom:])))
+        for name, real, ask in (('q1-44', '52', 'chrome'), ('q1-47', None, 'chrome'), ('long-120', '38', 'long')):
+            frame = self.frame(name)
+            real = real or re.search(r'✂ ─── (\d+) lines', terminal.ANSI_SGR.sub('', frame))[1]
+            self.assertTrue(terminal.verified_numbered_menu(self.entry(ask), frame))
+            for reason, count in (('arabic-indic digits', ''.join(chr(0x660 + int(d)) for d in real)),
+                                  ('fullwidth digits', ''.join(chr(0xff10 + int(d)) for d in real)),
+                                  ('leading zero', '0' + real), ('seven digits', '1000000'),
+                                  ('more than the preview can wrap into', '99999')):
+                changed = frame.replace('✂ ─── ' + real + ' lines', '✂ ─── ' + count + ' lines')
+                with self.subTest(name=name, reason=reason):
+                    self.assertNotEqual(changed, frame)
+                    self.assertIsNone(terminal.verified_numbered_menu(self.entry(ask), changed))
 
     def test_refuses_labels_that_read_the_same(self):
         # The screen shows labels only, so two labels equal after whitespace cannot be told apart.
