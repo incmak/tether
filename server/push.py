@@ -353,45 +353,79 @@ class Notifier:
 
     MESSAGES = {'done': 'Finished', 'approval': 'Needs approval', 'input': 'Needs your input'}
 
-    def __init__(self, send, watching=lambda session: False, settle=4, minimum_work=5, clock=time.monotonic, muted=lambda: (), reply=lambda entry: '', context=None, levels=lambda: {}, delivery=lambda: DEFAULT_DELIVERY, finished_low=lambda entry: False):
+    def __init__(self, send, watching=lambda session: False, settle=4, minimum_work=5, clock=time.monotonic, muted=lambda: (), reply=lambda entry: '', context=None, levels=lambda: {}, delivery=lambda: DEFAULT_DELIVERY, finished_low=lambda entry: False, finished_at=lambda entry: None):
         self.send, self.watching, self.settle, self.minimum_work, self.clock, self.muted = send, watching, settle, minimum_work, clock, muted
         self.reply, self.context, self.levels, self.delivery = reply, context, levels, delivery
         self.finished_low = finished_low
+        self.finished_at = finished_at  # Unix time of the transcript's latest reply, or None
         self.seen = {}
         self.turns_file = TURNS
         self.turns = load(self.turns_file)
 
-    def user_delivery(self, entry):
-        self._turn_event(entry, 'user_at')
+    @staticmethod
+    def _valid_turn(turn, cutoff):
+        return (isinstance(turn, dict) and 'thread' in turn
+                and all(type(turn.get(key)) in (int, float) for key in ('user_at', 'ended_at'))
+                and max(turn['user_at'], turn['ended_at']) >= cutoff)
 
-    def _turn_event(self, entry, event):
-        """Record a user send or turn end and return the proof before this event."""
-        pane, thread = entry['id'], entry.get('thread')
+    def _turn(self, entry, now):
+        """The pane's proof for its current conversation. Call with LOCK held."""
+        cutoff = now - TURN_RETENTION
+        self.turns = {pane: turn for pane, turn in self.turns.items() if self._valid_turn(turn, cutoff)}
+        turn = self.turns.get(entry['id'])
+        if turn is None or turn['thread'] != entry.get('thread'):
+            turn = self.turns[entry['id']] = {'thread': entry.get('thread'), 'user_at': 0, 'ended_at': 0}
+        return turn
+
+    def _save_turns(self):
+        try:
+            save(self.turns, self.turns_file)
+        except OSError as exc:
+            print(f'Could not save push turn history: {exc}', file=sys.stderr)
+
+    def user_delivery(self, entry):
         with LOCK:
             now = time.time()
-            cutoff = now - TURN_RETENTION
-            self.turns = {pane: turn for pane, turn in self.turns.items()
-                          if isinstance(turn, dict) and 'thread' in turn
-                          and all(type(turn.get(key)) in (int, float) for key in ('user_at', 'ended_at'))
-                          and max(turn['user_at'], turn['ended_at']) >= cutoff}
-            turn = self.turns.get(pane)
-            if turn is None or turn['thread'] != thread:
-                turn = self.turns[pane] = {'thread': thread, 'user_at': 0, 'ended_at': 0}
-            user_turn = turn['user_at'] > turn['ended_at']
-            turn[event] = now
-            try:
-                save(self.turns, self.turns_file)
-            except OSError as exc:
-                print(f'Could not save push turn history: {exc}', file=sys.stderr)
+            self._turn(entry, now)['user_at'] = now
+            self._save_turns()
+
+    def _turn_end(self, entry, at):
+        """End the turn at Unix time at. Return whether Mak sent a message to the tab during it.
+        A message after at, such as one sent while the notifier waits out the settle window, belongs to the next turn."""
+        with LOCK:
+            turn = self._turn(entry, time.time())
+            user_turn = turn['ended_at'] < turn['user_at'] <= at
+            turn['ended_at'] = max(turn['ended_at'], at)
+            self._save_turns()
             return user_turn
+
+    def _first_seen_idle(self, entry):
+        """A notifier that first sees a tab Idle, after a restart, did not see its last turn end.
+        A reply written after Mak's saved send shows that turn ended, so the send cannot prove a later turn."""
+        with LOCK:
+            turn = self.turns.get(entry['id'])
+            if not (self._valid_turn(turn, time.time() - TURN_RETENTION) and turn['thread'] == entry.get('thread')
+                    and turn['user_at'] > turn['ended_at']):
+                return
+            sent = turn['user_at']
+        try:
+            finished = self.finished_at(entry)
+        except Exception:  # an unreadable transcript keeps the proof
+            return
+        if type(finished) in (int, float) and finished >= sent:
+            self._turn_end(entry, finished)
 
     def observe(self, entry, status, *, opened_by_tab=False):
         if not isinstance(status, dict):
             return
         state, now = status.get('state'), self.clock()
-        record = self.seen.setdefault(entry['id'], {'state': state, 'since': now, 'worked': None, 'sent': None})
+        record = self.seen.get(entry['id'])
+        if record is None:
+            record = self.seen[entry['id']] = {'state': state, 'since': now, 'since_at': time.time(), 'worked': None, 'sent': None}
+            if state == 'Idle':
+                self._first_seen_idle(entry)
         if state != record['state']:
-            record['state'], record['since'] = state, now
+            record['state'], record['since'], record['since_at'] = state, now, time.time()
         if state == 'Working':
             record['worked'] = record['worked'] if record['worked'] is not None else now
             record['sent'] = None
@@ -405,14 +439,14 @@ class Notifier:
             kind = 'done'
         if state == 'Idle' and kind is None and record['worked'] is not None and now - record['since'] >= self.settle:
             record['worked'] = None  # a turn too short to be worth a notification
-            self._turn_event(entry, 'ended_at')
+            self._turn_end(entry, record['since_at'])
         if kind is None or now - record['since'] < self.settle or record['sent'] == (kind, token):
             return
         record['sent'] = (kind, token)
         user_turn = False
         if kind == 'done':
             record['worked'] = None
-            user_turn = self._turn_event(entry, 'ended_at')
+            user_turn = self._turn_end(entry, record['since_at'])
         if self.watching(entry['id']) or entry['id'] in self.muted():
             return
         reply, records, unknown = '', [], False

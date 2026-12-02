@@ -251,7 +251,8 @@ def deliver_reminder_push(reminder):
 REMINDERS = reminders.Ticker({'push': deliver_reminder_push, 'ping': urgent_ping.remind})
 NOTIFIER = push.Notifier(notify, watching, levels=push.pane_levels, delivery=push.delivery_settings,
                         context=lambda entry: notification_context(entry),
-                        finished_low=lambda entry: review_links.in_parent_stage(entry['id'], entry.get('thread')))
+                        finished_low=lambda entry: review_links.in_parent_stage(entry['id'], entry.get('thread')),
+                        finished_at=lambda entry: notification_finished_at(entry))
 WORK_WATCHER = work_api.Watcher(notify, delivery=push.delivery_settings)
 # The worktree sweep (B210), the weekly clean-up check (B211) and the daily ops report (B212).
 UPKEEP = upkeep_api.Upkeep(notify, push.delivery_settings)
@@ -1645,6 +1646,12 @@ def notification_context(entry):
             break
         tail_bytes = min(tail_bytes * 4, NOTIFICATION_TAIL_MAX_BYTES)
     return notification_reply(entry, records), records
+
+
+def notification_finished_at(entry):
+    """Unix time of the transcript's latest reply, or None."""
+    return notification_priority.turn_source(entry.get('agent'), notification_records(entry, require_read=True),
+                                             distinguish_missing=True, with_time=True)[2]
 
 
 def notification_version(entry):

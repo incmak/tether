@@ -336,6 +336,24 @@ class DeliveryTests(unittest.TestCase):
                         self.assertEqual(classify('done', agent, records, reply, entry=entry), (expected, 'Done.'))
                         self.assertEqual(records[:1], [dict(prompt, _offset=0) if agent == 'codex' else prompt])
 
+    def test_finished_at_reads_the_latest_reply_time(self):
+        """A restarted notifier compares Mak's saved send with this time (push.Notifier._first_seen_idle)."""
+        with tempfile.TemporaryDirectory() as folder:
+            for agent, native in (('claude', claude), ('codex', codex)):
+                with self.subTest(agent=agent):
+                    transcript = Path(folder) / f'{agent}.jsonl'
+                    records = [dict(native('user', 'Go.'), timestamp='2026-01-01T00:00:01Z'),
+                               dict(native('assistant', 'Working on it.'), timestamp='2026-01-01T00:00:03Z'),
+                               dict(native('assistant', 'Done.'), timestamp='2026-01-01T00:00:05Z')]
+                    transcript.write_text(''.join(json.dumps(record) + '\n' for record in records))
+                    entry = {'id': '%7', 'agent': agent, 'transcript': str(transcript)}
+                    self.assertEqual(server.notification_finished_at(entry), 1767225605.0)
+            empty = Path(folder) / 'empty.jsonl'
+            empty.write_text('')
+            self.assertIsNone(server.notification_finished_at({'id': '%7', 'agent': 'claude', 'transcript': str(empty)}))
+            with self.assertRaises(injected_prompts.ReceiptsUnreadable):
+                server.notification_finished_at({'id': '%7', 'agent': 'claude', 'transcript': str(Path(folder) / 'gone.jsonl')})
+
     def test_long_context_stops_at_32_mib_when_prompt_is_outside_the_tail(self):
         with tempfile.TemporaryDirectory() as folder:
             transcript = Path(folder) / 'chat.jsonl'
