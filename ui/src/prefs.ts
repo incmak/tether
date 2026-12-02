@@ -371,42 +371,81 @@ export function usePrefs() {
   const held = useRef<Shared>({})
   // Keys that another tab wrote while this tab queued or sent them. This tab takes the stored value once its request settles.
   const missed = useRef(new Set<SharedKey>())
-  const persist = useCallback(() => {
-    let marks = localRejections.current
-    // A held key that a tab of this browser stored again since is that tab's newer value. This tab drops its hold, and
-    // its marker for the key follows storage again: a marker there belongs to the other tab's value.
-    const heldKeys = Object.keys(held.current) as SharedKey[]
-    if (heldKeys.length) {
-      let disk: Prefs | undefined
-      try { disk = normalizePrefs(readStoredObject(KEY)) } catch { /* storage blocked: keep the hold */ }
-      for (const key of heldKeys) {
-        if (!disk || !differs(disk[key], held.current[key])) continue
-        delete held.current[key]
-        const unsaved = new Set(marks.unsaved)
-        unsaved.delete(key)
-        marks = localRejections.current = loadRejections({ ...changeRejections(marks, { remove: [key] }), unsaved })
-      }
+  // Keys whose new value storage refused to write here, with the value disk held then. While disk still holds it, no other
+  // tab stored the key since: the key is still this tab's, and the next write that works writes this tab's value.
+  const unstored = useRef<Shared>({})
+  // For each refused marker change (localRejections.unsaved): the value disk held for the key when this tab made it.
+  const markedFor = useRef<Shared>({})
+  // The value disk holds for a key while no other tab stored it since this tab did.
+  const mine = useCallback((key: SharedKey) => key in unstored.current ? unstored.current[key] : latest.current[key], [])
+
+  // A refused write belongs to the value disk held then. Once disk holds another value, another tab stored the key: this
+  // tab drops its write, and its marker for the key follows storage again (a marker there belongs to the other tab's value).
+  const prune = useCallback(() => {
+    const marks = localRejections.current
+    if (!marks.unsaved?.size && !Object.keys(unstored.current).length) return
+    let disk: Prefs
+    try { disk = normalizePrefs(readStoredObject(KEY)) } catch { return }  // storage blocked: keep them
+    for (const key of Object.keys(unstored.current) as SharedKey[]) {
+      if (differs(disk[key], unstored.current[key])) delete unstored.current[key]
     }
+    const dropped = [...marks.unsaved ?? []].filter(key => differs(disk[key], markedFor.current[key]))
+    if (!dropped.length) return
+    const unsaved = new Set(marks.unsaved)
+    for (const key of dropped) {
+      unsaved.delete(key)
+      delete markedFor.current[key]
+      delete held.current[key]
+    }
+    localRejections.current = loadRejections({ ...changeRejections(marks, { remove: dropped }), unsaved })
+  }, [])
+
+  // Every marker write goes through here, so a refused change for a key that another tab stored since is never written.
+  const mark = useCallback((delta: RejectionDelta) => {
+    prune()
+    const next = localRejections.current = saveRejections(localRejections.current, delta)
+    if (!next.unsaved?.size) {
+      markedFor.current = {}
+      return next
+    }
+    let disk: Prefs | undefined
+    try { disk = normalizePrefs(readStoredObject(KEY)) } catch { /* storage blocked: record this tab's own value */ }
+    for (const key of [...delta.add ?? [], ...delta.remove ?? []]) {
+      if (next.unsaved.has(key)) Object.assign(markedFor.current, { [key]: disk ? disk[key] : mine(key) })
+    }
+    return next
+  }, [mine, prune])
+
+  const persist = useCallback(() => {
+    prune()
     // Retry a marker write that failed. Once the marker is stored, its key can leave the queue.
-    if (marks.unsaved?.size) marks = localRejections.current = saveRejections(marks, {})
+    const marks = localRejections.current.unsaved?.size ? mark({}) : localRejections.current
     for (const key of Object.keys(held.current) as SharedKey[]) {
       if (!(marks.unsaved?.has(key) && marks.keys.has(key))) delete held.current[key]
     }
     pendingBaseline.current = savePending({ ...held.current, ...sending.current, ...pending.current }, pendingBaseline.current)
-  }, [])
+    // Then write the values a refused prefs write missed (queue first). prune kept only keys no other tab stored since.
+    const missing = Object.keys(unstored.current) as SharedKey[]
+    if (!missing.length || !store(latest.current, { ...latest.current, ...unstored.current })) return
+    let disk: Prefs | undefined
+    try { disk = normalizePrefs(readStoredObject(KEY)) } catch { /* storage blocked */ }
+    for (const key of missing) {
+      delete unstored.current[key]
+      // This tab moved disk on, so its refused marker change for the key now belongs to the new value.
+      if (key in markedFor.current) Object.assign(markedFor.current, { [key]: disk ? disk[key] : latest.current[key] })
+    }
+  }, [mark, prune])
   const timer = useRef(0)
   const flushRef = useRef<() => Promise<void>>(async () => {})
 
-  const forgetRejections = useCallback((keys: SharedKey[]) => {
-    if (keys.length) localRejections.current = saveRejections(localRejections.current, { remove: keys })
-  }, [])
+  const forgetRejections = useCallback((keys: SharedKey[]) => { if (keys.length) mark({ remove: keys }) }, [mark])
 
-  // No other tab stored the key since this tab did: while a key is queued or sent here, latest keeps this tab's value.
-  // A server reply acts only on owned keys. Drafts merge per entry, so they always count. Blocked storage counts too.
+  // No other tab stored the key since this tab did: disk holds this tab's value (or, after a refused write, the value it
+  // held then). A server reply acts only on owned keys. Drafts merge per entry, so they always count. Blocked storage counts too.
   const owns = useCallback((key: SharedKey) => {
     if (key === 'drafts') return true
-    try { return !differs(normalizePrefs(readStoredObject(KEY))[key], latest.current[key]) } catch { return true }
-  }, [])
+    try { return !differs(normalizePrefs(readStoredObject(KEY))[key], mine(key)) } catch { return true }
+  }, [mine])
 
   // Take the stored value of each key another tab wrote while this tab queued or sent it.
   const catchUp = useCallback(() => {
@@ -430,8 +469,18 @@ export function usePrefs() {
     // Disk can hold an older server value for a key this tab already has, such as another tab's revert of a rejected
     // setting. Each incoming key is free (not queued, not marked), so write it where disk differs, not only where memory does.
     let disk: Partial<Prefs> = current
-    try { disk = normalizePrefs(readStoredObject(KEY)) } catch { /* storage blocked: compare with memory */ }
-    store(next, { ...next, ...Object.fromEntries(keys.map(key => [key, disk[key]])) })
+    let read = false
+    try {
+      disk = normalizePrefs(readStoredObject(KEY))
+      read = true
+    } catch { /* storage blocked: compare with memory */ }
+    const stored = store(next, { ...next, ...Object.fromEntries(keys.map(key => [key, disk[key]])) })
+    for (const key of keys) {
+      if (stored && read) delete unstored.current[key]
+      else if (!stored && differs(next[key], current[key]) && !(key in unstored.current)) {
+        Object.assign(unstored.current, { [key]: current[key] })
+      }
+    }
     if (!keys.some(key => differs(next[key], current[key]))) return
     latest.current = next
     setPrefs(next)
@@ -440,6 +489,7 @@ export function usePrefs() {
   const apply = useCallback((stored: Stored, fromPull = false) => {
     lastStored.current = stored
     try { localStorage.setItem(VERSION_KEY, String(stored.version)) } catch { /* storage blocked */ }
+    prune()
     localRejections.current = loadRejections(localRejections.current)
     const rejected = localRejections.current.keys
     // A key another tab has not saved yet keeps its local value. That tab's save or rejection marker settles it.
@@ -468,17 +518,17 @@ export function usePrefs() {
       incoming.drafts = merged
     }
     mergeLocal(incoming)
-  }, [forgetRejections, mergeLocal, persist])
+  }, [forgetRejections, mergeLocal, persist, prune])
 
   const restoreRejected = useCallback(async (changes: Shared) => {
     // A key another tab stored after this tab sent it is that tab's newer value: no marker, no revert, no zone notice.
     const keys = SYNCED.filter(key => key in changes && !(key in pending.current) && owns(key))
-    const stored = lastStored.current
+    // The cached copy is the server copy only while no tab of this browser applied another one since. Else ask the server.
+    const now = appliedVersion()
+    const stored = lastStored.current && (now === undefined || now === lastStored.current.version) ? lastStored.current : undefined
     const settings = keys.filter(key => !USER_CONTENT.has(key))
     const keepLocal = stored ? keys.filter(key => USER_CONTENT.has(key)) : keys
-    if (keepLocal.length) {
-      localRejections.current = saveRejections(localRejections.current, { add: keepLocal, zone: changes.timeZone })
-    }
+    if (keepLocal.length) mark({ add: keepLocal, zone: changes.timeZone })
     if (settings.includes('timeZone') && changes.timeZone) setZoneRejection(changes.timeZone)
     if (!settings.length) return
     if (stored) {
@@ -493,7 +543,7 @@ export function usePrefs() {
       rememberZone(serverCopy)
       apply(serverCopy, true)
     } catch { /* offline: keep this device's copy until the next successful pull */ }
-  }, [apply, forgetRejections, mergeLocal, owns, rememberZone])
+  }, [apply, forgetRejections, mark, mergeLocal, owns, rememberZone])
 
   const flush = useCallback(async function flush() {
     if (busy.current || !Object.keys(pending.current).length) return
@@ -542,7 +592,7 @@ export function usePrefs() {
   useLayoutEffect(() => { flushRef.current = flush }, [flush])
 
   const pull = useCallback(async () => {
-    if (localRejections.current.unsaved?.size) persist()
+    if (localRejections.current.unsaved?.size || Object.keys(unstored.current).length) persist()
     if (busy.current) return
     if (Object.keys(pending.current).length) { void flush(); return }
     const requestedAtVersion = lastStored.current?.version
@@ -553,6 +603,7 @@ export function usePrefs() {
       // A queued local write can defer the shared prefs, but the server's fallback zone is still usable.
       rememberZone(stored)
       if (busy.current || Object.keys(pending.current).length) return
+      prune()
       localRejections.current = loadRejections(localRejections.current)
       const rejected = localRejections.current.keys
       const needsRestore = [...rejected].some(key => !USER_CONTENT.has(key))
@@ -569,7 +620,7 @@ export function usePrefs() {
       }
       if (stored.version !== lastStored.current?.version || needsRestore) apply(stored, true)
     } catch { /* offline: keep this device's copy */ }
-  }, [apply, flush, persist, rememberZone])
+  }, [apply, flush, persist, prune, rememberZone])
 
   useEffect(() => {
     void pull()
@@ -578,11 +629,16 @@ export function usePrefs() {
     document.addEventListener('visibilitychange', visible)
     window.addEventListener('focus', visible)
     const adopt = (event: StorageEvent) => {
-      if (!isPrefsStorageEvent(event) || event.newValue === null) return
+      if (!isPrefsStorageEvent(event)) return
+      // Storage may have moved on since this event was queued (this tab or
+      // another wrote after it): take what it holds now, not event.newValue.
+      let stored: string | null
+      try { stored = localStorage.getItem(KEY) } catch { stored = event.newValue }
+      if (stored === null) return
       let from: Prefs, to: Prefs
       try {
         from = normalizePrefs(parseObject(event.oldValue))
-        to = normalizePrefs(parseObject(event.newValue))
+        to = normalizePrefs(parseObject(stored))
       } catch { return }
       const current = latest.current
       const adopted: Partial<Prefs> = {}
@@ -621,7 +677,12 @@ export function usePrefs() {
     for (const key of SYNCED) if (differs(next[key], current[key])) Object.assign(pending.current, { [key]: next[key] })
     latest.current = next
     persist()  // queue first, so another tab never finds the change stored and not queued
-    store(next, current)
+    const stored = store(next, current)
+    for (const key of SYNCED) {
+      if (!differs(next[key], current[key])) continue
+      if (stored) delete unstored.current[key]
+      else if (!(key in unstored.current)) Object.assign(unstored.current, { [key]: current[key] })
+    }
     window.clearTimeout(timer.current)
     timer.current = window.setTimeout(flush, 400)
     setPrefs(next)

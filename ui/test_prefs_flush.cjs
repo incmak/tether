@@ -1888,3 +1888,706 @@ for (const bEdits of ['another conversation', 'the same conversation']) {
     }
   })
 }
+// Append to ui/test_prefs_flush.cjs in a separate clone, then run from ui/:
+// node --test --test-isolation=none --test-name-pattern="review round 3" test_prefs_flush.cjs
+for (const [key, earlier, accepted, replacement] of [
+  ['sidePins', [{ pane: '%1', note: 'x'.repeat(61) }], [{ pane: '%1', note: 'Accepted' }], [{ pane: '%2', note: 'y'.repeat(61) }]],
+  ['hosts', [{ name: 'x'.repeat(41), url: 'https://a.example.test' }], [{ name: 'Accepted', url: 'https://b.example.test' }],
+    [{ name: 'y'.repeat(41), url: 'https://c.example.test' }]],
+]) {
+  test(`review round 3: a failed marker removal cannot clear a later ${key} rejection`, async () => {
+    const tabs = storage({ tabs: true })
+    const server = sharedPrefs({ [key]: [] })
+    const bStorage = tabs.tab()
+    bStorage.setItem(prefsKey, JSON.stringify({ [key]: earlier }))
+    bStorage.setItem(rejectedKey, JSON.stringify({ keys: [key] }))
+    const { getItem, setItem, removeItem } = bStorage
+    let blocked = false
+    bStorage.getItem = name => {
+      if (blocked) throw new DOMException('Storage blocked', 'SecurityError')
+      return getItem(name)
+    }
+    bStorage.setItem = (name, value) => {
+      if (blocked) throw new DOMException('Storage blocked', 'SecurityError')
+      setItem(name, value)
+    }
+    bStorage.removeItem = name => {
+      if (blocked) throw new DOMException('Storage blocked', 'SecurityError')
+      removeItem(name)
+    }
+    const reply = Promise.withResolvers()
+    const b = prefsHarness(undefined, server.get, changes => {
+      const response = server.post(changes)
+      return reply.promise.then(() => response)
+    }, bStorage)
+    const a = prefsHarness(undefined, server.get, () => {
+      throw new api.ApiError(400, `Invalid preference: ${key}.`)
+    }, tabs.tab())
+    const [, updateB] = await b.pull()
+    const [, updateA] = await a.pull()
+    updateB(() => ({ [key]: accepted }))
+    const savingB = b.flush()
+    await settle()
+    blocked = true
+    reply.resolve()
+    await savingB
+    blocked = false
+    assert.deepEqual(JSON.parse(getItem(rejectedKey)).keys, [key], 'B could not remove the old marker')
+    assert.deepEqual(server.get().prefs[key], accepted, 'B really did save its edit')
+
+    updateA(() => ({ [key]: replacement }))
+    await a.flush()
+    await settle()
+    assert.deepEqual(JSON.parse(getItem(rejectedKey)).keys, [key], 'A’s new edit is rejected and marked')
+    assert.deepEqual(a.saved()[key], replacement)
+    assert.equal(a.queued(), null)
+
+    await b.pull()
+    await settle()
+    const marked = (JSON.parse(getItem(rejectedKey) ?? '{}').keys ?? []).includes(key)
+    const reload = prefsHarness(undefined, server.get, server.post, tabs.tab())
+    const [current] = await reload.pull()
+    assert.deepEqual({ marked, value: plain(current[key]) }, { marked: true, value: replacement },
+      'B’s delayed marker retry must leave A’s replacement protected')
+  })
+}
+
+test('review round 3: a rejected time zone must restore the latest server copy', async () => {
+  const tabs = storage({ tabs: true })
+  const server = sharedPrefs({ timeZone: 'America/New_York' })
+  const a = prefsHarness(undefined, server.get, () => {
+    throw new api.ApiError(400, 'Invalid preference: timeZone.')
+  }, tabs.tab())
+  const b = prefsHarness(undefined, server.get, server.post, tabs.tab())
+  const [, updateA] = await a.pull()
+  const [, updateB] = await b.pull()
+  updateB(() => ({ timeZone: 'Pacific/Auckland' }))
+  await b.flush()
+  await settle()
+  assert.equal(a.render()[0].timeZone, 'Pacific/Auckland', 'A already shows the newer setting')
+  updateA(() => ({ timeZone: 'Invalid/Zone' }))
+  await a.flush()
+  await settle()
+  await b.pull()
+  assert.deepEqual({
+    server: server.get().prefs.timeZone, disk: b.saved().timeZone, current: b.render()[0].timeZone,
+  }, { server: 'Pacific/Auckland', disk: 'Pacific/Auckland', current: 'Pacific/Auckland' })
+})
+
+test('review round 3: a successful edit supersedes its old rejection after a prefs write fails', async () => {
+  const tabs = storage({ tabs: true })
+  const initial = [{ pane: '%1', note: 'x'.repeat(61) }]
+  const replacement = [{ pane: '%1', note: 'Fixed' }, { pane: '%2', note: 'A new pin' }]
+  const server = sharedPrefs({ sidePins: [] })
+  const aStorage = tabs.tab()
+  aStorage.setItem(prefsKey, JSON.stringify({ sidePins: initial }))
+  aStorage.setItem(rejectedKey, JSON.stringify({ keys: ['sidePins'] }))
+  const { setItem } = aStorage
+  let prefsAtQuota = false
+  aStorage.setItem = (key, value) => {
+    if (prefsAtQuota && key === prefsKey) throw new DOMException('Quota reached', 'QuotaExceededError')
+    setItem(key, value)
+  }
+  const a = prefsHarness(undefined, server.get, server.post, aStorage)
+  const b = prefsHarness(undefined, server.get, server.post, tabs.tab())
+  const [, updateA] = await a.pull()
+  await b.pull()
+  prefsAtQuota = true
+  updateA(() => ({ sidePins: replacement }))
+  assert.deepEqual(a.saved().sidePins, initial, 'the prefs write failed')
+  assert.deepEqual(JSON.parse(a.queued()).sidePins, replacement, 'the queue write succeeded')
+  prefsAtQuota = false
+  await a.flush()
+  await settle()
+  assert.deepEqual(server.get().prefs.sidePins, replacement, 'the replacement saved successfully')
+  assert.equal(a.queued(), null)
+  const [current] = await prefsHarness(undefined, server.get, server.post, tabs.tab()).pull()
+  assert.deepEqual({
+    marked: JSON.parse(aStorage.getItem(rejectedKey) ?? '{}').keys?.includes('sidePins') ?? false,
+    pins: plain(current.sidePins),
+  }, { marked: false, pins: replacement })
+})
+
+function round4RejectedStorage(tabs, key, value) {
+  const disk = tabs.tab()
+  disk.setItem(prefsKey, JSON.stringify({ [key]: value }))
+  disk.setItem(rejectedKey, JSON.stringify({ keys: [key] }))
+  return disk
+}
+
+function round4HeldSave(tabs, server, key, earlier) {
+  const disk = round4RejectedStorage(tabs, key, earlier)
+  const { getItem, setItem, removeItem } = disk
+  let blocked = false
+  disk.getItem = name => {
+    if (blocked) throw new DOMException('Storage blocked', 'SecurityError')
+    return getItem(name)
+  }
+  disk.setItem = (name, value) => {
+    if (blocked) throw new DOMException('Storage blocked', 'SecurityError')
+    setItem(name, value)
+  }
+  disk.removeItem = name => {
+    if (blocked) throw new DOMException('Storage blocked', 'SecurityError')
+    removeItem(name)
+  }
+  const reply = Promise.withResolvers()
+  const b = prefsHarness(undefined, server.get, changes => {
+    const response = server.post(changes)
+    return key in changes ? reply.promise.then(() => response) : response
+  }, disk)
+  return { b, disk, reply, setBlocked: value => { blocked = value } }
+}
+
+const round4Values = [
+  ['sidePins', [{ pane: '%1', note: 'x'.repeat(61) }], [{ pane: '%1', note: 'Accepted' }],
+    [{ pane: '%2', note: 'y'.repeat(61) }], [{ pane: '%1', note: 'Fixed' }, { pane: '%2', note: 'A new pin' }],
+    [{ pane: '%2', note: 'Fixed again' }]],
+  ['hosts', [{ name: 'x'.repeat(41), url: 'https://a.example.test' }], [{ name: 'Accepted', url: 'https://b.example.test' }],
+    [{ name: 'y'.repeat(41), url: 'https://c.example.test' }], [{ name: 'Fixed', url: 'https://a.example.test' }],
+    [{ name: 'Fixed again', url: 'https://a.example.test' }]],
+]
+
+const round4Reject = key => () => { throw new api.ApiError(400, `Invalid preference: ${key}.`) }
+const round4Post = (server, changes) => server.post(changes)
+
+async function editAtQuota({ key, earlier, fixed }, post, postB = round4Reject(key)) {
+  const tabs = storage({ tabs: true })
+  const server = sharedPrefs({ [key]: [] })
+  const disk = round4RejectedStorage(tabs, key, earlier)
+  const { setItem } = disk
+  let prefsAtQuota = false
+  disk.setItem = (name, value) => {
+    if (prefsAtQuota && name === prefsKey) throw new DOMException('Quota reached', 'QuotaExceededError')
+    setItem(name, value)
+  }
+  const a = prefsHarness(undefined, server.get, changes => post(server, changes), disk)
+  const b = prefsHarness(undefined, server.get, changes => postB(server, changes), tabs.tab())
+  const [, updateA] = await a.pull()
+  const [, updateB] = await b.pull()
+  prefsAtQuota = true
+  updateA(() => ({ [key]: structuredClone(fixed) }))
+  assert.deepEqual(a.saved()[key], earlier, 'the prefs write failed')
+  assert.deepEqual(JSON.parse(a.queued())[key], fixed, 'the queue write succeeded')
+  return { tabs, server, disk, a, b, updateA, updateB, clearQuota: () => { prefsAtQuota = false } }
+}
+
+for (const [key, earlier, accepted, replacement, fixed] of round4Values) {
+  const reject = round4Reject(key)
+  const values = { key, earlier, fixed }
+
+  test(`round 4: B saving another key does not replay a failed ${key} marker removal`, async () => {
+    const tabs = storage({ tabs: true })
+    const server = sharedPrefs({ [key]: [] })
+    const { b, disk, reply, setBlocked } = round4HeldSave(tabs, server, key, earlier)
+    const a = prefsHarness(undefined, server.get, reject, tabs.tab())
+    const [, updateB] = await b.pull()
+    const [, updateA] = await a.pull()
+    updateB(() => ({ [key]: structuredClone(accepted) }))
+    const savingB = b.flush()
+    await settle()
+    setBlocked(true)
+    reply.resolve()
+    await savingB
+    setBlocked(false)
+    assert.deepEqual(JSON.parse(disk.getItem(rejectedKey)).keys, [key], 'B could not remove the old marker')
+    assert.deepEqual(server.get().prefs[key], accepted, 'B really did save its edit')
+
+    updateA(() => ({ [key]: structuredClone(replacement) }))
+    await a.flush()
+    await settle()
+    assert.deepEqual(JSON.parse(disk.getItem(rejectedKey)).keys, [key], 'A’s new edit is rejected and marked')
+    assert.deepEqual(a.saved()[key], replacement)
+    assert.equal(a.queued(), null)
+
+    updateB(() => ({ theme: 'dark' }))
+    await b.flush()
+    await settle()
+    assert.equal(server.get().prefs.theme, 'dark')
+    assert.deepEqual(JSON.parse(disk.getItem(rejectedKey) ?? '{}').keys, [key], 'disk keeps A’s marker')
+    assert.deepEqual(plain(b.render()[0][key]), replacement, 'B shows A’s replacement')
+    const [current] = await prefsHarness(undefined, server.get, server.post, tabs.tab()).pull()
+    assert.deepEqual(plain(current[key]), replacement, 'reload shows A’s replacement')
+  })
+
+  test(`round 4: a failed ${key} marker removal after a failed prefs write still lands`, async () => {
+    const tabs = storage({ tabs: true })
+    const server = sharedPrefs({ [key]: [] })
+    const { b, disk, reply, setBlocked } = round4HeldSave(tabs, server, key, earlier)
+    const a = prefsHarness(undefined, server.get, reject, tabs.tab())
+    const [, updateB] = await b.pull()
+    await a.pull()
+    setBlocked(true)
+    updateB(() => ({ [key]: structuredClone(accepted) }))
+    const savingB = b.flush()
+    await settle()
+    reply.resolve()
+    await savingB
+    setBlocked(false)
+    assert.deepEqual(JSON.parse(disk.getItem(rejectedKey)).keys, [key], 'B could not remove the old marker')
+    assert.deepEqual(JSON.parse(disk.getItem(prefsKey))[key], earlier, 'B could not write the accepted value')
+
+    await b.pull()
+    assert.deepEqual(server.get().prefs[key], accepted)
+    assert.equal(JSON.parse(disk.getItem(rejectedKey) ?? '{}').keys?.includes(key) ?? false, false, 'disk has no marker')
+    assert.deepEqual(JSON.parse(disk.getItem(prefsKey))[key], accepted, 'disk shows the accepted value')
+    assert.equal(b.queued(), null)
+    const [current] = await prefsHarness(undefined, server.get, server.post, tabs.tab()).pull()
+    assert.deepEqual(plain(current[key]), accepted, 'reload shows the accepted value')
+  })
+
+  test(`round 4: a successful ${key} edit supersedes its old rejection after a prefs write fails`, async () => {
+    const { tabs, server, disk, a, clearQuota } = await editAtQuota(values, round4Post)
+    clearQuota()
+    await a.flush()
+    await settle()
+    assert.deepEqual(server.get().prefs[key], fixed, 'the replacement saved successfully')
+    assert.equal(a.queued(), null)
+    const [current] = await prefsHarness(undefined, server.get, server.post, tabs.tab()).pull()
+    assert.equal(JSON.parse(disk.getItem(rejectedKey) ?? '{}').keys?.includes(key) ?? false, false, 'disk has no marker')
+    assert.deepEqual(plain(current[key]), fixed, 'reload shows the replacement')
+  })
+
+  test(`round 4: a rejected ${key} edit reaches disk after a prefs write fails`, async () => {
+    const { tabs, server, disk, a, clearQuota } = await editAtQuota(values, reject)
+    clearQuota()
+    await a.flush()
+    await settle()
+    assert.equal(a.queued(), null)
+    assert.deepEqual(JSON.parse(disk.getItem(rejectedKey) ?? '{}').keys, [key], 'disk has the marker')
+    assert.deepEqual(JSON.parse(disk.getItem(prefsKey))[key], fixed, 'disk shows the replacement')
+    const [current] = await prefsHarness(undefined, server.get, server.post, tabs.tab()).pull()
+    assert.deepEqual(plain(current[key]), fixed, 'reload shows the replacement')
+  })
+
+  test(`round 4: another tab's ${key} edit wins over a refused prefs write`, async () => {
+    const reply = Promise.withResolvers()
+    const { tabs, server, disk, a, b, updateB, clearQuota } = await editAtQuota(values, (server, changes) => {
+      const response = server.post(changes)
+      return reply.promise.then(() => response)
+    })
+    const savingA = a.flush()
+    await settle()
+    clearQuota()
+    updateB(() => ({ [key]: structuredClone(replacement) }))
+    await b.flush()
+    await settle()
+    reply.resolve()
+    await savingA
+    await settle()
+
+    assert.deepEqual(server.get().prefs[key], fixed, 'the server has A’s replacement')
+    assert.deepEqual(JSON.parse(disk.getItem(prefsKey))[key], replacement, 'disk shows B’s value')
+    assert.deepEqual(JSON.parse(disk.getItem(rejectedKey) ?? '{}').keys, [key], 'disk keeps B’s marker')
+    assert.deepEqual(plain(a.render()[0][key]), replacement, 'A shows B’s value')
+    assert.equal(a.queued(), null)
+    const [current] = await prefsHarness(undefined, server.get, server.post, tabs.tab()).pull()
+    assert.deepEqual(plain(current[key]), replacement, 'reload shows B’s value')
+  })
+}
+
+test('round 4: a rejected scheme must restore the latest server copy', async () => {
+  const tabs = storage({ tabs: true })
+  const server = sharedPrefs({ scheme: 'claude' })
+  const a = prefsHarness(undefined, server.get, () => {
+    throw new api.ApiError(400, 'Invalid preference: scheme.')
+  }, tabs.tab())
+  const b = prefsHarness(undefined, server.get, server.post, tabs.tab())
+  const [, updateA] = await a.pull()
+  const [, updateB] = await b.pull()
+  updateB(() => ({ scheme: 'ocean' }))
+  await b.flush()
+  await settle()
+  assert.equal(a.render()[0].scheme, 'ocean', 'A already shows the newer setting')
+  updateA(() => ({ scheme: 'x'.repeat(61) }))
+  await a.flush()
+  await settle()
+  await b.pull()
+  assert.deepEqual({
+    server: server.get().prefs.scheme, disk: b.saved().scheme, current: b.render()[0].scheme,
+  }, { server: 'ocean', disk: 'ocean', current: 'ocean' })
+  assert.equal(a.render()[0].scheme, 'ocean', 'A restored the newer setting')
+})
+
+test('round 4: a rejected time zone restores a copy that another tab pulled', async () => {
+  const tabs = storage({ tabs: true })
+  const server = sharedPrefs({ timeZone: 'America/New_York' })
+  const a = prefsHarness(undefined, server.get, () => {
+    throw new api.ApiError(400, 'Invalid preference: timeZone.')
+  }, tabs.tab())
+  const b = prefsHarness(undefined, server.get, server.post, tabs.tab())
+  const [, updateA] = await a.pull()
+  await b.pull()
+  server.post({ timeZone: 'Pacific/Auckland' })
+  await b.pull()
+  await settle()
+  assert.equal(a.render()[0].timeZone, 'Pacific/Auckland', 'A took the newer setting from disk')
+  updateA(() => ({ timeZone: 'Invalid/Zone' }))
+  await a.flush()
+  await settle()
+  assert.deepEqual({
+    a: a.render()[0].timeZone, b: b.render()[0].timeZone, disk: b.saved().timeZone,
+  }, { a: 'Pacific/Auckland', b: 'Pacific/Auckland', disk: 'Pacific/Auckland' })
+})
+
+test('round 4: a failed restore GET leaves the time zone marker for the next pull', async () => {
+  const tabs = storage({ tabs: true })
+  const disk = tabs.tab()
+  const server = sharedPrefs({ timeZone: 'America/New_York' })
+  let failRestore = false
+  const a = prefsHarness(undefined, () => {
+    if (failRestore) {
+      failRestore = false
+      throw new Error('Network unavailable')
+    }
+    return server.get()
+  }, () => {
+    failRestore = true
+    throw new api.ApiError(400, 'Invalid preference: timeZone.')
+  }, disk)
+  const b = prefsHarness(undefined, server.get, server.post, tabs.tab())
+  const [, updateA] = await a.pull()
+  const [, updateB] = await b.pull()
+  updateB(() => ({ timeZone: 'Pacific/Auckland' }))
+  await b.flush()
+  await settle()
+  assert.equal(a.render()[0].timeZone, 'Pacific/Auckland', 'A already shows the newer setting')
+  updateA(() => ({ timeZone: 'Invalid/Zone' }))
+  await a.flush()
+  assert.deepEqual(JSON.parse(disk.getItem(rejectedKey) ?? '{}').keys, ['timeZone'], 'disk keeps the marker after the failed GET')
+  assert.equal(failRestore, false, 'the restore GET used the one-shot failure')
+
+  await a.pull()
+  assert.equal(JSON.parse(disk.getItem(rejectedKey) ?? '{}').keys?.includes('timeZone') ?? false, false, 'disk has no marker')
+  assert.equal(a.render()[0].timeZone, 'Pacific/Auckland')
+  assert.equal(a.saved().timeZone, 'Pacific/Auckland')
+  await b.pull()
+  assert.deepEqual({
+    current: b.render()[0].timeZone, disk: b.saved().timeZone,
+  }, { current: 'Pacific/Auckland', disk: 'Pacific/Auckland' })
+})
+
+function round4bRefusePrefsWrites(disk, refuses) {
+  const { setItem } = disk
+  disk.setItem = (name, value) => {
+    if (name === prefsKey && refuses(value)) throw new DOMException('Quota reached', 'QuotaExceededError')
+    setItem(name, value)
+  }
+}
+
+function round4bRefuseMarkerWrites(disk) {
+  const { setItem, removeItem } = disk
+  let marksFull = false
+  const check = name => {
+    if (name === rejectedKey && marksFull) throw new DOMException('Quota reached', 'QuotaExceededError')
+  }
+  disk.setItem = (name, value) => {
+    check(name)
+    setItem(name, value)
+  }
+  disk.removeItem = name => {
+    check(name)
+    removeItem(name)
+  }
+  return value => { marksFull = value }
+}
+
+function round4bMarksBlocked(tabs, server, key, earlier) {
+  const disk = round4RejectedStorage(tabs, key, earlier)
+  const setMarksFull = round4bRefuseMarkerWrites(disk)
+  let hold
+  const b = prefsHarness(undefined, server.get, changes =>
+    hold ? hold.promise.then(() => server.post(changes)) : server.post(changes), disk)
+  const reject = round4Reject(key)
+  const a = prefsHarness(undefined, server.get, changes =>
+    key in changes ? reject() : server.post(changes), tabs.tab())
+  return { a, b, disk, setMarksFull, holdSave: () => (hold = Promise.withResolvers()) }
+}
+
+const round4bHasMarker = (disk, key) => JSON.parse(disk.getItem(rejectedKey) ?? '{}').keys?.includes(key) ?? false
+
+async function round4bReload(tabs, server, key) {
+  const [current] = await prefsHarness(undefined, server.get, server.post, tabs.tab()).pull()
+  return plain(current[key])
+}
+
+for (const [key, earlier, accepted, replacement, fixed, fixed2] of round4Values) {
+  const reject = round4Reject(key)
+  const values = { key, earlier, fixed }
+
+  test(`round 4b: a theme edit after the quota clears lets the ${key} edit supersede its rejection`, async () => {
+    const { tabs, server, disk, a, updateA, clearQuota } = await editAtQuota(values, round4Post)
+    clearQuota()
+    updateA(() => ({ theme: 'dark' }))
+    await a.flush()
+    await settle()
+
+    assert.deepEqual(server.get().prefs[key], fixed)
+    assert.equal(server.get().prefs.theme, 'dark')
+    assert.deepEqual(a.saved()[key], fixed)
+    assert.equal(round4bHasMarker(disk, key), false, 'disk has no marker')
+    assert.equal(a.queued(), null)
+    assert.deepEqual(await round4bReload(tabs, server, key), fixed)
+  })
+
+  test(`round 4b: two refused ${key} edits still supersede the old rejection`, async () => {
+    const { tabs, server, disk, a, updateA, clearQuota } = await editAtQuota(values, round4Post)
+    updateA(() => ({ [key]: structuredClone(fixed2) }))
+    assert.deepEqual(a.saved()[key], earlier, 'the second prefs write also failed')
+
+    clearQuota()
+    await a.flush()
+    await settle()
+    assert.deepEqual(server.get().prefs[key], fixed2)
+    assert.equal(round4bHasMarker(disk, key), false, 'disk has no marker')
+    assert.equal(a.queued(), null)
+    assert.deepEqual(await round4bReload(tabs, server, key), fixed2)
+  })
+
+  test(`round 4b: a refused ${key} marker removal lands after the prefs write lands first`, async () => {
+    const tabs = storage({ tabs: true })
+    const server = sharedPrefs({ [key]: [] })
+    const disk = round4RejectedStorage(tabs, key, earlier)
+    const setMarksFull = round4bRefuseMarkerWrites(disk)
+    let prefsFull = false
+    round4bRefusePrefsWrites(disk, () => prefsFull)
+    const b = prefsHarness(undefined, server.get, server.post, disk)
+    const [, updateB] = await b.pull()
+
+    prefsFull = true
+    setMarksFull(true)
+    updateB(() => ({ [key]: structuredClone(accepted) }))
+    await b.flush()
+    assert.deepEqual(server.get().prefs[key], accepted)
+    assert.deepEqual(b.saved()[key], earlier)
+    assert.equal(round4bHasMarker(disk, key), true, 'the first marker removal failed')
+
+    prefsFull = false
+    await b.pull()
+    assert.deepEqual(b.saved()[key], accepted)
+    assert.equal(round4bHasMarker(disk, key), true, 'the prefs write landed while the marker removal was blocked')
+
+    setMarksFull(false)
+    await b.pull()
+    assert.equal(round4bHasMarker(disk, key), false, 'the marker removal landed')
+    assert.equal(b.queued(), null)
+    assert.deepEqual(await round4bReload(tabs, server, key), accepted)
+  })
+
+  test(`round 4b: a ${key} edit lands when a larger refused write still fails`, async () => {
+    const tabs = storage({ tabs: true })
+    const server = sharedPrefs({ [key]: [] })
+    const disk = round4RejectedStorage(tabs, key, earlier)
+    const bigText = 'z'.repeat(5000)
+    let mode
+    round4bRefusePrefsWrites(disk, value => mode === 'full' || (mode === 'big' && value.includes(bigText)))
+    const a = prefsHarness(undefined, server.get, server.post, disk)
+    const [, updateA] = await a.pull()
+
+    mode = 'full'
+    updateA(() => ({ [key]: structuredClone(fixed) }))
+    updateA(() => ({ drafts: { '%1:first-thread': { text: bigText, at: Date.now() } } }))
+    mode = 'big'
+    updateA(() => ({ [key]: structuredClone(fixed2) }))
+    assert.deepEqual(a.saved()[key], fixed2, 'the smaller prefs write landed')
+
+    await a.flush()
+    await settle()
+    assert.deepEqual(server.get().prefs[key], fixed2)
+    assert.equal(round4bHasMarker(disk, key), false, 'disk has no marker')
+  })
+
+  test(`round 4b: a rejected ${key} edit reaches disk on the next pull`, async () => {
+    const { tabs, server, disk, a, clearQuota } = await editAtQuota(values, reject)
+    await a.flush()
+    assert.equal(a.queued(), null)
+    assert.equal(round4bHasMarker(disk, key), true, 'disk has the marker')
+    assert.deepEqual(a.saved()[key], earlier, 'the prefs write is still blocked')
+
+    clearQuota()
+    await a.pull()
+    assert.deepEqual(a.saved()[key], fixed, 'the pull wrote the rejected edit to disk')
+    assert.equal(round4bHasMarker(disk, key), true, 'disk keeps the marker')
+    assert.deepEqual(await round4bReload(tabs, server, key), fixed)
+  })
+
+  for (const [name, supersedeTheme] of [
+    [`B's own save does not replay a failed ${key} marker removal over A's new marker`, false],
+    [`B's late reply does not restore ${key} over A's new marker`, true],
+  ]) {
+    test(`round 4b: ${name}`, async () => {
+      const tabs = storage({ tabs: true })
+      const server = sharedPrefs({ [key]: [] })
+      const { a, b, disk, setMarksFull, holdSave } = round4bMarksBlocked(tabs, server, key, earlier)
+      const [, updateB] = await b.pull()
+      const [, updateA] = await a.pull()
+
+      setMarksFull(true)
+      updateB(() => ({ [key]: structuredClone(accepted) }))
+      await b.flush()
+      assert.deepEqual(server.get().prefs[key], accepted)
+      assert.equal(round4bHasMarker(disk, key), true, 'B could not remove the old marker')
+      assert.deepEqual(b.saved()[key], accepted)
+
+      const hold = holdSave()
+      updateB(() => ({ theme: 'dark' }))
+      const savingB = b.flush()
+      await settle()
+      if (supersedeTheme) {
+        updateA(() => ({ theme: 'light' }))
+        await a.flush()
+        await settle()
+      }
+      updateA(() => ({ [key]: structuredClone(replacement) }))
+      await a.flush()
+      await settle()
+      assert.equal(round4bHasMarker(disk, key), true, 'disk has A’s marker')
+      assert.deepEqual(a.saved()[key], replacement)
+
+      setMarksFull(false)
+      hold.resolve()
+      await savingB
+      await settle()
+      assert.equal(server.get().prefs.theme, 'dark')
+      assert.equal(round4bHasMarker(disk, key), true, 'disk keeps A’s marker')
+      assert.deepEqual(b.saved()[key], replacement)
+      assert.deepEqual(plain(b.render()[0][key]), replacement)
+      assert.deepEqual(await round4bReload(tabs, server, key), replacement)
+    })
+  }
+
+  test(`round 4b: a refused ${key} write does not overwrite another tab's newer value after a rejection`, async () => {
+    const { tabs, server, disk, a, b, updateB, clearQuota } = await editAtQuota(values, reject, round4Post)
+    clearQuota()
+    updateB(() => ({ [key]: structuredClone(accepted) }))
+    await b.flush()
+    await settle()
+    await a.flush()
+    await settle()
+
+    assert.deepEqual(a.saved()[key], accepted)
+    assert.equal(round4bHasMarker(disk, key), false, 'disk has no marker')
+    assert.equal(a.queued(), null)
+    assert.deepEqual(plain(b.render()[0][key]), accepted)
+    assert.deepEqual(plain(a.render()[0][key]), accepted)
+    assert.deepEqual(await round4bReload(tabs, server, key), accepted)
+  })
+}
+
+test('round 4b: a server value that storage refused reaches disk with the next write', async () => {
+  const tabs = storage({ tabs: true })
+  const server = sharedPrefs({ theme: 'light' })
+  const disk = tabs.tab()
+  let prefsFull = false
+  round4bRefusePrefsWrites(disk, () => prefsFull)
+  const a = prefsHarness(undefined, server.get, server.post, disk)
+  const b = prefsHarness(undefined, server.get, server.post, tabs.tab())
+  const [, updateA] = await a.pull()
+  await b.pull()
+
+  server.post({ theme: 'dark' })
+  prefsFull = true
+  await a.pull()
+  assert.equal(a.saved().theme, 'light', 'the pulled theme could not reach disk')
+
+  prefsFull = false
+  updateA(() => ({ scheme: 'ocean' }))
+  assert.equal(a.saved().theme, 'dark', 'the local write also stores the server value that storage refused')
+  await a.flush()
+  await settle()
+  assert.equal(a.saved().theme, 'dark')
+  assert.equal(a.saved().scheme, 'ocean')
+  assert.equal(b.render()[0].theme, 'dark')
+})
+
+test('round 4b: a pull restores a rejected time zone that another tab marked while the pull was in flight', async () => {
+  const tabs = storage({ tabs: true })
+  const server = sharedPrefs({ timeZone: 'America/New_York' })
+  const disk = tabs.tab()
+  const setMarksFull = round4bRefuseMarkerWrites(disk)
+  let hold
+  const b = prefsHarness(undefined, () => hold ? hold.promise.then(() => server.get()) : server.get(), server.post, disk)
+  await b.pull()
+
+  const other = tabs.tab()
+  other.setItem(rejectedKey, JSON.stringify({ keys: ['timeZone'], zone: 'Invalid/Old' }))
+  setMarksFull(true)
+  await b.pull()
+  assert.equal(round4bHasMarker(disk, 'timeZone'), true, 'B could not remove the old marker')
+
+  hold = Promise.withResolvers()
+  const pulling = b.pull()
+  await settle()
+  other.setItem(prefsKey, JSON.stringify({ ...JSON.parse(other.getItem(prefsKey)), timeZone: 'Invalid/Zone' }))
+  other.setItem(rejectedKey, JSON.stringify({ keys: ['timeZone'], zone: 'Invalid/Zone' }))
+  setMarksFull(false)
+  hold.resolve()
+  await pulling
+  await settle()
+
+  assert.equal(b.saved().timeZone, 'America/New_York')
+  assert.equal(round4bHasMarker(disk, 'timeZone'), false, 'disk has no time zone marker')
+  assert.equal(b.render()[0].timeZone, 'America/New_York')
+})
+
+test('round 4c: a stale event from another tab does not undo this tab\'s newer local-only choice', async () => {
+  const tabs = storage({ tabs: true })
+  const server = sharedPrefs({})
+  const batches = []
+  const post = changes => {
+    batches.push(changes)
+    return server.post(changes)
+  }
+  const b = prefsHarness(undefined, server.get, post, tabs.tab())
+  const c = prefsHarness(undefined, server.get, post, tabs.tab())
+  const [, updateB] = await b.pull()
+  const [, updateC] = await c.pull()
+
+  updateC(() => ({ textSize: 'large' }))
+  updateB(() => ({ textSize: 'small' }))
+  await settle()
+
+  assert.equal(b.saved().textSize, 'small')
+  assert.equal(b.render()[0].textSize, 'small')
+  assert.equal(c.render()[0].textSize, 'small')
+  await b.flush()
+  await c.flush()
+  assert.deepEqual(batches, [])
+})
+
+test('round 4c: a stale event from an older pull does not replace the newer server value that this tab stored', async () => {
+  const tabs = storage({ tabs: true })
+  const server = sharedPrefs({ theme: 'system' })
+  let hold
+  const b = prefsHarness(undefined, () => hold ? hold.promise.then(() => server.get()) : server.get(), server.post, tabs.tab())
+  const c = prefsHarness(undefined, server.get, server.post, tabs.tab())
+  let beforeLightEvent
+  // Register before mount so this records B's state before its prefs listener handles the event.
+  b.localStorage.addEventListener('storage', event => {
+    if (event.key === prefsKey && JSON.parse(event.newValue)?.theme === 'light') {
+      beforeLightEvent = { shown: b.render()[0].theme, saved: b.saved().theme }
+    }
+  })
+  await b.pull()
+  await c.pull()
+
+  server.post({ theme: 'light' })
+  hold = Promise.withResolvers()
+  const pullingB = b.pull()
+  await settle()
+
+  // C's pull queues its settle callback before its GET response queues the storage event.
+  await c.pull()
+  assert.equal(c.saved().theme, 'light')
+  server.post({ theme: 'dark' })
+  hold.resolve()
+  await pullingB
+  await settle()
+
+  assert.deepEqual(beforeLightEvent, { shown: 'dark', saved: 'dark' }, 'B stored and showed dark before handling the light event')
+  // B's write queues its event to C after the first settle was queued.
+  await settle()
+  assert.equal(b.saved().theme, 'dark')
+  assert.equal(b.render()[0].theme, 'dark')
+  assert.equal(c.render()[0].theme, 'dark')
+})
