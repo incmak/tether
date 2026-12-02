@@ -571,10 +571,10 @@ class MacAccess(signed.Access):
         self.broker = broker
         broker.access = self
 
-    def ask(self, reason, pane, duration=15, url=None):
+    def _queue_prompt(self, reason, pane, duration, url):
         if not self.broker.connected():
             raise ValueError('Your Chrome is disconnected. Ask again or choose server.')
-        return super().ask(reason, pane, duration, url)
+        return super()._queue_prompt(reason, pane, duration, url)
 
     def request_binding(self):
         device = self.broker.connected()
@@ -703,22 +703,35 @@ class RoutedAccess:
         browser = 'chrome' if browser == 'mac' else browser
         if browser not in ('auto', 'chrome', 'server'):
             raise ValueError('Choose auto, chrome, or server.')
-        access = self.mac if browser == 'chrome' or browser == 'auto' and self.mac.broker.connected() else self.server
-        if verified and self.server.auto():
-            with self.allow_lock:
-                identity = self.server._identity(pane)
-                key = signed.process_key(pane, identity)
-                if key is not None and not self.server.history.is_held(key):
-                    # Serialize lookup and creation so simultaneous asks from one chat share the grant.
-                    for owner in (self.server, self.mac):
-                        with owner.lock:
-                            for grant in owner.grants.values():
-                                if (grant.row['pane'] == pane and owner.valid(grant) and grant.identity is not None
-                                        and signed.same_chat(grant.identity, identity)):
-                                    return owner.grant_result(grant)
+        access, other = (self.mac, self.server) if browser == 'chrome' else (self.server, self.mac)
+        if not verified:
+            return access.ask(reason, pane, duration, url)
+        # Keep the host check and queue entry together so approval cannot create a grant between them.
+        with self.allow_lock:
+            identity = self.server._identity(pane)
+            key = signed.process_key(pane, identity)
+            if key is not None:
+                auto = self.server.auto() and not self.server.history.is_held(key)
+                for owner in (access, other):
+                    with owner.lock:
+                        grant = next((candidate for candidate in owner.grants.values()
+                                      if candidate.row['pane'] == pane and owner.valid(candidate)
+                                      and candidate.identity is not None
+                                      and signed.same_chat(candidate.identity, identity)), None)
+                        if grant is None:
+                            continue
+                        if owner is other:
+                            host = 'Your Chrome' if owner is self.mac else 'the Signed-in browser on the Tether server'
+                            return {'ok': False, 'reason': 'failed',
+                                    'error': f'This chat has a live grant in {host}. End it before switching browsers.'}
+                        if auto:
+                            return owner.grant_result(grant)
+                        break
+                if auto:
                     slot = access._request_slot(reason, pane, duration, url, auto=True, identity=identity)
                     return self._allow_automatically(access, slot)
-        return access.ask(reason, pane, duration, url)
+            slot, queued = access._queue_prompt(reason, pane, duration, url)
+        return access._wait_for_approval(slot, queued)
 
     def _allow_automatically(self, access, slot):
         try:
