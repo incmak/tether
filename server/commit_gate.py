@@ -1246,31 +1246,58 @@ def _opened_identity(path, fd):
 _ABSENT = (FileNotFoundError, PermissionError, NotADirectoryError)
 
 
+class _UnconfirmedRead(Exception):
+    """B524: in one .git entry read, a name that the read already saw no longer names the same object (dev, ino and
+    type), or Tether cannot check the object it reads. _read_git_entry gives 'unreadable', so the entry is not
+    passed over. Not an OSError, so that no 'Git stops' handler takes it."""
+
+
+def _same_object(first, later):
+    return (first.st_dev, first.st_ino, stat_module.S_IFMT(first.st_mode)) == (
+        later.st_dev, later.st_ino, stat_module.S_IFMT(later.st_mode))
+
+
+def _lstat_at(fd, name):
+    """The lstat of name in the directory open at fd, or None when it is absent or this user cannot see it."""
+    try:
+        return os.stat(name, dir_fd=fd, follow_symlinks=False)
+    except _ABSENT:
+        return None
+
+
 def _valid_head(fd):
     """Git 2.43's validate_headref for the HEAD in the directory open at fd: a symlink whose target starts with
     'refs/', or a file that starts with 'ref:', optional spaces and 'refs/', or with 40 hex digits. A HEAD that is
-    absent or that this user cannot read is not valid, as for Git (a stat or open that fails)."""
+    absent or that this user cannot read is not valid, as for Git (a stat or open that fails). Returns (valid, lstat
+    of HEAD or None) for the caller's check at the end of the read. The file it opens must be the object of that
+    lstat; a HEAD that is gone or has another type after the lstat raises _UnconfirmedRead."""
+    info = _lstat_at(fd, 'HEAD')
+    if info is None:
+        return False, None
     try:
-        info = os.stat('HEAD', dir_fd=fd, follow_symlinks=False)
         if stat_module.S_ISLNK(info.st_mode):
-            return os.fsencode(os.readlink('HEAD', dir_fd=fd))[:255].startswith(b'refs/')
+            return os.fsencode(os.readlink('HEAD', dir_fd=fd))[:255].startswith(b'refs/'), info
         head = os.open('HEAD', _ENTRY_OPEN | getattr(os, 'O_NOFOLLOW', 0), dir_fd=fd)
-    except _ABSENT:
-        return False
+    except PermissionError:
+        return False, info
+    except (FileNotFoundError, NotADirectoryError):
+        raise _UnconfirmedRead from None
     except OSError as error:
-        if error.errno == errno.ELOOP:
-            return False
+        if error.errno in (errno.ELOOP, errno.EINVAL):  # now a symlink (O_NOFOLLOW), or no longer one (readlink)
+            raise _UnconfirmedRead from None
         raise
     try:
+        if not _same_object(info, os.fstat(head)):
+            raise _UnconfirmedRead
         data = os.read(head, 255)
     except _ABSENT:
-        return False
+        return False, info
     finally:
         os.close(head)
     text = data.split(b'\0', 1)[0]
     if text.startswith(b'ref:') and text[4:].lstrip(b' \t\n\r').startswith(b'refs/'):
-        return True
-    return len(data) >= 40 and all(byte in b'0123456789abcdefABCDEF' for byte in data[:40])
+        return True, info
+    return len(data) >= 40 and all(byte in b'0123456789abcdefABCDEF' for byte in data[:40]), info
 
 
 def _read_capped(fd):
@@ -1287,12 +1314,15 @@ def _read_capped(fd):
 _MAX_SYMLINKS = 32  # MAXSYMLINKS in Git's abspath.c
 
 
-def _git_real_path(path):
+def _git_walk(path):
     """Git 2.43's strbuf_realpath of an absolute path, with die_on_error, as get_common_dir_noenv calls it. It reads
     each component from the left with lstat. A symlink's target takes its place, '..' removes the last resolved
     component, and only the last component may be missing. None where Git stops: a missing component with more after
-    it (a trailing slash counts), any other lstat error, a symlink that cannot be read, or more than 33 symlinks."""
-    resolved, remaining, links = '/', path, 0
+    it (a trailing slash counts), any other lstat error, a symlink that cannot be read, or more than 33 symlinks.
+    Otherwise (real path, trail): the trail lists (path, dev, ino, type) for each lstat in order, with None for dev,
+    ino and type at a missing last component. A caller walks again after its reads and requires the same result, so
+    that a component replaced during the walk or the reads does not mix two objects (B524)."""
+    resolved, remaining, links, trail = '/', path, 0, []
     while remaining:
         name, slash, rest = remaining.lstrip('/').partition('/')
         remaining = slash + rest
@@ -1307,9 +1337,11 @@ def _git_real_path(path):
         except FileNotFoundError:
             if remaining:
                 return None
+            trail.append((resolved, None, None, None))
             continue
         except (OSError, ValueError):
             return None
+        trail.append((resolved, info.st_dev, info.st_ino, stat_module.S_IFMT(info.st_mode)))
         if stat_module.S_ISLNK(info.st_mode):
             if links > _MAX_SYMLINKS:
                 return None
@@ -1320,21 +1352,37 @@ def _git_real_path(path):
                 return None
             resolved = '/' if target.startswith('/') else os.path.dirname(resolved)
             remaining = target + ('/' + remaining if remaining else '')
-    return resolved
+    return resolved, tuple(trail)
 
 
-def _common_dir(fd, real):
+def _entered(fd):
+    """'objects' and 'refs' where Git can enter them (access X_OK, symlinks followed) in the directory open at fd.
+    Where the system cannot check through a folder descriptor, both count, so the folder is not passed over."""
+    if os.access not in os.supports_dir_fd:
+        return ('objects', 'refs')
+    return tuple(name for name in ('objects', 'refs') if os.access(name, os.X_OK, dir_fd=fd))
+
+
+def _common_dir(fd, real, first):
     """The common directory that Git 2.43's get_common_dir_noenv reads from the commondir file in the directory open
-    at fd, whose real path is real: (path, dev, ino), with dev and ino None when nothing is at the path. None where
-    Git stops (or waits): the file cannot be opened or read (a dangling symlink, a folder, a FIFO, no permission), it
-    is empty, or _git_real_path refuses its path. A file over 1 MiB also gives None. Git strips trailing CR and LF,
-    then ends the path at a NUL, and joins a relative path to the Git directory, so '..' leaves its real path."""
+    at fd, whose real path is real, and that file's lstat first: (path, dev, ino, entered), with dev and ino None
+    when nothing is at the path and entered as _entered gives it. None where Git stops (or waits): the file cannot be
+    opened or read (a dangling symlink, a folder, a FIFO, no permission), it is empty, or _git_walk refuses its path.
+    A file over 1 MiB also gives None. Git strips trailing CR and LF, then ends the path at a NUL, and joins a
+    relative path to the Git directory, so '..' leaves its real path.
+    B524: each value comes from the object the read first saw at its name. The file it opens must be the object of
+    first (a symlink is checked at the end of the read, see _git_markers). The directory it checks is opened and
+    must be the object that the walk saw at the common path. A second walk after the checks must give the same
+    trail. Otherwise _UnconfirmedRead."""
     try:
         source = os.open('commondir', _ENTRY_OPEN, dir_fd=fd)
     except (OSError, ValueError):
         return None
     try:
-        if not stat_module.S_ISREG(os.fstat(source).st_mode):
+        opened = os.fstat(source)
+        if not stat_module.S_ISLNK(first.st_mode) and not _same_object(first, opened):
+            raise _UnconfirmedRead
+        if not stat_module.S_ISREG(opened.st_mode):
             return None
         data = _read_capped(source)
     except OSError:
@@ -1344,14 +1392,31 @@ def _common_dir(fd, real):
     if not data or len(data) > 1 << 20 or real is None:
         return None
     value = os.fsdecode(data.rstrip(b'\r\n').split(b'\0', 1)[0])
-    common = _git_real_path(value if value.startswith('/') else real + '/' + value)
-    if common is None:
+    joined = value if value.startswith('/') else real + '/' + value
+    walked = _git_walk(joined)
+    if walked is None:
         return None
-    try:
-        info = os.stat(common)
-    except (OSError, ValueError):
-        return common, None, None
-    return common, info.st_dev, info.st_ino
+    common, trail = walked
+    seen = next((item[1:] for item in reversed(trail) if item[0] == common), None)  # None only for '/'
+    if seen is not None and seen[2] != stat_module.S_IFDIR:
+        # Missing (None) or not a directory: Git's access finds no objects or refs. All of it comes from the lstat.
+        dev, ino, entered = seen[0], seen[1], ()
+    else:
+        flags = (_DIR_PATH_OPEN or _ENTRY_OPEN | getattr(os, 'O_DIRECTORY', 0)) | getattr(os, 'O_NOFOLLOW', 0)
+        try:
+            directory = os.open(common, flags)
+        except (OSError, ValueError):
+            raise _UnconfirmedRead from None  # replaced, or (without O_PATH) a folder this user cannot list
+        try:
+            info = os.fstat(directory)
+            if seen is not None and (info.st_dev, info.st_ino, stat_module.S_IFMT(info.st_mode)) != seen:
+                raise _UnconfirmedRead
+            dev, ino, entered = info.st_dev, info.st_ino, _entered(directory)
+        finally:
+            os.close(directory)
+    if _git_walk(joined) != walked:
+        raise _UnconfirmedRead
+    return common, dev, ino, entered
 
 
 def _git_markers(fd, real):
@@ -1361,26 +1426,29 @@ def _git_markers(fd, real):
       ('commondir', path, dev, ino) of the common directory Git reads from it (see _common_dir), or
       ('commondir', None) where Git stops;
     - 'objects' and 'refs' when Git can enter them (access X_OK, symlinks followed): in the common directory, or in
-      this directory when there is no commondir file."""
-    found = ['HEAD'] if _valid_head(fd) else []
-    common = None
-    if found:
-        try:
-            os.stat('commondir', dir_fd=fd, follow_symlinks=False)
-        except _ABSENT:
-            pass
+      this directory when there is no commondir file.
+    B524: at the end, HEAD and commondir, where the read saw them, must still be the objects that it first saw;
+    otherwise _UnconfirmedRead. A name that appears after the read saw it absent leaves the result as it was."""
+    valid, head = _valid_head(fd)
+    seen = {'HEAD': head}
+    found = ['HEAD'] if valid else []
+    if valid:
+        seen['commondir'] = _lstat_at(fd, 'commondir')
+    if seen.get('commondir') is not None:
+        common = _common_dir(fd, real, seen['commondir'])
+        if common is None:
+            found.append(('commondir', None))
         else:
-            common = _common_dir(fd, real)
-            if common is None:
-                return 'HEAD', ('commondir', None)
-            found.append(('commondir', *common))
-    for name in ('objects', 'refs'):
-        if common is not None:
-            entered = os.access(os.path.join(common[0], name), os.X_OK)
-        else:
-            entered = os.access not in os.supports_dir_fd or os.access(name, os.X_OK, dir_fd=fd)
-        if entered:
-            found.append(name)
+            found.append(('commondir', *common[:3]))
+            found.extend(common[3])
+    else:
+        found.extend(_entered(fd))
+    for name, first in seen.items():
+        if first is None:
+            continue
+        again = _lstat_at(fd, name)
+        if again is None or not _same_object(first, again):
+            raise _UnconfirmedRead
     return tuple(found)
 
 
@@ -1390,7 +1458,8 @@ def _read_git_entry(dot_git):
     - ('dir', identity, markers) for a directory, with the _GIT_MARKERS it holds;
     - ('file', identity of the Git directory a 'gitdir: ' file names, or None, ()) for a regular file;
     - ('other', (dev, ino), ()) for another type, which is not opened;
-    - ('unreadable', None, ()).
+    - ('unreadable', None, ()), also when the read cannot confirm that each value comes from the object it first saw
+      at that name (B524, see _git_markers).
     An identity is (real path, dev, ino) of an open directory. The file stays open while its Git directory is opened,
     and must still be the entry at dot_git afterwards, so a gitfile replaced between the reads does not match."""
     try:
@@ -1419,8 +1488,15 @@ def _read_git_entry(dot_git):
                 seen.st_dev, seen.st_ino, stat_module.S_IFMT(seen.st_mode)):
             return 'unreadable', None, ()
         if stat_module.S_ISDIR(info.st_mode):
+            # B524: dot_git must name the open folder before and after the markers are read, so a relative commondir
+            # is read from this folder.
             identity = _opened_identity(dot_git, fd)
-            return 'dir', identity, _git_markers(fd, identity and identity[0])
+            if identity is None:
+                return 'unreadable', None, ()
+            markers = _git_markers(fd, identity[0])
+            if _opened_identity(dot_git, fd) != identity:
+                return 'unreadable', None, ()
+            return 'dir', identity, markers
         target = _parse_gitfile(dot_git, _read_capped(fd))
         if target is None:
             return 'file', None, ()
@@ -1436,7 +1512,7 @@ def _read_git_entry(dot_git):
         if (named.st_dev, named.st_ino) != (info.st_dev, info.st_ino):
             return 'unreadable', None, ()
         return 'file', identity, ()
-    except (OSError, ValueError):
+    except (OSError, ValueError, _UnconfirmedRead):
         return 'unreadable', None, ()
     finally:
         os.close(fd)
@@ -1447,7 +1523,8 @@ def passed_over(entry):
     HEAD, or without objects and refs that Git can enter in its common directory (see _git_markers), or an entry that
     is not a directory or a regular file. A directory whose commondir file makes Git stop is not passed over. A
     regular file is never passed over: Git uses a valid gitfile and stops on any other. An entry this user cannot
-    open is not passed over (without O_PATH, this includes a .git directory that Git can enter but not list)."""
+    open is not passed over (without O_PATH, this includes a .git directory or a common directory that Git can enter
+    but not list)."""
     kind, identity, markers = entry
     if kind == 'other':
         return identity is not None

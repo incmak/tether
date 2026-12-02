@@ -36,6 +36,7 @@ import undo
 from own_time import own_time
 from test_commit_msg_hook import HOLD_COMMIT_HOOK, held_commit
 from test_notification_priority import ASSISTANT, BACKGROUND, COMPACT_BOUNDARY, COMPACT_SUMMARY, claude, codex
+from test_review_scope import GitEntryCalls, after_git_call, inject_git_entry_read, swap_git_object
 from terminal_input import DraftError
 
 
@@ -9199,6 +9200,52 @@ class ApprovalTurnWorktreeTests(ApprovalTurnFixture):
                               self.send.call_args.args[1])
                 self.assertEqual(link["review_commit"], expected_head)
                 self.assertEqual(link["review_git_dir"], expected_dir)
+
+    def test_first_request_is_unbound_when_commondir_is_replaced_during_its_read(self):
+        outer = self.root / "outer"
+        nested = outer / "nested"
+        deeper = nested / "deeper"
+        self.git("init", "-q", str(outer))
+        self.record_gate_check(**self.gate_fields(outer, "Outer change", unborn=True))
+        self.git("commit", "-qm", "Outer change", "--allow-empty", cwd=outer)
+        self.git("init", "-q", str(nested))
+        self.git("commit", "-qm", "Nested change", "--allow-empty", cwd=nested)
+        nested_head = self.git("rev-parse", "HEAD", cwd=nested)
+        self.git("init", "-q", str(deeper))
+        self.git("commit", "-qm", "Deeper change", "--allow-empty", cwd=deeper)
+        deeper_head = self.git("rev-parse", "HEAD", cwd=deeper)
+        dot_git = deeper / ".git"
+        commondir = dot_git / "commondir"
+        commondir.write_bytes(os.fsencode(dot_git) + b"\n")
+        bad_common = self.root / "bad-common"
+        (bad_common / "objects").mkdir(parents=True)
+        replacement = self.root / "replacement-commondir"
+        replacement.write_bytes(os.fsencode(bad_common) + b"\n")
+        self.assertNotEqual(deeper_head, nested_head)
+        self.assertEqual(self.git("rev-parse", "HEAD", cwd=deeper), deeper_head)
+        self.worker["cwd"] = str(deeper)
+        read_head = review_scope.head
+        row_reads = []
+
+        def head(path):
+            if path == str(outer):
+                result = read_head(path) if row_reads else None
+                row_reads.append(result)
+                return result
+            return read_head(path)
+
+        calls = GitEntryCalls(after_git_call("lstat", commondir), lambda: swap_git_object(commondir, replacement))
+        with (patch.object(review_scope, "head", side_effect=head), inject_git_entry_read(dot_git, calls)):
+            self.worker_turn()
+        self.assertIn(None, row_reads, "Expected a failed HEAD read for the landed gate row")
+        self.assertIsNotNone(calls.injected, "The replacement point must be reached")
+        self.assertEqual(self.git("rev-parse", "HEAD", cwd=deeper), nested_head)
+        self.send.assert_called_once()
+        self.assertEqual(self.send.call_args.args[0], self.reviewer)
+        request = self.send.call_args.args[1]
+        link = self.saved_link()
+        self.assertEqual(("Commit under review:" in request, nested_head in request,
+                          link.get("review_commit"), link.get("review_git_dir")), (False, False, None, None))
 
     def test_first_request_is_unbound_when_repo_read_crosses_replacement(self):
         head = self.git("rev-parse", "HEAD", cwd=self.reviewed)

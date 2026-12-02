@@ -1,11 +1,13 @@
 """Review folder selection with a private gate log and real Git worktrees."""
 import unittest_isolated  # noqa: F401  (B290: isolate before fixtures)
+from collections import Counter
 from contextlib import contextmanager, nullcontext
 import json
 import os
 from pathlib import Path
 import shlex
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
@@ -20,6 +22,173 @@ from test_commit_msg_hook import EXITED_GIT_IDENTITY
 
 
 SESSION = '17b9c72a-a916-46a0-bc10-bc41a8c6249a'
+UNREADABLE_ENTRY = ('unreadable', None, ())
+
+
+class GitEntryCalls:
+    """Trace filesystem calls by absolute name and run one-shot steps in order before selected calls."""
+
+    class PathCalls:
+        def __getattr__(self, name):
+            return getattr(os.path, name)
+
+    def __init__(self, when=None, replace=None, *, steps=()):
+        self.trace = []
+        self.fds = {}
+        self.steps = [(when, replace)] if when is not None else list(steps)
+        self.fired = []
+        for name in ('open', 'stat', 'lstat', 'fstat', 'readlink', 'access', 'read', 'close'):
+            setattr(self, name, self.wrap(name, getattr(os, name)))
+        # The gate can test whether its callable supports dir_fd before using it.
+        for name in ('supports_dir_fd', 'supports_fd', 'supports_follow_symlinks'):
+            setattr(self, name, {getattr(self, call.__name__) for call in getattr(os, name)})
+        self.path = self.PathCalls()
+        self.path.realpath = self.wrap('realpath', os.path.realpath)
+
+    def __getattr__(self, name):
+        return getattr(os, name)
+
+    @property
+    def injected(self):
+        return self.fired[0] if self.fired else None
+
+    def wrap(self, operation, call):
+        def traced(path, *args, **kwargs):
+            fd = kwargs.get('dir_fd')
+            if isinstance(path, int):
+                absolute = self.fds[path]
+            else:
+                name = os.fsdecode(path)
+                base = os.getcwd() if fd is None else self.fds[fd]
+                absolute = os.path.join(base, name)
+            action = 'lstat' if operation == 'stat' and not kwargs.get('follow_symlinks', True) else operation
+            point = action, absolute
+            if len(self.fired) < len(self.steps):
+                when, step = self.steps[len(self.fired)]
+                if when(self.trace, point):
+                    step()
+                    self.fired.append(point)
+            self.trace.append(point)
+            result = call(path, *args, **kwargs)
+            if operation == 'open':
+                self.fds[result] = absolute
+            elif operation == 'close':
+                del self.fds[path]
+            return result
+
+        return traced
+
+    def read_entry(self, dot_git):
+        with patch.object(server.commit_gate, 'os', self):
+            return server.commit_gate._read_git_entry(str(dot_git))
+
+
+def swap_git_object(path, replacement):
+    """Install a prepared inode at the same name. Use two renames for directories."""
+    old = path.lstat()
+    if stat.S_ISDIR(old.st_mode):
+        path.rename(path.with_name(path.name + '-away'))
+        replacement.rename(path)
+    else:
+        os.replace(replacement, path)
+    new = path.lstat()
+    if (old.st_dev, old.st_ino) == (new.st_dev, new.st_ino):
+        raise AssertionError(f'Replacement kept the inode at {path}')
+
+
+def after_git_call(operation, path, *, occurrence=1):
+    operations = (operation,) if isinstance(operation, str) else operation
+    points = {(name, str(path)) for name in operations}
+    return lambda trace, _: bool(trace) and trace[-1] in points and sum(map(trace.count, points)) == occurrence
+
+
+def before_git_call(operation, path, *, occurrence=1):
+    target = operation, str(path)
+    return lambda trace, point: point == target and trace.count(target) == occurrence - 1
+
+
+@contextmanager
+def inject_git_entry_read(dot_git, calls):
+    gate = server.commit_gate
+    read_entry = gate._read_git_entry
+    snapshots = []
+
+    def read(path):
+        if path != str(dot_git) or snapshots:
+            return read_entry(path)
+        with patch.object(gate, 'os', calls):
+            entry = read_entry(path)
+        snapshots.append(entry)
+        return entry
+
+    with patch.object(gate, '_read_git_entry', side_effect=read):
+        yield snapshots
+
+
+def git_entry_race_layout(root, layout, dot_git=None):
+    """Build a valid entry and list the names that can be replaced."""
+    common = root / 'parent' / 'common'
+    if dot_git is None:
+        dot_git = common / 'worktrees' / 'checkout' if layout == 'linked' else root / 'work' / '.git'
+    dot_git.mkdir(parents=True)
+    (common / 'objects').mkdir(parents=True)
+    (common / 'refs').mkdir()
+    head = dot_git / 'HEAD'
+    if layout == 'head-link':
+        head.symlink_to('refs/heads/main')
+    else:
+        head.write_bytes(b'ref: refs/heads/main\n')
+
+    commondir = dot_git / 'commondir'
+    value = str(common)
+    if layout in ('relative', 'linked'):
+        value = os.path.relpath(common, dot_git)
+    elif layout == 'common-path-link':
+        link = root / 'via'
+        link.symlink_to(common.parent, target_is_directory=True)
+        value = str(link / common.name)
+    common_value = dot_git / 'commondir-value' if layout == 'commondir-link' else commondir
+    common_value.write_bytes(os.fsencode(value) + b'\n')
+    if layout == 'commondir-link':
+        commondir.symlink_to(common_value.name)
+
+    names = {'commondir': commondir, 'common': common, 'ancestor': common.parent, 'HEAD': head, '.git': dot_git}
+    if layout == 'commondir-link':
+        names['commondir-value'] = common_value
+    elif layout == 'common-path-link':
+        names['common-path-link'] = link
+    return dot_git, names
+
+
+def make_git_entry_replacement(root, name, path):
+    """Prepare a new inode that makes Git pass over the deeper entry."""
+    replacement = root / 'replacement'
+    if name in ('common', 'ancestor', '.git'):
+        shutil.copytree(path, replacement, symlinks=True)
+        if name == '.git':
+            (replacement / 'HEAD').unlink()
+            (replacement / 'HEAD').write_bytes(b'invalid HEAD\n')
+        else:
+            common = replacement / 'common' if name == 'ancestor' else replacement
+            (common / 'refs').rmdir()
+    elif name == 'HEAD':
+        if path.is_symlink():
+            replacement.symlink_to('invalid-head')
+        else:
+            replacement.write_bytes(b'invalid HEAD\n')
+    else:
+        bad_parent = root / 'bad-parent'
+        bad_common = bad_parent / 'common'
+        (bad_common / 'objects').mkdir(parents=True)
+        if name == 'common-path-link':
+            replacement.symlink_to(bad_parent, target_is_directory=True)
+        elif path.is_symlink():
+            bad_value = root / 'bad-value'
+            bad_value.write_bytes(os.fsencode(bad_common) + b'\n')
+            replacement.symlink_to(bad_value)
+        else:
+            replacement.write_bytes(os.fsencode(bad_common) + b'\n')
+    return replacement
 
 
 class ReviewFolderTests(unittest.TestCase):
@@ -1301,6 +1470,267 @@ class ReviewFolderTests(unittest.TestCase):
                     live.assert_called_once_with(str(sub))
                     self.assertEqual(result, (str(sub), row_key) if lookup is server._review_target else None)
 
+    def assert_git_entry_replacement_pins_row(self, layout, name, operation, *, occurrence=1):
+        gate = server.commit_gate
+        outer, nested, row_key = self.nested_gate_row(f'race-{layout}-{name}')
+        sub = nested / 'subdir'
+        root = outer / 'race-data'
+        dot_git, names = git_entry_race_layout(root, layout, sub / '.git')
+        path = names[name]
+        replacement = make_git_entry_replacement(root, name, path)
+        before = gate._read_git_entry(str(dot_git))
+        self.assertFalse(gate.passed_over(before))
+        self.assertEqual(self.git('rev-parse', '--absolute-git-dir', cwd=sub), str(dot_git))
+
+        calls = GitEntryCalls(after_git_call(operation, path, occurrence=occurrence),
+                              lambda: swap_git_object(path, replacement))
+        row = {'folder': str(outer), 'git_dir': dict(zip(('path', 'dev', 'ino'), row_key))}
+        with inject_git_entry_read(dot_git, calls) as snapshots:
+            fallback = server._fallback_git_dir(str(sub), row)
+
+        self.assertIsNotNone(calls.injected, 'The replacement point must be reached')
+        self.assertEqual(self.git('rev-parse', '--absolute-git-dir', cwd=sub), str(nested / '.git'))
+        self.assertTrue(gate.passed_over(gate._read_git_entry(str(dot_git))))
+        self.assertIn((snapshots, fallback), (([before], row_key), ([UNREADABLE_ENTRY], row_key)),
+                      f'Swapped {name} before {calls.injected}')
+
+    def test_git_entry_commondir_replaced_between_lstat_and_open(self):
+        self.assert_git_entry_replacement_pins_row('absolute', 'commondir', 'lstat')
+
+    def test_git_entry_common_replaced_between_walk_and_identity(self):
+        self.assert_git_entry_replacement_pins_row('absolute', 'common', 'lstat')
+
+    def test_git_entry_commondir_symlink_replaced_between_lstat_and_open(self):
+        self.assert_git_entry_replacement_pins_row('commondir-link', 'commondir', 'lstat')
+
+    def test_git_entry_common_path_symlink_replaced_between_lstat_and_readlink(self):
+        self.assert_git_entry_replacement_pins_row('common-path-link', 'common-path-link', 'lstat')
+
+    def test_git_entry_common_ancestor_replaced_between_component_lstats(self):
+        self.assert_git_entry_replacement_pins_row('absolute', 'ancestor', 'lstat')
+
+    def test_git_entry_common_replaced_between_identity_and_markers(self):
+        self.assert_git_entry_replacement_pins_row('absolute', 'common', ('stat', 'fstat'))
+
+    def test_git_entry_head_replaced_between_stat_and_open(self):
+        self.assert_git_entry_replacement_pins_row('absolute', 'HEAD', 'lstat')
+
+    def test_git_entry_head_symlink_replaced_between_stat_and_readlink(self):
+        self.assert_git_entry_replacement_pins_row('head-link', 'HEAD', 'lstat')
+
+    def test_git_entry_directory_replaced_before_resolving_relative_commondir(self):
+        # The second stat checks the name of the directory whose fd is already open.
+        self.assert_git_entry_replacement_pins_row('relative', '.git', 'stat', occurrence=2)
+
+    def git_entry_put_back_steps(self, path, replacement, replace_when, restore_when):
+        original = path.lstat()
+        aside = path.with_name(path.name + '-away')
+
+        def move_away():
+            path.rename(aside)
+            if replacement is not None:
+                replacement.rename(path)
+
+        def put_back():
+            if replacement is not None:
+                path.rename(replacement)
+            aside.rename(path)
+            restored = path.lstat()
+            self.assertEqual((restored.st_dev, restored.st_ino), (original.st_dev, original.st_ino))
+
+        return [(replace_when, move_away), (restore_when, put_back)]
+
+    def assert_git_entry_race(self, dot_git, steps):
+        gate = server.commit_gate
+        before = gate._read_git_entry(str(dot_git))
+        self.assertFalse(gate.passed_over(before))
+        calls = GitEntryCalls(steps=steps)
+        result = calls.read_entry(dot_git)
+        self.assertEqual(len(calls.fired), len(steps), calls.fired)
+        self.assertIn(result, (before, UNREADABLE_ENTRY), calls.fired)
+
+    def test_git_entry_head_replaced_during_open_and_put_back(self):
+        root = self.start.parent / 'race-data'
+        dot_git, names = git_entry_race_layout(root, 'absolute')
+        head = names['HEAD']
+        replacement = make_git_entry_replacement(root, 'HEAD', head)
+        # The descriptor closes after the read, or during cleanup if fstat rejects it.
+        steps = self.git_entry_put_back_steps(head, replacement, after_git_call('lstat', head),
+                                             before_git_call('close', head))
+        self.assert_git_entry_race(dot_git, steps)
+
+    def test_git_entry_head_missing_during_open_and_put_back(self):
+        dot_git, names = git_entry_race_layout(self.start.parent / 'race-data', 'absolute')
+        head = names['HEAD']
+        # Restore on the next call, including cleanup when open failed.
+        steps = self.git_entry_put_back_steps(head, None, after_git_call('lstat', head),
+                                             after_git_call('open', head))
+        self.assert_git_entry_race(dot_git, steps)
+
+    def test_git_entry_head_type_changed_and_put_back(self):
+        for layout, operation in (('absolute', 'open'), ('head-link', 'readlink')):
+            with self.subTest(layout=layout):
+                root = self.start.parent / layout
+                dot_git, names = git_entry_race_layout(root, layout)
+                head = names['HEAD']
+                replacement = root / 'replacement'
+                if layout == 'absolute':
+                    if not hasattr(os, 'O_NOFOLLOW'):
+                        self.skipTest('O_NOFOLLOW is required for open to reject a symlink')
+                    replacement.symlink_to('commondir')
+                else:
+                    replacement.write_bytes(b'invalid HEAD\n')
+                steps = self.git_entry_put_back_steps(head, replacement, after_git_call('lstat', head),
+                                                     after_git_call(operation, head))
+                self.assert_git_entry_race(dot_git, steps)
+
+    def test_git_entry_commondir_replaced_during_open_and_put_back(self):
+        root = self.start.parent / 'race-data'
+        dot_git, names = git_entry_race_layout(root, 'absolute')
+        commondir = names['commondir']
+        replacement = make_git_entry_replacement(root, 'commondir', commondir)
+        steps = self.git_entry_put_back_steps(commondir, replacement, after_git_call('lstat', commondir),
+                                             before_git_call('close', commondir))
+        self.assert_git_entry_race(dot_git, steps)
+
+    def test_git_entry_common_replaced_during_open_and_put_back(self):
+        root = self.start.parent / 'race-data'
+        dot_git, names = git_entry_race_layout(root, 'absolute')
+        common = names['common']
+        replacement = make_git_entry_replacement(root, 'common', common)
+        steps = self.git_entry_put_back_steps(common, replacement, after_git_call('lstat', common),
+                                             before_git_call('close', common))
+        self.assert_git_entry_race(dot_git, steps)
+
+    def test_git_entry_common_replaced_during_marker_checks_and_put_back(self):
+        root = self.start.parent / 'race-data'
+        dot_git, names = git_entry_race_layout(root, 'absolute')
+        common = names['common']
+        replacement = make_git_entry_replacement(root, 'common', common)
+        steps = self.git_entry_put_back_steps(common, replacement, after_git_call('fstat', common),
+                                             before_git_call('close', common))
+        self.assert_git_entry_race(dot_git, steps)
+
+    def test_git_entry_commondir_symlink_replaced_then_removed(self):
+        root = self.start.parent / 'race-data'
+        dot_git, names = git_entry_race_layout(root, 'commondir-link')
+        commondir = names['commondir']
+        replacement = make_git_entry_replacement(root, 'commondir', commondir)
+        steps = [(after_git_call('lstat', commondir), lambda: swap_git_object(commondir, replacement)),
+                 (before_git_call('lstat', commondir, occurrence=2), commondir.unlink)]
+        self.assert_git_entry_race(dot_git, steps)
+        self.assertFalse(os.path.lexists(commondir))
+
+    def test_git_entry_head_symlink_put_back_keeps_fallback_off_enclosing_checkout(self):
+        outer, nested, row_key = self.nested_gate_row('race-head-link-put-back')
+        sub = nested / 'subdir'
+        root = outer / 'race-data'
+        dot_git, names = git_entry_race_layout(root, 'head-link', sub / '.git')
+        head = names['HEAD']
+        replacement = make_git_entry_replacement(root, 'HEAD', head)
+        deep_key = server.commit_gate.live_git_dir_key(str(sub))
+        enclosing_key = server.commit_gate.live_git_dir_key(str(nested))
+        self.assertIsNotNone(deep_key)
+        self.assertEqual(deep_key[0], str(dot_git))
+        self.assertIsNotNone(enclosing_key)
+        self.assertNotIn(enclosing_key, (row_key, deep_key))
+
+        steps = self.git_entry_put_back_steps(head, replacement, after_git_call('lstat', head),
+                                             after_git_call('readlink', head))
+        calls = GitEntryCalls(steps=steps)
+        row = {'folder': str(outer), 'git_dir': dict(zip(('path', 'dev', 'ino'), row_key))}
+        with inject_git_entry_read(dot_git, calls):
+            fallback = server._fallback_git_dir(str(sub), row)
+
+        self.assertEqual(len(calls.fired), len(steps), calls.fired)
+        self.assertEqual(self.git('rev-parse', '--absolute-git-dir', cwd=sub), str(dot_git))
+        # A readlink has no descriptor to check. The snapshot can contain the replacement target.
+        self.assertIn(fallback, (row_key, deep_key))
+
+    def test_git_entry_replacement_sweep(self):
+        gate = server.commit_gate
+        counts = Counter()
+        failures = {}
+        layouts = ('relative', 'absolute', 'commondir-link', 'common-path-link', 'linked')
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp).resolve() / 'fixture'
+            for layout in layouts:
+                dot_git, names = git_entry_race_layout(root, layout)
+                clean = GitEntryCalls()
+                self.assertFalse(gate.passed_over(clean.read_entry(dot_git)))
+                shutil.rmtree(root)
+
+                for index, (operation, name) in enumerate(clean.trace):
+                    for object_name, path in names.items():
+                        dot_git, _ = git_entry_race_layout(root, layout)
+                        replacement = make_git_entry_replacement(root, object_name, path)
+                        before = gate._read_git_entry(str(dot_git))
+                        calls = GitEntryCalls(lambda trace, _: len(trace) == index,
+                                              lambda: swap_git_object(path, replacement))
+                        result = calls.read_entry(dot_git)
+                        self.assertEqual(calls.trace[:index + 1], clean.trace[:index + 1])
+                        self.assertEqual(calls.injected, (operation, name))
+                        after = gate._read_git_entry(str(dot_git))
+                        self.assertTrue(gate.passed_over(after), (layout, object_name, after))
+
+                        seen = any(earlier_name == str(path) for _, earlier_name in clean.trace[:index])
+                        if result == before:
+                            outcome = 'pre-replacement'
+                        elif result == UNREADABLE_ENTRY:
+                            outcome = 'unreadable'
+                        elif not seen and result == after:
+                            outcome = 'post-replacement before first observation'
+                        else:
+                            outcome = 'invalid'
+                            failures.setdefault((layout, object_name), (index, operation, name, seen, result))
+                        counts[layout, outcome] += 1
+                        shutil.rmtree(root)
+
+        summary = ', '.join(f'{layout} {outcome}={count}' for (layout, outcome), count in sorted(counts.items()))
+        examples = '\n'.join(f'{layout} {name}: {failure!r}' for (layout, name), failure in failures.items())
+        if failures:
+            self.fail(f'{counts.total()} replacements. {summary}\nFirst failure per object:\n{examples}')
+
+    def test_git_entry_passes_over_static_invalid_common_targets(self):
+        gate = server.commit_gate
+        for layout in ('file', 'missing', 'mode-000'):
+            with self.subTest(layout=layout):
+                if layout == 'mode-000' and os.geteuid() == 0:
+                    self.skipTest('Git permission checks require a non-root user')
+                outer, nested, _ = self.nested_gate_row(f'static-common-{layout}')
+                sub = nested / 'subdir'
+                dot_git = sub / '.git'
+                dot_git.mkdir()
+                (dot_git / 'HEAD').write_bytes(b'ref: refs/heads/main\n')
+                common = outer / 'common'
+                (dot_git / 'commondir').write_bytes(os.fsencode(common))
+                if layout == 'file':
+                    common.touch()
+                elif layout == 'mode-000':
+                    (common / 'objects').mkdir(parents=True)
+                    (common / 'refs').mkdir()
+                    self.addCleanup(common.chmod, 0o700)
+                    common.chmod(0)
+                self.assertEqual(self.git('rev-parse', '--absolute-git-dir', cwd=sub), str(nested / '.git'))
+                self.assertTrue(gate.passed_over(gate._read_git_entry(str(dot_git))))
+
+    def test_git_entry_with_search_only_common_does_not_pass_over_without_o_path(self):
+        if os.geteuid() == 0:
+            self.skipTest('Git permission checks require a non-root user')
+        gate = server.commit_gate
+        outer, nested, row_key = self.nested_gate_row('search-only-common-without-o-path')
+        sub = nested / 'subdir'
+        dot_git, names = git_entry_race_layout(outer / 'race-data', 'absolute', sub / '.git')
+        common = names['common']
+        self.addCleanup(common.chmod, 0o700)
+        common.chmod(0o111)
+        self.assertEqual(self.git('rev-parse', '--absolute-git-dir', cwd=sub), str(dot_git))
+        clean = gate._read_git_entry(str(dot_git))
+        self.assertFalse(gate.passed_over(clean))
+        with patch.object(gate, '_DIR_PATH_OPEN', 0):
+            self.assertIn(gate._read_git_entry(str(dot_git)), (clean, UNREADABLE_ENTRY))
+            self.assert_row_bound_with_git_entry_away(outer, nested, row_key)
+
     def test_failed_row_head_read_pins_row_without_o_path(self):
         if os.geteuid() == 0:
             self.skipTest('Git permission checks require a non-root user')
@@ -1327,7 +1757,10 @@ class ReviewFolderTests(unittest.TestCase):
                         self.assertIsNone(server.review_scope_of(entry))
 
     def test_git_real_path_follows_git_strbuf_realpath(self):
-        resolve = server.commit_gate._git_real_path
+        def resolve(path):
+            walked = server.commit_gate._git_walk(path)
+            return walked and walked[0]
+
         folder = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
         target = folder / 'a' / 'b'
         target.mkdir(parents=True)
