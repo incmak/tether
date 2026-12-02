@@ -2,7 +2,7 @@
 const { strict: assert } = require('node:assert')
 const fs = require('node:fs/promises')
 const path = require('node:path')
-const { getBrowser, emptyApiFixtures } = require('./browser_test_helper.cjs')
+const { getBrowser, emptyApiFixtures, prefsStore } = require('./browser_test_helper.cjs')
 
 const taskName = 'B446 Task tree'
 const reviewName = 'B446 review'
@@ -74,7 +74,7 @@ async function main() {
   const listing = fixture()
   const writes = []
   const errors = []
-  let setting = false
+  const prefs = prefsStore({ prefs: { task_auto_close: false, uiUsage: false } })
   let staleAnswer = true
   let staleClose = true
   const dist = path.resolve(process.env.DIST || 'dist')
@@ -98,12 +98,12 @@ async function main() {
             listing.sessions.find(pane => pane.id === '%84').state = 'Working'
             return route.fulfill({ status: 409, json: { error: 'The helpers changed. Review the list again.' } })
           }
-          if (endpoint === 'prefs' && typeof body.changes.task_auto_close === 'boolean') setting = body.changes.task_auto_close
-          if (endpoint !== 'prefs') return route.fulfill({ json: { ok: true, accepted: true } })
+          if (endpoint === 'prefs') return route.fulfill({ json: prefs.post(body) })
+          return route.fulfill({ json: { ok: true, accepted: true } })
         }
         if (endpoint === 'stream') return route.fulfill({ status: 204, body: '' })
         if (endpoint === 'sessions') return route.fulfill({ json: listing })
-        if (endpoint === 'prefs') return route.fulfill({ json: { prefs: { task_auto_close: setting, uiUsage: false }, version: setting ? 2 : 1 } })
+        if (endpoint === 'prefs') return route.fulfill({ json: prefs.get() })
         if (endpoint === 'task-tree/close-plan') return route.fulfill({ json: plan(listing) })
         if (endpoint === 'chat') return route.fulfill({ json: { messages: [], busy: false, thread: pane.thread,
           agent: pane.agent, writable: true, session: pane.id, earlier: 0, limit: 100, state: pane.state, approval: null } })
