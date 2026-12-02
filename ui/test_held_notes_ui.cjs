@@ -283,6 +283,27 @@ async function main() {
       await stage.evaluate(el => { el.style.display = '' })
       await page.waitForFunction(() => window.receipts.length === 1)
       check(`the same request gets a receipt when the text appears at ${size[0]}`, (await receipts())[0].text === rev(2).text)
+
+      // A background page can still have draft text with a positive intersection.
+      await open(drafted('ready', [1, 2]).slice(-1), size)
+      await closeSheet()
+      await page.evaluate(() => {
+        Object.defineProperty(document, 'visibilityState', { configurable: true, get: () => 'hidden' })
+        const NativeObserver = window.IntersectionObserver
+        window.IntersectionObserver = class extends NativeObserver {
+          constructor(callback, options) {
+            super((entries, observer) => {
+              callback(entries, observer)
+              if (entries.some(entry => entry.intersectionRatio > 0 && entry.target.matches('.live-held-draft-text'))) {
+                window.draftIntersectionChecked = true
+              }
+            }, options)
+          }
+        }
+      })
+      await requestDraft('T1', 2)
+      await page.waitForFunction(() => window.draftIntersectionChecked)
+      check(`a hidden page sends no draft receipt at ${size[0]}`, (await receipts()).length === 0)
     }
 
     // 7. A second refresh takes over the open request, regardless of when the first fetch settles.

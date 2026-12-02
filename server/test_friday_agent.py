@@ -4246,18 +4246,49 @@ class FridayAPITests(unittest.IsolatedAsyncioTestCase):
                 self.assertNotIn(('dispatch', 'send_prompt'), frames)
                 self.assertIsNone(session._draft_display)
 
+    async def test_display_reply_cannot_restore_a_retired_draft_proposal(self):
+        self.mock_draft_source(saved_draft('Keep the token check.'))
+
+        for retire in ('cleared', 'invalidated'):
+            with self.subTest(retire=retire):
+                async def show(session, draft):
+                    if retire == 'cleared':
+                        session.pending_proposal = None
+                    else:
+                        friday.invalidate_readback(session)
+                    await session.client_message('draft_shown', draft)
+
+                session, frames = await self.draft_tool_turn('Send it', display=show)
+                if retire == 'cleared':
+                    self.assertIsNone(session.pending_proposal)
+                else:
+                    self.assertIsNone(session.pending_proposal.marker_id)
+                    self.assertFalse(session.pending_proposal.draft_shown)
+                self.assertFalse(any(isinstance(frame, self.rt.TTSSpeakFrame) for frame in frames))
+
     async def test_display_reply_cannot_restart_an_interrupted_draft_readback(self):
         self.mock_draft_source(saved_draft('Keep the token check.'))
 
-        async def show(session, draft):
-            session.event_generation += 1
-            await session.client_message('draft_shown', draft)
+        # Change one part of the request context before the matching receipt arrives.
+        for changed in ('event_generation', 'tool_run', 'turn', 'close_task'):
+            with self.subTest(changed=changed):
+                async def show(session, draft):
+                    if changed == 'event_generation':
+                        session.event_generation += 1
+                    elif changed == 'tool_run':
+                        session.llm.tool_run = copy.copy(session.llm.tool_run)
+                    elif changed == 'turn':
+                        session.turn += 1
+                    else:
+                        session.close_task = asyncio.get_running_loop().create_future()
+                    await session.client_message('draft_shown', draft)
 
-        session, frames = await self.draft_tool_turn('Send it', display=show)
-        self.assertIsNone(session.pending_proposal.marker_id)
-        self.assertFalse(session.pending_proposal.heard)
-        self.assertNotIn(('dispatch', 'send_prompt'), frames)
-        self.assertFalse(any(isinstance(frame, self.rt.TTSSpeakFrame) for frame in frames))
+                session, frames = await self.draft_tool_turn('Send it', display=show)
+                self.assertIsNone(session.pending_proposal.marker_id)
+                self.assertFalse(session.pending_proposal.draft_shown)
+                self.assertFalse(session.pending_proposal.heard)
+                self.assertNotIn(('dispatch', 'send_prompt'), frames)
+                self.assertFalse(any(isinstance(frame, self.rt.TTSSpeakFrame) for frame in frames))
 
     async def test_send_prompt_cue_requires_speech(self):
         self.mock_draft_source(saved_draft('Keep the token check.'))
