@@ -39,7 +39,9 @@ export function inboxItems(panes: Pane[], seen: Record<string, number>, selected
         item.no = approval.options.find(option => NO.test(option.text))
       }
       if (needs.kind === 'question' && !approval && pane.attention?.reason === 'menu' && pane.attention.menu_verified && !pane.attention.ask_current?.multi) {
-        const menu = (pane.attention.options ?? []).filter(option => option.id >= 1 && option.id <= 3 && !option.free)
+        // Claude's built-in "Chat about this" row closes the question: it is not an answer (same rule as TaskNeeds.tsx).
+        const menu = (pane.attention.options ?? []).filter(option => option.id >= 1 && option.id <= 3 && !option.free
+          && (option.kind ? option.kind !== 'chat' : option.text !== 'Chat about this'))
         if (menu.length) item.menu = menu
       }
       items.push(item)
