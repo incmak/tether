@@ -4,10 +4,15 @@ import { StickyNote, X } from 'lucide-react'
 import { errorText, type Api } from './api'
 import { chipLabel, NOTES_PATH as PATH, type HeldTopic } from './fridayNotes'
 import { HeldDraft } from './HeldDraft'
-import { placeAfterDrop } from './heldNoteFocus'
+import { placeAfterDrop, withAppended } from './heldNoteFocus'
 type HeldNote = HeldTopic['notes'][number]
 // `moved`: focus moved on purpose while the drop was in flight.
-type FocusPlan = { topic?: { id: string; before: HeldNote[]; tapped: number; dropped: boolean }; keys: string[]; moved?: boolean }
+type FocusPlan = {
+  topic?: { id: string; before: HeldNote[]; tapped: number; dropped: boolean }
+  keys: string[]
+  otherIds: string[]
+  moved?: boolean
+}
 
 // A note is armed by what it says, not by its place: a refresh can shift places under the finger.
 // Twins (one batch can save the same text twice, with the same time) differ by their copy number.
@@ -33,6 +38,7 @@ export function HeldNotes({ api, topics, refresh, onEmpty, show }: Props) {
   const sheet = useRef<HTMLDivElement>(null)
   // After a remove, follow a note through the refresh before trying the fallback keys.
   const focusNext = useRef<FocusPlan | null>(null)
+  const inFlight = useRef<FocusPlan | null>(null)
   // True while focus is on the chip or in the sheet; both unmount with the last note (no blur event then).
   const focusInside = useRef(false)
   // The note button that had focus last, with the list it was in. Anything else in the widget that takes focus clears it.
@@ -57,6 +63,11 @@ export function HeldNotes({ api, topics, refresh, onEmpty, show }: Props) {
   if (open && !topics.length) { setOpen(false); setProblem('') }
 
   useLayoutEffect(() => {
+    const dropping = inFlight.current?.topic
+    if (dropping) {
+      const topic = topics.find(item => item.id === dropping.id)
+      if (topic) dropping.before = withAppended(dropping.before, topic.notes)
+    }
     if (busy) return
     let plan = focusNext.current
     focusNext.current = null
@@ -72,12 +83,24 @@ export function HeldNotes({ api, topics, refresh, onEmpty, show }: Props) {
       return
     }
     if (!plan) {
+      const at = document.activeElement
+      if (at && at !== document.body) {
+        // Keep the latest list when the same note button keeps focus.
+        if (at instanceof HTMLElement && at.matches('.live-held-remove') && sheet.current?.contains(at)) {
+          for (const topic of topics) {
+            const index = topic.notes.findIndex((_, i) => noteKey(topic.id, topic.notes, i) === at.dataset.key)
+            if (index < 0) continue
+            lastNote.current = { id: topic.id, notes: topic.notes, index }
+            break
+          }
+        }
+        return
+      }
       // A refresh removed the focused row (a twin behind a removed copy changes key): follow its note.
-      // While a note button keeps focus it already is that note, so leave it. Focus that left the
-      // widget clears focusInside (a removed row sends no blur), and a refresh must not pull it back.
-      const last = lastNote.current, at = document.activeElement
-      if (!last || !focusInside.current || !sheet.current || (at && at !== document.body)) return
-      plan = { topic: { id: last.id, before: last.notes, tapped: last.index, dropped: false }, keys: [] }
+      // Focus that left the widget clears focusInside, and a refresh must not pull it back.
+      const last = lastNote.current
+      if (!last || !focusInside.current || !sheet.current) return
+      plan = { topic: { id: last.id, before: last.notes, tapped: last.index, dropped: false }, keys: [], otherIds: [] }
     }
     let keys = plan.keys
     const wanted = plan.topic
@@ -87,6 +110,13 @@ export function HeldNotes({ api, topics, refresh, onEmpty, show }: Props) {
         const index = placeAfterDrop(wanted.before, topic.notes, wanted.tapped, wanted.dropped)
         if (index >= 0) keys = [noteKey(topic.id, topic.notes, index), ...keys]
       }
+    }
+    // Use each other topic's first note from the list on screen now.
+    for (const id of plan.otherIds) {
+      const topic = topics.find(item => item.id === id)
+      if (!topic) continue
+      if (topic.notes[0]) keys.push(noteKey(id, topic.notes, 0))
+      keys.push(clearKey(topic))
     }
     const buttons = [...(sheet.current?.querySelectorAll<HTMLElement>('[data-key]') ?? [])]
     const target = keys.map(key => buttons.find(button => button.dataset.key === key)).find(Boolean)
@@ -147,14 +177,13 @@ export function HeldNotes({ api, topics, refresh, onEmpty, show }: Props) {
   // this topic's clear button, then the other topics.
   function afterRemove(topicIndex: number, noteIndex?: number): FocusPlan {
     const topic = topics[topicIndex]
-    const plan: FocusPlan = { keys: [] }
+    const plan: FocusPlan = {
+      keys: [],
+      otherIds: [...topics.slice(topicIndex + 1), ...topics.slice(0, topicIndex).reverse()].map(other => other.id),
+    }
     if (noteIndex !== undefined) {
       plan.topic = { id: topic.id, before: topic.notes, tapped: noteIndex, dropped: true }
       plan.keys.push(clearKey(topic))
-    }
-    for (const other of [...topics.slice(topicIndex + 1), ...topics.slice(0, topicIndex).reverse()]) {
-      if (other.notes[0]) plan.keys.push(noteKey(other.id, other.notes, 0))
-      plan.keys.push(clearKey(other))
     }
     return plan
   }
@@ -165,6 +194,7 @@ export function HeldNotes({ api, topics, refresh, onEmpty, show }: Props) {
     if (armed !== key) { setArming({ key, shape }); setProblem(''); return }
     setBusy(true)
     const next = afterRemove(topicIndex, noteIndex)
+    inFlight.current = next
     // Disabling the tapped button drops focus to the page with no focusin. Focus that moves anywhere while
     // the drop is in flight (a Tab, an outside control) was moved on purpose: the drop must not move it again,
     // unless the drop removes the element it moved to (see the layout effect).
@@ -183,6 +213,8 @@ export function HeldNotes({ api, topics, refresh, onEmpty, show }: Props) {
       if (next.topic) next.topic.dropped = false
       else next.keys.unshift(key)
     } finally {
+      // The drop's own refresh is too late to add to the list the user saw.
+      inFlight.current = null
       focusNext.current = next
       await refresh()
       document.removeEventListener('focusin', onMove)

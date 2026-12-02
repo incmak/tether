@@ -14,6 +14,11 @@ function fitLength(before: FitNote[], after: FitNote[]) {
   return length
 }
 
+// Keep the old positions and add only the notes after the fitted prefix.
+export function withAppended(before: FitNote[], list: FitNote[]): FitNote[] {
+  return before.concat(list.slice(fitLength(before, list)))
+}
+
 // The lists are for the same topic. Try the old indices in wanted order, or return -1.
 export function followNote(before: FitNote[], after: FitNote[], wanted: number[]): number {
   const left: number[] = []

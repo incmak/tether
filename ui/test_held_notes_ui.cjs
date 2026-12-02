@@ -245,8 +245,11 @@ async function main() {
       const A = { at: 1, text: 'A' }, B = { at: 2, text: 'B' }, C = { at: 3, text: 'C' }
       const D = { at: 1, text: 'B' }, E = { at: 1, text: 'C' }, T = { at: 1, text: 'Twin' }
       const U = { at: 1, text: 'U' }, X = { at: 3, text: 'X' }, Z = { at: 9, text: 'Z' }
+      const Y = { at: 10, text: 'Y' }
       const t1 = notes => topic('T1', 'Urgent Call Spec', notes)
       const t2 = topic('T2', 'Blog ideas', [Z])
+      const t2zy = topic('T2', 'Blog ideas', [Z, Y])
+      const t2y = topic('T2', 'Blog ideas', [Y])
       const drops = [
         { name: 'focus follows B after dropping A', notes: [A, B, C], tapped: 1, next: 'B', label: 'Remove note 1' },
         { name: 'focus follows C after dropping B', notes: [A, B, C], tapped: 2, next: 'C', label: 'Remove note 2' },
@@ -282,6 +285,14 @@ async function main() {
           notes: [A, B, C], focused: 3, control: 'chip', updates: [[B]], next: 'chip' },
         { name: 'focus moves to the sheet when the focused topic goes (no drop)',
           notes: [A, B, C], focused: 3, otherTopic: true, updates: [null], next: 'sheet' },
+        { name: 'focus follows C after a refresh shows it while B keeps focus',
+          notes: [A, B], focused: 2, updates: [[A, B, C], [A, C]], during: ['B'], next: 'C' },
+        { name: 'focus follows B after a refresh shows it while A keeps focus',
+          notes: [A], focused: 1, updates: [[A, B], [B]], during: ['A'], next: 'B' },
+        { name: 'focus follows C when A and B go after the user sees C',
+          notes: [A, B], focused: 1, updates: [[A, B, C], [C]], during: ['A'], next: 'C' },
+        { name: 'focus falls back to A when the refresh that removes B first shows C',
+          notes: [A, B], focused: 2, updates: [[A, C]], next: 'A' },
       ]
       const focusChanges = [
         { name: 'focus that left the widget stays out after a refresh (blur)',
@@ -353,6 +364,20 @@ async function main() {
           start: [t1([A])], tapped: 1, moves: ['tab', 'blur'], rest: [], expected: ['BODY', 'close', 'BODY', 'BODY'] },
         { name: 'focus moved from an outside control back to Close in flight stays on Close after the drop',
           start: [t1([A, B, C])], tapped: 1, moves: ['other', 'tab'], rest: [t1([B, C])], expected: ['BODY', 'other', 'close', 'close'] },
+        { name: 'dropping B focuses C when a refresh shows C in flight',
+          start: [t1([A, B])], tapped: 2, moves: [['list', [t1([A, B, C])]]], rest: [t1([A, C])], expected: ['BODY', 'BODY', 'C'] },
+        { name: 'dropping A focuses B when a refresh shows B in flight',
+          start: [t1([A])], tapped: 1, moves: [['list', [t1([A, B])]]], rest: [t1([B])], expected: ['BODY', 'BODY', 'B'] },
+        { name: 'dropping B focuses A when only the drop refresh shows C',
+          start: [t1([A, B])], tapped: 2, rest: [t1([A, C])], expected: ['BODY', 'A'] },
+        { name: 'dropping a twin focuses the survivor when the drop already appears in flight',
+          start: [t1([T, T])], tapped: 1, moves: [['list', [t1([T])]]], rest: [t1([T])], expected: ['BODY', 'BODY', 'Twin'] },
+        { name: 'clearing a topic focuses Y when Z goes in flight',
+          start: [t1([A, B]), t2zy], tapped: 'clear', moves: [['list', [t1([A, B]), t2y]]], rest: [t2y], expected: ['BODY', 'BODY', 'Y'] },
+        { name: 'clearing a topic focuses Y when Z goes in the drop refresh',
+          start: [t1([A, B]), t2zy], tapped: 'clear', rest: [t2y], expected: ['BODY', 'Y'] },
+        { name: 'clearing a topic focuses Z when it stays the next topic’s first note',
+          start: [t1([A, B]), t2zy], tapped: 'clear', rest: [t2zy], expected: ['BODY', 'Z'] },
       ]
       const focus = () => page.evaluate(() => {
         const at = document.activeElement
@@ -370,6 +395,10 @@ async function main() {
         return { name: at.tagName + '#' + at.id }
       })
       const frame = () => page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => resolve())))
+      const waitForNotes = notes => page.waitForFunction(texts => {
+        const rows = [...document.querySelectorAll('.live-held-sheet li > span')]
+        return rows.length === texts.length && rows.every((row, index) => row.textContent === texts[index])
+      }, notes.map(note => note.text))
       const removeButton = number => page.getByRole('button', { name: `Remove note ${number}`, exact: true })
       const dropWithFailedListing = async (tapped, remaining) => {
         await page.evaluate(listing => {
@@ -406,7 +435,7 @@ async function main() {
           if (shot) await page.screenshot({ path: path.join(SHOTS, `refresh-twin-follow-${width}.png`) })
         }
 
-        for (const { name, notes, focused, control, otherTopic, updates, next, label } of lists) {
+        for (const { name, notes, focused, control, otherTopic, updates, during = [], next, label } of lists) {
           await open(otherTopic ? [t1(notes), t2] : [t1(notes)], size)
           await removeButton(focused).focus()
           const steps = [`focus note ${focused}`]
@@ -424,12 +453,13 @@ async function main() {
             actual.push(await focus())
             expected.push(control)
           }
-          for (const update of updates) {
+          for (const [index, update] of updates.entries()) {
             await setListing(update ? [t1(update)] : [t2])
+            if (control !== 'chip') await waitForNotes(update ?? t2.notes)
             await frame()
             steps.push(update ? `list [${update.map(note => note.text).join(', ')}]` : 'list T2 only')
             actual.push(await focus())
-            expected.push(next)
+            expected.push(during[index] ?? next)
           }
           checkFocus(name, width, steps, actual, expected, label)
         }
@@ -491,7 +521,8 @@ async function main() {
           const steps = [tapped === 'clear' ? 'confirm Clear topic and hold the response' : `confirm Remove note ${tapped} and hold the response`]
           const actual = [await focus()]
           for (const move of moves) {
-            switch (move) {
+            const [action, listing] = Array.isArray(move) ? move : [move]
+            switch (action) {
               case 'other':
                 await page.locator('#other').focus()
                 break
@@ -504,8 +535,13 @@ async function main() {
               case 'draft':
                 await page.locator('.live-held-draft-text').first().focus()
                 break
+              case 'list':
+                await setListing(listing)
+                await waitForNotes(listing.flatMap(topic => topic.notes))
+                await frame()
+                break
             }
-            steps.push(move)
+            steps.push(action === 'list' ? `list ${JSON.stringify(listing)}` : action)
             actual.push(await focus())
           }
 

@@ -18,7 +18,7 @@ function load(file, imports = {}, globals = {}) {
 
 const imports = { './api': { errorText: error => error.message } }
 const { chipLabel, closeDraft, dropNotes, editPrompt, makePrompt, sendPrompt } = load('fridayNotes.ts', imports)
-const { followNote, placeAfterDrop } = load('heldNoteFocus.ts')
+const { followNote, placeAfterDrop, withAppended } = load('heldNoteFocus.ts')
 const docs = { id: 'T1', title: 'Docs', chat: '', state: 'open', notes: [{ text: 'Keep this.', at: 100 }] }
 const api = {
   id: 'T2', title: 'API', chat: '', state: 'open',
@@ -226,6 +226,32 @@ const nearTwins = [{ at: 3, text: 'A' }, { at: 1, text: 'T' }, { at: 2, text: 'T
 const [a, b, c] = [{ at: 1, text: 'A' }, { at: 2, text: 'B' }, { at: 3, text: 'C' }]
 const distinct = [a, b, c]
 const x = { at: 3, text: 'X' }
+
+test('withAppended adds only the notes after the fitted prefix', () => {
+  assert.deepEqual(withAppended([a, b], [a, b, c, x]), [a, b, c, x])
+})
+
+test('withAppended keeps the old list when no notes were appended', () => {
+  assert.deepEqual(withAppended(distinct, [b, c]), distinct)
+})
+
+test('withAppended keeps the tapped note in place when the refreshed list omits it', () => {
+  assert.deepEqual(withAppended([a, b], [b, c]), distinct)
+})
+
+test('withAppended counts exact twins and distinguishes the same text at a different time', () => {
+  const laterTwin = { ...twin, at: 2 }
+  assert.deepEqual(withAppended(twoTwins, exactTwins), exactTwins)
+  assert.deepEqual(withAppended(twoTwins, [twin, laterTwin]), [twin, twin, laterTwin])
+  assert.deepEqual(withAppended(twoTwins, [twin]), twoTwins)
+})
+
+test('withAppended adds nothing on a second call with the same list', () => {
+  const list = [b, c]
+  const extended = withAppended([a, b], list)
+  assert.deepEqual(withAppended(extended, list), extended)
+})
+
 for (const { name, before, after, tapped, dropped, expected } of [
   { name: 'removing the first of three exact twins focuses the new first twin',
     before: exactTwins, after: twoTwins, tapped: 0, dropped: true, expected: 0 },
