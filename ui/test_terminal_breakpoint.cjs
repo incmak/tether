@@ -2,7 +2,7 @@
 const assert = require('node:assert/strict')
 const fs = require('node:fs/promises')
 const path = require('node:path')
-const { getBrowser, prefsStore } = require('./browser_test_helper.cjs')
+const { getBrowser, prefsStore, emptyApiFixtures } = require('./browser_test_helper.cjs')
 
 const dist = path.resolve(process.env.DIST || path.join(__dirname, 'dist'))
 const origin = 'http://127.0.0.1:5378'
@@ -124,6 +124,8 @@ async function fixture(browser, run, { deskPanes = [alpha], startWidth = 1280, g
         if (endpoint === 'stream') return route.fulfill({ status: 204 })
         const pane = panes.find(pane => pane.id === url.searchParams.get('session')) ?? alpha
         const responses = {
+          reminders: emptyApiFixtures.reminders,
+          undo: emptyApiFixtures.undo,
           sessions: { sessions: panes, default_thread: alpha.thread },
           chat: { version: 'fixture', messages: transcript, busy: false, session: pane.id, thread: pane.thread,
             agent: pane.agent, state: pane.state, writable: pane.writable, earlier: 0, limit: 40, approval: null },

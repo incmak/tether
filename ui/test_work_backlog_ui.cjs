@@ -5,12 +5,15 @@
 const { strict: assert } = require('node:assert')
 const fs = require('node:fs')
 const path = require('node:path')
-const { getBrowser, prefsStore } = require('./browser_test_helper.cjs')
+const { getBrowser, prefsStore, emptyApiFixtures } = require('./browser_test_helper.cjs')
 const DIST = path.resolve(process.env.DIST || path.join(__dirname, 'dist'))
 const SHOTS = process.env.SHOTS
 const ORIGIN = 'http://tether.test'
 const NOW = Date.now() / 1000
 const fixtures = {
+  'autonomy/review': emptyApiFixtures['autonomy/review'],
+  reminders: emptyApiFixtures.reminders,
+  undo: emptyApiFixtures.undo,
   sessions: { sessions: [], default_thread: '' },
   'projects/marks': {}, 'projects/backlog': { text: '- [ ] First backlog item #B1\n', version: 'v', limit: 200000, next_id: 2 },
   'side-shells': { shells: [] }, update: { current: '0.0.0', latest: '0.0.0', available: false }, host: { name: 'Test server', office: false },

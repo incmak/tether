@@ -4,7 +4,7 @@
 const { strict: assert } = require('node:assert')
 const fs = require('node:fs')
 const path = require('node:path')
-const { getBrowser, prefsStore } = require('./browser_test_helper.cjs')
+const { getBrowser, prefsStore, emptyApiFixtures } = require('./browser_test_helper.cjs')
 const DIST = path.resolve(process.env.DIST || path.join(__dirname, 'dist'))
 const SHOTS = process.env.SHOTS
 const ORIGIN = 'http://tether.test'
@@ -16,6 +16,7 @@ const item = (id, title, tabs, asked = {}) => ({
   updated: NOW - 60, doneAt: null, jira: null, version: 3, ask: { id: `a-${id}`, q: `Question for ${title}`, options: ['Go ahead', 'Hold'], pane: '', chat: '', at: NOW - 600, ...asked },
 })
 const fixtures = {
+  reminders: emptyApiFixtures.reminders,
   sessions: { sessions: [pane('%1', 'Deploy fix'), pane('%195', 'exhibits-carry-over · needs decision')], default_thread: '' },
   chat: { messages: [], busy: false, thread: 't195', agent: 'claude', writable: true, session: '%195', earlier: 0, limit: 100, state: 'Idle', approval: null },
   footer: { observed: true, model: 'Opus 5.5', mode: 'default', notices: [] },

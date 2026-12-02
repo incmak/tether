@@ -3,7 +3,7 @@
 const http = require('node:http')
 const fs = require('node:fs/promises')
 const path = require('node:path')
-const { getBrowser, serveLocal, shotsDir } = require('./browser_test_helper.cjs')
+const { getBrowser, serveLocal, shotsDir, emptyApiFixtures } = require('./browser_test_helper.cjs')
 
 const DIST = path.resolve(process.env.DIST || path.join(__dirname, 'dist'))
 const SHOTS = shotsDir('auto-merge')
@@ -37,6 +37,7 @@ const full = () => ({ mode: 'observe', since: 0, enforce_available: true, modes,
     { root: '/srv/other', repo: 'other', areas: [], error: 'origin/main has no valid docs/auto-merge.json. Nothing auto-merges in this repository.' }] })
 const pane = { id: '%1', tmux_session: '$1', label: 'project:0.0', pane_name: 'Auto-merge test', agent: 'claude', dir: ROOT, state: 'Idle', writable: true, thread: 't1', approval: null }
 const fixture = {
+  reminders: emptyApiFixtures.reminders,
   undo: { entries: [], next_undo: null, next_redo: null, next_undo_label: null, next_redo_label: null },
   sessions: { sessions: [pane], default_thread: 't1' },
   chat: { messages: [], busy: false, thread: 't1', agent: 'claude', writable: true, session: '%1', earlier: 0, limit: 100, state: 'Idle', approval: null },
