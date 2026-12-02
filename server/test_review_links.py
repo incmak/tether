@@ -9149,6 +9149,57 @@ class ApprovalTurnWorktreeTests(ApprovalTurnFixture):
                 self.assertEqual(link["review_commit"], expected_head)
                 self.assertEqual(link["review_git_dir"], dict(zip(("path", "dev", "ino"), expected_key)))
 
+    def test_first_request_binds_nested_checkout_with_stale_commondir(self):
+        read_head = review_scope.head
+        for layout in ("missing-target", "objects-without-refs"):
+            with self.subTest(layout=layout):
+                outer = self.root / f"outer-{layout}"
+                nested = outer / "nested"
+                sub = nested / "subdir"
+                self.git("init", "-q", str(outer))
+                self.git("init", "-q", str(nested))
+                self.git("commit", "-qm", "Nested change", "--allow-empty", cwd=nested)
+                dot_git = sub / ".git"
+                dot_git.mkdir(parents=True)
+                common = self.root / f"common-{layout}"
+                if layout == "objects-without-refs":
+                    (common / "objects").mkdir(parents=True)
+                (dot_git / "HEAD").write_text("ref: refs/heads/main\n", encoding="utf-8")
+                (dot_git / "commondir").write_bytes(os.fsencode(common))
+
+                git_dir = nested / ".git"
+                self.assertEqual(self.git("rev-parse", "--absolute-git-dir", cwd=sub), str(git_dir))
+                expected_head = self.git("rev-parse", "HEAD", cwd=nested)
+                info = git_dir.stat()
+                expected_dir = {"path": str(git_dir.resolve()), "dev": info.st_dev, "ino": info.st_ino}
+                self.record_gate_check(**self.gate_fields(outer, "Outer change", unborn=True))
+                self.git("commit", "-qm", "Outer change", "--allow-empty", cwd=outer)
+                self.worker["cwd"] = str(sub)
+                self.send.reset_mock()
+                row_reads = []
+
+                def head(path):
+                    if path == str(outer) and not row_reads:
+                        row_reads.append(None)
+                        return None
+                    return read_head(path)
+
+                with (patch.object(review_links, "FILE", self.root / f"links-{layout}.json"),
+                      patch.object(review_links, "_last_sent", {}),
+                      patch.object(review_scope, "head", side_effect=head)):
+                    review_links.add(worker=self.worker["id"], reviewer=self.reviewer["id"],
+                                     worker_thread=WORKER_THREAD, reviewer_thread=THREAD,
+                                     name="B286 test", agent="claude")
+                    self.worker_turn()
+                    link = self.saved_link()
+                self.assertIn(None, row_reads, "Expected a failed HEAD read for the gate row")
+                self.send.assert_called_once()
+                self.assertEqual(self.send.call_args.args[0], self.reviewer)
+                self.assertIn(f"Commit under review: {expected_head} in {shlex.quote(str(sub))}",
+                              self.send.call_args.args[1])
+                self.assertEqual(link["review_commit"], expected_head)
+                self.assertEqual(link["review_git_dir"], expected_dir)
+
     def test_first_request_is_unbound_when_repo_read_crosses_replacement(self):
         head = self.git("rev-parse", "HEAD", cwd=self.reviewed)
         read = server.review_scope.repo_identity

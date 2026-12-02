@@ -1226,6 +1226,8 @@ def cached_git_dir_matches(folder, key):
 
 
 _ENTRY_OPEN = os.O_RDONLY | os.O_NONBLOCK | getattr(os, 'O_CLOEXEC', 0)
+# Linux: opens a directory that this user can search but not read. 0 where the system has no O_PATH.
+_DIR_PATH_OPEN = (os.O_PATH | os.O_DIRECTORY | getattr(os, 'O_CLOEXEC', 0)) if hasattr(os, 'O_PATH') else 0
 
 
 def _opened_identity(path, fd):
@@ -1271,21 +1273,113 @@ def _valid_head(fd):
     return len(data) >= 40 and all(byte in b'0123456789abcdefABCDEF' for byte in data[:40])
 
 
-def _git_markers(fd):
-    """What Git 2.43's is_git_directory checks in the directory open at fd: 'HEAD' for a valid HEAD, 'commondir'
-    when a commondir file exists (its common directory is not read), and 'objects' and 'refs' when Git can enter
-    them (access X_OK, symlinks followed)."""
-    found = ['HEAD'] if _valid_head(fd) else []
+def _read_capped(fd):
+    """Up to 1 MiB and 1 byte of the file open at fd, so that the caller can refuse a larger file."""
+    data = b''
+    while len(data) <= 1 << 20:
+        chunk = os.read(fd, (1 << 20) + 1 - len(data))
+        if not chunk:
+            break
+        data += chunk
+    return data
+
+
+_MAX_SYMLINKS = 32  # MAXSYMLINKS in Git's abspath.c
+
+
+def _git_real_path(path):
+    """Git 2.43's strbuf_realpath of an absolute path, with die_on_error, as get_common_dir_noenv calls it. It reads
+    each component from the left with lstat. A symlink's target takes its place, '..' removes the last resolved
+    component, and only the last component may be missing. None where Git stops: a missing component with more after
+    it (a trailing slash counts), any other lstat error, a symlink that cannot be read, or more than 33 symlinks."""
+    resolved, remaining, links = '/', path, 0
+    while remaining:
+        name, slash, rest = remaining.lstrip('/').partition('/')
+        remaining = slash + rest
+        if name in ('', '.'):
+            continue
+        if name == '..':
+            resolved = os.path.dirname(resolved)
+            continue
+        resolved = os.path.join(resolved, name)
+        try:
+            info = os.lstat(resolved)
+        except FileNotFoundError:
+            if remaining:
+                return None
+            continue
+        except (OSError, ValueError):
+            return None
+        if stat_module.S_ISLNK(info.st_mode):
+            if links > _MAX_SYMLINKS:
+                return None
+            links += 1
+            try:
+                target = os.readlink(resolved)
+            except OSError:
+                return None
+            resolved = '/' if target.startswith('/') else os.path.dirname(resolved)
+            remaining = target + ('/' + remaining if remaining else '')
+    return resolved
+
+
+def _common_dir(fd, real):
+    """The common directory that Git 2.43's get_common_dir_noenv reads from the commondir file in the directory open
+    at fd, whose real path is real: (path, dev, ino), with dev and ino None when nothing is at the path. None where
+    Git stops (or waits): the file cannot be opened or read (a dangling symlink, a folder, a FIFO, no permission), it
+    is empty, or _git_real_path refuses its path. A file over 1 MiB also gives None. Git strips trailing CR and LF,
+    then ends the path at a NUL, and joins a relative path to the Git directory, so '..' leaves its real path."""
     try:
-        os.stat('commondir', dir_fd=fd)
-        found.append('commondir')
-    except _ABSENT:
-        pass
-    except OSError as error:
-        if error.errno != errno.ELOOP:
-            raise
+        source = os.open('commondir', _ENTRY_OPEN, dir_fd=fd)
+    except (OSError, ValueError):
+        return None
+    try:
+        if not stat_module.S_ISREG(os.fstat(source).st_mode):
+            return None
+        data = _read_capped(source)
+    except OSError:
+        return None
+    finally:
+        os.close(source)
+    if not data or len(data) > 1 << 20 or real is None:
+        return None
+    value = os.fsdecode(data.rstrip(b'\r\n').split(b'\0', 1)[0])
+    common = _git_real_path(value if value.startswith('/') else real + '/' + value)
+    if common is None:
+        return None
+    try:
+        info = os.stat(common)
+    except (OSError, ValueError):
+        return common, None, None
+    return common, info.st_dev, info.st_ino
+
+
+def _git_markers(fd, real):
+    """What Git 2.43's is_git_directory checks in the directory open at fd, whose real path is real:
+    - 'HEAD' for a valid HEAD;
+    - beside a valid HEAD only, when a commondir entry exists (lstat, as Git's file_exists):
+      ('commondir', path, dev, ino) of the common directory Git reads from it (see _common_dir), or
+      ('commondir', None) where Git stops;
+    - 'objects' and 'refs' when Git can enter them (access X_OK, symlinks followed): in the common directory, or in
+      this directory when there is no commondir file."""
+    found = ['HEAD'] if _valid_head(fd) else []
+    common = None
+    if found:
+        try:
+            os.stat('commondir', dir_fd=fd, follow_symlinks=False)
+        except _ABSENT:
+            pass
+        else:
+            common = _common_dir(fd, real)
+            if common is None:
+                return 'HEAD', ('commondir', None)
+            found.append(('commondir', *common))
     for name in ('objects', 'refs'):
-        if os.access not in os.supports_dir_fd or os.access(name, os.X_OK, dir_fd=fd):
+        if common is not None:
+            entered = os.access(os.path.join(common[0], name), os.X_OK)
+        else:
+            entered = os.access not in os.supports_dir_fd or os.access(name, os.X_OK, dir_fd=fd)
+        if entered:
             found.append(name)
     return tuple(found)
 
@@ -1309,6 +1403,14 @@ def _read_git_entry(dot_git):
         return 'other', (seen.st_dev, seen.st_ino), ()
     try:
         fd = os.open(dot_git, _ENTRY_OPEN)
+    except PermissionError:
+        # Git needs only search permission on a .git folder. O_PATH opens a folder this user cannot list.
+        if not stat_module.S_ISDIR(seen.st_mode) or not _DIR_PATH_OPEN:
+            return 'unreadable', None, ()
+        try:
+            fd = os.open(dot_git, _DIR_PATH_OPEN)
+        except (OSError, ValueError):
+            return 'unreadable', None, ()
     except (OSError, ValueError):
         return 'unreadable', None, ()
     try:
@@ -1317,14 +1419,9 @@ def _read_git_entry(dot_git):
                 seen.st_dev, seen.st_ino, stat_module.S_IFMT(seen.st_mode)):
             return 'unreadable', None, ()
         if stat_module.S_ISDIR(info.st_mode):
-            return 'dir', _opened_identity(dot_git, fd), _git_markers(fd)
-        data = b''
-        while len(data) <= 1 << 20:
-            chunk = os.read(fd, (1 << 20) + 1 - len(data))
-            if not chunk:
-                break
-            data += chunk
-        target = _parse_gitfile(dot_git, data)
+            identity = _opened_identity(dot_git, fd)
+            return 'dir', identity, _git_markers(fd, identity and identity[0])
+        target = _parse_gitfile(dot_git, _read_capped(fd))
         if target is None:
             return 'file', None, ()
         try:
@@ -1347,16 +1444,18 @@ def _read_git_entry(dot_git):
 
 def passed_over(entry):
     """True for a .git entry from checkout_entries that Git 2.43 skips during discovery: a directory without a valid
-    HEAD, or without objects and refs that Git can enter, or an entry that is not a directory or a regular file. A
-    directory with a valid HEAD and a commondir file counts as a Git directory (its common directory is not read).
-    A regular file is never passed over: Git uses a valid gitfile and stops on any other. An entry this user cannot
-    open is not passed over: Git still uses a .git directory that it can enter but not list."""
+    HEAD, or without objects and refs that Git can enter in its common directory (see _git_markers), or an entry that
+    is not a directory or a regular file. A directory whose commondir file makes Git stop is not passed over. A
+    regular file is never passed over: Git uses a valid gitfile and stops on any other. An entry this user cannot
+    open is not passed over (without O_PATH, this includes a .git directory that Git can enter but not list)."""
     kind, identity, markers = entry
     if kind == 'other':
         return identity is not None
     if kind != 'dir' or identity is None:
         return False
-    return not ('HEAD' in markers and ('commondir' in markers or {'objects', 'refs'} <= set(markers)))
+    if 'HEAD' not in markers:
+        return True
+    return ('commondir', None) not in markers and not {'objects', 'refs'} <= set(markers)
 
 
 def checkout_entries(path, root):

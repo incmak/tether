@@ -1,6 +1,6 @@
 """Review folder selection with a private gate log and real Git worktrees."""
 import unittest_isolated  # noqa: F401  (B290: isolate before fixtures)
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 import json
 import os
 from pathlib import Path
@@ -912,6 +912,8 @@ class ReviewFolderTests(unittest.TestCase):
             'wrong-head-symlink': (None, True, True),
             'no-objects-access': (ref, True, True),
             'no-search-access': (None, False, False),
+            'no-access': (None, False, False),
+            'missing-commondir': (ref, False, False),
             'detached-head': (None, True, True),
             'ref-without-space': ('ref:refs/heads/main\n', True, True),
             'head-symlink': (None, True, True),
@@ -921,8 +923,10 @@ class ReviewFolderTests(unittest.TestCase):
         sub_cases = ('detached-head', 'ref-without-space', 'head-symlink')
         for layout in (*partial, *nested_cases, *outside_cases):
             with self.subTest(layout=layout):
-                if layout in ('no-objects-access', 'no-search-access') and os.geteuid() == 0:
+                if layout in ('no-objects-access', 'no-search-access', 'no-access') and os.geteuid() == 0:
                     self.skipTest('Git permission checks require a non-root user')
+                if layout == 'no-access' and not hasattr(os, 'O_PATH'):
+                    self.skipTest('Reading the identity of an inaccessible directory requires O_PATH')
                 outer, nested, _ = self.nested_gate_row(f'skips-{layout}')
                 sub = nested / 'subdir'
                 dot_git = sub / '.git'
@@ -950,6 +954,13 @@ class ReviewFolderTests(unittest.TestCase):
                     if layout == 'no-search-access':
                         self.addCleanup(dot_git.chmod, 0o700)
                         dot_git.chmod(0o444)
+                    if layout == 'no-access':
+                        self.addCleanup(dot_git.chmod, 0o700)
+                        dot_git.chmod(0)
+                    if layout == 'missing-commondir':
+                        missing = self.work.parent / 'missing'
+                        (dot_git / 'commondir').write_text(os.path.relpath(missing, dot_git.resolve()) + '\n',
+                                                         encoding='utf-8')
                     if layout in sub_cases:
                         expected_dir = dot_git
                         self.assertEqual(self.git('rev-parse', '--show-toplevel', cwd=sub), str(sub))
@@ -979,6 +990,8 @@ class ReviewFolderTests(unittest.TestCase):
                 else:
                     self.git('config', 'core.worktree', str(sub), cwd=nested)
 
+                if layout in ('no-access', 'missing-commondir'):
+                    self.assertEqual(self.git('rev-parse', '--absolute-git-dir', cwd=sub), str(expected_dir))
                 info = expected_dir.stat()
                 expected_key = str(expected_dir.resolve()), info.st_dev, info.st_ino
                 entry = {**self.entry, 'cwd': str(sub)}
@@ -990,35 +1003,359 @@ class ReviewFolderTests(unittest.TestCase):
                 self.assertEqual(scope['git_dir'], dict(zip(('path', 'dev', 'ino'), expected_key)))
                 self.assertEqual(scope['commit'], expected_head)
 
-    def test_failed_row_head_read_pins_row_when_git_may_use_an_unread_entry(self):
-        for layout in ('unreadable', 'missing-commondir', 'above-top'):
+    def test_failed_row_head_read_pins_row_when_path_is_above_git_top(self):
+        outer, nested, row_key = self.nested_gate_row('above-top')
+        sub = nested / 'subdir'
+        self.git('config', 'core.worktree', str(sub), cwd=nested)
+        self.assertEqual(self.git('rev-parse', '--show-toplevel', cwd=nested), str(sub))
+        self.assertEqual(self.git('rev-parse', '--absolute-git-dir', cwd=nested), str(nested / '.git'))
+        entry = {**self.entry, 'cwd': str(nested)}
+        with self.failed_row_head_read(outer, simulate=True):
+            self.assertEqual(server._review_target(entry), (str(nested), row_key))
+        with self.failed_row_head_read(outer, simulate=True):
+            self.assertIsNone(server.review_scope_of(entry))
+
+    def symlink_chain(self, folder, target, count):
+        for index in range(1, count + 1):
+            link = folder / f'link-{index}'
+            link.symlink_to(target)
+            target = link
+        return target
+
+    def common_dir_layout(self, sub, layout):
+        """Build a layout from selfcheck-r8.py and return its common directory path."""
+        if layout in ('m1', 'c10', 'c11', 'ci', 'cj', 'ck') and os.geteuid() == 0:
+            self.skipTest('Git permission checks require a non-root user')
+
+        dot_git = sub / '.git'
+        outer = sub.parent.parent
+        fixtures = self.work.parent / f'{outer.name}-common'
+        fixtures.mkdir()
+
+        if layout in ('m1', 'c7b', 'cf3', 'cm'):
+            self.git('init', '-q', '-b', 'main', str(sub))
+            self.git('commit', '-qm', 'Local change', '--allow-empty', cwd=sub)
+            if layout == 'm1':
+                self.addCleanup(dot_git.chmod, 0o700)
+                dot_git.chmod(0o111)
+                return dot_git
+        else:
+            dot_git.mkdir()
+            if layout != 'ce2':
+                head = 'garbage\n' if layout in ('c12', 'ce') else 'ref: refs/heads/main\n'
+                (dot_git / 'HEAD').write_text(head, encoding='utf-8')
+
+        common = fixtures / 'x'
+        if layout in ('c14a', 'c14b'):
+            real = fixtures / 'real' / 'dotgit'
+            real.parent.mkdir()
+            dot_git.rename(real)
+            dot_git.symlink_to(real, target_is_directory=True)
+            repo = real.parent / 'x'
+            if layout == 'c14b':
+                repo.mkdir()
+                outside = fixtures / 'elsewhere'
+                self.git('init', '-q', '-b', 'main', str(outside))
+                self.git('commit', '-qm', 'Common change', '--allow-empty', cwd=outside)
+                (sub / 'x').symlink_to(outside, target_is_directory=True)
+            else:
+                self.git('init', '-q', '-b', 'main', str(repo))
+                self.git('commit', '-qm', 'Common change', '--allow-empty', cwd=repo)
+            common = repo / '.git'
+        elif layout in ('c4', 'c4r', 'c9', 'c10', 'c12', 'c15', 'c17', 'c19', 'c21',
+                        'cc33', 'cc34', 'cf', 'cf2', 'cj', 'cp'):
+            self.git('init', '-q', '-b', 'main', str(common))
+            self.git('commit', '-qm', 'Common change', '--allow-empty', cwd=common)
+            common /= '.git'
+        elif layout in ('c3', 'c11', 'c18', 'ci', 'cl', 'ck'):
+            if layout == 'ck':
+                common = fixtures / 'p' / 'x'
+            (common / 'objects').mkdir(parents=True)
+            if layout in ('c11', 'ci', 'ck'):
+                (common / 'refs').mkdir()
+            if layout in ('c18', 'cl'):
+                (common / 'refs').touch()
+                (common / 'refs').chmod(0o755 if layout == 'cl' else 0o644)
+        elif layout in ('c1', 'c2', 'c16', 'cc33m', 'cc34m', 'cn', 'co'):
+            common = fixtures / 'missing'
+
+        commondir = dot_git / 'commondir'
+        value = str(common)
+        if layout in ('c2', 'c4r', 'c14a', 'c14b'):
+            value = os.path.relpath(common, dot_git.resolve())
+        elif layout in ('c5', 'ca'):
+            value = str(fixtures / 'missing' / 'x')
+            if layout == 'ca':
+                link = fixtures / 'link'
+                link.symlink_to(value)
+                value = str(link)
+        elif layout in ('c6', 'ce'):
+            value = ''
+        elif layout in ('c7', 'c7b'):
+            value = '\n'
+        elif layout == 'c8':
+            commondir.mkdir()
+            return common
+        elif layout == 'c9':
+            value += '\r\n\r\n'
+        elif layout == 'c13':
+            (fixtures / 'file').touch()
+            value = str(fixtures / 'file' / 'x')
+        elif layout in ('c15', 'c16'):
+            link = fixtures / 'link'
+            link.symlink_to(common)
+            value = str(link)
+        elif layout in ('c17', 'cn'):
+            value += '\0junk'
+        elif layout == 'c19':
+            value += '/'
+        elif layout in ('cb', 'c20', 'cd'):
+            value = str(fixtures / 'missing') + {'cb': '/', 'c20': '/..', 'cd': '/.'}[layout]
+        elif layout == 'c21':
+            (dot_git / 'commondir-real').write_bytes(os.fsencode(value))
+            commondir.symlink_to('commondir-real')
+            return common
+        elif layout in ('c22', 'ce2'):
+            commondir.symlink_to('nowhere')
+            return common
+        elif layout == 'cc':
+            (fixtures / 'loop1').symlink_to('loop2')
+            (fixtures / 'loop2').symlink_to('loop1')
+            value = str(fixtures / 'loop1')
+        elif layout in ('cc33', 'cc34', 'cc33m', 'cc34m'):
+            value = str(self.symlink_chain(fixtures, common, int(layout[2:4])))
+        elif layout == 'cf':
+            value += '\n\0junk'
+        elif layout == 'cf2':
+            value += '\0junk\n'
+        elif layout == 'cf3':
+            value = '\0' + value
+        elif layout == 'ch':
+            os.mkfifo(commondir)
+            return common
+        elif layout == 'cm':
+            value = '\r'
+        elif layout in ('co', 'cp'):
+            value += '\r'
+
+        commondir.write_bytes(os.fsencode(value))
+        permissions = {
+            'c10': (commondir, 0),
+            'c11': (common / 'objects', 0),
+            'ci': (common, 0),
+            'cj': (common, 0o111),
+            'ck': (common.parent, 0),
+        }
+        if layout in permissions:
+            path, mode = permissions[layout]
+            self.addCleanup(path.chmod, path.stat().st_mode & 0o777)
+            path.chmod(mode)
+        return common
+
+    def assert_row_bound_with_git_entry_away(self, outer, nested, row_key):
+        gate = server.commit_gate
+        read_checkout = gate.live_checkout
+        sub = nested / 'subdir'
+        dot_git = sub / '.git'
+        away = sub / '.git-away'
+        info = (nested / '.git').stat()
+        nested_key = str((nested / '.git').resolve()), info.st_dev, info.st_ino
+
+        def checkout(path):
+            dot_git.rename(away)
+            try:
+                found = read_checkout(path)
+                self.assertEqual(found, (str(nested.resolve()), nested_key))
+                return found
+            finally:
+                away.rename(dot_git)
+
+        entry = {**self.entry, 'cwd': str(sub)}
+        for lookup, expected in ((server._review_target, (str(sub), row_key)), (server.review_scope_of, None)):
+            with (self.failed_row_head_read(outer, simulate=True),
+                  patch.object(gate, 'live_checkout', side_effect=checkout) as live):
+                self.assertEqual(lookup(entry), expected)
+            live.assert_called_once_with(str(sub))
+
+    @contextmanager
+    def avoid_git_with_commondir_fifo(self, sub):
+        # Git blocks on a FIFO commondir (probe-r8c.out). Only call it once the entry is away.
+        def guard(read):
+            def read_unless_blocked(folder, *args, **kwargs):
+                if folder == str(sub) and (sub / '.git' / 'commondir').exists():
+                    return None
+                return read(folder, *args, **kwargs)
+            return read_unless_blocked
+
+        with (patch.object(server.commit_gate, '_git', side_effect=guard(server.commit_gate._git)),
+              patch.object(review_scope, 'git_result', side_effect=guard(review_scope.git_result))):
+            yield
+
+    def test_failed_row_head_read_binds_nested_when_git_rejects_the_common_dir(self):
+        gate = server.commit_gate
+        for layout in ('c1', 'c2', 'c3', 'c7', 'c11', 'c12', 'c14b', 'c16',
+                       'c18', 'cc33m', 'ce', 'ce2', 'cf', 'cn', 'co', 'ci'):
             with self.subTest(layout=layout):
-                if layout == 'unreadable' and os.geteuid() == 0:
-                    self.skipTest('Git permission checks require a non-root user')
-                outer, nested, row_key = self.nested_gate_row(f'unread-{layout}')
+                outer, nested, _ = self.nested_gate_row(f'common-rejected-{layout}')
                 sub = nested / 'subdir'
-                dot_git = sub / '.git'
-                fallback = sub
-                # Git skips the first two layouts (probe rows j and k10). This is a stated limit.
-                # Git can use a .git folder it can enter but cannot list (probe row m1).
-                if layout == 'unreadable':
+                self.common_dir_layout(sub, layout)
+                git_dir = nested / '.git'
+                self.assertEqual(self.git('rev-parse', '--absolute-git-dir', cwd=sub), str(git_dir))
+                expected_head = self.git('rev-parse', 'HEAD', cwd=nested)
+                info = git_dir.stat()
+                key = str(git_dir.resolve()), info.st_dev, info.st_ino
+                self.assertTrue(gate.passed_over(gate.checkout_entries(str(sub), str(outer))[str(sub)]))
+                entry = {**self.entry, 'cwd': str(sub)}
+                with self.failed_row_head_read(outer, simulate=True):
+                    self.assertEqual(server._review_target(entry)[1], key)
+                with self.failed_row_head_read(outer, simulate=True):
+                    scope = server.review_scope_of(entry)
+                self.assertIsNotNone(scope)
+                self.assertEqual(scope['git_dir'], dict(zip(('path', 'dev', 'ino'), key)))
+                self.assertEqual(scope['commit'], expected_head)
+
+    def test_failed_row_head_read_binds_sub_when_git_uses_the_common_dir(self):
+        gate = server.commit_gate
+        for layout in ('c4', 'c4r', 'c7b', 'c9', 'c14a', 'c15', 'c17', 'c19', 'c21',
+                       'cc33', 'cf2', 'cf3', 'cj', 'cl', 'cm', 'cp', 'm1'):
+            with self.subTest(layout=layout):
+                if layout == 'm1' and not hasattr(os, 'O_PATH'):
+                    self.skipTest('Opening a search-only Git directory requires O_PATH')
+                outer, nested, _ = self.nested_gate_row(f'common-used-{layout}')
+                sub = nested / 'subdir'
+                self.common_dir_layout(sub, layout)
+                git_dir = (sub / '.git').resolve()
+                self.assertEqual(self.git('rev-parse', '--absolute-git-dir', cwd=sub), str(git_dir))
+                info = git_dir.stat()
+                key = str(git_dir), info.st_dev, info.st_ino
+                self.assertFalse(gate.passed_over(gate.checkout_entries(str(sub), str(outer))[str(sub)]))
+                entry = {**self.entry, 'cwd': str(sub)}
+                with self.failed_row_head_read(outer, simulate=True):
+                    self.assertEqual(server._review_target(entry)[1], key)
+                if layout != 'cl':
+                    expected_head = self.git('rev-parse', '--verify', 'HEAD^{commit}', cwd=sub)
+                    with self.failed_row_head_read(outer, simulate=True):
+                        scope = server.review_scope_of(entry)
+                    self.assertIsNotNone(scope)
+                    self.assertEqual(scope['git_dir'], dict(zip(('path', 'dev', 'ino'), key)))
+                    self.assertEqual(scope['commit'], expected_head)
+                else:
+                    # Git discovers the directory with an executable refs file, but it cannot resolve HEAD there.
+                    with self.assertRaises(subprocess.CalledProcessError):
+                        self.git('rev-parse', '--verify', 'HEAD^{commit}', cwd=sub)
+
+                outer, nested, row_key = self.nested_gate_row(f'common-used-away-{layout}')
+                self.common_dir_layout(nested / 'subdir', layout)
+                self.assert_row_bound_with_git_entry_away(outer, nested, row_key)
+
+    def test_failed_row_head_read_pins_row_when_git_stops_on_the_commondir(self):
+        gate = server.commit_gate
+        for layout in ('c5', 'c6', 'c8', 'c10', 'c13', 'c20', 'c22', 'ca', 'cb', 'cc',
+                       'cc34', 'cc34m', 'cd', 'ch', 'ck'):
+            with self.subTest(layout=layout):
+                outer, nested, row_key = self.nested_gate_row(f'common-fatal-{layout}')
+                sub = nested / 'subdir'
+                self.common_dir_layout(sub, layout)
+                if layout != 'ch':
+                    with self.assertRaises(subprocess.CalledProcessError):
+                        self.git('rev-parse', '--absolute-git-dir', cwd=sub)
+                # Git blocks while this commondir FIFO is present. The move-away call still uses real Git.
+                git_guard = self.avoid_git_with_commondir_fifo(sub) if layout == 'ch' else nullcontext()
+                with git_guard:
+                    self.assertFalse(gate.passed_over(gate.checkout_entries(str(sub), str(outer))[str(sub)]))
+                    with self.failed_row_head_read(outer, simulate=True):
+                        self.assertEqual(server._review_target({**self.entry, 'cwd': str(sub)}), (str(sub), row_key))
+                    self.assert_row_bound_with_git_entry_away(outer, nested, row_key)
+
+    def test_failed_row_head_read_pins_row_when_common_dir_changes_after_git(self):
+        gate = server.commit_gate
+        read_checkout = gate.live_checkout
+        for change, layout in (('create', 'c1'), ('add-refs', 'c3'), ('replace', 'c3')):
+            with self.subTest(change=change):
+                for lookup in (server._review_target, server.review_scope_of):
+                    outer, nested, row_key = self.nested_gate_row(f'common-changes-{change}-{lookup.__name__}')
+                    sub = nested / 'subdir'
+                    common = self.common_dir_layout(sub, layout)
+                    self.assertEqual(self.git('rev-parse', '--absolute-git-dir', cwd=sub), str(nested / '.git'))
+                    nested_checkout = read_checkout(str(nested))
+                    self.assertIsNotNone(nested_checkout)
+
+                    def checkout(path):
+                        found = read_checkout(path)
+                        self.assertEqual(found, nested_checkout)
+                        if change == 'create':
+                            (common / 'objects').mkdir(parents=True)
+                            (common / 'refs').mkdir()
+                        elif change == 'add-refs':
+                            (common / 'refs').mkdir()
+                        else:
+                            old_inode = common.stat().st_ino
+                            common.rename(common.with_name('x-away'))
+                            (common / 'objects').mkdir(parents=True)
+                            self.assertNotEqual(common.stat().st_ino, old_inode)
+                        return found
+
+                    with (self.failed_row_head_read(outer, simulate=True),
+                          patch.object(gate, 'live_checkout', side_effect=checkout) as live):
+                        result = lookup({**self.entry, 'cwd': str(sub)})
+                    live.assert_called_once_with(str(sub))
+                    self.assertEqual(result, (str(sub), row_key) if lookup is server._review_target else None)
+
+    def test_failed_row_head_read_pins_row_without_o_path(self):
+        if os.geteuid() == 0:
+            self.skipTest('Git permission checks require a non-root user')
+        # On systems without O_PATH, an unreadable Git directory is a stated limit.
+        for layout in ('m1', 'no-access'):
+            with self.subTest(layout=layout):
+                outer, nested, row_key = self.nested_gate_row(f'without-o-path-{layout}')
+                sub = nested / 'subdir'
+                if layout == 'm1':
+                    self.common_dir_layout(sub, layout)
+                    expected = sub / '.git'
+                else:
+                    dot_git = sub / '.git'
                     dot_git.mkdir()
                     self.addCleanup(dot_git.chmod, 0o700)
                     dot_git.chmod(0)
-                elif layout == 'missing-commondir':
-                    dot_git.mkdir()
-                    (dot_git / 'HEAD').write_text('ref: refs/heads/main\n', encoding='utf-8')
-                    (dot_git / 'commondir').write_text('missing\n', encoding='utf-8')
-                else:
-                    self.git('config', 'core.worktree', str(sub), cwd=nested)
-                    fallback = nested
-                self.assertEqual(self.git('rev-parse', '--show-toplevel', cwd=fallback),
-                                 str(sub if layout == 'above-top' else nested))
-                entry = {**self.entry, 'cwd': str(fallback)}
-                with self.failed_row_head_read(outer, simulate=True):
-                    self.assertEqual(server._review_target(entry), (str(fallback), row_key))
-                with self.failed_row_head_read(outer, simulate=True):
-                    self.assertIsNone(server.review_scope_of(entry))
+                    expected = nested / '.git'
+                self.assertEqual(self.git('rev-parse', '--absolute-git-dir', cwd=sub), str(expected))
+                entry = {**self.entry, 'cwd': str(sub)}
+                with patch.object(server.commit_gate, '_DIR_PATH_OPEN', 0):
+                    with self.failed_row_head_read(outer, simulate=True):
+                        self.assertEqual(server._review_target(entry), (str(sub), row_key))
+                    with self.failed_row_head_read(outer, simulate=True):
+                        self.assertIsNone(server.review_scope_of(entry))
+
+    def test_git_real_path_follows_git_strbuf_realpath(self):
+        resolve = server.commit_gate._git_real_path
+        folder = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        target = folder / 'a' / 'b'
+        target.mkdir(parents=True)
+        (folder / 'file').touch()
+        (folder / 'a' / 'relative').symlink_to('b')
+        (folder / 'abs').symlink_to(target)
+        (folder / 'loop').symlink_to('loop')
+        chain = folder / 'chain'
+        chain.mkdir()
+        links34 = self.symlink_chain(chain, target, 34)
+
+        for suffix, expected in (
+            ('a/b', str(target)),
+            ('a/./b//', str(target)),
+            ('missing', str(folder / 'missing')),
+            ('missing/', None),
+            ('missing/x', None),
+            ('missing/..', None),
+            ('missing/.', None),
+            ('file/x', None),
+            ('a/relative', str(target)),
+            ('abs/..', str(target.parent)),
+            ('chain/link-33', str(target)),
+            (str(links34.relative_to(folder)), None),
+            ('loop', None),
+        ):
+            with self.subTest(suffix=suffix):
+                self.assertEqual(resolve(f'{folder}/{suffix}'), expected)
 
     def test_checkout_entries_reads_each_git_entry(self):
         gate = server.commit_gate
@@ -1035,6 +1372,32 @@ class ReviewFolderTests(unittest.TestCase):
                     self.assertEqual(server._review_target({**self.entry, 'cwd': str(nested)})[1], key)
                 expected = ('dir', key, markers) if kind == 'directory' else ('file', key, ())
                 self.assertEqual(gate.checkout_entries(str(nested), str(outer)), {str(nested): expected})
+
+        for layout in ('m1', 'c4', 'c1', 'c5'):
+            with self.subTest(layout=layout):
+                if layout == 'm1' and not hasattr(os, 'O_PATH'):
+                    self.skipTest('Opening a search-only Git directory requires O_PATH')
+                outer, nested, _ = self.nested_gate_row(f'entries-{layout}')
+                sub = nested / 'subdir'
+                common = self.common_dir_layout(sub, layout)
+                dot_git = sub / '.git'
+                if layout == 'c5':
+                    with self.assertRaises(subprocess.CalledProcessError):
+                        self.git('rev-parse', '--absolute-git-dir', cwd=sub)
+                    expected_markers = ('HEAD', ('commondir', None))
+                elif layout == 'c1':
+                    self.assertEqual(self.git('rev-parse', '--absolute-git-dir', cwd=sub), str(nested / '.git'))
+                    expected_markers = ('HEAD', ('commondir', str(common.resolve()), None, None))
+                else:
+                    self.assertEqual(self.git('rev-parse', '--absolute-git-dir', cwd=sub), str(dot_git))
+                    expected_markers = markers
+                    if layout == 'c4':
+                        info = common.stat()
+                        expected_markers = ('HEAD', ('commondir', str(common.resolve()), info.st_dev, info.st_ino),
+                                            'objects', 'refs')
+                info = dot_git.stat()
+                key = str(dot_git.resolve()), info.st_dev, info.st_ino
+                self.assertEqual(gate.checkout_entries(str(sub), str(outer))[str(sub)], ('dir', key, expected_markers))
 
         outer, nested, _ = self.nested_gate_row('entry-types')
         key = gate.live_git_dir_key(str(nested))
