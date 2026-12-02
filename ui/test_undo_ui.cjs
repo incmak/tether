@@ -325,6 +325,31 @@ async function main() {
       await page.waitForFunction(() => document.querySelector('.undo-toast')?.textContent?.includes('Redid'))
       check(`${width}px: the ⋯ menu Redo redoes it`, posts.at(-1).action === 'redo' && entries[1].state === 'done')
 
+      // History and Dismiss wrap as one group and keep to the right edge of the toast.
+      for (const [index, label] of ['Moved tab `Docs pass` to stack `API`', 'Moved tab `Review of the deploy fix` to stack `API docs`'].entries()) {
+        await page.evaluate(([id, label]) => window.dispatchEvent(new CustomEvent('tether-undo-step', { detail: { id, label } })), [`u00000000001${index}`, label])
+        const plain = toast.filter({ hasText: label })
+        await plain.waitFor({ state: 'visible' })
+        const [box, history, dismiss] = await Promise.all([plain, plain.locator('.undo-toast-more'), plain.locator('.undo-toast-close')].map(item => item.boundingBox()))
+        check(`${width}px: History and Dismiss share a row at the right (${index + 1})`, Math.abs(history.y - dismiss.y) < 1 && box.x + box.width - (dismiss.x + dismiss.width) < 12
+          && box.x >= 0 && box.x + box.width <= width, JSON.stringify({ box, history, dismiss }))
+        await plain.locator('.undo-toast-close').click()
+        await toast.waitFor({ state: 'detached' })
+      }
+
+      // The settings toast (LevelUndo.tsx) uses the same classes: text, an optional Undo, then Dismiss at the right edge.
+      for (const withUndo of [false, true]) {
+        const edge = await page.evaluate(withUndo => {
+          const region = document.createElement('div'); region.className = 'undo-toast-region'
+          region.innerHTML = `<div class="toast undo-toast"><span class="undo-toast-text">Codex level is now 3</span>${withUndo ? '<button type="button" class="undo-toast-action">Undo</button>' : ''}<button type="button" class="icon-button undo-toast-close" aria-label="Dismiss">×</button></div>`
+          document.body.append(region)
+          const box = region.firstElementChild.getBoundingClientRect(), close = region.querySelector('.undo-toast-close').getBoundingClientRect()
+          region.remove()
+          return box.right - close.right
+        }, withUndo)
+        check(`${width}px: a settings toast keeps Dismiss at the right edge${withUndo ? ' after Undo' : ''}`, edge < 12, String(edge))
+      }
+
       // Open from the toast shows the started tab's chat, also from another screen. A name with backticks shows whole.
       await page.locator('.phone-tabbar button', { hasText: 'Files' }).click()
       await page.locator('.phone-tabbar button[aria-current="page"]', { hasText: 'Files' }).waitFor()
@@ -338,6 +363,30 @@ async function main() {
       await phoneStarted.getByRole('button', { name: 'Open Fix `PATH` lookup' }).click()
       await page.locator('.chat-panel[data-pane="%2"]').waitFor({ state: 'visible' })
       check(`${width}px: Open from Files shows the started tab's chat`, await toast.count() === 0
+        && await page.locator('.phone-tabbar button[aria-current="page"]', { hasText: 'Chats' }).count() === 1)
+
+      // From a terminal view, Open shows the new tab's chat, not its terminal: the chat or terminal view is kept per tab.
+      await page.locator('.phone-tabbar button', { hasText: 'Terminals' }).click()
+      await page.locator('.phone-tabbar button[aria-current="page"]', { hasText: 'Terminals' }).waitFor()
+      check(`${width}px: Terminals shows the terminal view of the open tab`, await page.locator('.chat-panel[data-pane="%2"] .terminal-toggle[aria-pressed="true"]').count() === 1)
+      await page.evaluate(() => window.dispatchEvent(new CustomEvent('tether-undo-step', { detail: { id: 'u00000000000a',
+        label: 'Started tab `Deploy fix`', started: { pane: '%1', name: 'Deploy fix' } } })))
+      const fromTerminal = toast.filter({ hasText: 'Started tab Deploy fix' })
+      await fromTerminal.waitFor({ state: 'visible' })
+      await fromTerminal.getByRole('button', { name: 'Open Deploy fix' }).click()
+      await page.locator('.chat-panel[data-pane="%1"]').waitFor({ state: 'visible' })
+      await page.locator('.phone-tabbar button[aria-current="page"]', { hasText: 'Chats' }).waitFor()
+      check(`${width}px: Open from Terminals shows the started tab's chat`, await toast.count() === 0
+        && await page.locator('.chat-panel[data-pane="%1"] .terminal-toggle[aria-pressed="false"]').count() === 1, await page.locator('.chat-panel[data-pane="%1"] .terminal-toggle').getAttribute('aria-pressed').catch(() => 'none'))
+      // A started tab last seen in its terminal (%2, above) still opens in its chat.
+      await page.evaluate(() => window.dispatchEvent(new CustomEvent('tether-undo-step', { detail: { id: 'u00000000000b',
+        label: 'Started tab `Docs pass`', started: { pane: '%2', name: 'Docs pass' } } })))
+      const savedTerminal = toast.filter({ hasText: 'Started tab Docs pass' })
+      await savedTerminal.waitFor({ state: 'visible' })
+      await savedTerminal.getByRole('button', { name: 'Open Docs pass' }).click()
+      await page.locator('.chat-panel[data-pane="%2"]').waitFor({ state: 'visible' })
+      await page.locator('.chat-panel[data-pane="%2"] .terminal-toggle[aria-pressed="false"]').waitFor({ timeout: 3000 }).catch(() => {})
+      check(`${width}px: Open shows the chat of a tab last seen in its terminal`, await page.locator('.chat-panel[data-pane="%2"] .terminal-toggle[aria-pressed="false"]').count() === 1
         && await page.locator('.phone-tabbar button[aria-current="page"]', { hasText: 'Chats' }).count() === 1)
     }
     check('no page errors', !pageErrors.length, pageErrors.join('; '))

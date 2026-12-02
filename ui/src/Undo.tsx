@@ -266,8 +266,10 @@ export function UndoCenter({ api, onChanged, history, onHistory, onOpenPane, cur
           onClick={() => { const pane = toast.started!.pane; setHeld(false); setToast(null); onOpenPane(pane) }}>Open<ArrowUpRight size={15} aria-hidden="true" /></button>}
         {toast.action && <button type="button" className="undo-toast-action" disabled={busy} onClick={() => { const action = toast.action!; setHeld(false); action.run() }}>{busy && toast.action.label === 'Restart' ? 'Restarting…' : toast.action.label}</button>}
         {toast.second && <button type="button" className="undo-toast-action" disabled={busy} onClick={() => { const action = toast.second!; setHeld(false); action.run() }}>{toast.second.label}</button>}
+        <span className="undo-toast-tools">
         <button type="button" className="undo-toast-more" aria-label="Undo history" title="Undo history" onClick={() => { setHeld(false); setToast(null); onHistory(true) }}><History size={16} aria-hidden="true" /></button>
         <button type="button" className="icon-button undo-toast-close" aria-label="Dismiss" onClick={() => { setHeld(false); setToast(null) }}><X size={16} aria-hidden="true" /></button>
+        </span>
       </div>}
     </div>
     {ask && <Confirm ask={ask} busy={busy} onClose={() => setAsk(null)} onYes={() => void run(ask.direction, ask.id, ask.token)} />}
