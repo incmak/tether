@@ -1,8 +1,10 @@
-import { useEffect, useMemo, useSyncExternalStore } from 'react'
+import { useLayoutEffect, useMemo, useSyncExternalStore } from 'react'
+import type { Pane } from './api'
 
 const keyFor = (session: string) => `tether.openStacks.${session}`
 const fallback = new Map<string, string>()
 const listeners = new Set<() => void>()
+const shownByView = new Map<string, string>()
 
 function snapshot(key: string): string {
   if (fallback.has(key)) return fallback.get(key)!
@@ -32,8 +34,22 @@ export function setStackOpen(session: string, id: string, open: boolean) {
   listeners.forEach(listener => listener())
 }
 
-export function useOpenStacks(session: string, current: string, enabled: boolean) {
+export function useOpenStacks(session: string, enabled: boolean) {
   const value = useSyncExternalStore(subscribe, () => enabled ? snapshot(keyFor(session)) : '[]')
-  useEffect(() => { if (enabled) setStackOpen(session, current, true) }, [session, current, enabled])
   return useMemo(() => new Set(decode(value)), [value])
+}
+
+/** Each chat view follows a new tab. Remember the tab on reload so an explicit collapse survives it. */
+export function useFollowStack({ id, tmux_session: session }: Pane, group: string | null, view: string) {
+  useLayoutEffect(() => {
+    const key = `tether.stackChat.${view}`
+    const shown = JSON.stringify([session, id])
+    let previous = shownByView.get(key)
+    try { previous ??= sessionStorage.getItem(key) ?? '' } catch { /* Use the in-memory value. */ }
+    if (previous === shown || (group === null && !previous)) return
+    const next = group === null ? '' : shown
+    shownByView.set(key, next)
+    try { sessionStorage.setItem(key, next) } catch { /* Keep it for this visit. */ }
+    if (group !== null) setStackOpen(session, group, true)
+  }, [session, id, group, view])
 }

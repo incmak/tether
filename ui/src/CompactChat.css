@@ -212,23 +212,48 @@ button.compact-status-chip[aria-expanded=true] { background: var(--hover); }
 .tab-stack[data-open] { border-color: var(--stack-color); }
 .stack-tablist { grid-column: 2 / -1; grid-auto-flow: column; }
 .stack-tab {
+  --stack-tab-gap: 4px;
   display: grid;
   grid-template: "tab" 1fr / minmax(0, 1fr);
   min-width: 0;
 }
 .stack-tab > :is([role="tab"], .tab-close) { grid-area: tab; }
-.pane-tabs .stack-tab > [role="tab"] { min-width: 0; min-height: 0; }
+.pane-tabs .stack-tab > [role="tab"] { min-width: 0; min-height: 0; overflow: clip; }
+.with-rail .chat-tab-strip .pane-tabs .stack-tab > [role="tab"] { padding-inline: 6px; }
+.with-rail .chat-tab-strip .pane-tabs.closable .stack-tab > [role="tab"] { padding-inline-end: 28px; }
 .stack-tab-content {
   display: flex;
   align-items: center;
-  gap: inherit;
   flex: none;
   inline-size: 100%;
 }
-/* The percentage resolves inside the assigned tab width. Reclaim the close space without resizing the track. */
-.pane-tabs.closable .stack-tab-content { inline-size: calc(100% + var(--hidden-close-space, 20px)); }
-.stack-tab:has(> .tab-close):is([data-wide-close], :hover, :has(> :focus-visible, > .tab-close.current)) { --hidden-close-space: 0px; }
+/* The button's padding stays fixed when drag hides the close control. Reclaim room inside the button only. */
+.pane-tabs.closable .stack-tab-content { inline-size: calc(100% + var(--stack-close-reclaim, 22px)); }
+.stack-tab:has(> .tab-close):is([data-wide-close], :hover, :has(> :focus-visible, > .tab-close.current)) { --stack-close-reclaim: 0px; }
+.stack-tab-content > :not(:first-child, .stack-tab-chips) { margin-inline-start: var(--stack-tab-gap); }
+.pane-tabs .stack-tab button .pane-tab-name { max-width: none; }
+.stack-tab-content > .pane-index { flex: none; }
 .stack-tab-content > .tab-advisor { flex: none; color: var(--advisor); }
+/* The name and fixed marks take space first. The chips share what is left, with the count ahead of "from". */
+.stack-tab-chips {
+  container: stack-tab-chips / inline-size;
+  display: flex;
+  flex: 1 1 0;
+  min-width: 0;
+  overflow: clip;
+}
+.stack-tab-chips .task-count { margin-inline-start: var(--stack-tab-gap); }
+.stack-tab-from { container: stack-tab-from / inline-size; flex: 1 1 0; min-width: 0; }
+.stack-tab-from .task-from {
+  display: block;
+  margin-inline-start: var(--stack-tab-gap);
+  inline-size: max-content;
+  max-inline-size: calc(100% - var(--stack-tab-gap));
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+@container stack-tab-from (inline-size < 50px) { .stack-tab-from .task-from { display: none; } }
+@container stack-tab-chips (inline-size < 26px) { .stack-tab-chips .task-count { display: none; } }
 .pane-tabs.closable .stack-tab > button.tab-close { justify-self: end; margin: 0 6px 0 0; }
 .pane-tabs.closable .stack-tab[data-wide-close] > button.tab-close { opacity: 1; pointer-events: auto; }
 .stack-tablist.drop-over { background: color-mix(in srgb, var(--stack-color) 18%, transparent); }
@@ -246,6 +271,14 @@ button.compact-status-chip[aria-expanded=true] { background: var(--hover); }
   font-weight: 700;
 }
 .stack-pill .group-name { max-width: 120px; }
+.stack-pill[data-shows-chat]::after {
+  content: '';
+  flex: none;
+  inline-size: 6px;
+  block-size: 6px;
+  border: 1px solid currentColor;
+  border-radius: 50%;
+}
 .stack-pill .stack-badge {
   flex: none;
   min-width: 16px;

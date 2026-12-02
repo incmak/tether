@@ -673,7 +673,7 @@ test('compact chat keeps its controls and composer inside the slot', async t => 
   const menu = bar.locator('.keys-menu')
 
   await visible(field.and(page.locator(':enabled')))
-  assert.equal(await bar.locator('.stack-pill[title="Holds the open chat"] .group-name').textContent(), 'Release checks')
+  assert.equal(await bar.locator('.stack-pill[data-group-drop="release"][aria-expanded="true"] .group-name').textContent(), 'Release checks')
   assert.equal(await first.locator('.group-row').count(), 0)
   await visible(bar.locator('.agent-status-chip'))
   await visible(bar.locator('.pins-status-chip'))
@@ -895,7 +895,7 @@ test('slot, tab and stack drags keep their own actions', async t => {
   assert.deepEqual(await ids(), ['%1', '%2'])
   await drag(first.locator('.chat-title'), other)
   assert.deepEqual(await ids(), ['%1', '%2'])
-  await drag(first.locator('.stack-pill[title="Holds the open chat"]'), other)
+  await drag(first.locator('.stack-pill[data-group-drop="release"]'), other)
   assert.deepEqual(await ids(), ['%1', '%2'])
 
   const saveOrder = page.waitForRequest(request => request.method() === 'POST' &&

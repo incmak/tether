@@ -85,7 +85,10 @@ function measureShownTabs(strip: HTMLDivElement, shown: HTMLElement) {
     plain.removeAttribute('id')
     plain.removeAttribute('style')
     const content = plain.querySelector('.stack-tab-content')
-    if (content) content.replaceWith(...content.childNodes)
+    if (content) {
+      for (const wrapper of content.querySelectorAll('.stack-tab-chips, .stack-tab-from')) wrapper.replaceWith(...wrapper.childNodes)
+      content.replaceWith(...content.childNodes)
+    }
     measure.append(plain)
   }
   strip.parentElement?.append(measure)
@@ -160,6 +163,7 @@ export const PaneTabs = forwardRef<HTMLDivElement, Props>(function PaneTabs({ se
   const ids = tasks.map(item => item.id)
   const [tabFocus, setTabFocus] = useState(pane.id)
   const order = ids.join()
+  const stackPaneIds = stacks ? session.panes.map(item => item.id).join() : undefined
   const stackOrder = stacks?.map(({ place }) => place.id).join()
   const stackTracks: CSSProperties | undefined = stackRows && {
     gridTemplateColumns: stackRows.flatMap(({ tabs }) => [
@@ -177,12 +181,14 @@ export const PaneTabs = forwardRef<HTMLDivElement, Props>(function PaneTabs({ se
     const openPills = [...box.querySelectorAll<HTMLElement>('.tab-stack[data-open] > .stack-pill')]
     const active = box.querySelector<HTMLElement>('[aria-selected="true"]')
     const shown = active?.closest<HTMLElement>('.stack-tablist')
-    const tabArea = shown && box.closest<HTMLElement>('.chat-header-tabs')
+    const grouped = box.classList.contains('stack-tabs')
+    const tabArea = grouped ? box.closest<HTMLElement>('.chat-header-tabs') : null
     const tools = tabArea?.parentElement?.querySelector<HTMLElement>(':scope > .chat-header-tools')
     const details = tools?.querySelector<HTMLElement>('.chat-title')
-    const minimum = shown ? parseFloat(getComputedStyle(box).getPropertyValue('--stack-tab-min')) : 0
+    const minimum = grouped ? parseFloat(getComputedStyle(box).getPropertyValue('--stack-tab-min')) : 0
     let measuredStyle = ''
-    let naturalWidth = Infinity
+    let naturalWidth = active ? Infinity : 0
+    if (grouped && !active) box.style.setProperty('--shown-tabs-width', '0px')
     const measureReserve = (force = false) => {
       if (!shown || !active) return
       const { paddingInlineStart, paddingInlineEnd, columnGap, fontFamily, fontSize, fontWeight } = getComputedStyle(active)
@@ -207,7 +213,7 @@ export const PaneTabs = forwardRef<HTMLDivElement, Props>(function PaneTabs({ se
     }
     const measureLabels = () => { measureReserve(true); fitTools() }
     const updateCloseButtons = () => {
-      if (!box.classList.contains('stack-tabs')) return
+      if (!grouped) return
       for (const tab of tabButtons) tab.parentElement?.toggleAttribute('data-wide-close', tab.getBoundingClientRect().width >= 160)
     }
     measureReserve()
@@ -215,20 +221,20 @@ export const PaneTabs = forwardRef<HTMLDivElement, Props>(function PaneTabs({ se
     updateCloseButtons()
     box.scrollLeft = scrollByStrip.get(key) ?? 0
     const tabIds = order.split(',')
+    const remaining = stackPaneIds?.split(',') ?? tabIds
     const previous = positions.current?.strip === key ? positions.current : undefined
     const before = previous ?? [...closedTabPositions.values()].reverse().find(snapshot => snapshot.strip === key && !tabIds.includes(snapshot.active))
-    const closing = before && [...before.tabs.keys()].some(id => id !== '+' && !tabIds.includes(id))
+    const closing = before && [...before.tabs.keys()].some(id => id !== '+' && !id.startsWith('×') && !remaining.includes(id))
     for (const [id, snapshot] of closedTabPositions) {
       if (snapshot.strip === key && !tabIds.includes(snapshot.active)) closedTabPositions.delete(id)
     }
-    // The open tab is always in view (a switch from the keyboard, the sidebar or another stack can land off screen).
-    // The strip moves only as far as needed, so a click on a visible tab keeps it still.
+    // Reveal the shown tab, or its pill if its stack is closed. Move the strip only as far as needed.
     const reveal = () => {
-      const active = box.querySelector<HTMLElement>('[aria-selected="true"]')
-      if (active) box.scrollLeft = revealLeft(box.scrollLeft, box.clientWidth, box.scrollWidth, active.offsetLeft, active.offsetWidth)
+      const target = box.querySelector<HTMLElement>('[aria-selected="true"]') ?? box.querySelector<HTMLElement>('.stack-pill[data-shows-chat]')
+      if (target) box.scrollLeft = revealLeft(box.scrollLeft, box.clientWidth, box.scrollWidth, target.offsetLeft, target.offsetWidth)
     }
     reveal()
-    restoreTabFocus(box, pane.id)
+    if (active) restoreTabFocus(box, pane.id)
     const capture = () => {
       const tabs = new Map([...box.querySelectorAll<HTMLElement>('[data-pane]')].map(tab => [tab.dataset.pane!, positionOf(tab)]))
       const add = box.querySelector<HTMLElement>('.tab-add')
@@ -292,8 +298,10 @@ export const PaneTabs = forwardRef<HTMLDivElement, Props>(function PaneTabs({ se
         if (closedTabPositions.size > 40) closedTabPositions.delete(closedTabPositions.keys().next().value!)
       }
       cancelAnimationFrame(scrollTween.get(box) ?? 0)
+      swipeScroll.delete(box)
+      swipePositions.delete(box)
     }
-  }, [pane.id, order, stackOrder, key])
+  }, [pane.id, order, stackOrder, stackPaneIds, key])
   const latest = useRef({ onReorder, onPaneActions, onDropGroup, fixedAdd })
   latest.current = { onReorder, onPaneActions, onDropGroup, fixedAdd }
 
@@ -510,13 +518,20 @@ export const PaneTabs = forwardRef<HTMLDivElement, Props>(function PaneTabs({ se
       const state = taskState(item, children)
       const advisor = isTaskAdvisor(item)
       const advising = advisor && state === 'working'
+      const title = paneTitle(item)
+      const index = shownIndex(item)
+      const accessible = `${title}${index ? ` ${index}` : ''}${item.from ? `, from ${item.from.name}` : ''}, ${advisor ? 'Advisor task' : 'Task'}${item.coordinator ? ', Coordinator' : ''}, ${advising ? 'Advising' : taskStateLabel[state]}${children.length ? `, ${helperCount(children.length)}` : ''}${picked ? ', selected' : ''}`
+      const from = <TaskFrom pane={item} tooltip={!stacks} />
+      const count = children.length > 0 && <span className="task-count" aria-hidden="true">{children.length}</span>
       const label = <>
         <TaskDot state={state} label={advising ? 'Advising' : undefined} />{advisor && <Lightbulb size={14} className="tab-advisor" aria-hidden="true" />}
-        <span className="pane-tab-name">{paneTitle(item)}</span>{shownIndex(item) && <span className="pane-index">{shownIndex(item)}</span>}{item.coordinator && <Network size={12} className="tab-coordinator" aria-hidden="true" />}
-        <TaskFrom pane={item} />{children.length > 0 && <span className="task-count" aria-hidden="true">{children.length}</span>}
+        <span className="pane-tab-name">{title}</span>{index && <span className="pane-index">{index}</span>}{item.coordinator && <Network size={12} className="tab-coordinator" aria-hidden="true" />}
+        {stacks ? (item.from || count) && <span className="stack-tab-chips">
+          {item.from && <span className="stack-tab-from">{from}</span>}{count}
+        </span> : <>{from}{count}</>}
       </>
       return <Cell key={item.id} {...stacks ? { className: 'stack-tab' } : {}}><button data-pane={item.id} data-select-pane={item.id} role="tab" aria-controls={panelId} aria-selected={item.id === pane.id} aria-keyshortcuts={pick ? 'Delete' : undefined} className={[item.id === pane.id ? 'active' : '', picked ? 'picked' : '', dragging === item.id ? 'dragging' : '', fresh === item.id ? 'task-new' : '', advisor ? 'advisor-tab' : '', advising ? 'advising' : ''].filter(Boolean).join(' ')}
-      aria-label={`${paneTitle(item)}${shownIndex(item) ? ` ${shownIndex(item)}` : ''}${item.from ? `, from ${item.from.name}` : ''}, ${advisor ? 'Advisor task' : 'Task'}${item.coordinator ? ', Coordinator' : ''}, ${advising ? 'Advising' : taskStateLabel[state]}${children.length ? `, ${helperCount(children.length)}` : ''}${picked ? ', selected' : ''}`}
+      aria-label={accessible} title={stacks ? accessible : undefined}
       tabIndex={item.id === tabStop ? 0 : -1} onFocus={() => setTabFocus(item.id)}
       onClick={event => {
         if (suppressClick.current) return
@@ -538,7 +553,7 @@ export const PaneTabs = forwardRef<HTMLDivElement, Props>(function PaneTabs({ se
           pick.onCloseTab(item.id, { x: box.left, y: box.bottom + 4 })
         }
       }}
-      onMouseEnter={clipTitle} onContextMenu={event => { event.preventDefault(); if (!drag.current?.touch && !suppressClick.current) onPaneActions(item.id, anchorOf(event)) }}>
+      onMouseEnter={stacks ? undefined : clipTitle} onContextMenu={event => { event.preventDefault(); if (!drag.current?.touch && !suppressClick.current) onPaneActions(item.id, anchorOf(event)) }}>
       {stacks ? <span className="stack-tab-content">{label}</span> : label}
     </button>
     {/* A sibling, not inside the tab: a tab holds no other control. It sits over the tab's right edge (App.css). Not a
@@ -548,7 +563,7 @@ export const PaneTabs = forwardRef<HTMLDivElement, Props>(function PaneTabs({ se
     </Cell> })
   }
   // While tabs are reordered, each tab draws its own highlight again.
-  const tabList = <div className={['pane-tabs', preview ? '' : 'has-pill', pick ? 'closable' : '', stacks ? 'stack-tabs' : ''].filter(Boolean).join(' ')}
+  const tabList = <div className={['pane-tabs', !preview && ids.includes(pane.id) ? 'has-pill' : '', pick ? 'closable' : '', stacks ? 'stack-tabs' : ''].filter(Boolean).join(' ')}
     ref={strip} role={stacks ? 'group' : 'tablist'} aria-label={`${stacks ? 'Stacks' : 'Tasks'} in ${session.name}`} data-ui="Session tabs" data-select-scope="">
     <span className="pane-tab-pill" aria-hidden="true" />
     {stackRows ? <div className="stack-tabs-row" style={stackTracks}>

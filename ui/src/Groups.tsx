@@ -73,7 +73,7 @@ export function GroupBar({ api, session, pane, hooks, onOpenPane, onUpdate, onNo
   const all = useMemo(() => placesOf(session.panes, groups), [session.panes, groups])
   const { seen, selected } = hooks
   const inStrip = !!desktop && showTabs
-  const open = useOpenStacks(session.id, current, inStrip)
+  const open = useOpenStacks(session.id, inStrip)
   // Before paint: restore the row's scroll, then show the open stack fully. A click on a stack in view keeps the row still.
   const row = useRef<HTMLElement>(null)
   const shown = all.length > 1
@@ -166,17 +166,17 @@ export function GroupBar({ api, session, pane, hooks, onOpenPane, onUpdate, onNo
   if (inStrip) {
     const unstacked = places.find(place => !place.id) ?? { id: '', name: 'Unstacked', panes: [] }
     const stacks = [...named, unstacked].map(place => {
-      const holdsChat = current === place.id
-      const expanded = place.panes.length > 0 && (holdsChat || open.has(place.id))
+      const expanded = place.panes.length > 0 && open.has(place.id)
+      const showsChat = !expanded && current === place.id
       const color = stackColor(place.id, groups?.find(group => group.id === place.id)?.color)
       const count = place.panes.filter(item => needsYou(item.state)).length
-      const label = `${place.name}, ${tabCount(place.panes.length)}, ${needsCount(count)}, ${expanded ? 'open' : 'closed'}`
+      const label = `${place.name}, ${tabCount(place.panes.length)}, ${needsCount(count)}, ${expanded ? 'open' : 'closed'}${showsChat ? ', shows the open chat' : ''}`
       return { place, expanded, color, pill: <button type="button" className={dragged === place.id ? 'stack-pill dragging' : 'stack-pill'}
-        data-group-drop={place.id} {...stackDrag(place)} aria-expanded={expanded} aria-label={label}
-        title={holdsChat ? 'Holds the open chat' : place.name}
+        data-group-drop={place.id} data-shows-chat={showsChat || undefined} {...stackDrag(place)} aria-expanded={expanded} aria-label={label}
+        title={showsChat ? 'Shows the open chat. Click to show its tabs.' : place.name}
         onClick={event => {
           if (!place.panes.length) actions(place, event)
-          else if (!holdsChat) setStackOpen(session.id, place.id, !expanded)
+          else setStackOpen(session.id, place.id, !expanded)
         }}
         onContextMenu={event => actions(place, event)}
         onKeyDown={event => { if (event.key === 'ContextMenu' || (event.shiftKey && event.key === 'F10')) actions(place, event) }}>

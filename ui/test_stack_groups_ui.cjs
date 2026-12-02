@@ -19,11 +19,37 @@ const GROUPS = [
 ]
 const TITLES = ['Compact layout', 'Outbox', 'Release check', 'Rail fixes']
 const MIXED_TITLES = ['Outbox', 'Release readiness check', 'Rail fixes', 'Deployment checklist', 'API', 'Session handoff', 'Export audit']
+const FROM_NAME = 'Plan the compact desktop layout and compare it with the tablet'
 const TYPES = { '.html': 'text/html', '.js': 'text/javascript', '.css': 'text/css', '.woff2': 'font/woff2', '.svg': 'image/svg+xml' }
 const pane = (id, name, fields = {}) => ({
   id: `%${id}`, tmux_session: '$1', label: `Project:0.${id}`, pane_name: name,
   thread: `fixture-${id}`, state: 'Idle', agent: 'claude', dir: '/work', writable: true, ...fields,
 })
+
+function readableSessions(count, bothChips) {
+  const sessions = [], groups = {}
+  for (let slot = 0; slot < count; slot++) {
+    const session = `$${slot + 1}`, base = slot * 100
+    groups[session] = [{ ...GROUPS[0], color: 'green' }, ...GROUPS.slice(1)]
+    const task = (id, name, fields = {}) => pane(base + id, name, {
+      tmux_session: session, label: `Readable stacks ${slot + 1}:0.${id}`, group: 'primary', ...fields,
+    })
+    const from = { pane: '%999', name: FROM_NAME, live: false }
+    sessions.push(
+      task(2, 'Fix redundant status badges', bothChips ? { from } : {}),
+      task(3, 'Fix chat history paging', { state: 'Working' }),
+      task(1, 'Lead integration reviews', { coordinator: 'all' }),
+      task(4, 'Review decision record', { role: 'advisor', state: 'Working' }),
+      task(5, 'Confirm viewport widths', { from }),
+      task(6, '', { agent: 'codex' }),
+      task(7, 'Loose notes', { group: '' }),
+      task(8, 'Factory results', { group: 'factory' }),
+      task(9, 'Run layout checks', { group: 'checks' }),
+      task(10, 'Verify badge contrast', { task: `%${base + 2}` }),
+    )
+  }
+  return { sessions, groups }
+}
 
 const matrixKey = ({ shown, opened, closed, titleLength }) => `Matrix ${shown}-${opened}-${closed}${titleLength ? `-${titleLength}` : ''}`
 const matrixName = (matrix, slot) => `${matrixKey(matrix)} slot ${slot + 1}`
@@ -61,7 +87,7 @@ function matrixSessions(matrix, count) {
   return { sessions, groups }
 }
 
-async function mockStacks(page, { count = 1, theme, titles = TITLES, rejectColor = false, openStacks = [], extraStacks = 0, onlyPrimary = false, matrix } = {}) {
+async function mockStacks(page, { count = 1, theme, titles = TITLES, rejectColor = false, openStacks = [], extraStacks = 0, onlyPrimary = false, matrix, readable } = {}) {
   const session = titles.map((name, index) => pane(index + 1, name, { group: 'primary' }))
   if (!onlyPrimary) {
     session.push(
@@ -77,8 +103,10 @@ async function mockStacks(page, { count = 1, theme, titles = TITLES, rejectColor
   const desktop = { count, sidebar: false, inbox: false, panes: session.slice(0, count).map(item => item.id) }
   if (matrix) {
     desktop.panes = Array.from({ length: count }, (_, slot) => matrixPane(slot))
-    desktop.guests = desktop.panes.slice(1)
+  } else if (readable) {
+    desktop.panes = Array.from({ length: count }, (_, slot) => `%${slot * 100 + 1}`)
   }
+  if (matrix || readable) desktop.guests = desktop.panes.slice(1)
   const preferences = {
     selected: matrix ? matrixPane(0) : '%1', theme, voiceOff: false, voiceSound: false, sideMode: 'sessions', recentStrip: false,
     layout: { desktop },
@@ -86,13 +114,20 @@ async function mockStacks(page, { count = 1, theme, titles = TITLES, rejectColor
   const prefs = prefsStore({ prefs: preferences })
   const actions = []
   const opened = matrix ? Array(count).fill(matrixOpen(matrix)) : [openStacks]
-  const sessionsData = () => matrix ? matrixSessions(matrix, count) : { sessions: session, groups: { $1: groups } }
+  const sessionsData = () => {
+    if (matrix) return matrixSessions(matrix, count)
+    if (readable) return readableSessions(count, readable === 'both-chips')
+    return { sessions: session, groups: { $1: groups } }
+  }
   await page.addInitScript(({ preferences, now, opened }) => {
     localStorage.setItem('tmux-chat.prefs.synced', '1')
     localStorage.setItem('tmux-chat.prefs.v1', JSON.stringify(preferences))
     localStorage.setItem('tether.backlog.seen', '1')
     localStorage.setItem('tether.tablet.sessions-panel', 'closed')
-    opened.forEach((ids, slot) => { if (ids.length) localStorage.setItem(`tether.openStacks.$${slot + 1}`, JSON.stringify(ids)) })
+    opened.forEach((ids, slot) => {
+      const key = `tether.openStacks.$${slot + 1}`
+      if (ids.length && localStorage.getItem(key) === null) localStorage.setItem(key, JSON.stringify(ids))
+    })
     Date.now = () => now * 1000
     if (navigator.connection) Object.defineProperty(navigator.connection, 'saveData', { value: true })
   }, { preferences, now: NOW, opened })
@@ -387,7 +422,8 @@ async function refreshMatrix(view, matrix, count, grouped) {
       if (!strip?.ariaLabel.includes(label)) return false
       const active = strip.querySelector('[role="tab"][aria-selected="true"]')
       if (active?.dataset.pane !== panes[slot]) return false
-      if (!grouped) return strip.querySelectorAll('[role="tab"]').length === shown
+      // Before stack pills, the baseline renders only the shown stack's tabs.
+      if (!grouped && !strip.classList.contains('stack-tabs')) return strip.querySelectorAll('[role="tab"]').length === shown
       if (!closed && opened === 1 && !titleLength) {
         return !strip.querySelector('.stack-pill') && strip.querySelectorAll('[role="tab"]').length === shown
       }
@@ -404,6 +440,8 @@ async function refreshMatrix(view, matrix, count, grouped) {
 
 function baselineTabWidths(view) {
   return view.page.locator('.slots > .slot .chat-header-tabs .pane-tabs').evaluateAll(strips => strips.map(strip => {
+    // A baseline with stack pills already measures this width in a plain tab strip.
+    if (strip.classList.contains('stack-tabs')) return parseFloat(strip.style.getPropertyValue('--shown-tabs-width'))
     const measure = strip.cloneNode(true)
     measure.style.cssText = 'position:absolute; inline-size:max-content; block-size:0; visibility:hidden;'
     measure.inert = true
@@ -435,6 +473,48 @@ async function sizeSlot(page, width) {
   }, width)
 }
 
+async function checkStackPaint(page) {
+  return page.evaluate(widths => {
+    const slot = document.querySelector('.slots > .slot')
+    const cells = [...slot.querySelectorAll('.stack-tab')]
+    const failures = []
+    const crosses = (rect, bounds) => rect.left < bounds.left - .5 || rect.right > bounds.right + .5
+      || rect.top < bounds.top - .5 || rect.bottom > bounds.bottom + .5
+    const visibleRect = (rect, element, cell) => {
+      let { left, right, top, bottom } = rect
+      for (let parent = element; parent && parent !== cell; parent = parent.parentElement) {
+        const style = getComputedStyle(parent)
+        if (style.visibility !== 'visible' || style.opacity === '0') return
+        const clip = parent.getBoundingClientRect()
+        if (style.overflowX !== 'visible') { left = Math.max(left, clip.left); right = Math.min(right, clip.right) }
+        if (style.overflowY !== 'visible') { top = Math.max(top, clip.top); bottom = Math.min(bottom, clip.bottom) }
+      }
+      if (right > left && bottom > top) return { left, right, top, bottom }
+    }
+    for (const width of widths) {
+      slot.style.inlineSize = `${width}px`
+      slot.style.flex = 'none'
+      for (const cell of cells) {
+        const bounds = cell.getBoundingClientRect()
+        const walk = document.createTreeWalker(cell, NodeFilter.SHOW_ELEMENT | NodeFilter.SHOW_TEXT)
+        while (walk.nextNode()) {
+          const node = walk.currentNode
+          const text = node.nodeType === Node.TEXT_NODE
+          const element = text ? node.parentElement : node
+          if (!text && (getComputedStyle(element).opacity === '0' || getComputedStyle(element).visibility !== 'visible')) continue
+          const range = document.createRange()
+          if (text) range.selectNodeContents(node)
+          for (const rect of (text ? range : element).getClientRects()) {
+            const painted = visibleRect(rect, text ? element : element.parentElement, cell)
+            if (painted && crosses(painted, bounds)) failures.push(`${width}px: ${node.textContent || element.localName} outside ${cell.querySelector('[role=tab]').dataset.pane}`)
+          }
+        }
+      }
+    }
+    return { failures: failures.slice(0, 6), checked: widths.length * cells.length }
+  }, sweepWidths)
+}
+
 if (require.main === module) {
   test('laptop pills follow saved order and underline each open stack from pill through last tab', async t => {
     const { box } = await fixture(t)
@@ -463,23 +543,102 @@ if (require.main === module) {
     }
   })
 
-  test('opening another stack preserves the shown stack and survives reload', async t => {
-    const { page, box } = await fixture(t)
+  test('every nonempty pill toggles without changing the shown chat and keeps its state on reload', async t => {
+    const { page, box } = await fixture(t, { readable: true, openStacks: ['factory'] })
     const primary = pill(box, 'primary'), factory = pill(box, 'factory')
-    assert.equal(await factory.getAttribute('aria-expanded'), 'false')
-    assert.equal(await primary.getAttribute('title'), 'Holds the open chat')
-    await primary.click()
-    assert.equal(await primary.getAttribute('aria-expanded'), 'true')
-    await factory.click()
-    await visible(tab(box, '%9'))
-    assert.equal(await tab(box, '%1').count(), 1)
-    await page.reload()
-    await visible(tab(box, '%9'))
-    assert.equal(await factory.getAttribute('aria-expanded'), 'true')
-    await page.evaluate(() => localStorage.setItem('tether.openStacks.$1', JSON.stringify(['factory'])))
-    await page.reload()
+    const chat = page.locator('.slots > .slot .chat-panel[data-pane="%1"]')
+    const message = chat.locator('.chat-page .chat-scroll').first().getByText(MESSAGE)
+    const indicator = box.locator('.pane-tab-pill')
+    const checkState = async expanded => {
+      assert.equal(await primary.getAttribute('aria-expanded'), String(expanded))
+      assert.equal(await primary.getAttribute('title'), expanded ? 'Parent of all' : 'Shows the open chat. Click to show its tabs.')
+      assert.equal((await primary.getAttribute('aria-label')).endsWith('shows the open chat'), !expanded)
+      assert.equal(await primary.getAttribute('data-shows-chat'), expanded ? null : 'true')
+      assert.equal(await box.locator('[role="tab"][aria-selected="true"]').count(), Number(expanded))
+      assert.equal(await indicator.isVisible(), expanded)
+      assert.equal(await message.isVisible(), true)
+      assert.equal(await chat.getByRole('textbox', { name: /Lead integration reviews/ }).isVisible(), true)
+      assert.equal(await factory.getAttribute('aria-expanded'), 'true')
+      assert.equal(await tab(box, '%8').getAttribute('tabindex'), '0')
+    }
     await visible(tab(box, '%1'))
     assert.equal(await primary.getAttribute('aria-expanded'), 'true')
+    await primary.click()
+    await checkState(false)
+    await primary.click()
+    await checkState(true)
+    await primary.press('Space')
+    await checkState(false)
+    await primary.press('Enter')
+    await checkState(true)
+    await primary.press('Enter')
+    await checkState(false)
+    await page.reload()
+    await visible(message)
+    await checkState(false)
+
+    const unstacked = pill(box, '')
+    await unstacked.press('Space')
+    await visible(tab(box, '%7'))
+    await unstacked.press('Enter')
+    assert.equal(await unstacked.getAttribute('aria-expanded'), 'false')
+    await checkState(false)
+    await page.locator('.app-rail').getByRole('button', { name: /^Sessions panel/ }).click()
+    await page.locator('#desktop-sessions .pane-children button[data-select-pane="%7"]').click()
+    await visible(tab(box, '%7'))
+    assert.equal(await tab(box, '%7').getAttribute('aria-selected'), 'true')
+    assert.equal(await unstacked.getAttribute('aria-expanded'), 'true')
+    assert.equal(await primary.getAttribute('aria-expanded'), 'false')
+  })
+
+  test('stack tab content stays in its cell as the row shrinks and grows', async t => {
+    const { page, box } = await fixture(t, { readable: true })
+    await tab(box, '%6').waitFor({ state: 'attached' })
+    const { failures, checked } = await checkStackPaint(page)
+    assert.deepEqual(failures, [])
+    assert.equal(checked, sweepWidths.length * 6)
+    t.diagnostic(`${checked} cells checked with element and text rects`)
+  })
+
+  test('a tab keeps its name ahead of optional chips and exposes the full label', async t => {
+    const { box } = await fixture(t, { readable: 'both-chips' })
+    const button = tab(box, '%2')
+    const label = await button.getAttribute('aria-label')
+    assert.ok(label.includes(`Fix redundant status badges, from ${FROM_NAME}`))
+    assert.ok(label.includes('1 helper'))
+    const observations = await button.evaluate(async button => {
+      const cell = button.closest('.stack-tab'), row = cell.closest('.stack-tabs-row')
+      const column = [...cell.parentElement.children].indexOf(cell) + 1
+      const tracks = getComputedStyle(row).gridTemplateColumns.split(' ')
+      const name = button.querySelector('.pane-tab-name'), from = button.querySelector('.task-from'), count = button.querySelector('.task-count')
+      const range = document.createRange()
+      range.setStart(name.firstChild, 0)
+      range.setEnd(name.firstChild, 12)
+      const text = getComputedStyle(name)
+      const canvas = document.createElement('canvas').getContext('2d')
+      canvas.font = `${text.fontWeight} ${text.fontSize} ${text.fontFamily}`
+      const required = range.getBoundingClientRect().width + canvas.measureText('…').width
+      const results = []
+      for (const width of [360, 250, 120]) {
+        tracks[column] = `${width}px`
+        row.style.gridTemplateColumns = tracks.join(' ')
+        await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)))
+        results.push({
+          width,
+          readable: name.getBoundingClientRect().width >= required,
+          countShown: count.getClientRects().length > 0,
+          fromShown: from.getClientRects().length > 0,
+          fromClipped: from.scrollWidth > from.clientWidth,
+        })
+      }
+      return results
+    })
+    assert.deepEqual(observations, [
+      { width: 360, readable: true, countShown: true, fromShown: true, fromClipped: true },
+      { width: 250, readable: true, countShown: true, fromShown: false, fromClipped: false },
+      { width: 120, readable: true, countShown: false, fromShown: false, fromClipped: false },
+    ])
+    assert.equal(await button.getAttribute('title'), label)
   })
 
   test('opening more stacks or adding closed pills keeps the laptop header on one row', async t => {
