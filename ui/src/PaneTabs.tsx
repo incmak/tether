@@ -19,12 +19,12 @@ import type { Session } from './Sidebar'
 import { HOLD_MS } from './gesture'
 import { groupOf, revealLeft, stripKey } from './groups'
 import type { Place, StackColor } from './groups'
-import { boxOf, createStripWheel, scrollsItself } from './stripScroll'
+import { SKIP, boxOf, createStripWheel, scrollsItself } from './stripScroll'
 import { scrollSideways } from './wheelSideways'
 import { PopMenu } from './PanelColumn'
 import { TabFitMenu } from './TabMenus'
 import type { TabFitChoice } from './TabMenus'
-import { WorkspaceTabCell, WorkspaceTabIcon } from './WorkspaceTab'
+import { WorkspaceTabCell, WorkspaceTabContent, WorkspaceTabIcon } from './WorkspaceTab'
 
 // Put panes in the saved order. Panes not in the list (new splits) keep tmux order at the end.
 export function orderPanes(panes: Pane[], order: string[] | undefined) {
@@ -53,6 +53,7 @@ interface WorkspaceTabs extends TabFitChoice {
   guests: Pane[]
   swipe: boolean
   onNewStack: (at: Anchor) => void
+  recent?: React.ReactNode
 }
 
 interface Props {
@@ -181,7 +182,9 @@ export const PaneTabs = forwardRef<HTMLDivElement, Props>(function PaneTabs({ se
     if (!box || !row || swipe === undefined) return
     const decide = createStripWheel(swipe)
     const wheel = (event: WheelEvent) => {
-      const plan = decide(event, dx => ({ strips: [boxOf(box)], native: scrollsItself(event.target as Element, row, dx) }))
+      const target = event.target as Element
+      if (target.closest(SKIP)) return
+      const plan = decide(event, dx => ({ strips: [boxOf(box)], native: scrollsItself(target, row, dx) }))
       if (!event.cancelable || plan.do === 'pass') return
       event.preventDefault()
       if (plan.do === 'scroll') scrollSideways(box, plan.dx, event.timeStamp)
@@ -593,7 +596,7 @@ export const PaneTabs = forwardRef<HTMLDivElement, Props>(function PaneTabs({ se
         }
       }}
       onMouseEnter={cells ? undefined : clipTitle} onContextMenu={event => { event.preventDefault(); if (!drag.current?.touch && !suppressClick.current) onPaneActions(item.id, anchorOf(event)) }}>
-      {cells ? <span className="stack-tab-content">{label}</span> : label}
+      {cells ? <WorkspaceTabContent>{label}</WorkspaceTabContent> : label}
     </button>
     {/* A sibling, not inside the tab: a tab holds no other control. It sits over the tab's right edge (App.css). Not a
         Tab stop: the focused tab's Delete key does the same. Hidden while tabs are dragged, so it never lags behind. */}
@@ -630,7 +633,7 @@ export const PaneTabs = forwardRef<HTMLDivElement, Props>(function PaneTabs({ se
       event.preventDefault()
       setRowMenu(anchorOf(event))
     } : undefined}>
-    {tabList}{addTab}
+    {workspace?.recent}{tabList}{addTab}
     {workspace && rowMenu && <PopMenu at={rowMenu} label="Tab row" onClose={() => setRowMenu(null)}>
       <div className="action-list" role="menu" aria-label="Tab row actions">
         <button type="button" role="menuitem" onClick={() => { setRowMenu(null); setTaskAt(rowMenu) }}><Plus size={16} />New tab</button>

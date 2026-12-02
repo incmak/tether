@@ -28,6 +28,9 @@ test('one workspace tab row serves one to four slots', async t => {
         assert.equal(await page.locator(tools).count(), count)
         const body = await row.boundingBox()
         assert.equal(body.height, 36)
+        const add = await row.locator('.tab-add').boundingBox()
+        assert.equal(add.width, 28)
+        assert.equal(add.height, 28)
         const toolRows = await page.locator(tools).evaluateAll(items => items.map(item => ({
           top: item.getBoundingClientRect().top, height: item.getBoundingClientRect().height,
         })))
@@ -123,6 +126,38 @@ test('the current tab and its collapsed stack join the toolbar with a 3:1 edge',
   }
 })
 
+test('look tab variants stay on the chat-local strip', async t => {
+  const browser = await getBrowser()
+  t.after(() => browser.close())
+  for (const [variant, stripe] of [['underline', '-2px'], ['square', '2px']]) {
+    await t.test(variant, async () => {
+      const { page, context } = await fixture(browser)
+      try {
+        const shell = page.locator('.app-shell')
+        const setVariant = () => shell.evaluate((element, value) => { element.dataset.vTabs = value }, variant)
+        const active = page.locator(workspaceTabs).getByRole('tab', { selected: true })
+        await active.waitFor()
+        await setVariant()
+        assert.deepEqual(await active.evaluate(el => {
+          const button = getComputedStyle(el)
+          const cell = getComputedStyle(el.parentElement)
+          return { shadow: button.boxShadow, fill: button.backgroundColor, corners: [button.borderTopLeftRadius, cell.borderTopLeftRadius] }
+        }), { shadow: 'none', fill: 'rgba(0, 0, 0, 0)', corners: ['8px', '8px'] })
+
+        await page.setViewportSize({ width: 800, height: viewport.height })
+        const legacy = page.locator('.chat-panel .pane-tab-pill')
+        await legacy.waitFor()
+        await setVariant()
+        const style = await legacy.evaluate(el => ({ shadow: getComputedStyle(el).boxShadow, radius: getComputedStyle(el).borderRadius }))
+        assert.ok(style.shadow.includes(`0px ${stripe} 0px 0px inset`), style.shadow)
+        assert.equal(style.radius, '0px')
+      } finally {
+        await context.close()
+      }
+    })
+  }
+})
+
 test('touch tablet landscape and 320 px phone keep their compact shell', async t => {
   const browser = await getBrowser()
   t.after(() => browser.close())
@@ -192,6 +227,66 @@ test('Squeeze fits the whole workspace before scrolling and preserves the active
   }
 })
 
+test('Squeeze shares the available row before hiding tab controls', async t => {
+  const browser = await getBrowser()
+  t.after(() => browser.close())
+  const cases = [
+    { count: 4, minimum: 198, options: {} },
+    { count: 7, minimum: 110, options: { readable: 'workspace', openStacks: ['primary'] } },
+    { count: 10, minimum: 66, options: { readable: 'workspace', openStacks: ['primary', 'checks'] } },
+  ]
+  for (const { count, minimum, options } of cases) {
+    await t.test(`${count} tabs`, async t => {
+      const wider = { ...viewport, width: count === 4 ? 1920 : 2600 }
+      const { page, context, errors } = await open(browser, { viewport: wider, ...options })
+      try {
+        const row = page.locator(workspaceTabs)
+        const measure = () => row.evaluate(el => {
+          const width = element => element.getBoundingClientRect().width
+          const strip = el.querySelector('.pane-tabs')
+          return {
+            current: width(strip.querySelector('.workspace-tab-cell[data-current]')),
+            inactive: [...strip.querySelectorAll('.workspace-tab-cell:not([data-current])')].map(width),
+            pills: [...strip.querySelectorAll('.workspace-stack-pill')].map(width),
+            afterAdd: el.getBoundingClientRect().right - el.querySelector('.tab-add').getBoundingClientRect().right,
+            fits: strip.clientWidth === strip.scrollWidth,
+          }
+        })
+        await row.locator('.workspace-tab-cell[data-current]').waitFor()
+        const wide = await measure()
+        assert.deepEqual(wide.inactive, Array(count - 1).fill(200))
+        assert.equal(wide.pills.length, 4)
+        assert.ok(wide.afterAdd > 8, 'the add button follows the tabs when all items fit')
+
+        await page.setViewportSize(viewport)
+        const fitted = await measure()
+        assert.equal(fitted.current, 176)
+        assert.ok(fitted.inactive.every(width => width >= minimum && width <= 200), JSON.stringify(fitted))
+        assert.ok(Math.max(...fitted.inactive) - Math.min(...fitted.inactive) < 1, 'the inactive tabs share the space equally')
+        assert.ok(fitted.fits && fitted.afterAdd <= 8, 'available width is used before tabs or pills are clipped')
+        if (count === 4) assert.ok(fitted.pills.every((width, i) => wide.pills[i] - width < 1), 'pills keep their natural width when they fit')
+        else assert.ok(fitted.pills.every((width, i) => width / wide.pills[i] > fitted.inactive[0] / 200), 'pills shrink less than the tabs')
+        t.diagnostic(`inactive tab ${fitted.inactive[0].toFixed(2)}px at 1366px`)
+
+        const inactive = tab(row, '%3')
+        const close = row.locator('.tab-close[data-close-for="%3"]')
+        await inactive.hover()
+        if (count === 10) {
+          assert.equal(await close.isVisible(), false)
+          await page.setViewportSize(wider)
+          await inactive.hover()
+        }
+        await close.click()
+        await page.getByText('Close this tab?', { exact: true }).waitFor()
+        await page.getByRole('button', { name: 'Cancel', exact: true }).click()
+        assert.deepEqual(errors, [])
+      } finally {
+        await context.close()
+      }
+    })
+  }
+})
+
 test('tab fit changes from the row, keyboard and touch tab menus, and Sidebar & chat settings', async t => {
   const browser = await getBrowser()
   t.after(() => browser.close())
@@ -224,8 +319,8 @@ test('tab fit changes from the row, keyboard and touch tab menus, and Sidebar & 
   await choice('Squeeze to fit').click()
   assert.equal(await row.getAttribute('data-tab-fit'), 'squeeze')
   await selected.press('ContextMenu')
-  await choice('Scroll sideways').focus()
-  await page.keyboard.press('Enter')
+  await page.locator('dialog[aria-labelledby="pane-title"]:focus').waitFor()
+  await choice('Scroll sideways').press('Enter')
   assert.equal(await row.getAttribute('data-tab-fit'), 'scroll')
 
   const touch = (type, locator) => locator.evaluate((button, type) => {
@@ -250,4 +345,172 @@ test('tab fit changes from the row, keyboard and touch tab menus, and Sidebar & 
   await page.reload()
   assert.equal(await row.getAttribute('data-tab-fit'), 'scroll')
   assert.deepEqual(errors, [])
+})
+
+test('Recent dropdown stays pinned, searches across sessions, and returns focus on Escape', async t => {
+  const browser = await getBrowser()
+  t.after(() => browser.close())
+  const { page, context, errors } = await fixture(browser, {
+    otherSession: true, sidebar: true, prefsOverrides: { tabFit: 'scroll', recentTabs: ['%201', '%3', '%1', '%2'] },
+  })
+  t.after(() => context.close())
+  const row = page.locator(workspaceTabs)
+  const toggle = row.getByRole('button', { name: 'Recent tabs', exact: true })
+  await toggle.waitFor()
+  const before = await toggle.boundingBox()
+  await row.locator('.pane-tabs').evaluate(el => { el.scrollLeft = 400 })
+  assert.deepEqual(await toggle.boundingBox(), before)
+  assert.ok(await row.locator('.pane-tabs').evaluate(el => el.scrollLeft > 0))
+  await toggle.press('Enter')
+  const recent = page.getByRole('dialog', { name: 'Recent tabs', exact: true })
+  const query = recent.getByRole('searchbox', { name: 'Search tabs' })
+  await query.waitFor()
+  const titles = () => recent.locator('.recent-pick').evaluateAll(rows => rows.map(row => row.title))
+  assert.deepEqual(await titles(), [
+    'Draft the weekly plan · Planning', 'Fix chat history paging · Readable stacks 1',
+    'Lead integration reviews · Readable stacks 1', 'Fix redundant status badges · Readable stacks 1',
+  ])
+  assert.equal(await toggle.getAttribute('aria-expanded'), 'true')
+  await query.fill('no such tab')
+  await recent.getByText('No matching tabs', { exact: true }).waitFor()
+  await query.press('Escape')
+  await recent.waitFor({ state: 'hidden' })
+  assert.ok(await toggle.evaluate(el => document.activeElement === el))
+  assert.equal(await toggle.getAttribute('aria-expanded'), 'false')
+  await toggle.click()
+  await query.fill('fix')
+  await query.press('ArrowDown')
+  assert.match(await page.locator(':focus').getAttribute('title'), /^Fix chat history paging/)
+  await page.keyboard.press('ArrowDown')
+  assert.match(await page.locator(':focus').getAttribute('title'), /^Fix redundant status badges/)
+  await page.keyboard.press('Delete')
+  assert.deepEqual(await titles(), ['Fix chat history paging · Readable stacks 1'])
+  await query.fill('planning weekly')
+  assert.deepEqual(await titles(), ['Draft the weekly plan · Planning'])
+  await query.press('Enter')
+  await recent.waitFor({ state: 'hidden' })
+  await page.locator('.slot .chat-panel[data-pane="%201"]').waitFor()
+  assert.deepEqual(errors, [])
+})
+
+test('Recent strip shares the tab sizing and remembers its mode, with keyboard, touch and rail controls', async t => {
+  const browser = await getBrowser()
+  t.after(() => browser.close())
+  const { page, context, errors } = await fixture(browser, {
+    otherSession: true, prefsOverrides: { recentTabs: ['%201', '%2', '%1', '%3'] },
+  })
+  t.after(() => context.close())
+  const row = page.locator(workspaceTabs)
+  const toggle = row.getByRole('button', { name: 'Recent tabs', exact: true })
+  const modeMenu = page.getByRole('dialog', { name: 'Recent tabs mode' })
+  const mode = label => modeMenu.getByRole('menuitemradio', { name: label, exact: true })
+  await toggle.click({ button: 'right' })
+  assert.equal(await mode('Dropdown').getAttribute('aria-checked'), 'true')
+  await mode('Strip').click()
+  assert.equal(await toggle.getAttribute('aria-expanded'), 'false')
+  await toggle.click()
+  const shell = page.locator('.workspace > .recent-tabs-row')
+  const strip = shell.getByRole('toolbar', { name: 'Recent tabs', exact: true })
+  const active = strip.locator('.workspace-tab-cell[data-current]')
+  await active.waitFor()
+  assert.equal(await toggle.getAttribute('aria-expanded'), 'true')
+  assert.equal((await shell.boundingBox()).height, 32)
+  assert.ok((await shell.boundingBox()).y < (await row.boundingBox()).y)
+  assert.equal(await shell.getByRole('group', { name: 'Layout choices' }).getByRole('button').count(), 5)
+  assert.equal(await strip.getAttribute('data-tab-fit'), 'squeeze')
+  assert.equal((await active.boundingBox()).width, 176)
+  assert.equal(await active.locator('.workspace-tab-icon .lucide-bot').count(), 1)
+  assert.equal(await active.locator('.workspace-tab-icon .task-dot').count(), 1)
+  assert.equal(await active.locator('small').innerText(), 'Readable stacks 1')
+  assert.equal(await active.locator('.recent-open').evaluate(el => getComputedStyle(el).fontWeight), '600')
+  assert.equal(await active.evaluate(el => getComputedStyle(el, '::after').content), 'none')
+  await row.locator('.tab-add').click({ button: 'right' })
+  await page.getByRole('menuitemradio', { name: 'Scroll sideways' }).click()
+  assert.ok(await strip.locator('.workspace-tab-cell').evaluateAll(cells => cells.every(cell => cell.getBoundingClientRect().width === 150)))
+  await page.reload()
+  await strip.waitFor()
+  assert.equal(await strip.getAttribute('data-tab-fit'), 'scroll')
+  assert.equal(await toggle.getAttribute('aria-expanded'), 'true')
+
+  await shell.getByRole('button', { name: 'Hide tabs and layout strip' }).click()
+  await shell.waitFor({ state: 'hidden' })
+  assert.equal(await toggle.getAttribute('aria-expanded'), 'false')
+  assert.ok(await toggle.evaluate(el => document.activeElement === el))
+  await toggle.press('Shift+F10')
+  assert.equal(await mode('Strip').getAttribute('aria-checked'), 'true')
+  await mode('Dropdown').click()
+  await toggle.click()
+  await page.getByRole('dialog', { name: 'Recent tabs', exact: true }).waitFor()
+  await page.keyboard.press('Escape')
+
+  const rail = page.locator('.app-rail')
+  await rail.getByRole('button', { name: /^Layout:/ }).click()
+  await page.getByRole('button', { name: 'Tabs and layout strip', exact: true }).click()
+  await strip.waitFor()
+  assert.equal(await toggle.getAttribute('aria-expanded'), 'true')
+
+  await page.clock.install()
+  await toggle.dispatchEvent('pointerdown', { pointerType: 'touch', pointerId: 1, isPrimary: true })
+  await page.clock.runFor(401)
+  await toggle.dispatchEvent('pointerup', { pointerType: 'touch', pointerId: 1, isPrimary: true })
+  await mode('Strip').waitFor()
+  assert.equal(await mode('Strip').getAttribute('aria-checked'), 'true')
+  await page.keyboard.press('Escape')
+  await modeMenu.waitFor({ state: 'hidden' })
+
+  await page.locator('.desktop-rail-settings').click()
+  const settings = page.getByRole('dialog', { name: 'Settings' })
+  await settings.getByRole('button', { name: 'Sidebar & chat' }).first().click()
+  const setting = settings.getByRole('group', { name: 'Recent tabs', exact: true })
+  assert.ok(await setting.getByRole('radio', { name: 'Strip' }).isChecked())
+  await setting.getByRole('radio', { name: 'Dropdown' }).check()
+  await settings.getByRole('button', { name: 'Close settings' }).click()
+  await page.reload()
+  await toggle.click()
+  await page.getByRole('dialog', { name: 'Recent tabs', exact: true }).waitFor()
+  assert.deepEqual(errors, [])
+})
+
+test('Recent strip session names are readable on both current and inactive tabs', async t => {
+  const browser = await getBrowser()
+  t.after(() => browser.close())
+  for (const theme of ['light', 'dark']) {
+    await t.test(theme, async t => {
+      const { page, context } = await fixture(browser, {
+        theme, prefsOverrides: { recentTabs: ['%1', '%2', '%3'], recentMode: 'strip', recentStrip: true },
+      })
+      try {
+        const row = page.locator('.workspace > .recent-tabs-row')
+        const captions = row.locator('.recent-tab-label small')
+        await captions.first().waitFor()
+        assert.equal((await row.boundingBox()).height, 32)
+        const samples = await captions.evaluateAll(labels => {
+          const context = document.createElement('canvas').getContext('2d')
+          const luminance = color => {
+            context.fillStyle = color
+            context.fillRect(0, 0, 1, 1)
+            return [...context.getImageData(0, 0, 1, 1).data].slice(0, 3).map(channel => channel / 255)
+              .map(channel => channel <= .04045 ? channel / 12.92 : ((channel + .055) / 1.055) ** 2.4)
+              .reduce((sum, channel, index) => sum + channel * [.2126, .7152, .0722][index], 0)
+          }
+          return labels.map(label => {
+            const cell = label.closest('.workspace-tab-cell')
+            const caption = label.parentElement.getBoundingClientRect()
+            const tab = cell.getBoundingClientRect()
+            const current = cell.hasAttribute('data-current')
+            const background = current ? cell : cell.closest('.recent-tabs-row')
+            const [high, low] = [luminance(getComputedStyle(label).color), luminance(getComputedStyle(background).backgroundColor)].sort((a, b) => b - a)
+            return { current, size: parseFloat(getComputedStyle(label).fontSize), contrast: (high + .05) / (low + .05),
+              fits: caption.top >= tab.top && caption.bottom <= tab.bottom && caption.height >= 22 }
+          })
+        })
+        assert.equal(samples.length, 3)
+        assert.equal(samples.filter(sample => sample.current).length, 1)
+        assert.ok(samples.every(sample => sample.size >= 11 && sample.contrast >= 4.5 && sample.fits), JSON.stringify(samples))
+        t.diagnostic(samples.map(sample => `${sample.current ? 'current' : 'inactive'} ${sample.size}px, ${sample.contrast.toFixed(2)}:1`).join(' / '))
+      } finally {
+        await context.close()
+      }
+    })
+  }
 })

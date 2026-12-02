@@ -8,6 +8,10 @@ export function WorkspaceTabCell({ current, children }: { current: boolean; chil
   return <div className="stack-tab workspace-tab-cell" data-current={current || undefined}>{children}</div>
 }
 
+export function WorkspaceTabContent({ children }: { children: ReactNode }) {
+  return <span className="stack-tab-content">{children}</span>
+}
+
 export function WorkspaceTabIcon({ pane, state }: { pane: Pane; state: ReturnType<typeof taskState> }) {
   return <span className="workspace-tab-icon" aria-hidden="true">
     <AgentIcon agent={pane.agent} icon={pane.pane_icon} size={16} />

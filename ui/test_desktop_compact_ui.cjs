@@ -673,7 +673,7 @@ test('compact chat keeps its controls and composer inside the slot', async t => 
   const menu = bar.locator('.keys-menu')
 
   await visible(field.and(page.locator(':enabled')))
-  assert.equal(await bar.locator('.stack-pill[data-group-drop="release"][aria-expanded="true"] .group-name').textContent(), 'Release checks')
+  assert.equal(await page.locator('.workspace-tabs .stack-pill[data-group-drop="release"][aria-expanded="true"] .group-name').textContent(), 'Release checks')
   assert.equal(await first.locator('.group-row').count(), 0)
   await visible(bar.locator('.agent-status-chip'))
   await visible(bar.locator('.pins-status-chip'))
@@ -752,7 +752,7 @@ test('compact chat keeps its controls and composer inside the slot', async t => 
   const assertHeader = async width => {
     await page.waitForFunction(expected => {
       const panel = document.querySelector('.slots > .slot .chat-panel')
-      const tabs = panel?.querySelector('.pane-tabs')
+      const tabs = document.querySelector('.workspace-tabs .pane-tabs')
       const tab = tabs?.querySelector('[aria-selected=true]')?.getBoundingClientRect()
       const strip = tabs?.getBoundingClientRect()
       return tab && strip && Math.abs(panel.clientWidth - expected) <= 1 &&
@@ -765,14 +765,14 @@ test('compact chat keeps its controls and composer inside the slot', async t => 
           const box = el.getBoundingClientRect()
           return {left: box.left, right: box.right, width: box.width, height: box.height}
         })
-      const tabs = element.querySelector('.chat-header-tabs').getBoundingClientRect()
-      const add = element.querySelector('.tab-add').getBoundingClientRect()
+      const row = element.closest('.workspace').querySelector('.workspace-tabs')
+      const tabs = row.getBoundingClientRect()
+      const add = row.querySelector('.tab-add').getBoundingClientRect()
       return { left, right, height, tools, tabs: { left: tabs.left, right: tabs.right }, add: { left: add.left, right: add.right, width: add.width } }
     })
-    assert.ok([40, 80].includes(info.height), JSON.stringify(info))
+    assert.equal(info.height, 34, JSON.stringify(info))
     assert.ok(info.tools.every(tool => tool.width >= 24 && tool.height >= 24 && tool.left >= info.left && tool.right <= info.right + 1), JSON.stringify(info))
     assert.ok(info.tools.every((tool, index) => !index || tool.left >= info.tools[index - 1].right - 0.5), JSON.stringify(info))
-    assert.ok(info.tabs.left >= info.left && info.tabs.right <= info.right + 1, JSON.stringify(info))
     assert.ok(info.add.width >= 24 && info.add.left >= info.tabs.left && info.add.right <= info.tabs.right + 1, JSON.stringify(info))
   }
   await assertHeader(770)
@@ -818,7 +818,7 @@ test('compact chat keeps its controls and composer inside the slot', async t => 
     assert.equal(await bar.locator('.side-pin-toggle').isVisible(), width > 420)
     assert.equal(await bar.locator('.search-toggle').isVisible(), width > 420)
     assert.equal(await bar.locator('.terminal-toggle').isVisible(), width > 420)
-    assert.equal(await bar.locator('.chat-header-tabs > .slot-badge').isVisible(), width > 320)
+    await visible(bar.locator('.slot-badge'))
     assert.equal(await bar.locator('.slot-pick').isVisible(), width > 320)
     assert.equal(await bar.locator('.slot-zoom').isVisible(), width > 320)
     await visible(bar.getByRole('button', { name: /^Close this slot/ }))
@@ -834,7 +834,7 @@ test('compact chat keeps its controls and composer inside the slot', async t => 
       })
   })
   assert.ok(controlsFit, 'All composer controls still fit when the minimum slot needs extra rows')
-  await bar.locator('.tab-add').click()
+  await page.locator('.workspace-tabs > .tab-add').click()
   const newTask = page.locator('dialog.task-pop')
   await visible(newTask)
   await close(page, newTask)
@@ -842,7 +842,10 @@ test('compact chat keeps its controls and composer inside the slot', async t => 
   await visible(menu.getByText('Alt+1', { exact: true }))
   await menu.getByRole('button', { name: 'Open terminal', exact: true }).click()
   await visible(bar.getByRole('button', { name: 'Back to chat' }))
-  await assertHeader(150)
+  for (const width of [200, 160, 150]) {
+    await grid.evaluate((el, width) => { el.style.gridTemplateColumns = (width + 2) + 'px minmax(0,1fr)' }, width)
+    await assertHeader(width)
+  }
   await bar.getByRole('button', { name: 'Back to chat' }).click()
   await visible(field)
   await more.click()
@@ -870,7 +873,8 @@ test('slot, tab and stack drags keep their own actions', async t => {
   const slots = page.locator('.slots.multi > .slot')
   const first = slots.first()
   const other = slots.nth(1).locator('.chat-pager > .chat-page .chat-scroll')
-  const tabs = first.getByRole('tablist', { name: 'Tasks in Project' })
+  const row = page.locator('.workspace > .workspace-tabs')
+  const tabs = row.getByRole('tablist', { name: 'Tasks in Project' })
   const tab = id => tabs.locator('[role=tab][data-pane="' + id + '"]')
   const ids = () => slots.locator('.chat-panel').evaluateAll(els => els.map(el => el.dataset.pane))
   const centre = async locator => {
@@ -895,7 +899,7 @@ test('slot, tab and stack drags keep their own actions', async t => {
   assert.deepEqual(await ids(), ['%1', '%2'])
   await drag(first.locator('.chat-title'), other)
   assert.deepEqual(await ids(), ['%1', '%2'])
-  await drag(first.locator('.stack-pill[data-group-drop="release"]'), other)
+  await drag(row.locator('.stack-pill[data-group-drop="release"]'), other)
   assert.deepEqual(await ids(), ['%1', '%2'])
 
   const saveOrder = page.waitForRequest(request => request.method() === 'POST' &&
@@ -904,7 +908,7 @@ test('slot, tab and stack drags keep their own actions', async t => {
   const order = (await saveOrder).postDataJSON().changes.paneOrder.$1
   assert.ok(order.indexOf('%2') < order.indexOf('%1'), JSON.stringify(order))
 
-  const group = first.locator('.stack-pill[data-group-drop="build"]')
+  const group = row.locator('.stack-pill[data-group-drop="build"]')
   await visible(group)
   const savedMove = page.waitForResponse('**/mobile/api/groups/move')
   await drag(tab('%3'), group)
@@ -1127,7 +1131,7 @@ test('desktop and tablet Sessions panels keep their rows for every Sessions vari
   }
 })
 
-test('desktop looks keep the compact chrome, tab variants and reachable rail menus', async t => {
+test('desktop looks keep the compact chrome and reachable rail menus', async t => {
   await mkdir(SHOTS, { recursive: true })
   const server = await serverForTest()
   t.after(() => server.close())
@@ -1161,20 +1165,12 @@ test('desktop looks keep the compact chrome, tab variants and reachable rail men
         assert.equal(await header.getByRole('tablist').count(), 0)
         await visible(header.getByRole('button', { name: /^Session details: Review the release and deployment plan ·/ }))
         await visible(header.getByRole('button', { name: /^Stack: Release checks/ }))
-      } else await visible(header.getByRole('tablist'))
-      if (layout === 'classic') {
-        const pill = header.locator('.pane-tab-pill')
-        const state = variant => pill.evaluate((el, variant) => {
-          el.closest('.app-shell').dataset.vTabs = variant
-          const { borderRadius, backgroundColor, boxShadow } = getComputedStyle(el)
-          return { borderRadius, backgroundColor, boxShadow }
-        }, variant)
-        const underline = await state('underline')
-        assert.equal(underline.backgroundColor, 'rgba(0, 0, 0, 0)')
-        assert.match(underline.boxShadow, /0px -2px/)
-        const square = await state('square')
-        assert.equal(square.borderRadius, '0px')
-        assert.match(square.boxShadow, /0px 2px/)
+      } else {
+        const tabs = shell.locator('.workspace > .workspace-tabs')
+        await visible(tabs.getByRole('tablist').first())
+        assert.equal(await header.getByRole('tablist').count(), 0)
+        assert.equal(await tabs.locator('.workspace-tab-cell[data-current]').evaluate(cell => getComputedStyle(cell).borderTopLeftRadius), '8px')
+        assert.equal(await tabs.getByRole('tab', { selected: true }).evaluate(tab => getComputedStyle(tab).boxShadow), 'none', layout)
       }
       if (layout === 'vscode') {
         assert.equal(await shell.getAttribute('data-activity'), '')
@@ -1215,99 +1211,47 @@ test('desktop looks keep the compact chrome, tab variants and reachable rail men
   }
 })
 
-test('Zed tab strip centres fitting tabs and reaches both ends in one and two slots', async t => {
+test('Zed uses one workspace tab strip and reaches both ends when it overflows', async t => {
   const server = await serverForTest()
   t.after(() => server.close())
   const browser = await getBrowser()
   t.after(() => browser.close())
-  const extraTabs = Array.from({ length: 4 }, (_, index) =>
-    makePane(index + 6, `Deployment checklist ${index + 1}`, { group: 'release' }))
-  // Leave spare space at 1280 px after the tabs take equal widths and the pills take their full widths.
-  const fitTitles = { '%1': 'Release plan', '%2': 'Runbook' }
-  const fitSessions = BASE.filter(pane => pane.id !== '%3')
-    .map(pane => ({ ...pane, pane_name: fitTitles[pane.id] ?? pane.pane_name }))
-  for (const { slots, tabs, sessions, fits, width = 1280 } of [
-    { slots: 1, tabs: 7, sessions: [...BASE, ...extraTabs] },
-    { slots: 2, tabs: 4, sessions: [...BASE, extraTabs[0]] },
-    { slots: 1, tabs: 2, sessions: fitSessions, fits: true },
-    { slots: 2, tabs: 2, sessions: fitSessions, fits: true, width: 1920 },
-  ]) {
-    await t.test(`${slots} slot(s), ${tabs} tabs`, async test => {
-      const context = await browser.newContext({ viewport: { width, height: 800 }, reducedMotion: 'reduce', serviceWorkers: 'block' })
+  for (const count of [1, 2]) {
+    await t.test(`${count} slot(s)`, async test => {
+      const context = await browser.newContext({ viewport: { width: 1280, height: 800 }, reducedMotion: 'reduce', serviceWorkers: 'block' })
       test.after(() => context.close())
+      const sessions = [...BASE, ...Array.from({ length: 5 }, (_, index) =>
+        makePane(index + 6, `Deployment checklist ${index + 1}`, { group: 'release' }))]
       const { page, errors } = await fixture(context, server, { sessions, preferences: {
-        look: { layout: 'zed', surface: 'flat', backdrop: 'ember' },
-        layout: { desktop: { count: slots, panes: ['%1', '%2'].slice(0, slots), sidebar: true, inbox: false } },
+        look: { layout: 'zed', surface: 'flat', backdrop: 'ember' }, tabFit: 'scroll',
+        layout: { desktop: { count, panes: ['%1', '%2'].slice(0, count), sidebar: true, inbox: false } },
       } })
       const workspace = page.locator('.app-shell[data-layout="zed"][data-grid] .workspace')
-      const slot = workspace.locator('.slot[data-slot="0"]')
-      const strip = slot.locator('.chat-header-tabs .pane-tabs')
-      await visible(slot.locator('.chat-pager > .chat-page').getByText('The build passed.', { exact: true }))
+      const strip = workspace.locator('.workspace-tabs > .pane-tabs')
       await visible(strip)
-      assert.equal(await workspace.locator('.slots > .slot').count(), slots)
-      const items = strip.getByRole('tab')
-      assert.equal(await items.count(), tabs)
-      const first = items.first()
-      const last = items.last()
-
-      const bounds = () => strip.evaluate(list => {
-        const { left, right } = list.getBoundingClientRect()
-        const controls = [...list.querySelectorAll('.stack-pill, [role="tab"]')]
-        const first = controls[0].getBoundingClientRect()
-        const last = controls.at(-1).getBoundingClientRect()
-        const active = list.querySelector('[aria-selected="true"]').getBoundingClientRect()
-        const indicator = list.querySelector('.pane-tab-pill').getBoundingClientRect()
-        return {
-          startGap: first.left - left,
-          endGap: right - last.right,
-          scrollLeft: list.scrollLeft,
-          overflow: list.scrollWidth - list.clientWidth,
-          pillAtEachEnd: controls[0].matches('.stack-pill') && controls.at(-1).matches('.stack-pill'),
-          pillOffset: indicator.left - active.left,
-          pillWidthDelta: indicator.width - active.width,
-        }
+      assert.equal(await strip.count(), 1)
+      assert.equal(await workspace.locator('.slots > .slot').count(), count)
+      assert.equal(await workspace.locator('.slots .pane-tabs').count(), 0)
+      const range = () => strip.evaluate(el => el.scrollWidth - el.clientWidth)
+      const overflow = await range()
+      assert.ok(overflow > 0, `overflow at 1280px: ${overflow}`)
+      await strip.evaluate(el => { el.scrollLeft = 0 })
+      const { x, y, width, height } = await strip.boundingBox()
+      await page.mouse.move(x + width / 2, y + height / 2)
+      await page.mouse.wheel(0, overflow + 1)
+      await page.waitForFunction(() => {
+        const el = document.querySelector('.workspace-tabs > .pane-tabs')
+        return el.scrollLeft >= el.scrollWidth - el.clientWidth - 1
       })
-
-      if (fits) {
-        // Give the whole stack row extra room so start alignment cannot pass this check.
-        await slot.locator('.chat-header-tabs').evaluate(row => { row.style.flexBasis = '100%' })
-        await page.waitForFunction(list => {
-          const pill = list.querySelector('.pane-tab-pill').getBoundingClientRect()
-          const active = list.querySelector('[aria-selected="true"]').getBoundingClientRect()
-          return Math.abs(pill.left - active.left) <= 1
-        }, await strip.elementHandle())
-      }
-      await page.evaluate(() => document.fonts.ready)
-      const start = await bounds()
-      test.diagnostic(JSON.stringify(start))
-      assert.ok(Math.abs(start.pillOffset) <= 1 && Math.abs(start.pillWidthDelta) <= 1, 'the indicator covers the active tab')
-      if (fits) {
-        assert.equal(start.overflow, 0)
-        assert.ok(start.startGap > 1, 'the fitting row has space on both sides')
-        assert.ok(Math.abs(start.startGap - start.endGap) <= 1, 'the row of pills and tabs stays centred')
-      } else {
-        assert.ok(start.overflow > 0, 'the row overflows the strip')
-        assert.equal(start.scrollLeft, 0)
-        assert.ok(start.startGap >= -0.5, 'the first control is inside the start edge')
-
-        const { x, y, width, height } = await strip.boundingBox()
-        await page.mouse.move(x + width / 2, y + height / 2)
-        await page.mouse.wheel(0, start.overflow + 1)
-        await page.waitForFunction(list => list.scrollLeft >= list.scrollWidth - list.clientWidth - 1, await strip.elementHandle())
-        const end = await bounds()
-        test.diagnostic('Scrolled to end ' + JSON.stringify(end))
-        assert.ok(end.scrollLeft > 0 && end.endGap >= -1, 'the last control scrolls fully into view')
-
-        await page.mouse.wheel(0, -start.overflow - 1)
-        await page.waitForFunction(list => list.scrollLeft === 0, await strip.elementHandle())
-        assert.ok((await bounds()).startGap >= -0.5, 'the first control scrolls fully into view again')
-
-        await first.press('End')
-        assert.ok(await last.evaluate(tab => document.activeElement === tab), 'End focuses the last tab')
-        await last.press('Home')
-        assert.ok(await first.evaluate(tab => document.activeElement === tab), 'Home focuses the first tab')
-      }
-      assert.ok(start.pillAtEachEnd, 'the measured row starts and ends with a stack pill')
+      await page.clock.install()
+      await page.clock.runFor(200)
+      await page.mouse.wheel(0, -overflow - 1)
+      await page.waitForFunction(() => document.querySelector('.workspace-tabs > .pane-tabs').scrollLeft === 0)
+      const tabs = strip.getByRole('tablist', { name: 'Tasks in Project' }).getByRole('tab')
+      await tabs.first().press('End')
+      assert.ok(await tabs.last().evaluate(tab => document.activeElement === tab))
+      await tabs.last().press('Home')
+      assert.ok(await tabs.first().evaluate(tab => document.activeElement === tab))
       assert.deepEqual(errors, [])
     })
   }

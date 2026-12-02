@@ -58,7 +58,7 @@ function readableSessions(count, bothChips, workspace = false) {
   return { sessions, groups }
 }
 
-async function mockStacks(page, { count = 1, theme, titles = TITLES, rejectColor = false, openStacks = [], extraStacks = 0, onlyPrimary = false, readable, twoLoose = false, sidebar = false, prefsOverrides = {} } = {}) {
+async function mockStacks(page, { count = 1, theme, titles = TITLES, rejectColor = false, openStacks = [], extraStacks = 0, onlyPrimary = false, readable, twoLoose = false, sidebar = false, otherSession = false, prefsOverrides = {} } = {}) {
   const session = titles.map((name, index) => pane(index + 1, name, { group: 'primary' }))
   if (!onlyPrimary) {
     session.push(
@@ -88,7 +88,12 @@ async function mockStacks(page, { count = 1, theme, titles = TITLES, rejectColor
   const actions = []
   const opened = [openStacks]
   const sessionsData = () => {
-    if (readable) return readable === 'workspace' ? readableSessions(1, true, true) : readableSessions(count, readable === 'both-chips')
+    if (readable === 'workspace') {
+      const data = readableSessions(1, true, true)
+      if (otherSession) data.sessions.push(pane(201, 'Draft the weekly plan', { tmux_session: '$20', label: 'Planning:0.0', pane_icon: 'calendar' }))
+      return data
+    }
+    if (readable) return readableSessions(count, readable === 'both-chips')
     return { sessions: session, groups: { $1: groups }, unstacked_at: { $1: unstackedAt } }
   }
   await page.addInitScript(({ preferences, now, opened }) => {

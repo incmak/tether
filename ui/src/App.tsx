@@ -50,6 +50,7 @@ import { Chat } from './Chat'
 import type { SlotControls } from './Chat'
 import { SlotPicker, Workspace } from './Workspace'
 import { RecentTabs } from './RecentTabs'
+import { RecentChooser } from './RecentChooser'
 import { recordRecent, removeRecent, shownRecent } from './recentTabs'
 import { Inbox } from './Inbox'
 import { inboxItems } from './needs'
@@ -1115,13 +1116,25 @@ function App() {
       ...extraPanels(desk, pane).map(({ kind, key, open }) => ({ label: open ? `Hide the ${PANELS[kind].title.toLowerCase()} panel` : kind === 'chat' ? 'Side chat: fork this chat beside it' : `Show ${PANELS[kind].title.toLowerCase()}`, key, run: () => kind === 'chat' ? void sideChat() : togglePanelKind(setPanels, kind) }))] : []),
   ] : []
   const sidebarCommand = { label: desk.sidebar ? 'Hide the sidebar' : 'Show the sidebar', key: desktopKeys ? '⌘B' : undefined, run: () => setDesk({ sidebar: !desk.sidebar }) }
-  const recentOpen = !!shownPaneId && prefs.recentStrip
-  const toggleRecent = () => update(current => ({ recentStrip: !current.recentStrip }))
+  // Only the wide workspace uses the look's grid and its choice of chat tabs.
+  const lookGrid = !lookKeep && lookShown.id !== 'classic' && !!view && !home && !files && !share
+  const showChatTabs = !lookGrid || layoutHas(lookShown, 'agents')
+  const sharedTabs = !!view && !!owner && showChatTabs && !home && !files && !share
+  const recentOpen = !!shownPaneId && prefs.recentStrip && (!sharedTabs || prefs.recentMode === 'strip')
+  const toggleRecent = () => update(current => sharedTabs
+    ? { recentMode: 'strip', recentStrip: current.recentMode !== 'strip' || !current.recentStrip }
+    : { recentStrip: !current.recentStrip })
   const layoutButton = useRef<HTMLButtonElement>(null)
+  const recentButton = useRef<HTMLButtonElement>(null)
   const hideRecent = () => {
     update(() => ({ recentStrip: false }))
-    layoutButton.current?.focus()
+    const opener = recentButton.current ?? layoutButton.current
+    opener?.focus({ preventScroll: true })
   }
+  const recentTabs = view && (sharedTabs || recentOpen) ? {
+    panes: shownRecent(prefs.recentTabs, panes, prefs.archivedTabs, shownPaneId), selected: shownPaneId, sessions,
+    onOpen: openPane, onRemove: (id: string) => update(current => ({ recentTabs: removeRecent(current.recentTabs, id) })),
+  } : null
   const commandList: Command[] = [
     ...(!home ? [{ label: 'Home', key: wide ? '⌥H' : undefined, run: () => chooseScreen('home') }] : []),
     ...(desktopKeys && !home ? slotCommands : slotCommands.map(command => ({ ...command, key: undefined }))),
@@ -1129,7 +1142,7 @@ function App() {
     ...(view && livePins.length > 1 ? [{ label: 'Next pinned chat', key: '⌥]', run: () => stepPin(1) }, { label: 'Previous pinned chat', key: '⌥[', run: () => stepPin(-1) }] : []),
     { label: 'New session', key: desktopKeys ? '⌥N' : undefined, run: () => setNewSession({}) },
     ...(view ? [sidebarCommand] : []),
-    ...(view && !home && !files && !share ? [{ label: prefs.recentStrip ? 'Hide recent tabs' : 'Show recent tabs', run: toggleRecent }] : []),
+    ...(view && !home && !files && !share ? [{ label: recentOpen ? 'Hide recent tabs' : 'Show recent tabs', run: toggleRecent }] : []),
     // After the menu closes: its own entry goes first, then the step.
     ...(navAvailable.back ? [{ label: 'Back', key: BACK_KEY, run: () => setTimeout(goBack, 0) }] : []),
     ...(navAvailable.forward ? [{ label: 'Forward', key: FORWARD_KEY, run: () => setTimeout(goForward, 0) }] : []),
@@ -1171,10 +1184,6 @@ function App() {
     onHide={() => { update(() => ({ agentBubble: false })); setNotice(`Agents ${chip ? 'chip' : 'bubble'} hidden. Turn it on in Settings › Appearance.`) }} />
   const pinsControl = (chip = false) => livePins.length > 0 && <SidePins chip={chip} api={api} pins={prefs.sidePins} sessions={sessions}
     seen={prefs.seen} selected={openId} onOpen={openPane} onPin={pinPane} onUnpin={unpinPane} onNote={notePin} onMove={movePin} onUpdate={() => void refresh()} />
-  // Only the wide workspace uses the look's grid and its choice of chat tabs.
-  const lookGrid = !lookKeep && lookShown.id !== 'classic' && !!view && !home && !files && !share
-  const showChatTabs = !lookGrid || layoutHas(lookShown, 'agents')
-  const sharedTabs = !!view && !!owner && showChatTabs && !home && !files && !share
   const tabFit = { fit: prefs.tabFit, onFit: (tabFit: TabFit) => update(() => ({ tabFit })) }
   const showPaneActions = (id: string, at?: Anchor) => { setMenuAt(view ? at : undefined); setPaneClose(false); setPaneActions(id) }
   const reorderTabs = (session: Session, ids: string[]) => update(current => ({
@@ -1197,7 +1206,9 @@ function App() {
       onSplit={direction => void split(direction, pane)} onReorder={ids => reorderTabs(owner, ids)}
       onDropGroup={(id, group) => moveTabToStack(owner.id, id, group)} stacks={stacks} fixedAdd
       workspace={{ ...tabFit, slots: multi && !zoomed ? shownTasks.map(item => item.id) : [], focus: view.focus, guests,
-        swipe: prefs.headerSwipe, onNewStack: at => setNewStack({ pane, at }) }}
+        swipe: prefs.headerSwipe, onNewStack: at => setNewStack({ pane, at }),
+        recent: recentTabs && <RecentChooser {...recentTabs} buttonRef={recentButton} mode={prefs.recentMode} stripOpen={recentOpen}
+          onToggleStrip={toggleRecent} onMode={recentMode => update(() => ({ recentMode }))} /> }}
       pick={tabPickControls} api={api} onUpdate={() => void refresh()} micOk={!prefs.voiceOff} chime={prefs.voiceSound} onNotice={setNotice} />
     workspaceRow = groupHooks ? <GroupBar key={owner.id} compact desktop showTabs api={api} session={owner} pane={pane}
       hooks={groupHooks} onOpenPane={openWorkspaceTab} onUpdate={() => void refresh()} onNotice={setNotice}>{row}</GroupBar> : row()
@@ -1333,11 +1344,9 @@ function App() {
         onDragStart: event => { event.dataTransfer.setData(DRAG_SLOT, String(index)); event.dataTransfer.effectAllowed = 'move' },
       } : undefined, showDesktopChips) : () => bareChat}
       onDropPane={dropPane} onDropSession={dropSession} onDropChat={dropChat} onSwap={swap}
-      recent={view && recentOpen ? { onHide: hideRecent,
+      recent={recentOpen && recentTabs ? { onHide: hideRecent,
         choices: <LayoutChoices desk={desk} zoomed={zoomed && multi} onCount={setCount} />,
-        strip:
-        <RecentTabs panes={shownRecent(prefs.recentTabs, panes, prefs.archivedTabs, shownPaneId)} selected={shownPaneId} sessions={sessions}
-          onOpen={openPane} onRemove={id => update(current => ({ recentTabs: removeRecent(current.recentTabs, id) }))} /> } : undefined}
+        strip: <RecentTabs {...recentTabs} fit={sharedTabs ? prefs.tabFit : undefined} /> } : undefined}
       panels={view ? <PanelColumn api={api} desk={desk} pane={pane} setPanels={setPanels} renderChat={(id, panel) => { const target = panes.find(item => item.id === id); return target ? chatFor(target, undefined, undefined, panel) : null }} /> : undefined} />}
     {pane && view && wide && <BrowserFloat api={api} pane={pane} onDock={dockBrowser} onClose={() => { if (hasPanel(panelCols(desk), 'browser')) togglePanelKind(setPanels, 'browser') }} />}
     {showPanel('waiting') && <WaitingPanel api={api} cards={groups.needs} asks={(prefs.attention && (waiting.length || review)) || reminderEntry ? <WaitingBox items={waiting} sessions={sessions} selected={openId} limit={0} sort={waitSort} review={prefs.attention ? review : undefined} reminder={reminderEntry} onOpen={openPane} onDeck={() => setDeck(true)} /> : undefined} edge={lookShown.grid.columns.some(column => (column.top === 'waiting' || column.bottom === 'waiting') && (column.main !== 'sessions' || desk.sidebar))} onOpen={openPane} onUpdate={() => void refresh()} />}
