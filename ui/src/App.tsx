@@ -1234,7 +1234,7 @@ function App() {
         recent: { open: recentOpen, onToggle: toggleRecent },
         onSplit: direction => void split(direction), setPanels, onSideChat: () => void sideChat(),
       } : undefined}
-      waiting={waitingCount} catchUp={waitCount(visiblePanes, now, prefs.attention)} inboxCount={inbox.length + decisionCount}
+      waiting={waitingCount} now={now} catchUp={waitCount(visiblePanes, now, prefs.attention)} inboxCount={inbox.length + decisionCount}
       oldest={waiting.length ? { count: waiting.length, onOpen: () => openPane(waiting[0].pane) } : undefined}
       loading={loading} error={error} sessions={sessions} selected={openId} onOpenPane={openPane}
       onScreen={chooseScreen} onLive={openLive} layoutButton={layoutButton}

@@ -15,10 +15,11 @@ import { PopMenu } from './PanelColumn'
 import { PANELS, TOOLBAR_PANELS, extraPanels, togglePanelKind, type SetPanels } from './panels'
 import type { DesktopLayout, PanelKind } from './prefs'
 import { RunningList, runningPanes, runningSummary, type Session } from './Sidebar'
-import { usePlanUsage } from './usage'
+import { planUsageMeters, usePlanUsage } from './usage'
 import { useWords } from './words'
 import type { WorkLinks } from './WorkBoard'
 import { hasPanel, panelCols } from './workspace'
+import { useTetherZone } from './zone'
 
 export type Screen = 'home' | 'chats' | 'files' | 'terminals' | 'share'
 
@@ -55,6 +56,7 @@ interface RailProps {
   desk: DesktopLayout
   workspace?: RailWorkspace
   waiting: number
+  now: number
   catchUp: number
   inboxCount: number
   oldest?: { count: number; onOpen: () => void }
@@ -161,15 +163,14 @@ function PanelsMenu({ at, workspace, desk, close }: { at: Anchor; workspace: Rai
   </PopMenu>
 }
 
-export function Rail({ api, screen, desk, workspace, waiting, catchUp, inboxCount, oldest, loading, error, sessions, selected,
+export function Rail({ api, screen, desk, workspace, waiting, now, catchUp, inboxCount, oldest, loading, error, sessions, selected,
   onOpenPane, onScreen, onLive, layoutButton, onToggleSidebar, onToggleInbox, onBacklog, reminders, work, usageOpen, onUsage, onSettings }: RailProps) {
   const [menu, setMenu] = useState<{ kind: 'layout' | 'panels' | 'running'; at: Anchor } | null>(null)
   const close = () => setMenu(null)
   const { open: backlog, fresh } = useBacklogNews(api)
   const { data: usage } = usePlanUsage(api)
-  const limits = ([['Claude', usage?.claude], ['Codex', usage?.codex]] as const).flatMap(([name, report]) =>
-    (report?.windows ?? []).map(window => ({ label: `${name} ${window.label}`, percent: Math.max(0, Math.min(100, Math.round(window.percent))) })))
-  const highest = limits.length ? Math.max(...limits.map(window => window.percent)) : null
+  useTetherZone()
+  const meters = planUsageMeters(usage, now)
   const running = runningPanes(sessions)
   const working = running.filter(item => item.pane.state === 'Working').length
   const runningName = `Running now: ${runningSummary(running)}`
@@ -182,7 +183,6 @@ export function Rail({ api, screen, desk, workspace, waiting, catchUp, inboxCoun
   const inboxName = `Needs you${inboxCount ? `, ${inboxCount}` : ''} (${MOD}I)`
   const oldestName = oldest && `Open the oldest waiting tab, ${oldest.count} waiting`
   const connectionName = error ? 'Reconnecting…' : loading ? 'Connecting…' : null
-  const usageName = highest === null ? 'Plan usage' : `Plan usage, highest ${highest}% used`
   return <>
     <nav className="app-rail" aria-label="Tether">
       <div className="desktop-rail-panel">
@@ -225,9 +225,14 @@ export function Rail({ api, screen, desk, workspace, waiting, catchUp, inboxCoun
         <button type="button" className="app-rail-button desktop-rail-running" aria-label={runningName} title={runningName}
           aria-haspopup="dialog" aria-expanded={menu?.kind === 'running'}
           onClick={event => setMenu({ kind: 'running', at: menuAnchor(event) })}><Figure><span className={`running-mark ${tone}`} />{working}</Figure></button>
-        <button type="button" className="app-rail-button desktop-rail-usage" aria-label={usageName}
-          title={limits.length ? limits.map(window => `${window.label} ${window.percent}%`).join(' · ') : 'Plan usage'}
-          aria-haspopup="dialog" aria-expanded={usageOpen} onClick={onUsage}>{highest === null ? '–' : `${highest}%`}</button>
+        {meters.length ? meters.map(({ id, name, left, tone, label }) =>
+          <button key={id} type="button" className="app-rail-button desktop-rail-usage" data-tone={tone}
+            aria-label={label} title={label} aria-haspopup="dialog" aria-expanded={usageOpen} onClick={onUsage}>
+            <strong>{left}%</strong>
+            <span className={`meter-bar ${tone}`} aria-hidden="true"><span style={{ width: `${left}%` }} /></span>
+            <small>{name}</small>
+          </button>) : <button type="button" className="app-rail-button desktop-rail-usage" aria-label="Plan usage"
+            title="Plan usage" aria-haspopup="dialog" aria-expanded={usageOpen} onClick={onUsage}>–</button>}
         <button type="button" className="app-rail-button desktop-rail-settings" aria-label="Settings" title="Settings"
           aria-haspopup="dialog" onClick={onSettings}><Settings aria-hidden="true" /></button>
       </div>
