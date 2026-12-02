@@ -2,7 +2,7 @@ import { Loading } from './Skeleton'
 import { VoiceField } from './VoiceField'
 import { PermissionsPanel } from './Permissions'
 import { DialogCard } from './DialogCard'
-import { useCallback, useEffect, useId, useRef, useState } from 'react'
+import { Fragment, useCallback, useEffect, useId, useRef, useState } from 'react'
 import { Search, Clock3, Check, Terminal, X, RefreshCw, Gauge, SquareTerminal, Layers, CalendarClock } from 'lucide-react'
 import { TextMessagePartProvider } from '@assistant-ui/react'
 import { cronTime, errorText, goalStatusLabel } from './api'
@@ -11,7 +11,7 @@ import { useModal, usePolling } from './hooks'
 import { Linked, PanelText, PanelPre, CopyButton, Markdown } from './Messages'
 import { Elapsed } from './Notices'
 import { LoginLink } from './LoginLink'
-import { AskForm, Box, ChoiceList, ChoiceMeta, PickList } from './ChoiceExtras'
+import { AskForm, Box, ChoiceList, ChoiceMeta, OptionPreview, PickList } from './ChoiceExtras'
 import { pickRowKey } from './pickKeys'
 import { rovingRows, useRovingStop } from './rovingRows'
 import type { PickKey } from './ChoiceExtras'
@@ -176,10 +176,11 @@ export function ChoiceDock({ approval, attention, plan, agent, disabled, onChoos
       </div>}
       {current && current.total > 1 && options.length > 0 && <p className="ask-progress">Question {current.index + 1} of {current.total} · {current.header}{current.multi ? ' · choose one or more' : ''}</p>}
       {!picker && choice && options.length > 0 && <ChoiceMeta choice={choice} />}
-      {optionRows.length > 0 && <div className="choice-options" role="group" aria-label={attention?.question || 'Options'} onKeyDown={rovingRows} onFocus={roving.onFocus}>{optionRows.map(({ option, at, key }) => <button key={option.id} type="button" data-row={key} tabIndex={roving.tabFor(key, optionRows.map(row => row.key), optionRows.find(row => row.option.selected)?.key ?? optionRows[0].key)} className={[option.selected ? 'current' : '', approval ? /^yes\b/i.test(option.text) ? 'accept' : /^no\b/i.test(option.text) ? 'decline' : '' : ''].filter(Boolean).join(' ')} disabled={disabled || picked !== null || feedbackVoiceBusy} onClick={() => void (tickPick ? tick(at) : pick(option))}>
+      {optionRows.length > 0 && <div className="choice-options" role="group" aria-label={attention?.question || 'Options'} onKeyDown={rovingRows} onFocus={roving.onFocus}>{optionRows.map(({ option, at, key }) => <Fragment key={option.id}><button type="button" data-row={key} tabIndex={roving.tabFor(key, optionRows.map(row => row.key), optionRows.find(row => row.option.selected)?.key ?? optionRows[0].key)} className={[option.selected ? 'current' : '', approval ? /^yes\b/i.test(option.text) ? 'accept' : /^no\b/i.test(option.text) ? 'decline' : '' : ''].filter(Boolean).join(' ')} disabled={disabled || picked !== null || feedbackVoiceBusy} onClick={() => void (tickPick ? tick(at) : pick(option))}>
         <span className="choice-number">{picked === option.id ? '…' : option.id}</span>{checkedById.has(option.id) && <Box checked={checkedById.get(option.id)!} multi={multiBox} />}{option.free
           ? <span><strong>Type your own answer</strong><small>{option.text === 'Type something.' ? 'Write it in the message box below, then send.' : `In the terminal now: “${option.text}”. Your answer from the message box replaces it.`}</small></span>
-          : <span><strong>{checkedById.has(option.id) ? option.text.replace(/^\[[ ✔xX]\]\s+/, '') : option.text}</strong>{chat(option) ? <small>Close the question and talk it through in the message box.</small> : option.detail && <small>{option.detail}</small>}</span>}</button>)}</div>}
+          : <span><strong>{checkedById.has(option.id) ? option.text.replace(/^\[[ ✔xX]\]\s+/, '') : option.text}</strong>{chat(option) ? <small>Close the question and talk it through in the message box.</small> : option.detail && <small>{option.detail}</small>}</span>}</button>
+        {!option.free && !chat(option) && <OptionPreview text={option.preview} label={option.text} />}</Fragment>)}</div>}
       {!picker && choice && options.length > 0 && (choice.more_above !== 0 || choice.more_below !== 0) && (onPick && !approval
         ? <div className="choice-more">{([['Up', choice.more_above, 0], ['Down', choice.more_below, options.length - 1]] as const).filter(([, count]) => count !== 0).map(([key, count, row]) =>
           <button key={key} type="button" disabled={disabled || picked !== null} onClick={() => void onPick(row, options.map(pickRowKey), key)}>
