@@ -528,8 +528,16 @@ try {
 } catch { /* A response can still supply the offset. */ }
 
 export function serverNow() {
-  return Date.now() + serverClockOffset
+  return serverTimeAt(Date.now())
 }
+
+/** The server time of a device moment, on the current estimate. A later reply can correct it. */
+export function serverTimeAt(device: number) {
+  return device + serverClockOffset
+}
+
+/** Sent when a reply moves the server-time estimate by more than a second. */
+export const CLOCK_CHANGED = 'tether-clock-changed'
 
 class CallerAbort extends Error {
   name = 'AbortError'
@@ -552,8 +560,10 @@ async function apiResponse(path: string, init: RequestInit, caller?: AbortSignal
   const serverTime = Date.parse(response.headers.get('Date') ?? '')
   // A reply from the HTTP cache has an old Date. Tether marks its live API replies no-store or no-cache.
   if (Number.isFinite(serverTime) && /no-store|no-cache/.test(response.headers.get('Cache-Control') ?? '')) {
+    const previous = serverClockOffset
     serverClockOffset = serverTime - Date.now()
     try { localStorage.setItem(SERVER_CLOCK_OFFSET, String(serverClockOffset)) } catch { /* Keep the offset in memory. */ }
+    if (Math.abs(serverClockOffset - previous) > 1000 && typeof window !== 'undefined') window.dispatchEvent(new Event(CLOCK_CHANGED))
   }
   if (announce && (response.ok || response.status === 304)) announceApiSuccess()
   return response

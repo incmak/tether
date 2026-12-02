@@ -2,7 +2,7 @@ import { useEffect, useId, useMemo, useRef, useState } from 'react'
 import type { FormEvent } from 'react'
 import { AlarmClock, BellRing, Check, ChevronRight, ClipboardList, Pencil, Repeat as RepeatIcon, RotateCcw, SquareTerminal, Trash2, Undo2, X } from 'lucide-react'
 import type { Api } from './api'
-import { errorText, noResponse, serverNow } from './api'
+import { CLOCK_CHANGED, errorText, noResponse, serverNow, serverTimeAt } from './api'
 import type { Pane } from './api'
 import { useModal } from './hooks'
 import { Bone } from './Skeleton'
@@ -23,12 +23,17 @@ const nowSeconds = () => serverNow() / 1000
 const WHO: Record<string, string> = { you: '', codex: 'Codex', claude: 'Claude', antigravity: 'Antigravity' }
 const byLabel = (by: string) => by === 'you' ? '' : `Set by ${WHO[by.split(':')[0]] || by}`
 
-/** A quick pick keeps its schedule until the text changes, including the local date of a wall-time pick. */
-export interface When { text: string; picked?: Schedule }
+/** A quick pick keeps the device moment of the click until the text changes. Its time is read from that moment on
+ *  the current server-time estimate, so a reply that corrects the clock also corrects "In 1 h" and "Tomorrow". */
+export interface When { text: string; picked?: number }
 const EMPTY: When = { text: '' }
 
+const pickedSchedule = (when: When, zone: string, reference?: WallOffset | null): Schedule | null =>
+  when.picked === undefined ? null
+    : quickPicks(serverTimeAt(when.picked) / 1000, zone, reference).find(pick => pick.typed === when.text)?.schedule ?? null
+
 function useSchedule(api: Api, when: When, now: number, onClock: (now: number) => void, zone: string, reference?: WallOffset | null) {
-  const request = useMemo(() => when.picked ?? parseWhen(when.text, now, zone, reference),
+  const request = useMemo(() => pickedSchedule(when, zone, reference) ?? parseWhen(when.text, now, zone, reference),
     [when, now, zone, reference])
   const wallTime = request && 'when' in request ? request : null
   const wall = wallTime?.when, wallZone = wallTime?.zone
@@ -66,9 +71,11 @@ function useSchedule(api: Api, when: When, now: number, onClock: (now: number) =
     ? { when: new Date(nextClockTime * 1000).toISOString(), zone: wallZone }
     : request
   // A reply can correct the clock between render and submit. Refresh typed instants and keep previewed wall times.
-  const save = (submittedAt: number) => !when.picked && body && 'due' in body
-    ? parseWhen(when.text, submittedAt, zone, reference) ?? body
-    : body
+  const save = (submittedAt: number) => {
+    const picked = pickedSchedule(when, zone, reference)
+    if (picked) return picked
+    return body && 'due' in body ? parseWhen(when.text, submittedAt, zone, reference) ?? body : body
+  }
   return { time, save, invalid: !!when.text.trim() && request === null,
     pending: wallTime !== null && resolved === undefined, unavailable: resolved?.unavailable,
     error: resolved?.error, retry: () => setAttempt(value => value + 1) }
@@ -94,7 +101,7 @@ function WhenField({ id, when, onChange, schedule, now, label, picks }: {
     {error && <button type="button" className="secondary sm" onClick={() => { retry(); input.current?.focus() }}>Retry time check</button>}
     {picks && <div className="reminder-picks" role="group" aria-label="Quick times">
       {picks.map(pick => <button key={pick.label} type="button" className="secondary sm reminder-pick"
-        aria-pressed={when.picked !== undefined && value === pick.typed} onClick={() => onChange({ text: pick.typed, picked: pick.schedule })}>{pick.label}</button>)}
+        aria-pressed={when.picked !== undefined && value === pick.typed} onClick={() => onChange({ text: pick.typed, picked: Date.now() })}>{pick.label}</button>)}
     </div>}
   </div>
 }
@@ -275,7 +282,13 @@ export function RemindersSheet({ api, polled, panes, current, onOpenPane, onOpen
     ? tasks.data.tasks.filter(task => tasks.data!.sources.some(source => source.id === task.source && source.enabled)).length : null
   const strip = useRef<HTMLDivElement>(null)
   const [now, setNow] = useState(nowSeconds)
-  useEffect(() => { const timer = setInterval(() => setNow(nowSeconds()), 15000); return () => clearInterval(timer) }, [])
+  useEffect(() => {
+    const tick = () => setNow(nowSeconds())
+    const timer = setInterval(tick, 15000)
+    // A corrected clock estimate moves quick picks, "has passed" checks and labels at once, not on the next tick.
+    window.addEventListener(CLOCK_CHANGED, tick)
+    return () => { clearInterval(timer); window.removeEventListener(CLOCK_CHANGED, tick) }
+  }, [])
   const [text, setText] = useState('')
   const [when, setWhen] = useState<When>(EMPTY)
   const [repeat, setRepeat] = useState<RepeatChoice>(NO_REPEAT)
@@ -298,11 +311,6 @@ export function RemindersSheet({ api, polled, panes, current, onOpenPane, onOpen
   const reference = data?.now_local
   const zoneName = reminderZoneLabel(zone, now, reference)
   const schedule = useSchedule(api, when, now, setNow, zone, reference)
-  const pickAt = (next: When, at: number): When => {
-    if (!next.picked) return next
-    const pick = quickPicks(at, zone, reference).find(pick => pick.typed === next.text)
-    return { text: next.text, picked: pick?.schedule }
-  }
   const at = schedule.time?.due ?? null
   const ready = !!text.trim() && (at !== null ? at > now : schedule.unavailable) && choiceValid(repeat)
   const add = async (event: FormEvent) => {
@@ -323,8 +331,8 @@ export function RemindersSheet({ api, polled, panes, current, onOpenPane, onOpen
       if (isClockRefusal(error)) {
         const correctedAt = nowSeconds()
         setNow(correctedAt)
-        if (when.picked) {
-          const corrected = pickAt(when, correctedAt)
+        if (when.picked !== undefined) {
+          const corrected = { text: when.text, picked: Date.now() }
           setWhen(current => current === when ? corrected : current)
         }
       }
@@ -372,9 +380,8 @@ export function RemindersSheet({ api, polled, panes, current, onOpenPane, onOpen
         onChange={event => setText(event.target.value)}
         onKeyDown={event => { if (event.key === 'Enter' && (event.metaKey || event.ctrlKey)) void add(event) }} />
       <WhenField id={`${ids}-when`} when={when} onChange={next => {
-        const at = nowSeconds()
-        setNow(at)
-        setWhen(pickAt(next, at))
+        setNow(nowSeconds())
+        setWhen(next)
       }} schedule={schedule} now={now} label={zoneName} picks={quickPicks(now, zone, reference)} />
       <RepeatField id={`${ids}-repeat`} value={repeat} at={at} local={schedule.time?.due_local} onChange={setRepeat} />
       {current && <label className="reminder-link-tab"><input type="checkbox" checked={linkTab} onChange={event => setLinkTab(event.target.checked)} />

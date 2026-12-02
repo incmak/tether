@@ -150,3 +150,20 @@ test('The first attempt sends its operation ID and write headers', async () => {
   })
   assert.equal((await post(client)).reminder.id, 'R1')
 })
+
+test('A reply that moves the server-time estimate by more than a second announces the change once', async () => {
+  const device = Date.UTC(2026, 0, 1)
+  const events = []
+  let response
+  const client = api(async () => response, true, AbortSignal, {
+    Date: { now: () => device, parse: Date.parse }, localStorage: { getItem: () => null, setItem: () => {} },
+    window: { dispatchEvent: event => events.push(event.type) }, Event: class { constructor(type) { this.type = type } },
+  })
+  const dated = at => Response.json({}, { headers: { Date: new Date(at).toUTCString(), 'Cache-Control': 'no-store' } })
+  response = dated(device + 4 * 3_600_000)
+  await client.request('reminders')
+  assert.equal(client.serverTimeAt(device - 1000), device + 4 * 3_600_000 - 1000)
+  response = dated(device + 4 * 3_600_000)
+  await client.request('reminders')
+  assert.deepEqual(events.filter(type => type === client.CLOCK_CHANGED), [client.CLOCK_CHANGED])
+})

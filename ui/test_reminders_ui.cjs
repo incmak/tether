@@ -77,7 +77,7 @@ async function fixtureServer(t) {
 async function open(t, browser, origin, viewport, {
   records = [], panes = [PANE], selected = PANE.id, layout = 'islands', theme = 'light', now = NOW,
   loadGate, failFirst = false, go = true, zone = KOLKATA, holdPrefsSave = false, wallTimes = KOLKATA_TIMES,
-  nowLocal, browserZone, skew = 0,
+  nowLocal, browserZone, skew = 0, dated,
 } = {}) {
   const context = await browser.newContext({ viewport, serviceWorkers: 'block', reducedMotion: 'reduce', timezoneId: 'UTC' })
   const prefs = prefsStore({ zone })
@@ -118,7 +118,9 @@ async function open(t, browser, origin, viewport, {
         const first = ++reads === 1
         if (first && loadGate) await loadGate
         if (first && failFirst) return route.fulfill({ status: 503, json: { error: 'Reminders fixture unavailable' } })
-        const headers = skew ? { Date: new Date(now * 1000).toUTCString(), 'Cache-Control': 'no-store' } : undefined
+        // dated.at: the server time this list reply states, or null for a reply without a usable Date.
+        const at = dated ? dated.at : skew ? now : null
+        const headers = at !== null ? { Date: new Date(at * 1000).toUTCString(), 'Cache-Control': 'no-store' } : undefined
         return route.fulfill({ headers, json: { reminders: [...live.values()], deleted: [...deleted.values()], now, now_local: nowLocal } })
       }
       if (endpoint.startsWith('reminders/')) {
@@ -250,7 +252,8 @@ async function post(page, action, trigger, status = 200) {
   assert.match(request.headers()['x-tether-op'], /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/)
   if (action !== 'add') return body
   const { created, ...reminder } = body
-  const now = await page.evaluate(() => Date.now() / 1000)
+  // The operation time is the server-time estimate: the device clock plus the offset from the last dated reply.
+  const now = await page.evaluate(() => (Date.now() + (Number(localStorage.getItem('tether.server-clock-offset')) || 0)) / 1000)
   assert.ok(Number.isFinite(created) && Math.abs(now - created) < 60)
   assert.equal(request.headers()['x-tether-op-created'], String(created))
   return reminder
@@ -658,6 +661,25 @@ test('Reminders in Chromium', async t => {
       await evening.waitFor({ state: eveningBefore ? 'hidden' : 'visible' })
       assert.deepEqual(await post(page, 'add', () => button(sheet, 'Add reminder').click()), {
         text: 'Keep the time I picked', ...expected, repeat: null,
+      })
+    })
+  }
+
+  for (const [label, now, skew, expected] of [
+    ['In 1 h', NOW, 14400, { due: NOW + 3600 }],
+    ['Tomorrow 10:00', Date.parse('2026-11-18T17:30:00Z') / 1000, 10800, KOLKATA_TOMORROW],
+  ]) {
+    await t.test(`${label} follows a server clock correction that arrives after the pick`, async t => {
+      // The device clock is ahead and no reply has stated the server time yet, so the first estimate is the device clock.
+      const dated = { at: null }
+      const { page, sheet } = await open(t, browser, origin, phone, { now, skew, dated })
+      await sheet.getByRole('textbox', { name: 'Remind me to' }).fill('Use the corrected clock')
+      await button(sheet, label).click()
+      dated.at = now
+      await page.evaluate(() => window.dispatchEvent(new Event('tether-reminders-changed')))
+      await page.waitForFunction(offset => Number(localStorage.getItem('tether.server-clock-offset')) === offset, -skew * 1000)
+      assert.deepEqual(await post(page, 'add', () => button(sheet, 'Add reminder').click()), {
+        text: 'Use the corrected clock', ...expected, repeat: null,
       })
     })
   }
