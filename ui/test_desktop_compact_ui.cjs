@@ -88,6 +88,12 @@ async function fixture(context, server, options = {}) {
     localStorage.setItem('tether.backlog.seen', '1')
     if (navigator.connection) Object.defineProperty(navigator.connection, 'saveData', { value: true })
   }, preferences)
+  if (options.overlay) await page.addInitScript(({ left, right, height }) => {
+    const overlay = Object.assign(new EventTarget(), { visible: true,
+      getTitlebarAreaRect: () => new DOMRect(left, 0, innerWidth - left - right, height),
+    })
+    Object.defineProperty(navigator, 'windowControlsOverlay', { value: overlay })
+  }, options.overlay)
   await page.routeWebSocket('**/*', socket => socket.close())
   await page.route('**/*', async route => {
     const url = new URL(route.request().url())
@@ -157,9 +163,15 @@ async function fixture(context, server, options = {}) {
       }
       return json(history())
     }
-    return json(replies[endpoint] ?? {})
+    return json(options.replies?.[endpoint] ?? replies[endpoint] ?? {})
   })
   await page.goto(origin + '/chat/?session=%251', { waitUntil: 'domcontentloaded' })
+  if (options.overlay) await page.evaluate(() => {
+    // Match the installed-window stylesheet with the fixture overlay geometry.
+    for (const sheet of document.styleSheets) for (const rule of sheet.cssRules) {
+      if (rule instanceof CSSMediaRule && rule.conditionText === '(display-mode: window-controls-overlay)') rule.media.mediaText = 'all'
+    }
+  })
   return { page, errors, actions, requests }
 }
 
@@ -171,6 +183,96 @@ async function capture(page, name) {
   await page.evaluate(() => document.fonts.ready)
   await page.screenshot({ path: path.join(SHOTS, name + '.png'), animations: 'disabled' })
 }
+
+test('every desktop rail control and badge fits inside the rail', async t => {
+  const server = await serverForTest()
+  t.after(() => server.close())
+  const browser = await getBrowser()
+  t.after(() => browser.close())
+  const failures = []
+  for (const count of [9, 99, 100]) {
+    const rows = Array.from({ length: count }, (_, index) => index + 2)
+    const sessions = [makePane(1, 'Current chat'), ...rows.map(id => makePane(id, `Waiting chat ${id}`, {
+      ask: { pane: `%${id}`, thread: `fixture-${id}`, since: now - id, next: 'Check the plan', kind: 'question' },
+    }))]
+    const context = await browser.newContext({ viewport: { width: 1366, height: 768 }, serviceWorkers: 'block' })
+    try {
+      const { page, errors } = await fixture(context, server, { sessions, preferences: { attention: true }, replies: {
+        'projects/backlog': { ...replies['projects/backlog'], text: rows.map(id => `- [ ] Fixture item (claude · pane %2) #B${id}`).join('\n') },
+        reminders: { now, reminders: rows.map(id => ({ ...replies.reminders.reminders[0], id: `R${id}` })) },
+        'work/board': { ...replies['work/board'], items: rows.map(id => ({ id: `REL-${id}`, project: 'Release',
+          title: `Decision ${id}`, stage: 'needs', updated: now - id, tabs: [], refs: [], history: [],
+          ask: { id: `ask-${id}`, at: now - id, q: 'Approve the plan?', options: ['Yes', 'No'] },
+        })) },
+      } })
+      const rail = page.locator('.app-rail')
+      const sessionsPanel = rail.getByRole('button', { name: 'Sessions panel', exact: true })
+      const inset = async () => {
+        const [box, button] = await Promise.all([rail.boundingBox(), sessionsPanel.boundingBox()])
+        return { top: button.y - box.y, side: Math.max(button.x - box.x, box.x + box.width - button.x - button.width) }
+      }
+      await visible(sessionsPanel)
+      const openInset = await inset()
+      t.diagnostic(`1366×768, Sessions open, top ${openInset.top}px, side ${openInset.side}px`)
+      if (openInset.top < openInset.side) failures.push(`Sessions open: ${JSON.stringify(openInset)}`)
+      await sessionsPanel.click()
+      const badges = [/^Sessions panel,/, /^Home,/, /^Needs you,/, /^Backlog,/, /^Reminders,/, /^Work board,/, /^Open the oldest waiting tab,/]
+      for (const name of badges) {
+        const badge = rail.getByRole('button', { name }).locator('.desktop-rail-badge')
+        await visible(badge.filter({ hasText: count > 99 ? /^99\+$/ : new RegExp(`^${count}$`) }))
+      }
+      for (const [width, height] of [[1366, 768], [1280, 720]]) {
+        await page.setViewportSize({ width, height })
+        const geometry = await rail.evaluate(nav => {
+          const rail = nav.getBoundingClientRect()
+          const bounds = [...nav.querySelectorAll('button, [role=status], .desktop-rail-badge')].map(element => {
+            const box = element.getBoundingClientRect()
+            const { left, top, right } = element.closest('button')?.getBoundingClientRect() ?? box
+            return { name: element.closest('button')?.ariaLabel ?? element.ariaLabel,
+              badge: element.matches('.desktop-rail-badge'),
+              insets: [box.left - rail.left, rail.right - box.right, box.top - rail.top],
+              inButton: box.left >= left && box.right <= right && box.top >= top,
+            }
+          })
+          return { bounds, badgeRight: Math.min(...bounds.filter(item => item.badge).map(item => item.insets[1])) }
+        })
+        const label = `${width}×${height} count ${count}`
+        t.diagnostic(`${label}, minimum badge right inset ${geometry.badgeRight}px`)
+        for (const { name, badge, insets, inButton } of geometry.bounds) {
+          if (!inButton || insets.some(px => px < 4)) failures.push(`${label}: ${name}${badge ? ' badge' : ''} ${insets.join(', ')} px`)
+        }
+        const [first] = geometry.bounds
+        if (first.insets[2] < Math.max(...first.insets.slice(0, 2))) failures.push(`${label}: Sessions top is smaller than its side inset`)
+      }
+      assert.deepEqual(errors, [])
+    } finally {
+      await context.close()
+    }
+  }
+  assert.deepEqual(failures, [])
+})
+
+test('installed window keeps the same Sessions top inset below its controls', async t => {
+  const server = await serverForTest()
+  t.after(() => server.close())
+  const browser = await getBrowser()
+  t.after(() => browser.close())
+  const context = await browser.newContext({ viewport: { width: 1366, height: 768 }, serviceWorkers: 'block' })
+  t.after(() => context.close())
+  const overlay = { left: 96, right: 180, height: 38 }
+  const { page, errors } = await fixture(context, server, { overlay })
+  const rail = page.locator('.app-rail[data-wco="l"]')
+  const row = rail.locator('.desktop-rail-panel')
+  const button = row.getByRole('button', { name: 'Sessions panel', exact: true })
+  await visible(button)
+  const [railBox, rowBox, buttonBox] = await Promise.all([rail.boundingBox(), row.boundingBox(), button.boundingBox()])
+  const top = buttonBox.y - railBox.y
+  const side = railBox.x + railBox.width - buttonBox.x - buttonBox.width
+  t.diagnostic(`1366×768 installed window, top ${top}px, overlay ${overlay.height}px, side ${side}px`)
+  assert.equal(rowBox.height, overlay.height + 40)
+  assert.ok(top - overlay.height >= side)
+  assert.deepEqual(errors, [])
+})
 
 test('desktop rail owns workspace, tools, status and shortcuts', async t => {
   await mkdir(SHOTS, { recursive: true })
@@ -198,12 +300,13 @@ test('desktop rail owns workspace, tools, status and shortcuts', async t => {
     const { width, height } = item.getBoundingClientRect()
     return [width, height]
   }))
-  assert.ok(itemSizes.every(([width, height]) => width === 36 && height === 34))
+  assert.deepEqual(itemSizes[0], [36, 32])
+  assert.ok(itemSizes.slice(1).every(([width, height]) => width === 36 && height === 34))
   const history = await rail.locator('.app-rail-history button').evaluateAll(buttons => buttons.map(el => {
     const { x, y, width, height } = el.getBoundingClientRect()
     return { x, y, width, height }
   }))
-  assert.deepEqual(history.map(({width,height}) => [width,height]), Array(4).fill([22,22]))
+  assert.deepEqual(history.map(({width,height}) => [width,height]), Array(4).fill([15,22]))
   assert.equal(history[1].x - history[0].x, 24)
   assert.equal(history[2].y - history[0].y, 24)
   const sidebarToggle = button(/^Sessions panel/)
