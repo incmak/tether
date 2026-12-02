@@ -21,6 +21,8 @@ MODES = {'default': '', 'plan': '⏸ plan mode on', 'acceptEdits': '⏵⏵ accep
 TURN_MAX_AGE = 1800
 LINEAGE_DEPTH = 32
 LINEAGE_HISTORY = 8
+LINEAGE_FRESH = 5  # seconds: a hook's own wrapper processes start this close to the hook
+PROC = Path('/proc')
 
 
 def valid_session(session):
@@ -47,26 +49,38 @@ def valid_lineage(lineage):
     return True
 
 
-def process_lineage():
+def _proc_stat(pid, proc):
+    """(parent pid, start ticks) from /proc/PID/stat. The start ticks are what procinfo.start_ticks returns."""
+    data = (proc / str(pid) / 'stat').read_bytes()
+    fields = data[data.rindex(b')') + 2:].split()
+    return int(fields[1]), fields[19].decode('ascii')
+
+
+def process_lineage(proc=None):
+    """[pid, start ticks] of the hook's ancestors, nearest first.
+
+    The agent starts each hook through a new short-lived wrapper (Claude Code: `/bin/sh -c`). Leave out the leading
+    ancestors that started less than LINEAGE_FRESH seconds before the hook, so one session keeps one chain across
+    its events. macOS has no /proc: it records nothing (B570 limit; see the backlog)."""
     chain = []
+    if sys.platform == 'darwin':
+        return chain
+    proc = PROC if proc is None else proc
     try:
-        if sys.flags.isolated:
-            here = str(Path(__file__).resolve().parent)
-            if here not in sys.path:
-                sys.path.insert(0, here)  # python -I omits the script's folder.
-        import procinfo
-        if procinfo.DARWIN:  # The parent reader starts ps on macOS.
-            return chain
-        pid = os.getppid()
-        for _ in range(LINEAGE_DEPTH):
-            if pid <= 1:
+        _, own = _proc_stat('self', proc)
+        cut = int(own) - LINEAGE_FRESH * os.sysconf('SC_CLK_TCK')
+        pid, fresh = os.getppid(), True
+        for _ in range(2 * LINEAGE_DEPTH):
+            if pid <= 1 or len(chain) >= LINEAGE_DEPTH:
                 break
-            started = procinfo.start_ticks(pid)
+            parent, started = _proc_stat(pid, proc)
             if not valid_process_identity(pid, started):
                 break
-            chain.append([pid, started])
-            pid = procinfo.parent(pid)
-    except Exception:
+            fresh = fresh and int(started) >= cut
+            if not fresh:
+                chain.append([pid, started])
+            pid = parent
+    except (OSError, ValueError, IndexError, UnicodeDecodeError):
         pass  # Keep the pairs read before the process lookup failed.
     return chain
 

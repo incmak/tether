@@ -380,10 +380,11 @@ def review_gate_records():
 
 
 @lru_cache(maxsize=256)
-def _review_gate_lineage(path, size, mtime_ns):
+def _review_gate_lineage(path, size, mtime_ns, inode):
+    # The hook replaces the file by a rename, so the inode changes on each write even when size and mtime do not.
     with open(path, 'rb', opener=lambda name, flags: os.open(name, flags | os.O_NONBLOCK)) as stream:
         info = os.fstat(stream.fileno())
-        if not stat.S_ISREG(info.st_mode) or (info.st_size, info.st_mtime_ns) != (size, mtime_ns):
+        if not stat.S_ISREG(info.st_mode) or (info.st_size, info.st_mtime_ns, info.st_ino) != (size, mtime_ns, inode):
             raise OSError('Hook state changed before it could be read')
         state = json.load(stream)
     if not isinstance(state, dict) or state.get('session_id') != path.stem:
@@ -409,7 +410,7 @@ def review_gate_rows(entry, source, thread, threshold):
             info = path.stat()
             if not stat.S_ISREG(info.st_mode):
                 continue
-            lineage = _review_gate_lineage(path, info.st_size, info.st_mtime_ns)
+            lineage = _review_gate_lineage(path, info.st_size, info.st_mtime_ns, info.st_ino)
         except (OSError, ValueError, RecursionError):
             continue
         for row in candidates:
