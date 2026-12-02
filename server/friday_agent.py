@@ -1070,9 +1070,26 @@ def _bare(text):
 
 # One spoken word has several spellings: "O.K.", "OK" and "okay"; "all right" and "alright".
 SPOKEN_SPELLINGS = {'okay': 'ok', 'allright': 'alright'}
-# drop_yes reads a symbol as a gap. A symbol can draw a letter that NFKC does not map (negative squared or
-# circled letters, regional indicators) or be a whole topic name (an emoji).
-NAME_SYMBOLS = frozenset(('Sc', 'Sk', 'Sm', 'So', 'Co', 'Cn', 'Cs'))
+# drop_yes reads every character that is not a letter or digit as a gap, so the only letters of a delete yes are its
+# closed words. A gap character can draw a letter that NFKC does not map (negative squared or circled letters,
+# regional indicators), turn into letters under NFKC ("™" as "TM"), or be a whole topic name ("#️⃣", an emoji). So a
+# gap may hold only spaces, combining marks, format characters and this plain sentence punctuation.
+PLAIN_ANSWER_MARKS = frozenset('.,!?;:\'"-()\u2013\u2014\u2026\u201c\u201d') | frozenset(_MARK_FOLDS)
+
+
+def _plain_answer_char(char):
+    """A letter, digit, space, mark or format character, a PLAIN_ANSWER_MARKS character, or one that NFKC turns into
+    only those marks and spaces (full-width "，" or "！" from a CJK keyboard). "™" turns into letters: not plain."""
+    category = unicodedata.category(char)
+    if char.isspace() or char in PLAIN_ANSWER_MARKS or category[0] in 'LN' or category in ('Mn', 'Mc', 'Cf'):
+        return True
+    folded = unicodedata.normalize('NFKC', char)
+    return folded != char and all(part.isspace() or part in PLAIN_ANSWER_MARKS for part in folded)
+
+
+def _name_chars(text):
+    """The characters of every form of a name, without spaces."""
+    return {char for form in _name_forms(text) for char in form if not char.isspace()}
 
 
 def _name_words(text):
@@ -1086,13 +1103,18 @@ def _name_words(text):
 
 
 def drop_answer_names_other(text, pending, topics):
-    """True when an answer word could name another saved topic, in any form of the answer or the title, or when
-    another topic is saved and the answer keeps a symbol after every fold."""
+    """True when another topic is saved and the answer could name it: a form of the answer holds a character that is
+    not plain (see PLAIN_ANSWER_MARKS), shares a character with a title that has no letter or digit ("?!"), or has a
+    word that could name the title in any of its forms."""
     others = [topic for topic in topics if topic['id'] != pending.target[0]]
-    if others and any(unicodedata.category(char) in NAME_SYMBOLS
-                      for char in _bare(unicodedata.normalize('NFKC', fold_marks(text)))):
-        return True
+    if not others:
+        return False
     forms = _name_forms(text)
+    if not all(map(_plain_answer_char, ''.join(forms))):
+        return True
+    chars = _name_chars(text)
+    if any(not _name_words(topic['title']) and chars & _name_chars(topic['title']) for topic in others):
+        return True
     words = _name_words(text)
     for candidate in words.union(*(form.split() for form in forms)):
         try:

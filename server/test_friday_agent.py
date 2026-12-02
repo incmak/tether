@@ -1195,6 +1195,19 @@ class FridayRulesTests(unittest.TestCase):
                 (('All Right',), 'Alright, go ahead', True),
                 (('Alright',), 'All right, go ahead', True),
                 (('Release Notes',), 'Okay, go ahead.', False),
+                # A gap character that names a topic by itself, or that NFKC turns into letters ("™" as "TM").
+                (('™',), 'Yes™, go ahead.', True),
+                (('℠',), 'Yes℠, go ahead.', True),
+                (('#\ufe0f\u20e3',), 'Yes,#\ufe0f\u20e3, go ahead.', True),
+                (('Release Notes',), 'Yes™, go ahead.', True),
+                ((), 'Yes™, go ahead.', False),
+                # A title with no letter or digit, made of characters a plain answer may hold.
+                (('?!',), 'Yes! Go ahead.', True),
+                (('\u0301',), 'Yes \u0301 go ahead', True),
+                (('Release Notes',), 'Yes! Go ahead.', False),
+                (('Release Notes',), 'Yes, that\u2019s it.', False),
+                (('Release Notes',), 'Yes\uff0cdelete it\uff01', False),
+                (('\uff01',), 'Yes\uff0cdelete it\uff01', True),
                 (('Good Start', 'Good Ending'), 'Yes, good, delete it', True),
                 (('Yes',), 'Yes', True),
                 (('Yes',), 'yeah', False),
@@ -4285,7 +4298,8 @@ class FridayAPITests(unittest.IsolatedAsyncioTestCase):
                               ('Café Ops', 'Yes, \u24b8\u24b6\u24bb\u24ba\u0301, delete it.'),
                               ('Ops IT', 'Yes, \u24be\u200b\u24c9, go ahead.'),
                               ('IT', 'Yes, \U0001F178\U0001F183, go ahead.'), ('OK', 'Okay, go ahead.'),
-                              ('All Right', 'Alright, go ahead')):
+                              ('All Right', 'Alright, go ahead'), ('™', 'Yes™, go ahead.'),
+                              ('℠', 'Yes℠, go ahead.'), ('#\ufe0f\u20e3', 'Yes,#\ufe0f\u20e3, go ahead.')):
             with self.subTest(title=title, answer=answer), TemporaryDirectory() as root, \
                     patch.object(notes.paths, 'friday_notes', return_value=Path(root)), patch('sys.stderr'):
                 notes.hold('Auth', ['Rotate the key.'])
@@ -4344,7 +4358,8 @@ class FridayAPITests(unittest.IsolatedAsyncioTestCase):
             auth = notes.hold('Auth', ['Rotate the key.'])
             notes.hold('Release Notes', ['Tell the team.'])
             session, readback = await self.tool_flow('Drop the auth notes', [('', 1, [call])])
-            for answer in ('Yes, delete it.', 'Yes'):
+            for answer in ('Yes, delete it.', 'Yes', 'Yes, that\u2019s it.', 'Yes. Go ahead!',
+                           'Yes\uff0cdelete it\uff01'):
                 with self.subTest(answer=answer):
                     confirmed, frames = await self.answer_drop_readback(session, readback, answer, call)
                     self.assertEqual(frames.count(('dispatch', 'drop_notes')), 1)
