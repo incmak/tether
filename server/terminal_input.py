@@ -15,6 +15,7 @@ import unicodedata
 import uuid
 
 from antigravity import process_start, ROOT as AGY_ROOT, CACHE as AGY_CACHE, capture_notices, current_report, BUSY_STATES
+import antigravity
 import antigravity_provider
 from quota_notices import capture as capture_quota_notices
 from codex_provider import PROFILE_NAME
@@ -2065,22 +2066,46 @@ def unqueue(entry, run=subprocess.run, sleep=time.sleep, *, _size_retry=True):
     return text
 
 
-AGY_BUSY = detection_rules.pattern('antigravity', 'AGY_BUSY')
+class DeliveryUnknown(RuntimeError):
+    def __init__(self, evidence):
+        super().__init__('Delivery unknown. Check the Antigravity terminal before sending again.')
+        self.evidence = evidence
 
 
-def confirm_delivery(entry, sent, run):
-    """Antigravity sometimes drops a message right after it starts or refreshes, with an empty box and no error. Its screen
-    then never shows the text, so a message missing from the screen after a moment is reported instead of silently lost."""
-    if entry.get('agent') != 'antigravity' or sent.startswith('/') or len(sent) < 3:
-        return
-    for _ in range(8):
-        time.sleep(.5)
-        screen = capture_screen(entry, 200, run)
-        # Taken if the text is on screen (the pane can cut or rewrap it, so only its start is compared), or if the agent is
-        # visibly busy: a message sent while it works may be queued out of sight.
-        if sent[:15] in ''.join(screen.split()) or AGY_BUSY.search(joined_lines(screen.splitlines()[-8:])):
-            return
-    raise RuntimeError('Antigravity did not take the message. Send it again.')
+def antigravity_submit(entry, message, run):
+    """Send Enter once. A fresh native user step in the selected conversation confirms delivery."""
+    time.sleep(.2)  # Let the bracketed paste finish before Enter.
+    verify(entry, run)
+    pid = entry['owner_pid']
+    thread = entry['thread']
+    pending = entry.get('pending_conversation')
+    live = antigravity.live_entry([pid])  # Only the process's own presence lock can prove a bound thread.
+    same_process = live.get('process_start') == entry['process_start']
+    if same_process and not live.get('pending_conversation') and live['thread'] != thread:
+        raise ConversationChanged('The Antigravity conversation changed. Reload its tab.')
+    stamp, after = None, None
+    if same_process and live['thread'] == thread:
+        stamp, after, _ = antigravity.delivery_log(live['transcript'])
+    evidence = {'after': after, 'since': int(time.time()), 'key': antigravity.attempt_key(message)}
+    try:
+        run([paths.TMUX, 'send-keys', '-t', entry['id'], 'Enter'], check=True, capture_output=True, timeout=5)
+        if after is not None:
+            for _ in range(8):
+                time.sleep(.5)
+                live = antigravity.live_entry([pid])
+                if live.get('process_start') != entry['process_start']:
+                    break
+                if live.get('pending_conversation'):
+                    continue
+                if live['thread'] != thread and not (pending and live.get('pending_thread') == thread):
+                    break
+                stamp, _, confirmed = antigravity.delivery_log(live['transcript'], stamp, thread=live['thread'], **evidence)
+                if confirmed:
+                    verify({**entry, **live, 'pending_conversation': False}, run)
+                    return 'submitted'
+    except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as exc:
+        raise DeliveryUnknown(evidence) from exc
+    raise DeliveryUnknown(evidence)
 
 
 def leave_scrollback(entry, run=subprocess.run):
@@ -2103,6 +2128,7 @@ def submit(entry, message, run=subprocess.run):
     empty_prompt(entry, run)
     parts = [message]
     codex_drafts = ()
+    agy_prompt = entry['agent'] == 'antigravity' and not re.match(r'^/[\w.:-]+(?:\s|$)', message.lstrip())
     if entry['agent'] == 'codex':
         # Codex can consume a whole paste as an image. Give each upload its own paste and keep the prose separate.
         image = rf'(?<!\S)({re.escape(str(uploads.ROOT))}/[A-Za-z0-9._-]+\.(?i:png|jpe?g|gif|webp))(?=\s|$)'
@@ -2124,6 +2150,8 @@ def submit(entry, message, run=subprocess.run):
         verify(entry, run)
         if approval(capture(entry, run)):
             raise RuntimeError('An approval appeared during delivery. Check Termius before retrying.')
+        if agy_prompt:
+            return antigravity_submit(entry, message, run)
         # The agent can swallow an Enter that arrives right behind a bracketed paste, leaving the
         # message sitting in the input box; confirm the box emptied and press Enter again if not.
         sent = ''.join(message.split())
@@ -2149,7 +2177,6 @@ def submit(entry, message, run=subprocess.run):
                     raise
                 return  # no input box on screen any more: a menu or picker took the Enter
             if not any(draft):
-                confirm_delivery(entry, sent, run)
                 return
             # Agents mark picker rows (/model ...) like the input line. A mismatch means a menu opened, except for
             # Claude paste placeholders: the box was empty before our paste, so these still hold our unsent message.
@@ -2160,7 +2187,11 @@ def submit(entry, message, run=subprocess.run):
                 return
         raise DraftError('The message reached the agent input but was not submitted. Clear it, then send again.')
     finally:
-        run([paths.TMUX, 'delete-buffer', '-b', buffer], check=False, capture_output=True, timeout=5)
+        try:
+            run([paths.TMUX, 'delete-buffer', '-b', buffer], check=False, capture_output=True, timeout=5)
+        except (OSError, subprocess.SubprocessError):
+            if not agy_prompt:
+                raise
 
 
 AGENT_TITLES = {'claude': 'Claude', 'codex': 'Codex'}

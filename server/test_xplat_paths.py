@@ -1,5 +1,6 @@
 """macOS discovery and host samples, forced on Linux without real processes."""
 import unittest_isolated  # noqa: F401  (B290: isolate before fixtures)
+import json
 import os
 from pathlib import Path
 import pwd
@@ -46,6 +47,7 @@ class TestStoreIsolation(unittest.TestCase):
                                 cwd=Path(__file__).resolve().parent, env={'PATH': os.defpath, **env},
                                 capture_output=True, text=True, timeout=10)
         self.assertEqual(result.returncode, 0, result.stderr)
+        return result.stdout
 
     def test_first_import_during_test_execution_isolates(self):
         with tempfile.TemporaryDirectory() as original_home:
@@ -123,6 +125,45 @@ class TestStoreIsolation(unittest.TestCase):
                 assert paths.HOME == Path.home() == real_home, paths.HOME
                 assert paths.CACHE == real_home / '.cache/mobile-tmux', paths.CACHE
         ''')
+
+    def shared_roots_in_child(self, **env):
+        return json.loads(self.run_child('''
+            import json
+            import paths
+            print(json.dumps(paths.shared_roots()))
+        ''', **env))
+
+    def test_shared_roots_track_service_overrides(self):
+        from friday_proxy import compare
+
+        parent = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        home = parent / 'home'
+        baseline = self.shared_roots_in_child(HOME=str(home))
+        self.assertEqual(baseline, {
+            'notes': str(home / '.tether/friday-notes'), 'tether': str(home / '.tether'),
+            'config': str(home / '.config/mobile-tmux'), 'cache': str(home / '.cache/mobile-tmux'),
+        })
+        self.assertEqual(self.shared_roots_in_child(HOME=str(home)), baseline)
+        for override, names in [
+            ('TETHER_FRIDAY_NOTES', ['notes']),
+            ('TETHER_HOME', ['notes', 'tether']),
+            ('MOBILE_TMUX_CACHE', ['cache']),
+            ('MOBILE_TMUX_CONFIG', ['config']),
+            ('MOBILE_TMUX_HOME', ['cache', 'config', 'notes', 'tether']),
+        ]:
+            with self.subTest(override=override):
+                other = self.shared_roots_in_child(HOME=str(home), **{override: str(parent / 'other')})
+                self.assertEqual(compare(baseline, other), ('split', names))
+
+    def test_shared_roots_resolve_symlinks(self):
+        parent = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        home = parent / 'home'
+        notes = home / '.tether/friday-notes'
+        notes.mkdir(parents=True)
+        alias = parent / 'alias'
+        alias.symlink_to(notes, target_is_directory=True)
+        self.assertEqual(self.shared_roots_in_child(HOME=str(home), TETHER_FRIDAY_NOTES=str(alias)),
+                         self.shared_roots_in_child(HOME=str(home)))
 
 
 class XplatPathsTests(unittest.TestCase):

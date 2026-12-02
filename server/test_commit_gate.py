@@ -454,6 +454,71 @@ class Evaluate(unittest.TestCase):
                 command = f'git commit --allow-empty -F draft.txt {operator}draft.txt'
                 self.assertEqual(self.verdict(command), ('unknown', 'parse'))
 
+    def test_output_redirects_that_can_write_the_message_file_are_unknown(self):
+        draft = self.cwd / 'draft.txt'
+        draft.write_text(f'Title\n\n{STAMP}\n')
+        (self.cwd / 'sub/draft.txt').write_text(draft.read_text())
+        (self.cwd / 'link.txt').symlink_to(draft)
+        os.link(draft, self.cwd / 'hardlink.txt')
+        commands = (
+            'git commit --allow-empty -F draft.txt >draft.txt',
+            'git commit --allow-empty -F draft.txt 2>./draft.txt',
+            '>draft.txt git commit --file=draft.txt >/dev/null',
+            'git commit -Fdraft.txt >&link.txt',
+            'git commit -F draft.txt 3>>hardlink.txt',
+            'git -C sub commit -F ../draft.txt >draft.txt',
+            'git -C sub commit -F draft.txt >sub/draft.txt',
+            'cd sub && git commit -F ../draft.txt 2>../draft.txt',
+            '>draft.txt; git commit -F draft.txt',
+            'git commit -F draft.txt | : >draft.txt',
+            'git commit -F draft.txt && true & : >draft.txt',
+            "git commit -F draft.txt >\"$(cat <<'EOF'\ndraft.txt\nEOF\n)\"",
+        )
+        for command in commands:
+            with self.subTest(command=command):
+                self.assertEqual(self.verdict(command), ('unknown', 'file'))
+
+    def test_disjoint_redirects_keep_a_message_file_readable(self):
+        for draft in (self.cwd / 'draft.txt', self.cwd / 'sub/draft.txt', self.cwd / '2'):
+            draft.write_text(f'Title\n\n{STAMP}\n')
+        for command in ('git commit -F draft.txt', 'git commit -F draft.txt <draft.txt',
+                        'git commit -F 2 1>&2', 'git commit -F draft.txt >new.log',
+                        'git -C sub commit -F draft.txt >draft.txt', 'git commit -F draft.txt; : >draft.txt',
+                        'git commit -F draft.txt; true & : >draft.txt',
+                        'git commit -F draft.txt\ntrue & : >draft.txt'):
+            with self.subTest(command=command):
+                self.assertEqual(self.verdict(command), ('pass', ''))
+
+    def test_ordinary_links_keep_disjoint_redirects_readable(self):
+        (self.cwd / 'linked').symlink_to('sub', target_is_directory=True)
+        (self.cwd / 'out.log').symlink_to('sub/new.log')
+        (self.cwd / 'sub/out.log').touch()
+        for name, message, expected in (('draft.txt', f'Title\n\n{STAMP}\n', ('pass', '')),
+                                        ('nostamp.txt', 'Title\n', ('missing', 'no-line'))):
+            (self.cwd / 'sub' / name).write_text(message)
+            for command in (f'git commit -F linked/{name} 2>/dev/null',
+                            f'git commit -F sub/{name} >linked/out.log 2>&1',
+                            f'git commit -F sub/{name} >out.log'):
+                with self.subTest(command=command):
+                    self.assertEqual(self.verdict(command), expected)
+
+    def test_process_relative_paths_make_message_redirects_uncertain(self):
+        for name in ('draft.txt', 'other.txt'):
+            (self.cwd / name).write_text(f'Title\n\n{STAMP}\n')
+        (self.cwd / 'root').symlink_to('/', target_is_directory=True)
+        (self.cwd / 'shell-output').symlink_to('root/proc/self/cwd/draft.txt')
+        # Reserve a descriptor on a separate file so the preview cannot reuse it for its draft read.
+        with (self.cwd / 'other.txt').open() as other:
+            fd = other.fileno()
+            for command in (f'git commit -F draft.txt {fd}<draft.txt >/dev/fd/{fd}',
+                            f'git commit -F draft.txt {fd}<draft.txt >/proc/self/fd/{fd}',
+                            f'git commit -F /dev/fd/{fd} {fd}>draft.txt',
+                            'git commit -F draft.txt 2>/dev/stderr',
+                            'git commit -F draft.txt >/dev/../proc/self/cwd/draft.txt',
+                            'git commit -F draft.txt >shell-output'):
+                with self.subTest(command=command):
+                    self.assertEqual(self.verdict(command), ('unknown', 'file'))
+
     def test_an_earlier_command_stops_the_message_file_read(self):
         (self.cwd / 'msg.txt').write_text('Old draft\n')
         self.assertEqual(commit_gate.evaluate('git commit -F msg.txt', str(self.cwd))['verdict'], 'missing')
