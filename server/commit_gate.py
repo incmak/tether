@@ -1138,9 +1138,17 @@ def _tree(folder):
     return root if os.path.isabs(root) else None
 
 
-def live_worktree_root(folder):
-    """The top-level folder of the worktree Git resolves from folder now, or None when Git cannot tell."""
-    return _tree(folder)
+def live_checkout(folder):
+    """(top-level folder, Git directory key) of the checkout Git resolves from folder, both from one Git call, or None
+    when Git cannot tell. The key is None when that Git directory cannot be read after the call. A path with a newline,
+    or a Git without --path-format (it prints the option back), gives None."""
+    shown = _git(folder, 'rev-parse', '--path-format=absolute', '--show-toplevel', '--absolute-git-dir', text=False)
+    if shown is None or shown.returncode != 0:
+        return None
+    lines = os.fsdecode(shown.stdout).removesuffix('\n').split('\n')
+    if len(lines) != 2 or not all(os.path.isabs(line) for line in lines):
+        return None
+    return lines[0], git_dir_key(_git_dir_identity(Path(lines[1])))
 
 
 def _git_path(folder, *args, deadline=None):

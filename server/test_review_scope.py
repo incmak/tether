@@ -84,20 +84,48 @@ class ReviewFolderTests(unittest.TestCase):
         self.assertNotEqual(self.git('rev-parse', 'HEAD', cwd=folder), head)
 
     @contextmanager
-    def failed_row_head_read(self, folder, *, simulate=False):
+    def failed_row_head_read(self, folder, *, simulate=False, read_first=None):
         read_head = review_scope.head
         reads = []
 
         def head(path):
             if path != str(folder):
                 return read_head(path)
-            result = None if simulate and not reads else read_head(path)
+            if not reads and read_first is not None:
+                result = read_first(path, read_head)
+            else:
+                result = None if simulate and not reads else read_head(path)
             reads.append(result)
             return result
 
         with patch.object(review_scope, 'head', side_effect=head):
             yield
         self.assertIn(None, reads, 'Expected a failed HEAD read for the gate row')
+
+    def nested_gate_row(self, name, *, linked=False):
+        outer = self.work.parent / name
+        nested = outer / 'nested'
+        self.git('init', '-q', str(outer))
+        check = self.gate_fields(outer, unborn=True)
+        self.log.write_bytes(self.line(**check))
+        if linked:
+            # Keep the linked metadata under outer/.git so it moves with the outer checkout.
+            self.git('fetch', '-q', str(self.start), 'main', cwd=outer)
+            self.git('worktree', 'add', '-qb', name, str(nested), 'FETCH_HEAD', cwd=outer)
+        else:
+            self.git('init', '-q', str(nested))
+        self.git('commit', '-qm', 'Nested change', '--allow-empty', cwd=nested)
+        (nested / 'subdir').mkdir()
+        return outer, nested, server.commit_gate.git_dir_key(check['git_dir'])
+
+    def replace_outer_checkout(self, outer, nested, *, nested_repo=False):
+        outer.rename(outer.with_name(outer.name + '-moved'))
+        self.git('init', '-q', str(outer))
+        self.git('commit', '-qm', 'Replacement outer', '--allow-empty', cwd=outer)
+        (nested / 'subdir').mkdir(parents=True)
+        if nested_repo:
+            self.git('init', '-q', str(nested))
+            self.git('commit', '-qm', 'Replacement nested', '--allow-empty', cwd=nested)
 
     def test_aborted_new_request_uses_older_landed_worktree(self):
         self.entry['agent'] = 'codex'
@@ -269,15 +297,15 @@ class ReviewFolderTests(unittest.TestCase):
                         target = server._review_target(entry)
                     with self.failed_row_head_read(outer):
                         scope = server.review_scope_of(entry)
-                    self.assertEqual(target, (str(fallback), None))
                     self.assertIsNotNone(scope)
                     self.assertEqual(scope['commit'], expected_head)
                     key = server.commit_gate.live_git_dir_key(str(fallback))
                     self.assertIsNotNone(key)
+                    self.assertEqual(target, (str(fallback), key))
                     self.assertEqual(scope['git_dir'], dict(zip(('path', 'dev', 'ino'), key)))
 
     def test_failed_row_head_read_pins_row_identity_when_top_level_unreadable(self):
-        read_top = server.commit_gate.live_worktree_root
+        read_checkout = server.commit_gate.live_checkout
         for kind in ('root', 'subdir'):
             for lookup in (server._review_target, server.review_scope_of):
                 with self.subTest(fallback=kind, lookup=lookup.__name__):
@@ -295,12 +323,12 @@ class ReviewFolderTests(unittest.TestCase):
                     fallback_path = str(fallback.resolve())
                     gap_reads = []
 
-                    def top(path):
+                    def checkout(path):
                         if path != fallback_path or gap_reads:
-                            return read_top(path)
+                            return read_checkout(path)
 
                         def read_in_gap():
-                            gap_reads.append(read_top(path))
+                            gap_reads.append(read_checkout(path))
                             self.assertIsNone(gap_reads[0])
 
                         self.replace_worktree(folder, during_move=read_in_gap)
@@ -308,7 +336,7 @@ class ReviewFolderTests(unittest.TestCase):
                         return gap_reads[0]
 
                     with (self.failed_row_head_read(folder, simulate=True),
-                          patch.object(server.commit_gate, 'live_worktree_root', side_effect=top)):
+                          patch.object(server.commit_gate, 'live_checkout', side_effect=checkout)):
                         found = lookup(entry)
                     self.assertEqual(gap_reads, [None])
                     replacement_key = server.commit_gate.live_git_dir_key(str(fallback))
@@ -338,7 +366,7 @@ class ReviewFolderTests(unittest.TestCase):
 
     def test_unreadable_top_level_outside_row_keeps_path_scope(self):
         self.log.write_bytes(self.line())
-        with patch.object(server.commit_gate, 'live_worktree_root', return_value=None):
+        with patch.object(server.commit_gate, 'live_checkout', return_value=None):
             with self.failed_row_head_read(self.work, simulate=True):
                 target = server._review_target(self.entry)
             with self.failed_row_head_read(self.work, simulate=True):
@@ -349,6 +377,134 @@ class ReviewFolderTests(unittest.TestCase):
         key = server.commit_gate.live_git_dir_key(str(self.start))
         self.assertIsNotNone(key)
         self.assertEqual(scope['git_dir'], dict(zip(('path', 'dev', 'ino'), key)))
+
+    def test_failed_row_head_read_pins_row_identity_when_git_resolves_a_parent(self):
+        read_checkout = server.commit_gate.live_checkout
+        for kind, replace in (('linked', False), ('linked', True), ('independent', False)):
+            for fallback_kind in ('root', 'subdir'):
+                for lookup in (server._review_target, server.review_scope_of):
+                    with self.subTest(kind=kind, replace=replace, fallback=fallback_kind, lookup=lookup.__name__):
+                        name = f'parent-{kind}-{replace}-{fallback_kind}-{lookup.__name__}'
+                        folder = self.start / name
+                        moved = self.work.parent / name
+                        if kind == 'linked':
+                            self.git('worktree', 'add', '-qb', name, str(folder))
+                        else:
+                            self.git('init', '-q', str(folder))
+                            self.git('commit', '-qm', 'Row start', '--allow-empty', cwd=folder)
+                        check = self.gate_fields(folder, 'Nested change')
+                        self.git('commit', '-qm', 'Nested change', '--allow-empty', cwd=folder)
+                        self.log.write_bytes(self.line(**check))
+                        row_key = server.commit_gate.git_dir_key(check['git_dir'])
+                        fallback = folder if fallback_kind == 'root' else folder / 'subdir'
+                        entry = {**self.entry, 'cwd': str(fallback)}
+
+                        def move_then_read(path, read_head):
+                            if kind == 'linked':
+                                self.git('worktree', 'move', str(folder), str(moved))
+                            else:
+                                folder.rename(moved)
+                            result = read_head(path)
+                            self.assertIsNone(result)
+                            fallback.mkdir(parents=True)
+                            return result
+
+                        def checkout(path):
+                            found = read_checkout(path)
+                            self.assertIsNotNone(found)
+                            self.assertEqual(found[0], str(self.start.resolve()))
+                            if replace:
+                                if fallback != folder:
+                                    fallback.rmdir()
+                                self.git('worktree', 'add', '-qb', name + '-replacement', str(folder), 'main')
+                                fallback.mkdir(exist_ok=True)
+                            return found
+
+                        with (self.failed_row_head_read(folder, read_first=move_then_read),
+                              patch.object(server.commit_gate, 'live_checkout', side_effect=checkout) as live):
+                            result = lookup(entry)
+                        live.assert_called_once_with(str(fallback.resolve()))
+                        self.assertIsNotNone(row_key)
+                        if lookup is server._review_target:
+                            self.assertEqual(result, (str(fallback), row_key))
+                        else:
+                            self.assertIsNone(result)
+
+    def test_failed_row_head_read_carries_nested_identity_through_scope_read(self):
+        read_checkout = server.commit_gate.live_checkout
+        cases = (
+            ('independent', 'plain'), ('subdir', 'plain'), ('linked', 'plain'),
+            ('independent', 'intact'), ('independent', 'repo'),
+        )
+        for kind, replacement in cases:
+            with self.subTest(fallback=kind, replacement=replacement):
+                name = f'stale-{kind}-{replacement}'
+                outer, nested, _ = self.nested_gate_row(name, linked=kind == 'linked')
+                fallback = nested / 'subdir' if kind == 'subdir' else nested
+                expected_head = self.git('rev-parse', 'HEAD', cwd=nested)
+                entry = {**self.entry, 'cwd': str(fallback)}
+
+                def checkout(path):
+                    found = read_checkout(path)
+                    self.assertIsNotNone(found)
+                    self.assertEqual(found[0], str(nested.resolve()))
+                    self.assertIsNotNone(found[1])
+                    if replacement != 'intact':
+                        self.replace_outer_checkout(outer, nested, nested_repo=replacement == 'repo')
+                        self.assertNotEqual(self.git('rev-parse', 'HEAD', cwd=fallback), expected_head)
+                        self.assertNotEqual(server.commit_gate.live_git_dir_key(path), found[1])
+                    return found
+
+                with (self.failed_row_head_read(outer),
+                      patch.object(server.commit_gate, 'live_checkout', side_effect=checkout) as live):
+                    scope = server.review_scope_of(entry)
+                live.assert_called_once_with(str(fallback.resolve()))
+                if replacement == 'intact':
+                    self.assertIsNotNone(scope)
+                    self.assertEqual(scope['commit'], expected_head)
+                else:
+                    self.assertIsNone(scope)
+
+    def test_failed_row_head_read_pins_row_when_nested_identity_unreadable(self):
+        read_git = server.commit_gate._git
+        for linked in (False, True):
+            for lookup in (server._review_target, server.review_scope_of):
+                with self.subTest(linked=linked, lookup=lookup.__name__):
+                    outer, nested, row_key = self.nested_gate_row(f'stat-{linked}-{lookup.__name__}', linked=linked)
+                    old_git_dir = Path(self.git('rev-parse', '--absolute-git-dir', cwd=nested))
+                    entry = {**self.entry, 'cwd': str(nested)}
+                    gap_reads = []
+
+                    def git(folder, *args, **kwargs):
+                        result = read_git(folder, *args, **kwargs)
+                        if '--show-toplevel' in args and not gap_reads:
+                            self.assertIsNotNone(result)
+                            self.assertEqual(result.returncode, 0)
+                            gap_reads.append(os.fsdecode(result.stdout).splitlines()[0])
+                            self.replace_outer_checkout(outer, nested)
+                            self.assertFalse(old_git_dir.exists())
+                        return result
+
+                    with self.failed_row_head_read(outer), patch.object(server.commit_gate, '_git', side_effect=git):
+                        result = lookup(entry)
+                    self.assertEqual(gap_reads, [str(nested.resolve())])
+                    self.assertIsNotNone(row_key)
+                    if lookup is server._review_target:
+                        self.assertEqual(result, (str(nested), row_key))
+                    else:
+                        self.assertIsNone(result)
+
+    def test_live_checkout_reads_strict_output(self):
+        for stdout, returncode in ((b'--path-format=absolute\n/a\n/a/.git\n', 0),
+                                   (b'/a\nrelative/.git\n', 0), (b'/a\n/a/.git\n', 128)):
+            with self.subTest(stdout=stdout, returncode=returncode):
+                result = subprocess.CompletedProcess(['git'], returncode, stdout=stdout)
+                with patch.object(server.commit_gate, '_git', return_value=result):
+                    self.assertIsNone(server.commit_gate.live_checkout(str(self.start)))
+
+        key = server.commit_gate.live_git_dir_key(str(self.start))
+        self.assertIsNotNone(key)
+        self.assertEqual(server.commit_gate.live_checkout(str(self.start)), (str(self.start.resolve()), key))
 
     def test_cached_scope_rejects_replacement_after_fingerprint(self):
         self.log.write_bytes(self.line())

@@ -437,30 +437,35 @@ def _review_target(entry):
     if after is not None:
         return folder, None
     fallback = agent_folder(entry)
-    # B524: the selected row's HEAD read failed, for example between a worktree move and the add of its replacement.
-    # A fallback in that row's worktree is checked against the row's identity, not against what is there now.
-    if unread is not None and fallback and _in_row_worktree(fallback, unread['folder']):
-        return fallback, commit_gate.git_dir_key(unread.get('git_dir'))
+    if unread is not None and fallback:
+        return fallback, _fallback_git_dir(fallback, unread)
     return fallback, None
 
 
-def _in_row_worktree(path, root):
-    """Whether path is in the worktree at root, after symlinks. A path under root that is its own Git checkout (a
-    nested repository or linked worktree) is not. When Git cannot read the top-level folder (a moved worktree), a path
-    under root is: the row's identity then decides, as it does for a replacement whose top-level folder is root."""
+def _fallback_git_dir(path, row):
+    """B524: the identity that binds the agent folder after the selected row's HEAD read failed, for example between a
+    worktree move and the add of its replacement. A folder outside the row's folder (after symlinks) gets None, and
+    review_scope_of reads its identity. A folder under it keeps the row's identity, unless one Git call finds a
+    checkout whose top-level folder is strictly below the row's folder (a nested repository or linked worktree) and
+    reads its Git directory: the folder then keeps that checkout's identity, so a later swap at that path is not bound.
+    A top-level folder at or above the row's folder is not a distinct checkout: after a move, Git can resolve the
+    row's old path to the parent checkout."""
     try:
-        path, root = os.path.realpath(path), os.path.realpath(root)
+        path, root = os.path.realpath(path), os.path.realpath(row['folder'])
     except (OSError, TypeError, ValueError):
-        return False
-    if path != root and not path.startswith(root.rstrip(os.sep) + os.sep):
-        return False
-    top = commit_gate.live_worktree_root(path)
-    if top is None:
-        return True
+        return commit_gate.git_dir_key(row.get('git_dir'))
+    below = root.rstrip(os.sep) + os.sep
+    if path != root and not path.startswith(below):
+        return None
+    row_key = commit_gate.git_dir_key(row.get('git_dir'))
+    found = commit_gate.live_checkout(path)
+    if found is None or found[1] is None:
+        return row_key
     try:
-        return os.path.realpath(top) == root
+        nested = os.path.realpath(found[0]).startswith(below)
     except (OSError, TypeError, ValueError):
-        return True
+        return row_key
+    return found[1] if nested else row_key
 
 
 def review_folder(entry):
