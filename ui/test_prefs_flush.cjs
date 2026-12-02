@@ -1751,3 +1751,49 @@ test('an older rejected zone shows no notice after another tab edits it', async 
     queuedZone: 'Pacific/Auckland', zoneBeforeSave: 'Pacific/Auckland', zoneAfterSave: 'Pacific/Auckland',
   })
 })
+
+for (const order of ['B rejected first', 'A retried first']) for (const [key, initial, rejected, replacement, external] of [
+  ['sidePins', [{ pane: '%1', note: 'Last synced note' }], [{ pane: '%1', note: 'x'.repeat(61) }],
+    [{ pane: '%2', note: 'y'.repeat(61) }], [{ pane: '%3', note: 'Other device' }]],
+  ['hosts', [], [{ name: 'x'.repeat(41), url: 'https://example.test' }],
+    [{ name: 'y'.repeat(41), url: 'https://b.example.test' }], [{ name: 'Other device', url: 'https://c.example.test' }]],
+]) {
+  test(`a rejected replacement of a held ${key} edit keeps its marker, ${order}`, async () => {
+    const tabs = storage({ tabs: true })
+    const server = sharedPrefs({ [key]: initial })
+    const aStorage = tabs.tab()
+    const { setItem } = aStorage
+    let atQuota = false
+    aStorage.setItem = (storageKey, value) => {
+      if (atQuota && storageKey === rejectedKey) throw new DOMException('Quota reached', 'QuotaExceededError')
+      setItem(storageKey, value)
+    }
+    const a = prefsHarness(undefined, server.get, () => {
+      atQuota = true
+      throw new api.ApiError(400, `Invalid preference: ${key}.`)
+    }, aStorage)
+    const b = prefsHarness(undefined, server.get, () => { throw new api.ApiError(400, `Invalid preference: ${key}.`) }, tabs.tab())
+    const [, updateA] = await a.pull()
+    const [, updateB] = await b.pull()
+    updateA(() => ({ [key]: rejected }))
+    await a.flush()
+    await settle()
+    updateB(() => ({ [key]: replacement }))
+    await settle()
+    if (order === 'A retried first') { await a.pull(); await settle() }
+    await b.flush()
+    await settle()
+    assert.ok(JSON.parse(tabs.tab().getItem(rejectedKey) ?? '{}').keys?.includes(key), 'B wrote its marker')
+    atQuota = false
+    await a.pull()
+    await settle()
+    assert.ok(JSON.parse(aStorage.getItem(rejectedKey) ?? '{}').keys?.includes(key), 'B’s marker survives A’s retry')
+    server.post({ [key]: external })
+    await a.pull()
+    await b.pull()
+    await settle()
+    const reload = prefsHarness(undefined, server.get, server.post, tabs.tab())
+    const [current] = await reload.pull()
+    assert.deepEqual(plain(current[key]), replacement, 'reload keeps B’s rejected value')
+  })
+}

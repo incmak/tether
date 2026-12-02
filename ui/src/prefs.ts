@@ -373,7 +373,8 @@ export function usePrefs() {
   const missed = useRef(new Set<SharedKey>())
   const persist = useCallback(() => {
     let marks = localRejections.current
-    // A held key that a tab of this browser stored again since is that newer value: it needs no marker and no hold.
+    // A held key that a tab of this browser stored again since is that tab's newer value. This tab drops its hold, and
+    // its marker for the key follows storage again: a marker there belongs to the other tab's value.
     const heldKeys = Object.keys(held.current) as SharedKey[]
     if (heldKeys.length) {
       let disk: Prefs | undefined
@@ -381,7 +382,9 @@ export function usePrefs() {
       for (const key of heldKeys) {
         if (!disk || !differs(disk[key], held.current[key])) continue
         delete held.current[key]
-        marks = localRejections.current = { ...changeRejections(marks, { remove: [key] }), unsaved: marks.unsaved }
+        const unsaved = new Set(marks.unsaved)
+        unsaved.delete(key)
+        marks = localRejections.current = loadRejections({ ...changeRejections(marks, { remove: [key] }), unsaved })
       }
     }
     // Retry a marker write that failed. Once the marker is stored, its key can leave the queue.
