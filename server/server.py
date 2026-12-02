@@ -249,11 +249,9 @@ def deliver_reminder_push(reminder):
 
 
 REMINDERS = reminders.Ticker({'push': deliver_reminder_push, 'ping': urgent_ping.remind})
-_QUIET_HELPERS = set()
 NOTIFIER = push.Notifier(notify, watching, levels=push.pane_levels, delivery=push.delivery_settings,
                         context=lambda entry: notification_context(entry),
-                        finished_low=lambda entry: review_links.in_parent_stage(entry['id'], entry.get('thread')),
-                        quiet=lambda entry: entry['id'] in _QUIET_HELPERS)
+                        finished_low=lambda entry: review_links.in_parent_stage(entry['id'], entry.get('thread')))
 WORK_WATCHER = work_api.Watcher(notify, delivery=push.delivery_settings)
 # The worktree sweep (B210), the weekly clean-up check (B211) and the daily ops report (B212).
 UPKEEP = upkeep_api.Upkeep(notify, push.delivery_settings)
@@ -564,37 +562,17 @@ def review_work_mark(entry):
         return None
 
 
-def _helper_always_shown(entry, shown):
-    if not isinstance(shown, dict) or not isinstance(saved := shown.get(entry['id']), dict):
-        return False
-    if not isinstance(saved.get('dir'), str) or 'thread' not in saved:
-        return False
-    saved_thread = saved['thread']
-    if saved_thread is not None and not isinstance(saved_thread, str):
-        return False
-    thread = entry.get('thread')
-    return (saved['dir'] == home_path(tab_folder(entry))
-            and (thread == saved_thread or thread is None or saved_thread is None))
-
-
 def _observe_push(entries):
-    global _QUIET_HELPERS
     try:
-        fields = helper_tabs.listing_fields(subprocess.run, entries)
-        prefs = prefs_sync.load()['prefs']
-        shown = prefs.get('shownHelpers')
-        # Hiding is on unless the synced value is explicitly false.
-        _QUIET_HELPERS = {entry['id'] for entry in entries
-                          if prefs.get('hideHelpers') is not False
-                          and fields.get(entry['id'], {}).get('helper') is True
-                          and not _helper_always_shown(entry, shown)}
+        options = helper_tabs.read_panes(subprocess.run)
+        opened = {pane for pane, option in options.items() if option.record and option.record['owner_pane'] != pane}
     except Exception as exc:
-        _QUIET_HELPERS = set()
-        print(f'helper notification visibility failed: {exc!r}', file=sys.stderr)
+        opened = set()
+        print(f'push tab ownership read failed: {exc!r}', file=sys.stderr)
     for entry in entries:
         try:
             if entry.get('owner_pid') and entry.get('writable'):
-                NOTIFIER.observe(entry, shared_status(entry))
+                NOTIFIER.observe(entry, shared_status(entry), opened_by_tab=entry['id'] in opened)
         except Exception:  # one odd pane must never stop the monitor for everyone
             continue
 
@@ -1594,6 +1572,7 @@ def codex_metrics(config, reported_usage, model='', effort='', credits=None, *, 
 
 
 NOTIFICATION_TAIL_BYTES = 256 * 1024
+NOTIFICATION_TAIL_MAX_BYTES = 32 * 1024 * 1024
 
 
 def notification_records(entry, *, with_offset=False, require_read=False):
@@ -1660,7 +1639,13 @@ def task_user_prompt_at(entry):
 
 
 def notification_context(entry):
-    records = notification_records(entry, with_offset=True, require_read=True)
+    tail_bytes = NOTIFICATION_TAIL_BYTES
+    while True:
+        records, whole = _transcript_tail_records(entry, tail_bytes, whole=True, with_offset=True, require_read=True)
+        if (whole or tail_bytes >= NOTIFICATION_TAIL_MAX_BYTES or notification_priority.turn_source(
+                entry['agent'], records, distinguish_missing=True) not in ('unknown', 'unknown-background')):
+            break
+        tail_bytes = min(tail_bytes * 4, NOTIFICATION_TAIL_MAX_BYTES)
     return notification_reply(entry, records), records
 
 

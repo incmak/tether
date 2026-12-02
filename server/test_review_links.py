@@ -79,7 +79,7 @@ def guard_subprocess(test):
 
 def isolate_notice_monitor(test):
     guard_subprocess(test)
-    test.enterContext(patch.object(server.helper_tabs, 'listing_fields', return_value={}))
+    test.enterContext(patch.object(server.helper_tabs, 'read_panes', return_value={}))
     # Keep the monitor loop real. Other observers can read or write panes,
     # start background jobs, or change shared state between tests.
     for observer in (
