@@ -184,6 +184,31 @@ async function capture(page, name) {
   await page.screenshot({ path: path.join(SHOTS, name + '.png'), animations: 'disabled' })
 }
 
+async function assertRailItems(rail, usageCount) {
+  await visible(rail.getByRole('button', { name: /^Work board/ }))
+  const items = await rail.locator('button.app-rail-button').evaluateAll(buttons => buttons.map(button => {
+    const label = button.querySelector('.desktop-rail-label')
+    if (!label) return { name: button.ariaLabel }
+    const box = button.getBoundingClientRect()
+    const { top, right, bottom, left } = label.getBoundingClientRect()
+    // Include the SVG inside Figure, which can extend beyond its wrapper in a short item.
+    // Running uses a dot and count. Usage uses a percentage, bar, and sometimes a model name.
+    const marks = [...button.querySelectorAll(':scope > :not(.desktop-rail-label), .desktop-rail-figure > :not(.desktop-rail-badge)')]
+      .map(mark => mark.getBoundingClientRect())
+    const hasVisibleMark = marks.length > 0 && marks.every(mark => mark.width > 0 && mark.height > 0)
+    return { label: label.textContent, width: box.width, height: box.height,
+      markGap: hasVisibleMark ? Math.min(...marks.map(mark => top - mark.bottom)) : 0,
+      fits: top >= box.top && right <= box.right && bottom <= box.bottom && left >= box.left &&
+        label.scrollWidth <= label.clientWidth && label.scrollHeight <= label.clientHeight }
+  }))
+  const labels = ['Home', 'Chats', 'Files', 'Terminals', 'More', 'Layout', 'Panels', 'Needs you',
+    'Backlog', 'Reminders', 'Board', 'Waiting', 'Running', ...Array(usageCount).fill('Usage'), 'Settings']
+  assert.deepEqual(items.map(item => item.label), labels)
+  assert.deepEqual(items.filter(item => !(item.markGap > 0)), [], 'Every icon or meter must end above its label with space between them')
+  assert.deepEqual(items.filter(item => item.width !== 54 || item.height !== 44 || !item.fits), [],
+    'Every labeled rail item must fit its 54 × 44 px box')
+}
+
 test('every desktop rail control and badge fits inside the rail', async t => {
   const server = await serverForTest()
   t.after(() => server.close())
@@ -374,8 +399,6 @@ test('the 60 px desktop rail labels its destinations and opens More beside the r
   t.after(() => server.close())
   const browser = await getBrowser()
   t.after(() => browser.close())
-  const labels = ['Home', 'Chats', 'Files', 'Terminals', 'More', 'Layout', 'Panels', 'Needs you',
-    'Backlog', 'Reminders', 'Board', 'Waiting', 'Running', 'Usage', 'Settings']
   if (process.env.SHOTS) await mkdir(SHOTS, { recursive: true })
   for (const overlay of [undefined, { left: 96, right: 118, height: 42 }]) {
     const context = await browser.newContext({ viewport: { width: 1280, height: 720 }, reducedMotion: 'reduce', serviceWorkers: 'block' })
@@ -390,17 +413,7 @@ test('the 60 px desktop rail labels its destinations and opens More beside the r
       assert.equal(await rail.getByRole('button', { name: 'Chats', exact: true }).getAttribute('aria-current'), 'page')
       for (const theme of ['light', 'dark']) {
         await page.evaluate(value => { document.documentElement.dataset.theme = value }, theme)
-        const items = await rail.locator('.desktop-rail-label').evaluateAll(elements => elements.map(el => {
-          const item = el.closest('button')
-          const { width, height } = item.getBoundingClientRect()
-          const { top, right, bottom, left } = el.getBoundingClientRect()
-          const box = item.getBoundingClientRect()
-          return { label: el.textContent, width, height,
-            fits: top >= box.top && right <= box.right && bottom <= box.bottom && left >= box.left &&
-              el.scrollWidth <= el.clientWidth && el.scrollHeight <= el.clientHeight }
-        }))
-        assert.deepEqual(items.map(item => item.label), labels)
-        assert.ok(items.every(item => item.width === 54 && item.height === (item.label === 'Waiting' ? 28 : 44) && item.fits), JSON.stringify(items))
+        await assertRailItems(rail, 1)
         assert.ok(await rail.locator('.desktop-rail-scroll').evaluate(el => el.scrollHeight === el.clientHeight))
         await more.press('Enter')
         await visible(menu)
@@ -847,6 +860,8 @@ test('rail usage geometry keeps Work board reachable at both laptop sizes and un
       await visible(usage.filter({ hasText: 'Claude' }))
       await visible(usage.filter({ hasText: 'Codex' }))
       assert.deepEqual(await usage.locator('small').allTextContents(), ['Claude', 'Codex'])
+      if (width === 1280) await page.evaluate(() => { document.documentElement.dataset.theme = 'dark' })
+      await assertRailItems(rail, 2)
       counts.push(await usage.count())
       const geometry = await rail.evaluate(el => {
         const rect = selector => el.querySelector(selector).getBoundingClientRect()
@@ -869,10 +884,7 @@ test('rail usage geometry keeps Work board reachable at both laptop sizes and un
       assert.equal(geometry.overlap, false, label)
       assert.equal(geometry.railOverflow, 0, label)
       assert.ok(geometry.sideInset >= 2 && geometry.verticalInset >= 4, label)
-      if (width === 1280 && process.env.SHOTS) {
-        await page.evaluate(() => { document.documentElement.dataset.theme = 'dark' })
-        await capture(page, `usage-two-${titlebar ? 'installed' : 'browser'}-1280x720-dark`)
-      }
+      if (width === 1280 && process.env.SHOTS) await capture(page, `usage-two-${titlebar ? 'installed' : 'browser'}-1280x720-dark`)
       const bottom = rail.locator('.desktop-rail-bottom')
       const bottomBeforeScroll = await bottom.boundingBox()
       const board = rail.getByRole('button', { name: /^Work board/ })

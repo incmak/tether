@@ -152,9 +152,8 @@
 }
 .desktop-rail-connection { height: 16px; color: var(--attention); }
 .desktop-rail-connection svg { width: 16px; height: 16px; }
-.app-rail .desktop-rail-oldest { height: 28px; gap: 0; background: var(--attention); color: var(--bg); }
-.desktop-rail-oldest svg { width: 12px; height: 12px; }
-.app-rail .desktop-rail-oldest:hover { background: var(--attention); color: var(--bg); filter: brightness(1.08); }
+.app-rail .desktop-rail-oldest { background: var(--attention); color: var(--bg); }
+.app-rail .app-rail-button.desktop-rail-oldest:hover { background: var(--attention); color: var(--bg); filter: brightness(1.08); }
 .desktop-rail-oldest .desktop-rail-badge { background: var(--bg); color: var(--attention); }
 .desktop-rail-running, .desktop-rail-usage { font-size: 12px; font-weight: 600; font-variant-numeric: tabular-nums; }
 .desktop-rail-usage[data-tone] { gap: 1px; line-height: 1; color: var(--text); }
