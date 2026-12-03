@@ -22,8 +22,9 @@ export function CommandCenterCard({ center, disabled, onAction }: { center: Comm
   const off = disabled || !!busy
   const selected = center.sections.flatMap(section => section.rows.filter(row => row.selected).map(row => ({ section: section.title, row })))[0]
   const selectedKey = selected ? rowKey(selected.section, selected.row) : center.show_more?.selected ? 'more' : ''
-  // The screen shows no task id: Tether cannot tell two tasks with one name apart, so it does not open either.
-  const twin = !!selected && center.sections.some(section => section.title === selected.section && section.rows.filter(row => row.name === selected.row.name).length > 1)
+  // The server opens a task only when the screen proves which task it is (the whole list on screen, a full and
+  // unique name). It says why not, and the card shows that instead of offering a key that always fails.
+  const refusal = selected?.row.open_refusal ?? null
   // Keep the marked row in view inside the list only: scrollIntoView would also scroll the dock past the filters.
   useEffect(() => {
     const box = list.current, row = box?.querySelector<HTMLElement>('[aria-current="true"]')?.closest('li')
@@ -79,11 +80,11 @@ export function CommandCenterCard({ center, disabled, onAction }: { center: Comm
     // A click on the marked row opens it, so opening a task is two clicks at most and never an arrow key.
     return <li key={key}>
       <button type="button" data-row={key} tabIndex={tab(key)} className={item.selected ? 'current' : ''} aria-current={item.selected || undefined} aria-disabled={off || undefined} aria-busy={busy === key || undefined}
-        aria-label={item.selected && !twin ? `Open ${item.name}` : undefined}
-        onClick={() => { if (!(item.selected && twin)) void act(key, item.selected ? { action: 'open', row: target, digest: center.digest, identity: center.details?.identity ?? null } : { action: 'select', row: target }) }}>
+        aria-label={item.selected && !item.open_refusal ? `Open ${item.name}` : undefined}
+        onClick={() => { if (!(item.selected && item.open_refusal)) void act(key, item.selected ? { action: 'open', row: target, digest: center.digest, identity: center.details?.identity ?? null } : { action: 'select', row: target }) }}>
         <span className={`dlg-mark ${tone}`} aria-hidden="true">{item.mark}</span>
         <span className="dlg-row-text"><strong>{item.name}</strong>{(item.status || item.updated) && <small>{[item.status, item.updated].filter(Boolean).join(' · ')}</small>}</span>
-        {item.selected && !twin && <span className="dlg-row-go" aria-hidden="true">{busy === key ? '…' : 'Open'}</span>}
+        {item.selected && !item.open_refusal && <span className="dlg-row-go" aria-hidden="true">{busy === key ? '…' : 'Open'}</span>}
       </button>
     </li>
   }
@@ -100,12 +101,12 @@ export function CommandCenterCard({ center, disabled, onAction }: { center: Comm
       <button type="button" className="cc-link" aria-disabled={off || undefined} aria-busy={busy === 'group' || undefined} onClick={() => void act('group', { action: 'group' })}>{busy === 'group' ? 'Changing…' : 'Change'}</button></p>}
     {/* The keys come before the list: the dock is short, and Back to chat must show without scrolling. */}
     <div className="info-actions dlg-actions cc-actions" role="group" aria-label="Task actions">
-      {button('open', selected ? `Open “${selected.row.name}”` : 'Open task', 'Enter', selected && !twin ? { action: 'open', row: { section: selected.section, name: selected.row.name, occurrence: selected.row.occurrence }, digest: center.digest, identity: details?.identity ?? null } : null, true)}
+      {button('open', selected ? `Open “${selected.row.name}”` : 'Open task', 'Enter', selected && !refusal ? { action: 'open', row: { section: selected.section, name: selected.row.name, occurrence: selected.row.occurrence }, digest: center.digest, identity: details?.identity ?? null } : null, true)}
       {button('new', folder ? `New task in ${folder}` : 'New task', 'N', project ? { action: 'new', folder: project } : null)}
       {center.back && button('back', 'Back to chat', 'Esc', { action: 'back' })}
     </div>
     {/* Why a key is off, next to the keys. */}
-    {twin && <p className="dlg-text dim cc-why">Two tasks have this name here. Open it in the terminal.</p>}
+    {refusal && <p className="dlg-text dim cc-why">{refusal}</p>}
     {!project && <p className="dlg-text dim cc-why">Codex does not show which folder a new task starts in. Mark a task, or widen the terminal so Codex shows its details.</p>}
     {error}
     <div className={details ? "cc-body" : "cc-body solo"}>
@@ -119,7 +120,7 @@ export function CommandCenterCard({ center, disabled, onAction }: { center: Comm
           ...section.rows.map(item => row(section.title, item))])}
         {center.more_below && scroll('Down')}
         {center.show_more && <li className="dlg-more"><button type="button" data-row="more" tabIndex={tab('more')} className={center.show_more.selected ? 'current' : ''} aria-current={center.show_more.selected || undefined}
-          aria-disabled={off || undefined} aria-busy={busy === 'more' || undefined} onClick={() => void act('more', { action: 'more' })}>{busy === 'more' ? 'Loading…' : 'Show more tasks'}</button></li>}
+          aria-disabled={off || undefined} aria-busy={busy === 'more' || undefined} onClick={() => void act('more', { action: 'more' })}>{busy === 'more' || center.show_more.loading ? 'Loading…' : 'Show more tasks'}</button></li>}
       </ul>
       {details && <section className="cc-details" aria-label="Task details">
         <h3 className="dlg-heading">{details.title}</h3>

@@ -347,10 +347,11 @@ export interface DialogHint { keys: { key: string; label: string }[]; effect: st
 export interface ClaudeDialog { title: string; note?: string; tabs?: string[]; tab?: string; tab_focus?: boolean; blocks: DialogBlock[]; hints: DialogHint[]; focus: 'list' | 'search' | 'none'; mode: string; text: string }
 export type DialogAction = { action: 'key'; key: string } | { action: 'row'; row: number; label: string; then?: 'Up' | 'Down' } | { action: 'tab'; tab: string } | { action: 'scale'; value: string } | { action: 'filter'; text: string } | { action: 'subtab'; tab: string } | { action: 'option'; value: string }
 /** Codex's full-screen "Agent command center" (/agents or ←), read from the screen by server/codex_command_center.py. */
-export interface CenterRow { name: string; truncated: boolean; mark: string; status: string | null; updated: string | null; selected: boolean; occurrence: number }
+/** open_refusal: why the server will not open this task (part of the list off screen, a clipped name, a twin), or null. */
+export interface CenterRow { name: string; truncated: boolean; mark: string; status: string | null; updated: string | null; selected: boolean; occurrence: number; open_refusal: string | null }
 export interface CommandCenter { state: 'list' | 'help' | 'locked'; group: string | null; filters: { name: string; count: number; selected: boolean }[]
   /** title, count and total are null for rows whose group header is scrolled above the pane. */
-  sections: { title: string | null; count: number | null; total: number | null; rows: CenterRow[] }[]; more_above: boolean; more_below: boolean; show_more: { selected: boolean } | null
+  sections: { title: string | null; count: number | null; total: number | null; rows: CenterRow[] }[]; more_above: boolean; more_below: boolean; show_more: { selected: boolean; loading: boolean } | null
   /** identity: a hash of the title, Project, Branch and Prompt. Open sends it, so Enter never opens a look-alike task. */
   details: { title: string; status: string | null; fields: { label: string; value: string }[]; blocks: { label: string; text: string }[]; identity: string } | null
   back: boolean; digest: string; message: string | null }

@@ -22,7 +22,7 @@ import zlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, quote, unquote, urlsplit
 
-from agents import claude_consume, claude_snapshot, discover, usage
+from agents import claude_consume, claude_snapshot, codex_recheck, discover, usage
 from agents import records
 import agents
 import audit
@@ -4198,9 +4198,14 @@ class Handler(BaseHTTPRequestHandler):
                 try:
                     with SEND_LOCK:
                         # The command center shows no conversation (from the trust prompt it has none, and Codex then
-                        # titles the pane with the project only), so verify the process and pane, not the thread. act()
-                        # checks the screen itself before each key.
+                        # titles the pane with the project only). Verify the process and pane for every key.
                         verify(config, conversation=False)
+                        if body['action'] in ('fork', 'retry'):
+                            live = codex_recheck(config, subprocess.run)
+                            if (live is None or live.get('pending_conversation') or not live.get('thread')
+                                    or live['thread'] != body.get('thread')):
+                                self.respond(409, {'error': 'This tab changed conversations. Reload it before you try again.'})
+                                return
                         codex_command_center.act(config, body)
                 except codex_command_center.Changed as exc:
                     self.respond(409, {'error': str(exc)})

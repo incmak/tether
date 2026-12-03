@@ -1,6 +1,7 @@
 import unittest_isolated  # noqa: F401
 
 from collections import deque
+from contextlib import contextmanager
 import hashlib
 import io
 import json
@@ -15,6 +16,7 @@ from unittest.mock import Mock, patch
 
 import codex_command_center as center
 import needs
+from own_time import own_time
 import paths
 import prompt_actions
 import server
@@ -26,10 +28,21 @@ ENTRY = {'id': '%832', 'agent': 'codex', 'agent_version': '0.172.0', 'thread': '
 REPLY = {'section': '/tmp/agent-00000/s/000000000000/scratchpad/b832-codex/', 'name': 'Reply ready', 'occurrence': 0}
 ASSESS = {'section': '~/apps/tether', 'name': 'Assess agent decision evidence', 'occurrence': 0}
 DIVIDER = '\x1b[2m│\x1b[0m'
+OPEN_REFUSAL = 'Tether cannot tell this task from another one here. Open it in the terminal view.'
 
 
 def frame(stem):
     return (FIXTURES / (stem + '.ansi')).read_text(encoding='utf-8')
+
+
+def complete_frame(stem):
+    return frame(stem).replace('Show more', ' ' * len('Show more'))
+
+
+def open_refusal(screen, target):
+    section, name, occurrence = (target[key] for key in ('section', 'name', 'occurrence'))
+    return next(row['open_refusal'] for group in center.parse(screen)['sections'] if group['title'] == section
+                for row in group['rows'] if (row['name'], row['occurrence']) == (name, occurrence))
 
 
 def selected(styled, title, occurrence=0):
@@ -49,6 +62,13 @@ def selected(styled, title, occurrence=0):
 
 
 class ParseTests(unittest.TestCase):
+    def test_loading_more_row(self):
+        # Codex 0.172.0 shows "Loading more…" in place of Show more while the next page loads (captured live).
+        loading = center.parse(frame('loading_more_120'))
+        self.assertEqual(loading['show_more'], {'selected': True, 'loading': True})
+        self.assertEqual([(group['count'], group['total']) for group in loading['sections']], [(1, 5)])
+        self.assertEqual(loading['sections'][0]['rows'][0]['open_refusal'], OPEN_REFUSAL)
+
     def test_every_capture(self):
         # stem: (group, selected filter, rows per section, task cursor, Show more selected, details, back, scroll)
         cases = {
@@ -76,7 +96,8 @@ class ParseTests(unittest.TestCase):
             'working_120': ('Project', 'All', [17, 1, 2, 1], None, True, None, True, False),
         }
         special = {'help_120', 'thread_locked_120', 'narrow_60', 'narrow_44', 'chat_after_new_120',
-                   'scrolled_headless_120', 'more_below_120', 'scroll_edge_120', 'scroll_after_up_120'}
+                   'scrolled_headless_120', 'more_below_120', 'scroll_edge_120', 'scroll_after_up_120',
+                   'loading_more_120'}
         self.assertEqual(set(cases) | special, {path.stem for path in FIXTURES.glob('*.ansi')})
         for name, (group, filter_name, sizes, cursor, more, detail, back, above) in cases.items():
             with self.subTest(name=name):
@@ -92,7 +113,7 @@ class ParseTests(unittest.TestCase):
                 self.assertEqual([s['count'] for s in parsed['sections']], sizes)
                 rows = [r for s in parsed['sections'] for r in s['rows']]
                 self.assertEqual([r['name'] for r in rows if r['selected']], [cursor] if cursor else [])
-                self.assertEqual(parsed['show_more'], {'selected': more})
+                self.assertEqual(parsed['show_more'], {'selected': more, 'loading': False})
                 self.assertEqual(parsed['details']['title'] if parsed['details'] else None, detail)
                 self.assertEqual(parsed['back'], back)
                 self.assertEqual(parsed['more_above'], above)
@@ -222,7 +243,7 @@ class ParseTests(unittest.TestCase):
 
     def test_complete_section_counts_and_scroll(self):
         styled = frame('all_120')
-        full = '\n'.join(re.sub('Show more', ' ' * len('Show more'), line) for line in styled.splitlines())
+        full = complete_frame('all_120')
         self.assertIsNone(center.parse(full)['show_more'])
         # Leave the section count as drawn even when only part of the section is visible.
         partial = full.replace('~/apps/tether  9', '~/apps/tether  12', 1).replace(
@@ -264,6 +285,33 @@ class ParseTests(unittest.TestCase):
 
 
 class StatusTests(unittest.TestCase):
+    def test_command_center_wins_over_the_waiting_hook(self):
+        hooks = terminal_input.claude_hooks
+        cache = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.enterContext(patch.object(paths, 'CACHE', cache))
+        self.enterContext(patch.object(terminal_input, '_attention_seen', {}))
+        self.enterContext(patch.object(terminal_input, 'capture_quota_notices'))
+        self.enterContext(own_time(hooks, time=Mock(return_value=110)))
+        (cache / 'hooks').mkdir()
+        (cache / 'hooks' / (ENTRY['thread'] + '.json')).write_text(json.dumps({
+            'session_id': ENTRY['thread'], 'agent': 'codex', 'waiting': True, 'busy': True, 'reported_at': 100,
+        }))
+        self.assertIs(hooks.codex_live(ENTRY)['waiting'], True)
+
+        for stem in ('all_120', 'narrow_60'):
+            with self.subTest(stem=stem):
+                run = Mock(return_value=SimpleNamespace(stdout=frame(stem)))
+                status = terminal_input.live_status(ENTRY, run)
+                self.assertEqual(status['state'], 'Idle')
+                self.assertIsNone(status['approval'])
+                self.assertEqual(status['attention']['reason'], 'command-center')
+                self.assertIsNone(needs.summary(status))
+
+        approval = FIXTURES.with_name('codex_0.170.0_working') / 'approval_reply_quotes_status.ansi'
+        status = terminal_input.live_status(ENTRY, Mock(return_value=SimpleNamespace(stdout=approval.read_text())))
+        self.assertEqual(status['state'], 'Approval')
+        self.assertTrue(status['approval']['options'])
+
     def test_center_is_navigation_when_idle_or_working(self):
         with patch.object(terminal_input, '_attention_seen', {}), patch.object(
                 terminal_input.claude_hooks, 'codex_live', return_value=None), patch.object(
@@ -425,9 +473,9 @@ class ActionTests(unittest.TestCase):
         self.assertEqual(replay.keys, ['Down'])
 
     def test_open_rechecks_the_cursor_and_digest(self):
-        original = frame('all_120')
+        original = complete_frame('all_120')
         digest = center.parse(original)['digest']
-        for changed in (frame('cursor_up2_120'), frame('working_120')):
+        for changed in (complete_frame('cursor_up2_120'), original.replace('Build iPad tab row', 'Build new tab row ')):
             with self.subTest(changed=center.parse(changed)['digest']):
                 replay = Replay(original, changed)
                 with self.assertRaisesRegex(center.Changed, 'Pick the task again'):
@@ -436,12 +484,10 @@ class ActionTests(unittest.TestCase):
                 self.assertEqual(replay.captures, 2)
 
     def test_open_checks_the_details_identity_before_enter(self):
-        # Mak's screen: the row and the details title are cut at different widths. That is the same task.
-        screen = frame('no_thread_120')
-        row = dict(section='~/apps/tether', name='Read and implement the spec in /srv/work/apps…', occurrence=0)
+        screen = complete_frame('all_120')
         identity = center.parse(screen)['details']['identity'].upper()
         replay = Replay(screen, screen, frame('chat_after_new_120'))
-        self.action(replay, 'open', row=row, identity=identity)
+        self.action(replay, 'open', row=REPLY, identity=identity)
         self.assertEqual(replay.keys, ['Enter'])
         # The details pane disappeared while the same row stayed marked.
         no_details = '\n'.join(line.partition(DIVIDER)[0] + (DIVIDER if DIVIDER in line else '')
@@ -449,68 +495,75 @@ class ActionTests(unittest.TestCase):
         self.assertIsNone(center.parse(no_details)['details'])
         replay = Replay(screen, no_details)
         with self.assertRaisesRegex(center.Changed, 'The task details changed. Pick the task again.'):
-            self.action(replay, 'open', row=row, identity=identity)
+            self.action(replay, 'open', row=REPLY, identity=identity)
         self.assertEqual(replay.keys, [])
 
-    def test_open_refuses_twins_even_with_details_identity(self):
-        original = frame('working_120')
-        title = 'Read and implement the spec in /srv/work/apps…'
-        rows = original.splitlines()
-        first, second = [index for index, line in enumerate(rows) if title in line]
-        rows[first], rows[second] = rows[second], rows[first]
-        swapped = '\n'.join(rows)
-        row = dict(section='~/apps/tether', name=title, occurrence=0)
-        # The original frame has no details while Show more is marked. Add the captured details for the marked
-        # task, with the twin's different model on the swapped frame.
-        detail_rows = frame('no_thread_120').splitlines()
-        before, after = [
-            '\n'.join(left + right.partition(DIVIDER)[2] for left, right in
-                      zip(selected(screen, title).splitlines(), details, strict=True))
-            for screen, details in (
-                (original, detail_rows),
-                (swapped, [line.replace('gpt-6.2-sol', 'gpt-6.2-foo') for line in detail_rows]),
-            )
-        ]
-        shown, fresh = center.parse(before), center.parse(after)
-        self.assertEqual(shown['digest'], fresh['digest'])
-        self.assertEqual(shown['details']['blocks'], fresh['details']['blocks'])
-        self.assertEqual(shown['details']['title'], fresh['details']['title'])
-        self.assertNotEqual(shown['details']['fields'], fresh['details']['fields'])
-        unique = '\n'.join(line.replace(title, 'Another task'.ljust(len(title)), 1)
-                           if prompt_actions.plain(line).startswith(('    ○ ' + title, '    ● ' + title))
-                           else line for line in before.splitlines())
-        message = r'Two tasks have this name here\. Open it in the terminal view\..*Codex 0\.172\.0'
-        for start, final, occurrence, captures in (
-            (before, after, 0, 1), (before, before, 1, 1), (unique, after, 0, 2),
-        ):
-            with self.subTest(occurrence=occurrence, captures=captures):
-                replay = Replay(start, final, frame('chat_after_new_120'))
-                with self.assertRaisesRegex(center.Changed, message):
-                    self.action(replay, 'open', row=dict(row, occurrence=occurrence),
-                                digest=center.parse(start)['digest'], identity=shown['details']['identity'])
+    def test_open_refuses_partial_list_with_one_twin_visible_at_a_time(self):
+        name = 'Read and implement the spec in /srv/work/apps/…'
+        row = dict(ASSESS, name=name)
+        lines = frame('all_80').splitlines()
+        first, second = [index for index, line in enumerate(lines) if name in line]
+        other_twin = lines[second]
+        del lines[second]
+        before = selected('\n'.join(lines), name)
+        lines[first] = other_twin
+        after = selected('\n'.join(lines), name)
+        self.assertNotEqual(before, after)
+        self.assertEqual(center.parse(before)['digest'], center.parse(after)['digest'])
+        for index, (screen, next_screen) in enumerate(((before, after), (after, before))):
+            with self.subTest(visible_twin=index):
+                self.assertEqual(open_refusal(screen, row), OPEN_REFUSAL)
+                replay = Replay(screen, next_screen, frame('chat_after_new_120'))
+                with self.assertRaisesRegex(center.Changed, re.escape(OPEN_REFUSAL) + r'.*Codex 0\.172\.0'):
+                    self.action(replay, 'open', row=row, digest=center.parse(screen)['digest'])
                 self.assertEqual(replay.keys, [])
-                self.assertEqual(replay.captures, captures)
-        self.assertNotEqual(shown['details']['identity'], fresh['details']['identity'])
+                self.assertEqual(replay.captures, 1)
 
-    def test_open_without_identity_requires_a_unique_name_in_its_section(self):
-        for stem, name in (('working_120', 'Read and implement the spec in /srv/work/apps…'),
-                           ('all_100', 'Read and implement the spec in /srv/work/apps/tet…')):
-            with self.subTest(stem=stem):
-                screen = selected(frame(stem), name, occurrence=1)
-                self.assertIsNone(center.parse(screen)['details'])
-                replay = Replay(screen, screen)
-                row = dict(section='~/apps/tether', name=name, occurrence=1)
-                with self.assertRaisesRegex(center.Changed, r'Two tasks have this name here.*Codex 0\.172\.0'):
-                    self.action(replay, 'open', row=row, identity=None)
+    def test_open_refusal_matches_the_parse_for_complete_and_partial_lists(self):
+        full = complete_frame('all_120')
+        clipped = dict(ASSESS, name='Read and implement the spec in /srv/work/apps…')
+        name = 'Build iPad tab row'
+        twins = full.replace('Review evidence and decide', name.ljust(len('Review evidence and decide')), 1)
+        wrong_details = full.replace('Reply ready\x1b[0m', 'Another task\x1b[0m', 1)
+        for label, screen, row in (
+            ('clipped title', full, clipped),
+            ('both twins', twins, dict(ASSESS, name=name)),
+            ('second twin', twins, dict(ASSESS, name=name, occurrence=1)),
+            ('wrong details title', wrong_details, REPLY),
+            ('show more', frame('all_120'), REPLY),
+            ('more above', full.replace('      \x1b[2mTasks', '  \x1b[2m↑\x1b[0m   \x1b[2mTasks', 1), REPLY),
+            ('more below', full.replace('      \x1b[2mTasks', '  \x1b[2m↓\x1b[0m   \x1b[2mTasks', 1), REPLY),
+        ):
+            with self.subTest(label=label):
+                self.assertEqual(open_refusal(screen, row), OPEN_REFUSAL)
+                replay = Replay(screen)
+                with self.assertRaisesRegex(center.Changed, re.escape(OPEN_REFUSAL)):
+                    self.action(replay, 'open', row=row)
                 self.assertEqual(replay.keys, [])
-        name = 'Build B774 auto-grant cap'
-        screen = selected(frame('all_100'), name)
-        replay = Replay(screen, screen, frame('chat_after_new_120'))
-        self.action(replay, 'open', row=dict(section='~/apps/tether', name=name, occurrence=0))
+        self.assertIsNone(open_refusal(full, REPLY))
+        # "9 of 10" is what a filter shows: the group has other tasks in other filters. The list is still complete.
+        filtered = full.replace('~/apps/tether  9', '~/apps/tether  9 of 10', 1).replace(' of 10\x1b[0m' + ' ' * 6, ' of 10\x1b[0m', 1)
+        self.assertIsNone(open_refusal(filtered, REPLY))
+        replay = Replay(full, full, frame('chat_after_new_120'))
+        self.action(replay, 'open', row=REPLY)
         self.assertEqual(replay.keys, ['Enter'])
 
+    def test_open_rechecks_completeness_and_details_title_before_enter(self):
+        full = complete_frame('all_120')
+        start = complete_frame('cursor_up2_120')
+        for changed in (frame('all_120'), full.replace('Reply ready\x1b[0m', 'Another task\x1b[0m', 1)):
+            with self.subTest(show_more=center.parse(changed)['show_more']):
+                self.assertEqual(center.parse(changed)['digest'], center.parse(full)['digest'])
+                self.assertIsNone(open_refusal(full, REPLY))
+                self.assertEqual(open_refusal(changed, REPLY), OPEN_REFUSAL)
+                for frames, keys in (((full, changed), []), ((start, full, changed), ['Down'])):
+                    replay = Replay(*frames)
+                    with self.assertRaisesRegex(center.Changed, re.escape(OPEN_REFUSAL)):
+                        self.action(replay, 'open', row=REPLY, digest=center.parse(full)['digest'])
+                    self.assertEqual(replay.keys, keys)
+
     def test_slow_open_waits_for_the_next_screen(self):
-        current = frame('all_120')
+        current = complete_frame('all_120')
         replay = Replay(current, current, *[current] * 20, frame('chat_after_new_120'))
         self.action(replay, 'open', row=REPLY)
         self.assertEqual(replay.keys, ['Enter'])
@@ -578,8 +631,8 @@ class ActionTests(unittest.TestCase):
         menu = '  Working directory · resume\n\n› 1. Use the recorded directory\n  2. Use this directory\n'
         for after in (frame('chat_after_new_120'), frame('thread_locked_120'), menu):
             with self.subTest(final=after.splitlines()[-1]):
-                current = frame('all_120')
-                replay = Replay(frame('cursor_up2_120'), current, current, after)
+                current = complete_frame('all_120')
+                replay = Replay(complete_frame('cursor_up2_120'), current, current, after)
                 self.action(replay, 'open', digest=center.parse(current)['digest'].upper(), row=REPLY)
                 self.assertEqual(replay.keys, ['Down', 'Enter'])
 
@@ -593,7 +646,8 @@ class ActionTests(unittest.TestCase):
         self.assertEqual(forward.keys, ['Tab', 'Tab'])
 
     def test_copy_mode_before_second_key_stops_the_action(self):
-        replay = Replay(frame('cursor_up2_120'), frame('all_120'), frame('all_120'), copy_mode_after=1)
+        full = complete_frame('all_120')
+        replay = Replay(complete_frame('cursor_up2_120'), full, full, copy_mode_after=1)
         with self.assertRaisesRegex(center.Changed, 'The terminal is in copy mode. Leave it, then try again'):
             self.action(replay, 'open', row=REPLY, identity=center.parse(frame('all_120'))['details']['identity'])
         self.assertEqual(replay.guarded_keys, ['Down', 'Enter'])
@@ -612,6 +666,15 @@ class ActionTests(unittest.TestCase):
             self.action(replay, 'more')
         self.assertEqual(replay.keys, ['Enter'])
         self.assertEqual(replay.captures, 2 + center.SETTLE)
+
+    def test_more_waits_while_codex_shows_loading_more(self):
+        # The live "Loading more…" frame comes from another list, so its digest differs: only the loading flag may
+        # keep More waiting. The key goes once; the action ends on the loaded list.
+        before = frame('cursor_show_more_120')
+        replay = Replay(before, before, frame('loading_more_120'), frame('loading_more_120'), frame('show_more_loaded_120'))
+        self.action(replay, 'more')
+        self.assertEqual(replay.keys, ['Enter'])
+        self.assertEqual(replay.captures, 5)
 
     def test_group_back_and_close(self):
         home, chat = frame('all_120'), frame('chat_after_new_120')
@@ -650,7 +713,8 @@ class ActionTests(unittest.TestCase):
             ('thread_locked_120', 'locked', 'new', '0.172.0', 'does not offer'),
             ('all_120', 'list', 'x', '0.172.0', 'does not offer'),
         ):
-            with self.subTest(screen=screen, action=action):
+            with self.subTest(screen=screen, action=action), patch.object(
+                    terminal_input, '_codex_package_version', return_value=None):
                 replay = Replay(frame(screen))
                 with self.assertRaisesRegex(center.Changed, text):
                     self.action(replay, action, state, entry=dict(ENTRY, agent_version=version))
@@ -710,7 +774,7 @@ class VerifyTests(unittest.TestCase):
 
 
 class RouteTests(unittest.TestCase):
-    def post(self, *, entry=ENTRY, failure=None, headers=None, denied=False, **body):
+    def post(self, *, entry=ENTRY, failure=None, headers=None, denied=False, switch_to=None, **body):
         payload = json.dumps({'session': ENTRY['id'], 'thread': ENTRY['thread'], 'action': 'group',
                               'state': 'list', **body}).encode()
         handler = object.__new__(server.Handler)
@@ -722,12 +786,31 @@ class RouteTests(unittest.TestCase):
         handler.deny = Mock(return_value=denied)
         lock = threading.Lock()
         calls = []
+        live_entry = entry
+
+        def initial_sessions():
+            self.assertFalse(lock.locked())
+            return [live_entry]
+
+        @contextmanager
+        def send_lock():
+            nonlocal live_entry
+            if switch_to is not None:
+                live_entry = switch_to
+            with lock:
+                yield
 
         def verify(config, *, conversation=True):
             self.assertTrue(lock.locked())
             self.assertEqual(config, entry)
             self.assertFalse(conversation)  # a pane on the command center has no conversation to prove
             calls.append('verify')
+
+        def recheck(config, run):
+            self.assertTrue(lock.locked())
+            self.assertEqual(config, entry)
+            calls.append('recheck')
+            return live_entry
 
         def act(config, supplied):
             self.assertTrue(lock.locked())
@@ -737,8 +820,9 @@ class RouteTests(unittest.TestCase):
             if failure:
                 raise failure
 
-        with patch.object(server, 'current_sessions', return_value=[entry]), patch.object(server, 'verify', verify), \
-                patch.object(server, 'SEND_LOCK', lock), patch.object(center, 'act', act):
+        with patch.object(server, 'current_sessions', initial_sessions), patch.object(server, 'verify', verify), \
+                patch.object(server, 'codex_recheck', recheck), \
+                patch.object(server, 'SEND_LOCK', send_lock()), patch.object(center, 'act', act):
             handler.do_POST()
         handler.deny.assert_called_once()
         return handler.respond.call_args.args if handler.respond.called else None, calls
@@ -774,6 +858,23 @@ class RouteTests(unittest.TestCase):
         ):
             with self.subTest(body=body):
                 self.assertEqual(self.post(**body), ((200, {'accepted': True}), ['verify', 'act']))
+
+    def test_fork_and_retry_recheck_the_conversation_inside_the_lock(self):
+        error = {'error': 'This tab changed conversations. Reload it before you try again.'}
+        for action in ('fork', 'retry'):
+            with self.subTest(action=action):
+                self.assertEqual(self.post(action=action, state='locked', switch_to=dict(ENTRY, thread='other')),
+                                 ((409, error), ['verify', 'recheck']))
+                self.assertEqual(self.post(action=action, state='locked', switch_to=dict(ENTRY, pending_conversation=True)),
+                                 ((409, error), ['verify', 'recheck']))
+                self.assertEqual(self.post(action=action, state='locked'),
+                                 ((200, {'accepted': True}), ['verify', 'recheck', 'act']))
+
+    def test_navigation_does_not_recheck_the_conversation(self):
+        for body in ({'action': 'filter', 'name': 'Ready'}, {'action': 'new', 'folder': '/srv/work'}):
+            with self.subTest(body=body):
+                self.assertEqual(self.post(switch_to=dict(ENTRY, thread='other'), **body),
+                                 ((200, {'accepted': True}), ['verify', 'act']))
 
     def test_auth_origin_header_pane_agent_and_thread(self):
         self.assertEqual(self.post(denied=True), (None, []))

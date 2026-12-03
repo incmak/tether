@@ -1558,17 +1558,24 @@ def _live_status(entry, run, screen, login_screen=None, styled_screen=None, *, p
         if entry['agent'] == 'antigravity':
             pending = dict(pending, text=parse_screen(reflow_prompt, pending['text']))
         return {'state': 'Approval', 'approval': {k: v for k, v in pending.items() if not k.startswith('_')}}
+    center = None
+    center_unread = False
+    if entry['agent'] == 'codex':
+        import codex_command_center
+        center = codex_command_center.read(entry, styled_screen, parse_screen=parse_screen)
+        center_unread = center is None and codex_command_center.on_screen(styled_screen)
+    in_center = center is not None or center_unread
     live = claude_hooks.codex_live(entry, parse_screen=parse_screen) if entry['agent'] == 'codex' else None
-    if live is not None and live['waiting'] and parse_screen(codex_composer_ready, screen):
-        # The composer replaces the approval card, so the card is closed. Busy only while the rollout still
-        # has an open turn: a recorded abort or completion wins over a stale hook report (B559).
-        live = dict(live, waiting=False, busy=transcript_busy(entry.get('transcript')))
-    if live is not None and live['waiting']:
-        prompt_actions.ledger.forget(entry['id'])
-        detail = live.get('approval') or {}
-        text = '\n\n'.join(part for part in ('Codex is waiting for your approval.', detail.get('tool'),
-                          detail.get('text'), '\n'.join(screen.rstrip().splitlines()[-20:])) if part)
-        return {'state': 'Approval', 'approval': {'id': None, 'text': text.strip(), 'actionable': False}}
+    if live is not None and live['waiting'] and not in_center:
+        if parse_screen(codex_composer_ready, screen):
+            # The composer replaces the approval card. A recorded abort or completion also ends the turn (B559).
+            live = dict(live, waiting=False, busy=transcript_busy(entry.get('transcript')))
+        else:
+            prompt_actions.ledger.forget(entry['id'])
+            detail = live.get('approval') or {}
+            text = '\n\n'.join(part for part in ('Codex is waiting for your approval.', detail.get('tool'),
+                              detail.get('text'), '\n'.join(screen.rstrip().splitlines()[-20:])) if part)
+            return {'state': 'Approval', 'approval': {'id': None, 'text': text.strip(), 'actionable': False}}
     registry = {}
     if entry['agent'] == 'claude':
         registry = claude_registry(entry)
@@ -1587,19 +1594,14 @@ def _live_status(entry, run, screen, login_screen=None, styled_screen=None, *, p
     info = None
     # Check chrome before any extra tmux call. The action route brackets its
     # single fresh styled capture with metadata reads under SEND_LOCK.
-    if parse_screen(_report_chrome, entry['agent'], styled_screen):
+    if not in_center and parse_screen(_report_chrome, entry['agent'], styled_screen):
         info = prompt_actions.ledger.observe(entry, styled_screen, prompt_actions.metadata(entry, run))
     else:
         prompt_actions.ledger.forget(entry['id'])
-    dialog = center = None
-    center_unread = False
+    dialog = None
     if entry['agent'] == 'claude' and not info:
         import claude_dialog
         dialog = claude_dialog.read(entry, styled_screen, run, parse_screen=parse_screen)
-    elif entry['agent'] == 'codex' and not info:
-        import codex_command_center
-        center = codex_command_center.read(entry, styled_screen, parse_screen=parse_screen)
-        center_unread = center is None and codex_command_center.on_screen(styled_screen)
     needed = info or attention(entry, screen, working, login_screen=login_screen, styled_screen=styled_screen,
                                dialog=dialog, center=center, center_unread=center_unread, parse_screen=parse_screen)
     if needed and needed.get('requiresResponse') is False:  # navigation does not ask for an answer
