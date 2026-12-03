@@ -2,6 +2,7 @@
 from collections import Counter
 import hashlib
 import json
+import os
 import re
 import subprocess
 import sys
@@ -131,7 +132,11 @@ def _details(rows):
                 elif lines:
                     paragraphs.append(separator.join(lines))
                     lines = []
-            blocks.append({'label': label, 'text': '\n\n'.join(paragraphs), 'complete': ended})
+            while block and not block[-1]:
+                block.pop()
+            # rows: terminal rows the value fills. Codex 0.172.0 drops spaces where it wraps (wrapping.rs), so only a
+            # one-row value is the exact text.
+            blocks.append({'label': label, 'text': '\n\n'.join(paragraphs), 'complete': ended, 'rows': len(block)})
             block.clear()
 
     for text, styles in rows[1:]:
@@ -173,7 +178,31 @@ def _new_target(center):
         return None, 'Codex does not show which folder a new task starts in. Mark a task, or widen the terminal so Codex shows its details'
     if not block['complete']:
         return None, 'Codex does not show the whole folder of the marked task. Make the terminal taller'
+    if block['rows'] != 1:
+        return None, ('Codex wraps this folder and can drop spaces where it wraps. Widen the terminal so the folder '
+                      'fits on one line')
+    if not _folder_on_disk(block['text']):
+        return None, 'Tether cannot match the folder Codex shows to exactly one folder on this computer'
     return block['text'], None
+
+
+def _folder_on_disk(shown):
+    """True when the one-row path Codex shows names exactly one folder here.
+
+    On one row Codex keeps every character but a trailing space (the terminal does not show it), and it writes the
+    home folder as ~. So the folder must exist, and no folder beside it may differ only by trailing whitespace.
+    """
+    path = os.path.expanduser(shown) if shown == '~' or shown.startswith('~/') else shown
+    if not os.path.isabs(path) or '…' in path or path != path.strip():
+        return False
+    parent, base = os.path.split(path.rstrip('/') or '/')
+    if not base:
+        return os.path.isdir(path)
+    try:
+        twins = [name for name in os.listdir(parent) if name.rstrip() == base]
+    except OSError:
+        return False
+    return twins == [base] and os.path.isdir(path)
 
 
 def _block_text(blocks, label):

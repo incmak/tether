@@ -136,6 +136,6 @@ export function CommandCenterCard({ center, disabled, onAction }: { center: Comm
         </dl>
       </section>}
     </div>
-    <p className="dlg-text dim dlg-help">{center.back ? 'Click a task to see it. Click it again to open it in this tab.' : 'This tab has no open conversation yet. Open a task, or start a new one.'}{selected ? ' A new task starts in the folder of the marked task.' : ''}</p>
+    <p className="dlg-text dim dlg-help">{center.back ? 'Click a task to mark it and see its details. To open a task, use the terminal view.' : 'This tab has no open conversation yet. Open a task in the terminal view, or start a new one.'}{selected ? ' A new task starts in the folder of the marked task.' : ''}</p>
   </div>
 }

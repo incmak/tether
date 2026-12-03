@@ -164,15 +164,16 @@ class ParseTests(unittest.TestCase):
             {'label': 'Tokens', 'value': '30.6K in · 110 out'},
         ])
         self.assertEqual(details['blocks'], [
-            {'label': 'Project', 'text': REPLY['section'].rstrip('/'), 'complete': True},
-            {'label': 'Last message', 'text': 'ready', 'complete': True},
+            {'label': 'Project', 'text': REPLY['section'].rstrip('/'), 'complete': True, 'rows': 2},
+            {'label': 'Last message', 'text': 'ready', 'complete': True, 'rows': 1},
             # Blank rows run to the pane's last row: the frame does not prove the Prompt ended.
-            {'label': 'Prompt', 'text': 'Reply with the single word ready and do nothing else.', 'complete': False},
+            {'label': 'Prompt', 'text': 'Reply with the single word ready and do nothing else.', 'complete': False,
+             'rows': 2},
         ])
         blocks = center.parse(frame('reference_no_thread_120'))['details']['blocks']
         self.assertEqual(blocks[:2], [
-            {'label': 'Project', 'text': '/srv/work/apps/tether-wt/b774-auto-grant-cap', 'complete': True},
-            {'label': 'Branch', 'text': 'b774-auto-grant-cap', 'complete': True},
+            {'label': 'Project', 'text': '/srv/work/apps/tether-wt/b774-auto-grant-cap', 'complete': True, 'rows': 2},
+            {'label': 'Branch', 'text': 'b774-auto-grant-cap', 'complete': True, 'rows': 1},
         ])
 
     def test_refuses_changed_chrome(self):
@@ -494,26 +495,26 @@ class ActionTests(unittest.TestCase):
     def test_new_accepts_the_folder_trust_menu(self):
         trust = ('  Trust this folder? Codex can read, edit, and run files here.\n\n'
                  '› 1. Trust and continue\n  2. Back to Agent Command Center\n\n  enter continue · esc back\n')
-        replay = Replay(frame('no_thread_120'), trust)
-        self.action(replay, 'new', folder='/srv/work/apps/tether-wt/send-timing')
+        replay = Replay(frame('cursor_up2_120'), trust)
+        with patch.object(center, '_folder_on_disk', return_value=True):
+            self.action(replay, 'new', folder='/srv/work/apps/tether')
         self.assertEqual(replay.keys, ['n'])
 
     def test_new_requires_the_folder_shown_on_the_button(self):
-        folder = REPLY['section'].rstrip('/')
         chat = frame('chat_after_new_120')
-        replay = Replay(frame('cursor_up2_120'))
-        with self.assertRaisesRegex(center.Changed, 'The marked task changed. Check the folder on the New button'):
-            self.action(replay, 'new', folder=folder)
-        self.assertEqual(replay.keys, [])
-        for screen in ('all_120', 'cursor_up1_120'):
-            with self.subTest(screen=screen):
-                replay = Replay(frame(screen), chat)
-                self.action(replay, 'new', folder=folder)
-                self.assertEqual(replay.keys, ['n'])
+        with patch.object(center, '_folder_on_disk', return_value=True):
+            replay = Replay(frame('cursor_up2_120'))
+            with self.assertRaisesRegex(center.Changed, 'The marked task changed. Check the folder on the New button'):
+                self.action(replay, 'new', folder=REPLY['section'].rstrip('/'))
+            self.assertEqual(replay.keys, [])
+            replay = Replay(frame('cursor_up2_120'), chat)
+            self.action(replay, 'new', folder='/srv/work/apps/tether')
+            self.assertEqual(replay.keys, ['n'])
 
-    def test_new_requires_the_whole_project_path(self):
-        # The reviewer's replay: a short pane cuts the wrapped Project path with no marker. The folder counts only when
-        # the next field or label shows after it inside the pane.
+    def test_new_refuses_a_wrapped_or_cut_project_path(self):
+        # Reviewer replays. A short pane cuts the wrapped path with no marker. With the next label visible, the wrapped
+        # path "/srv/work/projects/shared/team/folder- name" still reads as "folder-" + "name": Codex drops the space
+        # where it wraps. Only a one-row path is the exact text.
         lines = frame('all_120').splitlines()
         lines[3] = lines[3].replace('      \x1b[2mTasks', '  \x1b[2m↓\x1b[0m   \x1b[2mTasks', 1)
         lines[12] = lines[12].replace('/tmp/agent-00000/s/000000000000/', '/srv/work/projects/shared/team/folder-')
@@ -522,25 +523,49 @@ class ActionTests(unittest.TestCase):
         def pane(rows):
             return selected('\n'.join(lines[:rows] + [lines[39]]), 'Build iPad tab row')
 
-        whole = '/srv/work/projects/shared/team/folder-name'
-        for label, screen, folder in (
-            ('14 rows, cut after folder-', pane(13), '/srv/work/projects/shared/team/folder-'),
-            ('path ends on the last row', pane(14), whole),
+        joined = '/srv/work/projects/shared/team/folder-name'
+        for label, screen, folder, reason in (
+            ('14 rows, cut after folder-', pane(13), '/srv/work/projects/shared/team/folder-', 'does not show the whole folder'),
+            ('path ends on the last row', pane(14), joined, 'does not show the whole folder'),
+            ('wrap drops a space, label visible', pane(15), joined, 'drop spaces'),
+            ('wrapped fixture path', frame('all_120'), REPLY['section'].rstrip('/'), 'drop spaces'),
         ):
-            with self.subTest(label=label):
+            with self.subTest(label=label), patch.object(center, '_folder_on_disk', return_value=True):
                 parsed = center.parse(screen)
-                self.assertEqual((parsed['new_folder'], parsed['details']['blocks'][0]['complete']), (None, False))
-                self.assertIn('Make the terminal taller. Use the terminal view for Codex 0.172.0.', parsed['new_refusal'])
+                self.assertIsNone(parsed['new_folder'])
+                self.assertIn(reason, parsed['new_refusal'])
+                self.assertTrue(parsed['new_refusal'].endswith('Use the terminal view for Codex 0.172.0.'))
                 replay = Replay(screen, screen, frame('chat_after_new_120'))
-                with self.assertRaisesRegex(center.Changed, 'does not show the whole folder.*Codex 0\\.172\\.0'):
+                with self.assertRaisesRegex(center.Changed, re.escape(reason) + r'.*Codex 0\.172\.0'):
                     self.action(replay, 'new', folder=folder)
                 self.assertEqual(replay.keys, [])
-        screen = pane(15)  # Tokens: follows the path
-        parsed = center.parse(screen)
-        self.assertEqual((parsed['new_folder'], parsed['new_refusal']), (whole, None))
-        replay = Replay(screen, frame('chat_after_new_120'))
-        self.action(replay, 'new', folder=whole)
-        self.assertEqual(replay.keys, ['n'])
+
+    def test_new_needs_exactly_one_folder_on_disk(self):
+        # On one row only a trailing space is lost: "team " shows as "team".
+        with tempfile.TemporaryDirectory() as root:
+            shown = os.path.join(root, 'team')
+            screen = '\n'.join(line[:-len('/srv/work/apps/tether')] + shown if line.endswith('\x1b[0m /srv/work/apps/tether')
+                               else line for line in frame('cursor_up2_120').splitlines())
+            self.assertEqual(center.parse(screen)['details']['blocks'][0],
+                             {'label': 'Project', 'text': shown, 'complete': True, 'rows': 1})
+            for present, opens in (([], False), (['team '], False), (['team ', 'team'], False), (['team'], True)):
+                with self.subTest(present=present):
+                    for name in os.listdir(root):
+                        os.rmdir(os.path.join(root, name))
+                    for name in present:
+                        os.mkdir(os.path.join(root, name))
+                    self.assertEqual(center.parse(screen)['new_folder'], shown if opens else None)
+                    replay = Replay(screen, frame('chat_after_new_120'))
+                    if opens:
+                        self.action(replay, 'new', folder=shown)
+                        self.assertEqual(replay.keys, ['n'])
+                    else:
+                        with self.assertRaisesRegex(center.Changed, 'exactly one folder on this computer'):
+                            self.action(replay, 'new', folder=shown)
+                        self.assertEqual(replay.keys, [])
+        self.assertEqual(center._folder_on_disk('~'), os.path.isdir(os.path.expanduser('~')))
+        for shown in ('relative/path', '/srv/wo…/tether', '/tmp ', ''):
+            self.assertFalse(center._folder_on_disk(shown), shown)
 
     def test_new_requires_a_marked_task_and_a_visible_project(self):
         narrow = frame('all_80')
