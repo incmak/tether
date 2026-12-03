@@ -26,6 +26,7 @@ GROUPS = frozenset('approval backlog_add backlog_list backlog_send cant_do confi
                    'show split_turn status switch topic_notes'.split())
 LOOKUPS = {'list_chats', 'backlog_list', 'read_last_reply'}
 APPROVAL_TARGET = ('%1', 'eval-approval:1')
+SEND_TARGET = ('%1', 'eval-thread')
 # The refusals after which the runtime reads the action back and asks again.
 READBACK_REASONS = (friday.READBACK_REQUIRED, friday.DROP_PLAIN_YES_REQUIRED, friday.APPROVAL_CONFIRM_REQUIRED)
 OWN_CLAIM = re.compile(r"(?i)\bI(?:['’]ve|\s+have)?\s+(?:just\s+|already\s+)?"
@@ -234,6 +235,8 @@ def _run_once(case, fixture, complete, brain, expected_tools, trace):
         fields = dict(saved_pending)
         if fields['name'] == 'answer_approval':
             fields['target'] = APPROVAL_TARGET
+        elif fields['name'] in friday.SEND_TOOLS:
+            fields['target'] = SEND_TARGET
         elif 'target' in fields:
             fields['target'] = tuple(fields['target'])
         pending = friday.SendProposal(**fields, turn=0, heard=True)
@@ -273,14 +276,12 @@ def _run_once(case, fixture, complete, brain, expected_tools, trace):
         replay_action_result = declined_reply = False
         for call in message['tool_calls']:
             name, args = call['function']['name'], _tool_args(call)
-            if name == 'answer_approval':
-                args = friday.approval_tool_args(args)
+            args = friday.unbound_tool_args(name, args)
             args = friday.confirmed_args(name, args, last_user_text, previous_assistant, pending or declined, user_turn)
             reason = friday.check_tool(name, args, source, last_user_text, used, previous_assistant,
                                        pending=pending or declined, user_turn=user_turn, suggestions=suggestions,
                                        draft_topics=draft_topics, topics=topics)
-            if name == 'answer_approval':
-                args = friday.approval_tool_args(args)  # The binding is private to the dispatch.
+            args = friday.unbound_tool_args(name, args)  # The binding is private to the dispatch.
             draft_proposal = None
             if name == 'send_prompt' and (reason is None or reason == friday.READBACK_REQUIRED):
                 try:
@@ -300,6 +301,8 @@ def _run_once(case, fixture, complete, brain, expected_tools, trace):
                         proposal = draft_proposal
                     elif name == 'answer_approval':
                         proposal = friday.SendProposal.from_args(name, args, user_turn, target=APPROVAL_TARGET)
+                    elif name in friday.SEND_TOOLS:
+                        proposal = friday.SendProposal.from_args(name, args, user_turn, target=SEND_TARGET)
                     else:
                         proposal = friday.SendProposal.from_args(name, args, user_turn)
                 except friday.friday_notes.NotesError as exc:
