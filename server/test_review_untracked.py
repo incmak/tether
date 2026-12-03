@@ -233,3 +233,20 @@ class ReviewUntrackedTests(ApprovalTurnFixture):
         self.git('rm', '-q', 'ui/src/card.tsx')
         self.git('commit', '-qm', 'No UI')
         self.assertEqual(review_scope.ui_paths(self.repo, commit=self.commit(self.worker)), [])
+
+    def test_real_quoted_paths_parse_as_clean_and_decode(self):
+        # Review 2, finding 1: names that Git quotes (quote, backslash, tab, newline, DEL, non-ASCII) stay readable.
+        names = ['a"b.txt', 'back\\slash.txt', 'tab\there.txt', 'new\nline.txt', 'del\x7f.txt', 'caf\u00e9.txt']
+        for name in names:
+            self.write(name)
+        target = self.scope(self.worker)
+        self.assertIs(target['dirty'], False)
+        self.assertEqual(sorted(target['untracked']['paths']), sorted(names))
+        self.assertIs(review_scope.scope(self.repo, light=True)['dirty'], False)
+        self.git('add', '.')
+        self.assertIs(self.scope(self.worker)['dirty'], True)
+        self.git('-c', 'core.quotePath=false', 'commit', '-qm', 'Names')
+        self.git('config', 'core.quotePath', 'false')
+        self.write('caf\u00e9-2.txt')
+        self.assertEqual(self.scope(self.worker)['untracked'], {'paths': ['caf\u00e9-2.txt'], 'count': 1})
+

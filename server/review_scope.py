@@ -26,11 +26,14 @@ HASH = re.compile(r'[0-9a-f]{40}|[0-9a-f]{64}')  # SHA-1 or SHA-256 repositories
 # and the `# ` headers. A line that matches none of them (cut off, or a format Git changed) leaves the tree unknown.
 _OBJ = r'(?:[0-9a-f]{40}|[0-9a-f]{64})'
 _XY = r'[.MTADRCU]{2} (?:N\.\.\.|S[C.][M.][U.])'
+# A path as Git writes it without -z: whole in double quotes with C escapes (quote_c_style), or bare with no quote,
+# backslash or control character. A quote that does not close, or an unknown escape, is not a path.
+_PATH = r'(?:"(?:[^"\\\x00-\x1f\x7f]|\\(?:[abtnvfr"\\]|[0-3][0-7]{2}))*"|[^"\\\x00-\x1f\x7f]+)'
 STATUS_RECORD = re.compile(
-    rf'1 {_XY} [0-7]{{6}} [0-7]{{6}} [0-7]{{6}} {_OBJ} {_OBJ} [^\t]+'
-    rf'|2 {_XY} [0-7]{{6}} [0-7]{{6}} [0-7]{{6}} {_OBJ} {_OBJ} [RC][0-9]{{1,3}} [^\t]+\t[^\t]+'
-    rf'|u {_XY} [0-7]{{6}} [0-7]{{6}} [0-7]{{6}} [0-7]{{6}} {_OBJ} {_OBJ} {_OBJ} [^\t]+'
-    r'|[?!] [^\t]+|# [^\t]+')
+    rf'1 {_XY} [0-7]{{6}} [0-7]{{6}} [0-7]{{6}} {_OBJ} {_OBJ} {_PATH}'
+    rf'|2 {_XY} [0-7]{{6}} [0-7]{{6}} [0-7]{{6}} {_OBJ} {_OBJ} [RC][0-9]{{1,3}} {_PATH}\t{_PATH}'
+    rf'|u {_XY} [0-7]{{6}} [0-7]{{6}} [0-7]{{6}} [0-7]{{6}} {_OBJ} {_OBJ} {_OBJ} {_PATH}'
+    rf'|[?!] {_PATH}|# [^\t]+')
 UI_PATH = re.compile(
     r'^ui/(src|public)/|^ui/(index\.html|vite\.config\.ts|package\.json|package-lock\.json)$'
     r'|^server/(index\.html|app\.js|ui_manifest\.json)$')

@@ -9296,7 +9296,10 @@ class ServerWatcherTests(unittest.TestCase):
         with patch.object(review_scope.subprocess, 'run', return_value=changed):
             self.assertIs(review_scope.scope('/project')['dirty'], True)
         # B542 review 1, finding 3: a record that is cut off or has an unknown form is never read as clean.
-        for broken in (b'1\n', b'1 .M N... 100644 100644 100644 a b work.txt\n', b'X unknown\n', record[:-1]):
+        # Review 2, finding 1: a quoted path that does not close or holds an unknown escape is not a path either.
+        for broken in (b'1\n', b'1 .M N... 100644 100644 100644 a b work.txt\n', b'X unknown\n', record[:-1],
+                       b'? "unclosed.txt\n', b'? "bad\\q.txt"\n', b'? a"b.txt\n', b'? "a"b"\n',
+                       record[:-10] + b'"open.txt\n'):
             with self.subTest(broken=broken), patch.object(review_scope.subprocess, 'run',
                                                            return_value=subprocess.CompletedProcess(
                                                                [], 0, status.stdout + broken)):
@@ -9304,6 +9307,7 @@ class ServerWatcherTests(unittest.TestCase):
                 self.assertEqual(target['commit'], '1f0e' * 10)
                 self.assertIsNone(target['dirty'])
                 self.assertIsNone(target['untracked'])
+                self.assertIsNone(review_scope.scope('/project', light=True)['dirty'])
         untracked = subprocess.CompletedProcess([], 0, status.stdout + b'? new.txt\n')
         with patch.object(review_scope.subprocess, 'run', return_value=untracked):
             target = review_scope.scope('/project')
