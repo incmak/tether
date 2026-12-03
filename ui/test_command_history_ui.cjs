@@ -58,6 +58,7 @@ const crossMonthExchange = [
 ]
 const partialDeleteError = '1 entry was deleted before an error. Check what is left, then try again.'
 const partialDeleteAllError = '2 entries were deleted before an error. Check what is left, then try again.'
+const deleteError = 'Fixture delete failure.'
 
 const rollbackZone = 'America/St_Johns'
 // Same first local midnight as the server's Days test on the 2009 DST rollback.
@@ -90,15 +91,26 @@ function expectedDay(timeZone = zone) {
 
 function historyFixture({
   records = entries, unreadable = [], failGet = false, failGetAfterDelete = false, failDelete = false,
-  partialDelete = false, conflict = false, pageSize = 0, omitTokenFor,
+  partialDelete = false, conflict = false, deleteOutcomes = [], pageSize = 0, omitTokenFor,
 } = {}) {
   let all = records.map(entry => ({ ...entry }))
   const requests = []
+  const outcomes = [...deleteOutcomes]
   function replaceRecord({ id, time }, changes) {
     all = all.map(entry => entry.id === id && entry.time === time ? { ...entry, ...changes } : entry)
   }
-  function respond(method, endpoint, params, body) {
+  function receive(method, endpoint, params, body) {
     requests.push({ method, endpoint, params, body })
+    if (method === 'POST' && endpoint === 'command-history/delete') {
+      // Choose the outcome in request order, but apply the write when its response is released.
+      const outcome = outcomes.shift()
+      return () => respond(method, endpoint, params, body, outcome)
+    }
+    // A held GET keeps the snapshot it read, even if a later delete finishes before it answers.
+    const response = respond(method, endpoint, params, body)
+    return () => response
+  }
+  function respond(method, endpoint, params, body, outcome) {
     if (method === 'GET' && endpoint === 'command-history') {
       if (failGet) {
         failGet = false
@@ -147,7 +159,7 @@ function historyFixture({
     }
     const match = scopeMatcher(scope)
     if (!match) return { status: 400, json: { error: 'Expected exactly one deletion scope.' } }
-    if (deleting && conflict) {
+    if (deleting && (outcome === 'conflict' || (outcome === undefined && conflict))) {
       const changed = all.find(match)
       if (scope.entries) changed.time += 1
       else all = all.filter(entry => entry !== changed)
@@ -160,22 +172,22 @@ function historyFixture({
     if (confirm !== token) {
       return { status: 409, json: { error: 'The history changed. Check the count and delete again.', matches: matches.length } }
     }
-    if (partialDelete === 'all') {
+    if (outcome === undefined && partialDelete === 'all') {
       // Every record of the row went, then the answer failed: the row leaves the list.
       all = all.filter(entry => !matches.includes(entry))
       return { status: 503, json: { error: partialDeleteAllError } }
     }
-    if (partialDelete) {
+    if (outcome === 'partial' || (outcome === undefined && partialDelete)) {
       all = all.filter(entry => entry !== matches[0])
       return { status: 503, json: { error: partialDeleteError } }
     }
-    if (failDelete) return { status: 503, json: { error: 'Fixture delete failure.' } }
+    if (outcome === 'fail' || (outcome === undefined && failDelete)) return { status: 503, json: { error: deleteError } }
     all = all.filter(entry => !matches.includes(entry))
     if (scope.all) unreadable = []
     if (failGetAfterDelete) failGet = true
     return { json: { removed: matches.length, unreadable: damaged.length } }
   }
-  return { respond, requests, replaceRecord, get records() { return all } }
+  return { receive, requests, replaceRecord, get records() { return all } }
 }
 
 function matchesWord(entry, word) {
@@ -231,8 +243,9 @@ function assetServer() {
 
 async function main() {
   const pageErrors = [], duplicateKeys = [], unexpected = new Set()
+  const held = new Set()
   const server = assetServer()
-  let browser, context, page, history, prefs, held, failed = 0
+  let browser, context, page, history, prefs, failed = 0
   try {
     await fs.mkdir(SHOTS, { recursive: true })
     await new Promise((resolve, reject) => { server.once('error', reject); server.listen(0, '127.0.0.1', resolve) })
@@ -254,20 +267,22 @@ async function main() {
       if (url.origin === origin && url.pathname.startsWith('/mobile/api/')) {
         const endpoint = url.pathname.slice('/mobile/api/'.length)
         const method = request.method()
-        const pending = held?.endpoint === endpoint && (held.method === method || held.method === '*') ? held : null
+        const pending = [...held].find(hold => hold.endpoint === endpoint &&
+          (hold.method === '*' || (hold.method === method && !hold.claimed)))
         if (endpoint.startsWith('command-history')) {
           const body = method === 'POST' ? request.postDataJSON() : undefined
-          const response = history.respond(method, endpoint, url.searchParams, body)
-          if (pending) await pending.wait()
-          return route.fulfill(response)
+          const answer = history.receive(method, endpoint, url.searchParams, body)
+          if (!pending) return route.fulfill(answer())
+          await pending.wait(request)
+          try { return await route.fulfill(answer()) } finally { pending.finish() }
         }
         if (endpoint === 'prefs' && method === 'GET') {
-          if (pending) await pending.wait()
+          if (pending) await pending.wait(request)
           return route.fulfill({ json: prefs.get() })
         }
         if (endpoint === 'prefs' && method === 'POST') {
           const body = request.postDataJSON()
-          if (pending) await pending.wait()
+          if (pending) await pending.wait(request)
           return route.fulfill({ json: prefs.post(body) })
         }
         if (endpoint === 'ui-usage' && method === 'POST') return route.fulfill({ json: { gen: '' } })
@@ -334,22 +349,26 @@ async function main() {
       await locator.and(page.locator(':focus')).waitFor()
     }
     function holdResponse(endpoint, method = 'POST') {
-      assert.equal(held, undefined, 'Release the previous response first')
       const { promise, resolve } = Promise.withResolvers()
       const { promise: observed, resolve: observe } = Promise.withResolvers()
+      const { promise: finished, resolve: finish } = Promise.withResolvers()
       const requested = page.waitForRequest(async request => {
         if ((method !== '*' && request.method() !== method) || new URL(request.url()).pathname !== `/mobile/api/${endpoint}`) return false
         // The browser can emit the request event before the route records it.
-        await observed
-        return true
+        return await observed === request
       })
       requested.catch(() => {}) // The check may fail before it waits for the request.
       function release() {
-        if (held?.release === release) held = undefined
+        held.delete(hold)
         resolve()
       }
-      held = { endpoint, method, release, wait: () => { observe(); return promise } }
-      return { release, requested }
+      const hold = { endpoint, method, release, finish, claimed: false, wait(request) {
+        hold.claimed = true
+        observe(request)
+        return promise
+      } }
+      held.add(hold)
+      return { release, requested, finished }
     }
 
     for (const [width, height] of sizes) {
@@ -366,7 +385,7 @@ async function main() {
           console.error(`FAIL ${width} ${name}\n${error.stack || error}`)
           await shot(`failure-${width}-${failed}`).catch(() => {})
         } finally {
-          held?.release()
+          for (const hold of held) hold.release()
         }
       }
 
@@ -658,6 +677,141 @@ async function main() {
         await page.evaluate(() => new Promise(resolve => requestAnimationFrame(resolve)))
         await focused(section.getByRole('heading', { name: 'Command history', exact: true }))
       })
+
+      const rowB = rows.filter({ hasText: entries[2].text })
+      const rowC = rows.filter({ hasText: entries[3].text })
+      const twoRows = { records: [entries[2], ...crossMonthExchange], timeZone: 'UTC' }
+      const success = 'Deleted 1 entry.'
+      const unfinishedPartial = `The delete did not finish. ${partialDeleteError}`
+      const pageStatus = section.getByRole('status')
+      const copies = (text, message) => text.split(message).length - 1
+      const sectionCopies = async message => copies(await section.innerText(), message)
+
+      async function startRowDelete(row) {
+        await row.getByRole('button', { name: /^Delete this / }).click()
+        const deletion = holdResponse('command-history/delete')
+        await row.getByRole('group').getByRole('button', { name: 'Delete', exact: true }).click()
+        await deletion.requested
+        return deletion
+      }
+
+      async function releaseDelete(deletion, expectedStatus) {
+        const request = await deletion.requested
+        const response = page.waitForResponse(answer => answer.request() === request)
+        deletion.release()
+        assert.equal((await response).status(), expectedStatus)
+      }
+
+      async function failAAndDeleteB({ failureStatus = 503, latestReloadFirst = false } = {}) {
+        const deleteA = await startRowDelete(exchange)
+        const deleteB = await startRowDelete(rowB)
+        const reloadA = holdResponse('command-history', 'GET')
+        await releaseDelete(deleteA, failureStatus)
+        await reloadA.requested
+        if (failureStatus === 503) {
+          await exchange.getByRole('alert').filter({ hasText: partialDeleteError }).waitFor()
+          assert.equal(await sectionCopies(partialDeleteError), 1, 'Only the open row alert should show the partial error')
+        }
+
+        const reloadB = holdResponse('command-history', 'GET')
+        await releaseDelete(deleteB, 200)
+        await reloadB.requested
+        const newestList = section.getByText(failureStatus === 409 ? /\b2 entries since\b/ : /\b1 entry since\b/)
+        for (const reload of latestReloadFirst ? [reloadB, reloadA] : [reloadA, reloadB]) {
+          reload.release()
+          await reload.finished
+          if (reload === reloadB) await newestList.waitFor()
+        }
+        await exchange.getByRole('group').waitFor({ state: 'hidden' })
+        await rowB.waitFor({ state: 'hidden' })
+      }
+
+      await check('a partial row delete survives a concurrent success', {
+        ...twoRows, deleteOutcomes: ['partial', 'success'],
+      }, async () => {
+        await failAAndDeleteB()
+        const text = await pageStatus.innerText()
+        const visible = await section.innerText()
+        assert.deepEqual({
+          noticeThenFailure: text.startsWith(success) && text.slice(success.length).includes(unfinishedPartial),
+          successCopies: copies(visible, success),
+          partialCopies: copies(visible, '1 entry was deleted before an error'),
+        }, { noticeThenFailure: true, successCopies: 1, partialCopies: 1 },
+        `The partial delete message should follow the success notice once. Page status was ${JSON.stringify(text)}`)
+      })
+
+      await check('two row delete failures survive a third row’s success', {
+        records: [...entries.slice(2), ...crossMonthExchange], timeZone: 'UTC',
+        deleteOutcomes: ['partial', 'fail', 'success'],
+      }, async () => {
+        const deleteA = await startRowDelete(exchange)
+        const deleteC = await startRowDelete(rowC)
+        const reloadA = holdResponse('command-history', 'GET')
+        await releaseDelete(deleteA, 503)
+        await reloadA.requested
+        const reloadC = holdResponse('command-history', 'GET')
+        await releaseDelete(deleteC, 503)
+        await reloadC.requested
+        await rowC.getByRole('alert').filter({ hasText: deleteError }).waitFor()
+
+        const deleteB = await startRowDelete(rowB)
+        const reloadB = holdResponse('command-history', 'GET')
+        await releaseDelete(deleteB, 200)
+        await reloadB.requested
+        for (const reload of [reloadA, reloadC, reloadB]) {
+          reload.release()
+          await reload.finished
+        }
+        await section.getByText(/\b2 entries since\b/).waitFor()
+        await exchange.getByRole('group').waitFor({ state: 'hidden' })
+
+        const text = await pageStatus.innerText()
+        const cOpen = await rowC.getByRole('group').isVisible()
+        assert.deepEqual({
+          successInStatus: text.startsWith(success),
+          partialInStatus: text.includes(unfinishedPartial),
+          partialCopies: await sectionCopies(partialDeleteError),
+          failureInExpectedPlace: cOpen
+            ? await rowC.getByRole('alert').filter({ hasText: deleteError }).isVisible()
+            : text.includes(`The delete did not finish. ${deleteError}`),
+          failureCopies: await sectionCopies(deleteError),
+        }, { successInStatus: true, partialInStatus: true, partialCopies: 1, failureInExpectedPlace: true, failureCopies: 1 },
+        `Both failed deletes should be visible once after the success. Page status was ${JSON.stringify(text)}`)
+      })
+
+      await check('the partial delete message survives when the success reload answers first', {
+        ...twoRows, deleteOutcomes: ['partial', 'success'],
+      }, async () => {
+        await failAAndDeleteB({ latestReloadFirst: true })
+        assert.equal(await sectionCopies(partialDeleteError), 1,
+          `The partial delete message should appear once after the success reload answers first. Page status was ${JSON.stringify(await pageStatus.innerText())}`)
+      })
+
+      await check('retrying the remaining row clears its partial delete message', {
+        ...twoRows, deleteOutcomes: ['partial', 'success', 'success'],
+      }, async () => {
+        await failAAndDeleteB()
+        const before = await sectionCopies(partialDeleteError)
+        const retry = await startRowDelete(exchange)
+        await releaseDelete(retry, 200)
+        await emptyHistory.waitFor()
+        assert.deepEqual({
+          copiesBeforeRetry: before,
+          copiesAfterRetry: await sectionCopies(partialDeleteError),
+          statusAfterRetry: await pageStatus.innerText(),
+        }, { copiesBeforeRetry: 1, copiesAfterRetry: 0, statusAfterRetry: success },
+        'The partial delete message should be present before retry and clear after deleting the remaining entry')
+      })
+
+      await check('a row delete conflict survives a concurrent success', {
+        ...twoRows, deleteOutcomes: ['conflict', 'success'],
+      }, async () => {
+        await failAAndDeleteB({ failureStatus: 409 })
+        const conflictMessage = 'That entry changed on the server, so nothing was deleted.'
+        assert.equal(await sectionCopies(conflictMessage), 1,
+          `The conflict message should appear once after both reloads. Page status was ${JSON.stringify(await pageStatus.innerText())}`)
+      })
+
       await check('inline delete 409 shows the row alert and reloads the list', { conflict: true }, async () => {
         const question = await rowQuestion()
         const reload = holdResponse('command-history', 'GET')
