@@ -1,5 +1,6 @@
 """Review folder selection with a private gate log and real Git worktrees."""
 import unittest_isolated  # noqa: F401  (B290: isolate before fixtures)
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -412,7 +413,10 @@ class ReviewFolderTests(unittest.TestCase):
                         self.assertIsNone(server.review_folder(entry))
                         self.assertIsNone(server.review_commit(entry))
                         for light in (False, True):
-                            self.assertIs(server.review_scope_of(entry, light=light), review_links.SCOPE_UNCONFIRMED)
+                            found = server.review_scope_of(entry, light=light)
+                            self.assertIsInstance(found, review_links.ScopeUnconfirmed)
+                            # The marker names the gate row, so a later attempt is told apart from this one.
+                            self.assertEqual(found.attempt, hashlib.sha256(self.log.read_bytes().splitlines()[-1]).hexdigest())
                 if land:
                     read_entries = server.commit_gate._head_reflog_entries
 

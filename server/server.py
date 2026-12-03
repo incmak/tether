@@ -462,7 +462,7 @@ def _review_target(entry):
                 if landed is False:
                     continue
                 if landed is not True:
-                    return review_links.SCOPE_UNCONFIRMED
+                    return review_links.ScopeUnconfirmed(record['cache_key'].hex())
                 if follow_up or review_scope.head(record['folder']):
                     return record['folder']  # the scope read checks this exact worktree
                 break
@@ -471,7 +471,7 @@ def _review_target(entry):
 
 def review_folder(entry):
     folder = _review_target(entry)
-    return None if folder is review_links.SCOPE_UNCONFIRMED else folder
+    return None if isinstance(folder, review_links.ScopeUnconfirmed) else folder
 
 
 REVIEW_SCOPES = {}  # pane id -> ((folder, work mark), monotonic time, scope)
@@ -484,7 +484,7 @@ def review_scope_of(entry, *, light=False):
     (review_scope.fingerprint: commit, base, status, tracked, staged and untracked files), or after REVIEW_SCOPE_AGE
     seconds. Idle close reads an uncached scope without the review request metadata."""
     folder = _review_target(entry)
-    if folder is review_links.SCOPE_UNCONFIRMED:
+    if isinstance(folder, review_links.ScopeUnconfirmed):
         return folder
     mark = review_scope.fingerprint(folder)
     if light:

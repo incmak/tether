@@ -182,6 +182,65 @@ class GutterAskTests(unittest.TestCase):
                 self.assertIsNone(terminal.verified_numbered_menu(self.entry('long'), frame))
 
 
+class OneRowGutterAskTests(unittest.TestCase):
+    """Claude 2.1.335 live captures at 120 and 47 columns."""
+    DIR = Path(__file__).parent / 'fixtures/claude_2.1.335_ask_gutter'
+
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.transcripts = Path(temp.name)
+        self.asks = json.loads((self.DIR / 'asks.json').read_text())
+
+    def frame(self, name):
+        return (self.DIR / f'{name}.ansi').read_text()
+
+    def entry(self, name):
+        transcript = self.transcripts / f'{name}.jsonl'
+        record = {'type': 'assistant', 'message': {'role': 'assistant', 'content': [
+            {'type': 'tool_use', 'id': f'tool-{name}', 'name': 'AskUserQuestion',
+             'input': {'questions': self.asks[name]}}]}}
+        transcript.write_text(json.dumps(record) + '\n')
+        return {'id': '%gutter', 'agent': 'claude', 'transcript': str(transcript)}
+
+    def test_current_question_matches_the_capture(self):
+        for name in ('plain84', 'multi84', 'plain1'):
+            expected = self.asks[name][0]
+            labels = [option['label'] for option in expected['options']]
+            free_label = 'Type something' if expected['multiSelect'] else 'Type something.'
+            for width in (120, 47):
+                with self.subTest(name=name, width=width):
+                    current = choice_state.ask_current(self.frame(f'{name}-{width}'))
+                    self.assertIsNotNone(current)
+                    self.assertEqual(current['question'], expected['question'])
+                    self.assertIs(current['multi'], expected['multiSelect'])
+                    self.assertEqual([item['label'] for item in current['options']],
+                                     labels + [free_label, 'Chat about this'])
+
+    def test_one_row_questions_verify_against_the_transcript(self):
+        for name in ('plain84', 'multi84'):
+            with self.subTest(name=name):
+                menu = terminal.verified_numbered_menu(self.entry(name), self.frame(f'{name}-120'))
+                self.assertIsNotNone(menu)
+                self.assertEqual(menu['question'], self.asks[name][0]['question'])
+
+    def test_review_reads_the_question_and_answer(self):
+        question = self.asks['multi84'][0]['question']
+        for width in (120, 47):
+            with self.subTest(width=width):
+                review = choice_state.ask_review(self.frame(f'multi84-review-{width}'))
+                self.assertEqual(review, {'selected': True, 'blocks': [(question, 'Apple')]})
+
+    def test_a_non_dim_bar_is_preserved_and_refused(self):
+        frame = self.frame('plain84-120')
+        self.assertIn('\x1b[2m│', frame)
+        frame = frame.replace('\x1b[2m│', '\x1b[1m│', 1)
+        current = choice_state.ask_current(frame)
+        self.assertIsNotNone(current)
+        self.assertEqual(current['question'], '│ ' + self.asks['plain84'][0]['question'])
+        self.assertIsNone(terminal.verified_numbered_menu(self.entry('plain84'), frame))
+
+
 class EllipsisAskTests(unittest.TestCase):
     """Claude 2.1.332, captured with tmux capture-pane -e at 120 by 40."""
     DIR = Path(__file__).parent / 'fixtures/claude_2.1.332_ask_ellipsis'
