@@ -215,7 +215,7 @@ class TextSaveRouteTests(TextSaveFixture):
                 mock.patch.object(server, 'tab_folder', return_value=str(folder)) as tab_folder:
             status, body = self.request({'path': 'code.py', 'session': 'selected-tab', 'text': 'new', 'base': self.base})
         self.assertEqual((status, body), (200, {'base': digest(b'new')}))
-        choose.assert_called_once_with('selected-tab')
+        choose.assert_called_once_with('selected-tab', allow_stale=False)
         tab_folder.assert_called_once_with(entry)
         self.assertEqual(target.read_bytes(), b'new')
         self.assertEqual(self.path.read_bytes(), b'original')

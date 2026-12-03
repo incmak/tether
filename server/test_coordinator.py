@@ -1920,7 +1920,7 @@ class HookRouteTests(unittest.TestCase):
         self.verify.assert_not_called()
 
     def test_verified_caller_can_list_its_session_tabs(self):
-        with patch.object(self.server, 'sessions', self.world.fresh), \
+        with patch.object(self.server, 'current_sessions', self.world.fresh), \
                 patch.object(self.server, 'shared_status', self.world.status), \
                 patch.object(self.server, 'last_reply', self.world.last_reply), \
                 patch.object(self.server, 'timeline', return_value={}):
@@ -1936,7 +1936,7 @@ class HookRouteTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as config, patch.object(audit.paths, 'CONFIG', Path(config)), \
                 patch.dict(audit.KINDS, {'test.send': 'tabs'}), \
                 patch.object(audit, '_tab_name', return_value=(None, None)), \
-                patch.object(self.server, 'sessions', self.world.fresh), \
+                patch.object(self.server, 'current_sessions', self.world.fresh), \
                 patch.object(self.server, 'fresh_sessions', self.world.fresh), \
                 patch.object(self.server, 'shared_status', self.world.status), \
                 patch.object(self.server, 'fresh_status', self.world.fresh_status), \
