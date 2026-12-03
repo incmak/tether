@@ -2591,3 +2591,494 @@ test('round 4c: a stale event from an older pull does not replace the newer serv
   assert.equal(b.render()[0].theme, 'dark')
   assert.equal(c.render()[0].theme, 'dark')
 })
+
+function round5PrefsQuota(disk) {
+  let full = false
+  round4bRefusePrefsWrites(disk, () => full)
+  return value => { full = value }
+}
+
+function round5BlockReads(disk) {
+  const { getItem, setItem, removeItem } = disk
+  let blocked = false
+  const check = () => {
+    if (blocked) throw new DOMException('Storage blocked', 'SecurityError')
+  }
+  disk.getItem = key => {
+    check()
+    return getItem(key)
+  }
+  disk.setItem = (key, value) => {
+    check()
+    setItem(key, value)
+  }
+  disk.removeItem = key => {
+    check()
+    removeItem(key)
+  }
+  return value => { blocked = value }
+}
+
+function round5CountPrefsEvents(disk) {
+  let count = 0
+  disk.addEventListener('storage', event => {
+    if (event.key === prefsKey) count++
+  })
+  return () => count
+}
+
+for (const [key, earlier, , replacement, fixed] of round4Values) {
+  for (const accepted of [true, false]) {
+    test(`round 5: a ${key} edit refused at quota after another tab's unseen write reaches disk after ${accepted ? 'acceptance' : 'rejection'}`, async () => {
+      const tabs = storage({ tabs: true })
+      const server = sharedPrefs({ [key]: [] })
+      const disk = round4RejectedStorage(tabs, key, earlier)
+      const setQuota = round5PrefsQuota(disk)
+      const a = prefsHarness(undefined, server.get, accepted ? server.post : round4Reject(key), disk)
+      const b = prefsHarness(undefined, server.get, round4Reject(key), tabs.tab())
+      const [, updateA] = await a.pull()
+      const [, updateB] = await b.pull()
+
+      updateB(() => ({ [key]: structuredClone(replacement) }))
+      await b.flush()
+      assert.deepEqual(a.saved()[key], replacement, 'B already finished its edit')
+      assert.deepEqual(plain(a.render()[0][key]), earlier, 'A has not received the storage event')
+
+      setQuota(true)
+      const edit = structuredClone(fixed)
+      if (!accepted) {
+        if (key === 'hosts') edit[0].name = 'z'.repeat(41)
+        else edit[0].note = 'z'.repeat(61)
+      }
+      updateA(() => ({ [key]: edit }))
+      assert.deepEqual(JSON.parse(a.queued())[key], edit, 'A successfully queued the later edit')
+      assert.deepEqual(a.saved()[key], replacement, 'A could not write its edit to disk')
+      setQuota(false)
+
+      await settle()  // B's deferred event arrives while A's edit is still queued.
+      await a.flush()
+      await settle()
+      assert.deepEqual(server.get().prefs[key], accepted ? edit : [], 'server handled A’s edit as expected')
+      assert.equal(a.queued(), null, 'A finished its queue')
+      const marker = JSON.parse(disk.getItem(rejectedKey) ?? '{}').keys ?? []
+      const saved = a.saved()[key]
+      const [reloaded] = await prefsHarness(undefined, server.get, server.post, tabs.tab()).pull()
+      assert.deepEqual({ marker, saved, reloaded: plain(reloaded[key]) },
+        { marker: accepted ? [] : [key], saved: edit, reloaded: edit }, 'A’s later edit must reach disk and survive reload')
+    })
+  }
+}
+
+async function round5UnseenServerWrite(key, original, competing) {
+  const tabs = storage({ tabs: true })
+  const disk = tabs.tab()
+  const server = sharedPrefs({ [key]: original })
+  const countPrefsEvents = round5CountPrefsEvents(disk)
+  const a = prefsHarness(undefined, server.get, server.post, disk)
+  const b = prefsHarness(undefined, server.get, server.post, tabs.tab())
+  await a.pull()
+  const [, updateB] = await b.pull()
+
+  updateB(() => ({ [key]: competing }))
+  await b.flush()
+  assert.equal(a.saved()[key], competing, 'B already stored and synced the other setting')
+  assert.equal(a.render()[0][key], original, 'A has not received the storage event')
+  return { disk, server, a, b, countPrefsEvents }
+}
+
+for (const [key, original, competing, newest] of [
+  ['theme', 'system', 'dark', 'light'],
+  ['scheme', 'claude', 'codex', 'chatgpt'],
+]) {
+  test(`round 5: a ${key} server value refused at quota retries against what disk holds`, async () => {
+    const { disk, server, a } = await round5UnseenServerWrite(key, original, competing)
+    server.post({ [key]: newest })
+
+    const attempted = Promise.withResolvers()
+    let full = true
+    round4bRefusePrefsWrites(disk, () => {
+      if (full) attempted.resolve()
+      return full
+    })
+    disk.dispatchEvent(new Event('focus'))
+    await attempted.promise
+    assert.equal(a.render()[0][key], newest, 'A applied the newest server value')
+    assert.equal(a.saved()[key], competing, 'A’s storage write failed')
+    full = false
+
+    await a.pull()
+    assert.equal(a.saved()[key], newest, 'retry writes the newest server value')
+    assert.equal(a.render()[0][key], newest, 'B’s delayed event keeps A on the newest value')
+  })
+
+  test(`round 5: a ${key} server value this tab already shows reaches disk after a refused write`, async () => {
+    const { disk, server, a, b, countPrefsEvents } = await round5UnseenServerWrite(key, original, competing)
+    const setQuota = round5PrefsQuota(disk)
+    const eventsBeforePull = countPrefsEvents()
+    server.post({ [key]: original })
+
+    setQuota(true)
+    await a.pull()
+    assert.equal(a.render()[0][key], original, 'A still shows the original value')
+    assert.equal(a.saved()[key], competing, 'A’s storage write failed')
+
+    setQuota(false)
+    await settle()
+    assert.ok(countPrefsEvents() > eventsBeforePull, 'A received B’s delayed storage event')
+    assert.equal(a.render()[0][key], original, 'B’s delayed event did not replace A’s value')
+
+    await a.pull()
+    assert.equal(a.saved()[key], original)
+    assert.equal(a.render()[0][key], original)
+    await settle()
+    assert.equal(b.render()[0][key], original)
+  })
+}
+
+for (const [key, , accepted, rejected] of round4Values) {
+  for (const timing of ['while queued', 'after the flush']) {
+    test(`round 5: a late ${key} event ${timing} does not discard a refused rejected edit`, async () => {
+      const tabs = storage({ tabs: true })
+      const disk = tabs.tab()
+      disk.setItem(prefsKey, JSON.stringify({ [key]: [] }))
+      const setQuota = round5PrefsQuota(disk)
+      const countPrefsEvents = round5CountPrefsEvents(disk)
+      const server = sharedPrefs({ [key]: [] })
+      const a = prefsHarness(undefined, server.get, round4Reject(key), disk)
+      const b = prefsHarness(undefined, server.get, server.post, tabs.tab())
+      const [, updateA] = await a.pull()
+      const [, updateB] = await b.pull()
+
+      updateB(() => ({ [key]: structuredClone(accepted) }))
+      updateB(() => ({ [key]: [] }))
+      await b.flush()
+      assert.deepEqual(a.saved()[key], [], 'B finished before A edited')
+      assert.deepEqual(plain(a.render()[0][key]), [])
+
+      setQuota(true)
+      updateA(() => ({ [key]: structuredClone(rejected) }))
+      assert.deepEqual(JSON.parse(a.queued())[key], rejected)
+      if (timing === 'while queued') await settle()
+      await a.flush()
+      assert.deepEqual(JSON.parse(disk.getItem(rejectedKey)).keys, [key], 'A’s rejection was marked')
+      assert.equal(a.queued(), null, 'A finished its queue')
+      if (timing === 'after the flush') {
+        assert.deepEqual(plain(a.render()[0][key]), rejected, 'A shows its rejected edit before the event')
+        const eventsBeforeSettle = countPrefsEvents()
+        await settle()
+        assert.ok(countPrefsEvents() > eventsBeforeSettle, 'A received a storage event after its queue cleared')
+      }
+      const afterRejection = plain(a.render()[0][key])
+      setQuota(false)
+      await a.pull()
+      assert.deepEqual({ afterRejection, saved: a.saved()[key] }, { afterRejection: rejected, saved: rejected },
+        'A must keep its newer rejected edit in memory and retry it after quota clears')
+    })
+  }
+}
+
+for (const [key, initial, accepted, replacement] of round4Values) {
+  test(`round 5: a ${key} catch-up that could not read storage runs on the next pull`, async () => {
+    const tabs = storage({ tabs: true })
+    const server = sharedPrefs({ [key]: [] })
+    const { b: a, disk, reply, setBlocked } = round4HeldSave(tabs, server, key, initial)
+    const b = prefsHarness(undefined, server.get, round4Reject(key), tabs.tab())
+    const [, updateA] = await a.pull()
+    const [, updateB] = await b.pull()
+
+    updateA(() => ({ [key]: structuredClone(accepted) }))
+    const saving = a.flush()
+    await settle()
+    updateB(() => ({ [key]: structuredClone(replacement) }))
+    await b.flush()
+    await settle()
+    assert.deepEqual(a.saved()[key], replacement, 'B stored a newer rejected edit')
+    assert.deepEqual(plain(a.render()[0][key]), accepted, 'A defers adoption while its own save is in flight')
+
+    setBlocked(true)
+    reply.resolve()
+    await saving
+    setBlocked(false)
+    await a.pull()
+    assert.deepEqual(JSON.parse(disk.getItem(rejectedKey) ?? '{}').keys, [key], 'B’s edit stays marked')
+    assert.deepEqual(a.saved()[key], replacement, 'disk keeps B’s edit')
+    assert.deepEqual(plain(a.render()[0][key]), replacement, 'A adopts B’s newer edit once reads work again')
+  })
+}
+
+for (const [key, original, newest, otherChange] of [
+  ['theme', 'light', 'dark', { scheme: 'claude' }],
+  ['scheme', 'claude', 'codex', { theme: 'dark' }],
+]) {
+  test(`round 5: a repaired ${key} write does not replay over a later choice`, async () => {
+    const tabs = storage({ tabs: true })
+    const disk = tabs.tab()
+    const server = sharedPrefs({ [key]: original })
+    const setQuota = round5PrefsQuota(disk)
+    let recoverOnGet = false
+    // The shared value is already on disk, even when it matches the default.
+    const a = prefsHarness({ [key]: original }, () => {
+      if (recoverOnGet) setQuota(false)
+      return server.get()
+    }, server.post, disk)
+    const b = prefsHarness(undefined, server.get, server.post, tabs.tab())
+    await a.pull()
+    const [, updateB] = await b.pull()
+
+    setQuota(true)
+    server.post({ [key]: newest })
+    await a.pull()
+    assert.equal(a.saved()[key], original, 'A could not write the server copy')
+    assert.equal(a.render()[0][key], newest)
+    server.post(otherChange)
+    recoverOnGet = true
+    await a.pull()
+    assert.equal(a.saved()[key], newest, 'A applied the server copy after its early retry failed')
+    await settle()
+    assert.equal(b.render()[0][key], newest, 'B adopted A’s stored value')
+
+    updateB(() => ({ [key]: original }))
+    assert.equal(a.saved()[key], original, 'B wrote a newer choice')
+    await a.pull()
+    assert.equal(a.saved()[key], original, 'A cannot replay the old refused write over B’s newer choice')
+  })
+}
+
+for (const [key, choiceB, choiceA] of [
+  ['textSize', 'small', 'large'],
+  ['panelSizes', { chat: { left: 200 } }, { chat: { left: 320 } }],
+]) {
+  test(`round 5: a local-only ${key} choice refused at quota survives another tab's late event and reaches disk`, async () => {
+    const tabs = storage({ tabs: true })
+    const disk = tabs.tab()
+    const server = sharedPrefs({})
+    const batches = []
+    const post = changes => {
+      batches.push(changes)
+      return server.post(changes)
+    }
+    const setQuota = round5PrefsQuota(disk)
+    const countPrefsEvents = round5CountPrefsEvents(disk)
+    const a = prefsHarness(undefined, server.get, post, disk)
+    const b = prefsHarness(undefined, server.get, post, tabs.tab())
+    const [, updateA] = await a.pull()
+    const [, updateB] = await b.pull()
+
+    const eventsBeforeEdit = countPrefsEvents()
+    updateB(() => ({ [key]: structuredClone(choiceB) }))
+    setQuota(true)
+    updateA(() => ({ [key]: structuredClone(choiceA) }))
+    assert.deepEqual(a.saved()[key], choiceB, 'disk holds B’s choice while A is at quota')
+
+    await settle()
+    assert.ok(countPrefsEvents() > eventsBeforeEdit, 'A received B’s delayed storage event')
+    assert.deepEqual(plain(a.render()[0][key]), choiceA)
+
+    setQuota(false)
+    await a.pull()
+    assert.deepEqual(a.saved()[key], choiceA)
+    assert.deepEqual(plain(a.render()[0][key]), choiceA)
+    await settle()
+    assert.deepEqual(plain(b.render()[0][key]), choiceA)
+    await a.flush()
+    await b.flush()
+    assert.deepEqual(batches, [])
+  })
+}
+
+for (const [key, earlier, first, , competing, second] of round4Values) {
+  test(`round 5: a ${key} catch-up after a refused write keeps this tab's newer edit`, async () => {
+    const tabs = storage({ tabs: true })
+    const disk = tabs.tab()
+    const server = sharedPrefs({ [key]: earlier })
+    const setQuota = round5PrefsQuota(disk)
+    const countPrefsEvents = round5CountPrefsEvents(disk)
+    const hold = Promise.withResolvers()
+    const a = prefsHarness(undefined, server.get, changes => hold.promise.then(() => server.post(changes)), disk)
+    const b = prefsHarness(undefined, server.get, server.post, tabs.tab())
+    const [, updateA] = await a.pull()
+    const [, updateB] = await b.pull()
+
+    updateA(() => ({ [key]: structuredClone(first) }))
+    assert.deepEqual(a.saved()[key], first, 'A stored its first edit')
+    assert.deepEqual(JSON.parse(a.queued())[key], first, 'A queued its first edit')
+    const saving = a.flush()
+    assert.deepEqual(server.get().prefs[key], earlier, 'A’s first POST is held')
+
+    const eventsBeforeEdit = countPrefsEvents()
+    updateB(() => ({ [key]: structuredClone(competing) }))
+    await b.flush()
+    await settle()
+    assert.equal(countPrefsEvents(), eventsBeforeEdit + 1, 'A received B’s prefs event')
+    assert.deepEqual(plain(a.render()[0][key]), first, 'A defers B’s edit while its first save is in flight')
+
+    setQuota(true)
+    updateA(() => ({ [key]: structuredClone(second) }))
+    assert.deepEqual(a.saved()[key], competing, 'disk holds B’s edit after A’s write was refused')
+
+    hold.resolve()
+    await saving
+    assert.deepEqual(server.get().prefs[key], first, 'the server accepted A’s held POST')
+    await a.flush()
+    assert.equal(a.queued(), null, 'A finished its queue')
+    assert.deepEqual(plain(a.render()[0][key]), second, 'catch-up keeps A’s newer edit')
+
+    setQuota(false)
+    await a.pull()
+    assert.deepEqual(a.saved()[key], second, 'A’s newer edit reaches disk')
+    assert.deepEqual(plain(a.render()[0][key]), second, 'A shows its newer edit')
+    await settle()
+    assert.deepEqual(plain(b.render()[0][key]), second, 'B shows A’s newer edit')
+  })
+}
+
+for (const [key, first, second, third] of [
+  ['textSize', 'default', 'large', 'small'],
+  ['theme', 'system', 'dark', 'light'],
+]) {
+  test(`round 5c: a second refused ${key} edit while storage cannot be read keeps the first baseline`, async () => {
+    const tabs = storage({ tabs: true })
+    const disk = tabs.tab()
+    const server = sharedPrefs({ [key]: first })
+    const setQuota = round5PrefsQuota(disk)
+    const setBlocked = round5BlockReads(disk)
+    const batches = []
+    const post = changes => {
+      batches.push(changes)
+      return server.post(changes)
+    }
+    const a = prefsHarness({ [key]: first }, server.get, post, disk)
+    const b = prefsHarness(undefined, server.get, post, tabs.tab())
+    const [, updateA] = await a.pull()
+    await b.pull()
+
+    setQuota(true)
+    updateA(() => ({ [key]: second }))
+    assert.equal(a.saved()[key], first)
+
+    setBlocked(true)
+    updateA(() => ({ [key]: third }))
+    assert.equal(a.render()[0][key], third)
+
+    setBlocked(false)
+    setQuota(false)
+    assert.equal(a.saved()[key], first)
+    await a.pull()
+    assert.equal(a.queued(), null, 'A finished its queue')
+
+    assert.equal(a.saved()[key], third)
+    assert.equal(a.render()[0][key], third)
+    await settle()
+    assert.equal(b.render()[0][key], third)
+    if (key === 'textSize') assert.ok(batches.every(changes => !('textSize' in changes)))
+    else assert.equal(server.get().prefs[key], third)
+  })
+}
+
+for (const [key, first, second, third] of [
+  ['theme', 'system', 'dark', 'light'],
+  ['scheme', 'claude', 'codex', 'chatgpt'],
+]) {
+  test(`round 5c: a second refused ${key} server value while storage cannot be read keeps the first baseline`, async () => {
+    const tabs = storage({ tabs: true })
+    const disk = tabs.tab()
+    const server = sharedPrefs({ [key]: first })
+    const setQuota = round5PrefsQuota(disk)
+    const setBlocked = round5BlockReads(disk)
+    const a = prefsHarness({ [key]: first }, server.get, server.post, disk)
+    const b = prefsHarness(undefined, server.get, server.post, tabs.tab())
+    await a.pull()
+    await b.pull()
+
+    server.post({ [key]: second })
+    setQuota(true)
+    await a.pull()
+    assert.equal(a.render()[0][key], second)
+    assert.equal(a.saved()[key], first)
+
+    server.post({ [key]: third })
+    setBlocked(true)
+    await a.pull()
+    assert.equal(a.render()[0][key], third)
+
+    setBlocked(false)
+    setQuota(false)
+    assert.equal(a.saved()[key], first)
+    await a.pull()
+
+    assert.equal(a.saved()[key], third)
+    assert.equal(a.render()[0][key], third)
+    await settle()
+    assert.equal(b.render()[0][key], third)
+  })
+
+  test(`round 5c: a ${key} server value refused while storage cannot be read reaches disk once it can`, async () => {
+    const tabs = storage({ tabs: true })
+    const disk = tabs.tab()
+    const server = sharedPrefs({ [key]: first })
+    const setBlocked = round5BlockReads(disk)
+    const a = prefsHarness({ [key]: first }, server.get, server.post, disk)
+    const b = prefsHarness(undefined, server.get, server.post, tabs.tab())
+    await a.pull()
+    await b.pull()
+
+    server.post({ [key]: second })
+    setBlocked(true)
+    await a.pull()
+    assert.equal(a.render()[0][key], second)
+
+    setBlocked(false)
+    assert.equal(a.saved()[key], first)
+    await a.pull()
+
+    assert.equal(a.saved()[key], second)
+    assert.equal(a.render()[0][key], second)
+    await settle()
+    assert.equal(b.render()[0][key], second)
+  })
+}
+
+test("round 5c: another tab's draft reaches this tab after this tab's draft write was refused", async () => {
+  const tabs = storage({ tabs: true })
+  const disk = tabs.tab()
+  // Like server/prefs_sync.py (merge_drafts), the server merges drafts per pane.
+  const shared = sharedPrefs({ drafts: {} })
+  const server = { get: shared.get, post: changes => shared.post(changes.drafts
+    ? { ...changes, drafts: { ...shared.get().prefs.drafts, ...changes.drafts } } : changes) }
+  const setQuota = round5PrefsQuota(disk)
+  const a = prefsHarness(undefined, server.get, server.post, disk)
+  const b = prefsHarness(undefined, server.get, server.post, tabs.tab())
+  const [, updateA] = await a.pull()
+  const [, updateB] = await b.pull()
+  const countPrefsEvents = round5CountPrefsEvents(disk)
+  const eventsBeforeEdit = countPrefsEvents()
+  const at = Date.now() / 1000
+  const draftB = { '%71': { text: 'B draft', at } }
+  const draftA = { '%72': { text: 'A draft', at } }
+  const bothDrafts = { ...draftB, ...draftA }
+
+  updateB(() => ({ drafts: draftB }))
+  setQuota(true)
+  updateA(current => ({ drafts: { ...current.drafts, ...draftA } }))
+  assert.deepEqual(a.saved().drafts, draftB)
+
+  await settle()
+  assert.ok(countPrefsEvents() > eventsBeforeEdit, 'A received B’s storage event')
+  assert.deepEqual(plain(a.render()[0].drafts), bothDrafts)
+
+  setQuota(false)
+  await a.pull()
+  // A's pull sent only its own draft. The reply lacked B's draft, so A queued both again: its retry sends them.
+  await a.flush()
+  await b.flush()
+  assert.equal(a.retryDelay(), undefined, 'A has no flush left')
+  assert.equal(b.retryDelay(), undefined, 'B has no flush left')
+  assert.equal(a.queued(), null)
+  assert.equal(b.queued(), null)
+  await settle()
+
+  assert.deepEqual(a.saved().drafts, bothDrafts)
+  assert.deepEqual(plain(a.render()[0].drafts), bothDrafts)
+  assert.deepEqual(plain(b.render()[0].drafts), bothDrafts)
+  assert.deepEqual(server.get().prefs.drafts, bothDrafts)
+})
