@@ -8,7 +8,7 @@
 .task-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
 .task-head-end { display: flex; align-items: center; gap: 2px; margin-left: auto; }
 /* Stack and session hold a name and a folder too: a little wider on a desk. */
-.sheet.popover.task-pop.task-wide { width: 392px; }
+.sheet.popover.task-pop.task-wide { width: 416px; }
 /* No anchor (phones, Home): the same box as a bottom sheet with a close button. */
 .sheet.task-pop.task-sheet { padding: 0 0 env(safe-area-inset-bottom); overflow-y: auto; background: var(--surface); }
 .sheet.task-pop.task-sheet form, .sheet.task-pop.task-sheet .task-open { padding: 16px; }
@@ -30,7 +30,13 @@
 /* The agent switch, the model and the mic share one row at the foot of the box. The model gives way first: it starts
    from no width, grows up to its name and shortens the name below that. The voice status and the mic form one unit
    that keeps its whole width, so it wraps to a second row when the first row is full. Three starters at 320 px also wrap. */
-.task-foot { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; margin: 0 6px 6px; min-width: 0; }
+.task-foot { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; margin: 0 6px 6px; min-width: 0; container: task-foot / inline-size; }
+/* Four starters (New session) need about 340 px in one row. A narrower row shows them in two columns over the
+   whole row. The query reads the row itself, so it holds for the phone sheet and the popover at any viewport. */
+@container task-foot (max-width: 359px) {
+  .task-agents:has(> :nth-child(4)) { display: grid; grid-template-columns: 1fr 1fr; flex: 1 1 100%; }
+  .task-agents:has(> :nth-child(4)) button { justify-content: center; }
+}
 .task-foot .task-agents { margin: 0; flex: none; }
 .task-foot .composer-status:empty { display: none; }
 .task-foot .composer-status { flex: none; color: var(--muted); font-size: 12.5px; white-space: nowrap; }
@@ -50,9 +56,6 @@
 @media (max-width: 359px) {
   .task-rec-word { display: none; }
   .task-foot .task-agents button { padding: 0 7px; }
-  /* Four starters (New session) do not fit one row: two columns over the whole row. */
-  .task-foot .task-agents:has(> :nth-child(4)) { display: grid; grid-template-columns: 1fr 1fr; flex: 1 1 100%; }
-  .task-foot .task-agents:has(> :nth-child(4)) button { justify-content: center; }
   .task-foot { gap: 4px; }
 }
 .task-agents { display: flex; gap: 2px; margin: 0 6px 6px; padding: 2px; justify-self: start; border-radius: 9px; background: var(--hover); }

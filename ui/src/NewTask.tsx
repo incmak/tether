@@ -98,9 +98,14 @@ export function NewTask({ api, kind = 'tab', pane, session, at, micOk, chime, ma
   const [text, setText] = useState('')
   const [models, setModels] = useState<TaskModels | null>(cachedTaskModels)
   const agyOk = !!models?.antigravity
-  const [agentPick, setAgent] = useState<Starter>(lastWorker)
-  // A remembered Antigravity falls back to Claude while the server does not list it.
-  const agent: Starter = agentPick === 'antigravity' && !agyOk ? 'claude' : agentPick
+  const [agentPick, setAgentPick] = useState<Starter>(lastWorker)
+  // true once the user chose an agent in this box. A remembered Antigravity falls back to Claude while the server
+  // does not list it; a chosen one stays chosen and blocks Create, so the task never goes to an agent nobody picked.
+  const [chose, setChose] = useState(false)
+  const setAgent = (choice: Starter) => { setAgentPick(choice); setChose(true) }
+  const agyLost = agentPick === 'antigravity' && !agyOk && chose
+  const agent: Starter = agentPick === 'antigravity' && !agyOk && !chose ? 'claude' : agentPick
+  const lostText = agyLost ? 'Antigravity is not available on this server now. Choose another agent.' : ''
   const worker: Worker = agent === 'shell' ? 'claude' : agent
   const shell = agent === 'shell'
   const [reviewPick, setReview] = useState<Review>('off')
@@ -225,7 +230,7 @@ export function NewTask({ api, kind = 'tab', pane, session, at, micOk, chime, ma
 
   async function create(event?: React.FormEvent) {
     event?.preventDefault()
-    if (creating.current || pending || uploading) return
+    if (creating.current || pending || uploading || agyLost) return
     setTried(true)
     if (problem) { setError(''); return }
     if (branch === '') { setError('Enter a branch name for the new worktree.'); return }
@@ -309,7 +314,7 @@ export function NewTask({ api, kind = 'tab', pane, session, at, micOk, chime, ma
         </ul>}
         <div className="task-foot">
           <div className="task-agents" role="radiogroup" aria-label="Agent">
-            {(kind === 'session' ? STARTERS : WORKERS).filter(choice => choice !== 'antigravity' || agyOk).map(choice => <button type="button" key={choice} role="radio" aria-checked={agent === choice} disabled={pending} className={agent === choice ? 'on' : ''} onClick={() => { if (choice === 'shell') dictation.stop(); setAgent(choice) }}>
+            {(kind === 'session' ? STARTERS : WORKERS).filter(choice => choice !== 'antigravity' || agyOk || agyLost).map(choice => <button type="button" key={choice} role="radio" aria-checked={agent === choice} disabled={pending || (choice === 'antigravity' && !agyOk)} className={agent === choice ? 'on' : ''} onClick={() => { if (choice === 'shell') dictation.stop(); setAgent(choice) }}>
               <AgentIcon agent={choice} size={14} />{agentNames[choice]}
             </button>)}
           </div>
@@ -349,8 +354,8 @@ export function NewTask({ api, kind = 'tab', pane, session, at, micOk, chime, ma
           <input type="checkbox" role="switch" checked={context && canContext} disabled={!canContext || pending} onChange={event => setContext(event.target.checked)} />
         </label>}
       </div>}
-      {(error || dictation.error) && <p className="error task-error" role="alert">{error || dictation.error}</p>}
-      <button className="primary task-create" disabled={pending || uploading > 0}>
+      {(error || lostText || dictation.error) && <p className="error task-error" role="alert">{error || lostText || dictation.error}</p>}
+      <button className="primary task-create" disabled={pending || uploading > 0 || agyLost}>
         <span>{createLabel}</span>{pending ? <Spinner size={16} /> : <ArrowUp size={16} />}
       </button>
     </form>}
