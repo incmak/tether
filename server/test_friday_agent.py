@@ -3700,7 +3700,7 @@ class FridayAPITests(unittest.IsolatedAsyncioTestCase):
 
     async def tool_flow(self, user, responses, proposal=None, *, aggregate=False, trim=False, think_grant=None,
                         think_close_question=None, before_tool_calls=None, next_speech=None, late_result_at=None,
-                        after_tool_calls=None):
+                        after_tool_calls=None, cancel_first_dispatch=False):
         """Drive Pipecat completions and return the downstream frame and dispatch order."""
         from pipecat.processors.aggregators.llm_context import LLMContext
         from pipecat.processors.aggregators.llm_response_universal import LLMAssistantAggregator
@@ -3776,6 +3776,8 @@ class FridayAPITests(unittest.IsolatedAsyncioTestCase):
             data = message.data
             frames.append(('dispatch', data.function_name))
             session.last_dispatch = data.args
+            if cancel_first_dispatch and data.tool_call_id == '0-0':
+                raise asyncio.CancelledError
             if late_result_at and data.tool_call_id == '0-0':
                 deferred_result = data
             else:
@@ -3835,7 +3837,10 @@ class FridayAPITests(unittest.IsolatedAsyncioTestCase):
                         current.append((ident, name, args))
                         browser_results[ident] = result
                     with patch.object(llm, 'get_chat_completions', completion(text, current, delay)):
-                        await llm.process_frame(self.rt.LLMContextFrame(context), direction)
+                        cancelled = (self.assertRaises(asyncio.CancelledError)
+                                     if cancel_first_dispatch and number == 0 else nullcontext())
+                        with cancelled:
+                            await llm.process_frame(self.rt.LLMContextFrame(context), direction)
                     if after_tool_calls is not None:
                         await after_tool_calls(number, session, finish_deferred)
                     if assistant is not None:
@@ -4045,7 +4050,32 @@ class FridayAPITests(unittest.IsolatedAsyncioTestCase):
         if outcome is None:
             resolve.assert_not_called()
         else:
-            resolve.assert_called_once_with('first-ticket')
+            resolve.assert_called_once_with('first-ticket', 'T1')
+
+    async def test_think_say_reconciles_cancelled_dispatch_before_the_next_relay(self):
+        for outcome, next_text in (('revoked', 'A B'), ('accepted', 'B')):
+            with self.subTest(outcome=outcome):
+                grant = dict(id='T1', pane='%12', thread='actual-thread', role=friday.THINK_ROLE)
+                live = dict(grant, state='ready', role_ok=True)
+
+                async def after_tools(number, session, finish_first):
+                    if number == 0:
+                        self.assertEqual(session.last_dispatch['text'], 'A')
+                        self.assertTrue(grant['relay_inflight'].uncertain)
+                        resolve.assert_not_called()
+
+                with patch.object(friday, 'resolve_think_grant', return_value=live), patch.object(
+                        friday, 'mint_think_ticket', side_effect=['first-ticket', 'second-ticket']), patch.object(
+                        friday, '_friday_request', return_value={'outcome': outcome}) as resolve:
+                    session, frames = await self.tool_flow('A', [('', 1, [('think_say', {'text': 'A'}, None)]),
+                        ('', 1, [('think_say', {'text': 'A B'}, {'ok': True})])], think_grant=grant,
+                        next_speech='B', after_tool_calls=after_tools, cancel_first_dispatch=True)
+                resolve.assert_called_once()
+                self.assertEqual(resolve.call_args.args[0], friday.friday_think.FRIDAY_TICKET)
+                self.assertEqual(json.loads(resolve.call_args.kwargs['data']),
+                                 dict(action='resolve', id='T1', ticket='first-ticket'))
+                self.assertEqual(frames.count(('dispatch', 'think_say')), 2)
+                self.assertEqual(session.last_dispatch['text'], next_text)
 
     async def late_thinking_say(self, first_result, next_text, *, late_result_at='check', next_speech='B'):
         first = {'role': 'user', 'content': 'A'}
@@ -4204,7 +4234,7 @@ class FridayAPITests(unittest.IsolatedAsyncioTestCase):
 
         with patch.object(friday, 'resolve_think_ticket', return_value='accepted') as resolve:
             _, dispatches, sent, spoken = await self.overlapping_thinking_say(('B',), ('A', 'B'), after_tools)
-        resolve.assert_called_once_with('test-ticket')
+        resolve.assert_called_once_with('test-ticket', 'T1')
         self.assertEqual(dispatches, 2)
         self.assertEqual(sent, ['B'])
         self.assertEqual(spoken, ['Asking Claude.', 'Asking Claude.'])
@@ -4237,7 +4267,7 @@ class FridayAPITests(unittest.IsolatedAsyncioTestCase):
                         ('', 1, [('think_say', {'text': 'A B'}, succeed)]),
                         ('', 1, [('think_say', {'text': 'A B C'}, succeed)])],
                         think_grant=grant, next_speech=('B', 'C'), after_tool_calls=after_tools)
-                self.assertEqual(resolve.call_args_list, [call('first-ticket')] * 3)
+                self.assertEqual(resolve.call_args_list, [call('first-ticket', 'T1')] * 3)
                 self.assertEqual(dispatched, ['A', 'B C'])
                 self.assertIn(friday.THINK_RELAY_IN_FLIGHT,
                               [f.text for f in frames if isinstance(f, self.rt.TTSSpeakFrame)])

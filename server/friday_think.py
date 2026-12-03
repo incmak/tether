@@ -1,4 +1,5 @@
 """Friday's temporary Claude thinking chats and their saved turns."""
+import hashlib
 import json
 import logging
 import re
@@ -78,7 +79,9 @@ def _text(text, limit):
 
 
 def _valid_turn(turn, number):
-    return (notes._fields(turn, 'n', 'said', 'skill', 'at', 'reply', 'short', 'short_cut', 'replied_at')
+    return (isinstance(turn, dict)
+            and turn.keys() - {'ticket'} == {'n', 'said', 'skill', 'at', 'reply', 'short', 'short_cut', 'replied_at'}
+            and ('ticket' not in turn or (isinstance(turn['ticket'], str) and APPROVAL_ID.fullmatch(turn['ticket'])))
             and type(turn['n']) is int and turn['n'] == number and _text(turn['said'], TEXT_LIMIT)
             and (turn['skill'] is None or turn['skill'] in PLANNING_SKILLS)
             and notes._valid_time(turn['at']) and type(turn['short_cut']) is bool
@@ -170,6 +173,7 @@ def _open(chats):
 def public(chat):
     identity = chat['chat']
     result = {key: value for key, value in chat.items() if key != 'close_question'}
+    result['turns'] = [{key: value for key, value in turn.items() if key != 'ticket'} for turn in chat['turns']]
     return dict(result, chat={key: value for key, value in identity.items() if key != 'stamp'} if identity else None)
 
 
@@ -475,7 +479,7 @@ def start(title, first, chat=None, skill=None, now=None, *, runtime):
     return {'id': ident, 'state': 'starting', 'chat': name}
 
 
-def say(chat_id, pane, thread, text, skill=None, now=None, *, runtime):
+def say(chat_id, pane, thread, text, skill=None, now=None, *, runtime, ticket=None):
     _check_text(text, skill)
     now, folder = drafts._clock(now, runtime), paths.friday_notes()
     with _locked(folder), runtime.lock:
@@ -494,7 +498,10 @@ def say(chat_id, pane, thread, text, skill=None, now=None, *, runtime):
         if len(turns) >= TURN_LIMIT:
             raise notes.NotesError('This thinking chat already has 200 turns.', 409)
         number = len(turns) + 1
-        chat.update(state='thinking', updated=now, error=None, turns=turns + [_turn(number, text, skill, now)])
+        turn = _turn(number, text, skill, now)
+        if ticket is not None:
+            turn['ticket'] = _ticket_digest(ticket)
+        chat.update(state='thinking', updated=now, error=None, turns=turns + [turn])
         _save(folder, data)
     _spawn(folder, chat, runtime)
     return {'id': chat_id, 'n': number, 'state': 'thinking'}
@@ -673,12 +680,20 @@ def _ticket_fields(action, body):
 def _prune_tickets(now):
     for ticket in [key for key, entry in _tickets.items() if entry[2] <= now]:
         del _tickets[ticket]
-    for ticket in [key for key, (_, expires) in _ticket_outcomes.items() if expires <= now]:
-        del _ticket_outcomes[ticket]
+
+
+def _ticket_digest(ticket):
+    return hashlib.sha256(ticket.encode()).hexdigest()
 
 
 def _mint_ticket(action, fields, runtime):
     with _ticket_lock:
+        if action == 'say':
+            # Both mint and resolve take the ticket lock before the store lock.
+            chat_id, pane, thread, _, _ = fields
+            folder = paths.friday_notes()
+            with _locked(folder):
+                _bound_chat(folder, runtime.clock(), chat_id, pane, thread)
         # Monotonic: a wall-clock step back must not extend a ticket.
         now = runtime.monotonic()
         _prune_tickets(now)
@@ -692,19 +707,27 @@ def _consume_ticket(ticket, action, fields, runtime):
         now = runtime.monotonic()
         _prune_tickets(now)
         entry = _tickets.pop(ticket, None) if isinstance(ticket, str) else None
-        matches = entry is not None and entry[:2] == (action, fields)
-        if entry is not None and entry[0] == 'say':
-            _ticket_outcomes[ticket] = ('pending' if matches else 'failed', now + TICKET_TTL)
-        if not matches:
+        if entry is None or entry[:2] != (action, fields):
             raise notes.NotesError(TICKET_REFUSED, 403)
+        if action == 'say':
+            # Processing can outlast the TTL for unused tickets.
+            _ticket_outcomes[ticket] = 'pending'
 
 
-def _resolve_ticket(ticket, runtime):
+def _resolve_ticket(ticket, chat_id, runtime):
     with _ticket_lock:
         _prune_tickets(runtime.monotonic())
         if _tickets.pop(ticket, None) is not None:
             return 'revoked'
-        return _ticket_outcomes.get(ticket, ('unknown', None))[0]
+        if ticket in _ticket_outcomes:
+            return 'pending'
+        folder = paths.friday_notes()
+        with _locked(folder):
+            chat = _find(_load(folder, runtime.clock(), strict=True)['chats'], chat_id)
+            digest = _ticket_digest(ticket)
+            if chat and any(turn.get('ticket') == digest for turn in chat['turns']):
+                return 'accepted'
+        return 'revoked'
 
 
 def friday_ticket(handler, *, runtime_factory):
@@ -725,9 +748,10 @@ def friday_ticket(handler, *, runtime_factory):
         runtime = runtime_factory()
         if action == 'resolve':
             ticket = body.get('ticket')
-            if not isinstance(ticket, str) or not ticket:
+            if not isinstance(ticket, str) or not ticket or not ticket.isascii():
                 raise ValueError('Use a ticket.')
-            handler.respond(200, {'outcome': _resolve_ticket(ticket, runtime)})
+            ident = _identifier(body.get('id'))
+            handler.respond(200, {'outcome': _resolve_ticket(ticket, ident, runtime)})
             return
         fields = _ticket_fields(action, body)
         if action == 'start':
@@ -736,16 +760,12 @@ def friday_ticket(handler, *, runtime_factory):
             _check_text(first, skill)
             if chat is not None and not _text(chat, TEXT_LIMIT):
                 raise notes.NotesError('Use a chat name.')
-            ticket = _mint_ticket(action, fields, runtime)
         else:
             ident, pane, thread, text, skill = fields
             _identifier(ident)
             _check_pane_thread(pane, thread)
             _check_text(text, skill)
-            folder = paths.friday_notes()
-            with _locked(folder):
-                _bound_chat(folder, runtime.clock(), ident, pane, thread)
-                ticket = _mint_ticket(action, fields, runtime)
+        ticket = _mint_ticket(action, fields, runtime)
         handler.respond(200, {'ticket': ticket})
     except notes.NotesError as exc:
         handler.respond(exc.status, {'error': str(exc)})
@@ -803,14 +823,11 @@ def serve(handler, body, *, runtime):
             if action == 'start':
                 result = start(*fields, runtime=runtime)
             else:
-                outcome = 'failed'
                 try:
-                    result = say(*fields, runtime=runtime)
-                    outcome = 'accepted'
+                    result = say(*fields, runtime=runtime, ticket=ticket)
                 finally:
                     with _ticket_lock:
-                        if ticket in _ticket_outcomes:
-                            _ticket_outcomes[ticket] = (outcome, _ticket_outcomes[ticket][1])
+                        del _ticket_outcomes[ticket]
         elif action in ('close', 'asked'):
             ident = _identifier(body.get('id'))
             if action == 'asked':

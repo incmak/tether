@@ -1728,8 +1728,8 @@ def mint_think_ticket(action, args):
     return ticket
 
 
-def resolve_think_ticket(ticket):
-    data = json.dumps({'action': 'resolve', 'ticket': ticket}).encode()
+def resolve_think_ticket(ticket, chat_id):
+    data = json.dumps({'action': 'resolve', 'ticket': ticket, 'id': chat_id}).encode()
     result = _friday_request(friday_think.FRIDAY_TICKET, 'Friday could not check this message.', data=data)
     return result.get('outcome') if isinstance(result, dict) else None
 
@@ -2868,7 +2868,7 @@ def runtime_types():
             relay.uncertain = False
             outcome = None
             try:
-                outcome = await asyncio.to_thread(resolve_think_ticket, relay.ticket)
+                outcome = await asyncio.to_thread(resolve_think_ticket, relay.ticket, grant['id'])
             except Exception:
                 # A failed lookup leaves the delivery uncertain.
                 pass

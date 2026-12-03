@@ -3,6 +3,7 @@ import unittest_isolated  # noqa: F401
 from contextlib import nullcontext
 from dataclasses import replace
 from io import BytesIO
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -671,31 +672,62 @@ class ThinkingTests(unittest.TestCase):
     def test_resolve_revokes_an_unused_ticket_and_requires_friday_auth(self):
         self.ready()
         fields = dict(id='T1', pane=PANE, thread=THREAD, text='Add a lamp.')
-        approved = dict(ticket=self.mint('say', fields))
-        self.assertEqual(self.ticket('resolve', approved, token=None)[0], 403)
+        approved = dict(id='T1', ticket=self.mint('say', fields))
+        for options in ({'token': None}, {'token': 'wrong'}, {'cookie': True},
+                        {'origin': 'https://phone.test'}, {'peer': '192.0.2.7'}):
+            self.assertEqual(self.ticket('resolve', approved, **options)[0], 403)
+        for ident in (None, 'invalid'):
+            self.assertEqual(self.ticket('resolve', dict(approved, id=ident))[0], 400)
         self.assertEqual(self.ticket('resolve', approved), (200, {'outcome': 'revoked'}))
         self.assert_ticket_refused('say', dict(fields, **approved))
-        self.assertEqual(self.ticket('resolve', approved), (200, {'outcome': 'unknown'}))
+        self.assertEqual(self.ticket('resolve', approved), (200, {'outcome': 'revoked'}))
 
-    def test_resolve_reports_pending_and_the_outcome_of_say(self):
+    def test_resolve_revokes_an_expired_unused_ticket(self):
         self.ready()
-        for raises, outcome in ((False, 'accepted'), (True, 'failed')):
-            with self.subTest(outcome=outcome):
-                fields = dict(id='T1', pane=PANE, thread=THREAD, text=f'Add a {outcome} lamp.')
-                approved = dict(ticket=self.mint('say', fields))
+        fields = dict(id='T1', pane=PANE, thread=THREAD, text='Add a lamp.')
+        approved = dict(id='T1', ticket=self.mint('say', fields))
+        self.advance(think.TICKET_TTL + 1)
+        self.assertEqual(self.ticket('resolve', approved), (200, {'outcome': 'revoked'}))
+        self.assert_ticket_refused('say', dict(fields, **approved))
 
-                def say(*args, **kwargs):
-                    self.assertEqual(self.ticket('resolve', approved), (200, {'outcome': 'pending'}))
-                    self.assert_ticket_refused('say', dict(fields, **approved))
-                    if raises:
-                        raise OSError('Could not say the words.')
-                    return {'id': 'T1', 'n': 2, 'state': 'thinking'}
+    def test_resolve_uses_the_saved_digest_after_expiry_and_restart(self):
+        self.ready()
+        fields = dict(id='T1', pane=PANE, thread=THREAD, text='Add a lamp.')
+        approved = dict(id='T1', ticket=self.mint('say', fields))
+        self.assertEqual(self.request('POST', '/say', dict(fields, **approved))[0], 200)
+        self.advance(think.TICKET_TTL + 1)
+        self.assertEqual(self.ticket('resolve', approved), (200, {'outcome': 'accepted'}))
 
-                with patch.object(think, 'say', side_effect=say):
-                    self.assertEqual(self.request('POST', '/say', dict(fields, **approved))[0], 503 if raises else 200)
-                self.assertEqual(self.ticket('resolve', approved), (200, {'outcome': outcome}))
-                self.advance(think.TICKET_TTL)
-                self.assertEqual(self.ticket('resolve', approved), (200, {'outcome': 'unknown'}))
+        digest = hashlib.sha256(approved['ticket'].encode()).hexdigest()
+        self.assertEqual(self.saved()['turns'][1]['ticket'], digest)
+        self.assertNotIn(approved['ticket'], self.file.read_text())
+        status, listing = self.request('GET', '')
+        self.assertEqual(status, 200)
+        self.assertNotIn('ticket', listing['chats'][0]['turns'][1])
+
+        unused = dict(id='T1', ticket=self.mint('say', fields))
+        think._tickets.clear()
+        think._ticket_outcomes.clear()
+        self.assertEqual(self.ticket('resolve', approved), (200, {'outcome': 'accepted'}))
+        self.assertEqual(self.ticket('resolve', unused), (200, {'outcome': 'revoked'}))
+        self.assertEqual(self.ticket('resolve', dict(approved, id='T2')), (200, {'outcome': 'revoked'}))
+        self.assertEqual(self.request('POST', '/close', fields)[0], 200)
+        self.assertEqual(self.ticket('resolve', approved), (200, {'outcome': 'accepted'}))
+
+    def test_resolve_reports_pending_even_after_expiry_until_say_finishes(self):
+        self.ready()
+        fields = dict(id='T1', pane=PANE, thread=THREAD, text='Add a lamp.')
+        approved = dict(id='T1', ticket=self.mint('say', fields))
+
+        def say(*args, **kwargs):
+            self.advance(think.TICKET_TTL + 1)
+            self.assertEqual(self.ticket('resolve', approved), (200, {'outcome': 'pending'}))
+            self.assert_ticket_refused('say', dict(fields, **approved))
+            raise OSError('Could not say the words.')
+
+        with patch.object(think, 'say', side_effect=say):
+            self.assertEqual(self.request('POST', '/say', dict(fields, **approved))[0], 503)
+        self.assertEqual(self.ticket('resolve', approved), (200, {'outcome': 'revoked'}))
 
     def test_start_ticket_binds_all_fields_and_is_single_use_with_expiry(self):
         fields = dict(title='Office', first='Keep the window.')
