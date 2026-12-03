@@ -5,7 +5,7 @@
 const http = require('node:http')
 const fs = require('node:fs/promises')
 const path = require('node:path')
-const { getBrowser, shotsDir, emptyApiFixtures, prefsStore } = require('./browser_test_helper.cjs')
+const { getBrowser, shotsDir, emptyApiFixtures, prefsStore, prefsSettled } = require('./browser_test_helper.cjs')
 
 const DIST = path.resolve(process.env.DIST || path.join(__dirname, 'dist'))
 const SHOTS = shotsDir('header-scroll')
@@ -236,6 +236,7 @@ async function main() {
     await page.screenshot({ path: path.join(SHOTS, 'settings-320.png') })
     await toggle.focus()
     await page.keyboard.press('Space')
+    await prefsSettled(page)
     check('settings: Space turns it off and saves it on this device (same key: headerSwipe)', !(await toggle.isChecked()) && await page.evaluate(() => JSON.parse(localStorage.getItem('tmux-chat.prefs.v1')).headerSwipe === false))
     await page.getByRole('button', { name: 'Close settings', exact: true }).click()
     await page.setViewportSize({ width: 1280, height: 800 })

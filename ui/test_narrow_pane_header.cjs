@@ -91,6 +91,7 @@ async function main() {
         localStorage.setItem('tmux-chat.prefs.synced', '1')
         localStorage.setItem('tmux-chat.prefs.v1', JSON.stringify(prefs))
         localStorage.removeItem('tmux-chat.prefs.pending')
+        for (const key of Object.keys(localStorage)) if (key.startsWith('tmux-chat.prefs.queue.')) localStorage.removeItem(key)
       }, prefs)
       await page.goto(`${origin}/chat/?session=${encodeURIComponent(selected.id)}`)
       await panel.waitFor()

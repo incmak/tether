@@ -26,7 +26,7 @@ const fixture = {
 const prefsPost = (request, key) => request.method() === 'POST' &&
   new URL(request.url()).pathname === api + 'prefs' && key in request.postDataJSON().changes
 
-async function openChat(context, origin, width, stored, errors, beforeThemePost) {
+async function openChat(context, origin, width, stored, errors, beforeThemePost, expectedTheme = 'light') {
   const page = await context.newPage()
   try {
     page.setDefaultTimeout(6000)
@@ -63,7 +63,7 @@ async function openChat(context, origin, width, stored, errors, beforeThemePost)
     }, pane.id)
     await page.goto(`${origin}/chat/?session=${encodeURIComponent(pane.id)}`, { waitUntil: 'domcontentloaded' })
     await page.locator('.composer textarea:enabled').waitFor()
-    await page.locator('html[data-theme=light]').waitFor({ state: 'attached' })
+    await page.locator(`html[data-theme=${expectedTheme}]`).waitFor({ state: 'attached' })
     return page
   } catch (error) {
     await page.close()
@@ -128,13 +128,107 @@ async function testTabs(context, width) {
   }
 }
 
+async function settings(page, query) {
+  await page.locator('.app-rail').getByRole('button', { name: 'Settings', exact: true }).click()
+  const dialog = page.getByRole('dialog', { name: 'Settings', exact: true })
+  await dialog.getByRole('searchbox', { name: 'Search settings' }).fill(query)
+  return dialog
+}
+
+async function testConcurrentEdits(context) {
+  const origin = 'http://localhost:39521'
+  const stored = prefsStore({ prefs: { theme: 'light', showPaths: false } })
+  const errors = []
+  const a = await openChat(context, origin, 1280, stored, errors)
+  let b
+  try {
+    b = await openChat(context, origin, 1280, stored, errors)
+    assert(await a.evaluate(() => !!navigator.locks))
+    const aSettings = await settings(a, 'theme')
+    const bSettings = await settings(b, 'folder paths')
+    const dark = await aSettings.getByRole('radio', { name: 'Dark', exact: true }).elementHandle()
+    const paths = await bSettings.getByRole('switch', { name: /^Folder paths/ }).elementHandle()
+    const received = [a.waitForResponse(r => prefsPost(r.request(), 'theme')), b.waitForResponse(r => prefsPost(r.request(), 'showPaths'))]
+    await Promise.all([a.evaluate(el => el.click(), dark), b.evaluate(el => el.click(), paths)])
+    await Promise.all(received)
+    assert.equal(stored.get().prefs.theme, 'dark')
+    assert.equal(stored.get().prefs.showPaths, true)
+    for (const page of [a, b]) {
+      await page.waitForFunction(() => {
+        const prefs = JSON.parse(localStorage.getItem('tmux-chat.prefs.v1'))
+        return prefs.theme === 'dark' && prefs.showPaths && document.documentElement.dataset.theme === 'dark'
+      })
+      await page.getByRole('searchbox', { name: 'Search settings' }).fill('folder paths')
+      assert(await page.getByRole('switch', { name: /^Folder paths/ }).isChecked())
+    }
+    assert.deepEqual(errors, [])
+    console.log('ok concurrent edits reached the server, PREFS and both screens under real Web Locks')
+  } finally {
+    await Promise.all([a.close(), b?.close()])
+  }
+}
+
+async function testCloseBeforeFlush(context) {
+  const origin = 'http://localhost:39522'
+  const stored = prefsStore({ prefs: { theme: 'light' } })
+  const errors = []
+  const a = await openChat(context, origin, 1280, stored, errors)
+  let b
+  try {
+    const dialog = await settings(a, 'theme')
+    const dark = await dialog.getByRole('radio', { name: 'Dark', exact: true }).elementHandle()
+    const closed = a.waitForEvent('close')
+    let originalPosts = 0
+    a.on('request', r => { if (prefsPost(r, 'theme')) originalPosts++ })
+    await a.evaluate(async el => {
+      if (!navigator.locks) throw Error('Web Locks unavailable')
+      // Hold the lock so the edit is durable but its store and flush passes cannot start.
+      await new Promise(resolve => {
+        void navigator.locks.request('tether-prefs', { mode: 'exclusive' }, () => {
+          resolve()
+          return new Promise(() => {})
+        })
+      })
+      el.click()
+    }, dark)
+    const durable = await a.evaluate(() => Object.keys(localStorage).some(key => key.startsWith('tmux-chat.prefs.queue.') &&
+      JSON.parse(localStorage.getItem(key)).entries.theme?.value === 'dark'))
+    assert(durable, 'the edit has an owner record before the lock is granted')
+    await a.close({ runBeforeUnload: true })
+    await closed
+    assert.equal(originalPosts, 0)
+    let replayed = 0
+    const onRequest = r => { if (prefsPost(r, 'theme')) replayed++ }
+    context.on('request', onRequest)
+    try {
+      b = await openChat(context, origin, 1280, stored, errors, undefined, 'dark')
+      await b.waitForFunction(() => {
+        const prefix = 'tmux-chat.prefs.queue.'
+        return !Object.keys(localStorage).some(key => key.startsWith(prefix)) &&
+          JSON.parse(localStorage.getItem('tmux-chat.prefs.v1')).theme === 'dark'
+      })
+      assert.equal(stored.get().prefs.theme, 'dark')
+      assert.equal(replayed, 1)
+    } finally {
+      context.off('request', onRequest)
+    }
+    assert.deepEqual(errors, [])
+    console.log('ok closed tab replayed one unsent edit and removed the queue records under real Web Locks')
+  } finally {
+    await Promise.all([a.close(), b?.close()])
+  }
+}
+
 async function main() {
   const browser = await getBrowser()
   try {
     const context = browser.contexts()[0]
     if (!context || context.pages().length > 1) throw new Error('The browser needs one context with room for two tabs')
     await mkdir(shots, { recursive: true })
-    for (const width of [320, 1280]) await testTabs(context, width)
+    const only = process.env.PREFS_BROWSER_CASE
+    if (!only) for (const width of [320, 1280]) await testTabs(context, width)
+    if (!only || only === 'concurrent') await testConcurrentEdits(context)
+    if (!only || only === 'close') await testCloseBeforeFlush(context)
     console.log(`Screenshots: ${shots}`)
   } finally {
     await browser.close()

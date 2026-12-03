@@ -2,7 +2,7 @@
 const assert = require('node:assert/strict')
 const fs = require('node:fs/promises')
 const path = require('node:path')
-const { getBrowser, prefsStore, shotsDir } = require('./browser_test_helper.cjs')
+const { getBrowser, prefsStore, prefsSettled, shotsDir } = require('./browser_test_helper.cjs')
 
 const DIST = path.resolve(process.env.DIST || path.join(__dirname, 'dist'))
 const SHOTS = process.env.SHOTS && shotsDir('visible-chat')
@@ -41,8 +41,10 @@ async function search(page, query, result) {
   await dialog.waitFor({ state: 'hidden' })
 }
 
-const seen = (page, id) => page.evaluate(id =>
-  JSON.parse(localStorage.getItem('tmux-chat.prefs.v1')).seen?.[`%${id}`] ?? 0, id)
+const seen = async (page, id) => {
+  await prefsSettled(page)
+  return page.evaluate(id => JSON.parse(localStorage.getItem('tmux-chat.prefs.v1')).seen?.[`%${id}`] ?? 0, id)
+}
 const waitSeen = (page, id, finish) => page.waitForFunction(({ id, finish }) =>
   (JSON.parse(localStorage.getItem('tmux-chat.prefs.v1')).seen?.[`%${id}`] ?? 0) >= finish, { id, finish })
 const visibility = (page, state) => page.evaluate(state => {
@@ -66,6 +68,7 @@ async function openFixture(page, width, { linkedPane, shellPane, sideChat } = {}
       localStorage.setItem('tmux-chat.prefs.synced', '1')
       localStorage.setItem('tmux-chat.prefs.v1', JSON.stringify(initial))
       localStorage.removeItem('tmux-chat.prefs.pending')
+      for (const key of Object.keys(localStorage)) if (key.startsWith('tmux-chat.prefs.queue.')) localStorage.removeItem(key)
     }
     window.fixtureVisibility = 'visible'
     Object.defineProperties(document, {

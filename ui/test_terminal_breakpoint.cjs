@@ -2,7 +2,7 @@
 const assert = require('node:assert/strict')
 const fs = require('node:fs/promises')
 const path = require('node:path')
-const { getBrowser, prefsStore, emptyApiFixtures } = require('./browser_test_helper.cjs')
+const { getBrowser, prefsStore, prefsSettled, emptyApiFixtures } = require('./browser_test_helper.cjs')
 
 const dist = path.resolve(process.env.DIST || path.join(__dirname, 'dist'))
 const origin = 'http://127.0.0.1:5378'
@@ -691,10 +691,15 @@ async function splitDesk(browser) {
     const selectedSlot = '.workspace .slot.focused[data-slot="1"]'
     await page.locator(`${selectedSlot} ${selectedChat}`).waitFor()
     assert.deepEqual(await page.locator('.slot .chat-panel').evaluateAll(panels => panels.map(panel => panel.dataset.pane)), [beta.id, alpha.id])
-    const saved = () => page.evaluate(session => {
+    // Unsent edits wait in one tmux-chat.prefs.queue.* record for each page (src/prefs.ts), after the prefs pass.
+    const saved = async () => (await prefsSettled(page), page.evaluate(session => {
       const prefs = JSON.parse(localStorage.getItem('tmux-chat.prefs.v1'))
-      return { desk: prefs.layout.desks[session], pending: Object.keys(JSON.parse(localStorage.getItem('tmux-chat.prefs.pending') ?? '{}')) }
-    }, session)
+      const records = Object.keys(localStorage).filter(key => key.startsWith('tmux-chat.prefs.queue.'))
+        .map(key => JSON.parse(localStorage.getItem(key)))
+      const pending = [...new Set([...Object.keys(JSON.parse(localStorage.getItem('tmux-chat.prefs.pending') ?? '{}')),
+        ...records.flatMap(record => Object.keys(record.entries ?? {}))])]
+      return { desk: prefs.layout.desks[session], pending }
+    }, session))
     const arg = await markTerminal(page, chat)
     const writesBefore = prefsWrites.length
     const narrow = await terminalCross(page, chat, 800)

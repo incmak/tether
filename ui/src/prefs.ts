@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react'
+import { useEffect, useLayoutEffect, useState } from 'react'
 import { ApiError, request } from './api'
 import type { GroupBy, SessionGroup, SortBy } from './Organize'
 import { DEFAULT_LOOK } from './layouts'
@@ -183,28 +183,6 @@ function load(): Prefs {
   return { ...prefs, drafts: keptDrafts(prefs.drafts) }
 }
 
-function loadForSync(): PrefsDisk {
-  let { prefs, stamps } = readDisk() ?? { prefs: DEFAULTS, stamps: {} }
-  // Drafts used to live in their own key, as plain text per pane.
-  try {
-    const old = JSON.parse(localStorage.getItem('tether.drafts') ?? 'null') as Record<string, string> | null
-    if (old) {
-      const at = Date.now() / 1000
-      const moved = Object.fromEntries(Object.entries(old).filter(([pane, text]) => text && !prefs.drafts[pane]).map(([pane, text]) => [pane, { text, at }]))
-      const next = { ...prefs, drafts: { ...moved, ...prefs.drafts } }
-      const saved = Object.keys(moved).length ? store(next, {
-        drafts: { ...diskClaim('drafts', { prefs, stamps }), at: freshStamp(largestStamp(stamps)) },
-      })?.disk : { prefs, stamps }
-      prefs = saved?.prefs ?? next
-      if (saved) {
-        stamps = saved.stamps
-        localStorage.removeItem('tether.drafts')
-      }
-    }
-  } catch { /* storage blocked */ }
-  return { prefs: { ...prefs, drafts: keptDrafts(prefs.drafts) }, stamps }
-}
-
 const SYNCED = ['pinned', 'sidePins', 'order', 'paneOrder', 'sort', 'colors', 'groups', 'groupOf', 'groupBy', 'seen', 'collapsed', 'showPaths', 'tmuxWords', 'liveReplyPreview', 'voiceOff', 'fridayActs', 'voiceSound', 'theme', 'scheme', 'drafts', 'archived', 'archivedTabs', 'hideHelpers', 'shownHelpers', 'hosts', 'layout', 'autoResume', 'attention', 'waitingOrder', 'imagePromptTuned', 'mainModel', 'activity', 'activityAgents', 'uiUsage', 'timeZone'] as const
 type SharedKey = typeof SYNCED[number]
 type Shared = Partial<Pick<Prefs, SharedKey>>
@@ -278,35 +256,6 @@ export function loadPending(): Shared {
   try { return syncedOnly(readStoredObject(PENDING_KEY)) } catch { return {} }
 }
 
-// Keys another tab of this browser changed and has not saved: they are newer here than a server copy.
-// Drafts are left out because they merge per entry.
-function queuedElsewhere(own: Shared): Set<SharedKey> {
-  const queued = loadPending()
-  return new Set(SYNCED.filter(key => key !== 'drafts' && key in queued && differs(queued[key], own[key])))
-}
-
-export function savePending(pending: Shared, before: Shared = {}): Shared {
-  try {
-    const stored = syncedOnly(readStoredObject(PENDING_KEY))
-    return writePending(stored, pending, before)
-  } catch { return before }
-}
-
-function writePending(stored: Shared, pending: Shared, before: Shared, unqueued?: ReadonlySet<SharedKey>): Shared {
-  const kept = syncedOnly(pending)
-  for (const key of SYNCED) {
-    if (key in kept) {
-      if (unqueued?.has(key) || !(key in before) || differs(kept[key], before[key])) {
-        Object.assign(stored, { [key]: kept[key] })
-      }
-    } else if (key in before && !differs(stored[key], before[key])) delete stored[key]
-  }
-  const encoded = JSON.stringify(stored)
-  if (encoded === '{}') localStorage.removeItem(PENDING_KEY)
-  else localStorage.setItem(PENDING_KEY, encoded)
-  return kept
-}
-
 interface Stored { prefs: Shared; version: number; zone?: string }
 
 // The server version that a tab of this browser applied last.
@@ -357,7 +306,7 @@ function store(next: Prefs, claims: Claims): { disk: PrefsDisk; written: PrefKey
     disk = prefsDisk(stored)
     for (const key of Object.keys(claims) as PrefKey[]) {
       const claim = claims[key]!
-      if (replaced(key, disk.prefs[key], disk.stamps[key] ?? 0, claim)) refused.push(key)
+      if (!sameStored(key, next[key], claim.at, disk) && replaced(key, disk.prefs[key], disk.stamps[key] ?? 0, claim)) refused.push(key)
       else written.push(key)
     }
     if (!written.length) return { disk, written, refused }
@@ -413,505 +362,767 @@ export function rejectedKeep(changes: Record<string, unknown>, error: unknown): 
   return Object.fromEntries(Object.entries(changes).filter(([key]) => key !== match[1]))
 }
 
-export function usePrefs() {
-  const [initial] = useState(loadForSync)
-  const [prefs, setPrefs] = useState(initial.prefs)
-  const [serverZone, setServerZone] = useState<{ name?: string; preference?: string }>()
-  // Keep rejected content until a later save accepts it. A rejected setting only waits for a server copy.
-  const localRejections = useRef(loadRejections())
-  const [rejectedZone, setZoneRejection] = useState(() => localRejections.current.zone)
-  // The server decides the zone once it answered for this choice. A name this browser cannot format falls back below.
-  const confirmedZone = prefs.timeZone === serverZone?.preference && serverZone?.name && canFormat(serverZone.name) ? serverZone.name : undefined
-  const effectiveZone = confirmedZone ?? pickZone(prefs.timeZone, serverZone?.name)
-  useLayoutEffect(() => { setTetherZone(effectiveZone, !!confirmedZone) }, [confirmedZone, effectiveZone])
-  const rememberZone = useCallback((stored: Stored) => {
-    setServerZone(current => current?.name === stored.zone && current?.preference === stored.prefs.timeZone
-      ? current : { name: stored.zone, preference: stored.prefs.timeZone })
-  }, [])
-  const latest = useRef(prefs)  // The local copy and pending writes advance together, before React renders.
-  const lastStored = useRef<Stored>(undefined)
-  const pending = useRef<Shared>(loadPending())  // unsent changes
-  const pendingBaseline = useRef<Shared>({ ...pending.current })
-  const unqueued = useRef(new Set<SharedKey>())
-  const busy = useRef(false)
-  const sending = useRef<Shared>({})  // sent, no answer yet; kept on disk until the server takes it
-  // Rejected content whose marker write failed. It stays queued, so other tabs keep skipping it. This tab does not send it.
-  const held = useRef<Shared>({})
-  // Take missed keys after requests settle. True means a refused claim already lost.
-  const missed = useRef(new Map<PrefKey, boolean>())
-  const synced = useRef(firstSyncDone())
-  const unstored = useRef<Claims>({})
-  const droppedInUpdate = useRef<Set<PrefKey> | undefined>(undefined)
-  const markedFor = useRef<Claims>({})
-  const lastKnown = useRef<Claims>({})
-  const largest = useRef(largestStamp(initial.stamps))
-  const ownClaim = useCallback((key: PrefKey) =>
-    unstored.current[key] ?? lastKnown.current[key] ?? diskClaim(key, initial), [initial])
+const QUEUE_PREFIX = 'tmux-chat.prefs.queue.'
+const LOCK_WAIT_MS = 5_000
+const STALE_MS = 24 * 60 * 60 * 1000
+const OLD_DRAFTS = 'tether.drafts'
 
-  const observe = useCallback((disk: PrefsDisk) => {
-    largest.current = Math.max(largest.current, largestStamp(disk.stamps))
-    return disk
-  }, [])
-  const readLatestDisk = useCallback(() => {
-    const disk = readDisk()
-    return disk && observe(disk)
-  }, [observe])
+interface Entry extends Claim {
+  value: Prefs[PrefKey]
+  state: 'queued' | 'rejected'
+}
+type Entries = Partial<Record<PrefKey, Entry>>
+interface QueueRecord {
+  tab: string
+  w: number
+  closed: boolean
+  entries: Entries
+}
+interface RecordCopy extends QueueRecord { key: string; text: string }
+interface QueueView {
+  disk: PrefsDisk
+  records: RecordCopy[]
+  largest: number
+}
 
-  const dropClaim = useCallback((key: PrefKey) => {
-    delete unstored.current[key]
-    delete pending.current[key as SharedKey]
-    unqueued.current.delete(key as SharedKey)
-    droppedInUpdate.current?.add(key)
-    if (key !== 'selected') missed.current.set(key, true)
-  }, [])
+const prefKeys = (obj: object) => Object.keys(obj) as PrefKey[]
+const isShared = (key: PrefKey): key is SharedKey => SYNCED.some(shared => shared === key)
+const isPrefKey = (key: string): key is PrefKey => Object.prototype.hasOwnProperty.call(DEFAULTS, key) || key === 'timeZone'
+const isDead = (record: RecordCopy) => record.closed || Date.now() - record.w > STALE_MS
+const entryValues = (entries: Entries) => Object.fromEntries(prefKeys(entries).map(key => [key, entries[key]!.value]))
+const sameEntry = (a: Entry | undefined, b: Entry) => a?.at === b.at && !differs(a.value, b.value)
+const draftValues = (value: Prefs[PrefKey]) => value as Prefs['drafts']
+const coversDrafts = (cover: Prefs['drafts'], drafts: Prefs['drafts']) =>
+  Object.entries(keptDrafts(drafts)).every(([id, draft]) => cover[id] && cover[id].at >= draft.at)
 
-  const prune = useCallback((checkPending = false) => {
-    const marks = localRejections.current
-    const keys = new Set((Object.keys(unstored.current) as PrefKey[])
-      .filter(key => checkPending || !(key in pending.current)))
-    if (checkPending) {
-      for (const key of SYNCED) {
-        if (key !== 'drafts' && key in pending.current) keys.add(key)
+function sameStored(key: PrefKey, value: Prefs[PrefKey], at: number, disk: PrefsDisk) {
+  return at === (disk.stamps[key] ?? 0) && !differs(value, disk.prefs[key])
+}
+
+function validDrafts(value: unknown) {
+  return value !== null && typeof value === 'object' && !Array.isArray(value) &&
+    Object.values(value).every(draft => draft && typeof draft.text === 'string' && Number.isFinite(draft.at))
+}
+
+function readRecord(key: string, disk: PrefsDisk): RecordCopy | undefined {
+  try {
+    const text = localStorage.getItem(key)
+    if (text === null) return
+    const raw = parseObject(text)
+    if (key === PENDING_KEY) {
+      const entries = Object.fromEntries(Object.entries(syncedOnly(raw)).filter(([key, value]) => key !== 'drafts' || validDrafts(value)).map(([key, value]) =>
+        [key, { ...diskClaim(key as SharedKey, disk), at: 0, value, state: 'queued' }]))
+      return { key, text, tab: '', w: 0, closed: true, entries }
+    }
+    if (raw.tab !== key.slice(QUEUE_PREFIX.length) || typeof raw.w !== 'number' ||
+      typeof raw.closed !== 'boolean' || !raw.entries || typeof raw.entries !== 'object') return
+    const entries = Object.fromEntries(Object.entries(raw.entries).filter(([key, entry]) =>
+      isPrefKey(key) && entry && Number.isFinite(entry.at) && Number.isFinite(entry.seenAt) &&
+      (entry.state === 'queued' || entry.state === 'rejected') &&
+      (key !== 'drafts' || validDrafts(entry.value))))
+    return { key, text, tab: raw.tab, w: raw.w, closed: raw.closed, entries }
+  } catch { return undefined }
+}
+
+function readQueue(disk: PrefsDisk, owner?: string): QueueView {
+  const records: RecordCopy[] = []
+  let largest = largestStamp(disk.stamps)
+  try {
+    for (let i = 0; i < localStorage.length; i++) {
+      const key = localStorage.key(i)
+      if (!key || (key !== PENDING_KEY && !key.startsWith(QUEUE_PREFIX))) continue
+      const record = readRecord(key, disk)
+      if (!record) continue
+      if (record.tab !== owner) records.push(record)
+      for (const entry of Object.values(record.entries)) largest = Math.max(largest, entry.at)
+    }
+  } catch { /* storage blocked */ }
+  return { disk, records, largest }
+}
+
+function superseded(key: PrefKey, entry: Entry, { disk, records }: QueueView) {
+  const stamp = disk.stamps[key] ?? 0
+  if (key === 'drafts') {
+    const drafts = draftValues(entry.value)
+    // A PREFS merge can give a map a higher stamp while carrying our own unsent drafts.
+    // A pending peer or an explicit server response can prove coverage on equal draft times.
+    return (stamp > entry.at && Object.entries(keptDrafts(drafts)).every(([id, draft]) =>
+      disk.prefs.drafts[id]?.at > draft.at)) ||
+      records.some(record => {
+        const peer = record.entries.drafts
+        return peer && ((entry.state === 'queued' && peer.state === 'rejected' && sameEntry(peer, entry)) ||
+          (!sameEntry(peer, entry) && peer.at >= entry.at && coversDrafts(draftValues(peer.value), drafts)))
+      })
+  }
+  if (stamp > entry.at || (stamp !== 0 && stamp === entry.at && differs(disk.prefs[key], entry.value))) return true
+  if (stamp < entry.at && stamp <= entry.seenAt && replaced(key, disk.prefs[key], stamp, entry)) return true
+  return records.some(record => {
+    const peer = record.entries[key]
+    return peer && (peer.at > entry.at || (peer.at === entry.at && (differs(peer.value, entry.value) ||
+      (entry.state === 'queued' && peer.state === 'rejected'))))
+  })
+}
+
+function recovered(view: QueueView, records: RecordCopy[], own?: Entries): Entries {
+  const entries = { ...own }
+  for (const record of records) {
+    for (const key of prefKeys(record.entries)) {
+      const entry = record.entries[key]!
+      const previous = entries[key]
+      if (superseded(key, entry, view)) continue
+      if (!previous) entries[key] = entry
+      else if (key === 'drafts' && !sameEntry(previous, entry)) {
+        // One record has one state per key. Copy queued drafts first and leave a
+        // separate rejected source intact until a pass can copy it as rejected.
+        if (own && previous.state !== entry.state) {
+          if (!own.drafts && entry.state === 'queued') entries.drafts = entry
+          continue
+        }
+        const newest = previous.at > entry.at ? previous : entry
+        const value = mergeDrafts(draftValues(previous.value), draftValues(entry.value))
+        entries[key] = { ...newest, value, state: previous.state === 'queued' || entry.state === 'queued' ? 'queued' : 'rejected' }
+      } else if (entry.at > previous.at || (sameEntry(previous, entry) && entry.state === 'rejected')) {
+        entries[key] = entry
       }
     }
-    if (!keys.size && (checkPending || !marks.unsaved?.size)) return
-    const disk = readLatestDisk()
-    if (!disk) return
-    for (const key of keys) {
-      if (replaced(key, disk.prefs[key], disk.stamps[key] ?? 0, ownClaim(key))) {
-        dropClaim(key)
-      }
-    }
-    if (checkPending) return  // Marker retry runs before the queue read.
-    const dropped = [...marks.unsaved ?? []].filter(key => {
-      const claim = markedFor.current[key]
-      return claim && replaced(key, disk.prefs[key], disk.stamps[key] ?? 0, claim)
-    })
-    if (!dropped.length) return
-    const unsaved = new Set(marks.unsaved)
-    for (const key of dropped) {
-      unsaved.delete(key)
-      delete markedFor.current[key]
-      delete held.current[key]
-    }
-    localRejections.current = loadRejections({ ...changeRejections(marks, { remove: dropped }), unsaved })
-  }, [dropClaim, ownClaim, readLatestDisk])
+  }
+  return entries
+}
 
-  const saveQueue = useCallback(() => {
+function initialPrefs() {
+  const disk = readDisk() ?? { prefs: DEFAULTS, stamps: {} }
+  const view = readQueue(disk)
+  const entries = recovered(view, view.records)
+  const prefs = { ...disk.prefs, ...entryValues(entries) }
+  prefs.drafts = mergeDrafts(disk.prefs.drafts, prefs.drafts)
+  const queued = SYNCED.some(key => entries[key]?.state === 'queued')
+  return { disk, prefs, largest: view.largest, marks: loadRejections(), queued }
+}
+
+function tabId() {
+  return Array.from(crypto.getRandomValues(new Uint8Array(16)), byte => byte.toString(16).padStart(2, '0')).join('')
+}
+
+function prefsLock() {
+  let warned = false
+  function warn(reason: string) {
+    if (warned) return
+    warned = true
+    console.warn('Preferences are saving without a Web Lock:', reason)
+  }
+  return function critical<T>(fn: () => T): Promise<T> {
+    const locks = typeof navigator === 'undefined' ? undefined : navigator.locks
+    if (!locks) {
+      warn('Web Locks unavailable')
+      try { return Promise.resolve(fn()) } catch (error) { return Promise.reject(error) }
+    }
+    const cancel = new AbortController()
+    const timer = setTimeout(() => cancel.abort(), LOCK_WAIT_MS)
+    return locks.request('tether-prefs', { mode: 'exclusive', signal: cancel.signal }, () => {
+      clearTimeout(timer)
+      return fn()
+    }).catch(error => {
+      if (!cancel.signal.aborted || error?.name !== 'AbortError') throw error
+      warn('Web Lock wait timed out')
+      return fn()
+    }).finally(() => clearTimeout(timer))
+  }
+}
+
+function createPrefsSync(
+  initial: ReturnType<typeof initialPrefs>,
+  publish: (prefs: Prefs) => void,
+  rememberZone: (stored: Stored) => void,
+  setZoneRejection: (zone: string | undefined) => void,
+) {
+  const tab = tabId()
+  const recordKey = QUEUE_PREFIX + tab
+  const critical = prefsLock()
+  let latest = initial.prefs
+  let lastDisk = initial.disk
+  let largest = initial.largest
+  let entries: Entries = {}
+  let durable: Entries = {}
+  let closed = false
+  let copied = new Map<string, string>()
+  let initialized = false
+  let marks = initial.marks
+  const markedFor: Claims = {}
+  const unstored: Entries = {}  // Server copies whose PREFS write failed.
+  const known: Claims = {}
+  const missed = new Set<PrefKey>()
+  const retryServerKeys = new Set<SharedKey>()
+  let lastStored: Stored | undefined
+  let synced = firstSyncDone()
+  let sending: Entries = {}
+  let busy = false
+  let active = false
+  let timer = 0
+
+  function display(next: Prefs) {
+    if (!changedKeys(latest, next).length) return
+    latest = next
+    publish(next)
+  }
+
+  function inspect(disk = readDisk()): QueueView {
+    if (disk) lastDisk = disk
+    const view = readQueue(lastDisk, tab)
+    largest = Math.max(largest, view.largest)
+    return view
+  }
+
+  function writeOwn() {
     try {
-      const stored = syncedOnly(readStoredObject(PENDING_KEY))
-      prune(true)
-      const kept = writePending(stored, { ...held.current, ...sending.current, ...pending.current },
-        pendingBaseline.current, unqueued.current)
-      pendingBaseline.current = kept
-      for (const key of SYNCED) if (key in kept) unqueued.current.delete(key)
-    } catch { /* keep the baseline and marks for the retry */ }
-  }, [prune])
+      if (prefKeys(entries).length) {
+        const record: QueueRecord = { tab, w: Date.now(), closed, entries }
+        localStorage.setItem(recordKey, JSON.stringify(record))
+      } else localStorage.removeItem(recordKey)
+      durable = { ...entries }
+      return true
+    } catch { return false }
+  }
 
-  const write = useCallback((next: Prefs, claims: Claims) => {
-    if (!Object.keys(claims).length) return
-    const result = store(next, claims)
-    if (!result) return
-    observe(result.disk)
-    for (const key of result.written) {
-      delete unstored.current[key]
-      missed.current.delete(key)
-      const claim = lastKnown.current[key] = diskClaim(key, result.disk)
-      // A refused marker follows the prefs write to disk.
-      if (markedFor.current[key]) markedFor.current[key] = claim
+  function stage(next: Prefs, keys: PrefKey[], disk: PrefsDisk | undefined) {
+    if (!keys.length) return
+    const at = largest = freshStamp(largest)
+    for (const key of keys) {
+      const before = entries[key] ?? unstored[key]
+      const claim = disk ? diskClaim(key, disk) : before ?? { seen: latest[key], seenAt: known[key]?.at ?? 0 }
+      entries[key] = { at, seen: claim.seen, seenAt: claim.seenAt, value: next[key], state: 'queued' }
+      delete unstored[key]
     }
-    let droppedPending = false
-    for (const key of result.refused) {
-      droppedPending ||= key in pending.current
-      dropClaim(key)
-    }
-    if (droppedPending) saveQueue()
-    return result
-  }, [dropClaim, observe, saveQueue])
+    writeOwn()
+  }
 
-  // Every marker write goes through here, so a refused change for a key that another tab stored since is never written.
-  const mark = useCallback((delta: RejectionDelta) => {
-    prune()
-    const next = localRejections.current = saveRejections(localRejections.current, delta)
-    if (!next.unsaved?.size) {
-      markedFor.current = {}
-      return next
-    }
-    for (const key of [...delta.add ?? [], ...delta.remove ?? []]) {
-      if (next.unsaved.has(key)) markedFor.current[key] = ownClaim(key)
-    }
-    return next
-  }, [ownClaim, prune])
-
-  const queued = useCallback((pref: PrefKey) => {
-    const key = pref as SharedKey
-    const waiting = key in pending.current ? pending.current : key in sending.current ? sending.current : held.current
-    return !(key in waiting) || (!unqueued.current.has(key) &&
-      key in pendingBaseline.current && !differs(waiting[key], pendingBaseline.current[key]))
-  }, [])
-
-  const persist = useCallback(() => {
-    // Retry a marker write that failed. Once the marker is stored, its key can leave the queue.
-    const marks = localRejections.current.unsaved?.size ? mark({}) : localRejections.current
-    for (const key of Object.keys(held.current) as SharedKey[]) {
-      if (!(marks.unsaved?.has(key) && marks.keys.has(key))) delete held.current[key]
-    }
-    saveQueue()
-    const missing = (Object.keys(unstored.current) as PrefKey[]).filter(queued)
-    const result = write(latest.current, Object.fromEntries(missing.map(key => [key, unstored.current[key]])))
-    if (!result && missing.length > 1) {
-      // A write that exceeds quota must leave room for the smaller edits to land.
-      for (const key of missing) {
-        const claim = unstored.current[key]
-        if (claim && queued(key)) write(latest.current, { [key]: claim })
+  function markers(view: QueueView) {
+    dropMovedMarkers(view)
+    const result = loadRejections(marks)
+    for (const collection of [entries, ...view.records.map(record => record.entries)]) {
+      for (const key of SYNCED) {
+        const entry = collection[key]
+        if (entry?.state === 'rejected' && !superseded(key, entry, view)) result.keys.add(key)
       }
     }
-  }, [mark, queued, saveQueue, write])
-  const timer = useRef(0)
-  const flushRef = useRef<() => Promise<void>>(async () => {})
+    return result
+  }
 
-  const forgetRejections = useCallback((keys: SharedKey[]) => { if (keys.length) mark({ remove: keys }) }, [mark])
-
-  // A reply can change a marker only while this tab still owns the key.
-  const owns = useCallback((key: SharedKey) => {
-    if (key === 'drafts') return true
-    const disk = readLatestDisk()
-    return !disk || !replaced(key, disk.prefs[key], disk.stamps[key] ?? 0, ownClaim(key))
-  }, [ownClaim, readLatestDisk])
-
-  // Take missed choices after their requests settle, and merge any drafts on disk.
-  const catchUp = useCallback(() => {
-    const keys = [...missed.current].filter(([key]) => !(key in pending.current) && !(key in sending.current))
-    const disk = readLatestDisk()
-    if (!disk) return
-    const current = latest.current
-    const next = { ...current, drafts: mergeDrafts(current.drafts, disk.prefs.drafts) }
-    lastKnown.current.drafts = diskClaim('drafts', disk)
-    for (const [key, superseded] of keys) {
-      missed.current.delete(key)
-      const adopt = superseded && !unstored.current[key]
-      if (!adopt && !replaced(key, disk.prefs[key], disk.stamps[key] ?? 0, ownClaim(key))) continue
-      delete unstored.current[key]
-      lastKnown.current[key] = diskClaim(key, disk)
-      Object.assign(next, { [key]: disk.prefs[key] })
+  function dropMovedMarkers(view: QueueView) {
+    for (const key of marks.unsaved ?? []) {
+      const claim = markedFor[key]
+      const entry = entries[key]
+      if (!claim || (entry?.at === claim.at && sameStored(key, entry.value, entry.at, view.disk)) ||
+        !replaced(key, view.disk.prefs[key], view.disk.stamps[key] ?? 0, claim)) continue
+      marks.unsaved?.delete(key)
+      delete markedFor[key]
     }
-    if (changedKeys(current, next).length) {
-      latest.current = next
-      setPrefs(next)
-    }
-  }, [ownClaim, readLatestDisk])
+  }
 
-  const mergeLocal = useCallback((incoming: Shared) => {
-    const current = latest.current
-    const next = { ...current, ...incoming }
-    const disk = readLatestDisk()
-    const baseline = disk?.prefs ?? current
-    next.drafts = mergeDrafts(baseline.drafts, mergeDrafts(next.drafts, current.drafts))
-    const keys = SYNCED.filter(key => key in incoming && differs(next[key], baseline[key]))
-    const changes: Claims = {}
-    const claims: Claims = {}
-    let fresh: number | undefined
+  function mark(delta: RejectionDelta, view: QueueView) {
+    dropMovedMarkers(view)
+    marks = saveRejections(marks, delta)
+    for (const key of [...delta.add ?? [], ...delta.remove ?? []]) {
+      if (marks.unsaved?.has(key)) markedFor[key] = entries[key] ?? unstored[key] ?? diskClaim(key, view.disk)
+      else delete markedFor[key]
+    }
+  }
+
+  function adoptKeys(disk: PrefsDisk, keys: Iterable<PrefKey>) {
+    const next = { ...latest }
     for (const key of keys) {
-      const claim = unstored.current[key]
-      const seenAt = disk ? disk.stamps[key] ?? 0 : ownClaim(key).seenAt
-      const seen = disk ? baseline[key] : current[key]
-      const previous = claim && (!disk || !replaced(key, seen, seenAt, claim)) ? claim : undefined
-      const retry = !differs(next[key], current[key]) ? previous : undefined
-      const at = retry?.at ?? (fresh ??= largest.current = freshStamp(largest.current))
-      claims[key] = retry ?? (!disk && previous ? { ...previous, at } : { at, seen, seenAt })
-      if (queued(key)) changes[key] = claims[key]
+      if (key === 'selected') continue
+      const entry = entries[key] ?? unstored[key]
+      if (key !== 'drafts' && entry && !replaced(key, disk.prefs[key], disk.stamps[key] ?? 0, entry)) continue
+      if (key !== 'drafts' && sending[key]) {
+        missed.add(key)
+        continue
+      }
+      missed.delete(key)
+      known[key] = diskClaim(key, disk)
+      Object.assign(next, { [key]: key === 'drafts' ? mergeDrafts(next.drafts, disk.prefs.drafts) : disk.prefs[key] })
     }
-    const stored = write(next, changes)
-    for (const key of keys) {
-      if (!stored || !(key in changes)) unstored.current[key] = claims[key]
+    display(next)
+  }
+
+  function copyRecords(view: QueueView, mount: boolean) {
+    const incoming = view.records.filter(record => mount || isDead(record))
+    const available = recovered(view, incoming, entries)
+    const changed = prefKeys(available).some(key => {
+      const before = entries[key]
+      const after = available[key]!
+      return !sameEntry(before, after) || before?.state !== after.state
+    })
+    entries = available
+    const saved = (!changed && prefKeys(entries).every(key => entries[key] === durable[key])) || writeOwn()
+    if (!saved) return false
+    const next = new Map<string, string>()
+    for (const record of incoming) {
+      if (!isDead(record)) continue
+      const drafts = record.entries.drafts
+      if (drafts && durable.drafts?.state !== drafts.state && !superseded('drafts', drafts, view)) continue
+      if (copied.get(record.key) === record.text) {
+        try {
+          if (localStorage.getItem(record.key) === record.text) localStorage.removeItem(record.key)
+        } catch { /* leave the source for the next pass */ }
+      } else next.set(record.key, record.text)
     }
-    if (disk) {
-      for (const key of SYNCED) {
-        if ((key in incoming || key === 'drafts') && !differs(next[key], baseline[key]) && !unstored.current[key]) {
-          lastKnown.current[key] = diskClaim(key, disk)
+    copied = next
+    return copied.size > 0
+  }
+
+  function writeEntries(view: QueueView) {
+    let changed = false
+    const displaced: PrefKey[] = []
+    for (const key of prefKeys(entries)) {
+      if (!superseded(key, entries[key]!, view)) continue
+      delete entries[key]
+      displaced.push(key)
+      changed = true
+    }
+    if (changed || prefKeys(entries).some(key => entries[key] !== durable[key]) ||
+      prefKeys(durable).some(key => !entries[key])) writeOwn()
+    const additional: Entries = {}
+    for (const key of prefKeys(unstored)) {
+      if (entries[key]) continue
+      if (superseded(key, unstored[key]!, view)) {
+        delete unstored[key]
+        displaced.push(key)
+      } else additional[key] = unstored[key]
+    }
+    for (const key of prefKeys(entries)) {
+      const entry = entries[key]!
+      if (entry !== durable[key]) continue
+      if (key === 'drafts' ? coversDrafts(view.disk.prefs.drafts, draftValues(entry.value))
+        : sameStored(key, entry.value, entry.at, view.disk)) {
+        if (!isShared(key)) {
+          delete entries[key]
+          changed = true
+        }
+      } else additional[key] = entry
+    }
+    function finish(result: NonNullable<ReturnType<typeof store>>) {
+      lastDisk = result.disk
+      const visible = { ...latest }
+      for (const key of result.written) {
+        const entry = additional[key]!
+        if (unstored[key] === entry) delete unstored[key]
+        known[key] = diskClaim(key, result.disk)
+        if (markedFor[key] && (sameStored(key, entry.value, entry.at, result.disk) ||
+          !replaced(key, result.disk.prefs[key], result.disk.stamps[key] ?? 0, markedFor[key]!))) {
+          markedFor[key] = known[key]
+        }
+        if (!isShared(key) && entries[key] === entry) {
+          delete entries[key]
+          changed = true
+        }
+        Object.assign(visible, { [key]: key === 'drafts' ? mergeDrafts(visible.drafts, result.disk.prefs.drafts) : entry.value })
+      }
+      display(visible)
+      for (const key of result.refused) {
+        if (entries[key] === additional[key]) { delete entries[key]; changed = true }
+        if (unstored[key] === additional[key]) delete unstored[key]
+        displaced.push(key)
+      }
+    }
+    const keys = prefKeys(additional)
+    if (keys.length) {
+      const result = store({ ...latest, ...entryValues(additional) }, additional)
+      if (result) finish(result)
+      else if (keys.length > 1) {
+        // A large rejected entry can exceed PREFS quota while another edit still fits.
+        for (const key of keys) {
+          const entry = additional[key]!
+          const result = store({ ...latest, [key]: entry.value }, { [key]: entry })
+          if (result) finish(result)
         }
       }
     }
-    if (stored) {
-      for (const key of stored.refused) {
-        Object.assign(next, { [key]: stored.disk.prefs[key] })
-        lastKnown.current[key] = diskClaim(key, stored.disk)
-        missed.current.delete(key)
-      }
-    }
-    if (!changedKeys(current, next).length) return
-    latest.current = next
-    setPrefs(next)
-  }, [ownClaim, queued, readLatestDisk, write])
+    if (changed) writeOwn()
+    adoptKeys(lastDisk, displaced)
+  }
 
-  const apply = useCallback((stored: Stored, fromPull = false) => {
-    lastStored.current = stored
-    try { localStorage.setItem(VERSION_KEY, String(stored.version)) } catch { /* storage blocked */ }
-    prune()
-    localRejections.current = loadRejections(localRejections.current)
-    const serverDrafts = stored.prefs.drafts
-    if (localRejections.current.keys.has('drafts') && !('drafts' in pending.current) && serverDrafts &&
-      Object.entries(latest.current.drafts).every(([id, draft]) => {
-        const remote = serverDrafts[id]
-        return remote && (remote.at > draft.at || !differs(remote, draft))
-      })) {
-      forgetRejections(['drafts'])
-    }
-    const rejected = localRejections.current.keys
-    // A key another tab has not saved yet keeps its local value. That tab's save or rejection marker settles it.
-    const queued = queuedElsewhere({ ...sending.current, ...pending.current })
-    const waits = (key: SharedKey) => key in pending.current || queued.has(key)
-    const restoredKeys = fromPull ? [...rejected].filter(key => !USER_CONTENT.has(key) && !waits(key)) : []
-    const incoming = Object.fromEntries(SYNCED.flatMap(key => {
-      if (waits(key)) return []
-      if (rejected.has(key)) {
-        return restoredKeys.includes(key) ? [[key, stored.prefs[key] ?? DEFAULTS[key]]] : []
+  function migrateDrafts(view: QueueView) {
+    try {
+      const raw = localStorage.getItem(OLD_DRAFTS)
+      if (raw === null) return
+      const at = Date.now() / 1000
+      const drafts = { ...latest.drafts }
+      for (const [pane, text] of Object.entries(parseObject(raw))) {
+        if (typeof text === 'string' && text && !drafts[pane] && !view.disk.prefs.drafts[pane]) drafts[pane] = { text, at }
       }
-      // A missing time zone override means the server uses its default.
+      const claim = { ...diskClaim('drafts', view.disk), at: largest = freshStamp(largest) }
+      const result = store({ ...latest, drafts }, { drafts: claim })
+      if (result) {
+        lastDisk = result.disk
+        localStorage.removeItem(OLD_DRAFTS)
+      }
+      display({ ...latest, drafts: result?.disk.prefs.drafts ?? drafts })
+    } catch { /* storage blocked */ }
+  }
+
+  function prepare(mount = false) {
+    const view = inspect()
+    const cleanup = copyRecords(view, mount)
+    if (mount) migrateDrafts(view)
+    writeEntries(inspect())
+    adoptKeys(lastDisk, [...missed, 'drafts'])
+    if (marks.unsaved?.size) mark({}, inspect())
+    return cleanup
+  }
+
+  function storeServer(incoming: Shared, view: QueueView, acknowledged: Entries = {}) {
+    const next = { ...latest, ...incoming }
+    const keys = SYNCED.filter(key => key in incoming && differs(next[key], view.disk.prefs[key]))
+    const claims: Claims = {}
+    const readable = readDisk() !== undefined
+    let stamp: number | undefined
+    for (const key of keys) {
+      const previous = acknowledged[key] ?? unstored[key]
+      const claim = previous && !differs(previous.value, next[key]) ? previous :
+        { ...(readable || !previous ? diskClaim(key, view.disk) : previous), at: stamp ??= largest = freshStamp(largest) }
+      claims[key] = claim
+      unstored[key] = { ...claim, value: next[key], state: 'queued' }
+    }
+    if (keys.length) {
+      const result = store(next, claims)
+      if (result) {
+        lastDisk = result.disk
+        for (const key of [...result.written, ...result.refused]) {
+          delete unstored[key]
+          known[key] = diskClaim(key, result.disk)
+          Object.assign(next, { [key]: result.disk.prefs[key] })
+        }
+      }
+    }
+    display(next)
+  }
+
+  function schedule(delay: number) {
+    window.clearTimeout(timer)
+    timer = window.setTimeout(flush, delay)
+  }
+
+  function apply(stored: Stored, fromPull: boolean, blocked = new Set<SharedKey>(), acknowledged: Entries = {}) {
+    const view = inspect()
+    lastStored = stored
+    try { localStorage.setItem(VERSION_KEY, String(stored.version)) } catch { /* storage blocked */ }
+    const waiting = (key: SharedKey) => blocked.has(key) || entries[key]?.state === 'queued' ||
+      view.records.some(record => {
+        const entry = record.entries[key]
+        return entry?.state === 'queued' && !(acknowledged[key] && sameEntry(acknowledged[key], entry)) && !superseded(key, entry, view)
+      })
+    const rejected = markers(view).keys
+    const remoteDrafts = stored.prefs.drafts
+    if (rejected.has('drafts') && entries.drafts?.state !== 'queued' && remoteDrafts &&
+      coversDrafts(remoteDrafts, latest.drafts)) {
+      delete entries.drafts
+      writeOwn()
+      rejected.delete('drafts')
+      mark({ remove: ['drafts'] }, view)
+    }
+    const restored = fromPull ? [...rejected].filter(key => !USER_CONTENT.has(key) && !waiting(key)) : []
+    const incoming = Object.fromEntries(SYNCED.flatMap(key => {
+      if (key === 'drafts' || waiting(key)) return []
+      if (rejected.has(key)) return restored.includes(key) ? [[key, stored.prefs[key] ?? DEFAULTS[key]]] : []
       return key === 'timeZone' || key in stored.prefs ? [[key, stored.prefs[key]]] : []
     })) as Shared
-    forgetRejections(restoredKeys)
-    // Keep the newer copy of each draft. A local edit the server has not seen (say, a reload right after typing) goes back up.
-    if (incoming.drafts) {
-      const local = keptDrafts(latest.current.drafts)
-      const merged = { ...incoming.drafts }
-      const newer = Object.entries(local).filter(([pane, draft]) =>
-        draft.at > (incoming.drafts?.[pane]?.at ?? 0) && (draft.text || pane in incoming.drafts!))
-      for (const [pane, draft] of newer) merged[pane] = draft
-      // An entry that another tab has queued goes up with that tab's save.
-      const queuedDrafts = loadPending().drafts ?? {}
-      if (newer.some(([pane, draft]) => queuedDrafts[pane]?.at !== draft.at)) {
-        pending.current.drafts = merged
-        unqueued.current.add('drafts')
-        persist()
-        window.clearTimeout(timer.current)
-        timer.current = window.setTimeout(() => void flushRef.current(), 400)
-      }
-      incoming.drafts = merged
+    if (remoteDrafts && !rejected.has('drafts')) {
+      const local = mergeDrafts(latest.drafts, view.disk.prefs.drafts)
+      const merged = mergeDrafts(remoteDrafts, local)
+      const newer = Object.entries(local).filter(([id, draft]) =>
+        draft.at > (remoteDrafts[id]?.at ?? 0) && (draft.text || id in remoteDrafts))
+      const sources = [entries, ...view.records.map(record => record.entries)]
+      if (newer.some(([id, draft]) => !sources.some(source => source.drafts?.state === 'queued' &&
+        draftValues(source.drafts.value)[id]?.at >= draft.at))) {
+        const next = { ...latest, drafts: merged }
+        stage(next, ['drafts'], view.disk)
+        display(next)
+        writeEntries(inspect())
+        schedule(400)
+      } else if (!entries.drafts) {
+        if (waiting('drafts')) {
+          // Store the server's other conversations without stamping over an unsent draft.
+          const claim = diskClaim('drafts', view.disk)
+          const result = differs(view.disk.prefs.drafts, merged) && store({ ...latest, drafts: merged }, { drafts: claim })
+          display({ ...latest, drafts: result ? result.disk.prefs.drafts : merged })
+        } else incoming.drafts = merged
+      } else display({ ...latest, drafts: merged })
     }
-    mergeLocal(incoming)
-  }, [forgetRejections, mergeLocal, persist, prune])
+    storeServer(incoming, inspect(), acknowledged)
+    for (const key of SYNCED) if (key in incoming) retryServerKeys.delete(key)
+    if (restored.length) mark({ remove: restored }, inspect())
+  }
 
-  const restoreRejected = useCallback(async (changes: Shared) => {
-    // A key another tab stored after this tab sent it is that tab's newer value: no marker, no revert, no zone notice.
-    const keys = SYNCED.filter(key => key in changes && !(key in pending.current) && owns(key))
-    // The cached copy is the server copy only while no tab of this browser applied another one since. Else ask the server.
-    const now = appliedVersion()
-    const stored = lastStored.current && (now === undefined || now === lastStored.current.version) ? lastStored.current : undefined
-    const settings = keys.filter(key => !USER_CONTENT.has(key))
-    const keepLocal = stored ? keys.filter(key => USER_CONTENT.has(key)) : keys
-    if (keepLocal.length) mark({ add: keepLocal, zone: changes.timeZone })
-    if (settings.includes('timeZone') && changes.timeZone) setZoneRejection(changes.timeZone)
-    if (!settings.length) return
-    if (stored) {
-      mergeLocal(Object.fromEntries(settings.map(key => [key, stored.prefs[key] ?? DEFAULTS[key]])))
-      forgetRejections(settings)
-      return
-    }
-    const before = appliedVersion()
-    try {
-      const serverCopy = await requestStored()
-      if (staleReply(serverCopy, before)) return  // the markers stay; the next pull restores
-      rememberZone(serverCopy)
-      apply(serverCopy, true)
-    } catch { /* offline: keep this device's copy until the next successful pull */ }
-  }, [apply, forgetRejections, mark, mergeLocal, owns, rememberZone])
-
-  const flush = useCallback(async function flush() {
-    if (busy.current) return
-    persist()
-    if (!Object.keys(pending.current).length) { catchUp(); return }
-    const keys = SYNCED.filter(key => key in pending.current && queued(key))
-    if (!keys.length) {
-      timer.current = window.setTimeout(flush, 2000)
-      return
-    }
-    const changes: Shared = {}
+  function settle(sent: Entries, version: number | undefined, stored?: Stored, error?: unknown) {
+    const view = inspect()
+    const keys = SYNCED.filter(key => key in sent)
+    const blocked = new Set<SharedKey>()
+    const accepted: SharedKey[] = []
+    const refused: SharedKey[] = []
+    const retained = stored ? {} : rejectedKeep(entryValues(sent), error)
     for (const key of keys) {
-      Object.assign(changes, { [key]: pending.current[key] })
-      delete pending.current[key]
-    }
-    busy.current = true
-    sending.current = changes
-    if ('timeZone' in changes) {
-      forgetRejections(['timeZone'])
-      setZoneRejection(undefined)
-    }
-    if (changes.drafts) changes.drafts = keptDrafts(changes.drafts)
-    const before = appliedVersion()
-    try {
-      const stored = await requestStored({ changes })
-      // A marker on a key that another tab stored since belongs to that tab's newer value.
-      forgetRejections(SYNCED.filter(key => key in changes && owns(key)))
-      // A stale copy only settles this tab's queue. lastStored stays behind, so the next pull applies the newer copy.
-      if (!staleReply(stored, before)) {
-        rememberZone(stored)
-        apply(stored)
+      const entry = sent[key]!
+      if (!sameEntry(entries[key], entry) || superseded(key, entry, view)) {
+        blocked.add(key)
+        retryServerKeys.add(key)
+        continue
       }
-      sending.current = {}
-      persist()
-    } catch (error) {
-      sending.current = {}
-      const rejected = rejectedKeep(changes, error)
-      pending.current = { ...(rejected ?? changes), ...pending.current }
-      if (rejected !== null && error instanceof ApiError) console.warn('Preference save rejected:', error.status, error.message)
-      // Mark a rejected key before it leaves the shared queue, so another tab always sees one of the two.
-      const restoring = rejected !== null ? restoreRejected(changes) : undefined
-      // Content whose marker storage refused stays queued instead.
-      const marks = localRejections.current
-      for (const key of SYNCED) {
-        if (key in changes && !(key in pending.current) && USER_CONTENT.has(key) && marks.unsaved?.has(key) && marks.keys.has(key)) {
-          Object.assign(held.current, { [key]: changes[key] })
+      if (stored) {
+        accepted.push(key)
+        delete entries[key]
+      } else if (retained !== null && !(key in retained)) {
+        refused.push(key)
+        if (USER_CONTENT.has(key)) entries[key] = { ...entry, state: 'rejected' }
+        else delete entries[key]
+      }
+    }
+    if (accepted.length || refused.length) writeOwn()
+    if (accepted.length) mark({ remove: accepted }, view)
+    if (refused.length) {
+      const settings = refused.filter(key => !USER_CONTENT.has(key))
+      mark({ add: refused, zone: sent.timeZone?.value as string | undefined }, view)
+      if (settings.includes('timeZone')) setZoneRejection(sent.timeZone?.value as string | undefined)
+      if (settings.length && lastStored && (appliedVersion() ?? lastStored.version) === lastStored.version) {
+        const copy = lastStored
+        storeServer(Object.fromEntries(settings.map(key => [key, copy.prefs[key] ?? DEFAULTS[key]])), inspect())
+        for (const key of settings) {
+          if (marks.unsaved?.has(key)) markedFor[key] = diskClaim(key, lastDisk)
         }
+      } else if (settings.length) {
+        return { version: appliedVersion() }
       }
-      persist()
-      await restoring
     }
-    catchUp()
-    busy.current = false
-    if (Object.keys(pending.current).length) timer.current = window.setTimeout(flush, 2000)
-  }, [apply, catchUp, forgetRejections, owns, persist, queued, rememberZone, restoreRejected])
-  useLayoutEffect(() => { flushRef.current = flush }, [flush])
+    if (stored && !staleReply(stored, version)) {
+      rememberZone(stored)
+      apply(stored, false, blocked, Object.fromEntries(accepted.map(key => [key, sent[key]])))
+    }
+  }
 
-  const pull = useCallback(async () => {
-    if (localRejections.current.unsaved?.size || Object.keys(unstored.current).length) persist()
-    if (busy.current) return
-    if (Object.keys(pending.current).length) { void flush(); return }
-    catchUp()  // a catch-up that could not read storage runs again here
-    const requestedAtVersion = lastStored.current?.version
+  async function flush() {
+    if (!active || busy) return
+    busy = true
+    try {
+      const cleanup = await critical(() => active && prepare())
+      if (cleanup) queueCleanup()
+      if (!active) return
+      const view = inspect()
+      const sent: Entries = {}
+      for (const key of SYNCED) {
+        const entry = entries[key]
+        if (entry?.state === 'queued' && entry === durable[key] && !superseded(key, entry, view)) sent[key] = entry
+      }
+      if (!prefKeys(sent).length) return
+      window.clearTimeout(timer)
+      timer = 0
+      sending = sent
+      const changes = entryValues(sent) as Shared
+      if (changes.drafts) changes.drafts = keptDrafts(changes.drafts)
+      const before = appliedVersion()
+      let stored: Stored | undefined
+      let error: unknown
+      try { stored = await requestStored({ changes }) } catch (cause) { error = cause }
+      if (error instanceof ApiError && rejectedKeep(changes, error) !== null) {
+        console.warn('Preference save rejected:', error.status, error.message)
+      }
+      const result = await critical(() => {
+        if (!active) return
+        const restore = settle(sent, before, stored, error)
+        sending = {}
+        writeEntries(inspect())
+        adoptKeys(lastDisk, missed)
+        const view = inspect()
+        const cleanup = copyRecords(view, false)
+        if (cleanup) writeEntries(inspect())
+        return { restore, cleanup }
+      })
+      if (result?.cleanup) queueCleanup()
+      const restore = result?.restore
+      if (restore) {
+        try {
+          const server = await requestStored()
+          await critical(() => {
+            if (!active || staleReply(server, restore.version)) return
+            rememberZone(server)
+            apply(server, true)
+          })
+        } catch { /* offline: the markers stay for the next pull */ }
+      }
+    } finally {
+      sending = {}
+      busy = false
+      if (active && SYNCED.some(key => entries[key]?.state === 'queued')) schedule(2000)
+    }
+  }
+
+  async function pull() {
+    if (!active || busy) return
+    // Choose the save or the GET now, as before the lock. An edit made while the pass waits has its own save timer;
+    // it must not hold back the server copy and zone until a save answers.
+    const send = SYNCED.some(key => entries[key]?.state === 'queued') || (!initialized && initial.queued)
+    const cleanup = await critical(() => {
+      if (!active) return false
+      const first = !initialized
+      initialized = true
+      return prepare(first)
+    })
+    if (cleanup) queueCleanup()
+    if (!active || busy) return
+    if (send) {
+      await flush()
+      return
+    }
+    // The pass can copy a queued entry from a closed tab. Save it after this GET.
+    if (SYNCED.some(key => entries[key]?.state === 'queued')) schedule(400)
+    const requestedAt = lastStored
     const before = appliedVersion()
     try {
       const stored = await requestStored()
-      if (lastStored.current?.version !== requestedAtVersion || staleReply(stored, before)) return
-      // A queued local write can defer the shared prefs, but the server's fallback zone is still usable.
-      rememberZone(stored)
-      if (busy.current || Object.keys(pending.current).length) return
-      prune()
-      localRejections.current = loadRejections(localRejections.current)
-      const rejected = localRejections.current.keys
-      const needsRestore = [...rejected].some(key => !USER_CONTENT.has(key))
-      // A device's first sync adds its own choices to the shared copy, so nothing set before sync is lost.
-      synced.current = firstSyncDone(synced.current)
-      if (!synced.current) {
-        lastStored.current = stored
-        pending.current = stored.version === 0 ? pick(latest.current) : joined(stored.prefs, latest.current)
-        for (const key of rejected) delete pending.current[key]
-        for (const key of SYNCED) if (key in pending.current) unqueued.current.add(key)
-        persist()
-        if (needsRestore) apply(stored, true)
-        try {
-          localStorage.setItem(SYNCED_KEY, '1')
-          synced.current = true
-        } catch { /* private mode */ }
-        void flush()
-        return
-      }
-      if (stored.version !== lastStored.current?.version || needsRestore) apply(stored, true)
+      const firstSync = await critical(() => {
+        if (!active || lastStored !== requestedAt || staleReply(stored, before)) return false
+        rememberZone(stored)
+        if (busy || SYNCED.some(key => entries[key]?.state === 'queued')) return false
+        const view = inspect()
+        const rejected = markers(view).keys
+        const needsRestore = [...rejected].some(key => !USER_CONTENT.has(key))
+        synced = firstSyncDone(synced)
+        if (!synced) {
+          lastStored = stored
+          const choices = stored.version === 0 ? pick(latest) : joined(stored.prefs, latest)
+          const keys = SYNCED.filter(key => key in choices && !rejected.has(key))
+          stage({ ...latest, ...choices }, keys, view.disk)
+          writeEntries(inspect())
+          if (needsRestore) apply(stored, true)
+          if (keys.every(key => entries[key] === durable[key])) {
+            try { localStorage.setItem(SYNCED_KEY, '1'); synced = true } catch { /* storage blocked */ }
+          }
+          return true
+        }
+        if (stored.version !== lastStored?.version || needsRestore || retryServerKeys.size) apply(stored, true)
+        return false
+      })
+      if (firstSync) await flush()
     } catch { /* offline: keep this device's copy */ }
-  }, [apply, catchUp, flush, persist, prune, rememberZone])
+  }
 
-  useEffect(() => {
-    void pull()
-    const visible = () => { if (document.visibilityState === 'visible') void pull() }
+  function queueCleanup() {
+    void critical(() => {
+      if (!active) return false
+      return prepare()
+    }).then(again => { if (again) queueCleanup() }).catch(reportPassError)
+  }
+
+  function reportPassError(error: unknown) {
+    const aborted = error && typeof error === 'object' && 'name' in error && error.name === 'AbortError'
+    if (active && !aborted) console.error('Preferences pass failed:', error)
+  }
+
+  function storageChanged(event: StorageEvent) {
+    try { if (event.storageArea !== localStorage) return } catch { return }
+    if (event.key === KEY) {
+      let raw: string | null
+      try { raw = localStorage.getItem(KEY) } catch { raw = event.newValue }
+      if (raw === null) return
+      let from: PrefsDisk, to: PrefsDisk
+      try {
+        from = prefsDisk(parseObject(event.oldValue))
+        to = prefsDisk(parseObject(raw))
+      } catch { return }
+      largest = Math.max(largest, largestStamp(from.stamps), largestStamp(to.stamps))
+      const stamps = prefKeys({ ...from.stamps, ...to.stamps }).filter(key => from.stamps[key] !== to.stamps[key])
+      const keys = new Set([...changedKeys(from.prefs, to.prefs), ...stamps, ...prefKeys(entries), ...prefKeys(unstored)])
+      adoptKeys(to, keys)
+      void critical(() => {
+        if (active) writeEntries(inspect())
+      }).catch(reportPassError)
+    } else if (event.newValue !== null && (event.key === PENDING_KEY || event.key?.startsWith(QUEUE_PREFIX))) {
+      const key = event.key
+      const source = readRecord(key, lastDisk)
+      if (!source || !isDead(source)) return
+      void critical(() => {
+        if (!active) return false
+        const cleanup = prepare()
+        if (SYNCED.some(key => entries[key]?.state === 'queued') && !busy) schedule(400)
+        return cleanup
+      }).then(cleanup => { if (cleanup) queueCleanup() }).catch(reportPassError)
+    }
+  }
+
+  function closeRecord() {
+    closed = true
+    if (prefKeys(entries).length) writeOwn()
+  }
+
+  function reopenRecord(event: PageTransitionEvent) {
+    if (!event.persisted) return
+    closed = false
+    if (prefKeys(entries).length) writeOwn()
+  }
+
+  function start() {
+    active = true
+    const pullNow = () => void pull().catch(reportPassError)
+    const visible = () => { if (document.visibilityState === 'visible') pullNow() }
     const every = window.setInterval(visible, PULL_MS)
     document.addEventListener('visibilitychange', visible)
     window.addEventListener('focus', visible)
-    const adopt = (event: StorageEvent) => {
-      if (!isPrefsStorageEvent(event)) return
-      // Storage may have moved on since this event was queued (this tab or
-      // another wrote after it): take what it holds now, not event.newValue.
-      let stored: string | null
-      let verified = true
-      try { stored = localStorage.getItem(KEY) } catch { stored = event.newValue; verified = false }
-      if (stored === null) return
-      let from: PrefsDisk, to: PrefsDisk
-      try {
-        from = observe(prefsDisk(parseObject(event.oldValue)))
-        to = observe(prefsDisk(parseObject(stored)))
-      } catch { return }
-      const current = latest.current
-      const adopted: Partial<Prefs> = {}
-      const stamped = new Set(Object.keys({ ...from.stamps, ...to.stamps }) as PrefKey[])
-      const keys = new Set([
-        ...changedKeys(from.prefs, to.prefs),
-        ...[...stamped].filter(key => (from.stamps[key] ?? 0) !== (to.stamps[key] ?? 0)),
-        ...Object.keys(unstored.current) as PrefKey[],
-      ])
-      let droppedPending = false
-      for (const key of keys) {
-        const pendingKey = key in pending.current
-        const waits = pendingKey || key in sending.current
-        const claim = pendingKey ? ownClaim(key) : unstored.current[key]
-        if (key !== 'drafts' && claim) {
-          if (!verified || !replaced(key, to.prefs[key], to.stamps[key] ?? 0, claim)) continue
-          droppedPending ||= pendingKey
-          dropClaim(key)
-        }
-        // Keep this chat open and let pending requests finish.
-        if (key === 'selected') continue
-        if (key !== 'drafts' && waits) {
-          if (!missed.current.has(key)) missed.current.set(key, false)
-          continue
-        }
-        missed.current.delete(key)
-        lastKnown.current[key] = diskClaim(key, to)
-        const value = key === 'drafts' ? mergeDrafts(current.drafts, to.prefs.drafts) : to.prefs[key]
-        if (differs(current[key], value)) Object.assign(adopted, { [key]: value })
-      }
-      if (droppedPending) saveQueue()
-      if (!Object.keys(adopted).length) return
-      const next = { ...current, ...adopted }
-      latest.current = next
-      setPrefs(next)
-    }
-    window.addEventListener('storage', adopt)
-    // An undo of a reorder changed the server copy: read it now (Undo.tsx).
-    const pullNow = () => void pull()
+    window.addEventListener('storage', storageChanged)
+    window.addEventListener('pagehide', closeRecord)
+    window.addEventListener('pageshow', reopenRecord)
     window.addEventListener(PREFS_PULL_EVENT, pullNow)
+    pullNow()
     return () => {
+      active = false
       window.clearInterval(every)
-      window.clearTimeout(timer.current)
+      window.clearTimeout(timer)
+      timer = 0
       document.removeEventListener('visibilitychange', visible)
       window.removeEventListener('focus', visible)
-      window.removeEventListener('storage', adopt)
+      window.removeEventListener('storage', storageChanged)
+      window.removeEventListener('pagehide', closeRecord)
+      window.removeEventListener('pageshow', reopenRecord)
       window.removeEventListener(PREFS_PULL_EVENT, pullNow)
     }
-  }, [dropClaim, observe, ownClaim, pull, saveQueue])
+  }
 
-  const update = useCallback((change: (current: Prefs) => Partial<Prefs>) => {
-    const current = latest.current
-    const next = { ...current, ...change(current) }
-    const keys = changedKeys(current, next)
-    const disk = keys.length ? readLatestDisk() : undefined
-    const at = keys.length ? largest.current = freshStamp(largest.current) : 0
-    for (const key of keys) {
-      const before = unstored.current[key]
-      unstored.current[key] = disk ? { ...diskClaim(key, disk), at }
-        : before ? { ...before, at } : { at, seen: current[key], seenAt: ownClaim(key).seenAt }
-    }
-    for (const key of SYNCED) {
-      if (!differs(next[key], current[key])) continue
-      Object.assign(pending.current, { [key]: next[key] })
-      unqueued.current.add(key)
-    }
-    latest.current = next
-    const dropped = droppedInUpdate.current = new Set<PrefKey>()
-    persist()
-    droppedInUpdate.current = undefined
-    if (dropped.size) {
-      const stored = readLatestDisk()
-      if (stored) {
-        for (const key of keys) {
-          if (key === 'selected' || !dropped.has(key)) continue
-          Object.assign(next, { [key]: stored.prefs[key] })
-          lastKnown.current[key] = diskClaim(key, stored)
-          missed.current.delete(key)
-        }
-      }
-    }
-    window.clearTimeout(timer.current)
-    timer.current = window.setTimeout(flush, 400)
-    setPrefs(latest.current)
-  }, [flush, ownClaim, persist, readLatestDisk])
-  return [prefs, update, rejectedZone] as const
+  function update(change: (current: Prefs) => Partial<Prefs>) {
+    const next = { ...latest, ...change(latest) }
+    const keys = changedKeys(latest, next)
+    const disk = readDisk()
+    inspect(disk)
+    const rejected = keys.filter(isShared).filter(key => entries[key]?.state === 'rejected')
+    stage(next, keys, disk)
+    display(next)
+    void critical(() => {
+      if (closed) return
+      const view = inspect()
+      const edited = keys.filter(isShared).filter(key => {
+        const entry = entries[key]
+        return entry?.state === 'queued' && entry === durable[key] && !superseded(key, entry, view)
+      })
+      const cleared = edited.filter(key => key === 'timeZone' || rejected.includes(key) ||
+        view.records.some(record => record.entries[key]?.state === 'rejected'))
+      if (cleared.length) mark({ remove: cleared }, view)
+      if (cleared.includes('timeZone')) setZoneRejection(undefined)
+      writeEntries(inspect())
+    }).catch(reportPassError)
+    schedule(400)
+  }
+
+  return { start, update }
+}
+
+export function usePrefs() {
+  const [initial] = useState(initialPrefs)
+  const [prefs, setPrefs] = useState(initial.prefs)
+  const [rejectedZone, setZoneRejection] = useState(initial.marks.zone)
+  const [serverZone, setServerZone] = useState<{ name?: string; preference?: string }>()
+  const [sync] = useState(() => createPrefsSync(initial, setPrefs, stored => {
+    setServerZone(current => current?.name === stored.zone && current?.preference === stored.prefs.timeZone
+      ? current : { name: stored.zone, preference: stored.prefs.timeZone })
+  }, setZoneRejection))
+  const confirmedZone = prefs.timeZone === serverZone?.preference && serverZone?.name && canFormat(serverZone.name) ? serverZone.name : undefined
+  const effectiveZone = confirmedZone ?? pickZone(prefs.timeZone, serverZone?.name)
+  useLayoutEffect(() => { setTetherZone(effectiveZone, !!confirmedZone) }, [confirmedZone, effectiveZone])
+  useEffect(() => sync.start(), [sync])
+  return [prefs, sync.update, rejectedZone] as const
 }

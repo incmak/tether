@@ -150,6 +150,11 @@ function prefsStore({ prefs = {}, version = 1, zone = 'UTC' } = {}) {
   return { get, post }
 }
 
+// src/prefs.ts writes tmux-chat.prefs.* storage in a pass that holds the 'tether-prefs' Web Lock. Grants are first in,
+// first out, so an empty request resolves after every pass requested before it. Await this before a test reads that
+// storage after an action. It waits on a condition, not on a time.
+const prefsSettled = page => page.evaluate(() => navigator.locks?.request('tether-prefs', { mode: 'exclusive' }, () => {}))
+
 // Empty server responses for tests that load these surfaces or run their background polls.
 const emptyApiFixtures = {
   'autonomy/review': { due: false, reason: null, total: 0, new: 0, disputed: 0, last_review: 0, snoozed_until: 0, groups: [], skipped: [], check: { state: 'idle' } },
@@ -157,4 +162,4 @@ const emptyApiFixtures = {
   undo: { entries: [], next_undo: null, next_redo: null, next_undo_label: null, next_redo_label: null },
 }
 
-module.exports = { getBrowser, guardCrashScreen, allowCrashScreen, sharedEndpoint, serveLocal, shotsDir, prefsStore, emptyApiFixtures }
+module.exports = { getBrowser, guardCrashScreen, allowCrashScreen, sharedEndpoint, serveLocal, shotsDir, prefsStore, prefsSettled, emptyApiFixtures }
