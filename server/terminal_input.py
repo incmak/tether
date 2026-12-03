@@ -2257,6 +2257,22 @@ def leave_scrollback(entry, run=subprocess.run, *, mode=None):
 
 
 CLAUDE_PASTE_PLACEHOLDER = re.compile(r'^\[(?:Image #\d+\]|Pasted text #\d+)')
+CODEX_PASTE_PLACEHOLDER = re.compile(r'\[Pasted Content [0-9]+ chars\]')
+
+
+def _pending_draft(draft, sent, codex_drafts, agent):
+    text = ' '.join(draft)
+    words = text.split()
+    compact = ''.join(words)
+    if not compact:
+        return False
+    # The pane was empty before the paste, and a blank line can hide the rest from the draft reader.
+    if codex_drafts:
+        return (' '.join(words) in codex_drafts
+                or any(''.join(form.split()).startswith(compact) for form in codex_drafts))
+    return (sent.startswith(compact) or compact.startswith(sent[:30])
+            or (agent == 'claude' and CLAUDE_PASTE_PLACEHOLDER.match(text) is not None)
+            or (agent == 'codex' and CODEX_PASTE_PLACEHOLDER.fullmatch(text) is not None))
 
 
 def wait_for_draft(entry, run, *, present, budget, strict=False):
@@ -2327,45 +2343,57 @@ def submit(entry, message, run=subprocess.run, *, hold=None):
                 raise RuntimeError('An approval appeared during delivery. Check Termius before retrying.')
             return antigravity_submit(entry, message, run)
         # Enter can queue behind a slow paste if the input box is still visible.
-        poll = entry['agent'] in ENTER_POLL
+        agent = entry['agent']
+        poll = agent in ENTER_POLL
         if poll:
-            seen = any(wait_for_draft(entry, run, present=True, budget=.2, strict=True))
+            current = wait_for_draft(entry, run, present=True, budget=.2, strict=True)
         else:
-            seen = False
             if approval(capture(entry, run)):
                 raise RuntimeError('An approval appeared during delivery. Check Termius before retrying.')
-        # The pause runs after the checks, as in the old code (verify, approval read, then sleep).
-        if settle := ENTER_SETTLE.get(entry['agent'], .2) if poll else .2:
+        if settle := ENTER_SETTLE.get(agent, .2) if poll else .2:
             time.sleep(settle)
+            if poll:
+                verify(entry, run)
+                current = wait_for_draft(entry, run, present=True, budget=0, strict=True)
         # The agent can swallow an Enter that arrives right behind a bracketed paste, leaving the
         # message sitting in the input box. Give it the old .3 + .2 seconds before retrying.
         sent = ''.join(message.split())
         for attempt in range(4):
+            seen = poll and any(current)
+            if poll:
+                if attempt and not seen:
+                    return  # The earlier Enter worked.
+                if seen and not _pending_draft(current, sent, codex_drafts, agent):
+                    raise DraftError('The agent input changed during delivery. Check the terminal before retrying.')
             run([paths.TMUX, 'send-keys', '-t', entry['id'], 'Enter'], check=True, capture_output=True, timeout=5)
-            if seen and poll:
+            if seen:
                 draft = wait_for_draft(entry, run, present=False, budget=.3)
             else:
                 time.sleep(.3)  # The paste was never seen, so an early empty box proves nothing. Read once, as before.
                 draft = wait_for_draft(entry, run, present=False, budget=0)
             if not any(draft):
                 return
-            seen = True
-            # Agents mark picker rows (/model ...) like the input line. A mismatch means a menu opened, except for
-            # Claude paste placeholders: the box was empty before our paste, so these still hold our unsent message.
-            draft_text = ' '.join(draft)
-            if (not codex_drafts and (entry.get('_review') or '\n' not in message.strip())
-                    and not ''.join(draft_text.split()).startswith(sent[:30])
-                    and not (entry['agent'] == 'claude' and CLAUDE_PASTE_PLACEHOLDER.match(draft_text))):
+            if not poll:
+                if ((entry.get('_review') or '\n' not in message.strip())
+                        and not ''.join(''.join(draft).split()).startswith(sent[:30])):
+                    return  # The command opened a menu.
+                if attempt < 3:
+                    time.sleep(.2)
+                continue
+            # A successful Enter can open a picker or restore Claude's stashed draft.
+            if not codex_drafts and not _pending_draft(draft, sent, codex_drafts, agent):
                 return
-            if attempt < 3 and not poll:
-                time.sleep(.2)
-            elif attempt < 3:
+            if attempt < 3:
                 verify(entry, run)
-                current = wait_for_draft(entry, run, present=False, budget=.2)
-                if not any(current):
-                    return
-                if codex_drafts and ' '.join(' '.join(current).split()) not in codex_drafts:
-                    raise DraftError('The agent input changed during delivery. Check the terminal before retrying.')
+                try:
+                    current = wait_for_draft(entry, run, present=False, budget=.2, strict=True)
+                except PaneTooSmall:
+                    raise
+                except RuntimeError as exc:
+                    if 'approval' in str(exc):
+                        raise
+                    raise DraftError('Tether pressed Enter, but the input box did not come back, so it sent no '
+                                     'second Enter. Check the tab before you retry.') from exc
         raise DraftError('The message reached the agent input but was not submitted. Clear it, then send again.')
     finally:
         if buffer_pending:  # paste-buffer -d already deletes a successfully pasted buffer.

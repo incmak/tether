@@ -200,8 +200,9 @@ class ReviewDraftTests(unittest.TestCase):
             clear.assert_not_called()
             clear_unsent.assert_called_once_with(dict(self.entry, _review=True), self.message)
 
-    def test_multiline_submit_preserves_preexisting_stash_only_for_review(self):
-        for review, expected_enters in ((True, 1), (False, 2)):
+    def test_multiline_submit_preserves_preexisting_stash(self):
+        # Claude restores a stashed draft after the send; a second Enter would submit the person's text.
+        for review, expected_enters in ((True, 1), (False, 1)):
             with self.subTest(review=review):
                 self.run.reset_mock()
                 self.draft.return_value = []
@@ -682,8 +683,15 @@ class DraftHandlingTests(unittest.TestCase):
         self.assertEqual(pane.text, '[Pasted text #1 +20 lines]')
 
     def test_non_placeholder_mismatch_returns_after_one_enter(self):
-        pane = FakeClaudePane(swallow_enters=99, placeholder='1. Default (recommended)')
-        terminal.submit(self.entry, '/model', run=pane)
+        pane = FakeClaudePane(swallow_enters=99)
+
+        def run(argv, **kwargs):
+            result = pane(argv, **kwargs)
+            if argv[1] == 'send-keys' and 'Enter' in argv[4:]:
+                pane.text = '1. Default (recommended)'  # the command opened its picker
+            return result
+
+        terminal.submit(self.entry, '/model', run=run)
         self.assertEqual(pane.enters, 1)
         self.assertEqual(pane.text, '1. Default (recommended)')
 

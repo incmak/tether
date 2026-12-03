@@ -49,6 +49,7 @@ class CodexImageSubmitTests(unittest.TestCase):
     def test_pastes_images_and_text_separately_before_one_enter(self):
         images = self.images
         prompt = 'What is the progress?\nTell me what is still queued.'
+        self.visible = ['[Image #1] [Image #2]', *prompt.splitlines()]
         events = []
 
         def run(command, **options):
@@ -80,6 +81,7 @@ class CodexImageSubmitTests(unittest.TestCase):
         self.assertEqual([call.args[0][1] for call in run.call_args_list], ['load-buffer', 'delete-buffer'])
 
     def test_hold_wraps_only_the_first_paste_of_multiple_parts(self):
+        self.visible = ['[Image #1] [Image #2] What is the progress?']
         events = []
 
         @contextmanager
@@ -111,6 +113,19 @@ class CodexImageSubmitTests(unittest.TestCase):
         terminal.submit(self.entry, f'{self.images[0]} What is the progress?', run)
         self.assertEqual(enters, ['Enter', 'Enter'])
 
+    def test_retries_when_only_the_first_paragraph_of_the_attachment_draft_is_visible(self):
+        self.visible = ['[Image #1] Hi']
+        enters = []
+
+        def run(command, **options):
+            if command[1] == 'send-keys':
+                enters.append(command[-1])
+                if len(enters) == 2:
+                    self.visible = []
+
+        terminal.submit(self.entry, f'{self.images[0]} Hi\n\nPlease summarize the current work.', run)
+        self.assertEqual(enters, ['Enter', 'Enter'])
+
     def test_does_not_send_enter_again_if_the_attachment_draft_changed(self):
         enters = []
 
@@ -135,11 +150,23 @@ class SubmitTimingTests(unittest.TestCase):
         self.verify = self.enterContext(patch.object(terminal, 'verify'))
         self.enterContext(patch.dict(terminal.ENTER_SETTLE, {'claude': 0}))  # these tests time the polls, not the pause
         self.paste_delay = self.enter_delay = 0
-        self.pasted = self.clears = float('inf')
         self.swallow = 0
         self.capture_cost = 0  # seconds one capture-pane takes on the fake clock
+        self.reset_pane('claude')
+
+    def reset_pane(self, agent, rendered_draft=None):
+        self.entry = {'id': '%45', 'agent': agent}
+        self.rendered_draft = rendered_draft
+        self.clock.now = 0
+        self.pasted = self.clears = float('inf')
         self.enters = []
         self.commands = []
+        self.reads_before_enter = []
+
+    def input_screen(self, draft):
+        if self.entry['agent'] == 'codex':
+            return f'› {draft}\n\n  ? for shortcuts\n'
+        return f'──────\n❯ {draft}\n──────\n'
 
     def run_tmux(self, command, **options):
         operation = command[1]
@@ -155,12 +182,11 @@ class SubmitTimingTests(unittest.TestCase):
         elif operation == 'capture-pane':
             self.clock.sleep(self.capture_cost)
             if not self.enters:
-                self.clock_at_last_capture = self.clock.now
-            draft = self.message if self.pasted <= self.clock.now < self.clears else ''
-            if self.entry['agent'] == 'codex':
-                output = f'› {draft}\n\n  ? for shortcuts\n'
-            else:
-                output = f'──────\n❯ {draft}\n──────\n'
+                self.reads_before_enter.append(self.clock.now)
+            draft = ''
+            if self.pasted <= self.clock.now < self.clears:
+                draft = self.message if self.rendered_draft is None else self.rendered_draft
+            output = self.input_screen(draft)
         return Mock(stdout=output)
 
     def test_fast_paste_and_enter_finish_with_no_sleep_or_redundant_capture(self):
@@ -172,12 +198,17 @@ class SubmitTimingTests(unittest.TestCase):
         self.assertEqual(self.verify.call_count, 2)
 
     def test_claude_enter_waits_the_settle_time_after_the_checks(self):
-        # The old code paused 0.2 s after its reads, not 0.2 s from the paste: reads that take time must not shorten it.
+        # The initial draft read starts the pause. The fresh read ends it.
         self.capture_cost = .05
-        with patch.dict(terminal.ENTER_SETTLE, clear=True), patch.dict(terminal.ENTER_SETTLE, {'codex': 0}):
+        identity_checks = []
+        self.verify.side_effect = lambda *args, **kwargs: identity_checks.append(self.clock.now)
+        with patch.dict(terminal.ENTER_SETTLE, {'claude': .2}):
             terminal.submit(self.entry, self.message, self.run_tmux)
-            last_read = self.clock_at_last_capture
-            self.assertAlmostEqual(self.enters[0], last_read + .2)
+        _, initial_read, fresh_read = self.reads_before_enter
+        self.assertEqual(len(identity_checks), 3)
+        self.assertAlmostEqual(identity_checks[-1], initial_read + .2)
+        self.assertAlmostEqual(fresh_read, initial_read + .2 + self.capture_cost)
+        self.assertEqual(self.enters, [fresh_read])
         self.assertEqual(terminal.ENTER_SETTLE.get('codex', .2), 0)
 
     def test_antigravity_slash_command_keeps_the_old_waits_and_one_read(self):
@@ -245,6 +276,71 @@ class SubmitTimingTests(unittest.TestCase):
         self.assert_refuses_unverified_input(picker,
                                              'Claude is asking you to pick an option. Answer it above, then send again.')
 
+    def test_claude_model_picker_during_settle_refuses_enter(self):
+        picker = (FIXTURES / 'claude_2.1.332_model_picker' / 'tall_120x40.txt').read_text()
+
+        def run(command, **kwargs):
+            if command[1] == 'capture-pane' and self.clock.now >= .2:
+                return Mock(stdout=picker)
+            return self.run_tmux(command, **kwargs)
+
+        with patch.dict(terminal.ENTER_SETTLE, {'claude': .2}):
+            try:
+                with self.assertRaisesRegex(RuntimeError, 'did not press Enter.*asking you to pick an option'):
+                    terminal.submit(self.entry, self.message, run)
+            finally:
+                self.assertEqual(self.enters, [])
+        self.assertAlmostEqual(self.clock.now, .2)
+
+    def test_unrelated_first_draft_refuses_enter(self):
+        for agent, unrelated in (('claude', 'Replace the title'), ('codex', 'Investigate a different issue'),
+                                 ('codex', '[Pasted Content 1200 chars] extra text'),
+                                 ('codex', 'extra text [Pasted Content 1200 chars]')):
+            with self.subTest(agent=agent, unrelated=unrelated):
+                self.reset_pane(agent, unrelated)
+                try:
+                    with self.assertRaisesRegex(terminal.DraftError, 'input changed during delivery'):
+                        terminal.submit(self.entry, self.message, self.run_tmux)
+                finally:
+                    self.assertEqual(self.enters, [])
+
+    def test_unrelated_retry_draft_refuses_second_enter(self):
+        self.swallow = 1
+
+        def run(command, **kwargs):
+            if command[1] == 'capture-pane' and self.clock.now >= .35:
+                return Mock(stdout=self.input_screen('Check a different task'))
+            return self.run_tmux(command, **kwargs)
+
+        for agent in ('claude', 'codex'):
+            with self.subTest(agent=agent):
+                self.reset_pane(agent)
+                try:
+                    with self.assertRaisesRegex(terminal.DraftError, 'input changed during delivery'):
+                        terminal.submit(self.entry, self.message, run)
+                finally:
+                    self.assertEqual(self.enters, [0])
+
+    def test_paste_placeholders_can_be_submitted_and_retried(self):
+        self.swallow = 1
+        for agent, message, placeholder in (
+                ('claude', '\n'.join(f'Check item {i}' for i in range(21)), '[Pasted text #1 +20 lines]'),
+                ('codex', 'draft-paste ' * 100, '[Pasted Content 1200 chars]')):
+            with self.subTest(agent=agent):
+                self.reset_pane(agent, placeholder)
+                terminal.submit(self.entry, message, self.run_tmux)
+                self.assertEqual(self.enters, [0, .5])
+                self.assertEqual(self.clock.now, self.clears)
+
+    def test_leading_paragraph_before_a_blank_line_can_be_submitted(self):
+        for agent, first in (('codex', 'Hi'), ('claude', 'Hi'), ('codex', 'Check this'), ('claude', 'Check this')):
+            with self.subTest(agent=agent, first=first):
+                message = first + '\n\nPlease summarize the current work and list the remaining tasks.'
+                # Codex renders the rest, but the reader stops at the blank line. Claude may expose just the first row.
+                self.reset_pane(agent, message if agent == 'codex' else first)
+                terminal.submit(self.entry, message, self.run_tmux)
+                self.assertEqual(self.enters, [0])
+
     def test_codex_missing_input_box_after_paste_refuses_enter(self):
         self.entry = {'id': '%45', 'agent': 'codex'}
         self.assert_refuses_unverified_input('redrawing', 'Cannot find the Codex input box on screen. '
@@ -258,7 +354,8 @@ class SubmitTimingTests(unittest.TestCase):
                 return Mock(stdout='redrawing')
             return self.run_tmux(command, **kwargs)
 
-        terminal.submit(self.entry, self.message, run)
+        with self.assertRaisesRegex(terminal.DraftError, 'no second Enter'):
+            terminal.submit(self.entry, self.message, run)
         self.assertEqual(self.enters, [0])
         self.assertAlmostEqual(self.clock.now, .5)
 
@@ -273,6 +370,7 @@ class SubmitTimingTests(unittest.TestCase):
         with self.assertRaisesRegex(terminal.DraftError, 'was not submitted'):
             terminal.submit(self.entry, self.message, self.run_tmux)
         self.assertEqual(self.enters, [0, .5, 1.0, 1.5])
+        self.assertEqual(self.verify.call_count, 5)  # Before paste, then before all four Enters.
         self.assertAlmostEqual(self.clock.now, 1.8)
 
     def test_identity_change_after_paste_refuses_enter(self):
