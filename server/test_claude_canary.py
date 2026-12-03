@@ -4,8 +4,10 @@ from contextlib import redirect_stdout
 import io
 import json
 from pathlib import Path
+import re
 import subprocess
 import tempfile
+from threading import Event
 import unittest
 from unittest.mock import Mock, patch
 from urllib.parse import parse_qs, urlsplit
@@ -24,6 +26,7 @@ NEXT_VERSION = '2.1.337'
 PANE, SPLIT, OTHER = '%1', '%2', '%3'
 IDLE = '────────────\n❯\n────────────\n'
 LOGIN_CODE = '1234-5678'
+SERVER_PID = 300
 
 
 class Clock:
@@ -46,6 +49,8 @@ class World:
         self.commands, self.writes, self.chat_reads = [], [], []
         self.running_records = []
         self.session = None
+        self.server_pid = SERVER_PID
+        self.kill_blocked = False
         self.foreign_joined = False
         self.thread = str(uuid4())
         self.options = {OTHER: {'@tether_canary': '1'}}
@@ -62,6 +67,14 @@ class World:
             self.work = Path(words[words.index('-c') + 1])
             self.options[PANE] = {}
             out = PANE
+            if words[words.index('-F') + 1] == '#{pane_id}|#{pane_pid}|#{pid}':
+                running = canary._read(canary._store() / 'state.json')['running']
+                assert running['session'] == self.session and running['work'] == str(self.work)
+                assert 'pane' not in running
+                out = f'{PANE}|{self.pane_pids[PANE]}|{self.server_pid}'
+                assert words[words.index(';'):] == [';', 'set-option', '-p', '-t', f'={self.session}:',
+                                                    '@tether_canary', '1']
+                self.options[PANE]['@tether_canary'] = '1'
         elif command == 'set-option':
             self.options[pane][words[-2]] = words[-1]
         elif command == 'display-message' and words[-1] == '#{pane_width}':
@@ -70,19 +83,56 @@ class World:
             out = str(self.pane_pids[pane])
         elif command == 'display-message':
             session = 'another-session' if pane == OTHER and not self.foreign_joined else self.session
-            out = f'{pane}|{session}|{self.options[pane].get("@tether_canary", "")}' if pane in self.options else ''
-            if out and words[-1].endswith('|#{pane_pid}'):
-                out += f'|{self.pane_pids[pane]}'
-            code = int(pane not in self.options)
+            fields = dict(pid=self.server_pid)
+            if pane in self.options:
+                fields.update(pane_id=pane, session_name=session, pane_pid=self.pane_pids[pane])
+                fields.update(self.options[pane])
+            out = re.sub(r'#\{([^}]+)\}', lambda match: str(fields.get(match[1], '')), words[-1])
         elif command == 'split-window':
             self.width -= int(words[words.index('-l') + 1]) + 1
             self.options[SPLIT] = {}
             out = SPLIT
+            if words[words.index('-F') + 1] == '#{pane_id}|#{pane_pid}':
+                running = canary._read(canary._store() / 'state.json')['running']
+                assert running['split_pending'] and running['server_pid'] == self.server_pid
+                assert words[-2:] == ['sleep', '900']
+                out = f'{SPLIT}|{self.pane_pids[SPLIT]}'
         elif command == 'capture-pane':
             out = self.screen()
         elif command == 'list-panes':
-            assert pane == '=' + self.session
-            out = '\n'.join(key for key in self.options if key != OTHER or self.foreign_joined)
+            assert words == ['-s', '-t', pane, '-F',
+                             '#{pane_id}|#{pane_pid}|#{@tether_canary}|#{pane_start_command}|#{pid}']
+            if pane == f'={self.session}:' and (panes := [key for key in self.options
+                                                         if key != OTHER or self.foreign_joined]):
+                out = '\n'.join(f'{key}|{self.pane_pids[key]}|{self.options[key].get("@tether_canary", "")}|'
+                                f'{"sleep 900" if key == SPLIT else ""}|{self.server_pid}' for key in panes)
+            else:
+                return subprocess.CompletedProcess(args, 1, '', f"can't find session: {pane[1:-1]}\n")
+        elif command == 'if-shell':
+            assert words[:3] == ['-F', '-t', pane]
+            if pane not in self.options:
+                return subprocess.CompletedProcess(args, 1, '', f"can't find pane: {pane}\n")
+            session = 'another-session' if pane == OTHER and not self.foreign_joined else self.session
+            fields = dict(pid=self.server_pid, pane_pid=self.pane_pids[pane], session_name=session,
+                          pane_start_command='sleep 900' if pane == SPLIT else '')
+            fields.update(self.options[pane])
+            condition = re.sub(r'#\{([a-z_@]+)\}', lambda match: str(fields.get(match[1], '')), words[3])
+            condition = re.sub(r'#\{==:([^,{}]*),([^,{}]*)\}',
+                               lambda match: str(int(match[1] == match[2])), condition)
+            while '#{&&:' in condition:
+                condition, count = re.subn(r'#\{&&:([01]),([01])\}',
+                                           lambda match: str(int(match[1] == match[2] == '1')), condition)
+                assert count, condition
+            assert condition in ('0', '1')
+            if condition == '1':
+                if words[4] == f'kill-pane -t {pane}':
+                    if not self.kill_blocked:
+                        del self.options[pane]
+                        if pane == SPLIT:
+                            self.width = self.full_width
+                else:
+                    assert words[4] == f'set-option -p -t {pane} @tether_canary 1'
+                    self.options[pane]['@tether_canary'] = '1'
         elif command == 'kill-pane':
             del self.options[pane]
             if pane == SPLIT:
@@ -100,7 +150,7 @@ class World:
         assert self.options[PANE] == {'@tether_canary': '1', '@tether_role': 'canary', '@chat_name_by': 'tether',
                                       '@chat_name': f'Claude canary {VERSION}'}
         self.agent = agent
-        self.stage = 'startup problem' if self.fail in ('login', 'login URL', 'startup error') else 'idle'
+        self.stage = 'startup problem' if self.fail in ('login', 'login URL', 'wrapped code', 'startup error') else 'idle'
         folder = paths.CLAUDE / 'sessions'
         folder.mkdir(parents=True, exist_ok=True)
         (folder / '123.json').write_text(json.dumps(dict(pid=123, kind='interactive', entrypoint='cli',
@@ -119,10 +169,16 @@ class World:
                 return f'Si\x1b[1mGN IN\x1b[0m to Claude from {self.work}\nOne-time code {LOGIN_CODE}\n'
             if self.fail == 'login URL':
                 return f'Open ht\x1b[1mtps://example.invalid/{LOGIN_CODE}\x1b[0m\n'
+            if self.fail == 'wrapped code':
+                return 'Your co\nde: 123456\n'
             return f'Unable to open {self.work}'
         if self.stage not in ('menu', 'ticked'):
             return IDLE
         if self.refusal == (self.case, self.width):
+            if self.fail == 'styled paths':
+                home = str(paths.HOME)
+                return self.refusal_screen.read_text() + f'{home[:4]}\x1b[1m{home[4:]}/private\n' + \
+                    f'{self.work.parent}/\x1b[0m{self.work.name}\n'
             return self.refusal_screen.read_text() + f'{paths.HOME}/private\n{self.work}\n'
         return 'Enter to select · Esc to cancel\n'
 
@@ -189,6 +245,12 @@ class World:
             self.tool_id = f'tool-{self.count}'
             if self.case == self.changed_ask:
                 questions = canary.ask_input('plain')
+            if self.fail == 'reworded' and self.case == 'plain':
+                questions[0]['question'] = 'Which hue?'
+            if self.fail == 'shortened' and self.case == 'plain84':
+                questions[0]['question'] = 'Which option should we select?'
+            if self.fail == 'single' and self.case == 'multi':
+                questions[0]['multiSelect'] = False
             self.question = questions[0]
             if self.fail == 'trailing':
                 questions = [dict(self.question, question=self.question['question'] + '  ', options=[
@@ -213,6 +275,8 @@ class World:
             self.stage = 'idle'
             if self.fail == 'unmarked':
                 del self.options[PANE]['@tether_canary']
+            if self.fail == 'reused server' and self.count == 1:
+                self.server_pid += 1
         else:
             raise AssertionError(path)
         return {'accepted': True}
@@ -246,9 +310,12 @@ class CanaryTest(unittest.TestCase):
     def state(self):
         return canary._read(canary._store() / 'state.json')
 
-    def observe(self, *entries, advance=30, **kwargs):
+    def observe(self, *entries, advance=30, join=True, **kwargs):
         try:
             self.monitor.observe(entries, self.notify, spawn=self.spawn, clock=self.clock, now=self.clock, **kwargs)
+            if join and (sending := self.monitor.sending) is not None:
+                sending.join(timeout=5)
+                self.assertFalse(sending.is_alive())
         finally:
             self.clock.advance(advance)
 
@@ -276,7 +343,7 @@ class CanaryTest(unittest.TestCase):
         output = io.StringIO()
         with redirect_stdout(output):
             self.assertEqual(canary.main(['status']), 0)
-        self.assertEqual(json.loads(output.getvalue()), dict(enabled=True, checked={}, last=None, running=None))
+        self.assertEqual(json.loads(output.getvalue()), dict(enabled=True, checked={}, last=None, running=None, orphans=[]))
 
     def test_highest_new_live_version_starts_once_and_checked_versions_do_not_start(self):
         canary.main(['enable'])
@@ -334,13 +401,13 @@ class CanaryTest(unittest.TestCase):
         self.notify.assert_called_once()
         self.assertEqual(self.notify.call_args.args[0]['tag'], f'claude-canary-{VERSION}')
         self.assertEqual(self.notify.call_args.args[0]['priority'], 'important')
-        self.assertFalse(self.notify.call_args.args[1])
+        self.assertFalse(self.notify.call_args.args[0]['silent'])
         self.assertEqual(len((canary._store() / 'log.txt').read_text().splitlines()), 3)
 
     def test_interrupted_runner_reclaims_only_owned_panes_and_safe_work(self):
         canary.main(['enable'])
         self.kill.side_effect = ProcessLookupError
-        for case in ('owned', 'changed pid', 'failed kill', 'outside work', 'symlink'):
+        for case in ('owned', 'changed server', 'outside work', 'symlink'):
             with self.subTest(case=case):
                 world = World(self.clock)
                 world.session = 'tether-canary-interrupted'
@@ -355,29 +422,22 @@ class CanaryTest(unittest.TestCase):
                 else:
                     work.mkdir(parents=True, exist_ok=True)
                 with canary._state() as state:
-                    state['running'] = dict(version=VERSION, pid=999, pane=PANE, pane_pid=321,
+                    state['running'] = dict(version=VERSION, pid=999, pane=PANE, pane_pid=321, server_pid=SERVER_PID,
                                             split=SPLIT, split_pid=322, session=world.session, work=str(work))
                     state['attempts'].clear()
                     canary._save(state)
-                if case == 'changed pid':
-                    world.pane_pids[PANE] = 456
-
-                def tmux(args, **kwargs):
-                    if case == 'failed kill' and args[1:] == ['kill-pane', '-t', PANE]:
-                        raise subprocess.CalledProcessError(1, args)
-                    return world.tmux(args, **kwargs)
+                if case == 'changed server':
+                    world.server_pid += 1
 
                 self.spawn.reset_mock()
-                self.observe(run=tmux)
+                self.observe(run=world.tmux)
                 self.spawn.assert_not_called()
                 self.assertEqual(work.exists(), case in ('outside work', 'symlink'))
-                self.assertEqual(set(world.options), {OTHER, PANE} if case in ('changed pid', 'failed kill') else {OTHER})
+                self.assertEqual(set(world.options), {OTHER, PANE, SPLIT} if case == 'changed server' else {OTHER})
                 result = self.state()['last']
                 self.assertEqual(result['result'], 'inconclusive')
                 self.assertIn('Runner was interrupted', result['issues'])
-                if case == 'failed kill':
-                    self.assertIn('Canary step failed (CalledProcessError)', result['issues'])
-                self.observe(run=tmux)
+                self.observe(run=world.tmux)
                 self.spawn.assert_called_once()
 
     def test_running_pane_and_marked_entries_are_ignored(self):
@@ -419,8 +479,8 @@ class CanaryTest(unittest.TestCase):
                 else:
                     self.assertEqual((endpoint, body['choice'], body['label']), ('menu', 1, option['label']))
             self.assertEqual(writes, [])
-        self.assertEqual(len([cmd for cmd in world.commands if cmd[0] == 'kill-pane']), 3)
-        base = dict(pane=PANE, pane_pid=321, session=world.session, work=str(world.work))
+        self.assertEqual(len([cmd for cmd in world.commands if cmd[-1].startswith('kill-pane -t ')]), 3)
+        base = dict(pane=PANE, pane_pid=321, server_pid=SERVER_PID, session=world.session, work=str(world.work))
         split = dict(base, split=SPLIT, split_pid=322)
         self.assertEqual([{key: record[key] for key in split if key in record} for record in world.running_records],
                          [base, split, base, split])
@@ -458,7 +518,7 @@ class CanaryTest(unittest.TestCase):
         self.observe()
         self.notify.assert_called_once_with(dict(title=title, body='preview-120: Question screen did not verify',
                                                  tag=f'claude-canary-{NEXT_VERSION}', silent=False,
-                                                 priority='important', url='/chat/'), False)
+                                                 priority='important', url='/chat/'))
 
     def test_a_second_misread_with_a_valid_revision_is_also_refused(self):
         result, world = self.run_canary(fail='labels')
@@ -479,7 +539,7 @@ class CanaryTest(unittest.TestCase):
             with self.subTest(name=name):
                 result, world = self.run_canary(changed_ask=name)
                 row = result['asks'][f'{name}-120']
-                self.assertEqual((row['status'], row['reason']), ('inconclusive', 'Claude changed the requested ask'))
+                self.assertEqual((row['status'], row['reason']), ('inconclusive', 'Claude changed the requested ask layout'))
                 self.assertEqual(result['result'], 'inconclusive')
                 self.assertEqual(world.writes[-1][1], 'message')
                 self.assertEqual(self.items, [])
@@ -524,31 +584,42 @@ class CanaryTest(unittest.TestCase):
         self.run_canary(fail='labels')
         canary.main(['enable'])
         notice = self.state()['notify']
+        replace = canary.os.replace
 
-        def fail_save(*_):
-            self.notify.assert_called_once()
-            raise OSError('state save failed')
+        def fail_save(source, destination):
+            if self.notify.called:
+                raise OSError('state save failed')
+            replace(source, destination)
 
-        with patch.object(canary.os, 'replace', side_effect=fail_save), self.assertRaises(OSError):
+        with patch.object(canary.os, 'replace', side_effect=fail_save), patch.object(canary.sys, 'stderr', io.StringIO()):
             self.observe()
-        self.assertEqual(self.state()['notify'], notice)
-        self.observe()
+        queued = self.state()['notify']
+        self.assertEqual({key: queued[key] for key in notice}, notice)
+        self.assertEqual(queued['tries'], 1)
+        self.clock.advance(270)
         self.observe()
         self.assertEqual([call.args[0]['tag'] for call in self.notify.call_args_list], [f'claude-canary-{VERSION}'] * 2)
         self.assertEqual(self.items, ['B1'])
         self.assertNotIn('notify', self.state())
 
-    def test_notify_failure_leaves_notice_queued(self):
+    def test_five_push_failures_keep_the_notice_and_do_not_block_the_next(self):
         self.run_canary(fail='labels')
         canary.main(['enable'])
-        notice = self.state()['notify']
         self.notify.side_effect = OSError('push failed')
-        with self.assertRaises(OSError):
-            self.observe()
-        self.assertEqual(self.state()['notify'], notice)
+        for tries in range(1, 6):
+            self.observe(advance=300)
+            self.assertEqual(self.state()['notify']['tries'], tries)
+        with canary._state() as state:
+            state['notices'] = [dict(version=NEXT_VERSION, title='Next notice', body='New issue')]
+            canary._save(state)
         self.notify.side_effect = None
         self.observe()
-        self.assertEqual(self.notify.call_count, 2)
+        self.assertEqual(self.notify.call_args.args[0]['title'], 'Next notice')
+        self.observe(advance=300)
+        self.observe()
+        self.assertEqual(self.state()['notify']['tries'], 5)
+        self.assertNotIn('notices', self.state())
+        self.assertEqual(self.notify.call_count, 6)
         self.assertEqual(self.items, ['B1'])
 
     def test_narrow_starting_width_skips_120_but_checks_47(self):
@@ -652,12 +723,16 @@ class CanaryTest(unittest.TestCase):
     def test_cleanup_kills_only_created_panes_when_a_foreign_pane_joins(self):
         result, world = self.run_canary(fail='foreign join')
         self.assertEqual(result['result'], 'pass')
+        kills = []
         for index, command in enumerate(world.commands):
-            if command[0] == 'kill-pane':
-                self.assertEqual(world.commands[index - 1], ['display-message', '-p', '-t', command[-1],
-                                 '#{pane_id}|#{session_name}|#{@tether_canary}|#{pane_pid}'])
-        self.assertEqual([cmd[-1] for cmd in world.commands if cmd[0] == 'kill-pane'], [SPLIT, SPLIT, PANE])
-        self.assertFalse(any(cmd[0] == 'kill-session' for cmd in world.commands))
+            if command[-1].startswith('kill-pane -t '):
+                self.assertEqual(command[0], 'if-shell')
+                target = command[-1].split()[-1]
+                self.assertEqual(world.commands[index + 1][:3], ['display-message', '-p', '-t'])
+                self.assertEqual(world.commands[index + 1][3], target)
+                kills.append(target)
+        self.assertEqual(kills, [SPLIT, SPLIT, PANE])
+        self.assertFalse(any(cmd[0] in ('kill-pane', 'kill-session') for cmd in world.commands))
         self.assertEqual(set(world.options), {OTHER})
 
     def test_changelog_reads_tested_version_and_saves_only_flags(self):
@@ -692,3 +767,135 @@ class CanaryTest(unittest.TestCase):
         self.assertEqual(req.get_header('X-tether-client'), 'claude-canary')
         self.assertEqual(req.get_header('Cookie'), canary.auth.COOKIE + '=' + canary.auth.session_value('fake test credential'))
         self.assertEqual(json.loads(req.data), {'session': PANE})
+
+    def test_atomic_cleanup_leaves_reused_server_and_unmarked_panes(self):
+        for fail in ('reused server', 'unmarked'):
+            with self.subTest(fail=fail):
+                result, world = self.run_canary(fail=fail, width=120)
+                self.assertIn(PANE, world.options)
+                self.assertEqual(result['asks']['plain84-120']['reason'], 'Canary pane ownership changed')
+                self.assertEqual([command[0] for command in world.commands[-2:]], ['if-shell', 'display-message'])
+                self.assertEqual(world.commands[-2][-1], f'kill-pane -t {PANE}')
+
+    def test_recovery_finds_create_and_split_crashes_and_keeps_failed_reclaim(self):
+        canary.main(['enable'])
+        self.kill.side_effect = ProcessLookupError
+        for case in ('create', 'split', 'blocked'):
+            with self.subTest(case=case):
+                world = World(self.clock)
+                world.session = 'tether-canary-after-crash'
+                work = paths.TETHER / 'claude-canary' / f'work-{case}'
+                work.mkdir(parents=True)
+                record = dict(version=VERSION, session=world.session, work=str(work))
+                world.options[PANE] = {'@tether_canary': '1'}
+                if case == 'split':
+                    record.update(pane=PANE, pane_pid=321, server_pid=SERVER_PID, split_pending=True)
+                    world.options[SPLIT] = {}
+                if case == 'blocked':
+                    world.kill_blocked = True
+                with canary._state() as state:
+                    state['running'] = record
+                    canary._save(state)
+                if case == 'blocked':
+                    for failures in (1, 2):
+                        self.observe(run=world.tmux)
+                        self.assertEqual(self.state()['running']['reclaim_failures'], failures)
+                        self.assertTrue(work.is_dir())
+                        self.spawn.assert_not_called()
+                    self.observe(run=world.tmux)
+                    state = self.state()
+                    issue = f'Could not remove the canary tab in tmux session {world.session}; close it by hand'
+                    self.assertIn(issue, state['last']['issues'])
+                    self.assertIn(world.session, state['orphans'])
+                    self.assertEqual(state['attempts'][VERSION], 3)
+                    self.assertEqual(state['last']['result'], 'inconclusive')
+                    self.assertEqual(self.items, ['B1'])
+                    self.assertIn(issue, canary.backlog.add.call_args.kwargs['details'])
+                    output = io.StringIO()
+                    with redirect_stdout(output):
+                        canary.main(['status'])
+                    self.assertIn(world.session, json.loads(output.getvalue())['orphans'])
+                else:
+                    self.observe(run=world.tmux)
+                    self.assertEqual(set(world.options), {OTHER})
+                    self.assertFalse(work.exists())
+                self.assertIsNone(self.state()['running'])
+                self.spawn.assert_not_called()
+
+    def test_known_refusal_ignores_an_earlier_question_frame(self):
+        frame = (PREVIEWS / 'wrap3-47.ansi').read_text()
+        for option in ('❯  1. Unrelated\n', '❯   A different wrap\n 1.unrelated\n'):
+            with self.subTest(option=option):
+                screen = self.root / 'two-frames.ansi'
+                screen.write_text(frame + '─' * 47 + '\n ☐ Other\n\nWhich other question?\n\n'
+                                  + option + '─' * 47 + '\nEnter to select · Esc to cancel\n')
+                result, _ = self.run_canary(refusal=('wrap', 47), refusal_screen=screen)
+                self.assertEqual(result['asks']['wrap-47']['status'], 'refused')
+                self.assertEqual(result['result'], 'refused')
+                self.assertEqual(self.items, ['B1'])
+
+    def test_coverage_accepts_rewording_and_rejects_layout_changes(self):
+        for fail, name, status in (('reworded', 'plain', 'pass'), ('shortened', 'plain84', 'inconclusive'),
+                                   ('single', 'multi', 'inconclusive')):
+            with self.subTest(fail=fail):
+                result, world = self.run_canary(fail=fail)
+                row = result['asks'][f'{name}-120']
+                self.assertEqual((row['status'], row['reason']),
+                                 (status, '' if status == 'pass' else 'Claude changed the requested ask layout'))
+                if status == 'inconclusive':
+                    self.assertEqual(world.writes[-1][1], 'message')
+
+    def test_notice_waits_for_sender_and_retries_after_a_restart(self):
+        self.run_canary(fail='labels')
+        canary.main(['enable'])
+        notice = self.state()['notify']
+        with patch.object(canary, 'Thread', create=True) as thread:
+            self.observe(join=False)
+        self.assertEqual(self.state()['notify'], notice)
+        self.notify.assert_not_called()
+        thread.return_value.start.assert_called_once()
+        self.assertTrue(thread.call_args.kwargs['daemon'])
+        self.monitor = canary.Canary()
+        entered, released = Event(), Event()
+
+        def fail_after_release(_):
+            entered.set()
+            released.wait(timeout=5)
+            raise OSError('send failed')
+
+        self.notify.side_effect = fail_after_release
+        self.observe(join=False)
+        sending = self.monitor.sending
+        try:
+            self.assertTrue(entered.wait(timeout=5))
+            self.assertEqual(self.state()['notify']['tries'], 1)
+            self.observe(join=False)
+            self.assertIs(self.monitor.sending, sending)
+            self.notify.assert_called_once()
+        finally:
+            released.set()
+            sending.join(timeout=5)
+            self.assertFalse(sending.is_alive())
+        self.assertEqual(self.state()['notify']['tries'], 1)
+        self.notify.side_effect = None
+        self.observe()
+        self.notify.assert_called_once()
+        self.clock.advance(210)
+        self.observe()
+        self.observe()
+        self.assertEqual(self.notify.call_count, 2)
+        self.assertNotIn('notify', self.state())
+
+    def test_capture_redacts_styled_paths_and_withholds_wrapped_codes(self):
+        with self.subTest('styled paths'):
+            result, _ = self.run_canary(fail='styled paths', refusal=('preview', 120))
+            directory = paths.HOME / result['dir'].removeprefix('~/')
+            capture = (directory / 'preview-120.ansi').read_text()
+            self.assertEqual(capture.rstrip().splitlines()[-2:], ['~/private', '~/work'])
+        with self.subTest('wrapped code'):
+            self.run_canary(fail='wrapped code')
+            self.assertEqual(list(canary._store().glob('*/startup.ansi')), [])
+            self.assertEqual(len(list(canary._store().glob('*/startup.txt'))), 1)
+            for file in paths.HOME.rglob('*'):
+                if file.is_file():
+                    self.assertNotIn('123456', file.read_text(), file.name)

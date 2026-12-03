@@ -704,7 +704,7 @@ def monitor_notices():
             continue
         _observe_push(entries)
         try:
-            claude_canary.CANARY.observe(entries, notify)
+            claude_canary.CANARY.observe(entries, lambda payload: push.send_all(payload, False))
         except Exception as exc:
             print(f'Claude canary observe failed: {exc!r}', file=sys.stderr)
         REVIEW_PARSERS.prune({entry['id'] for entry in entries})
