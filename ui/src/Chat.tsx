@@ -17,7 +17,7 @@ import { requestUndo, useUndoNext } from './undoState'
 import { MineBar, MINE_BAR_SPACE, startedLabel } from './MineBar'
 import { useTetherZone } from './zone'
 import { AssistantRuntimeProvider, ThreadPrimitive, useExternalStoreRuntime } from '@assistant-ui/react'
-import { ApiError, askAnswerError, bridgeNoticeMatches, bridgeReplyNotice, canFork, chatMessages, cleanChat, creditsLabel, cronsLabel, cronSummary, errorText, goalStatusLabel, latestHoldEpoch, postAskAnswer, prefixedErrorText } from './api'
+import { ApiError, askAnswerError, bridgeNoticeMatches, bridgeOf, bridgeReplyNotice, canFork, chatMessages, cleanChat, creditsLabel, cronsLabel, cronSummary, errorText, goalStatusLabel, latestHoldEpoch, normalizeBridge, postAskAnswer, prefixedErrorText } from './api'
 import type { AdvisorCall, AntigravityDelivery, Api, Approval, AskAnswer, AskBridge, Attention, BridgeNotice, ChatData, ChatMessage, Choice, DialogAction, Footer, Pane, PromptAction } from './api'
 import { usePolling } from './hooks'
 import { cacheChat, chatCache } from './chatCache'
@@ -317,7 +317,7 @@ export function Chat({ inWorkspace, compactChrome = false, tablet = false, showT
   const chatQuery = `session=${encodeURIComponent(pane.id)}&limit=${limit}&preview=${liveReplyPreview ? 1 : 0}${pane.agent === 'shell' ? '&mode=shell' : ''}`
   const fetchChat = useCallback(async (signal: AbortSignal) => {
     const early = await takeBootChat(chatQuery)  // index.html asked for this chat while the app downloaded (B24)
-    if (early) return early.data as ChatData
+    if (early) return normalizeBridge(early.data as ChatData)
     return api<ChatData>(`chat?${chatQuery}${document.visibilityState === 'visible' ? '&watch=1' : ''}`, undefined, signal)
   }, [api, chatQuery])
   const streamPath = useCallback((shown?: ChatData) => `stream?${chatQuery}&delta=1${shown?.version ? `&have=${encodeURIComponent(shown.version)}` : ''}`, [chatQuery])
@@ -798,7 +798,7 @@ export function Chat({ inWorkspace, compactChrome = false, tablet = false, showT
   const writable = data?.writable ?? false
   const activePane = { ...pane, agent: data?.agent ?? pane.agent, holdEpoch: data ? data.holdEpoch : pane.holdEpoch }
   const dockAttention = data?.attention
-  const bridge = dockAttention?.askBridge
+  const bridge = bridgeOf(dockAttention)
   // Files dragged in from the desktop attach to this chat's composer (chatDrop.ts).
   const { dropping, fileDrop } = useFileDrop(activePane.id, dropRefusal({ agent: activePane.agent, writable: activePane.writable && writable }, draft, !!data), setToast)
   // The name the tab shows: the pane's own name, else the session's (a bare number is not a name).

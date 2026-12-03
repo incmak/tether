@@ -226,6 +226,50 @@ async function main() {
   }
   try {
     if (!context || context.pages().length >= 3) throw new Error('The browser has no context or already has three tabs')
+    const updating = 'Tether is updating. Wait a minute, then reload this page to answer.'
+    const choice = { id: 'allow', label: 'Allow once', tone: 'primary' }
+    const questions = [{ question: 'Which layout?', header: 'Layout', options: [{ label: 'Columns' }] }]
+    const base = { id: 'fixture-bridge', nonce: 'fixture-nonce', waiting: 1, agent: null, tool: 'Fixture', choices: [choice] }
+    const old = { id: base.id, nonce: base.nonce, questions, expires: 2000000000, idle: 60 }
+    const scenarios = [
+      ['old question payload', old],
+      ['permission without detail', { ...base, kind: 'permission' }],
+      ['question without choices', { ...base, choices: undefined, kind: 'ask', questions }],
+      ['unknown kind', { ...base, kind: 'other' }],
+      ['valid question', { ...base, kind: 'ask', questions }, 'Send answer'],
+      ['valid plan', { ...base, kind: 'plan', plan: 'A fixture plan', choices: [{ ...choice, id: 'approve:auto', label: 'Approve · auto mode' }] }, 'Approve · auto mode'],
+      ['valid permission', { ...base, kind: 'permission', detail: { title: 'Fixture tool', truncated: false } }, 'Allow once'],
+    ]
+    for (const [name, askBridge, button] of scenarios) {
+      const initial = { state: 'Input needed', attention: { id: askBridge.id, reason: 'prompt', text: 'Waiting', askBridge } }
+      await run(`Dock handles ${name}`, button ? 1280 : 320, { initial }, async ({ page }) => {
+        if (button) {
+          await page.locator('.bridge-dock').getByRole('button', { name: button, exact: true }).waitFor()
+          return
+        }
+        const dock = page.getByRole('region', { name: 'Claude is waiting', exact: true })
+        const status = dock.getByRole('status')
+        await status.waitFor()
+        assert.equal(await status.textContent(), updating)
+        assert.equal(await dock.locator('button, input, textarea').count(), 0)
+        assert(await dock.evaluate(node => node.scrollWidth <= node.clientWidth))
+      })
+    }
+    await run('Quick Reply handles an old question payload', 1280,
+      { initial: { state: 'Input needed', attention: { id: old.id, reason: 'prompt', text: 'Waiting', askBridge: old } },
+        prefs: { sidePins: [{ pane: pane.id }] } }, async ({ page }) => {
+        await page.locator('.side-pin-bubble, .pins-status-chip').click()
+        await page.locator('.side-pin-action').click()
+        const quick = page.locator('.side-pin-quick')
+        const status = quick.getByRole('status')
+        await status.waitFor()
+        assert.equal(await status.textContent(), updating)
+        assert.equal(await quick.locator('input, textarea, button[type=submit]').count(), 0)
+      })
+    if (process.env.PART === 'bridge-versions') {
+      assert.deepEqual(failures, [])
+      return
+    }
     for (const width of [320, 1280]) {
       await run('composer send shows the guard refusal and keeps the draft', width, {}, async ({ page, box, hold }) => {
         const message = 'Composer text to keep'

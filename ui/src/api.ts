@@ -313,21 +313,79 @@ export interface Approval { id: string | null; text: string; actionable: boolean
 export interface AskCurrent { index: number; total: number; header: string; question: string; multi: boolean; options: { id: number; label: string; text: string; description: string; selected: boolean; checked?: boolean; kind: 'option' | 'free' | 'chat' }[]; tabs: { label: string; active: boolean; answered: boolean }[]; keys: string[] }
 export interface AskQuestion { question: string; header: string; multi: boolean; options: { label: string; description: string }[] }
 /** Original hook questions use Claude's multiSelect field, unlike transcript AskQuestion. */
-export interface AskBridgeQuestion { question: string; header: string; multiSelect?: boolean; options: { label: string; description?: string; preview?: string }[] }
+export interface AskBridgeQuestion { question: string; header?: string; multiSelect?: boolean; options: { label: string; description?: string; preview?: string }[] }
 interface AskBridgeBase {
-  id: string; nonce: string; waiting: number; agent: { type: string | null } | null; tool: string
+  id: string; nonce: string; waiting?: number; agent?: { type: string | null } | null; tool?: string
   choices: { id: string; label: string; tone: 'primary' | 'default' | 'danger' }[]
 }
 export type AskBridge = AskBridgeBase & (
   | { kind: 'ask'; questions: AskBridgeQuestion[] }
   | { kind: 'plan'; plan: string }
   | { kind: 'permission'; detail: {
-      title: string; description?: string; command?: string; path?: string; preview?: string; truncated: boolean
+      title: string; description?: string; command?: string; path?: string; preview?: string; truncated?: boolean
       flags?: { text: string; tone?: 'danger' }[]
     } }
 )
 export interface AskAnswer { choice: string; answers?: Record<string, string | string[]>; message?: string }
 export const ASK_NO_LONGER_WAITING = 'This request is no longer waiting.'
+export const BRIDGE_UPDATE_TEXT = 'Tether is updating. Wait a minute, then reload this page to answer.'
+
+function validateAskBridge(attention: unknown): AskBridge | 'mismatch' | undefined {
+  if (!isObject(attention) || !('askBridge' in attention)) return undefined
+  const ask = attention.askBridge
+  const optionalStrings = (item: Record<string, unknown>, keys: string[]) =>
+    keys.every(key => item[key] === undefined || typeof item[key] === 'string')
+  if (!isObject(ask) || !hasStrings(ask, ['id', 'nonce']) || !optionalStrings(ask, ['tool'])
+      || (ask.waiting !== undefined && !Number.isFinite(ask.waiting))
+      || (ask.agent != null && (!isObject(ask.agent) || (ask.agent.type !== null && typeof ask.agent.type !== 'string')))
+      || !Array.isArray(ask.choices) || !ask.choices.every(choice => isObject(choice)
+        && hasStrings(choice, ['id', 'label'])
+        && (choice.tone === 'primary' || choice.tone === 'default' || choice.tone === 'danger'))) return 'mismatch'
+  switch (ask.kind) {
+    case 'ask':
+      if (!Array.isArray(ask.questions) || !ask.questions.every(question => isObject(question)
+        && typeof question.question === 'string' && optionalStrings(question, ['header'])
+        && (question.multiSelect === undefined || typeof question.multiSelect === 'boolean')
+        && Array.isArray(question.options) && question.options.every(option => isObject(option)
+          && typeof option.label === 'string' && optionalStrings(option, ['description', 'preview'])))) return 'mismatch'
+      break
+    case 'plan':
+      if (typeof ask.plan !== 'string') return 'mismatch'
+      break
+    case 'permission': {
+      const { detail } = ask
+      if (!isObject(detail) || typeof detail.title !== 'string'
+          || !optionalStrings(detail, ['description', 'command', 'path', 'preview'])
+          || (detail.truncated !== undefined && typeof detail.truncated !== 'boolean')
+          || (detail.flags !== undefined && (!Array.isArray(detail.flags)
+            || !detail.flags.every(flag => isObject(flag) && typeof flag.text === 'string'
+              && (flag.tone === undefined || flag.tone === 'danger'))))) return 'mismatch'
+      break
+    }
+    default: return 'mismatch'
+  }
+  return ask as unknown as AskBridge
+}
+
+export function normalizeBridge<T>(status: T): T {
+  if (!isObject(status) || validateAskBridge(status.attention) !== 'mismatch') return status
+  const id = isObject(status.attention) && typeof status.attention.id === 'string' ? status.attention.id : ''
+  return { ...status, approval: null, plan: null,
+    attention: { id, reason: 'prompt', text: BRIDGE_UPDATE_TEXT, bridgeMismatch: true } }
+}
+
+export function normalizeSessionBridges<T>(listing: T): T {
+  if (!isObject(listing) || !Array.isArray(listing.sessions)) return listing
+  const panes = listing.sessions
+  const sessions = panes.map(normalizeBridge)
+  return sessions.some((pane, index) => pane !== panes[index]) ? { ...listing, sessions } : listing
+}
+
+/** The only reader of the raw field. A payload that arrived without normalizeBridge and has a wrong shape reads as absent. */
+export function bridgeOf(attention: Attention | null | undefined) {
+  const ask = validateAskBridge(attention)
+  return ask === 'mismatch' ? undefined : ask
+}
 
 export function bridgePromptText(ask: AskBridge) {
   if (ask.kind === 'ask') return 'Claude has questions for you.'
@@ -336,7 +394,7 @@ export function bridgePromptText(ask: AskBridge) {
 }
 
 export function bridgeReplyNotice(ask: AskBridge, answer: AskAnswer) {
-  if (ask.kind === 'permission' && ask.agent === null && answer.choice === 'deny') return 'Deny sent. Tell Claude what to do instead.'
+  if (ask.kind === 'permission' && !ask.agent && answer.choice === 'deny') return 'Deny sent. Tell Claude what to do instead.'
   if (ask.kind === 'plan' && answer.choice === 'revise') return 'Sent. Tell Claude what to change in the plan.'
   return ''
 }
@@ -347,7 +405,7 @@ export interface BridgeNotice {
 
 export function bridgeNoticeMatches(notice: BridgeNotice, data: ChatData) {
   if (notice.thread !== (data.thread ?? null)) return false
-  const ask = data.attention?.askBridge
+  const ask = bridgeOf(data.attention)
   return ask ? ask.id === notice.id && ask.nonce === notice.nonce
     : !data.approval && !data.plan && !data.attention
 }
@@ -404,6 +462,7 @@ export interface ClaudeDialog { title: string; note?: string; tabs?: string[]; t
 export type DialogAction = { action: 'key'; key: string } | { action: 'row'; row: number; label: string; then?: 'Up' | 'Down' } | { action: 'tab'; tab: string } | { action: 'scale'; value: string } | { action: 'filter'; text: string } | { action: 'subtab'; tab: string } | { action: 'option'; value: string }
 export interface Attention { id: string; text: string; reason: 'menu' | 'prompt' | 'no-input-box' | 'panel' | 'picker' | 'info' | 'permissions' | 'side' | 'dialog'; permissions?: PermissionsDialog; dialog?: ClaudeDialog;
   menu_verified?: false | string;
+  bridgeMismatch?: true;
   /** reason 'side' (Claude's /btw): pending = no answer yet, markdown = text is the raw Markdown answer, fork = the fork key is offered. */
   pending?: boolean; markdown?: boolean; fork?: boolean;
   promptId?: string; revision?: string; requiresResponse?: boolean; body?: string; hints?: string[]; actions?: PromptAction[]; title?: string; subtitle?: string; items?: PickerItem[]; more_above?: number; more_below?: number; hint?: string; question?: string; options?: Choice[]; choice?: ChoiceState; ask?: { id: string; questions: AskQuestion[] }; askBridge?: AskBridge; ask_current?: AskCurrent; login?: { url: string; code: boolean; user_code?: string; message?: string } }
@@ -479,6 +538,9 @@ export async function request<T>(path: string, body?: unknown, signal?: AbortSig
   if (!response.ok) throw new ApiError(response.status, data.error || `Request failed (${response.status}). Please try again.`,
     data.draft === true, data.approval === 'required', path === 'message' && data.delivery === 'unknown' ? readDelivery(data.evidence) : undefined,
     data.hold === true)
+  const endpoint = path.split('?', 1)[0]
+  if (endpoint === 'chat' || endpoint === 'prompt-action') return normalizeBridge(data) as T
+  if (endpoint === 'sessions') return normalizeSessionBridges(data) as T
   return data as T
 }
 
@@ -529,8 +591,8 @@ export async function requestIfChanged<T>(path: string, last: { tag?: string; da
   })
   if (!response.ok) throw new ApiError(response.status, data.error || `Request failed (${response.status}). Please try again.`)
   last.tag = response.headers.get('ETag') ?? undefined
-  last.data = data as T
-  return data as T
+  last.data = (path === 'sessions' ? normalizeSessionBridges(data) : data) as T
+  return last.data
 }
 /** tmux session names: spaces are fine; tmux turns . and : into _, so they are refused. Same rule as the server. */
 export const SESSION_NAME = /^[A-Za-z0-9](?:[A-Za-z0-9 _-]{0,62}[A-Za-z0-9_-])?$/

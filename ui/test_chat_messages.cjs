@@ -1,7 +1,7 @@
 // Chat data from the server is not trusted. Check the shared transcript reader (api.ts) and Live's lastReply,
 // which uses it, against transcripts that are missing, the wrong type, or hold bad entries.
 const { strict: assert } = require('node:assert')
-const { readFileSync } = require('node:fs')
+const { readFileSync, readdirSync } = require('node:fs')
 const { runInNewContext } = require('node:vm')
 const ts = require('typescript')
 
@@ -128,3 +128,24 @@ for (const [ask, answer] of [
   assert.equal(api.bridgeNoticeMatches(notice, { ...answered, approval: { id: 'native' } }), false)
 }
 console.log('Deny and Keep planning notices match the answered hook status')
+
+// Raw bridge access belongs to the API boundary. Views can only use its accessor.
+const rawBridgeReads = []
+for (const name of readdirSync('src', { recursive: true }).filter(name => /\.tsx?$/.test(name))) {
+  const source = ts.createSourceFile(name, readFileSync(`src/${name}`, 'utf8'), ts.ScriptTarget.Latest, true)
+  function visit(node) {
+    const raw = (ts.isPropertyAccessExpression(node) && node.name.text === 'askBridge')
+      || (ts.isElementAccessExpression(node) && ts.isStringLiteral(node.argumentExpression) && node.argumentExpression.text === 'askBridge')
+      || (ts.isBindingElement(node) && ts.isObjectBindingPattern(node.parent) && (node.propertyName ?? node.name).getText(source) === 'askBridge')
+    if (raw) {
+      let scope = node.parent
+      while (scope && !ts.isFunctionDeclaration(scope)) scope = scope.parent
+      if (name !== 'api.ts' || !['validateAskBridge', 'normalizeBridge', 'bridgeOf'].includes(scope?.name?.text)) {
+        rawBridgeReads.push(`${name}:${source.getLineAndCharacterOfPosition(node.getStart(source)).line + 1}`)
+      }
+    }
+    ts.forEachChild(node, visit)
+  }
+  visit(source)
+}
+assert.deepEqual(rawBridgeReads, [], 'Read askBridge through the API boundary')

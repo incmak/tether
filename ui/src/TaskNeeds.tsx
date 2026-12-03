@@ -2,7 +2,7 @@ import { Fragment, useId, useRef, useState } from 'react'
 import { ArrowUp, ArrowUpRight } from 'lucide-react'
 import { OptionPreview } from './ChoiceExtras'
 import { Spinner } from './Skeleton'
-import { ASK_NO_LONGER_WAITING, askAnswerError, bridgePromptText, errorText, postAskAnswer } from './api'
+import { ASK_NO_LONGER_WAITING, BRIDGE_UPDATE_TEXT, askAnswerError, bridgeOf, bridgePromptText, errorText, postAskAnswer } from './api'
 import type { Api, Approval, Pane } from './api'
 import { paneTitle } from './Sidebar'
 import { needsMak } from './helperTabs'
@@ -29,7 +29,8 @@ function TaskAnswer({ api, task, child, onOpen, onUpdate }: {
   const writing = useRef(false)
   const nativeRequest = useRef<{ key: string; id: string } | null>(null)
   const name = paneTitle(child)
-  const bridge = child.attention?.askBridge
+  const bridge = bridgeOf(child.attention)
+  const bridgeMismatch = child.attention?.bridgeMismatch
   const approval = bridge ? null : child.approval as Approval | null
   const menu = !bridge && child.attention?.reason === 'menu' && child.answer_digest ? child.attention : null
   const native = bridge?.kind === 'ask' && bridge.questions.length === 1 && !bridge.questions[0].multiSelect ? bridge.questions[0] : undefined
@@ -42,7 +43,7 @@ function TaskAnswer({ api, task, child, onOpen, onUpdate }: {
   const answered = !!prompt && sent === prompt
   const draftPrompt = native ? JSON.stringify([bridge?.id, bridge?.nonce, native.question]) : child.answer_digest
   const staleDraft = !!draft.text.trim() && draft.prompt !== draftPrompt
-  const canType = !!native || (!bridge && !!child.answer_digest && (!menu || !!menu.options?.some(option => option.free)))
+  const canType = !!native || (!bridge && !bridgeMismatch && !!child.answer_digest && (!menu || !!menu.options?.some(option => option.free)))
   const error = failure?.prompt === prompt ? failure?.message : undefined
   const disabled = !child.writable || !child.thread || busy || answered || error === ASK_NO_LONGER_WAITING
   const answerLabel = `Answer ${name}`
@@ -83,9 +84,9 @@ function TaskAnswer({ api, task, child, onOpen, onUpdate }: {
       <span className="task-answer-who"><strong>{name}</strong> needs you</span>
       <button type="button" className="task-answer-open" aria-label={`Open ${name}`} onClick={onOpen}>Open<ArrowUpRight size={14} aria-hidden="true" /></button>
     </div>
-    <p className="task-question">{question}</p>
+    <p className="task-question" role={bridgeMismatch ? 'status' : undefined}>{bridgeMismatch ? BRIDGE_UPDATE_TEXT : question}</p>
     {native && <p className="task-question">{native.question}</p>}
-    {(canType || !!draft.text) && <form className="task-answer-field" onSubmit={event => {
+    {!bridgeMismatch && (canType || !!draft.text) && <form className="task-answer-field" onSubmit={event => {
       event.preventDefault()
       if (!canType || disabled || !draft.text.trim()) return
       if (staleDraft) setDraft({ ...draft, prompt: draftPrompt })
@@ -96,7 +97,7 @@ function TaskAnswer({ api, task, child, onOpen, onUpdate }: {
         placeholder="Your answer…" maxLength={native ? 2000 : 20000} disabled={disabled || !canType} />
       <button type="submit" className="task-answer-send" disabled={disabled || !canType || !draft.text.trim()} aria-label={`Send to ${name}`} title={`Send to ${name}`}>{busy ? <Spinner size={14} /> : <ArrowUp size={16} aria-hidden="true" />}</button>
     </form>}
-    <div id={`${id}-changed`} className="task-draft-change" aria-live="polite">{staleDraft && 'The question changed. Check your answer, then send it again.'}</div>
+    <div id={`${id}-changed`} className="task-draft-change" aria-live="polite">{!bridgeMismatch && staleDraft && 'The question changed. Check your answer, then send it again.'}</div>
     {(!!native?.options.length || options.length > 0) && <div className="task-answer-actions">
       {native?.options.map((option, index) => <Fragment key={option.label}>
         <button type="button" className={index ? 'secondary' : 'primary'} disabled={disabled}
@@ -106,7 +107,7 @@ function TaskAnswer({ api, task, child, onOpen, onUpdate }: {
       {options.map((option, index) => <button type="button" key={option.id} className={index ? 'secondary' : 'primary'} disabled={disabled}
         aria-describedby={`${id}-destination`} onClick={() => void send({ choice: option.id })}>{option.text}</button>)}
     </div>}
-    {(!bridge || native) && <p id={`${id}-destination`} className="task-destination">Your answer goes to this helper, not to {paneTitle(task)}.</p>}
+    {!bridgeMismatch && (!bridge || native) && <p id={`${id}-destination`} className="task-destination">Your answer goes to this helper, not to {paneTitle(task)}.</p>}
     {answered && <p role="status">Sent to {name}.</p>}
     {error && <p className="error" role="alert">{error}</p>}
   </section>

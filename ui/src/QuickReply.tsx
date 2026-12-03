@@ -1,7 +1,7 @@
 import { Loading } from './Skeleton'
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react'
 import { ArrowUp } from 'lucide-react'
-import { ApiError, askAnswerError, bridgeNoticeMatches, bridgeReplyNotice, chatMessages, errorText, postAskAnswer } from './api'
+import { ApiError, askAnswerError, bridgeNoticeMatches, bridgeOf, bridgeReplyNotice, chatMessages, errorText, postAskAnswer } from './api'
 import type { Api, Approval, AskAnswer, AskBridge, Attention, BridgeNotice, ChatData, Choice, DialogAction, Pane, PromptAction } from './api'
 import { ChoiceDock } from './Dock'
 import { usePolling } from './hooks'
@@ -31,7 +31,7 @@ export function QuickReply({ api, pane, id, focus, onOpen, onSuccess }: Props) {
   const agent = agentNames[pane.agent]
   const approval = (data?.approval as Approval | null) ?? null
   const attention = data?.attention ?? null
-  const bridge = attention?.askBridge
+  const bridge = bridgeOf(attention)
   const notice = replyNotice && data && bridgeNoticeMatches(replyNotice, data) ? replyNotice : null
   if (replyNotice && data && !notice) setReplyNotice(null)
   const plan = bridge ? undefined : data?.plan

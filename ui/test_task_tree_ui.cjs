@@ -274,13 +274,36 @@ async function main() {
     console.log(`Task tree at ${width}px touch: Active only, no-Undo opt-in and auto-close setting pass (${tablet ? 'tablet shell' : 'phone layout'})`)
   }
   const waitWrite = endpoint => waitWriteOn(page, endpoint)
+  async function checkHelperBridgeMismatch() {
+    const worker = listing.sessions.find(pane => pane.id === '%82')
+    const saved = { ...worker }
+    const askBridge = { id: 'old-ask', nonce: 'old-nonce', expires: 2000000000, idle: 60,
+      questions: [{ question: 'Which layout?', header: 'Layout', options: [{ label: 'Columns' }] }] }
+    Object.assign(worker, { state: 'Input needed', attention: { id: askBridge.id, reason: 'prompt', askBridge },
+      answer_digest: replyDigest })
+    try {
+      for (const width of [320, 1280]) {
+        await open('%1', width)
+        const helper = page.getByRole('region', { name: `${workerName} needs you` })
+        const status = helper.getByRole('status')
+        await status.waitFor()
+        assert.equal(await status.textContent(), 'Tether is updating. Wait a minute, then reload this page to answer.')
+        assert.equal(await helper.locator('button:not(.task-answer-open), input, textarea').count(), 0)
+        assert(await helper.evaluate(node => node.scrollWidth <= node.clientWidth))
+        assert.deepEqual(errors, [])
+      }
+      console.log('Helper bridge mismatch at 320 and 1280 px: the status replaces answer controls.')
+    } finally {
+      Object.assign(worker, saved, { attention: undefined, answer_digest: undefined })
+    }
+  }
   async function checkHelperAsk() {
     const worker = listing.sessions.find(pane => pane.id === '%82')
     const question = 'Which layout should I use?'
     const saved = { ...worker }
     for (const width of [320, 1280]) {
       const previewText = width === 320 ? 'A   | B\n' + '-'.repeat(240) : '設定  | Name\n' + '項目 | '.repeat(90)
-      const askBridge = { id: 'helper-ask', nonce: `ask-${width}`, kind: 'ask', waiting: 1, agent: null,
+      const askBridge = { id: 'helper-ask', nonce: `ask-${width}`, kind: 'ask', waiting: 1, agent: null, choices: [],
         questions: [{ question, options: [{ label: 'Columns', preview: previewText }, { label: 'List' }] }] }
       Object.assign(worker, { state: 'Input needed', attention: { reason: 'prompt', askBridge }, answer_digest: undefined })
       await open('%1', width)
@@ -313,6 +336,8 @@ async function main() {
     console.log('Helper ask at 320 and 1280 px: preview fits and keyboard answer posts the option label.')
   }
   try {
+    await checkHelperBridgeMismatch()
+    if (process.env.PART === 'bridge-mismatch') return
     await checkHelperAsk()
     if (process.env.PART === 'helper-ask') return
     await open()

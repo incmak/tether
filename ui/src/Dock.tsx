@@ -5,7 +5,7 @@ import { DialogCard } from './DialogCard'
 import { Fragment, useCallback, useEffect, useId, useRef, useState } from 'react'
 import { Search, Clock3, Check, Terminal, X, RefreshCw, Gauge, SquareTerminal, Layers, CalendarClock } from 'lucide-react'
 import { TextMessagePartProvider } from '@assistant-ui/react'
-import { ASK_NO_LONGER_WAITING, cronTime, errorText, goalStatusLabel } from './api'
+import { ASK_NO_LONGER_WAITING, BRIDGE_UPDATE_TEXT, bridgeOf, cronTime, errorText, goalStatusLabel } from './api'
 import type { Api, Approval, AskAnswer, AskBridge, Attention, ChatData, Choice, DialogAction, Footer, FooterCron, FooterTask, LiveState, Pane, PromptAction, ScheduledRun } from './api'
 import { useModal, usePolling } from './hooks'
 import { Linked, PanelText, PanelPre, CopyButton, Markdown } from './Messages'
@@ -76,7 +76,7 @@ function BridgeDock({ ask, agent, disabled, onAsk, onFocusReply }: {
     <div className="choice-head bridge-head">
       <span className="choice-mark" aria-hidden="true" />
       <span>{title}</span>
-      {ask.waiting > 1 && <small>1 of {ask.waiting} requests</small>}
+      {(ask.waiting ?? 0) > 1 && <small>1 of {ask.waiting} requests</small>}
     </div>
     <BridgeResponse key={`${ask.id}:${ask.nonce}`} ask={ask} disabled={disabled || !onAsk} onAnswer={async answer => {
       const panel = root.current?.closest('.chat-panel')
@@ -104,7 +104,7 @@ function BridgeResponse({ ask, disabled, onAnswer }: {
   const writing = useRef(false)
   const fieldId = useId()
   const off = disabled || !!busy || resolved || failed === ASK_NO_LONGER_WAITING
-  const subagent = ask.kind === 'permission' && ask.agent !== null
+  const subagent = ask.kind === 'permission' && !!ask.agent
   const feedback = subagent ? message.trim() : ''
 
   async function send(answer: AskAnswer) {
@@ -223,9 +223,15 @@ export function ChoiceDock({ approval, attention, plan, agent, disabled, onChoos
     if (chat(option)) focusBox() }
   // A Claude slash-command dialog (/mcp, /config, /resume ...): its rows, tabs and keys as controls.
   const dialog = !approval && !plan && attention?.reason === 'dialog' ? attention.dialog : undefined
-  if (attention?.askBridge) {
-    return <BridgeDock ask={attention.askBridge} agent={agent} disabled={disabled} onAsk={onAsk} onFocusReply={onFocusReply} />
+  if (attention?.bridgeMismatch) {
+    const title = `${agent} is waiting`
+    return <section className="choice-dock open" aria-label={title}>
+      <div className="choice-head"><span className="choice-mark" aria-hidden="true" />{title}</div>
+      <p className="choice-text" role="status">{BRIDGE_UPDATE_TEXT}</p>
+    </section>
   }
+  const bridge = bridgeOf(attention)
+  if (bridge) return <BridgeDock ask={bridge} agent={agent} disabled={disabled} onAsk={onAsk} onFocusReply={onFocusReply} />
   if (!approval && !plan && attention && (attention.menu_verified === false || numberedMulti && !tickPick)) {
     const questions = attention.question ? [attention.question] : attention.ask?.questions.map(item => item.question) ?? [attention.text]
     return <section className="choice-dock open" aria-label={`${agent} asks`}>

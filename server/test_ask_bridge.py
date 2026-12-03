@@ -347,6 +347,31 @@ class StoreTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'Invalid input size'):
             self.register(ask)
 
+    def public_bridge_payloads(self):
+        payloads = {}
+        for number, (kind, prompt) in enumerate((('ask', ASK), ('plan', PLAN), ('permission', BASH)), start=10):
+            entry = dict(ENTRY, id=f'%{number}')
+            self.register(prompt, entry=entry)
+            payloads[kind] = self.store.attention(entry)
+        return payloads
+
+    def test_public_payloads_keep_old_page_fields_for_each_kind(self):
+        stand_in = {'header': 'Tether was updated', 'question': 'Reload this page to answer this request.', 'options': []}
+        for kind, card in self.public_bridge_payloads().items():
+            with self.subTest(kind=kind):
+                self.assertEqual(card['kind'], kind)
+                self.assertIsInstance(card['questions'], list)
+                self.assertTrue(card['questions'])
+                for question in card['questions']:
+                    self.assertIsInstance(question['question'], str)
+                    self.assertIsInstance(question['header'], str)
+                    self.assertIsInstance(question['options'], list)
+                self.assertEqual(card['questions'], ASK['tool_input']['questions'] if kind == 'ask' else [stand_in])
+                self.assertIn(type(card['expires']), (int, float))
+                self.assertEqual(card['expires'], self.now + bridge.MAX_WAIT)
+                self.assertGreater(card['expires'] - self.now, 0)
+                self.assertEqual(card['idle'], 60)
+
     def test_server_builds_plan_approval_modes(self):
         for mode in bridge.PLAN_MODES:
             handle = self.register(PLAN)
@@ -910,8 +935,11 @@ class RouteTests(unittest.TestCase):
     register = StoreTests.register
     settle_hooks = StoreTests.settle_hooks
 
-    def post(self, path, body, address='127.0.0.1', *, entry=ENTRY, **headers):
-        value = handler(path, dict({'session': entry['id'], 'thread': entry['thread']}, **body))
+    def post(self, path, body, address='127.0.0.1', *, entry=ENTRY, omit_thread=False, **headers):
+        fields = {'session': entry['id']}
+        if not omit_thread:
+            fields['thread'] = entry['thread']
+        value = handler(path, dict(fields, **body))
         value.client_address = (address, 1234)
         value.headers.update(headers)
         with patch.object(bridge, 'enabled', return_value=True), patch.object(bridge, 'pending', self.store), \
@@ -934,6 +962,33 @@ class RouteTests(unittest.TestCase):
         self.assertEqual(self.post(bridge.ANSWER_PATH, answer)[0], 200)
         self.assertEqual(self.post(bridge.ANSWER_PATH, dict(answer, requestId='again'))[0], 409)
         self.assertEqual(self.post(bridge.ANSWER_PATH, dict(answer, nonce={}))[0], 400)
+
+    def test_old_answers_and_terminal_handoffs_refuse_without_consuming_any_kind(self):
+        reload = {'error': 'Tether was updated. Reload this page, then answer again.'}
+        ask_answers = {question['question']: question['options'][0]['label'] for question in ASK['tool_input']['questions']}
+        cases = (
+            (ASK, ask_answers, dict(choice='answer', answers=ask_answers)),
+            (PLAN, {'Reload this page to answer this request.': 'Approve'}, dict(choice='approve:auto')),
+            (BASH, {'Reload this page to answer this request.': 'Yes'}, dict(choice='allow')),
+        )
+        for prompt, old_answers, new_answer in cases:
+            with self.subTest(tool=prompt['tool_name']):
+                handle = self.register(prompt)
+                epoch = self.store.epoch(ENTRY['id'])
+                before = self.store.attention(ENTRY)
+                for answers in (old_answers, None):
+                    with self.subTest(terminal=answers is None):
+                        self.assertEqual(self.post(bridge.ANSWER_PATH, dict(handle, answers=answers, requestId='once'),
+                                                   omit_thread=True), (400, reload))
+                        self.assertEqual(self.store.poll(ENTRY, handle), {'state': 'pending'})
+                        self.assertEqual(self.store.attention(ENTRY), before)
+                        self.assertEqual(self.store.epoch(ENTRY['id']), epoch)
+                self.assertEqual(self.post(bridge.ANSWER_PATH, dict(handle, answers=old_answers)), (400, reload))
+                self.assertEqual(self.post(bridge.ANSWER_PATH, dict(handle, requestId='once', **new_answer)),
+                                 (200, {'status': 'submitted'}))
+                self.assertEqual(self.store.poll(ENTRY, handle)['state'], 'answered')
+                self.store.retire(ENTRY, handle)
+                self.settle_hooks(ENTRY)
 
     def signed_post(self, body, *, address='127.0.0.1', raw=None, signed=None, mac=None, cookie=None):
         raw = claude_hooks.canonical_input(body) if raw is None else raw

@@ -756,13 +756,18 @@ class Pending:
         kind, display = item['kind'], item['display']
         result = dict(id=key, nonce=item['nonce'], kind=kind, waiting=len(matching), tool=item['tool'],
                       agent={'type': item['agent']['type']} if item['agent'] else None, choices=choices(item))
+        # Compatibility with pages loaded before the update. Safe to remove one release later.
+        result.update(expires=item['wall_expiry'], idle=60)
         if kind == 'ask':
             result['questions'] = display['questions']
-        elif kind == 'plan':
+        else:
+            result['questions'] = [{'header': 'Tether was updated',
+                                    'question': 'Reload this page to answer this request.', 'options': []}]
+        if kind == 'plan':
             result['plan'] = display['plan']
             if item['truncated']:
                 result['plan'] += '\n\n**Shortened. View the full plan in the terminal.**'
-        else:
+        elif kind == 'permission':
             result['detail'] = permission_detail(item['tool'], display, item['truncated'], item['mcp_server'])
         return json.loads(json.dumps(result)), False
 
@@ -860,6 +865,9 @@ def serve(handler, body, choose, *, reply_key=None):
     """Called after browser or hook request authentication."""
     if not enabled():
         handler.respond(409, {'error': 'Ask bridge is off.'})
+        return
+    if reply_key is None and 'choice' not in body:
+        handler.respond(400, {'error': 'Tether was updated. Reload this page, then answer again.'})
         return
     try:
         if reply_key is not None:
