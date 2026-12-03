@@ -1,0 +1,78 @@
+"""Compare the screen readers with their outputs from origin/main before B818."""
+import unittest_isolated  # noqa: F401
+
+from contextlib import ExitStack
+from functools import partial
+import hashlib
+import json
+from pathlib import Path
+from types import SimpleNamespace
+import unittest
+from unittest.mock import patch
+
+import choice_state
+import claude_dialog
+import prompt_actions
+import side_question
+import terminal_input
+
+FIXTURES = Path(__file__).with_name('fixtures')
+AGENTS = ('claude', 'codex', 'antigravity')
+EXPECTED = FIXTURES / 'b818_pane_status.sha256'
+
+
+def fingerprints():
+    """Hash complete JSON results, including None (the parsers refused the frame)."""
+    fixtures = sorted(path for path in FIXTURES.rglob('*') if path.suffix in ('.ansi', '.txt'))
+    for path in fixtures:
+        frame = path.read_text(encoding='utf-8')
+
+        def capture(command, **_):
+            assert command[1] == 'capture-pane', command[1]
+            return SimpleNamespace(stdout=frame)
+
+        now = 10.0
+
+        def clock():
+            return now
+
+        with ExitStack() as stack:
+            stack.enter_context(patch.object(terminal_input, '_attention_seen', {}))
+            stack.enter_context(patch.object(terminal_input, '_login_progress', {}))
+            stack.enter_context(patch.object(terminal_input, 'time', SimpleNamespace(monotonic=clock, time=clock)))
+            stack.enter_context(patch.object(side_question, '_seen', {}))
+            stack.enter_context(patch.object(side_question, 'observe',
+                                             partial(side_question.observe, start=lambda _: None, now=now)))
+            stack.enter_context(patch.object(prompt_actions, 'uuid', SimpleNamespace(
+                uuid4=lambda: SimpleNamespace(hex='fixture'))))
+            stack.enter_context(patch.object(prompt_actions, 'ledger', prompt_actions.Ledger(clock=clock)))
+            entry = {'id': '%818', 'owner_pid': 1, 'process_start': 1, 'writable': True}
+            observed = {
+                'choice': {agent: [choice_state.parse(frame, agent), choice_state.numbered_prompt(frame, agent),
+                                   choice_state.cursor_picker(frame, agent)] for agent in AGENTS},
+                'ask': choice_state.ask_current(frame),
+                'review': choice_state.ask_review(frame),
+                'codex_menu': choice_state.codex_numbered_menu(frame),
+                'dialog': [claude_dialog.parse(frame), claude_dialog.tall(frame), claude_dialog.read(entry, frame, capture)],
+                'status': {},
+            }
+            for agent in AGENTS:
+                now = 10.0
+                pane = dict(entry, id=f'%818{AGENTS.index(agent)}', agent=agent)
+                first = terminal_input.live_status(pane, capture)
+                now += terminal_input.ATTENTION_DELAY + 1
+                observed['status'][agent] = [first, terminal_input.live_status(pane, capture)]
+        canonical = json.dumps(observed, sort_keys=True, separators=(',', ':'))
+        yield str(path.relative_to(FIXTURES)), hashlib.sha256(canonical.encode()).hexdigest()
+
+
+class PaneStatusParityTests(unittest.TestCase):
+    def test_every_captured_frame_matches_origin_main(self):
+        lines = EXPECTED.read_text().splitlines()
+        # The first line records the exact source revision. Every other line names a frame.
+        self.assertTrue(lines[0].startswith('# origin/main '))
+        expected = dict(line.split(' ', 1) for line in lines[1:])
+        for frame, digest in fingerprints():
+            with self.subTest(frame=frame):
+                self.assertEqual(digest, expected.pop(frame, None))
+        self.assertEqual(expected, {}, 'Expected results for missing frames')
