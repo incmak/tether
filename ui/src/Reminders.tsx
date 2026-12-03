@@ -8,13 +8,14 @@ import { useModal } from './hooks'
 import { Bone } from './Skeleton'
 import { SelectMenu } from './SelectMenu'
 import { chatTitle } from './Sidebar'
-import { act, choiceLabel, choiceOf, choiceValid, fullLabel, groupReminders, INTERVAL_MAX, NO_REPEAT, parseWhen, quickPicks, reminderZoneLabel, repeatBody, repeatLabel, repeatOptions, sameChoice, snoozePicks, TEXT_LIMIT, unitName, wallLabel, whenLabel } from './reminders'
+import { act, choiceLabel, choiceOf, choiceValid, fullLabel, groupReminders, INTERVAL_MAX, NO_REPEAT, parseWhen, quickPicks, reminderZoneLabel, repeatBody, repeatLabel, repeatOptions, sameChoice, snoozePicks, TEXT_LIMIT, unitName, wallInstant, whenLabel } from './reminders'
 import type { Listing, Pick, Reminder, RepeatChoice, RepeatPick, RepeatRule, RepeatUnit, ResolvedTime, Schedule, useReminders, WallOffset } from './reminders'
 import { TodosPanel } from './Todos'
 import { useTasks } from './tasks'
 import { useTetherZone } from './zone'
 import { OutboxFeedback } from './OutboxFeedback'
-import { isClockRefusal, pickSessionId, useOutbox, useOutboxNotice } from './outbox'
+import { capturePickClick, isClockRefusal, useOutbox, useOutboxNotice } from './outbox'
+import type { PickClick } from './outbox'
 import './Reminders.css'
 
 type Polled = ReturnType<typeof useReminders>
@@ -24,7 +25,7 @@ const WHO: Record<string, string> = { you: '', codex: 'Codex', claude: 'Claude',
 const byLabel = (by: string) => by === 'you' ? '' : `Set by ${WHO[by.split(':')[0]] || by}`
 
 /** Keep the steady click time and a fallback estimate until the text changes. */
-export interface When { text: string; picked?: { steady: number; at: number } }
+export interface When { text: string; picked?: { steady: number; at: number; click?: PickClick } }
 const EMPTY: When = { text: '' }
 
 function pickedAt(picked: NonNullable<When['picked']>, now = nowSeconds()) {
@@ -64,8 +65,11 @@ function useSchedule(api: Api, when: When, now: number, onClock: (now: number) =
     return () => { window.clearTimeout(timer); controller.abort() }
   }, [api, key, wall, wallZone, when, onClock])
   const resolved = preview?.key === key && preview.input === when ? preview : undefined
-  const time: ResolvedTime | undefined = request && 'due' in request ? request : resolved?.time
-  const nextClockTime = wall && !wall.includes('T') ? resolved?.time?.due : undefined
+  const offline = resolved?.unavailable === true
+  const dated = wall?.includes('T')
+  const estimate = offline && dated && wallTime ? wallInstant(wallTime.when, wallTime.zone) : null
+  const time: ResolvedTime | undefined = request && 'due' in request ? request : estimate === null ? resolved?.time : { due: estimate }
+  const nextClockTime = wall && !dated ? resolved?.time?.due : undefined
   useEffect(() => {
     if (nextClockTime === undefined) return
     const remaining = (nextClockTime - nowSeconds()) * 1000
@@ -78,8 +82,9 @@ function useSchedule(api: Api, when: When, now: number, onClock: (now: number) =
     : request
   // A reply can correct the clock between render and submit. Refresh typed instants and keep previewed wall times.
   const save = (submittedAt: number) => body && 'due' in body ? parseWhen(when.text, submittedAt, zone, reference) ?? body : body
-  return { time, wall, save, invalid: !!when.text.trim() && request === null,
-    pending: wallTime !== null && resolved === undefined, unavailable: resolved?.unavailable,
+  return { time, save, invalid: !!when.text.trim() && request === null,
+    pending: wallTime !== null && resolved === undefined, unavailable: offline && !dated,
+    offline, estimateZone: estimate === null ? undefined : wallZone,
     error: resolved?.error, retry: () => setAttempt(value => value + 1) }
 }
 
@@ -88,14 +93,14 @@ function WhenField({ id, when, onChange, schedule, now, label, picks }: {
   id: string; when: When; onChange: (when: When) => void; schedule: ReturnType<typeof useSchedule>; now: number; label: string; picks?: Pick[]
 }) {
   const value = when.text
-  const { time, wall, invalid, pending, unavailable, error, retry } = schedule
+  const { time, invalid, pending, offline, estimateZone, error, retry } = schedule
   const input = useRef<HTMLInputElement>(null)
   const hint = `${id}-hint`
-  const offlineDate = unavailable && wall ? wallLabel(wall, label) : null
   const message = invalid ? 'Not a time. Try "tomorrow 10:00" or "in 2 h".'
-    : unavailable ? `${offlineDate ? `${offlineDate}. ` : ''}Tether checks this time when the server answers.`
+    : time && time.due <= now ? 'That time has passed.'
+    : offline ? `${time ? `${fullLabel(time.due, null, estimateZone)}. ` : ''}Tether checks this time when the server answers.`
     : error ?? (pending ? 'Checking time…' : !time ? 'Type a time, or pick one.'
-      : time.due <= now ? 'That time has passed.' : fullLabel(time.due, time.due_local, time.due_local?.zone))
+      : fullLabel(time.due, time.due_local, time.due_local?.zone))
   return <div className="reminder-when">
     <label htmlFor={id}>When <span className="reminder-zone">({label})</span></label>
     <input id={id} ref={input} type="text" value={value} autoComplete="off" enterKeyHint="done" placeholder="tomorrow 10:00, in 2 h, fri 18:00"
@@ -104,9 +109,11 @@ function WhenField({ id, when, onChange, schedule, now, label, picks }: {
     {error && <button type="button" className="secondary sm" onClick={() => { retry(); input.current?.focus() }}>Retry time check</button>}
     {picks && <div className="reminder-picks" role="group" aria-label="Quick times">
       {picks.map(pick => <button key={pick.label} type="button" className="secondary sm reminder-pick"
-        aria-pressed={when.picked !== undefined && value === pick.typed} onClick={() => onChange({
-          text: pick.typed, picked: { steady: performance.now(), at: nowSeconds() },
-        })}>{pick.label}</button>)}
+        aria-pressed={when.picked !== undefined && value === pick.typed} onClick={() => {
+          const steady = performance.now()
+          const click = 'due' in pick.schedule ? capturePickClick(steady) : undefined
+          onChange({ text: pick.typed, picked: { steady, at: nowSeconds(), click } })
+        }}>{pick.label}</button>)}
     </div>}
   </div>
 }
@@ -323,7 +330,7 @@ export function RemindersSheet({ api, polled, panes, current, onOpenPane, onOpen
     event.preventDefault()
     if (!ready || saving) return
     const submittedAt = nowSeconds()
-    const elapsedPick = when.text === 'in 1 hour' ? picked : undefined
+    const elapsedPick = picked?.click ? picked : undefined
     const timing = elapsedPick ? { pick: when.text, picked_at: pickedAt(elapsedPick, submittedAt), zone } : schedule.save(submittedAt)
     if (picked && timing && 'when' in timing) {
       const current = pickedSchedule(when, zone, reference, submittedAt)
@@ -336,12 +343,11 @@ export function RemindersSheet({ api, polled, panes, current, onOpenPane, onOpen
       }
     }
     const due = timing && 'due' in timing ? timing.due : at
-    if (!picked && due !== null && due <= submittedAt) { setNow(submittedAt); return }
+    if (!elapsedPick && due !== null && due <= submittedAt) { setNow(submittedAt); return }
     setSaving(true); setProblem(''); setNotice('')
     try {
       const link = linkTab && current ? { pane: current.id, thread: current.thread || undefined } : undefined
-      const click = elapsedPick && { session: pickSessionId(), steady: elapsedPick.steady }
-      const result = await act(api, 'add', { text: text.trim(), ...timing, link, repeat: repeatBody(repeat) }, text.trim(), click)
+      const result = await act(api, 'add', { text: text.trim(), ...timing, link, repeat: repeatBody(repeat) }, text.trim(), elapsedPick?.click)
       if (result.queued) setNotice('Saved on this device. Tether sends it when the server answers. It cannot remind you until then.')
       setText(''); setWhen(EMPTY); setRepeat(NO_REPEAT); setLinkTab(false)
       textRef.current?.focus()

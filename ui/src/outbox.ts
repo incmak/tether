@@ -36,7 +36,7 @@ export function isClockRefusal(error: unknown): boolean {
   return error instanceof ApiError && error.status === 409 && (error.code === 'clock-ahead' || error.code === 'expired')
 }
 
-export interface PickClick { session: string; steady: number }
+export interface PickClick { session: string; steady: number; originOnly?: true }
 
 export interface Entry {
   op: string
@@ -64,26 +64,23 @@ const LOCK = 'replay'
 const PERSIST_REQUESTED = 'persist-requested'
 const INTERVAL = 30_000
 const MAX_BACKOFF_MS = 8 * INTERVAL
-// Chrome can throttle hidden-page timers to once a minute. Leave margin before treating the page as gone.
-const PICK_STALE_MS = 3 * 60_000
 const LEASE_MS = 60_000 // Longer than a request's deadline. A closed tab's lease expires.
 const FIRST_SEND_MS = 30_000 // Longer than the 10 s request deadline, with time to finish the local transaction.
 let database: Promise<IDBDatabase> | undefined
 let pageSession: string | undefined
 const pickLockName = (session: string) => 'tether-pick-session-' + session
-const pickHeartbeatKey = (session: string) => 'pick-session:' + session
-
-export function pickSessionId() {
+export function capturePickClick(steady: number): PickClick {
+  const locks = navigator.locks
   if (pageSession === undefined) {
     pageSession = crypto.randomUUID()
-    if (navigator.locks) {
-      // The browser releases this lock when the page closes.
-      void navigator.locks.request(pickLockName(pageSession), () => new Promise<void>(() => {})).catch(console.error)
-    } else {
-      startPickHeartbeat(pageSession)
-    }
+    // The browser releases this lock when the page closes.
+    void locks?.request(pickLockName(pageSession), () => new Promise<void>(() => {})).catch(console.error)
   }
-  return pageSession
+  return { session: pageSession, steady, ...(locks ? {} : { originOnly: true }) }
+}
+
+export function waitsForPickOrigin({ click }: Pick<Entry, 'click'>) {
+  return click?.originOnly === true && click.session !== pageSession
 }
 
 function operation({ op, created, click }: Entry) {
@@ -150,38 +147,6 @@ async function transaction<T>(names: string | string[], mode: IDBTransactionMode
   }
 }
 
-function startPickHeartbeat(session: string) {
-  const key = pickHeartbeatKey(session)
-  const beat = () => {
-    void transaction(LOCK, 'readwrite', tx => tx.objectStore(LOCK).put(Date.now(), key)).catch(console.error)
-  }
-  // writeOutbox saves the first beat together with the new entry.
-  let timer = window.setInterval(beat, INTERVAL)
-  window.addEventListener('pagehide', () => {
-    window.clearInterval(timer)
-    void transaction(LOCK, 'readwrite', tx => {
-      tx.objectStore(LOCK).delete(key)
-      tx.commit?.()
-      // Another tab's lease transaction will run after this delete.
-      notify(undefined, { replay: true })
-    }).catch(console.error)
-  })
-  window.addEventListener('pageshow', event => {
-    if (!event.persisted) return
-    beat()
-    timer = window.setInterval(beat, INTERVAL)
-  })
-}
-
-async function pickSessionIsLive(session: string) {
-  const locks = navigator.locks
-  if (locks) return (await locks.query()).held?.some(lock => lock.name === pickLockName(session))
-  const beat = await transaction<number | undefined>(LOCK, 'readonly', tx => tx.objectStore(LOCK).get(pickHeartbeatKey(session)))
-  if (beat === undefined) return false
-  const age = Date.now() - beat
-  return age >= 0 && age < PICK_STALE_MS
-}
-
 const acknowledge = (path: Path) => window.dispatchEvent(new Event(path === 'projects/backlog-add' ? BACKLOG_CHANGED : REMINDERS_CHANGED))
 
 const listeners = new Set<() => void>()
@@ -215,7 +180,8 @@ export function useOutboxNotice(group: Group, setNotice: (notice: string) => voi
   }, [group, setNotice])
 }
 
-const hasWork = () => entries.some(entry => entry.state === 'pending' || entry.state === 'discarding')
+const hasWork = () => entries.some(entry =>
+  entry.state === 'discarding' || (entry.state === 'pending' && !waitsForPickOrigin(entry)))
 
 async function readEntries() {
   const list = await transaction<Entry[]>(ENTRIES, 'readonly', tx => tx.objectStore(ENTRIES).getAll())
@@ -258,10 +224,10 @@ function announce(path: Path, applied: boolean) {
   acknowledge(path)
 }
 
-function notify(path?: Path, { applied = false, replay }: { applied?: boolean; replay?: boolean } = {}) {
-  if (channel) channel.postMessage(applied || replay ? { path, applied, replay } : path ?? '')
+function notify(path?: Path, { applied = false }: { applied?: boolean } = {}) {
+  if (channel) channel.postMessage(applied ? { path, applied } : path ?? '')
   else {
-    try { localStorage.setItem(changedKey, JSON.stringify({ id: crypto.randomUUID(), path, applied, replay })) } catch { /* Visibility and the timer also reload the outbox. */ }
+    try { localStorage.setItem(changedKey, JSON.stringify({ id: crypto.randomUUID(), path, applied })) } catch { /* Visibility and the timer also reload the outbox. */ }
   }
   if (path) announce(path, applied)
 }
@@ -312,6 +278,7 @@ async function commitOutcome(entry: Entry, change: Entry | null, options: {
 
 export async function writeOutbox<T>(api: Api, path: Path, body: Record<string, unknown>, label: string, click?: PickClick) {
   if (!paths.includes(path)) throw new Error('This action cannot be saved offline.')
+  if (waitsForPickOrigin({ click })) throw new Error('Open the tab where you picked this time.')
   const now = Date.now()
   // The server checks created against its clock. The estimate needs a new reply after a device clock change.
   const created = serverNow() / 1000
@@ -319,12 +286,8 @@ export async function writeOutbox<T>(api: Api, path: Path, body: Record<string, 
   const payload = path === 'reminders/add' ? { ...body, created } : body
   const pending: Entry = { op, path, body: payload, label, created, click, attempts: 0, state: 'pending' }
   const entry = { ...pending, sendingUntil: now + FIRST_SEND_MS }
-  const heartbeat = click && !navigator.locks ? pickHeartbeatKey(click.session) : undefined
   try {
-    await transaction(heartbeat ? [ENTRIES, LOCK] : ENTRIES, 'readwrite', tx => {
-      if (heartbeat) tx.objectStore(LOCK).put(Date.now(), heartbeat)
-      return tx.objectStore(ENTRIES).add(entry)
-    }, { resetOnFailure: true })
+    await transaction(ENTRIES, 'readwrite', tx => tx.objectStore(ENTRIES).add(entry), { resetOnFailure: true })
   } catch {
     throw new Error('Tether could not save this change on this device. Nothing was sent.')
   }
@@ -358,19 +321,20 @@ export async function writeOutbox<T>(api: Api, path: Path, body: Record<string, 
 }
 
 export async function resolveFailed(op: string, retry: boolean) {
-  // Another tab may have retried this row already. Never recreate or discard an in-flight write.
+  // Read the current row before changing it. Discard fences a waiting pick even if the origin starts to send it.
   await transaction(ENTRIES, 'readwrite', tx => {
     const store = tx.objectStore(ENTRIES)
     const get = store.get(op)
     get.onsuccess = () => {
       const current: Entry | undefined = get.result
-      if (current?.state !== 'failed') return
-      if (retry) {
-        if (!current.expiredTime && !current.discardOnly) {
-          store.put({ ...current, state: 'pending', attempts: 0, error: undefined, retryAt: undefined })
-        }
+      if (!current) return
+      const foreignPick = waitsForPickOrigin(current)
+      if (retry && current.state === 'failed' && !foreignPick && !current.expiredTime && !current.discardOnly) {
+        store.put({ ...current, state: 'pending', attempts: 0, error: undefined, retryAt: undefined })
+      } else if (!retry && (current.state === 'failed' ||
+        (current.state === 'pending' && foreignPick && !inLocalWindow(current.sendingUntil, FIRST_SEND_MS)))) {
+        store.put({ ...current, state: 'discarding', attempts: 0, retryAt: undefined })
       }
-      else store.put({ ...current, state: 'discarding', attempts: 0, retryAt: undefined })
     }
   })
   notify()
@@ -433,10 +397,11 @@ async function replay(owner?: string) {
     }
   }
   for (let entry of rows) {
-    if (entry.state !== 'pending' || inLocalWindow(entry.sendingUntil, FIRST_SEND_MS)) continue
+    if (entry.state !== 'pending' || waitsForPickOrigin(entry) || inLocalWindow(entry.sendingUntil, FIRST_SEND_MS)) continue
     // Let the origin send its "In 1 h" entry with the pick age. Other entries can still send.
     const session = entry.click?.session
-    if (session !== undefined && session !== pageSession && await pickSessionIsLive(session)) continue
+    if (session !== undefined && session !== pageSession &&
+        (await navigator.locks?.query())?.held?.some(lock => lock.name === pickLockName(session))) continue
     if (entry.sendingUntil !== undefined) {
       const claimed = { ...entry }
       delete claimed.sendingUntil
@@ -523,22 +488,21 @@ function wake() {
 export function startOutbox() {
   if (!('indexedDB' in window)) return
   const reload = () => { void refresh().then(wake).catch(console.error) }
-  const update = (path?: Path, applied = false, replay = false) => {
+  const update = (path?: Path, applied = false) => {
     if (path && paths.includes(path)) announce(path, applied)
-    if (replay) reload()
-    else void refresh().catch(console.error)
+    void refresh().catch(console.error)
   }
   if (typeof BroadcastChannel === 'function') {
     channel = new BroadcastChannel(NAME)
     channel.onmessage = ({ data }) => {
       if (typeof data === 'string') update(data as Path)
-      else update(data?.path, data?.applied, data?.replay)
+      else update(data?.path, data?.applied)
     }
   } else {
     window.addEventListener('storage', event => {
       if (event.key === changedKey && event.newValue) {
-        const { path, applied, replay } = JSON.parse(event.newValue)
-        update(path, applied, replay)
+        const { path, applied } = JSON.parse(event.newValue)
+        update(path, applied)
       }
     })
   }

@@ -7,6 +7,7 @@ from pathlib import Path
 import tempfile
 import unittest
 from unittest import mock
+from zoneinfo import ZoneInfo
 
 import advisor_log
 import agent_audit_cli
@@ -138,6 +139,13 @@ class TetherZoneTests(unittest.TestCase):
                 at = datetime.fromisoformat(row['instant']).timestamp()
                 self.assertEqual(tether_zone.stamp_exact(at), row['stamp'])
                 self.assertEqual(tether_zone.parse(tether_zone.stamp_exact(at)), at)
+
+    def test_reminder_wall_time_vectors(self):
+        rows = json.loads((Path(__file__).parent / 'fixtures' / 'wall_time_vectors.json').read_text())
+        for row in rows:
+            with self.subTest(zone=row['zone'], when=row['when']):
+                wall = datetime.fromisoformat(row['when'])
+                self.assertEqual(tether_zone.wall_times(wall, ZoneInfo(row['zone']))[0], row['at'])
 
     def test_explicit_offset_ignores_the_current_zone(self):
         prefs_sync.save({'timeZone': 'Pacific/Auckland'})

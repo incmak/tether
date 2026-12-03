@@ -1545,85 +1545,191 @@ test('Offline outbox through Tether', { timeout: 600_000 }, async t => {
     assert.equal(await storedEntry(other.page, lastOp), undefined)
   })
 
-  for (const trigger of ['origin wakes', 'heartbeat goes stale', 'heartbeat is in the future', 'origin closes']) {
-    await t.test(`Without Web Locks, an elapsed pick replays when its ${trigger}`, async t => {
+  for (const [otherLocks, skew, heartbeat, width] of [
+    [true, 5 * 60_000, 60_000, 320],
+    [false, -5 * 60_000, -4 * 60_000, 1280],
+  ]) {
+    const clock = skew > 0 ? 'ahead' : 'behind'
+    await t.test(`An elapsed pick stays with its no-lock origin when the clock is ${clock}`, async t => {
       const { origin } = await proxy(t, info)
+      const discard = 'outbox/discard'
+      const withoutLocks = () => Object.defineProperty(navigator, 'locks', { value: undefined })
       const { context, page, sheet } = await open(t, browser, origin, info, {
-        fallback: true,
-        beforeOpen: page => holdOtherApi(t, page, [route], { initialListing: true }),
+        width,
+        beforeOpen: async page => {
+          await page.addInitScript(withoutLocks)
+          await holdOtherApi(t, page, [route], { initialListing: true })
+        },
       })
-      const acknowledge = route => route.fulfill({ json: { reminder: { id: 'R1' } } })
+      // After the initial list, no other reply can correct the origin's changed wall clock.
+      await page.evaluate(skew => {
+        const now = Date.now
+        Date.now = () => now() + skew
+      }, skew)
+
+      const receivedAt = new Map()
+      const answerAdd = request => {
+        const body = request.request().postDataJSON()
+        if (body.pick !== 'in 1 hour') return request.continue()
+        const headers = request.request().headers()
+        const received = Date.now() / 1000
+        receivedAt.set(headers['x-tether-op'], received)
+        const age = headers['x-tether-pick-age']
+        // server/reminders.py _pick_due and op_log.client_created.
+        const keep = 7 * day / 1000
+        const maxAge = 6.5 * day
+        const valid = !('due' in body) && !('when' in body) && Number.isFinite(body.picked_at) && (age === undefined
+          ? body.picked_at >= received - keep && body.picked_at <= received + 60
+          : /^[0-9]+$/.test(age) && Number(age) <= maxAge)
+        if (!valid) return request.fulfill({ status: 400, json: { error: 'Pick a time again.' } })
+        const click = age === undefined ? body.picked_at : received - Number(age) / 1000
+        return request.fulfill({ json: { reminder: { id: 'R1', due: click + 3600 } } })
+      }
+
       let offline = true
-      await page.route('**/' + route, route => offline ? route.abort('internetdisconnected') : acknowledge(route))
-      const text = 'Keep the elapsed pick in its page'
-      await sheet.getByRole('textbox', { name: 'Remind me to' }).fill(text)
-      await sheet.getByRole('button', { name: 'In 1 h', exact: true }).click()
-      const failed = page.waitForEvent('requestfailed', isPost(route))
-      await sheet.getByRole('button', { name: 'Add reminder' }).click()
-      const first = await failed
-      await queued(sheet, text).waitFor()
-      const op = first.headers()['x-tether-op']
-      const pick = await storedEntry(page, op)
-      const next = pending(route, { text: 'Send the reminder behind the pick', due: pick.created + 3600 }, 'The later reminder')
-      next.created = pick.created + 1
-      await seedEntries(page, [next])
+      let loseReply = false
+      await page.route('**/' + route, async request => {
+        if (loseReply) {
+          const saved = await request.fetch()
+          assert.equal(saved.status(), 200, await saved.text())
+          return request.abort('internetdisconnected')
+        }
+        return offline ? request.abort('internetdisconnected') : answerAdd(request)
+      })
+      const queuePick = async text => {
+        await sheet.getByRole('textbox', { name: 'Remind me to' }).fill(text)
+        const before = Date.now() / 1000
+        await sheet.getByRole('button', { name: 'In 1 h', exact: true }).click()
+        const after = Date.now() / 1000
+        const failed = page.waitForEvent('requestfailed', isPost(route))
+        await sheet.getByRole('button', { name: 'Add reminder' }).click()
+        const first = await failed
+        await queued(sheet, text).waitFor()
+        return { first, before, after, entry: await storedEntry(page, first.headers()['x-tether-op']) }
+      }
 
       const sentByOther = []
       const other = await openSecondPage(context, origin, {
         beforeOpen: async tab => {
-          await holdOtherApi(t, tab, [route])
+          if (!otherLocks) {
+            await tab.addInitScript(withoutLocks)
+            await tab.addInitScript(() => {
+              // Record the lease release after a row commits so the origin can wake without racing it.
+              window.outboxCompletedReplays = new Set()
+              let lastSent
+              const remove = IDBObjectStore.prototype.delete
+              IDBObjectStore.prototype.delete = function (key) {
+                if (this.name === 'entries' && this.transaction.db.name === 'tether-outbox') {
+                  this.transaction.addEventListener('complete', () => { lastSent = key })
+                } else if (this.name === 'replay' && key === 'replay') {
+                  this.transaction.addEventListener('complete', () => window.outboxCompletedReplays.add(lastSent))
+                }
+                return remove.call(this, key)
+              }
+            })
+          }
+          await holdOtherApi(t, tab, [route, discard])
           await tab.route('**/' + route, request => {
             sentByOther.push(request.request().headers()['x-tether-op'])
-            return acknowledge(request)
-          })
-          // Keep the successful fixture reply from starting a second replay pass.
-          await tab.addInitScript(() => {
-            window.addEventListener('tether-api-success', event => event.stopImmediatePropagation(), true)
-            const remove = IDBObjectStore.prototype.delete
-            IDBObjectStore.prototype.delete = function (key) {
-              if (this.name === 'replay' && key === 'replay') {
-                this.transaction.addEventListener('complete', () => { window.outboxReplayDone = true })
-              }
-              return remove.call(this, key)
-            }
+            return answerAdd(request)
           })
         },
       })
-      await other.page.waitForFunction(() => window.outboxReplayDone)
-      assert.deepEqual(sentByOther, [next.op], 'The other page must send only the row behind the live pick')
-      assert.deepEqual(await storedEntry(other.page, op), pick, 'Skipping leaves the pick and its attempt state intact')
-      assert.equal(await storedEntry(other.page, next.op), undefined)
+      assert.equal(await other.page.evaluate(() => !!navigator.locks), otherLocks)
+      const text = 'Send this elapsed pick from the origin'
+      const { first, before, after, entry } = await queuePick(text)
+      assert.ok(Math.abs(first.postDataJSON().picked_at - before - skew / 1000) < 5, 'the body keeps the skewed clock')
+      await page.evaluate(({ session, heartbeat }) => new Promise((resolve, reject) => {
+        const opening = indexedDB.open('tether-outbox')
+        opening.onerror = () => reject(opening.error)
+        opening.onsuccess = () => {
+          const db = opening.result
+          const tx = db.transaction('replay', 'readwrite')
+          tx.onabort = () => { db.close(); reject(tx.error) }
+          tx.oncomplete = () => { db.close(); resolve() }
+          // Use the shared test clock as seen by the unskewed tab.
+          tx.objectStore('replay').put(new Date().getTime() + heartbeat, 'pick-session:' + session)
+        }
+      }), { session: entry.click.session, heartbeat })
 
-      const sender = trigger === 'origin wakes' ? page : other.page
-      const replayed = sender.waitForResponse(response => response.request().headers()['x-tether-op'] === op, { timeout: 5000 })
-      if (trigger === 'origin wakes') {
-        offline = false
-        await wake(page)
-      } else if (trigger === 'origin closes') {
-        const closed = page.waitForEvent('close')
-        await page.close({ runBeforeUnload: true })
-        await closed
-        // No wake here. Pagehide must notify the waiting page before its next interval.
-      } else {
-        await other.page.evaluate(({ session, future }) => new Promise((resolve, reject) => {
-          const opening = indexedDB.open('tether-outbox')
-          opening.onerror = () => reject(opening.error)
-          opening.onsuccess = () => {
-            const db = opening.result
-            const tx = db.transaction('replay', 'readwrite')
-            tx.onabort = () => { db.close(); reject(tx.error) }
-            tx.oncomplete = () => { db.close(); resolve() }
-            tx.objectStore('replay').put(Date.now() + (future ? 60_000 : -3 * 60_000), 'pick-session:' + session)
-          }
-        }), { session: pick.click.session, future: trigger === 'heartbeat is in the future' })
+      const replayLaterRow = async (pick, label) => {
+        const next = pending(route, { text: label, due: Date.now() / 1000 + 7200 }, label)
+        next.created = pick.created + 1
+        await seedEntries(other.page, [next])
+        const response = other.page.waitForResponse(reply => reply.request().headers()['x-tether-op'] === next.op)
         await wake(other.page)
+        const reply = await response
+        assert.equal(reply.status(), 200, await reply.text())
+        if (otherLocks) await replayIdle(other.page)
+        else await other.page.waitForFunction(op => window.outboxCompletedReplays.has(op), next.op)
+        return next.op
       }
-      const response = await replayed
-      assert.equal(response.status(), 200)
-      const sent = response.request()
+
+      const later = await replayLaterRow(entry, 'Send the row behind the live origin: ' + clock)
+      assert.deepEqual(sentByOther, [later], 'the other page only sends the unrelated row')
+      assert.deepEqual(await storedEntry(other.page, entry.op), entry, 'the other page leaves attempt state intact')
+      assert.equal(entry.click.originOnly, true)
+      assert.equal('originOnly' in first.postDataJSON(), false)
+      const waiting = 'Waiting for the tab where you added it. Open that tab, or discard this and add it again.'
+      const waitingList = other.sheet.getByRole('list', { name: 'Reminders saved on this device' })
+      const waitingRow = label => waitingList.getByRole('listitem').filter({ hasText: label })
+      const row = waitingRow(text)
+      const status = row.getByRole('status').getByText(waiting, { exact: true })
+      await status.waitFor()
+      assert.ok(await status.evaluate(node => node.scrollWidth <= node.clientWidth), 'the waiting text fits')
+      assert.deepEqual(await row.getByRole('button').allTextContents(), ['Discard'])
+      await queued(sheet, text).waitFor()
+
+      offline = false
+      const fromOrigin = page.waitForResponse(reply => reply.request().headers()['x-tether-op'] === entry.op)
+      await wake(page)
+      const saved = await fromOrigin
+      assert.equal(saved.status(), 200, await saved.text())
+      const sent = saved.request()
       assert.equal(sent.postData(), first.postData())
-      if (sender === page) assert.match(sent.headers()['x-tether-pick-age'], /^\d+$/)
-      else assert.equal(sent.headers()['x-tether-pick-age'], undefined)
+      const age = sent.headers()['x-tether-pick-age']
+      assert.match(age, /^[0-9]+$/)
+      const { reminder: { due } } = await saved.json()
+      assert.equal(due, receivedAt.get(entry.op) - Number(age) / 1000 + 3600)
+      assert.ok(due >= before + 3599 && due <= after + 3601, 'due is one hour after the click')
+      await row.waitFor({ state: 'detached' })
+
+      offline = true
+      loseReply = !otherLocks
+      const lastText = 'Keep the pick queued after its origin closes'
+      const { entry: last } = await queuePick(lastText)
+      await waitingRow(lastText).getByText(waiting, { exact: true }).waitFor()
+      if (otherLocks) {
+        const afterReload = []
+        page.on('request', request => {
+          if (isPost(route)(request)) afterReload.push(request.headers()['x-tether-op'])
+        })
+        // The app consumes the Reminders deep link, so pass it again on this new document.
+        const reopen = new URL(page.url())
+        reopen.searchParams.set('go', 'reminders')
+        await page.goto(reopen.href)
+        await sheet.getByRole('listitem').filter({ hasText: lastText }).getByText(waiting, { exact: true }).waitFor()
+        assert.deepEqual(afterReload, [], 'the reloaded page does not send the pick')
+      }
+      await page.close()
+      const afterClose = await replayLaterRow(last, 'Send the row behind the closed origin: ' + clock)
+      assert.deepEqual(sentByOther, [later, afterClose], 'closing the origin does not let another page send its pick')
+      assert.deepEqual(await storedEntry(other.page, last.op), last)
+
+      const button = waitingRow(lastText).getByRole('button', { name: 'Discard: ' + lastText })
+      other.page.once('dialog', dialog => dialog.dismiss())
+      await button.press('Enter')
+      await button.waitFor()
+      other.page.once('dialog', dialog => dialog.accept())
+      const discarded = other.page.waitForResponse(reply => isPost(discard)(reply.request()))
+      await button.press('Enter')
+      const reply = await discarded
+      assert.equal(reply.status(), 200, await reply.text())
+      assert.deepEqual(reply.request().postDataJSON(), { op: last.op, path: route, created: last.created })
+      assert.equal((await reply.json()).outcome, loseReply ? 'applied' : 'discarded')
+      await waitingRow(lastText).waitFor({ state: 'detached' })
+      if (loseReply) await other.sheet.getByText('This change was already saved.', { exact: true }).waitFor()
+      assert.equal(await other.sheet.getByRole('button', { name: 'Close', exact: true }).evaluate(node => node === document.activeElement), true)
     })
   }
 

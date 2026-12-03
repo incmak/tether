@@ -1,0 +1,13 @@
+[
+  {"zone": "America/New_York", "when": "2027-03-14T02:30", "at": 1805009400},
+  {"zone": "America/New_York", "when": "2027-11-07T01:30", "at": 1825565400},
+  {"zone": "America/New_York", "when": "2027-03-13T10:00", "at": 1804950000},
+  {"zone": "America/New_York", "when": "2027-03-14T10:00", "at": 1805032800},
+  {"zone": "America/New_York", "when": "2027-07-14T10:00", "at": 1815573600},
+  {"zone": "Europe/Berlin", "when": "2027-03-28T02:30", "at": 1806197400},
+  {"zone": "Europe/Berlin", "when": "2027-10-31T02:30", "at": 1824942600},
+  {"zone": "Europe/Berlin", "when": "2027-07-14T10:00", "at": 1815552000},
+  {"zone": "Asia/Kolkata", "when": "2027-03-14T10:00", "at": 1804998600},
+  {"zone": "America/Havana", "when": "2026-03-08T00:30", "at": 1772947800},
+  {"zone": "America/Havana", "when": "2027-07-14T10:00", "at": 1815573600}
+]

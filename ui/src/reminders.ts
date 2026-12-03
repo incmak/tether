@@ -6,7 +6,7 @@ import type { Api } from './api'
 import type { MenuOption } from './SelectMenu'
 import { usePolling } from './hooks'
 import { REMINDERS_CHANGED, writeOutbox, type PickClick } from './outbox'
-import { offsetMinutes, pickZone, tetherZone, zoneParts } from './zone'
+import { canFormat, dayParts, offsetMinutes, pickZone, tetherZone, zoneParts, zonedTime } from './zone'
 
 export type ReminderState = 'scheduled' | 'due' | 'done'
 export type Repeat = 'day' | 'weekday' | 'week' | 'month' | 'year'
@@ -189,13 +189,15 @@ export function fullLabel(at: number, local?: WallOffset | null, zone = tetherZo
   return `${DAYS[p.weekday]} ${p.date} ${MONTHS[p.month]} ${p.year}, ${clock(p)} ${reminderZoneLabel(zone, at, local)}`
 }
 
-/** The wall time's own calendar fields, before the server can resolve its offset. */
-export function wallLabel(when: string, zoneLabel: string) {
-  const match = /^(\d{4})-(\d\d)-(\d\d)T(\d\d:\d\d)(?::\d\d)?$/.exec(when)
-  if (!match) return null
-  const [, year, month, date, time] = match
-  const weekday = new Date(Date.UTC(Number(year), Number(month) - 1, Number(date))).getUTCDay()
-  return `${DAYS[weekday]} ${Number(date)} ${MONTHS[Number(month) - 1]} ${year}, ${time} ${zoneLabel}`
+/** Device estimate of the server's wall_times[0]: earliest in a fold, shifted forward in a gap. */
+export function wallInstant(when: string, zone: string): number | null {
+  const match = /^(\d{4}-\d\d-\d\d)T([01]\d|2[0-3]):([0-5]\d)(?::([0-5]\d))?$/.exec(when)
+  if (!match || !canFormat(zone)) return null
+  const [, day, hour, minute, second = '0'] = match
+  const parts = dayParts(day)
+  if (!parts?.year) return null
+  const at = zonedTime(parts.year, parts.month, parts.date, Number(hour), Number(minute), zone, Number(second))
+  return Number.isFinite(at) ? at / 1000 : null
 }
 
 /** typed: the When text a pick fills in, so the field stays the one source of the time. */
