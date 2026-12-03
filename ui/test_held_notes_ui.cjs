@@ -49,7 +49,7 @@ function Harness() {
       return read
     }
   }, [notes.refresh])
-  return <HeldNotes api={api} topics={notes.topics} refresh={notes.refresh} onEmpty={focusControls} show={show} />
+  return <HeldNotes api={api} topics={notes.topics} read={notes.read} sent={notes.sent} refresh={notes.refresh} onEmpty={focusControls} show={show} />
 }
 createRoot(document.getElementById('root')!).render(<Harness />)
 `
@@ -456,6 +456,30 @@ async function main() {
           expected: ['BODY', 'B', 'B'], label: 'Remove note 2' },
         { name: 'focus moved during the drop refresh stays on the outside control',
           start: [t1([A, B, C])], tapped: 1, wait: ['other'], rest: [t1([B, C])], expected: ['BODY', 'other', 'other'] },
+        // Round 9: `late` is a list from a read sent before the drop answered. Its answer comes just before the drop's,
+        // so React commits it after the drop settled and its own refresh started. The user sees it: it counts.
+        { name: 'clearing a topic focuses Z when an earlier refresh shows T2 just before the drop answers',
+          start: [t1([A, B])], tapped: 'clear', late: [t1([A, B]), t2], rest: [t2], expected: ['BODY', 'BODY', 'Z'] },
+        { name: 'dropping B focuses C when an earlier refresh shows C just before the drop answers',
+          start: [t1([A, B])], tapped: 2, late: [t1([A, B, C])], rest: [t1([A, C])], expected: ['BODY', 'BODY', 'C'] },
+        { name: 'dropping the only note focuses Z when an earlier refresh shows T2 just before the drop answers',
+          start: [t1([A])], tapped: 1, late: [t1([A]), t2], rest: [t2], expected: ['BODY', 'BODY', 'Z'] },
+        { name: 'dropping the only note focuses B when an earlier refresh shows B just before the drop answers',
+          start: [t1([A])], tapped: 1, late: [t1([A, B])], rest: [t1([B])], expected: ['BODY', 'BODY', 'B'] },
+        { name: 'control: dropping B focuses A when a refresh during the drop refresh ends it with the unseen C after a late T2',
+          start: [t1([A, B])], tapped: 2, late: [t1([A, B]), t2], wait: [['list', [t1([A, C]), t2]]], rest: [t1([A, C]), t2],
+          expected: ['BODY', 'BODY', 'A', 'A'], label: 'Remove note 1' },
+        { name: 'control: a failed drop keeps focus on B when an earlier refresh shows C just before the drop answers',
+          start: [t1([A, B])], tapped: 2, late: [t1([A, B, C])], fail: true, rest: [t1([A, B, C])],
+          expected: ['BODY', 'BODY', 'B'], label: 'Remove note 2' },
+        // The late list and the end of the drop commit in one render: the list counts all the same.
+        { name: 'dropping B focuses C when a late list shows C and the drop refresh fails',
+          start: [t1([A, B])], tapped: 2, late: [t1([A, B, C])], lateFails: true, rest: [t1([A, B, C])], expected: ['BODY', 'C', 'C'] },
+        // `stale`: an earlier read is still out when the drop answers. The drop refresh joins its batch (B520), so its
+        // answer never shows and never counts.
+        { name: 'control: dropping B focuses A when the drop refresh supersedes an earlier read that would show C',
+          start: [t1([A, B])], tapped: 2, stale: [t1([A, B, C])], rest: [t1([A, C])], expected: ['BODY', 'A', 'A'],
+          label: 'Remove note 1' },
       ]
       const focus = () => page.evaluate(() => {
         const at = document.activeElement
@@ -575,7 +599,7 @@ async function main() {
           checkFocus(name, width, steps, actual, expected, label)
         }
 
-        for (const { name, start, tapped, moves = [], wait, fail = false, rest, expected, label, alert } of inFlight) {
+        for (const { name, start, tapped, moves = [], late, lateFails = false, stale, wait, fail = false, rest, expected, label, alert } of inFlight) {
           await open(start, size)
           await page.evaluate(rest => {
             window.onDrop = () => new Promise((resolve, reject) => {
@@ -624,21 +648,56 @@ async function main() {
           }
 
           for (const move of moves) await runMove(move)
-          await page.evaluate(({ fail, hold }) => {
-            if (hold) window.holdListing = true
-            window.release(fail)
-          }, { fail, hold: !!wait })
-          if (wait) {
+          if (late) {
+            // One task: an earlier read answers, then the drop, and the drop's own refresh starts. React renders the
+            // late list in a later task, after the drop settled.
+            await page.evaluate(({ late, fail, lateFails }) => {
+              window.listing = late
+              return window.refresh().then(() => {
+                if (lateFails) window.failListing = true
+                else window.holdListing = true
+                window.release(fail)
+              })
+            }, { late, fail, lateFails })
+            await waitForNotes(late.flatMap(topic => topic.notes))
+            await frame()
+            steps.push(`late list ${JSON.stringify(late)}, then release the ${fail ? 'failed' : 'successful'} drop${lateFails ? ' and fail its refresh' : ''}`)
+            actual.push(await focus())
+            if (lateFails) await page.evaluate(() => { window.failListing = false })
+          } else {
+            await page.evaluate(({ fail, hold, stale }) => {
+              if (hold) window.holdListing = true
+              if (stale) {
+                // Hold an earlier read, then answer the drop while it is still out.
+                window.holdListing = true
+                window.staleRead = window.reads + 1
+                void window.refresh()
+              }
+              window.release(fail)
+            }, { fail, hold: !!wait, stale: !!stale })
+          }
+          if (wait || (late && !lateFails)) {
             await page.waitForFunction(() => typeof window.releaseListing === 'function')
-            for (const move of wait) await runMove(move)
+            for (const move of wait ?? []) await runMove(move)
             await page.evaluate(listing => window.releaseListing(listing), rest)
           }
           const count = rest.reduce((total, topic) => total + topic.notes.length, 0)
           await page.waitForFunction(count => !document.querySelector('.live-held-remove:disabled')
             && (count ? document.querySelectorAll('.live-held-sheet li').length === count : !document.querySelector('.live-held-chip')), count)
           await frame()
-          steps.push(wait ? 'release the held listing' : fail ? 'release the failed drop' : 'release the successful drop')
+          steps.push(lateFails ? 'the drop ends' : wait || late ? 'release the held listing' : fail ? 'release the failed drop' : 'release the successful drop')
           actual.push(await focus())
+          if (stale) {
+            // The superseded read answers last. Same check as the B520 rows: wait for the read to end, then a frame.
+            const read = await page.evaluate(listing => { window.releaseListing(listing); return window.staleRead }, stale)
+            await page.waitForFunction(read => window.readDone.has(read), read)
+            await frame()
+            steps.push(`the earlier read answers ${JSON.stringify(stale)}`)
+            actual.push(await focus())
+            const shown = await page.locator('.live-held-sheet li > span').allTextContents()
+            const want = rest.flatMap(topic => topic.notes.map(note => note.text))
+            check(`${name}: the superseded answer leaves the list at ${width}`, JSON.stringify(shown) === JSON.stringify(want), JSON.stringify(shown))
+          }
           checkFocus(name, width, steps, actual, expected, label)
           if (alert) {
             const message = await page.getByRole('alert').allTextContents()

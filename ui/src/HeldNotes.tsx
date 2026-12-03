@@ -13,6 +13,8 @@ type FocusPlan = {
   keys: string[]
   otherIds: string[]
   moved?: boolean
+  // The last read sent before the drop's own refresh. Lists from later reads do not count.
+  until?: number
 }
 
 // A note is armed by what it says, not by its place: a refresh can shift places under the finger.
@@ -27,14 +29,14 @@ const FOCUSABLE = 'button:not(:disabled), [href], input, select, textarea, [tabi
 
 // `show` asks to put one draft on screen: Friday sends it with a send read-back and when a draft is ready.
 export type HeldDraftRequest = { id: string; rev: number; onShown?: () => void }
-type Props = { api: Api; topics: HeldTopic[]; refresh: () => Promise<boolean>; onEmpty?: () => void; show?: HeldDraftRequest | null }
+type Props = { api: Api; topics: HeldTopic[]; read: number; refresh: () => Promise<boolean>; sent: () => number; onEmpty?: () => void; show?: HeldDraftRequest | null }
 
 function matchesDraft(topic: HeldTopic, request: HeldDraftRequest | null) {
   const draft = topic.draft
   return request?.id === topic.id && draft?.state === 'ready' && draft.revisions[draft.revisions.length - 1]?.rev === request.rev
 }
 
-export function HeldNotes({ api, topics, refresh, onEmpty, show }: Props) {
+export function HeldNotes({ api, topics, read, refresh, sent, onEmpty, show }: Props) {
   const [open, setOpen] = useState(false)
   const [arming, setArming] = useState({ key: '', shape: '' })
   const [problem, setProblem] = useState('')
@@ -74,8 +76,8 @@ export function HeldNotes({ api, topics, refresh, onEmpty, show }: Props) {
 
   useLayoutEffect(() => {
     const dropPlan = inFlight.current
-    if (dropPlan) {
-      // Follow the topic order and notes the user sees while the drop is in flight.
+    // Follow the topic order and notes from lists made by reads sent before the drop's own refresh.
+    if (dropPlan && (dropPlan.until === undefined || read <= dropPlan.until)) {
       dropPlan.otherIds = otherTopics(topics.map(topic => topic.id), dropPlan.from, dropPlan.otherIds)
       const dropping = dropPlan.topic
       if (dropping) {
@@ -86,6 +88,7 @@ export function HeldNotes({ api, topics, refresh, onEmpty, show }: Props) {
     if (busy) return
     let plan = focusNext.current
     focusNext.current = null
+    if (plan) inFlight.current = null
     // Focus that moved during the drop stays where it went. When the drop removed that element (the draft of a
     // cleared topic, Close with the last note), focus fell to the page with no blur, so the plan applies after all.
     if (plan?.moved) {
@@ -141,7 +144,7 @@ export function HeldNotes({ api, topics, refresh, onEmpty, show }: Props) {
     const buttons = [...(sheet.current?.querySelectorAll<HTMLElement>('[data-key]') ?? [])]
     const target = keys.map(key => buttons.find(button => button.dataset.key === key)).find(Boolean)
     ;(target ?? sheet.current)?.focus()
-  }, [busy, topics, onEmpty])
+  }, [busy, topics, read, onEmpty])
 
   // A failed refresh can leave an old draft in the sheet. Wait for a successful read for this request.
   useEffect(() => {
@@ -243,8 +246,9 @@ export function HeldNotes({ api, topics, refresh, onEmpty, show }: Props) {
       if (next.topic) next.topic.dropped = false
       else next.keys.unshift(key)
     } finally {
-      // The drop's own refresh is too late to add to the list the user saw.
-      inFlight.current = null
+      // Lists from reads sent by now count, even if React commits them later.
+      // The drop's own refresh and later reads do not count.
+      next.until = sent()
       focusNext.current = next
       await refresh()
       document.removeEventListener('focusin', onMove)
