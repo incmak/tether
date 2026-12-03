@@ -164,6 +164,7 @@ CONSENT_TOOLS = (*DELIVERY_TOOLS, 'drop_notes')
 ACTION_TOOLS = (*CONSENT_TOOLS, 'answer_approval', 'switch_chat', 'show_chat', 'show_session',
                 'backlog_add', 'open_panel', 'reminder_add', 'hold_note', 'make_prompt', 'edit_prompt', 'close_draft')
 READBACK_REQUIRED = 'Read the prompt back and ask the user to confirm before sending.'
+DROP_PLAIN_YES_REQUIRED = 'The answer could name another saved topic. Read the delete back and ask for a plain yes.'
 SEND_CHAT_REQUIRED = 'Name the chat to send to.'
 APPROVAL_CONFIRM_REQUIRED = 'Ask the user to confirm this approval decision first.'
 APPROVAL_DECLINED = 'The user said no to the approval question. Nothing was decided; do not ask again.'
@@ -171,6 +172,7 @@ APPROVAL_DECLINED_REPLY = 'Okay. I did not approve or deny it.'
 SEND_READBACK_START = 'Not sent yet. '
 SEND_READBACK_REQUEST = SEND_READBACK_START + 'Should I send '
 DROP_READBACK_START = 'Not deleted yet. Should I delete '
+DROP_PLAIN_YES_END = ' Your answer could name another topic. Just yes or no?'
 SEND_READBACK_END = '. Yes or no?'
 SEND_READBACK_QUESTION_END = '?' + SEND_READBACK_END.removeprefix('.')
 PROMPT_READBACK_END = ' Say yes to send it, or no.'
@@ -564,6 +566,7 @@ class SendProposal:
     summary: str = ''
     skill: str | None = None
     cue_given: bool = False
+    ask_plain_yes: bool = False
     draft_shown: bool = False
 
     @classmethod
@@ -641,14 +644,15 @@ def readback_overlapped(session):
 def send_readback(proposal):
     if proposal.name == 'drop_notes':
         note = proposal.target[1]
+        end = DROP_PLAIN_YES_END if proposal.ask_plain_yes else ' Yes or no?'
         if note is None:
             count = proposal.payload.split()[0]
             notes = 'its note' if count == '1' else f'all {count} of its notes'
-            return f'{DROP_READBACK_START}{proposal.chat} and {notes}? Yes or no?'
+            return f'{DROP_READBACK_START}{proposal.chat} and {notes}?{end}'
         text = proposal.payload.strip()
         if len(proposal.payload) > 300:
             text = ' '.join(text.split()[:40]) + ' and the rest of that note'
-        return f'{DROP_READBACK_START}note {note} from {proposal.chat}: {text.rstrip(".?!")}? Yes or no?'
+        return f'{DROP_READBACK_START}note {note} from {proposal.chat}: {text.rstrip(".?!")}?{end}'
     if proposal.name == 'send_prompt':
         _, rev, _, _, read_all = proposal.target
         if read_all:
@@ -695,13 +699,14 @@ def drop_readback_proposal(args, turn, topics):
     if 'note' not in args:
         count = len(topic['notes'])
         # The texts bind the delete to the notes as they were read back, not only to their number.
-        return SendProposal('drop_notes', topic['title'], f"{count} notes", turn,
+        return SendProposal('drop_notes', topic['title'], f"{count} notes", turn, requested_topic=name,
                             target=(topic['id'], None, count, tuple(note['text'] for note in topic['notes'])))
     note = args['note']
     if type(note) is not int or not 1 <= note <= len(topic['notes']):
         raise friday_notes.NotesError('Choose one of the note numbers in that topic.')
     text = topic['notes'][note - 1]['text']
-    return SendProposal('drop_notes', topic['title'], text, turn, target=(topic['id'], note, text))
+    return SendProposal('drop_notes', topic['title'], text, turn, requested_topic=name,
+                        target=(topic['id'], note, text))
 
 
 def prompt_readback_proposal(args, turn, topics, resolve):
@@ -876,26 +881,344 @@ PROMPT_YES_WORDS = YES_WORDS - {'send'}
 NEW_CHAT_YES_ALLOWED = SEND_YES_ALLOWED | {'start'}
 DROP_YES_ALLOWED = DROP_YES_WORDS | (YES_FILLER - {'to', 'chat', 'session', 'tab'}) | frozenset(
     'delete drop remove clear them'.split())
+# Keep main's word set. An answer passes only when it ends in a listed complete phrase.
+# An unlisted ending gets a fresh read-back.
+# Refuse "the" anywhere. A delete verb takes only a closed object (it, them, that, this, all, it all, them all)
+# before the next mark or a closer: a topic title is free text, so "delete Sounds Good" never confirms Auth.
+# Strip trailing closers before checking the ending. "now" and "right now" are closers only after a phrase that
+# completes a verb (it, them, that, this, all, ahead): "okay, now" can start "okay, now delete the other one".
+# A mark inside a closer or such a phrase breaks it: in "go ahead and, thank you" the user stopped after "and",
+# and in "delete them, all" the word "all" starts a new phrase. Refuse idioms that often mean no.
+_DROP_YES_INTERJ = ('yes', 'yeah', 'yep', 'yup', 'ok', 'okay', 'sure', 'alright', 'absolutely', 'correct')
+_DROP_YES_PRAISE = ('good', 'great', 'perfect', 'fine')
+_DROP_YES_FILLERS = ('and', 'so', 'then', 'just', 'uh', 'um')
+_DROP_YES_VERBS = ('do', 'delete', 'drop', 'remove', 'clear')
+_DROP_YES_CLOSER_WORDS = ('please', 'thanks', 'now')
+_DROP_YES_COMMON = ('', *_DROP_YES_INTERJ, *_DROP_YES_FILLERS, *_DROP_YES_CLOSER_WORDS)
+_DROP_YES_YES_PREDECESSORS = (*_DROP_YES_COMMON, *_DROP_YES_PRAISE, 'it', 'them', 'all', 'ahead')
+DROP_YES_CLOSERS = (('right', 'now'), ('and', 'thanks'), ('please',), ('thanks',), ('now',))
+DROP_YES_PHRASE_ENDS = frozenset(('it', 'them', 'that', 'this', 'all', 'ahead'))
+DROP_YES_ACTION_CLOSERS = (('right', 'now'), ('now',))
+DROP_YES_OBJECTS = frozenset({('it',), ('them',), ('that',), ('this',), ('all',), ('it', 'all'), ('them', 'all')})
+DROP_YES_OPEN_OBJECTS = frozenset({('that',), ('this',), ('all',)})
+DROP_YES_ENDINGS = {
+    **dict.fromkeys(('yes', 'yeah', 'yep', 'yup', 'sure', 'absolutely'),
+                    frozenset((word,) for word in (*_DROP_YES_YES_PREDECESSORS, 'right'))),
+    **dict.fromkeys(('ok', 'okay', 'alright'),
+                    frozenset((word,) for word in (*_DROP_YES_YES_PREDECESSORS, 'right', 'sounds'))),
+    'correct': frozenset((word,) for word in (*_DROP_YES_COMMON, 's', 'sounds')),
+    **dict.fromkeys(_DROP_YES_PRAISE, frozenset((word,) for word in (*_DROP_YES_YES_PREDECESSORS, 's', 'sounds'))),
+    'right': (frozenset((word,) for word in (*_DROP_YES_INTERJ, 's', 'sounds'))
+              | frozenset((word, 'all') for word in _DROP_YES_COMMON)),
+    'ahead': frozenset({('go',), ('go', 'right')}),
+    'it': frozenset((word,) for word in _DROP_YES_VERBS) | {('that', 's')},
+    **dict.fromkeys(('them', 'that', 'this'), frozenset((word,) for word in _DROP_YES_VERBS)),
+    'all': frozenset((word,) for word in (*_DROP_YES_VERBS, 'it', 'them')),
+    **dict.fromkeys((*_DROP_YES_FILLERS, 'the', 's', 'sounds', 'thank', 'go', *_DROP_YES_VERBS,
+                     *_DROP_YES_CLOSER_WORDS), frozenset()),
+}
+DROP_YES_NO_IDIOMS = (
+    'that s okay', 'that s ok', 'that s alright', 'that s all right',
+    'it s okay', 'it s ok', 'it s alright', 'it s all right', 'it s fine', 'it s all good',
+)
+# Marks that NFKC does not fold: sentence ends become ".", characters typed as an apostrophe become "'",
+# and hyphens become "-".
+_MARK_FOLDS = {**dict.fromkeys('。۔।።', '.'), **dict.fromkeys('’‘`´′‛', "'"), **dict.fromkeys('‐‑', '-')}
+
+
+def _fold_mark(char):
+    folded = unicodedata.normalize('NFKC', _MARK_FOLDS.get(char, char))
+    return _MARK_FOLDS.get(folded, folded)
+
+
+def fold_marks(text):
+    """Normalise each character once, before every punctuation rule: NFKC, then the marks NFKC does not fold."""
+    return ''.join(map(_fold_mark, text))
+
+
+def drop_yes_words(text):
+    """Return the normalized words if the answer is shaped like a delete yes."""
+    words = tuple(f' {norm(text)} '.replace(' thank you ', ' thanks ').split())
+    if any(word in DROP_YES_WORDS for word in words) and all(word in DROP_YES_ALLOWED for word in words):
+        return words
+    return ()
+
+
+def _drop_yes_breaks(text, words):
+    """Return, for each of the words, True when a mark (not a space or an apostrophe) comes just before it.
+
+    Return None when the text does not split into the same words, so the caller refuses.
+    """
+    tokens = []
+    for gap, word in re.findall(r'([\W_]*)([^\W_]+)', text.casefold()):
+        # The gap is normalised like the tail. Whitespace and apostrophes never break a phrase ("that＇s"), and a
+        # single hyphen between two words joins them ("thank-you"). Any other mark breaks it.
+        gap = fold_marks(gap)
+        broken = gap != '-' and bool(re.sub(r"[\s']+", '', gap))
+        if word == 'you' and not broken and tokens and tokens[-1][0] == 'thank':
+            tokens[-1] = ('thanks', tokens[-1][1])
+        else:
+            tokens.append((word, broken))
+    if tuple(word for word, _ in tokens) != words:
+        return None
+    return tuple(broken for _, broken in tokens)
+
+
+def _drop_yes_closer_at(words, breaks, start, end):
+    """Return True when words[start:end] is a closer with no mark inside it.
+
+    An action closer also needs a phrase that completes a verb just before it.
+    """
+    if words[start:end] not in DROP_YES_CLOSERS or any(breaks[start + 1:end]):
+        return False
+    return words[start:end] not in DROP_YES_ACTION_CLOSERS or (start > 0 and words[start - 1] in DROP_YES_PHRASE_ENDS)
+
+
+def _drop_yes_objects_closed(words, breaks):
+    """Return True when each delete verb is followed by a closed object.
+
+    A topic title is free text ("Sounds Good", "That Sounds Good"). So the words after a verb, up to the next mark,
+    must be one of DROP_YES_OBJECTS once trailing closers are stripped: "Yes, delete Sounds Good" and
+    "Yes, remove That Sounds Good" refuse. "that", "this" and "all" at the end of the answer refuse too:
+    "delete that" can be cut off before "one". "do" right before a delete verb is not a verb of its own.
+    """
+    for i, word in enumerate(words):
+        if word not in _DROP_YES_VERBS:
+            continue
+        if word == 'do' and words[i + 1:i + 2] in ((verb,) for verb in _DROP_YES_VERBS[1:]) and not breaks[i + 1]:
+            continue
+        stop = next((j for j in range(i + 1, len(words)) if breaks[j]), len(words))
+        stripped = True
+        while stripped:
+            stripped = False
+            for closer in DROP_YES_CLOSERS:
+                if stop - len(closer) > i and _drop_yes_closer_at(words, breaks, stop - len(closer), stop):
+                    stop -= len(closer)
+                    stripped = True
+                    break
+        target = words[i + 1:stop]
+        if target not in DROP_YES_OBJECTS or (target in DROP_YES_OPEN_OBJECTS and stop == len(words)):
+            return False
+    return True
 
 
 def drop_yes(text):
-    if QUESTION_MARK.search(text):
+    marked_text = fold_marks(text)
+    if QUESTION_MARK.search(text) or QUESTION_MARK.search(marked_text):
         return False
     if re.search(r"\bcorrect\s+(?:%s)\b" % '|'.join(sorted(CORRECTION_OBJECTS)), text, re.I):
         return False
-    words = f' {norm(text)} '.replace(' thank you ', ' thanks ').split()
-    if any(word == 'ahead' and 'go' not in words[max(0, i - 2):i] for i, word in enumerate(words)):
+    # The answer ends in a letter or digit, then one period or only exclamation marks. Any other ending is a
+    # cut-off mark: "right—", "delete it,", "yes…" and "right—." all refuse. Only the raw trailing marks are
+    # normalised, so a symbol that NFKC turns into letters ("™" to "TM") still refuses.
+    tail = re.sub(r'\s+', '', fold_marks(re.search(r'[\W_]*$', text).group()))
+    if tail not in ('', '.') and set(tail) != {'!'}:
         return False
-    return any(word in DROP_YES_WORDS for word in words) and all(word in DROP_YES_ALLOWED for word in words)
+    words = drop_yes_words(text)
+    if not words or any(word == 'ahead' and 'go' not in words[max(0, i - 2):i] for i, word in enumerate(words)):
+        return False
+    breaks = _drop_yes_breaks(text, words)
+    if breaks is None or 'the' in words or not _drop_yes_objects_closed(words, breaks):
+        return False
+    end = len(words)
+    while end:
+        for closer in DROP_YES_CLOSERS:
+            if _drop_yes_closer_at(words, breaks, end - len(closer), end):
+                end -= len(closer)
+                break
+        else:
+            break
+    ending = words[:end]
+    if not ending:
+        return False
+    padded = ('', *ending)
+    if not any(padded[-len(prefix) - 1:-1] == prefix
+               and not (ending[-1] in DROP_YES_PHRASE_ENDS and any(breaks[end - len(prefix):end]))
+               for prefix in DROP_YES_ENDINGS[ending[-1]]):
+        return False
+    normalized = f" {' '.join(words)} "
+    return not any(f' {idiom} ' in normalized for idiom in DROP_YES_NO_IDIOMS)
 
 
-def drop_note_matches(args, proposed_note):
-    if not isinstance(args, dict):
+def drop_note_matches(args, pending):
+    """True when the call names the topic and the note that Friday read back.
+
+    The topic is the title read back or the name the read-back was built from. The delete goes by the topic's id,
+    so a yes must never bind a call for another topic: "Yes, delete Sounds Good" with a call for "Sounds Good"
+    gets a fresh read-back of "Sounds Good", and Auth stays.
+    """
+    if not isinstance(args, dict) or not isinstance(args.get('topic'), str):
         return False
+    names = {' '.join(name.casefold().split()) for name in (pending.chat, pending.requested_topic)} - {''}
+    if ' '.join(args['topic'].casefold().split()) not in names:
+        return False
+    proposed_note = pending.target[1]
     if proposed_note is None:
         return 'note' not in args
     note = args.get('note')
     return type(note) is int and note == proposed_note
+
+
+def _name_forms(text):
+    """The ways a name can be read from text: as written, folded per character, NFKC over the whole text (a
+    circled letter and a following combining accent compose only then), and each of these without marks or
+    format characters (accents, enclosing circles, zero-width spaces)."""
+    forms = {text, fold_marks(text)}
+    forms |= {unicodedata.normalize('NFKC', form) for form in tuple(forms)}
+    forms |= {_bare(form) for form in tuple(forms)}
+    forms |= {_case_split(form) for form in tuple(forms)}
+    return forms
+
+
+def _case_split(text):
+    """Text with a space between the words of a joined name: "DoItNow" as "Do It Now", "HTTPServer" as
+    "HTTP Server", "Go2Ahead" as "Go 2 Ahead"."""
+    out = []
+    for index, char in enumerate(text):
+        before = text[index - 1] if index else ''
+        after = text[index + 1:index + 2]
+        if (before.islower() and char.isupper() or before.isupper() and char.isupper() and after.islower()
+                or before.isalnum() and char.isalnum() and before.isalpha() != char.isalpha()):
+            out.append(' ')
+        out.append(char)
+    return ''.join(out)
+
+
+def _bare(text):
+    return ''.join(char for char in unicodedata.normalize('NFKD', text)
+                   if unicodedata.category(char)[0] != 'M' and unicodedata.category(char) != 'Cf')
+
+
+# One spoken word has several spellings: "O.K.", "OK" and "okay"; "all right" and "alright".
+SPOKEN_SPELLINGS = {'okay': 'ok', 'allright': 'alright'}
+# drop_yes reads every character that is not a letter or digit as a gap, so the only letters of a delete yes are its
+# closed words. A gap character can draw a letter that NFKC does not map (negative squared or circled letters,
+# regional indicators), turn into letters under NFKC ("™" as "TM"), or be a whole topic name ("#️⃣", an emoji). So a
+# gap may hold only spaces, combining marks, format characters and this plain sentence punctuation.
+PLAIN_ANSWER_MARKS = frozenset('.,!?;:\'"-()\u2013\u2014\u2026\u201c\u201d') | frozenset(_MARK_FOLDS)
+
+
+def _plain_answer_char(char):
+    """A letter, digit, space, mark or format character, a PLAIN_ANSWER_MARKS character, or one that NFKC turns into
+    only those marks and spaces (full-width "，" or "！" from a CJK keyboard). "™" turns into letters: not plain."""
+    category = unicodedata.category(char)
+    if char.isspace() or char in PLAIN_ANSWER_MARKS or category[0] in 'LN' or category in ('Mn', 'Mc', 'Cf'):
+        return True
+    folded = unicodedata.normalize('NFKC', char)
+    return folded != char and all(part.isspace() or part in PLAIN_ANSWER_MARKS for part in folded)
+
+
+def _name_chars(text):
+    """The characters of every form of a name, without spaces."""
+    return {char for form in _name_forms(text) for char in form if not char.isspace()}
+
+
+def _spoken(joined):
+    """joined with each SPOKEN_SPELLINGS spelling replaced. The result is at least half as long as joined."""
+    for spelling, canonical in SPOKEN_SPELLINGS.items():
+        joined = joined.replace(spelling, canonical)
+    return joined
+
+
+def _answer_cuts(word):
+    """The places where word splits in some reading of the whole word as answer words (DROP_YES_ALLOWED): 3 in
+    "yesplease", 5 in "rights" and "thanks", 1 in "sok" ("s ok"). Empty when no such reading exists ("commit",
+    "yesterday"). Every reading counts, so the cost stays linear in the word."""
+    size, longest = len(word), max(map(len, DROP_YES_ALLOWED))
+    ahead, behind = {0}, {size}
+    for end in range(1, size + 1):
+        if any(begin in ahead and word[begin:end] in DROP_YES_ALLOWED for begin in range(max(0, end - longest), end)):
+            ahead.add(end)
+    for begin in range(size - 1, -1, -1):
+        if any(end in behind and word[begin:end] in DROP_YES_ALLOWED
+               for end in range(begin + 1, min(size, begin + longest) + 1)):
+            behind.add(begin)
+    return sorted(ahead & behind - {0, size}) if size in ahead else []
+
+
+def _answer_split(form):
+    """form with a space at each cut of _answer_cuts in each word: "yesplease" as "yes please", "OKGOAHEAD" as
+    "ok go ahead". Only titles are read this way: an answer holds only answer words already."""
+    words = []
+    for word in norm(form).split():
+        cuts = [0, *_answer_cuts(word), len(word)]
+        words += [word[start:end] for start, end in zip(cuts, cuts[1:])]
+    return ' '.join(words)
+
+
+def _name_runs(text, longest, split=False):
+    """Each run of neighbouring words in a form of the text, written together ("do it now" as "doitnow"), as
+    (run, words, inner). words is the number of words. inner is True for a run of two or more words that does not
+    start or end with a lone "s" (the end of "that's"). Each run also counts with SPOKEN_SPELLINGS applied ("o k"
+    and "okay" as "ok"). A run of three or more words stops once it is longer than twice longest: a spoken spelling
+    at most halves a run, so a longer run cannot match a run of longest characters. With split, each form also
+    counts with its words split into answer words (_answer_split)."""
+    runs = set()
+    forms = _name_forms(text)
+    if split:
+        forms |= set(map(_answer_split, forms))
+    for form in forms:
+        parts = norm(form).split()
+        for start, first in enumerate(parts):
+            joined = ''
+            for count, part in enumerate(parts[start:], 1):
+                joined += part
+                if count > 2 and len(joined) > 2 * longest:
+                    break
+                inner = count > 1 and 's' not in (first, part)
+                runs.update({(joined, count, inner), (_spoken(joined), count, inner)})
+    return runs
+
+
+def _joined(text):
+    """Every form of the text with its words written together, also with SPOKEN_SPELLINGS applied."""
+    joined = {''.join(norm(form).split()) for form in _name_forms(text)}
+    return joined | set(map(_spoken, joined))
+
+
+def _form_words(text):
+    """Every word of every form of the text, as written, also with SPOKEN_SPELLINGS applied: "Audit Nowcasting"
+    gives "audit" and "nowcasting", never "auditnowcasting"."""
+    words = {word for form in _name_forms(text) for word in norm(form).split()}
+    return words | set(map(_spoken, words))
+
+
+def drop_answer_names_other(text, pending, topics):
+    """True when another topic is saved and the answer could name it.
+
+    The answer could name a title when a form of the answer holds a character that is not plain (see
+    PLAIN_ANSWER_MARKS) or shares a character with a title that has no letter or digit ("?!"). It could also name a
+    title when neighbouring answer words, written together, equal neighbouring title words written together, in any
+    number on each side ("good" in "Sounds Good", "do it now" as "DoItNow", "yes" as "Y.E.S."). A title is also
+    split where its case changes or a digit starts or ends ("DoItNow" as "Do It Now"), and where a title word splits
+    fully into answer words ("yesplease" as "yes please", "rights" as "right s"). Any other title word written
+    without spaces or case changes ("doitnowplease") has no known word ends, so two or more neighbouring answer words
+    inside it also name it ("do it now"). They must sit inside one title word as written: "it now" across the space
+    of "Audit Nowcasting" does not name it. One word does not ("it" in "Commit", "yes" in "Yesterday"), and neither
+    do words that start or end with the "s" of "that's" ("sit" in "Visit", "its" in "Credits").
+    """
+    others = [topic for topic in topics if topic['id'] != pending.target[0]]
+    if not others:
+        return False
+    forms = _name_forms(text)
+    if not all(map(_plain_answer_char, ''.join(forms))):
+        return True
+    chars = _name_chars(text)
+    letters = max(map(len, _joined(text)))
+    titles = [(topic, _name_runs(topic['title'], letters, split=True), _joined(topic['title'])) for topic in others]
+    if any(not runs and chars & _name_chars(topic['title']) for topic, runs, _ in titles):
+        return True
+    joined = set().union(*(title_joined for _, _, title_joined in titles))
+    runs = _name_runs(text, max(map(len, joined)))
+    for candidate in {run for run, count, _ in runs if count <= 2}.union(*(form.split() for form in forms)):
+        try:
+            if friday_notes.find(others, candidate, open_only=False, match_sent=True) is not None:
+                return True
+        except friday_notes.NotesError:
+            return True
+    title_runs = {run for _, runs, _ in titles for run, _, _ in runs}
+    words = set().union(*(_form_words(topic['title']) for topic in others))
+    return any(run in title_runs or inner and any(run in word for word in words) for run, _, inner in runs)
 
 
 APPROVAL_ANSWERS = frozenset('approve approved yes yeah yep yup ok okay sure allow alright'.split())
@@ -986,7 +1309,7 @@ def confirmed_args(name, args, last_user_text, previous_assistant, pending=None,
         return args
     if name == 'drop_notes':
         topic_id, note, text = pending.target[:3]
-        if not drop_note_matches(args, note):
+        if not drop_note_matches(args, pending):
             return args
         confirmed = dict(args, id=topic_id)
         if note is None:
@@ -1078,7 +1401,7 @@ def new_chat_has_prompt(args):
 
 
 def check_tool(name, args, source, last_user_text, used, previous_assistant='', pending=None, user_turn=0,
-               *, suggestions=(), readback_debt=False, drop_followup=False, draft_topics=None,
+               *, suggestions=(), readback_debt=False, drop_followup=False, draft_topics=None, topics=None,
                draft_refusal=_DRAFT_CHECK_INLINE):
     """Return a refusal or pause at _DRAFT_CHECK_REQUIRED for a caller that reads the store asynchronously."""
     guarded_action = name in ACTION_TOOLS and name != 'open_panel'
@@ -1156,12 +1479,17 @@ def check_tool(name, args, source, last_user_text, used, previous_assistant='', 
                 return 'Provide one to five notes with text.'
         else:
             if (follows_drop and pending.heard and drop_yes(last_user_text)
-                    and drop_note_matches(args, pending.target[1]) and args.get('id') == pending.target[0]
+                    and drop_note_matches(args, pending) and args.get('id') == pending.target[0]
                     and (args.get('count') == pending.target[2] and 'text' not in args
                          and args.get('texts') == list(pending.target[3]) if pending.target[1] is None
                          else args.get('text') == pending.target[2])):
+                if topics is None:
+                    return READBACK_REQUIRED
+                if drop_answer_names_other(last_user_text, pending, topics):
+                    return DROP_PLAIN_YES_REQUIRED
                 return None
-            if plain_yes(last_user_text) and (drop_followup or (pending and pending.name == name)
+            if (plain_yes(last_user_text) or drop_yes_words(last_user_text)) and (
+                    drop_followup or (pending and pending.name == name)
                     or DROP_READBACK_START.casefold() in previous_assistant.casefold()):
                 return READBACK_REQUIRED
             if not re.search(r'\b(?:drop|delete|remove|clear|forget|erase|discard|scrap)\b', last_user_text, re.I):
@@ -2870,6 +3198,13 @@ def runtime_types():
             if run:
                 params.arguments = confirmed_args(params.function_name, params.arguments, run.last_user_text,
                                                   run.previous_assistant, proposal, run.user_turn)
+            # Listed before authorize: no await between reading the pending proposal and the drop bind.
+            topics = None
+            if name == 'drop_notes' and proposal is not None and proposal.name == 'drop_notes':
+                try:  # Every stored topic: the user can name a sent topic after it leaves the list.
+                    topics = friday_notes.listing(strict=True, scope='stored')['topics']
+                except (friday_notes.NotesError, OSError):
+                    pass
 
             def authorize(draft_refusal):
                 # A later turn clearing the debt does not authorize an older tool call.
@@ -2878,7 +3213,7 @@ def runtime_types():
                     run.source if run else None, run.last_user_text if run else '',
                     run.used if run else set(), run.previous_assistant if run else '',
                     proposal, run.user_turn if run else 0, suggestions=run.suggestions if run else (),
-                    readback_debt=readback_debt, drop_followup=getattr(run, 'drop_followup', False),
+                    readback_debt=readback_debt, drop_followup=getattr(run, 'drop_followup', False), topics=topics,
                     draft_refusal=draft_refusal)
 
             response = self._active_response.get()
@@ -2924,7 +3259,7 @@ def runtime_types():
                     run.failed_action = True
                     run.failed_reason = None
                 print(f'Friday blocked {params.function_name}: {reason}', file=sys.stderr, flush=True)
-                if reason in (READBACK_REQUIRED, APPROVAL_CONFIRM_REQUIRED):
+                if reason in (READBACK_REQUIRED, DROP_PLAIN_YES_REQUIRED, APPROVAL_CONFIRM_REQUIRED):
                     speak = (not run.readback_spoken and run is self.tool_run
                              and (not response or response.turn == getattr(self.session, 'turn', None)))
                     status = (APPROVAL_READBACK_START[params.arguments['decision']]
@@ -2937,6 +3272,8 @@ def runtime_types():
                             try:
                                 topics = friday_notes.listing(strict=True)['topics']
                                 proposal = drop_readback_proposal(params.arguments, run.user_turn, topics)
+                                if reason == DROP_PLAIN_YES_REQUIRED:
+                                    proposal = replace(proposal, ask_plain_yes=True)
                             except friday_notes.NotesError as exc:
                                 await params.result_callback({'error': str(exc)})
                                 return

@@ -5,7 +5,7 @@
 //   node ui/tools/verify.cjs --recipe my_surface.cjs         your own surface: see .claude/skills/verify/SKILL.md
 // Options: --dist DIR (a build to reuse; default: build the current sources into a temporary folder), --name LABEL
 // (shots folder label; default: the branch), --shots NEW_DIR, --widths 320,1280, --height N (override the default heights),
-// --local (own headless Chromium), --touch (local Chromium with a touch context).
+// --local (own headless Chromium), --touch (an isolated touch context on the selected browser).
 const fs = require('node:fs')
 const http = require('node:http')
 const { createHash } = require('node:crypto')
@@ -88,7 +88,7 @@ function parseArgs(argv) {
     else if (flag === '--name') args.name = value()
     else if (flag === '--widths') args.widths = value().split(',').map(Number)
     else if (flag === '--height') args.height = Number(value())
-    else if (flag === '--touch') { args.touch = true; args.local = true }
+    else if (flag === '--touch') args.touch = true
     else if (flag === '--local') args.local = true
     else if (flag === '--list') args.list = true
     else if (flag === '--help' || flag === '-h') args.help = true
@@ -680,7 +680,7 @@ async function main() {
     console.log('Test Tether: ' + info.url + ' (fixture data in ' + info.root + ')')
     browser = await getBrowser({ local: Boolean(args.local) })
     cancel.signal.throwIfAborted()
-    if (args.local) ownContext = await browser.newContext({ serviceWorkers: 'block', hasTouch: Boolean(args.touch) })
+    if (args.local || args.touch) ownContext = await browser.newContext({ serviceWorkers: 'block', hasTouch: Boolean(args.touch) })
     const context = ownContext || browser.contexts()[0]
     if (!context) throw new Error('The shared browser has no open context.')
     run = await useContext(context, info)

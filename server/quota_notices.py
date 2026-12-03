@@ -51,9 +51,7 @@ def saved(entry):
         return []
 
 
-def capture(entry, screen):
-    if entry.get('agent') not in ('claude', 'codex') or not entry.get('thread'):
-        return
+def _screen_notices(screen):
     found = []
     lines = screen.splitlines()
     for index, line in enumerate(lines):
@@ -71,9 +69,17 @@ def capture(entry, screen):
         text = '\n'.join(parts)
         if not is_quota_text(' '.join(parts)):
             continue
-        found.append({'id': 'quota:' + identity(text), 'role': 'assistant', 'kind': 'notice',
-                      'text': text, 'time': datetime.now(timezone.utc).isoformat()})
-    _store(entry, found)
+        found.append(('quota:' + identity(text), text))
+    return found
+
+
+def capture(entry, screen, *, parse_screen=None):
+    if entry.get('agent') not in ('claude', 'codex') or not entry.get('thread'):
+        return
+    found = parse_screen(_screen_notices, screen) if parse_screen else _screen_notices(screen)
+    _store(entry, [{'id': identifier, 'role': 'assistant', 'kind': 'notice',
+                    'text': text, 'time': datetime.now(timezone.utc).isoformat()}
+                   for identifier, text in found])
 
 
 def record(agent, thread, text):

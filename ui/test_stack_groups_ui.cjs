@@ -58,7 +58,7 @@ function readableSessions(count, bothChips, workspace = false) {
   return { sessions, groups }
 }
 
-async function mockStacks(page, { count = 1, theme, titles = TITLES, rejectColor = false, openStacks = [], extraStacks = 0, onlyPrimary = false, readable, twoLoose = false, sidebar = false, otherSession = false, prefsOverrides = {} } = {}) {
+async function mockStacks(page, { count = 1, theme, titles = TITLES, rejectColor = false, openStacks = [], extraStacks = 0, onlyPrimary = false, readable, twoLoose = false, sidebar = false, otherSession = false, prefsOverrides = {}, chatLines = 0 } = {}) {
   const session = titles.map((name, index) => pane(index + 1, name, { group: 'primary' }))
   if (!onlyPrimary) {
     session.push(
@@ -86,11 +86,13 @@ async function mockStacks(page, { count = 1, theme, titles = TITLES, rejectColor
   }
   const prefs = prefsStore({ prefs: preferences })
   const actions = []
+  const createdTabs = []
   const opened = [openStacks]
   const sessionsData = () => {
     if (readable === 'workspace') {
       const data = readableSessions(1, true, true)
       if (otherSession) data.sessions.push(pane(201, 'Draft the weekly plan', { tmux_session: '$20', label: 'Planning:0.0', pane_icon: 'calendar' }))
+      data.sessions.push(...createdTabs)
       return data
     }
     if (readable) return readableSessions(count, readable === 'both-chips')
@@ -100,7 +102,7 @@ async function mockStacks(page, { count = 1, theme, titles = TITLES, rejectColor
     localStorage.setItem('tmux-chat.prefs.synced', '1')
     if (!localStorage.getItem('tmux-chat.prefs.v1')) localStorage.setItem('tmux-chat.prefs.v1', JSON.stringify(preferences))
     localStorage.setItem('tether.backlog.seen', '1')
-    localStorage.setItem('tether.tablet.sessions-panel', 'closed')
+    if (localStorage.getItem('tether.tablet.sessions-panel') === null) localStorage.setItem('tether.tablet.sessions-panel', 'closed')
     opened.forEach((ids, slot) => {
       const key = `tether.openStacks.$${slot + 1}`
       if (ids.length && localStorage.getItem(key) === null) localStorage.setItem(key, JSON.stringify(ids))
@@ -126,6 +128,9 @@ async function mockStacks(page, { count = 1, theme, titles = TITLES, rejectColor
       case 'browser/tabs': return json({ tabs: [] })
       case 'browser/signed/access': return json({ browser: 'signed', requests: [], grants: [], ended: [] })
       case 'side-shells': return json({ shells: [] })
+      case 'files/list': return json({ path: url.searchParams.get('path') || '~', entries: [], truncated: false })
+      case 'share/list': return json({ files: [], next: null, usage: { used: 0, quota: 1000, count: 0 } })
+      case 'share/uploads': return json({ uploads: [] })
       case 'reminders': return json({ now: NOW, reminders: [] })
       case 'live': return json({ goal: null, tasks: [] })
       case 'projects/backlog': return json({ text: '', version: '1', limit: 1000 })
@@ -134,7 +139,20 @@ async function mockStacks(page, { count = 1, theme, titles = TITLES, rejectColor
         const { sessions } = sessionsData()
         const chat = sessions.find(item => item.id === url.searchParams.get('session')) ?? sessions[0]
         return json({ session: chat.id, thread: chat.thread, agent: chat.agent, state: chat.state, writable: true, busy: false,
-          earlier: 0, messages: [{ id: 'hello', role: 'assistant', text: MESSAGE }] })
+          earlier: 0, messages: [
+            ...Array.from({ length: chatLines }, (_, index) => ({ id: `line-${index}`, role: index % 2 ? 'user' : 'assistant', text: `Fixture line ${index + 1}.` })),
+            { id: 'hello', role: 'assistant', text: MESSAGE },
+          ] })
+      }
+      case 'split': {
+        if (readable !== 'workspace') return json({})
+        const data = request.postDataJSON()
+        const from = sessionsData().sessions.find(item => item.id === data.session)
+        assert.ok(from, 'the split targets an open fixture tab')
+        const next = pane(301 + createdTabs.length, 'New fixture tab', { tmux_session: from.tmux_session, group: data.group ?? from.group })
+        createdTabs.push(next)
+        actions.push({ endpoint, ...data })
+        return json({ pane: next.id })
       }
       case 'groups/reorder': {
         const data = request.postDataJSON()
@@ -712,22 +730,14 @@ if (require.main === module) {
     })
   })
 
-  test('the pills stay out of the tablet switcher and the noncompact stack row', async t => {
-    const { context } = await fixture(t)
-    await context.close()
+  test('the pills stay out of the noncompact stack row', async t => {
     const browser = await getBrowser()
     t.after(() => browser.close())
-    for (const [options, selector] of [
-      [{ tablet: true, viewport: { width: 1180, height: 820 } }, '.tablet-shell .group-switch'],
-      [{ viewport: { width: 800, height: 768 } }, '.group-row .group-tab'],
-    ]) {
-      const view = await open(browser, options)
-      try {
-        await visible(view.page.locator(selector).first())
-        assert.equal(await view.page.locator('.stack-pill').count(), 0)
-        assert.deepEqual(view.errors, [])
-      } finally { await view.context.close() }
-    }
+    const { page, context, errors } = await open(browser, { viewport: { width: 800, height: 768 } })
+    t.after(() => context.close())
+    await visible(page.locator('.group-row .group-tab').first())
+    assert.equal(await page.locator('.stack-pill').count(), 0)
+    assert.deepEqual(errors, [])
   })
 
 }

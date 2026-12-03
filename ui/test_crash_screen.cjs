@@ -4,7 +4,7 @@ const { strict: assert } = require('node:assert')
 const { spawnSync } = require('node:child_process')
 const fs = require('node:fs')
 const path = require('node:path')
-const { getBrowser, allowCrashScreen, emptyApiFixtures } = require('./browser_test_helper.cjs')
+const { getBrowser, allowCrashScreen, emptyApiFixtures, prefsStore } = require('./browser_test_helper.cjs')
 const DIST = path.resolve(process.env.DIST || path.join(__dirname, 'dist'))
 const ORIGIN = 'http://tether.test'
 const fixtures = {
@@ -18,7 +18,7 @@ const fixtures = {
   chat: { messages: Array.from({ length: 60 }, (_, i) => ({ id: `message-${i}`, role: i % 2 ? 'assistant' : 'user', text: `History item ${i + 1}. A fixture conversation with enough text to scroll.\n\nReview the interface and record the result.`, time: '2026-11-11T08:00:00Z' })), busy: false, thread: 'fixture-thread', agent: 'claude', writable: true, session: '%1', earlier: 0, limit: 100, state: 'Idle', approval: null },
   footer: { observed: true, model: 'Claude', mode: 'default', suggestion: 'Review the next step', heads_up: { text: 'Heads up · Overlay review', state: 'explained', detail: Array.from({ length: 18 }, (_, i) => `- Check ${i + 1}: Review the overlay text and each available option before the next step. Keep this card readable while its long details scroll beneath the pinned chip row.`), options: [{ key: '1', label: 'Understood' }, { key: '0', label: 'Dismiss' }] }, notices: [] },
   subagents: { main: { model: null, context: null, title: null }, agents: [] },
-  prefs: { prefs: {}, version: 1 }, 'projects/marks': {}, 'projects/backlog': { text: '' }, 'side-shells': { shells: [] },
+  'projects/marks': {}, 'projects/backlog': { text: '' }, 'side-shells': { shells: [] },
   update: { current: '0.0.0', latest: '0.0.0', available: false }, host: { name: 'Test server', office: false },
   catalog: { commands: [], plugins: [], mcp: [], note: '' }, 'codex-runs': { pane: '%1', running: 0, runs: [] },
   'browser/agents': { enabled: false, available: false, reason: 'Fixture browser off', agents: [], asks: [] },
@@ -35,10 +35,12 @@ async function open(browser, viewport, theme, fail) {
   let navigations = 0
   // Needs you on desktop and the chat header on phone display the pane icon.
   await context.addInitScript(() => { if (!localStorage.getItem('tmux-chat.prefs.v1')) localStorage.setItem('tmux-chat.prefs.v1', JSON.stringify({ sideMode: 'sessions' })) })
+  const prefs = prefsStore()
   await context.route(`${ORIGIN}/**`, route => {
     const url = new URL(route.request().url())
     if (url.pathname.startsWith('/mobile/api/')) {
       const name = url.pathname.slice('/mobile/api/'.length)
+      if (name === 'prefs') return route.fulfill({ json: route.request().method() === 'GET' ? prefs.get() : prefs.post(route.request().postDataJSON()) })
       return name === 'stream' ? route.fulfill({ status: 204 }) : route.fulfill({ json: fixtures[name] ?? {} })
     }
     if (!url.pathname.startsWith('/chat/')) return route.fulfill({ status: 404 })

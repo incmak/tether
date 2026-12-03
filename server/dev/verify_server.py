@@ -531,6 +531,10 @@ def seed(root, pane, pane_pid, session):
               f"Commit under review: {REVIEW_COMMIT} in /work/tether. "
               "Read the review rules first: `git -C /work/tether show origin/main:REVIEW.md`. "
               f"An approval counts only for this commit: start it with `APPROVED {REVIEW_COMMIT}` (the full hash). "
+              # B542: untracked files of the folder, after the fixed header that the card parses.
+              "Untracked files in the folder are not part of the commit and are not reviewed: notes/, 'shot 320.png'. "
+              "If the commit needs one of them, do not approve. Run the tests and builds that support your approval in "
+              "a clean checkout of the commit, or cite a CI run of this hash. "
               "This diff changes the UI (1 file(s), for example ui/src/Messages.tsx). Do not approve without before and "
               "after screenshots at 320 px and 1280 px for each changed screen: the worker's reply must name the folder "
               "that holds them. Open the screenshots and check them against the claims. "

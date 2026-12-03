@@ -60,8 +60,46 @@ class ValidationTests(unittest.TestCase):
             load.assert_called_once_with()
         with patch.object(delegate, 'task_models') as load:
             for request in (body(), body(model=None)):
-                self.assertIs(delegate.validate(request, [source], models={}), source)
+                self.assertIs(delegate.validate(request, [source]), source)
             load.assert_not_called()
+
+    def test_antigravity_validation_uses_model_key_for_installation(self):
+        source = entry()
+        request = body(agent='antigravity', context=True, effort='max')
+        with patch.object(delegate, 'task_models', return_value={'antigravity': []}) as load, \
+                patch.object(delegate.antigravity_provider, 'launch', return_value=None) as launch:
+            self.assertIs(delegate.validate(request, [source], models={'antigravity': []}), source)
+            load.assert_not_called()
+            launch.assert_called_once_with(source)
+            launch.reset_mock()
+            with self.assertRaisesRegex(ValueError, '^Antigravity is not installed on this server\\.$'):
+                delegate.validate(request, [source], models={})
+            load.assert_not_called()
+            launch.assert_not_called()
+            # Without a model, the install check reads the provider status, not the whole model list.
+            with patch.object(delegate.antigravity_provider, 'status', return_value={'agy_installed': True}):
+                self.assertIs(delegate.validate(request, [source]), source)
+            with patch.object(delegate.antigravity_provider, 'status', return_value={'agy_installed': False}), \
+                    self.assertRaisesRegex(ValueError, '^Antigravity is not installed on this server\\.$'):
+                delegate.validate(request, [source])
+            load.assert_not_called()
+
+    def test_antigravity_validation_rejects_unlisted_models_unsupported_effort_and_review(self):
+        source = entry()
+        review_error = ('Review links work with Claude and Codex tabs only. '
+                        'Turn off Review for an Antigravity task.')
+        with patch.object(delegate.antigravity_provider, 'launch', return_value=None) as launch:
+            for extra, error in (({'model': 'gemini-test'}, 'Choose a model from the list.'),
+                                 ({'model': 'opus'}, 'Choose a model from the list.'),
+                                 ({'effort': 'ultra'}, 'Choose an effort from the list.'),
+                                 ({'review': 'source'}, review_error), ({'review': 'new'}, review_error),
+                                 ({'review': True}, review_error)):
+                with self.subTest(extra=extra), self.assertRaises(ValueError) as raised:
+                    delegate.validate(body(agent='antigravity', **extra), [source], models={'antigravity': []})
+                self.assertEqual(str(raised.exception), error)
+            launch.assert_not_called()
+            models = {'antigravity': [{'id': 'gemini-test'}]}
+            self.assertIs(delegate.validate(body(agent='antigravity', model='gemini-test'), [source], models), source)
 
     def test_worktree_refuses_new_reviewer_but_accepts_source_reviewer(self):
         source = entry()
@@ -108,7 +146,7 @@ class ValidationTests(unittest.TestCase):
 
     def test_rejects_bad_requests(self):
         for extra in ({'session': None}, {'session': '%1;pwd'}, {'session': '%99'},
-                      {'thread': None}, {'agent': 'antigravity'}, {'agent': []},
+                      {'thread': None}, {'agent': 'gemini'}, {'agent': []},
                       {'message': None}, {'message': ' \n\t '}, {'message': 'x' * 20001},
                       {'context': 1}, {'context': None}, {'review': 'false'}, {'review': 0}):
             with self.subTest(extra=extra), self.assertRaises(ValueError):
@@ -172,6 +210,43 @@ class FirstTaskTests(unittest.TestCase):
             with self.subTest(value=value), self.assertRaises(ValueError):
                 delegate.first_task(value, self.MODELS)
 
+    def test_antigravity_first_task_checks_installation_model_and_credential(self):
+        task = {'agent': 'antigravity', 'message': 'Fix\tit\nnow'}
+        models = dict(self.MODELS, antigravity=[])
+        provider = delegate.antigravity_provider
+        with patch.object(provider, 'launch', return_value=None) as launch:
+            with self.assertRaisesRegex(ValueError, '^Antigravity is not installed on this server\\.$'):
+                delegate.first_task(task, self.MODELS)
+            with self.assertRaisesRegex(ValueError, '^Choose a model from the list\\.$'):
+                delegate.first_task(dict(task, model='opus'), models)
+            launch.assert_not_called()
+            self.assertEqual(delegate.first_task(task, models), task)
+            launch.assert_called_once_with(None)
+            listed = dict(models, antigravity=[{'id': 'gemini-test'}])
+            task_with_model = dict(task, model='gemini-test')
+            self.assertEqual(delegate.first_task(task_with_model, listed), task_with_model)
+            launch.side_effect = RuntimeError(provider.MISSING_KEY)
+            with self.assertRaises(ValueError) as raised:
+                delegate.first_task(task, models)
+            self.assertEqual(str(raised.exception), provider.MISSING_KEY)
+
+    def test_antigravity_launch_in_checks_credential_again_and_types_gemini_command(self):
+        run = Mock()
+        provider = delegate.antigravity_provider
+        prompt = Path('/prompt folder/task.md')
+        script = Path(delegate.__file__).with_name('agy_gemini.sh')
+        key = Path('/key folder/key')
+        message = '-Fix the bug\nCheck the result'
+        with patch.object(provider, 'launch', side_effect=[None, provider.GEMINI_KEY]) as launch, \
+                patch.object(provider, 'KEY_FILE', key), \
+                patch.object(delegate, 'write_prompt', return_value=prompt) as write:
+            task = delegate.first_task({'agent': 'antigravity', 'message': message}, {'antigravity': []})
+            self.assertEqual(delegate.launch_in('%40', task, run=run), '-Fix the bug')
+        self.assertEqual([call.args for call in launch.call_args_list], [(None,), (None,)])
+        write.assert_called_once_with(message)
+        command = f'sh {shlex.quote(str(script))} {shlex.quote(str(key))} -i "$(cat {shlex.quote(str(prompt))})"'
+        self.assertEqual(run.call_args_list[1].args[0][1:], ['send-keys', '-t', '%40', '-l', command])
+
     def test_launch_in_names_tab_writes_prompt_and_types_command(self):
         temporary = tempfile.TemporaryDirectory()
         self.addCleanup(temporary.cleanup)
@@ -193,6 +268,15 @@ class TaskModelsTests(unittest.TestCase):
         root = Path(self.enterContext(tempfile.TemporaryDirectory()))
         self.enterContext(patch.object(paths, 'CACHE', root))
         self.enterContext(patch.object(model_catalog.shutil, 'which', return_value=None))
+        self.status = self.enterContext(patch.object(delegate.antigravity_provider, 'status',
+                                                    return_value={'agy_installed': False}))
+
+    def test_task_models_lists_antigravity_default_only_when_installed(self):
+        with patch.object(delegate.codex_provider, 'chosen', return_value='foundry'):
+            without = delegate.task_models()
+            self.assertNotIn('antigravity', without)
+            self.status.return_value = {'agy_installed': True}
+            self.assertEqual(delegate.task_models(), dict(without, antigravity=[]))
 
     def test_cache_filters_hidden_models_sorts_priority_and_falls_back_to_slug(self):
         with tempfile.TemporaryDirectory() as home, \
@@ -444,6 +528,65 @@ class LaunchTests(unittest.TestCase):
             self.assertEqual(delegate.launch_command(entry(), 'codex', path, 'Task', profile='foundry',
                                                      model='test', effort=effort),
                              'codex -p foundry -m test -c ' + shlex.quote('model_reasoning_effort=' + effort) + suffix)
+
+    def test_antigravity_command_quotes_prompt_path_and_options_in_both_sign_in_modes(self):
+        provider = delegate.antigravity_provider
+        path = Path('/prompt folder/task.md')
+        key = Path("/key folder/it's private")
+        script = Path(delegate.__file__).with_name('agy_gemini.sh')
+        suffix = " -i \"$(cat '/prompt folder/task.md')\""
+        model, effort = 'gemini model', 'max; $(ignored)'
+        options = f' --model {shlex.quote(model)} --effort {shlex.quote(effort)}'
+        self.assertEqual(delegate.launch_command(entry(), 'antigravity', path, 'Task'), 'agy' + suffix)
+        self.assertEqual(delegate.launch_command(entry(), 'antigravity', path, 'Task', model=model, effort=effort),
+                         'agy' + options + suffix)
+        with patch.object(provider, 'KEY_FILE', key):
+            self.assertEqual(delegate.launch_command(entry(), 'antigravity', path, 'Task', model=model,
+                                                     effort=effort, credential=provider.GEMINI_KEY),
+                             f'sh {shlex.quote(str(script))} {shlex.quote(str(key))}' + options + suffix)
+
+    def test_launch_command_rejects_unknown_agents_and_unsupported_credentials(self):
+        provider = delegate.antigravity_provider
+        with self.assertRaisesRegex(ValueError, '^Choose a supported agent\\.$'):
+            delegate.launch_command(entry(), 'gemini', '/prompt', 'Task')
+        for agent, credential in (('claude', provider.GEMINI_KEY), ('codex', provider.GEMINI_KEY),
+                                  ('antigravity', 'google')):
+            with self.subTest(agent=agent), self.assertRaisesRegex(ValueError, 'supported Antigravity credential'):
+                delegate.launch_command(entry(), agent, '/prompt', 'Task', credential=credential)
+
+    def test_start_types_antigravity_command_and_writes_multiline_prompt(self):
+        source = entry()
+        message = '-Fix the bug\nCheck the result'
+        provider = delegate.antigravity_provider
+        path = Path('/prompt folder/task.md')
+        script = Path(delegate.__file__).with_name('agy_gemini.sh')
+        key = Path('/key folder/key')
+        for credential, base in ((None, 'agy'),
+                                 (provider.GEMINI_KEY, f'sh {shlex.quote(str(script))} {shlex.quote(str(key))}')):
+            with self.subTest(credential=credential), \
+                    patch.object(provider, 'launch', return_value=credential) as launch, \
+                    patch.object(provider, 'KEY_FILE', key), \
+                    patch.object(delegate, 'write_prompt', return_value=path) as write, \
+                    patch.object(delegate.codex_provider, 'launch_profile') as profile:
+                run = self.placement_run('')
+                self.assertEqual(delegate.start(source, body(agent='antigravity', message=message, effort='max'),
+                                                '/project', run=run), ('%13', '-Fix the bug'))
+                launch.assert_called_once_with(source)
+                profile.assert_not_called()
+                write.assert_called_once_with(message)
+                command = f'{base} --effort max -i "$(cat {shlex.quote(str(path))})"'
+                self.assertEqual(run.call_args_list[-2].args[0][1:], ['send-keys', '-t', '%13', '-l', command])
+                self.assertEqual(run.call_args_list[-1].args[0][1:], ['send-keys', '-t', '%13', 'Enter'])
+
+    def test_start_refuses_missing_antigravity_key_before_any_tmux_call(self):
+        run = Mock()
+        provider = delegate.antigravity_provider
+        with patch.object(provider, 'launch', side_effect=RuntimeError(provider.MISSING_KEY)), \
+                self.assertRaises(ValueError) as raised:
+            delegate.start(entry(), body(agent='antigravity'), '/project', run=run)
+        self.assertEqual(str(raised.exception), provider.MISSING_KEY)
+        run.assert_not_called()
+        self.assertFalse((self.root / 'delegate').exists())
 
     def test_start_passes_model_and_effort_for_every_review_mode_and_agent(self):
         for agent in ('claude', 'codex'):
@@ -714,7 +857,7 @@ class EndpointTests(unittest.TestCase):
                 patch.object(server, 'choose') as choose, patch.object(delegate, 'start', side_effect=start):
             self.assertEqual(self.request(body()), (201, {'pane': '%13', 'name': 'Fix the bug'}))
         choose.assert_not_called()
-        sessions.assert_called_once_with()
+        sessions.assert_called_once_with(allow_stale=False)
 
     def test_existing_project_folder_is_used(self):
         with tempfile.TemporaryDirectory() as folder, patch.object(server, 'sessions', return_value=[entry()]), \
@@ -750,7 +893,7 @@ class EndpointTests(unittest.TestCase):
             def make(request, base):
                 entries[0] = dict(entries[0], thread='changed')
                 return made
-            with patch.object(server, 'sessions', side_effect=lambda: entries), \
+            with patch.object(server, 'current_sessions', side_effect=lambda: entries), \
                     patch.object(server, 'agent_folder', return_value=folder), \
                     patch.object(server.worktrees, 'from_body', side_effect=make) as create, \
                     patch.object(delegate, 'start') as start:
@@ -768,7 +911,7 @@ class EndpointTests(unittest.TestCase):
             def make(request, base):
                 entries.clear()
                 return made
-            with patch.object(server, 'sessions', side_effect=lambda: entries), \
+            with patch.object(server, 'current_sessions', side_effect=lambda: entries), \
                     patch.object(server, 'agent_folder', return_value=folder), \
                     patch.object(server.worktrees, 'from_body', side_effect=make) as create, \
                     patch.object(delegate, 'start') as start:
@@ -864,6 +1007,26 @@ class EndpointTests(unittest.TestCase):
             handler.do_POST()
             handler.respond.assert_not_called()
         start.assert_not_called()
+
+    def test_missing_antigravity_key_prevents_worktree_stack_and_session_creation(self):
+        provider = delegate.antigravity_provider
+        with patch.object(delegate, 'task_models', return_value={'antigravity': []}), \
+                patch.object(provider, 'launch', side_effect=RuntimeError(provider.MISSING_KEY)), \
+                patch.object(server, 'sessions', return_value=[entry()]), \
+                patch.object(server.prefs_sync, 'session_folder', return_value='/project'), \
+                patch.object(server.worktrees, 'from_body') as worktree, \
+                patch.object(server.groups, 'create') as stack, \
+                patch.object(server, 'create_session') as session, \
+                patch.object(server.subprocess, 'run') as run:
+            error = (400, {'error': provider.MISSING_KEY})
+            self.assertEqual(self.request(body(agent='antigravity', stack='New stack', worktree='feature/task')), error)
+            task = {'agent': 'antigravity', 'message': 'Fix the bug'}
+            self.assertEqual(self.request({'name': 'New session', 'task': task, 'worktree': 'feature/task'},
+                                          path='/mobile/api/tmux-sessions'), error)
+        worktree.assert_not_called()
+        stack.assert_not_called()
+        session.assert_not_called()
+        run.assert_not_called()
 
     def test_accepts_20000_unicode_characters_in_json(self):
         with patch.object(server, 'sessions', return_value=[entry()]), \

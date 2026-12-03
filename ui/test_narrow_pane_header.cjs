@@ -1,7 +1,7 @@
 // B378 workspace header interactions against an existing build. All requests use fixtures.
 const assert = require('node:assert/strict')
 const path = require('node:path')
-const { getBrowser, emptyApiFixtures } = require('./browser_test_helper.cjs')
+const { getBrowser, emptyApiFixtures, prefsStore } = require('./browser_test_helper.cjs')
 
 const dist = path.resolve(process.env.DIST || path.join(__dirname, 'dist'))
 const origin = 'http://127.0.0.1:5378'
@@ -12,7 +12,6 @@ const panes = ['Alpha', 'Beta', 'Gamma', 'Delta'].map((name, index) => ({
 }))
 const selected = panes[0]
 const chatFailure = 'Fixture conversation unavailable'
-const savedPrefs = { prefs: {}, version: 1 }
 
 async function main() {
   const browser = await getBrowser({ local: true })
@@ -24,6 +23,7 @@ async function main() {
       'The browser must match the real desktop workspace media query at 1280×800')
 
     const errors = [], writes = []
+    let storedPrefs
     let failChat = false
     page.on('pageerror', error => errors.push(error.message))
     await page.routeWebSocket('**/*', socket => socket.close())
@@ -36,8 +36,9 @@ async function main() {
         const endpoint = url.pathname.slice('/mobile/api/'.length)
         if (request.method() !== 'GET') {
           writes.push({ endpoint, method: request.method(), body: request.postData() })
-          return route.fulfill({ json: endpoint === 'prefs' ? savedPrefs : { ok: true } })
+          return route.fulfill({ json: endpoint === 'prefs' ? storedPrefs.post(request.postDataJSON()) : { ok: true } })
         }
+        if (endpoint === 'prefs') return route.fulfill({ json: storedPrefs.get() })
         if (endpoint === 'stream') return route.fulfill({ status: 204 })
         const pane = panes.find(item => item.id === url.searchParams.get('session')) ?? selected
         if (endpoint === 'chat') {
@@ -48,7 +49,7 @@ async function main() {
         const responses = {
           'autonomy/review': emptyApiFixtures['autonomy/review'],
           reminders: emptyApiFixtures.reminders,
-          sessions: { sessions: panes, default_thread: selected.thread }, prefs: savedPrefs,
+          sessions: { sessions: panes, default_thread: selected.thread },
           footer: { observed: true }, host: { name: 'Fixture' }, 'projects/marks': {}, 'projects/backlog': { text: '' },
           'side-shells': { shells: [] }, 'work/board': { revision: 1, projects: [], items: [], stages: [] },
           undo: { entries: [], next_undo: null, next_redo: null, next_undo_label: null, next_redo_label: null },
@@ -85,9 +86,11 @@ async function main() {
           desks: { [session]: { count, cols, row, panes: panes.slice(0, count).map(pane => pane.id), focus: 0 } } },
       }
       await page.goto(origin)
+      storedPrefs = prefsStore({ prefs })
       await page.evaluate(prefs => {
         localStorage.setItem('tmux-chat.prefs.synced', '1')
         localStorage.setItem('tmux-chat.prefs.v1', JSON.stringify(prefs))
+        localStorage.removeItem('tmux-chat.prefs.pending')
       }, prefs)
       await page.goto(`${origin}/chat/?session=${encodeURIComponent(selected.id)}`)
       await panel.waitFor()
@@ -196,8 +199,10 @@ async function main() {
     ])
     await menu.waitFor({ state: 'hidden' })
     const focusAfterPin = await focused(keys)
-    assert.deepEqual(pinResponse.request().postDataJSON().changes.sidePins, [{ pane: selected.id }],
+    const sidePins = [{ pane: selected.id }]
+    assert.deepEqual(pinResponse.request().postDataJSON().changes.sidePins, sidePins,
       'Pin to side tab must save the selected pane in the mocked prefs request')
+    assert.deepEqual((await pinResponse.json()).prefs.sidePins, sidePins, 'The response must include the saved side pin')
 
     await activateMenuItem('Open terminal')
     await liveTerminal.waitFor()
