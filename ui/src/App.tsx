@@ -1277,7 +1277,7 @@ function App() {
         onNewStack: at => setNewStack({ pane, at }),
         recent: recentTabs ? onHold => <RecentChooser {...recentTabs} buttonRef={recentButton} mode={prefs.recentMode} stripOpen={recentOpen}
           onToggleStrip={toggleRecent} onMode={recentMode => update(() => ({ recentMode }))} onHold={onHold} /> : undefined }}
-      pick={tabPickControls} api={api} onUpdate={() => void refresh()} micOk={!prefs.voiceOff} chime={prefs.voiceSound} onNotice={setNotice} />
+      pick={tabPickControls} api={api} onUpdate={() => void refresh()} micOk={!prefs.voiceOff} chime={prefs.voiceSound} onNotice={setNotice} colors={prefs.colors} />
     workspaceRow = groupHooks ? <GroupBar key={owner.id} compact desktop showTabs api={api} session={owner} pane={pane}
       hooks={groupHooks} onOpenPane={openWorkspaceTab} onUpdate={() => void refresh()} onNotice={setNotice}>{row}</GroupBar> : row()
   }
@@ -1289,7 +1289,7 @@ function App() {
     const ask = prefs.attention ? visibleAsk(target, now) ?? (target.ask?.later ? target.ask : null) : null
     const groupHooks = groupHooksFor(owner)
     const onDropGroup = owner ? (id: string, group: string) => moveTabToStack(owner.id, id, group) : undefined
-    return <Chat inWorkspace={desked} compactChrome={compactChrome} tablet={tablet} showTabs={showChatTabs} workspaceTools={sharedTabs && !sidePanel} sidePanel={sidePanel} statusChips={chips && <>{agentControl(true)}{pinsControl(true)}</>}
+    return <Chat tagColors={prefs.colors} inWorkspace={desked} compactChrome={compactChrome} tablet={tablet} showTabs={showChatTabs} workspaceTools={sharedTabs && !sidePanel} sidePanel={sidePanel} statusChips={chips && <>{agentControl(true)}{pinsControl(true)}</>}
       onBacklogAdd={(text, from) => setBacklogAdd({ text, pane: from })} headerExtra={wide ? undefined : <OldestButton compact sort={waitSort} onDeck={() => setDeck(true)} items={waiting} sessions={sessions} selected={openId} onOpen={openPane} />}
       drafts={prefs.drafts} editDraft={setDraft} recoverDraft={recoverDraft}
       groupHooks={groupHooks} onDropGroup={onDropGroup} askBar={ask && target.writable ? <AskChips api={api} pane={target} ask={ask} onDone={setNotice} onUpdate={() => void refresh()} /> : undefined} allPanes={panes} sidePin={sidePin} liveReplyPreview={prefs.liveReplyPreview} headerSwipe={prefs.headerSwipe} key={target.id} pane={target} session={owner} api={api} onMenu={showSessions} onUpdate={() => void refresh()} onOpenPane={slot ? (next: Pane) => openInSlot(next, slot.index) : openPane} onSessionActions={at => { if (owner) { setMenuAt(view ? at : undefined); setActionsDelete(false); setActions(owner.id) } }} onPaneActions={showPaneActions} tabPick={tabPickControls} onSplit={direction => void split(direction, target)} onFork={() => void fork(target)} onContinued={id => void openNewPane(id).catch(error => setNotice(errorText(error)))} onReorder={ids => { if (owner) reorderTabs(owner, ids) }} micOk={!prefs.voiceOff} chime={prefs.voiceSound} readAloud={prefs.readAloud} handsFree={prefs.handsFree} slot={slot} running={running} />
