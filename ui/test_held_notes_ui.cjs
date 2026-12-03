@@ -775,10 +775,22 @@ async function main() {
         checkFocus('control: an immediate drop of B focuses A when its refresh shows C', width,
           ['drop note 2 with an immediate response and listing'], [await focus()], ['A'], 'Remove note 1')
 
+        // The drop's focusin listener goes when its plan applies: the render that enables the remove buttons again.
+        const focusinListeners = () => page.evaluate(() => window.focusins())
+        await open([t1([A, B, C])], size)
+        const before = await focusinListeners()
+        await page.evaluate(listing => { window.onDrop = () => { window.listing = listing; return { ok: true } } }, [t1([B, C])])
+        await removeButton(1).click()
+        await page.getByRole('button', { name: 'Confirm: remove note 1', exact: true }).click()
+        await waitForNotes([B, C])
+        await page.locator('.live-held-remove:not(:disabled)').first().waitFor()
+        const applied = await focusinListeners(), landed = await focus()
+        check(`a drop removes its focusin listener when its plan applies at ${width}`,
+          applied === before && landed.name === 'B', JSON.stringify({ before, applied, landed }))
+
         // The drop's focusin listener stays until its plan applies. When the widget unmounts first, the listener goes
         // at unmount, and the end of the drop adds none back.
         await open([t1([A, B, C])], size)
-        const focusinListeners = () => page.evaluate(() => window.focusins())
         const idle = await focusinListeners()
         await page.evaluate(() => {
           window.onDrop = () => new Promise(resolve => { window.release = () => resolve({ ok: true }) })
