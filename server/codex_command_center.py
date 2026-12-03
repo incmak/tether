@@ -448,7 +448,7 @@ def act(entry, body, run=subprocess.run, sleep=time.sleep):
             raise changed('Codex did not show the next screen in time. Check the terminal view')
         raise changed('Could not confirm the command center action')
 
-    def move(center, target):
+    def move(center, target, guard=None):
         def locate(positions):
             index = next((i for i, (identity, _) in enumerate(positions) if identity == target), None)
             if index is None:
@@ -457,6 +457,8 @@ def act(entry, body, run=subprocess.run, sleep=time.sleep):
 
         limit = len(_positions(center)) + 5
         for presses in range(limit + 1):
+            if guard:
+                guard(center)  # on every fresh frame, before the next arrow key
             positions = _positions(center)
             at, to = _cursor(positions), locate(positions)
             if at == to:
@@ -534,12 +536,11 @@ def act(entry, body, run=subprocess.run, sleep=time.sleep):
 
         def loading(result):
             # Codex 0.172.0 shows "Loading more…" while a page loads; a key then would queue behind it. Refuse before
-            # any key, on the first frame and on the frame read just before Enter.
+            # any key: on the first frame, on each frame before an arrow key, and on the frame read just before Enter.
             if action == 'more' and (result['show_more'] or {}).get('loading'):
                 raise changed('Codex is still loading more tasks. Wait for the list, then try again')
 
-        loading(center)
-        move(center, target)
+        move(center, target, loading)
         if action == 'select':
             return
         center = check(_parse(capture()))

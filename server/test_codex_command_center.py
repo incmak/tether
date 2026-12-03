@@ -699,6 +699,13 @@ class ActionTests(unittest.TestCase):
     def test_more_sends_no_key_while_codex_loads(self):
         # The reviewer's cases: the request starts on "Loading more…", or Show more turns into it before Enter.
         before = frame('cursor_show_more_120')
+        # The reviewer's round-5 case: Loading more… shows after the first Down; no second Down may follow.
+        loading_after_down = frame('cursor_up1_120').replace('Show more    ', 'Loading more…', 1)
+        self.assertTrue(center.parse(loading_after_down)['show_more']['loading'])
+        replay = Replay(frame('cursor_up2_120'), loading_after_down)
+        with self.assertRaisesRegex(center.Changed, 'still loading more tasks'):
+            self.action(replay, 'more')
+        self.assertEqual(replay.keys, ['Down'])
         for frames in ((frame('loading_more_120'),), (before, frame('loading_more_120'))):
             with self.subTest(frames=len(frames)):
                 replay = Replay(*frames)
