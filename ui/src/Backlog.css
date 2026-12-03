@@ -94,6 +94,7 @@ button.backlog-resize:focus-visible { outline: 2px solid var(--accent); outline-
 .backlog-meta { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 6px; min-width: 0; }
 .backlog-ref { flex: none; color: var(--muted); font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 11px; font-variant-numeric: tabular-nums; line-height: 1.5; }
 button.backlog-tag-open { border-color: color-mix(in srgb, var(--accent) 40%, var(--line)); color: var(--text); }
+.backlog-tag-closed { border-style: dashed; }
 .backlog-state { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 6px; min-width: 0; font-size: 13px; }
 .backlog-pill { flex: none; padding: 0 6px; border-radius: 999px; font-size: 11px; font-weight: 600; line-height: 18px; }
 .backlog-state.doing .backlog-pill { background: color-mix(in srgb, var(--accent) 16%, transparent); color: var(--accent-ink); }

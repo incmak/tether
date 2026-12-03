@@ -1,0 +1,92 @@
+import { useState, type ReactNode } from 'react'
+import { BellRing, ClipboardList, PanelLeft, Settings, SquareKanban, X } from 'lucide-react'
+import type { Api, Pane } from './api'
+import { useModal } from './hooks'
+import { useBacklogNews } from './backlogNews'
+import { PhoneNavigation, type PhoneNavigationProps } from './PhoneTabs'
+import { RunningList, UsageSheet, runningPanes, runningSummary, type Session } from './Sidebar'
+import { usePlanUsage } from './usage'
+import type { WorkLinks } from './WorkBoard'
+import './TabletRail.css'
+
+interface Props {
+  api: Api
+  navigation: PhoneNavigationProps
+  panelOpen: boolean
+  onTogglePanel: () => void
+  catchUp: number
+  sessions: Session[]
+  selected?: string
+  onOpenPane: (pane: Pane) => void
+  onBacklog: () => void
+  reminders: { due: number; onOpen: () => void }
+  work?: WorkLinks
+  usageOpen: boolean
+  onOpenUsage: () => void
+  onCloseUsage: () => void
+  onSettings: () => void
+}
+
+function Badge({ count = 0 }: { count?: number }) {
+  return count > 0 ? <span className="sidebar-backlog-new tablet-rail-badge" aria-hidden="true">{count > 99 ? '99+' : count}</span> : null
+}
+
+function RailItem({ label, name, figure, count, onClick }: { label: string; name?: string; figure: ReactNode; count?: number; onClick: () => void }) {
+  return <button type="button" aria-label={name} aria-haspopup="dialog" onClick={onClick}>
+    <span className="tablet-rail-figure" aria-hidden="true">{figure}<Badge count={count} /></span>
+    <span>{label}</span>
+  </button>
+}
+
+function RunningSheet({ running, selected, onOpen, onClose }: { running: ReturnType<typeof runningPanes>; selected?: string; onOpen: (pane: Pane) => void; onClose: () => void }) {
+  const modal = useModal(true, onClose)
+  return <dialog {...modal} className="sheet tablet-running-sheet" aria-labelledby="tablet-running-title">
+    <div className="sheet-heading"><h2 id="tablet-running-title">Running now</h2><button type="button" className="icon-button" aria-label="Close" onClick={onClose}><X /></button></div>
+    {running.length ? <RunningList running={running} selected={selected} onOpen={pane => { onClose(); onOpen(pane) }} />
+      : <p className="hint">No agent is working. All are idle.</p>}
+  </dialog>
+}
+
+const NO_USAGE = { claude: null, codex: null }
+
+export function TabletRail({ api, navigation, panelOpen, onTogglePanel, catchUp, sessions, selected, onOpenPane, onBacklog, reminders, work, usageOpen, onOpenUsage, onCloseUsage, onSettings }: Props) {
+  const { open, fresh } = useBacklogNews(api)
+  const usage = usePlanUsage(api)
+  const [showRunning, setShowRunning] = useState(false)
+  const hasAgents = sessions.some(session => session.panes.some(pane => pane.agent !== 'shell'))
+  const running = runningPanes(sessions)
+  const working = running.filter(item => item.pane.state === 'Working').length
+  const runningTone = running.length > working ? 'attention' : working ? 'working' : ''
+  const windows = [usage.data?.claude, usage.data?.codex].flatMap(report => report?.windows ?? [])
+  const highest = windows.length ? Math.min(100, Math.round(windows.reduce((max, window) => Math.max(max, window.percent), 0))) : null
+
+  return <>
+    <nav className="tablet-rail" aria-label="Tether">
+      <div className="tablet-rail-panel">
+        <button type="button" aria-label={!panelOpen && catchUp ? `Sessions panel, ${catchUp} in Catch up` : 'Sessions panel'}
+          aria-expanded={panelOpen} aria-controls="tablet-sessions" onClick={onTogglePanel}>
+          <span className="tablet-rail-figure" aria-hidden="true">
+            <PanelLeft size={18} />
+            {!panelOpen && <Badge count={catchUp} />}
+          </span>
+        </button>
+      </div>
+      <PhoneNavigation {...navigation} rail />
+      <span className="tablet-rail-divider" aria-hidden="true" />
+      <RailItem label="Backlog" name={['Backlog', fresh.length && `${fresh.length} new`, open && `${open} open`].filter(Boolean).join(', ')}
+        figure={<ClipboardList size={20} />} count={fresh.length} onClick={onBacklog} />
+      <RailItem label="Reminders" name={reminders.due ? `Reminders, ${reminders.due} due` : undefined}
+        figure={<BellRing size={20} />} count={reminders.due} onClick={reminders.onOpen} />
+      {work && <RailItem label="Board" name={['Work board', work.asking && `${work.asking} need you`, work.open && `${work.open} open`].filter(Boolean).join(', ')}
+        figure={<SquareKanban size={20} />} count={work.asking} onClick={work.onOpen} />}
+      <span className="tablet-rail-spacer" aria-hidden="true" />
+      {hasAgents && <RailItem label="Running" name={`Running now: ${runningSummary(running)}`}
+        figure={<><span className={`running-mark ${runningTone}`} />{working}</>} onClick={() => setShowRunning(true)} />}
+      <RailItem label="Usage" name={highest === null ? 'Plan usage' : `Plan usage, highest ${highest}% used`}
+        figure={highest === null ? '–' : <span className={highest >= 80 ? 'tablet-rail-attention' : undefined}>{highest}%</span>} onClick={onOpenUsage} />
+      <RailItem label="Settings" figure={<Settings size={20} />} onClick={onSettings} />
+    </nav>
+    {hasAgents && showRunning && <RunningSheet running={running} selected={selected} onOpen={onOpenPane} onClose={() => setShowRunning(false)} />}
+    {usageOpen && <UsageSheet data={usage.data ?? NO_USAGE} api={api} onDone={usage.refresh} onClose={onCloseUsage} error={usage.error} pending={usage.loading} />}
+  </>
+}

@@ -1,12 +1,14 @@
 // The backlog page, its search and filters, the ⌥B keys, and backlog results in search (⌥Space), against an existing build.
 // Every API request stays in this page's fixtures. Run: npm run build -- --outDir <dir>, then DIST=<dir> node test_backlog_ui.cjs
+const assert = require('node:assert/strict')
 const http = require('node:http')
 const fs = require('node:fs/promises')
 const path = require('node:path')
-const { getBrowser, serveLocal, shotsDir } = require('./browser_test_helper.cjs')
+const { getBrowser, serveLocal, shotsDir, emptyApiFixtures, prefsStore } = require('./browser_test_helper.cjs')
 
 const DIST = path.resolve(process.env.DIST || path.join(__dirname, 'dist'))
 const SHOTS = shotsDir('backlog-detail')
+const BACKLOG_API = '/mobile/api/projects/backlog'
 const backlog = [
   '- [ ] Write the release notes #B3',
   '',
@@ -27,15 +29,211 @@ const backlog = [
 ].join('\n')
 let saved = { text: backlog, version: 'v1', limit: 50000 }
 const fixture = {
+  'autonomy/review': emptyApiFixtures['autonomy/review'],
+  reminders: emptyApiFixtures.reminders,
+  undo: emptyApiFixtures.undo,
   sessions: { sessions: [], default_thread: null },
   footer: { observed: false, notices: [] },
   subagents: { main: { model: null, context: null, title: null }, agents: [], tasks: [] },
   catalog: { commands: [], plugins: [], mcp: [], note: '' }, 'codex-runs': { pane: '', running: 0, runs: [] },
   'work/board': { revision: 1, projects: [], items: [], stages: [] },
-  prefs: { prefs: {}, version: 1 }, 'projects/marks': {}, 'side-shells': { shells: [] },
+  'projects/marks': {}, 'side-shells': { shells: [] },
   update: { current: '0.0.0', latest: '0.0.0', available: false }, host: { name: 'Test server', office: false },
   'browser/agents': { enabled: false, available: false, reason: 'off', agents: [], asks: [] },
   'browser/signed/access': { browser: 'signed', requests: [], grants: [], ended: [] }, usage: { claude: null, codex: null },
+}
+
+async function checkDraftSaves(page, origin, check) {
+  const original = '- [ ] Review release notes #B1\n'
+  const dialog = page.locator('dialog.backlog-sheet')
+  const button = name => dialog.getByRole('button', { name, exact: true })
+  const editor = dialog.getByRole('textbox', { name: 'Backlog text' })
+  const shot = name => page.screenshot({ path: path.join(SHOTS, `draft-${name}.png`) })
+  const isWrite = request => request.method() === 'POST' && new URL(request.url()).pathname === BACKLOG_API
+  const alert = dialog.getByRole('alert').filter({ hasText: 'Not saved.' })
+  const startWrite = async action => (await Promise.all([
+    page.waitForRequest(isWrite, { timeout: 3000 }), action(),
+  ]))[0]
+  const endpoint = '**' + BACKLOG_API
+
+  const scenario = async (name, width, holds, run, sheet = false) => {
+    let current = { text: original, version: 'v1', limit: 50000 }
+    let committedBeforeReply
+    const writes = [], gates = Array.from({ length: holds }, () => Promise.withResolvers())
+    const serve = async route => {
+      const request = route.request()
+      if (!isWrite(request)) return committedBeforeReply
+        ? route.fulfill({ json: committedBeforeReply, headers: { 'x-fixture-poll': 'committed' } })
+        : route.fulfill({ json: current })
+      const body = request.postDataJSON()
+      const gate = gates[writes.push(body) - 1]
+      const status = gate ? await gate.promise : 200
+      committedBeforeReply = undefined
+      if (status === 409) current = { ...current, text: '- [ ] Saved by another tab #B1\n', version: 'external' }
+      if (status !== 200 || body.version !== current.version) {
+        return route.fulfill({ status: status === 200 ? 409 : status, json: { error: 'Fixture save refused.' } })
+      }
+      current = { ...current, text: body.text, version: `v${writes.length + 1}` }
+      return route.fulfill({ json: current })
+    }
+    const finish = async (number, request, status = 200) => {
+      gates[number - 1].resolve(status)
+      assert.equal((await request.response()).status(), status)
+    }
+    const commitBeforeReply = text => { committedBeforeReply = { ...current, text, version: 'v2' } }
+
+    await page.route(endpoint, serve)
+    try {
+      await page.setViewportSize({ width, height: width === 320 ? 640 : 800 })
+      await page.goto(`${origin}/chat/${sheet ? '' : '?go=backlog'}`, { waitUntil: 'load' })
+      if (sheet) {
+        const backlogButton = page.getByRole('button', { name: /^Backlog\b/ }).first()
+        if (!await backlogButton.isVisible()) await page.getByRole('button', { name: /^(Open sessions(?:\.|$)|(?:Sessions|Menu|Open menu|Home)$)/ }).first().click()
+        await backlogButton.click()
+      }
+      await button('Edit as text').click()
+      assert.equal(await editor.inputValue(), original)
+      await run({ finish, writes, commitBeforeReply })
+      check(name, true)
+    } catch (error) {
+      await shot(`failure-${name}`).catch(() => {})
+      check(name, false, error.message.split('\n')[0])
+    } finally {
+      for (const gate of gates) gate.resolve(200)
+      await page.unroute(endpoint, serve)
+    }
+  }
+
+  const now = new Date('2026-12-01T00:00:00Z')
+  await page.clock.install({ time: now })
+  await page.clock.pauseAt(now.getTime() + 60_000)
+  const firstText = original + '- [ ] Saved first edit #B2\n'
+  const laterText = firstText + '- [ ] Typed second edit #B3\n'
+
+  await scenario('late edit after Show checklist', 1280, 2, async ({ finish, writes }) => {
+    await editor.fill(firstText)
+    const first = await startWrite(() => button('Show checklist').click())
+    await editor.fill(laterText)
+    await shot('show-held')
+    const second = await startWrite(() => finish(1, first))
+    assert.equal(await editor.inputValue(), laterText)
+    await finish(2, second)
+    await editor.waitFor({ state: 'detached' })
+    await dialog.getByText('Typed second edit', { exact: true }).waitFor()
+    assert.deepEqual(writes, [{ text: firstText, version: 'v1' }, { text: laterText, version: 'v2' }])
+    assert.equal(await button('Edit as text').evaluate(node => node === document.activeElement), true)
+    await shot('show-saved')
+  })
+
+  await scenario('revert during a committed autosave and poll', 320, 2, async ({ finish, writes, commitBeforeReply }) => {
+    await page.evaluate(() => {
+      const json = Response.prototype.json
+      Response.prototype.json = function () {
+        const data = json.call(this)
+        if (this.headers.get('x-fixture-poll') === 'committed') void data.then(() => {
+          // The channel runs after the promise handlers that apply this poll in the editor.
+          const { port1, port2 } = new MessageChannel()
+          port1.onmessage = () => { document.documentElement.dataset.fixturePoll = 'read'; port1.close(); port2.close() }
+          port2.postMessage(null)
+        })
+        return data
+      }
+    })
+    await editor.fill(firstText)
+    const first = await startWrite(() => page.clock.runFor(800))
+    await editor.fill(original)
+    commitBeforeReply(firstText)
+    await page.clock.runFor(3000)
+    await page.locator('html[data-fixture-poll="read"]').waitFor({ state: 'attached' })
+    await button('Show checklist').press('Enter')
+    assert.equal(await editor.inputValue(), original)
+    const second = await startWrite(() => finish(1, first))
+    await finish(2, second)
+    await editor.waitFor({ state: 'detached' })
+    assert.deepEqual(writes, [{ text: firstText, version: 'v1' }, { text: original, version: 'v2' }])
+    assert.equal(await dialog.getByText('Saved first edit', { exact: true }).count(), 0)
+    await shot('revert-saved-320')
+  })
+
+  await scenario('delayed 409 on sheet close', 320, 2, async ({ finish, writes }) => {
+    await editor.fill(firstText)
+    const first = await startWrite(() => button('Close').press('Enter'))
+    await finish(1, first, 409)
+    const conflict = dialog.getByRole('alertdialog', { name: /^The backlog changed/ })
+    await conflict.waitFor({ timeout: 2500 })
+    assert.equal(await editor.inputValue(), firstText)
+    await editor.focus()
+    assert.equal(await editor.evaluate(node => node.readOnly && node === document.activeElement), true)
+    await shot('close-conflict-320')
+    const second = await startWrite(() => button('Keep mine').click())
+    await finish(2, second)
+    await conflict.waitFor({ state: 'detached' })
+    await button('Close').press('Enter')
+    await dialog.waitFor({ state: 'detached' })
+    assert.deepEqual(writes, [{ text: firstText, version: 'v1' }, { text: firstText, version: 'external' }])
+  }, true)
+
+  await scenario('failed save keeps a revert available to retry', 1280, 2, async ({ finish, writes }) => {
+    await editor.fill(firstText)
+    const first = await startWrite(() => button('Show checklist').click())
+    await editor.fill(original)
+    await finish(1, first, 503)
+    await alert.waitFor()
+    assert.equal(await editor.inputValue(), original)
+    const second = await startWrite(() => button('Try now').press('Enter'))
+    await finish(2, second)
+    await alert.waitFor({ state: 'detached' })
+    await button('Show checklist').press('Enter')
+    await editor.waitFor({ state: 'detached' })
+    assert.deepEqual(writes, [{ text: firstText, version: 'v1' }, { text: original, version: 'v1' }])
+  })
+
+  await scenario('poll retries latest text after a 503', 320, 2, async ({ finish, writes }) => {
+    await editor.fill(firstText)
+    const first = await startWrite(() => page.clock.runFor(800))
+    await finish(1, first, 503)
+    await alert.waitFor()
+    await editor.fill(laterText)
+    const second = await startWrite(() => page.clock.runFor(3000))
+    assert.equal(await alert.isVisible(), true)
+    await finish(2, second)
+    await alert.waitFor({ state: 'detached' })
+    assert.equal(await editor.inputValue(), laterText)
+    assert.deepEqual(writes, [{ text: firstText, version: 'v1' }, { text: laterText, version: 'v1' }])
+  })
+
+  await scenario('opening another backlog search keeps the draft', 1280, 2, async ({ finish, writes }) => {
+    await editor.fill(firstText)
+    const first = await startWrite(() => page.clock.runFor(800))
+    await editor.fill(laterText)
+    await page.evaluate(() => window.dispatchEvent(new CustomEvent('tether:open-backlog', { detail: { query: 'B3' } })))
+    await finish(1, first, 409)
+    await dialog.getByRole('alertdialog', { name: /^The backlog changed/ }).waitFor({ timeout: 2500 })
+    assert.equal(await editor.inputValue(), laterText)
+    const second = await startWrite(() => button('Keep mine').click())
+    await finish(2, second)
+    await button('Show checklist').press('Enter')
+    await dialog.getByText('Typed second edit', { exact: true }).waitFor()
+    assert.equal(await dialog.getByRole('searchbox').inputValue(), 'B3')
+    assert.equal(await dialog.getByText('Review release notes', { exact: true }).count(), 0)
+    assert.deepEqual(writes, [{ text: firstText, version: 'v1' }, { text: laterText, version: 'external' }])
+  })
+
+  await scenario('oversized draft shows its limit after a 503', 320, 2, async ({ finish, writes }) => {
+    await editor.fill(firstText)
+    const first = await startWrite(() => page.clock.runFor(800))
+    await finish(1, first, 503)
+    await alert.waitFor()
+    await editor.fill(original + 'x'.repeat(50_001))
+    await dialog.getByText('Keep it under 50,000 characters.', { exact: true }).waitFor({ timeout: 2500 })
+    assert.equal(await button('Try now').count(), 0)
+    assert.equal(writes.length, 1)
+    await editor.fill(laterText)
+    const second = await startWrite(() => button('Try now').click())
+    await finish(2, second)
+    await alert.waitFor({ state: 'detached' })
+    assert.deepEqual(writes, [{ text: firstText, version: 'v1' }, { text: laterText, version: 'v1' }])
+  })
 }
 
 async function main() {
@@ -61,12 +259,17 @@ async function main() {
     if (!context || context.pages().length >= 3) throw new Error('Shared browser has no context or already has three tabs')
     page = await context.newPage()
     page.setDefaultTimeout(10000)
-    page.on('pageerror', error => pageErrors.push(error.stack)); page.on('console', message => { if (message.type() === 'error') pageErrors.push(message.text().slice(0, 300)) })
+    page.on('pageerror', error => pageErrors.push(error.stack)); page.on('console', message => {
+      const expected = message.location().url.endsWith(BACKLOG_API) && /status of (409|503)\b/.test(message.text())
+      if (message.type() === 'error' && !expected) pageErrors.push(message.text().slice(0, 300))
+    })
     await page.emulateMedia({ reducedMotion: 'reduce', colorScheme: 'light' })
     await page.routeWebSocket('**/*', socket => socket.close())
+    const prefs = prefsStore()
     await page.route('**/*', async route => {
       const request = route.request(), url = new URL(request.url())
       if (url.pathname.endsWith('/sw.js')) return route.fulfill({ status: 404, body: '' })
+      if (url.pathname === '/mobile/api/prefs') return route.fulfill({ json: request.method() === 'GET' ? prefs.get() : prefs.post(request.postDataJSON()) })
       if (url.pathname.includes('/api/')) {
         const endpoint = url.pathname.split('/api/')[1]
         if (endpoint === 'projects/backlog') {
@@ -85,6 +288,10 @@ async function main() {
       localStorage.setItem('tmux-chat.prefs.synced', '1')
       localStorage.setItem('tmux-chat.prefs.v1', JSON.stringify({ theme: 'light', voiceOff: true, voiceSound: false }))
     })
+    if (process.argv.includes('--draft-saves')) {
+      await checkDraftSaves(page, origin, check)
+      return
+    }
     const overflow = () => page.evaluate(() => document.documentElement.scrollWidth > innerWidth)
     // Loading bones reuse the row classes (Backlog.tsx BacklogBones); only loaded rows carry data-backlog-key.
     const titles = scope => scope.locator('.backlog-row[data-backlog-key] .backlog-text-line').allInnerTexts()
@@ -312,10 +519,10 @@ async function main() {
       await sheet.waitFor({ state: 'detached' })
     }
 
-    // ⌘/ (Ctrl+/ off a Mac) and ? open the keyboard shortcuts on any screen. ⌘/ also works over a sheet.
+    // ⌘/ (Ctrl+/ off a Mac) opens the keyboard shortcuts on any screen, including over a sheet.
     await page.setViewportSize({ width: 1280, height: 860 })
     await page.goto(`${origin}/chat/`, { waitUntil: 'load' })
-    await page.waitForTimeout(400)
+    await page.getByRole('heading', { name: 'Space for your next task.' }).waitFor()
     const keys = page.locator('dialog.shortcuts-sheet')
     await page.keyboard.press('Control+Slash')
     await keys.waitFor()
@@ -331,9 +538,10 @@ async function main() {
     await keys.waitFor({ state: 'detached' })
     check('⌘/ again closes them', true)
     await page.keyboard.press('?')
+    check('? leaves the shortcuts closed', await keys.isHidden())
+    await page.keyboard.press('Control+Slash')
     await keys.waitFor()
-    check('? opens them when no text box has focus', true)
-    await page.keyboard.press('Escape')
+    check('Ctrl+/ still opens the shortcuts after ?', true)
     await page.keyboard.press('Escape')
     await keys.waitFor({ state: 'detached' })
     await page.keyboard.press('Alt+Shift+KeyB')
@@ -374,11 +582,132 @@ async function main() {
     await page.waitForTimeout(100)
     check('closing the shortcuts over Settings gives the cursor back', await settings.getByRole('searchbox', { name: 'Search settings' }).evaluate(node => node === document.activeElement))
     check('a Settings search finds a key', await settings.locator('dt', { hasText: 'Grid of four' }).isVisible() && (await settings.locator('.shortcuts-rows').count()) === 1)
-    check('no page errors', !pageErrors.length, pageErrors.join('; '))
+
+    // A resumed Doing tab and its reviewer can both match an item. The Doing tab opens first even if the reviewer
+    // already matches by name and is listed first in the session.
+    const pane = (id, index, name, thread, extra = {}) => ({ id, tmux_session: '$9', label: `Tether:0.${index}`,
+      pane_name: name, agent: 'claude', dir: '/srv/tether', state: 'Idle', thread, writable: true, approval: null, ...extra })
+    fixture.sessions = { default_thread: null, groups: { '$9': [{ id: 'parent', name: 'Parent of all', project: '' }] }, sessions: [
+      pane('%231', 0, 'B606 review', 'review-chat', { agent: 'codex' }),
+      pane('%230', 1, 'Tether Bugs', 'resumed-chat', { group: 'parent', reviewers: ['%231'], state: 'Working' }),
+      pane('%165', 2, 'Unrelated', 'other-chat'),
+    ] }
+    saved = { ...saved, text: [
+      '## tether',
+      '- [ ] Fix touch input backlog (claude · pane %165 · chat resumed-chat) #B606',
+      '  - Doing: claude · tmux $9 · pane %165 · chat resumed-chat',
+      '- [ ] Added from the resumed chat (claude · pane %165 · chat resumed-chat) #B608',
+      '- [x] Checked from the resumed chat (claude · pane %165 · chat resumed-chat) #B609',
+      '  - Doing: claude · tmux $9 · pane %165 · chat resumed-chat',
+      '- [ ] Closed old run #B607',
+      '  - Doing: claude · pane %165 · chat deadbeef-closed',
+      ...Array.from({ length: 50 }, (_, index) => `- [ ] Backlog fixture #B${700 + index}`),
+    ].join('\n') }
+    const now = Date.now() / 1000
+    fixture['work/board'].items = Array.from({ length: 51 }, (_, index) => ({ id: `T-${index}`, project: 'shop', title: `Backlog work ${index}`,
+      stage: 'ready', qa: false, ask: null, askFrom: null, refs: [], tabs: [], history: [], source: '', created: now, updated: now, doneAt: null, jira: null, version: 3 }))
+    await page.addInitScript(() => Object.defineProperty(navigator, 'clipboard', { value: { writeText: async text => { window.copiedChat = text } } }))
+    await page.goto(`${origin}/chat/?go=backlog`, { waitUntil: 'load' })
+    const linkedBacklog = page.locator('dialog.backlog-page')
+    const openTag = linkedBacklog.getByRole('button', { name: 'In progress in claude · Tether Bugs · Tether: open tab' })
+    await openTag.waitFor()
+    check('Added-by tag also links to the resumed chat, once: not beside a Doing tag for the same chat', await linkedBacklog.getByRole('button', { name: 'Added by claude · Tether Bugs · Tether: open tab' }).count() === 1)
+    const closedTag = linkedBacklog.locator('button.backlog-tag-closed')
+    check('closed tag says the tab is closed and has a dashed border', await closedTag.innerText() === 'claude · deadbeef · tab closed' &&
+      await closedTag.evaluate(node => getComputedStyle(node).borderStyle === 'dashed' && /closed.*copy the chat ID/.test(node.title)))
+    await page.screenshot({ path: path.join(SHOTS, 'backlog-linked-tags-1280.png') })
+    await page.setViewportSize({ width: 320, height: 640 })
+    await closedTag.scrollIntoViewIfNeeded()
+    check('320px open and closed tags fit', await openTag.isVisible() && await closedTag.isVisible() && !(await overflow()))
+    await page.screenshot({ path: path.join(SHOTS, 'backlog-linked-tags-320.png') })
+    await page.setViewportSize({ width: 1280, height: 860 })
+    await closedTag.click()
+    await page.waitForFunction(() => document.querySelector('button.backlog-tag-closed')?.textContent === 'Copied')
+    check('closed tag copies the full chat ID', await page.evaluate(() => window.copiedChat) === 'deadbeef-closed')
+    await linkedBacklog.getByRole('button', { name: /^Done/ }).first().click()
+    const checked = linkedBacklog.locator('li, .backlog-item').filter({ hasText: 'Checked from the resumed chat' }).first()
+    await checked.waitFor()
+    check('a checked item with a Doing line keeps its Added-by tag', await checked.getByRole('button', { name: 'Added by claude · Tether Bugs · Tether: open tab' }).count() === 1)
+    await linkedBacklog.getByRole('button', { name: /^Open/ }).first().click()
+    await openTag.click()
+    await linkedBacklog.waitFor({ state: 'detached' })
+    const chat = id => page.locator(`.chat-panel[data-pane="${id}"]`).first()
+    await chat('%230').waitFor()
+    check('the Doing tag opens the resumed tab', true)
+
+    // Start in the reviewer so Enter must actually change the selected tab.
+    await page.keyboard.press('Control+KeyK')
+    const search = menu.getByRole('combobox')
+    await search.fill('B606 review')
+    await menu.getByRole('option', { name: /Tether · B606 review/ }).click()
+    await chat('%231').waitFor()
+    const filters = menu.getByRole('group', { name: 'Show results' })
+    const filter = label => filters.getByRole('button', { name: new RegExp(`^${label}`) })
+    const filterCount = label => filter(label).locator('.command-filter-count').textContent()
+    const groups = () => menu.locator('.command-group').allTextContents()
+    const active = menu.locator('[aria-selected=true]')
+    await page.keyboard.press('Control+KeyK')
+    check('empty search hides filters', await filters.count() === 0)
+    await search.fill('606')
+    await menu.getByText('Doing B606 · Parent of all · Claude · Working', { exact: true }).waitFor()
+    check('tab first, with Doing and reviewer hints', (await groups()).join(',') === 'Tabs,Backlog,Create' &&
+      (await active.innerText()).includes('Tether Bugs') && (await active.locator('.command-type').textContent()) === 'Tab' &&
+      (await menu.getByText(/^Reviews B606/).count()) === 1)
+    check('counts exclude the backlog search and Create rows', await filterCount('All') === '3' && await filterCount('Tabs') === '2' &&
+      await filterCount('Backlog') === '1' && await filters.getByRole('button').count() === 3)
+    await search.press('Tab')
+    check('Tab reaches the filter buttons with a tab result active', await filter('All').evaluate(node => node === document.activeElement))
+    await search.focus()
+    await search.press('ArrowDown')
+    await filter('Backlog').click()
+    check('filter click narrows the rows and resets selection without leaving the search input', (await groups()).join(',') === 'Backlog,Create' &&
+      (await active.innerText()).includes('Fix touch input') && await search.getAttribute('aria-activedescendant') === 'command-0' &&
+      await search.evaluate(node => node === document.activeElement))
+    await search.press('Control+]')
+    check('Ctrl+] wraps to the next visible filter', await filter('All').getAttribute('aria-pressed') === 'true')
+    await search.press('Control+[')
+    check('Ctrl+[ wraps to the previous visible filter', await filter('Backlog').getAttribute('aria-pressed') === 'true')
+    await search.press('Control+Alt+]')
+    check('AltGr+] (Ctrl+Alt) does not change the filter', await filter('Backlog').getAttribute('aria-pressed') === 'true')
+    await search.fill('qzzzz')
+    check('active zero-hit filter stays visible with the empty message', await filterCount('Backlog') === '0' &&
+      await filters.getByRole('button').count() === 1 && await menu.getByText('Nothing matches “qzzzz”.').isVisible())
+    await search.fill('')
+    await search.fill('606')
+    check('clearing the query resets the filter and the active row', await filter('All').getAttribute('aria-pressed') === 'true' && (await active.innerText()).includes('Tether Bugs'))
+    await page.screenshot({ path: path.join(SHOTS, 'search-linked-1280.png') })
+    await search.press('Enter')
+    await chat('%230').waitFor()
+    check('Enter on 606 opens the Doing tab', !await menu.count())
+
+    await page.setViewportSize({ width: 320, height: 640 })
+    await page.keyboard.press('Control+KeyK')
+    await search.fill('backlog')
+    const result = label => menu.getByRole('option', { name: label })
+    await result(/See all 51 in the backlog/).waitFor({ state: 'attached' })
+    await result(/See all 51 on the work board/).waitFor({ state: 'attached' })
+    check('counts include all Work and Backlog hits before the cap', await filterCount('Work') === '51' && await filterCount('Backlog') === '51' &&
+      (await groups()).join(',') === 'Tabs,Commands,Work,Backlog,Create')
+    check('all groups cap Work and Backlog at six hits each', await result(/^Backlog work \d/).count() === 6 && await result(/^Backlog fixture|^Fix touch input/).count() === 6)
+    check('320px filter row wraps with no overflow and still shows the link hint', await filters.evaluate(node => {
+      const buttons = [...node.children]
+      return node.scrollWidth <= node.clientWidth && buttons.some(button => button.offsetTop !== buttons[0].offsetTop)
+    }) && !(await overflow()) && await menu.getByText(/^Doing B606/).isVisible())
+    await page.screenshot({ path: path.join(SHOTS, 'search-linked-320.png') })
+    await filter('Work').click()
+    check('Work filter shows up to 50 Work hits, See all, and Create', (await groups()).join(',') === 'Work,Create' &&
+      await result(/^Backlog work \d/).count() === 50 && await result(/See all 51 on the work board/).count() === 1)
+    await filter('Backlog').click()
+    check('Backlog filter shows up to 50 Backlog hits, See all, and Create', (await groups()).join(',') === 'Backlog,Create' &&
+      await result(/^Backlog fixture|^Fix touch input/).count() === 50 && await result(/See all 51 in the backlog/).count() === 1)
+    await page.keyboard.press('Escape')
+    await menu.waitFor({ state: 'detached' })
+    await checkDraftSaves(page, origin, check)
   } catch (error) {
     if (page) await page.screenshot({ path: path.join(SHOTS, 'error.png') }).catch(() => {})
     check('runner', false, error.message.split('\n')[0] + ' | ' + pageErrors.join('; '))
   } finally {
+    check('no page errors', !pageErrors.length, pageErrors.join('; '))
     if (page) await page.close().catch(() => {})
     if (browser) await browser.close().catch(() => {})
     if (server) { server.closeAllConnections(); await new Promise(resolve => server.close(resolve)) }

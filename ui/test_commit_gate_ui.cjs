@@ -1,17 +1,20 @@
-// The commit gate in Settings › Agents (src/CommitGate.tsx, server/commit_gate.py) against an existing build: the
+// The commit gate in Settings › Commit & merge (src/CommitGate.tsx, server/commit_gate.py) against an existing build: the
 // skeleton while it loads, the load error, the empty log, the numbers, a mode change, a failed save, the keyboard, and
 // 320 px and 1280 px without overflow, in light and dark. Every API request stays in this page's fixtures.
 // Run: cd ui && npm run test:ui (or DIST=<build> node test_commit_gate_ui.cjs).
 const http = require('node:http')
 const fs = require('node:fs/promises')
 const path = require('node:path')
-const { getBrowser, shotsDir } = require('./browser_test_helper.cjs')
+const { getBrowser, shotsDir, emptyApiFixtures, prefsStore } = require('./browser_test_helper.cjs')
 
 const DIST = path.resolve(process.env.DIST || path.join(__dirname, 'dist'))
 const SHOTS = shotsDir('commit-gate')
 const sizes = [[320, 720], [1280, 900]]
 const pane = { id: '%1', tmux_session: '$1', label: 'project:0.0', pane_name: 'Fix login', agent: 'claude', dir: '/srv/project', state: 'Idle', writable: true, thread: 't1', approval: null }
 const fixture = {
+  'autonomy/review': emptyApiFixtures['autonomy/review'],
+  reminders: emptyApiFixtures.reminders,
+  undo: emptyApiFixtures.undo,
   sessions: { sessions: [pane], default_thread: 't1' },
   chat: { messages: [], busy: false, thread: 't1', agent: 'claude', writable: true, session: '%1', earlier: 0, limit: 100, state: 'Idle', approval: null },
   footer: { observed: true, model: 'Opus 5.5', mode: 'default', notices: [] },
@@ -57,11 +60,13 @@ async function main() {
     page.on('console', message => { if (message.type() === 'error' && !message.text().includes('Failed to load resource')) pageErrors.push(message.text()) })  // the 500 and 403 here are on purpose
     await page.emulateMedia({ reducedMotion: 'reduce', colorScheme: 'light' })
     await page.routeWebSocket('**/*', socket => socket.close())
+    const prefs = prefsStore()
     await page.route('**/*', async route => {
       const request = route.request(), url = new URL(request.url())
       if (url.pathname.endsWith('/sw.js')) return route.fulfill({ status: 404, body: '' })
       if (url.pathname.includes('/api/')) {
         const endpoint = url.pathname.split('/api/')[1]
+        if (endpoint === 'prefs') return route.fulfill({ json: request.method() === 'GET' ? prefs.get() : prefs.post(request.postDataJSON()) })
         if (request.method() !== 'GET') {
           if (endpoint === 'commit-gate') {
             const body = request.postDataJSON()
@@ -70,7 +75,6 @@ async function main() {
             if (body.mode === 'enforce') load = 'fail'
             return route.fulfill({ json: gate })
           }
-          if (endpoint === 'prefs') return route.fulfill({ json: { prefs: {}, version: 1 } })
           return route.fulfill({ json: { ok: true } })
         }
         if (endpoint === 'commit-gate') {
@@ -78,7 +82,6 @@ async function main() {
           if (load === 'fail') return route.fulfill({ status: 500, json: { error: 'The server could not read the commit gate.' } })
           return route.fulfill({ json: gate })
         }
-        if (endpoint === 'prefs') return route.fulfill({ json: { prefs: {}, version: 1 } })
         if (endpoint.startsWith('chat')) return route.fulfill({ json: fixture.chat })
         if (endpoint === 'stream') return route.fulfill({ status: 204, body: '' })
         return route.fulfill({ json: fixture[endpoint] || {} })

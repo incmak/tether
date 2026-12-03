@@ -65,7 +65,7 @@ class UploadEndpointTests(unittest.TestCase):
         for item in self.patches:
             item.start()
         self.http = ThreadingHTTPServer(('127.0.0.1', 0), server.Handler)
-        threading.Thread(target=self.http.serve_forever, daemon=True).start()
+        threading.Thread(target=self.http.serve_forever, kwargs={'poll_interval': .01}, daemon=True).start()
         self.addCleanup(self.folder.cleanup)
         self.addCleanup(self.http.server_close)
         self.addCleanup(self.http.shutdown)
@@ -124,7 +124,7 @@ class TranscribeEndpointTests(unittest.TestCase):
         for item in self.patches:
             item.start()
         self.http = ThreadingHTTPServer(('127.0.0.1', 0), server.Handler)
-        threading.Thread(target=self.http.serve_forever, daemon=True).start()
+        threading.Thread(target=self.http.serve_forever, kwargs={'poll_interval': .01}, daemon=True).start()
         self.addCleanup(self.http.server_close)
         self.addCleanup(self.http.shutdown)
         self.addCleanup(lambda: [item.stop() for item in self.patches])
@@ -163,7 +163,7 @@ class UploadSignInTests(unittest.TestCase):
     def test_signed_out_requests_are_refused(self):
         with patch.object(auth, 'MODE', 'token'):
             http_server = ThreadingHTTPServer(('127.0.0.1', 0), server.Handler)
-            threading.Thread(target=http_server.serve_forever, daemon=True).start()
+            threading.Thread(target=http_server.serve_forever, kwargs={'poll_interval': .01}, daemon=True).start()
             self.addCleanup(http_server.server_close)
             self.addCleanup(http_server.shutdown)
             connection = http.client.HTTPConnection('127.0.0.1', http_server.server_address[1], timeout=5)

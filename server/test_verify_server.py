@@ -1,6 +1,7 @@
 """Test the verify server against decoys and a fresh private tmux."""
 import unittest_isolated  # noqa: F401  (B290: isolate before fixtures)
 from collections import Counter
+from contextlib import suppress
 import errno
 from http.server import BaseHTTPRequestHandler
 from io import BytesIO
@@ -9,6 +10,7 @@ import json
 import os
 from pathlib import Path
 import re
+import select
 import selectors
 import shutil
 import signal
@@ -49,12 +51,14 @@ class Configuration(unittest.TestCase):
         self.assertEqual(set(live) & set(env), {'PATH', 'HOME', 'MOBILE_TMUX_TMUX'})
 
     def test_child_requires_private_marked_root(self):
-        with tempfile.TemporaryDirectory(prefix='tv-', dir=verify_server.TEMP) as folder:
+        reader, writer = os.pipe()
+        with (os.fdopen(reader, 'rb') as stdin, os.fdopen(writer, 'wb'),
+              tempfile.TemporaryDirectory(prefix='tv-', dir=verify_server.TEMP) as folder):
             root = Path(folder)
             for bad in (Path('/'), verify_server.REAL_HOME, verify_server.REAL_HOME.parent, root / 'nested', root):
                 with self.subTest(root=bad):
                     run = subprocess.run([sys.executable, SCRIPT, '--serve', str(bad)],
-                                         capture_output=True, text=True, timeout=10)
+                                         stdin=stdin, capture_output=True, text=True, timeout=10)
                     self.assertNotEqual(run.returncode, 0)
                     self.assertIn('--serve needs', run.stderr)
             (root / verify_server.MARKER).write_text('fixture marker')
@@ -66,7 +70,7 @@ class Configuration(unittest.TestCase):
             env['TETHER_VERIFY_MARKER'] = 'fixture marker'
             env['MOBILE_TMUX_TMUX'] = '/usr/bin/tmux'
             run = subprocess.run([sys.executable, SCRIPT, '--serve', folder, '--dist', str(dist)],
-                                 env=env, capture_output=True, text=True, timeout=10)
+                                 env=env, stdin=stdin, capture_output=True, text=True, timeout=10)
             self.assertNotEqual(run.returncode, 0)
             self.assertIn('MOBILE_TMUX_TMUX and PATH must select the fixture wrapper', run.stderr)
 
@@ -216,6 +220,10 @@ BLOCKED_REQUESTS = [
     ('GET', '/terminal/live/socket', {'Upgrade': 'websocket', 'Connection': 'Upgrade'}),
     ('GET', '/mobile/api/live/agent', {}),
     ('PATCH', '/mobile/api/live/offer', {}),
+    ('GET', '/mobile/api/browser/bookmarks/unknown', {}),
+    ('POST', '/mobile/api/browser/bookmarks', {}),
+    ('POST', '/mobile/api/browser/bookmarks/add', {}),
+    ('POST', '/mobile/api/browser/bookmarks/remove', {}),
     ('GET', '/mobile/api/browser/extension/connect', {'Connection': 'Upgrade', 'Upgrade': 'websocket'}),
     ('POST', '/mobile/api/browser/extension/exchange', {}),
     ('GET', '/mobile/api/browser/live', {'Connection': 'Upgrade', 'Upgrade': 'websocket'}),
@@ -231,18 +239,21 @@ BLOCKED_REQUESTS = [
     ('GET', '/mobile/api/usage?%6cive=1', {}),
     ('POST', '/mobile/api/start', {}),
     ('POST', '/mobile/api/login/start', {}),
+    ('POST', '/mobile/api/accounts/add-token', {}),
     ('POST', '/mobile/api/reminders/add', {}),
     ('GET', '/mobile/api/friday-notes?topic=Spec', {}),
     ('POST', '/mobile/api/friday-notes/hold', {}),
     ('POST', '/mobile/api/friday-notes/drop', {}),
     ('POST', '/mobile/api/tmux-sessions', {}),
+    ('POST', '/mobile/api/unknown-fixture-route', {}),
 ]
 
 
 UI_SRC = HERE.parent / 'ui/src'
 CALL = re.compile(
-    r'\b(?<!function )(?<!wakeLock\.)(api|baseApi|request|requestIfChanged|withApproval|usePoll|'
-    r'fetch|reach|EventSource|openLive|xhr\.open|usePolling|write|act)\s*(?:<(?:[^\n]*?|[^()]*?)>\s*)?\('
+    r'\b(?<!function )(?:(?P<lock_receiver>locks|wakeLock)\s*(?:\?\.|\.)\s*)?'
+    r'(?P<helper>api|baseApi|request|requestIfChanged|withApproval|usePoll|'
+    r'fetch|reach|EventSource|openLive|xhr\.open|usePolling|write|act)\b\s*(?:<(?:[^\n]*?|[^()]*?)>\s*)?\('
 )
 JS_TOKEN = re.compile(r"""'(?:\\.|[^'\\])*'|"(?:\\.|[^"\\])*"|\x60|//[^\n]*|/\*.*?\*/|[()[\]{},]""", re.S)
 TEMPLATE_TOKEN = re.compile(r'\\.|\x60|\$\{', re.S)
@@ -257,8 +268,10 @@ COMPUTED_ROUTES = {
     # Action names come from the caller's finite set of choices.
     ('AccountLogin.tsx', 'POST', 'api', '`login/${action}`'): ('login/start', 'login/code', 'login/cancel'),
     ('AgentBrowser.tsx', 'POST', 'api', '`browser/signed/${path}`'): (
-        'browser/signed/allow', 'browser/signed/deny', 'browser/signed/end', 'browser/signed/dismiss'),
+        'browser/signed/allow', 'browser/signed/deny', 'browser/signed/end', 'browser/signed/dismiss',
+        'browser/signed/policy'),
     ('AgentBrowser.tsx', 'POST', 'api', 'path'): ('browser/agents', 'browser/ask/dismiss', 'browser/agents/setup'),
+    ('BrowserPanel.tsx', 'POST', 'act', '`browser/bookmarks/${action}`'): ('browser/bookmarks/add', 'browser/bookmarks/remove'),
     ('ExplorerPhone.tsx', 'POST', 'write', '`files/${mode}`'): ('files/copy', 'files/move'),
     ('Project.tsx', 'POST', 'api', '`projects/${path}`'): (
         'projects/note', 'projects/note-delete', 'projects/pin', 'projects/unpin',
@@ -342,6 +355,7 @@ COMPUTED_ROUTES = {
     ('work.ts', 'GET', 'api', 'BOARD_PATH'): ('work/board',),
     # Forwarding helpers. Their call sites supply the route and are scanned separately.
     ('App.tsx', 'POST', 'request', 'path'): (),
+    ('BrowserPopout.tsx', 'POST', 'request', 'path'): (),
     ('BrowserPanel.tsx', 'POST', 'baseApi', "body === undefined ? `${path}${path.includes('?') ? '&' : '?'}browser=${which}` : path"): (),
     ('BrowserPanel.tsx', 'POST', 'api', 'path'): (),
     ('Chat.tsx', 'POST', 'api', 'path'): (),
@@ -451,7 +465,10 @@ def ui_route_calls(file, source):
     relative.update(wrappers)
     handled = []
     for match in CALL.finditer(source):
-        helper = match[1]
+        helper = match['helper']
+        # Browser lock requests take a lock name, including when navigator.locks is stored in `locks`.
+        if helper == 'request' and match['lock_receiver']:
+            continue
         if helper in {'write', 'act'} and helper not in wrappers:
             continue
         args = list(islice(js_arguments(source, match.end()), 4 if helper in relative else 2))
@@ -503,6 +520,18 @@ def ui_route_calls(file, source):
 
 
 class RouteGate(unittest.TestCase):
+    def test_lock_requests_do_not_hide_http_requests(self):
+        source = '''navigator.locks.request(BROWSER_WINDOW, options, open)
+locks?.request(otherName, options, play)
+navigator.wakeLock.request('screen')
+request('unknown-fixture-route', body)
+http.request(computedPath, body)
+'''
+        self.assertEqual(list(ui_route_calls('fixture.ts', source)), [
+            (4, 'POST', 'unknown-fixture-route', None),
+            (5, 'POST', None, ('request', 'computedPath')),
+        ])
+
     def test_ui_api_routes_are_classified(self):
         files = sorted(path for path in UI_SRC.rglob('*')
                        if path.suffix in {'.ts', '.tsx', '.js', '.jsx', '.css', '.html'})
@@ -595,6 +624,8 @@ handler = verify_server.fixture_handler(server.Handler, root, '%17')
 with patch.object(server.Handler, 'do_GET', side_effect=AssertionError('real route ran')), \
      patch.object(verify_server.time, 'time', return_value=1234):
     for path, expected in (
+        ('browser/bookmarks?browser=test', {'bookmarks': []}),
+        ('browser/bookmarks?browser=signed', {'bookmarks': []}),
         ('codex-runs?session=%259', {'pane': '%17', 'running': 0, 'runs': []}),
         ('host', {'name': 'Fixture', 'resources': False, 'terminal': False, 'office': False}),
         ('reminders', {'reminders': [], 'deleted': [], 'now': 1234}),
@@ -1000,7 +1031,7 @@ try:
         server.friday_proxy.URL = f'http://127.0.0.1:{outside.server_port}'
         threads = []
         for listener in (outside, fixture):
-            thread = threading.Thread(target=listener.serve_forever)
+            thread = threading.Thread(target=listener.serve_forever, kwargs={'poll_interval': .01})
             thread.start()
             threads.append(thread)
         try:
@@ -1079,8 +1110,8 @@ class Boot(unittest.TestCase):
                                    pass_fds=pass_fds)
         return process, root
 
-    def start(self):
-        process, _ = self.launch()
+    def start(self, launcher=(SCRIPT,)):
+        process, _ = self.launch(launcher)
 
         def stop():
             if process.poll() is None:
@@ -1105,6 +1136,70 @@ class Boot(unittest.TestCase):
                 data.extend(block)
         self.assertIn(b'\n', data, stop() if b'\n' not in data else '')
         return process, json.loads(data.splitlines()[0])
+
+    def require_pidfd(self):
+        if not hasattr(os, 'pidfd_open'):
+            self.skipTest('pidfd_open is unavailable')
+        try:
+            os.close(os.pidfd_open(os.getpid()))
+        except OSError as exc:
+            if exc.errno != errno.ENOSYS:
+                raise
+            self.skipTest('pidfd_open is unavailable')
+
+    def assert_child_exits_after_launcher_kill(self, process, pid):
+        child = os.pidfd_open(pid)
+        self.addCleanup(os.close, child)
+        exited = False
+        try:
+            process.kill()
+            self.assertEqual(process.wait(timeout=15), -signal.SIGKILL)
+            exited = bool(select.select([child], [], [], 15)[0])
+            self.assertTrue(exited, 'HTTP child survived the launcher SIGKILL')
+        finally:
+            if not exited:
+                with suppress(ProcessLookupError):
+                    signal.pidfd_send_signal(child, signal.SIGKILL)
+                self.assertTrue(select.select([child], [], [], 5)[0], 'Could not stop the test HTTP child')
+
+    def test_http_child_exits_when_launcher_is_killed(self):
+        self.require_pidfd()
+        process, info = self.start()
+        self.assert_child_exits_after_launcher_kill(process, info['pid'])
+
+    def test_http_child_exits_when_launcher_is_killed_during_boot(self):
+        self.require_pidfd()
+        launcher = '''
+import os, subprocess, sys
+sys.path.insert(0, os.path.dirname(sys.argv.pop(1)))
+import verify_server
+
+before_ready = """
+import json, os, sys, threading
+sys.path.insert(0, os.path.dirname(sys.argv.pop(1)))
+import verify_server
+
+check_root = verify_server.check_root
+def held_root(*args):
+    check_root(*args)
+    print(json.dumps({'pid': os.getpid(), 'stage': 'check_root'}), flush=True)
+    threading.Event().wait()
+
+verify_server.check_root = held_root
+sys.exit(verify_server.main())
+"""
+popen = subprocess.Popen
+def held(args, **kwargs):
+    if '--serve' in args:
+        return popen([*args[:2], '-c', before_ready, *args[2:]], **kwargs)
+    return popen(args, **kwargs)
+
+subprocess.Popen = held
+sys.exit(verify_server.main())
+'''
+        process, info = self.start(('-c', launcher, SCRIPT))
+        self.assertEqual(info['stage'], 'check_root')
+        self.assert_child_exits_after_launcher_kill(process, info['pid'])
 
     def request(self, info, path, method='GET', body=None, cookie=True):
         origin = f'http://127.0.0.1:{info["port"]}'

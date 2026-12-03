@@ -3,7 +3,7 @@
 // Run: npm run build -- --outDir <dir>, then DIST=<dir> node test_session_details_ui.cjs. Request routes serve the build.
 const fs = require('node:fs/promises')
 const path = require('node:path')
-const { getBrowser, shotsDir, prefsStore } = require('./browser_test_helper.cjs')
+const { getBrowser, shotsDir, prefsStore, emptyApiFixtures } = require('./browser_test_helper.cjs')
 
 const DIST = path.resolve(process.env.DIST || path.join(__dirname, 'dist'))
 const SHOTS = shotsDir('session-brief')
@@ -16,6 +16,10 @@ function fixture(endpoint, url) {
   const agent = state.agent || pane.agent
   const footer = { observed: true, model: agent === 'codex' ? 'GPT-6.2-Sol' : 'Opus 5.5', effort: 'high', tier: state.tier, mode: 'default', context: { percent: 42 }, goal: state.goal ? 'active' : undefined, tasks: state.tasks, task_details: [], ide: state.ide }
   const fixtures = {
+    'autonomy/review': emptyApiFixtures['autonomy/review'],
+    live: { goal: null, tasks: [] },
+    reminders: emptyApiFixtures.reminders,
+    undo: emptyApiFixtures.undo,
     sessions: { sessions: [{ ...pane, agent, thread: state.thread, finished: now() - 300, brief: state.brief }], default_thread: state.thread },
     chat: { messages: [], earlier: 0, limit: 40, session: pane.id, thread: state.thread, agent, state: 'Idle', writable: true, footer: agent === 'codex' ? footer : undefined },
     footer,
@@ -247,7 +251,7 @@ async function main() {
       if (tier) check(`${width}px ${tier}: correct tier word`, await word.textContent() === tier)
       if (tier === 'fast') {
         await pill.press('Enter')
-        const picker = page.locator('dialog.model-sheet[open]')
+        const picker = page.locator('dialog.model-pop[open]')
         await picker.waitFor()
         await page.keyboard.press('Escape')
         await picker.waitFor({ state: 'detached' })

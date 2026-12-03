@@ -3,7 +3,7 @@ const assert = require('node:assert/strict')
 const http = require('node:http')
 const fs = require('node:fs/promises')
 const path = require('node:path')
-const { getBrowser, serveLocal } = require('./browser_test_helper.cjs')
+const { getBrowser, serveLocal, prefsStore } = require('./browser_test_helper.cjs')
 
 const DIST = path.resolve(process.env.DIST || path.join(__dirname, 'dist'))
 const TIMEOUT = 10000
@@ -14,7 +14,6 @@ const fixture = {
   chat: { messages: [], busy: false, thread: pane.thread, agent: pane.agent, writable: true,
     session: pane.id, earlier: 0, limit: 100, state: pane.state, approval: null },
   footer: { observed: true, model: 'Claude', mode: 'default', notices: [] },
-  prefs: { prefs: {}, version: 1 },
   'projects/marks': {}, 'projects/backlog': { text: '' }, 'side-shells': { shells: [] },
   'work/board': { revision: 1, projects: [], items: [], stages: [] },
   update: { current: '0.0.0', latest: '0.0.0', available: false },
@@ -232,11 +231,11 @@ async function pushDuringLeave(page, url) {
 const cases = [
   ['Settings Escape during reload', { width: 1280, height: 900 }, async (page, url) => {
     await openChat(page, url)
-    await page.getByRole('button', { name: 'Settings', exact: true }).click()
+    await page.locator('.app-rail').getByRole('button', { name: 'Settings', exact: true }).click()
     const settings = page.getByRole('dialog', { name: 'Settings', exact: true })
     await page.waitForFunction(() => history.state?.layer === 1)
     const openedState = await page.evaluate(() => history.state)
-    await settings.getByRole('button', { name: /^About & system/ }).click()
+    await settings.getByRole('button', { name: 'About & updates', exact: true }).click()
     url = page.url()
     const finished = page.waitForEvent('requestfinished', { predicate: request => request.isNavigationRequest() && request.url() === url })
     const failed = page.waitForEvent('requestfailed', { predicate: request => request.isNavigationRequest() && request.url() === url })
@@ -393,11 +392,13 @@ async function main() {
         await page.setViewportSize(viewport)
         await page.emulateMedia({ reducedMotion: 'reduce', colorScheme: 'light' })
         await page.routeWebSocket('**/*', socket => socket.close())
+        const prefs = prefsStore()
         await page.route('**/*', async route => {
           const { pathname, origin: requestOrigin } = new URL(route.request().url())
           if (requestOrigin !== origin) return route.abort('blockedbyclient')
           if (pathname.includes('/api/')) {
             const endpoint = pathname.split('/api/')[1]
+            if (endpoint === 'prefs') return route.fulfill({ json: route.request().method() === 'GET' ? prefs.get() : prefs.post(route.request().postDataJSON()) })
             if (endpoint === 'stream') return route.fulfill({ status: 204, body: '' })
             return route.fulfill({ json: fixture[endpoint] ?? {} })
           }

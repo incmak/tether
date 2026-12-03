@@ -1,5 +1,6 @@
 """Quiet, fail-open agent hook capture and read-only live state."""
 import json
+import math
 import os
 from pathlib import Path
 import re
@@ -18,10 +19,80 @@ MODES = {'default': '', 'plan': '⏸ plan mode on', 'acceptEdits': '⏵⏵ accep
          'bypassPermissions': '⏵⏵ bypass permissions on'}
 # Slow thinking/replies can take many minutes; bound missed turn events at 30m.
 TURN_MAX_AGE = 1800
+LINEAGE_DEPTH = 32
+LINEAGE_HISTORY = 8
+LINEAGE_FRESH = 5  # seconds: a hook's own wrapper processes start this close to the hook
+PROC = Path('/proc')
 
 
 def valid_session(session):
     return isinstance(session, str) and re.fullmatch(r'[a-zA-Z0-9-]+', session)
+
+
+def valid_process_identity(pid, started):
+    return (type(pid) is int and pid > 1 and isinstance(started, str)
+            and re.fullmatch(r'[0-9]+(?:\.[0-9]{6})?', started) is not None)
+
+
+def valid_lineage(lineage):
+    if not isinstance(lineage, list) or len(lineage) > LINEAGE_HISTORY:
+        return False
+    for item in lineage:
+        if not isinstance(item, dict):
+            return False
+        at, chain = item.get('at'), item.get('chain')
+        if (type(at) not in (int, float) or type(at) is float and not math.isfinite(at)
+                or not isinstance(chain, list) or not 0 < len(chain) <= LINEAGE_DEPTH):
+            return False
+        if not all(isinstance(pair, list) and len(pair) == 2 and valid_process_identity(*pair) for pair in chain):
+            return False
+    return True
+
+
+def _proc_stat(pid, proc):
+    """(parent pid, start ticks) from /proc/PID/stat. The start ticks are what procinfo.start_ticks returns."""
+    data = (proc / str(pid) / 'stat').read_bytes()
+    fields = data[data.rindex(b')') + 2:].split()
+    return int(fields[1]), fields[19].decode('ascii')
+
+
+def process_lineage(proc=None):
+    """[pid, start ticks] of the hook's ancestors, nearest first.
+
+    The agent starts each hook through a new short-lived wrapper (Claude Code: `/bin/sh -c`). Leave out the leading
+    ancestors that started less than LINEAGE_FRESH seconds before the hook, so one session keeps one chain across
+    its events. macOS has no /proc: it records nothing (B570 limit; see the backlog)."""
+    chain = []
+    if sys.platform == 'darwin':
+        return chain
+    proc = PROC if proc is None else proc
+    try:
+        _, own = _proc_stat('self', proc)
+        cut = int(own) - LINEAGE_FRESH * os.sysconf('SC_CLK_TCK')
+        pid, fresh = os.getppid(), True
+        for _ in range(2 * LINEAGE_DEPTH):
+            if pid <= 1 or len(chain) >= LINEAGE_DEPTH:
+                break
+            parent, started = _proc_stat(pid, proc)
+            if not valid_process_identity(pid, started):
+                break
+            fresh = fresh and int(started) >= cut
+            if not fresh:
+                chain.append([pid, started])
+            pid = parent
+    except (OSError, ValueError, IndexError, UnicodeDecodeError):
+        pass  # Keep the pairs read before the process lookup failed.
+    return chain
+
+
+def update_lineage(state, now):
+    lineage = state.get('lineage', [])
+    if not valid_lineage(lineage):
+        state.pop('lineage')
+        lineage = []
+    chain = process_lineage()
+    if chain and (not lineage or chain != lineage[-1]['chain']):
+        state['lineage'] = (lineage + [{'at': now, 'chain': chain}])[-LINEAGE_HISTORY:]
 
 
 def short(value):
@@ -85,13 +156,16 @@ def update(state, data, now):
     event, agent = data['hook_event_name'], data.get('agent_id')
     update_tasks(state, data, now)
     # Subagent tool context must not replace the main session's mode or effort.
-    if not agent and now >= state.get('settings_at', 0):
-        if data.get('permission_mode') in MODES:
-            state['mode'] = MODES[data['permission_mode']]
+    if not agent:
+        if now >= state.get('settings_at', 0):
+            if data.get('permission_mode') in MODES:
+                state['mode'] = MODES[data['permission_mode']]
+            state['settings_at'] = now
         effort = data.get('effort')
-        if isinstance(effort, dict) and effort.get('level') in ('low', 'medium', 'high', 'xhigh', 'max'):
+        if (now >= state.get('effort_at', 0) and isinstance(effort, dict)
+                and effort.get('level') in ('low', 'medium', 'high', 'xhigh', 'max')):
             state['effort'] = effort['level']
-        state['settings_at'] = now
+            state['effort_at'] = now
     if event == 'Notification' and data.get('notification_type') not in ('permission_prompt', 'idle_prompt'):
         return
     # Settings changes cannot revive an old turn.
@@ -211,6 +285,7 @@ def capture(data, now=None, agent='claude'):
             state = {'session_id': session}
         state['agent'] = agent
         update(state, data, now)
+        update_lineage(state, now)
         temporary = folder / (session + '.' + str(os.getpid()) + '.tmp')
         try:
             with os.fdopen(os.open(temporary, os.O_CREAT | os.O_TRUNC | os.O_WRONLY, 0o600), 'w') as stream:
@@ -257,16 +332,8 @@ def elapsed(started, now):
     return f'{seconds // 60}m {seconds % 60}s' if seconds >= 60 else f'{seconds}s'
 
 
-def codex_transcript_newer(path, reported):
-    """Read at most 256 KiB; only rollout lifecycle records invalidate hooks."""
+def _newer_codex_event(tail, reported):
     from datetime import datetime
-    with open(path, 'rb') as stream:
-        stream.seek(0, 2)
-        start = max(0, stream.tell() - 262144)
-        stream.seek(start)
-        tail = stream.read(262144)
-    if start:
-        tail = tail.partition(b'\n')[2]
     for line in tail.splitlines():
         try:
             record = json.loads(line)
@@ -280,7 +347,19 @@ def codex_transcript_newer(path, reported):
     return False
 
 
-def codex_live(entry, now=None):
+def codex_transcript_newer(path, reported, *, parse_screen=None):
+    """Read at most 256 KiB; only rollout lifecycle records invalidate hooks."""
+    with open(path, 'rb') as stream:
+        stream.seek(0, 2)
+        start = max(0, stream.tell() - 262144)
+        stream.seek(start)
+        tail = stream.read(262144)
+    if start:
+        tail = tail.partition(b'\n')[2]
+    return parse_screen(_newer_codex_event, tail, reported) if parse_screen else _newer_codex_event(tail, reported)
+
+
+def codex_live(entry, now=None, *, parse_screen=None):
     """Return trusted Codex lifecycle state, or let callers use their fallback."""
     if entry.get('ambiguous') or not valid_session(entry.get('thread')):
         return None
@@ -301,7 +380,7 @@ def codex_live(entry, now=None):
             return None
         if state.get('busy') and not tools and now - reported > TURN_MAX_AGE:
             return None
-        if entry.get('transcript') and codex_transcript_newer(entry['transcript'], reported):
+        if entry.get('transcript') and codex_transcript_newer(entry['transcript'], reported, parse_screen=parse_screen):
             return None
         tool = max(tools.values(), key=lambda item: item['started']) if tools else None
         return {'busy': bool(state.get('busy')), 'waiting': bool(state.get('waiting')),
@@ -363,7 +442,22 @@ def install_codex():
     return added
 
 
-def overlay(config, result, now=None, screen_read_at=None):
+def with_effort(result, metrics, state=None):
+    """Prefer the newer settings observation, then fall back to the screen."""
+    from claude_usage import effort_level  # Only the server calls this. The standalone hook can run with python -I.
+
+    state = state or {}
+    level = effort_level(metrics)
+    reported = metrics.get('reported_at')
+    effort_at = state.get('effort_at')  # An older state file has no timestamp for its stored effort.
+    if level is not None and (effort_at is None or (type(reported) in (int, float) and reported > effort_at)):
+        return dict(result, effort=level)
+    if 'effort' in state:
+        return dict(result, effort=state['effort'])
+    return result
+
+
+def overlay(config, result, now=None, screen_read_at=None, *, metrics=None):
     """Keep the existing footer schema and screen fields outside hook coverage."""
     if config.get('agent') != 'claude' or config.get('ambiguous') or not valid_session(config.get('thread')):
         return result
@@ -372,14 +466,15 @@ def overlay(config, result, now=None, screen_read_at=None):
     if bridge_waiting:
         result = dict(result, spinner=None, running=None)
     import paths
+    metrics = metrics or {}
     now = time.time() if now is None else now
     try:
         state = json.loads((paths.CACHE / 'hooks' / (config['thread'] + '.json')).read_text())
         reported = state['reported_at']
         age = now - reported
         if state['session_id'] != config['thread'] or state.get('ended') or age < 0:
-            return result
-        merged = dict(result)
+            return with_effort(result, metrics)
+        merged = with_effort(dict(result), metrics, state)
         denied = state.get('denied')
         if (denied and denied['at'] > state.get('prompt_at', 0)
                 and 0 <= now - denied['at'] <= TURN_MAX_AGE):
@@ -400,9 +495,8 @@ def overlay(config, result, now=None, screen_read_at=None):
                 'command': denied.get('command', ''),
                 'reason': re.sub(r'^Auto mode:\s*', '', denied['reason']).replace('[', '').replace(']', '').strip(),
                 'at': denied['at']}
-        for key in ('mode', 'effort'):
-            if key in state:
-                merged[key] = state[key]
+        if 'mode' in state:
+            merged['mode'] = state['mode']
         # Shift+Tab has no hook. Only a later, explicitly parsed mode line wins;
         # an empty mode may mean a dialog or a clipped footer, not default mode.
         if ('mode' in state and result.get('mode') and screen_read_at is not None
@@ -456,7 +550,7 @@ def overlay(config, result, now=None, screen_read_at=None):
                 merged['agents'].append({'name': agent['name'], 'task': '', 'detail': elapsed(agent['started'], now), 'main': False})
         return merged
     except (OSError, ValueError, TypeError, KeyError, AttributeError):
-        return result
+        return with_effort(result, metrics)
 
 
 def crons(config, now=None):

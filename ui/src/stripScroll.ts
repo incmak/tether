@@ -1,4 +1,4 @@
-// Desktop: a two-finger trackpad swipe over a chat's stack row or tab strip scrolls that strip (Settings › Sessions &
+// Desktop: a two-finger trackpad swipe over a chat's stack row or tab strip scrolls that strip (Settings › Sidebar &
 // chat). It never switches tabs and never goes Back or Forward. Elsewhere on the page the swipe stays the browser's
 // Back and Forward (B81: the root lets x overscroll through, index.css).
 //
@@ -21,14 +21,13 @@ export const BAND = 10
 export const QUIET_MS = 160
 const LINE = 16, PAGE = 400
 
-/** The strips that scroll, children of the chat panel: the stack row and the tab strip (inside .group-strip, which is
- * display: contents, when there are stacks). */
-export const STRIPS = ':scope > .group-row, :scope > .pane-tabs, :scope > .group-strip > .pane-tabs'
+/** The scrollable stack row and tab strip, including the strip inside the compact header. */
+export const STRIPS = ':scope > .group-row, :scope > .pane-tabs, :scope > .group-strip > .pane-tabs, :scope > .chat-header .pane-tabs'
 /** The header parts, children of the chat panel, that listen. A swipe there outside the strips' zone does nothing
  * (no Back/Forward). .group-strip is display: contents: a listener there has no box, so Chromium would not wait for it
  * and preventDefault would not stop Back. Its children listen instead. */
 export const HEADER = ':scope > .chat-header, :scope > .group-row, :scope > .group-strip > *, :scope > .pane-tabs'
-/** Parents whose children come and go with the tabs: .group-strip (the panel itself is watched too). */
+/** Parents whose children come and go with the tabs (the panel itself is watched too). */
 export const PARENTS = ':scope > .group-strip'
 /** Targets that keep the wheel: the header's open menu and dialogs. */
 export const SKIP = '.keys-menu, [role="menu"], [role="dialog"], dialog'

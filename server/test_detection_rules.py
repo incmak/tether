@@ -15,7 +15,7 @@ import terminal_replies
 # Literal source text copied from the original Python definitions and calls.
 # module, (rules file, JSON name), public attribute, original text, original flags
 ORIGINALS = [
-    ('terminal_input', ('common', 'WORKING'), 'WORKING', (r'Working \(|esc to interrupt|(?m:^\s*[✻✶✽✢·*●]\s+[A-Z][a-z]+(?:ing|ed)?…)'), re.I),
+    ('terminal_input', ('claude', 'SPINNER'), 'CLAUDE_SPINNER', (r"^[✻✶✽✢·*]\s+[A-Z][\w']*…"), 0),
     ('terminal_input', ('common', 'APPROVAL_QUESTION'), 'APPROVAL_QUESTION', (r'^(?:Claude has written up a plan.*Would you like to proceed|Ready to code\?|Quick safety check|'
     r'Run this command\?|Would you like to \w+|Do you want to (?:proceed|allow|approve|make this edit|create)|'
     r'Do you trust|Trust this (?:folder|directory|project)|Allow access to|Allow this|'
@@ -27,6 +27,7 @@ ORIGINALS = [
     ('terminal_input', ('common', 'INPUT_HINT'), 'INPUT_HINT', (r'esc Close|↑/↓ Scroll|Enter to (?:select|confirm|continue)|↑/?↓ (?:to )?(?:navigate|select)|enter Select|Esc to cancel|press enter|press any key|'
                         r'\benter\s+\S+\s*[·•]\s*esc\b|'
                         r'Keyboard:|\(y/n\)|\[y/n\]|\(yes/no\)'), re.I),
+    ('terminal_input', ('common', 'KEY_HINT_FOOTER'), 'KEY_HINT_FOOTER', (r'(?:Esc to cancel · Tab to amend|s to use this session only · Enter to save · Esc to cancel|Enter to select · ↑/↓ to navigate · Esc to cancel|Enter to select · ↑/↓ to navigate · ctrl\+g to edit in Vim · Esc to cancel|Enter to select · Tab/Arrow keys to navigate · Esc to cancel|Enter to select · Tab/Arrow keys to navigate · ctrl\+g to edit in Vim · Esc to cancel|enter continue · esc skip|enter select · esc back)'), re.I),
     ('terminal_input', ('common', 'RULE_LINE'), 'RULE_LINE', (r'^[\s─━│┃╭╮╰╯┌┐└┘├┤┬┴┼═║-]*$'), 0),
     ('terminal_input', ('common', 'PICKER_CURSOR'), 'PICKER_CURSOR', (r'^\s*[❯›]\s+(\S.*)$'), 0),
     ('terminal_input', ('common', 'PICKER_MORE'), 'PICKER_MORE', (r'^\s*([↑↓])\s+(\d+)\s+more\s*$'), 0),
@@ -40,12 +41,13 @@ ORIGINALS = [
     ('terminal_input', ('common', 'MENU_HINT_START'), 'MENU_HINT_START', (r'^\s*enter\b'), re.I),
     ('terminal_input', ('common', 'PARTIAL_PICKER_HINT'), 'PARTIAL_PICKER_HINT', (r'\bEnter\s+to\b'), re.I),
     ('terminal_input', ('claude', 'PLAN_MENU_OPTION'), 'PLAN_MENU_OPTION', (r'\bkeep planning\b|tell Claude what to change'), re.I),
-    ('terminal_input', ('antigravity', 'AGY_BUSY'), 'AGY_BUSY', (r'esc to cancel|Loading\.\.\.|Working'), 0),
     ('needs', ('common', 'GENERIC'), 'GENERIC', (r'^(?:Do you want to proceed\?|Would you like to proceed\?|Permission rule .*|Requesting permission for:?)$'), re.I),
     ('model_picker', ('common', 'MODEL_NUMBERED'), 'NUMBERED', (r'^\s*(?P<mark>[❯›>↓↑]?)\s*(?P<number>\d+)[.)]\s+(?P<body>\S.*)$'), 0),
     ('model_picker', ('common', 'MODEL_LEVEL_IN_NAME'), 'LEVEL_IN_NAME', (r'\((?:minimal|low|medium|high|xhigh)\)\s*$'), re.I),
     ('model_picker', ('common', 'MODEL_CONFIRMATION'), 'CONFIRMATION', (r'\b(set model|kept model|model (set|changed)|changed model|model to|effort (set|changed))\b'), re.I),
     ('model_picker', ('claude', 'MODEL_MORE'), 'MORE', (r'…\s*\+(\d+)\s+models'), 0),
+    ('model_picker', ('claude', 'MODEL_MORE_ABOVE'), 'MORE_ABOVE', (r'^\s*↑\s+(\d+)\s+more\s*$'), 0),
+    ('model_picker', ('claude', 'MODEL_MORE_BELOW'), 'MORE_BELOW', (r'^\s*↓\s+(\d+)\s+more\s*$'), 0),
     ('model_picker', ('claude', 'MODEL_EFFORT'), 'MODEL_EFFORT', (r'(?P<level>extra\s+high|[A-Za-z]+)\s+effort(?:\s+\(default\))?\s+←/→'), re.I),
     ('model_picker', ('antigravity', 'MODEL_CURRENT'), 'MODEL_CURRENT', (r'\(curr'), 0),
     ('permissions_dialog', ('claude', 'PERMISSIONS_TAB_ROW'), 'TAB_ROW', (r'^\s*Permissions\s{2,}(Recently blocked|Allow)\b'), 0),
@@ -115,8 +117,6 @@ class ShippedRulesTests(unittest.TestCase):
                               (terminal_replies.SPINNER, 'esc to interrupt')]:
             with self.subTest(pattern=pattern.pattern):
                 self.assertIsNotNone(pattern.search(text))
-        self.assertIsNone(terminal.AGY_BUSY.search('working'))
-        self.assertIsNotNone(terminal.AGY_BUSY.search('Working'))
 
     def test_numbered_and_trust_approvals(self):
         for screen in ('Do you want to proceed?\n❯ 1. Yes\n  2. No',

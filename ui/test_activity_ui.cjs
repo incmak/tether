@@ -1,10 +1,10 @@
-// Activity time (Settings › About & system) and the activity ping against an existing build. Every API request stays
+// Activity time (Settings › Usage tracking) and the activity ping against an existing build. Every API request stays
 // in this page's fixtures; no terminal is touched and nothing is published.
 // Run: cd ui && npm run test:ui (or node test_activity_ui.cjs against an existing build).
 const http = require('node:http')
 const fs = require('node:fs/promises')
 const path = require('node:path')
-const { getBrowser, shotsDir } = require('./browser_test_helper.cjs')
+const { getBrowser, shotsDir, emptyApiFixtures, prefsStore } = require('./browser_test_helper.cjs')
 
 const DIST = path.resolve(process.env.DIST || path.join(__dirname, 'dist'))
 const SHOTS = shotsDir('activity-time')
@@ -12,6 +12,10 @@ const sizes = [[320, 720], [1280, 900]]
 const paneA = { id: '%1', tmux_session: '$1', label: 'project:0.0', pane_name: 'Fix login', agent: 'claude', dir: '/srv/project', state: 'Idle', writable: true, thread: 't1', approval: null }
 const paneB = { id: '%2', tmux_session: '$1', label: 'project:0.1', pane_name: 'Docs pass', agent: 'codex', dir: '/srv/docs', state: 'Idle', writable: true, thread: 't2', approval: null }
 const fixture = {
+  audit: { entries: [], next: null, retention_days: 90, facets: { kinds: [], projects: [], actors: [] } },
+  'autonomy/review': emptyApiFixtures['autonomy/review'],
+  reminders: emptyApiFixtures.reminders,
+  undo: emptyApiFixtures.undo,
   sessions: { sessions: [paneA, paneB], default_thread: 't1' },
   chat: { messages: [], busy: false, thread: 't1', agent: 'claude', writable: true, session: '%1', earlier: 0, limit: 100, state: 'Idle', approval: null },
   footer: { observed: true, model: 'Opus 5.5', mode: 'default', notices: [] },
@@ -24,7 +28,6 @@ const fixture = {
   'work/board': { projects: [], items: [] },
 }
 const mime = { '.html': 'text/html', '.js': 'text/javascript', '.css': 'text/css', '.svg': 'image/svg+xml', '.png': 'image/png', '.json': 'application/json', '.webmanifest': 'application/manifest+json' }
-let prefs = {}, version = 1
 const publishOff = { folder: '', file: 'tether-activity.json', busy: false, pending: false, published: null, last: null }
 const sampleDays = Array.from({ length: 14 }, (_, i) => ({ day: `2026-11-${String(2 + i).padStart(2, '0')}`, you: i * 1500, agents: i * 3000 }))
 const sampleProjects = [{ name: 'a-project-with-a-very-long-name-that-must-not-overflow-the-settings-sheet', you: 7200, agents: 36000 }, { name: 'tether', you: 3600, agents: 0 }]
@@ -58,6 +61,7 @@ async function main() {
     page.on('console', message => { if (message.type() === 'error' && !message.text().includes('status of 400')) pageErrors.push(message.text()) })
     await page.emulateMedia({ reducedMotion: 'reduce', colorScheme: 'light' })
     await page.routeWebSocket('**/*', socket => socket.close())
+    let prefs = prefsStore({ zone: activity.zone })
     await page.route('**/*', async route => {
       const request = route.request(), url = new URL(request.url())
       if (url.pathname.endsWith('/sw.js')) return route.fulfill({ status: 404, body: '' })
@@ -66,9 +70,9 @@ async function main() {
         if (request.method() !== 'GET') {
           const body = request.postDataJSON(); posts.push({ endpoint, body })
           if (endpoint === 'prefs') {
-            prefs = { ...prefs, ...body.changes }; version++
-            activity = { ...activity, enabled: prefs.activity === true, agents: prefs.activityAgents === true }
-            return route.fulfill({ json: { prefs, version } })
+            const saved = prefs.post(body)
+            activity = { ...activity, enabled: saved.prefs.activity === true, agents: saved.prefs.activityAgents === true }
+            return route.fulfill({ json: saved })
           }
           if (endpoint === 'activity') return route.fulfill({ json: { sent: true, reason: '' } })
           if (endpoint === 'activity/publish') {
@@ -78,7 +82,7 @@ async function main() {
           }
           return route.fulfill({ json: { ok: true } })
         }
-        if (endpoint === 'prefs') return route.fulfill({ json: { prefs, version, zone: activity.zone } })
+        if (endpoint === 'prefs') return route.fulfill({ json: prefs.get() })
         if (endpoint === 'activity') return route.fulfill({ json: activity })
         if (endpoint.startsWith('chat')) return route.fulfill({ json: fixture.chat })
         if (endpoint === 'stream') return route.fulfill({ status: 204, body: '' })
@@ -108,7 +112,7 @@ async function main() {
     for (const [width, height] of sizes) {
       const at = `${width}px`
       const zone = width === 320 ? 'Asia/Kolkata' : 'America/New_York'
-      prefs = { selected: '%1' }; version++
+      prefs = prefsStore({ prefs: { selected: '%1' }, version: prefs.get().version + 1, zone })
       activity = { ...activity, zone, enabled: false, agents: false, since: null, days: [], projects: [], publish: publishOff }
       posts.length = 0
       await page.setViewportSize({ width, height })

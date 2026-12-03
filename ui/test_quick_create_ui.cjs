@@ -4,7 +4,7 @@
 const http = require('node:http')
 const fs = require('node:fs/promises')
 const path = require('node:path')
-const { getBrowser, serveLocal, shotsDir } = require('./browser_test_helper.cjs')
+const { getBrowser, serveLocal, shotsDir, emptyApiFixtures, prefsStore } = require('./browser_test_helper.cjs')
 
 const DIST = path.resolve(process.env.DIST || path.join(__dirname, 'dist'))
 const SHOTS = shotsDir('search-anywhere')
@@ -12,12 +12,15 @@ const ids = { tether: '$1', blender: '$2' }
 const pane = (id, session, name, extra = {}) => ({ id, tmux_session: ids[session], label: `${session}:0.${id.slice(1)}`, ask: null, agent: 'claude', dir: `/srv/${session}`, state: 'Idle', writable: true, thread: `t${id.slice(1)}`, approval: null, pane_name: name, ...extra })
 const panes = [pane('%1', 'tether', 'Voice mode latency', { group: 'g1' }), pane('%2', 'tether', 'Release notes'), pane('%4', 'blender', 'Render farm')]
 const fixture = {
+  'autonomy/review': emptyApiFixtures['autonomy/review'],
+  reminders: emptyApiFixtures.reminders,
+  undo: emptyApiFixtures.undo,
   sessions: { default_thread: null, sessions: panes, groups: { $1: [{ id: 'g1', name: 'Audio stack', project: '' }] } },
   footer: { observed: false, notices: [] },
   subagents: { main: { model: null, context: null, title: null }, agents: [], tasks: [] },
   catalog: { commands: [], plugins: [], mcp: [], note: '' }, 'codex-runs': { pane: '', running: 0, runs: [] },
   'work/board': { revision: 1, projects: [], items: [], stages: [] },
-  prefs: { prefs: {}, version: 1 }, 'projects/marks': {}, 'side-shells': { shells: [] },
+  'projects/marks': {}, 'side-shells': { shells: [] },
   update: { current: '0.0.0', latest: '0.0.0', available: false }, host: { name: 'Test server', office: false },
   'browser/agents': { enabled: false, available: false, reason: 'off', agents: [], asks: [] },
   'browser/signed/access': { browser: 'signed', requests: [], grants: [], ended: [] }, usage: { claude: null, codex: null },
@@ -32,6 +35,8 @@ async function main() {
   // Each test sets how the quick-tab endpoints answer.
   let routeAnswer = { place: audio, source: 'ai' }, routeDelay = 0, startFails = 0
   let backlogPending
+  // Held answers: routeGate for quick-tab/route, startGate for the start of startGate.message.
+  let routeGate, startGate
   const check = (name, ok, why = '') => { if (ok) console.log(`ok ${name}`); else { failed++; console.log(`FAIL ${name} ${why}`) } }
   try {
     await fs.mkdir(SHOTS, { recursive: true })
@@ -56,11 +61,13 @@ async function main() {
     page.on('console', message => { if (message.type() === 'error' && !/503/.test(message.text())) pageErrors.push(message.text().slice(0, 300)) })
     await page.emulateMedia({ reducedMotion: 'reduce', colorScheme: 'light' })
     await page.routeWebSocket('**/*', socket => socket.close())
+    const prefs = prefsStore()
     await page.route('**/*', async route => {
       const request = route.request(), url = new URL(request.url())
       if (url.pathname.endsWith('/sw.js')) return route.fulfill({ status: 404, body: '' })
       if (url.pathname.includes('/api/')) {
         const endpoint = url.pathname.split('/api/')[1]
+        if (endpoint === 'prefs') return route.fulfill({ json: request.method() === 'GET' ? prefs.get() : prefs.post(request.postDataJSON()) })
         const body = request.method() === 'POST' ? request.postDataJSON() : null
         if (endpoint.startsWith('quick-tab/') || (endpoint === 'projects/backlog' && body)) calls.push({ endpoint, body, at: Date.now() })
         if (endpoint === 'projects/backlog') {
@@ -72,10 +79,12 @@ async function main() {
           return route.fulfill({ json: saved })
         }
         if (endpoint === 'quick-tab/route') {
+          if (routeGate) await routeGate
           if (routeDelay) await new Promise(resolve => setTimeout(resolve, routeDelay))
           return route.fulfill({ json: routeAnswer }).catch(() => {})
         }
         if (endpoint === 'quick-tab/start') {
+          if (startGate && body.message === startGate.message) await startGate.held
           if (startFails > 0) { startFails--; return route.fulfill({ status: 503, json: { error: 'tmux did not answer.' } }) }
           return route.fulfill({ status: 201, json: { pane: '%50', name: body.message, agent: 'claude', place: body.default ? triage : { ...audio, ...(body.group ? {} : { group: '', groupName: '' }), session: body.session, sessionName: body.session === '$2' ? 'blender' : 'tether' } } })
         }
@@ -218,7 +227,11 @@ async function main() {
 
     // An older action that finishes late must not bring back a toast after a newer one was dismissed.
     calls.length = 0
-    routeDelay = 1500
+    // Hold both answers of the older action, so its start can only finish after the newer action began.
+    let release
+    const held = new Promise(resolve => { release = resolve })
+    routeGate = held
+    startGate = { message: 'Slow first task', held }
     await searchFor('Slow first task', 'Start a new tab for “Slow first task”')
     await page.keyboard.press('Enter')
     await toast.getByText(/Choosing a place for “Slow first task”/).waitFor()
@@ -228,9 +241,12 @@ async function main() {
     await page.getByRole('option', { name: /General · Triage/ }).click()
     await toast.getByText(/^Started “Quick second task”/).waitFor()
     await toast.getByRole('button', { name: 'Dismiss' }).click()
-    await page.waitForTimeout(2500)
+    await toast.waitFor({ state: 'detached' })
+    await page.locator('.quick-toast-running[data-running="1"]').waitFor({ state: 'attached' })
+    routeGate = startGate = undefined
+    release()
+    await page.locator('.quick-toast-running[data-running="0"]').waitFor({ state: 'attached' })
     check('a late older result shows no toast', (await toast.count()) === 0 && calls.filter(call => call.endpoint === 'quick-tab/start').length === 2, JSON.stringify(calls.map(call => call.endpoint)))
-    routeDelay = 0
 
     // → at the end of the text opens the picker too; Escape returns to the search field.
     await searchFor('Check audio', 'Start a new tab for “Check audio”')

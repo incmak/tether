@@ -3,7 +3,7 @@ const assert = require('node:assert/strict')
 const http = require('node:http')
 const fs = require('node:fs/promises')
 const path = require('node:path')
-const { getBrowser, serveLocal, prefsStore } = require('./browser_test_helper.cjs')
+const { getBrowser, serveLocal, prefsStore, emptyApiFixtures } = require('./browser_test_helper.cjs')
 
 const DIST = path.resolve(process.env.DIST || path.join(__dirname, 'dist'))
 const AGENTS = '.agent-bubble:not(.side-pin-bubble)'
@@ -26,6 +26,7 @@ const messages = Array.from({ length: 40 }, (_, i) => ({
   time: '2026-11-11T08:00:00Z',
 }))
 const fixture = {
+  'autonomy/review': emptyApiFixtures['autonomy/review'],
   sessions: { sessions: panes, default_thread: 't1' },
   chat: { messages, busy: false, thread: 't1', agent: 'claude', writable: true, session: '%1', earlier: 0, limit: 100, state: 'Idle', approval: null },
   footer: { observed: true, model: 'Claude', mode: 'default', notices: [] },
@@ -60,12 +61,18 @@ async function openPage(page, origin, side) {
     localStorage.setItem('tmux-chat.prefs.v1', JSON.stringify({
       selected: '%1', theme: 'light', voiceOff: true, sidePins: [{ pane: '%2' }, { pane: '%3' }],
       look: { layout: 'classic', surface: 'flat', backdrop: 'ember' },
+      layout: { desktop: { count: 2, panes: ['%1', '%2'] } },
     }))
     localStorage.setItem('tether.agent-bubble.v1', JSON.stringify({ side, y: 0.55 }))
     localStorage.setItem('tether.pin-bubble.v1', JSON.stringify({ side: 'right', y: 0.68 }))
     navigator.mediaDevices.getUserMedia = async () => { throw new DOMException('Fixture microphone off', 'NotAllowedError') }
   }, side)
   await page.goto(`${origin}/chat/?session=%251`)
+  if (await page.evaluate(() => matchMedia('(min-width: 900px) and (hover: hover) and (pointer: fine)').matches)) {
+    await page.locator('.slots.multi > .slot').nth(1).waitFor()
+    await page.keyboard.press('Alt+z')
+    await page.locator('.slots.single > .slot').waitFor()
+  }
 }
 
 async function rest(page, selector) {
@@ -223,10 +230,23 @@ async function fridayGrabWhileOpening(page, label) {
   await page.getByRole('button', { name: 'Shrink Friday to a bubble' }).click()
   await rest(page, '.live-bubble')
   await page.mouse.move(1, 1)
-  await page.locator(FRIDAY).click()
   // Hold the bloom at 200 of 300 ms, so the press lands while it runs, whatever the machine speed.
-  await page.waitForFunction(() => document.querySelector('.live-window')?.getAnimations().length > 0)
-  await page.evaluate(() => { for (const motion of document.querySelector('.live-window').getAnimations()) { motion.pause(); motion.currentTime = 200 } })
+  // Pause it in the same task that starts it: a poll can miss a 300 ms animation on a loaded machine.
+  await page.evaluate(() => {
+    const animate = Element.prototype.animate
+    Element.prototype.animate = function (...args) {
+      const motion = animate.apply(this, args)
+      if (this.matches('.live-window')) {
+        Element.prototype.animate = animate
+        motion.pause()
+        motion.currentTime = 200
+        window.__bloomHeld = true
+      }
+      return motion
+    }
+  })
+  await page.locator(FRIDAY).click()
+  await page.waitForFunction(() => window.__bloomHeld === true)
   const grip = await page.locator('.live-grip').boundingBox()
   const x = grip.x + grip.width / 2, y = grip.y + grip.height / 2
   await page.mouse.move(x, y)

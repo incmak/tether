@@ -3,11 +3,16 @@
 .browser-switch:hover { background: var(--hover, #0000000a); }
 .browser-switch:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
 .browser-switch > svg:last-child { color: var(--muted); }
-.browser-menu button:disabled { opacity: .55; cursor: not-allowed; }
+.browser-menu button:is(:disabled, [aria-disabled="true"]) { opacity: .55; cursor: not-allowed; }
 .browser-signed .browser-saved { flex-wrap: wrap; }
 .browser-signed .browser-saved > svg { flex: none; }
 .browser-signed .browser-saved > span { flex: 1 1 220px; min-width: 0; overflow-wrap: anywhere; }
 .browser-window-link { min-height: 24px !important; padding: 2px 0; color: var(--accent-ink); text-align: left; text-decoration: underline; text-underline-offset: 2px; }
+.browser-popup-status { flex: none; }
+.browser-popup-note > svg { flex: none; }
+.browser-popup-note > span { display: flex; flex: 1; flex-wrap: wrap; align-items: center; column-gap: 8px; min-width: 0; overflow-wrap: anywhere; }
+.browser-panel .browser-popup-dismiss { display: grid; flex: none; place-items: center; width: 24px; height: 24px; border-radius: var(--radius); }
+.browser-popup-dismiss:hover { background: var(--hover); }
 @container (max-width: 420px) {
   /* Keep every toolbar control reachable at 320px, including the touch keyboard. */
   .browser-signed .browser-bar { flex-wrap: wrap; }
@@ -59,9 +64,33 @@
 .browser-panel .browser-menu { min-width: min(220px, calc(100cqw - 12px)); width: max-content; max-height: min(360px, calc(100dvh - 180px)); overflow: auto; }
 .browser-menu button > span { min-width: 0; overflow-wrap: anywhere; }
 .browser-menu button > svg { flex: none; }
+.browser-menu-separator { margin: 4px; border: 0; border-top: 1px solid var(--line); }
+.browser-menu-heading { padding: 4px 10px 2px; color: var(--muted); font-size: 12px; font-weight: 600; }
 .browser-bar { position: relative; flex: none; }
 .browser-bar .browser-menu-anchor { position: static; }
 .browser-bar .browser-menu.end { right: 6px; }
+/* Match the dock's width when it fits. Allow room beside a dock that is too narrow for the labels. */
+.browser-panel .browser-display-menu:popover-open {
+  position: fixed;
+  inset: auto;
+  margin: 0;
+  min-width: min(220px, calc(100vw - 16px));
+  max-width: min(max(220px, calc(100cqw - 12px)), calc(100vw - 16px));
+  color: inherit;
+  overscroll-behavior: contain;
+}
+.browser-panel .browser-menu.browser-bookmarks { width: min(320px, calc(100cqw - 12px)); }
+.browser-bookmarks button[aria-disabled="true"] { opacity: .55; cursor: not-allowed; }
+.browser-bookmarks-note { margin: 0; padding: 6px 10px; font-size: 13px; color: var(--muted); overflow-wrap: anywhere; }
+.browser-bookmarks-note p { margin: 0; color: var(--error); }
+.browser-bookmark { display: flex; align-items: center; }
+.browser-bookmark > button:first-child { flex: 1; min-width: 0; }
+.browser-bookmark > button > span > :is(span, small) { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.browser-bookmark > button.browser-bookmark-remove { flex: none; justify-content: center; width: 34px; padding: 0; }
+@media (pointer: coarse) {
+  .browser-panel .browser-bookmarks button { min-height: 44px; }
+  .browser-bookmark > button.browser-bookmark-remove { width: 44px; height: 44px; }
+}
 .browser-panel :is(.browser-empty, .browser-saved, .mac-pairing) { overflow-wrap: anywhere; }
 .browser-saved > svg { flex: none; }
 

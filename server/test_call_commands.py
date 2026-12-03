@@ -469,7 +469,6 @@ class AskPasteCases:
                       mock.patch.object(terminal, 'empty_prompt'),
                       mock.patch.object(terminal, 'capture', return_value=''),
                       mock.patch.object(terminal, 'prompt_draft', return_value=[]),
-                      mock.patch.object(terminal, 'confirm_delivery'),
                       mock.patch.object(terminal.time, 'sleep')):
             self.enterContext(patch)
 

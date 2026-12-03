@@ -8,10 +8,12 @@ import tempfile
 import threading
 import time
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import browser
 import browser_api
+import prefs_sync
+import signed_access
 
 
 class FakeChrome:
@@ -86,9 +88,10 @@ class FakeChrome:
                 os.close(self.to_chrome_w)
 
 
-def make():
+def make(**kwargs):
     fake = FakeChrome()
-    return fake, browser.Browser(launcher=fake.launcher, chrome_finder=lambda: '/fake/chrome', profile=Path('/nonexistent/profile'))
+    return fake, browser.Browser(launcher=fake.launcher, chrome_finder=lambda: '/fake/chrome',
+                                 profile=Path('/nonexistent/profile'), **kwargs)
 
 
 class UrlTests(unittest.TestCase):
@@ -181,6 +184,17 @@ class InputTests(unittest.TestCase):
 
 
 class LaunchTests(unittest.TestCase):
+    def test_launch_passes_the_synced_time_zone_to_chromium(self):
+        with tempfile.TemporaryDirectory() as folder, patch.dict(os.environ, {'TZ': 'Etc/UTC'}), \
+                patch.object(prefs_sync, 'FILE', Path(folder) / 'prefs.json'), \
+                patch.object(browser.os, 'posix_spawn', return_value=321) as spawn:
+            prefs_sync.save({'timeZone': 'America/Los_Angeles'})
+            _, read_fd, write_fd = browser.launch('/fixture/chrome', Path(folder) / 'profile')
+            os.close(read_fd)
+            os.close(write_fd)
+            self.assertEqual(spawn.call_args.args[2]['TZ'], 'America/Los_Angeles')
+            self.assertEqual(os.environ['TZ'], 'Etc/UTC')
+
     def test_stderr_defaults_to_devnull(self):
         with tempfile.TemporaryDirectory() as folder, patch.dict(os.environ), \
                 patch.object(browser.os, 'posix_spawn', return_value=321) as spawn:
@@ -280,6 +294,278 @@ class FakePipeTests(unittest.TestCase):
         while 'P1' not in self.browser.tabs and time.time() < deadline:
             time.sleep(.01)
         self.assertEqual((self.browser.tabs['P1'].mode, self.browser.tabs['P1'].context), ('private', 'C1'))
+
+    def test_popup_and_openerless_page_are_adopted_over_the_cap(self):
+        self.browser.list_tabs()
+        for _ in range(browser.MAX_TABS - 1):
+            self.browser.new_tab()
+        with self.assertRaisesRegex(browser.BrowserError, 'limit is 12'):
+            self.browser.new_tab()
+        conn = self.browser.conn
+        self.browser._adopt_popup(conn, {'targetId': 'P1', 'type': 'page', 'openerId': 'T1', 'browserContextId': 'C1'})
+        state = self.browser.state()
+        self.assertEqual(len(state['tabs']), 13)
+        self.assertEqual(state['front'], 'P1')
+        self.assertEqual(state['tabs'][-1]['opener'], 'T1')
+        self.assertEqual(self.browser.close_tab('P1')['front'], 'T1')
+        with patch.object(self.browser, '_read_front', return_value='P2'):
+            self.browser._adopt_popup(conn, {'targetId': 'P2', 'type': 'page'})
+        state = self.browser.state()
+        self.assertEqual(state['front'], 'P2')
+        self.assertIsNone(state['tabs'][-1]['opener'])
+        def focus_reply(message):
+            return {
+                'Page.getFrameTree': {'frameTree': {'frame': {'id': 'root'}}},
+                'Page.createIsolatedWorld': {'executionContextId': 1},
+                'Runtime.evaluate': {'result': {'value': message.get('sessionId') == 'S-T2'}},
+            }.get(message['method'], {})
+
+        with patch.object(self.fake, 'answer', side_effect=focus_reply):
+            self.assertEqual(self.browser.close_tab('P2')['front'], 'T2')
+        self.browser.show('T1')
+        self.assertEqual(self.browser.state()['front'], 'T1')
+
+    def test_front_reader_never_runs_in_agent_pages(self):
+        self.browser.list_tabs()
+        with self.browser.lock:
+            self.browser._adopt('A1', {'targetId': 'A1', 'type': 'page'}, 'agent', 'AC', {'pane': '%1'})
+
+        def agent_has_focus(message):
+            return {
+                'Page.getFrameTree': {'frameTree': {'frame': {'id': 'root'}}},
+                'Page.createIsolatedWorld': {'executionContextId': 1},
+                'Runtime.evaluate': {'result': {'value': message.get('sessionId') == 'S-A1'}},
+            }.get(message['method'], {})
+
+        with patch.object(self.fake, 'answer', side_effect=agent_has_focus):
+            self.assertIsNone(self.browser._read_front(self.browser.tabs['A1']))
+        probed = {command.get('sessionId') for command in self.fake.sent('Page.createIsolatedWorld')}
+        self.assertEqual(probed, {'S-T1'})
+
+    def test_close_with_ambiguous_focus_keeps_opener_or_leaves_front_unset(self):
+        self.browser.list_tabs()
+        self.browser.new_tab()
+        third = self.browser.new_tab()['id']
+        answer = self.fake.answer
+
+        def all_focused(message):
+            return {
+                'Page.getFrameTree': {'frameTree': {'frame': {'id': 'root'}}},
+                'Page.createIsolatedWorld': {'executionContextId': 1},
+                'Runtime.evaluate': {'result': {'value': True}},
+            }.get(message['method']) or answer(message)
+
+        with patch.object(self.fake, 'answer', side_effect=all_focused):
+            self.browser._adopt_popup(self.browser.conn, {'targetId': 'P1', 'type': 'page', 'openerId': 'T2'})
+            self.assertEqual(self.browser.front, 'P1')
+            self.assertEqual(self.browser.close_tab('P1')['front'], 'T2')
+            self.browser.show(third)
+            self.assertIsNone(self.browser.close_tab(third)['front'])
+        self.assertEqual([call['sessionId'] for call in self.fake.sent('Runtime.evaluate')[-2:]], ['S-T1', 'S-T2'])
+
+    def test_signed_grant_popup_stays_agent_owned_in_both_adoption_orders(self):
+        fake, real = make(signed=True)
+        self.addCleanup(fake.close)
+        self.addCleanup(real.stop)
+        access = signed_access.Access(real, lambda *args: None, clock=lambda: 0)
+        real.list_tabs()
+        opener = real.new_tab()['id']
+        grant = signed_access.Grant({'id': 'grant', 'pane': '%1', 'agent': 'codex', 'reason': 'test'}, opener, 5, 0)
+        grant.timer = Mock()
+        with real.lock, access.lock:
+            access.grants['grant'] = grant
+            access._mark(grant, real.tabs[opener])
+        real.show('T1')
+        adopt = access.adopt
+        new_thread = threading.Thread
+        answer = fake.answer
+
+        def popup_focused(message):
+            return {
+                'Page.getFrameTree': {'frameTree': {'frame': {'id': 'root'}}},
+                'Page.createIsolatedWorld': {'executionContextId': 1},
+                'Runtime.evaluate': {'result': {'value': message.get('sessionId') in ('S-P1', 'S-P2')}},
+            }.get(message['method']) or answer(message)
+
+        fake.answer = popup_focused
+
+        for grant_first, target in ((True, 'P1'), (False, 'P2')):
+            with self.subTest(grant_first=grant_first):
+                info = {'targetId': target, 'type': 'page', 'openerId': opener}
+                started, proceed, finished = threading.Event(), threading.Event(), threading.Event()
+
+                def adopt_grant(*args):
+                    started.set()
+                    try:
+                        if proceed.wait(2):
+                            adopt(*args)
+                    finally:
+                        finished.set()
+
+                with patch.object(access, 'adopt', adopt_grant), \
+                        patch('browser.threading.Thread', wraps=new_thread) as thread:
+                    try:
+                        with real.lock:
+                            fake.emit({'method': 'Target.targetCreated', 'params': {'targetInfo': info}})
+                            # The pipe handles the event before this reply, even while Browser.lock is held.
+                            real.conn.call('Browser.getVersion', timeout=2)
+                            self.assertTrue(started.wait(1))
+                        if grant_first:
+                            proceed.set()
+                            self.assertTrue(finished.wait(1))
+                        # Exercise the second guard as if another worker was already queued.
+                        real._adopt_popup(real.conn, info)
+                    finally:
+                        proceed.set()
+                        self.assertTrue(finished.wait(2))
+                    self.assertEqual([call.kwargs['target'] for call in thread.call_args_list], [adopt_grant])
+                self.assertEqual(real.tabs[target].mode, 'agent')
+                self.assertIs(real.tabs[target].agent_client, grant)
+                self.assertEqual(real.front, 'T1')
+                for method in ('Page.createIsolatedWorld', 'Runtime.evaluate'):
+                    self.assertNotIn('S-' + target, [call.get('sessionId') for call in fake.sent(method)])
+
+    @patch('browser.POPUP_WAIT', 30)
+    def test_popup_wait_returns_immediately_for_an_older_version(self):
+        self.browser._bump_popup()
+        finished = threading.Event()
+
+        def wait():
+            self.browser.wait_for_popup_change(self.browser.popup_version - 1)
+            finished.set()
+
+        worker = threading.Thread(target=wait, daemon=True)
+        worker.start()
+        try:
+            self.assertTrue(finished.wait(1))
+        finally:
+            self.browser._bump_popup()
+            worker.join(2)
+
+    @patch('browser.POPUP_WAIT', 30)
+    def test_popup_wait_wakes_on_bump(self):
+        waiting, finished = threading.Event(), threading.Event()
+        version = self.browser.popup_version
+        wait_for = self.browser.popup_changed.wait_for
+
+        def observe(*args, **kwargs):
+            waiting.set()
+            return wait_for(*args, **kwargs)
+
+        def wait():
+            self.browser.wait_for_popup_change(version)
+            finished.set()
+
+        worker = threading.Thread(target=wait, daemon=True)
+        with patch.object(self.browser.popup_changed, 'wait_for', side_effect=observe) as condition_wait:
+            worker.start()
+            try:
+                self.assertTrue(waiting.wait(1))
+                with self.browser.popup_changed:
+                    self.assertFalse(finished.is_set())
+                    self.browser._bump_popup()
+                self.assertTrue(finished.wait(1))
+                self.assertEqual(condition_wait.call_args.kwargs['timeout'], 30)
+            finally:
+                self.browser._bump_popup()
+                worker.join(2)
+
+    def test_discovery_excludes_hidden_and_non_page_targets_and_does_not_attach_own_tabs_twice(self):
+        self.browser.list_tabs()
+        worker = Mock()
+        with patch('browser.threading.Thread', worker):
+            for info in ({'targetId': 'T0', 'type': 'page'},
+                         {'targetId': 'prerender', 'type': 'page', 'subtype': 'prerender'},
+                         {'targetId': 'iframe', 'type': 'iframe'}):
+                self.browser._event('Target.targetCreated', {'targetInfo': info}, None)
+        worker.assert_not_called()
+        # Simulate a discovery event before the createTarget reply is back. Observe the
+        # worker finishing after the create lock is released instead of waiting by time.
+        finished = threading.Event()
+        create = self.fake.answer
+        adopt = self.browser._adopt_popup
+
+        def answer(message):
+            result = create(message)
+            if message['method'] == 'Target.createTarget':
+                self.fake.emit({'method': 'Target.targetCreated',
+                                'params': {'targetInfo': {'targetId': result['targetId'], 'type': 'page'}}})
+            return result
+
+        def observe(*args):
+            try:
+                adopt(*args)
+            finally:
+                finished.set()
+
+        with patch.object(self.fake, 'answer', side_effect=answer), patch.object(self.browser, '_adopt_popup', observe):
+            row = self.browser.new_tab()
+            self.assertTrue(finished.wait(2))
+        self.assertEqual([command['params']['targetId'] for command in self.fake.sent('Target.attachToTarget')],
+                         ['T1', row['id']])
+
+    @patch('browser.threading.Timer')
+    def test_popup_grace_navigation_and_a_filtered_target_clear_the_flag(self, timer):
+        self.browser.list_tabs()
+        tab = self.browser.tab('T1')
+        clock = self.browser.clock = Mock(return_value=10)
+        version = self.browser.version
+        self.browser._event('Page.windowOpen', {'userGesture': False}, tab.session)
+        self.assertEqual(timer.call_args.args[:2], (1.5, self.browser._expire_popup_attempts))
+        self.assertEqual(list(tab.popup_attempts), [(10, False)])
+        clock.return_value = 11.49
+        self.browser._expire_popup_attempts(tab)
+        self.assertIsNone(tab.row()['blocked_popup_at'])
+        clock.return_value = 11.5
+        with patch('browser.time.time_ns', return_value=1760000000123456789):
+            self.browser._expire_popup_attempts(tab)
+        self.assertEqual(self.browser.state()['tabs'][0]['blocked_popup_at'], 1760000000123)
+        self.assertGreater(self.browser.version, version)
+        self.browser._event('Page.frameNavigated', {'frame': {'id': 'child', 'parentId': 'top'}}, tab.session)
+        self.assertIsNotNone(tab.blocked_popup_at)
+        version = self.browser.version
+        self.browser._event('Page.frameNavigated', {'frame': {'id': 'top'}}, tab.session)
+        self.assertIsNone(tab.blocked_popup_at)
+        self.assertGreater(self.browser.version, version)
+        self.browser._event('Page.windowOpen', {'userGesture': False}, tab.session)
+        clock.return_value = 13
+        self.browser._expire_popup_attempts(tab)
+        self.assertIsNotNone(tab.blocked_popup_at)
+        version = self.browser.version
+        self.browser.agent_proxy = Mock()
+        with patch('browser.threading.Thread') as worker:
+            self.browser._event('Target.targetCreated', {'targetInfo': {
+                'targetId': 'agent', 'type': 'page', 'openerId': 'T1', 'browserContextId': 'agent-context'}}, None)
+            self.assertIsNone(tab.blocked_popup_at)  # cleared even when the reader filters the context
+        self.browser.agent_proxy.owns_context.assert_called_once_with('agent-context')
+        worker.assert_not_called()
+        self.assertNotIn('agent', self.browser.tabs)
+        self.assertGreater(self.browser.version, version)
+
+    @patch('browser.threading.Timer')
+    def test_popup_events_match_in_both_orders_and_are_consumed_once(self, _timer):
+        self.browser.list_tabs()
+        tab = self.browser.tab('T1')
+        clock = self.browser.clock = Mock(return_value=100)
+        created = {'targetInfo': {'type': 'page', 'targetId': 'P1', 'openerId': 'T1', 'subtype': 'prerender'}}
+        for event_order in (
+            [('Target.targetCreated', created, None), ('Page.windowOpen', {'userGesture': True}, tab.session)],
+            [('Page.windowOpen', {'userGesture': True}, tab.session), ('Target.targetCreated', created, None)],
+        ):
+            for event in event_order:
+                self.browser._event(*event)
+            clock.return_value += 1.5
+            self.browser._expire_popup_attempts(tab)
+            self.assertIsNone(tab.blocked_popup_at)
+        self.browser._event('Page.windowOpen', {'userGesture': True}, tab.session)
+        self.browser._event('Page.windowOpen', {'userGesture': False}, tab.session)
+        self.browser._event('Target.targetCreated', created, None)
+        clock.return_value += 1.5
+        self.browser._expire_popup_attempts(tab)
+        self.assertIsNotNone(tab.blocked_popup_at)
+        self.browser.close_tab(tab.target)
+        self.browser._expire_popup_attempts(tab)
+        self.assertIsNone(tab.blocked_popup_at)
 
     def test_heal_applies_the_device_again_when_frames_lose_it(self):
         self.browser.list_tabs()
@@ -426,6 +712,51 @@ class RouteTests(unittest.TestCase):
     def tearDown(self):
         self.fake.close()
 
+    def test_tabs_waits_for_popup_version_only_in_a_running_container(self):
+        container = object()
+        for query, backend, running, expected in (
+            ('?wait_version=17', container, True, 17),
+            ('?wait_version=17', container, False, None),
+            ('?wait_version=17', None, True, None),
+            ('', container, True, None),
+        ):
+            with self.subTest(query=query, container=backend is not None, running=running):
+                handler = FakeHandler('/mobile/api/browser/tabs' + query)
+                with patch.object(self.browser, 'container', backend), \
+                        patch.object(self.browser, 'running', return_value=running), \
+                        patch.object(self.browser, 'list_tabs', return_value={'tabs': []}), \
+                        patch.object(self.browser, 'wait_for_popup_change') as wait:
+                    browser_api.get(handler, self.browser)
+                self.assertEqual(handler.replies[0][0], 200)
+                if expected is None:
+                    wait.assert_not_called()
+                else:
+                    wait.assert_called_once_with(expected)
+
+    def test_live_size_requires_two_positive_dimensions_and_a_server_browser(self):
+        self.browser.list_tabs()
+        target = self.browser.order[0]
+        tab = self.browser.tabs[target]
+        cases = (
+            ('test', '940x2520', {'live_size': (940, 2520)}),
+            ('signed', '1x9999', {'live_size': (1, 9999)}),
+            ('test', '0x2520', {}),
+            ('test', '940x0252', {}),
+            ('test', '940x10000', {}),
+            ('test', '940X2520', {}),
+            ('test', '940x2520extra', {}),
+            ('chrome', '940x2520', {}),
+        )
+        for which, size, kwargs in cases:
+            with self.subTest(browser=which, size=size):
+                handler = FakeHandler(f'/mobile/api/browser/tabs?browser={which}&tab={target}&live_size={size}')
+                with patch.object(self.browser, 'refresh') as refresh, \
+                        patch.object(browser_api.mac_browser, 'BROKER') as broker:
+                    broker.browser = self.browser
+                    browser_api.get(handler, self.browser, signed_browser=self.browser)
+                self.assertEqual(handler.replies[0][0], 200)
+                refresh.assert_called_once_with(tab, **kwargs)
+
     def test_routes(self):
         handler = FakeHandler('/mobile/api/browser/tabs')
         browser_api.get(handler, self.browser)
@@ -454,6 +785,21 @@ class RouteTests(unittest.TestCase):
                      'Set TETHER_REAL_BROWSER_TEST=1 to run the real Chromium test')
 @unittest.skipUnless(browser.find_chrome(), 'Chromium is not installed')
 class RealChromiumSmokeTest(unittest.TestCase):
+    def test_close_front_with_ambiguous_headless_focus(self):
+        with tempfile.TemporaryDirectory() as folder:
+            real = browser.Browser(profile=Path(folder) / 'profile')
+            try:
+                self.assertIsNone(real.container)
+                first = real.list_tabs()['tabs'][0]['id']
+                second = real.new_tab()['id']
+                front = real.new_tab()['id']
+                self.assertEqual(real.state()['front'], front)
+                state = real.close_tab(front)
+                self.assertEqual([tab['id'] for tab in state['tabs']], [first, second])
+                self.assertIsNone(state['front'])
+            finally:
+                real.stop()
+
     def test_launch_load_and_get_one_frame(self):
         folder = tempfile.TemporaryDirectory()
         self.addCleanup(folder.cleanup)

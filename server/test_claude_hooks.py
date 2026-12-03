@@ -13,6 +13,7 @@ from unittest.mock import Mock, patch
 import claude_hooks
 import footer
 import paths
+import procinfo
 import server
 from agent_browser_cli import note
 from own_time import own_time
@@ -40,6 +41,95 @@ class HookTests(unittest.TestCase):
 
     def read(self, now=110):
         return claude_hooks.overlay(self.config, self.screen, now)
+
+    # Hook process start ticks. LINEAGE_FRESH seconds at 100 ticks per second is 500 ticks.
+    NOW_TICKS = 1_000_000
+
+    def fake_proc(self, processes, parent):
+        """A /proc tree: {pid: (parent pid, start ticks)}, plus 'self' for the hook process under `parent`."""
+        root = Path(tempfile.mkdtemp(dir=self.temp.name))
+        for pid, (ppid, started) in {**processes, 'self': (parent, self.NOW_TICKS)}.items():
+            fields = ['S', str(ppid)] + ['0'] * 17 + [str(started)] + ['0'] * 5
+            (root / str(pid)).mkdir()
+            (root / str(pid) / 'stat').write_text(f'{pid} (a) b) {" ".join(fields)}\n')  # a name may hold ')'
+        return root
+
+    def capture_in(self, processes, parent, event, at, agent='claude', session='abc123'):
+        root = self.fake_proc(processes, parent)
+        with patch.object(claude_hooks, 'PROC', root), patch.object(os, 'getppid', return_value=parent), \
+                patch.object(os, 'sysconf', return_value=100), patch.object(sys, 'platform', 'linux'):
+            claude_hooks.capture(dict(session_id=session, hook_event_name=event), at, agent=agent)
+        return json.loads((self.cache / 'hooks' / (session + '.json')).read_text())
+
+    # A tab's agent (42) started a helper agent (43) through a shell (44). Both are long-lived.
+    TREE = {44: (42, 600_000), 43: (44, 700_000), 42: (1, 500_000)}
+    CHAIN = [[43, '700000'], [44, '600000'], [42, '500000']]
+
+    def test_capture_keeps_one_chain_when_each_hook_runs_in_a_new_wrapper(self):
+        # Claude Code starts every hook through a new `/bin/sh -c`. A commit row at 100.5 must still find the chain
+        # after many more events.
+        for index, (event, at) in enumerate([('SessionStart', 100), ('PreToolUse', 100.4)]
+                                            + [(event, 101 + step) for step in range(12)
+                                               for event in ('PostToolUse', 'PreToolUse')]):
+            wrapper = 5000 + index
+            state = self.capture_in({**self.TREE, wrapper: (43, self.NOW_TICKS - 2)}, wrapper, event, at)
+        self.assertEqual(state['lineage'], [{'at': 100, 'chain': self.CHAIN}])
+
+    def test_codex_hook_under_its_agent_records_the_same_chain(self):
+        # Codex runs a hook directly under the codex process, which started long before the hook.
+        for event, at in (('SessionStart', 100), ('PreToolUse', 101), ('Stop', 102)):
+            state = self.capture_in(self.TREE, 43, event, at, agent='codex', session='codex-1')
+        self.assertEqual(state['lineage'], [{'at': 100, 'chain': self.CHAIN}])
+
+    def test_wrappers_started_with_a_new_agent_count_once_it_is_old(self):
+        # A helper that started 1 s before its first hook is left out with its wrapper; later hooks include it.
+        young = {**self.TREE, 43: (44, self.NOW_TICKS - 100)}
+        self.capture_in({**young, 5000: (43, self.NOW_TICKS)}, 5000, 'SessionStart', 100)
+        state = self.capture_in({**self.TREE, 5001: (43, self.NOW_TICKS)}, 5001, 'PreToolUse', 110)
+        self.assertEqual(state['lineage'], [{'at': 100, 'chain': self.CHAIN[1:]}, {'at': 110, 'chain': self.CHAIN}])
+
+    def test_capture_bounds_lineage_walk_and_history_and_replaces_malformed_history(self):
+        target = self.cache / 'hooks/abc123.json'
+        target.parent.mkdir()
+        target.write_text(json.dumps({'session_id': 'abc123', 'lineage': [{'chain': 'broken'}]}))
+        deep = {pid: (pid - 1, 10_000 + pid) for pid in range(2, 61)}
+        for at in range(100, 110):
+            # The session moves to another long-lived parent each time: a real change of lineage.
+            state = self.capture_in({**deep, 60: (59, 20_000 + at)}, 60, 'Stop', at)
+            if at == 100:
+                self.assertEqual(len(state['lineage'][0]['chain']), claude_hooks.LINEAGE_DEPTH)
+        self.assertEqual([item['at'] for item in state['lineage']], list(range(102, 110)))
+        self.assertEqual(state['lineage'][-1]['chain'][:2], [[60, '20109'], [59, '10059']])
+
+    def test_capture_keeps_writing_state_when_lineage_walk_fails(self):
+        target = self.cache / 'hooks/abc123.json'
+        with patch.object(claude_hooks, 'PROC', Path(self.temp.name) / 'missing'):
+            self.feed('UserPromptSubmit')
+        state = json.loads(target.read_text())
+        self.assertNotIn('lineage', state)
+        self.assertTrue(state['busy'])
+        # 42's parent 41 has no stat file: the pairs read before the failure stay.
+        state = self.capture_in({43: (42, 700_000), 42: (41, 500_000)}, 43, 'Stop', 101)
+        self.assertEqual(state['lineage'], [{'at': 101, 'chain': [[43, '700000'], [42, '500000']]}])
+        self.assertFalse(state['busy'])
+
+    def test_capture_on_macos_records_no_lineage_and_still_writes_state(self):
+        # B570 limit: macOS has no /proc. A review there binds as before this change.
+        with patch.object(sys, 'platform', 'darwin'), patch.object(claude_hooks, 'PROC', Path(self.temp.name) / 'missing'):
+            self.feed('UserPromptSubmit')
+        state = json.loads((self.cache / 'hooks/abc123.json').read_text())
+        self.assertNotIn('lineage', state)
+        self.assertTrue(state['busy'])
+
+    def test_real_process_lineage_matches_procinfo(self):
+        # The direct /proc read gives the same start token that tab entries carry (procinfo.start_ticks).
+        if not Path('/proc/self/stat').exists():
+            self.skipTest('no /proc')
+        with patch.object(claude_hooks, 'LINEAGE_FRESH', 0):
+            chain = claude_hooks.process_lineage()
+        self.assertTrue(chain)
+        for pid, started in chain:
+            self.assertEqual(started, procinfo.start_ticks(pid))
 
     def test_turn_tool_and_mode_contract(self):
         self.screen.update(spinner=None, running=None)
@@ -325,6 +415,26 @@ class HookTests(unittest.TestCase):
         self.feed('UserPromptSubmit', 100)
         self.assertIsNone(self.read()['spinner'])
 
+    def test_effort_observations_are_ordered_independently_of_other_hooks(self):
+        self.feed('Stop', 100, effort={'level': 'medium'})
+        metrics = {'effort': {'level': 'xhigh'}, 'reported_at': 105}
+        self.feed('PermissionRequest', 110)
+        self.assertEqual(claude_hooks.overlay(self.config, self.screen, 110, metrics=metrics)['effort'], 'xhigh')
+        self.feed('PreToolUse', 111, effort={'level': 'unknown'})
+        self.assertEqual(claude_hooks.overlay(self.config, self.screen, 112, metrics=metrics)['effort'], 'xhigh')
+
+        self.feed('PostModelSwitch', 109, effort={'level': 'max'})
+        self.feed('PostModelSwitch', 108, effort={'level': 'low'})
+        self.assertEqual(claude_hooks.overlay(self.config, self.screen, 112, metrics=metrics)['effort'], 'max')
+        state = json.loads((self.cache / 'hooks/abc123.json').read_text())
+        self.assertEqual(state['effort_at'], 109)
+
+    def test_status_line_wins_over_legacy_effort_without_its_own_date(self):
+        state = {'effort': 'medium', 'settings_at': 110, 'reported_at': 110}
+        metrics = {'effort': {'level': 'xhigh'}, 'reported_at': 105}
+        self.assertEqual(claude_hooks.with_effort(self.screen, metrics, state)['effort'], 'xhigh')
+        self.assertEqual(claude_hooks.with_effort(self.screen, {}, state)['effort'], 'medium')
+
     def test_idle_settings_have_no_age_limit_but_require_live_identity(self):
         self.feed('Stop', permission_mode='acceptEdits', effort={'level': 'high'})
         result = self.read(86500)
@@ -528,6 +638,38 @@ class HookTests(unittest.TestCase):
                 handler.do_GET()
             self.assertEqual(results[-1][0], 200)
             self.assertEqual(footer.mode_key(results[-1][1]['mode']), expected)
+
+    def test_footer_shares_one_status_line_read_for_model_and_latest_effort(self):
+        handler = server.Handler.__new__(server.Handler)
+        handler.path = '/mobile/api/footer?session=%25test'
+        handler.deny = lambda: False
+        handler.respond = Mock()
+        screen = '  ◕ high · /effort\n' + '─' * 80 + '\n❯\n' + '─' * 80
+        self.screen = footer.parse(screen)
+        self.assertEqual(self.screen['effort'], 'high')
+        metrics_file = self.cache / 'abc123.json'
+        for hook_level, reported, effort, expected in (
+                (None, 105, {'level': 'low'}, 'low'),
+                (None, 105, 'high', 'high'),
+                ('medium', 105, {'level': 'xhigh'}, 'xhigh'),
+                ('medium', 95, {'level': 'max'}, 'medium'),
+                ('medium', 100, {'level': 'low'}, 'medium'),
+                ('medium', 105, {'level': ['high']}, 'medium'),
+                ('medium', '105', {'level': 'xhigh'}, 'medium')):
+            with self.subTest(hook=hook_level, reported=reported, effort=effort):
+                if hook_level is not None:
+                    self.feed('Stop', effort={'level': hook_level})
+                metrics_file.write_text(json.dumps({
+                    'model': {'display_name': 'Opus'}, 'effort': effort, 'reported_at': reported}))
+                read_text = Path.read_text
+                with patch.object(server, 'choose', return_value=self.config), \
+                        patch.object(server, 'capture', return_value=screen), \
+                        patch.object(server.agents, 'METRICS', self.cache), \
+                        patch.object(Path, 'read_text', autospec=True, side_effect=read_text) as read:
+                    handler.do_GET()
+                status, result = handler.respond.call_args.args
+                self.assertEqual((status, result['model'], result['effort']), (200, 'Opus', expected))
+                self.assertEqual(sum(call.args[0] == metrics_file for call in read.call_args_list), 1)
 
 
 if __name__ == '__main__':

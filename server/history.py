@@ -5,7 +5,11 @@ appended since, instead of re-parsing hundreds of megabytes on every update.
 """
 import json
 import os
+import stat
+import sys
 import threading
+import time
+from collections import OrderedDict
 from datetime import datetime, timezone
 from functools import lru_cache
 from pathlib import Path
@@ -15,14 +19,25 @@ import sqlite3
 import injected_prompts
 import paths
 
-MAX_FILES = 12
+def _cache_entries():
+    try:
+        entries = int(os.environ.get('TETHER_HISTORY_CACHE_ENTRIES', '512'))
+    except ValueError:
+        return 512
+    return entries if entries > 0 else 512
+
+
+# Measured with 123 live panes and about 0.9 MB per cached entry. Allow room for multiple parsers per pane.
+MAX_FILES = _cache_entries()
+_THRASH_INTERVAL = 60
 # The chat view never asks for more than the latest 2,000 messages (see window_limit in server.py), so only a little more than
 # that is kept per conversation; trimming happens in batches, and `dropped` keeps the true total.
 KEEP_MESSAGES = 2500
 TRIM_SLACK = 500
-_states = {}
+_states = OrderedDict()
 _locks = {}
 _registry_lock = threading.Lock()
+_last_thrash_warning = None
 
 
 def _lock_for(path):
@@ -59,7 +74,15 @@ def records(stream, start, end=None):
         offset += len(line)
 
 
-def advance(path, cached, fresh, consume, trim, *, info=None, with_offset=False):
+class TranscriptChanged(OSError):
+    """The path names another file than the stat the caller checked."""
+
+
+class ConsumeError(Exception):
+    """A parser rejected a record while resuming a checkpoint."""
+
+
+def advance(path, cached, fresh, consume, trim, *, info=None, with_offset=False, strict_consume=False):
     """Advance a caller-owned parser record under the path lock. Return None if stat fails."""
     if info is None:
         try:
@@ -71,10 +94,21 @@ def advance(path, cached, fresh, consume, trim, *, info=None, with_offset=False)
     if cached is None:
         cached = {'inode': info.st_ino, 'offset': 0, 'index': 0, 'state': fresh()}
     if info.st_size > cached['offset']:
-        with open(path, 'rb') as stream:
+        # Check the opened file, not the path: a FIFO swapped in after the stat must not block the reader.
+        with os.fdopen(os.open(path, os.O_RDONLY | os.O_NONBLOCK), 'rb') as stream:
+            opened = os.fstat(stream.fileno())
+            if not stat.S_ISREG(opened.st_mode) or (opened.st_dev, opened.st_ino) != (info.st_dev, info.st_ino):
+                raise TranscriptChanged('The transcript changed while it was opened.')
             stream.seek(cached['offset'])
-            if cached.pop('unterminated', False) and stream.read(1) == b'\n':
-                cached['offset'] += 1  # the newline that finished a record already consumed
+            if cached.pop('unterminated', False):
+                # Skip the newline that finished a record we already consumed.
+                ending = stream.read(1)
+                if ending == b'\r':
+                    ending += stream.read(1)
+                if ending in (b'\n', b'\r\n'):
+                    cached['offset'] += len(ending)
+                elif ending == b'\r':
+                    cached['unterminated'] = True  # the next write may finish the CRLF
             since_trim = 0
             for offset, record, complete, length in records(stream, cached['offset']):
                 cached['offset'] += length
@@ -86,8 +120,12 @@ def advance(path, cached, fresh, consume, trim, *, info=None, with_offset=False)
                             consume(cached['state'], index, record, offset=offset)
                         else:
                             consume(cached['state'], index, record)
-                    except (AttributeError, TypeError):  # one odd record (an unexpected null) must not break the whole chat
-                        pass
+                    except Exception as exc:
+                        if strict_consume:
+                            raise ConsumeError from exc
+                        if not isinstance(exc, (AttributeError, TypeError)):
+                            raise
+                        # One odd record (an unexpected null) must not break the whole chat.
                     since_trim += 1
                     if trim and since_trim >= 2000:  # keep the first load of a huge file bounded too
                         trim(cached['state'])
@@ -105,25 +143,41 @@ def read(path, fresh, consume, trim=None, *, namespace=None, with_offset=False):
     shared: callers must copy before changing it. Use a namespace to keep a second parser's state for the same file.
     With `with_offset=True`, consume also gets the byte offset of the line.
     """
+    global _last_thrash_warning
     path = str(path)
     key = path if namespace is None else (path, namespace)
     trim = keep_tail if trim is None else trim  # looked up now, so it can be replaced; pass False to disable
+    warn = None
     with _lock_for(path):
         cached = advance(path, _states.get(key), fresh, consume, trim, with_offset=with_offset)
         if cached is None:
             return fresh()
         with _registry_lock:
-            _states.pop(key, None)
-            _states[key] = cached  # most recently used goes last
+            now = time.monotonic()
+            cached['last_used'] = now
+            _states[key] = cached
+            _states.move_to_end(key)
             while len(_states) > MAX_FILES:
-                oldest = next(iter(_states))
-                _states.pop(oldest)
-        return cached['state']
+                _, oldest = _states.popitem(last=False)
+                if (now - oldest['last_used'] < _THRASH_INTERVAL
+                        and (_last_thrash_warning is None or now - _last_thrash_warning >= _THRASH_INTERVAL)):
+                    _last_thrash_warning = now  # reserve the one warning of this interval; write it after the locks
+                    warn = (f'Warning: transcript cache evicted a recently used entry at its ceiling of {MAX_FILES}. '
+                            'Set TETHER_HISTORY_CACHE_ENTRIES to raise the ceiling.')
+        state = cached['state']
+    if warn:
+        try:  # a slow or closed log must not block other reads or fail this one
+            print(warn, file=sys.stderr)
+        except (OSError, ValueError):
+            pass
+    return state
 
 
 def forget():
+    global _last_thrash_warning
     with _registry_lock:
         _states.clear()
+        _last_thrash_warning = None
 
 
 UUID = re.compile(r'[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}')

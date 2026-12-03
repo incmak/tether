@@ -2,8 +2,10 @@
 import unittest_isolated  # noqa: F401  (B290: isolate before fixtures)
 import io
 import json
+import re
 from pathlib import Path
 import subprocess
+import tempfile
 import unittest
 from unittest.mock import Mock, patch
 
@@ -23,6 +25,7 @@ class NativeAskTests(unittest.TestCase):
         found = choice_state.ask_current(self.frame('single'))
         self.assertEqual((found['index'], found['total'], found['header'], found['question']),
                          (0, 3, 'Library', 'Which library?'))
+        self.assertFalse(found['ellipsis'])
         self.assertEqual([option['label'] for option in found['options']],
                          ['React', 'Vue', 'Svelte', 'Type something.', 'Chat about this'])
         self.assertFalse(found['multi'])
@@ -51,7 +54,6 @@ class NativeAskTests(unittest.TestCase):
         for index, frame in enumerate((self.frame('clipped'), terminal.ANSI_SGR.sub('', single),
                       single.replace('Esc to cancel', 'Esc to'),
                       single + '\n● Answered\n──────────\n❯ \n──────────\n',
-                      single.replace('Library', 'Lib…'),
                       single.replace('❯', ' '),
                       single.replace('2.', '8.'),
                       single.replace('3.', '❯ 3.'),
@@ -126,16 +128,11 @@ class NativeAskKeyRouteTests(unittest.TestCase):
             run.assert_not_called()
 
 
-if __name__ == '__main__':
-    unittest.main()
-
-
 class GutterAskTests(unittest.TestCase):
-    """Claude 2.1.330 draws a dim "│" gutter left of a question that wraps (live captures, 120 columns)."""
+    """Claude 2.1.330 draws a dim "│" gutter left of a question that wraps (live captures at 120 and 44 columns)."""
     DIR = Path(__file__).parent / 'fixtures/claude_2.1.330_ask_gutter'
 
     def setUp(self):
-        import tempfile
         self.temp = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)
         self.asks = json.loads((self.DIR / 'asks.json').read_text())
@@ -148,9 +145,9 @@ class GutterAskTests(unittest.TestCase):
         return {'id': '%gutter', 'agent': 'claude', 'transcript': str(transcript)}
 
     def test_wrapped_question_verifies_without_the_gutter(self):
-        for name in ('long', 'two', 'short'):
-            with self.subTest(name=name):
-                frame = (self.DIR / f'{name}-120.ansi').read_text()
+        for name, width in (('long', 120), ('long', 44), ('two', 120), ('short', 120)):
+            with self.subTest(name=name, width=width):
+                frame = (self.DIR / f'{name}-{width}.ansi').read_text()
                 expected = self.asks[name]['questions'][0]
                 self.assertEqual(choice_state.ask_current(frame)['question'], ' '.join(expected['question'].split()))
                 menu = terminal.verified_numbered_menu(self.entry(name), frame)
@@ -163,7 +160,7 @@ class GutterAskTests(unittest.TestCase):
     def test_a_gutter_on_only_some_rows_is_refused(self):
         frame = (self.DIR / 'long-120.ansi').read_text()
         lines = frame.split('\n')
-        at = next(i for i, line in enumerate(lines) if '│' in line and 'exist on dev today' in line)
+        at = next(i for i, line in enumerate(lines) if '│' in line and 'exist on the main branch' in line)
         lines[at] = terminal.ANSI_SGR.sub('', lines[at]).replace('│', ' ', 1)
         self.assertIsNone(terminal.verified_numbered_menu(self.entry('long'), '\n'.join(lines)))
 
@@ -183,3 +180,686 @@ class GutterAskTests(unittest.TestCase):
             with self.subTest(name=name):
                 self.assertNotEqual(frame, long)
                 self.assertIsNone(terminal.verified_numbered_menu(self.entry('long'), frame))
+
+
+class OneRowGutterAskTests(unittest.TestCase):
+    """Claude 2.1.335 live captures at 120 and 47 columns."""
+    DIR = Path(__file__).parent / 'fixtures/claude_2.1.335_ask_gutter'
+
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.transcripts = Path(temp.name)
+        self.asks = json.loads((self.DIR / 'asks.json').read_text())
+
+    def frame(self, name):
+        return (self.DIR / f'{name}.ansi').read_text()
+
+    def entry(self, name):
+        transcript = self.transcripts / f'{name}.jsonl'
+        record = {'type': 'assistant', 'message': {'role': 'assistant', 'content': [
+            {'type': 'tool_use', 'id': f'tool-{name}', 'name': 'AskUserQuestion',
+             'input': {'questions': self.asks[name]}}]}}
+        transcript.write_text(json.dumps(record) + '\n')
+        return {'id': '%gutter', 'agent': 'claude', 'transcript': str(transcript)}
+
+    def test_current_question_matches_the_capture(self):
+        for name in ('plain84', 'multi84', 'plain1'):
+            expected = self.asks[name][0]
+            labels = [option['label'] for option in expected['options']]
+            free_label = 'Type something' if expected['multiSelect'] else 'Type something.'
+            for width in (120, 47):
+                with self.subTest(name=name, width=width):
+                    current = choice_state.ask_current(self.frame(f'{name}-{width}'))
+                    self.assertIsNotNone(current)
+                    self.assertEqual(current['question'], expected['question'])
+                    self.assertIs(current['multi'], expected['multiSelect'])
+                    self.assertEqual([item['label'] for item in current['options']],
+                                     labels + [free_label, 'Chat about this'])
+
+    def test_one_row_questions_verify_against_the_transcript(self):
+        for name in ('plain84', 'multi84'):
+            with self.subTest(name=name):
+                menu = terminal.verified_numbered_menu(self.entry(name), self.frame(f'{name}-120'))
+                self.assertIsNotNone(menu)
+                self.assertEqual(menu['question'], self.asks[name][0]['question'])
+
+    def test_review_reads_the_question_and_answer(self):
+        question = self.asks['multi84'][0]['question']
+        for width in (120, 47):
+            with self.subTest(width=width):
+                review = choice_state.ask_review(self.frame(f'multi84-review-{width}'))
+                self.assertEqual(review, {'selected': True, 'blocks': [(question, 'Apple')]})
+
+    def test_a_non_dim_bar_is_preserved_and_refused(self):
+        frame = self.frame('plain84-120')
+        self.assertIn('\x1b[2m│', frame)
+        frame = frame.replace('\x1b[2m│', '\x1b[1m│', 1)
+        current = choice_state.ask_current(frame)
+        self.assertIsNotNone(current)
+        self.assertEqual(current['question'], '│ ' + self.asks['plain84'][0]['question'])
+        self.assertIsNone(terminal.verified_numbered_menu(self.entry('plain84'), frame))
+
+
+class FreeRowAskTests(unittest.TestCase):
+    """Claude 2.1.335 live captures of a one-question ask with a free answer."""
+    DIR = Path(__file__).parent / 'fixtures/claude_2.1.335_ask_free'
+    CAPTURES = ('cursor1-120', 'freerow-empty-120', 'freerow-empty-47', 'freerow-text-120', 'freerow-text-47')
+
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        asks = json.loads((self.DIR / 'asks.json').read_text())
+        self.question = asks['budget'][0]
+        self.typed = asks['typed']
+        transcript = Path(temp.name) / 'budget.jsonl'
+        record = {'type': 'assistant', 'message': {'role': 'assistant', 'content': [
+            {'type': 'tool_use', 'id': 'tool-budget', 'name': 'AskUserQuestion',
+             'input': {'questions': asks['budget']}}]}}
+        transcript.write_text(json.dumps(record) + '\n')
+        self.entry = {'id': '%free', 'agent': 'claude', 'transcript': str(transcript)}
+
+    def frame(self, name):
+        return (self.DIR / f'{name}.ansi').read_text()
+
+    def test_reads_the_own_answer_row(self):
+        labels = [option['label'] for option in self.question['options']]
+        for name in self.CAPTURES:
+            with self.subTest(name=name):
+                current = choice_state.ask_current(self.frame(name))
+                self.assertIsNotNone(current)
+                self.assertEqual(current['question'], self.question['question'])
+                options = current['options']
+                self.assertEqual([item['label'] for item in options[:3]], labels)
+                free, chat = options[3:]
+                self.assertEqual(free['kind'], 'free')
+                self.assertEqual(' '.join(filter(None, (free['label'], free['description']))),
+                                 self.typed if name.startswith('freerow-text') else 'Type something.')
+                self.assertEqual((chat['kind'], chat['label']), ('chat', 'Chat about this'))
+                self.assertEqual([item['id'] for item in options if item['selected']],
+                                 [1 if name == 'cursor1-120' else 4])
+
+    def test_verifies_the_same_menu_with_or_without_a_draft(self):
+        initial = terminal.verified_numbered_menu(self.entry, self.frame('cursor1-120'))
+        self.assertIsNotNone(initial)
+        revision = terminal.menu_digest(initial)
+        self.assertTrue(revision)
+        for name in self.CAPTURES:
+            with self.subTest(name=name):
+                menu = terminal.verified_numbered_menu(self.entry, self.frame(name))
+                self.assertIsNotNone(menu)
+                self.assertEqual(menu['question'], self.question['question'])
+                self.assertEqual(terminal.menu_digest(menu), revision)
+
+    def test_menu_choose_pastes_and_submits_the_own_answer(self):
+        start = self.frame('cursor1-120')
+        # Derive the two intermediate frames from cursor1 by moving only the ❯ marker.
+        marker = '\x1b[38;5;153m❯\x1b[39m'
+        clear = start.replace(marker, ' ', 1)
+        frames = [start] + [clear.replace(f'\n  \x1b[38;5;246m{row}.', f'\n{marker} \x1b[38;5;246m{row}.', 1)
+                            for row in (2, 3)] + [self.frame('freerow-empty-120')]
+        revision = terminal.menu_digest(terminal.verified_numbered_menu(self.entry, start))
+        sent = []
+        loaded = None
+        screen = start
+
+        def run(argv, **kwargs):
+            nonlocal screen, loaded
+            if argv[1] == 'send-keys':
+                sent.extend(argv[4:])
+                screen = frames[sent.count('Down')]
+            elif argv[1] == 'load-buffer':
+                loaded = kwargs['input']
+            elif argv[1] == 'paste-buffer':
+                sent.append(('paste', loaded))
+                screen = self.frame('freerow-text-120')
+            return subprocess.CompletedProcess(argv, 0)
+
+        with patch.object(terminal, 'verify'), patch.object(terminal, 'capture', side_effect=lambda *a, **kw: screen):
+            terminal.menu_choose(self.entry, 4, answer=self.typed, run=run, sleep=lambda _: None, revision=revision)
+        self.assertEqual(sent, ['Down', 'Down', 'Down', ('paste', self.typed.encode()), 'Enter'])
+
+    def replay_own_answer_clear(self, sent, *, stale_reads):
+        draft = self.frame('freerow-text-120')
+        empty = self.frame('freerow-empty-120')
+        menu = terminal.verified_numbered_menu(self.entry, draft)
+        revision = terminal.menu_digest(menu)
+        reads_after_clear = 0
+        loaded = None
+        elapsed_ms = 0
+
+        def run(argv, **kwargs):
+            nonlocal loaded
+            if argv[1] == 'send-keys':
+                sent.extend(argv[4:])
+            elif argv[1] == 'load-buffer':
+                loaded = kwargs['input']
+            elif argv[1] == 'paste-buffer':
+                sent.append(('paste', loaded))
+            return subprocess.CompletedProcess(argv, 0)
+
+        def capture(*args, **kwargs):
+            nonlocal reads_after_clear
+            if 'End' not in sent or ('paste', loaded) in sent:
+                return draft
+            reads_after_clear += 1
+            if stale_reads is None or reads_after_clear <= stale_reads:
+                return draft
+            return empty
+
+        def sleep(seconds):
+            nonlocal elapsed_ms
+            elapsed_ms += round(seconds * 1000)
+
+        with patch.object(terminal, 'verify'), patch.object(terminal, 'capture', side_effect=capture):
+            terminal.menu_choose(self.entry, 4, answer=self.typed, run=run, sleep=sleep, revision=revision)
+
+    def test_menu_choose_waits_for_the_own_answer_row_to_clear(self):
+        sent = []
+        self.replay_own_answer_clear(sent, stale_reads=5)
+        self.assertEqual(sent, ['End', *['BSpace'] * (len(self.typed) + 2), ('paste', self.typed.encode()), 'Enter'])
+
+    def test_menu_choose_times_out_when_the_own_answer_row_never_clears(self):
+        sent = []
+        with self.assertRaisesRegex(RuntimeError, 'Could not clear the old answer'):
+            self.replay_own_answer_clear(sent, stale_reads=None)
+        self.assertEqual(sent, ['End', *['BSpace'] * (len(self.typed) + 2)])
+
+    def test_bare_chip_with_multi_question_hint_is_refused(self):
+        frame = self.frame('freerow-empty-120')
+        single_hint = 'Enter to select · ↑/↓ to navigate · ctrl+g to edit in Vim · Esc to cancel'
+        multi_hint = 'Enter to select · Tab/Arrow keys to navigate · ctrl+g to edit in Vim · Esc to cancel'
+        self.assertIn(single_hint, frame)
+        self.assertIsNone(choice_state.ask_current(frame.replace(single_hint, multi_hint)))
+
+
+class EllipsisAskTests(unittest.TestCase):
+    """Claude 2.1.332, captured with tmux capture-pane -e at 120 by 40."""
+    DIR = Path(__file__).parent / 'fixtures/claude_2.1.332_ask_ellipsis'
+
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.frame = (self.DIR / 'screen.ansi').read_text()
+        self.ask = json.loads((self.DIR / 'asks.json').read_text())['ellipsis']
+        self.question = self.ask['questions'][0]
+
+    def entry(self, name='ellipsis'):
+        transcript = Path(self.temp.name) / f'{name}.jsonl'
+        record = {'type': 'assistant', 'message': {'role': 'assistant', 'content': [
+            {'type': 'tool_use', 'id': f'tool-{name}', 'name': 'AskUserQuestion', 'input': self.ask}]}}
+        transcript.write_text(json.dumps(record) + '\n')
+        return {'id': '%ellipsis', 'agent': 'claude', 'transcript': str(transcript)}
+
+    def attention(self, entry):
+        plain = terminal.ANSI_SGR.sub('', self.frame)
+        with patch.dict(terminal._attention_seen, clear=True):
+            terminal.attention(entry, plain, False, now=0, styled_screen=self.frame)
+            return terminal.attention(entry, plain, False, now=4, styled_screen=self.frame)
+
+    def test_captured_question_with_ellipsis_verifies(self):
+        entry = self.entry()
+        menu = terminal.verified_numbered_menu(entry, self.frame)
+        self.assertIsNotNone(menu)
+        self.assertEqual(menu['question'], self.question['question'])
+        self.assertEqual([item['text'] for item in menu['options'][:-2]],
+                         [item['label'] for item in self.question['options']])
+        revision = terminal.menu_digest(menu)
+        self.assertTrue(revision)
+        found = self.attention(entry)
+        self.assertEqual(found['menu_verified'], revision)
+        self.assertTrue(found['ask_current']['ellipsis'])
+
+    def test_options_and_header_with_ellipses_require_exact_matches(self):
+        frame = self.frame.replace('relocation…', 'relocation')
+        self.question['question'] = self.question['question'].replace('relocation…', 'relocation')
+        option = self.question['options'][1]
+        original = self.entry()
+        for row, field, prefix, suffix, ellipsis in (
+                (option, 'label', '', '', '...'),
+                (option, 'description', '', '', '…'),
+                (self.question, 'header', '☐ ', ' ', '…')):
+            with self.subTest(field=field):
+                value = row[field]
+                variant = frame.replace(prefix + value + suffix, prefix + value + ellipsis + suffix)
+                with patch.dict(row, {field: value + ellipsis}):
+                    entry = self.entry(field)
+                self.assertNotEqual(variant, frame)
+                current = choice_state.ask_current(variant)
+                self.assertIsNotNone(current)
+                self.assertTrue(current['ellipsis'])
+                self.assertIsNotNone(terminal.verified_numbered_menu(entry, variant))
+                self.assertIsNone(terminal.verified_numbered_menu(original, variant))
+
+    def test_clipped_question_has_no_verified_menu_or_current_display(self):
+        self.question['question'] = self.question['question'].replace('relocation…', 'relocation of the root')
+        entry = self.entry()
+        self.assertIsNone(terminal.verified_numbered_menu(entry, self.frame))
+        found = self.attention(entry)
+        self.assertEqual(found['reason'], 'menu')
+        self.assertFalse(found['menu_verified'])
+        self.assertNotIn('ask_current', found)
+
+    def test_parser_flags_ellipsis_and_keeps_question_text(self):
+        current = choice_state.ask_current(self.frame)
+        self.assertIsNotNone(current)
+        self.assertTrue(current['ellipsis'])
+        self.assertEqual(current['question'], self.question['question'])
+
+
+class PreviewAskTests(unittest.TestCase):
+    DIR = Path(__file__).parent / 'fixtures/claude_2.1.334_ask_preview'
+
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.transcripts = Path(temp.name)
+        self.asks = json.loads((self.DIR / 'asks.json').read_text())
+
+    def frame(self, name):
+        return (self.DIR / f'{name}.ansi').read_text()
+
+    def entry(self, name):
+        transcript = self.transcripts / f'{name}.jsonl'
+        record = {'type': 'assistant', 'message': {'role': 'assistant', 'content': [
+            {'type': 'tool_use', 'id': f'tool-{name}', 'name': 'AskUserQuestion', 'input': self.asks[name]}]}}
+        transcript.write_text(json.dumps(record) + '\n')
+        return {'id': '%preview', 'agent': 'claude', 'transcript': str(transcript)}
+
+    def test_preview_captures_match_the_transcript(self):
+        for fixture, ask, index, cursor in (
+            ('q1-120', 'chrome', 0, 1), ('q1-80', 'chrome', 0, 1),
+            ('q1-60', 'chrome', 0, 1), ('q1-44', 'chrome', 0, 1),
+            ('q1-opt2-120', 'chrome', 0, 2), ('q2-120', 'chrome', 1, 1),
+            ('q2-opt2-120', 'chrome', 1, 2), ('after-q1-120', 'chrome', 1, 1),
+            ('single-120', 'single', 0, 1), ('single-opt3-120', 'single', 0, 3),
+            ('mixed-q1-120', 'mixed', 0, 1),
+        ):
+            with self.subTest(fixture=fixture):
+                frame = self.frame(fixture)
+                expected = self.asks[ask]['questions'][index]
+                labels = [option['label'] for option in expected['options']]
+                current = choice_state.ask_current(frame)
+                self.assertIsNotNone(current)
+                self.assertEqual((current['index'], current['question']), (index, expected['question']))
+                self.assertEqual(current['header'], expected['header'])
+                self.assertTrue(current['preview'])
+                self.assertFalse(current['ellipsis'])
+                self.assertEqual([item['label'] for item in current['options']], labels + ['Chat about this'])
+                self.assertEqual([item['id'] for item in current['options'] if item['selected']], [cursor])
+                self.assertTrue(all(item['description'] == '' for item in current['options']))
+                self.assertEqual([int(key) for key in current['keys'] if key.isdecimal()],
+                                 list(range(1, len(labels) + 1)))
+                menu = terminal.verified_numbered_menu(self.entry(ask), frame)
+                self.assertIsNotNone(menu)
+                self.assertEqual([item['text'] for item in menu['options']], labels + ['Chat about this'])
+                self.assertEqual((menu['options'][-1]['kind'], menu['options'][-1]['id']), ('chat', len(labels) + 1))
+                self.assertEqual([item['detail'] for item in menu['options'][:-1]],
+                                 [option['description'] for option in expected['options']])
+                self.assertEqual([item['preview'] for item in menu['options'][:-1]],
+                                 [option.get('preview', '') for option in expected['options']])
+                self.assertTrue(terminal.menu_digest(menu))
+
+    def test_plain_question_in_mixed_ask_still_has_free_answer(self):
+        frame = self.frame('mixed-q2-120')
+        current = choice_state.ask_current(frame)
+        self.assertFalse(current.get('preview'))
+        self.assertEqual(current['options'][-2]['kind'], 'free')
+        self.assertTrue(terminal.verified_numbered_menu(self.entry('mixed'), frame)['options'][-2]['free'])
+
+    def test_chat_cursor_keeps_the_previewed_option_mark(self):
+        # Live 2.1.334 capture: with the cursor on "Chat about this", option 2 keeps its mark because the box
+        # still shows its preview. Only the chat row is selected.
+        current = choice_state.ask_current(self.frame('q1-chat-120'))
+        self.assertIsNotNone(current)
+        self.assertEqual([item['kind'] for item in current['options'] if item['selected']], ['chat'])
+        self.assertEqual([item['id'] for item in current['options'] if item.get('previewed')], [2])
+        menu = terminal.verified_numbered_menu(self.entry('chrome'), self.frame('q1-chat-120'))
+        self.assertTrue(menu['options'][-1]['selected'])
+        # A chat cursor without the preview mark was never seen: refuse it.
+        frame = self.frame('q1-chat-120').replace('❯\x1b[38;5;246m 2.', ' \x1b[38;5;246m 2.')
+        self.assertIsNone(choice_state.ask_current(frame))
+
+    def test_refuses_incomplete_or_ambiguous_layout(self):
+        frame = self.frame('q1-120')
+        for reason, changed in (
+            ('garbled', self.frame('q1-22')),
+            ('outside box', frame.replace('│ \x1b[39mClick', 'X \x1b[39mClick')),
+            ('missing notes', '\n'.join(row for row in frame.splitlines() if 'Notes:' not in row)),
+            ('two option marks', frame.replace(' \x1b[38;5;246m 2.', '❯\x1b[38;5;246m 2.', 1)),
+            ('different hint', frame.replace('n to add notes · Tab', 'n to add notes ·• Tab')),
+        ):
+            with self.subTest(reason=reason):
+                self.assertNotEqual(changed, frame)
+                self.assertIsNone(choice_state.ask_current(changed))
+
+    def test_refuses_a_box_with_a_missing_or_shifted_wall(self):
+        # Review of 01cd922d: a broken box must not pass as the preview layout.
+        for name, inside in (('q1-120', 'Click (Factory 1)'), ('mixed-q1-120', '(Blue pill)'), ('q1-44', 'Audit…')):
+            frame = self.frame(name)
+            self.assertIsNotNone(choice_state.ask_current(frame))
+            rows = frame.split('\n')
+            at = next(i for i, row in enumerate(rows) if inside in row)
+            plain = terminal.ANSI_SGR.sub('', rows[at]).rstrip()
+            self.assertTrue(plain.endswith('│'))
+            self.assertIsNotNone(choice_state.ask_current('\n'.join(rows[:at] + [plain] + rows[at + 1:])))
+            for reason, changed in (('no right wall', plain[:-1] + ' '), ('wall moved left', plain[:-2] + '│'),
+                                    ('wall moved right', plain[:-1] + ' │'),
+                                    ('no left wall', plain.replace('│', ' ', 1))):
+                with self.subTest(name=name, reason=reason):
+                    self.assertIsNone(choice_state.ask_current('\n'.join(rows[:at] + [changed] + rows[at + 1:])))
+
+    def test_refuses_a_clip_marker_that_is_not_just_above_the_bottom_edge(self):
+        # B776 review round 2: the "✂ N lines hidden" row may only sit right above the bottom edge.
+        for name, inside in (('q1-120', 'Click (Factory 1)'), ('mixed-q1-120', '(Blue pill)')):
+            frame = self.frame(name)
+            rows = frame.split('\n')
+            at = next(i for i, row in enumerate(rows) if inside in row)
+            plain = terminal.ANSI_SGR.sub('', rows[at]).rstrip()
+            column = plain.index('│')
+            width = len(plain) - column
+            marker = '├─── ✂ ─── 5 lines hidden '
+            single = plain[:column] + marker + '─' * (width - len(marker) - 1) + '┤'
+            wrapped = [plain[:column] + '├─── ✂ ─── 5 lines', plain[:column] + 'hidden ┤']
+            # Inserted above a content row, so a box row (not the bottom edge) follows the marker.
+            for reason, changed in (('single row mid-box', rows[:at] + [single] + rows[at:]),
+                                    ('wrapped mid-box', rows[:at] + wrapped + rows[at:])):
+                with self.subTest(name=name, reason=reason):
+                    self.assertIsNone(choice_state.ask_current('\n'.join(changed)))
+        # The real narrow captures keep the marker right above the bottom edge and still read.
+        for name in ('q1-44', 'q1-22'):
+            rows = self.frame(name).split('\n')
+            self.assertTrue(any('✂' in row for row in rows))
+        self.assertIsNotNone(choice_state.ask_current(self.frame('q1-44')))
+        # Moving the real wrapped marker up by one row is refused.
+        rows = self.frame('q1-44').split('\n')
+        at = next(i for i, row in enumerate(rows) if '✂' in row)
+        moved = rows[:at - 1] + rows[at:at + 2] + [rows[at - 1]] + rows[at + 2:]
+        self.assertIsNone(choice_state.ask_current('\n'.join(moved)))
+
+    def test_refuses_a_wrapped_clip_marker_that_fits_on_one_row_or_hides_under_two_lines(self):
+        # B776 review round 3: the two-row marker only appears when the one-row marker is wider than the box,
+        # and Claude 2.1.334 marks a cut only when at least two lines are hidden.
+        for name in ('q1-120', 'mixed-q1-120', 'single-120'):
+            rows = self.frame(name).split('\n')
+            bottom = next(i for i, row in enumerate(rows) if '└' in row)
+            plain = terminal.ANSI_SGR.sub('', rows[bottom])
+            column = plain.index('└')
+            wrapped = [plain[:column] + '├─── ✂ ─── 5 lines', plain[:column] + 'hidden ┤']
+            with self.subTest(name=name):
+                self.assertIsNone(choice_state.ask_current('\n'.join(rows[:bottom] + wrapped + rows[bottom:])))
+        # The real narrow captures (44 and 47 columns) wrap the marker and still read and verify.
+        for name in ('q1-44', 'q1-47'):
+            with self.subTest(name=name):
+                self.assertIn('✂', self.frame(name))
+                self.assertTrue(terminal.verified_numbered_menu(self.entry('chrome'), self.frame(name)))
+        # A count under two is refused; the real count still reads.
+        frame = self.frame('q1-44')
+        self.assertIn('52 lines', frame)
+        self.assertIsNotNone(choice_state.ask_current(frame))
+        for count in ('0', '1'):
+            with self.subTest(count=count):
+                self.assertIsNone(choice_state.ask_current(frame.replace('52 lines', count + ' lines')))
+
+    def test_clip_marker_has_exactly_three_dashes_on_each_side(self):
+        # B776 review round 4: Claude 2.1.334 draws "├─── ✂ ─── N lines"; other dash runs are refused before any
+        # width test. Real captures: one row at 120 columns (long-120), wrapped at 44 and 47 columns.
+        long = self.frame('long-120')
+        self.assertIn('├─── ✂ ─── 38 lines hidden ─', terminal.ANSI_SGR.sub('', long))
+        menu = terminal.verified_numbered_menu(self.entry('long'), long)
+        self.assertEqual([item['text'] for item in menu['options']], ['Tall', 'Short', 'Chat about this'])
+        for name in ('q1-44', 'q1-47', 'long-120'):
+            frame = self.frame(name)
+            self.assertIsNotNone(choice_state.ask_current(frame))
+            for reason, changed in (('long left', frame.replace('├─── ✂', '├──── ✂')),
+                                    ('short left', frame.replace('├─── ✂', '├── ✂')),
+                                    ('long right', frame.replace('✂ ─── ', '✂ ──── ')),
+                                    ('short right', frame.replace('✂ ─── ', '✂ ── '))):
+                with self.subTest(name=name, reason=reason):
+                    self.assertNotEqual(changed, frame)
+                    self.assertIsNone(choice_state.ask_current(changed))
+        # A fake wrapped marker made wide with extra dashes, in frames where the real marker fits on one row.
+        for name in ('q1-120', 'mixed-q1-120', 'single-120'):
+            rows = self.frame(name).split('\n')
+            bottom = next(i for i, row in enumerate(rows) if '└' in row)
+            plain = terminal.ANSI_SGR.sub('', rows[bottom])
+            column = plain.index('└')
+            wide = [plain[:column] + '├' + '─' * 90 + ' ✂ ─── 5 lines', plain[:column] + 'hidden ┤']
+            with self.subTest(name=name, reason='padded wrap'):
+                self.assertIsNone(choice_state.ask_current('\n'.join(rows[:bottom] + wide + rows[bottom:])))
+
+    def test_clip_count_is_a_plain_number_the_preview_can_produce(self):
+        # B776 review round 5: the hidden-line count is ASCII digits, and it cannot exceed what the shown option's
+        # preview can wrap into (its characters plus its lines), checked against the transcript.
+        for name in ('q1-120', 'mixed-q1-120'):
+            rows = self.frame(name).split('\n')
+            bottom = next(i for i, row in enumerate(rows) if '└' in row)
+            plain = terminal.ANSI_SGR.sub('', rows[bottom])
+            column = plain.index('└')
+            for count in ('9' * 69, '9' * 27):
+                wide = [plain[:column] + '├─── ✂ ─── ' + count + ' lines', plain[:column] + 'hidden ┤']
+                with self.subTest(name=name, digits=len(count)):
+                    self.assertIsNone(choice_state.ask_current('\n'.join(rows[:bottom] + wide + rows[bottom:])))
+        for name, real, ask in (('q1-44', '52', 'chrome'), ('q1-47', None, 'chrome'), ('long-120', '38', 'long')):
+            frame = self.frame(name)
+            real = real or re.search(r'✂ ─── (\d+) lines', terminal.ANSI_SGR.sub('', frame))[1]
+            self.assertTrue(terminal.verified_numbered_menu(self.entry(ask), frame))
+            for reason, count in (('arabic-indic digits', ''.join(chr(0x660 + int(d)) for d in real)),
+                                  ('fullwidth digits', ''.join(chr(0xff10 + int(d)) for d in real)),
+                                  ('leading zero', '0' + real), ('seven digits', '1000000'),
+                                  ('more than the preview can wrap into', '99999')):
+                changed = frame.replace('✂ ─── ' + real + ' lines', '✂ ─── ' + count + ' lines')
+                with self.subTest(name=name, reason=reason):
+                    self.assertNotEqual(changed, frame)
+                    self.assertIsNone(terminal.verified_numbered_menu(self.entry(ask), changed))
+
+    def test_refuses_labels_that_read_the_same(self):
+        # The screen shows labels only, so two labels equal after whitespace cannot be told apart.
+        # Option 1 keeps its wrapped second row: "Pill" + "color" joins to the same label as option 2.
+        frame = (self.frame('q1-120').replace('One open at a time', 'Pill' + ' ' * 14, 1)
+                 .replace('(Recommended)', 'color' + ' ' * 8, 1).replace('Many open, like Chrome', 'Pill color' + ' ' * 12, 1))
+        current = choice_state.ask_current(frame)
+        self.assertEqual([item['label'] for item in current['options'][:2]], ['Pill color', 'Pill color'])
+        options = self.asks['chrome']['questions'][0]['options']
+        options[0]['label'], options[1]['label'] = 'Pill color', 'Pill  color'
+        self.assertIsNone(terminal.verified_numbered_menu(self.entry('chrome'), frame))
+
+    def test_refuses_transcript_mismatches(self):
+        frame = self.frame('q1-120')
+        entry = self.entry('chrome')
+        changed = frame.replace('Many open, like Chrome', 'Many open, like Chromx')
+        self.assertIsNotNone(choice_state.ask_current(changed))
+        self.assertIsNone(terminal.verified_numbered_menu(entry, changed))
+        # A preview on another question cannot authorize the preview layout here.
+        for option in self.asks['chrome']['questions'][0]['options']:
+            del option['preview']
+        self.assertIsNone(terminal.verified_numbered_menu(self.entry('chrome'), frame))
+
+    def test_wide_label_keeps_the_box_aligned_and_flags_literal_ellipsis(self):
+        label = '設…  AB'
+        frame = self.frame('single-120').replace('Sidebar', label)
+        expected = self.asks['single']['questions'][0]['options'][0]
+        expected['label'] = label
+        current = choice_state.ask_current(frame)
+        self.assertTrue(current['ellipsis'])
+        self.assertEqual(current['options'][0]['label'], '設… AB')
+        menu = terminal.verified_numbered_menu(self.entry('single'), frame)
+        self.assertEqual(menu['options'][0]['text'], label)
+
+    def test_attention_publishes_the_verified_preview_menu(self):
+        entry = self.entry('mixed')
+        frame = self.frame('mixed-q1-120')
+        plain = terminal.ANSI_SGR.sub('', frame)
+        with patch.dict(terminal._attention_seen, clear=True):
+            terminal.attention(entry, plain, False, now=0, styled_screen=frame)
+            found = terminal.attention(entry, plain, False, now=4, styled_screen=frame)
+        self.assertEqual(found['menu_verified'], terminal.menu_digest(terminal.verified_numbered_menu(entry, frame)))
+        self.assertEqual(found['options'][0]['preview'], '(Blue pill)')
+        self.assertTrue(found['ask_current']['preview'])
+
+    def test_menu_choose_checks_the_cursor_before_enter(self):
+        frame = self.frame('q1-120')
+        focused = self.frame('q1-opt2-120')
+        entry = self.entry('chrome')
+        revision = terminal.menu_digest(terminal.verified_numbered_menu(entry, frame))
+        for redraw, keys in ((focused, ['Down', 'Enter']), (frame, ['Down'])):
+            with self.subTest(keys=keys), patch.object(terminal, 'verify'):
+                sent = []
+
+                def run(argv, **kwargs):
+                    if argv[1] == 'send-keys':
+                        sent.extend(argv[4:])
+                    return subprocess.CompletedProcess(argv, 0, redraw if sent else frame)
+
+                def choose():
+                    terminal.menu_choose(entry, 2, label='Many open, like Chrome', run=run,
+                                         sleep=lambda _: None, revision=revision)
+
+                if 'Enter' in keys:
+                    choose()
+                else:
+                    with self.assertRaisesRegex(RuntimeError, 'The cursor did not move'):
+                        choose()
+                self.assertEqual(sent, keys)
+
+    def test_review_reads_gutter_questions_and_answers(self):
+        questions = self.asks['chrome']['questions']
+        self.assertEqual(choice_state.ask_review(self.frame('review-120')), {
+            'selected': True,
+            'blocks': [(question['question'], question['options'][0]['label']) for question in questions],
+        })
+        # Live 2.1.334: one multi-select question reviews without the "│" gutter, at both widths.
+        for name in ('multi-review-120', 'multi-review-47'):
+            with self.subTest(name=name):
+                self.assertEqual(choice_state.ask_review(self.frame(name)),
+                                 {'selected': True, 'blocks': [('Pick any fruits.', 'Apple')]})
+
+    def test_submit_of_a_wrapped_multiselect_question_reads_the_guttered_review(self):
+        # B776 review of 55b31a70: a single multi-select question that wraps reviews with the "│" gutter. Live
+        # 2.1.334 captures at 120 and 47 columns; the same Submit was written live and Claude recorded the answer.
+        question = self.asks['multiwrap']['questions'][0]['question']
+        for width in ('120', '47'):
+            review = self.frame(f'multiwrap-{width}-review')
+            with self.subTest(width=width):
+                self.assertEqual(choice_state.ask_review(review), {'selected': True, 'blocks': [(question, 'Apple')]})
+                submit = self.frame(f'multiwrap-submit-{width}')
+                entry = self.entry('multiwrap')
+                menu = terminal.verified_numbered_menu(entry, submit)
+                self.assertTrue(menu and menu['multi'] and menu['control']['kind'] == 'submit')
+                self.assertEqual([terminal.picker_row_key(item) for item in menu['options'] if item.get('checked')],
+                                 ['Apple\nRed.'])
+                for redraw, keys in ((review, ['Enter', 'Enter']),
+                                     # A review that names another answer: send nothing after the first Enter.
+                                     (review.replace('→ Apple', '→ Pear'), ['Enter'])):
+                    sent = []
+
+                    def run(argv, **kwargs):
+                        if argv[1] == 'send-keys':
+                            sent.extend(argv[4:])
+                        return subprocess.CompletedProcess(argv, 0, redraw if sent else submit)
+
+                    with patch.object(terminal, 'verify'):
+                        try:
+                            terminal.picker_choose(entry, None, ['Apple\nRed.'], then='Enter', run=run,
+                                                   sleep=lambda _: None, revision=terminal.menu_digest(menu))
+                        except terminal.MenuChanged:
+                            self.assertEqual(keys, ['Enter'])
+                    self.assertEqual(sent, keys)
+
+    def test_single_multiselect_question_verifies_at_both_widths(self):
+        # The final Submit of this question was written live at 120 and 47 columns (B776 review of 3c1849f8).
+        for name in ('multi-120', 'multi-47'):
+            with self.subTest(name=name):
+                menu = terminal.verified_numbered_menu(self.entry('multi'), self.frame(name))
+                self.assertTrue(menu and menu['multi'])
+                self.assertEqual([terminal.picker_row_key(item) for item in menu['options'] if item['kind'] == 'option'],
+                                 ['Apple\nRed.', 'Pear\nGreen.', 'Plum\nPurple.'])
+
+    def test_option_column_taller_than_the_box(self):
+        # Live 2.1.334: the options and the box are separate columns. Options run on below the box, and the
+        # Notes row can sit beside an option (tall4-*, wrap3-*).
+        for ask, names in (('tall', ('tall4-120', 'tall4-opt2-120', 'tall4-opt3-120', 'tall4-opt4-120', 'tall4-chat-120',
+                                     'tall4-opt1-47', 'tall4-opt2-47', 'tall4-opt3-47', 'tall4-opt4-47', 'tall4-chat-47')),
+                           ('wrap', ('wrap3-120', 'wrap3-opt3-120'))):
+            expected = self.asks[ask]['questions'][0]['options']
+            for name in names:
+                with self.subTest(name=name):
+                    frame = self.frame(name)
+                    menu = terminal.verified_numbered_menu(self.entry(ask), frame)
+                    self.assertIsNotNone(menu)
+                    self.assertEqual([item['text'] for item in menu['options']],
+                                     [option['label'] for option in expected] + ['Chat about this'])
+                    self.assertEqual([item.get('preview', '') for item in menu['options'][:-1]],
+                                     [option.get('preview', '') for option in expected])
+                    cursor = 'chat' if '-chat-' in name else re.search(r'opt(\d)', name)[1] if 'opt' in name else '1'
+                    selected = [item for item in menu['options'] if item['selected']]
+                    self.assertEqual(len(selected), 1)
+                    self.assertEqual(selected[0]['kind'] if cursor == 'chat' else str(selected[0]['id']), cursor)
+
+    def test_refuses_a_wrapped_label_drawn_without_its_number_on_the_first_row(self):
+        # Live 2.1.334 at 47 columns draws "❯   A very long option" then " 1.label that has to". No guess.
+        for name in ('wrap3-47', 'wrap3-opt3-47'):
+            with self.subTest(name=name):
+                self.assertIsNone(choice_state.ask_current(self.frame(name)))
+
+    def test_refuses_a_box_without_a_content_row(self):
+        # B776 review of 3c1849f8: Claude always draws a content row ("No preview available" when there is none).
+        for name, ask in (('mixed-q1-120', 'mixed'), ('long-120', 'long'), ('tall4-opt4-120', 'tall'), ('tall4-opt4-47', 'tall')):
+            frame = self.frame(name)
+            self.assertTrue(terminal.verified_numbered_menu(self.entry(ask), frame))
+            rows = frame.split('\n')
+            plain = [terminal.ANSI_SGR.sub('', row).rstrip() for row in rows]
+            top = next(i for i, row in enumerate(plain) if '┌' in row)
+            column = plain[top].index('┌')
+            rule = next(i for i in range(top, len(plain)) if re.fullmatch(r'─{3,}', plain[i]))
+            content = [i for i in range(top, rule) if plain[i][column:column + 1] == '│']
+            self.assertTrue(content)
+            # Clear the box cells of each content row; keep the option column.
+            changed = [plain[i][:column].rstrip() if i in content else row for i, row in enumerate(rows)]
+            # Or drop those cells from the right column only, so the bottom edge sits right under the top edge.
+            lefts = [row[:column] for row in plain[top:rule]]
+            rights = [row[column:] for i, row in enumerate(plain[top:rule], top) if i not in content]
+            rights += [''] * (len(lefts) - len(rights))
+            closed = rows[:top] + [(left.ljust(column) + right).rstrip() for left, right in zip(lefts, rights)] + rows[rule:]
+            for reason, frame_ in (('cleared', changed), ('removed', closed)):
+                with self.subTest(name=name, reason=reason):
+                    self.assertIsNone(choice_state.ask_current('\n'.join(frame_)))
+
+    def test_refuses_the_notes_column_out_of_place(self):
+        frame = self.frame('tall4-opt4-120')
+        rows = frame.split('\n')
+        plain = [terminal.ANSI_SGR.sub('', row).rstrip() for row in rows]
+        notes = next(i for i, row in enumerate(plain) if 'Notes:' in row)
+        huge = next(i for i, row in enumerate(plain) if '4. Huge' in row)
+        column = plain[notes].index('Notes:')
+        for reason, changed in (
+            ('no gap above notes', rows[:huge] + [plain[huge].ljust(column) + 'Notes: press n to add notes'] + rows[huge + 1:notes] + rows[notes + 1:]),
+            ('two gap rows', rows[:notes] + [''] + rows[notes:]),
+            ('option after the option column ended', rows[:notes] + ['  5. Extra'] + rows[notes + 1:]),
+            ('text after notes', rows[:notes + 1] + [' ' * column + 'more'] + rows[notes + 1:]),
+        ):
+            with self.subTest(reason=reason):
+                self.assertNotEqual(changed, rows)
+                self.assertIsNone(choice_state.ask_current('\n'.join(changed)))
+
+    def test_menu_choose_reaches_an_option_without_a_preview(self):
+        # B776 review of 3c1849f8: a shorter preview must not stop the answer. Replay the live Down steps.
+        for width in ('120', '47'):
+            frames = [self.frame('tall4-120' if width == '120' else 'tall4-opt1-47')] + [
+                self.frame(f'tall4-opt{n}-{width}') for n in (2, 3, 4)]
+            entry = self.entry('tall')
+            revision = terminal.menu_digest(terminal.verified_numbered_menu(entry, frames[0]))
+            with self.subTest(width=width), patch.object(terminal, 'verify'):
+                sent = []
+
+                def run(argv, **kwargs):
+                    if argv[1] == 'send-keys':
+                        sent.extend(argv[4:])
+                    return subprocess.CompletedProcess(argv, 0, frames[min(sent.count('Down'), 3)])
+
+                terminal.menu_choose(entry, 4, label='Huge', run=run, sleep=lambda _: None, revision=revision)
+                self.assertEqual(sent, ['Down', 'Down', 'Down', 'Enter'])
+
+
+if __name__ == '__main__':
+    unittest.main()

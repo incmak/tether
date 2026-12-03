@@ -201,18 +201,19 @@ class Rules(Base):
     def test_levels_and_required_order(self):
         for level in range(6):
             text = autonomy.rules({'level': level, 'source': 'global'})
-            for rule in (autonomy.EVIDENCE, autonomy.ASK_USER):
-                self.assertEqual(rule in text, level >= 3)
+            ask_rule = autonomy.FULL_AUTO_ASK_USER if level == 5 else autonomy.ASK_USER
+            self.assertEqual(autonomy.EVIDENCE in text, level >= 3)
+            self.assertEqual(autonomy.ASK_USER in text, 3 <= level < 5)
+            self.assertEqual(autonomy.FULL_AUTO_ASK_USER in text, level == 5)
             self.assertEqual('ask the advisor (' in text, level >= 3)
             self.assertEqual('never use it for searches' in text, level >= 3)
             self.assertEqual(autonomy.PRODUCT in text, level >= 4)
             if level >= 3:
-                needles = [autonomy.RULES[level], autonomy.EVIDENCE, 'ask the advisor (', autonomy.ASK_USER]
+                needles = [autonomy.RULES[level], autonomy.EVIDENCE, 'ask the advisor (', ask_rule]
                 if level >= 4:
                     needles.append(autonomy.PRODUCT)
                 needles.append(autonomy.SAFETY)
-                if level >= 4:
-                    needles.append(autonomy.URGENT)
+                needles.append(autonomy.URGENT)
                 needles.append(autonomy.LAST)
                 positions = [text.index(needle) for needle in needles]
                 self.assertEqual(positions, sorted(positions))
@@ -226,7 +227,7 @@ class Rules(Base):
             text = autonomy.rules({'level': level, 'source': 'global'})
             self.assertIn(autonomy.NO_ADVISOR, text)
             self.assertIn(autonomy.EVIDENCE, text)
-            self.assertIn(autonomy.ASK_USER, text)
+            self.assertIn(autonomy.FULL_AUTO_ASK_USER if level == 5 else autonomy.ASK_USER, text)
             self.assertNotIn('ask the advisor (', text)
             self.assertEqual(autonomy.PRODUCT in text, level >= 4)
 
@@ -306,8 +307,8 @@ class Cli(Base):
         state = json.loads((paths.CACHE / 'advisor' / f'{PID}-1.json').read_text())
         self.assertEqual(state, {'main': {'pane': '%11', 'agent': 'claude', 'model': 'fable', 'effort': 'high'}})
         log = paths.TETHER / 'projects' / PID / 'advisor-log.md'
-        self.assertRegex(log.read_text(), r'^- \d{4}-\d\d-\d\d \d\d:\d\d \[decided\] Q: Which option\? '
-                                         r'-> A: Use the tested option\. \(claude fable\)\n$')
+        self.assertRegex(log.read_text(), r'^- \d{4}-\d\d-\d\d \d\d:\d\d [+-]\d{4} \[decided\] '
+                                         r'Q: Which option\? -> A: Use the tested option\. \(claude fable\)\n$')
         self.assertEqual(log.stat().st_mode & 0o777, 0o600)
 
     def test_audit_ask_goal_over_forty_characters_ends_with_an_ellipsis(self):

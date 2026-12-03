@@ -180,25 +180,6 @@ class StartupBannerTests(unittest.TestCase):
                          'Claude Code v2.1\nSonnet 5.5 · Claude Pro\n/home/user\nUsing Sonnet 5.5 · /model')
 
 
-class DeliveryConfirmationTests(unittest.TestCase):
-    def fake(self, screen):
-        import types
-        return lambda *args, **kwargs: types.SimpleNamespace(stdout=screen)
-
-    def test_antigravity_message_missing_from_screen_is_reported(self):
-        import terminal_input
-        original = terminal_input.time.sleep
-        terminal_input.time.sleep = lambda seconds: None
-        try:
-            entry = {'id': '%1', 'agent': 'antigravity'}
-            terminal_input.confirm_delivery(entry, 'helloworld', self.fake('> hello world\n  Working...\n'))
-            with self.assertRaises(RuntimeError):
-                terminal_input.confirm_delivery(entry, 'helloworld', self.fake('>\n'))
-            terminal_input.confirm_delivery({'id': '%1', 'agent': 'claude'}, 'helloworld', self.fake('>\n'))
-        finally:
-            terminal_input.time.sleep = original
-
-
 class ReplyCleanupTests(unittest.TestCase):
     def test_wrapped_lines_are_joined_and_footer_dropped(self):
         import terminal_replies as t
@@ -270,11 +251,11 @@ class NarrowPickerTests(unittest.TestCase):
 Keyboard: ↑/↓ Navigate  ←/→ Eff
 """
 
-    def test_agy_picker_is_recognised_and_current_model_read_when_cut_short(self):
+    def test_agy_picker_is_recognised_but_refuses_a_cut_current_marker(self):
         import model_picker
         self.assertTrue(model_picker.picker_open('antigravity', self.SCREEN))
-        rows = model_picker.parse_antigravity(self.SCREEN)['rows']
-        self.assertEqual([(row['id'], row['current']) for row in rows], [('Gemini 4 Argon', True), ('Gemini 3.8 Flash', False)])
+        with self.assertRaisesRegex(model_picker.PickerError, 'too narrow'):
+            model_picker.parse_antigravity(self.SCREEN)
 
 
 class AntigravityPromptTests(unittest.TestCase):

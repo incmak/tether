@@ -55,8 +55,9 @@ RULES = (
     'the turn, each with the default you used.',
     'Do not ask about normal decisions. Decide from the evidence, list each decision in the final reply, and continue '
     'until the work is done and verified. Ask only when you need new authority or a decision that only the user can make.',
-    'Work alone until the task is done and verified. Do not ask about normal decisions; list each decision in the '
-    'final reply. Split large work with your own subagents and start reviewers with agent_tab_cli.py. When the task '
+    'Work alone until the task is done and verified. Decide normal questions and list each decision in the final reply. '
+    'When the evidence supports an in-scope, reversible option, use it and continue. This includes routine taste and '
+    'placement choices. Split large work with your own subagents and start reviewers with agent_tab_cli.py. When the task '
     'is done, hand the next open backlog item of this project to a new tab (see Backlog): skip items marked doing, items in the Inbox, and items '
     'that need a product, business or safety decision from the user. Take the oldest item that is left. If none is left, '
     'stop. Ask only when you are blocked: the task cannot continue without the user, or a critical bug needs a decision.',
@@ -75,6 +76,12 @@ ADVISOR = ('When the evidence, your own research and your own subagents do not s
 NO_ADVISOR = 'The user turned the advisor off. When the evidence does not settle a material decision, ask the user.'
 ASK_USER = ('Ask the user, not the advisor, about taste or brand choices that no evidence settles, business, pricing '
             'or legal choices, facts only the user knows, new authority, and the items in the safety rule.')
+FULL_AUTO_ASK_USER = (
+    'Honor explicit requests for approval. Ask the user about choices they reserved, taste or brand choices with no '
+    'supported reversible option, business, pricing or legal choices, facts only the user knows, new authority, '
+    'and the items in the safety rule. If a finished spec or prototype needs approval before work can start, '
+    'add it to the backlog when it has no item yet.'
+)
 PRODUCT = ('Own the product decisions in this task. Decide what the product and its users need: check how comparable '
            'products and the market solve it (web search when it changes the decision) and choose the best user '
            'experience, not the quickest change. Meet the standards in full: accessibility (WCAG 2.2 AA), layouts '
@@ -87,10 +94,16 @@ VERIFIED = ('End each commit message you write with a "Verified:" line that says
             '"Verified: tests(server 412 ok, ui 91/93) screenshots(24) review(codex APPROVED)". When you did not check '
             'it, write "Verified: none (reason)". Each deploy record you write (such as a DEPLOYED.md line) ends with '
             'the same stamp.')
-URGENT = ('When you must ask, end the reply with "Needs you: yes". Add a line "Urgent: <the question in one sentence>" just '
-          'before it only when waiting costs something now: production is down or broken for users, a security issue, data or '
-          'money at risk, or a deadline today. A question that only pauses this task (a choice, a priority, a follow-up with '
-          'another person) is not urgent: write "Needs you: yes" without the Urgent line.')
+URGENT = ('When you ask the user or wait for the user (a question, a plan approval, a milestone stop), end the reply '
+          'with "Needs you: yes". Just before it, list what you need under "What I need from you:", one numbered item '
+          'per decision or action. Give each decision its options (A, B, C) with a one-line trade-off; put the '
+          'recommended option first and mark it "(recommended)". Give each action its exact command or click path. '
+          'After the list, add one short line that starts with "Next:" and gives the main question and an example '
+          'answer, such as: Next: hand off B491? Reply 1A. Tether shows this line in the notification. Add a line '
+          '"Urgent: <the question in one sentence>" directly before "Needs you: yes" only when waiting costs something '
+          'now: production is down or broken for users, a security issue, data or money at risk, or a deadline today; '
+          'the notification then shows the Urgent line. A question that only pauses this task (a choice, a priority, '
+          'a follow-up with another person) is not urgent: write "Needs you: yes" without the Urgent line.')
 DECISIONS = ('The user saved answers for this project in {path}. Reuse one only when it answers the same question; '
              'if in doubt, ask.')
 LAST = 'Do not change the level. The user sets it in Tether.'
@@ -289,7 +302,7 @@ def rules(resolved, pid=None, agent='claude', prompt='', helper=False, tab_advis
                 instruction = instruction.replace('; a second advisor ({second}) then answers too.',
                                                   '; a second advisor is off.')
             lines.append(instruction.format(who=who, second=second_label, cli=HERE / 'agent_advisor_cli.py'))
-        lines.append(ASK_USER)
+        lines.append(FULL_AUTO_ASK_USER if level == 5 else ASK_USER)
     if agent == 'claude' and tab_advisor:
         lines.append(claude_advisor.rule(tab_advisor))
     if level >= 4:
@@ -297,8 +310,7 @@ def rules(resolved, pid=None, agent='claude', prompt='', helper=False, tab_advis
     lines.extend(_learning_rules(pid, agent, prompt, helper))
     lines.append(VERIFIED)  # B189: every commit and deploy says how it was verified
     lines.append(SAFETY)
-    if level >= 4:
-        lines.append(URGENT)
+    lines.append(URGENT)  # every level: Tether reads the Needs you line to notify the user
     if level >= 3 and pid is not None:
         try:
             if decisions.entries(pid):
@@ -386,6 +398,7 @@ def codex_standing_rules(resolved, codex_resolved):
     codex = codex_resolved['level']
     return '\n'.join([
         f'Autonomy level {level} ({LEVELS[level][0]}). Codex level {codex} ({codex_level.LEVELS[codex][0]}).',
+        *(['Proceed on a known reversible choice.'] if level == 5 else []),
         SAFETY,
         VERIFIED,
         ' '.join((REVIEWER_HEADING, *REVIEWER_CHOICES)),

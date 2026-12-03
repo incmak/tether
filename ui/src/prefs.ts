@@ -10,6 +10,8 @@ import { canFormat, pickZone, setTetherZone } from './zone'
 // the open pane, the last pane per session, text size and expanded rows depend on the device.
 // Sessions are keyed by their tmux id ("$6"), so a rename keeps pins and order.
 export type WaitOrder = 'oldest' | 'newest'
+export type TabFit = 'squeeze' | 'scroll'
+export type RecentMode = 'dropdown' | 'strip'
 export interface Prefs {
   autoResume: boolean
   activity: boolean  // keep activity time on this server (ActivityTime.tsx, server/activity_time.py); off until turned on
@@ -23,6 +25,12 @@ export interface Prefs {
   expanded: Record<string, boolean>
   selected: string | null
   lastPane: Record<string, string>
+  /** Pane ids in the Recent tabs strip (this device only). */
+  recentTabs: string[]
+  /** Whether the desktop strip is open (this device only). */
+  recentStrip: boolean
+  /** How the desktop Recent control opens on this device. */
+  recentMode: RecentMode
   liveReplyPreview: boolean
   voiceOff: boolean
   fridayActs: boolean
@@ -36,6 +44,8 @@ export interface Prefs {
   agentBubble: boolean
   /** Desktop: a two-finger trackpad swipe over a chat's tab strip or stack row scrolls it, not Back/Forward (this device). */
   headerSwipe: boolean
+  /** Fit mode for the desktop workspace tabs on this device. */
+  tabFit: TabFit
   /** Panel sizes in px per layout key: a panel name for a column width, "top"/"bottom" for an edge row. This device. */
   panelSizes: Record<string, Record<string, number>>
   /** Closed layout panels per layout key (the sessions sidebar and the inbox use the desk instead). This device. */
@@ -60,7 +70,7 @@ export interface Prefs {
   seen: Record<string, number>
   // Tether's own order of the pane tabs, per session id. tmux pane order does not change.
   paneOrder: Record<string, string[]>
-  // Unsent text per pane. at: when it last changed (seconds); the newest edit wins across devices. '' = cleared.
+  // Unsent text per conversation. Old pane-only entries are recoverable. The newest edit wins; '' means cleared.
   drafts: Record<string, Draft>
   // Archived sessions: tmux id -> name when archived. Both must match, so a new session that reuses an old id stays out.
   archived: Record<string, string>
@@ -99,7 +109,7 @@ export interface ArchivedTab { thread: string | null; dir: string }
 export interface SidePin { pane: string; note?: string }
 const KEY = 'tmux-chat.prefs.v1'
 const CLEARED_KEEP = 2 * 86400  // Match CLEARED_KEEP in server/prefs_sync.py (seconds).
-const DEFAULTS: Prefs = { autoResume: true, pinned: [], sidePins: [], order: [], collapsed: { past: true }, expanded: {}, selected: null, lastPane: {}, voiceOff: false, fridayActs: true, voiceSound: true, readAloud: false, handsFree: false, agentBubble: true, headerSwipe: true, panelSizes: {}, panelsClosed: {}, liveReplyPreview: true, theme: 'system', scheme: 'claude', textSize: 'default', showPaths: false, tmuxWords: false, sort: 'smart', colors: {}, groups: [], groupOf: {}, groupBy: 'agent', attention: true, waitingOrder: 'oldest', sideMode: 'catchup', activeOnly: false, seen: {}, paneOrder: {}, drafts: {}, archived: {}, archivedTabs: {}, hideHelpers: true, shownHelpers: {}, hosts: [], layout: {}, look: DEFAULT_LOOK, myLook: null, imagePromptTuned: true, mainModel: 'auto', activity: false, activityAgents: false, uiUsage: true }
+const DEFAULTS: Prefs = { autoResume: true, pinned: [], sidePins: [], order: [], collapsed: { past: true }, expanded: {}, selected: null, lastPane: {}, recentTabs: [], recentStrip: false, recentMode: 'dropdown', voiceOff: false, fridayActs: true, voiceSound: true, readAloud: false, handsFree: false, agentBubble: true, headerSwipe: true, tabFit: 'squeeze', panelSizes: {}, panelsClosed: {}, liveReplyPreview: true, theme: 'system', scheme: 'claude', textSize: 'default', showPaths: false, tmuxWords: false, sort: 'smart', colors: {}, groups: [], groupOf: {}, groupBy: 'agent', attention: true, waitingOrder: 'oldest', sideMode: 'catchup', activeOnly: false, seen: {}, paneOrder: {}, drafts: {}, archived: {}, archivedTabs: {}, hideHelpers: true, shownHelpers: {}, hosts: [], layout: {}, look: DEFAULT_LOOK, myLook: null, imagePromptTuned: true, mainModel: 'auto', activity: false, activityAgents: false, uiUsage: true }
 
 function keptDrafts(drafts: Record<string, Draft>) {
   const now = Date.now() / 1000
@@ -107,8 +117,9 @@ function keptDrafts(drafts: Record<string, Draft>) {
 }
 
 function load(): Prefs {
-  let prefs = DEFAULTS
-  try { prefs = { ...DEFAULTS, ...JSON.parse(localStorage.getItem(KEY) ?? '{}') as Partial<Prefs> } } catch { /* keep the defaults */ }
+  let saved: Partial<Prefs> = {}
+  try { saved = (JSON.parse(localStorage.getItem(KEY) ?? '{}') as Partial<Prefs> | null) ?? {} } catch { /* keep the defaults */ }
+  let prefs = { ...DEFAULTS, ...saved }
   // Drafts used to live in their own key, as plain text per pane.
   try {
     const old = JSON.parse(localStorage.getItem('tether.drafts') ?? 'null') as Record<string, string> | null
@@ -120,7 +131,10 @@ function load(): Prefs {
       localStorage.removeItem('tether.drafts')
     }
   } catch { /* storage blocked */ }
-  return { ...prefs, drafts: keptDrafts(prefs.drafts) }
+  // Devices that already showed the strip keep it through the upgrade.
+  const recentMode = saved.recentMode === 'strip' || (saved.recentMode !== 'dropdown' && prefs.recentStrip === true) ? 'strip' : 'dropdown'
+  return { ...prefs, drafts: keptDrafts(prefs.drafts), recentTabs: Array.isArray(prefs.recentTabs) ? prefs.recentTabs : [],
+    tabFit: prefs.tabFit === 'scroll' ? 'scroll' : DEFAULTS.tabFit, recentMode }
 }
 
 const SYNCED = ['pinned', 'sidePins', 'order', 'paneOrder', 'sort', 'colors', 'groups', 'groupOf', 'groupBy', 'seen', 'collapsed', 'showPaths', 'tmuxWords', 'liveReplyPreview', 'voiceOff', 'fridayActs', 'voiceSound', 'theme', 'scheme', 'drafts', 'archived', 'archivedTabs', 'hideHelpers', 'shownHelpers', 'hosts', 'layout', 'autoResume', 'attention', 'waitingOrder', 'imagePromptTuned', 'mainModel', 'activity', 'activityAgents', 'uiUsage', 'timeZone'] as const
@@ -225,7 +239,7 @@ export function usePrefs({ syncZone = true } = {}) {
     setServerZone(current => current?.name === stored.zone && current?.preference === stored.prefs.timeZone
       ? current : { name: stored.zone, preference: stored.prefs.timeZone })
   }, [syncZone])
-  const latest = useRef(prefs)
+  const latest = useRef(prefs)  // The local copy and pending writes advance together, before React renders.
   const lastStored = useRef<Stored>(undefined)
   const pending = useRef<Shared>(loadPending())  // changed here, not saved yet
   const busy = useRef(false)
@@ -246,13 +260,12 @@ export function usePrefs({ syncZone = true } = {}) {
 
   const mergeLocal = useCallback((incoming: Shared) => {
     if (!Object.keys(incoming).length) return
-    setPrefs(current => {
-      const next = { ...current, ...incoming }
-      if (JSON.stringify(pick(next)) === JSON.stringify(pick(current))) return current
-      store(next)
-      latest.current = next
-      return next
-    })
+    const current = latest.current
+    const next = { ...current, ...incoming }
+    if (JSON.stringify(pick(next)) === JSON.stringify(pick(current))) return
+    latest.current = next
+    store(next)
+    setPrefs(next)
   }, [])
 
   const apply = useCallback((stored: Stored, fromPull = false) => {
@@ -268,7 +281,7 @@ export function usePrefs({ syncZone = true } = {}) {
       return key === 'timeZone' || key in stored.prefs ? [[key, stored.prefs[key]]] : []
     })) as Shared
     forgetRejections(restoredKeys)
-    // Drafts: keep the newer copy per pane. A local edit the server has not seen (say, a reload right after typing) goes back up.
+    // Keep the newer copy of each draft. A local edit the server has not seen (say, a reload right after typing) goes back up.
     if (incoming.drafts) {
       const local = keptDrafts(latest.current.drafts)
       const merged = { ...incoming.drafts }
@@ -379,16 +392,15 @@ export function usePrefs({ syncZone = true } = {}) {
   }, [pull])
 
   const update = useCallback((change: (current: Prefs) => Partial<Prefs>) => {
-    setPrefs(current => {
-      const next = { ...current, ...change(current) }
-      store(next)
-      latest.current = next
-      for (const key of SYNCED) if (JSON.stringify(next[key]) !== JSON.stringify(current[key])) (pending.current as Record<string, unknown>)[key] = next[key]
-      persist()
-      window.clearTimeout(timer.current)
-      timer.current = window.setTimeout(flush, 400)
-      return next
-    })
+    const current = latest.current
+    const next = { ...current, ...change(current) }
+    for (const key of SYNCED) if (JSON.stringify(next[key]) !== JSON.stringify(current[key])) (pending.current as Record<string, unknown>)[key] = next[key]
+    latest.current = next
+    store(next)
+    persist()
+    window.clearTimeout(timer.current)
+    timer.current = window.setTimeout(flush, 400)
+    setPrefs(next)
   }, [flush, persist])
   return [prefs, update, rejectedZone] as const
 }

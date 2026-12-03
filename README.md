@@ -93,6 +93,8 @@ The checkout installer builds the UI when needed.
 Each Linux user runs the installer separately. It selects the first free chat port from 7683 and separate optional service ports.
 Ports occupied by other users count as taken.
 The units are `tether.service`, `tether-terminal.service`, and `tether-voice.service`; optional units exist only when enabled.
+`install.py` gives `tether.service` `CPUWeight=1000`.
+For an existing install, run `systemctl --user set-property tether.service CPUWeight=1000` to apply and save the weight without a restart.
 Existing `mobile-tmux*.service` units stay untouched unless you add `--replace-legacy`, which disables and stops them.
 The old `server/deploy/install.py` entry point still works.
 To run without a service, use `python3 server/server.py` after the UI build.
@@ -145,13 +147,13 @@ To rotate the token, remove `~/.config/mobile-tmux/token` and restart the servic
 Treat the token like an SSH key. Shell commands run as the server user.
 Report security problems privately; see [SECURITY.md](SECURITY.md).
 
-Passkey approvals (Settings › Setup) guard requests that raise agent power, such as a higher autonomy level.
+Passkey approvals (Settings › Autonomy › Setup) guard requests that raise agent power, such as a higher autonomy level.
 They stop requests through the Tether API. They do not stop a process that runs as your user: agents run as that user, so they can change Tether's files directly.
 For the same reason, the first passkey needs no approval: no local check can tell you from an agent.
 When the first passkey is added, or the last passkey is removed, Tether sends a push notice and an urgent ping, when one is set up. The urgent ping goes out even when urgent pings are switched off.
 If you did not add that first passkey, Settings cannot remove it: removal needs a passkey you hold. Delete `~/.config/mobile-tmux/passkeys.json` on the Tether host, add your own passkey, and check your agents.
 
-Answers from Teams: when the urgent ping goes to the BriskBot 1:1 chat (Settings › Agents › Urgent pings in Teams, Send to: Direct chat), each card gets a reply box.
+Answers from Teams: when the urgent ping goes to the BriskBot 1:1 chat (Settings › Autonomy › Setup › Urgent pings in Teams, Send to: Direct chat), each card gets a reply box.
 Type the answer in the box and select **Send to the tab**, or quote-reply the card.
 Tether reads the answer back with `chat-replies.py` (next to `post-update.py`) and types it into the tab that asked, as `[Answer from Teams] …`.
 It sends the answer only when that tab still shows the same conversation, and not while the tab waits on an approval or a picker or has an unsent draft.
@@ -160,6 +162,15 @@ A separate chat message comes only when the answer was not delivered, or when th
 A delivered answer clears the tab's "waiting on you" state in Tether, like an answer typed there; the chat shows it with a small "Answered from Teams" line.
 A card takes answers for one day; after that, answer in Tether.
 The reply keys are kept in the owner-only `~/.cache/mobile-tmux/teams-replies.json`.
+
+Full auto sends a daily follow-up for unanswered questions in the BriskBot 1:1 chat. After an ask waits 24 hours,
+it can join the next digest at the Attention digest hour in the Tether time zone. The digest links to up to eight
+tabs, oldest first. Opening a tab still leaves its question eligible. Snoozing restarts the wait.
+After BriskBot accepts the digest, the stale ask rule can move the included asks to Later. Use Undo to bring one
+back to Attention. During Do Not Disturb, while Teams delivery is off, or when delivery cannot be confirmed,
+the ask stays in Attention.
+To turn off this digest separately, set `"ask_digest_enabled": false` in `~/.config/mobile-tmux/urgent-ping.json`.
+With the digest off or no BriskBot 1:1 chat configured, these blockers stay in Attention until you act.
 
 Attachments use random names in the owner-only `~/.cache/mobile-tmux/uploads/` folder and expire after a week.
 The agent receives the file path. It may request permission to read that folder.
@@ -244,7 +255,7 @@ Set `MOBILE_TMUX_DEV_PREVIEW_PORTS` to change the pool (`7700-7704`), or to `off
 ## Commit gate
 
 Install the Git commit gate from the worktree with `python3 server/commit_gate.py install-hook`. It checks the final
-`Verified:` line for Claude, Codex and terminal commits, using the mode in Settings › Agents. If you already have your
+`Verified:` line for Claude, Codex and terminal commits, using the mode in Settings › Commit & merge. If you already have your
 own `commit-msg` hook, the installer gives you a line to add before the hook exits with status 0. Add
 `--uninstall` to remove the Tether hook. Both forms let the commit through if the gate takes more than 10 seconds.
 For the line in your own hook, the helper uses `python3` unless you set `TETHER_PYTHON`.
@@ -274,7 +285,7 @@ message of each uncovered commit and logs one `hook-silent` row per worktree and
 
 Auto-merge checks a low-risk worker branch against `main` at the push URL for `origin` after a reviewer tab approves it.
 The available modes are **Observe** and **Off**. Tether starts in Observe and records what it would merge in
-Settings › Agents › Auto-merge. Off stops the checks. The Enforce engine is built and tested. It will become
+Settings › Commit & merge › Auto-merge. Off stops the checks. The Enforce engine is built and tested. It will become
 available when auto-merge has its own identity, so agents on the same OS account cannot change its trust or approve it.
 
 A branch passes the checks when all of this holds:
@@ -336,6 +347,19 @@ These checks guard against mistakes such as a stale approval, a change outside t
 Agents on this OS account can still use your Git credentials to push directly to `main`. To require auto-merge for
 updates to `main`, give it a separate identity and block direct pushes on the Git host.
 
+## Worktree release report
+
+Tether reports which linked Git worktrees could be released and why it holds the others.
+It finds repositories through tmux panes, saved tabs, project folders and any extra roots you configure.
+It checks process use, Git status and history, protected files and delivery to the target branch.
+For GitHub repositories it can also check merged pull requests with `gh`.
+
+The report runs every six hours and deletes nothing. Find `report.md` and `report.json`
+in `~/.cache/mobile-tmux/worktree-release/` by default. To scan now, run
+`python3 server/worktree_release_cli.py report`. Use `--out DIR` to save elsewhere outside a repository.
+Optional settings, including extra roots and per-repository targets, go in
+`~/.config/mobile-tmux/worktree-release.json`.
+
 ## Usage reports
 
 Claude Code and Antigravity supply usage through status-line hooks.
@@ -356,6 +380,7 @@ For Claude Code, a standalone recorder in `~/.claude/settings.json` looks like t
 ```
 
 Antigravity uses `~/.gemini/antigravity-cli/settings.json`, `server/antigravity_status.py`, and `"enabled": true` in that block.
+Without the Antigravity status hook, Tether cannot show Working or Stop for Antigravity tabs.
 Restart the agent after a hook change. Codex needs no hook.
 Without hooks, chat still works, but some usage reports are unavailable.
 
@@ -428,6 +453,14 @@ To give voice a higher CPU share on a busy host, you can run the worker as a sys
 5. Remove the user copy: `systemctl --user disable --now tether-friday.service`, then delete `~/.config/systemd/user/tether-friday.service`.
 
 Check which copy runs with `systemctl status tether-friday.service` and `systemctl --user status tether-friday.service`.
+
+The server and the Friday worker must resolve the same data folders.
+If you set `MOBILE_TMUX_HOME`, `MOBILE_TMUX_CONFIG`, `MOBILE_TMUX_CACHE`, `TETHER_HOME` or `TETHER_FRIDAY_NOTES` for one unit, set the same value for the other.
+`HOME` and the unit's `User=` move all four folders, so keep them the same too.
+Live mode checks the folders at each start.
+On a mismatch, Live mode uses the basic voice and says why.
+The server log names both paths.
+
 `TETHER_FRIDAY_PORT`, `TETHER_LLM_URL`, and `TETHER_FRIDAY_MODELS` override the worker defaults.
 `TETHER_FRIDAY_URL` sets the server's signaling proxy destination.
 Set `TETHER_FRIDAY_BRAIN=gemini` for Vertex AI; `local` is the default. STT, VAD, Smart Turn, and TTS stay local.

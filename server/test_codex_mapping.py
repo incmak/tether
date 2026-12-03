@@ -1,6 +1,12 @@
 import unittest_isolated  # noqa: F401  (B290: isolate before fixtures)
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
+import os
+from pathlib import Path
 import sqlite3
 import subprocess
+import tempfile
+from threading import Barrier
 import unittest
 from unittest.mock import Mock, patch
 from types import SimpleNamespace
@@ -9,6 +15,123 @@ import agents
 import procinfo
 import terminal_input
 import terminal_replies
+
+
+class CodexRolloutCacheTests(unittest.TestCase):
+    first = '/r/rollout-first.jsonl'
+    second = '/r/rollout-second.jsonl'
+
+    def setUp(self):
+        self.folder = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.database = self.folder / 'state_5.sqlite'
+        self.wal = self.database.with_name(self.database.name + '-wal')
+        self.writer = self.enterContext(closing(sqlite3.connect(self.database)))
+        self.writer.execute('CREATE TABLE threads (id TEXT, rollout_path TEXT, archived INT, source TEXT)')
+        self.insert('first', self.first)
+        self.enterContext(patch.object(agents.paths, 'CODEX', self.folder))
+        self.fds = self.enterContext(patch.object(procinfo, 'fd_targets'))
+        self.queries = []
+
+    def insert(self, thread, path, archived=0, source='cli'):
+        with self.writer:
+            self.writer.execute('INSERT INTO threads VALUES (?, ?, ?, ?)', (thread, path, archived, source))
+
+    def lookup(self, *targets, strict=False):
+        self.fds.return_value = list(enumerate(targets))
+        with closing(agents.codex_database()) as reader:
+            reader.set_trace_callback(self.trace)
+            return agents.open_rollout(reader, 100, strict=strict)
+
+    def trace(self, query):
+        if query.startswith('SELECT') and 'FROM threads' in query:
+            self.queries.append(query)
+
+    def change_stamp(self, path):
+        stat = path.stat()
+        os.utime(path, ns=(stat.st_atime_ns, stat.st_mtime_ns + 1_000_000_000))
+
+    def test_reuses_one_query_across_connections_then_rebuilds_on_db_change(self):
+        self.assertFalse(self.wal.exists())
+        self.assertEqual(self.lookup(self.first), ('first', self.first))
+        self.assertIsNone(self.lookup(self.second))
+        self.assertEqual(len(self.queries), 1)
+
+        self.insert('second', self.second, source='vscode')
+        self.change_stamp(self.database)
+        self.assertEqual(self.lookup(self.second), ('second', self.second))
+        self.assertEqual(self.lookup(self.first), ('first', self.first))
+        self.assertEqual(len(self.queries), 2)
+
+    def test_rebuilds_on_wal_change(self):
+        self.assertEqual(self.writer.execute('PRAGMA journal_mode=WAL').fetchone(), ('wal',))
+        self.insert('wal-first', '/r/rollout-wal-first.jsonl')
+        db_before = self.database.stat()
+        self.assertEqual(self.lookup(self.first), ('first', self.first))
+        self.assertIsNone(self.lookup(self.second))
+        self.assertEqual(len(self.queries), 1)
+
+        self.insert('second', self.second)
+        self.change_stamp(self.wal)
+        db_after = self.database.stat()
+        self.assertEqual((db_after.st_ino, db_after.st_size, db_after.st_mtime_ns),
+                         (db_before.st_ino, db_before.st_size, db_before.st_mtime_ns))
+        self.assertEqual(self.lookup(self.second), ('second', self.second))
+        self.assertEqual(self.lookup(self.first), ('first', self.first))
+        self.assertEqual(len(self.queries), 2)
+
+    def test_replaced_file_does_not_take_rows_from_an_old_connection(self):
+        self.assertEqual(self.lookup(self.first), ('first', self.first))
+        replacement = self.folder / 'replacement'
+        with closing(sqlite3.connect(replacement)) as db, db:
+            db.execute('CREATE TABLE threads (id TEXT, rollout_path TEXT, archived INT, source TEXT)')
+            db.execute("INSERT INTO threads VALUES ('replacement', ?, 0, 'cli')", (self.first,))
+        self.writer.close()
+        with closing(agents.codex_database()) as old_reader:
+            replacement.replace(self.database)
+            self.assertEqual(self.lookup(self.first), ('replacement', self.first))
+            self.assertEqual(agents.open_rollout(old_reader, 100), ('first', self.first))
+            self.assertEqual(self.lookup(self.first), ('replacement', self.first))
+        self.assertEqual(len(self.queries), 2)
+
+    def test_concurrent_connections_share_one_build(self):
+        self.fds.return_value = [('7', self.first)]
+        callers = Barrier(4, timeout=5)
+
+        def lookup(_):
+            with closing(agents.codex_database()) as reader:
+                reader.set_trace_callback(self.trace)
+                callers.wait()
+                return agents.open_rollout(reader, 100)
+
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            self.assertEqual(list(pool.map(lookup, range(4))), [('first', self.first)] * 4)
+        self.assertEqual(len(self.queries), 1)
+
+    def test_filters_rows_and_requires_one_distinct_match(self):
+        archived = '/r/rollout-archived.jsonl'
+        child = '/r/rollout-child.jsonl'
+        self.insert('archived', archived, archived=1)
+        self.insert('child', child, source='subagent')
+        self.insert('second', self.second, source='vscode')
+        self.assertIsNone(self.lookup(archived, child))
+        self.assertEqual(self.lookup(archived, self.first, child, self.first), ('first', self.first))
+        self.assertIsNone(self.lookup(self.first, self.second))
+
+    def test_fd_read_failure_still_raises_in_strict_mode(self):
+        self.lookup(self.first)  # A warm map does not make an unreadable process match.
+        self.fds.side_effect = PermissionError
+        self.assertIsNone(self.lookup(self.first))
+        with self.assertRaises(PermissionError):
+            self.lookup(self.first, strict=True)
+
+    def test_in_memory_stand_in_reads_its_own_rows(self):
+        empty = self.folder / 'empty'
+        self.fds.return_value = [('7', self.first)]
+        with patch.object(agents.paths, 'CODEX', empty), closing(agents.codex_database()) as reader:
+            self.assertIsNone(agents.open_rollout(reader, 100))
+            reader.execute('INSERT INTO threads (id, rollout_path, archived, source) VALUES (?, ?, 0, ?)',
+                           ('memory', self.first, 'cli'))
+            self.assertEqual(agents.open_rollout(reader, 100), ('memory', self.first))
 
 
 class CodexMappingTests(unittest.TestCase):
@@ -44,9 +167,6 @@ class CodexMappingTests(unittest.TestCase):
         self.assertFalse(any(entry.get('pending_conversation') for entry in entries))
 
     def test_real_open_rollout_wins_over_newer_thread(self):
-        import os
-        import tempfile
-        from pathlib import Path
         with tempfile.TemporaryDirectory() as folder:
             path = Path(folder) / 'rollout-owner.jsonl'
             path.write_text('')
@@ -262,6 +382,16 @@ class CodexDaemonBindingTests(unittest.TestCase):
             terminal_input.verify_codex(entry, self.run_tmux)
             with self.assertRaisesRegex(RuntimeError, 'could not check'):
                 terminal_input.verify_codex(dict(entry, thread=DAEMON), self.run_tmux)
+
+    def test_send_check_uses_the_current_open_rollout_without_a_pane_scan(self):
+        self.db.execute("UPDATE threads SET rollout_path='/r/rollout-gamma.jsonl' WHERE id=?", (GAMMA,))
+        entry = {'id': '%11', 'owner_pid': 11, 'thread': GAMMA, 'codex_binding': 'open'}
+        with patch.object(procinfo, 'fd_targets', return_value=[('7', '/r/rollout-gamma.jsonl')]), \
+                patch.object(agents, 'codex_recheck') as recheck:
+            terminal_input.verify_codex(entry, self.run_tmux)
+            with self.assertRaisesRegex(terminal_input.ConversationChanged, 'Codex conversation changed'):
+                terminal_input.verify_codex(dict(entry, thread=DAEMON), self.run_tmux)
+            recheck.assert_not_called()
 
     def test_a_missing_title_never_lets_the_resume_argument_send(self):
         self.argv[11] = [b'codex', b'resume', DAEMON.encode()]

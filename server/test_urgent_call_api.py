@@ -2,6 +2,8 @@ import unittest_isolated  # noqa: F401 (isolate before importing the server)
 import io
 import json
 import unittest
+from unittest import mock
+
 import call_driver
 
 import urgent_call_api as api
@@ -94,9 +96,16 @@ class UrgentCallApiTest(unittest.TestCase):
         status, body = handler.sent
         self.assertEqual(status, 200)
         self.assertTrue(body['available'])
+        self.assertIs(body['phone_approvals'], False)
         self.assertEqual(body['state'], {'dnd_until': 0, 'hold_until': 0, 'calls_today': 2, 'calls_max': 8, 'live': False})
         self.assertEqual(body['settings']['mode'], 'on')
         self.assertFalse(body['pin']['set'])
+
+    def test_get_reports_enabled_phone_approvals(self):
+        handler = Handler()
+        with mock.patch.object(call_driver, 'PHONE_APPROVALS', True):
+            api.get(handler)
+        self.assertIs(handler.sent[1]['phone_approvals'], True)
 
     def test_not_configured_is_503(self):
         api._parts.clear()
@@ -177,6 +186,7 @@ class UrgentCallApiTest(unittest.TestCase):
         handler = Handler()
         api.get(handler)
         self.assertFalse(handler.sent[1]['available'])
+        self.assertIs(handler.sent[1]['phone_approvals'], False)
         self.assertIsNone(handler.sent[1]['state'])
         for action in ('end_dnd', 'test_call'):
             self.assertEqual(self.post({'action': action})[0], 409)

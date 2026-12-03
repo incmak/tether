@@ -48,7 +48,7 @@ def _cut(text, field, cut):
 
 def line(entry, *, stamp=None):
     """The Markdown line of an entry, the same for the writer and for the reader that matches lines to entries."""
-    stamp = stamp or entry.get('stamp') or tether_zone.stamp(entry['time'])
+    stamp = stamp or entry.get('stamp') or tether_zone.stamp_exact(entry['time'])
     return (f'- {stamp} [{entry["status"]}] '
             f'Q: {_flat(entry["question"], LINE_QUESTION)} -> A: {_flat(entry["answer"], LINE_ANSWER)} '
             f'({entry["agent"]} {entry["model"]})')
@@ -67,7 +67,7 @@ def make(question, result, agent, model, now=None):
                           for item in result.get('advisors', [])]}
     entry['cut'] = cut
     # Keep the Markdown stamp with its full record so the reader can still match them after a zone change.
-    entry['stamp'] = tether_zone.stamp(entry['time'])
+    entry['stamp'] = tether_zone.stamp_exact(entry['time'])
     return entry
 
 
@@ -133,6 +133,8 @@ def _locked(folder):
 
 def append(folder, entry):
     """Add the entry to both files under one lock. Each file keeps its last KEEP entries."""
+    if not entry.get('stamp'):
+        entry = dict(entry, stamp=tether_zone.stamp_exact(entry['time']))
     with _locked(folder):
         lines = _lines(folder / 'advisor-log.md') + [line(entry)]
         advisor._write(folder / 'advisor-log.md', '\n'.join(lines[-KEEP:]) + '\n')

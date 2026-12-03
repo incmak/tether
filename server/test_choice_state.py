@@ -15,6 +15,8 @@ import textwrap
 import unittest
 from unittest.mock import Mock, patch
 
+import agents
+import antigravity
 import choice_state
 import terminal_input as terminal
 from own_time import own_time
@@ -128,6 +130,68 @@ class ChoiceStateTests(unittest.TestCase):
         self.assertEqual([i['id'] for i in found['choice']['items']], list(range(1, 13)))
         self.assertEqual(found['options'][0]['text'], 'One')
         self.assertEqual(found['id'], self.attention(terminal.ANSI_SGR.sub('', screen), 'codex')['id'])
+
+    def test_numbered_prompt_refuses_a_heading_above_the_dialog(self):
+        fixtures = Path(__file__).with_name('fixtures')
+        dialog = (fixtures / 'codex_0.172.0_app_signin/calling-bullet.ansi').read_text()
+        untitled = dialog.replace(styled('GitHub', '1'), 'GitHub')
+        work = (fixtures / 'codex_0.170.0_working/working_tool.ansi').read_text().splitlines()
+        status = next(row for row in work if terminal.ANSI_SGR.sub('', row).startswith('• Working ('))
+        for outside in (status, '  ' + styled('A bold reply', '1')):
+            with self.subTest(row=terminal.ANSI_SGR.sub('', outside)):
+                screen = f'{outside}\x1b[0m\n\n{untitled}'
+                self.assertIsNone(choice_state.numbered_prompt(screen, 'codex'))
+
+    def test_numbered_prompt_requires_the_sign_in_layout(self):
+        fixture = Path(__file__).with_name('fixtures') / 'codex_0.172.0_app_signin/calling-bullet.ansi'
+        captured = fixture.read_text()
+        title = '  ' + styled('GitHub', '1')
+        # Start at the title so a missing style cannot change the five visible header rows.
+        dialog = captured[captured.index(title):]
+        self.assertIsNotNone(choice_state.numbered_prompt(dialog, 'codex'))
+        edits = (
+            ('footer', '\x1b[0;2m close', '\x1b[0;2m back'),
+            ('title style', title, '  GitHub'),
+            ('title indent', title, title[1:]),
+            ('description', 'Sign in to GitHub on ChatGPT to use it in Codex.', 'Choose your workspace to continue.'),
+            ('URL label', styled('URL', '2'), styled('Link', '2')),
+            ('URL scheme', 'https://example.invalid/', 'http://example.invalid/'),
+            ('instructions', 'then return here.', 'then close this window.'),
+            ('choices', '2. Back', '2. Cancel'),
+        )
+        for part, original, replacement in edits:
+            with self.subTest(part=part):
+                screen = dialog.replace(original, replacement, 1)
+                self.assertNotEqual(screen, dialog)
+                self.assertIsNotNone(choice_state.parse(screen, 'codex'))
+                self.assertIsNone(choice_state.numbered_prompt(screen, 'codex'))
+
+    def test_numbered_prompt_refuses_hidden_choices(self):
+        fixtures = Path(__file__).with_name('fixtures')
+        for name in ('codex_0.169.0_model_menu.ansi', 'codex_0.170.0_menus/model-wide.ansi'):
+            with self.subTest(frame=name):
+                screen = (fixtures / name).read_text()
+                self.assertNotEqual(choice_state.parse(screen, 'codex')['more_below'], 0)
+                self.assertIsNone(choice_state.numbered_prompt(screen, 'codex'))
+        # A native sign-in frame also loses its identity if the viewport shows hidden rows.
+        model = (fixtures / 'codex_0.170.0_menus/model-wide.ansi').read_text().splitlines()
+        scroll = next(row for row in model if terminal.ANSI_SGR.sub('', row).strip() == '↓')
+        dialog = (fixtures / 'codex_0.172.0_app_signin/calling-bullet.ansi').read_text().splitlines()
+        screen = '\n'.join([*dialog[:-1], scroll, dialog[-1]])
+        self.assertNotEqual(choice_state.parse(screen, 'codex')['more_below'], 0)
+        self.assertIsNone(choice_state.numbered_prompt(screen, 'codex'))
+
+    def test_numbered_prompt_refuses_an_ellipsis_in_a_claude_question(self):
+        fixture = Path(__file__).with_name('fixtures') / 'claude_2.1.332_ask_ellipsis/screen.ansi'
+        screen = fixture.read_text()
+        self.assertTrue(choice_state.ask_current(screen)['ellipsis'])
+        self.assertIsNone(choice_state.numbered_prompt(screen, 'claude'))
+
+    def test_numbered_prompt_refuses_an_ellipsis_in_a_codex_header(self):
+        fixture = Path(__file__).with_name('fixtures') / 'codex_0.172.0_app_signin/calling-bullet.ansi'
+        screen = fixture.read_text().replace('GitHub', 'GitH…')
+        self.assertIsNotNone(choice_state.parse(screen, 'codex'))
+        self.assertIsNone(choice_state.numbered_prompt(screen, 'codex'))
 
     def test_codex_request_user_input_with_wrapped_details(self):
         for width in (23, 40, 80):
@@ -271,14 +335,77 @@ class ChoiceStateTests(unittest.TestCase):
     def test_antigravity_unmatched_confirmation_stays_read_only(self):
         for width in (23, 40, 80):
             with self.subTest(width=width), tempfile.TemporaryDirectory() as folder:
-                Path(folder, 'thread.json').write_text(json.dumps({'tool_confirmation_pending': True}))
-                entry = {'id': '%agy', 'agent': 'antigravity', 'thread': 'thread'}
+                Path(folder, 'thread.json').write_text(json.dumps({
+                    'conversation_id': 'thread', 'reported_at': 125, 'tool_confirmation_pending': True,
+                }))
+                entry = {'id': '%agy', 'agent': 'antigravity', 'thread': 'thread', 'process_start': '1234'}
                 screen = frame(width, [styled('> Alpha'), '  Beta'])
-                with patch.object(terminal, 'AGY_CACHE', Path(folder)), patch.object(terminal, 'capture_notices'):
+                with patch.object(antigravity, 'CACHE', Path(folder)), \
+                        patch.object(antigravity.procinfo, 'start_ms', return_value=125_000):
                     result = terminal._live_status(entry, None, terminal.ANSI_SGR.sub('', screen), styled_screen=screen)
                 self.assertEqual(result['state'], 'Approval')
                 self.assertEqual(result['approval']['actionable'], False)
                 self.assertNotIn('attention', result)
+
+
+class AntigravityWorkingStatusTests(unittest.TestCase):
+    def setUp(self):
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        cache = Path(folder.name)
+        self.report = cache / 'thread.json'
+        self.entry = {'id': '%agy-working', 'agent': 'antigravity', 'thread': 'thread',
+                      'process_start': '1234', 'transcript': 'unused', 'writable': True}
+        self.run_for_status = Mock(side_effect=AssertionError('status must not touch tmux'))
+        for context in (patch.object(antigravity, 'CACHE', cache),
+                        patch.object(antigravity.procinfo, 'start_ms', return_value=125_000)):
+            context.start()
+            self.addCleanup(context.stop)
+
+    def assert_status(self, state):
+        screen = 'The reply quotes Working (12s) and esc to interrupt.\n\n> Ask a question\n'
+        status = terminal._live_status(self.entry, self.run_for_status, screen)
+        self.assertEqual(status['state'], state)
+        self.assertIsNone(status['approval'])
+        snapshot = antigravity.snapshot(self.entry, lambda text: text, lambda _: (), agents.usage)
+        self.assertIs(snapshot['busy'], state == 'Working')
+        return snapshot
+
+    def write_report(self, **overrides):
+        self.report.write_text(json.dumps({
+            'conversation_id': 'thread', 'reported_at': 125, 'agent_state': 'working', **overrides,
+        }))
+
+    def test_no_report_or_invalid_report_is_idle(self):
+        self.assert_status('Idle')
+        for contents in ('{', '[]'):
+            with self.subTest(contents=contents):
+                self.report.write_text(contents)
+                self.assert_status('Idle')
+
+    def test_current_busy_states(self):
+        for state in ('thinking', 'working', 'tool_use', 'running'):
+            with self.subTest(state=state):
+                self.write_report(agent_state=state)
+                self.assert_status('Working')
+
+    def test_report_before_process_start_cannot_set_busy_or_approval(self):
+        self.write_report(reported_at=124, tool_confirmation_pending=True,
+                          context_window={'used_percentage': 10}, model={'display_name': 'Gemini'},
+                          quota={'gemini-weekly': {'remaining_fraction': 0.75}})
+        usage = self.assert_status('Idle')['usage']
+        self.assertEqual(usage['context']['percent'], 10)
+        self.assertEqual(usage['weekly']['percent'], 25)
+        self.assertEqual(usage['model'], 'Gemini')
+
+    def test_report_from_another_conversation_cannot_set_busy_or_approval(self):
+        self.write_report(conversation_id='another-thread', tool_confirmation_pending=True)
+        self.assert_status('Idle')
+
+    def test_unreadable_process_start_cannot_set_busy_or_approval(self):
+        self.write_report(tool_confirmation_pending=True)
+        with patch.object(antigravity.procinfo, 'start_ms', side_effect=OSError):
+            self.assert_status('Idle')
 
 
 if __name__ == '__main__':

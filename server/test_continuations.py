@@ -136,8 +136,8 @@ class RouteTests(ContinuationTests):
         self.target = {**self.entry, 'id': '%2', 'agent': 'codex', 'thread': 'pending-200', 'pane_pid': 200, 'pane_start': '20'}
         self.entries = [self.entry]
         self.state = {'state': 'Idle', 'approval': None}
-        for obj, attr, kwargs in [(server, 'sessions', {'side_effect': lambda: self.entries}),
-                                  (server, 'choose', {'side_effect': lambda _: self.entry}),
+        for obj, attr, kwargs in [(server, 'current_sessions', {'side_effect': lambda: self.entries}),
+                                  (server, 'choose', {'side_effect': lambda _, **kwargs: self.entry}),
                                   (server, 'snapshot', {'side_effect': lambda _: {'messages': self.messages, 'busy': False}}),
                                   (server, 'live_status', {'side_effect': lambda _: self.state}),
                                   (server, 'verify', {}), (server, 'agent_folder', {'return_value': '/work'}),

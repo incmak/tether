@@ -641,6 +641,24 @@ class HelperAnswerTests(unittest.TestCase):
                 self.assertEqual(self.request_menu(run, revision=current), 200)
                 self.assertEqual([command[-1] for command in run.writes], ['Enter'])
 
+    def test_numbered_option_named_chat_is_a_choice_and_the_built_in_chat_row_is_not(self):
+        # B776 review: the server marks the built-in row with kind "chat"; a numbered option may carry the same label.
+        with tempfile.TemporaryDirectory() as folder:
+            transcript = Path(folder) / 'child.jsonl'
+            transcript.write_text('{}\n')
+            entry = {'id': '%77', 'thread': 'child', 'agent': 'claude', 'writable': True, 'transcript': str(transcript)}
+            menu = {'reason': 'menu', 'menu_verified': 'a' * 64, 'question': 'Pick one.', 'options': [
+                {'id': 1, 'text': 'Chat about this', 'kind': 'option'}, {'id': 2, 'text': 'Other', 'kind': 'option'},
+                {'id': 3, 'text': 'Chat about this', 'kind': 'chat'}]}
+            status = lambda _entry: {'state': 'Input needed', 'attention': menu}
+            digest = answers._menu_digest(entry, menu, menu['menu_verified'])
+            with patch.object(answers.terminal_input, 'menu_choose') as choose:
+                answers.answer({'digest': digest, 'choice': 1}, entry, Mock(), status, Mock(), reply_turn=Mock())
+                self.assertEqual((choose.call_args.args[1], choose.call_args.kwargs['label']), (1, 'Chat about this'))
+                with self.assertRaisesRegex(ValueError, 'Choose one of the displayed options'):
+                    answers.answer({'digest': digest, 'choice': 3}, entry, Mock(), status, Mock(), reply_turn=Mock())
+                self.assertEqual(choose.call_count, 1)
+
     def test_status_publishes_choices_only_for_verified_menu(self):
         for records, frame in (
             ((self.tool_ask('current'), self.tool_result('current')), SCREEN),

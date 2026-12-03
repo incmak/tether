@@ -16,6 +16,8 @@ type UrgentState = {
   settings: CallSettings
   pin: { set: boolean; locked: boolean; wrong_24h: number }
   available: boolean
+  /** False while a call cannot approve (B554). Missing from servers before B350's merge: approval is on there. */
+  phone_approvals?: boolean
   state: { dnd_until: number; hold_until: number; calls_today: number; calls_max: number; live: boolean } | null
 }
 
@@ -59,7 +61,7 @@ export function UrgentCalls({ api }: { api: Api }) {
       {!view.available && <p className="setting-note urgent-calls-off" role="note">Calls are not set up on this server: BriskBot is not connected. You can still choose the settings below.</p>}
       <Modes view={view} busy={busy} send={send} />
       {view.state && <CallState state={view.state} busy={busy} send={send} />}
-      <PinSetting pin={view.pin} busy={busy} send={send} />
+      <PinSetting pin={view.pin} approvals={view.phone_approvals !== false} busy={busy} send={send} />
       <div className="review-entry"><span><strong>Test call</strong>
         <small>{view.state?.live ? 'A call is live now. Try the test when it ends.' : 'Tether calls your phone now with a short test. Nothing is sent to a tab.'}</small></span>
         <button type="button" className="secondary" disabled={!!busy || !view.available || !!view.state?.live} onClick={() => void send('test', { action: 'test_call' }, 'Calling your phone now. Answer, then press 1.')}>
@@ -107,7 +109,7 @@ function CallState({ state, busy, send }: { state: NonNullable<UrgentState['stat
   </div>
 }
 
-function PinSetting({ pin, busy, send }: { pin: UrgentState['pin']; busy: string; send: Send }) {
+function PinSetting({ pin, approvals, busy, send }: { pin: UrgentState['pin']; approvals: boolean; busy: string; send: Send }) {
   const [editing, setEditing] = useState(false)
   const [value, setValue] = useState('')
   const [confirmRemove, setConfirmRemove] = useState(false)
@@ -118,12 +120,14 @@ function PinSetting({ pin, busy, send }: { pin: UrgentState['pin']; busy: string
     if (!PIN.test(value)) { setInvalid(true); return }
     if (await send('pin', { action: 'pin', pin: value }, pin.set ? 'PIN changed.' : 'PIN set.')) { setEditing(false); setValue(''); setInvalid(false) }
   }
-  const state = pin.locked ? 'Locked after 5 wrong tries in 24 hours. Set a new PIN to approve in calls again.'
+  // While a call cannot approve, the PIN does nothing: say so, and offer only removal of a saved PIN.
+  const state = !approvals ? `Approving in a call is off for now. To approve, use Tether. In a call, press 9 to deny.${pin.set ? ' Your saved PIN is kept.' : ''}`
+    : pin.locked ? 'Locked after 5 wrong tries in 24 hours. Set a new PIN to approve in calls again.'
     : pin.set ? 'Set. To approve in a call, press 5, then enter the PIN.' : 'Not set. Calls cannot approve anything; you can still deny with 9.'
   return <div className="urgent-calls-pin">
-    <div className="review-entry"><span><strong>Call PIN</strong><small className={pin.locked ? 'urgent-calls-locked' : ''}>{state}</small></span>
-      {!editing && !confirmRemove && <span className="urgent-calls-actions">
-        <button type="button" className="secondary" disabled={!!busy} onClick={() => setEditing(true)}>{pin.set ? 'Change' : 'Set PIN'}</button>
+    <div className="review-entry"><span><strong>Call PIN</strong><small className={pin.locked && approvals ? 'urgent-calls-locked' : ''}>{state}</small></span>
+      {!editing && !confirmRemove && (approvals || pin.set) && <span className="urgent-calls-actions">
+        {approvals && <button type="button" className="secondary" disabled={!!busy} onClick={() => setEditing(true)}>{pin.set ? 'Change' : 'Set PIN'}</button>}
         {pin.set && <button type="button" className="secondary" disabled={!!busy} onClick={() => setConfirmRemove(true)}>Remove</button>}
       </span>}</div>
     {confirmRemove && <div className="urgent-calls-confirm" role="group" aria-label="Remove the call PIN">
@@ -131,7 +135,7 @@ function PinSetting({ pin, busy, send }: { pin: UrgentState['pin']; busy: string
       <button type="button" className="secondary urgent-calls-remove" disabled={!!busy} onClick={async () => { if (await send('remove', { action: 'remove_pin' }, 'PIN removed.')) setConfirmRemove(false) }}>Remove PIN</button>
       <button type="button" className="secondary" disabled={!!busy} onClick={() => setConfirmRemove(false)}>Cancel</button>
     </div>}
-    {editing && <form className="urgent-calls-pin-form" onSubmit={event => void submit(event)} noValidate>
+    {editing && approvals && <form className="urgent-calls-pin-form" onSubmit={event => void submit(event)} noValidate>
       <label htmlFor={`${id}-pin`}>{pin.set ? 'New 4-digit PIN' : '4-digit PIN'}</label>
       <input id={`${id}-pin`} type="password" inputMode="numeric" autoComplete="off" maxLength={4} value={value} autoFocus
         aria-invalid={invalid} aria-describedby={invalid ? `${id}-pin-error` : undefined}

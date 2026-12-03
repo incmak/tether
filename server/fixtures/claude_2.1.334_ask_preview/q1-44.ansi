@@ -1,0 +1,40 @@
+
+  [38;5;246mRead [1m1[0m[38;5;246m file [39m
+
+[38;5;246m────────────────────────────────────────────
+← [38;5;16m[48;5;153m ☐ Open mode [39m[49m ☐ Unstacked  ✔ Submit  →
+
+[2m│[0m [1m[38;5;231mRebuild stacks as Chrome tab groups: each
+[0;2m│[0m [1m[38;5;231mstack is a pill filled with its own color
+[0;2m│[0m [1m[38;5;231m(Chrome's 9 colors, auto-picked, change by
+[0;2m│[0m [1m[38;5;231mright-click), and a colored line runs [0m
+[2m│[0m [1m[38;5;231munder the open stack's tabs. No dropdown [0m
+[2m│[0m [1m[38;5;231mbutton, no '+2' fold. How should pills [0m
+[2m│[0m [1m[38;5;231mopen?[0m
+
+[38;5;153m❯[38;5;246m 1.[1m[38;5;153m One open at a [0m      [38;5;246m┌────────┐[39m
+    [1m[38;5;153mtime [0m                [38;5;246m│ [39m(Paren[38;5;246m │[39m
+    [1m[38;5;153m(Recommended)[0m        [38;5;246m│ [39mt of [38;5;246m  │[39m
+ [38;5;246m 2.[39m Many open, like     [38;5;246m│ [39mall 1)[38;5;246m │[39m
+    Chrome               [38;5;246m│ [39m lets [38;5;246m │[39m
+                         [38;5;246m│ [39mstart…[38;5;246m │[39m
+                         [38;5;246m│ [39m  [38;5;246m     │[39m
+                         [38;5;246m│ [39mB649… [38;5;246m │[39m
+                         [38;5;246m│ [39m [Comp[38;5;246m │[39m
+                         [38;5;246m│ [39mact ta[38;5;246m │[39m
+                         [38;5;246m│ [39mblet… [38;5;246m │[39m
+                         [38;5;246m│ [39m×]  [38;5;246m   │[39m
+                         [38;5;246m│ [39mAudit…[38;5;246m │[39m
+                         [38;5;220m├─── ✂ ─── 52 lines
+[39m                         [38;5;220mhidden ┤[39m
+                         [38;5;246m└────────┘[39m
+
+                         [38;5;153mNotes:[39m [3m[38;5;246mpress n to [0m
+                                [3m[38;5;246madd notes[0m
+
+[38;5;246m────────────────────────────────────────────
+[39m  Chat about this
+
+[38;5;246mEnter to select · ↑/↓ to navigate · n to add
+notes · Tab to switch questions · Esc to [39m
+[38;5;246mcancel[39m

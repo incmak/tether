@@ -65,6 +65,7 @@ def factory_fixture(_pane):
 
 
 FIXTURES = {
+    'browser/bookmarks': lambda _pane: {'bookmarks': []},
     'codex-runs': lambda pane: {'pane': pane, 'running': 0, 'runs': []},
     'host': lambda _pane: {'name': 'Fixture', 'resources': False, 'terminal': False, 'office': False},
     'reminders': lambda _pane: {'reminders': [], 'deleted': [], 'now': time.time()},
@@ -78,7 +79,7 @@ FIXTURES = {
 REFUSED = {
     'GET': {
         # These inspect host services, credentials, processes, or live account data.
-        'accounts', 'browser/extension/devices', 'browser/extension/download',
+        'accounts', 'antigravity-provider', 'browser/extension/devices', 'browser/extension/download',
         'browser/live', 'browser/snapshot', 'browser/stream', 'browser/tabs',
         'dev-preview', 'foundry-spend', 'friday-notes', 'host-stats', 'live/agent', 'live/brief',
         'login/state', 'passkeys', 'upkeep/ops', 'upkeep/ops/note', 'upkeep/prune', 'usage?live=1',
@@ -110,16 +111,18 @@ REFUSED = {
         'live/summary',
         'menu', 'merge', 'message', 'mode', 'model', 'model-options', 'pane-icon', 'pane-icon/draw',
         'pane-name', 'pick', 'projects/backlog-start', 'prompt-action', 'quick-tab/move',
-        'quick-tab/route', 'quick-tab/start', 'rename', 'restart-tab', 'resume', 'review-link', 'review-stop',
+        'quick-tab/route', 'quick-tab/start', 'rename', 'restart-tab', 'resume', 'review-grant', 'review-link',
+        'review-stop',
         'side-shell', 'side-shell/end', 'split', 'start', 'stop-task', 'subagent-stop',
         'suggest-groups', 'suggest-name', 'tab-brief', 'task-models', 'tmux-sessions', 'type', 'unqueue',
         'task-tree/answer', 'task-tree/close', 'task-tree/done', 'task-tree/move',
         # These access live browsers, host services, login flows, or external workers.
-        'accounts/refresh', 'accounts/switch', 'browser/ack', 'browser/agents', 'browser/agents/setup',
+        'accounts/add-token', 'accounts/refresh', 'accounts/switch', 'antigravity-provider', 'browser/ack', 'browser/agents',
+        'browser/agents/setup',
         'browser/ask/dismiss', 'browser/close', 'browser/device', 'browser/extension/pair',
         'browser/extension/revoke', 'browser/history', 'browser/input', 'browser/navigate',
         'browser/new', 'browser/show', 'browser/signed/allow', 'browser/signed/deny',
-        'browser/signed/dismiss', 'browser/signed/end', 'browser/window-view',
+        'browser/signed/dismiss', 'browser/signed/end', 'browser/signed/policy', 'browser/window-view',
         'dev-preview', 'dev-preview/release', 'dev-preview/stop', 'live/offer', 'login/cancel',
         'login/code', 'login/start', 'preview', 'push/level', 'push/settings', 'push/subscribe',
         'push/test', 'push/unsubscribe', 'transcribe', 'tts', 'update', 'upkeep/ops', 'upkeep/prune',
@@ -134,16 +137,17 @@ REFUSED = {
         'share/upload', 'share/uploads', 'share/uploads/{}', 'share/uploads/{}/cancel', 'upload',
         # These change state outside the small set of fixture writes in ALLOWED.
         'activity', 'activity/publish', 'auto-merge', 'autonomy', 'autonomy/decisions', 'autonomy/lessons',
-        'autonomy/review', 'autonomy/setup', 'claude-advisor', 'codex-level', 'codex-provider',
+        'autonomy/review', 'autonomy/setup', 'browser/bookmarks/add', 'browser/bookmarks/remove',
+        'claude-advisor', 'codex-level', 'codex-provider',
         'codex-trust', 'commit-gate', 'feedback', 'friday-notes/hold', 'friday-notes/drop',
         'friday-notes/draft', 'friday-notes/draft-edit', 'friday-notes/draft-send',
         'friday-notes/draft-close', 'friday-notes/draft-asked',
-        'groups/arrange', 'groups/create', 'groups/move',
+        'groups/arrange', 'groups/color', 'groups/create', 'groups/move',
         'groups/remove', 'groups/rename', 'groups/reorder', 'groups/ungroup', 'history/hide', 'passkeys',
         'projects/backlog-add', 'projects/budget', 'projects/instructions', 'projects/note',
         'projects/note-delete', 'projects/pin', 'projects/seen', 'projects/unpin',
         'reminders/add', 'reminders/delete', 'reminders/done', 'reminders/edit', 'reminders/reopen',
-        'reminders/restore', 'reminders/snooze', 'tasks/backlog', 'tasks/settings', 'tasks/sync',
+        'reminders/resolve', 'reminders/restore', 'reminders/snooze', 'tasks/backlog', 'tasks/settings', 'tasks/sync',
         'ui-usage/clear', 'undo', 'voice-log',
         'work/answer', 'work/fix', 'work/item', 'work/jira', 'work/project', 'work/qa', 'work/stage', 'work/triage',
     },
@@ -521,6 +525,10 @@ def seed(root, pane, pane_pid, session):
               f"Commit under review: {REVIEW_COMMIT} in /work/tether. "
               "Read the review rules first: `git -C /work/tether show origin/main:REVIEW.md`. "
               f"An approval counts only for this commit: start it with `APPROVED {REVIEW_COMMIT}` (the full hash). "
+              # B542: untracked files of the folder, after the fixed header that the card parses.
+              "Untracked files in the folder are not part of the commit and are not reviewed: notes/, 'shot 320.png'. "
+              "If the commit needs one of them, do not approve. Run the tests and builds that support your approval in "
+              "a clean checkout of the commit, or cite a CI run of this hash. "
               "This diff changes the UI (1 file(s), for example ui/src/Messages.tsx). Do not approve without before and "
               "after screenshots at 320 px and 1280 px for each changed screen: the worker's reply must name the folder "
               "that holds them. Open the screenshots and check them against the claims. "
@@ -643,7 +651,7 @@ def serve(root, dist):
         auth.token()
         print(json.dumps({'port': http.server_port, 'url': f'http://127.0.0.1:{http.server_port}/chat/', 'root': str(root),
                           'cookie': {'name': auth.COOKIE, 'value': auth.session_value()}, 'pane': pane, 'session': session,
-                          'thread': SESSION}), flush=True)
+                          'thread': SESSION, 'pid': os.getpid()}), flush=True)
         http.serve_forever()
 
 
@@ -692,6 +700,15 @@ def check_dist(dist):
     return dist
 
 
+def exit_on_launcher_eof():
+    try:
+        while os.read(0, 4096):
+            pass
+    except OSError:
+        pass
+    os._exit(128 + signal.SIGTERM)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__.split('\n\n')[0])
     parser.add_argument('--dist', help='the built UI to serve at /chat/ (npm run build -- --outDir DIR)')
@@ -701,6 +718,8 @@ def main():
     args = parser.parse_args()
     dist = Path(args.dist or SERVER.parent / 'ui/dist')
     if args.serve:
+        # B468: the detached HTTP child must exit when a killed launcher closes its pipe.
+        threading.Thread(target=exit_on_launcher_eof, daemon=True).start()
         dist = dist.resolve()
         root = check_root(args.serve, os.environ.pop('TETHER_VERIFY_MARKER', ''))
         if os.environ.get('TMUX_CHAT_DIST') != str(dist):
@@ -753,7 +772,7 @@ def main():
             return 0
         child = subprocess.Popen([sys.executable, '-u', str(Path(__file__).resolve()), '--serve', str(root),
                                   '--dist', str(dist)], env={**env, 'TETHER_VERIFY_MARKER': marker}, cwd=SERVER,
-                                 stdin=subprocess.DEVNULL, start_new_session=True)
+                                 stdin=subprocess.PIPE, start_new_session=True)
         while child.poll() is None and not cancelled:
             if args.until_stdin_closes:
                 if select.select([sys.stdin], [], [], 0.2)[0] and not os.read(sys.stdin.fileno(), 4096):
@@ -774,8 +793,11 @@ def main():
                 except subprocess.TimeoutExpired:
                     child.kill()
                     child.wait(timeout=2)
-            if child is not None and child.poll() is None:
-                errors.append('server child did not exit')
+            if child is not None:
+                if child.poll() is None:
+                    errors.append('server child did not exit')
+                else:
+                    child.stdin.close()
         except (OSError, subprocess.SubprocessError) as exc:
             errors.append(f'could not stop server child: {exc}')
         if tmux_started:

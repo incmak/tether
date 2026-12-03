@@ -6,12 +6,15 @@ const http = require('node:http')
 const os = require('node:os')
 const esbuild = require('esbuild')
 const { existsSync } = require('node:fs')
-const { getBrowser, shotsDir, prefsStore } = require('./browser_test_helper.cjs')
+const { getBrowser, shotsDir, prefsStore, emptyApiFixtures } = require('./browser_test_helper.cjs')
 
 const DIST = path.resolve(process.env.DIST || path.join(__dirname, 'dist'))
 const MIME = { '.html': 'text/html', '.js': 'text/javascript', '.css': 'text/css', '.svg': 'image/svg+xml', '.png': 'image/png', '.json': 'application/json', '.webmanifest': 'application/manifest+json' }
 const pane = (id, name, session = '$1', extra = {}) => ({ id, tmux_session: session, label: `${session === '$1' ? 'project' : 'api'}:0.${id.slice(1)}`, pane_name: name, agent: 'claude', dir: '/srv/project', state: 'Idle', writable: true, thread: `t${id.slice(1)}`, approval: null, ask: null, ...extra })
 const fixture = {
+  'autonomy/review': emptyApiFixtures['autonomy/review'],
+  reminders: emptyApiFixtures.reminders,
+  undo: emptyApiFixtures.undo,
   sessions: { sessions: [pane('%1', 'Loose tab'), pane('%2', 'Login fix'), pane('%3', 'Login review', '$1', { state: 'Working' }), pane('%4', 'Docs pass'), pane('%5', 'Api server', '$2')], default_thread: 't2', groups: {} },
   chat: { messages: [], busy: false, thread: 't2', agent: 'claude', writable: true, session: '%2', earlier: 0, limit: 100, state: 'Idle', approval: null },
   footer: { observed: true, model: 'Opus 5.5', mode: 'default', notices: [] },
@@ -114,6 +117,8 @@ async function main() {
     await startBrowser()
     const shot = async name => { const options = { path: path.join(SHOTS, `${name}.png`) }; try { await page.screenshot(options) } catch { await page.waitForTimeout(100); await page.screenshot(options) } }
     
+    // Measure menus after their entry animations end; a fixed sleep fails under CPU load (B458).
+    const settle = selector => page.locator(selector).first().evaluate(el => Promise.all(el.getAnimations({ subtree: true }).filter(a => a.effect?.getComputedTiming().endTime !== Infinity).map(a => a.finished.catch(() => {}))))
     const audit = async (name, selector, { scroll = true, bounds = true } = {}) => {
       check(`${name}: rendered`, await page.locator(selector).count() > 0)
       const bad = await page.locator(selector).evaluateAll((roots, opts) => roots.flatMap(root => {
@@ -244,22 +249,25 @@ async function main() {
       await shot(`${w}-chat`)
       const keys = page.locator('.keys-container > button').first()
       await keys.click()
-      await page.waitForTimeout(220)
+      await page.locator('.keys-menu').waitFor()
+      await settle('.keys-menu')
       await audit(`${w}: keys menu fits`, '.keys-menu')
       await shot(`${w}-keys`)
       await page.keyboard.press('Escape')
       // A phone shows the idle box as one row; focus opens the full box with the pills.
       await page.locator('.composer textarea').first().focus()
       await page.getByRole('button', { name: 'Model and effort', exact: true }).click()
-      await page.locator('.model-list').waitFor()
-      await audit(`${w}: model picker fits`, '.model-sheet')
-      await audit(`${w}: model list fits`, '.model-list', { bounds: false })
-      await controls(`${w}: model options fit`, '.model-list')
+      await page.locator('.model-rows').waitFor()
+      await audit(`${w}: model picker fits`, '.model-pop')
+      await audit(`${w}: model list fits`, '.model-rows', { bounds: false })
+      await controls(`${w}: model options fit`, '.model-rows')
       await shot(`${w}-models`)
       await page.keyboard.press('Escape')
       await page.locator('.composer textarea').first().focus()
       const mode = page.getByRole('button', { name: /^Mode:/ }).first()
       await mode.click()
+      await page.locator('.mode-menu').waitFor()
+      await settle('.mode-menu')
       await audit(`${w}: mode menu fits`, '.mode-menu')
       await shot(`${w}-mode`)
       check(`${w}: last mode option is reachable`, await page.locator('.mode-menu button').last().evaluate(el => { const r = el.getBoundingClientRect(); return el.contains(document.elementFromPoint(r.x + r.width / 2, r.y + r.height / 2)) }))
@@ -283,7 +291,8 @@ async function main() {
       await shot(`${w}-attachment`)
       await page.getByRole('button', { name: 'Remove ' + LONG + '.txt', exact: true }).click()
       await page.locator('.composer .attach').first().click()
-      await page.waitForTimeout(220)
+      await page.locator('.attach-menu').waitFor()
+      await settle('.attach-menu')
       await audit(`${w}: attach menu fits`, '.attach-menu')
       await shot(`${w}-attach`)
       await page.locator('.attach-menu button:visible').first().focus()
@@ -355,7 +364,9 @@ async function main() {
     // The desktop layout allows a chat panel to shrink below phone width.
     await open(1440, 900)
     await page.locator('.chat-panel').first().evaluate(el => { el.style.width = '180px'; el.style.flex = 'none' })
-    check('180px: title has space', await page.locator('.chat-title h1').first().evaluate(el => el.clientWidth >= 40))
+    check('180px: the details button keeps its name and a 24px target', await page.locator('.chat-title').first().evaluate(el =>
+      el.clientWidth >= 24 && el.clientHeight >= 24 && el.getAttribute('aria-label').startsWith('Session details: ') &&
+      el.querySelector('.chat-details-icon').getClientRects().length > 0))
     check('180px: model label has space', await page.locator('.composer-pills .pill-text').first().evaluate(el => el.clientWidth >= 24))
     await audit('180px: header controls fit', '.chat-header', { bounds: false })
     await audit('180px: composer controls fit', '.composer-controls', { bounds: false })
@@ -369,7 +380,9 @@ async function main() {
           await renew(true)
           await page.setViewportSize({ width: w, height: h })
           await page.goto(`${origin}/fixture?surface=${surface}`)
-          await page.waitForTimeout(250)
+          const choiceDock = surface === 'choice' || surface === 'picker' ? page.locator('.choice-dock') : null
+          if (choiceDock) await choiceDock.waitFor({ state: 'visible' })
+          else await page.waitForTimeout(250)
           // Surface-specific interactions are below; this catches overflow even within clipped app roots.
           // Check heading text separately: the Close button deliberately expands its44px hit area into the dialog padding.
           await audit(`${w}: ${surface} document fits`, 'html')
@@ -424,10 +437,18 @@ async function main() {
           if (surface === 'organize') { await page.getByRole('button', { name: 'Suggest groups', exact: true }).click(); await page.locator('.suggest-list').waitFor(); await audit(`${w}: suggested group names fit`, '.suggest-list', { bounds: false }); await audit(`${w}: organize dialog stays inside viewport`, 'dialog[open]'); const last = page.locator('.suggest-list li').last(); await last.scrollIntoViewIfNeeded(); check(`${w}: final suggestion is reachable`, await last.evaluate(el => { const r = el.getBoundingClientRect(); return el.contains(document.elementFromPoint(r.x + r.width / 2, r.y + r.height / 2)) })) }
           if (surface === 'pane-menu' || surface === 'pane-popover' || surface === 'session-menu') { await audit(`${w}: pane dialog stays inside viewport`, 'dialog[open]'); await audit(`${w}: pane title fits`, '.sheet-heading h2', { bounds: false }); await controls(`${w}: pane menu labels fit`, '.action-list') }
           await shot(`${w}-${surface}`)
-          if (surface === 'choice' || surface === 'picker') {
-            const lastKey = page.locator('.choice-keys button').last()
-            await lastKey.focus()
-            check(`${w}: ${surface} final key remains reachable`, await lastKey.evaluate(el => { const r = el.getBoundingClientRect(); return r.bottom <= innerHeight + 1 && el.contains(document.elementFromPoint(r.x + r.width / 2, r.y + r.height / 2)) }))
+          if (choiceDock) {
+            const done = choiceDock.getByRole('button', { name: 'Done (Enter)', exact: true })
+            const cancel = choiceDock.getByRole('button', { name: 'Cancel (Esc)', exact: true })
+            const actionsReady = await done.isVisible() && await done.isEnabled() && await cancel.isVisible() && await cancel.isEnabled()
+            check(`${w}: ${surface} shows enabled Done and Cancel`, actionsReady)
+            if (!actionsReady) continue
+            await cancel.focus()
+            check(`${w}: ${surface} Cancel remains reachable`, await cancel.evaluate(el => {
+              const r = el.getBoundingClientRect()
+              return el === document.activeElement && r.top >= 0 && r.bottom <= innerHeight + 1
+                && el.contains(document.elementFromPoint(r.x + r.width / 2, r.y + r.height / 2))
+            }))
             await shot(`${w}-${surface}-controls`)
           }
           if (surface === 'image') {

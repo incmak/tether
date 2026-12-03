@@ -1,10 +1,10 @@
-// Settings › Activity (ActivityLog.tsx) and the level Undo toast (LevelUndo.tsx), against an existing build. Every API
+// Settings › Activity log (ActivityLog.tsx) and the level Undo toast (LevelUndo.tsx), against an existing build. Every API
 // request stays in this page's fixtures; no terminal and no real setting is touched.
 // Run: cd ui && npm run test:ui (or node test_activity_log_ui.cjs after a build).
 const http = require('node:http')
 const fs = require('node:fs/promises')
 const path = require('node:path')
-const { getBrowser, serveLocal, shotsDir, prefsStore } = require('./browser_test_helper.cjs')
+const { getBrowser, serveLocal, shotsDir, prefsStore, emptyApiFixtures } = require('./browser_test_helper.cjs')
 
 const DIST = path.resolve(process.env.DIST || path.join(__dirname, 'dist'))
 const SHOTS = shotsDir('activity-log')
@@ -61,6 +61,7 @@ const codex = global => ({ levels, global, level: global, source: 'global', proj
 const autonomyState = global => ({ levels, global, level: global, source: 'global', project: null, decisions: [] })
 const pane = { id: '%1', tmux_session: '$1', label: 'project:0.0', pane_name: 'Activity test', agent: 'claude', dir: '/srv/project', state: 'Idle', writable: true, thread: 't1', approval: null }
 const fixture = {
+  reminders: emptyApiFixtures.reminders,
   undo: { entries: [], next_undo: null, next_redo: null, next_undo_label: null, next_redo_label: null },
   sessions: { sessions: [pane], default_thread: 't1' },
   chat: { messages: [], busy: false, thread: 't1', agent: 'claude', writable: true, session: '%1', earlier: 0, limit: 100, state: 'Idle', approval: null },

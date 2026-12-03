@@ -30,7 +30,8 @@ LOG = logging.getLogger(__name__)
 # 29000-29999 is below Linux (32768+) and macOS (49152+) ephemeral ranges, so outgoing connections never take it.
 PORT_BASE = 29000
 MAX_MESSAGE = 32 * 1024 * 1024
-MAX_QUEUED_BYTES = 2 * MAX_MESSAGE
+# One 64 MiB reply frame plus 32 MiB of events behind it.
+MAX_QUEUED_BYTES = 96 * 1024 * 1024
 MAX_CLIENTS = 8
 TAB_LIMIT = 3
 ENV_NAMES = ('PLAYWRIGHT_MCP_CDP_ENDPOINT', 'TETHER_CDP_URL')
@@ -81,52 +82,17 @@ def peer_pane(peer_port, server_port, *, read_text=_read_text, list_dir=procinfo
         return _darwin_peer_pane(peer_port, server_port, pane_reader, clock, uid)
     deadline = clock() + 2
     uid = os.getuid() if uid is None else uid
+
+    def check():
+        if clock() >= deadline:
+            raise TimeoutError
+
     try:
-        inode = None
-        for table in (procinfo.ROOT + '/net/tcp', procinfo.ROOT + '/net/tcp6'):
-            if clock() >= deadline:
-                return None
-            try:
-                rows = read_text(table).splitlines()[1:]
-            except OSError:
-                continue
-            for row in rows:
-                if clock() >= deadline:
-                    return None
-                fields = row.split()
-                if len(fields) > 9 and fields[3] == '01':
-                    local = int(fields[1].rsplit(':', 1)[1], 16)
-                    remote = int(fields[2].rsplit(':', 1)[1], 16)
-                    if local == peer_port and remote == server_port and int(fields[7]) == uid:
-                        inode = fields[9]
-                        break
-            if inode:
-                break
+        inode = procinfo.tcp_socket_inode(peer_port, server_port, uid, procinfo.ROOT, read=read_text, check=check)
         if not inode:
             return None
-        pid = None
-        for name in list_dir(procinfo.ROOT):
-            if clock() >= deadline:
-                return None
-            if not name.isdigit():
-                continue
-            folder = procinfo.ROOT + '/' + name
-            try:
-                if uid_of(folder) != uid:
-                    continue
-                for fd in list_dir(folder + '/fd'):
-                    if clock() >= deadline:
-                        return None
-                    try:
-                        if read_link(folder + '/fd/' + fd) == 'socket:[%s]' % inode:
-                            pid = int(name)
-                            break
-                    except OSError:
-                        continue
-            except OSError:
-                continue
-            if pid:
-                break
+        pid = procinfo.pid_with_socket(inode, uid, procinfo.ROOT, ls=list_dir, link=read_link,
+                                       owner=uid_of, check=check)
         if not pid or clock() >= deadline:
             return None
         panes = {}
@@ -134,13 +100,8 @@ def peer_pane(peer_port, server_port, *, read_text=_read_text, list_dir=procinfo
             parts = line.split()
             if len(parts) == 2 and re.fullmatch(r'%\d+', parts[0]):
                 panes[int(parts[1])] = parts[0]
-        visited = set()
-        while pid > 0 and pid not in visited and clock() < deadline:
-            if pid in panes:
-                return panes[pid]
-            visited.add(pid)
-            # comm can contain spaces and parentheses; ppid follows the final ') state'.
-            pid = int(read_text(procinfo.ROOT + '/%d/stat' % pid).rsplit(')', 1)[1].split()[1])
+        return procinfo.pane_for_pid(
+            pid, panes, lambda n: procinfo.stat_parent(read_text(f'{procinfo.ROOT}/{n}/stat')), check)
     except (OSError, ValueError, IndexError, subprocess.SubprocessError):
         pass
     return None
@@ -285,7 +246,12 @@ class Transport:
         self.abort()
 
     def message(self, message):
-        self.send(1, json.dumps(message).encode())
+        try:
+            data = json.dumps(message, ensure_ascii=False).encode('utf-8')
+        except UnicodeEncodeError:
+            # JSON can carry a lone surrogate only as an escape.
+            data = json.dumps(message).encode()
+        self.send(1, data)
 
     def close(self, code=1000, reason=''):
         text = reason.encode('utf-8')[:123].decode('utf-8', errors='ignore').encode('utf-8')
@@ -424,22 +390,35 @@ class AgentClient:
                     self.proxy.log_denied(method)
                     self.error(message, 'Not allowed through Tether.', -32601)
                     return
-        if session and method in browser.AGENT_EMULATION:
+        target = self.sessions.get(session)
+        slot = browser.AGENT_EMULATION.get(method) if session else None
+        live_page = session and self.proxy.browser.container is not None and self.targets.get(target, {}).get('type') == 'page'
+        if slot or (live_page and 'metrics' not in self.emulation.get(target, {})):
             # Serialize these commands with panel handoffs. Never wait with self.lock held: the reader uses it.
             with self.proxy.browser.lock:
-                target = self.sessions.get(session)
                 tab = self.proxy.browser.tabs.get(target)
-                if tab is not None and tab.controller == 'user':
+                user_controls_viewport = tab is not None and tab.controller == 'user'
+                if slot and user_controls_viewport:
                     self.error(message, "The user controls this tab's viewport. Return control to the agent first.")
                     return
                 try:
-                    result = self.conn.call(method, params, session)
+                    saved = self.emulation.get(target, {})
+                    if live_page and not user_controls_viewport and slot != 'metrics' and 'metrics' not in saved:
+                        # Initialize before the agent can inspect the page or take its first screenshot.
+                        self.conn.call(*browser.LIVE_AGENT_METRICS, session=session)
+                        self.emulation.setdefault(target, {})['metrics'] = browser.AGENT_DEFAULTS['metrics']
+                    if slot:
+                        if live_page and method == 'Emulation.clearDeviceMetricsOverride':
+                            result = browser.reset_live_agent_metrics(self.conn, session)
+                        else:
+                            result = self.conn.call(method, params, session)
+                        self.emulation.setdefault(target, {})[slot] = (method, params)
+                        self.transport.message({'id': message['id'], 'sessionId': session, 'result': result})
                 except browser.BrowserError as exc:
                     self.error(message, str(exc))
                     return
-                self.emulation.setdefault(target, {})[browser.AGENT_EMULATION[method]] = (method, params)
-                self.transport.message({'id': message['id'], 'sessionId': session, 'result': result})
-            return
+            if slot:
+                return
         outgoing = dict(message, params=params, sessionId=session or self.root)
         completed = threading.Event() if root and method == 'Target.createTarget' else None
         def answered(reply):
@@ -689,6 +668,9 @@ class Proxy:
         with self.lock:
             return any(context in client.contexts for client in self.clients if not client.closed)
 
+    def owns_target(self, target_id):
+        return False  # Test browser agent pages are identified by context.
+
     def browser_stopped(self):
         with self.lock:
             clients = list(self.clients)
@@ -888,12 +870,14 @@ class Handler(BaseHTTPRequestHandler):
                 raise ValueError('Invalid request.')
             # The pane that owns the socket wins over the pane the agent names, so an agent cannot ask as another tab.
             # The named pane is used only when the lookup finds nothing (for example on another host).
-            pane = self.server.proxy.pane_finder(self.client_address[1], self.server.proxy.config['port']) or body.get('pane')
+            verified_pane = self.server.proxy.pane_finder(self.client_address[1], self.server.proxy.config['port'])
+            pane = verified_pane or body.get('pane')
             if route == '/ask-signed':
                 access = self.server.proxy.signed_access
                 if access is None:
                     raise ValueError('Signed browser access is unavailable.')
                 self.respond(200, access.ask(body.get('text'), pane, body.get('minutes', 15), body.get('url'),
+                                            verified=bool(verified_pane),
                                             **({'browser': body['browser']} if 'browser' in body else {})))
             else:
                 self.respond(200, self.server.proxy.ask(body.get('text'), pane))
@@ -909,7 +893,8 @@ def start(notifier, agent_finder=lambda pane: 'agent', identity_finder=lambda pa
     import signed_access
     import mac_browser
     PROXY = Proxy(notifier=notifier).start(shutdown_hooks=True)
+    options = dict(notifier=notifier, agent_finder=agent_finder, identity_finder=identity_finder,
+                   auto=signed_access.agents_allowed)
     PROXY.signed_access = mac_browser.RoutedAccess(
-        signed_access.Access(notifier=notifier, agent_finder=agent_finder, identity_finder=identity_finder),
-        mac_browser.MacAccess(mac_browser.BROKER, notifier=notifier, agent_finder=agent_finder, identity_finder=identity_finder))
+        signed_access.Access(**options), mac_browser.MacAccess(mac_browser.BROKER, **options))
     return PROXY

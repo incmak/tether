@@ -24,6 +24,7 @@ assert.deepEqual(plain(names), ['Move', 'Search', 'Backlog', 'Layout', 'Act'])
 const every = list.SHORTCUT_GROUPS.flatMap(group => group.items)
 assert.equal(new Set(list.SHORTCUT_GROUPS.flatMap(group => group.items.map(([label]) => `${group.name}/${label}`))).size, every.length, 'No label twice in one group: React keys stay unique')
 assert.ok(every.some(([label, key]) => label === 'Keyboard shortcuts' && key === '⌘/'), 'The list names its own key, ⌘/')
+assert.ok(!every.some(([label, key]) => label.startsWith('Keyboard shortcuts') && key === '?'), 'The list omits the printable help shortcut')
 assert.ok(!every.some(([, key]) => key === '⌘?'), '⌘? stays with the Mac Help menu')
 
 assert.equal(list.filterShortcuts(list.SHORTCUT_GROUPS, '').length, 5, 'No filter: every group')

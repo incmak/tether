@@ -19,6 +19,12 @@ export function taskState(pane: Pane, children: Pane[] = []) {
   return 'idle'
 }
 
+/** Who moved a task to Done: the manual mark's setter, else the tab's backlog item. Empty when it is not Done. */
+export function doneByLabel(pane: Pane) {
+  if (!pane.done && !pane.done_mark) return ''
+  return pane.done_by === 'agent' ? 'Done by agent' : pane.done_by === 'user' ? 'Done by you' : 'Done: backlog item done'
+}
+
 export const taskStateLabel = { needs: 'needs you', working: 'working', done: 'done', idle: 'idle', stopped: 'stopped' }
 export const taskRole = (pane: Pane) => pane.task_role ?? 'Helper'
 export const isTaskAdvisor = (pane: Pane) => pane.role === 'advisor' || pane.task_role === 'Advisor' || pane.task_role === 'Second advisor'

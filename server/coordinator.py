@@ -23,20 +23,25 @@ import unicodedata
 
 import agents
 import attention
+import audit
 import auth
+import caller_pane
 import codex_messages
 import helper_tabs
 import history
 import injected_prompts
 import needs
+import parser_store
 import paths
 import push
+import undo_store
 
 PATH = '/mobile/api/coordinator'
 ROLE_PATH = '/mobile/api/coordinator-role'
 OPTION = '@tether_role'
 MODES = ('all', 'needs', 'off')
 AGENTS = ('claude', 'codex')
+PARSER_VERSION = 2  # Bump when the Feed parser state or transcript interpretation changes.
 PANE = re.compile(r'%[0-9]+')
 MARK = '[Tether status]'
 MAX_REPLY = 20000
@@ -350,12 +355,23 @@ def serve(handler, body, *, sessions, fresh, lock, run, status, fresh_status, se
             or not hmac.compare_digest(credential.encode(), auth.session_value().encode())):
         handler.respond(403, {'error': 'Local hook authentication required.'})
         return
-    entries = sessions()
-    caller = next((entry for entry in entries if entry['id'] == body.get('session')), None)
-    if caller is None:
-        raise ValueError('That session has ended. Select another tab.')
-    handler.respond(*act(body, caller, entries, fresh=fresh, lock=lock, run=run, status=status,
-                         fresh_status=fresh_status, send=send, last_reply=last_reply, timeline=timeline))
+    claimed = body.get('session')
+    try:
+        caller_pane.verify(handler, claimed)
+    except caller_pane.Mismatch:
+        handler.respond(403, {'error': caller_pane.MISMATCH_MESSAGE.format(claimed=claimed)})
+        return
+    except caller_pane.Unknown:
+        handler.respond(503, {'error': caller_pane.UNKNOWN_MESSAGE})
+        return
+    actor = {'source': 'agent-cli', 'pane': claimed}
+    with audit.acting(**actor), undo_store.acting('user'), undo_store.step():
+        entries = sessions()
+        caller = next((entry for entry in entries if entry['id'] == claimed), None)
+        if caller is None:
+            raise ValueError('That session has ended. Select another tab.')
+        handler.respond(*act(body, caller, entries, fresh=fresh, lock=lock, run=run, status=status,
+                             fresh_status=fresh_status, send=send, last_reply=last_reply, timeline=timeline))
 
 
 def message(events, mode):
@@ -526,7 +542,9 @@ def deliver(pane, queue, events, *, lock, fresh, fresh_status, latest_outcome, s
             if state not in KNOWN:
                 held.append(event)
             elif event['kind'] == 'needs':
-                if prompt_identity(info) == event['token']:
+                if state in ('Idle', 'Working'):
+                    held.append(event)  # observe retires it after the state settles
+                elif prompt_identity(info) == event['token']:
                     live.append(event)
             elif state == 'Idle':
                 outcome = latest_outcome(tab)
@@ -560,7 +578,11 @@ class Feed:
         self.seen = {}      # peer pane -> state and report identities
         self.queues = {}    # coordinator pane -> chat, report mode, and delivery state
         self.outcomes = {}  # peer pane -> transcript signature and last outcome
-        self.parsers = {}   # peer pane -> parser key and incremental history record
+        self.parser_store = parser_store.ParserStore('coordinator', PARSER_VERSION, clock=clock)
+
+    @property
+    def parsers(self):
+        return self.parser_store.records  # peer pane -> parser key and incremental history record
 
     def latest_outcome(self, entry):
         """The latest turn's outcome, with no transcript read when its file is unchanged."""
@@ -570,11 +592,12 @@ class Feed:
             return empty
         path = str(path)
         try:
-            with history._lock_for(path):
+            with self.parser_store.lock, history._lock_for(path):
                 info = os.stat(path)
                 key = (agent, path, info.st_dev, info.st_ino)
-                signature = (info.st_size, info.st_mtime_ns)
-                revision = 0
+                signature = (info.st_size, info.st_mtime_ns, info.st_ctime_ns)
+                previous_key, _ = self.parsers.get(pane, ((), None))
+                revision = previous_key[-1] if previous_key[:-1] == key else 0
                 cached = self.outcomes.get(pane)
                 if cached and cached[0] == key:
                     _, previous, revision, outcome = cached
@@ -583,19 +606,14 @@ class Feed:
                     if previous[0] >= signature[0]:
                         revision = info.st_mtime_ns  # a same-size rewrite or truncation needs a new parser state
                 parser_key = (*key, revision)
-                previous_key, parser = self.parsers.get(pane, (None, None))
-                if previous_key != parser_key:
-                    parser = None
                 consume = _claude_turn if agent == 'claude' else _codex_turn
-                parser = history.advance(path, parser, empty.copy, consume, trim=False, info=info)
-                state = parser['state']
+                state = self.parser_store.advance(pane, parser_key, info, empty.copy, consume)
                 kind, text = state['kind'], state['text']
                 if kind == 'done' and attention.reply_ask(text)[0] == 'yes':
                     kind = 'asks'
                 # open: a reply of a turn arrived and the turn has not ended, so `identity` may be the running turn.
                 outcome = {'kind': kind, 'text': push.reply_summary(text, SUMMARY), 'identity': state['identity'],
                            'open': bool(state.get('active'))}
-                self.parsers[pane] = (parser_key, parser)
                 self.outcomes[pane] = (key, signature, revision, outcome)
                 return outcome
         except OSError:
@@ -631,9 +649,10 @@ class Feed:
             record['state'], record['prompt'], record['since'] = state, prompt, now
         if state == 'Working':
             record['worked'] = record['worked'] if record['worked'] is not None else now
-            record['sent_prompt'] = None
-            return None
         if now - record['since'] < SETTLE:
+            return None
+        if state == 'Working':
+            record['sent_prompt'] = None
             return None
         if prompt:
             if record['sent_prompt'] == prompt:
@@ -645,7 +664,7 @@ class Feed:
             return None
         worked = record['worked']
         first_turn = record['running_at_first_sight']
-        record.update(worked=None, running_at_first_sight=False)
+        record.update(worked=None, running_at_first_sight=False, sent_prompt=None)
         outcome = latest_outcome(entry)
         if record['first'] is not None:
             if _fingerprint(outcome) == record['first']:
@@ -678,8 +697,7 @@ class Feed:
             del self.seen[pane]
         for pane in [pane for pane in self.outcomes if pane not in by_pane]:
             del self.outcomes[pane]
-        for pane in [pane for pane in self.parsers if pane not in by_pane]:
-            del self.parsers[pane]
+        self.parser_store.prune(by_pane.keys())
         for pane, queue in list(self.queues.items()):
             entry = by_pane.get(pane)
             away = queue['away_since']
@@ -720,12 +738,16 @@ class Feed:
                 continue    # reviewers and advisors report to the tab they help
             try:
                 info = status(entry)
-                if pane in queued and _chat_known(entry) and info.get('state') == 'Working':
-                    for queue in self.queues.values():
-                        queue['events'] = [old for old in queue['events'] if old['pane'] != pane]
-                if not eligible:
-                    continue
-                event = self._event(entry, info, latest_outcome, now)
+                event = self._event(entry, info, latest_outcome, now) if eligible else None
+                state = info.get('state')
+                if pane in queued and _chat_known(entry) and state in ('Working', 'Idle'):
+                    stale_kinds = FINISHED if state == 'Working' else ()
+                    if not eligible or self.seen[pane]['sent_prompt'] is None:
+                        stale_kinds += ('needs',)
+                    if stale_kinds:
+                        for queue in self.queues.values():
+                            queue['events'] = [old for old in queue['events']
+                                               if old['pane'] != pane or old['kind'] not in stale_kinds]
             except Exception:  # one odd pane must not stop the feed
                 continue
             if event is None:

@@ -1,17 +1,19 @@
 // Undo and redo (Undo.tsx): the toast after a step, ⌘Z / ⌘⇧Z (Ctrl off a Mac) with real key presses, the keys staying
-// with text fields, the confirm dialog for critical steps, refusals, the rail Undo buttons, the command menu and phone ⋯ menu entries, and History.
+// with text fields, the confirm dialog for critical steps, refusals, the rail history buttons, the command menu and phone ⋯ menu entries, and History.
 // The phone bottom bar holds destinations only: it has no Undo.
 // Every API request stays in this page's fixtures; no terminal is touched.
 const http = require('node:http')
 const fs = require('node:fs/promises')
 const path = require('node:path')
-const { getBrowser, shotsDir } = require('./browser_test_helper.cjs')
+const { getBrowser, shotsDir, emptyApiFixtures, prefsStore } = require('./browser_test_helper.cjs')
 
 const DIST = path.resolve(process.env.DIST || path.join(__dirname, 'dist'))
 const MIME = { '.html': 'text/html', '.js': 'text/javascript', '.css': 'text/css', '.svg': 'image/svg+xml', '.png': 'image/png', '.json': 'application/json', '.webmanifest': 'application/manifest+json' }
 const SHOTS = shotsDir('phone-bar')
 const pane = (id, name, extra) => ({ id, tmux_session: '$1', label: `project:0.${id.slice(1)}`, pane_name: name, agent: 'claude', dir: '/srv/project', state: 'Idle', writable: true, thread: `t${id.slice(1)}`, approval: null, ask: null, ...extra })
 const fixture = {
+  'autonomy/review': emptyApiFixtures['autonomy/review'],
+  reminders: emptyApiFixtures.reminders,
   sessions: { sessions: [pane('%1', 'Deploy fix'), pane('%2', 'Docs pass')], default_thread: 't1' },
   chat: { messages: [], busy: false, thread: 't1', agent: 'claude', writable: true, session: '%1', earlier: 0, limit: 100, state: 'Idle', approval: null },
   footer: { observed: true, model: 'Opus 5.5', mode: 'default', notices: [] },
@@ -26,7 +28,7 @@ const fixture = {
 
 // A small model of server/undo.py: entries newest last.
 const now = () => Date.now() / 1000
-let entries, posts, armed = false
+let entries, posts, armed = false, delegated = { pane: '%2', name: 'Docs pass' }
 function reset() {
   posts = []
   entries = [
@@ -79,7 +81,7 @@ async function main() {
     page.on('pageerror', error => pageErrors.push(error.stack))
     page.on('console', message => { if (message.type() === 'error' && !/Failed to load resource/.test(message.text())) pageErrors.push(message.text().slice(0, 600)) })
     await page.routeWebSocket('**/*', socket => socket.close())
-    let prefsVersion = 1
+    const prefs = prefsStore()
     await page.route('**/*', async route => {
       const request = route.request()
       const url = new URL(request.url())
@@ -88,17 +90,26 @@ async function main() {
         const endpoint = url.pathname.slice('/mobile/api/'.length)
         if (endpoint === 'stream') return route.fulfill({ status: 204, body: '' })
         if (endpoint.startsWith('chat')) return route.fulfill({ json: fixture.chat })
+        // The phone Files screen: an empty folder.
+        if (endpoint.startsWith('files')) return route.fulfill({ json: { path: '/srv/project', parent: null, entries: [], hits: [], truncated: false, places: [] } })
         if (endpoint === 'undo' && request.method() === 'GET') return route.fulfill({ json: history() })
+        // New task: the server starts the tab and names the step (undo_api.headers); the page stays where it was.
+        if (endpoint === 'delegate') return route.fulfill({ json: delegated,
+          headers: { 'X-Tether-Undo': 'u000000000009', 'X-Tether-Undo-Label': encodeURIComponent(`Started tab \`${delegated.name}\``) } })
         if (endpoint === 'undo') { const answer = runUndo(request.postDataJSON()); return route.fulfill({ status: answer.status, json: answer.json }) }
-        if (endpoint === 'prefs' && request.method() === 'POST' && armed &&
-            Object.values(request.postDataJSON()?.changes?.drafts ?? {}).some(draft => typeof draft?.text === 'string' && draft.text.length > 0)) {
+        if (endpoint === 'prefs') {
+          if (request.method() === 'GET') return route.fulfill({ json: prefs.get() })
+          const body = request.postDataJSON()
+          const saved = prefs.post(body)
+          if (!armed || !Object.values(body.changes?.drafts ?? {}).some(draft => typeof draft?.text === 'string' && draft.text.length > 0)) {
+            return route.fulfill({ json: saved })
+          }
           armed = false
           // A reorder the server recorded: it names the step in the answer, as undo_api.headers does.
           const step = { id: 'u000000000003', at: now(), who: { by: 'user' }, label: 'Reordered tabs `a` & “b”', state: 'done', redo: false, undone_at: null, why: null }
           if (!entries.some(entry => entry.id === step.id)) entries.push(step)
-          return route.fulfill({ json: { prefs: {}, version: ++prefsVersion }, headers: { 'X-Tether-Undo': step.id, 'X-Tether-Undo-Label': encodeURIComponent(step.label) } })
+          return route.fulfill({ json: saved, headers: { 'X-Tether-Undo': step.id, 'X-Tether-Undo-Label': encodeURIComponent(step.label) } })
         }
-        if (endpoint === 'prefs') return route.fulfill({ json: { prefs: {}, version: prefsVersion } })
         return route.fulfill({ json: fixture[endpoint] || {} })
       }
       // The shared browser may not reach this machine's ports: serve the build from here.
@@ -124,7 +135,6 @@ async function main() {
       await page.setViewportSize({ width, height })
       await page.goto(`${origin}/chat/?session=%251`, { waitUntil: 'load' })
       await page.locator('form.composer textarea').first().waitFor({ state: 'visible' })
-      await page.waitForTimeout(300)
     }
     const away = async () => { await page.evaluate(() => (document.activeElement instanceof HTMLElement) && document.activeElement.blur()) }
 
@@ -132,8 +142,9 @@ async function main() {
     await page.emulateMedia({ colorScheme: 'light', reducedMotion: 'no-preference' })
     await open(1280, 900)
     check('toast region is a polite live region', await region.getAttribute('aria-live') === 'polite' && await region.getAttribute('role') === 'status')
-    const rail = page.locator('.app-rail [aria-label^="Undo"]')
-    check('rail shows Undo with the next step', (await rail.getAttribute('aria-label')) === 'Undo: Moved tab `Docs pass` to stack `API`', await rail.getAttribute('aria-label'))
+    const historyUndo = page.locator('.app-rail .history-buttons [aria-label^="Undo: "]')
+    await historyUndo.waitFor()
+    check('rail shows Undo with the next step', (await historyUndo.getAttribute('aria-label')) === 'Undo: Moved tab `Docs pass` to stack `API`', await historyUndo.getAttribute('aria-label'))
 
     // A step from a request: typing saves a draft (prefs), whose answer names a step. The toast offers Undo.
     const box = page.locator('form.composer textarea').first()
@@ -142,10 +153,11 @@ async function main() {
     await page.keyboard.type('half a prompt')
     await toast.waitFor({ state: 'visible' })
     check('a recorded step shows its toast with Undo', (await toast.textContent()).includes('Reordered tabs `a` & “b”') && await toast.getByRole('button', { name: 'Undo', exact: true }).count() === 1, await toast.textContent())
+    check('a step that started no tab offers no Open', await toast.locator('.undo-toast-open').count() === 0)
 
     // In the composer, the key undoes text, not a Tether step.
     await page.keyboard.press(`${mod}+z`)
-    await page.waitForTimeout(300)
+    await page.waitForFunction(() => document.querySelector('form.composer textarea')?.value !== 'half a prompt')
     check('⌘Z in the composer leaves Tether steps alone', posts.length === 0, JSON.stringify(posts))
 
     // Out of the text field, ⌘Z undoes the newest step at once (not critical) and offers Redo.
@@ -205,7 +217,7 @@ async function main() {
     check('⌘Z does nothing while a confirm box (alertdialog) is open', posts.length === sent)
 
     // The rail Redo button, then History with a refused older step.
-    await page.locator('.app-rail [aria-label^="Redo"]').click()
+    await page.locator('.app-rail .history-buttons [aria-label^="Redo"]').click()
     await dialog.waitFor({ state: 'visible' })
     await dialog.getByRole('button', { name: 'Cancel' }).click()
     Object.assign(entries[1], { state: 'done', refuse: 'Tab `Docs pass` moved to another stack since.' })
@@ -227,12 +239,34 @@ async function main() {
     check('shortcuts sheet lists undo and redo', shortcuts.includes('Undo the last tab, session or stack step') && shortcuts.includes('Redo it'))
     await page.keyboard.press('Escape')
 
+    // New task starts a tab in the background: the toast names it in bold and offers Open, which opens that tab.
+    const startTask = async text => {
+      await page.locator('.tab-add:visible').first().click()
+      await page.locator('dialog.task-pop[open] textarea').fill(text)
+      await page.locator('dialog.task-pop[open] .task-create').click()
+      await page.locator('dialog.task-pop').waitFor({ state: 'detached' })
+    }
+    await startTask('Write the docs')
+    const started = toast.filter({ hasText: 'Started tab Docs pass' })
+    await started.waitFor({ state: 'visible' })
+    check('the started-tab toast shows the name in bold, without backticks', await started.locator('.undo-name').textContent() === 'Docs pass' && !(await started.textContent()).includes('`'), await started.textContent())
+    const openButton = started.getByRole('button', { name: 'Open Docs pass' })
+    check('the started-tab toast offers Open and Undo', await openButton.count() === 1 && await started.getByRole('button', { name: 'Undo', exact: true }).count() === 1)
+    await openButton.click()
+    await page.locator('.chat-panel[data-pane="%2"]').waitFor()
+    check('Open opens the started tab and closes the toast', await toast.count() === 0)
+    // From the tab it started, there is nothing to open.
+    await startTask('Check the docs')
+    await started.waitFor({ state: 'visible' })
+    check('the toast offers no Open for the tab already open', await started.locator('.undo-toast-open').count() === 0 && await started.getByRole('button', { name: 'Undo', exact: true }).count() === 1)
+    await started.getByRole('button', { name: 'Dismiss' }).click()
+
     // The command menu names the newest step and runs it; then it offers Redo for that step.
     await open(1280, 900)
     const STEP = 'Moved tab `Docs pass` to stack `API`'
     const menuRow = name => page.locator('dialog.command-menu [role="option"]').filter({ hasText: name })
     const openMenu = async words => { await away(); await page.keyboard.press(`${mod}+k`); await page.locator('dialog.command-menu input').fill(words) }
-    await page.waitForFunction(() => document.querySelector('.app-rail [aria-label^="Undo: "]'))
+    await page.waitForFunction(() => document.querySelector('.app-rail .history-buttons [aria-label^="Undo: "]'))
     await openMenu('undo')
     check('command menu offers Undo with the step', await menuRow(`Undo: ${STEP}`).count() === 1 && await menuRow('Undo history').count() === 1, (await page.locator('dialog.command-menu [role="option"]').allTextContents()).join(' | '))
     check('command menu offers no Redo when nothing is undone', await menuRow('Redo: ').count() === 0)
@@ -241,7 +275,7 @@ async function main() {
     await page.waitForFunction(() => document.querySelector('.undo-toast')?.textContent?.includes('Undid'))
     check('the command menu Undo entry undoes the newest step', posts.length === sentBefore + 1 && posts.at(-1).action === 'undo' && entries[1].state === 'undone', JSON.stringify(posts.at(-1)))
     check('the command menu closes after Undo', await page.locator('dialog.command-menu').count() === 0)
-    await page.waitForFunction(() => document.querySelector('.app-rail [aria-label^="Redo: "]'))
+    await page.waitForFunction(() => document.querySelector('.app-rail .history-buttons [aria-label^="Redo: "]'))
     await openMenu('redo')
     await menuRow(`Redo: ${STEP}`).click()
     await page.waitForFunction(() => document.querySelector('.undo-toast')?.textContent?.includes('Redid'))
@@ -261,8 +295,7 @@ async function main() {
       await page.screenshot({ path: path.join(SHOTS, `phone-bar-${width}-${scheme}.png`) })
       const more = page.locator('.chat-header .keys-container > button')
       const step = name => page.locator('.keys-menu .keys-step').filter({ hasText: name })
-      await page.waitForTimeout(400)  // the first read of the next step
-      await more.tap().catch(() => more.click())
+      await more.click()
       await step('Undo: ').waitFor({ state: 'visible' })
       check(`${width}px: the ⋯ menu offers Undo with the step and no Redo`, (await step('Undo: ').textContent()) === `Undo: ${STEP}` && await step('Redo: ').count() === 0, await page.locator('.keys-menu').textContent())
       const size = await step('Undo: ').boundingBox(), menuBox = await page.locator('.keys-menu').boundingBox()
@@ -290,11 +323,75 @@ async function main() {
       await page.screenshot({ path: path.join(SHOTS, `phone-history-${width}-${scheme}.png`) })
       await page.locator('dialog.undo-history').getByRole('button', { name: 'Close' }).click()
       await page.locator('dialog.undo-history').waitFor({ state: 'detached' })
-      await more.tap().catch(() => more.click())
+      await more.click()
       await step('Redo: ').waitFor({ state: 'visible' })
       await step('Redo: ').tap().catch(() => step('Redo: ').click())
       await page.waitForFunction(() => document.querySelector('.undo-toast')?.textContent?.includes('Redid'))
       check(`${width}px: the ⋯ menu Redo redoes it`, posts.at(-1).action === 'redo' && entries[1].state === 'done')
+
+      // History and Dismiss wrap as one group and keep to the right edge of the toast.
+      for (const [index, label] of ['Moved tab `Docs pass` to stack `API`', 'Moved tab `Review of the deploy fix` to stack `API docs`'].entries()) {
+        await page.evaluate(([id, label]) => window.dispatchEvent(new CustomEvent('tether-undo-step', { detail: { id, label } })), [`u00000000001${index}`, label])
+        const plain = toast.filter({ hasText: label })
+        await plain.waitFor({ state: 'visible' })
+        const [box, history, dismiss] = await Promise.all([plain, plain.locator('.undo-toast-more'), plain.locator('.undo-toast-close')].map(item => item.boundingBox()))
+        check(`${width}px: History and Dismiss share a row at the right (${index + 1})`, Math.abs(history.y - dismiss.y) < 1 && box.x + box.width - (dismiss.x + dismiss.width) < 12
+          && box.x >= 0 && box.x + box.width <= width, JSON.stringify({ box, history, dismiss }))
+        await plain.locator('.undo-toast-close').click()
+        await toast.waitFor({ state: 'detached' })
+      }
+
+      // The settings toast (LevelUndo.tsx) uses the same classes: text, an optional Undo, then Dismiss at the right edge.
+      for (const withUndo of [false, true]) {
+        const edge = await page.evaluate(withUndo => {
+          const region = document.createElement('div'); region.className = 'undo-toast-region'
+          region.innerHTML = `<div class="toast undo-toast"><span class="undo-toast-text">Codex level is now 3</span>${withUndo ? '<button type="button" class="undo-toast-action">Undo</button>' : ''}<button type="button" class="icon-button undo-toast-close" aria-label="Dismiss">×</button></div>`
+          document.body.append(region)
+          const box = region.firstElementChild.getBoundingClientRect(), close = region.querySelector('.undo-toast-close').getBoundingClientRect()
+          region.remove()
+          return box.right - close.right
+        }, withUndo)
+        check(`${width}px: a settings toast keeps Dismiss at the right edge${withUndo ? ' after Undo' : ''}`, edge < 12, String(edge))
+      }
+
+      // Open from the toast shows the started tab's chat, also from another screen. A name with backticks shows whole.
+      await page.locator('.phone-tabbar button', { hasText: 'Files' }).click()
+      await page.locator('.phone-tabbar button[aria-current="page"]', { hasText: 'Files' }).waitFor()
+      await page.evaluate(() => window.dispatchEvent(new CustomEvent('tether-undo-step', { detail: { id: 'u000000000009',
+        label: 'Started tab `Fix `PATH` lookup`', started: { pane: '%2', name: 'Fix `PATH` lookup' } } })))
+      const phoneStarted = toast.filter({ hasText: 'Started tab' })
+      await phoneStarted.waitFor({ state: 'visible' })
+      check(`${width}px: a name with backticks shows whole, in bold`, await phoneStarted.locator('.undo-name').textContent() === 'Fix `PATH` lookup', await phoneStarted.textContent())
+      const phoneBox = await phoneStarted.boundingBox()
+      check(`${width}px: the started-tab toast fits the screen`, phoneBox && phoneBox.x >= 0 && phoneBox.x + phoneBox.width <= width, JSON.stringify(phoneBox))
+      await phoneStarted.getByRole('button', { name: 'Open Fix `PATH` lookup' }).click()
+      await page.locator('.chat-panel[data-pane="%2"]').waitFor({ state: 'visible' })
+      check(`${width}px: Open from Files shows the started tab's chat`, await toast.count() === 0
+        && await page.locator('.phone-tabbar button[aria-current="page"]', { hasText: 'Chats' }).count() === 1)
+
+      // From a terminal view, Open shows the new tab's chat, not its terminal: the chat or terminal view is kept per tab.
+      await page.locator('.phone-tabbar button', { hasText: 'Terminals' }).click()
+      await page.locator('.phone-tabbar button[aria-current="page"]', { hasText: 'Terminals' }).waitFor()
+      check(`${width}px: Terminals shows the terminal view of the open tab`, await page.locator('.chat-panel[data-pane="%2"] .terminal-toggle[aria-pressed="true"]').count() === 1)
+      await page.evaluate(() => window.dispatchEvent(new CustomEvent('tether-undo-step', { detail: { id: 'u00000000000a',
+        label: 'Started tab `Deploy fix`', started: { pane: '%1', name: 'Deploy fix' } } })))
+      const fromTerminal = toast.filter({ hasText: 'Started tab Deploy fix' })
+      await fromTerminal.waitFor({ state: 'visible' })
+      await fromTerminal.getByRole('button', { name: 'Open Deploy fix' }).click()
+      await page.locator('.chat-panel[data-pane="%1"]').waitFor({ state: 'visible' })
+      await page.locator('.phone-tabbar button[aria-current="page"]', { hasText: 'Chats' }).waitFor()
+      check(`${width}px: Open from Terminals shows the started tab's chat`, await toast.count() === 0
+        && await page.locator('.chat-panel[data-pane="%1"] .terminal-toggle[aria-pressed="false"]').count() === 1, await page.locator('.chat-panel[data-pane="%1"] .terminal-toggle').getAttribute('aria-pressed').catch(() => 'none'))
+      // A started tab last seen in its terminal (%2, above) still opens in its chat.
+      await page.evaluate(() => window.dispatchEvent(new CustomEvent('tether-undo-step', { detail: { id: 'u00000000000b',
+        label: 'Started tab `Docs pass`', started: { pane: '%2', name: 'Docs pass' } } })))
+      const savedTerminal = toast.filter({ hasText: 'Started tab Docs pass' })
+      await savedTerminal.waitFor({ state: 'visible' })
+      await savedTerminal.getByRole('button', { name: 'Open Docs pass' }).click()
+      await page.locator('.chat-panel[data-pane="%2"]').waitFor({ state: 'visible' })
+      await page.locator('.chat-panel[data-pane="%2"] .terminal-toggle[aria-pressed="false"]').waitFor({ timeout: 3000 }).catch(() => {})
+      check(`${width}px: Open shows the chat of a tab last seen in its terminal`, await page.locator('.chat-panel[data-pane="%2"] .terminal-toggle[aria-pressed="false"]').count() === 1
+        && await page.locator('.phone-tabbar button[aria-current="page"]', { hasText: 'Chats' }).count() === 1)
     }
     check('no page errors', !pageErrors.length, pageErrors.join('; '))
   } catch (error) {

@@ -55,7 +55,7 @@ class CloseTabTest(unittest.TestCase):
         handler.deny = Mock(return_value=False)
         handler.respond = Mock()
         with patch.object(server.subprocess, 'run', self.run_tmux), \
-                patch.object(server, 'sessions', lambda: self.listed), \
+                patch.object(server, 'current_sessions', lambda: self.listed), \
                 patch.object(server, 'forget_sessions') as forget, \
                 patch.object(server.undo, 'capture_safe', return_value=self.snapshot), \
                 patch.object(server.undo, 'capture_session_safe', return_value=self.session_snapshot), \

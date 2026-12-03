@@ -1,4 +1,5 @@
 import { fmtDate, fmtTime, sameDay } from './zone'
+import type { StackColor } from './groups'
 
 export type Agent = 'claude' | 'codex' | 'antigravity' | 'shell'
 /** Omit browser for the existing test browser. Approved signed tabs use mode: 'agent'. */
@@ -19,13 +20,15 @@ export interface SignedBrowserRequest {
 export interface SignedBrowserGrant {
   browser: SignedBrowserSource
   id: string; pane: string; agent: string; tab: string; expires: number; reason: string
+  auto?: boolean
 }
 export interface SignedBrowserEnded {
   id: string; pane: string; agent: string; browser: SignedBrowserSource; reason: string; message: string; at: number
 }
-/** GET signed/access and POST signed/allow, signed/deny, signed/end, signed/dismiss. No CDP token is exposed to the panel. */
+/** Signed-in browser panel state. No CDP token is exposed to the panel. */
 export interface SignedBrowserAccess {
   browser: 'signed'; requests: SignedBrowserRequest[]; grants: SignedBrowserGrant[]; ended: SignedBrowserEnded[]
+  auto?: boolean
 }
 /** POST signed/dismiss {id} removes an ended row and returns SignedBrowserAccess. */
 export interface SignedBrowserDismiss { id: string }
@@ -91,6 +94,7 @@ export interface Pane {
   codex_profile?: string | null  // a Codex pane started with `codex -p foundry`: 'foundry'. null = the ChatGPT plan
   since?: number | null
   finished?: number | null
+  context_percent?: number | null
   tasks?: string[]  // background work from Claude's footer: "1 shell", "1 monitor"
   crons?: PaneCron[]  // Claude's session cron jobs (CronCreate), from its last Stop hook (server/claude_hooks.crons)
   attention?: Attention | null
@@ -98,6 +102,7 @@ export interface Pane {
   ask?: Ask | null  // Attention mode: the ask that waits on you until you answer it (server/attention.py)
   reviewers?: string[]
   reviewers_paused?: string[]  // the panes that review each finished turn of this one (server/review_links.py)
+  review_grant?: { rounds: number; limit: number; token: string; thread: string | null }
   parent?: string  // the tab that started this one, from @tether_helper (server/helper_tabs.py)
   opened_by?: { pane: string; name: string | null; live: boolean }  // the tab that ran `start` for this one (B400)
   owner?: string  // the live tab that owns this tab's work; the tab nests under it (B400)
@@ -109,6 +114,7 @@ export interface Pane {
   from?: { pane: string; name: string; live: boolean }
   done?: true
   done_mark?: true
+  done_by?: 'user' | 'agent'  // who set the manual Done mark (server/task_tree.py annotate_done)
   moved_by?: 'user'
   escalated?: boolean  // its owner sent a paused review to you (agent_tab_cli.py escalate)
   brief?: TabBrief | null  // the AI name and description of this conversation (server/tab_brief.py)
@@ -175,13 +181,14 @@ export interface ChatMessage {
   time: string
   images?: number  // Claude: images inside this user message. GET message-image serves them by image_key.
   image_key?: string
+  agy_input?: string  // Fingerprint of the native prompt before display formatting.
 }
 // Chat data comes from the server and is not trusted. A message needs a role and text to render or to match a send.
 // Its optional fields must have their declared types, or the readers that walk them (tools, members) would throw.
 const MESSAGE_FIELDS: Record<string, 'string' | 'number' | 'boolean'> = {
   id: 'string', kind: 'string', quiet: 'string', watch: 'string', result: 'string', cron: 'string', title: 'string',
   count: 'string', time: 'string', image_key: 'string', cycles: 'number', images: 'number', schedule: 'boolean',
-  rearmed: 'boolean', reported: 'boolean',
+  rearmed: 'boolean', reported: 'boolean', agy_input: 'string',
 }
 const TOOL_FIELDS: Record<string, 'string' | 'number' | 'boolean'> = {
   is_error: 'boolean', status: 'string', images: 'number', description: 'string', started: 'string', ended: 'string',
@@ -279,6 +286,7 @@ export interface ChatData {
   messages: ChatMessage[]
   busy: boolean
   thread: string | null
+  pending_thread?: string | null  // Antigravity's process-bound identity before the first conversation.
   agent: Agent
   writable: boolean
   session: string
@@ -291,12 +299,13 @@ export interface ChatData {
   started?: string | null  // ISO time of the thread's first record; null when unknown
   attention?: Attention | null
   footer?: Footer
+  usage?: { billing?: 'Gemini API key' }
   scheduled?: Record<string, ScheduledRun>
   // Claude only, while it works: prompts waiting in its input queue, from any sender (this browser, Friday, another device, the terminal).
   queued?: { id?: number; text: string; time: string | null }[]
 }
 // free: Claude's own-answer row ("Type something."). The answer goes in the message box, not a tap.
-export interface Choice { id: number; text: string; detail?: string; selected?: boolean; free?: boolean }
+export interface Choice { id: number; text: string; detail?: string; selected?: boolean; free?: boolean; preview?: string; kind?: 'option' | 'free' | 'chat' }
 export interface Approval { id: string | null; text: string; actionable: boolean; options?: Choice[] }
 /** Claude's native question as the screen shows it now. Present only when the whole question is visible. checked = answer mark, selected = cursor. */
 export interface AskCurrent { index: number; total: number; header: string; question: string; multi: boolean; options: { id: number; label: string; text: string; description: string; selected: boolean; checked?: boolean; kind: 'option' | 'free' | 'chat' }[]; tabs: { label: string; active: boolean; answered: boolean }[]; keys: string[] }
@@ -361,17 +370,32 @@ export interface FoundrySpend {
   bill: { state: 'ok'; usd: number; currency: string; checked: number } | { state: 'not-set-up' } | { state: 'error'; hint: string }
 }
 export interface CodexProvider { provider: 'plan' | 'foundry'; profile: string; model: string | null; ready: boolean; hint: string | null; everywhere?: boolean }
+export interface AntigravityProvider { provider: 'google' | 'gemini'; key_set: boolean; key_checked: boolean; agy_installed: boolean; hint: string | null }
 export interface UsageAccount { email: string | null; plan: string | null }
 export interface UsageData { claude: UsageReport | null; codex: UsageReport | null; accounts?: { claude: UsageAccount | null; codex: UsageAccount | null }; live_errors?: { claude?: string; codex?: string } }
 export interface AutoResumeData { failed: number; tabs: { thread: string; agent: string; name: string; folder: string; error: string; state: string }[] }
 /** A group in a tmux session (session option @groups). `project` is its context bundle id, empty until made. */
-export interface GroupInfo { id: string; name: string; project: string }
-export interface SessionsData { sessions: Pane[]; default_thread: string | null; auto_resume?: AutoResumeData; groups?: Record<string, GroupInfo[]> }
+export interface GroupInfo { id: string; name: string; project: string; color?: StackColor }
+export interface SessionsData { sessions: Pane[]; default_thread: string | null; auto_resume?: AutoResumeData; groups?: Record<string, GroupInfo[]>; unstacked_at?: Record<string, number> }
+export interface AntigravityDelivery { after: number | null; since: number; key: string }
+
+function readDelivery(value: unknown): AntigravityDelivery | null {
+  if (!isObject(value)) return null
+  const { after, since, key } = value
+  if ((after !== null && (typeof after !== 'number' || !Number.isSafeInteger(after) || after < -1))
+    || typeof since !== 'number' || !Number.isSafeInteger(since) || since <= 0
+    || typeof key !== 'string' || !/^[a-f0-9]{64}$/.test(key)) return null
+  return { after, since, key }
+}
+
 export class ApiError extends Error {
   status: number
   draft: boolean  // the agent's own input box has text that blocks this action
   approval: boolean  // the action needs a passkey approval (approval.ts)
-  constructor(status: number, message: string, draft = false, approval = false) { super(message); this.status = status; this.draft = draft; this.approval = approval }
+  deliveryUnknown?: AntigravityDelivery | null
+  constructor(status: number, message: string, draft = false, approval = false, deliveryUnknown?: AntigravityDelivery | null) {
+    super(message); this.status = status; this.draft = draft; this.approval = approval; this.deliveryUnknown = deliveryUnknown
+  }
 }
 /** timeout: milliseconds before the request gives up (10 s). A broadcast types into many panes one after another, so it waits longer.
  *  priority: 'low' for background polls the current view does not wait on, so they do not compete with chat on a slow link (B67). */
@@ -393,8 +417,9 @@ export async function request<T>(path: string, body?: unknown, signal?: AbortSig
     if (response.ok && path.split('?')[0] === 'footer') throw error
     return {}
   })
-  if (init.method !== 'GET') announceUndo(response, data)
-  if (!response.ok) throw new ApiError(response.status, data.error || `Request failed (${response.status}). Please try again.`, data.draft === true, data.approval === 'required')
+  if (init.method !== 'GET') announceUndo(response, data, path)
+  if (!response.ok) throw new ApiError(response.status, data.error || `Request failed (${response.status}). Please try again.`,
+    data.draft === true, data.approval === 'required', path === 'message' && data.delivery === 'unknown' ? readDelivery(data.evidence) : undefined)
   return data as T
 }
 
@@ -403,7 +428,9 @@ export async function request<T>(path: string, body?: unknown, signal?: AbortSig
 export interface RestartOffer { pane: string; thread: string | null; project: string; name: string; session: string }
 /** A step the server recorded in the undo history (undo_api.headers): the page offers Undo in a toast (Undo.tsx).
  *  id is '' when a move needs a restart but the server recorded no undo step. */
-export interface UndoStep { id: string; label: string; restart?: RestartOffer }
+export interface UndoStep { id: string; label: string; restart?: RestartOffer; started?: StartedTab }
+/** A tab that New task (or Send to a new tab) started in the background: the toast offers Open. */
+export interface StartedTab { pane: string; name: string }
 export const UNDO_EVENT = 'tether-undo-step'
 function restartOffer(data: unknown): RestartOffer | undefined {
   const offer = (data as { restart?: Partial<RestartOffer> } | null)?.restart
@@ -411,14 +438,21 @@ function restartOffer(data: unknown): RestartOffer | undefined {
   return { pane: offer.pane, thread: typeof offer.thread === 'string' && offer.thread ? offer.thread : null,
     project: typeof offer.project === 'string' ? offer.project : '', name: offer.name, session: offer.session }
 }
-function announceUndo(response: Response, data: unknown) {
+/** Only delegate starts a tab and leaves the person where they were; the other start routes open the new tab. */
+function startedTab(path: string, response: Response, data: unknown): StartedTab | undefined {
+  if (!response.ok || path !== 'delegate') return undefined
+  const { pane, name } = (data ?? {}) as { pane?: unknown; name?: unknown }
+  return typeof pane === 'string' && /^%\d+$/.test(pane) ? { pane, name: typeof name === 'string' ? name : '' } : undefined
+}
+function announceUndo(response: Response, data: unknown, path: string) {
   if (typeof window === 'undefined') return
   const id = response.headers.get('X-Tether-Undo') ?? ''
   const restart = response.ok ? restartOffer(data) : undefined
   if (!id && !restart) return
+  const started = id ? startedTab(path, response, data) : undefined
   let label = ''
   try { label = decodeURIComponent(response.headers.get('X-Tether-Undo-Label') ?? '') } catch { /* a bad label: use the plain one */ }
-  window.dispatchEvent(new CustomEvent<UndoStep>(UNDO_EVENT, { detail: { id, label: label || 'Last step', ...(restart && { restart }) } }))
+  window.dispatchEvent(new CustomEvent<UndoStep>(UNDO_EVENT, { detail: { id, label: label || 'Last step', ...(restart && { restart }), ...(started && { started }) } }))
 }
 /** A GET that the server can answer with 304 Not Modified. It sends the ETag of the last answer and returns the last
  *  data again when nothing changed, so a poll of an unchanged list moves no body bytes. `last` holds the state per caller. */

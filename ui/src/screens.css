@@ -2,19 +2,119 @@
    Share load as separate chunks (B26): the rail shows on every desktop screen, and the screen switch must hide the
    workspace before the chunk arrives. */
 
-/* Desktop rail (Rail.tsx). It shows only at desktop width with a fine pointer, so the phone never sees it. */
-.app-rail { flex: none; display: flex; flex-direction: column; align-items: center; gap: 6px; width: 60px; padding: 12px 0; background: color-mix(in srgb, var(--sidebar) 82%, var(--line)); border-right: 1px solid var(--line); }
-.app-rail-mark { display: grid; place-items: center; width: 32px; height: 32px; margin-bottom: 10px; border-radius: var(--radius); background: var(--text); color: var(--bg); }
-.app-rail-history { display: flex; flex-direction: column; align-items: center; gap: 2px; padding-bottom: 8px; margin-bottom: 4px; border-bottom: 1px solid var(--line); }
-.app-rail-step { display: grid; place-items: center; width: 32px; height: 28px; border-radius: var(--radius); color: var(--muted); }
-.app-rail-step:not([aria-disabled="true"]):hover { color: var(--text); background: color-mix(in srgb, var(--text) 8%, transparent); }
-.app-rail-step[aria-disabled="true"], .app-rail-step[aria-disabled="true"]:hover { color: color-mix(in srgb, var(--muted) 45%, transparent); background: none; cursor: default; }
-.app-rail-step:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
-@media (forced-colors: active) { .app-rail-step[aria-disabled="true"] { color: GrayText; } }
-.app-rail-button { position: relative; display: grid; place-items: center; width: var(--control-lg); height: var(--control-lg); border-radius: var(--radius); color: var(--muted); }
-.app-rail-button[aria-current="page"] { background: var(--surface); color: var(--text); box-shadow: 0 0 0 1px var(--line); }
-.app-rail-button:not([aria-current="page"]):hover { color: var(--text); }
-.app-rail-button:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+/* The mouse rail holds the global workspace controls. Tablet navigation has its own touch rules. */
+.app-rail {
+  flex: none;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  width: var(--rail-width, 48px);
+  min-height: 0;
+  padding-bottom: 6px;
+  background: var(--sidebar);
+  border-right: 1px solid var(--line);
+}
+.desktop-rail-panel { display: grid; place-items: center; flex: none; height: 40px; }
+.desktop-rail-panel > .app-rail-button { align-self: end; height: 32px; margin-bottom: 1px; }
+.history-buttons { display: flex; gap: 2px; flex: none; }
+.app-shell:not(.with-rail) .history-buttons { display: none; }
+.app-rail .app-rail-history {
+  flex: none;
+  display: grid;
+  /* Fit inside a 48 px rail with 4 px side insets and 24 px between target centers. */
+  grid-template-columns: repeat(2, 15px);
+  gap: 2px 9px;
+  margin-bottom: 4px;
+}
+.history-step {
+  display: grid;
+  place-items: center;
+  width: 28px;
+  height: 28px;
+  min-height: 0;
+  padding: 0;
+  border-radius: var(--radius);
+  color: var(--muted);
+}
+.history-step:not([aria-disabled=true]):hover { background: var(--hover); color: var(--text); }
+.history-step[aria-disabled=true] { color: color-mix(in srgb, var(--muted) 45%, transparent); cursor: default; }
+.history-step:focus-visible { outline: 2px solid var(--focus); outline-offset: -2px; }
+.app-rail-history .history-step { width: 100%; height: 22px; border-radius: var(--radius-sm); }
+.app-rail-history svg { width: 14px; height: 14px; }
+.desktop-rail-scroll {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 1px;
+  width: 100%;
+  min-height: 0;
+  overflow-y: auto;
+  scrollbar-width: none;
+  overscroll-behavior: contain;
+}
+.desktop-rail-divider { flex: none; width: 24px; height: 1px; margin-block: 4px; background: var(--line); }
+.app-rail-button {
+  position: relative;
+  flex: none;
+  display: grid;
+  place-items: center;
+  width: 36px;
+  height: 34px;
+  min-height: 0;
+  border-radius: var(--radius);
+  color: var(--muted);
+}
+.app-rail-button svg { width: 19px; height: 19px; }
+.app-rail .app-rail-button:not([aria-disabled=true]):hover { background: var(--hover); color: var(--text); }
+.app-rail-button:where(:not([aria-disabled=true])):is([aria-current=page], [aria-expanded=true], [aria-pressed=true], [data-selected]) {
+  background: var(--surface);
+  color: var(--text);
+  box-shadow: inset 0 0 0 1px var(--line);
+}
+.app-rail .app-rail-button[aria-disabled=true] {
+  color: color-mix(in srgb, var(--muted) 45%, transparent);
+  cursor: default;
+}
+.app-rail button:focus-visible { outline: 2px solid var(--focus); outline-offset: -2px; }
+@media (forced-colors: active) { :is(.app-rail button, .history-step)[aria-disabled=true] { color: GrayText; } }
+.desktop-rail-figure { display: flex; align-items: center; gap: 4px; }
+.desktop-rail-badge {
+  position: absolute;
+  inset-block-start: 0;
+  inset-inline-end: 0;
+  min-width: 12px;
+  height: 12px;
+  padding-inline: 2px;
+  border-radius: 6px;
+  background: var(--attention);
+  color: var(--bg);
+  font-size: 9px;
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
+  line-height: 12px;
+  text-align: center;
+}
+.desktop-rail-bottom {
+  flex: none;
+  display: grid;
+  gap: 2px;
+  margin-top: auto;
+}
+.desktop-rail-connection { color: var(--attention); }
+.app-rail .desktop-rail-oldest { background: var(--attention); color: var(--bg); }
+.app-rail .desktop-rail-oldest:hover { background: var(--attention); color: var(--bg); filter: brightness(1.08); }
+.desktop-rail-oldest .desktop-rail-badge { background: var(--bg); color: var(--attention); }
+.desktop-rail-running, .desktop-rail-usage { font-size: 12px; font-weight: 600; font-variant-numeric: tabular-nums; }
+.desktop-rail-usage[data-tone] { display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 2px; line-height: 1; color: var(--text); }
+.desktop-rail-usage > .meter-bar { width: 26px; height: 3px; }
+.desktop-rail-usage > .meter-bar.normal > span { background: var(--done); }
+.desktop-rail-usage > small { max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 9px; font-weight: 500; color: var(--muted); }
+.desktop-rail-usage[data-tone="stale"] > strong { color: var(--muted); }
+.sheet.popover.desktop-rail-menu { width: 240px; }
+.desktop-rail-menu .layout-switch { justify-content: space-between; }
+.sheet.popover.desktop-rail-menu .layout-switch button { justify-content: center; }
+.desktop-rail-menu .action-list hr { border: 0; border-top: 1px solid var(--line); }
+.desktop-rail-menu .action-list button > kbd { margin-left: auto; }
 
 /* The Files screen hides the workspace but keeps it mounted, so chats and terminals keep their state. */
 .app-shell.screen-files > :is(.sidebar, .workspace, .inbox, .chat) { display: none; }

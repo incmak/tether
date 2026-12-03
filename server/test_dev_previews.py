@@ -628,8 +628,8 @@ class Upstream(BaseHTTPRequestHandler):
 
 
 @unittest.skipUnless(sys.platform.startswith('linux'), 'reads the real listener table from /proc')
-class ProxyTests(unittest.TestCase):
-    """The proxy between a real client socket and a real dev server."""
+class ProxyCase(unittest.TestCase):
+    """A real client socket, the proxy and a real dev server. No tests here: each subclass picks its own limits (B450)."""
 
     def setUp(self):
         Upstream.seen = []
@@ -637,7 +637,7 @@ class ProxyTests(unittest.TestCase):
         self.upstream = ThreadingHTTPServer(('127.0.0.1', 0), Upstream)
         self.upstream.daemon_threads = True
         self.upstream.handle_error = lambda *_args: None  # a cut connection is part of several tests
-        threading.Thread(target=self.upstream.serve_forever, daemon=True).start()
+        threading.Thread(target=self.upstream.serve_forever, kwargs={'poll_interval': .01}, daemon=True).start()
         self.dev_port = self.upstream.server_port
         self.previews = DevPreviews(**LOCAL)
         self.logged = []
@@ -708,6 +708,10 @@ class ProxyTests(unittest.TestCase):
     def last(self):
         entry = Upstream.seen[-1]
         return entry, dict(entry['headers'])
+
+
+class ProxyTests(ProxyCase):
+    """The proxy between a real client socket and a real dev server, with the default limits."""
 
     def test_start_reports_the_pool_and_the_serve_command(self):
         self.assertEqual(self.previews.ports, [self.port])
@@ -851,7 +855,7 @@ class ProxyTests(unittest.TestCase):
         second = ThreadingHTTPServer(('127.0.0.1', 0), Upstream)
         second.daemon_threads = True
         second.handle_error = lambda *_args: None
-        threading.Thread(target=second.serve_forever, daemon=True).start()
+        threading.Thread(target=second.serve_forever, kwargs={'poll_interval': .01}, daemon=True).start()
         self.addCleanup(lambda: (second.shutdown(), second.server_close()))
         with self.assertRaises(Refused) as caught:  # the pool has one port: nothing moves by itself
             self.previews.open(second.server_port)
@@ -1214,8 +1218,9 @@ class ProxyTests(unittest.TestCase):
         self.assertEqual(caught.exception.code, 'denied')
 
 
-class LimitTests(ProxyTests):
-    """Review finding 4: stalled clients and dev servers do not hold workers. Small limits make the tests fast."""
+class LimitTests(ProxyCase):
+    """Review finding 4: stalled clients and dev servers do not hold workers. Small limits make the tests fast.
+    B450: not a subclass of ProxyTests. Under load a normal answer can take longer than these limits (502)."""
 
     def make_guard(self):
         return Guard(connections=3, sockets=1, accept=0.3, head=0.6, write=0.5, upstream_head=0.8, lease_check=0.2)
@@ -1805,12 +1810,12 @@ class ApiTests(unittest.TestCase):
     def setUp(self):
         import server
         self.upstream = ThreadingHTTPServer(('127.0.0.1', 0), Upstream)
-        threading.Thread(target=self.upstream.serve_forever, daemon=True).start()
+        threading.Thread(target=self.upstream.serve_forever, kwargs={'poll_interval': .01}, daemon=True).start()
         quiet = unittest.mock.patch.object(server.Handler, 'log_message', lambda *_args: None)
         quiet.start()
         self.addCleanup(quiet.stop)
         self.main = ThreadingHTTPServer(('127.0.0.1', 0), server.Handler)
-        threading.Thread(target=self.main.serve_forever, daemon=True).start()
+        threading.Thread(target=self.main.serve_forever, kwargs={'poll_interval': .01}, daemon=True).start()
         self.previews = DevPreviews(ports=[7700], denied={self.main.server_port}, **LOCAL)
         patcher = unittest.mock.patch.object(dev_previews, 'PREVIEWS', self.previews)
         patcher.start()

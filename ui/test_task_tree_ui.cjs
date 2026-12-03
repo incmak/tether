@@ -2,7 +2,7 @@
 const { strict: assert } = require('node:assert')
 const fs = require('node:fs/promises')
 const path = require('node:path')
-const { getBrowser } = require('./browser_test_helper.cjs')
+const { getBrowser, emptyApiFixtures, prefsStore } = require('./browser_test_helper.cjs')
 
 const taskName = 'B446 Task tree'
 const reviewName = 'B446 review'
@@ -21,6 +21,10 @@ function fixture(id = '%1', thread = 'root-thread') {
   })
   const child = { task: id, task_depth: 1 }
   return {
+    'autonomy/review': emptyApiFixtures['autonomy/review'],
+    catalog: { commands: [], plugins: [], mcp: [], note: '' },
+    reminders: emptyApiFixtures.reminders,
+    undo: emptyApiFixtures.undo,
     sessions: [
       make(id, taskName, { thread, state: 'Working' }),
       make('%81', separateName, { helper: true, owner: id, from: { pane: id, name: taskName, live: true } }),
@@ -30,7 +34,7 @@ function fixture(id = '%1', thread = 'root-thread') {
       make('%85', 'B446 server review', { ...child, task_depth: 2, task_role: "Worker's review" }),
       make('%86', reviewName, { ...child, task_role: 'Review', state: 'Approval', since: 200,
         approval: { id: 'approval-digest', text: 'Apply the task tree changes?', actionable: true, options: [{ id: 1, text: 'Yes, apply' }, { id: 2, text: 'No' }] } }),
-      make('%87', doneName, { done: true, done_mark: true }),
+      make('%87', doneName, { done: true, done_mark: true, done_by: 'user' }),
       make('%88', 'B401 Sidebar fix', { group: 'bugs' }),
       make('%90', 'Scratch', { tmux_session: '$2', label: 'scratch', group: undefined }),   // a single-tab session
     ],
@@ -67,65 +71,69 @@ async function main() {
   const browser = await getBrowser({ local: true })
   const context = browser.contexts()[0]
   const page = await context.newPage()
-  page.setDefaultTimeout(8000)
   const listing = fixture()
   const writes = []
   const errors = []
-  let setting = false
+  const prefs = prefsStore({ prefs: { task_auto_close: false, uiUsage: false } })
   let staleAnswer = true
   let staleClose = true
   const dist = path.resolve(process.env.DIST || 'dist')
   const origin = 'http://127.0.0.1:9876'
-  page.on('pageerror', error => errors.push(error.stack))
-  await page.routeWebSocket('**/*', socket => socket.close())
-  await page.route('**/*', async route => {
-    const req = route.request(), url = new URL(req.url())
-    if (url.origin !== origin) return route.abort('blockedbyclient')
-    if (url.pathname.startsWith('/mobile/api/')) {
-      const endpoint = url.pathname.slice('/mobile/api/'.length)
-      const pane = listing.sessions.find(item => item.id === url.searchParams.get('session')) ?? listing.sessions[0]
-      if (req.method() !== 'GET') {
-        const body = req.postDataJSON()
-        writes.push({ endpoint, body })
-        if (endpoint === 'task-tree/answer' && staleAnswer) return route.fulfill({ status: 409, json: { error: 'The helper’s question changed.' } })
-        if (endpoint === 'task-tree/close' && staleClose) {
-          staleClose = false
-          listing.sessions.find(pane => pane.id === '%84').state = 'Working'
-          return route.fulfill({ status: 409, json: { error: 'The helpers changed. Review the list again.' } })
+  const loadFixture = async page => {
+    page.setDefaultTimeout(8000)
+    page.on('pageerror', error => errors.push(error.stack))
+    await page.routeWebSocket('**/*', socket => socket.close())
+    await page.route('**/*', async route => {
+      const req = route.request(), url = new URL(req.url())
+      if (url.origin !== origin) return route.abort('blockedbyclient')
+      if (url.pathname.startsWith('/mobile/api/')) {
+        const endpoint = url.pathname.slice('/mobile/api/'.length)
+        const pane = listing.sessions.find(item => item.id === url.searchParams.get('session')) ?? listing.sessions[0]
+        if (req.method() !== 'GET') {
+          const body = req.postDataJSON()
+          writes.push({ endpoint, body })
+          if (endpoint === 'task-tree/answer' && staleAnswer) return route.fulfill({ status: 409, json: { error: 'The helper’s question changed.' } })
+          if (endpoint === 'task-tree/close' && staleClose) {
+            staleClose = false
+            listing.sessions.find(pane => pane.id === '%84').state = 'Working'
+            return route.fulfill({ status: 409, json: { error: 'The helpers changed. Review the list again.' } })
+          }
+          if (endpoint === 'prefs') return route.fulfill({ json: prefs.post(body) })
+          return route.fulfill({ json: { ok: true, accepted: true } })
         }
-        if (endpoint === 'prefs' && typeof body.changes.task_auto_close === 'boolean') setting = body.changes.task_auto_close
-        if (endpoint !== 'prefs') return route.fulfill({ json: { ok: true, accepted: true } })
+        if (endpoint === 'stream') return route.fulfill({ status: 204, body: '' })
+        if (endpoint === 'sessions') return route.fulfill({ json: listing })
+        if (endpoint === 'prefs') return route.fulfill({ json: prefs.get() })
+        if (endpoint === 'task-tree/close-plan') return route.fulfill({ json: plan(listing) })
+        if (endpoint === 'chat') return route.fulfill({ json: { messages: [], busy: false, thread: pane.thread,
+          agent: pane.agent, writable: true, session: pane.id, earlier: 0, limit: 100, state: pane.state, approval: null } })
+        return route.fulfill({ json: apiFixture[endpoint] ?? {} })
       }
-      if (endpoint === 'stream') return route.fulfill({ status: 204, body: '' })
-      if (endpoint === 'sessions') return route.fulfill({ json: listing })
-      if (endpoint === 'prefs') return route.fulfill({ json: { prefs: { task_auto_close: setting, uiUsage: false }, version: setting ? 2 : 1 } })
-      if (endpoint === 'task-tree/close-plan') return route.fulfill({ json: plan(listing) })
-      if (endpoint === 'chat') return route.fulfill({ json: { messages: [], busy: false, thread: pane.thread,
-        agent: pane.agent, writable: true, session: pane.id, earlier: 0, limit: 100, state: pane.state, approval: null } })
-      return route.fulfill({ json: apiFixture[endpoint] ?? {} })
-    }
-    const asset = url.pathname === '/chat/' ? 'index.html' : url.pathname.slice('/chat/'.length)
-    if (!url.pathname.startsWith('/chat/') || asset === 'sw.js' || path.resolve(dist, asset) !== path.join(dist, asset)) return route.abort('blockedbyclient')
-    try { return route.fulfill({ body: await fs.readFile(path.join(dist, asset)), contentType: mime[path.extname(asset)] }) }
-    catch { return route.fulfill({ status: 404, body: '' }) }
-  })
-  await page.addInitScript(() => {
-    localStorage.setItem('tmux-chat.prefs.synced', '1')
-    localStorage.setItem('tmux-chat.prefs.v1', JSON.stringify({ selected: '%1', sideMode: 'sessions', voiceOff: true, uiUsage: false }))
-  })
-  const open = async (id = '%1', width = 1280, reducedMotion = 'reduce') => {
-    await page.emulateMedia({ reducedMotion })
-    await page.setViewportSize({ width, height: 800 })
-    await page.goto(`${origin}/chat/?session=${encodeURIComponent(id)}`)
-    await page.locator(`.chat-panel[data-pane="${id}"] .task-chips`).waitFor()
+      const asset = url.pathname === '/chat/' ? 'index.html' : url.pathname.slice('/chat/'.length)
+      if (!url.pathname.startsWith('/chat/') || asset === 'sw.js' || path.resolve(dist, asset) !== path.join(dist, asset)) return route.abort('blockedbyclient')
+      try { return route.fulfill({ body: await fs.readFile(path.join(dist, asset)), contentType: mime[path.extname(asset)] }) }
+      catch { return route.fulfill({ status: 404, body: '' }) }
+    })
+    await page.addInitScript(() => {
+      localStorage.setItem('tmux-chat.prefs.synced', '1')
+      localStorage.setItem('tmux-chat.prefs.v1', JSON.stringify({ selected: '%1', sideMode: 'sessions', voiceOff: true, uiUsage: false }))
+    })
   }
+  await loadFixture(page)
+  const openOn = async (target, id, width, reducedMotion) => {
+    await target.emulateMedia({ reducedMotion })
+    await target.setViewportSize({ width, height: 800 })
+    await target.goto(`${origin}/chat/?session=${encodeURIComponent(id)}`)
+    await target.locator(`.chat-panel[data-pane="${id}"] .task-chips`).waitFor()
+  }
+  const open = (id = '%1', width = 1280, reducedMotion = 'reduce') => openOn(page, id, width, reducedMotion)
   const panel = page.locator('.chat-panel')
   const tasks = () => panel.getByRole('tablist', { name: /^Tasks in/ })
   const chips = () => panel.getByRole('tablist', { name: `Tabs in ${taskName}` })
   const side = () => page.locator('.sidebar')
   const write = (endpoint) => writes.filter(item => item.endpoint === endpoint).at(-1)?.body
   const assertFocus = async (locator) => assert(await locator.evaluate(node => document.activeElement === node))
-  const assertHelperLayout = async (sidebar) => {
+  const assertHelperLayout = async (sidebar, compact = false) => {
     const group = sidebar.locator('.task-fold.open .task-kids')
     const needs = group.getByRole('button', { name: /B446 review, Review, needs you/ })
     await needs.waitFor()
@@ -134,14 +142,16 @@ async function main() {
     assert.deepEqual(await group.evaluate(node => {
       const style = getComputedStyle(node)
       return [style.backgroundColor, style.borderLeftWidth]
-    }), ['rgba(0, 0, 0, 0)', '1px'])
+    }), ['rgba(0, 0, 0, 0)', compact ? '0px' : '1px'])
     for (const helper of ['B446 second advisor', 'B446 server review']) {
       const row = group.getByRole('button', { name: new RegExp(`^${helper},`) })
-      assert(await row.evaluate(button => {
+      assert(await row.evaluate((button, compact) => {
         const name = button.querySelector('.pane-child-name')
         const role = button.querySelector('.task-role')
+        if (compact) return name.nextElementSibling === role && name.parentElement.matches('.compact-helper-name')
+          && getComputedStyle(name).textOverflow === 'ellipsis'
         return name.clientWidth > role.clientWidth && getComputedStyle(role).textOverflow === 'ellipsis'
-      }), `${helper}: the name has more room than the role`)
+      }, compact), `${helper}: the name and role fit their row`)
     }
   }
   const assertCloseLayout = async (dialog, count) => {
@@ -162,7 +172,107 @@ async function main() {
     }), 'The heading uses the compact UI type')
   }
   const waitChoice = (id) => page.locator(`.chat-panel[data-pane="${id}"] .task-chips [data-chip="${id}"][aria-selected=true]`).waitFor()
-  const waitWrite = (endpoint) => page.waitForResponse(response => new URL(response.url()).pathname === '/mobile/api/' + endpoint && response.request().method() === 'POST')
+  const waitWriteOn = (target, endpoint) => target.waitForResponse(response => new URL(response.url()).pathname === '/mobile/api/' + endpoint && response.request().method() === 'POST')
+  const runTouchTail = async (page, width) => {
+    const tablet = width >= 1024
+    const open = async (id = '%1', at = width, reducedMotion = 'reduce') => {
+      await openOn(page, id, at, reducedMotion)
+      await page.locator(at >= 1024 ? '.app-shell.tablet-shell' : '.app-shell.phone-tabs').waitFor()
+      assert(await page.evaluate(() => matchMedia('(hover: none)').matches), 'Touch coverage keeps hover off')
+    }
+    const panel = page.locator('.chat-panel')
+    const chips = () => panel.getByRole('tablist', { name: `Tabs in ${taskName}` })
+    const side = () => page.locator('.app-shell > .sidebar')
+    const drawer = page.getByRole('dialog', { name: 'Sessions' })
+    const close = page.getByRole('dialog', { name: 'Close B446 Task tree?' })
+    const waitWrite = endpoint => waitWriteOn(page, endpoint)
+    const reviewPane = listing.sessions.find(pane => pane.id === '%86')
+    reviewPane.state = 'Idle'
+    reviewPane.approval = null
+    await open('%1', 320, 'no-preference')
+    assert.equal(await chips().evaluate(node => node.scrollLeft), 0, 'Main stays in view when all helpers are quiet')
+    Object.assign(listing.sessions.find(pane => pane.id === '%85'), { escalated: true, since: 230 })
+    await page.evaluate(() => document.dispatchEvent(new Event('visibilitychange')))
+    await page.waitForFunction(() => {
+      const chip = document.querySelector('.task-chips [data-chip="%85"]')
+      const strip = chip?.parentElement
+      if (!chip || !strip || !chip.getAttribute('aria-label').includes('needs you')) return false
+      const tab = chip.getBoundingClientRect(), box = strip.getBoundingClientRect()
+      return tab.left >= box.left && tab.right <= box.right
+    })
+
+    // Active only keeps the task and its working or escalated helpers in view.
+    listing.sessions[0].state = 'Idle'
+    await open()
+    await side().getByRole('button', { name: 'Active only' }).tap()
+    const stack = { name: /^Tether bugs, 1 tab/ }
+    if (tablet) {
+      await panel.getByRole('button', { name: /^Stack: / }).tap()
+      await page.getByRole('dialog', { name: 'Stacks' }).getByRole('button', { name: /^Tether bugs/ }).tap()
+    } else {
+      await panel.getByRole('button', stack).tap()
+    }
+    await side().locator('button[data-select-pane="%88"][aria-current="page"]').waitFor()
+    assert.equal(await side().locator('button[data-select-pane="%82"]').isVisible(), true)
+    assert.equal(await side().getByRole('button', { name: /B446 server review, Worker's review, needs you/ }).isVisible(), true)
+    assert.equal(await side().locator('button[data-select-pane="%83"]').count(), 0)
+    await side().getByRole('button', { name: 'Show 5 quiet tabs' }).tap()
+    assert.equal(await side().locator('button[data-select-pane="%83"]').isVisible(), true)
+
+    const nonUndo = listing.sessions.find(pane => pane.id === '%83')
+    nonUndo.agent = 'antigravity'
+    await open()
+    await panel.locator('[data-close-for="%1"]').tap()
+    const irreversible = close.getByRole('group', { name: 'Cannot be undone' })
+    const optIn = irreversible.getByRole('checkbox', { name: /B446 advisor/ })
+    await optIn.waitFor()
+    assert.equal(await optIn.isChecked(), false, 'An idle tab without Undo requires opt-in')
+    assert.equal(await close.getByRole('list', { name: 'Close with the task' }).getByText('B446 advisor', { exact: false }).count(), 0)
+    const confirm = close.getByRole('button', { name: 'Close', exact: true }).last()
+    await Promise.all([waitWrite('task-tree/close'), confirm.tap()])
+    assert.deepEqual(write('task-tree/close').close_also, [])
+    assert(!write('task-tree/close').close_idle.includes('%83'))
+    assert(write('task-tree/close').close_idle.includes('%84'), 'Other idle tabs with Undo still close')
+    await close.waitFor({ state: 'hidden' })
+
+    await panel.locator('[data-close-for="%1"]').tap()
+    await optIn.press('Space')
+    await Promise.all([waitWrite('task-tree/close'), confirm.tap()])
+    assert.deepEqual(write('task-tree/close').close_also, ['%83'], 'An idle tab without Undo closes after opt-in')
+    assert(!write('task-tree/close').close_idle.includes('%83'))
+    await close.waitFor({ state: 'hidden' })
+
+    listing.sessions[0].agent = 'antigravity'
+    nonUndo.state = 'Working'
+    await open('%1', 320)
+    await page.getByRole('button', { name: /^Open sessions/ }).tap()
+    await drawer.getByRole('button', { name: `Close ${taskName}`, exact: true }).tap()
+    const rootWarning = close.getByText(`You cannot undo closing ${taskName}.`, { exact: true })
+    await rootWarning.waitFor()
+    assert.equal(await optIn.isChecked(), false, 'A working tab without Undo also requires opt-in')
+    const [groupBox, warningBox, buttonBox, checkBox] = await Promise.all([irreversible.boundingBox(), rootWarning.boundingBox(), confirm.boundingBox(), optIn.boundingBox()])
+    for (const box of [groupBox, warningBox]) assert(box.x >= 0 && box.x + box.width <= 320, 'The 320 px viewport contains the warning and checks')
+    assert(warningBox.y + warningBox.height <= buttonBox.y, 'The root warning sits above the buttons')
+    assert(checkBox.width >= 24 && checkBox.height >= 24, 'The checkbox has a 24 × 24 px target')
+    assert.equal(await confirm.evaluate(node => document.getElementById(node.getAttribute('aria-describedby')).textContent), `You cannot undo closing ${taskName}.`)
+    await close.getByRole('button', { name: 'Cancel' }).focus()
+    await page.keyboard.press('Shift+Tab')
+    await assertFocus(optIn)
+    await page.keyboard.press('Space')
+    assert.equal(await optIn.isChecked(), true)
+    await Promise.all([waitWrite('task-tree/close'), confirm.tap()])
+    assert.equal(write('task-tree/close').pane, '%1')
+    assert.deepEqual(write('task-tree/close').close_also, ['%83'])
+    assert(!write('task-tree/close').close_idle.includes('%83'))
+    await close.waitFor({ state: 'hidden' })
+
+    await open()
+    await page.locator(tablet ? '.tablet-rail' : '.sidebar').getByRole('button', { name: 'Settings', exact: true }).tap()
+    await page.getByRole('searchbox', { name: 'Search settings' }).fill(settingsLabel)
+    await page.getByText('Tasks with a tab that cannot be undone, such as Antigravity, stay open.', { exact: false }).waitFor()
+    console.log(`Task tree at ${width}px touch: Active only, no-Undo opt-in and auto-close setting pass (${tablet ? 'tablet shell' : 'phone layout'})`)
+  }
+  const waitWrite = endpoint => waitWriteOn(page, endpoint)
   try {
     await open()
     assert.equal(await tasks().getByRole('tab').count(), 3, 'Only the three roots in this stack')
@@ -201,7 +311,7 @@ async function main() {
     const childFold = side().locator(`[id="${foldId}"]`)
     assert.equal(await childFold.evaluate(node => getComputedStyle(node).transitionDuration), '0s')
     assert.equal(await childFold.getByRole('button', { name: /B446 server review, Worker's review, idle/ }).count(), 1)
-    await assertHelperLayout(side())
+    await assertHelperLayout(side(), true)
     await fold.click()
     assert.equal(await childFold.getAttribute('inert'), '')
     assert.equal(await side().getByRole('img', { name: 'B446 advisor, Advisor, idle' }).getAttribute('title'), 'B446 advisor, Advisor, idle')
@@ -236,7 +346,7 @@ async function main() {
     await assertFocus(selectedRow('%1'))
     await page.keyboard.press('Escape')
     await done.click()
-    await side().getByRole('button', { name: /B300 Cleanup, Task, done/ }).waitFor()
+    await side().getByRole('button', { name: `${doneName}, Task, Done by you` }).waitFor()
 
     const card = page.getByRole('region', { name: 'B446 review needs you' })
     await Promise.all([waitWrite('approval'), card.getByRole('button', { name: 'Yes, apply' }).click()])
@@ -348,7 +458,7 @@ async function main() {
     assert.equal(writes.filter(item => item.endpoint === 'session').length, 0, 'A parent close never takes the legacy DELETE route')
     await close.waitFor({ state: 'hidden' })
 
-    await side().getByRole('button', { name: 'Settings', exact: true }).click()
+    await page.locator('.app-rail').getByRole('button', { name: 'Settings', exact: true }).click()
     await page.getByRole('searchbox', { name: 'Search settings' }).fill(settingsLabel)
     const toggle = page.getByRole('switch', { name: new RegExp(settingsLabel) })
     assert.equal(await toggle.isChecked(), false)
@@ -357,7 +467,8 @@ async function main() {
     assert.deepEqual(write('prefs'), { changes: { task_auto_close: true } })
 
     await page.getByRole('button', { name: 'Close settings' }).click()
-    await page.getByRole('button', { name: /^Tether bugs, 1 tab/ }).click()
+    await panel.getByRole('button', { name: /^Stack: / }).click()
+    await page.getByRole('dialog', { name: 'Stacks' }).getByRole('button', { name: /^Tether bugs/ }).click()
     await tasks().getByRole('tab', { name: /B401 Sidebar fix, Task, idle/ }).waitFor()
     assert.equal(await tasks().getByRole('tab').count(), 1, 'A single-task stack has a task row')
 
@@ -415,114 +526,49 @@ async function main() {
     assert.equal(writes.some(item => item.endpoint === 'groups/close'), false, 'Cancel closes nothing')
 
     // B474 touch: ••• shows on the open row and on stack headings. Another row opens its menu by a long press.
-    const touch = await context.newCDPSession(page)
-    await touch.send('Emulation.setTouchEmulationEnabled', { enabled: true, maxTouchPoints: 1 })
-    assert(await page.evaluate(() => matchMedia('(hover: none)').matches), 'Touch emulation turns hover off')
-    if (!await drawer.isVisible()) await page.getByRole('button', { name: /^Open sessions/ }).click()
-    await page.evaluate(() => document.activeElement?.blur())
-    const touchActions = name => drawer.locator(`button[aria-label="Actions for ${name}"]`)
-    assert(await touchActions(reviewName).isVisible(), 'Touch: the open row shows its •••')
-    assert.equal(await touchActions(separateName).isVisible(), false, 'Touch: another row hides its •••')
-    assert(await drawer.getByRole('button', { name: 'Actions for stack Task tree', exact: true }).isVisible(), 'Touch: the stack heading keeps its •••')
-    assert(await drawer.locator('button[aria-label="Actions for stack Tether bugs"]').isVisible(), 'Touch: a stack that is not open keeps its •••')
-    const scratchActions = drawer.locator('.session-list > li[data-id="$2"] .session-row > .task-row-actions')
-    assert(await scratchActions.count() === 1 && !await scratchActions.isVisible(), 'Touch: a closed single-tab session hides its •••')
-    await touchActions(separateName).locator('xpath=..').locator('.task-row-main').focus()
-    await page.keyboard.press('Tab')
-    await assertFocus(touchActions(separateName))
-    await page.evaluate(() => document.activeElement?.blur())
-    const heldRow = touchActions(separateName).locator('xpath=..').locator('.task-row-main')
-    await heldRow.scrollIntoViewIfNeeded()
-    const held = await heldRow.boundingBox()
-    const point = { x: held.x + held.width / 3, y: held.y + held.height / 2 }
-    await touch.send('Input.dispatchTouchEvent', { type: 'touchStart', touchPoints: [point] })
-    await page.locator('.touch-ghost').waitFor()
-    await touch.send('Input.dispatchTouchEvent', { type: 'touchEnd', touchPoints: [] })
-    const heldMenu = page.locator('dialog[open].sheet').last()
-    await heldMenu.getByRole('button', { name: 'Move into task…' }).waitFor()
-    await page.keyboard.press('Escape')
-    await heldMenu.waitFor({ state: 'hidden' })
-    await touch.send('Emulation.setTouchEmulationEnabled', { enabled: false })
-    await touch.detach()
+    const phone = await browser.newContext({ viewport: { width: 320, height: 800 }, hasTouch: true, serviceWorkers: 'block', reducedMotion: 'reduce' })
+    try {
+      const touchPage = await phone.newPage()
+      await loadFixture(touchPage)
+      await touchPage.goto(`${origin}/chat/?session=%2586`)
+      assert(await touchPage.evaluate(() => matchMedia('(hover: none)').matches), 'Touch emulation turns hover off')
+      const touchDrawer = touchPage.getByRole('dialog', { name: 'Sessions' })
+      await touchPage.getByRole('button', { name: /^Open sessions/ }).tap()
+      const touch = await phone.newCDPSession(touchPage)
+      await touchPage.evaluate(() => document.activeElement?.blur())
+      const touchActions = name => touchDrawer.locator(`button[aria-label="Actions for ${name}"]`)
+      await touchActions(reviewName).waitFor({ state: 'visible' })
+      assert.equal(await touchActions(separateName).isVisible(), false, 'Touch: another row hides its •••')
+      assert(await touchDrawer.getByRole('button', { name: 'Actions for stack Task tree', exact: true }).isVisible(), 'Touch: the stack heading keeps its •••')
+      assert(await touchDrawer.locator('button[aria-label="Actions for stack Tether bugs"]').isVisible(), 'Touch: a stack that is not open keeps its •••')
+      const scratchActions = touchDrawer.locator('.session-list > li[data-id="$2"] .session-row > .task-row-actions')
+      assert(await scratchActions.count() === 1 && !await scratchActions.isVisible(), 'Touch: a closed single-tab session hides its •••')
+      await touchActions(separateName).locator('xpath=..').locator('.task-row-main').focus()
+      await touchPage.keyboard.press('Tab')
+      await assertFocus(touchActions(separateName))
+      await touchPage.evaluate(() => document.activeElement?.blur())
+      const heldRow = touchActions(separateName).locator('xpath=..').locator('.task-row-main')
+      await heldRow.scrollIntoViewIfNeeded()
+      const held = await heldRow.boundingBox()
+      const point = { x: held.x + held.width / 3, y: held.y + held.height / 2 }
+      await touch.send('Input.dispatchTouchEvent', { type: 'touchStart', touchPoints: [point] })
+      await touchPage.locator('.touch-ghost').waitFor()
+      await touch.send('Input.dispatchTouchEvent', { type: 'touchEnd', touchPoints: [] })
+      const heldMenu = touchPage.locator('dialog[open].sheet').last()
+      await heldMenu.getByRole('button', { name: 'Move into task…' }).waitFor()
+      await touchPage.keyboard.press('Escape')
+      await heldMenu.waitFor({ state: 'hidden' })
+      await touch.detach()
 
-    const reviewPane = listing.sessions.find(pane => pane.id === '%86')
-    reviewPane.state = 'Idle'
-    reviewPane.approval = null
-    await open('%1', 320, 'no-preference')
-    assert.equal(await chips().evaluate(node => node.scrollLeft), 0, 'Main stays in view when all helpers are quiet')
-    Object.assign(listing.sessions.find(pane => pane.id === '%85'), { escalated: true, since: 230 })
-    await page.evaluate(() => document.dispatchEvent(new Event('visibilitychange')))
-    await page.waitForFunction(() => {
-      const chip = document.querySelector('.task-chips [data-chip="%85"]')
-      const strip = chip?.parentElement
-      if (!chip || !strip || !chip.getAttribute('aria-label').includes('needs you')) return false
-      const tab = chip.getBoundingClientRect(), box = strip.getBoundingClientRect()
-      return tab.left >= box.left && tab.right <= box.right
-    })
+      const sessions = structuredClone(listing.sessions)
+      await runTouchTail(touchPage, 1000)
+      listing.sessions = sessions
+      await runTouchTail(touchPage, 1280)
+      await touchPage.close()
+    } finally {
+      await phone.close()
+    }
 
-    // Active only keeps the task and its working or escalated helpers in view.
-    listing.sessions[0].state = 'Idle'
-    await open()
-    await side().getByRole('button', { name: 'Active only' }).click()
-    await panel.getByRole('button', { name: /^Tether bugs, 1 tab/ }).click()
-    await selectedRow('%88').waitFor()
-    assert.equal(await side().locator('button[data-select-pane="%82"]').isVisible(), true)
-    assert.equal(await side().getByRole('button', { name: /B446 server review, Worker's review, needs you/ }).isVisible(), true)
-    assert.equal(await side().locator('button[data-select-pane="%83"]').count(), 0)
-    await side().getByRole('button', { name: 'Show 5 quiet tabs' }).click()
-    assert.equal(await side().locator('button[data-select-pane="%83"]').isVisible(), true)
-
-    const nonUndo = listing.sessions.find(pane => pane.id === '%83')
-    nonUndo.agent = 'antigravity'
-    await open()
-    await panel.locator('[data-close-for="%1"]').click()
-    const irreversible = close.getByRole('group', { name: 'Cannot be undone' })
-    const optIn = irreversible.getByRole('checkbox', { name: /B446 advisor/ })
-    await optIn.waitFor()
-    assert.equal(await optIn.isChecked(), false, 'An idle tab without Undo requires opt-in')
-    assert.equal(await close.getByRole('list', { name: 'Close with the task' }).getByText('B446 advisor', { exact: false }).count(), 0)
-    const confirm = close.getByRole('button', { name: 'Close', exact: true }).last()
-    await Promise.all([waitWrite('task-tree/close'), confirm.click()])
-    assert.deepEqual(write('task-tree/close').close_also, [])
-    assert(!write('task-tree/close').close_idle.includes('%83'))
-    assert(write('task-tree/close').close_idle.includes('%84'), 'Other idle tabs with Undo still close')
-    await close.waitFor({ state: 'hidden' })
-
-    await panel.locator('[data-close-for="%1"]').click()
-    await optIn.press('Space')
-    await Promise.all([waitWrite('task-tree/close'), confirm.click()])
-    assert.deepEqual(write('task-tree/close').close_also, ['%83'], 'An idle tab without Undo closes after opt-in')
-    assert(!write('task-tree/close').close_idle.includes('%83'))
-    await close.waitFor({ state: 'hidden' })
-
-    listing.sessions[0].agent = 'antigravity'
-    nonUndo.state = 'Working'
-    await open('%1', 320)
-    await page.getByRole('button', { name: /^Open sessions/ }).click()
-    await drawer.getByRole('button', { name: `Close ${taskName}`, exact: true }).click()
-    const rootWarning = close.getByText(`You cannot undo closing ${taskName}.`, { exact: true })
-    await rootWarning.waitFor()
-    assert.equal(await optIn.isChecked(), false, 'A working tab without Undo also requires opt-in')
-    const [groupBox, warningBox, buttonBox, checkBox] = await Promise.all([irreversible.boundingBox(), rootWarning.boundingBox(), confirm.boundingBox(), optIn.boundingBox()])
-    for (const box of [groupBox, warningBox]) assert(box.x >= 0 && box.x + box.width <= 320, 'The 320 px viewport contains the warning and checks')
-    assert(warningBox.y + warningBox.height <= buttonBox.y, 'The root warning sits above the buttons')
-    assert(checkBox.width >= 24 && checkBox.height >= 24, 'The checkbox has a 24 × 24 px target')
-    assert.equal(await confirm.evaluate(node => document.getElementById(node.getAttribute('aria-describedby')).textContent), `You cannot undo closing ${taskName}.`)
-    await close.getByRole('button', { name: 'Cancel' }).focus()
-    await page.keyboard.press('Shift+Tab')
-    await assertFocus(optIn)
-    await page.keyboard.press('Space')
-    assert.equal(await optIn.isChecked(), true)
-    await Promise.all([waitWrite('task-tree/close'), confirm.click()])
-    assert.equal(write('task-tree/close').pane, '%1')
-    assert.deepEqual(write('task-tree/close').close_also, ['%83'])
-    assert(!write('task-tree/close').close_idle.includes('%83'))
-    await close.waitFor({ state: 'hidden' })
-
-    await open()
-    await side().getByRole('button', { name: 'Settings', exact: true }).click()
-    await page.getByRole('searchbox', { name: 'Search settings' }).fill(settingsLabel)
-    await page.getByText('Tasks with a tab that cannot be undone, such as Antigravity, stay open.', { exact: false }).waitFor()
     assert.deepEqual(errors, [])
     console.log('Task tree: root tabs, roving focus, dots and folds, child answers, move menu and drag, Done, close plan, no-Undo opt-in, setting, 320 px navigation and phone stack actions pass')
   } catch (error) {

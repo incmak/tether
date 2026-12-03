@@ -1,0 +1,40 @@
+
+  [38;5;246mRead [1m1[0m[38;5;246m file [39m
+
+[38;5;246m────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+[38;5;16m[48;5;153m ☐ Long [39m[49m
+
+[1m[38;5;231mWhich long layout?[0m
+
+[38;5;153m❯[38;5;246m 1.[1m[38;5;153m Tall[0m                         [38;5;246m┌──────────────────────────────────────────┐[39m
+ [38;5;246m 2.[39m Short                        [38;5;246m│ [39mline 01: xxxxxxxxxxxxxxxxxxxx[38;5;246m            │[39m
+                                  [38;5;246m│ [39mline 02: xxxxxxxxxxxxxxxxxxxx[38;5;246m            │[39m
+                                  [38;5;246m│ [39mline 03: xxxxxxxxxxxxxxxxxxxx[38;5;246m            │[39m
+                                  [38;5;246m│ [39mline 04: xxxxxxxxxxxxxxxxxxxx[38;5;246m            │[39m
+                                  [38;5;246m│ [39mline 05: xxxxxxxxxxxxxxxxxxxx[38;5;246m            │[39m
+                                  [38;5;246m│ [39mline 06: xxxxxxxxxxxxxxxxxxxx[38;5;246m            │[39m
+                                  [38;5;246m│ [39mline 07: xxxxxxxxxxxxxxxxxxxx[38;5;246m            │[39m
+                                  [38;5;246m│ [39mline 08: xxxxxxxxxxxxxxxxxxxx[38;5;246m            │[39m
+                                  [38;5;246m│ [39mline 09: xxxxxxxxxxxxxxxxxxxx[38;5;246m            │[39m
+                                  [38;5;246m│ [39mline 10: xxxxxxxxxxxxxxxxxxxx[38;5;246m            │[39m
+                                  [38;5;246m│ [39mline 11: xxxxxxxxxxxxxxxxxxxx[38;5;246m            │[39m
+                                  [38;5;246m│ [39mline 12: xxxxxxxxxxxxxxxxxxxx[38;5;246m            │[39m
+                                  [38;5;246m│ [39mline 13: xxxxxxxxxxxxxxxxxxxx[38;5;246m            │[39m
+                                  [38;5;246m│ [39mline 14: xxxxxxxxxxxxxxxxxxxx[38;5;246m            │[39m
+                                  [38;5;246m│ [39mline 15: xxxxxxxxxxxxxxxxxxxx[38;5;246m            │[39m
+                                  [38;5;246m│ [39mline 16: xxxxxxxxxxxxxxxxxxxx[38;5;246m            │[39m
+                                  [38;5;246m│ [39mline 17: xxxxxxxxxxxxxxxxxxxx[38;5;246m            │[39m
+                                  [38;5;246m│ [39mline 18: xxxxxxxxxxxxxxxxxxxx[38;5;246m            │[39m
+                                  [38;5;246m│ [39mline 19: xxxxxxxxxxxxxxxxxxxx[38;5;246m            │[39m
+                                  [38;5;246m│ [39mline 20: xxxxxxxxxxxxxxxxxxxx[38;5;246m            │[39m
+                                  [38;5;246m│ [39mline 21: xxxxxxxxxxxxxxxxxxxx[38;5;246m            │[39m
+                                  [38;5;246m│ [39mline 22: xxxxxxxxxxxxxxxxxxxx[38;5;246m            │[39m
+                                  [38;5;220m├─── ✂ ─── 38 lines hidden ────────────────┤[39m
+                                  [38;5;246m└──────────────────────────────────────────┘[39m
+
+                                  [38;5;153mNotes:[39m [3m[38;5;246mpress n to add notes[0m
+
+[38;5;246m────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+[39m  Chat about this
+
+[38;5;246mEnter to select · ↑/↓ to navigate · n to add notes · Esc to cancel[39m

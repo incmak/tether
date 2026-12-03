@@ -3,13 +3,17 @@
 const http = require('node:http')
 const fs = require('node:fs/promises')
 const path = require('node:path')
-const { getBrowser, serveLocal, shotsDir } = require('./browser_test_helper.cjs')
+const { getBrowser, serveLocal, shotsDir, emptyApiFixtures, prefsStore } = require('./browser_test_helper.cjs')
 
 const DIST = path.resolve(process.env.DIST || path.join(__dirname, 'dist'))
 const SHOTS = shotsDir('sidebar-search')
 const ids = { tether: '$1', blender: '$2', notes: '$3' }
 const pane = (id, session, name, extra = {}) => ({ id, tmux_session: ids[session], label: `${session}:0.${id.slice(1)}`, ask: null, agent: 'claude', dir: `/srv/${session}`, state: 'Idle', writable: true, thread: `t${id.slice(1)}`, approval: null, pane_name: name, ...extra })
+const archivedTabs = { '%5': { thread: 't5', dir: '/srv/tether' }, '%6': { thread: 't6', dir: '/srv/notes' } }
 const fixture = {
+  'autonomy/review': emptyApiFixtures['autonomy/review'],
+  reminders: emptyApiFixtures.reminders,
+  undo: emptyApiFixtures.undo,
   sessions: { default_thread: null, sessions: [
     pane('%1', 'tether', 'Voice mode latency', { group: 'g1' }),
     pane('%2', 'tether', 'Backlog search', { agent: 'codex', worktree: 'b77-search' }),
@@ -22,7 +26,7 @@ const fixture = {
   subagents: { main: { model: null, context: null, title: null }, agents: [], tasks: [] },
   catalog: { commands: [], plugins: [], mcp: [], note: '' }, 'codex-runs': { pane: '', running: 0, runs: [] },
   'work/board': { revision: 1, projects: [], items: [], stages: [] }, 'projects/backlog': { text: '', version: 'v1', limit: 50000 },
-  prefs: { prefs: { archivedTabs: { '%5': { thread: 't5', dir: '/srv/tether' }, '%6': { thread: 't6', dir: '/srv/notes' } } }, version: 1 }, 'projects/marks': {}, 'side-shells': { shells: [] },
+  'projects/marks': {}, 'side-shells': { shells: [] },
   update: { current: '0.0.0', latest: '0.0.0', available: false }, host: { name: 'Test server', office: false },
   'browser/agents': { enabled: false, available: false, reason: 'off', agents: [], asks: [] },
   'browser/signed/access': { browser: 'signed', requests: [], grants: [], ended: [] }, usage: { claude: null, codex: null },
@@ -54,11 +58,13 @@ async function main() {
     page.on('pageerror', error => pageErrors.push(error.stack)); page.on('console', message => { if (message.type() === 'error') pageErrors.push(message.text().slice(0, 300)) })
     await page.emulateMedia({ reducedMotion: 'reduce', colorScheme: 'light' })
     await page.routeWebSocket('**/*', socket => socket.close())
+    const prefs = prefsStore({ prefs: { archivedTabs } })
     await page.route('**/*', async route => {
       const request = route.request(), url = new URL(request.url())
       if (url.pathname.endsWith('/sw.js')) return route.fulfill({ status: 404, body: '' })
       if (url.pathname.includes('/api/')) {
         const endpoint = url.pathname.split('/api/')[1]
+        if (endpoint === 'prefs') return route.fulfill({ json: request.method() === 'GET' ? prefs.get() : prefs.post(request.postDataJSON()) })
         if (endpoint.startsWith('history')) { history.push(url.searchParams.get('q') || ''); return route.fulfill({ json: { chats: [], total: 0, next: null, counts: { all: 0, claude: 0, codex: 0 }, dirs: [] } }) }
         if (endpoint === 'stream') return route.fulfill({ status: 204, body: '' })
         return route.fulfill({ json: fixture[endpoint] || {} })
@@ -72,7 +78,7 @@ async function main() {
       localStorage.setItem('tmux-chat.prefs.synced', '1')
       // Release notes is last used. Use the same archived tabs as the server from the first paint.
       localStorage.setItem('tmux-chat.prefs.v1', JSON.stringify({ theme: 'light', voiceOff: true, voiceSound: false, sideMode: 'sessions', lastPane: { $1: '%3' }, archivedTabs }))
-    }, fixture.prefs.prefs.archivedTabs)
+    }, archivedTabs)
     const overflow = () => page.evaluate(() => document.documentElement.scrollWidth > innerWidth)
     let root
     const tabs = () => root.locator('.session-groups .pane-children .pane-child-name').allInnerTexts()

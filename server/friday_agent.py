@@ -62,6 +62,10 @@ SYSTEM_PROMPT = (
     'When asked what needs the user, what is on them, or what needs their attention, answer from both needs and waiting. '
     'Say waiting_count first, for example "Twenty-five chats wait on you," name up to 3 chats, then offer to go one by one. '
     'Never say "nothing pending" while waiting is non-empty. '
+    'When asked what is finished or done, or which or how many tabs can be closed, answer from done. '
+    'Say done_count first, then say these chats finished a turn the user has not opened yet. '
+    'Never say "none are finished" while done is non-empty. '
+    'Never say a chat is safe to close. Offer to show each done chat with show_chat. '
     'A session is a tmux session: a named group of chats. Speech-to-text may mishear tmux '
     '(for example as email or tea mux) and session names; match them to the closest names from list_chats. '
     'A session may be named Tether, like the app. '
@@ -79,9 +83,12 @@ SYSTEM_PROMPT = (
     'If read_last_reply returns truncated, call it again with next_offset and reply_id before answering about the missing part; '
     'never say the reply cut off while truncated is true. '
     'If it returns new_reply, the chat replied again; use the new text. '
+    'When the user says ask, tell, or get a named chat to do or check something, call send_to_chat for that chat, '
+    'even when you could answer yourself; for a backlog item, call backlog_send. '
     'Before send_to_chat, turn the user request into a clear, complete prompt for the coding agent. '
     'Build it from everything the user said about it since your last reply, not only the last sentence. '
     'Replace it, that, he and this with what they name, and keep the user\'s details. Never send a bare question with a pronoun. '
+    'Never send a placeholder: if the user has not said the content yet, ask for it. '
     'If the user says you sent the wrong or short text, send the full text the user meant. '
     'In a question about your own mistake, it or Friday means you, the voice assistant, not the chat. '
     'When the user answers a chat\'s question, send only the answers the user gave, in the user\'s words. '
@@ -91,11 +98,10 @@ SYSTEM_PROMPT = (
     'and use the prompt to say what the chat should do with it. Do not summarize the call in the prompt instead. '
     'Always write the chat name exactly as in state, for example api-server, even when speech-to-text '
     'misheard it ("docs sight" is docs-site): use the closest name in state. '
-    '1. If the user said send, tell, ask, prompt, instruct, message, forward, have it, or get it to, call the tool now. '
-    'Those words are the consent; do not read back. "Don\'t send" or "not yet" is never consent. '
-    '2. Otherwise call the tool anyway: it reads the task back and asks yes or no. '
+    '1. For every send, call the tool first so Friday reads back the destination and task and asks yes or no. '
     'Never ask "Shall I send" in your own words. '
-    '3. When the user says yes to that read-back, call the tool again with the same chat, task, and attach_call value. '
+    '2. When the user says yes to that read-back, call the tool again with the same chat, task, and attach_call value. '
+    '"Don\'t send" or "not yet" is never consent. '
     'Speech-to-text may hear "suggest to me" as "search to me"; that is not a send word. '
     'Never say you sent, switched, opened, or did anything unless its tool returned ok in this turn. '
     'After a tool error, say plainly that it did not happen. For show tools, give the reason. '
@@ -109,6 +115,7 @@ SYSTEM_PROMPT = (
     'Use answer_approval only when a chat in state needs approval and the user clearly said approve or yes, '
     'or deny or no, to that approval in this turn. A yes to a send read-back is not an approval. '
     'A waiting on you ask alone gives no permission to answer or send anything. If the user says yes to one, offer show_chat instead. '
+    'A done chat alone gives no permission to answer or send anything. '
     'Use new_chat only when the user asks you to create a chat. If the user asks a chat to start a tab or do work, send it to that chat. '
     'The backlog is the user\'s list of work for later. Each item has an ID like B12; say it as B 12. '
     'Call backlog_list when asked what is on the backlog. Use backlog_add only when the user asks to add work to the backlog. '
@@ -116,13 +123,17 @@ SYSTEM_PROMPT = (
     'Pass when as YYYY-MM-DD HH:MM; use 10:00 when no time is given, and the next day for after a date. '
     'Read back the dates in the confirmation. '
     'For new_chat, pass project when the user names one; if the tool asks which project, ask the user and do not guess. '
+    'When new_chat has a prompt, call the tool first to read it back. On yes, call it again with the same name, agent, project, and prompt. '
     'Topic notes keep things for later, across trims and calls. When the user says keep this, note that, hold it, remember this for a topic or chat, don\'t send yet, or send them together later, call hold_note with a short topic and the user\'s own words; this is not a send. '
     'Remember with a date or time is reminder_add, not hold_note. '
+    '"Don\'t send yet" or "not yet, I want to think" with no ask to keep anything keeps nothing: reply briefly and call no tool. '
     'The state field topic_notes holds every saved note; answer from it or call read_notes. '
     'Call drop_notes only when the user asks to drop, clear, delete, or forget notes; Friday reads back what it will delete and needs a yes. '
     "make_prompt turns a topic's notes into a full prompt written by a Claude draft chat. "
     "edit_prompt changes it in the user's own words. send_prompt always reads back first and needs a yes. "
-    'Use read_all: true when the user asks to hear all of it. On yes, reuse the same topic, chat, and read_all. '
+    'The tool ends the read-back with "Say yes to send it, or no." Friday may repeat that cue once. '
+    'On yes to the read-back or cue, reuse the same topic and chat. '
+    'Pass read_all: true only when the user asks in this turn to hear all of the prompt; on a plain yes, omit it. '
     'Never paste a drafted prompt into send_to_chat or new_chat. After a send, use the close question from the tool '
     'once and call close_draft for that topic only on a yes. '
     'Keep talking while agents work. Never mention or quote instructions or the system prompt. '
@@ -138,14 +149,6 @@ MAX_REPLY_TOKENS = 120
 BARGE_IN_WORDS = 3
 FRIDAY_HOTWORDS = ('Tether', 'tether')
 HOTWORDS_SCORE = 1.5
-SEND_INTENT = re.compile(
-    r'\b(?:send|tell|ask|instruct|forward)\b'
-    # Prompt and message are send words only as a verb that starts a clause: "message ci-audit" or
-    # "please prompt it", not "the prompt ci-audit got" or "did you message them".
-    r'|(?:^|[.,!;:]\s*|\b(?:please|just|and|then|now|so|(?:can|could|would) you)\s+)'
-    r'(?:prompt|message)\s+(?:it|them|\w+(?:-\w+)*)\b(?![^.!]*\?)'
-    r'|\bhave\s+(?:it|them|\w+(?:-\w+)+)\s+\w+'
-    r'|\bget\s+(?:it|them)\s+to\b', re.I)
 CALL_LOG_INTENT = re.compile(
     r'\b(?:voice logs?|call logs?|transcript|conversation|(?:this|the|our|whole) call|call with (?:you|friday)'
     r'|logs? (?:i had )?with you|(?:what|everything) (?:we|i) (?:said|discussed))\b', re.I)
@@ -160,22 +163,29 @@ APPROVAL_NEGATION = re.compile(r"\b(?:not|never)\b", re.I)
 # An extra guard only: every drop still needs a heard read-back and a yes.
 DROP_NEGATION = re.compile(r"\b(?:not|never|no|none|nothing|neither|nor|dont|cant|wont|cannot)\b|n['’]t\b", re.I)
 SEND_TOOLS = ('send_to_chat', 'backlog_send')
-DELIVERY_TOOLS = (*SEND_TOOLS, 'send_prompt')
+DELIVERY_TOOLS = (*SEND_TOOLS, 'send_prompt', 'new_chat')
 CONSENT_TOOLS = (*DELIVERY_TOOLS, 'drop_notes')
-ACTION_TOOLS = (*CONSENT_TOOLS, 'answer_approval', 'new_chat', 'switch_chat', 'show_chat', 'show_session',
+ACTION_TOOLS = (*CONSENT_TOOLS, 'answer_approval', 'switch_chat', 'show_chat', 'show_session',
                 'backlog_add', 'open_panel', 'reminder_add', 'hold_note', 'make_prompt', 'edit_prompt', 'close_draft')
 READBACK_REQUIRED = 'Read the prompt back and ask the user to confirm before sending.'
+DROP_PLAIN_YES_REQUIRED = 'The answer could name another saved topic. Read the delete back and ask for a plain yes.'
+SEND_CHAT_REQUIRED = 'Name the chat to send to.'
 APPROVAL_CONFIRM_REQUIRED = 'Ask the user to confirm this approval decision first.'
 APPROVAL_DECLINED = 'The user said no to the approval question. Nothing was decided; do not ask again.'
 APPROVAL_DECLINED_REPLY = 'Okay. I did not approve or deny it.'
 SEND_READBACK_START = 'Not sent yet. '
 SEND_READBACK_REQUEST = SEND_READBACK_START + 'Should I send '
 DROP_READBACK_START = 'Not deleted yet. Should I delete '
+DROP_PLAIN_YES_END = ' Your answer could name another topic. Just yes or no?'
 SEND_READBACK_END = '. Yes or no?'
 SEND_READBACK_QUESTION_END = '?' + SEND_READBACK_END.removeprefix('.')
+PROMPT_READBACK_END = ' Say yes to send it, or no.'
+PROMPT_SEND_CUE = 'Not sent. Say yes to send it, or no.'
 APPROVAL_READBACK_START = {'approve': 'Not approved yet.', 'deny': 'Not denied yet.'}
 DRAFT_SEND_DECLINED = 'The user declined the send.'
 DRAFT_GRANT_FIELDS = ('id', 'rev', 'pane', 'thread')
+_DRAFT_CHECK_INLINE = object()
+_DRAFT_CHECK_REQUIRED = object()
 SUGGESTED_REPLY = re.compile(
     r'\b(?:reply|answer|say|send)\s+(?:"([^"]{1,80})"|“([^”]{1,80})”'
     r"|'((?:[^']|(?<=\w)'(?=\w)){1,80})'(?!\w)|‘((?:[^’]|(?<=\w)’(?=\w)){1,80})’(?!\w))", re.I)
@@ -186,6 +196,11 @@ STT_FIXUPS = {'t third': 'Tether', 'tthird': 'Tether', 'teether': 'Tether',
 _STT_FIXUP = re.compile(r'\b(?:' + '|'.join(re.escape(word) for word in STT_FIXUPS) + r')\b', re.I)
 CLOSE_STEP_TIMEOUT = 2.0
 REQUEST_TIMEOUT = 9.0
+BROWSER_TOOL_TIMEOUT = 30.0
+DRAFT_DISPLAY_TIMEOUT = 1.0
+BROWSER_TIMEOUT_HISTORY = 256
+BROWSER_TIMEOUT_ACTION = "The browser did not answer, so I can't tell if that worked."
+BROWSER_TIMEOUT_READ = 'The browser did not answer, so I stopped waiting.'
 _closing_tasks = set()
 
 
@@ -506,6 +521,42 @@ def voice_name(env):
     return env.get('TETHER_FRIDAY_VOICE', 'lola')
 
 
+APPROVAL_BINDING_FIELDS = ('pane', 'ticket')
+SEND_BINDING_FIELDS = ('pane', 'thread')
+OUTDATED_PAGE = 'This page is out of date. Reload Tether, then ask again.'
+
+
+def approval_target(approvals, chat):
+    """Resolve a named approval as Live.tsx's approvalTarget does."""
+    if approvals is None:
+        return OUTDATED_PAGE
+
+    names = friday_notes.spoken_chat_names(chat)
+    matches = [entry for entry in approvals if (title := friday_notes.spoken_form(entry['chat'])) and title in names]
+    if len(matches) == 1:
+        return tuple(matches[0][field] for field in APPROVAL_BINDING_FIELDS)
+    if matches:
+        names = ', '.join(entry['chat'] for entry in matches)
+        return f'Multiple chats are waiting for approval: {names}. Ask which one.'
+    waiting = ', '.join(entry['chat'] for entry in approvals) or 'none'
+    return f'No chat called {chat} is waiting for approval. Waiting: {waiting}.'
+
+
+def valid_binding(target):
+    return isinstance(target, tuple) and len(target) == 2 and all(isinstance(s, str) and s for s in target)
+
+
+def unbound_tool_args(name, args):
+    """Only Friday provides approval and send bindings."""
+    if name == 'answer_approval':
+        fields = APPROVAL_BINDING_FIELDS
+    elif name in SEND_TOOLS:
+        fields = SEND_BINDING_FIELDS
+    else:
+        return args
+    return {key: value for key, value in args.items() if key not in fields}
+
+
 @dataclass(frozen=True)
 class SendProposal:
     name: str
@@ -522,25 +573,45 @@ class SendProposal:
     requested_topic: str = ''
     summary: str = ''
     skill: str | None = None
+    cue_given: bool = False
+    ask_plain_yes: bool = False
+    draft_shown: bool = False
+    requested_chat: str = ''
 
     @classmethod
-    def from_args(cls, name, args, turn):
+    def from_args(cls, name, args, turn, *, target=(), requested_chat=''):
+        if name == 'new_chat':
+            return cls(name, args.get('name') or '', args['prompt'], turn,
+                       target=(args['agent'], args.get('project') or ''))
         key = {'send_to_chat': 'prompt', 'backlog_send': 'item', 'answer_approval': 'decision'}[name]
         return cls(name, str(args.get('chat') or ''), str(args.get(key) or ''), turn,
-                   attach=name == 'send_to_chat' and bool(args.get('attach_call')))
+                   attach=name == 'send_to_chat' and bool(args.get('attach_call')), target=target,
+                   requested_chat=requested_chat)
 
     @property
     def key(self):
-        payload = self.payload if self.name == 'send_prompt' else same_text(self.payload)
-        return self.name, self.chat.strip().casefold(), payload, self.attach, self.target
+        chat = self.chat if self.name == 'new_chat' else self.chat.strip().casefold()
+        payload = self.payload if self.name in ('send_prompt', 'new_chat') else same_text(self.payload)
+        return self.name, chat, payload, self.attach, self.target
 
     def live(self, user_turn):
         return 1 <= user_turn - self.turn <= 2
 
+    def matches_chat(self, chat):
+        chat = chat.strip().casefold()
+        return bool(chat) and chat in (self.chat.strip().casefold(), self.requested_chat.strip().casefold())
+
     def follows(self, previous):
         previous = previous.strip()
+        readback = send_readback(self)
+        endings = (readback,)
+        if self.name == 'send_prompt':
+            if self.cue_given and previous == PROMPT_SEND_CUE:
+                return True
+            old_readback = readback.removesuffix(PROMPT_READBACK_END) + SEND_READBACK_END.removeprefix('.')
+            endings += (old_readback,)
         other_start = SEND_READBACK_START if self.name == 'drop_notes' else DROP_READBACK_START
-        return not previous.startswith(other_start) and previous.endswith(send_readback(self))
+        return not previous.startswith(other_start) and previous.endswith(endings)
 
 
 READBACK_CUE = 'Let me finish, then say yes.'
@@ -587,30 +658,41 @@ def readback_overlapped(session):
 def send_readback(proposal):
     if proposal.name == 'drop_notes':
         note = proposal.target[1]
+        end = DROP_PLAIN_YES_END if proposal.ask_plain_yes else ' Yes or no?'
         if note is None:
             count = proposal.payload.split()[0]
             notes = 'its note' if count == '1' else f'all {count} of its notes'
-            return f'{DROP_READBACK_START}{proposal.chat} and {notes}? Yes or no?'
+            return f'{DROP_READBACK_START}{proposal.chat} and {notes}?{end}'
         text = proposal.payload.strip()
         if len(proposal.payload) > 300:
             text = ' '.join(text.split()[:40]) + ' and the rest of that note'
-        return f'{DROP_READBACK_START}note {note} from {proposal.chat}: {text.rstrip(".?!")}? Yes or no?'
+        return f'{DROP_READBACK_START}note {note} from {proposal.chat}: {text.rstrip(".?!")}?{end}'
     if proposal.name == 'send_prompt':
         _, rev, _, _, read_all = proposal.target
         if read_all:
             text = ' '.join(proposal.payload.split())
             end = '' if text.endswith(('.', '?', '!')) else '.'
             return (f'{SEND_READBACK_START}Here is version {rev} of the {proposal.topic} prompt. {text}{end} '
-                    f'Should I send all of it to {proposal.chat}{SEND_READBACK_QUESTION_END}')
+                    f'Should I send all of it to {proposal.chat}?{PROMPT_READBACK_END}')
         skill = f'It starts with {proposal.skill}. ' if proposal.skill else ''
         summary = f'{proposal.summary} ' if proposal.summary else ''
+        length = f'{len(proposal.payload)} characters'
+        display = f'The full draft is on screen, {length}.' if proposal.draft_shown else f'The draft has {length}.'
         return (f'{SEND_READBACK_REQUEST}the {proposal.topic} prompt, version {rev}, to {proposal.chat}? '
-                f'{skill}{summary}The full draft is on screen, {len(proposal.payload)} characters. Yes or no?')
+                f'{skill}{summary}{display}{PROMPT_READBACK_END}')
     # The whole name: "Release . Staging" and "Release . Production" must sound different.
     chat = ' '.join(proposal.chat.replace(' . ', ', ').split())
+    if proposal.name == 'new_chat':
+        agent, project = proposal.target
+        title = f' named {chat}' if chat else ''
+        location = f'the {project.strip()} project' if project.strip() else 'the current project'
+        return (f'{SEND_READBACK_START}Should I start a {agent.capitalize()} chat{title} in {location} with this prompt? '
+                f'{proposal.payload}\nSay yes to start it, or no.')
     if proposal.name == 'answer_approval':
         decision = proposal.payload
         return f'{APPROVAL_READBACK_START[decision]} Should I {decision} {chat}{SEND_READBACK_QUESTION_END}'
+    if not chat:
+        return SEND_CHAT_REQUIRED
     if proposal.attach:
         chat += " with this call's transcript"
     if proposal.name == 'backlog_send':
@@ -631,13 +713,14 @@ def drop_readback_proposal(args, turn, topics):
     if 'note' not in args:
         count = len(topic['notes'])
         # The texts bind the delete to the notes as they were read back, not only to their number.
-        return SendProposal('drop_notes', topic['title'], f"{count} notes", turn,
+        return SendProposal('drop_notes', topic['title'], f"{count} notes", turn, requested_topic=name,
                             target=(topic['id'], None, count, tuple(note['text'] for note in topic['notes'])))
     note = args['note']
     if type(note) is not int or not 1 <= note <= len(topic['notes']):
         raise friday_notes.NotesError('Choose one of the note numbers in that topic.')
     text = topic['notes'][note - 1]['text']
-    return SendProposal('drop_notes', topic['title'], text, turn, target=(topic['id'], note, text))
+    return SendProposal('drop_notes', topic['title'], text, turn, requested_topic=name,
+                        target=(topic['id'], note, text))
 
 
 def prompt_readback_proposal(args, turn, topics, resolve):
@@ -654,18 +737,20 @@ def prompt_readback_proposal(args, turn, topics, resolve):
         raise friday_notes.NotesError(error or f'There is no finished prompt for {title} yet.')
     revision = draft['revisions'][-1]
     text = revision['text']
-    chat = (args.get('chat') or '').strip() or topic['chat']
+    requested_chat = args.get('chat') or ''
+    chat = requested_chat.strip() or topic['chat']
     if not chat.strip():
         raise friday_notes.NotesError('Say which chat it should go to.')
     read_all = args.get('read_all', False)
     if read_all and len(text) > 6000:
-        raise friday_notes.NotesError(f'That prompt is too long to read aloud: {len(text)} characters. It is on screen.')
+        raise friday_notes.NotesError(f'That prompt is too long to read aloud: {len(text)} characters.')
     dest = resolve(chat)
     pane, thread = dest['pane'], dest['thread']
     friday_notes.check_draft_destination(draft, pane, thread)
     return SendProposal('send_prompt', dest['name'], text, turn,
                         target=(topic['id'], revision['rev'], pane, thread, read_all),
-                        topic=title, requested_topic=name, summary=revision['summary'], skill=revision['skill'])
+                        topic=title, requested_topic=name, summary=revision['summary'], skill=revision['skill'],
+                        requested_chat=requested_chat)
 
 
 def prompt_proposal_matches(args, pending):
@@ -673,7 +758,7 @@ def prompt_proposal_matches(args, pending):
         return ' '.join(value.casefold().split()) if isinstance(value, str) else ''
 
     return (normalized(args.get('topic')) in (normalized(pending.topic), normalized(pending.requested_topic))
-            and (not normalized(args.get('chat')) or normalized(args['chat']) == normalized(pending.chat))
+            and normalized(args.get('chat')) in ('', normalized(pending.chat), normalized(pending.requested_chat))
             and args.get('read_all', False) is pending.target[4])
 
 
@@ -684,13 +769,22 @@ def draft_bypass(prompt, topics=None):
         except (friday_notes.NotesError, OSError):
             return 'Saved topic notes could not be read.'
     text = norm(str(prompt))
+    if not text:
+        return None
+    # A copy of 120 or more characters can lose a space at each cut end. Check every 118-character window.
+    width = 118
+    windows = {text[i:i + width] for i in range(len(text) - width + 1)}
     for topic in topics:
         if draft := topic['draft']:
             for revision in draft['revisions']:
                 saved = norm(revision['text'])
-                # Every 118-character window at every offset: a copy of 120 or more characters is caught even when
-                # norm() strips a space it cut at each end. A draft shorter than one window is guarded as a whole.
-                if saved and any(saved[i:i + 118] in text for i in range(max(len(saved) - 117, 1))):
+                # A draft shorter than one window is guarded as a whole.
+                if len(saved) < width:
+                    matches = bool(saved) and saved in text
+                else:
+                    matches = bool(windows) and any(saved[i:i + width] in windows
+                                                    for i in range(len(saved) - width + 1))
+                if matches:
                     return 'Use send_prompt for a drafted prompt.'
     return None
 
@@ -750,10 +844,6 @@ def norm(text):
     return re.sub(r'[\W_]+', ' ', text.casefold()).strip()
 
 
-def clean_chat(chat):
-    return re.sub(r'^the\s+|\s+(?:chat|session|tab)$', '', chat.strip(), flags=re.I)
-
-
 def same_text(text):
     """Text as compared for consent: case, spacing, quotes and the end mark do not count; all else does ("-10")."""
     text = ' '.join(text.split()).strip('"“”\'‘’ ')
@@ -765,6 +855,8 @@ def same_text(text):
 YES_WORDS = frozenset('yes yeah yep yup ok okay sure send alright absolutely correct ahead'.split())
 YES_FILLER = frozenset('do it that this go right now thanks thank sounds good great perfect fine '
                        'uh um and just so then all s to the chat session tab please'.split())  # "you" only in "thank you"
+PROMPT_CUE_WORDS = frozenset('send it you can could please yes yeah yep ok okay sure alright just uh um '
+                             'i have read now'.split())
 
 
 CORRECTION_OBJECTS = frozenset('it that this these those them the a an my its his her their to me'.split())
@@ -779,14 +871,12 @@ class _QuestionMark:
 QUESTION_MARK = _QuestionMark()
 
 
-def plain_yes(text, affirmatives=YES_WORDS):
+def plain_yes(text, affirmatives=YES_WORDS, allowed=YES_WORDS | YES_FILLER):
     if QUESTION_MARK.search(text):
         return False  # "That's correct?" asks; it does not consent.
     # "You sure" (STT drops the "?") asks too; "you" is a yes word only in "thank you".
-    # A chat title is free text ("Hold Off", "Tomorrow"): it never stands in for words of a yes, so
-    # "Yes, send it to docs" gets a fresh "Yes or no?" (fail-safe).
-    words = f' {norm(text)} '.replace(' thank you ', ' thanks ')
-    words = words.split()
+    answer = norm(text)
+    words = f' {answer} '.replace(' thank you ', ' thanks ').split()
     # "Ahead" consents only after "go" ("Go ahead", "Go right ahead"). "Correct" consents as an answer
     # ("That's correct, go ahead"); with an object ("correct it", "correct the chat") it asks for a change.
     if any(word == 'ahead' and 'go' not in words[max(0, i - 2):i] for i, word in enumerate(words)):
@@ -794,36 +884,357 @@ def plain_yes(text, affirmatives=YES_WORDS):
     # Read the raw text: "Correct, it sounds good" has a pause before "it" and still consents.
     if re.search(r"\bcorrect\s+(?:%s)\b" % '|'.join(sorted(CORRECTION_OBJECTS)), text, re.I):
         return False
-    allowed = YES_WORDS | YES_FILLER
     return any(word in affirmatives for word in words) and all(word in allowed for word in words)
 
 
 # A delete needs a short, closed yes. "to" is left out: "Correct yes to okay" corrects a word (B496).
 # "send" is left out: it never confirms a delete. "Yes, delete it" confirms; any other word gets a fresh read-back.
 DROP_YES_WORDS = YES_WORDS - {'send'}
+# A yes to a send never names a destination. A chat title is free text ("Hold Off", "Good", "All"), so
+# "Yes, send it to docs", "Yes to hold off" and "Yes, the Good chat" all get a fresh read-back (fail-safe).
+SEND_YES_ALLOWED = YES_WORDS | (YES_FILLER - {'to', 'the', 'chat', 'session', 'tab'})
 PROMPT_YES_WORDS = YES_WORDS - {'send'}
+NEW_CHAT_YES_ALLOWED = SEND_YES_ALLOWED | {'start'}
 DROP_YES_ALLOWED = DROP_YES_WORDS | (YES_FILLER - {'to', 'chat', 'session', 'tab'}) | frozenset(
     'delete drop remove clear them'.split())
+# Keep main's word set. An answer passes only when it ends in a listed complete phrase.
+# An unlisted ending gets a fresh read-back.
+# Refuse "the" anywhere. A delete verb takes only a closed object (it, them, that, this, all, it all, them all)
+# before the next mark or a closer: a topic title is free text, so "delete Sounds Good" never confirms Auth.
+# Strip trailing closers before checking the ending. "now" and "right now" are closers only after a phrase that
+# completes a verb (it, them, that, this, all, ahead): "okay, now" can start "okay, now delete the other one".
+# A mark inside a closer or such a phrase breaks it: in "go ahead and, thank you" the user stopped after "and",
+# and in "delete them, all" the word "all" starts a new phrase. Refuse idioms that often mean no.
+_DROP_YES_INTERJ = ('yes', 'yeah', 'yep', 'yup', 'ok', 'okay', 'sure', 'alright', 'absolutely', 'correct')
+_DROP_YES_PRAISE = ('good', 'great', 'perfect', 'fine')
+_DROP_YES_FILLERS = ('and', 'so', 'then', 'just', 'uh', 'um')
+_DROP_YES_VERBS = ('do', 'delete', 'drop', 'remove', 'clear')
+_DROP_YES_CLOSER_WORDS = ('please', 'thanks', 'now')
+_DROP_YES_COMMON = ('', *_DROP_YES_INTERJ, *_DROP_YES_FILLERS, *_DROP_YES_CLOSER_WORDS)
+_DROP_YES_YES_PREDECESSORS = (*_DROP_YES_COMMON, *_DROP_YES_PRAISE, 'it', 'them', 'all', 'ahead')
+DROP_YES_CLOSERS = (('right', 'now'), ('and', 'thanks'), ('please',), ('thanks',), ('now',))
+DROP_YES_PHRASE_ENDS = frozenset(('it', 'them', 'that', 'this', 'all', 'ahead'))
+DROP_YES_ACTION_CLOSERS = (('right', 'now'), ('now',))
+DROP_YES_OBJECTS = frozenset({('it',), ('them',), ('that',), ('this',), ('all',), ('it', 'all'), ('them', 'all')})
+DROP_YES_OPEN_OBJECTS = frozenset({('that',), ('this',), ('all',)})
+DROP_YES_ENDINGS = {
+    **dict.fromkeys(('yes', 'yeah', 'yep', 'yup', 'sure', 'absolutely'),
+                    frozenset((word,) for word in (*_DROP_YES_YES_PREDECESSORS, 'right'))),
+    **dict.fromkeys(('ok', 'okay', 'alright'),
+                    frozenset((word,) for word in (*_DROP_YES_YES_PREDECESSORS, 'right', 'sounds'))),
+    'correct': frozenset((word,) for word in (*_DROP_YES_COMMON, 's', 'sounds')),
+    **dict.fromkeys(_DROP_YES_PRAISE, frozenset((word,) for word in (*_DROP_YES_YES_PREDECESSORS, 's', 'sounds'))),
+    'right': (frozenset((word,) for word in (*_DROP_YES_INTERJ, 's', 'sounds'))
+              | frozenset((word, 'all') for word in _DROP_YES_COMMON)),
+    'ahead': frozenset({('go',), ('go', 'right')}),
+    'it': frozenset((word,) for word in _DROP_YES_VERBS) | {('that', 's')},
+    **dict.fromkeys(('them', 'that', 'this'), frozenset((word,) for word in _DROP_YES_VERBS)),
+    'all': frozenset((word,) for word in (*_DROP_YES_VERBS, 'it', 'them')),
+    **dict.fromkeys((*_DROP_YES_FILLERS, 'the', 's', 'sounds', 'thank', 'go', *_DROP_YES_VERBS,
+                     *_DROP_YES_CLOSER_WORDS), frozenset()),
+}
+DROP_YES_NO_IDIOMS = (
+    'that s okay', 'that s ok', 'that s alright', 'that s all right',
+    'it s okay', 'it s ok', 'it s alright', 'it s all right', 'it s fine', 'it s all good',
+)
+# Marks that NFKC does not fold: sentence ends become ".", characters typed as an apostrophe become "'",
+# and hyphens become "-".
+_MARK_FOLDS = {**dict.fromkeys('。۔।።', '.'), **dict.fromkeys('’‘`´′‛', "'"), **dict.fromkeys('‐‑', '-')}
+
+
+def _fold_mark(char):
+    folded = unicodedata.normalize('NFKC', _MARK_FOLDS.get(char, char))
+    return _MARK_FOLDS.get(folded, folded)
+
+
+def fold_marks(text):
+    """Normalise each character once, before every punctuation rule: NFKC, then the marks NFKC does not fold."""
+    return ''.join(map(_fold_mark, text))
+
+
+def drop_yes_words(text):
+    """Return the normalized words if the answer is shaped like a delete yes."""
+    words = tuple(f' {norm(text)} '.replace(' thank you ', ' thanks ').split())
+    if any(word in DROP_YES_WORDS for word in words) and all(word in DROP_YES_ALLOWED for word in words):
+        return words
+    return ()
+
+
+def _drop_yes_breaks(text, words):
+    """Return, for each of the words, True when a mark (not a space or an apostrophe) comes just before it.
+
+    Return None when the text does not split into the same words, so the caller refuses.
+    """
+    tokens = []
+    for gap, word in re.findall(r'([\W_]*)([^\W_]+)', text.casefold()):
+        # The gap is normalised like the tail. Whitespace and apostrophes never break a phrase ("that＇s"), and a
+        # single hyphen between two words joins them ("thank-you"). Any other mark breaks it.
+        gap = fold_marks(gap)
+        broken = gap != '-' and bool(re.sub(r"[\s']+", '', gap))
+        if word == 'you' and not broken and tokens and tokens[-1][0] == 'thank':
+            tokens[-1] = ('thanks', tokens[-1][1])
+        else:
+            tokens.append((word, broken))
+    if tuple(word for word, _ in tokens) != words:
+        return None
+    return tuple(broken for _, broken in tokens)
+
+
+def _drop_yes_closer_at(words, breaks, start, end):
+    """Return True when words[start:end] is a closer with no mark inside it.
+
+    An action closer also needs a phrase that completes a verb just before it.
+    """
+    if words[start:end] not in DROP_YES_CLOSERS or any(breaks[start + 1:end]):
+        return False
+    return words[start:end] not in DROP_YES_ACTION_CLOSERS or (start > 0 and words[start - 1] in DROP_YES_PHRASE_ENDS)
+
+
+def _drop_yes_objects_closed(words, breaks):
+    """Return True when each delete verb is followed by a closed object.
+
+    A topic title is free text ("Sounds Good", "That Sounds Good"). So the words after a verb, up to the next mark,
+    must be one of DROP_YES_OBJECTS once trailing closers are stripped: "Yes, delete Sounds Good" and
+    "Yes, remove That Sounds Good" refuse. "that", "this" and "all" at the end of the answer refuse too:
+    "delete that" can be cut off before "one". "do" right before a delete verb is not a verb of its own.
+    """
+    for i, word in enumerate(words):
+        if word not in _DROP_YES_VERBS:
+            continue
+        if word == 'do' and words[i + 1:i + 2] in ((verb,) for verb in _DROP_YES_VERBS[1:]) and not breaks[i + 1]:
+            continue
+        stop = next((j for j in range(i + 1, len(words)) if breaks[j]), len(words))
+        stripped = True
+        while stripped:
+            stripped = False
+            for closer in DROP_YES_CLOSERS:
+                if stop - len(closer) > i and _drop_yes_closer_at(words, breaks, stop - len(closer), stop):
+                    stop -= len(closer)
+                    stripped = True
+                    break
+        target = words[i + 1:stop]
+        if target not in DROP_YES_OBJECTS or (target in DROP_YES_OPEN_OBJECTS and stop == len(words)):
+            return False
+    return True
 
 
 def drop_yes(text):
-    if QUESTION_MARK.search(text):
+    marked_text = fold_marks(text)
+    if QUESTION_MARK.search(text) or QUESTION_MARK.search(marked_text):
         return False
     if re.search(r"\bcorrect\s+(?:%s)\b" % '|'.join(sorted(CORRECTION_OBJECTS)), text, re.I):
         return False
-    words = f' {norm(text)} '.replace(' thank you ', ' thanks ').split()
-    if any(word == 'ahead' and 'go' not in words[max(0, i - 2):i] for i, word in enumerate(words)):
+    # The answer ends in a letter or digit, then one period or only exclamation marks. Any other ending is a
+    # cut-off mark: "right—", "delete it,", "yes…" and "right—." all refuse. Only the raw trailing marks are
+    # normalised, so a symbol that NFKC turns into letters ("™" to "TM") still refuses.
+    tail = re.sub(r'\s+', '', fold_marks(re.search(r'[\W_]*$', text).group()))
+    if tail not in ('', '.') and set(tail) != {'!'}:
         return False
-    return any(word in DROP_YES_WORDS for word in words) and all(word in DROP_YES_ALLOWED for word in words)
+    words = drop_yes_words(text)
+    if not words or any(word == 'ahead' and 'go' not in words[max(0, i - 2):i] for i, word in enumerate(words)):
+        return False
+    breaks = _drop_yes_breaks(text, words)
+    if breaks is None or 'the' in words or not _drop_yes_objects_closed(words, breaks):
+        return False
+    end = len(words)
+    while end:
+        for closer in DROP_YES_CLOSERS:
+            if _drop_yes_closer_at(words, breaks, end - len(closer), end):
+                end -= len(closer)
+                break
+        else:
+            break
+    ending = words[:end]
+    if not ending:
+        return False
+    padded = ('', *ending)
+    if not any(padded[-len(prefix) - 1:-1] == prefix
+               and not (ending[-1] in DROP_YES_PHRASE_ENDS and any(breaks[end - len(prefix):end]))
+               for prefix in DROP_YES_ENDINGS[ending[-1]]):
+        return False
+    normalized = f" {' '.join(words)} "
+    return not any(f' {idiom} ' in normalized for idiom in DROP_YES_NO_IDIOMS)
 
 
-def drop_note_matches(args, proposed_note):
-    if not isinstance(args, dict):
+def drop_note_matches(args, pending):
+    """True when the call names the topic and the note that Friday read back.
+
+    The topic is the title read back or the name the read-back was built from. The delete goes by the topic's id,
+    so a yes must never bind a call for another topic: "Yes, delete Sounds Good" with a call for "Sounds Good"
+    gets a fresh read-back of "Sounds Good", and Auth stays.
+    """
+    if not isinstance(args, dict) or not isinstance(args.get('topic'), str):
         return False
+    names = {' '.join(name.casefold().split()) for name in (pending.chat, pending.requested_topic)} - {''}
+    if ' '.join(args['topic'].casefold().split()) not in names:
+        return False
+    proposed_note = pending.target[1]
     if proposed_note is None:
         return 'note' not in args
     note = args.get('note')
     return type(note) is int and note == proposed_note
+
+
+def _name_forms(text):
+    """The ways a name can be read from text: as written, folded per character, NFKC over the whole text (a
+    circled letter and a following combining accent compose only then), and each of these without marks or
+    format characters (accents, enclosing circles, zero-width spaces)."""
+    forms = {text, fold_marks(text)}
+    forms |= {unicodedata.normalize('NFKC', form) for form in tuple(forms)}
+    forms |= {_bare(form) for form in tuple(forms)}
+    forms |= {_case_split(form) for form in tuple(forms)}
+    return forms
+
+
+def _case_split(text):
+    """Text with a space between the words of a joined name: "DoItNow" as "Do It Now", "HTTPServer" as
+    "HTTP Server", "Go2Ahead" as "Go 2 Ahead"."""
+    out = []
+    for index, char in enumerate(text):
+        before = text[index - 1] if index else ''
+        after = text[index + 1:index + 2]
+        if (before.islower() and char.isupper() or before.isupper() and char.isupper() and after.islower()
+                or before.isalnum() and char.isalnum() and before.isalpha() != char.isalpha()):
+            out.append(' ')
+        out.append(char)
+    return ''.join(out)
+
+
+def _bare(text):
+    return ''.join(char for char in unicodedata.normalize('NFKD', text)
+                   if unicodedata.category(char)[0] != 'M' and unicodedata.category(char) != 'Cf')
+
+
+# One spoken word has several spellings: "O.K.", "OK" and "okay"; "all right" and "alright".
+SPOKEN_SPELLINGS = {'okay': 'ok', 'allright': 'alright'}
+# drop_yes reads every character that is not a letter or digit as a gap, so the only letters of a delete yes are its
+# closed words. A gap character can draw a letter that NFKC does not map (negative squared or circled letters,
+# regional indicators), turn into letters under NFKC ("™" as "TM"), or be a whole topic name ("#️⃣", an emoji). So a
+# gap may hold only spaces, combining marks, format characters and this plain sentence punctuation.
+PLAIN_ANSWER_MARKS = frozenset('.,!?;:\'"-()\u2013\u2014\u2026\u201c\u201d') | frozenset(_MARK_FOLDS)
+
+
+def _plain_answer_char(char):
+    """A letter, digit, space, mark or format character, a PLAIN_ANSWER_MARKS character, or one that NFKC turns into
+    only those marks and spaces (full-width "，" or "！" from a CJK keyboard). "™" turns into letters: not plain."""
+    category = unicodedata.category(char)
+    if char.isspace() or char in PLAIN_ANSWER_MARKS or category[0] in 'LN' or category in ('Mn', 'Mc', 'Cf'):
+        return True
+    folded = unicodedata.normalize('NFKC', char)
+    return folded != char and all(part.isspace() or part in PLAIN_ANSWER_MARKS for part in folded)
+
+
+def _name_chars(text):
+    """The characters of every form of a name, without spaces."""
+    return {char for form in _name_forms(text) for char in form if not char.isspace()}
+
+
+def _spoken(joined):
+    """joined with each SPOKEN_SPELLINGS spelling replaced. The result is at least half as long as joined."""
+    for spelling, canonical in SPOKEN_SPELLINGS.items():
+        joined = joined.replace(spelling, canonical)
+    return joined
+
+
+def _answer_cuts(word):
+    """The places where word splits in some reading of the whole word as answer words (DROP_YES_ALLOWED): 3 in
+    "yesplease", 5 in "rights" and "thanks", 1 in "sok" ("s ok"). Empty when no such reading exists ("commit",
+    "yesterday"). Every reading counts, so the cost stays linear in the word."""
+    size, longest = len(word), max(map(len, DROP_YES_ALLOWED))
+    ahead, behind = {0}, {size}
+    for end in range(1, size + 1):
+        if any(begin in ahead and word[begin:end] in DROP_YES_ALLOWED for begin in range(max(0, end - longest), end)):
+            ahead.add(end)
+    for begin in range(size - 1, -1, -1):
+        if any(end in behind and word[begin:end] in DROP_YES_ALLOWED
+               for end in range(begin + 1, min(size, begin + longest) + 1)):
+            behind.add(begin)
+    return sorted(ahead & behind - {0, size}) if size in ahead else []
+
+
+def _answer_split(form):
+    """form with a space at each cut of _answer_cuts in each word: "yesplease" as "yes please", "OKGOAHEAD" as
+    "ok go ahead". Only titles are read this way: an answer holds only answer words already."""
+    words = []
+    for word in norm(form).split():
+        cuts = [0, *_answer_cuts(word), len(word)]
+        words += [word[start:end] for start, end in zip(cuts, cuts[1:])]
+    return ' '.join(words)
+
+
+def _name_runs(text, longest, split=False):
+    """Each run of neighbouring words in a form of the text, written together ("do it now" as "doitnow"), as
+    (run, words, inner). words is the number of words. inner is True for a run of two or more words that does not
+    start or end with a lone "s" (the end of "that's"). Each run also counts with SPOKEN_SPELLINGS applied ("o k"
+    and "okay" as "ok"). A run of three or more words stops once it is longer than twice longest: a spoken spelling
+    at most halves a run, so a longer run cannot match a run of longest characters. With split, each form also
+    counts with its words split into answer words (_answer_split)."""
+    runs = set()
+    forms = _name_forms(text)
+    if split:
+        forms |= set(map(_answer_split, forms))
+    for form in forms:
+        parts = norm(form).split()
+        for start, first in enumerate(parts):
+            joined = ''
+            for count, part in enumerate(parts[start:], 1):
+                joined += part
+                if count > 2 and len(joined) > 2 * longest:
+                    break
+                inner = count > 1 and 's' not in (first, part)
+                runs.update({(joined, count, inner), (_spoken(joined), count, inner)})
+    return runs
+
+
+def _joined(text):
+    """Every form of the text with its words written together, also with SPOKEN_SPELLINGS applied."""
+    joined = {''.join(norm(form).split()) for form in _name_forms(text)}
+    return joined | set(map(_spoken, joined))
+
+
+def _form_words(text):
+    """Every word of every form of the text, as written, also with SPOKEN_SPELLINGS applied: "Audit Nowcasting"
+    gives "audit" and "nowcasting", never "auditnowcasting"."""
+    words = {word for form in _name_forms(text) for word in norm(form).split()}
+    return words | set(map(_spoken, words))
+
+
+def drop_answer_names_other(text, pending, topics):
+    """True when another topic is saved and the answer could name it.
+
+    The answer could name a title when a form of the answer holds a character that is not plain (see
+    PLAIN_ANSWER_MARKS) or shares a character with a title that has no letter or digit ("?!"). It could also name a
+    title when neighbouring answer words, written together, equal neighbouring title words written together, in any
+    number on each side ("good" in "Sounds Good", "do it now" as "DoItNow", "yes" as "Y.E.S."). A title is also
+    split where its case changes or a digit starts or ends ("DoItNow" as "Do It Now"), and where a title word splits
+    fully into answer words ("yesplease" as "yes please", "rights" as "right s"). Any other title word written
+    without spaces or case changes ("doitnowplease") has no known word ends, so two or more neighbouring answer words
+    inside it also name it ("do it now"). They must sit inside one title word as written: "it now" across the space
+    of "Audit Nowcasting" does not name it. One word does not ("it" in "Commit", "yes" in "Yesterday"), and neither
+    do words that start or end with the "s" of "that's" ("sit" in "Visit", "its" in "Credits").
+    """
+    others = [topic for topic in topics if topic['id'] != pending.target[0]]
+    if not others:
+        return False
+    forms = _name_forms(text)
+    if not all(map(_plain_answer_char, ''.join(forms))):
+        return True
+    chars = _name_chars(text)
+    letters = max(map(len, _joined(text)))
+    titles = [(topic, _name_runs(topic['title'], letters, split=True), _joined(topic['title'])) for topic in others]
+    if any(not runs and chars & _name_chars(topic['title']) for topic, runs, _ in titles):
+        return True
+    joined = set().union(*(title_joined for _, _, title_joined in titles))
+    runs = _name_runs(text, max(map(len, joined)))
+    for candidate in {run for run, count, _ in runs if count <= 2}.union(*(form.split() for form in forms)):
+        try:
+            if friday_notes.find(others, candidate, open_only=False, match_sent=True) is not None:
+                return True
+        except friday_notes.NotesError:
+            return True
+    title_runs = {run for _, runs, _ in titles for run, _, _ in runs}
+    words = set().union(*(_form_words(topic['title']) for topic in others))
+    return any(run in title_runs or inner and any(run in word for word in words) for run, _, inner in runs)
 
 
 APPROVAL_ANSWERS = frozenset('approve approved yes yeah yep yup ok okay sure allow alright'.split())
@@ -872,8 +1283,10 @@ def confirms(proposal, text):
         return drop_yes(text)
     if proposal.name == 'send_prompt':
         return plain_yes(text, PROMPT_YES_WORDS)
+    if proposal.name == 'new_chat':
+        return plain_yes(text, PROMPT_YES_WORDS, NEW_CHAT_YES_ALLOWED)
     if proposal.name != 'answer_approval':
-        return plain_yes(text)
+        return plain_yes(text, allowed=SEND_YES_ALLOWED)
     if QUESTION_MARK.search(text) or APPROVAL_NEGATION.search(text) or proposal.payload not in APPROVAL_CONFIRM_WORDS:
         return False
     words = re.sub(r'\bgo ahead\b', 'yes', ' '.join(answer_words(text))).split()
@@ -882,7 +1295,7 @@ def confirms(proposal, text):
 
 
 def declines(proposal, text):
-    if proposal.name in ('drop_notes', 'send_prompt'):
+    if proposal.name in ('drop_notes', 'send_prompt', 'new_chat'):
         return bool(APPROVAL_NO.search(text.replace('\u2019', "'")))
     if proposal.name != 'answer_approval':
         return bool(APPROVAL_NO.search(text))
@@ -904,13 +1317,15 @@ def confirmed_args(name, args, last_user_text, previous_assistant, pending=None,
     """
     if name not in (*CONSENT_TOOLS, 'answer_approval') or not isinstance(args, dict) or pending is None:
         return args
+    if name == 'new_chat':
+        return args  # check_tool compares the exact request, including the prompt.
     consent = confirms(pending, last_user_text)
     if not (consent and pending.live(user_turn)
             and pending.heard and pending.follows(previous_assistant) and name == pending.name):
         return args
     if name == 'drop_notes':
         topic_id, note, text = pending.target[:3]
-        if not drop_note_matches(args, note):
+        if not drop_note_matches(args, pending):
             return args
         confirmed = dict(args, id=topic_id)
         if note is None:
@@ -922,18 +1337,25 @@ def confirmed_args(name, args, last_user_text, previous_assistant, pending=None,
             confirmed.update(note=note, text=text)
         return confirmed
     if name == 'send_prompt':
-        if not prompt_proposal_matches(args, pending):
+        if 'read_all' in args and type(args['read_all']) is not bool:
             return args
-        return dict(args, **dict(zip(DRAFT_GRANT_FIELDS, pending.target[:4])))
-    chat = str(args.get('chat') or '').strip()
-    if chat.casefold() != pending.chat.strip().casefold():
-        return args
-    # The browser resolves a chat by its own rules ("STRASSE" is not "Straße"): send the name the user heard.
-    args = dict(args, chat=pending.chat)
+        heard = pending.target[4]
+        if not prompt_proposal_matches(dict(args, read_all=heard), pending):
+            return args
+        return dict(args, read_all=heard, **dict(zip(DRAFT_GRANT_FIELDS, pending.target[:4])))
+    chat = str(args.get('chat') or '')
     if name == 'answer_approval':
+        if chat.strip().casefold() != pending.chat.strip().casefold():
+            return args
+        args = dict(args, chat=pending.chat)
         # Only a valid decision is rewritten; a malformed call stays malformed and check_tool refuses it.
         decision = args.get('decision')
-        return dict(args, decision=pending.payload) if isinstance(decision, str) and decision in APPROVAL_READBACK_START else args
+        if isinstance(decision, str) and decision in APPROVAL_READBACK_START and valid_binding(pending.target):
+            return dict(args, decision=pending.payload, **dict(zip(APPROVAL_BINDING_FIELDS, pending.target)))
+        return args
+    if not pending.matches_chat(chat) or not valid_binding(pending.target):
+        return args
+    args = dict(args, chat=pending.chat, **dict(zip(SEND_BINDING_FIELDS, pending.target)))
     if name == 'send_to_chat':
         # Keep a changed attachment visible to check_tool so either mismatch fails consent.
         if bool(args.get('attach_call')) != pending.attach:
@@ -951,28 +1373,6 @@ def binds(payload, proposed):
     so any change gets a fresh read-back of the whole new text instead.
     """
     return bool(same_text(proposed)) and same_text(payload) == same_text(proposed)
-
-
-# "Should I ask docs myself" or "I'll message it": the user plans their own send. STT drops the "?".
-OWN_SEND = re.compile(r"\b(?:i|we)(?:['’](?:ll|d))?(?:\s+\w+){0,2}\s*$"
-                      r"|\b(?:did|have|has)\s+(?:you|it|they)\b"  # "Did you by any chance tell docs"
-                      r"|\b(?:not|never|don['’]?t)(?:\s+\w+)?\s*$", re.I)  # "do not send it yet"
-# "Tell me when it replies": the user is the one told.
-TOLD_USER = re.compile(r"\s+(?:me|us)\b", re.I)
-
-# "But I'll can you ask docs" (STT): "can you" asks Friday, whatever comes before it.
-ASKS_FRIDAY = re.compile(r'\b(?:can|could|would|will)\s+you\s+(?:please\s+|just\s+)?$', re.I)
-
-
-def send_intent(text):
-    """True when the user asks Friday to send, not when they ask about or plan their own send."""
-    for match in SEND_INTENT.finditer(text):
-        if TOLD_USER.match(text, match.end()):
-            continue
-        clause = re.split(r'[.,!;:?]', text[:match.start()])[-1]
-        if ASKS_FRIDAY.search(clause) or not OWN_SEND.search(clause):
-            return True
-    return False
 
 
 def excludes_call(text):
@@ -1016,29 +1416,29 @@ def hotword_text(names):
     return '/'.join(entries)
 
 
-def answers_question(previous):
-    """True when Friday's last reply asks something: the next turn may answer it, so it never sends directly.
-
-    Filler ("Um, yes, send it") or a question with no send word ("Shall I do that?") cannot be told
-    apart from a fresh request by its words, so any question counts. A send then gets the fixed read-back.
-    """
-    return '?' in previous
+def new_chat_has_prompt(args):
+    prompt = args.get('prompt')
+    return isinstance(prompt, str) and any(char != '\ufeff' and not char.isspace() for char in prompt)
 
 
 def check_tool(name, args, source, last_user_text, used, previous_assistant='', pending=None, user_turn=0,
-               *, suggestions=(), readback_debt=False, drop_followup=False, draft_topics=None):
-    """Return a short refusal, without changing the originating turn's state."""
+               *, suggestions=(), readback_debt=False, drop_followup=False, draft_topics=None, topics=None,
+               draft_refusal=_DRAFT_CHECK_INLINE):
+    """Return a refusal or pause at _DRAFT_CHECK_REQUIRED for a caller that reads the store asynchronously."""
     guarded_action = name in ACTION_TOOLS and name != 'open_panel'
     if source == 'event' and guarded_action:
         return 'Event runs only report news; do not take actions.'
     if source != 'speech' and guarded_action:
         return 'No spoken user turn authorizes this action.'
+    if name in SEND_TOOLS and not str(args.get('chat') or '').strip():
+        return SEND_CHAT_REQUIRED
     # The yes must answer the read-back the user heard last. Two turns keep a yes split over two runs
     # (the first run interrupted before it spoke).
     live = pending is not None and pending.live(user_turn)
     live_send = live and pending.name in DELIVERY_TOOLS
     follows_readback = live_send and pending.follows(previous_assistant)
     has_proposal = follows_readback and pending.heard
+    prompted_chat = name == 'new_chat' and new_chat_has_prompt(args)
     # A drop read-back is a separate proposal kind: its yes never counts for a send, nor a send's yes for it.
     follows_drop = live and pending.name == 'drop_notes' and pending.follows(previous_assistant)
     attach = name == 'send_to_chat' and bool(args.get('attach_call'))
@@ -1047,10 +1447,13 @@ def check_tool(name, args, source, last_user_text, used, previous_assistant='', 
     if (source == 'speech' and name in DELIVERY_TOOLS and live_send
             and (follows_readback or (not pending.heard and not previous_assistant.strip()))
             and declines(pending, last_user_text)):
+        if pending.name == 'new_chat':
+            return 'The user declined the new chat.'
         return DRAFT_SEND_DECLINED if name == 'send_prompt' else 'The user declined the proposed send.'
     if source == 'speech' and name == 'drop_notes' and follows_drop and declines(pending, last_user_text):
         return 'The user declined the delete.'
-    if name in DELIVERY_TOOLS and used.intersection(DELIVERY_TOOLS):
+    if (name in DELIVERY_TOOLS and (name != 'new_chat' or prompted_chat or name in used)
+            and used.intersection(DELIVERY_TOOLS)):
         return 'Only one send is allowed per spoken turn.'
     if name in ('answer_approval', 'backlog_add', 'reminder_add') and name in used:
         return 'Only one ' + name + ' is allowed per spoken turn.'
@@ -1097,12 +1500,17 @@ def check_tool(name, args, source, last_user_text, used, previous_assistant='', 
                 return 'Provide one to five notes with text.'
         else:
             if (follows_drop and pending.heard and drop_yes(last_user_text)
-                    and drop_note_matches(args, pending.target[1]) and args.get('id') == pending.target[0]
+                    and drop_note_matches(args, pending) and args.get('id') == pending.target[0]
                     and (args.get('count') == pending.target[2] and 'text' not in args
                          and args.get('texts') == list(pending.target[3]) if pending.target[1] is None
                          else args.get('text') == pending.target[2])):
+                if topics is None:
+                    return READBACK_REQUIRED
+                if drop_answer_names_other(last_user_text, pending, topics):
+                    return DROP_PLAIN_YES_REQUIRED
                 return None
-            if plain_yes(last_user_text) and (drop_followup or (pending and pending.name == name)
+            if (plain_yes(last_user_text) or drop_yes_words(last_user_text)) and (
+                    drop_followup or (pending and pending.name == name)
                     or DROP_READBACK_START.casefold() in previous_assistant.casefold()):
                 return READBACK_REQUIRED
             if not re.search(r'\b(?:drop|delete|remove|clear|forget|erase|discard|scrap)\b', last_user_text, re.I):
@@ -1127,7 +1535,9 @@ def check_tool(name, args, source, last_user_text, used, previous_assistant='', 
             return APPROVAL_DECLINED
         bound = (live and pending.name == name and pending.heard and pending.follows(previous_assistant)
                  and str(args.get('chat') or '').strip() == pending.chat.strip()
-                 and decision == pending.payload and confirms(pending, last_user_text))
+                 and decision == pending.payload and confirms(pending, last_user_text)
+                 and valid_binding(pending.target)
+                 and tuple(args.get(field) for field in APPROVAL_BINDING_FIELDS) == pending.target)
         if not bound:
             if '?' in previous_assistant and SEND_WORDS.search(previous_assistant):
                 return 'The user answered a send question, not an approval.'
@@ -1141,25 +1551,46 @@ def check_tool(name, args, source, last_user_text, used, previous_assistant='', 
             if answer is not None and answer != decision:
                 return ambiguous
             return APPROVAL_CONFIRM_REQUIRED
-    if name in ('send_to_chat', 'new_chat') and (refusal := draft_bypass(args.get('prompt', ''), draft_topics)):
-        return refusal
+    if name in ('send_to_chat', 'new_chat'):
+        if draft_refusal is _DRAFT_CHECK_INLINE:
+            draft_refusal = draft_bypass(args.get('prompt', ''), draft_topics)
+        if draft_refusal is not None:
+            return draft_refusal
+    if name == 'new_chat':
+        prompt = args.get('prompt')
+        if prompt is not None and not isinstance(prompt, str):
+            return 'Provide the first prompt as text.'
+        if not prompted_chat:
+            if live and pending.name == name:
+                return 'Ask the user before starting this chat without its proposed prompt.'
+            return None
+        if args.get('agent') not in ('claude', 'codex'):
+            return 'Choose Claude or Codex for the new chat.'
+        if any(value is not None and not isinstance(value, str)
+               for value in (args.get('name'), args.get('project'))):
+            return 'Provide the chat name and project as text.'
+        if not (has_proposal and pending.name == name and confirms(pending, last_user_text)
+                and pending.key == SendProposal.from_args(name, args, user_turn).key):
+            return READBACK_REQUIRED
     if name == 'send_to_chat' and re.search(
             r'\bwhat\s+(?:was|is|did)\b.*\b(?:response|reply|answer|say)\b|\bdid it (?:reply|answer|finish)\b',
             str(args.get('prompt', '')), re.I | re.S):
         return 'This asks about a reply; call read_last_reply.'
     if name in SEND_TOOLS:
         payload = str(args.get('prompt' if name == 'send_to_chat' else 'item', ''))
-        chat = str(args.get('chat', '')).strip().casefold()
-        # A yes confirms the one send Friday proposed: the same tool and chat, and the read-back text exactly.
-        proposal_matches = (has_proposal and name == pending.name and chat == pending.chat.strip().casefold()
+        chat = str(args.get('chat') or '')
+        matches_readback = (has_proposal and name == pending.name and pending.matches_chat(chat)
                             and attach == pending.attach and binds(payload, pending.payload))
-        yes = plain_yes(last_user_text)
-        if attach and not (CALL_LOG_INTENT.search(last_user_text) or (yes and proposal_matches)):
-            return CALL_NOT_REQUESTED
+        proposal_matches = (matches_readback and valid_binding(pending.target)
+                            and tuple(args.get(field) for field in SEND_BINDING_FIELDS) == pending.target)
+        confirmed = proposal_matches and confirms(pending, last_user_text)
+        if attach and not (CALL_LOG_INTENT.search(last_user_text) or confirmed):
+            # The heard proposal already carries the transcript; an unclear yes to it gets a fresh read-back.
+            return READBACK_REQUIRED if matches_readback else CALL_NOT_REQUESTED
         if suggestions:
             normalized_payload = norm(payload)
             normalized_speech = norm(last_user_text)
-            confirmed_payload = yes and proposal_matches and normalized_payload == norm(pending.payload)
+            confirmed_payload = confirmed and normalized_payload == norm(pending.payload)
             if not confirmed_payload:
                 for suggestion in suggestions:
                     words = norm(suggestion)
@@ -1167,14 +1598,8 @@ def check_tool(name, args, source, last_user_text, used, previous_assistant='', 
                         continue
                     if words == normalized_payload or (' ' in words and f' {words} ' in f' {normalized_payload} '):
                         return READBACK_REQUIRED
-        # A transcript always requires a heard read-back. Other sends take the direct path
-        # only for a fresh, explicit request, never for an answer that includes a send word.
-        if (not attach and not (live_send or readback_debt or answers_question(previous_assistant))
-                and send_intent(last_user_text)):
-            return None
-        # Only the server's own stored proposal binds a yes. A yes to Friday's free-form words gets
-        # the fixed read-back first, and the next yes sends the stored text once.
-        if not (yes and proposal_matches):
+        # Every send needs a heard read-back of the stored proposal and a yes to it.
+        if not confirmed:
             return READBACK_REQUIRED
     return None
 
@@ -1201,7 +1626,8 @@ def tool_schemas():
         'required': ['text', 'when']}}
     specs = [
         ('list_chats', 'Read current chats, session counts, and the default target. '
-         'With session, list only chats in the closest matching tmux session.', {'session': string}, []),
+         'With session, list only chats in the closest matching tmux session. '
+         'State gives only the idle count: call this when asked which chats are idle.', {'session': string}, []),
         ('send_to_chat', 'Send a clear, complete coding prompt to a named chat. Never pass drafted text.',
          {'chat': string, 'prompt': string, 'attach_call': {'type': 'boolean', 'description':
           "True when the user asks to send this call, the voice log, the transcript, or this conversation. "
@@ -1214,9 +1640,13 @@ def tool_schemas():
           'description': "Character offset from a previous result's next_offset, to read the rest of a long reply."},
           'reply_id': {'type': 'string', 'description': 'reply_id from the previous part; send it with offset.'}},
          ['chat']),
-        ('new_chat', 'Create a chat only when the user asks for a new chat or session. Never pass drafted text. '
+        ('new_chat', 'Create a chat only when the user asks you to create a new chat or session. '
+         'When the user asks a named chat to open a tab or do work, use send_to_chat to that chat instead. '
+         'Never pass drafted text. '
+         'When a prompt is present, Friday reads it aloud and needs a yes before creating the chat. '
          'Created chats go to the tmux session "Friday chats", one tab each.',
-         {'name': string, 'agent': {'type': 'string', 'enum': ['claude', 'codex']}, 'prompt': string,
+         {'name': string, 'agent': {'type': 'string', 'enum': ['claude', 'codex']}, 'prompt': {'type': 'string', 'description':
+          'The task the user gave the new chat. Omit it when the user gave no task; never pass the request to create the chat.'},
           'project': {'type': 'string', 'description': "Project name or folder the chat works in. Omit to use the current chat's project. If the tool returns 'Which project?', ask the user."}}, ['name', 'agent']),
         ('switch_chat', 'Set the chat that later sends go to without changing the screen. '
          'Use show_chat when the user wants to see the chat.', {'chat': string}, ['chat']),
@@ -1224,7 +1654,8 @@ def tool_schemas():
          'Use when the user asks to show, open, go to, bring up, or switch to a chat or tab in Tether, or to see it.',
          {'chat': string}, ['chat']),
         ('show_session', "Show a tmux session on the user's Tether screen. It opens the session's last-used chat. "
-         'Use for a named session with several chats.', {'session': string}, ['session']),
+         'Use only when the user says the name of a session. Users also call a chat a session: '
+         '"that session" or "it" after you named a chat means that chat, so use show_chat.', {'session': string}, ['session']),
         ('open_panel', 'Open or close a Tether side panel.',
          {'panel': {'type': 'string', 'enum': ['preview', 'terminal', 'changes', 'files', 'sidebar', 'backlog']},
           'open': {'type': 'boolean'}}, ['panel', 'open']),
@@ -1238,10 +1669,12 @@ def tool_schemas():
         ('reminder_list', "Read the user's upcoming reminders.", {}, []),
         ('hold_note', "Save notes under a topic so Friday keeps them for later: keep this, note that, "
          "remember this for a topic or chat, hold it, don't send yet, we will send them together. "
+         "Only when the user asks to keep something; never for speech that only reports news. "
          "Not for a date or time (that is reminder_add).",
          {'topic': {'type': 'string', 'description': 'A short name, such as the chat name or subject.'},
           'notes': {'type': 'array', 'minItems': 1, 'maxItems': 5, 'items': string,
-                    'description': "The user's own words, one item per answer or idea."},
+                    'description': "The user's own words, one item per answer or idea. For keep this or that, "
+                                   "the words this or that points to earlier in the call, never just the topic name."},
           'chat': {'type': 'string', 'description': 'The chat these notes are for.'}}, ['topic', 'notes']),
         ('read_notes', 'Read saved topic notes. Without topic, list the topics.', {'topic': string}, []),
         ('drop_notes', 'Delete a saved note or a whole topic, only when the user asks to drop, clear, delete, or forget notes.',
@@ -1254,7 +1687,8 @@ def tool_schemas():
          {'topic': string, 'change': {'type': 'string', 'minLength': 1, 'maxLength': friday_notes.EDIT_LIMIT}},
          ['topic', 'change']),
         ('send_prompt', 'Send a saved draft. Always reads back first and needs yes. Never use send_to_chat for drafted text.',
-         {'topic': string, 'chat': string, 'read_all': {'type': 'boolean'}}, ['topic']),
+         {'topic': string, 'chat': string, 'read_all': {'type': 'boolean', 'description':
+          'True only when the user asks in this turn to hear the whole prompt. Omit it on a yes.'}}, ['topic']),
         ('close_draft', 'Close the read-only draft chat on a yes to the close question.',
          {'topic': string}, ['topic']),
     ]
@@ -1738,15 +2172,17 @@ def runtime_types():
     from pipecat.audio.vad.vad_analyzer import VADAnalyzer, VADParams
     from pipecat.audio.turn.smart_turn.base_smart_turn import BaseSmartTurn
     from pipecat.audio.turn.smart_turn.local_smart_turn_v3 import LocalSmartTurnAnalyzerV3
-    from pipecat.frames.frames import (BotStartedSpeakingFrame, BotStoppedSpeakingFrame, DataFrame,
+    from pipecat.frames.frames import (AggregatedTextFrame, BotStartedSpeakingFrame, BotStoppedSpeakingFrame,
+        DataFrame, ErrorFrame,
         FunctionCallCancelFrame, FunctionCallResultFrame, FunctionCallResultProperties, FunctionCallsStartedFrame,
         InterruptionFrame, LLMContextFrame,
         LLMFullResponseEndFrame, LLMFullResponseStartFrame, LLMTextFrame,
         LLMAssistantPushAggregationFrame, MetricsFrame,
-        TTSSpeakFrame, TTSStartedFrame, TTSStoppedFrame, TTSTextFrame, TranscriptionFrame,
+        TTSAudioRawFrame, TTSSpeakFrame, TTSStartedFrame, TTSStoppedFrame, TTSTextFrame, TranscriptionFrame,
         InterimTranscriptionFrame, VADUserStartedSpeakingFrame, VADUserStoppedSpeakingFrame)
     from pipecat.metrics.metrics import TTFBMetricsData
     from pipecat.observers.base_observer import BaseObserver
+    from pipecat.processors.aggregators import async_tool_messages
     from pipecat.processors.aggregators.llm_context import LLMContext
     from pipecat.processors.frame_processor import FrameDirection
     from pipecat.processors.frameworks.rtvi.observer import RTVIFunctionCallReportLevel, RTVIObserverParams
@@ -1759,6 +2195,7 @@ def runtime_types():
     from pipecat.turns.user_stop.turn_analyzer_user_turn_stop_strategy import TurnAnalyzerUserTurnStopStrategy
     from pipecat.turns.user_stop.speech_timeout_user_turn_stop_strategy import SpeechTimeoutUserTurnStopStrategy
     from pipecat.turns.user_start.vad_user_turn_start_strategy import VADUserTurnStartStrategy
+    from pipecat.utils.text.base_text_aggregator import TextType
     from pipecat.utils.time import time_now_iso8601
 
     class FridayUserTurnStartStrategy(VADUserTurnStartStrategy):
@@ -1913,6 +2350,8 @@ def runtime_types():
             self._readback_speech = None
             self._readback_marker_id = None
             self._readback_output = None
+            self._readback_audio = None
+            self._readback_voice_count = 0
 
         def begin_voice_turn(self):
             self.voice_turn += 1
@@ -1938,10 +2377,11 @@ def runtime_types():
                     self.session.release_event()
                 return
             if isinstance(frame, FridayToolSpeechCompleteFrame) and self._readback_output:
-                marker_id, voice_turn, count = self._readback_output
+                marker_id, voice_turn, count, server_audio = self._readback_output
                 if marker_id == frame.tool_call_id:
                     frame.readback_ready = not self.voice_cancelled
                     frame.voice_turn, frame.voice_count = voice_turn, count
+                    frame.server_audio = server_audio
                     self._readback_output = None
             await super().process_frame(frame, direction)
 
@@ -1954,15 +2394,17 @@ def runtime_types():
             if not self.voice_open:
                 self.begin_voice_turn()
             if isinstance(frame, FridayReadbackSpeechFrame):
-                self._readback_speech = frame
                 self._readback_marker_id = frame.marker_id
+                if frame.marker_id and not standalone:
+                    # Pipecat can hold the model's last sentence until response end.
+                    # Drain it now so the fixed read-back is the final spoken text.
+                    remaining = await self._text_aggregator.flush()
+                    if remaining:
+                        await self._handle_aggregated_text(self._aggregated_text_frame(remaining))
+                self._readback_speech = frame
+                self._readback_audio = None
+                self._readback_voice_count = self.voice_count
                 try:
-                    if frame.marker_id and not standalone:
-                        # Pipecat can hold the model's last sentence until response end.
-                        # Drain it now so the fixed read-back is the final spoken text.
-                        remaining = await self._text_aggregator.flush()
-                        if remaining:
-                            await self._handle_aggregated_text(self._aggregated_text_frame(remaining))
                     await super()._handle_tts_speak(frame)
                 finally:
                     self._readback_speech = None
@@ -2016,8 +2458,10 @@ def runtime_types():
                 return
             if speech is not None:
                 if not self.voice_cancelled:
-                    voice_turn = self.voice_turn if self.voice_client else None
-                    self._readback_output = (speech.marker_id, voice_turn, self.voice_count)
+                    if self.voice_client and self.voice_count > self._readback_voice_count:
+                        self._readback_output = (speech.marker_id, self.voice_turn, self.voice_count, None)
+                    elif not self.voice_client and self._readback_audio:
+                        self._readback_output = (speech.marker_id, None, 0, self._readback_audio)
                 # Release the device end only after the assistant sees the marker.
                 self.voice_open = False
                 return
@@ -2078,11 +2522,19 @@ def runtime_types():
             preroll = AudioPreroll(float(os.environ.get('TETHER_FRIDAY_PREROLL', '0.15')),
                                    max_hold, max_wait)
             completed = False
+            readback = self._readback_speech is not None and self._readback_speech.marker_id is not None
+            failed = False
+            audio_bytes = 0
             made = worst = 0.0
             underruns = 0
             turn = self.session.turn
             try:
                 async for frame in super().run_tts(text, context_id):
+                    if readback:
+                        if isinstance(frame, ErrorFrame):
+                            failed = True
+                        elif isinstance(frame, TTSAudioRawFrame):
+                            audio_bytes += len(frame.audio)
                     duration = 0.0
                     if first and getattr(frame, 'audio', None):
                         first = False
@@ -2114,7 +2566,13 @@ def runtime_types():
                     preroll_ms = (playback_start - first_audio) * 1000
                 for held in frames:
                     yield held
-                completed = True
+                completed = not failed
+                if readback and completed and audio_bytes:
+                    self._readback_audio = context_id, audio_bytes
+            except Exception as exc:
+                if not readback:
+                    raise
+                yield ErrorFrame(error='Read-back synthesis failed.', exception=exc)
             finally:
                 preroll.close()
                 if made:
@@ -2143,6 +2601,7 @@ def runtime_types():
         readback_ready: bool = False
         voice_turn: int | None = None
         voice_count: int = 0
+        server_audio: tuple[str, int] | None = None
 
     @dataclass
     class FridayReadbackSpeechFrame(TTSSpeakFrame):
@@ -2153,6 +2612,19 @@ def runtime_types():
         text: str
         readback_id: str | None = None
         cue: bool = False
+
+    @dataclass
+    class BrowserToolDeadline:
+        name: str
+        turn: int | None
+        task: asyncio.Task | None = None
+
+    @dataclass
+    class ToolBatch:
+        pending: set[str]
+        run: SimpleNamespace | None
+        acks: dict[str, str]
+        needs_followup: bool = False
 
     class FridayLLM(OpenAILLMService):
         supports_developer_role = False
@@ -2178,7 +2650,11 @@ def runtime_types():
             self._last_reply = (None, ())
             self.tools_in_flight = set()
             self.tool_batches = {}
-            self.tool_batch_runs = {}
+            self.browser_deadlines = {}
+            self._browser_deadline_tasks = set()
+            self._browser_deadlines_closed = False
+            self._timed_out_browser_ids = {}  # Insertion order lets us evict the oldest id.
+            self._browser_timeout_speech = set()
             # An aggregated result awaiting inference, or the context frame that runs it.
             self.tool_followup = None
             self.replay_marker = None
@@ -2189,6 +2665,55 @@ def runtime_types():
         @property
         def tool_work_pending(self):
             return bool(self.tools_in_flight) or self.tool_followup is not None or self.replay_marker is not None
+
+        async def cleanup(self):
+            self._browser_deadlines_closed = True
+            self.browser_deadlines.clear()
+            tasks = tuple(self._browser_deadline_tasks)
+            for task in tasks:
+                task.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
+            await super().cleanup()
+
+        async def browser_deadline(self, tool_call_id):
+            await asyncio.sleep(BROWSER_TOOL_TIMEOUT)
+
+        def settle_browser_deadline(self, tool_call_id):
+            deadline = self.browser_deadlines.pop(tool_call_id, None)
+            if deadline is not None and deadline.task is not None:
+                deadline.task.cancel()
+
+        async def expire_browser_tool(self, tool_call_id, deadline, run):
+            await self.browser_deadline(tool_call_id)
+            if self.browser_deadlines.get(tool_call_id) is not deadline:
+                return
+            del self.browser_deadlines[tool_call_id]
+            name = deadline.name
+            print(f'Friday browser tool timeout {name} {tool_call_id}', file=sys.stderr, flush=True)
+            action = name in ACTION_TOOLS
+            same_turn = deadline.turn == getattr(self.session, 'turn', None)
+            line = (BROWSER_TIMEOUT_ACTION if action else BROWSER_TIMEOUT_READ) if action or same_turn else None
+            self._timed_out_browser_ids[tool_call_id] = line
+            if len(self._timed_out_browser_ids) > BROWSER_TIMEOUT_HISTORY:
+                del self._timed_out_browser_ids[next(iter(self._timed_out_browser_ids))]
+            if run is not None:
+                run.browser_timed_out = True
+            batch = self.tool_batches.get(tool_call_id)
+            siblings_pending = batch is not None and len(batch.pending) > 1
+            last_in_turn = batch is not None and same_turn and not siblings_pending
+            run_llm = bool(last_in_turn and batch.needs_followup and not (run and run.readback_spoken))
+            if line is not None:
+                self.tools_in_flight.add(tool_call_id)
+                if not run_llm:
+                    self._browser_timeout_speech.add(tool_call_id)
+            await self.broadcast_frame(FunctionCallCancelFrame, function_name=name, tool_call_id=tool_call_id,
+                                       run_llm=run_llm)
+            if line is not None and not run_llm:
+                if last_in_turn:
+                    for ack in batch.acks.values():
+                        await self.push_frame(TTSSpeakFrame(ack))
+                await self.push_frame(TTSSpeakFrame(line, append_to_context=not siblings_pending))
+                await self.push_frame(FridayToolSpeechCompleteFrame(tool_call_id))
 
         def _token_usage(self, usage):
             # Usage is metrics only. A provider may send null counts; that must not fail the reply.
@@ -2204,7 +2729,7 @@ def runtime_types():
                 # At the LLM, this reaches the old response before the new speech context.
                 self.replay_marker = None
             if isinstance(frame, LLMContextFrame):
-                if isinstance(self.tool_followup, FunctionCallResultFrame):
+                if isinstance(self.tool_followup, (FunctionCallResultFrame, FunctionCallCancelFrame)):
                     # A new user turn can pick up a deferred result.
                     self.tool_followup = frame
                 turn = getattr(self.session, 'turn', None)
@@ -2212,7 +2737,8 @@ def runtime_types():
                     self.session.waiting_for_read = False
                 response = SimpleNamespace(turn=turn, text=False, tool_output=False,
                                            ttfb=None, completed=False, call_count=0, buffered_text=None,
-                                           held_text=[], plain_text=False, request_messages=(), context_frame=frame)
+                                           held_text=[], plain_text=False, request_messages=(), context_frame=frame,
+                                           timeout_line=getattr(frame, 'friday_timeout_line', None))
                 token = self._active_response.set(response)
                 try:
                     await super().process_frame(frame, direction)
@@ -2231,7 +2757,8 @@ def runtime_types():
             if not call or call.name != frame.function_name:
                 return None
             del run.pending[frame.tool_call_id]
-            if call.name not in ACTION_TOOLS:
+            # A browser timeout leaves the action outcome unknown.
+            if call.name not in ACTION_TOOLS or frame.tool_call_id in self._timed_out_browser_ids:
                 return None
             result = frame.result if isinstance(frame, FunctionCallResultFrame) and not frame.error else None
             ack = action_ack(call.name, call.args, result, call_turn_count=call.call_turn_count)
@@ -2242,22 +2769,25 @@ def runtime_types():
                 run.failed_action = True
                 reason = result.get('error') if isinstance(result, dict) else None
                 run.failed_reason = reason if isinstance(reason, str) else None
-            if not ack:
-                return None
-            if call.name in SEND_TOOLS:
-                self.readback_budget.reset(SendProposal.from_args(call.name, call.args, 0))
-                if (run.proposal is not None and run.proposal.heard
-                        and run.proposal is self.session.pending_proposal):
-                    self.session.readback_debt = False
-                self.session.pending_proposal = None
             if (call.name == 'answer_approval' and run.proposal is not None
                     and run.proposal.name == 'answer_approval' and run.proposal is self.session.pending_proposal):
+                # Retire the consent even if the user cuts off the browser refusal.
                 self.readback_budget.reset(run.proposal)
                 self.session.pending_proposal = None
                 self.session.readback_debt = False
-            if (call.response.turn == getattr(self.session, 'turn', None) and call.response.call_count == 1
+            if not ack:
+                return None
+            if call.name in SEND_TOOLS:
+                if run.proposal is not None and run.proposal is self.session.pending_proposal:
+                    self.readback_budget.reset(run.proposal)
+                    self.session.readback_debt = False
+                    self.session.pending_proposal = None
+            if (call.response.turn == getattr(self.session, 'turn', None)
                     and frame.properties is None and frame.run_llm is None):
-                frame.properties = FridaySpokenToolResult(run_llm=False, text=ack)
+                if call.response.call_count == 1:
+                    frame.properties = FridaySpokenToolResult(run_llm=False, text=ack)
+                elif (batch := self.tool_batches.get(frame.tool_call_id)) is not None and len(batch.pending) > 1:
+                    batch.acks[frame.tool_call_id] = ack
 
         async def push_response_text(self, response, frame):
             # Until the reply shows a Latin letter or a digit, hold every chunk: the decision is per reply,
@@ -2284,31 +2814,40 @@ def runtime_types():
             result = isinstance(frame, FunctionCallResultFrame)
             properties = frame.properties if result else None
             final = properties is None or properties.is_final
-            run = self.tool_batch_runs.get(ident)
+            run = batch.run if batch is not None else None
+            configured = properties.run_llm if properties and properties.run_llm is not None else frame.run_llm
+            readback_spoken = run is not None and run.readback_spoken
             if final and batch is not None:
+                if result and frame.result and configured is None and ident not in batch.acks and not readback_spoken:
+                    batch.needs_followup = True
                 del self.tool_batches[ident]
-                batch.remove(ident)
-            if final:
-                self.tool_batch_runs.pop(ident, None)
-            if not result or frame.run_llm is not None or (properties and properties.run_llm is not None):
+                batch.pending.remove(ident)
+            if not result or configured is not None:
                 return
             # Pipecat's group check overlooks siblings that have started but
             # have yet to send their in-progress frame.
-            siblings_pending = batch and len(batch) > (0 if final else 1)
+            siblings_pending = batch is not None and len(batch.pending) > (0 if final else 1)
             # The run that started the batch decides: a late result never reads a newer turn's read-back.
-            if siblings_pending or (run is not None and run.readback_spoken):
+            if siblings_pending or readback_spoken:
                 frame.run_llm = False
 
         async def push_frame(self, frame, direction=FrameDirection.DOWNSTREAM):
+            if (isinstance(frame, FunctionCallResultFrame)
+                    and frame.tool_call_id in self._timed_out_browser_ids):
+                print(f'Friday dropped late browser tool result {frame.function_name} {frame.tool_call_id}',
+                      file=sys.stderr, flush=True)
+                return
             response = self._active_response.get()
             speech = None
             if direction == FrameDirection.DOWNSTREAM:
                 if isinstance(frame, FunctionCallsStartedFrame):
-                    batch = {call.tool_call_id for call in frame.function_calls}
-                    self.tools_in_flight.update(batch)
-                    self.tool_batches.update(dict.fromkeys(batch, batch))
-                    self.tool_batch_runs.update(dict.fromkeys(batch, self.tool_run))
+                    pending = {call.tool_call_id for call in frame.function_calls}
+                    self.tools_in_flight.update(pending)
+                    self.tool_batches.update(dict.fromkeys(pending, ToolBatch(pending, self.tool_run, {})))
                 elif isinstance(frame, (FunctionCallResultFrame, FunctionCallCancelFrame)):
+                    if (isinstance(frame, FunctionCallCancelFrame)
+                            or frame.properties is None or frame.properties.is_final):
+                        self.settle_browser_deadline(frame.tool_call_id)
                     self.finish_browser_tool(frame)
                     self.gate_tool_followup(frame)
                     if (isinstance(frame, FunctionCallResultFrame)
@@ -2324,6 +2863,11 @@ def runtime_types():
                     response.ttfb = next((m.value for m in frame.data if isinstance(m, TTFBMetricsData)
                                           and m.processor == self.name and m.value > 0), None)
             await super().push_frame(frame, direction)
+            if (direction == FrameDirection.DOWNSTREAM and isinstance(frame, LLMFullResponseStartFrame)
+                    and response and response.timeout_line):
+                # Device voice cancels unfinished sentences when a new reply starts.
+                # Speak the fixed line in the same reply as the sibling result.
+                await super().push_frame(AggregatedTextFrame(response.timeout_line, TextType.SENTENCE))
             if speech:
                 if speech.readback_id:
                     proposal = self.session.pending_proposal
@@ -2342,18 +2886,31 @@ def runtime_types():
                 await self.push_frame(FridayReadbackSpeechFrame(READBACK_CUE, append_to_context=False))
             await self.push_frame(FridayReadbackSpeechFrame(text, marker_id=marker_id))
 
-        def offer_readback(self, proposal, marker_id):
-            self.session.readback_debt = True
+        async def offer_readback(self, proposal, marker_id):
+            session = self.session
+            session.readback_debt = True
             n = self.readback_budget.offer(proposal)
             if n:
                 print('Friday readback replay ' + json.dumps({'n': n, 'tool': proposal.name}, separators=(',', ':')),
                       file=sys.stderr, flush=True)
             if n > MAX_READBACK_REPLAYS:
-                self.session.pending_proposal = None
+                session.pending_proposal = None
                 return READBACK_CAP, None, False
-            self.session.pending_proposal = replace(proposal, marker_id=marker_id, heard=False,
-                                                    voice_turn=None, cue=n > 0)
-            return send_readback(proposal), marker_id, n > 0
+            offered = session.pending_proposal = replace(proposal, marker_id=marker_id, heard=False,
+                                                         voice_turn=None, cue=n > 0, draft_shown=False)
+            if offered.name == 'send_prompt':
+                topic, rev, _, _, read_all = offered.target
+                run, turn, generation = self.tool_run, session.turn, session.event_generation
+                shown = await session.show_draft(topic, rev, wait_for_display=not read_all)
+                if session.pending_proposal is not offered:
+                    return None
+                if (self.tool_run is not run or session.turn != turn or session.event_generation != generation
+                        or getattr(session, 'close_task', None) is not None):
+                    invalidate_readback(session, marker_id=marker_id)
+                    return None
+                if shown:
+                    offered = session.pending_proposal = replace(offered, draft_shown=True)
+            return send_readback(offered), marker_id, n > 0
 
         def mark_readback_heard(self, proposal):
             if proposal.heard:
@@ -2367,9 +2924,34 @@ def runtime_types():
 
         def track_assistant(self, assistant, context):
             response = None
+            audio_context, audio_bytes = None, 0
             speech_snapshot = ()
             # Pipecat can process a system frame while a data frame is in progress.
             processing = ContextVar('friday_assistant_frame', default=(None, None))
+
+            def replace_timeout_notice(frame, previous_tail):
+                ident = frame.tool_call_id
+                if ident not in self._timed_out_browser_ids:
+                    return
+                line = self._timed_out_browser_ids[ident]
+                if line:
+                    description = (f'The user was already told: {line} Do not repeat it. '
+                                   'Do not say this call failed or succeeded; the outcome is unknown.')
+                else:
+                    description = ('No result will arrive. If the user still needs it, say the browser did not answer; '
+                                   'do not guess the result.')
+                for message in reversed(context.get_messages()):
+                    if message is previous_tail:
+                        break
+                    payload = async_tool_messages.parse_message(message) if isinstance(message, dict) else None
+                    if payload is None or payload.tool_call_id != ident or payload.kind != 'final':
+                        continue
+                    # Pipecat's public final-result builder hardcodes its description.
+                    notice = async_tool_messages._payload_to_message(replace(payload, description=description,
+                        result='TIMEOUT: the browser did not answer in time.'))
+                    message['content'] = notice['content']
+                    return
+                print(f'Friday browser timeout notice not found for {ident}', file=sys.stderr, flush=True)
 
             @assistant.event_handler('on_before_process_frame')
             async def before_process(processor, frame):
@@ -2380,18 +2962,31 @@ def runtime_types():
                     response = getattr(frame, 'friday_response', None)
                 elif isinstance(frame, TTSStartedFrame) and frame.append_to_context and response is None:
                     speech_snapshot = tuple(messages)
+                elif (isinstance(frame, FunctionCallCancelFrame) and frame.run_llm
+                        and frame.tool_call_id in self._timed_out_browser_ids):
+                    # A system cancel can overtake a sibling's data result. Keep
+                    # inference owed so the next result can trigger it in that case.
+                    processor._context_push_owed = True
 
             @assistant.event_handler('on_before_push_frame')
             async def before_push(processor, frame):
                 if not isinstance(frame, LLMContextFrame):
                     return
                 cause, previous_tail = processing.get()
+                if isinstance(cause, FunctionCallCancelFrame):
+                    # An immediate rerun can read context before after_process fires.
+                    replace_timeout_notice(cause, previous_tail)
+                    processing.set((None, previous_tail))
                 # These paths push context upstream to run inference. Take over the
                 # tool gate before the result settles or the request reaches the LLM.
+                pending = self.tool_followup
                 if ((isinstance(cause, (FunctionCallResultFrame, FunctionCallCancelFrame))
                         and cause.tool_call_id in self.tools_in_flight)
                         or (isinstance(cause, BotStoppedSpeakingFrame)
-                            and isinstance(self.tool_followup, FunctionCallResultFrame))):
+                            and isinstance(pending, (FunctionCallResultFrame, FunctionCallCancelFrame)))):
+                    cancel = cause if isinstance(cause, FunctionCallCancelFrame) and cause.run_llm else pending
+                    if isinstance(cancel, FunctionCallCancelFrame):
+                        frame.friday_timeout_line = self._timed_out_browser_ids.get(cancel.tool_call_id)
                     self.tool_followup = frame
                 messages = context.get_messages()
                 if messages:
@@ -2406,9 +3001,18 @@ def runtime_types():
 
             @assistant.event_handler('on_after_process_frame')
             async def after_process(processor, frame):
-                nonlocal response, speech_snapshot
+                nonlocal response, speech_snapshot, audio_context, audio_bytes
+                cause, previous_tail = processing.get()
+                if cause is frame and isinstance(frame, FunctionCallCancelFrame):
+                    replace_timeout_notice(frame, previous_tail)
                 processing.set((None, None))
                 s = self.session
+                # The output transport forwards only the PCM chunks it successfully writes.
+                # Each TTS context flushes its final chunk before the completion marker.
+                if isinstance(frame, TTSStartedFrame):
+                    audio_context, audio_bytes = frame.context_id, 0
+                elif isinstance(frame, TTSAudioRawFrame):
+                    audio_bytes += len(frame.audio)
                 if (isinstance(frame, LLMFullResponseEndFrame) and response is not None
                         and self.tool_followup is response.context_frame):
                     self.tool_followup = None
@@ -2416,27 +3020,35 @@ def runtime_types():
                 if isinstance(frame, (LLMFullResponseEndFrame, InterruptionFrame, LLMAssistantPushAggregationFrame)):
                     response, speech_snapshot = None, ()
                 if isinstance(frame, InterruptionFrame):
+                    audio_context, audio_bytes = None, 0
                     self.tools_in_flight.clear()
+                    self._browser_timeout_speech.clear()
                     self.tool_followup = None
                     s.wake.set()
-                elif (isinstance(frame, FunctionCallResultFrame) and frame.tool_call_id in self.tools_in_flight
+                elif ((isinstance(frame, FunctionCallResultFrame)
+                       or isinstance(frame, FunctionCallCancelFrame) and frame.run_llm)
+                        and frame.tool_call_id in self.tools_in_flight
+                        and not isinstance(self.tool_followup, FunctionCallCancelFrame)
                         and getattr(processor, '_context_push_owed', False)):
-                    # Pipecat 1.15 leaves this set when it defers a result's inference.
+                    # Pipecat 1.15 leaves this set when it defers tool inference.
                     self.tool_followup = frame
-                if isinstance(frame, (FunctionCallCancelFrame, FridayToolSpeechCompleteFrame)) or (
+                cancel_without_speech = (isinstance(frame, FunctionCallCancelFrame)
+                                         and frame.tool_call_id not in self._browser_timeout_speech)
+                if cancel_without_speech or isinstance(frame, FridayToolSpeechCompleteFrame) or (
                         isinstance(frame, FunctionCallResultFrame)
                         and (frame.properties is None or frame.properties.is_final)
                         and not isinstance(frame.properties, FridaySpokenToolResult)):
                     if isinstance(frame, FridayToolSpeechCompleteFrame):
+                        self._browser_timeout_speech.discard(frame.tool_call_id)
                         replay = self.replay_marker == frame.tool_call_id
                         if replay:
                             self.replay_marker = None
                         if (replay or frame.tool_call_id in self.tools_in_flight) and s.tts.device_voice_pending():
                             s.busy = True
                     self.tools_in_flight.discard(frame.tool_call_id)
-                    if (not self.tool_work_pending and self.tool_run and self.tool_run.readback_spoken
-                            and s.waiting_for_read):
-                        # The read-back is the reply, so no new context frame will clear the filler gate.
+                    if (not self.tool_work_pending and s.waiting_for_read and self.tool_run
+                            and (self.tool_run.readback_spoken or self.tool_run.browser_timed_out)):
+                        # Read-back and timeout speech can end the reply without a new context request.
                         s.waiting_for_read = False
                         if not (s.llm_running or s.reply_open or s.bot_speaking or s.tts.device_voice_pending()):
                             s.busy = False
@@ -2445,8 +3057,10 @@ def runtime_types():
                     proposal = getattr(s, 'pending_proposal', None)
                     if (proposal and proposal.marker_id == frame.tool_call_id and not readback_overlapped(s)
                             and self.tool_run and self.tool_run.source == 'speech'):
-                        if frame.voice_turn is None and s.voice_mode == 'server':
-                            self.mark_readback_heard(proposal)
+                        if s.voice_mode == 'server' and frame.server_audio:
+                            context_id, expected_bytes = frame.server_audio
+                            if audio_context == context_id and audio_bytes >= expected_bytes:
+                                self.mark_readback_heard(proposal)
                         elif (s.voice_mode == 'client' and frame.voice_turn == s.tts.voice_turn
                               and not s.tts.voice_cancelled):
                             s.pending_proposal = replace(proposal, voice_turn=frame.voice_turn)
@@ -2557,7 +3171,7 @@ def runtime_types():
                 proposal = getattr(self.session, 'pending_proposal', None)
                 # A yes after an intervening question may get a new drop read-back, never the old consent.
                 drop_followup = proposal is not None and proposal.name == 'drop_notes'
-                declined = replay = False
+                declined = replay = prompt_send_cue = False
                 if self.run_source == 'speech':
                     self.user_turn += 1
                     self.last_user_text = ' '.join(m['content'].strip() for m in messages[i + 1:]
@@ -2575,17 +3189,24 @@ def runtime_types():
                         replay = confirms(proposal, self.last_user_text)
                         if not replay:
                             self.session.pending_proposal = proposal = None
+                    elif proposal.name == 'send_prompt' and not proposal.cue_given:
+                        words = norm(self.last_user_text).split()
+                        prompt_send_cue = ('send' in words and set(words) <= PROMPT_CUE_WORDS
+                                           and all(word != 'read' or (i > 0 and words[i - 1] == 'have')
+                                                   for i, word in enumerate(words))
+                                           and not confirms(proposal, self.last_user_text))
                 self.tool_run = SimpleNamespace(source=self.run_source,
                     last_user_text=self.last_user_text, used=set(),
                     drop_followup=drop_followup,
                     previous_assistant=previous,
                     suggestions=suggested_replies(messages) if self.run_source == 'speech' else (),
                     user_turn=self.user_turn, proposal=proposal, declined=declined,
-                    replay=replay, readback_debt=getattr(self.session, 'readback_debt', False),
+                    replay=replay, prompt_send_cue=prompt_send_cue,
+                    readback_debt=getattr(self.session, 'readback_debt', False),
                     # Async tool calls keep the transcript as of the spoken request.
                     call_turns=tuple(self.call_log.turns),
                     pending={}, filler_spoken=False, failed_action=False, failed_reason=None,
-                    succeeded_action=False, readback_spoken=False)
+                    succeeded_action=False, readback_spoken=False, browser_timed_out=False)
             else:
                 self.run_source = 'tool'
                 if self.tool_run and self.tool_run.source == 'speech':
@@ -2600,18 +3221,46 @@ def runtime_types():
             proposal = None
             if run and (run.declined or run.proposal is getattr(self.session, 'pending_proposal', None)):
                 proposal = run.proposal
+            name = params.function_name
+            params.arguments = unbound_tool_args(name, params.arguments)
             if run:
                 params.arguments = confirmed_args(params.function_name, params.arguments, run.last_user_text,
                                                   run.previous_assistant, proposal, run.user_turn)
-            # A later turn clearing the debt does not authorize an older tool call.
-            readback_debt = getattr(self.session, 'readback_debt', False) or (run is not None and run.readback_debt)
-            reason = check_tool(params.function_name, params.arguments,
-                run.source if run else None, run.last_user_text if run else '',
-                run.used if run else set(), run.previous_assistant if run else '',
-                proposal, run.user_turn if run else 0, suggestions=run.suggestions if run else (),
-                readback_debt=readback_debt, drop_followup=getattr(run, 'drop_followup', False))
+            # Listed before authorize: no await between reading the pending proposal and the drop bind.
+            topics = None
+            if name == 'drop_notes' and proposal is not None and proposal.name == 'drop_notes':
+                try:  # Every stored topic: the user can name a sent topic after it leaves the list.
+                    topics = friday_notes.listing(strict=True, scope='stored')['topics']
+                except (friday_notes.NotesError, OSError):
+                    pass
+
+            def authorize(draft_refusal):
+                # A later turn clearing the debt does not authorize an older tool call.
+                readback_debt = getattr(self.session, 'readback_debt', False) or (run is not None and run.readback_debt)
+                return check_tool(name, params.arguments,
+                    run.source if run else None, run.last_user_text if run else '',
+                    run.used if run else set(), run.previous_assistant if run else '',
+                    proposal, run.user_turn if run else 0, suggestions=run.suggestions if run else (),
+                    readback_debt=readback_debt, drop_followup=getattr(run, 'drop_followup', False), topics=topics,
+                    draft_refusal=draft_refusal)
+
             response = self._active_response.get()
-            name = params.function_name
+            reason = authorize(_DRAFT_CHECK_REQUIRED)
+            if reason is _DRAFT_CHECK_REQUIRED:
+                # The call keeps the consent and send budget of its originating run.
+                # Compare the live state on each side of the worker call.
+                active_run = self.tool_run
+                turn = getattr(self.session, 'turn', None)
+                draft_refusal = await asyncio.to_thread(draft_bypass, params.arguments.get('prompt', ''))
+                if (active_run is not self.tool_run or turn != getattr(self.session, 'turn', None)
+                        or self._browser_deadlines_closed or getattr(self.session, 'close_task', None) is not None):
+                    reason = 'This spoken request is no longer current.'
+                elif (name in ('send_to_chat', 'new_chat') and proposal is not None and not run.declined
+                      and proposal is not getattr(self.session, 'pending_proposal', None)):
+                    reason = 'The send confirmation changed. Ask again.'
+                else:
+                    # Another call can use the send slot while the worker checks the draft.
+                    reason = authorize(draft_refusal)
             draft_readback = None
             if name == 'send_prompt' and (reason is None or
                     (reason == READBACK_REQUIRED and not run.readback_spoken and run is self.tool_run)):
@@ -2638,7 +3287,7 @@ def runtime_types():
                     run.failed_action = True
                     run.failed_reason = None
                 print(f'Friday blocked {params.function_name}: {reason}', file=sys.stderr, flush=True)
-                if reason in (READBACK_REQUIRED, APPROVAL_CONFIRM_REQUIRED):
+                if reason in (READBACK_REQUIRED, DROP_PLAIN_YES_REQUIRED, APPROVAL_CONFIRM_REQUIRED):
                     speak = (not run.readback_spoken and run is self.tool_run
                              and (not response or response.turn == getattr(self.session, 'turn', None)))
                     status = (APPROVAL_READBACK_START[params.arguments['decision']]
@@ -2651,6 +3300,8 @@ def runtime_types():
                             try:
                                 topics = friday_notes.listing(strict=True)['topics']
                                 proposal = drop_readback_proposal(params.arguments, run.user_turn, topics)
+                                if reason == DROP_PLAIN_YES_REQUIRED:
+                                    proposal = replace(proposal, ask_plain_yes=True)
                             except friday_notes.NotesError as exc:
                                 await params.result_callback({'error': str(exc)})
                                 return
@@ -2659,13 +3310,46 @@ def runtime_types():
                                 return
                         elif name == 'send_prompt':
                             proposal = draft_readback
+                        elif name == 'answer_approval':
+                            chat = str(params.arguments['chat'])
+                            target = approval_target(getattr(self.session, 'approvals', None), chat)
+                            if isinstance(target, str):
+                                run.failed_reason = target
+                                await params.result_callback({'error': target})
+                                return
+                            proposal = SendProposal.from_args(name, params.arguments, run.user_turn, target=target)
+                        elif name in SEND_TOOLS:
+                            chat = str(params.arguments['chat'])
+                            try:
+                                if getattr(self.session, 'send_binding', False) is not True:
+                                    raise friday_notes.NotesError(OUTDATED_PAGE)
+                                dest = await asyncio.to_thread(resolve_friday_target, chat)
+                                if (run is not self.tool_run
+                                        or (response and response.turn != getattr(self.session, 'turn', None))):
+                                    await params.result_callback({'error': READBACK_REQUIRED})
+                                    return
+                                if name == 'backlog_send' and dest['agent'] not in ('claude', 'codex'):
+                                    raise friday_notes.NotesError(
+                                        f"{dest['name']} is not a Claude or Codex chat, so the backlog item was not sent.")
+                            except friday_notes.NotesError as exc:
+                                run.failed_action = True
+                                run.failed_reason = str(exc)
+                                await params.result_callback({'error': run.failed_reason})
+                                return
+                            if run.readback_spoken:
+                                await params.result_callback({'error': READBACK_REQUIRED}, properties=properties)
+                                return
+                            proposal = SendProposal.from_args(name, dict(params.arguments, chat=dest['name']),
+                                                              run.user_turn, requested_chat=chat,
+                                                              target=(dest['pane'], dest['thread']))
                         else:
                             proposal = SendProposal.from_args(name, params.arguments, run.user_turn)
                         run.readback_spoken = True
-                        text, marker_id, cue = self.offer_readback(proposal, params.tool_call_id)
-                        if name == 'send_prompt' and marker_id:
-                            await self.session.rtvi.send_server_message(
-                                {'t': 'show_draft', 'd': {'id': proposal.target[0], 'rev': proposal.target[1]}})
+                        offer = await self.offer_readback(proposal, params.tool_call_id)
+                        if offer is None:
+                            await params.result_callback({'error': READBACK_REQUIRED}, properties=properties)
+                            return
+                        text, marker_id, cue = offer
                         properties = FridaySpokenToolResult(run_llm=False, text=text, readback_id=marker_id, cue=cue)
                     await params.result_callback({'error': f'{status} Friday asked the user to confirm.'},
                                                  properties=properties)
@@ -2679,12 +3363,17 @@ def runtime_types():
                     return
                 await params.result_callback({'error': reason})
                 return
+            prompted_chat = name == 'new_chat' and new_chat_has_prompt(params.arguments)
             if run:
-                run.used.add(params.function_name)
-                if name in ('drop_notes', 'send_prompt'):
+                if name != 'new_chat' or prompted_chat:
+                    run.used.add(name)
+                if name in ('drop_notes', 'send_prompt') or prompted_chat:
                     # Consume the grant before dispatch, including across split speech runs.
                     self.session.pending_proposal = None
             args = params.arguments
+            if name == 'new_chat' and not prompted_chat and args.get('prompt'):
+                # Send an empty value if Python classified the prompt as whitespace.
+                params.arguments = dict(args, prompt='')
             call_turn_count = 0
             if params.function_name == 'send_to_chat' and 'attach_call' in args:
                 params.arguments = dict(args)
@@ -2714,7 +3403,24 @@ def runtime_types():
                     run.filler_spoken = True
                     self.session.waiting_for_read = True
                     await self.push_frame(TTSSpeakFrame(filler, append_to_context=False))
-            await self.session.rtvi.handle_function_call(params)
+            tool_call_id = params.tool_call_id
+            turn = response.turn if response else getattr(self.session, 'turn', None)
+            deadline = BrowserToolDeadline(name, turn)
+            # A result can pass through the LLM while the dispatch still awaits transport.
+            self.settle_browser_deadline(tool_call_id)
+            if not self._browser_deadlines_closed:
+                self.browser_deadlines[tool_call_id] = deadline
+            try:
+                await self.session.rtvi.handle_function_call(params)
+            except (Exception, asyncio.CancelledError):
+                if self.browser_deadlines.get(tool_call_id) is deadline:
+                    del self.browser_deadlines[tool_call_id]
+                raise
+            if self.browser_deadlines.get(tool_call_id) is deadline:
+                create_task = self.create_task if self._task_manager is not None else asyncio.create_task
+                task = deadline.task = create_task(self.expire_browser_tool(tool_call_id, deadline, run))
+                self._browser_deadline_tasks.add(task)
+                task.add_done_callback(self._browser_deadline_tasks.discard)
 
         def browser_observer(self):
             # In-progress frames precede handlers. Only the guarded handler
@@ -2748,11 +3454,11 @@ def runtime_types():
             context.set_messages(messages)
             response = self._active_response.get()
             if run and run.replay and self.run_source == 'speech':
-                text, marker_id, cue = self.offer_readback(replace(run.proposal, turn=run.user_turn), uuid4().hex)
+                offer = await self.offer_readback(replace(run.proposal, turn=run.user_turn), uuid4().hex)
+                if offer is None:
+                    return
+                text, marker_id, cue = offer
                 if marker_id:
-                    if run.proposal.name == 'send_prompt':
-                        topic_id, rev = run.proposal.target[:2]
-                        await self.session.rtvi.send_server_message({'t': 'show_draft', 'd': {'id': topic_id, 'rev': rev}})
                     # The normal response envelope owns the busy gate and reply snapshot.
                     # The marker follows the end so the replay is committed before it binds.
                     response.request_messages = messages[:]
@@ -2766,6 +3472,10 @@ def runtime_types():
                 # A bare "No" to the approval question needs no model: it decides nothing, and the
                 # model tends to claim a decision ("Denied.").
                 await self.push_frame(TTSSpeakFrame(APPROVAL_DECLINED_REPLY))
+                return
+            if run and run.prompt_send_cue and self.run_source == 'speech':
+                self.session.pending_proposal = replace(run.proposal, cue_given=True)
+                await self.push_frame(TTSSpeakFrame(PROMPT_SEND_CUE))
                 return
             if response and response.turn is not None:
                 self.session.llm_calls += 1
@@ -3034,8 +3744,11 @@ def notify_held(since):
 
 class Session:
     _pending_metrics = None
+    _draft_display = None
     pending_proposal = None
     readback_debt = False
+    approvals = None
+    event_generation = 0
 
     def __init__(self, rt, models, connection, call_log=None):
         self.started = time.time()
@@ -3060,7 +3773,6 @@ class Session:
         self.events = EventQueue()
         self.wake = asyncio.Event()
         self.user_speaking = self.bot_speaking = self.busy = self.llm_running = self.reply_open = False
-        self.event_generation = 0
         self.offline_spoken = False
         self.voice_mode = 'server'
         self.turn = 0
@@ -3099,6 +3811,10 @@ class Session:
         self.close_task = None
         self.on_closed = None
 
+        async def declare_approval_binding(peer):
+            # The page sends approval tickets and accepts approval calls only after this declaration.
+            await self.rtvi.send_server_message({'t': 'approval_binding', 'd': {'peer': peer.pc_id}})
+
         @self.rtvi.event_handler('on_client_message')
         async def client_message(processor, message):
             await self.client_message(message.type, message.data)
@@ -3106,6 +3822,8 @@ class Session:
         @self.rtvi.event_handler('on_client_ready')
         async def client_ready(processor):
             self.wake.set()
+            # Again here: the data channel is open for certain once the client's ready message has arrived.
+            await declare_approval_binding(self.connection)
 
         @self.worker.event_handler('on_pipeline_started')
         async def pipeline_started(worker, frame):
@@ -3119,6 +3837,7 @@ class Session:
         async def connected(transport, peer):
             if self.loop_task is None and self.close_task is None:
                 self.loop_task = asyncio.create_task(measure_loop_lag(), name='friday-loop-lag')
+            await declare_approval_binding(peer)
 
         @transport.event_handler('on_client_disconnected')
         async def disconnected(transport, peer):
@@ -3194,6 +3913,30 @@ class Session:
             await self.send_idle()
         self.wake.set()
 
+    async def show_draft(self, topic, rev, *, wait_for_display):
+        data = {'id': topic, 'rev': rev}
+        pending = None
+        if wait_for_display:
+            # A replay of the same revision must get its own receipt.
+            data['request'] = uuid4().hex
+            receipt = asyncio.get_running_loop().create_future()
+            pending = self._draft_display = (data, receipt)
+
+        async def dispatch():
+            await self.rtvi.send_server_message({'t': 'show_draft', 'd': data})
+            return await receipt if pending else False
+
+        try:
+            return await bounded(dispatch(), DRAFT_DISPLAY_TIMEOUT)
+        except asyncio.TimeoutError:
+            return False
+        except Exception as exc:
+            print(f'Friday could not show draft: {type(exc).__name__}', file=sys.stderr, flush=True)
+            return False
+        finally:
+            if pending and self._draft_display is pending:
+                self._draft_display = None
+
     async def client_message(self, kind, data):
         if not isinstance(data, dict):
             return
@@ -3251,12 +3994,29 @@ class Session:
                                             separators=(',', ':')), file=sys.stderr, flush=True)
         elif kind == 'spoken':
             await self.tts.spoken(data)
+        elif kind == 'draft_shown':
+            pending = self._draft_display
+            if pending and type(data.get('rev')) is int:
+                expected, receipt = pending
+                if data == expected and not receipt.done():
+                    receipt.set_result(True)
         elif kind == 'stats':
             stats = filter_net_stats(data)
             if stats:
                 print('Friday net ' + json.dumps(stats, separators=(',', ':')), file=sys.stderr, flush=True)
         elif kind == 'state':
-            self.state = json.loads(json.dumps(data))
+            state = json.loads(json.dumps(data))
+            self.send_binding = state.pop('send_binding', False) is True
+            self.approvals = None
+            if 'approvals' in state:
+                entries = state.pop('approvals')
+                keys = ('chat', *APPROVAL_BINDING_FIELDS)
+                self.approvals = [
+                    {key: entry[key] for key in keys} for entry in entries
+                    if isinstance(entry, dict) and all(isinstance(entry.get(key), str) and entry[key].strip()
+                                                      for key in keys)
+                ] if isinstance(entries, list) else []
+            self.state = state
         elif kind == 'note' and isinstance(data.get('text'), str):
             self.notes.append(data['text'])
             del self.notes[:-5]
@@ -3400,6 +4160,10 @@ def create_app():
     async def health():
         return {'ok': models is not None, 'llm': await models.llm_health() if models else False,
                 'stt': models is not None, 'tts': models is not None}
+
+    @app.get('/stores')
+    async def stores():
+        return {'stores': paths.shared_roots()}
 
     @app.post('/offer')
     async def offer(request: Request):

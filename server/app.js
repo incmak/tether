@@ -310,6 +310,13 @@ function until(seconds) {
   return days >= 2 ? days + 'd' : days === 1 ? '1d ' + (hours - 24) + 'h' : hours ? hours + 'h ' + (minutes % 60) + 'm' : minutes + 'm';
 }
 function drawCombo() {
+  const combo = document.querySelector('#usage-combo');
+  if (usageData.billing === 'Gemini API key') {
+    combo.textContent = 'API key';
+    combo.title = 'Gemini API key · usage in Google AI Studio';
+    combo.setAttribute('aria-label', combo.title);
+    return;
+  }
   const rows = [], parts = [];
   for (const item of meters()) {
     const row = document.createElement('span'); row.className = 'um-row' + (item.percent == null ? ' um-off' : '');
@@ -319,7 +326,6 @@ function drawCombo() {
     bar.append(fill); row.append(label, bar); rows.push(row);
     parts.push(item.key + ' ' + (item.percent == null ? 'n/a' : Math.round(item.percent) + '%'));
   }
-  const combo = document.querySelector('#usage-combo');
   combo.replaceChildren(...rows); combo.title = parts.join(' · ');
   combo.setAttribute('aria-label', 'Usage: ' + parts.join(', '));
 }
@@ -335,7 +341,13 @@ function usageDetails() {
     line.append(title, bar, label); details.append(line);
   };
   const heading = document.createElement('p'); heading.textContent = (agentNames[agent] || agent) + (usageData.model ? ' · ' + usageData.model : ''); heading.className = 'usage-title'; details.append(heading);
+  if (usageData.billing === 'Gemini API key') {
+    const note = document.createElement('p');
+    note.textContent = 'Gemini API key · usage in Google AI Studio';
+    details.append(note);
+  }
   for (const item of meters()) {
+    if (usageData.billing === 'Gemini API key' && (item.key !== 'C' || item.percent == null)) continue;
     const percent = item.percent == null ? 'n/a' : Math.round(item.percent) + '%';
     const extra = item.detail || (item.renewed ? 'renewed' : item.resets ? 'resets in ' + until(item.resets) : '');
     row(item.name, item.percent, percent + (extra ? ' · ' + extra : ''));
@@ -626,28 +638,57 @@ latest.addEventListener('click', bottom);
 addEventListener('scroll', () => { if (!latest.hidden && nearBottom()) latest.hidden = true; }, {passive: true});
 // Live screen: a read-only view of the tmux pane itself, for anything the chat view does not show.
 const screenDialog = document.querySelector('#screen-dialog'), screenText = document.querySelector('#screen-text'), screenMeta = document.querySelector('#screen-meta');
-let screenTimer = null, screenLines = 80, screenBusy = false, screenLast = '';
-async function refreshScreen() {
-  if (screenBusy || !screenDialog.open || document.hidden || !selected) return;
-  screenBusy = true;
+let screenTimer = null, screenLines = 80, screenBusy = null, screenLast = '';
+const screenTimeOptions = {hour: '2-digit', minute: '2-digit', second: '2-digit'};
+const screenBrowserTime = new Intl.DateTimeFormat([], {...screenTimeOptions, timeZoneName: 'short'});
+let screenZoneLoad;
+async function loadScreenZone(previous) {
+  let prefs;
   try {
-    const response = await fetch('/mobile/api/screen?session=' + encodeURIComponent(selected) + '&lines=' + screenLines, {cache: 'no-store'});
-    if (!response.ok || !response.headers.get('content-type')?.includes('application/json')) throw new Error('Could not read the screen.');
-    const data = await response.json();
-    const selection = getSelection();
-    const selecting = selection && !selection.isCollapsed && screenText.contains(selection.anchorNode);
-    if (data.text !== screenLast && !selecting) {   // never replace text while someone is selecting it to copy
-      const follow = screenText.scrollHeight - screenText.scrollTop - screenText.clientHeight < 60;
-      screenText.textContent = data.text; screenLast = data.text;
-      if (follow) screenText.scrollTop = screenText.scrollHeight;
+    const response = await fetch('/mobile/api/prefs', {cache: 'no-store'});
+    const type = response.headers.get('content-type')?.split(';', 1)[0].trim().toLowerCase();
+    if (!response.ok || type !== 'application/json') return previous;
+    prefs = await response.json();
+  } catch { return previous; }
+  const zone = prefs?.zone;
+  if (typeof zone !== 'string' || !zone) return null;
+  try { return new Intl.DateTimeFormat([], {...screenTimeOptions, timeZone: zone}); }
+  catch (error) {
+    if (!(error instanceof RangeError)) throw error;
+    return null;
+  }
+}
+async function refreshScreen() {
+  const zoneLoad = screenZoneLoad;
+  if (screenBusy === zoneLoad || !screenDialog.open || document.hidden || !selected) return;
+  screenBusy = zoneLoad;
+  try {
+    try {
+      const response = await fetch('/mobile/api/screen?session=' + encodeURIComponent(selected) + '&lines=' + screenLines, {cache: 'no-store'});
+      if (!response.ok || !response.headers.get('content-type')?.includes('application/json')) throw new Error('Could not read the screen.');
+      const data = await response.json();
+      if (!screenDialog.open || zoneLoad !== screenZoneLoad) return;
+      const selection = getSelection();
+      const selecting = selection && !selection.isCollapsed && screenText.contains(selection.anchorNode);
+      if (data.text !== screenLast && !selecting) {   // never replace text while someone is selecting it to copy
+        const follow = screenText.scrollHeight - screenText.scrollTop - screenText.clientHeight < 60;
+        screenText.textContent = data.text; screenLast = data.text;
+        if (follow) screenText.scrollTop = screenText.scrollHeight;
+      }
+    } catch (error) {
+      if (screenDialog.open && zoneLoad === screenZoneLoad) screenMeta.textContent = error.message;
+      return;
     }
-    screenMeta.textContent = 'updated ' + new Date().toLocaleTimeString([], {hour: '2-digit', minute: '2-digit', second: '2-digit'});
-  } catch (error) { screenMeta.textContent = error.message; }
-  finally { screenBusy = false; }
+    const formatter = await zoneLoad;
+    if (screenDialog.open && zoneLoad === screenZoneLoad) {
+      screenMeta.textContent = 'updated ' + (formatter || screenBrowserTime).format(new Date());
+    }
+  } finally { if (screenBusy === zoneLoad) screenBusy = null; }
 }
 function openScreen() {
   if (!selected) return;
   screenLast = ''; screenText.textContent = ''; screenMeta.textContent = 'loading…';
+  screenZoneLoad = loadScreenZone(screenZoneLoad);
   screenDialog.showModal(); refreshScreen();
   clearInterval(screenTimer); screenTimer = setInterval(refreshScreen, 1000);
   setTimeout(() => { screenText.scrollTop = screenText.scrollHeight; }, 300);
@@ -860,7 +901,8 @@ async function openModelSheet() {
     const data = await modelRequest('/mobile/api/model-options', {session, thread: conversation});
     if (!modelSheet.open) return;
     const current = data.models.find(model => model.current) || data.models[0];
-    modelBase = {model: current?.id, effort: data.current_effort || null};
+    // Row ids are list positions. The label lets the server refuse when the row now holds another model.
+    modelBase = {model: current?.id, effort: data.current_effort || null, labels: new Map(data.models.map(model => [model.id, model.label]))};
     modelsWithoutEffort = new Set(data.models.filter(model => model.effort === false).map(model => model.id));
     modelChoice = modelBase.model; effortChoice = modelBase.effort;
     for (const model of data.models) {
@@ -887,7 +929,9 @@ msApply.addEventListener('click', async () => {
   const session = selected, conversation = thread;
   msApply.disabled = true; msNote.textContent = 'Applying… the agent is being switched.';
   try {
+    // active: an effort change for the current model must not switch to another model when the list is old.
     const data = await modelRequest('/mobile/api/model', {session, thread: conversation, model: modelChoice,
+      label: modelBase.labels.get(modelChoice), active: modelChoice === modelBase.model,
       effort: effortChoice && effortChoice !== modelBase.effort && !modelsWithoutEffort.has(modelChoice) ? effortChoice : null});
     modelSheet.close(); showNotice(data.message || 'Model changed.', true); refresh();
   } catch (error) { msNote.textContent = error.message; paintModelSheet(); }

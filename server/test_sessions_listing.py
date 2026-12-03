@@ -8,9 +8,11 @@ import tempfile
 import threading
 import unittest
 from unittest.mock import Mock, patch
+from concurrent.futures import ThreadPoolExecutor
 
 import paths
 import server
+import terminal_input
 from own_time import own_time
 
 
@@ -30,7 +32,7 @@ class ListingParentsTests(unittest.TestCase):
         self.enterContext(patch.object(server, 'sessions', return_value=self.entries))
         self.enterContext(patch.object(server, 'session_row', side_effect=lambda entry: {'id': entry['id']}))
         self.enterContext(patch.object(server, 'settings', return_value={'thread': None}))
-        self.enterContext(patch.object(server.groups, 'all_groups', return_value={}))
+        self.enterContext(patch.object(server.groups, 'list_layouts', return_value=({}, {})))
         self.enterContext(patch.object(server.auto_resume, 'notice', return_value={'failed': False}))
         self.enterContext(patch.object(server.review_links, 'reviewed_by', return_value={'%1': ['%5']}))
         self.enterContext(patch.object(server.review_links, 'paused', return_value={}))
@@ -44,7 +46,7 @@ class ListingParentsTests(unittest.TestCase):
     def tmux_rows(self, rows, returncode=0, *, roles=None, grouping=None):
         roles, grouping = roles or {}, grouping or {}
         self.run.return_value = subprocess.CompletedProcess(
-            [], returncode, stdout=''.join(f'{pane}\t{grouping.get(pane, "")}\t{roles.get(pane, "")}\t{raw}\t$1\t\t\t\n'
+            [], returncode, stdout=''.join(f'{pane}\t{grouping.get(pane, "")}\t{roles.get(pane, "")}\t{raw}\t$1\t\t\t\t\n'
                                           for pane, raw in rows))
 
     def test_valid_parent_records_use_one_tmux_call(self):
@@ -55,8 +57,22 @@ class ListingParentsTests(unittest.TestCase):
         self.assertEqual(rows['%1']['reviewers'], ['%5'])
         self.assertNotIn('parent', rows['%1'])
         self.run.assert_called_once_with(
-            [paths.TMUX, 'list-panes', '-a', '-F', '#{pane_id}\t#{@group_by}\t#{@tether_role}\t#{@tether_helper}\t#{session_id}\t#{@tether_done}\t#{@tether_reopened}\t#{@tether_done_at}'],
+            [paths.TMUX, 'list-panes', '-a', '-F', '#{pane_id}\t#{@group_by}\t#{@tether_role}\t#{@tether_helper}\t#{session_id}\t#{@tether_done}\t#{@tether_reopened}\t#{@tether_done_at}\t#{@tether_done_by}'],
             capture_output=True, text=True, timeout=5)
+
+    def test_saved_review_grant_is_listed_for_current_conversation_only(self):
+        self.tmux_rows([])
+        thread = self.entries[0]['thread']
+        caps = [dict(cap=True, worker='%1', worker_thread=value, saved_at=0, paused=True,
+                     counts={'%2:': {'rounds': rounds}})
+                for value, rounds in ((thread, 3), ('17b9c72a-a916-46a0-bc10-bc41a8c6249a', 4))]
+        self.review_file.write_text(json.dumps(caps))
+        rows = self.listing()
+        self.assertEqual(rows['%1']['review_grant'],
+                         {'rounds': 3, 'limit': 3, 'token': ':0:3', 'thread': thread})
+        self.assertNotIn('review_grant', rows['%2'])
+        with patch.object(server.review_links, 'grantable', side_effect=OSError('store unreadable')):
+            self.assertNotIn('review_grant', self.listing()['%1'])
 
     def test_invalid_parent_records_are_ignored(self):
         for raw in ('{', '[]', json.dumps(dict(self.record, sent_at=True)),
@@ -161,9 +177,120 @@ class ListingParentsTests(unittest.TestCase):
                 self.assertNotIn('parent', rows['%2'])
 
 
+class SessionContextTests(unittest.TestCase):
+    def setUp(self):
+        self.folder = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.enterContext(patch.object(server.agents, 'METRICS', self.folder))
+        self.enterContext(patch.object(server.antigravity, 'CACHE', self.folder))
+        self.enterContext(patch.object(server.antigravity.procinfo, 'start_ms', return_value=1000))
+        self.enterContext(patch.object(server, 'STATUS_CACHE', {}))
+        self.enterContext(patch.object(server, 'track'))
+        self.enterContext(patch.object(server, 'tab_folder', return_value=''))
+        self.enterContext(patch.object(server.tab_brief.STORE, 'get', return_value=None))
+        self.enterContext(patch.object(server.attention.STORE, 'ask', return_value=None))
+        self.claude = {'id': '%1', 'agent': 'claude', 'thread': 'claude-thread'}
+        self.agy = {'id': '%2', 'agent': 'antigravity', 'thread': 'agy-thread', 'process_start': '100'}
+        self.rollout = self.folder / 'codex.jsonl'
+        self.codex = {'id': '%3', 'agent': 'codex', 'thread': 'codex-thread',
+                      'codex_binding': 'open', 'transcript': str(self.rollout)}
+
+    def report(self, entry, percent, **changes):
+        thread = entry['thread']
+        report = {'conversation_id': thread, 'reported_at': 2,
+                  'context_window': {'used_percentage': percent}, **changes}
+        (self.folder / (thread + '.json')).write_text(json.dumps(report))
+
+    def append_event(self, kind='token_count', **payload):
+        with self.rollout.open('a') as stream:
+            stream.write(json.dumps({'type': 'event_msg', 'payload': {'type': kind, **payload}}) + '\n')
+
+    def append_context(self, tokens, limit=10000):
+        self.append_event(info={'last_token_usage': {'total_tokens': tokens},
+                                'total_token_usage': {'total_tokens': 1000000}, 'model_context_window': limit})
+
+    def context(self, entry):
+        return server.session_row(entry)['context_percent']
+
+    def test_session_rows_report_each_agents_own_unrounded_percent(self):
+        self.report(self.claude, 79.99)
+        self.report(self.agy, 82.5)
+        self.append_context(8000)
+        rows = server.session_rows([self.claude, self.agy, self.codex])
+        self.assertEqual([row['context_percent'] for row in rows], [79.99, 82.5, 80])
+
+    def test_missing_stale_and_invalid_reports_do_not_warn(self):
+        self.report(self.claude, 95)
+        for changes in ({'thread': 'other-claude'}, {'pending_conversation': True}, {'agent': 'shell'}):
+            with self.subTest(changes=changes):
+                self.assertIsNone(self.context(dict(self.claude, **changes)))
+        for changes in ({'conversation_id': 'other-agy'}, {'reported_at': 0.5}, {'context_window': None}):
+            with self.subTest(changes=changes):
+                self.report(self.agy, 95, **changes)
+                self.assertIsNone(self.context(self.agy))
+        for percent in (None, True, float('nan'), float('inf'), '90'):
+            with self.subTest(percent=percent):
+                self.report(self.claude, percent)
+                self.assertIsNone(self.context(self.claude))
+
+    def test_codex_context_follows_the_rollout_and_reuses_the_cached_position(self):
+        self.append_context(9000)
+        self.append_event('task_complete')
+        with self.rollout.open('a') as stream:
+            stream.write(json.dumps({'type': 'response_item', 'payload': {'output': 'x' * (300 * 1024)}}) + '\n')
+        self.assertEqual(self.context(self.codex), 90)
+        self.append_event(info=None)  # An account-only update keeps the preceding conversation usage.
+        self.append_event(info={})
+        with patch.object(terminal_input, '_rollout_read', wraps=terminal_input._rollout_read) as read:
+            self.assertEqual(self.context(self.codex), 90)
+            self.assertLess(sum(call.args[1] for call in read.call_args_list), 1024)
+            read.reset_mock()
+            self.assertEqual(self.context(self.codex), 90)
+            read.assert_not_called()
+        self.append_context(7999)
+        self.assertAlmostEqual(self.context(self.codex), 79.99)
+        self.append_context(9000, None)
+        self.assertIsNone(self.context(self.codex))
+        replacement = self.rollout.with_suffix('.new')
+        replacement.write_text('')
+        replacement.replace(self.rollout)
+        self.assertIsNone(self.context(self.codex))
+
+    def test_codex_suppresses_context_while_the_conversation_is_unconfirmed(self):
+        self.append_context(9500)
+        for changes in ({'codex_binding': 'guess'}, {'pending_conversation': True}, {'ambiguous': True}):
+            with self.subTest(changes=changes):
+                self.assertIsNone(self.context(dict(self.codex, **changes)))
+
+    def test_codex_banner_changes_sidebar_context_without_changing_status_payloads(self):
+        entry = dict(self.codex, writable=True, owner_pid=1)
+        self.append_context(9500)
+        captures = Path(__file__).parent / 'fixtures'
+        cases = (('codex_0.170.0_restart/idle.ansi', None),
+                 ('codex_0.170.0_restart/idle_narrow.ansi', None),
+                 ('codex_0.170.0_working/idle_reply_is_status_line.ansi', 95))
+        for name, expected in cases:
+            with self.subTest(screen=name), \
+                    patch.object(server, 'STATUS_CACHE', {}), own_time(server, monotonic=Mock(return_value=100)), \
+                    patch.object(terminal_input, 'capture', return_value=(captures / name).read_text()) as read, \
+                    patch.object(terminal_input, 'login_capture', return_value=''), \
+                    patch.object(terminal_input, '_live_status', return_value={'state': 'Idle', 'approval': None}), \
+                    patch.object(server, 'marked_snapshot', return_value={'messages': [], 'busy': False}):
+                payload = server.chat_payload(entry)
+                self.assertEqual(payload['state'], 'Idle')
+                self.assertNotIn('_codex_fresh', payload)
+                read.reset_mock()
+                self.assertEqual(server.shared_status(entry), {'state': 'Idle', 'approval': None})
+                row = server.session_row(entry)
+                self.assertEqual(row['context_percent'], expected)
+                self.assertNotIn('_codex_fresh', row)
+                read.assert_called_once()
+
+
 class SessionsListingTests(unittest.TestCase):
     def setUp(self):
-        server.LISTING_CACHE.update(at=0.0, generation=None, body=b'', tag='')
+        self.enterContext(patch.object(server, 'LISTING_CACHE', dict(at=0.0, generation=None, body=b'', tag='')))
+        self.enterContext(patch.object(server, 'SESSIONS_CACHE', [0.0, []]))
+        self.enterContext(patch.object(server, 'SESSIONS_GENERATION', [0]))
         self.builds = 0
         self.rows = [{'id': '%1', 'state': 'Idle'}]
 
@@ -225,6 +352,29 @@ class SessionsListingTests(unittest.TestCase):
             for thread in threads:
                 thread.join(2)
         self.assertEqual(self.builds, 1)
+
+    def test_http_read_uses_recent_json_while_discovery_is_in_progress(self):
+        first = self.route()
+        self.clock[0] += 2
+        started, release = threading.Event(), threading.Event()
+
+        def slow():
+            started.set()
+            if not release.wait(10):
+                raise AssertionError('Test did not release listing')
+            return {'sessions': [{'id': '%2'}], 'default_thread': None}
+
+        with patch.object(server, 'build_listing', side_effect=slow) as build, ThreadPoolExecutor(2) as pool:
+            rebuilding = pool.submit(self.route)
+            try:
+                self.assertTrue(started.wait(2))
+                follower = pool.submit(self.route, first[1]['ETag'])
+                status, _, body = follower.result(2)
+                self.assertEqual((status, body), (304, b''))
+                build.assert_called_once_with()
+            finally:
+                release.set()
+            self.assertNotEqual(rebuilding.result(2)[1]['ETag'], first[1]['ETag'])
 
     def test_a_write_during_a_build_is_not_cached_as_new(self):
         gate, started = threading.Event(), threading.Event()

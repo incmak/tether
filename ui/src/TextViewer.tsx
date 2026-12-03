@@ -9,10 +9,11 @@ import { useHost } from './host'
 import { NetworkError, reach } from './api'
 import { saveText, SaveError, sha256Hex } from './textEdit'
 import type { EditorHandle } from './textEdit'
+import { loadLazyModule } from './staleChunk'
 import './TextEditor.css'
 
-const SourceEditor = lazy(() => import('./SourceEditor'))
-const RichEditor = lazy(() => import('./RichEditor'))
+const SourceEditor = lazy(() => loadLazyModule(import('./SourceEditor')))
+const RichEditor = lazy(() => loadLazyModule(import('./RichEditor')))
 
 /** repo: false when the file is known to be outside a Git repository. Markdown there opens in the formatted editor.
  *  edit: open straight in the editor; Done then closes the viewer. */

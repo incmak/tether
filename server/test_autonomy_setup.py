@@ -234,6 +234,11 @@ class Ping(Base):
         self.assertIsNotNone(urgent_ping._argv({'pane': '%1', 'name': 'Tab'}))
         self.assertEqual(setup.ping_status()['state'], 'on')
 
+    def test_saving_ping_keeps_the_ask_digest_switch(self):
+        setup._write_ping({'ask_digest_enabled': False})
+        self.save(fields={'space': 'dm'})
+        self.assertIs(urgent_ping._config()['ask_digest_enabled'], False)
+
     def test_disable_missing_config(self):
         setup.disable_ping()
         self.assertEqual(self.config(), {'enabled': False})

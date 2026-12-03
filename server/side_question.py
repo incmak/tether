@@ -171,11 +171,11 @@ def _fetch(entry, state, copy, save):
             pass
 
 
-def observe(entry, screen, styled=None, now=None, copy=copy_answer, save=None, start=None):
+def observe(entry, screen, styled=None, now=None, copy=copy_answer, save=None, start=None, *, parse_screen=None):
     """The attention card for an open /btw overlay, or None. Starts one background fetch per answer."""
     if entry.get('agent') != 'claude':
         return None
-    found = detect(screen, styled)
+    found = parse_screen(detect, screen, styled) if parse_screen else detect(screen, styled)
     key = entry['id']
     if not found and key not in _seen:
         return None  # the usual case: no clock read, no lock
@@ -214,7 +214,8 @@ def observe(entry, screen, styled=None, now=None, copy=copy_answer, save=None, s
         run(lambda: _fetch(entry, state, copy, save))
     body = answer or found['text']
     card = {'id': hashlib.sha256(('side' + question).encode()).hexdigest(), 'reason': 'side', 'requiresResponse': False,
-            'question': question, 'text': '' if coming else body, 'pending': not found['done'] or coming, 'markdown': bool(answer),
+            'question': question, 'text': '' if coming else body, 'pending': not found['done'] or coming,
+            'answering': not found['done'], 'markdown': bool(answer),
             'fork': found['done'] and found['fork']}
     return card
 

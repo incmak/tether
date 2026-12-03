@@ -18,7 +18,7 @@ const load = (file, deps = {}, extra = '') => {
 const paneState = load('src/paneState.ts')
 const items = load('src/backlogItems.ts')
 const zone = load('src/zone.ts')
-const m = load('src/factoryModel.ts', { './paneState': paneState, './zone': zone })
+const m = load('src/factoryModel.ts', { './backlogItems': items, './paneState': paneState, './zone': zone })
 
 test('a date-only deploy line keeps its written day in New York', () => {
   const dateOnly = { day: '2026-11-21', at: Date.parse('2026-11-20T18:30Z') / 1000, timed: false }
@@ -58,6 +58,16 @@ function floor(panes, tools = {}, extra = {}) {
   return m.buildFloor({ panes, rows: items.parseBacklog(backlog), data: { now: NOW / 1000, tools, deployed: [], commits: [], ...extra }, now: NOW })
 }
 const byId = (result, id) => result.tasks.find(task => task.id === id)
+
+test('a Doing chat keeps its task after it moves to a new pane', () => {
+  const rows = items.parseBacklog('- [ ] Fix sync #B81\n  - Doing: claude · pane %12 · chat abc-123')
+  const reused = pane('%12', { thread: 'other', pane_name: 'Old pane' })
+  const resumed = pane('%18', { thread: 'abc-123', pane_name: 'Sync fix', state: 'Working' })
+  const task = panes => byId(m.buildFloor({ panes, rows, data: null, now: NOW }), 'B81')
+  assert.deepEqual(task([reused, resumed]).agents.map(agent => agent.pane.id), ['%18'])
+  assert.match(task([reused, resumed]).why, /Doing line names Sync fix/)
+  assert.match(task([reused]).why, /Doing tab %12 is closed/)
+})
 const exactStamps = JSON.parse(readFileSync('../server/fixtures/zone_exact_stamps.json', 'utf8'))
 
 for (const { zone, instant, stamp } of exactStamps) {
@@ -185,6 +195,49 @@ test('the same Done stamp and deployment clock follow Kolkata and New York indep
   assert.equal(at([], { agent: 'antigravity' }).why, none.why)
   assert.equal(at([tool('run_command', 'python3 -m unittest -q')], { agent: 'antigravity' }).phase, 'verify')
 }
+
+// Tool order from server/fixtures/antigravity_1.5.19/transcript.jsonl.
+const agyTools = [
+  tool('read_file', '.'),
+  tool('read_file', 'calc.py'),
+  tool('update_steps', ''),
+  tool('run_command', 'ls -la /workspace/agyrun'),
+  tool('run_command', 'grep -rn "beta" /workspace/agyrun'),
+  tool('read_file', '/workspace/agyrun/calc.py'),
+  tool('update_steps', ''),
+  tool('edit_file', '/workspace/agyrun/calc.py'),
+  tool('write_file', '/workspace/agyrun/hello.txt'),
+  tool('update_steps', ''),
+  tool('run_command', "cd /workspace/agyrun && python3 -c 'import calc; print(calc.add(2,3))'"),
+  tool('update_steps', ''),
+]
+
+test('Antigravity fixture through step 6 is Spec', () => {
+  assert.equal(m.phaseOfTools(agyTools.slice(0, 6)).phase, 'spec')
+})
+
+test('Antigravity fixture edits put the task in Build through step 11', () => {
+  const afterEdits = m.phaseOfTools(agyTools.slice(0, 9))
+  assert.equal(afterEdits.phase, 'build')
+  assert.equal(afterEdits.why, 'edits files: write_file /workspace/agyrun/hello.txt')
+  assert.equal(m.phaseOfTools(agyTools.slice(0, 8)).why, 'edits files: edit_file /workspace/agyrun/calc.py')
+})
+
+test('Antigravity fixture remains in Build after the Python smoke check', () => {
+  const result = m.phaseOfTools(agyTools)
+  assert.equal(result.phase, 'build')
+  assert.equal(result.why, 'edits files: write_file /workspace/agyrun/hello.txt')
+})
+
+test('Antigravity write alone is Build with file edit evidence', () => {
+  assert.deepEqual(m.phaseOfTools([tool('write_file', 'hello.txt')]), {
+    phase: 'build', why: 'edits files: write_file hello.txt',
+  })
+})
+
+test('Antigravity viewer and search calls are Spec', () => {
+  assert.equal(m.phaseOfTools([tool('view_file', 'calc.py'), tool('grep_search', 'beta')]).phase, 'spec')
+})
 
 // A working reviewer puts the task in Review; a DEPLOYED.md line puts an open item in Deploy.
 {

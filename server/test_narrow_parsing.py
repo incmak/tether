@@ -41,13 +41,32 @@ class StyledInputTests(unittest.TestCase):
         terminal.empty_prompt({'id': '%test', 'agent': 'codex'}, run)
         self.assertTrue(all('-e' in argv for argv in run.commands if argv[1] == 'capture-pane'))
 
+    def test_codex_ultra_prompt_accepts_placeholders_and_preserves_drafts(self):
+        entry = {'id': '%test', 'agent': 'codex'}
+        fixtures = Path(__file__).parent / 'test_fixtures' / 'pickers'
+        for width in (32, 120):
+            plain = (fixtures / f'codex_0.170.0_receipt_ultra_{width}x40.txt').read_text()
+            styled = plain.replace('Ask Codex to do anything', '\x1b[2mAsk Codex to do anything\x1b[22m')
+            with self.subTest(width=width):
+                self.assertTrue(terminal.codex_composer_ready(plain))
+                terminal.empty_prompt(entry, Screen(plain, width))
+                terminal.empty_prompt(entry, Screen(styled, width), read_only=True)
+                draft = plain.replace('Ask Codex to do anything', 'keep this draft')
+                with self.assertRaises(terminal.DraftError):
+                    terminal.empty_prompt(entry, Screen(draft, width))
+                self.assertFalse(terminal.codex_composer_ready(plain.replace('U L T R A', 'unknown footer')))
+                lines = ['  GPT-6.2-Sol ultra · ~/project' if line.strip() == 'U L T R A' else line
+                         for line in plain.splitlines()]
+                self.assertTrue(terminal.codex_composer_ready('\n'.join(lines)))
+
     def test_cut_rotating_placeholders_use_style_for_every_agent(self):
         for agent, marker in (('claude', '❯'), ('codex', '›'), ('antigravity', '>')):
             for width in (20, 22, 30, 40, 80):
                 for hint in ('Ask about the current project and its tests', 'Another hint with no known wording'):
                     text = hint[:width - 2]
                     with self.subTest(agent=agent, width=width, text=text):
-                        run = Screen(f'\x1b[1m{marker}\x1b[0m \x1b[2m{text}\x1b[0m\n────\n', width)
+                        top = '────\n' if agent == 'antigravity' else ''
+                        run = Screen(f'{top}\x1b[1m{marker}\x1b[0m \x1b[2m{text}\x1b[0m\n────\n', width)
                         self.assertFalse(any(terminal.prompt_draft({'id': '%test', 'agent': agent}, run)))
 
     def test_typed_placeholder_words_are_still_a_draft(self):
@@ -56,20 +75,22 @@ class StyledInputTests(unittest.TestCase):
                 ('codex', '›', 'Ask Codex to do anything'),
                 ('antigravity', '>', 'Auto mode: edits & safe commands')):
             with self.subTest(agent=agent):
-                run = Screen(f'\x1b[1m{marker}\x1b[0m {hint}\n────\n')
+                top = '────\n' if agent == 'antigravity' else ''
+                run = Screen(f'{top}\x1b[1m{marker}\x1b[0m {hint}\n────\n')
                 self.assertEqual(terminal.prompt_draft({'id': '%test', 'agent': agent}, run), [hint])
 
     def test_antigravity_cut_hint_colour_needs_no_mode_words_or_ellipsis(self):
-        run = Screen('\x1b[38;5;111m>\x1b[39m \x1b[38;5;109mAuto mo\x1b[39m\n────\n', 20)
+        run = Screen('────\n\x1b[38;5;111m>\x1b[39m \x1b[38;5;109mAuto mo\x1b[39m\n────\n', 20)
         self.assertEqual(terminal.prompt_draft({'id': '%test', 'agent': 'antigravity'}, run), [])
 
     def test_wrapped_dim_input_and_mixed_typed_continuation(self):
         for agent, marker in (('claude', '❯'), ('codex', '›'), ('antigravity', '>')):
             entry = {'id': '%test', 'agent': agent}
             with self.subTest(agent=agent):
-                run = Screen(f'\x1b[2m{marker} a wrapped hint\n  with more words\x1b[0m\n────\n', 20)
+                top = '────\n' if agent == 'antigravity' else ''
+                run = Screen(f'{top}\x1b[2m{marker} a wrapped hint\n  with more words\x1b[0m\n────\n', 20)
                 self.assertFalse(any(terminal.prompt_draft(entry, run)))
-                run = Screen(f'{marker} \x1b[2ma hint\x1b[22m\n  typed continuation\n────\n', 20)
+                run = Screen(f'{top}{marker} \x1b[2ma hint\x1b[22m\n  typed continuation\n────\n', 20)
                 self.assertTrue(any(terminal.prompt_draft(entry, run)))
 
     def test_colour_parameters_do_not_change_faint_attribute(self):
@@ -172,7 +193,8 @@ class NarrowControlTests(unittest.TestCase):
         for agent, marker in (('claude', '❯'), ('codex', '›'), ('antigravity', '>')):
             with self.subTest(agent=agent), patch.object(terminal, 'verify'), \
                     patch.object(terminal, 'live_status', return_value={'state': 'Idle'}):
-                run = Screen(f'{marker} keep this draft\n────\n', 22)
+                top = '────\n' if agent == 'antigravity' else ''
+                run = Screen(f'{top}{marker} keep this draft\n────\n', 22)
                 with self.assertRaises(terminal.DraftError):
                     model_picker.open_picker({'id': '%test', 'agent': agent}, run=run, sleep=lambda _: None)
                 self.assertTrue(all(argv[1] == 'capture-pane' for argv in run.commands))
@@ -265,7 +287,7 @@ class NarrowControlTests(unittest.TestCase):
                      [{'id': 'Model with a cut name', 'selected': True}, {'id': 'Model with a cut name', 'selected': False}]):
             with self.subTest(rows=rows), patch.object(model_picker, 'press') as press:
                 with self.assertRaises(model_picker.PickerError):
-                    model_picker.move_to(entry, rows[0]['id'], fetch=lambda: {'rows': rows})
+                    model_picker.move_to(entry, rows[0]['id'], screen={'rows': rows})
                 press.assert_not_called()
 
     def test_hidden_effort_cursor_is_unknown(self):
@@ -318,6 +340,8 @@ class CapturedScreenTests(unittest.TestCase):
                 agent = fixture['agent']
                 initial = next(item for item in self.fixtures if item['agent'] == agent
                                and item['width'] == fixture['width'] and item['kind'] == 'empty')
+                typed = next(item for item in self.fixtures if item['agent'] == agent
+                             and item['width'] == fixture['width'] and item['kind'] == 'typed')
                 state = Screen(initial['screen'], fixture['width'])
                 enters = []
 
@@ -326,7 +350,9 @@ class CapturedScreenTests(unittest.TestCase):
                         self.assertEqual(argv[-1], 'Enter')
                         enters.append(True)
                         state.styled = fixture['screen']
-                    elif argv[1] not in ('load-buffer', 'paste-buffer', 'delete-buffer'):
+                    elif argv[1] == 'paste-buffer':
+                        state.styled = typed['screen'].replace('keep this draft', '/model')
+                    elif argv[1] not in ('load-buffer', 'delete-buffer'):
                         return state(argv, **kwargs)
                     return subprocess.CompletedProcess(argv, 0, '', '')
 

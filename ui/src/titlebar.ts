@@ -1,4 +1,4 @@
-import { useEffect } from 'react'
+import { useEffect, useSyncExternalStore } from 'react'
 import { themeColorHeld } from './schemes'
 
 // Installed desktop app with the title bar hidden: the window controls (close, minimise, the app menu) float over
@@ -57,47 +57,105 @@ function solid(colour: string) {
 }
 
 type Overlay = EventTarget & { visible: boolean; getTitlebarAreaRect: () => DOMRect }
+const windowControlsOverlay = () => (navigator as Navigator & { windowControlsOverlay?: Overlay }).windowControlsOverlay
+
+function subscribeTitlebar(notify: () => void) {
+  const overlay = windowControlsOverlay()
+  overlay?.addEventListener('geometrychange', notify)
+  window.addEventListener('resize', notify)
+  return () => {
+    overlay?.removeEventListener('geometrychange', notify)
+    window.removeEventListener('resize', notify)
+  }
+}
+
+export type TitlebarSides = { left: number; right: number }
+let lastSides: TitlebarSides | null = null
+
+function titlebarSides() {
+  const overlay = windowControlsOverlay()
+  if (!overlay?.visible) return null
+  const { x, width } = overlay.getTitlebarAreaRect()
+  const left = Math.max(0, x)
+  const right = Math.max(0, document.documentElement.clientWidth - x - width)
+  if (lastSides?.left !== left || lastSides.right !== right) lastSides = { left, right }
+  return lastSides
+}
+
+export const useTitlebarSides = () => useSyncExternalStore(subscribeTitlebar, titlebarSides)
 
 export function useWindowControls(shown: boolean) {
   useEffect(() => {
-    const overlay = (navigator as Navigator & { windowControlsOverlay?: Overlay }).windowControlsOverlay
+    const overlay = windowControlsOverlay()
     const root = document.querySelector('.app-shell')
     if (!overlay || !shown || !root) return
     let frame = 0
-    const panels = () => Array.from(document.querySelectorAll<HTMLElement>('.app-shell > *'))
+    const panels = (parent: Element): HTMLElement[] => Array.from(parent.children).flatMap(child =>
+      getComputedStyle(child).display === 'contents' ? panels(child) : child instanceof HTMLElement ? [child] : [])
+    const clearInsets = (panel: HTMLElement) => {
+      panel.removeAttribute('data-wco-below')
+      if (!panel.hasAttribute('data-wco')) return
+      panel.removeAttribute('data-wco')
+      for (const name of ['--wco-l', '--wco-r', '--wco-h']) panel.style.removeProperty(name)
+      if (!panel.style.length) panel.removeAttribute('style')
+    }
+    let watched = new Set<HTMLElement>()
     const measure = () => {
       frame = 0
+      const topPanels = panels(root)
+      const current = new Set([...topPanels, ...root.querySelectorAll<HTMLElement>('.workspace :is(.slot, .panel-column)')])
+      if (watched.size !== current.size || [...watched].some(panel => !current.has(panel))) {
+        for (const panel of watched) {
+          if (current.has(panel)) continue
+          sizes.unobserve(panel)
+          clearInsets(panel)
+        }
+        for (const panel of current) if (!watched.has(panel)) sizes.observe(panel)
+        watched = current
+      }
+      const containers = [...root.querySelectorAll('.workspace :is(.workspace-body, .slots)')]
+      if (containers.length !== watchedContainers.length || containers.some((node, index) => node !== watchedContainers[index])) {
+        slotChanges.disconnect()
+        for (const container of containers) slotChanges.observe(container, { childList: true })
+        watchedContainers = containers
+      }
       const visible = overlay.visible
       const area = overlay.getTitlebarAreaRect()
       let under: HTMLElement | null = null
-      for (const panel of panels()) {
-        const inset = visible ? controlInsets(panel.getBoundingClientRect(), { x: area.x, width: area.width, height: area.height }, window.innerWidth) : null
+      for (const panel of current) {
+        const box = panel.getBoundingClientRect()
+        const inset = visible ? controlInsets(box, { x: area.x, width: area.width, height: area.height }, window.innerWidth) : null
         if (!inset || (!inset.left && !inset.right)) {
-          if (panel.hasAttribute('data-wco')) { panel.removeAttribute('data-wco'); for (const name of ['--wco-l', '--wco-r', '--wco-h']) panel.style.removeProperty(name) }
+          clearInsets(panel)
           continue
         }
         panel.setAttribute('data-wco', (inset.left ? 'l' : '') + (inset.right ? 'r' : ''))
         panel.style.setProperty('--wco-l', `${inset.left}px`)
         panel.style.setProperty('--wco-r', `${inset.right}px`)
         panel.style.setProperty('--wco-h', `${inset.height}px`)
+        // A sliver beside the controls is too small for even the folded bar.
+        if (panel.classList.contains('slot')) panel.toggleAttribute('data-wco-below', box.width - inset.left - inset.right < 180)
       }
       if (visible && area.height > 0) {
         // The panel that shows under the right-hand controls (overlays such as resize handles let clicks through).
         const x = Math.min(window.innerWidth - 2, (area.width > 0 ? area.x + area.width : window.innerWidth) + 8)
-        under = document.elementFromPoint(x, area.height / 2)?.closest<HTMLElement>('.app-shell > *') ?? null
+        for (let node = document.elementFromPoint(x, area.height / 2); node && node !== root; node = node.parentElement) {
+          if (node instanceof HTMLElement && topPanels.includes(node)) { under = node; break }
+        }
       }
       // Glass: the panels draw a patch of --g-wco under the controls (glass.css), so the boxes take that colour.
       const glass = root.getAttribute('data-surface') === 'glass'
-      const patch = glass ? panels().find(panel => panel.hasAttribute('data-wco') && !panel.classList.contains('panel-handles')) : undefined
+      const patch = glass ? topPanels.find(panel => panel.hasAttribute('data-wco') && !panel.classList.contains('panel-handles')) : undefined
       const patchColour = patch ? solid(getComputedStyle(patch, patch.getAttribute('data-wco')!.includes('r') ? '::after' : '::before').backgroundColor) : null
       const colour = visible && under && !themeColorHeld() ? patchColour ?? shownColour(under) : null
       if (colour) document.querySelectorAll<HTMLMetaElement>('meta[name="theme-color"]').forEach(meta => { if (meta.content !== colour) meta.content = colour })
     }
     const later = () => { if (!frame) frame = requestAnimationFrame(measure) }
     const sizes = new ResizeObserver(later)
-    const watch = () => { sizes.disconnect(); for (const panel of panels()) sizes.observe(panel); later() }
+    let watchedContainers: Element[] = []
+    const slotChanges = new MutationObserver(later)
     // Panels come and go (inbox, layout panels), and a layout change moves them without a resize of the window.
-    const changes = new MutationObserver(watch)
+    const changes = new MutationObserver(later)
     changes.observe(root, { childList: true, attributes: true, attributeFilter: ['style', 'class', 'data-grid', 'data-layout', 'data-gap', 'data-backdrop', 'data-fill'] })
     // A scheme or layout theme rewrites its style element and resets the theme-color: measure again after it.
     const themes = new MutationObserver(later)
@@ -108,7 +166,7 @@ export function useWindowControls(shown: boolean) {
     dark.addEventListener('change', later)
     overlay.addEventListener('geometrychange', later)
     window.addEventListener('resize', later)
-    watch()
-    return () => { cancelAnimationFrame(frame); sizes.disconnect(); changes.disconnect(); themes.disconnect(); mode.disconnect(); dark.removeEventListener('change', later); overlay.removeEventListener('geometrychange', later); window.removeEventListener('resize', later) }
+    later()
+    return () => { cancelAnimationFrame(frame); sizes.disconnect(); changes.disconnect(); slotChanges.disconnect(); themes.disconnect(); mode.disconnect(); dark.removeEventListener('change', later); overlay.removeEventListener('geometrychange', later); window.removeEventListener('resize', later) }
   }, [shown])
 }

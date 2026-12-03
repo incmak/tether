@@ -20,12 +20,13 @@ import { fmtDateTime, useTetherZone } from './zone'
 // SessionStart hook, Codex through developer_instructions. All projects include the built-in guidance.
 interface Pinned { name: string; kind: 'copy' | 'link'; path: string; size: number | null; missing: boolean }
 interface Note { name: string; title: string; size: number; mtime: number; new: boolean }
+interface OpenNote { name: string; text: string; revision: string | null; read_only?: string }
 export interface ProjectState {
   id: string; name: string; revision: number; budget: number; budget_min: number; budget_max: number; usable_budget_max: number
   instructions: string; pins: Pinned[]; notes: Note[]; preview: string; chars: number; fixed_chars: number; folder: string; session_name?: string
 }
-/** One session in GET projects/marks: does it give agents context, and which panes started with an older version. */
-export interface ProjectMark { project: string; revision: number; context: boolean; stale: string[] }
+/** One session in GET projects/marks: context, stale panes and which of them started in another project. */
+export interface ProjectMark { project: string; revision: number; context: boolean; stale: string[]; moved?: string[] }
 export type ProjectMarks = Record<string, ProjectMark>
 
 const SIZES = [1000, 2000, 4000, 6000, 8000, 10000]
@@ -64,7 +65,6 @@ export function useProjectMarks(api: Api, ready: boolean) {
 // With `group`, the sheet edits that group's own context (server/groups.py), which agents get after the session's.
 export function ProjectSheet({ api, session, group, mark, pin, onChanged, onClose }: { api: Api; session: Session; group?: GroupInfo; mark?: ProjectMark; pin?: string; onChanged: () => void; onClose: () => void }) {
   useTetherZone()
-  const modal = useModal(true, onClose)
   const [project, setProject] = useState<ProjectState | null>(null)
   const [text, setText] = useState('')
   const [noteVoiceBusy, setNoteVoiceBusy] = useState(false)
@@ -73,19 +73,37 @@ export function ProjectSheet({ api, session, group, mark, pin, onChanged, onClos
   const [error, setError] = useState('')
   const [stale, setStale] = useState(false)  // another tab saved first (409)
   const [pinPath, setPinPath] = useState(pin)
-  const [note, setNote] = useState<{ name: string; text: string; saved: string } | null>(null)
+  const [note, setNote] = useState<(OpenNote & { saved: string }) | null>(null)
+  const [noteConflict, setNoteConflict] = useState(false)
   const [confirmDelete, setConfirmDelete] = useState(false)
   const [preview, setPreview] = useState(false)
   const [decision, setDecision] = useState<AdvisorRow | null>(null)
   const [decisionFocus, setDecisionFocus] = useState<string>()  // the row that opened the last entry, focused on Back
+  const noteDirty = !!note && note.text !== note.saved
+  const canLeaveNote = () => !pending && (!noteDirty || confirm('Discard unsaved note edits?'))
+  const close = () => { if (canLeaveNote()) onClose() }
+  const modal = useModal(true, close)
+  useEffect(() => {
+    if (!noteDirty) return
+    const warn = (event: BeforeUnloadEvent) => event.preventDefault()
+    window.addEventListener('beforeunload', warn)
+    return () => window.removeEventListener('beforeunload', warn)
+  }, [noteDirty])
 
   const show = (next: ProjectState, keepText = false) => { setProject(next); if (!keepText) setText(next.instructions.replace(/\n$/, '')) }
   const groupId = group?.id
   // The advisor log belongs to the session's project; a stack sheet has none of its own.
   const advisorLog = useAdvisorLog(api, groupId ? undefined : project?.id)
-  const load = useCallback(() =>
+  const load = useCallback((notesOnly = false) =>
     api<ProjectState>(groupId ? `groups/context?session=${encodeURIComponent(session.id)}&group=${encodeURIComponent(groupId)}` : `projects/project?session=${encodeURIComponent(session.id)}`)
-      .then(next => show(next)).catch(failure => { setError(errorText(failure)) }),
+      .then(next => {
+        if (!notesOnly) { show(next); return }
+        // Keep the base revision of any instructions draft while refreshing the note list.
+        setProject(current => {
+          if (current?.id !== next.id) return current
+          return current.revision === next.revision ? next : { ...current, notes: next.notes }
+        })
+      }).catch(failure => { setError(errorText(failure)) }),
   [api, session.id, groupId])
   const [previousLoad, setPreviousLoad] = useState(() => load)
   if (load !== previousLoad) { setPreviousLoad(() => load); setError(''); setStale(false) }
@@ -107,10 +125,42 @@ export function ProjectSheet({ api, session, group, mark, pin, onChanged, onClos
   }
 
   async function openNote(name: string) {
-    if (!project) return
-    setPending(true); setError(''); setConfirmDelete(false)
-    try { const found = await api<{ name: string; text: string }>(`projects/note?project=${project.id}&name=${encodeURIComponent(name)}`); setNote({ ...found, saved: found.text }) }
+    if (!project || !canLeaveNote()) return
+    setPending(true); setError(''); setStale(false); setConfirmDelete(false)
+    try {
+      const found = await api<OpenNote>(`projects/note?project=${project.id}&name=${encodeURIComponent(name)}`)
+      setNote({ ...found, saved: found.text })
+      setNoteConflict(false)
+    }
     catch (failure) { setError(errorText(failure)) } finally { setPending(false) }
+  }
+
+  function closeNote() {
+    setNote(null); setNoteConflict(false); setConfirmDelete(false); setError('')
+    void load(true)
+  }
+
+  async function changeNote(remove: boolean) {
+    if (!project || !note?.revision || noteConflict || noteVoiceBusy || pending) return
+    setPending(true); setError('')
+    const target = { project: project.id, name: note.name, note_revision: note.revision }
+    try {
+      if (remove) {
+        await api('projects/note-delete', target)
+        setProject({ ...project, notes: project.notes.filter(item => item.name !== note.name) })
+        closeNote()
+      } else {
+        const saved = await api<{ revision: string }>('projects/note', { ...target, text: note.text })
+        setNote(current => current && { ...current, revision: saved.revision, saved: note.text })
+      }
+      onChanged()
+    } catch (failure) {
+      if (failure instanceof ApiError && failure.status === 409) {
+        setNoteConflict(true)
+        setConfirmDelete(false)
+      }
+      setError(errorText(failure))
+    } finally { setPending(false) }
   }
 
   const dirty = !!project && text.trim() !== project.instructions.trim()
@@ -122,40 +172,56 @@ export function ProjectSheet({ api, session, group, mark, pin, onChanged, onClos
   const level = project && contentLimit > 0 ? project.chars / contentLimit : 0
   const contentSize = project && `${project.chars.toLocaleString()} / ${contentLimit.toLocaleString()} characters`
   // The session mark lists stale tabs by pane. A group sheet counts only the tabs in its group.
-  const staleCount = !mark || !project ? 0
-    : group ? mark.stale.filter(id => session.panes.some(item => item.id === id && item.group === group.id)).length
-    : mark.project === project.id ? mark.stale.length : 0
+  const countMarked = (ids: string[] = []) => !mark || !project ? 0
+    : group ? ids.filter(id => session.panes.some(item => item.id === id && item.group === group.id)).length
+    : mark.project === project.id ? ids.length : 0
+  const staleCount = countMarked(mark?.stale)
+  const movedCount = countMarked(mark?.moved)
+  const olderCount = staleCount - movedCount
+  const place = group ? 'stack' : 'session'
   const pinName = pinPath?.split('/').pop()
 
   return <dialog {...modal} className="sheet settings-sheet project-sheet" aria-labelledby="project-title">
     <LevelUndoProvider>
     <div className="sheet-heading">
       <h2 id="project-title">{note ? note.name : decision ? 'Advisor decision' : group ? 'Stack context' : 'Project'}</h2>
-      <button type="button" className="icon-button" aria-label="Close" disabled={pending} onClick={onClose}><X /></button>
+      <button type="button" className="icon-button" aria-label="Close" disabled={pending} onClick={close}><X /></button>
     </div>
     <p className="sheet-sub">{group ? `${session.name} › ${group.name}` : session.name}</p>
     {!project && !error && <Skeleton label="Loading project"><div aria-hidden="true">{['Instructions', 'Pinned files', 'Notes from agents'].map((name, index) => <section key={name} className="settings-group"><h3>{name}</h3>{index ? <p className="hint"><Bone w={index === 1 ? '72%' : '54%'} /></p> : <Bone h={128} className="project-text" />}</section>)}</div></Skeleton>}
-    {error && <p className="error" role="alert">{error}{stale && <> <button type="button" className="link-button" onClick={() => { setError(''); setStale(false); void load() }}>Reload</button></>}</p>}
+    {error && !note && <p className="error" role="alert">{error}{stale && <> <button type="button" className="link-button" onClick={() => { setError(''); setStale(false); void load() }}>Reload</button></>}</p>}
 
     {project && note ? <section className="settings-group project-note" aria-label={`Note ${note.name}`}>
-      <button type="button" className="link-button project-back" disabled={pending} onClick={() => { setNote(null); setConfirmDelete(false) }}><ArrowLeft size={16} />All notes</button>
+      <button type="button" className="link-button project-back" disabled={pending} onClick={() => { if (canLeaveNote()) closeNote() }}><ArrowLeft size={16} />All notes</button>
       <label htmlFor="project-note-text" className="visually-hidden">Note text</label>
-      <VoiceField multiline label="note" value={note.text} setValue={text => setNote(current => current && { ...current, text })} onBusyChange={setNoteVoiceBusy}
+      {note.revision ? <VoiceField multiline label="note" value={note.text} setValue={text => setNote(current => current && { ...current, text })} onBusyChange={setNoteVoiceBusy}
         field={{ id: 'project-note-text', className: 'project-text', disabled: pending, rows: 12, spellCheck: true }} />
-      {confirmDelete
-        ? <div className="confirm-box" role="alertdialog" aria-labelledby="project-note-delete"><p id="project-note-delete"><strong>Delete {note.name}?</strong> Agents stop getting it. A copy stays in the notes trash folder.</p>
+        : <>
+          <p id="project-note-read-only" className="hint">{note.read_only ? `${note.read_only} Read-only preview. Open the file in the project folder to see the original.` : 'Reopen the Project sheet after Tether finishes updating to edit this note.'}</p>
+          <textarea id="project-note-text" className="project-text" aria-describedby="project-note-read-only" rows={12} value={note.text} readOnly />
+        </>}
+      {error && <p id="project-note-error" className="error" role="alert">{error}{noteConflict && noteDirty && ' Your draft is still here. Copy your edits to keep them.'}</p>}
+      {noteConflict ? <div key="note-conflict" className="sheet-buttons project-row-end">
+          <button type="button" className="secondary" autoFocus aria-describedby={error ? 'project-note-error' : undefined} disabled={pending || noteVoiceBusy} onClick={() => void openNote(note.name)}>Reopen note</button>
+        </div>
+        : !note.revision ? null
+        : confirmDelete ? <div className="confirm-box" role="alertdialog" aria-labelledby="project-note-delete"><p id="project-note-delete"><strong>Delete {note.name}?</strong> Agents stop getting it. A copy stays in the notes trash folder.{noteDirty && ' Your unsaved edits will be discarded.'}</p>
             <div className="sheet-buttons"><button type="button" className="secondary" autoFocus disabled={pending} onClick={() => setConfirmDelete(false)}>Cancel</button>
-              <button type="button" className="danger" disabled={pending} onClick={async () => { if (await post('note-delete', { name: note.name })) setNote(null) }}>Delete note</button></div></div>
+              <button type="button" className="danger" disabled={pending || noteVoiceBusy} onClick={() => void changeNote(true)}>Delete note</button></div></div>
         : <div className="sheet-buttons project-row-end">
-            <button type="button" className="secondary danger-text" disabled={pending} onClick={() => setConfirmDelete(true)}><Trash2 size={16} />Delete</button>
-            <button type="button" className="primary" disabled={pending || noteVoiceBusy || note.text === note.saved} onClick={async () => { if (await post('note', { name: note.name, text: note.text })) setNote({ ...note, saved: note.text }) }}>{pending ? 'Saving…' : 'Save note'}</button>
+            <button type="button" className="secondary danger-text" disabled={pending || noteVoiceBusy} onClick={() => setConfirmDelete(true)}><Trash2 size={16} />Delete</button>
+            <button type="button" className="primary" disabled={pending || noteVoiceBusy || !noteDirty} onClick={() => void changeNote(false)}>{pending ? 'Saving…' : 'Save note'}</button>
           </div>}
     </section>
 
     : project && decision ? <AdvisorDecision api={api} project={project.id} row={decision} onBack={() => { setDecisionFocus(decision.id); setDecision(null) }} />
 
     : project && <>
-      {staleCount > 0 && <p className="project-stale" role="status">{staleCount === 1 ? '1 agent' : `${staleCount} agents`} in this {group ? 'stack' : 'session'} started with an older version. Restart them to apply the change. In Claude, <code>/clear</code> also applies it.</p>}
+      {(olderCount > 0 || movedCount > 0) && <p className="project-stale" role="status">
+        {olderCount > 0 && <>{olderCount === 1 ? '1 agent' : `${olderCount} agents`} in this {place} started with an older version. Restart {olderCount === 1 ? 'it' : 'them'} to apply the change. In Claude, <code>/clear</code> also applies it.</>}
+        {olderCount > 0 && movedCount > 0 && ' '}
+        {movedCount > 0 && <>{movedCount === 1 ? '1 agent' : `${movedCount} agents`} in this {place} moved here from another project. Restart {movedCount === 1 ? 'it' : 'them'} to get access to this project's folder. <code>/clear</code> does not give that access.</>}
+      </p>}
       {pinPath && <div className="confirm-box project-pin" role="alertdialog" aria-labelledby="project-pin-title">
         <p id="project-pin-title"><strong>Pin {pinName}?</strong> A link always shows the current file. A copy keeps this version (1 MB at most).</p>
         <div className="sheet-buttons"><button type="button" className="secondary" disabled={pending} onClick={() => setPinPath(undefined)}>Cancel</button>

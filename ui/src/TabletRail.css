@@ -1,0 +1,111 @@
+.app-shell.tablet-shell {
+  --tablet-rail-width: 60px;
+  --tablet-panel-width: 256px;
+  --tablet-panel-space: var(--tablet-panel-width);
+  --tablet-dock-left: calc(var(--tablet-rail-width) + var(--tablet-panel-space));
+}
+.app-shell.tablet-shell:is([data-tablet-panel=closed], [data-tablet-overlay]) { --tablet-panel-space: 0px; }
+.app-shell.tablet-shell > .sidebar { display: flex; width: var(--tablet-panel-width); }
+.tablet-shell .mobile-menu { display: none; }
+.app-shell.tablet-shell[data-tablet-panel=closed] > .sidebar { display: none; }
+.app-shell.tablet-shell:is(.phone-files, .phone-share, [data-tablet-overlay]) > .sidebar {
+  position: absolute;
+  inset: 0 auto 0 var(--tablet-rail-width);
+  z-index: 6;
+}
+.tablet-panel-backdrop {
+  position: absolute;
+  inset: 0 0 0 var(--tablet-rail-width);
+  z-index: 6; /* Above the full-area screens, behind the later sidebar. */
+  background: rgb(0 0 0 / .22);
+}
+.app-shell.tablet-shell:is(.phone-files, .phone-share) { --tablet-dock-left: var(--tablet-rail-width); }
+.app-shell.tablet-shell.phone-home > .home { left: calc(var(--tablet-rail-width) + var(--tablet-panel-space)); }
+.app-shell.tablet-shell > :is(.xp, .share.narrow, .lazy-panel.cover) { left: var(--tablet-rail-width); }
+.app-shell.tablet-shell > .xp .xp-actionbar {
+  position: absolute;
+  height: calc(56px + env(safe-area-inset-bottom));
+}
+.app-shell.tablet-shell .browser-bubble { bottom: calc(16px + env(safe-area-inset-bottom)); }
+
+.app-shell.tablet-shell > .agent-bubble.left.docked,
+.app-shell.tablet-shell > .agent-bubble.left + .agent-pop { margin-left: var(--tablet-dock-left); }
+.app-shell.tablet-shell > .agent-bubble.left.docked::before { left: 0; }
+
+.app-shell.tablet-shell > .tablet-rail {
+  position: relative;
+  z-index: 7;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 2px;
+  flex: none;
+  width: var(--tablet-rail-width);
+  padding: env(safe-area-inset-top) 0 max(6px, env(safe-area-inset-bottom));
+  overflow-y: auto;
+  overscroll-behavior-y: contain;
+  scrollbar-width: none;
+  -webkit-user-select: none;
+  user-select: none;
+  background: var(--sidebar);
+  border-right: 1px solid var(--line);
+}
+.tablet-shell .tablet-rail > button {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  flex: none;
+  gap: 4px;
+  width: 56px;
+  height: 46px;
+  border-radius: 10px;
+  color: var(--muted);
+  font-size: 10px;
+  line-height: 1;
+}
+.tablet-shell .tablet-rail > button[aria-current=page],
+.tablet-shell .tablet-rail > button[aria-expanded=true] { background: var(--hover); color: var(--text); font-weight: 600; }
+.tablet-shell .tablet-rail button:focus-visible,
+.tablet-shell .tablet-running-sheet .running-list button:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
+.tablet-shell .tablet-rail-panel { display: grid; place-items: center; flex: none; height: 40px; }
+.tablet-shell .tablet-rail-panel > button {
+  position: relative;
+  display: grid;
+  place-items: center;
+  width: 40px;
+  height: 32px;
+  border-radius: 8px;
+  color: var(--muted);
+}
+.tablet-shell .tablet-rail-panel > button[aria-expanded=true] { background: var(--hover); color: var(--text); }
+.tablet-shell .tablet-rail-divider { flex: none; width: 28px; height: 1px; margin-block: 5px; background: var(--line); }
+.tablet-shell .tablet-rail-spacer { flex: 1; }
+.tablet-shell .tablet-rail-figure { position: relative; display: flex; align-items: center; gap: 4px; height: 20px; color: var(--text); font-size: 12px; font-weight: 600; }
+.tablet-shell .tablet-rail-figure svg { color: var(--muted); }
+.tablet-shell .tablet-rail-panel .tablet-rail-figure { height: 18px; color: inherit; }
+.tablet-shell .tablet-rail-panel .tablet-rail-figure svg { color: inherit; }
+.tablet-shell .tablet-rail-attention { color: color-mix(in srgb, var(--attention) 75%, var(--text)); }
+.tablet-shell .tablet-rail .tablet-rail-badge {
+  position: absolute;
+  top: -4px;
+  left: calc(100% - 5px);
+  min-width: 16px;
+  padding: 0 3px;
+  font-size: 10px;
+  line-height: 16px;
+  text-align: center;
+}
+/* The rail scrolls, and Safari on iPad hid a fixed menu inside it. PhoneTabs.tsx portals the menu into .app-shell. */
+.phone-more-backdrop.rail { inset: 0 0 0 var(--tablet-rail-width, 60px); z-index: 45; }
+.phone-more-menu.rail {
+  position: fixed;
+  z-index: 45;
+  right: auto;
+  bottom: auto;
+  max-width: calc(100vw - var(--tablet-rail-width, 60px) - 16px);
+  max-height: calc(100dvh - 16px);
+  overflow-y: auto;
+  transform-origin: top left;
+}

@@ -112,6 +112,7 @@ class Rules(Base):
                     self.assertLessEqual(len(text), 1200)
                     self.assertIn(f'Autonomy level {level} ({name})', text)
                     self.assertIn(f'Codex level {codex} ({codex_name})', text)
+                    self.assertEqual('Proceed on a known reversible choice.' in text, level == 5)
                     self.assertIn(safety, text.splitlines())
                     self.assertIn(autonomy.VERIFIED, text.splitlines())
                     reviewer = next(line for line in text.splitlines() if line.startswith('Choose a reviewer'))
@@ -132,9 +133,12 @@ class Rules(Base):
                 self.assertIn(safety, text.splitlines())
                 self.assertIn(autonomy.VERIFIED, text.splitlines())
                 self.assertIn('"Verified: none (reason)"', autonomy.VERIFIED)
-                self.assertEqual('Needs you: yes' in text, level >= 4)
-                self.assertEqual('Urgent: <the question in one sentence>' in text, level >= 4)
-                self.assertEqual('not urgent' in text, level >= 4)
+                self.assertIn('Needs you: yes', text)
+                self.assertIn('Urgent: <the question in one sentence>', text)
+                self.assertIn('What I need from you:', text)
+                self.assertIn('a plan approval, a milestone stop', text)
+                self.assertNotIn('\\"', text)
+                self.assertIn('not urgent', text)
                 self.assertNotIn('Before you ask the user, read', text)
                 self.assertEqual(text.splitlines()[-1], 'Do not change the level. The user sets it in Tether.')
 
@@ -152,6 +156,49 @@ class Rules(Base):
                       'decision from the user.', rule)
         self.assertIn('Take the oldest item that is left. If none is left, stop.', rule)
         self.assertIn('hand the next open backlog item of this project to a new tab (see Backlog)', rule)
+
+    def test_full_auto_uses_a_supported_reversible_choice_and_keeps_user_authority(self):
+        for agent in ('claude', 'codex'):
+            text = autonomy.rules({'level': 5, 'source': 'global'}, agent=agent)
+            self.assertIn('an in-scope, reversible option, use it and continue', text)
+            self.assertIn('routine taste and placement choices', text)
+            for line in ('Honor explicit requests for approval', 'facts only the user knows, new authority',
+                         'add it to the backlog when it has no item yet'):
+                self.assertIn(line, text)
+            self.assertNotIn(autonomy.ASK_USER, text.splitlines())
+        self.assertIn(autonomy.ASK_USER, autonomy.rules({'level': 4, 'source': 'global'}).splitlines())
+
+    def test_only_verified_full_auto_personal_tabs_can_join_the_digest(self):
+        tab = dict(id='%53', tmux_session='$5', thread='88888888-4b9d-4ad4-8888-0123456789ab',
+                   agent='claude', registry='/test/session.json')
+        autonomy.set_global(5)
+        parent = json.dumps(dict(owner_pane='%52', sent_at=1, kind='helper'))
+        own = json.dumps(dict(owner_pane='%52', sent_at=1, kind='own'))
+        with mock.patch.object(codex_level, '_tmux') as tmux:
+            def result(place='', session='$5'):
+                tmux.return_value = SimpleNamespace(returncode=0, stdout=f'%53\t{session}\t{PID}\t{place}\n')
+                return server.blocking_ask_owners()(tab)
+            self.assertIs(result(), True)
+            self.assertIs(result(own), True)
+            self.assertIs(result(parent), False)
+            self.assertIs(result('broken'), None)
+            self.assertIs(result(session='$6'), None)
+            autonomy.set_project(PID, True, 4)
+            self.assertIs(result(), False)
+            self.assertIs(server.blocking_ask_owners()(dict(tab, role='advisor')), False)
+            self.assertIs(server.blocking_ask_owners()(dict(tab, pending_conversation=True)), None)
+
+    def test_blocker_owner_lookup_uses_one_snapshot_for_multiple_tabs(self):
+        autonomy.set_global(5)
+        output = f'%53\t$5\t{PID}\t\n%54\t$5\t{PID}\t\n%54\t$6\t\t\n'
+        tab = dict(id='%53', tmux_session='$5', thread='88888888-4b9d-4ad4-8888-0123456789ab',
+                   agent='claude', registry='/test/session.json')
+        with mock.patch.object(codex_level, '_tmux', return_value=SimpleNamespace(returncode=0, stdout=output)) as tmux:
+            owner = server.blocking_ask_owners()
+            tmux.assert_not_called()
+            self.assertIs(owner(tab), True)
+            self.assertIs(owner(dict(tab, id='%54')), None)
+            tmux.assert_called_once()
 
     def test_saved_answers_only_at_levels_three_to_five_for_the_selected_project(self):
         folder = paths.TETHER / 'projects' / PID
@@ -681,6 +728,11 @@ class Http(Base):
 
 @unittest.skipUnless(HAS_CRYPTO, 'cryptography is not installed')
 class LevelApproval(PasskeyCase):
+    def setUp(self):
+        super().setUp()
+        # B405: autonomy.state reads model_catalog, which would probe the real `claude` binary in a daemon thread.
+        self.enterContext(mock.patch.object(model_catalog.shutil, 'which', return_value=None))
+
     def post(self, body):
         handler = PasskeyHandler(autonomy.PATH, body)
         autonomy.post(handler)
@@ -949,7 +1001,7 @@ class Learning(Base):
 
     def test_review_check_conflict_and_disabled_advisor(self):
         for message, code in ((autonomy.lessons_check.BUSY, 409),
-                              ('Turn on the advisor in Settings › Agents first.', 400),
+                              ('Turn on the advisor in Settings › Models & helpers first.', 400),
                               ('There are no lessons to check.', 400)):
             with mock.patch.object(autonomy.lessons_check, 'start', side_effect=ValueError(message)):
                 handler = Handler(autonomy.PATH + '/review', {'action': 'check'})

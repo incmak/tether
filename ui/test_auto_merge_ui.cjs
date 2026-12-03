@@ -1,9 +1,9 @@
-// Auto-merge in Settings › Agents (AutoMerge.tsx), against an existing build. Every API request stays in this page's
+// Auto-merge in Settings › Commit & merge (AutoMerge.tsx), against an existing build. Every API request stays in this page's
 // fixtures; no terminal and no repository is touched. Run: cd ui && npm run test:ui (or node test_auto_merge_ui.cjs after a build).
 const http = require('node:http')
 const fs = require('node:fs/promises')
 const path = require('node:path')
-const { getBrowser, serveLocal, shotsDir } = require('./browser_test_helper.cjs')
+const { getBrowser, serveLocal, shotsDir, emptyApiFixtures, prefsStore } = require('./browser_test_helper.cjs')
 
 const DIST = path.resolve(process.env.DIST || path.join(__dirname, 'dist'))
 const SHOTS = shotsDir('auto-merge')
@@ -37,11 +37,12 @@ const full = () => ({ mode: 'observe', since: 0, enforce_available: true, modes,
     { root: '/srv/other', repo: 'other', areas: [], error: 'origin/main has no valid docs/auto-merge.json. Nothing auto-merges in this repository.' }] })
 const pane = { id: '%1', tmux_session: '$1', label: 'project:0.0', pane_name: 'Auto-merge test', agent: 'claude', dir: ROOT, state: 'Idle', writable: true, thread: 't1', approval: null }
 const fixture = {
+  reminders: emptyApiFixtures.reminders,
   undo: { entries: [], next_undo: null, next_redo: null, next_undo_label: null, next_redo_label: null },
   sessions: { sessions: [pane], default_thread: 't1' },
   chat: { messages: [], busy: false, thread: 't1', agent: 'claude', writable: true, session: '%1', earlier: 0, limit: 100, state: 'Idle', approval: null },
   footer: { observed: true, model: 'Opus 5.5', mode: 'default', notices: [] }, subagents: { main: null, agents: [], tasks: [] },
-  prefs: { prefs: {}, version: 1 }, 'projects/marks': {}, 'projects/backlog': { text: '' }, 'side-shells': { shells: [] },
+  'projects/marks': {}, 'projects/backlog': { text: '' }, 'side-shells': { shells: [] },
   update: { current: '0.0.0', latest: '0.0.0', available: false }, host: { name: 'Test server', office: false },
   catalog: { commands: [], plugins: [], mcp: [], note: '' }, stream: {}, 'codex-runs': { pane: '%1', running: 0, runs: [] },
   'autonomy/review': { due: false, reason: null, new: 0, disputed: 0, total: 0, last_review: 0, snoozed_until: 0, groups: [] },
@@ -81,12 +82,13 @@ async function main() {
     page.on('pageerror', error => pageErrors.push(error.message))
     await page.emulateMedia({ reducedMotion: 'reduce', colorScheme: 'light' })
     await page.routeWebSocket('**/*', socket => socket.close())
+    const prefs = prefsStore()
     await page.route('**/*', async route => {
       const request = route.request(), url = new URL(request.url())
       if (url.pathname.endsWith('/sw.js')) return route.fulfill({ status: 404, body: '' })
       if (url.pathname.includes('/api/')) {
         const endpoint = url.pathname.split('/api/')[1]
-        if (request.method() !== 'GET' && endpoint === 'prefs') return route.fulfill({ json: { prefs: {}, version: 1 } })
+        if (endpoint === 'prefs') return route.fulfill({ json: request.method() === 'GET' ? prefs.get() : prefs.post(request.postDataJSON()) })
         if (request.method() === 'POST' && endpoint === 'ui-usage') return route.fulfill({ json: { gen: '' } })
         if (endpoint === 'auto-merge') {
           if (request.method() === 'POST') {
@@ -94,7 +96,7 @@ async function main() {
             posts.push(body)
             if (postFails) return route.fulfill({ status: 500, json: { error: 'Could not save the auto-merge setting.' } })
             // Like the server: Enforce and Restore need a passkey approval; Off and Observe do not.
-            if ((body.mode === 'enforce' || body.restore) && !approved(body)) return route.fulfill({ status: 403, json: hasKey ? { error: 'Approve with your passkey.', approval: 'required' } : { error: 'Add a passkey in Settings › Setup first.', approval: 'no-passkey' } })
+            if ((body.mode === 'enforce' || body.restore) && !approved(body)) return route.fulfill({ status: 403, json: hasKey ? { error: 'Approve with your passkey.', approval: 'required' } : { error: 'Add a passkey in Settings › Autonomy › Setup first.', approval: 'no-passkey' } })
             if (body.mode) state = { ...state, mode: body.mode, since: now, paused: false }
             if (body.restore) state = { ...state, trust: state.trust.map(repo => ({ ...repo, areas: repo.areas.map(item => repo.root === body.restore.root && item.name === body.restore.area ? { ...item, rung: 1, limit: 60 } : item) })) }
             return route.fulfill({ json: state })
@@ -254,7 +256,7 @@ async function main() {
       hasKey = false
       await section.locator('.segmented label', { hasText: 'Enforce' }).click()
       await confirm.getByRole('button', { name: 'Turn on Enforce' }).click()
-      await section.getByRole('alert').getByText('Add a passkey in Settings › Setup first.').waitFor()
+      await section.getByRole('alert').getByText('Add a passkey in Settings › Autonomy › Setup first.').waitFor()
       check(`${at} no passkey: Observe stays`, state.mode === 'observe' && await section.getByRole('radio', { name: 'Observe' }).isChecked() && passkeyAsks.length === 0)
       hasKey = true; posts.length = 0
       await section.locator('.segmented label', { hasText: 'Enforce' }).click()

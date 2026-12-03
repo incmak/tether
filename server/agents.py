@@ -1,14 +1,17 @@
 """Discover live tmux chats and use each agent's own transcript and message route."""
+from collections import Counter, defaultdict
 import json
 import os
 from pathlib import Path
 import html
 import re
 import sqlite3
+import threading
 import time
 from datetime import datetime
 from antigravity import live_entry as antigravity_entry, process_start
 from quota_notices import error_message, merge as merge_quota_notices
+import antigravity_provider
 import codex_provider
 import tool_details
 import activity
@@ -35,13 +38,26 @@ def records(path):
                 continue
 
 
-def descendants(pid, processes):
+def _process_children(processes):
+    children = defaultdict(list)
+    for pid, (parent, _) in processes.items():
+        children[parent].append(pid)
+    return children
+
+
+def _descendants(pid, children):
     found = {pid}
-    while True:
-        children = {child for child, (parent, _) in processes.items() if parent in found}
-        if children <= found:
-            return found
-        found |= children
+    pending = [pid]
+    while pending:
+        for child in children.get(pending.pop(), ()):
+            if child not in found:
+                found.add(child)
+                pending.append(child)
+    return found
+
+
+def descendants(pid, processes):
+    return _descendants(pid, _process_children(processes))
 
 
 def _pane_agent(pane_pid, processes, tree, registered=()):
@@ -217,6 +233,10 @@ def has_names(connection):
     return any(column[1] == 'name' for column in connection.execute('PRAGMA table_info(threads)'))
 
 
+def is_codex_daemon_command(arguments):
+    return b'app-server' in arguments and b'--listen' in arguments
+
+
 def daemon_threads(connection, processes, strict=False):
     """The threads that a Codex app-server holds loaded (their rollouts open), or None when no app-server runs.
     Plain `codex` 0.169 is a client of the shared daemon (`codex app-server --listen`): the daemon, not the client,
@@ -231,7 +251,7 @@ def daemon_threads(connection, processes, strict=False):
                 if strict:
                     raise
                 continue
-            if b'app-server' in arguments and b'--listen' in arguments:
+            if is_codex_daemon_command(arguments):
                 servers.append(pid)
     if not servers:
         return None
@@ -251,24 +271,69 @@ def daemon_threads(connection, processes, strict=False):
     return loaded
 
 
-def open_rollout(connection, pid):
+class _CodexConnection(sqlite3.Connection):
+    rollout_database = None
+
+
+_ROLLOUT_FILTER = "archived=0 AND source IN ('cli','vscode')"
+_rollout_cache = (None, {})
+_rollout_lock = threading.Lock()
+
+
+def _rollout_stamp(path, identity):
+    try:
+        db = path.stat()
+        if (db.st_dev, db.st_ino) != identity:
+            return None  # The connection may still read the inode that was replaced.
+        try:
+            wal = path.with_name(path.name + '-wal').stat()
+        except FileNotFoundError:
+            wal_stamp = None
+        else:
+            wal_stamp = (wal.st_ino, wal.st_size, wal.st_mtime_ns)
+    except OSError:
+        return None
+    return (path, identity, db.st_size, db.st_mtime_ns, wal_stamp)
+
+
+def _cached_rollouts(connection):
+    global _rollout_cache
+    if not isinstance(connection, _CodexConnection) or connection.rollout_database is None or connection.in_transaction:
+        return None  # A stand-in or explicit transaction has its own view of the table.
+    with _rollout_lock:
+        stamp = _rollout_stamp(*connection.rollout_database)
+        if stamp is None:
+            return None
+        cached_stamp, cached_rows = _rollout_cache
+        if stamp == cached_stamp:
+            return cached_rows
+        rows = {}
+        for row in connection.execute('SELECT id,rollout_path FROM threads WHERE ' + _ROLLOUT_FILTER):
+            rows.setdefault(row[1], tuple(row))  # Keep the first match, as fetchone() did.
+        if stamp == _rollout_stamp(*connection.rollout_database):
+            _rollout_cache = (stamp, rows)
+        return rows
+
+
+def open_rollout(connection, pid, *, strict=False):
     """The interactive thread whose rollout this process holds open. In-process Codex holds it; a client of the shared
     app-server daemon holds none, and several open rollouts say nothing."""
     try:
-        candidates = set()
-        for _, target in procinfo.fd_targets(pid):
-            if not Path(target).name.startswith('rollout-') or not target.endswith('.jsonl'):
-                continue
-            row = connection.execute(
-                "SELECT id,rollout_path FROM threads WHERE rollout_path=? AND archived=0 AND source IN ('cli','vscode')",
-                (target,)).fetchone()
-            if row:
-                candidates.add(tuple(row))
-        if len(candidates) == 1:
-            return candidates.pop()
+        targets = {target for _, target in procinfo.fd_targets(pid)
+                   if target.endswith('.jsonl') and Path(target).name.startswith('rollout-')}
     except OSError:
-        pass
-    return None
+        if strict:
+            raise
+        return None
+    if not targets:
+        return None
+    rows = _cached_rollouts(connection)
+    if rows is None:
+        candidates = {tuple(row) for target in targets if (row := connection.execute(
+            'SELECT id,rollout_path FROM threads WHERE rollout_path=? AND ' + _ROLLOUT_FILTER, (target,)).fetchone())}
+    else:
+        candidates = {rows[target] for target in targets if target in rows}
+    return candidates.pop() if len(candidates) == 1 else None
 
 
 def resume_argument(connection, pid):
@@ -421,8 +486,12 @@ def match_unresolved_codex(connection, entries, taken=frozenset(), loaded=None):
             entry.update(thread=rows[0][0], transcript=rows[0][1], thread_cwd=rows[0][2], candidates=[row[:2] for row in rows])
 
 
+def pending_thread(owner, started):
+    return f'pending-{owner}-{started}'
+
+
 def pending_codex(entry):
-    pending = 'pending-' + str(entry['owner_pid']) + '-' + str(entry['process_start'])
+    pending = pending_thread(entry['owner_pid'], entry['process_start'])
     entry.update(thread=pending, transcript=str(HOME / '.codex/sessions/pending' / (pending + '.jsonl')), pending_conversation=True)
     entry.pop('thread_cwd', None)
 
@@ -523,8 +592,16 @@ def codex_database():
     """Codex's thread index (newest state_N.sqlite), read-only; an empty stand-in when Codex has never run on this machine."""
     found = sorted((paths.CODEX).glob('state_*.sqlite'), key=lambda p: [int(n) for n in re.findall(r'\d+', p.name)])
     if found:
+        path = found[-1]
         try:
-            return sqlite3.connect('file:' + str(found[-1]) + '?mode=ro', uri=True)
+            info = path.stat()
+            database = (path, (info.st_dev, info.st_ino))
+        except OSError:
+            database = None
+        try:
+            connection = sqlite3.connect('file:' + str(path) + '?mode=ro', uri=True, factory=_CodexConnection)
+            connection.rollout_database = database
+            return connection
         except sqlite3.Error:
             pass
     connection = sqlite3.connect(':memory:')
@@ -623,6 +700,7 @@ def discover(config, run, *, repair_zoom=True):
         panes.append((fields, role))
     processes = procinfo.table(run)
     claude = claude_registries(processes)
+    children = _process_children(processes)
     connection = codex_database()
     entries = []
     try:
@@ -649,7 +727,7 @@ def discover(config, run, *, repair_zoom=True):
                 pane_start = process_start(pane_pid)
             except (FileNotFoundError, ProcessLookupError):
                 continue  # The pane process exited after tmux listed it.
-            tree = descendants(pane_pid, processes)
+            tree = _descendants(pane_pid, children)
             registered = _pane_registries(claude, pane, tree)
             owner, agent = _pane_agent(pane_pid, processes, tree, registered)
             if agent in ('claude', 'codex'):
@@ -667,6 +745,8 @@ def discover(config, run, *, repair_zoom=True):
                 entry['helper'] = 'reviewer'  # not a role: reviewers keep their AI tab names (tab_brief.py)
             elif role == FRIDAY_DRAFT_ROLE:
                 entry['friday_draft'] = True
+            elif role == 'canary':
+                entry['canary'] = True
             elif role in ('coordinator', 'coordinator-needs', 'coordinator-off'):
                 entry['coordinator'] = role.partition('-')[2] or 'all'  # the session's coordinator tab and what it gets (coordinator.py)
             live = registered.get(owner) if agent == 'claude' else None
@@ -680,7 +760,7 @@ def discover(config, run, *, repair_zoom=True):
                     entry['agent_name'] = ' '.join(live['name'].split())
                     entry['agent_named_at'] = live.get('nameSince') if isinstance(live.get('nameSince'), int) else 0
             elif agent == 'claude':
-                pending = 'pending-' + str(owner) + '-' + started
+                pending = pending_thread(owner, started)
                 transcript = HOME / '.claude/projects' / 'pending' / (pending + '.jsonl')
                 entry.update(agent='claude', thread=pending, transcript=str(transcript),
                              writable=True, owner_pid=owner, process_start=started,
@@ -691,15 +771,16 @@ def discover(config, run, *, repair_zoom=True):
                 entry.update(agent='codex', writable=True, cwd=cwd, owner_pid=owner, process_start=started)
             elif agent in ('agy', 'exe'):
                 entry['agent'] = 'antigravity'
+                entry['agy_credential'] = antigravity_provider.pane_credential(owner)
                 # The native binary can hold the conversation lock inside the agy wrapper.
-                pids = [owner] + sorted(p for p in descendants(owner, processes)
+                pids = [owner] + sorted(p for p in _descendants(owner, children)
                                         if p != owner and processes[p][1] in ('agy', 'exe'))
                 entry.update(antigravity_entry(pids, cwd=cwd))
             entries.append(entry)
         bind_codex(connection, entries, run, processes)
     finally:
         connection.close()
-    counts = {e['label']: sum(other['label'] == e['label'] for other in entries) for e in entries}
+    counts = Counter(entry['label'] for entry in entries)
     for entry in entries:
         if counts[entry['label']] > 1:
             entry['label'] += ':' + entry['position']
@@ -1071,7 +1152,9 @@ def ask_questions(part):
     for item in ((part.get('input') or {}).get('questions') or [])[:4]:
         if not isinstance(item, dict) or not text(item.get('question'), 2000):
             continue
-        options = [{'label': text(option.get('label'), 300), 'description': text(option.get('description'), 1000)}
+        options = [{'label': text(option.get('label'), 300), 'description': text(option.get('description'), 1000),
+                    **({'preview': preview} if isinstance(preview := option.get('preview'), str) and preview.strip()
+                       else {})}
                    for option in (item.get('options') or [])[:8] if isinstance(option, dict) and text(option.get('label'), 300)]
         questions.append({'question': text(item.get('question'), 2000), 'header': text(item.get('header'), 60),
                           'multi': bool(item.get('multiSelect')), 'options': options})
@@ -1102,14 +1185,20 @@ def open_claude_ask(entry):
                         namespace='claude-ask')['ask']
 
 
-def claude_model(thread):
-    """Claude's model name from its status-line JSON (claude_usage.py). Empty when no Tether status line ran."""
+def claude_metrics(thread):
+    """Claude's status-line JSON for this session (claude_usage.py)."""
     if not isinstance(thread, str) or not re.fullmatch(r'[a-zA-Z0-9-]+', thread):
-        return ''
+        return {}
     try:
-        model = json.loads((METRICS / (thread + '.json')).read_text()).get('model')
-    except (OSError, ValueError, AttributeError):
-        return ''
+        metrics = json.loads((METRICS / (thread + '.json')).read_text())
+    except (OSError, ValueError):
+        return {}
+    return metrics if isinstance(metrics, dict) else {}
+
+
+def claude_model(thread, *, metrics=None):
+    """Claude's model name. Empty when no Tether status line ran."""
+    model = (claude_metrics(thread) if metrics is None else metrics).get('model')
     return str(model.get('display_name') or model.get('id') or '') if isinstance(model, dict) else ''
 
 
@@ -1168,6 +1257,17 @@ def claude_queue(state, index, record):
                 break
 
 
+def claude_report(thread):
+    """Claude's saved status-line report for this conversation (claude_usage.py)."""
+    if not isinstance(thread, str) or not re.fullmatch(r'[a-zA-Z0-9-]+', thread):
+        return {}
+    try:
+        report = json.loads((METRICS / (thread + '.json')).read_text())
+    except (OSError, ValueError, RecursionError):
+        return {}
+    return report if isinstance(report, dict) else {}
+
+
 def claude_snapshot(entry, clean):
     def consume(state, index, record):
         claude_queue(state, index, record)
@@ -1199,11 +1299,7 @@ def claude_snapshot(entry, clean):
             display = tidy_user_text(clean(item['text']))
             if display.strip():
                 queued.append({'id': item['id'], 'text': display, 'time': item['time']})
-    metrics = {}
-    try:
-        metrics = json.loads((METRICS / (entry['thread'] + '.json')).read_text())
-    except (OSError, ValueError):
-        pass
+    metrics = claude_report(entry['thread'])
     context = metrics.get('context_window', {})
     rate_metrics = metrics
     inherited = False

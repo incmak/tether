@@ -1,0 +1,40 @@
+
+      ▄▀▀▄        Antigravity CLI 1.5.19
+     ▀▀▀▀▀▀       user@example.com (Antigravity Starter Quota)
+    ▀▀▀▀▀▀▀▀      Gemini 4 Hydrogen (High)
+   ▄▀▀    ▀▀▄     ~/project
+  ▄▀▀      ▀▀▄
+
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+> /model
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+> /model            Set a model, or run a single prompt on another model
+  /domain-modeling  Build and sharpen a project's domain model. Use when discussing codebase terminology, writing or...
+
+  ↑/↓ Navigate · enter Select · tab Complete
+esc to cancel                                                                                   Gemini 4 Hydrogen · high
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+

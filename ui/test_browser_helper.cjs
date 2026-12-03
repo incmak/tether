@@ -1,4 +1,5 @@
 const assert = require('node:assert/strict')
+const { EventEmitter } = require('node:events')
 const fs = require('node:fs')
 const os = require('node:os')
 const path = require('node:path')
@@ -29,36 +30,105 @@ try {
 } finally { fs.rmSync(root, { recursive: true, force: true }) }
 
 async function testConnections() {
-  const logs = [], calls = []
-  const fakeBrowser = { newContext: async () => calls.push('context'), close: async () => calls.push('close') }
+  const logs = [], calls = [], stderr = []
+  function fakeBrowser(...contexts) {
+    return {
+      contexts: () => contexts,
+      async newContext() {
+        calls.push('context')
+        const context = new EventEmitter()
+        this.contexts().push(context)
+        return context
+      },
+      close: async () => calls.push('close'),
+    }
+  }
+  const shared = fakeBrowser(new EventEmitter(), new EventEmitter())
+  const local = fakeBrowser()
   const chromium = {
-    connectOverCDP: async (url, options) => { calls.push({ url, options }); return fakeBrowser },
-    launch: async options => { calls.push(options); if (!options.channel) throw new Error('missing'); return fakeBrowser },
+    connectOverCDP: async (url, options) => { calls.push({ url, options }); return shared },
+    launch: async options => { calls.push(options); if (!options.channel) throw new Error('missing'); return local },
   }
   const env = { TETHER_CDP_URL: 'ws://secret-endpoint' }
-  const sandbox = { module: { exports: {} }, process: { env, platform: process.platform }, console: { log: text => logs.push(text) },
+  const fakeProcess = Object.assign(new EventEmitter(), { env, platform: process.platform, exitCode: 0 })
+  const sandbox = { module: { exports: {} }, process: fakeProcess, console: { log: text => logs.push(text), error: text => stderr.push(text) },
     require: name => name === 'playwright-core' ? { chromium }
       : name === 'node:child_process' ? { execFileSync: () => { throw new Error('not installed') } }
-      : name === 'node:fs' ? { ...fs, readFileSync: () => { throw Object.assign(new Error('absent'), { code: 'ENOENT' }) } }
+      : name === 'node:fs' ? {
+        ...fs,
+        readFileSync: () => { throw Object.assign(new Error('absent'), { code: 'ENOENT' }) },
+        writeSync: (fd, text) => { assert.equal(fd, 2); stderr.push(text.trimEnd()) },
+      }
       : require(name) }
   vm.runInNewContext(fs.readFileSync(path.join(__dirname, 'browser_test_helper.cjs'), 'utf8'), sandbox)
-  const { getBrowser } = sandbox.module.exports
-  assert.equal(await getBrowser(), fakeBrowser)
+  const { getBrowser, guardCrashScreen, allowCrashScreen } = sandbox.module.exports
+  assert.equal(await getBrowser(), shared)
   assert.equal(calls[0].url, env.TETHER_CDP_URL)
   assert.equal(calls.length, 1, 'Shared discovery must not launch another browser')
   assert(logs[0].includes('TETHER_CDP_URL'))
+  for (const context of shared.contexts()) assert.equal(context.listenerCount('console'), 1)
+  assert.equal((await shared.newContext()).listenerCount('console'), 1)
   chromium.connectOverCDP = async () => { throw new Error(env.TETHER_CDP_URL) }
   await assert.rejects(getBrowser, error => /Cannot connect/.test(error.message) && !error.message.includes('secret-endpoint'))
   delete env.TETHER_CDP_URL
   calls.length = 0
-  assert.equal(await getBrowser(), fakeBrowser)
+  assert.equal(await getBrowser(), local)
   assert.equal(calls[0].headless, true)
   assert.equal(calls[1].channel, 'chrome')
   assert.equal(calls[2], 'context')
   assert(logs.at(-1).includes('local headless system Chrome'))
+  assert.equal(local.contexts()[0].listenerCount('console'), 1)
+  const later = await local.newContext()
+  assert.equal(later.listenerCount('console'), 1)
   chromium.launch = async () => { throw new Error('missing') }
   await assert.rejects(getBrowser, /npx playwright-core install --with-deps chromium/)
   console.log('Browser helper: shared connection, no secret leak, local fallback, and explicit failure pass (mocked browsers)')
+
+  guardCrashScreen(later)
+  assert.equal(later.listenerCount('console'), 1, 'Guarding twice must not add a second listener')
+  assert.equal(fakeProcess.listenerCount('exit'), 1, 'One exit listener for all contexts')
+  const closed = []
+  const page = (context, url) => ({
+    context: () => context,
+    url: () => url,
+    close: async options => closed.push({ url, reason: options.reason }),
+  })
+  const crashed = page(later, 'http://fixture.test/crashed')
+  const healthy = page(later, 'http://fixture.test/healthy')
+  const errorText = 'Tether stopped: TypeError: fixture entries are missing'
+  const emit = (context, type, text, source) =>
+    context.emit('console', { type: () => type, text: () => text, page: () => source })
+
+  emit(later, 'warning', errorText, healthy)
+  emit(later, 'error', `Other console error: ${errorText}`, healthy)
+  for (const target of ['context', 'page']) {
+    const context = new EventEmitter()
+    const source = page(context, `http://fixture.test/allowed-${target}`)
+    allowCrashScreen(target === 'context' ? context : source)
+    guardCrashScreen(context)
+    emit(context, 'error', errorText, source)
+  }
+  const onExit = fakeProcess.listeners('exit')[0]
+  onExit()
+  assert.equal(fakeProcess.exitCode, 0)
+  assert.deepEqual(closed, [])
+  assert.deepEqual(stderr, [])
+
+  const stack = Array.from({ length: 30 }, (_, i) => `stack line ${i + 1}`).join('\n')
+  emit(later, 'error', `${errorText}\n${stack}`, crashed)
+  const reason = `CrashScreen: TypeError: fixture entries are missing\nPage: ${crashed.url()}\n${stack.split('\n').slice(0, 20).join('\n')}`
+  assert.deepEqual(closed, [{ url: crashed.url(), reason }], 'Only the crashed page must close')
+  assert.equal(calls.includes('close'), false, 'The guard must not close the browser')
+  assert.match(stderr[0], /^UI test failure: CrashScreen: TypeError: fixture entries are missing/)
+  emit(later, 'error', 'Tether stopped: ReferenceError: page unavailable', null)
+  assert.equal(closed.length, 1)
+  assert.equal(stderr.length, 2, 'Crashes without a page still log at once')
+  assert.equal(fakeProcess.exitCode, 0, 'The guard must leave the process running')
+  fakeProcess.emit('exit')
+  assert.equal(fakeProcess.exitCode, 1)
+  assert.equal(stderr.length, 4, 'The exit listener prints one line per crash')
+  assert.ok(stderr.slice(2).every(line => !line.includes('\n')))
+  console.log('Browser helper: CrashScreen filtering, opt-out, page close reason, and exit backstop pass')
 }
 async function testServingDuringTeardown() {
   const disposed = new Error('route.fetch: Request context disposed.\nCall log:\n  - GET fixture asset')

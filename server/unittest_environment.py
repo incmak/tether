@@ -20,12 +20,13 @@ def isolate():
                       TMPDIR=str(tmp), TEMP=str(tmp), TMP=str(tmp),
                       XDG_CONFIG_HOME=str(home / '.config'), XDG_CACHE_HOME=str(home / '.cache'),
                       XDG_DATA_HOME=str(home / '.local/share'), XDG_STATE_HOME=str(home / '.local/state'),
-                      GIT_CONFIG_GLOBAL=os.devnull)
+                      GIT_CONFIG_GLOBAL=os.devnull, TETHER_TEST_NO_CCSWAP='1')
     tempfile.tempdir = None
     for key, folder in (
         ('MOBILE_TMUX_HOME', 'home'),
         ('MOBILE_TMUX_CACHE', 'cache'),
         ('MOBILE_TMUX_CONFIG', 'config'),
+        ('TETHER_PARSERS', 'parsers'),
         ('TETHER_HOME', 'tether'),
     ):
         location = root / folder

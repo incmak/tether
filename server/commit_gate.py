@@ -15,8 +15,8 @@ The person sets the mode in Settings. Nothing else changes it.
 The installed Git commit-msg hook checks the final message file for Claude, Codex and terminal commits.
 It logs one verdict and skips merges, replays that invoke the hook, and fixup, squash and amend! commits.
 The hook records the index tree, HEAD, the HEAD reflog position, the per-worktree Git directory and the Git
-process identity before Git makes the commit. Review binding skips a row only when Git proves the commit did
-not land. Pending and uncertain rows keep their worktree. To confirm a landing, Git must show a commit-making
+process identity before Git makes the commit. Review binding skips proven aborts and waits on pending or uncertain
+rows. Only a confirmed landing can select a worktree. To confirm a landing, Git must show a commit-making
 reflog entry in that worktree and a commit that matches the row's tree, parents, message HMAC and recorded dates.
 The new commit must be HEAD now or be the old HEAD of a later entry.
 The hook checks ordinary amendments. Claude's PreToolUse check can defer to the hook.
@@ -85,6 +85,7 @@ DAYS = 7
 LOG_BYTES = 2_000_000  # the log moves to commit-gate.log.1 above this size
 LOCK_SECONDS = 0.3
 HOOK_LOCK_SECONDS = 5
+CLI_SECONDS = 5  # Fail open if the commit-msg CLI is stuck.
 PENDING_SECONDS = 3600  # a commit command that has not ended after this long gets no result
 PENDING_MAX = 50
 LOG_TIME_TOLERANCE = 0.001  # allow for log timestamps rounded to milliseconds
@@ -228,6 +229,7 @@ COMMIT_FLAGS = {'--all', '--patch', '--signoff', '--no-signoff', '--no-verify', 
 SHORT_FLAGS = set('apsvqnzio')  # single letters of `git commit` that take no value and leave the message alone
 FILE_BYTES = 65536
 MESSAGE_HOOKS = ('prepare-commit-msg', 'commit-msg')
+PROCESS_RELATIVE_PATHS = frozenset(Path(name) for name in ('/proc', '/dev/fd', '/dev/stdin', '/dev/stdout', '/dev/stderr'))
 
 
 def _ansi_text(text):
@@ -391,7 +393,7 @@ def _tokens(command, bodies, *, for_hook=False):
 def _segments(tokens):
     """Return simple commands with the preceding operator, stdin and redirections, and flag uncertain syntax."""
     segments, words, stdin, index, uncertain, redirects_plain = [], [], None, 0, False, True
-    preceding, redirected = None, False
+    preceding, redirects = None, []
     while index < len(tokens):
         token = tokens[index]
         index += 1
@@ -399,13 +401,15 @@ def _segments(tokens):
             uncertain = uncertain or (token.bare and token.text in ('{', '}'))
             words.append(token)
         elif redirect := REDIRECTION.fullmatch(token):
-            redirected = True
             uncertain = uncertain or token in ('&>', '&>>')
+            operator = redirect['op'] or token
             if index >= len(tokens) or not isinstance(tokens[index], _Word):
+                redirects.append((operator, None))
                 uncertain = True
                 continue
             target = tokens[index]
             index += 1
+            redirects.append((operator, target))
             fd = redirect['fd']
             on_stdin = not fd.strip('0') if fd else token.startswith('<')
             mark = HEREDOC_FOUND.fullmatch(target.text) if target.fill and target.bare else None
@@ -417,15 +421,15 @@ def _segments(tokens):
             uncertain = True
         else:
             uncertain = uncertain or token not in (';', '&', '|', '&&', '||', '\n')
-            if words or redirected:
-                segments.append((preceding, words, stdin, redirects_plain, redirected))
+            if words or redirects:
+                segments.append((preceding, words, stdin, redirects_plain, redirects))
                 preceding = token
             elif preceding is None or (preceding in FOLDER_SEPARATORS and token != '\n'):
                 # A continuation newline must not hide an operator such as || or |.
                 preceding = token
-            words, stdin, redirects_plain, redirected = [], None, True, False
-    if words or redirected:
-        segments.append((preceding, words, stdin, redirects_plain, redirected))
+            words, stdin, redirects_plain, redirects = [], None, True, []
+    if words or redirects:
+        segments.append((preceding, words, stdin, redirects_plain, redirects))
     return segments, uncertain
 
 
@@ -568,13 +572,69 @@ def _fill(text, bodies):
     return None if missing else filled
 
 
-def _read_message_file(folder, name):
+def _output_paths(redirects, folder):
+    """Literal output paths, relative to the shell's folder. None if a target needs expansion."""
+    outputs = []
+    for operator, target in redirects:
+        # Other redirections either read, duplicate a descriptor, or already make the parser uncertain.
+        if operator not in ('>', '>>', '>&') or target is None:
+            continue
+        if not target.plain or target.fill:
+            return None
+        if operator == '>&' and re.fullmatch(r'[0-9]+|-', target.text):
+            continue
+        outputs.append(Path(folder) / target.text)
+    return outputs
+
+
+def _path_may_depend_on_process(path):
+    """Spot process-relative components before following them in the preview process."""
+    root = folder = Path('/')
+    parts = list(reversed(path.parts[1:]))
+    links = 0
+    while parts:
+        part = parts.pop()
+        if part == '..':
+            folder = folder.parent
+            continue
+        child = folder / part
+        if child in PROCESS_RELATIVE_PATHS:
+            return True
+        if not child.is_symlink():
+            folder = child
+            continue
+        links += 1
+        if links > 40:  # Linux stops at 40 symlinks in a single path; bound the walk through loops too.
+            return True
+        target = child.readlink()
+        if target.is_absolute():
+            folder = root
+            parts.extend(reversed(target.parts[1:]))
+        else:
+            parts.extend(reversed(target.parts))
+    return False
+
+
+def _output_may_alias(path, message_stat):
+    if _path_may_depend_on_process(path):
+        return True
+    try:
+        return os.path.samestat(path.stat(), message_stat)
+    except FileNotFoundError:
+        return False
+
+
+def _read_message_file(folder, name, *, outputs=()):
     """The UTF-8 text of a message file, or None. Regular files only: a pipe would hold the hook."""
     try:
         path = Path(folder) / name
+        if outputs and _path_may_depend_on_process(path):
+            return None
         with open(path, 'rb', opener=lambda path, flags: os.open(path, flags | os.O_NONBLOCK)) as source:
             found = os.fstat(source.fileno())
             if not stat_module.S_ISREG(found.st_mode) or found.st_size > FILE_BYTES:
+                return None
+            if any(_output_may_alias(out, found) for out in outputs):
                 return None
             content = source.read(FILE_BYTES + 1)
             return content.decode('utf-8') if len(content) <= FILE_BYTES else None
@@ -616,7 +676,7 @@ def _cleanup_uncertain(text, mode, folder, config, *, alone):
                if (prefix := settings.get(key)) and prefix.lower() != 'auto' for line in lines)
 
 
-def _one_commit(args, stdin, bodies, folder, *, alone, config):
+def _one_commit(args, stdin, bodies, folder, *, alone, config, outputs):
     """('pass' | 'missing' | 'unknown' | 'skip', reason) for one `git commit`."""
     found = _commit_arguments(args)
     flags = found['flags']
@@ -640,8 +700,8 @@ def _one_commit(args, stdin, bodies, folder, *, alone, config):
         name = word.text
         if word.plain and name == '-':
             text = bodies[stdin] if stdin is not None and stdin < len(bodies) else None
-        elif word.plain and not HEREDOC_FOUND.search(name) and alone and folder is not None:
-            text = _read_message_file(folder, name)
+        elif word.plain and not HEREDOC_FOUND.search(name) and outputs is not None and folder is not None:
+            text = _read_message_file(folder, name, outputs=outputs)
         if text is None:
             return 'unknown', 'file'
     elif 'reuse' in flags or ('amend' in flags and 'no-edit' in flags):
@@ -734,8 +794,8 @@ def _cd_target(words):
 
 
 def _cd_guard(segment):
-    preceding, words, _, _, redirected = segment
-    return (preceding == '||' and not redirected and all(word.plain and word.bare for word in words)
+    preceding, words, _, _, redirects = segment
+    return (preceding == '||' and not redirects and all(word.plain and word.bare for word in words)
             and [word.text for word in words] in (['exit'], ['exit', '1'], ['return']))
 
 
@@ -762,6 +822,18 @@ def _command_word(words):
         else:
             return index if text and not any(char in text for char in '[]=${}') else None
     return None
+
+
+def _may_run_alongside(later):
+    """A pipeline peer or a command after a background list can also change a message file."""
+    if later and later[0][0] in ('|', '|&'):
+        return True
+    for preceding, *_ in later:
+        if preceding in (';', '\n'):
+            break
+        if preceding == '&':
+            return True
+    return False
 
 
 def evaluate(command, cwd=None):
@@ -796,7 +868,7 @@ def evaluate(command, cwd=None):
     steady = '&' not in tokens and not any(name in joined for name in ('HOME=', 'PWD='))
     guard = None
     git_context_changed = False
-    for number, (preceding, words, stdin, redirects_plain, redirected) in enumerate(segments):
+    for number, (preceding, words, stdin, redirects_plain, redirects) in enumerate(segments):
         if number == guard:
             continue
         if not words:
@@ -813,7 +885,7 @@ def evaluate(command, cwd=None):
                 if after_guard in (None, ';', '\n'):
                     guard, following = number + 1, after_guard
             target = _cd_target(words[1 if first.text == 'cd' else 2:])
-            if (folder is not None and steady and not uncertain and all_plain and not redirected
+            if (folder is not None and steady and not uncertain and all_plain and not redirects
                     and following in FOLDER_SEPARATORS and target is not None
                     and (preceding in (None, ';', '\n') or (preceding == '&&' and alone))):
                 folder, logical = _cd(folder, logical, target[0], physical=target[1], alone=alone)
@@ -834,7 +906,11 @@ def evaluate(command, cwd=None):
             for item in folders:
                 here = (_real_directory(os.path.join(here, item.text))
                         if here is not None and item.plain and not item.fill else None)
-            verdict, reason = _one_commit(args, stdin, bodies, here, alone=alone, config=config)
+            # The shell opens redirects before Git applies -C. Earlier commands already clear `alone`.
+            outputs = None
+            if alone and here is not None and not _may_run_alongside(segments[number + 1:]):
+                outputs = _output_paths(redirects, folder)
+            verdict, reason = _one_commit(args, stdin, bodies, here, alone=alone, config=config, outputs=outputs)
             if verdict != 'skip':
                 if not all_plain:
                     verdict, reason = 'unknown', 'shell'
@@ -959,6 +1035,40 @@ class _Lock:
         self.stream.close()
 
 
+def log_marker(data):
+    """The rotation marker on the first line of a gate log's bytes: {'at', 'horizon'?}, or None (B553).
+    `at` is the rotation time. `horizon`, when known, is the time before which rows of the log pair after that
+    rotation may be missing: rows of a discarded file were all appended before it."""
+    try:
+        marker = json.loads(data.partition(b'\n')[0])
+    except (ValueError, RecursionError):
+        return None
+    if not isinstance(marker, dict) or marker.get('event') != 'rotated':
+        return None
+
+    def valid(value):
+        return type(value) in (int, float) and math.isfinite(value) and value >= 0
+
+    at, horizon = marker.get('at'), marker.get('horizon')
+    if not valid(at) or at <= 0:
+        return None
+    return {'at': at, **({'horizon': horizon} if valid(horizon) and horizon <= at else {})}
+
+
+def _rotation_horizon(path, rotated):
+    """The horizon for the log pair after `path` moves to `rotated`. Call with the lock held."""
+    try:
+        with open(path, 'rb') as stream:
+            marker = log_marker(stream.readline(4096))
+    except OSError:
+        return None
+    if marker is not None:
+        return marker['at']  # The file that this rotation discards was complete before that time.
+    if not os.path.lexists(rotated):
+        return 0  # A log with no marker and no older file: no row was ever discarded.
+    return None  # A log rotated before B553 left an older file of unknown age.
+
+
 def _log(record, *, locked=False):
     path = log_path()
     path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -966,7 +1076,14 @@ def _log(record, *, locked=False):
     with nullcontext() if locked else _Lock():
         try:
             if path.stat().st_size > LOG_BYTES:
-                os.replace(path, path.with_name(path.name + '.1'))
+                rotated = path.with_name(path.name + '.1')
+                horizon = _rotation_horizon(path, rotated)
+                os.replace(path, rotated)
+                # B553: rows stamp `at` before they take this lock, so only this marker bounds the rotation time.
+                marker = {'at': time.time(), 'event': 'rotated'}
+                if horizon is not None:
+                    marker['horizon'] = horizon
+                line = (json.dumps(marker, separators=(',', ':')) + '\n').encode() + line
         except OSError:
             pass
         descriptor = os.open(path, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o600)
@@ -1502,16 +1619,35 @@ def _hook_ready(contents):
     return False
 
 
+def _ready_hook(hooks):
+    """True when `hooks` holds the ready Tether commit-msg hook, which writes a commit-msg row for each commit."""
+    hook = hooks / 'commit-msg'
+    contents = _owned_hook(hook) if os.access(hook, os.X_OK) else None
+    return contents is not None and _hook_ready(contents)
+
+
+def hook_writes_rows(folder, *, deadline=None):
+    """B553: True when a commit in the repository of `folder` runs the ready Tether commit-msg hook, False when it
+    does not (also for a folder outside Git), None when Git could not tell in time."""
+    if not folder:
+        return False
+    shown = _git(folder, 'rev-parse', '--path-format=absolute', '--git-path', 'hooks', text=False, deadline=deadline)
+    if shown is None:
+        return None
+    if shown.returncode != 0:
+        return False
+    hooks = Path(os.fsdecode(shown.stdout).removesuffix('\n'))
+    return _ready_hook(hooks) if hooks.is_absolute() else None
+
+
 def _defer_to_hook(tree, command, *, cwd_fallback=False):
     if tree is None:
         return False
     hooks = _git_path(tree, '--git-path', 'hooks')
     if hooks is None:
         return False
-    hook = hooks / 'commit-msg'
     try:
-        contents = _owned_hook(hook) if os.access(hook, os.X_OK) else None
-        if contents is None or not _hook_ready(contents):
+        if not _ready_hook(hooks):
             return False
         tokens = list(_tokens(command, [], for_hook=True))
         if any(isinstance(token, str) and token not in ('&&', '\n') for token in tokens):
@@ -2321,7 +2457,7 @@ def _parse_rows(files):
                 row = json.loads(line.decode('utf-8', errors='replace'))
             except ValueError:
                 continue
-            if isinstance(row, dict) and isinstance(row.get('at'), (int, float)):
+            if isinstance(row, dict) and row.get('event') != 'rotated' and isinstance(row.get('at'), (int, float)):
                 yield row
 
 
@@ -2454,7 +2590,7 @@ def _main(args):
         try:
             if hasattr(signal, 'SIGALRM') and hasattr(signal, 'alarm'):
                 signal.signal(signal.SIGALRM, lambda *a: os._exit(0))
-                signal.alarm(5)
+                signal.alarm(CLI_SECONDS)
             if len(args) == 2:
                 code, message = commit_msg(args[1], cwd=os.getcwd())
                 if message:

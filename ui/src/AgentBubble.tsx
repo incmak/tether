@@ -1,5 +1,5 @@
 import { useState } from 'react'
-import { Activity, Maximize2, X } from 'lucide-react'
+import { Activity, Bot, Maximize2, X } from 'lucide-react'
 import type { Pane } from './api'
 import { runningSummary } from './Sidebar'
 import type { Session } from './Sidebar'
@@ -11,8 +11,8 @@ import { useDockedBubble } from './dockedBubble'
 // It shows "active | unread": agents that work or wait on you, then finished turns you have not seen.
 // Tap: it grows into a bubble and a popover shows the two lists as tabs; on close it docks again.
 // Drag: the bubble follows the finger; on release it docks on the nearer edge. The place is kept on this device.
-export function AgentBubble({ sessions, seen, selected, onOpen, onHide, onMarkRead, onPage }: { sessions: Session[]; seen: Record<string, number>; selected?: string; onOpen: (pane: Pane) => void; onHide: () => void; onMarkRead: (panes: string[]) => void; onPage: () => void }) {
-  const { place, docked, dragging, open, closing, button, pop, shape, popStyle, close, down, move, up, click } = useDockedBubble('tether.agent-bubble.v1', { side: 'right', y: 0.45 })
+export function AgentBubble({ sessions, seen, selected, onOpen, onHide, onMarkRead, onPage, chip = false }: { chip?: boolean; sessions: Session[]; seen: Record<string, number>; selected?: string; onOpen: (pane: Pane) => void; onHide: () => void; onMarkRead: (panes: string[]) => void; onPage: () => void }) {
+  const { place, docked, dragging, open, closing, button, pop, shape, popStyle, close, down, move, up, click } = useDockedBubble('tether.agent-bubble.v1', { side: 'right', y: 0.45 }, undefined, chip)
   const [tab, setTab] = useState<AgentTab>('active')
 
   const lists = agentLists(sessions, seen, selected)
@@ -24,15 +24,19 @@ export function AgentBubble({ sessions, seen, selected, onOpen, onHide, onMarkRe
   const summary = runningSummary(running)
   const label = `Agents: ${summary}${unread ? `, ${unread} unread` : ''}`
 
-  return <>
-    <button ref={button} type="button" className={`agent-bubble ${tone} ${place.side} ${docked ? 'docked' : ''} ${dragging ? 'dragging' : ''} ${open ? 'open' : ''}`} style={shape}
+  const content = <>
+    {chip ? <button ref={button} type="button" className="compact-status-chip agent-status-chip"
+      aria-label={label} title={label} aria-haspopup="dialog" aria-expanded={open}
+      onClick={event => click(event, () => setTab(firstTab(lists)))}>
+      <Bot size={15} aria-hidden="true" /><span aria-hidden="true">{working} · {unread}</span>
+    </button> : <button ref={button} type="button" className={`agent-bubble ${tone} ${place.side} ${docked ? 'docked' : ''} ${dragging ? 'dragging' : ''} ${open ? 'open' : ''}`} style={shape}
       aria-label={label} title={label} aria-haspopup="dialog" aria-expanded={open}
       onPointerDown={down} onPointerMove={move} onPointerUp={up} onPointerCancel={up} onClick={event => click(event, () => setTab(firstTab(lists)))}>
       <span className="agent-bubble-ring" aria-hidden="true" />
       {running.length || unread
         ? <span key={docked ? 'tab' : 'bubble'} className="agent-bubble-counts" aria-hidden="true"><span className="agent-bubble-count">{running.length}</span>{unread > 0 && <><span className="agent-bubble-sep" /><span className="agent-bubble-count unread">{unread}</span></>}</span>
         : <Activity key={docked ? 'tab' : 'bubble'} size={docked ? 14 : 20} aria-hidden="true" />}
-    </button>
+    </button>}
     {open && <div ref={pop} className={`agent-pop ${closing ? 'closing' : ''}`} style={popStyle} role="dialog" aria-label="Agents" tabIndex={-1}>
       <header className="agent-pop-head">
         <span><strong>Agents</strong><small>{summary}</small></span>
@@ -43,8 +47,9 @@ export function AgentBubble({ sessions, seen, selected, onOpen, onHide, onMarkRe
         <AgentTabs sessions={sessions} seen={seen} selected={selected} tab={tab} onTab={setTab} onOpen={pane => { close(false); onOpen(pane) }} onMarkRead={onMarkRead} />
       </div>
       <footer className="agent-pop-foot">
-        <button type="button" className="agent-pop-hide" title="Turn it back on in Settings › Chat" onClick={() => { close(false); onHide() }}>Hide bubble</button>
+        <button type="button" className="agent-pop-hide" title="Turn it back on in Settings › Appearance" onClick={() => { close(false); onHide() }}>Hide {chip ? 'chip' : 'bubble'}</button>
       </footer>
     </div>}
   </>
+  return chip ? <div className="compact-status-anchor">{content}</div> : content
 }

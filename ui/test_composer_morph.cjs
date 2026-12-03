@@ -2,7 +2,7 @@
 // The outline grows from the old size, the parts slide from where they were, and reduced motion turns it off.
 // Every API request stays in this page's fixtures; no terminal is touched.
 const http = require('node:http'), fs = require('node:fs/promises'), path = require('node:path')
-const { getBrowser, prefsStore } = require('./browser_test_helper.cjs')
+const { getBrowser, prefsStore, emptyApiFixtures } = require('./browser_test_helper.cjs')
 const DIST = path.resolve(process.env.DIST || path.join(__dirname, 'dist'))
 const phone = { width: 390, height: 844 }
 const keyboard = { ...phone, height: 544 }
@@ -13,6 +13,8 @@ const MIME = { '.html': 'text/html', '.js': 'text/javascript', '.css': 'text/css
 const pane = (id, name) => ({ id, tmux_session: '$1', label: `project:0.${id.slice(1)}`, pane_name: name, agent: 'claude', dir: '/srv/project', state: 'Idle', writable: true, thread: `t${id.slice(1)}`, approval: null, ask: null })
 const reply = 'The numbers add up across all the statements: the balance sheet balances, totals foot, and figures that appear in more than one place match.\n\nTwo things to know when you open it:\n\n- **Table of contents:** it is a Word field, so it starts empty.\n- **Page breaks:** a few tables run onto the next page.'
 const fixture = {
+  'autonomy/review': emptyApiFixtures['autonomy/review'],
+  reminders: emptyApiFixtures.reminders,
   sessions: { sessions: [pane('%1', 'Deploy fix'), pane('%2', 'Docs pass')], default_thread: 't1' },
   chat: { messages: [{ id: 'u1', role: 'user', text: 'Make the SEC-style doc', time: new Date().toISOString() }, { id: 'a1', role: 'assistant', text: reply, time: new Date().toISOString() }], busy: false, thread: 't1', agent: 'claude', writable: true, session: '%1', earlier: 0, limit: 100, state: 'Idle', approval: null },
   footer: { observed: true, model: 'Opus 5.5', mode: 'default', notices: [] },
@@ -38,7 +40,7 @@ const check = (name, ok, detail = '') => { console.log(`${ok ? 'ok' : 'FAIL'} ${
   let gate = null, failing = false
   const gets = []
   const hold = () => { let release; const promise = new Promise(resolve => { release = resolve }); gate = { promise, release }; return gate }
-  try {
+  const loadFixturePage = async page => {
     await page.routeWebSocket('**/*', s => s.close())
     const prefs = prefsStore()
     await page.route('**/*', async route => {
@@ -100,7 +102,11 @@ const check = (name, ok, detail = '') => { console.log(`${ok ? 'ok' : 'FAIL'} ${
         }
       }
     })
-    await page.goto(`${origin}/chat/?session=%251`); await page.locator('.phone-tabbar').waitFor()
+    await page.goto(`${origin}/chat/?session=%251`)
+  }
+  try {
+    await loadFixturePage(page)
+    await page.locator('.phone-tabbar').waitFor()
     const actions = page.locator('.chat-page .assistant-message .message-actions').last()
     await actions.waitFor()
 
@@ -220,35 +226,33 @@ const check = (name, ok, detail = '') => { console.log(`${ok ? 'ok' : 'FAIL'} ${
     }))
     check('a change that skips the morph ends the running one, with the outline back', beforeInterrupt.morphing && !quick.morphing && !quick.paused && quick.controlsRestored && quick.border !== 'rgba(0, 0, 0, 0)', JSON.stringify(quick))
     // Reduced motion: the box changes at once.
-    const morphState = () => composer.evaluate(el => ({
+    const morphState = form => form.evaluate(el => ({
       morphing: el.hasAttribute('data-morph'),
       count: window.composerAnimations(el).length,
     }))
-    const noMorphOnFocus = async (name, tap = false) => {
-      const before = await morphState()
-      await changeShape(true, tap)
-      const after = await morphState()
+    const noMorphOnFocus = async (name, form, focus) => {
+      const before = await morphState(form)
+      await focus()
+      const after = await morphState(form)
       check(name, !before.morphing && !after.morphing && after.count === before.count, JSON.stringify({ before, after }))
     }
-    await noMorphOnFocus('reduced motion: no morph frames', true)
-    // Desktop width: the box has one shape, so nothing morphs.
-    await changeShape(false)
-    const desktop = { width: 1200, height: 800 }
-    // Match the composer's ResizeObserver so focus starts from a measured desktop shape.
-    const desktopLayout = await composer.evaluateHandle((el, width) => {
-      const layout = { observed: false }
-      const observer = new ResizeObserver(() => {
-        if (innerWidth !== width) return
-        layout.observed = true
-        observer.disconnect()
+    await noMorphOnFocus('reduced motion: no morph frames', composer, () => changeShape(true, true))
+
+    // A wide touch viewport now uses the tablet composer. Use a mouse context for the workspace check.
+    const mouse = await browser.newContext({ viewport: { width: 1280, height: 800 }, hasTouch: false })
+    try {
+      const desktop = await mouse.newPage()
+      await loadFixturePage(desktop)
+      const workspace = desktop.locator('.app-shell.with-rail .workspace')
+      const form = workspace.locator('.chat-page form.composer')
+      await form.locator('.mode-container').waitFor()
+      await noMorphOnFocus('desktop: focus does not morph the box', form, async () => {
+        await form.locator('textarea:enabled').focus()
+        await workspace.locator('form.composer:not(.compact) textarea:focus').waitFor()
       })
-      observer.observe(el)
-      return layout
-    }, desktop.width)
-    await page.setViewportSize(desktop)
-    await page.waitForFunction(layout => layout.observed, desktopLayout, hangGuard)
-    await page.emulateMedia({ reducedMotion: 'no-preference' })
-    await noMorphOnFocus('desktop: focus does not morph the box')
+    } finally {
+      await mouse.close()
+    }
   } catch (error) { console.log("FAIL", error.stack); failed++ } finally {
     await context.close(); await browser.close(); server.close()
   }

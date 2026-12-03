@@ -10,6 +10,7 @@ from pathlib import Path
 from unittest import mock
 
 import agent_item_cli
+import backlog
 import paths
 import work_api
 import work_fix
@@ -342,12 +343,12 @@ class Api(unittest.TestCase):
     def test_an_unreadable_backlog_leaves_the_board(self):
         folder = paths.TETHER / 'backlog'
         folder.mkdir()
-        (folder / 'BACKLOG.md').write_text('x' * 200001)
+        (folder / 'BACKLOG.md').write_text('x' * (backlog.LIMIT + 1))
         handler = Handler(work_api.PREFIX + 'board')
         work_api.get(handler)
         self.assertEqual(handler.sent[0], 200)
         self.assertEqual(handler.sent[1]['items'][0]['id'], 'T-001')
-        self.assertIn('over 200,000 characters', handler.sent[1]['backlog']['error'])
+        self.assertIn(f'over {backlog.LIMIT:,} characters', handler.sent[1]['backlog']['error'])
 
     def test_answer_goes_to_the_asking_tab(self):
         status, payload = self.answer()

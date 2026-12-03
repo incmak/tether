@@ -5,7 +5,7 @@
 const http = require('node:http')
 const fs = require('node:fs/promises')
 const path = require('node:path')
-const { getBrowser, shotsDir } = require('./browser_test_helper.cjs')
+const { getBrowser, shotsDir, emptyApiFixtures, prefsStore } = require('./browser_test_helper.cjs')
 
 const DIST = path.resolve(process.env.DIST || path.join(__dirname, 'dist'))
 const MIME = { '.html': 'text/html', '.js': 'text/javascript', '.css': 'text/css', '.svg': 'image/svg+xml', '.png': 'image/png', '.json': 'application/json', '.webmanifest': 'application/manifest+json' }
@@ -13,6 +13,8 @@ const SHOTS = shotsDir('chat-drop')
 const pane = (id, name, extra) => ({ id, tmux_session: '$1', label: `project:0.${id.slice(1)}`, pane_name: name, agent: 'claude', dir: '/srv/project', state: 'Idle', writable: true, thread: `t${id.slice(1)}`, approval: null, ask: null, ...extra })
 const chat = (session, agent = 'claude') => ({ messages: [], busy: false, thread: `t${session.slice(1)}`, agent, writable: true, session, earlier: 0, limit: 100, state: 'Idle', approval: null })
 const fixture = {
+  'autonomy/review': emptyApiFixtures['autonomy/review'],
+  reminders: emptyApiFixtures.reminders,
   sessions: { sessions: [pane('%1', 'Deploy fix'), pane('%2', 'Docs pass'), pane('%3', 'Build shell', { agent: 'shell' })], default_thread: 't1' },
   footer: { observed: true, model: 'Opus 5.5', mode: 'default', notices: [] },
   subagents: { main: { model: null, context: null, title: null }, agents: [], tasks: [] },
@@ -45,6 +47,7 @@ async function main() {
     page.on('pageerror', error => pageErrors.push(error.stack))
     page.on('console', message => { if (message.type() === 'error' && !/Failed to load resource|EventSource's response has a MIME type/.test(message.text())) pageErrors.push(message.text().slice(0, 600)) })
     await page.routeWebSocket('**/*', socket => socket.close())
+    const prefs = prefsStore()
     await page.route('**/*', async route => {
       const request = route.request()
       const url = new URL(request.url())
@@ -58,7 +61,7 @@ async function main() {
           return route.fulfill({ json: { path: `/srv/uploads/${name}`, name, size: 2 } })
         }
         if (endpoint.startsWith('chat')) { const id = url.searchParams.get('session') || '%1'; return route.fulfill({ json: chat(id, id === '%3' ? 'shell' : 'claude') }) }
-        if (endpoint === 'prefs') return route.fulfill({ json: { prefs: {}, version: 1 } })
+        if (endpoint === 'prefs') return route.fulfill({ json: request.method() === 'GET' ? prefs.get() : prefs.post(request.postDataJSON()) })
         if (endpoint.startsWith('files')) return route.fulfill({ json: { path: '/srv/project', entries: [] } })
         return route.fulfill({ json: fixture[endpoint] || {} })
       }

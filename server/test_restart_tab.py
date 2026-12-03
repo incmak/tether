@@ -22,6 +22,7 @@ REQUEST = {'pane': '%7', 'thread': THREAD, 'project': PROJECT, 'session': 'Beta'
 REPLY = {'pane': '%7', 'thread': THREAD}
 ROUTE = '/mobile/api/restart-tab'
 FIXTURES = Path(__file__).with_name('fixtures')
+ANTIGRAVITY_RULE = '─' * 32
 
 
 class RestartTests(unittest.TestCase):
@@ -43,6 +44,7 @@ class RestartTests(unittest.TestCase):
         self.events.cwd.return_value = str(self.folder)
         self.events.saved_tab.return_value = None
         self.events.launch_profile.return_value = None
+        self.terminals = self.enterContext(patch.object(restart_tab.codex_tasks, 'background_terminals', return_value=[]))
         self.enterContext(patch.object(restart_tab.procinfo, 'cwd', self.events.cwd))
         self.enterContext(patch.object(restart_tab.audit, 'record', self.events.audit))
         self.enterContext(patch.object(restart_tab.auto_resume, 'saved_tab', self.events.saved_tab))
@@ -154,6 +156,30 @@ class RestartTests(unittest.TestCase):
                 self.assert_refused(message)
         self.prompt.assert_not_called()
 
+    def test_busy_codex_tab_is_refused_before_checking_for_terminals(self):
+        self.entry['agent'] = 'codex'
+        self.status['state'] = 'Working'
+        self.assert_refused('Wait until the agent finishes its turn.')
+        self.terminals.assert_not_called()
+
+    def test_codex_background_terminals_refuse_restart(self):
+        self.entry['agent'] = 'codex'
+        self.terminals.return_value = [{'pid': 3472384, 'command': 'codex-linux-san'}]
+        self.assert_refused('Stop its background terminals first: a restart ends them. '
+                            'Type /stop in the tab, or /ps to see them.')
+        self.terminals.assert_called_once_with(self.entry)
+        self.prompt.assert_not_called()
+
+    def test_unchecked_codex_terminals_refuse_restart_with_the_chat_version(self):
+        self.entry['agent'] = 'codex'
+        self.terminals.side_effect = restart_tab.codex_tasks.Unchecked
+        for meta, version in (('{"type":"session_meta","payload":{"cli_version":"0.170.0"}}\n', '0.170.0'), ('', 'unknown')):
+            with self.subTest(version=version):
+                Path(self.entry['transcript']).write_text(meta)
+                self.assert_refused(f'Tether could not check this tab for Codex {version} background terminals, '
+                                    'so it did not restart it.')
+        self.prompt.assert_not_called()
+
     def test_draft_is_preserved(self):
         for agent, screen in [('claude', '────────────────\n❯ unsent text\n────────────────\n'),
                               ('claude', '───────── Name ─\n❯ unsent text\n────────────────\n'),
@@ -227,7 +253,7 @@ class RestartTests(unittest.TestCase):
         for agent, screen, name, changed in [
             ('claude', 'some line\n❯\n', 'Claude', 'Claude 2.1.330'),
             ('codex', '›\n\n', 'Codex', 'Codex 0.170.0'),
-            ('antigravity', '>\n', 'Antigravity', 'An Antigravity update'),
+            ('antigravity', f'{ANTIGRAVITY_RULE}\n>\n{ANTIGRAVITY_RULE}\n', 'Antigravity', 'An Antigravity update'),
         ]:
             fields = {'agent': agent, 'agent_version': '2.1.330' if agent == 'claude' else None}
             with self.subTest(agent=agent), patch.dict(self.entry, fields):
@@ -272,11 +298,28 @@ class RestartTests(unittest.TestCase):
 
     def test_antigravity_requires_a_styled_placeholder_for_empty_input(self):
         self.entry['agent'] = 'antigravity'
-        self.screen = '> \x1b[2mType a message\x1b[0m\n'
+        self.screen = f'{ANTIGRAVITY_RULE}\n> \x1b[2mType a message\x1b[0m\n{ANTIGRAVITY_RULE}\n'
         terminal_input.empty_prompt(self.entry, self.events.run, read_only=True)
-        self.screen = '> Type a message\n'
+        self.screen = f'{ANTIGRAVITY_RULE}\n> Type a message\n{ANTIGRAVITY_RULE}\n'
         with self.assertRaises(terminal_input.DraftError):
             terminal_input.empty_prompt(self.entry, self.events.run, read_only=True)
+
+    def test_antigravity_rejects_invalid_input_frames_in_both_modes(self):
+        self.entry['agent'] = 'antigravity'
+        refusals = [
+            (True, 'Tether cannot verify the Antigravity input box, so it did not restart the tab. '
+             'Open the tab to check. An Antigravity update may have changed its screen.'),
+            (False, 'Cannot verify the Antigravity input box on screen. Open the pane in Terminals to see what it shows. '
+             'An Antigravity update may have changed the screen. Tether recognizes Antigravity CLI 1.5.19.'),
+        ]
+        for screen in ['>\n', f'{ANTIGRAVITY_RULE}\n>\n{ANTIGRAVITY_RULE[:-1]}\n']:
+            self.screen = screen
+            for read_only, message in refusals:
+                with self.subTest(screen=screen, read_only=read_only):
+                    with self.assertRaises(RuntimeError) as raised:
+                        terminal_input.prompt_draft(self.entry, self.events.run, read_only=read_only)
+                    self.assertEqual(str(raised.exception), message)
+        self.assertEqual(self.writes(), [])
 
     def test_hidden_prompt_does_not_resize_or_dismiss_panels(self):
         self.screen = '/usage\n'
@@ -296,6 +339,7 @@ class RestartTests(unittest.TestCase):
     def test_claude_restarts_in_process_folder_then_confirms_start(self):
         self.probes = ['cat', 'sh', 'claude']
         self.assertEqual(self.restart(), dict(REPLY, agent='claude', started=True))
+        self.terminals.assert_not_called()
         self.assertEqual(self.writes(), [[paths.TMUX, 'respawn-pane', '-k', '-t', '%7', '-c', str(self.folder), '/bin/sh', '-l'],
                                         [paths.TMUX, 'send-keys', '-t', '%7', '-l', 'claude --resume ' + THREAD],
                                         [paths.TMUX, 'send-keys', '-t', '%7', 'Enter']])
@@ -411,12 +455,40 @@ class RestartRouteTests(unittest.TestCase):
                 self.assertEqual(status, 200)
                 self.assertEqual(reply['restart'],
                                  {'project': PROJECT, 'name': 'Beta site', 'pane': '%7', 'session': 'Beta', 'thread': thread})
-                self.assertEqual(cache.mock_calls, [call.forget(), call.sessions()])
+                self.assertEqual(cache.mock_calls, [call.forget(), call.sessions(allow_stale=False)])
         with patch.object(server.undo, 'record_merge', return_value=lambda result: None), \
                 patch.object(server.tmux_merge, 'merge', return_value={'session': '$2', 'name': 'Beta', 'pane': '%7'}), \
                 patch.object(server, 'sessions') as listed:
             self.assertNotIn('restart', self.post(self.headers, body, '/mobile/api/merge')[1])
             listed.assert_not_called()
+
+    def test_quick_move_reply_binds_the_restart_offer_to_the_tab_chat(self):
+        body = {'pane': '%7', 'session': '$2', 'group': ''}
+        place = {'session': '$2', 'group': '', 'sessionName': 'Beta', 'groupName': ''}
+        offer = {'project': PROJECT, 'name': 'Beta site', 'session': 'Beta'}
+        before = [{'id': '%7', 'thread': 'old'}]
+
+        def move(request, entries, _groups):
+            self.assertTrue(server.SEND_LOCK.locked())
+            self.assertEqual((request, entries), (body, before))
+            return {'pane': '%7', 'place': place, 'restart': dict(offer)}
+
+        def forget():
+            self.assertTrue(server.SEND_LOCK.locked())
+
+        for pending, thread in [(False, THREAD), (True, None)]:
+            entry = {'id': '%7', 'thread': THREAD, 'pending_conversation': pending}
+            cache = Mock()
+            cache.sessions.side_effect = [before, [{'id': '%8', 'thread': 'other'}, entry]]
+            cache.forget.side_effect = forget
+            with self.subTest(pending=pending), patch.object(server.QUICK_STARTER, 'move', side_effect=move), \
+                    patch.object(server, 'quick_groups', return_value={}), \
+                    patch.object(server, 'forget_sessions', cache.forget), patch.object(server, 'sessions', cache.sessions):
+                status, reply = self.post(self.headers, body, '/mobile/api/quick-tab/move')[:2]
+                self.assertEqual(status, 200)
+                self.assertEqual(reply, {'pane': '%7', 'place': place, 'restart': dict(offer, pane='%7', thread=thread)})
+                self.assertEqual(cache.mock_calls, [call.sessions(allow_stale=False), call.forget(),
+                                                     call.sessions(allow_stale=False)])
 
 
 @unittest.skipUnless(shutil.which('tmux'), 'tmux is required')

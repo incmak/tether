@@ -27,6 +27,7 @@ class AgentDiscoveryTest(unittest.TestCase):
         self.enterContext(patch.object(agents, 'process_start', side_effect=str))
         self.enterContext(patch.object(agents, 'codex_database', side_effect=self.codex_database))
         self.enterContext(patch.object(agents.codex_provider, 'pane_profile', return_value=None))
+        self.enterContext(patch.object(agents.antigravity_provider, 'pane_credential', return_value=None))
         self.enterContext(patch.object(agents, 'codex_names', return_value={}))
         self.enterContext(patch.object(agents.procinfo, 'fd_targets',
                                        side_effect=lambda pid: [('7', '/r/rollout-' + str(pid) + '.jsonl')]))
@@ -62,6 +63,13 @@ class AgentDiscoveryTest(unittest.TestCase):
         self.assertEqual((entry['id'], entry['worktree'], entry['group'], entry['role']),
                          ('%13', 'feature/fix', 'group', 'advisor'))
         self.assertEqual(agents.process_start.call_args_list, [call(100), call(200)])
+
+    def test_canary_role_marks_the_tab_without_making_it_a_helper(self):
+        self.run.return_value.stdout = '%13\t$1\twork\t0.0\t100\t/work\t\t\t\t\t\t\tcanary\t0\n'
+        entry = self.discover(self.registry(200, HELPER, 'cli'))
+        self.assertTrue(entry['canary'])
+        self.assertNotIn('role', entry)
+        self.assertTrue(entry['writable'])
 
     def test_missing_pane_pid_does_not_hide_live_pane(self):
         self.run.return_value.stdout = ('%14\t$1\twork\t0.1\t101\t/work\t\t\t\t\t\t\t\t0\n'
@@ -176,7 +184,10 @@ class AgentDiscoveryTest(unittest.TestCase):
 
     def test_antigravity_pane_ignores_nested_claude_registry(self):
         self.processes[200] = (100, 'agy')
+        agents.antigravity_provider.pane_credential.return_value = 'gemini-key'
         with patch.object(agents, 'antigravity_entry', return_value={'owner_pid': 200}) as live:
             helper = self.discover(self.registry(2, OTHER, 'sdk-cli'))
         self.assertEqual((helper['agent'], helper['owner_pid']), ('antigravity', 200))
+        self.assertEqual(helper['agy_credential'], 'gemini-key')
+        agents.antigravity_provider.pane_credential.assert_called_once_with(200)
         live.assert_called_once_with([200], cwd='/work')

@@ -2,7 +2,7 @@
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager, nullcontext
 from datetime import datetime
-from functools import partial
+from functools import lru_cache, partial
 import gzip
 import html
 import hashlib
@@ -27,13 +27,16 @@ from agents import records
 import agents
 import audit
 import codex_messages
+import codex_queue
 import continuations
 import coordinator
 import injected_prompts
 import pane_icons
+import parser_store
 import antigravity
+import antigravity_provider
 from antigravity import snapshot as antigravity_snapshot, transcript_message as antigravity_message, window_active
-from terminal_input import NAME_HELP, valid_name, fork_chat, new_window_after, DraftError, card_key, menu_choose, picker_choose, unqueue, clear_draft as terminal_clear_draft, type_text, live_status, capture, capture_screen, submit as terminal_submit, respond_approval, plan_menu, start_agent, create_session, shell_snapshot, shell_submit, verify
+from terminal_input import NAME_HELP, valid_name, fork_chat, new_window_after, ConversationChanged, DeliveryUnknown, DraftError, card_key, menu_choose, picker_choose, unqueue, clear_draft as terminal_clear_draft, type_text, live_status, capture, capture_screen, submit as terminal_submit, respond_approval, plan_menu, start_agent, create_session, shell_snapshot, shell_submit, verify
 from quota_notices import error_message, merge as merge_quota_notices
 import tool_details
 import subagents
@@ -42,6 +45,7 @@ import activity
 import broadcast
 import catalog
 import claude_probe
+import claude_canary
 import claude_hooks
 import ask_bridge
 import footer
@@ -52,7 +56,7 @@ import saved_accounts
 import history
 import chat_hidden
 import live as live_state
-from terminal_input import resume_command, resume_session, rename_agent
+from terminal_input import resume_command, resume_session, rename_agent, codex_rollout_state, fresh_codex_screen
 from terminal_input import stash_quiet_draft, restore_check, clear_unsent, prompt_draft
 import model_picker
 import prompt_actions
@@ -84,6 +88,7 @@ import suggest_groups
 import suggest_names
 import thread_started
 import shell_log
+import send_timing
 import terminal_replies
 import side_question
 import reply_preview
@@ -192,7 +197,7 @@ def live_ancestors(host):
     if not re.fullmatch(r'[a-z0-9.-]{1,253}', name):
         return "'none'"
     return ' '.join(['https://%s http://%s:%d https://%s:%d' % (name, name, MAIN_PORT, name, MAIN_PORT)] + prefs_sync.host_origins())
-SEND_LOCK = threading.Lock()
+SEND_LOCK = send_timing.SendLock()
 side_question.SEND_LOCK = SEND_LOCK  # the copy key waits for a message that Tether types
 WATCHING = {}
 WATCHED = {}
@@ -248,11 +253,9 @@ def deliver_reminder_push(reminder):
 
 
 REMINDERS = reminders.Ticker({'push': deliver_reminder_push, 'ping': urgent_ping.remind})
-_QUIET_HELPERS = set()
 NOTIFIER = push.Notifier(notify, watching, levels=push.pane_levels, delivery=push.delivery_settings,
                         context=lambda entry: notification_context(entry),
-                        finished_low=lambda entry: review_links.in_parent_stage(entry['id'], entry.get('thread')),
-                        quiet=lambda entry: entry['id'] in _QUIET_HELPERS)
+                        finished_low=lambda entry: review_links.in_parent_stage(entry['id'], entry.get('thread')))
 WORK_WATCHER = work_api.Watcher(notify, delivery=push.delivery_settings)
 # The worktree sweep (B210), the weekly clean-up check (B211) and the daily ops report (B212).
 UPKEEP = upkeep_api.Upkeep(notify, push.delivery_settings)
@@ -283,7 +286,7 @@ def auto_merge_roots():
     """The repositories of the live agent tabs, for the trust ladder in Settings. Cached lookups only cost git once."""
     roots = []
     deadline = time.monotonic() + 2
-    for entry in sessions():
+    for entry in current_sessions():
         if entry.get('agent') not in factory.AGENTS or len(roots) >= 4:
             continue
         try:
@@ -324,60 +327,163 @@ def review_turn_source(entry):
     return result
 
 
-REVIEW_GATE_TAIL_BYTES = 256 * 1024
-REVIEW_GATE_TAIL = (None, {})  # (path, size, mtime) -> the newest rows per (agent, thread)
-REVIEW_GATE_ROWS = 8
+REVIEW_GATE_LOG_CACHE = (None, ({}, 0))  # (path, metadata of both logs) -> (rows by identity, horizon)
 REVIEW_GATE_LANDED = {}  # digest of the log row for confirmed landings
 REVIEW_GATE_LANDED_MAX = 256
 REVIEW_GATE_LANDED_LOCK = threading.Lock()
 REVIEW_GATE_SECONDS = 1.5
 
 
-def review_gate_records():
-    """Read complete commit-msg records at the end of the gate log. Cache only the parsed log data."""
-    global REVIEW_GATE_TAIL
-    path = commit_gate.log_path()
+def _review_gate_metadata(path):
     try:
         info = path.stat()
+    except FileNotFoundError:
+        return None
+    if not stat.S_ISREG(info.st_mode):
+        raise OSError('Commit gate log is not a regular file')
+    return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns
+
+
+def _read_review_gate_log(path):
+    with open(path, 'rb', opener=lambda name, flags: os.open(name, flags | os.O_NONBLOCK)) as stream:
+        info = os.fstat(stream.fileno())  # The writer can rotate the log between stat and open.
         if not stat.S_ISREG(info.st_mode):
-            return {}
-        key = (path, info.st_size, info.st_mtime_ns)
-        cached_key, records = REVIEW_GATE_TAIL
-        if key == cached_key:
-            return records
-        with open(path, 'rb', buffering=0, opener=lambda name, flags: os.open(name, flags | os.O_NONBLOCK)) as stream:
-            info = os.fstat(stream.fileno())  # The writer can rotate the log between stat and open.
-            if not stat.S_ISREG(info.st_mode):
-                return {}
-            key = (path, info.st_size, info.st_mtime_ns)
-            start = max(0, info.st_size - REVIEW_GATE_TAIL_BYTES)
-            stream.seek(start)
-            data = stream.read(info.st_size - start)
-    except OSError:
-        return {}
-    if start:
-        data = data.partition(b'\n')[2]  # The first line may start inside a record.
-    records = {}
-    for line in reversed(data.rpartition(b'\n')[0].split(b'\n')):  # Drop a partial last line and break ties by log order.
+            raise OSError('Commit gate log is not a regular file')
+        return stream.read()
+
+
+# Seconds between a commit-msg hook's `at` stamp and its append. Each Git call in the hook times out after 0.5 s, so a
+# hook takes a few seconds at most; this bound is far above that.
+REVIEW_GATE_LEGACY_SLACK = 600
+
+
+def _review_gate_horizon(current, rotated):
+    """B553: the time before which commit-msg rows may be missing from the two logs (0: none ever discarded)."""
+    if rotated is None:
+        marker = commit_gate.log_marker(current or b'')
+        return marker['at'] if marker else 0  # A marker with no older file: that older file was removed.
+    marker = commit_gate.log_marker(rotated)
+    if marker:
+        return marker['at']
+    marker = commit_gate.log_marker(current or b'')
+    if marker and 'horizon' in marker:
+        return marker['horizon']
+    # The older file was rotated before B553 wrote markers. Its first row was stamped at most a hook's run time before
+    # the rotation that started that file, so rows of the file before it are older than this bound. It holds until
+    # the next rotation writes a marker with a known horizon.
+    for line in rotated.split(b'\n', 64)[:64]:
         try:
             row = json.loads(line)
         except (ValueError, RecursionError):
             continue
-        if not isinstance(row, dict) or row.get('via') != 'commit-msg' or row.get('verdict') == 'block':
+        at = row.get('at') if isinstance(row, dict) else None
+        if type(at) in (int, float) and math.isfinite(at) and at > 0:
+            return at + REVIEW_GATE_LEGACY_SLACK
+    return math.inf
+
+
+def review_gate_records():
+    """Return complete commit-msg records by identity and the time before which history may be missing."""
+    global REVIEW_GATE_LOG_CACHE
+    path = commit_gate.log_path()
+    sources = (path, path.with_name(path.name + '.1'))
+    try:
+        for _ in range(3):
+            before = tuple(_review_gate_metadata(source) for source in sources)
+            if before[0] is None and before[1] is not None:
+                continue  # The writer has moved the log and has yet to create the new one.
+            key = (path, *before)
+            cached_key, result = REVIEW_GATE_LOG_CACHE
+            if key == cached_key:
+                return result
+            try:
+                current, rotated = (_read_review_gate_log(source) if mark else None
+                                    for source, mark in zip(sources, before))
+            except FileNotFoundError:
+                continue
+            after = tuple(_review_gate_metadata(source) for source in sources)
+            if all((old and old[:2]) == (new and new[:2]) for old, new in zip(before, after)):
+                break
+        else:
+            return {}, math.inf
+    except OSError:
+        return {}, math.inf
+
+    records = {}
+    seen = set()
+    for data in (current, rotated):
+        if not data:
             continue
-        source, session, folder, at, head = (row.get(field) for field in ('source', 'session', 'folder', 'at', 'head'))
-        if (source not in ('claude', 'codex') or not isinstance(session, str) or not review_links.UUID.fullmatch(session)
-                or not isinstance(folder, str) or not os.path.isabs(folder)
-                or type(at) not in (int, float) or type(at) is float and not math.isfinite(at) or at <= 0
-                or head is not None and not isinstance(head, str)):
+        # Drop a partial last line and break ties by newest log order.
+        for line in reversed(data.rpartition(b'\n')[0].split(b'\n')):
+            if b'commit-msg' not in line:
+                continue
+            try:
+                row = json.loads(line)
+            except (ValueError, RecursionError):
+                continue
+            if not isinstance(row, dict) or row.get('via') != 'commit-msg' or row.get('verdict') == 'block':
+                continue
+            source, session, folder, at, head = (row.get(field) for field in ('source', 'session', 'folder', 'at', 'head'))
+            if (source not in ('claude', 'codex') or not isinstance(session, str) or not review_links.UUID.fullmatch(session)
+                    or not isinstance(folder, str) or not os.path.isabs(folder)
+                    or type(at) not in (int, float) or type(at) is float and not math.isfinite(at) or at <= 0
+                    or head is not None and not isinstance(head, str)):
+                continue
+            cache_key = hashlib.sha256(line).digest()
+            if cache_key in seen:
+                continue
+            seen.add(cache_key)
+            records.setdefault((source, session), []).append(dict(row, cache_key=cache_key))
+    for rows in records.values():
+        rows.sort(key=lambda row: row['at'], reverse=True)
+    result = records, _review_gate_horizon(current, rotated)
+    if before == after:  # An append during the read can leave more rows to read on the next call.
+        REVIEW_GATE_LOG_CACHE = key, result
+    return result
+
+
+@lru_cache(maxsize=256)
+def _review_gate_lineage(path, size, mtime_ns, inode):
+    # The hook replaces the file by a rename, so the inode changes on each write even when size and mtime do not.
+    with open(path, 'rb', opener=lambda name, flags: os.open(name, flags | os.O_NONBLOCK)) as stream:
+        info = os.fstat(stream.fileno())
+        if not stat.S_ISREG(info.st_mode) or (info.st_size, info.st_mtime_ns, info.st_ino) != (size, mtime_ns, inode):
+            raise OSError('Hook state changed before it could be read')
+        state = json.load(stream)
+    if not isinstance(state, dict) or state.get('session_id') != path.stem:
+        return ()
+    lineage = state.get('lineage')
+    if not claude_hooks.valid_lineage(lineage):
+        return ()
+    return sorted(reversed(lineage), key=lambda item: item['at'], reverse=True)
+
+
+def review_gate_rows(entry, source, thread, threshold):
+    records, horizon = review_gate_records()
+    identity = (source, thread)
+    rows = {row['cache_key']: row for row in records.get(identity, ())}
+    owner = [entry.get('owner_pid'), entry.get('process_start')]
+    if not claude_hooks.valid_process_identity(*owner):
+        return list(rows.values()), horizon
+    for key, candidates in records.items():
+        if key == identity or candidates[0]['at'] <= threshold:
             continue
-        identity = (source, session)
-        recent = records.setdefault(identity, [])
-        recent.append(dict(row, cache_key=hashlib.sha256(line).digest()))
-        recent.sort(key=lambda record: record['at'], reverse=True)
-        del recent[REVIEW_GATE_ROWS:]
-    REVIEW_GATE_TAIL = key, records
-    return records
+        path = paths.CACHE / 'hooks' / (key[1] + '.json')
+        try:
+            info = path.stat()
+            if not stat.S_ISREG(info.st_mode):
+                continue
+            lineage = _review_gate_lineage(path, info.st_size, info.st_mtime_ns, info.st_ino)
+        except (OSError, ValueError, RecursionError):
+            continue
+        for row in candidates:
+            if row['at'] <= threshold:
+                break
+            chain = next((item['chain'] for item in lineage if item['at'] <= row['at']), ())
+            if owner in chain:
+                rows.setdefault(row['cache_key'], row)
+    return sorted(rows.values(), key=lambda row: row['at'], reverse=True), horizon
 
 
 def _review_gate_landed(row, *, deadline):
@@ -397,12 +503,11 @@ def _review_gate_landed(row, *, deadline):
     return landed
 
 
-def review_folder(entry):
+def _review_target(entry):
     """Resolve a bound request, a post-verdict scope, or a new request's folder.
 
-    B369: the gate rows of the session are read newest first. A row whose commit Git proves did not land (False) is
-    skipped. A confirmed, pending or uncertain row selects its folder, as every row did before B369: a commit still
-    in its hook, or one that Git cannot confirm, keeps the request on that worktree and its current HEAD."""
+    A confirmed landing can select its folder. Skip a proven abort. When the newest eligible row is pending or
+    uncertain, hold the request: neither that row nor an older worktree establishes where the work landed."""
     folder, after = entry.get('review_folder'), entry.get('review_after')
     follow_up = 'review_after' in entry
     if folder and not follow_up:
@@ -421,15 +526,30 @@ def review_folder(entry):
             threshold = started_ms / 1000 if started_ms is not None else None
         if threshold is not None:
             deadline = time.monotonic() + REVIEW_GATE_SECONDS
-            for record in review_gate_records().get((source, thread), ()):
-                if not record['at'] > threshold:
+            rows, horizon = review_gate_rows(entry, source, thread, threshold)
+            gap = horizon > threshold  # B553: rows after the threshold may be missing from the log
+            for record in rows:
+                if not record['at'] > threshold or gap and record['at'] < horizon:
                     break
-                if _review_gate_landed(record, deadline=deadline) is False:
+                landed = _review_gate_landed(record, deadline=deadline)
+                if landed is False:
                     continue
+                if landed is not True:
+                    return review_links.ScopeUnconfirmed(record['cache_key'].hex())
                 if follow_up or review_scope.head(record['folder']):
                     return record['folder']  # the scope read checks this exact worktree
+                gap = False  # The newest landed row is after the gap; the gap does not decide this request.
                 break
+            # Hold only where a commit writes a row, so that a new commit can end the hold. In a repository without
+            # the ready hook the log never names the work, and the old fallback stays.
+            if gap and commit_gate.hook_writes_rows(folder or agent_folder(entry), deadline=deadline) is not False:
+                return review_links.ScopeUnconfirmed(f'log:{horizon!r}', reason='log')
     return folder if after is not None else folder or agent_folder(entry)
+
+
+def review_folder(entry):
+    folder = _review_target(entry)
+    return None if isinstance(folder, review_links.ScopeUnconfirmed) else folder
 
 
 REVIEW_SCOPES = {}  # pane id -> ((folder, work mark), monotonic time, scope)
@@ -441,7 +561,9 @@ def review_scope_of(entry, *, light=False):
     again on each monitor tick. The checklist run and the UI listing then repeat only when the work changed
     (review_scope.fingerprint: commit, base, status, tracked, staged and untracked files), or after REVIEW_SCOPE_AGE
     seconds. Idle close reads an uncached scope without the review request metadata."""
-    folder = review_folder(entry)
+    folder = _review_target(entry)
+    if isinstance(folder, review_links.ScopeUnconfirmed):
+        return folder
     mark = review_scope.fingerprint(folder)
     if light:
         found = review_scope.scope(folder, light=True)
@@ -475,6 +597,49 @@ def review_level(entry):
         return autonomy.resolve(pid)['level']
     except Exception:
         return 0
+
+
+def blocking_ask_owners():
+    """Classify aged asks from one pane snapshot per observation, only when needed."""
+    contexts = None
+    levels = {}
+
+    def owner(entry):
+        """True for a personal Full-auto tab, False for other tabs, None for unreadable context."""
+        nonlocal contexts
+        if entry.get('role') == 'advisor' or entry.get('helper') == 'reviewer' or entry.get('friday_draft'):
+            return False
+        if not helper_tabs.verified_thread(entry):
+            return None
+        if contexts is None:
+            contexts = {}
+            try:
+                shown = codex_level._tmux('list-panes', '-a', '-F',
+                                         '#{pane_id}\t#{session_id}\t#{@project}\t#{@tether_helper}')
+            except (OSError, subprocess.SubprocessError):
+                return None
+            if shown.returncode == 0:
+                for line in shown.stdout.splitlines():
+                    pane, *context = line.split('\t', 3)
+                    if len(context) == 3:
+                        contexts[pane] = context if contexts.get(pane, context) == context else None
+        context = contexts.get(entry['id'])
+        if not context or context[0] != entry.get('tmux_session'):
+            return None
+        _, pid, raw = context
+        if pid and not autonomy.PROJECT_ID.fullmatch(pid):
+            return None
+        if raw:
+            record = helper_tabs._record(raw)
+            if record is None:
+                return None
+            if helper_tabs.placement_owner(record)[0] is not None:
+                return False
+        if pid not in levels:
+            levels[pid] = autonomy.resolve(pid or None)['level']
+        return levels[pid] == 5
+
+    return owner
 
 
 def review_parent(entry, entries):
@@ -511,37 +676,17 @@ def review_work_mark(entry):
         return None
 
 
-def _helper_always_shown(entry, shown):
-    if not isinstance(shown, dict) or not isinstance(saved := shown.get(entry['id']), dict):
-        return False
-    if not isinstance(saved.get('dir'), str) or 'thread' not in saved:
-        return False
-    saved_thread = saved['thread']
-    if saved_thread is not None and not isinstance(saved_thread, str):
-        return False
-    thread = entry.get('thread')
-    return (saved['dir'] == home_path(tab_folder(entry))
-            and (thread == saved_thread or thread is None or saved_thread is None))
-
-
 def _observe_push(entries):
-    global _QUIET_HELPERS
     try:
-        fields = helper_tabs.listing_fields(subprocess.run, entries)
-        prefs = prefs_sync.load()['prefs']
-        shown = prefs.get('shownHelpers')
-        # Hiding is on unless the synced value is explicitly false.
-        _QUIET_HELPERS = {entry['id'] for entry in entries
-                          if prefs.get('hideHelpers') is not False
-                          and fields.get(entry['id'], {}).get('helper') is True
-                          and not _helper_always_shown(entry, shown)}
+        options = helper_tabs.read_panes(subprocess.run)
+        opened = {pane for pane, option in options.items() if option.record and option.record['owner_pane'] != pane}
     except Exception as exc:
-        _QUIET_HELPERS = set()
-        print(f'helper notification visibility failed: {exc!r}', file=sys.stderr)
+        opened = set()
+        print(f'push tab ownership read failed: {exc!r}', file=sys.stderr)
     for entry in entries:
         try:
             if entry.get('owner_pid') and entry.get('writable'):
-                NOTIFIER.observe(entry, shared_status(entry))
+                NOTIFIER.observe(entry, shared_status(entry), opened_by_tab=entry['id'] in opened)
         except Exception:  # one odd pane must never stop the monitor for everyone
             continue
 
@@ -622,12 +767,17 @@ def monitor_notices():
     """Keep native quota notices even when the phone page is closed."""
     while True:
         try:
-            entries = sessions()
+            entries = current_sessions()
         except Exception as exc:
             print(f'session discovery failed: {exc!r}', file=sys.stderr)
             time.sleep(2)
             continue
         _observe_push(entries)
+        try:
+            claude_canary.CANARY.observe(entries, lambda payload: push.send_all(payload, False))
+        except Exception as exc:
+            print(f'Claude canary observe failed: {exc!r}', file=sys.stderr)
+        REVIEW_PARSERS.prune({entry['id'] for entry in entries})
         review_links.observe(entries, shared_status, partial(review_send, receipt=True), last_reply,
                              alert=review_alert, work_mark=review_work_mark, review_reply=review_reply,
                              turn_source=review_turn_source, level=review_level,
@@ -642,7 +792,8 @@ def monitor_notices():
             print(f'auto-merge observe failed: {exc!r}', file=sys.stderr)
         try:
             attention.STORE.observe(entries, shared_status, notification_reply_turn,
-                                    lambda entry: timeline(entry['id'])['finished'], notification_version)
+                                    lambda entry: timeline(entry['id'])['finished'], notification_version,
+                                    followup_for=blocking_ask_owners())
             digest = attention.STORE.digest_due()
             if digest:
                 notify(digest, False)
@@ -656,6 +807,8 @@ def monitor_notices():
                                      lock=SEND_LOCK, fresh=fresh_sessions)
         except Exception as exc:  # the coordinator feed must never stop the monitor
             print(f'coordinator feed failed: {exc!r}', file=sys.stderr)
+        coordinator.FEED.parser_store.save()
+        REVIEW_PARSERS.save()
         try:
             tab_brief.BRIEFER.observe(entries, shared_status, lambda entry: timeline(entry['id'])['finished'],
                                       brief_messages, apply_brief_name, brief_enabled)
@@ -675,7 +828,7 @@ def monitor_notices():
         except Exception as exc:  # Jira on Done must never stop the monitor
             print(f'work jira failed: {exc!r}', file=sys.stderr)
         try:
-            work_feeds.POLLER.observe(sessions, subprocess.run, SEND_LOCK)
+            work_feeds.POLLER.observe(current_sessions, subprocess.run, SEND_LOCK)
         except Exception as exc:  # work board feeds must never stop the monitor
             print(f'work feeds failed: {exc!r}', file=sys.stderr)
         try:
@@ -683,7 +836,7 @@ def monitor_notices():
                                   task_sweep=lambda: task_close_sweep(entries))
         except Exception as exc:  # closing idle helper tabs must never stop the monitor
             print(f'helper close failed: {exc!r}', file=sys.stderr)
-        UPKEEP.observe(entries, tab_folder, shared_status, subprocess.run, SEND_LOCK, sessions)  # catches its own errors
+        UPKEEP.observe(entries, tab_folder, shared_status, subprocess.run, SEND_LOCK, current_sessions)  # catches its own errors
         time.sleep(2)
 
 
@@ -730,28 +883,40 @@ def settings():
     return {'thread': saved.get('thread'), 'transcript': saved.get('transcript')}
 
 
-STATUS_CACHE = {}  # entry id -> (when, status)
+STATUS_CACHE = {}  # entry id -> (when, status, codex_fresh)
 STATUS_LOCK = threading.Lock()
 STATUS_PANE_LOCKS = {}
 
 
-def shared_status(entry, *, fresh=False):
-    """live_status for the session list and the monitor, which would otherwise each re-read the pane every few seconds."""
+def cached_status(entry, *, fresh=False):
+    """Share one pane read and cache the Codex banner separately from the status fields."""
     with STATUS_LOCK:
         pane_lock = STATUS_PANE_LOCKS.setdefault(entry['id'], threading.Lock())
     with pane_lock:
-        when, status = STATUS_CACHE.get(entry['id'], (0.0, None))
-        if fresh or time.monotonic() - when > 1:
+        when, status, codex_fresh = STATUS_CACHE.get(entry['id'], (0.0, None, False))
+        if status is None or fresh or time.monotonic() - when > 1:
+            codex_fresh = False
+
+            def observe_banner(screen):
+                nonlocal codex_fresh
+                codex_fresh = fresh_codex_screen(screen)
+
             try:
-                status = auto_resume.overlay(entry, live_status(entry))
+                sampled = live_status(entry, on_screen=observe_banner) if entry.get('agent') == 'codex' else live_status(entry)
+                status = auto_resume.overlay(entry, sampled)
             except (OSError, ValueError, KeyError, subprocess.SubprocessError):  # a pane that just closed must not fail the whole tab list
                 status = {'state': 'Unavailable', 'approval': None}
             if (status.get('attention') or {}).get('askBridge'):
                 STATUS_CACHE.pop(entry['id'], None)  # Keep question payloads in the bounded bridge store only.
             else:
-                STATUS_CACHE[entry['id']] = (time.monotonic(), status)
+                STATUS_CACHE[entry['id']] = (time.monotonic(), status, codex_fresh)
             track(entry['id'], status['state'])
-        return status
+        return status, codex_fresh
+
+
+def shared_status(entry, *, fresh=False):
+    """Cached pane status for callers that only need the status fields."""
+    return cached_status(entry, fresh=fresh)[0]
 
 
 def fresh_status(entry):
@@ -783,14 +948,18 @@ def timeline(identifier):
 
 
 SESSIONS_CACHE = [0.0, []]
-SESSIONS_LOCK = threading.Lock()
+SESSIONS_LOCK = threading.Condition()
+SESSIONS_REFRESHING = False
 SESSIONS_GENERATION = [0]  # counts tmux writes (forget_sessions); a list built across one is not cached
+SESSIONS_TTL = 1.0
+# One normal cache lifetime plus a 1.3–1.6 s discovery and room for a busy server.
+SESSIONS_MAX_AGE = 4.0
 
 
 def pane_identity(pane):
     """The chat that runs in a tmux pane now, for signed browser grants: (agent, pid, start, thread or None while
     the chat id is not known yet), or ('gone',) when the pane has no agent. signed_access.same_chat compares them."""
-    entry = next((entry for entry in sessions() if entry['id'] == pane), None)
+    entry = next((entry for entry in current_sessions() if entry['id'] == pane), None)
     if not entry or entry.get('agent') in (None, 'shell'):
         return ('gone',)
     thread = None if entry.get('pending_conversation') else entry.get('thread')
@@ -813,14 +982,56 @@ def fresh_sessions():
     return discover(settings(), subprocess.run)
 
 
-def sessions():
-    """Discovery shells out (ps, tmux, sqlite); every open page and the monitor ask every 2s, so share one result for a second."""
-    with SESSIONS_LOCK:
-        if time.monotonic() - SESSIONS_CACHE[0] > 1:
-            SESSIONS_CACHE[1] = fresh_sessions()
-            window_size.apply(subprocess.run, entries=SESSIONS_CACHE[1])
-            SESSIONS_CACHE[0] = time.monotonic()
-        return SESSIONS_CACHE[1]
+def sessions(*, allow_stale=True, refresh=False, prefer_recent=False):
+    """Share one discovery. Readers can use a recent list while it runs.
+
+    refresh asks for a new scan without invalidating the list for other callers.
+    prefer_recent is for a caller that proves the selected entry's identity live.
+    """
+    global SESSIONS_REFRESHING
+    while True:
+        with SESSIONS_LOCK:
+            at, entries = SESSIONS_CACHE
+            age = time.monotonic() - at
+            if not refresh and at:
+                if allow_stale and (SESSIONS_REFRESHING or prefer_recent) and age <= SESSIONS_MAX_AGE:
+                    return entries
+                if age <= SESSIONS_TTL:
+                    return entries  # within the one-second freshness, even while a scan (auto_resume) runs
+            if SESSIONS_REFRESHING:
+                SESSIONS_LOCK.wait()
+                continue
+            generation = SESSIONS_GENERATION[0]
+            SESSIONS_REFRESHING = True
+
+        try:
+            entries = fresh_sessions()
+            with SESSIONS_LOCK:
+                if generation != SESSIONS_GENERATION[0]:
+                    continue
+            # Keep registry updates in discovery order without holding up cached reads.
+            window_size.apply(subprocess.run, entries=entries)
+            with SESSIONS_LOCK:
+                if generation == SESSIONS_GENERATION[0]:
+                    SESSIONS_CACHE[:] = [time.monotonic(), entries]
+                    return entries
+        finally:
+            with SESSIONS_LOCK:
+                SESSIONS_REFRESHING = False
+                SESSIONS_LOCK.notify_all()
+
+
+def current_sessions():
+    """Use the one-second cache for actions that depend on current pane data."""
+    return sessions(allow_stale=False)
+
+
+def watch_auto_resume():
+    auto_resume.watch(
+        # A previous list can belong to a different tmux server. Recheck before resuming a saved chat.
+        entries=partial(sessions, refresh=True), folder_of=agent_folder, status_of=shared_status,
+        display_dir=lambda entry: home_path(tab_folder(entry)), on_change=forget_sessions,
+    )
 
 
 # Writes that add, remove or rename tmux panes or sessions. After one succeeds, the next list must come from tmux,
@@ -831,13 +1042,33 @@ TMUX_WRITES = {coordinator.PATH, quick_tab.START_PATH, quick_tab.MOVE_PATH, '/mo
 
 
 def _web_draft(pane):
-    draft = (prefs_sync.load()['prefs'].get('drafts') or {}).get(pane)
-    return draft.get('text', '') if isinstance(draft, dict) and isinstance(draft.get('text'), str) else ''
+    """Closing a pane must warn about its current and recoverable drafts."""
+    drafts = prefs_sync.load()['prefs'].get('drafts', {})
+    latest_text, latest_at = '', 0
+    for key, draft in drafts.items():
+        if not isinstance(draft, dict) or not isinstance(draft.get('text'), str) or not draft['text'].strip():
+            continue
+        if key != pane:
+            if not key.startswith('['):
+                continue
+            try:
+                scope = json.loads(key)
+            except (ValueError, RecursionError):
+                continue
+            if not (isinstance(scope, list) and scope and scope[0] == pane and
+                    (len(scope) == 2 and isinstance(scope[1], str) or
+                     len(scope) == 3 and scope[1] is None and isinstance(scope[2], str))):
+                continue
+        at = draft.get('at')
+        at = at if isinstance(at, (int, float)) else 0
+        if not latest_text or at >= latest_at:
+            latest_text, latest_at = draft['text'], at
+    return latest_text
 
 
 def undo_env():
     """What undo.py reads: the live tabs, their state and unsent text, for its checks and its warnings."""
-    return undo.Env(run=subprocess.run, entries=sessions, status=shared_status,
+    return undo.Env(run=subprocess.run, entries=current_sessions, status=shared_status,
                     draft=lambda entry: prompt_draft(entry, subprocess.run), web_draft=_web_draft,
                     name_window=name_in_tmux, fresh=fresh_sessions)
 
@@ -846,6 +1077,15 @@ def forget_sessions():
     with SESSIONS_LOCK:
         SESSIONS_CACHE[0] = 0.0
         SESSIONS_GENERATION[0] += 1
+
+
+def add_restart_target(moved):
+    """Bind the restart offer to the moved pane's current chat."""
+    if moved.get('restart'):
+        forget_sessions()
+        entry = next((item for item in current_sessions() if item['id'] == moved['pane']), None)
+        moved['restart'].update(pane=moved['pane'],
+                                thread=entry.get('thread') if entry and not entry.get('pending_conversation') else None)
 
 
 def build_listing():
@@ -857,6 +1097,10 @@ def build_listing():
     except Exception:  # a review-store read error must not hide the session list
         links = {}
         paused = {}
+    try:
+        grants = review_links.grantable({entry['id']: helper_tabs._thread(entry) for entry in entries})
+    except Exception:  # a review-store read error must not hide the session list
+        grants = {}
     try:
         escalations = review_links.escalated(entries)
     except Exception:  # a review-store read error must not hide the session list
@@ -871,6 +1115,8 @@ def build_listing():
         if links.get(row['id']):
             row['reviewers'] = links[row['id']]
         row['reviewers_paused'] = paused.get(row['id'], [])
+        if row['id'] in grants:
+            row['review_grant'] = grants[row['id']]
         row.update(helper_fields.get(row['id'], {}))
         if row['id'] in escalations:
             row['escalated'] = True
@@ -880,11 +1126,13 @@ def build_listing():
     task_tree.annotate_done(rows, by_id, options, task_user_prompt_at)
     listing = {'sessions': rows, 'default_thread': settings()['thread']}
     try:
-        found_groups = groups.all_groups()
+        found_groups, unstacked_at = groups.list_layouts()
     except Exception:  # a group read error must not hide the session list
-        found_groups = {}
+        found_groups, unstacked_at = {}, {}
     if found_groups:
         listing['groups'] = found_groups
+    if unstacked_at:
+        listing['unstacked_at'] = unstacked_at
     resume_notice = auto_resume.notice()
     if resume_notice['failed']:
         listing['auto_resume'] = resume_notice
@@ -896,18 +1144,26 @@ LISTING_LOCK = threading.Lock()
 
 
 def sessions_listing():
-    """The session list as JSON bytes and a weak ETag. Every open page polls it, so pages that ask within a second of
-    the last build share it, and a build in progress serves the pages that wait on it (B24). A tmux write
-    (forget_sessions) makes the next list new at once, and a list built while a write happened is not kept."""
-    with LISTING_LOCK:
+    """Share the JSON list and ETag, including while a rebuild runs if the previous list is recent."""
+    if not LISTING_LOCK.acquire(blocking=False):
+        with SESSIONS_LOCK:
+            # The active builder may be inside sessions(). Pass through its stale-read behavior to the route.
+            if (LISTING_CACHE['generation'] == SESSIONS_GENERATION[0]
+                    and time.monotonic() - LISTING_CACHE['at'] <= SESSIONS_MAX_AGE):
+                return LISTING_CACHE['body'], LISTING_CACHE['tag']
+        LISTING_LOCK.acquire()
+    try:
         generation = SESSIONS_GENERATION[0]
-        if LISTING_CACHE['generation'] == generation and time.monotonic() - LISTING_CACHE['at'] <= 1:
+        if LISTING_CACHE['generation'] == generation and time.monotonic() - LISTING_CACHE['at'] <= SESSIONS_TTL:
             return LISTING_CACHE['body'], LISTING_CACHE['tag']
         body = json.dumps(build_listing()).encode()
         tag = 'W/"%s"' % hashlib.sha256(body).hexdigest()[:20]
-        if SESSIONS_GENERATION[0] == generation:
-            LISTING_CACHE.update(at=time.monotonic(), generation=generation, body=body, tag=tag)
+        with SESSIONS_LOCK:
+            if SESSIONS_GENERATION[0] == generation:
+                LISTING_CACHE.update(at=time.monotonic(), generation=generation, body=body, tag=tag)
         return body, tag
+    finally:
+        LISTING_LOCK.release()
 
 
 def etag_matches(header, tag):
@@ -921,12 +1177,35 @@ def etag_matches(header, tag):
 SESSION_ROW_POOL = ThreadPoolExecutor(max_workers=6, thread_name_prefix='session-row')
 
 
+def session_context_percent(entry):
+    """Current context for a bound conversation, without a chat snapshot or a quota lookup."""
+    thread = entry.get('thread')
+    if not thread or entry.get('pending_conversation') or entry.get('ambiguous'):
+        return None
+    agent = entry.get('agent')
+    if agent == 'codex':
+        if entry.get('codex_binding') not in agents.BOUND:
+            return None
+        _, info = codex_rollout_state(entry.get('transcript'))
+        return codex_context(info)['percent'] if info else None
+    if agent == 'claude':
+        report = agents.claude_report(thread)
+    elif agent == 'antigravity':
+        report = antigravity.current_report(entry)
+    else:
+        return None
+    context = report.get('context_window')
+    percent = context.get('used_percentage') if isinstance(context, dict) else None
+    return min(100, percent) if type(percent) in (int, float) and 0 <= percent < math.inf else None
+
+
 def session_row(entry):
     """One pane in the session list. `needs` is a one-line summary when the pane waits on the user (the desktop "Needs you" list)."""
-    status = shared_status(entry)
+    status, codex_fresh = cached_status(entry)
+    context = None if codex_fresh else session_context_percent(entry)
     return dict({key: entry.get(key) for key in ('id', 'tmux_session', 'label', 'agent', 'thread', 'writable', 'pane_name', 'tmux_pane_name', 'pane_icon', 'agent_name', 'codex_profile', 'worktree', 'group', 'role')},
                 **({'coordinator': entry['coordinator']} if entry.get('coordinator') in coordinator.MODES else {}),
-                dir=home_path(tab_folder(entry)), **status, **timeline(entry['id']), needs=needs.summary(status),
+                dir=home_path(tab_folder(entry)), **status, **timeline(entry['id']), needs=None if entry.get('canary') else needs.summary(status), context_percent=context,
                 ask=attention.STORE.ask(entry['id'], entry.get('thread')),
                 brief=tab_brief.public(tab_brief.STORE.get(entry.get('thread'))) if entry.get('thread') else None)
 
@@ -942,7 +1221,7 @@ def brief_messages(entry):
 
 
 def brief_enabled():
-    """Settings › Main AI model = Local only keeps every chat on the server."""
+    """Settings › Models & helpers › Main AI model = Local only keeps every chat on the server."""
     return prefs_sync.load()['prefs'].get('mainModel') != 'none'
 
 
@@ -952,7 +1231,7 @@ def apply_brief_name(entry, name):
     pane = entry['id']
     with SEND_LOCK:
         forget_sessions()
-        live = next((item for item in sessions() if item['id'] == pane), None)
+        live = next((item for item in current_sessions() if item['id'] == pane), None)
         if not live or live.get('thread') != entry.get('thread') or live.get('agent_name'):
             return False
         result = subprocess.run([paths.TMUX, 'display-message', '-p', '-t', pane,
@@ -1010,7 +1289,7 @@ def name_together(pane, name, from_session, keep_session=False):
     """Keep one name per pane: the agent gets `/rename NAME`, and in a tmux session with only this pane the session
     and the pane share the name too unless keep_session is set. from_session: the user renamed the session
     (else the pane). Returns a note or ''."""
-    entries = sessions()
+    entries = current_sessions()
     entry = next((e for e in entries if e['id'] == pane), None)
     if not entry or not name:
         return ''
@@ -1025,8 +1304,11 @@ def name_together(pane, name, from_session, keep_session=False):
     return rename_agent(entry, name)
 
 
-def choose(identifier=None):
-    entries = sessions()
+def choose(identifier=None, *, allow_stale=True, prefer_recent=False):
+    if not allow_stale:
+        entries = current_sessions()
+    else:
+        entries = sessions(prefer_recent=True) if prefer_recent else sessions()
     if identifier is None:
         if not entries:
             raise ValueError('No tmux sessions found. Start one (tmux new -s work) and run an agent in it.')
@@ -1035,6 +1317,22 @@ def choose(identifier=None):
     if not entry:
         raise ValueError('That session has ended. Select another tab.')
     return entry
+
+
+def choose_message(identifier, thread):
+    """A recent list can locate a Claude or Codex tab. submit proves its identity before writing.
+    A row whose thread differs from the client's may only be old, so it gets one fresh lookup before a 409."""
+    try:
+        entry = choose(identifier, prefer_recent=True)
+    except ValueError:
+        pass  # A new pane may not be in the list yet.
+    else:
+        if entry['agent'] in ('claude', 'codex') and entry.get('thread') == thread:
+            return entry
+    return choose(identifier, allow_stale=False)
+
+
+SEND_CONVERSATION_CHANGED = 'This session changed conversations. Reload its tab before sending.'
 
 
 CODEX_COMMAND = re.compile(r'\bcmd\s*:\s*("(?:[^"\\]|\\.)*")')
@@ -1074,7 +1372,16 @@ FACTORY_READERS = {
 
 
 def codex_state():
-    return {'messages': [], 'dropped': 0, 'busy': False, 'usage': None, 'model': '', 'effort': '', 'tier': '', 'credits': None}
+    return {'messages': [], 'dropped': 0, 'busy': False, 'busy_since': None,
+            'usage': None, 'model': '', 'effort': '', 'tier': '', 'credits': None}
+
+
+def codex_context(info):
+    last = info.get('last_token_usage')
+    tokens = last.get('total_tokens') if isinstance(last, dict) else None
+    limit = info.get('model_context_window')
+    percent = min(tokens, limit) / limit * 100 if type(tokens) is int and tokens >= 0 and type(limit) is int and limit > 0 else None
+    return {'percent': percent, 'tokens': tokens, 'limit': limit, 'total_token_usage': info.get('total_token_usage')}
 
 
 def transcript_time(stamp, *, require_timezone=False):
@@ -1142,24 +1449,23 @@ def codex_consume(state, index, entry, *, offset=None):
                 messages.append({'id': str(index), 'role': 'assistant', 'kind': 'notice',
                                  'text': text, 'time': entry.get('timestamp')})
         if kind == 'token_count':
-            info = payload.get('info') or {}
-            tokens = (info.get('last_token_usage') or {}).get('total_tokens')
-            limit = info.get('model_context_window')
+            info = payload.get('info')
             rates = payload.get('rate_limits') or {}
             windows = [{'label': f"{value['window_minutes'] / 60:g}h", 'percent': value.get('used_percent'),
                         'resets_at': value.get('resets_at')}
                        for key in ('primary', 'secondary') if isinstance((value := rates.get(key)), dict)
                        and isinstance(value.get('window_minutes'), (int, float)) and value.get('used_percent') is not None]
             previous = state['usage'] or ({}, [], None)
-            context = {'percent': tokens / limit * 100 if tokens is not None and limit else None,
-                       'tokens': tokens, 'limit': limit, 'total_token_usage': info.get('total_token_usage')}
-            state['usage'] = (context if info else previous[0], windows if rates else previous[1], entry.get('timestamp'))
+            context = codex_context(info) if isinstance(info, dict) and info else previous[0]
+            state['usage'] = (context, windows if rates else previous[1], entry.get('timestamp'))
             if rates:
                 state['credits'] = rates.get('credits')
         if kind == 'task_started':
             state['busy'] = True
+            state['busy_since'] = transcript_time(entry.get('timestamp'))
         elif kind in ('task_complete', 'turn_aborted'):
             state['busy'] = False
+            state['busy_since'] = None
     if entry.get('type') == 'compacted' or (entry.get('type') == 'response_item' and kind == 'compaction'):
         messages.append(activity.notice(index, entry.get('timestamp'), 'Context compacted.'))
         return
@@ -1200,13 +1506,19 @@ def codex_consume(state, index, entry, *, offset=None):
         messages.append(message)
 
 
+# Consume a run of ordinary characters at once. Escape pairs stay indivisible.
+_JSON_CWD = rb'"cwd":"([^"\\]*(?:\\.[^"\\]*)*)"'
+_AGY_CWD = rb'"Cwd":"(?:\\")?(/[^"\\]+)'
+_CODEX_CWD = re.compile(rb'"type":"turn_context","payload":\{.*?' + _JSON_CWD)
+
+
 def claude_cwd(entry):
     """Where a Claude or Antigravity session is working now: its transcript records the folder, which changes as it moves around."""
     try:
         with open(entry['transcript'], 'rb') as handle:
             size = handle.seek(0, 2)
             window = 131072
-            pattern = rb'"Cwd":"(?:\\")?(/[^"\\]+)' if entry.get('agent') == 'antigravity' else rb'"cwd":"((?:[^"\\]|\\.)*)"'
+            pattern = _AGY_CWD if entry.get('agent') == 'antigravity' else _JSON_CWD
             while True:  # a long run of tool output can push the last folder record far from the end: widen until found
                 handle.seek(max(0, size - window))
                 found = re.findall(pattern, handle.read())
@@ -1226,7 +1538,7 @@ def codex_cwd(entry):
             window = 262144
             while True:  # long tool output can push the last turn record far from the end, so widen the search until it is found
                 handle.seek(max(0, size - window))
-                found = re.findall(rb'"type":"turn_context","payload":\{[^\n]*?"cwd":"((?:[^"\\]|\\.)*)"', handle.read())
+                found = _CODEX_CWD.findall(handle.read())
                 if found or window >= size or window >= 33554432:
                     break
                 window *= 4
@@ -1284,7 +1596,7 @@ def edit_file_path(body):
     text = body.get('path')
     if isinstance(text, str) and text and not text.startswith(('/', '~')):
         session = body.get('session')
-        folder = tab_folder(choose(session if isinstance(session, str) else None)) or str(paths.HOME)
+        folder = tab_folder(choose(session if isinstance(session, str) else None, allow_stale=False)) or str(paths.HOME)
         text = os.path.join(folder, text)
     return text
 
@@ -1401,14 +1713,6 @@ def epoch_of(value):
         return None
 
 
-def fresh_codex_screen(screen):
-    """True when the pane shows Codex's start banner and nothing said yet (a new session, or one just cleared with /clear)."""
-    lines = [line.strip() for line in screen.splitlines()]
-    if not any('OpenAI Codex' in line for line in lines):
-        return False
-    return not any(line.startswith('•') for line in lines) and sum(line.startswith('›') for line in lines) <= 1
-
-
 def codex_metrics(config, reported_usage, model='', effort='', credits=None, *, tier=''):
     """Rings for a Codex tab. Allowances are account-wide, so a tab that has not reported yet reuses the last report seen;
     the context figure falls back to the terminal footer ("Context 97% left") until the first turn is recorded."""
@@ -1465,6 +1769,7 @@ def codex_metrics(config, reported_usage, model='', effort='', credits=None, *, 
 
 
 NOTIFICATION_TAIL_BYTES = 256 * 1024
+NOTIFICATION_TAIL_MAX_BYTES = 32 * 1024 * 1024
 
 
 def notification_records(entry, *, with_offset=False, require_read=False):
@@ -1531,7 +1836,13 @@ def task_user_prompt_at(entry):
 
 
 def notification_context(entry):
-    records = notification_records(entry, with_offset=True, require_read=True)
+    tail_bytes = NOTIFICATION_TAIL_BYTES
+    while True:
+        records, whole = _transcript_tail_records(entry, tail_bytes, whole=True, with_offset=True, require_read=True)
+        if (whole or tail_bytes >= NOTIFICATION_TAIL_MAX_BYTES or notification_priority.turn_source(
+                entry['agent'], records, distinguish_missing=True) not in ('unknown', 'unknown-background')):
+            break
+        tail_bytes = min(tail_bytes * 4, NOTIFICATION_TAIL_MAX_BYTES)
     return notification_reply(entry, records), records
 
 
@@ -1613,11 +1924,15 @@ def snapshot(config=None):
         shown = antigravity_model(config, data.get('usage'))
         if shown:
             windows = [dict(w, active=window_active(w['label'], shown)) for w in data['usage']['windows']]
-            data = dict(data, usage=dict(usage(data['usage']['context'], windows, data['usage']['reported_at']), model=shown))
+            metrics = data['usage']
+            data = dict(data, usage=dict(metrics, **usage(metrics['context'], windows, metrics['reported_at']), model=shown))
         return dict(data, messages=terminal_replies.merge(config, data['messages'])) if isinstance(data.get('messages'), list) else data
     if config.get('agent') in ('shell', 'antigravity') or config.get('ambiguous'):
+        metrics = usage()
+        if config.get('agy_credential') == antigravity_provider.GEMINI_KEY:
+            metrics['billing'] = antigravity_provider.BILLING
         return {'messages': [], 'thread': None, 'agent': config['agent'], 'busy': False,
-                'writable': False, 'session': config['id'], 'usage': usage(),
+                'writable': False, 'session': config['id'], 'usage': metrics,
                 'unsupported': ('Multiple Codex sessions share this directory; their conversation mapping is ambiguous. Use Termius until each is mapped explicitly.'
                                 if config.get('ambiguous') else ''
                                 if config.get('agent') == 'shell' else 'This session does not expose a supported chat transcript. Use Termius for this session.')}
@@ -1729,15 +2044,22 @@ def _review_record(state, index, record, agent, *, request_key=None, clean=displ
             state['draft'] = text
 
 
+REVIEW_PARSER_VERSION = 2  # Bump when the review parser state or transcript interpretation changes.
+REVIEW_PARSERS = parser_store.ParserStore('review', REVIEW_PARSER_VERSION, pending=review_links.REPLY_PENDING)
+
+
 def review_reply(entry, request_id):
     """Return this request's completed verdict, or distinguish a pending turn from missing or empty history."""
     try:
         agent = entry.get('agent')
         if agent in ('claude', 'codex') and not entry.get('ambiguous'):
-            state = history.read(entry['transcript'], lambda: {'replies': {}, 'draft': ''},
-                                 lambda state, index, record: _review_record(state, index, record, agent),
-                                 trim=False, namespace=('review', agent))
-            return state['replies'].get(request_id)
+            pane, path = entry['id'], str(entry['transcript'])
+            with REVIEW_PARSERS.lock, history._lock_for(path):
+                info = os.stat(path)
+                key = (agent, path, info.st_dev, info.st_ino)
+                state = REVIEW_PARSERS.advance(pane, key, info, lambda: {'replies': {}, 'draft': ''},
+                                               partial(_review_record, agent=agent))
+                return state['replies'].get(request_id)
     except Exception:
         pass
     return None
@@ -1785,7 +2107,7 @@ def friday_draft_runtime():
 def submit(message, config=None, *, user=False, hold=None):
     config = config or settings()
     with SEND_LOCK:
-        submit_locked(message, config, user=user, hold=hold)
+        return submit_locked(message, config, user=user, hold=hold)
 
 
 def _require_writable(config):
@@ -1806,7 +2128,8 @@ def submit_locked(message, config, *, user=False, exact=False, hold=None):
     if marker:
         continuations.stage(config, wrapped, marker)
     started = time.time()
-    terminal_submit(config, wrapped, **terminal_options)
+    with send_timing.phase('submit'):
+        delivery = terminal_submit(config, wrapped, **terminal_options)
     pane, thread = config['id'], helper_tabs.verified_thread(config)
     TASK_SEND_AT[pane] = time.monotonic()
     if user:
@@ -1814,10 +2137,11 @@ def submit_locked(message, config, *, user=False, exact=False, hold=None):
     elif thread:
         key = (pane, thread)
         # Match the delivery to a transcript prompt, including its time. A later identical Mak prompt is independent.
-        delivery = (helper_tabs.digest(message.strip()), started, time.time() + 1)
-        TASK_AUTOMATED[key] = (*TASK_AUTOMATED.get(key, ())[-15:], delivery)
+        task_delivery = (helper_tabs.digest(message.strip()), started, time.time() + 1)
+        TASK_AUTOMATED[key] = (*TASK_AUTOMATED.get(key, ())[-15:], task_delivery)
     if marker:
         continuations.sent(config, marker)
+    return delivery
 
 
 def task_user_delivery(entry):
@@ -1837,10 +2161,13 @@ def task_user_delivery(entry):
 
 
 def send_text(config, message, state=None, *, held=False, user=False, exact=False, hold=None):
-    """The chat composer's guarded send to one pane. Returns 'queued' when the agent was working (it takes typed input
-    while busy; Tether keeps no queue of its own), else 'submitted'. held: the caller already holds SEND_LOCK.
+    """The chat composer's guarded send to one pane. Returns 'submitted' on native confirmation, else 'queued' if the
+    agent was working or 'submitted' if idle. Antigravity raises DeliveryUnknown if a prompt has no receipt.
+    held: the caller already holds SEND_LOCK. hold: a context manager held across the first paste (B555).
     exact: deliver an approved text without the composer's normalization or added context."""
-    state = state or live_status(config)['state']
+    if not state:
+        with send_timing.phase('status'):
+            state = live_status(config)['state']
     if not exact and config['agent'] == 'codex' and re.match(r'/ls(\s|$)', message.strip()):
         message = '!' + message.strip()[1:]   # Codex has no /ls; "!ls" runs it in the shell
     # Exact drafts read the transcript. A busy pane is still showing the current turn's output.
@@ -1855,14 +2182,14 @@ def send_text(config, message, state=None, *, held=False, user=False, exact=Fals
         options['hold'] = hold
     if exact:
         with nullcontext() if held else SEND_LOCK:
-            submit_locked(message, config, exact=True, **options)
+            delivery = submit_locked(message, config, exact=True, **options)
     elif held:
-        submit_locked(message, config, **options)
+        delivery = submit_locked(message, config, **options)
     else:
-        submit(message, config, **options)
+        delivery = submit(message, config, **options)
     if wants_reply:  # Codex answers its slash commands on the terminal only
         threading.Thread(target=terminal_replies.record, args=(config, before, capture), daemon=True).start()
-    return 'queued' if state == 'Working' else 'submitted'
+    return 'queued' if state == 'Working' and delivery != 'submitted' else 'submitted'
 
 
 def review_send(config, message, state=None, *, receipt=False, held=False):
@@ -1963,7 +2290,7 @@ def teams_answer(text, item, *, classify=call_commands.classify, clock=time.time
         return send_text(entry, message, state, user=True, held=True, hold=hold)
 
     with SEND_LOCK:
-        result = broadcast.deliver(text, [item], entries=sessions, status=live_status, send=send)['results'][0]
+        result = broadcast.deliver(text, [item], entries=current_sessions, status=live_status, send=send)['results'][0]
         if result['result'] in ('sent', 'sent_busy'):
             attention.STORE.clear(pane, thread, ask_id=ask_id)
         return stale_result if result.get('reason') == stale_reason else result
@@ -2076,7 +2403,7 @@ def _start_calls():
 def broadcast_message(body, *, user=False):
     """POST /mobile/api/broadcast: one guarded broker for every multi-pane send (the Agents page and `tether broadcast`)."""
     return broadcast.deliver(body.get('message'), body.get('panes'), via=body.get('via') or 'direct', master=body.get('master'), exclude=body.get('exclude'),
-                             entries=sessions, status=live_status, send=partial(send_text, user=user), cli=str(ROOT.parent / 'tether'))
+                             entries=current_sessions, status=live_status, send=partial(send_text, user=user), cli=str(ROOT.parent / 'tether'))
 
 
 DEFAULT_WINDOW = 150
@@ -2138,8 +2465,14 @@ def chat_payload(config, shell_mode=False, limit=DEFAULT_WINDOW, preview=False):
     """One chat view: the latest `limit` messages plus how many older ones were left out."""
     before = change_signature(config) if preview else None
     shell = config['agent'] == 'shell' and shell_mode
+    read_codex_queue = config['agent'] == 'codex' and not shell_mode
     sampled = time.time() if config['agent'] == 'claude' else None
-    state = {'state': 'Shell', 'approval': None} if shell else auto_resume.overlay(config, live_status(config))
+    screens = []
+    if shell:
+        state = {'state': 'Shell', 'approval': None}
+    else:
+        status = live_status(config, on_screen=screens.append) if read_codex_queue else live_status(config)
+        state = auto_resume.overlay(config, status)
     data = shell_snapshot(config) if shell else marked_snapshot(config)
     if not shell and isinstance(data.get('messages'), list):
         data = dict(data, messages=shell_log.merge(config['id'], data['messages']))
@@ -2165,6 +2498,8 @@ def chat_payload(config, shell_mode=False, limit=DEFAULT_WINDOW, preview=False):
             stale = STALE_QUEUE.get(transcript, ()) if transcript else ()
             queued = [item for item in queued if item['id'] not in stale]
         data = dict(data, queued=queued[-50:])
+    elif read_codex_queue:
+        data = dict(data, queued=codex_queue.for_chat(config, screens[-1]) if screens else [])
     if not (config['agent'] == 'claude' and plan_menu(state.get('approval') or state.get('attention'))):
         data.pop('plan', None)
     ask = data.pop('ask', None) if isinstance(data, dict) else None
@@ -2178,6 +2513,10 @@ def chat_payload(config, shell_mode=False, limit=DEFAULT_WINDOW, preview=False):
     if earlier:
         data = dict(data, messages=messages[-limit:])
     result = dict(data, earlier=earlier + dropped, limit=limit, max_limit=MAX_WINDOW, started=thread_started.started(config), **state)
+    owner, started = config.get('owner_pid'), config.get('process_start')
+    if result.get('writable') and result.get('agent') != 'shell' and owner and started:
+        # The placeholder also identifies this process after its first thread id arrives.
+        result['pending_thread'] = agents.pending_thread(owner, started)
     if config['agent'] == 'claude' and state['state'] == 'Working':
         text = None
         try:
@@ -2301,6 +2640,8 @@ class Handler(BaseHTTPRequestHandler):
                     and accepts_gzip(request.get('Accept-Encoding'))):
                 data = gzip.compress(data, compresslevel=6, mtime=0)
                 headers['Content-Encoding'] = 'gzip'
+        if (timing := send_timing.header()) is not None:
+            headers['Server-Timing'] = timing
         self.send_response(status)
         self.send_header('Content-Type', content_type + '; charset=utf-8')
         if status != 304:  # a 304 may only repeat the 200's length (RFC 9110 8.6), so it sends none
@@ -2790,6 +3131,8 @@ class Handler(BaseHTTPRequestHandler):
                 self.respond(200, auto_resume.notice())
             elif path == '/mobile/api/codex-provider':
                 self.respond(200, codex_provider.status())
+            elif path == antigravity_provider.PATH:
+                self.respond(200, antigravity_provider.status())
             elif path == '/mobile/api/update': self.respond(200, updates.payload())
             elif path == '/mobile/api/dev-preview':
                 # For the preview drawer: the dev servers to pick from, and a hint for a preview that is open.
@@ -2828,24 +3171,32 @@ class Handler(BaseHTTPRequestHandler):
                 screen_read_at = time.time()  # before capture: hooks during the read still win
                 screen = capture(config, styled=True) if config['agent'] == 'claude' else ''
                 result = footer.parse(screen) if config['agent'] == 'claude' else {}
-                result = claude_hooks.overlay(config, result, screen_read_at=screen_read_at)
                 if config['agent'] == 'codex' and not config.get('ambiguous'):
                     state = history.read(config['transcript'], codex_state, codex_consume, with_offset=True)
                     result = codex_footer(config, codex_metrics(config, state['usage'], state['model'], state.get('effort', ''),
                                                                 state.get('credits'), tier=state.get('tier', '')))
                     live = claude_hooks.codex_live(config)
+                    now = time.time()
+                    working = live is not None and live['busy'] and not live['waiting']
                     if live is not None:
                         result.update(spinner=None, running=None)
-                        if live['busy'] and not live['waiting']:
-                            now = time.time()
-                            result['spinner'] = {'verb': 'Working…', 'detail': claude_hooks.elapsed(live['started'], now)}
-                            if live['tool']:
-                                tool = live['tool']
-                                result['running'] = {'title': tool['title'], 'command': tool['command'],
-                                                     'elapsed': claude_hooks.elapsed(tool['started'], now)}
+                    if working and live['tool']:
+                        tool = live['tool']
+                        result['running'] = {'title': tool['title'], 'command': tool['command'],
+                                             'elapsed': claude_hooks.elapsed(tool['started'], now)}
+                    # The rollout's task_started is the turn start: a mid-turn prompt resets the hook's clock.
+                    # Before the rollout writes it, the live hook's start is the best value.
+                    if (state['busy'] and live is None) or working:
+                        started = state.get('busy_since') if state['busy'] else None
+                        if started is None and working:
+                            started = live['started']
+                        if isinstance(started, (int, float)) and started <= now:
+                            result['spinner'] = {'verb': 'Working…', 'detail': claude_hooks.elapsed(started, now)}
                 if config['agent'] == 'claude' and not config.get('ambiguous'):
+                    metrics = agents.claude_metrics(config.get('thread'))
+                    result = claude_hooks.overlay(config, result, screen_read_at=screen_read_at, metrics=metrics)
                     result['heads_up'] = footer.card_note(result.get('heads_up'), config.get('thread'), screen=screen)
-                    result['model'] = agents.claude_model(config.get('thread'))
+                    result['model'] = agents.claude_model(config.get('thread'), metrics=metrics)
                     result['advisor'] = claude_advisor.tab_state(claude_advisor.pane_mark(config.get('id')), result['model'])
                 self.respond(200, result)
             elif path == '/mobile/api/shell-output':
@@ -3136,6 +3487,7 @@ class Handler(BaseHTTPRequestHandler):
         except (OSError, ValueError, subprocess.TimeoutExpired, subprocess.CalledProcessError):
             self.respond(503, {'error': 'The conversation is currently unavailable.'})
 
+    @send_timing.timed_post
     def do_POST(self):
         if self.path in ('/mobile/api/office/open', '/mobile/api/files/save'):
             text_save = self.path == '/mobile/api/files/save'
@@ -3196,7 +3548,7 @@ class Handler(BaseHTTPRequestHandler):
                     self.respond(403, {'error': 'Reload the page and try again.'})
             return
         if self.path not in task_tree_api.WRITES and not backgrounds.handles(self.path) and self.path not in (factory_history.PATH, '/mobile/api/update', '/mobile/api/history/hide', '/mobile/api/file-check', '/mobile/api/preview', '/mobile/api/dev-preview', '/mobile/api/dev-preview/release', '/mobile/api/dev-preview/stop', '/mobile/api/ask-hook', '/mobile/api/ask-answer', '/mobile/api/ask-engage', '/mobile/api/message', '/mobile/api/broadcast', '/mobile/api/approval', '/mobile/api/menu', '/mobile/api/pick', '/mobile/api/prompt-action', '/mobile/api/start', '/mobile/api/session', '/mobile/api/tmux-sessions', '/mobile/api/key', '/mobile/api/dialog', '/mobile/api/clear-draft', '/mobile/api/unqueue', '/mobile/api/mode', '/mobile/api/type',
-                         '/mobile/api/push/subscribe', '/mobile/api/push/unsubscribe', '/mobile/api/push/test', '/mobile/api/push/mute', '/mobile/api/push/level', '/mobile/api/push/settings', '/mobile/api/shortcuts', '/mobile/api/prefs', '/mobile/api/codex-provider', '/mobile/api/task-models', '/mobile/api/model-options', '/mobile/api/model', '/mobile/api/subagent-stop', '/mobile/api/rename', '/mobile/api/merge', suggest_groups.PATH, *quick_tab.PATHS, suggest_names.PATH, '/mobile/api/shell', '/mobile/api/upload', '/mobile/api/transcribe', '/mobile/api/split', '/mobile/api/fork', '/mobile/api/delegate', '/mobile/api/agent-tab', '/mobile/api/continue-preview', '/mobile/api/continue', '/mobile/api/review-stop', '/mobile/api/review-stalled', '/mobile/api/review-link', '/mobile/api/resume', '/mobile/api/restart-tab', '/mobile/api/auto-resume', '/mobile/api/pane-name', coordinator.ROLE_PATH, '/mobile/api/pane-icon', '/mobile/api/pane-icon/draw', tab_brief.PATH, '/mobile/api/stop-task', '/mobile/api/side-shell', '/mobile/api/side-shell/end', '/mobile/api/login/start', '/mobile/api/login/code', '/mobile/api/login/cancel', '/mobile/api/accounts/refresh', '/mobile/api/accounts/switch') and not browser_api.handles(self.path) and not projects_api.handles(self.path) and not work_api.handles(self.path) and not groups_api.handles(self.path) and not codex_level.handles(self.path) and not commit_gate.handles(self.path) and not claude_advisor.handles(self.path) and not auto_merge.handles(self.path) and not app_identity.handles(self.path) and not codex_trust.handles(self.path) and not autonomy.handles(self.path) and not approval.handles(self.path) and not custom_layouts.handles(self.path) and not tts.handles(self.path) and not voice_log.handles(self.path) and not friday_proxy.handles(self.path) and not live_mode.handles(self.path) and not attention.handles(self.path) and not reminders.handles(self.path) and not friday_notes.handles(self.path) and not task_sources.handles(self.path) and not activity_time.handles(self.path) and not ui_usage.handles(self.path) and not feedback.handles(self.path) and not undo_api.handles(self.path) and not upkeep_api.handles(self.path) and not urgent_call_api.handles(self.path) and not command_history.handles(self.path) and self.path != coordinator.PATH:
+                         '/mobile/api/push/subscribe', '/mobile/api/push/unsubscribe', '/mobile/api/push/test', '/mobile/api/push/mute', '/mobile/api/push/level', '/mobile/api/push/settings', '/mobile/api/shortcuts', '/mobile/api/prefs', '/mobile/api/codex-provider', antigravity_provider.PATH, '/mobile/api/task-models', '/mobile/api/model-options', '/mobile/api/model', '/mobile/api/subagent-stop', '/mobile/api/rename', '/mobile/api/merge', suggest_groups.PATH, *quick_tab.PATHS, suggest_names.PATH, '/mobile/api/shell', '/mobile/api/upload', '/mobile/api/transcribe', '/mobile/api/split', '/mobile/api/fork', '/mobile/api/delegate', '/mobile/api/agent-tab', '/mobile/api/continue-preview', '/mobile/api/continue', '/mobile/api/review-stop', '/mobile/api/review-stalled', '/mobile/api/review-link', '/mobile/api/review-grant', '/mobile/api/resume', '/mobile/api/restart-tab', '/mobile/api/auto-resume', '/mobile/api/pane-name', coordinator.ROLE_PATH, '/mobile/api/pane-icon', '/mobile/api/pane-icon/draw', tab_brief.PATH, '/mobile/api/stop-task', '/mobile/api/side-shell', '/mobile/api/side-shell/end', '/mobile/api/login/start', '/mobile/api/login/code', '/mobile/api/login/cancel', '/mobile/api/accounts/refresh', '/mobile/api/accounts/switch', '/mobile/api/accounts/add-token') and not browser_api.handles(self.path) and not projects_api.handles(self.path) and not work_api.handles(self.path) and not groups_api.handles(self.path) and not codex_level.handles(self.path) and not commit_gate.handles(self.path) and not claude_advisor.handles(self.path) and not auto_merge.handles(self.path) and not app_identity.handles(self.path) and not codex_trust.handles(self.path) and not autonomy.handles(self.path) and not approval.handles(self.path) and not custom_layouts.handles(self.path) and not tts.handles(self.path) and not voice_log.handles(self.path) and not friday_proxy.handles(self.path) and not live_mode.handles(self.path) and not attention.handles(self.path) and not reminders.handles(self.path) and not friday_notes.handles(self.path) and not task_sources.handles(self.path) and not activity_time.handles(self.path) and not ui_usage.handles(self.path) and not feedback.handles(self.path) and not undo_api.handles(self.path) and not upkeep_api.handles(self.path) and not urgent_call_api.handles(self.path) and not command_history.handles(self.path) and self.path != coordinator.PATH:
             self.respond(404, {'error': 'Not found'})
             return
         # Reject unauthenticated and cross-origin submissions.
@@ -3223,7 +3575,7 @@ class Handler(BaseHTTPRequestHandler):
             projects_api.post(self)
             return
         if work_api.handles(self.path):
-            work_api.post(self, sessions=sessions, status=shared_status, send=review_send, run=subprocess.run, lock=SEND_LOCK)
+            work_api.post(self, sessions=current_sessions, status=shared_status, send=review_send, run=subprocess.run, lock=SEND_LOCK)
             return
         if groups_api.handles(self.path):
             def close_status(entry):
@@ -3231,7 +3583,7 @@ class Handler(BaseHTTPRequestHandler):
                 return dict(fresh_status(entry), ask=attention.STORE.ask(pane, entry.get('thread')),
                             escalated=pane in review_links.escalated([entry]))
 
-            groups_api.post(self, sessions=sessions, fresh=fresh_sessions, status=close_status,
+            groups_api.post(self, sessions=current_sessions, fresh=fresh_sessions, status=close_status,
                             lock=SEND_LOCK, changed=forget_sessions)
             return
         if undo_api.handles(self.path):
@@ -3253,7 +3605,7 @@ class Handler(BaseHTTPRequestHandler):
             auto_merge.post(self, auto_merge_roots())
             return
         if activity_time.handles(self.path):
-            activity_time.post(self, self.path, sessions, tab_folder)
+            activity_time.post(self, self.path, current_sessions, tab_folder)
             return
         if ui_usage.handles(self.path):
             ui_usage.post(self)
@@ -3262,7 +3614,7 @@ class Handler(BaseHTTPRequestHandler):
             feedback.post(self)
             return
         if codex_trust.handles(self.path):
-            codex_trust.post(self, choose=choose, agent_folder=agent_folder, chat_folder=chat_folder,
+            codex_trust.post(self, choose=partial(choose, allow_stale=False), agent_folder=agent_folder, chat_folder=chat_folder,
                              session_folder=prefs_sync.session_folder)
             return
         if upkeep_api.handles(self.path):
@@ -3345,9 +3697,9 @@ class Handler(BaseHTTPRequestHandler):
                 self.respond(200, {'ok': True})
                 return
             if self.path == agent_tabs.PATH:
-                agent_tabs.serve(self, body, sessions=sessions, fresh=fresh_sessions, folder=agent_folder, snapshot=marked_snapshot,
+                agent_tabs.serve(self, body, sessions=current_sessions, fresh=fresh_sessions, folder=agent_folder, snapshot=marked_snapshot,
                                  last_reply=last_reply, run=subprocess.run, lock=SEND_LOCK,
-                                 status=shared_status, send=partial(review_send, held=True), timeline=timeline)
+                                 status=shared_status, send=partial(review_send, held=True), timeline=timeline, task_tree=live_task_tree)
                 return
             if self.path == '/mobile/api/dev-preview':
                 # Forward a dev server on this machine (http://localhost:5173/) on a preview port: dev_previews.py.
@@ -3385,14 +3737,14 @@ class Handler(BaseHTTPRequestHandler):
                                                            status=fresh_status, send=partial(send_text, held=True)))
                 return
             if self.path == coordinator.PATH:
-                coordinator.serve(self, body, sessions=sessions, fresh=fresh_sessions, lock=SEND_LOCK,
+                coordinator.serve(self, body, sessions=current_sessions, fresh=fresh_sessions, lock=SEND_LOCK,
                                   run=subprocess.run, status=shared_status, fresh_status=fresh_status,
                                   send=partial(send_text, held=True), last_reply=last_reply, timeline=timeline)
                 return
             if self.path == '/mobile/api/preview':
                 try:
                     self.respond(200, previews.PREVIEWS.issue(body.get('path') if isinstance(body.get('path'), str) else '',
-                                                              tab_folder(choose(body.get('session')))))
+                                                              tab_folder(choose(body.get('session'), allow_stale=False))))
                 except ValueError as exc:
                     self.respond(404, {'error': str(exc)})
                 return
@@ -3411,7 +3763,7 @@ class Handler(BaseHTTPRequestHandler):
                 ask_bridge.serve(self, body, choose)
                 return
             if attention.handles(self.path):
-                attention.serve(self, body, choose)
+                attention.serve(self, body, partial(choose, allow_stale=False))
                 return
             if reminders.handles(self.path):
                 reminders.serve(self, body)
@@ -3438,10 +3790,13 @@ class Handler(BaseHTTPRequestHandler):
             if self.path == '/mobile/api/accounts/switch':
                 self.respond(200, saved_accounts.switch(body.get('agent'), body.get('number')))
                 return
+            if self.path == '/mobile/api/accounts/add-token':
+                self.respond(200, saved_accounts.add_token(body.get('agent'), body.get('token'), body.get('email')))
+                return
             if self.path.startswith('/mobile/api/login/'):
                 action, agent = self.path.rsplit('/', 1)[1], body.get('agent')
                 if action == 'start':
-                    result = login_flow.runner.start(agent, body.get('method'), body.get('email'))
+                    result = login_flow.runner.start(agent, body.get('method'), body.get('email'), body.get('mode'))
                 elif action == 'code':
                     result = login_flow.runner.code(agent, body.get('code'))
                 else:
@@ -3470,6 +3825,9 @@ class Handler(BaseHTTPRequestHandler):
                 except ValueError as exc:
                     self.respond(400, {'error': str(exc)})
                 return
+            if self.path == antigravity_provider.PATH:
+                antigravity_provider.post(self, body)
+                return
             if self.path == '/mobile/api/shortcuts':
                 try:
                     self.respond(200, {'shortcuts': shortcuts.save(body.get('shortcuts'))})
@@ -3477,7 +3835,7 @@ class Handler(BaseHTTPRequestHandler):
                     self.respond(400, {'error': str(exc)})
                 return
             if self.path == '/mobile/api/stop-task':
-                config = choose(body.get('session'))
+                config = choose(body.get('session'), allow_stale=False)
                 if config['agent'] != 'claude':
                     raise ValueError('Select a Claude conversation.')
                 self.respond(200, live_state.stop_task(config.get('thread'), body.get('task')))
@@ -3486,7 +3844,7 @@ class Handler(BaseHTTPRequestHandler):
                 command = body.get('command')
                 if not isinstance(command, str):
                     raise ValueError('Type a command after the !.')
-                config = choose(body.get('session'))
+                config = choose(body.get('session'), allow_stale=False)
                 start = agent_folder(config)
                 result = shell_log.run(config['id'], command, start, agent_folder(config), str(config.get('process_start')))
                 self.respond(200, {'accepted': True, 'cwd': shell_log.short(shell_log.current(config['id'], start) or '')})
@@ -3520,11 +3878,7 @@ class Handler(BaseHTTPRequestHandler):
                     noted = undo.record_merge(body.get('kind'), body.get('source'), body.get('target'))
                     moved = tmux_merge.merge(body.get('kind'), body.get('source'), body.get('target'), keep=body.get('keep'))
                     noted(moved)
-                    if moved.get('restart'):  # B326: what the toast's Restart button sends to restart-tab
-                        forget_sessions()
-                        entry = next((item for item in sessions() if item['id'] == moved['pane']), None)
-                        moved['restart'].update(pane=moved['pane'],
-                                                thread=entry.get('thread') if entry and not entry.get('pending_conversation') else None)
+                    add_restart_target(moved)
                 self.respond(200, moved)
                 return
             if self.path in ('/mobile/api/session', '/mobile/api/tmux-sessions'):
@@ -3611,7 +3965,7 @@ class Handler(BaseHTTPRequestHandler):
                     raise ValueError('Choose write or save.')
                 with SEND_LOCK:  # a fresh look at the pane, not the one-second cache: the chat may have just changed
                     forget_sessions()
-                    entry = next((item for item in sessions() if item['id'] == pane), None)
+                    entry = next((item for item in current_sessions() if item['id'] == pane), None)
                     if entry is None:
                         raise ValueError('That tab has closed.')
                     if not thread or thread != entry.get('thread') or entry.get('pending_conversation'):
@@ -3669,7 +4023,7 @@ class Handler(BaseHTTPRequestHandler):
                     raise ValueError('Host terminal is unavailable.')
                 if shell is not None and not (isinstance(shell, str) and side_shells.PANE.fullmatch(shell)):
                     raise ValueError('Select a shell.')
-                folder = str(paths.HOME) if program else side_shells.folder_in_root(folder) if folder is not None else agent_folder(choose(body.get('session')))
+                folder = str(paths.HOME) if program else side_shells.folder_in_root(folder) if folder is not None else agent_folder(choose(body.get('session'), allow_stale=False))
                 with SEND_LOCK:
                     pane = side_shells.open_shell(folder, shell, new, program=program, compact=body.get('compact') is True)
                 self.respond(200, {'pane': pane})
@@ -3688,7 +4042,7 @@ class Handler(BaseHTTPRequestHandler):
                 if not isinstance(pane, str) or not re.fullmatch(r'%[0-9]+', pane) or direction not in ('right', 'down'):
                     raise ValueError('Select a pane and split right or down.')
                 cwd = chat_folder(body['cwd']) if 'cwd' in body else None
-                choose(pane)
+                choose(pane, allow_stale=False)
                 group = body.get('group')  # "+" in a group: "" = Unstacked, or a group id of the pane's session
                 if group is not None:
                     try:
@@ -3704,8 +4058,15 @@ class Handler(BaseHTTPRequestHandler):
                 return
             if self.path == '/mobile/api/review-link':
                 with SEND_LOCK:
-                    result = agent_tabs.link_pair(body, sessions(), last_reply, reset=True)
+                    result = agent_tabs.link_pair(body, current_sessions(), last_reply, reset=True)
                 self.respond(200, result)
+                return
+            if self.path == '/mobile/api/review-grant':
+                worker, thread = body.get('worker'), body.get('thread')
+                entry = next((entry for entry in fresh_sessions() if entry['id'] == worker), None)
+                if entry is None or 'thread' not in body or helper_tabs._thread(entry) != thread:
+                    raise ValueError('The worker conversation changed. Reload and try again.')
+                self.respond(200, {'limit': review_links.grant(worker, thread, body.get('token'))})
                 return
             if self.path == '/mobile/api/review-stop':
                 worker, reviewer = agent_tabs.review_pair(body)
@@ -3714,7 +4075,7 @@ class Handler(BaseHTTPRequestHandler):
             if self.path == '/mobile/api/review-stalled':
                 reviewer = None
                 if body.get('action') == 'latest':
-                    reviewer = next((entry for entry in sessions() if entry['id'] == body.get('reviewer')), None)
+                    reviewer = next((entry for entry in current_sessions() if entry['id'] == body.get('reviewer')), None)
                 review_links.resume_stalled(body.get('worker'), body.get('reviewer'), body.get('id'),
                                             body.get('action'), last_reply=last_reply, reviewer_entry=reviewer)
                 self.respond(200, {'ok': True})
@@ -3724,7 +4085,7 @@ class Handler(BaseHTTPRequestHandler):
                 if not isinstance(identifier, str) or not re.fullmatch(r'%[0-9]+', identifier):
                     raise ValueError('Select a chat to continue.')
                 with SEND_LOCK:
-                    entries = sessions()
+                    entries = current_sessions()
                     entry = next((item for item in entries if item['id'] == identifier), None)
                     if entry is None:
                         raise ValueError('That session has ended.')
@@ -3751,7 +4112,7 @@ class Handler(BaseHTTPRequestHandler):
                     verify(entry)
                     if live_status(entry)['state'] != 'Idle':
                         raise ValueError('The chat started work. Wait until it is idle.')
-                    fresh = choose(identifier)
+                    fresh = choose(identifier, allow_stale=False)
                     if (fresh.get('owner_pid'), fresh.get('process_start'), fresh.get('thread')) != (entry.get('owner_pid'), entry.get('process_start'), entry.get('thread')):
                         raise ValueError('The agent changed. Reload before continuing.')
                     continuations.check_goal(live_state.codex_goal(entry) if entry['agent'] == 'codex' else live_state.for_thread(entry.get('thread')).get('goal'))
@@ -3767,12 +4128,14 @@ class Handler(BaseHTTPRequestHandler):
                     return
                 with SEND_LOCK:
                     if self.path == quick_tab.START_PATH:
-                        self.respond(201, QUICK_STARTER.start(body, sessions(), quick_groups(), agent_folder))
+                        self.respond(201, QUICK_STARTER.start(body, current_sessions(), quick_groups(), agent_folder))
                     else:
-                        self.respond(200, QUICK_STARTER.move(body, sessions(), quick_groups()))
+                        moved = QUICK_STARTER.move(body, current_sessions(), quick_groups())
+                        add_restart_target(moved)
+                        self.respond(200, moved)
                 return
             if self.path == '/mobile/api/delegate':
-                entries = sessions()
+                entries = current_sessions()
                 delegate.check_place(body)
                 entry = delegate.validate(body, entries)
                 folder = agent_folder(entry)
@@ -3782,7 +4145,7 @@ class Handler(BaseHTTPRequestHandler):
                 stack = None
                 with SEND_LOCK, worktrees.keeping(made):
                     if made:
-                        entry = delegate.validate(body, sessions())
+                        entry = delegate.validate(body, current_sessions())
                     if 'stack' in body:
                         stack = groups.create(groups.pane_session(entry['id']), body['stack'], by_user=True)
                     elif 'group' in body:
@@ -3808,7 +4171,7 @@ class Handler(BaseHTTPRequestHandler):
                 pane = body.get('session')
                 if not isinstance(pane, str) or not re.fullmatch(r'%[0-9]+', pane):
                     raise ValueError('Select a chat to copy.')
-                entries = sessions()
+                entries = current_sessions()
                 entry = next((item for item in entries if item['id'] == pane), None)
                 if entry is None:
                     raise ValueError('That session has ended. Select another tab.')
@@ -3841,7 +4204,7 @@ class Handler(BaseHTTPRequestHandler):
                     return
                 cwd = chat['cwd'] if chat['cwd'] and os.path.isdir(chat['cwd']) else str(paths.HOME)
                 with SEND_LOCK:
-                    entries = sessions()
+                    entries = current_sessions()
                     # A Codex pane that waits between candidate threads (agents.bind_codex) may show this chat: never open it twice.
                     # Point at the pane that surely shows it, then one that may, then a startup-argument or folder guess.
                     live = next((entry for entry in entries if entry.get('thread') == chat['id']
@@ -3906,9 +4269,16 @@ class Handler(BaseHTTPRequestHandler):
                     return
                 self.respond(200, {'accepted': True})
                 return
-            config = choose(body.get('session'))
+            if self.path == '/mobile/api/model':
+                # Row IDs are positions. Require a label before looking up the pane.
+                label = body.get('label')
+                if not isinstance(label, str) or not label.strip():
+                    raise ValueError('Refresh the page, then choose the model again.')
+            with send_timing.phase('choose'):
+                config = (choose_message(body.get('session'), body.get('thread')) if self.path == '/mobile/api/message'
+                          else choose(body.get('session'), allow_stale=False))
             if (self.path != '/mobile/api/subagent-stop' or 'thread' in body) and body.get('thread') != config.get('thread'):
-                self.respond(409, {'error': 'This session changed conversations. Reload its tab before sending.'})
+                self.respond(409, {'error': SEND_CONVERSATION_CHANGED})
                 return
             if self.path == '/mobile/api/message' and config['agent'] == 'shell' and body.get('mode') == 'shell':
                 with SEND_LOCK:
@@ -3916,10 +4286,11 @@ class Handler(BaseHTTPRequestHandler):
                 self.respond(200, {'accepted': True, 'delivery': 'shell'})
                 return
             if self.path == '/mobile/api/start':
-                # New Codex panes use the chosen provider: `codex -p foundry` for Azure Foundry, plain `codex` for the plan.
-                profile = codex_provider.launch_profile() if body.get('agent') == 'codex' else None
+                agent = body.get('agent')
+                profile = codex_provider.launch_profile() if agent == 'codex' else None
+                credential = antigravity_provider.launch(config) if agent == 'antigravity' else None
                 with SEND_LOCK:
-                    start_agent(config, body.get('agent'), profile=profile)
+                    start_agent(config, agent, profile=profile, credential=credential)
                 self.respond(200, {'accepted': True})
                 return
             if not config.get('writable'):
@@ -3935,9 +4306,12 @@ class Handler(BaseHTTPRequestHandler):
                         result = model_picker.options(config)
                     else:
                         model, effort = body.get('model'), body.get('effort')
-                        if not isinstance(model, str) or not model or not (effort is None or isinstance(effort, str)):
+                        active = body.get('active', False)
+                        if (not isinstance(model, str) or not model
+                                or (effort is not None and not isinstance(effort, str))
+                                or not isinstance(active, bool)):
                             raise ValueError('Choose a model first.')
-                        result = model_picker.apply(config, model, effort or None)
+                        result = model_picker.apply(config, model, effort or None, label=body['label'], active=active)
                 self.respond(200, result)
                 return
             if self.path == '/mobile/api/mode':
@@ -4070,13 +4444,22 @@ class Handler(BaseHTTPRequestHandler):
                 attention.STORE.clear(config['id'], config.get('thread'))
                 self.respond(200, {'accepted': True})
             else:
-                delivery = send_text(config, message, user=True)
+                try:
+                    delivery = send_text(config, message, user=True)
+                except ConversationChanged:
+                    if self.path != '/mobile/api/message':
+                        raise
+                    self.respond(409, {'error': SEND_CONVERSATION_CHANGED})
+                    return
+                except DeliveryUnknown as exc:
+                    self.respond(503, {'error': str(exc), 'delivery': 'unknown', 'evidence': exc.evidence})
+                    return
                 attention.STORE.clear(config['id'], config.get('thread'))  # you answered the tab
                 self.respond(200, {'accepted': True, 'delivery': delivery})
         except undo.CloseInterrupted as exc:
             task_tree_api.interrupted_response(self, exc)
         except (ValueError, UnicodeError) as exc:
-            self.respond(400, {'error': str(exc) if self.path in (*quick_tab.PATHS, coordinator.PATH, '/mobile/api/history/hide', '/mobile/api/session', '/mobile/api/tmux-sessions', '/mobile/api/broadcast', '/mobile/api/merge', '/mobile/api/model', '/mobile/api/shell', '/mobile/api/split', '/mobile/api/fork', '/mobile/api/delegate', '/mobile/api/agent-tab', '/mobile/api/continue-preview', '/mobile/api/continue', '/mobile/api/review-stop', '/mobile/api/review-stalled', '/mobile/api/review-link', '/mobile/api/resume', '/mobile/api/restart-tab', '/mobile/api/auto-resume', '/mobile/api/pane-name', coordinator.ROLE_PATH, '/mobile/api/pane-icon', '/mobile/api/pane-icon/draw', tab_brief.PATH, '/mobile/api/mode', '/mobile/api/stop-task', '/mobile/api/side-shell', '/mobile/api/side-shell/end', '/mobile/api/menu', '/mobile/api/pick', '/mobile/api/push/mute', '/mobile/api/push/level', '/mobile/api/push/settings', '/mobile/api/login/start', '/mobile/api/login/code', '/mobile/api/login/cancel', '/mobile/api/accounts/refresh', '/mobile/api/accounts/switch') else 'Invalid message.'})
+            self.respond(400, {'error': str(exc) if self.path in (*quick_tab.PATHS, coordinator.PATH, '/mobile/api/history/hide', '/mobile/api/session', '/mobile/api/tmux-sessions', '/mobile/api/broadcast', '/mobile/api/merge', '/mobile/api/model', '/mobile/api/shell', '/mobile/api/split', '/mobile/api/fork', '/mobile/api/delegate', '/mobile/api/agent-tab', '/mobile/api/continue-preview', '/mobile/api/continue', '/mobile/api/review-stop', '/mobile/api/review-stalled', '/mobile/api/review-link', '/mobile/api/review-grant', '/mobile/api/resume', '/mobile/api/restart-tab', '/mobile/api/auto-resume', '/mobile/api/pane-name', coordinator.ROLE_PATH, '/mobile/api/pane-icon', '/mobile/api/pane-icon/draw', tab_brief.PATH, '/mobile/api/mode', '/mobile/api/stop-task', '/mobile/api/side-shell', '/mobile/api/side-shell/end', '/mobile/api/menu', '/mobile/api/pick', '/mobile/api/push/mute', '/mobile/api/push/level', '/mobile/api/push/settings', '/mobile/api/login/start', '/mobile/api/login/code', '/mobile/api/login/cancel', '/mobile/api/accounts/refresh', '/mobile/api/accounts/switch', '/mobile/api/accounts/add-token') else 'Invalid message.'})
         except (OSError, RuntimeError, subprocess.TimeoutExpired, subprocess.CalledProcessError) as exc:
             # The journal keeps why a send was refused; the access log shows only "503".
             print(f'{self.path} refused: {type(exc).__name__}: {str(exc)[:200]}', file=sys.stderr, flush=True)
@@ -4095,7 +4478,7 @@ class Handler(BaseHTTPRequestHandler):
                 self.close_connection = True
                 self.respond(413, {'error': 'That file is empty or too large (the limit is %d MB).' % (uploads.LIMIT // 1024 // 1024)})
                 return
-            config = choose(self.headers.get('X-Session'))
+            config = choose(self.headers.get('X-Session'), allow_stale=False)
             if (self.headers.get('X-Thread') or None) != (config.get('thread') or None):  # tmux-chat sends '' for no thread
                 self.respond(409, {'error': 'This session changed conversations. Reload its tab before attaching.'})
                 return
@@ -4167,7 +4550,7 @@ class Handler(BaseHTTPRequestHandler):
                     entries = None
                     if 'thread' in body:  # the page names the chat it saw: refuse when the tab now holds another one
                         forget_sessions()
-                        entries = sessions()
+                        entries = current_sessions()
                         entry = next((item for item in entries if item['id'] == pane), None)
                         if entry is None or (body['thread'] or None) != (entry.get('thread') or None):
                             self.respond(409, {'error': 'That tab now holds another chat. Reload and try again.'})
@@ -4175,14 +4558,14 @@ class Handler(BaseHTTPRequestHandler):
                     options = helper_tabs.read_panes(subprocess.run)
                     if any(task_tree.is_child(row.record, row.role, row.group_by)
                            and helper_tabs.placement_owner(row.record)[0] == pane for row in options.values()):
-                        entries = sessions() if entries is None else entries
+                        entries = current_sessions() if entries is None else entries
                         by_id = {item['id']: item for item in entries}
                         placements = task_tree.placements(options, by_id)
                         if (any(field['task'] == pane for field in placements.values())
                                 or pane in task_tree.pending_roots(options, by_id, placements)):
                             self.respond(409, {'error': 'This task has helpers. Open its task close dialog.'})
                             return
-                    closed = undo.capture_safe(pane, entries=sessions if entries is None else entries)
+                    closed = undo.capture_safe(pane, entries=current_sessions if entries is None else entries)
                     name = (closed or {}).get('name') or delegate.source_title(entry or {}, fallback=pane)
                     undo.close_tab(pane, subprocess.run, closed, name)
                     audit.record('tab.close', f'Closed tab {name}', pane=pane)
@@ -4202,7 +4585,7 @@ class Handler(BaseHTTPRequestHandler):
                 panes = subprocess.run([paths.TMUX, 'list-panes', '-s', '-t', identifier + ':',
                                        '-f', '#{==:#{window_linked_sessions},1}', '-F', '#{pane_id}'],
                                        check=True, capture_output=True, text=True, timeout=5).stdout.splitlines()
-                saved = undo.capture_session_safe(identifier, entries=sessions)
+                saved = undo.capture_session_safe(identifier, entries=current_sessions)
                 def close_session():
                     auto_resume.forget_session(identifier, run=subprocess.run)
                     subprocess.run([paths.TMUX, 'kill-session', '-t', identifier], check=True,
@@ -4228,6 +4611,10 @@ class Handler(BaseHTTPRequestHandler):
             self._get_without_share()
 
     def do_POST(self):
+        if self.path in (agent_tabs.PATH, coordinator.PATH):
+            # These routes set the audit actor and open an undo step only after verifying the caller pane.
+            self._post_without_share()
+            return
         import share_api
         actor = audit.actor_from_request(getattr(self, 'headers', {}))
         with audit.acting(**actor), undo_store.acting('user'), undo_store.step():
@@ -4325,6 +4712,9 @@ if __name__ == '__main__':
     import browser
     import pane_view
     import detection_rules
+    browser.LOG.setLevel(logging.INFO)
+    browser.LOG.addHandler(logging.StreamHandler())
+    browser.LOG.propagate = False
     detection_rules.save_last_good()
     panel_browsers = (('test', browser.BROWSER), ('signed', browser.SIGNED_BROWSER))
     if any(not 1 <= port <= 65535 for port in (browser_container.LIVE_PORT, browser_container.SIGNED_LIVE_PORT)):
@@ -4336,6 +4726,9 @@ if __name__ == '__main__':
         if container is not None:
             panel_browser.use_container(container)
     atexit.register(browser.stop_all)
+    atexit.register(coordinator.FEED.parser_store.save, force=True)
+    atexit.register(REVIEW_PARSERS.save, force=True)
+    parser_store.install_sigterm_flush((coordinator.FEED.parser_store, REVIEW_PARSERS))
     pane_view.zoom_repair_all()
     paths.SCOPE_TMUX = bool(os.environ.get('INVOCATION_ID'))
     # A tmux server that this service starts takes its default-shell from $SHELL. systemd gives /bin/bash, so new panes
@@ -4345,21 +4738,18 @@ if __name__ == '__main__':
     port = int(os.environ.get('MOBILE_TMUX_PORT', '7683'))
     auth.check_startup(host)
     http = ThreadingHTTPServer((host, port), Handler)
+    login_flow.runner.sweep()
     browser_cdp.start(notify, agent_finder=lambda pane: next(
         (entry['agent'] for entry in sessions() if entry['id'] == pane), 'agent'), identity_finder=pane_identity)
     if auth.MODE == 'token':
         print('Mobile Tmux listening on http://%s:%d/mobile/ -- sign in with the token in %s' % (host, port, auth.TOKEN_FILE), flush=True)
         auth.token()
     threading.Thread(target=monitor_notices, daemon=True).start()
+    threading.Thread(target=friday_proxy.check_stores, name='friday-stores', daemon=True).start()
     REMINDERS.start()  # its own thread: a failing session scan never delays a reminder
     task_sources.start()
     threading.Thread(target=tmux_names.watch, daemon=True).start()  # tmux renames flow back into pane names
-    threading.Thread(target=auto_resume.watch, kwargs={
-        'entries': lambda: (forget_sessions(), sessions())[1],
-        'folder_of': agent_folder, 'status_of': shared_status,
-        'display_dir': lambda entry: home_path(tab_folder(entry)),
-        'on_change': forget_sessions,
-    }, daemon=True).start()
+    threading.Thread(target=watch_auto_resume, daemon=True).start()
     groups.HOLD = auto_resume.restoring  # no auto stack dissolves while saved tabs come back
     threading.Thread(target=auto_stacks.watch, kwargs={'restoring': auto_resume.restoring}, daemon=True).start()  # empty and root-only auto stacks go
     threading.Thread(target=window_size.watch, daemon=True).start()

@@ -36,6 +36,7 @@ import time
 from pathlib import Path
 
 import paths
+import tether_zone
 
 IMAGE = 'lscr.io/linuxserver/chromium@sha256:ff1b8235e20367c3b660d31892e14428687df75e2d62e274b7d8d40cf5537108'
 FILES = Path(__file__).resolve().parent / 'selkies'
@@ -48,6 +49,9 @@ DASHBOARD = '/usr/share/selkies/selkies-dashboard'
 # tailscale serve, publish it too: tailscale serve --bg --https=7698 http://127.0.0.1:7698
 LIVE_PORT = int(os.environ.get('MOBILE_TMUX_BROWSER_LIVE_PORT', '7698'))
 SIGNED_LIVE_PORT = int(os.environ.get('MOBILE_TMUX_BROWSER_SIGNED_LIVE_PORT', '7699'))
+# Docker 29 maps 16384 shares to cgroup cpu.weight 942 (1024 maps to the default 100).
+# Give live browsers priority over proof and test containers in system.slice.
+LIVE_CPU_SHARES = 16384
 
 
 class ContainerError(RuntimeError):
@@ -65,11 +69,13 @@ def _run(args, timeout=60):
 class Container:
     """One Selkies container for one panel browser. Thread-safe; Browser calls launch() and stop()."""
 
-    def __init__(self, name, *, persistent=False, live_port=LIVE_PORT, root=None, runner=_run, image=IMAGE, files=FILES):
+    def __init__(self, name, *, persistent=False, live_port=LIVE_PORT, root=None, runner=_run, image=IMAGE, files=FILES,
+                 cpu_shares=None):
         self.name = 'tether-selkies-' + name
         self.root = Path(root) if root is not None else paths.CACHE / 'selkies' / name
         self.persistent = persistent
         self.live_port = live_port
+        self.cpu_shares = cpu_shares
         self.runner, self.image, self.files = runner, image, files
         self.lock = threading.RLock()
         self.password = None
@@ -97,13 +103,14 @@ class Container:
         return result.returncode == 0 and result.stdout.strip() == 'true'
 
     def run_args(self):
-        """The docker run command. No published port; the sockets are the only way in."""
+        """The docker run command. No published port; the sockets are the only way in.
+        TZ is the Tether time zone at this start, so a Settings change applies at the next browser start."""
         uid, gid = os.getuid(), os.getgid()
         args = ['docker', 'run', '-d', '--rm', '--name', self.name,
                 '--security-opt', 'seccomp=' + str(self.files / 'seccomp-chromium.json'),
                 '--security-opt', 'no-new-privileges=true',
                 '--shm-size=1g', '--pids-limit=2048', '--memory=4g',
-                '-e', 'PUID=%d' % uid, '-e', 'PGID=%d' % gid, '-e', 'TZ=' + (os.environ.get('TZ') or 'Etc/UTC'),
+                '-e', 'PUID=%d' % uid, '-e', 'PGID=%d' % gid, '-e', 'TZ=' + tether_zone.name(),
                 '-e', 'CUSTOM_USER=tether', '-e', 'PASSWORD=' + self.password,
                 '-e', 'SUBFOLDER=' + LIVE_PREFIX,  # Tether sets frame-ancestors itself (server.live_head)
                 '-e', 'HARDEN_DESKTOP=true', '-e', 'RESTART_APP=true',
@@ -111,6 +118,9 @@ class Container:
                 '-e', 'SELKIES_AUDIO_ENABLED=false', '-e', 'SELKIES_MICROPHONE_ENABLED=false',
                 '-e', 'SELKIES_WEBCAM_ENABLED=false', '-e', 'NO_GAMEPAD=true', '-e', 'SELKIES_SECOND_SCREEN=false',
                 '-e', 'SELKIES_ENABLE_BINARY_CLIPBOARD=false',
+                # Sharp text is the initial picture. Keep the settings unlocked for the Picture menu.
+                '-e', 'SELKIES_VIDEO_FULLCOLOR=true', '-e', 'SELKIES_FRAMERATE=60,8-240',
+                '-e', 'SELKIES_VIDEO_BITRATE=8000,100-1000000',
                 # B89: Selkies on the socket only, with its login on and its Origin rule back to same-origin. The
                 # image sets SELKIES_ENABLE_BASIC_AUTH=false and SELKIES_ALLOWED_ORIGINS=*; an empty value means
                 # the Selkies default (same-origin only). It serves the dashboard that init-nginx prepares.
@@ -124,6 +134,8 @@ class Container:
                 '-v', '%s:/tether:ro' % self.files,
                 '-v', '%s:/usr/bin/wrapped-chromium:ro' % (self.files / 'wrapped-chromium'),
                 '-v', '%s:/sock' % self.sock_dir]
+        if self.cpu_shares is not None:
+            args.append(f'--cpu-shares={self.cpu_shares}')
         if self.persistent:
             args += ['-v', '%s:/config' % (self.root / 'config')]
         return args + [self.image]
@@ -212,4 +224,5 @@ def default(name):
     if result.returncode != 0:
         return None
     signed = name == 'signed'
-    return Container(name, persistent=signed, live_port=SIGNED_LIVE_PORT if signed else LIVE_PORT)
+    return Container(name, persistent=signed, live_port=SIGNED_LIVE_PORT if signed else LIVE_PORT,
+                     cpu_shares=LIVE_CPU_SHARES)

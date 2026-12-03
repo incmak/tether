@@ -52,6 +52,7 @@ def state():
         'settings': dict(_parts['settings'].load()),
         'pin': dict(_parts['pins'].status()),
         'available': planner is not None and driver is not None,
+        'phone_approvals': bool(call_driver.PHONE_APPROVALS),
         'state': None if status is None else {
             'dnd_until': status['dnd_until'], 'hold_until': status['hold_until'],
             'calls_today': status['calls_today'], 'calls_max': DAY_MAX, 'live': live},

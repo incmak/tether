@@ -1,17 +1,18 @@
 import { TaskClose } from './TaskClose'
-import { canMoveInto, moveIntoTask, taskChildren } from './taskTree'
-import { Bone, Loading, Skeleton } from './Skeleton'
+import { canMoveInto, doneByLabel, moveIntoTask, taskChildren } from './taskTree'
+import { Bone, Skeleton } from './Skeleton'
 import { useWords, count } from './words'
-import { useCallback, useEffect, useRef, useState } from 'react'
-import { FolderInput, Eye, Archive, ListChecks, ArchiveRestore, ArrowDown, BookMarked, ArrowUp, Bell, Check, Columns2, GitFork, LayoutDashboard, Merge, ArrowRightLeft, Plus, PanelBottom, PanelRight, Pencil, Pin, PinOff, Shapes, Sparkles, RotateCw, Rows2, Square, Trash2, Network, X } from 'lucide-react'
+import { useEffect, useState } from 'react'
+import { FolderInput, Eye, Archive, ListChecks, ArchiveRestore, ArrowDown, ArrowLeft, ArrowRight, BookMarked, ArrowUp, Bell, Check, Columns2, GitFork, LayoutDashboard, Merge, ArrowRightLeft, Plus, PanelBottom, PanelRight, Pencil, Pin, PinOff, Shapes, Sparkles, Rows2, Square, Trash2, Network, X } from 'lucide-react'
 import { ColorRow, GroupPicker } from './Organize'
 import type { SessionGroup, TagColor } from './Organize'
 import { ReviewLinkPicker } from './ReviewLinks'
+import { ListSearch } from './ListSearch'
+import { useListSearch } from './listSearch'
 import { CoordinatorPicker, canCoordinate, coordinatorLabel } from './Coordinator'
 import { SelectMenu } from './SelectMenu'
-import { TabAdvisor } from './ClaudeAdvisor'
 import { SESSION_NAME, SESSION_NAME_HELP, canFork, creditsLabel, errorText, usageLabel } from './api'
-import type { Api, Catalog, Footer, ModelOptions, Pane, PastChat } from './api'
+import type { Api, Catalog, Footer, Pane, PastChat } from './api'
 import { closeTab } from './tabSelection'
 import { loadCatalog } from './Suggest'
 import { chatSlug, resumeChat } from './ChatPicker'
@@ -21,12 +22,12 @@ import { AgentIcon, PANE_ICONS, agentNames, paneTitle, shownIndex } from './Side
 import type { Session } from './Sidebar'
 import { KeepChoice, keepNeeded } from './Project'
 import type { Keep, ProjectMarks } from './Project'
-import { GlobalCodexLevel } from './CodexLevel'
 import { CopyNames } from './CopyNames'
 import { NewGroup, SuggestStacks, TabGroupPicker } from './Groups'
+import { TabFitMenu } from './TabMenus'
+import type { TabFitChoice } from './TabMenus'
 import type { MainModel } from './prefs'
 import { placeName } from './groups'
-import { wheelSideways } from './wheelSideways'
 import { fmtDateTime, useTetherZone } from './zone'
 
 type PaneLevel = 'all' | 'important' | 'urgent' | 'off'
@@ -102,14 +103,35 @@ function PlaceItems({ place, pending, onClose }: { place: Place | undefined; pen
 
 /** The keyboard path for drag to merge: a list of the other sessions to choose from. */
 function SessionPicker({ label, targets, pending, extra, onPick, onCancel }: { label: string; targets: Session[]; pending: boolean; extra?: React.ReactNode; onPick: (target: Session) => void; onCancel: () => void }) {
-  return <div className="action-list" role="group" aria-label={label}>
+  const search = useListSearch(targets, target => [target.name, target.dir, ...target.panes.map(paneTitle)])
+  const { shown, query, setQuery, input, setList, listKeys, searchable } = search
+  return <div role="group" aria-label={label}>
     <p className="action-label">{label}</p>
-    {targets.map((target, at) => <button key={target.id} autoFocus={at === 0} disabled={pending} onClick={() => onPick(target)}>{target.name}<small>{target.panes.length === 1 ? '1 pane' : `${target.panes.length} panes`}</small></button>)}
+    <ListSearch search={search} label="Find a session" noun="sessions" pick />
     {!targets.length && !extra && <p className="hint">There is no other session.</p>}
-    {extra}
-    <hr />
-    <button disabled={pending} onClick={onCancel}>Cancel</button>
+    {!!targets.length && !shown.length && <p className="hint list-search-none">No session matches “{query.trim()}”. <button type="button" className="link-button" onClick={() => { setQuery(''); input?.focus() }}>Clear search</button></p>}
+    <div ref={setList} className="action-list" onKeyDown={listKeys}>
+      {shown.map((target, at) => <button key={target.id} autoFocus={!searchable && at === 0} disabled={pending} onClick={() => onPick(target)}>{target.name}<small>{target.panes.length === 1 ? '1 pane' : `${target.panes.length} panes`}</small></button>)}
+      {extra}
+      <hr />
+      <button data-search-skip disabled={pending} onClick={onCancel}>Cancel</button>
+    </div>
   </div>
+}
+
+function TaskMovePicker({ pane, targets, pending, onPick, onBack }: { pane: Pane; targets: Pane[]; pending: boolean; onPick: (target: Pane) => void; onBack: () => void }) {
+  const search = useListSearch(targets, target => [paneTitle(target), target.label, target.dir])
+  const { shown, query, setQuery, input, setList, listKeys } = search
+  return <>
+    <p className="hint">Move {paneTitle(pane)} into a task in this stack.</p>
+    <ListSearch search={search} label="Find a task" noun="tasks" pick />
+    {!targets.length ? <p className="hint">There are no other tasks in this stack.</p>
+      : !shown.length && <p className="hint list-search-none">No task matches “{query.trim()}”. <button type="button" className="link-button" onClick={() => { setQuery(''); input?.focus() }}>Clear search</button></p>}
+    <div ref={setList} className="action-list" onKeyDown={listKeys}>
+      {shown.map(target => <button key={target.id} type="button" disabled={pending} onClick={() => onPick(target)}><FolderInput size={18} aria-hidden="true" />{paneTitle(target)}</button>)}
+      <div className="sheet-buttons"><button type="button" className="secondary" data-search-skip disabled={pending} onClick={onBack}>Back</button></div>
+    </div>
+  </>
 }
 
 /** A sheet on the phone; a popover at `at` on the desktop. The popover closes on Esc or a click outside it. */
@@ -119,10 +141,11 @@ export function useActionsDialog(at: Anchor | undefined, close: () => void) {
   return { ...modal, ...popover, className: at ? 'sheet popover' : 'sheet' }
 }
 
-export function SessionActions({ api, session, tabCount, pane, pinned, archived, canMoveUp, canMoveDown, startDelete = false, at, place, targets, marks, onMarks, onPin, onArchive, onMove, onProject, onDone, onClose, color, onColor, groups = [], group, onGroup, mainModel }: {
+export function SessionActions({ api, session, tabCount, pane, pinned, archived, canMoveUp, canMoveDown, startDelete = false, at, place, targets, marks, onMarks, onPin, onArchive, onMove, onProject, onDone, onClose, color, onColor, groups = [], group, onGroup, mainModel, onNewTab, onTabActions }: {
   mainModel?: MainModel
   color?: string; onColor?: (color: TagColor | null) => void; groups?: SessionGroup[]; group?: string; onGroup?: (group: SessionGroup | null, created?: SessionGroup) => void
   api: Api; session: Session; tabCount: number; pane: string; pinned: boolean; archived: boolean; canMoveUp: boolean; canMoveDown: boolean; startDelete?: boolean; at?: Anchor; place?: Place; targets: Session[]; marks?: ProjectMarks; onMarks?: () => void
+  onNewTab?: (at: Anchor) => void; onTabActions?: () => void
   onPin: () => void; onArchive: () => void; onMove: (step: -1 | 1) => void; onProject: () => void; onDone: (newPane?: string, direction?: 'right' | 'down') => void; onClose: () => void
 }) {
   const words = useWords()
@@ -181,6 +204,11 @@ export function SessionActions({ api, session, tabCount, pane, pinned, archived,
           <div className="sheet-buttons"><button type="button" className="secondary" disabled={pending} onClick={() => setRenaming(false)}>Cancel</button><button className="primary" disabled={pending}>{pending ? 'Renaming…' : 'Rename'}</button></div>
         </form>
       : <div className="action-list">
+          {onNewTab && <button disabled={pending} onClick={event => {
+            const box = event.currentTarget.getBoundingClientRect()
+            onNewTab({ x: box.left, y: box.bottom + 6 })
+          }}><Plus size={18} />{words.newRight}…</button>}
+          {onTabActions && <button disabled={pending} onClick={onTabActions}><Square size={18} />{words.Pane} actions…</button>}
           {onColor && <ColorRow value={color} disabled={pending} onChange={onColor} />}
           <button disabled={pending} onClick={() => { onPin(); onClose() }}>{pinned ? <PinOff size={18} /> : <Pin size={18} />}{pinned ? 'Unpin' : 'Pin to top'}</button>
           <button disabled={pending} onClick={() => { onArchive(); onClose() }}>{archived ? <ArchiveRestore size={18} /> : <Archive size={18} />}{archived ? 'Restore from archive' : 'Archive'}</button>
@@ -203,10 +231,12 @@ export function SessionActions({ api, session, tabCount, pane, pinned, archived,
   </dialog>
 }
 
-export function PaneActions({ api, session, tabCount, archived, pane, panes, at, place, targets, onArchive, onFork, onDone, onClose, color, onColor, mainModel, startClose = false, onSelect }: {
+export function PaneActions({ api, session, tabCount, archived, pane, panes, at, place, targets, onArchive, onFork, onDone, onClose, color, onColor, mainModel, startClose = false, onSelect, tabFit, tabMoves }: {
   mainModel?: MainModel
   startClose?: boolean  // the × on a tab opens this sheet at the close question; Cancel then closes the sheet
   onSelect?: () => void  // "Select tabs": start choosing several tabs (the way to multi-select on touch)
+  tabFit?: TabFitChoice
+  tabMoves?: { left?: () => void; right?: () => void }
   color?: string; onColor?: (color: TagColor | null) => void
   api: Api; session: Session | undefined; tabCount: number; archived: boolean; pane: Pane; panes: Pane[]; at?: Anchor; place?: Place; targets: Session[]; onArchive: () => void; onFork?: () => void; onDone: (newPane?: string, direction?: 'right' | 'down') => void; onClose: () => void
 }) {
@@ -222,7 +252,6 @@ export function PaneActions({ api, session, tabCount, archived, pane, panes, at,
   const [initialPane] = useState(pane)
   const [hadChildren] = useState(() => taskChildren(pane, panes).length > 0)
   const closeTree = !initialPane.task && (hadChildren || taskChildren(pane, panes).length > 0)
-  const taskTargets = panes.filter(target => canMoveInto(pane, target, panes, session?.groups))
   const cancelClose = () => startClose ? onClose() : setMode('menu')
   const moveTask = (target: Pane | null) => void run(async () => { await moveIntoTask(api, initialPane, target); return undefined })
   const last = tabCount <= 1
@@ -245,15 +274,11 @@ export function PaneActions({ api, session, tabCount, archived, pane, panes, at,
       <p className="sheet-sub">{words.Pane} in {session?.name ?? pane.label} · {pane.dir}</p>
     </>}
     {mode === 'task-move'
-      ? <div className="action-list">
-          <p className="hint">Move {paneTitle(initialPane)} into a task in this stack.</p>
-          {taskTargets.length ? taskTargets.map(target => <button key={target.id} type="button" disabled={pending} onClick={() => moveTask(target)}><FolderInput size={18} aria-hidden="true" />{paneTitle(target)}</button>) : <p className="hint">There are no other tasks in this stack.</p>}
-          <div className="sheet-buttons"><button type="button" className="secondary" disabled={pending} onClick={() => setMode('menu')}>Back</button></div>
-        </div>
+      ? <TaskMovePicker pane={initialPane} targets={panes.filter(target => canMoveInto(pane, target, panes, session?.groups))} pending={pending} onPick={moveTask} onBack={() => setMode('menu')} />
       : mode === 'move'
       ? <SessionPicker label={`Move this ${words.pane} to`} targets={targets.filter(target => target.id !== pane.tmux_session)} pending={pending} onCancel={() => setMode('menu')}
           onPick={target => void run(async () => { await api('merge', { kind: 'pane', source: pane.id, target: target.id }); return undefined })}
-          extra={!last && <button disabled={pending} onClick={() => void run(async () => { await api('merge', { kind: 'break', source: pane.id }); return undefined })}><Plus size={18} />New session</button>} />
+          extra={!last && <button data-search-skip disabled={pending} onClick={() => void run(async () => { await api('merge', { kind: 'break', source: pane.id }); return undefined })}><Plus size={18} />New session</button>} />
       : mode === 'rename'
       ? <form className="rename-form" onSubmit={event => { event.preventDefault(); void rename() }}>
           <label htmlFor="pane-name-input">{words.Pane} name</label>
@@ -288,9 +313,11 @@ export function PaneActions({ api, session, tabCount, archived, pane, panes, at,
           {!pane.task && pane.agent !== 'shell' && <button disabled={pending || !initialPane.thread} onClick={() => void run(async () => {
             await api('task-tree/done', { pane: initialPane.id, thread: initialPane.thread, done: !(initialPane.done || initialPane.done_mark) })
             return undefined
-          })}><Check size={18} />{initialPane.done || initialPane.done_mark ? 'Reopen' : 'Mark done'}</button>}
+          })}><Check size={18} />{initialPane.done || initialPane.done_mark ? <>Reopen<small>{doneByLabel(initialPane)}</small></> : 'Mark done'}</button>}
           <button disabled={pending} onClick={() => setMode('move')}><ArrowRightLeft size={18} />Move to session…</button>
           {session && <button disabled={pending} onClick={() => setMode('group')}><FolderInput size={18} />Move to stack…{!!session.groups?.length && <small>{placeName(pane.group ?? '', session.groups)}</small>}</button>}
+          {tabMoves?.left && <button disabled={pending} onClick={() => { tabMoves.left?.(); onClose() }}><ArrowLeft size={18} />Move {words.pane} left</button>}
+          {tabMoves?.right && <button disabled={pending} onClick={() => { tabMoves.right?.(); onClose() }}><ArrowRight size={18} />Move {words.pane} right</button>}
           {(pane.agent === 'claude' || pane.agent === 'codex') && <button disabled={pending} onClick={() => setMode('review')}><Eye size={18} />Link a review…</button>}
           {canCoordinate(pane) && <button disabled={pending} autoFocus={backFrom === 'coordinator'} onClick={() => { setError(''); setCoordinatorThread(pane.thread); setMode('coordinator') }}><Network size={18} />Coordinator…{pane.coordinator && <small>{coordinatorLabel(pane.coordinator)}</small>}</button>}
           <hr />
@@ -302,6 +329,7 @@ export function PaneActions({ api, session, tabCount, archived, pane, panes, at,
           {onSelect && <button disabled={pending} onClick={() => { onSelect(); onClose() }}><ListChecks size={18} />Select {words.panes}</button>}
           <button disabled={pending} onClick={() => { onArchive(); onClose() }}>{archived ? <ArchiveRestore size={18} /> : <Archive size={18} />}{archived ? 'Restore' : 'Archive'} {words.pane}</button>
           <button className="danger-item" disabled={pending} onClick={() => setMode('close')}><Trash2 size={18} />Close {words.pane}{words.tmux && <kbd>Ctrl-b x</kbd>}</button>
+          {tabFit && <><hr /><div role="menu" aria-label="Tab fit"><TabFitMenu fit={tabFit.fit} onFit={fit => { tabFit.onFit(fit); onClose() }} /></div></>}
         </div>}
     {error && mode !== 'coordinator' && <p className="error" role="alert">{error}</p>}
   </dialog>
@@ -404,75 +432,6 @@ export function Tools({ api, pane, onPick, onClose }: { api: Api; pane: Pane; on
       {groups.map(group => <details key={group.title} className="tools-group"><summary>{group.title} <span className="group-count">{group.items.length}</span></summary>
         <ul>{group.items.map(item => <li key={item.name}><button type="button" onClick={() => onPick(insert(item.name))}><strong>{item.name.startsWith('$') ? item.name : '/' + item.name}</strong>{item.description && <small>{item.description}</small>}</button></li>)}</ul>
       </details>)}
-    </>}
-  </dialog>
-}
-
-// Model and effort, read from the agent's own /model picker (it opens, is read and closes again: a few seconds).
-// The model list costs about 5 seconds (the terminal opens /model), so keep the last one per agent and refresh on request.
-const modelCacheKey = (agent: string) => `tether.models.${agent}`
-function cachedModels(agent: string): ModelOptions | null {
-  try { return JSON.parse(localStorage.getItem(modelCacheKey(agent)) ?? 'null') as ModelOptions | null } catch { return null }
-}
-// Mark the model the status line shows now; the cached "current" flag may be old.
-function markCurrent(options: ModelOptions, label?: string, effort?: string): ModelOptions {
-  const name = label?.toLowerCase()
-  const match = name ? options.models.find(item => item.label.toLowerCase() === name) ?? options.models.find(item => item.label.toLowerCase().includes(name)) : undefined
-  return { ...options, models: match ? options.models.map(item => ({ ...item, current: item.id === match.id })) : options.models, current_effort: effort ?? options.current_effort }
-}
-export function ModelSheet({ api, pane, thread, currentLabel, currentEffort, advisor, onClose, onDone, onContinue }: { advisor?: Footer['advisor']; onContinue?: () => void; api: Api; pane: Pane; thread: string | null; currentLabel?: string; currentEffort?: string; onClose: () => void; onDone: (message: string) => void }) {
-  const initial = cachedModels(pane.agent)
-  const [data, setData] = useState<ModelOptions | null>(initial && markCurrent(initial, currentLabel, currentEffort))
-  const [note, setNote] = useState('')
-  const [loading, setLoading] = useState(!initial)
-  const [model, setModel] = useState(() => data ? (data.models.find(item => item.current) ?? data.models[0])?.id ?? '' : '')
-  const [effort, setEffort] = useState(data?.current_effort ?? '')
-  const [busy, setBusy] = useState(false)
-  const modal = useModal(true, () => { if (!busy) onClose() })
-  const [view, setView] = useState<'model' | 'codex'>('model')
-  const live = useRef(true)
-  useEffect(() => () => { live.current = false }, [])
-  const fetchList = useCallback(() => {
-    api<ModelOptions>('model-options', { session: pane.id, thread }).then(result => {
-      if (!live.current) return
-      try { localStorage.setItem(modelCacheKey(pane.agent), JSON.stringify(result)) } catch { /* private mode */ }
-      setData(result); setLoading(false)
-      setModel((result.models.find(item => item.current) ?? result.models[0])?.id ?? '')
-      setEffort(result.current_effort ?? '')
-    }, failure => { if (live.current) { setNote(errorText(failure)); setLoading(false) } })
-  }, [api, pane.id, pane.agent, thread])
-  useEffect(() => { if (!initial) fetchList() }, [])  // eslint-disable-line react-hooks/exhaustive-deps -- first open only
-  const chosen = data?.models.find(item => item.id === model)
-  const current = data?.models.find(item => item.current)
-  const changed = !!data && (model !== current?.id || (effort || null) !== (data.current_effort ?? null))
-  async function apply() {
-    if (!data) return
-    setBusy(true); setNote('Applying… the agent is being switched.')
-    try {
-      const result = await api<{ message?: string }>('model', { session: pane.id, thread, model, effort: effort && effort !== data.current_effort && chosen?.effort !== false ? effort : null })
-      onDone(result.message || 'Model changed.')
-    } catch (failure) { setNote(errorText(failure)); setBusy(false) }
-  }
-  return <dialog {...modal} className="sheet model-sheet" aria-labelledby="model-title">
-    <div className="sheet-heading"><h2 id="model-title">Model</h2><button type="button" className="icon-button" aria-label="Close" disabled={busy} onClick={onClose}><X /></button></div>
-    {onContinue && (pane.agent === 'claude' || pane.agent === 'codex') && <button type="button" className="secondary create-button" disabled={busy || loading} onClick={onContinue}><ArrowRightLeft size={16} />Continue with…</button>}
-    {pane.agent === 'claude' && <div ref={wheelSideways} className="settings-tabs model-tabs" role="tablist" aria-label="Model or Codex">
-      {(['model', 'codex'] as const).map(item => <button type="button" role="tab" key={item} id={`model-tab-${item}`} aria-selected={view === item} aria-controls="model-panel" tabIndex={view === item ? 0 : -1} disabled={busy}
-        onClick={() => setView(item)} onKeyDown={event => { if (event.key === 'ArrowLeft' || event.key === 'ArrowRight') { event.preventDefault(); const next = item === 'model' ? 'codex' : 'model'; setView(next); document.getElementById(`model-tab-${next}`)?.focus() } }}>
-        {item === 'model' ? 'This session' : 'Codex helper'}</button>)}
-    </div>}
-    {view === 'codex' ? <div role="tabpanel" id="model-panel" aria-labelledby="model-tab-codex"><GlobalCodexLevel api={api} /></div> : <>
-    <p className="sheet-sub">{pane.agent === 'antigravity' ? 'Applies as soon as you choose.' : 'Applies to this session only.'}</p>
-    {pane.agent === 'claude' && <TabAdvisor advisor={advisor} />}
-    {data && <div className="model-list" role="radiogroup" aria-label="Model">{data.models.map(item => <button key={item.id} type="button" role="radio" aria-checked={item.id === model} disabled={busy} onClick={() => setModel(item.id)}>
-      <span>{item.label}</span>{item.current && <small>current</small>}{item.id === model && <Check size={18} />}</button>)}</div>}
-    {data && data.efforts.length > 0 && chosen?.effort !== false && <fieldset className="choice"><legend>Effort</legend><div className="segmented effort-levels">
-      {data.efforts.map(level => <label key={level}><input type="radio" name="effort" value={level} checked={effort === level} disabled={busy} onChange={() => setEffort(level)} /><span>{level[0].toUpperCase() + level.slice(1)}</span></label>)}
-    </div></fieldset>}
-    {loading && <Loading className="hint" label="Reading the model list from the terminal… about 5 seconds." />}
-    {note && <p className="hint" role="status">{note}</p>}
-    {!loading && <button type="button" className="link-button refresh-models" disabled={busy} onClick={() => { setLoading(true); setNote(''); fetchList() }}><RotateCw size={14} />{data ? 'Refresh model list' : 'Try again'}</button>}
-    {data && <button type="button" className="primary create-button" disabled={busy || !changed} onClick={() => void apply()}>{busy ? 'Applying…' : 'Apply'}</button>}
     </>}
   </dialog>
 }

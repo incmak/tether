@@ -158,7 +158,11 @@ def save_ping(preset, fields, base_url):
                '--button', 'Open the tab|{url}']
     saved = {'space': space, **({'mention': mention} if mention else {})}
     with _LOCK:
-        _write_ping({'enabled': True, 'preset': preset, 'fields': saved, 'command': command, 'base_url': base_url})
+        config = {'enabled': True, 'preset': preset, 'fields': saved, 'command': command, 'base_url': base_url}
+        digest_enabled = urgent_ping._config().get('ask_digest_enabled')
+        if isinstance(digest_enabled, bool):
+            config['ask_digest_enabled'] = digest_enabled
+        _write_ping(config)
 
 
 def disable_ping():

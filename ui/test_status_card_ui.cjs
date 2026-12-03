@@ -4,7 +4,7 @@
 const http = require('node:http')
 const fs = require('node:fs/promises')
 const path = require('node:path')
-const { getBrowser, serveLocal, shotsDir } = require('./browser_test_helper.cjs')
+const { getBrowser, serveLocal, shotsDir, emptyApiFixtures, prefsStore } = require('./browser_test_helper.cjs')
 const { status, review } = require('../server/fixtures/injected_prompts/browser.json')
 
 const DIST = path.resolve(process.env.DIST || path.join(__dirname, 'dist'))
@@ -54,11 +54,12 @@ const panes = [
   pane('%55', 'Gone tab', { tmux_session: '$2' }),
 ]
 const fixture = {
+  reminders: emptyApiFixtures.reminders,
   undo: { entries: [], next_undo: null, next_redo: null, next_undo_label: null, next_redo_label: null },
   sessions: { sessions: panes, default_thread: 't%1' },
   chat: { messages, busy: false, thread: 't%1', agent: 'claude', writable: true, session: '%1', earlier: 0, limit: 100, state: 'Idle', approval: null },
   footer: { observed: true, model: 'Opus 5.5', mode: 'default', notices: [] }, subagents: { main: null, agents: [], tasks: [] },
-  prefs: { prefs: {}, version: 1 }, 'projects/marks': {}, 'projects/backlog': { text: '' }, 'side-shells': { shells: [] },
+  'projects/marks': {}, 'projects/backlog': { text: '' }, 'side-shells': { shells: [] },
   update: { current: '0.0.0', latest: '0.0.0', available: false }, host: { name: 'Test server', office: false },
   catalog: { commands: [], plugins: [], mcp: [], note: '' }, stream: {}, 'codex-runs': { pane: '%1', running: 0, runs: [] },
   'autonomy/review': { due: false, reason: null, new: 0, disputed: 0, total: 0, last_review: 0, snoozed_until: 0, groups: [] },
@@ -93,12 +94,13 @@ async function main() {
     page.on('pageerror', error => pageErrors.push(error.message))
     await page.emulateMedia({ reducedMotion: 'reduce', colorScheme: 'light' })
     await page.routeWebSocket('**/*', socket => socket.close())
+    let prefs
     await page.route('**/*', async route => {
       const request = route.request(), url = new URL(request.url())
       if (url.pathname.endsWith('/sw.js')) return route.fulfill({ status: 404, body: '' })
       if (url.pathname.includes('/api/')) {
         const endpoint = url.pathname.split('/api/')[1]
-        if (request.method() !== 'GET' && endpoint === 'prefs') return route.fulfill({ json: { prefs: {}, version: 1 } })
+        if (endpoint === 'prefs') return route.fulfill({ json: request.method() === 'GET' ? prefs.get() : prefs.post(request.postDataJSON()) })
         if (request.method() === 'POST' && endpoint === 'ui-usage') return route.fulfill({ json: { gen: '' } })
         if (request.method() !== 'GET') { writes.push(`${request.method()} ${endpoint}`); return route.fulfill({ json: {} }) }
         if (endpoint === 'stream') return route.fulfill({ status: 204, body: '' })
@@ -125,6 +127,7 @@ async function main() {
     const card = live('.status-card[data-msg-id="s1"]')
     const shot = name => SHOTS && page.screenshot({ path: path.join(SHOTS, name) })
     const open = async () => {
+      prefs = prefsStore()
       await page.goto(`${origin}/chat/?session=%251`, { waitUntil: 'load' })
       await card.waitFor()
     }
@@ -290,7 +293,7 @@ async function main() {
     }
     check('the folded line fits from 320 to 1600 px', clipped.length === 0, clipped.join(', '))
     check('no page errors', pageErrors.length === 0, pageErrors.join('; '))
-    check('no writes beyond prefs', writes.every(item => /prefs|ui-usage|seen|read/.test(item)), writes.join(', '))
+    check('no unexpected writes', writes.every(item => /^POST (seen|read)$/.test(item)), writes.join(', '))
   } catch (error) {
     failed++
     console.log(`FAIL ${error.stack || error}`)

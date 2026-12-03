@@ -3,7 +3,7 @@
 const http = require('node:http')
 const fs = require('node:fs/promises')
 const path = require('node:path')
-const { getBrowser, shotsDir, prefsStore } = require('../browser_test_helper.cjs')
+const { getBrowser, shotsDir, prefsStore, emptyApiFixtures } = require('../browser_test_helper.cjs')
 
 const DIST = path.resolve(process.env.DIST || path.join(__dirname, '../dist'))
 const SHOTS = shotsDir('responsive/tools')
@@ -27,6 +27,10 @@ const busy = {
 const calm = { sessions: [pane('%3', '$1', 'Sidebar build', 'tether', {}), pane('%30', '$4', 'Scratch', 'scratch', {})], default_thread: 't3' }
 let sessions = calm
 const fixture = {
+  'autonomy/review': emptyApiFixtures['autonomy/review'],
+  'browser/bookmarks': { bookmarks: [] },
+  reminders: emptyApiFixtures.reminders,
+  undo: emptyApiFixtures.undo,
   chat: { messages: [], busy: false, thread: 't3', agent: 'claude', writable: true, session: '%3', earlier: 0, limit: 100, state: 'Idle', approval: null },
   footer: { observed: true, model: 'Opus 5.5', mode: 'default', notices: [] },
   subagents: { main: { model: null, context: null, title: null }, agents: [], tasks: [] },
@@ -162,6 +166,8 @@ async function main() {
       await shot(`${width}-signed`)
     }
     await open(1440,900)
+    // A touch device at desktop width uses the in-page float. Keep testing its keyboard controls.
+    await page.evaluate(() => Object.defineProperty(navigator, 'maxTouchPoints', { configurable: true, value: 1 }))
     await page.getByRole('button',{name:'Open the browser in its own window',exact:true}).click()
     await page.locator('.browser-window').waitFor()
     await bounds('floating window','.browser-window')
@@ -190,10 +196,10 @@ async function main() {
     await shot('180-menu')
     await page.getByRole('button',{name:/^Browser:/}).click()
       await page.waitForTimeout(150)
-    await page.locator('.browser-icon[aria-label^="Device:"]').click()
+    await page.getByRole('button', {name:/^Display:/}).click()
     await bounds('180 device menu')
     await shot('180-device')
-    await page.locator('.browser-icon[aria-label^="Device:"]').click()
+    await page.getByRole('button', {name:/^Display:/}).click()
     await page.waitForTimeout(150)
     await page.locator('.browser-sheet').evaluate(el=>{el.style.top='360px'})
     await page.getByRole('button',{name:'Browser: Test',exact:true}).click()
