@@ -4361,6 +4361,8 @@ if __name__ == '__main__':
     audit.prune()
     import share_api
     share_api.get_store()  # Reconcile private storage before accepting requests.
+    # Staging copies that a stopped delete left can hold private words.
+    command_history.clear_leftovers()
     import atexit
     import browser
     import pane_view

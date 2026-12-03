@@ -235,6 +235,10 @@ export function CommandHistory({ api }: { api: Api }) {
   const closeIdle = (keep?: string) => setQuestions(current => Object.fromEntries(Object.entries(current).filter(([key, value]) => value.busy || key === keep)))
   const [dialog, setDialog] = useState<{ mode: Mode; keyword: string; project: string } | null>(null)
   const [notice, setNotice] = useState('')
+  // A failed row delete: its page status, and the server's words for that row. The row alert shows those words while
+  // its question is open; when the question closes (the reload changed or removed the row), the page status shows
+  // them instead, so a count like "1 entry was deleted before an error" stays on screen exactly once.
+  const [unfinished, setUnfinished] = useState<{ records: string; status: string; detail: string } | null>(null)
   const [reload, setReload] = useState(0)
   const heading = useRef<HTMLHeadingElement>(null)
   // After a delete, the control that had focus can leave the page (the last row, or the tools of an empty list).
@@ -331,7 +335,9 @@ export function CommandHistory({ api }: { api: Api }) {
     } catch (failure) {
       // The reload can change the row's records; the question then closes, so the page status says it too.
       // Any failure reloads: an error part way can still have deleted some records (the server says how many).
-      setNotice(changed(failure) ? 'That entry changed on the server, so nothing was deleted. Check it, then delete again.' : 'The delete did not finish. The list shows what is left.')
+      const status = changed(failure) ? 'That entry changed on the server, so nothing was deleted. Check it, then delete again.' : 'The delete did not finish. The list shows what is left.'
+      setNotice(status)
+      setUnfinished(changed(failure) ? null : { records, status, detail: failed(failure) })
       setReload(value => value + 1)
       question(records, { busy: false, error: changed(failure) ? 'This entry changed on the server. The list is reloading.' : failed(failure) })
     }
@@ -340,7 +346,15 @@ export function CommandHistory({ api }: { api: Api }) {
   const filtered = !!query || !!project
   const clear = () => { closeIdle(); setText(''); setQuery(''); setProject(ANY) }
   const projects = facets?.projects ?? []
-  const groups = live ? exchanges(live.entries) : []
+  // One group for each local date, newest first. A clock set back at midnight makes the dates of exchanges go back
+  // and forth; they still join their date's group, so each date (and its React key) shows once.
+  const days = new Map<string, Exchange[]>()
+  for (const exchange of live ? exchanges(live.entries) : []) {
+    const date = dayKey(exchange.time, zone)
+    const same = days.get(date)
+    if (same) same.push(exchange); else days.set(date, [exchange])
+  }
+  const groups = [...days.values()].flat()
   const total = facets?.total ?? 0
   const unreadable = facets?.unreadable ?? 0
   const openDialog = (mode?: Mode) => { refocus.current = false; setDialog({ mode: mode ?? (query ? 'keyword' : project ? 'project' : 'range'), keyword: query, project }) }
@@ -370,11 +384,7 @@ export function CommandHistory({ api }: { api: Api }) {
   </div>
   else body = <>
     {error && <p className="error audit-stale" role="alert">Could not refresh. {error} <button type="button" className="link-button" onClick={() => setReload(value => value + 1)}>Retry</button></p>}
-    <ol className="audit-days">{groups.reduce<Exchange[][]>((days, exchange) => {
-      const last = days[days.length - 1]
-      if (last && sameDay(last[0].time, exchange.time, zone)) last.push(exchange); else days.push([exchange])
-      return days
-    }, []).map(day => <li key={dayKey(day[0].time, zone)} className="audit-day">
+    <ol className="audit-days">{[...days].map(([date, day]) => <li key={date} className="audit-day">
       <h4>{dayHeading(day[0].time, now, zone)}</h4>
       <ul className="audit-list">{day.map(exchange => <Row key={exchange.key} exchange={exchange}
         asking={!!questions[rowRecords(exchange)]} busy={!!questions[rowRecords(exchange)]?.busy} error={questions[rowRecords(exchange)]?.error ?? ''}
@@ -400,7 +410,7 @@ export function CommandHistory({ api }: { api: Api }) {
       {(filtered || text) && <button type="button" className="link-button audit-clear" onClick={clear}><X size={14} aria-hidden="true" />Clear search</button>}
       <button type="button" className="secondary history-bulk" disabled={!total && !unreadable} onClick={() => openDialog()}><Trash2 size={15} aria-hidden="true" />Delete…</button>
     </div>}
-    <p className={notice ? 'history-notice' : 'visually-hidden'} role="status">{notice || (live ? `${plural(groups.length, 'exchange', 'exchanges')}${live.next ? ' or more' : ''}` : '')}</p>
+    <p className={notice ? 'history-notice' : 'visually-hidden'} role="status">{(unfinished && notice === unfinished.status && !questions[unfinished.records] ? `The delete did not finish. ${unfinished.detail}` : notice) || (live ? `${plural(groups.length, 'exchange', 'exchanges')}${live.next ? ' or more' : ''}` : '')}</p>
     {body}
     {dialog && <DeleteDialog api={api} zone={zone} zoneReady={zoneReady} facets={facets} start={dialog} onClose={() => setDialog(null)} onDeleted={(removed, unreadable) => { setDialog(null); deleted(removed, unreadable) }} onFailed={() => setReload(value => value + 1)} />}
   </section>

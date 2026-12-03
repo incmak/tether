@@ -34,8 +34,60 @@ class HistoryFixture(unittest.TestCase):
         self.enterContext(patch.object(paths, 'CONFIG', self.root))
         self.now = self.enterContext(patch.object(history, '_timestamp', return_value=stamp(2026, 11)))
 
+    def write_leftovers(self, *names):
+        directory = paths.CONFIG / 'command'
+        directory.mkdir(parents=True, exist_ok=True)
+        line = json.dumps(entry('staging-home', project='Home', time=self.now.return_value)) + '\n'
+        leftovers = [directory / name for name in names]
+        for path in leftovers:
+            path.write_text(line, encoding='utf-8')
+        return leftovers
+
 
 class StoreTests(HistoryFixture):
+    def test_clear_leftovers_removes_only_staging_files(self):
+        leftovers = self.write_leftovers('tmpab12cd34', '.staging-a1_b2.jsonl')
+        keep = {'.lock': b'', '.staging-A9_x.jsonl.bak': b'keep this file'}
+        for name, contents in keep.items():
+            (self.directory / name).write_bytes(contents)
+
+        history.clear_leftovers()
+
+        self.assertFalse(any(path.exists() for path in leftovers))
+        self.assertEqual({path.name: path.read_bytes() for path in self.directory.iterdir()}, keep)
+
+    def test_clear_leftovers_leaves_missing_store_missing(self):
+        self.assertFalse(self.directory.exists())
+        history.clear_leftovers()
+        self.assertFalse(self.directory.exists())
+
+    def test_clear_leftovers_continues_after_unlink_error(self):
+        history.append(entry('studio-1', project='Studio'))
+        month = self.directory / 'history-2026-11.jsonl'
+        original = month.read_bytes()
+        leftovers = self.write_leftovers('.staging-a.jsonl', '.staging-b.jsonl', 'tmpab12cd34')
+        blocked = leftovers[1]
+        unlink = os.unlink
+
+        def fail_one_unlink(path, *args, **kwargs):
+            if Path(path) == blocked:
+                raise OSError('Could not remove that leftover staging file')
+            return unlink(path, *args, **kwargs)
+
+        with patch.object(history.os, 'unlink', side_effect=fail_one_unlink):
+            history.clear_leftovers()
+
+        self.assertEqual([path for path in leftovers if path.exists()], [blocked])
+        self.assertEqual(month.read_bytes(), original)
+
+    def test_server_clears_leftovers_once_before_serving(self):
+        source = Path(server.__file__).read_text(encoding='utf-8')
+        main = source.split("if __name__ == '__main__':", 1)[1]
+        lines = main.splitlines()
+        call = '    command_history.clear_leftovers()'
+        self.assertEqual(lines.count(call), 1, 'Missing startup call to command_history.clear_leftovers()')
+        self.assertLess(lines.index(call), lines.index('    http.serve_forever()'))
+
     def test_validation_refuses_unknown_fields_invalid_nested_values_and_overflow(self):
         for fields in (
             {'unknown': ''}, {'audio': 'encoded'}, {'id': 'short'}, {'id': 'invalid.id'},
@@ -758,53 +810,87 @@ class RouteTests(HistoryFixture):
             self.assertEqual((status, answer['removed']), (200, 0))
         self.assertFalse(month.exists())
 
-    def test_everything_counts_confirms_and_removes_leftover_staging_lines(self):
-        moment = self.now.return_value
-        records = [entry(f'staging-{index}', project='Studio', time=moment) for index in (1, 2)]
-        raw = ''.join(json.dumps(record) + '\n' for record in records).encode()
+    def test_facets_and_everything_count_ignore_leftovers(self):
+        history.append(entry('studio-1', project='Studio'))
         everything = {'all': True}
-        selectors = (
-            {'project': 'Studio'},
-            {'keyword': 'build'},
-            {'from': '2026-11-01', 'to': '2026-11-01', 'zone': 'UTC'},
-            {'entries': [{'id': record['id'], 'time': moment} for record in records]},
-        )
-        for name in ('tmpab12cd34', '.staging-a1_b2.jsonl'):
-            config = self.root / name
-            directory = config / 'command'
-            directory.mkdir(parents=True)
-            leftover = directory / name
-            leftover.write_bytes(raw)
-            with patch.object(paths, 'CONFIG', config):
-                with self.subTest(name=name, check='facets'):
-                    status, answer = self.request(history.PATH + '?facets=1', headers=self.browser, method='GET')
-                    self.assertEqual((status, answer['entries'], answer['facets']['total'],
-                                      answer['facets']['unreadable']), (200, [], 0, 2))
+        confirm = self.confirmed(everything)['confirm']
+        self.write_leftovers('tmpab12cd34', '.staging-a1_b2.jsonl')
 
-                for selector in selectors:
-                    with self.subTest(name=name, selector=selector):
-                        status, count = self.request(history.COUNT_PATH, selector, self.browser)
-                        self.assertEqual((status, count['matches'], count['unreadable']), (200, 0, 0))
+        with self.subTest(check='facets'):
+            status, answer = self.request(history.PATH + '?facets=1', headers=self.browser, method='GET')
+            self.assertEqual((status, answer['facets']['total'], answer['facets']['unreadable']), (200, 1, 0))
+        with self.subTest(check='count'):
+            status, count = self.request(history.COUNT_PATH, everything, self.browser)
+            self.assertEqual((status, count['matches'], count['unreadable']), (200, 1, 0))
+        with self.subTest(check='confirmation'):
+            self.assertEqual(self.confirmed(everything)['confirm'], confirm,
+                             'Leftovers changed the Everything confirmation')
 
-                status, count = self.request(history.COUNT_PATH, everything, self.browser)
-                with self.subTest(name=name, check='count'):
-                    self.assertRegex(count['confirm'], r'^[0-9a-f]{64}$')
-                    self.assertEqual((status, count), (200, {'matches': 0, 'unreadable': 2, 'confirm': count['confirm']}))
+    def test_everything_confirmation_survives_a_new_leftover(self):
+        history.append(entry('studio-1', project='Studio'))
+        payload = self.confirmed({'all': True})
+        leftovers = self.write_leftovers('.staging-new.jsonl')
 
-                with self.subTest(name=name, check='delete'):
-                    payload = dict(everything, confirm=count['confirm'])
-                    result = self.request(history.DELETE_PATH, payload, self.browser)
-                    self.assertEqual((result, leftover.exists()), ((200, {'removed': 0, 'unreadable': 2}), False))
+        self.assertEqual(self.request(history.DELETE_PATH, payload, self.browser),
+                         (200, {'removed': 1, 'unreadable': 0}))
+        self.assertFalse(leftovers[0].exists())
 
-        with self.subTest(check='stale confirmation'):
-            seen = self.confirmed(everything)
-            leftover = self.directory / '.staging-new.jsonl'
-            leftover.write_bytes(raw)
-            refreshed = self.confirmed(everything)
-            status, _ = self.request(history.DELETE_PATH, seen, self.browser)
-            self.assertEqual((status, refreshed['confirm'] != seen['confirm']), (409, True),
-                             'A new staging file must change the token and reject the old delete')
-            self.assertEqual(leftover.read_bytes(), raw)
+    def test_selective_deletes_report_only_month_entries(self):
+        for selector in ('entries', 'project'):
+            with self.subTest(selector=selector), patch.object(paths, 'CONFIG', self.root / selector):
+                studio = history.append(entry('studio-1', project='Studio'))
+                scope = ({'entries': [{'id': studio['id'], 'time': studio['time']}]}
+                         if selector == 'entries' else {'project': 'Studio'})
+                leftovers = self.write_leftovers('tmpab12cd34', '.staging-a1_b2.jsonl')
+                before = self.request(history.PATH + '?facets=1', headers=self.browser, method='GET')
+                payload = self.confirmed(scope)
+
+                self.assertEqual(self.request(history.DELETE_PATH, payload, self.browser),
+                                 (200, {'removed': 1, 'unreadable': 0}))
+                self.assertFalse(any(path.exists() for path in leftovers))
+                status, after = self.request(history.PATH + '?facets=1', headers=self.browser, method='GET')
+                self.assertEqual((status, after['facets']['total'], after['facets']['unreadable']), (200, 0, 0))
+                self.assertEqual((before[0], before[1]['facets']['total'], before[1]['facets']['unreadable']),
+                                 (200, 1, 0), 'Leftovers appeared in facets before the selective delete')
+
+    def test_delete_skips_a_leftover_it_cannot_remove(self):
+        for selector in ('all', 'entries'):
+            with self.subTest(selector=selector), patch.object(paths, 'CONFIG', self.root / selector):
+                studio = history.append(entry('studio-1', project='Studio'))
+                scope = ({'all': True} if selector == 'all'
+                         else {'entries': [{'id': studio['id'], 'time': studio['time']}]})
+                leftovers = self.write_leftovers('.staging-a.jsonl', '.staging-b.jsonl', 'tmpab12cd34')
+                payload = self.confirmed(scope)
+                attempts = []
+                unlink = os.unlink
+
+                def fail_second_leftover(path, *args, **kwargs):
+                    if Path(path) in leftovers:
+                        attempts.append(Path(path))
+                        if len(attempts) == 2:
+                            raise OSError('Could not remove the second leftover staging file')
+                    return unlink(path, *args, **kwargs)
+
+                if selector == 'all':
+                    # Everything must not answer success while a copy with private words stays: it stops before any
+                    # month file changes, and a retry deletes everything.
+                    with patch.object(history.os, 'unlink', side_effect=fail_second_leftover):
+                        status, answer = self.request(history.DELETE_PATH, payload, self.browser)
+                    self.assertEqual(status, 503)
+                    self.assertIn('nothing was deleted', answer['error'])
+                    self.assertNotIn('removed', answer)
+                    self.assertTrue(attempts[1].exists(), 'The leftover that could not be removed is gone')
+                    self.assertEqual(history.facets()['total'], 1, 'Everything changed a month file after the error')
+                    self.assertEqual(self.request(history.DELETE_PATH, self.confirmed(scope), self.browser),
+                                     (200, {'removed': 1, 'unreadable': 0}))
+                    self.assertEqual([path for path in leftovers if path.exists()], [])
+                    continue
+                with (patch.object(history.os, 'unlink', side_effect=fail_second_leftover),
+                      self.assertLogs(history.LOG, level='WARNING')):
+                    self.assertEqual(self.request(history.DELETE_PATH, payload, self.browser),
+                                     (200, {'removed': 1, 'unreadable': 0}))
+                    self.assertCountEqual(attempts, leftovers)
+                    self.assertEqual([path for path in leftovers if path.exists()], [attempts[1]])
 
     def test_browser_delete_counts_unreadable_lines_only_for_everything(self):
         history.append(entry('studio-1', project='Studio'))

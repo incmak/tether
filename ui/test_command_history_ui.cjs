@@ -52,6 +52,20 @@ const reusedEntries = [
   { ...entries[3], id: entries[2].id },
   { ...entries[2], time: now - 5000, text: 'Find the invoice.' },
 ]
+const crossMonthExchange = [
+  { ...entries[0], time: Date.parse('2026-11-01T00:00:01Z') },
+  { ...entries[1], time: Date.parse('2026-10-31T23:59:59Z') },
+]
+const partialDeleteError = '1 entry was deleted before an error. Check what is left, then try again.'
+
+const rollbackZone = 'America/St_Johns'
+// Same first local midnight as the server's Days test on the 2009 DST rollback.
+const firstMidnight = Date.parse('2009-11-01T02:30:00Z')
+const rollbackEntries = [
+  { ...entries[2], time: firstMidnight + 90 * 60_000, text: 'After midnight returned.' },
+  { ...entries[3], time: firstMidnight + 30 * 60_000, text: 'During the repeated hour.' },
+  { ...entries[2], id: 'first-midnight', time: firstMidnight, text: 'At the first midnight.' },
+]
 
 const sha256 = text => createHash('sha256').update(text).digest('hex')
 // The fixture stores each record as this JSON line, without a line end.
@@ -73,7 +87,7 @@ function expectedDay(timeZone = zone) {
   return { today, scope: { from: today, to: today, zone: timeZone } }
 }
 
-function historyFixture({ records = entries, unreadable = [], failGet = false, failDelete = false, conflict = false, pageSize = 0, omitTokenFor } = {}) {
+function historyFixture({ records = entries, unreadable = [], failGet = false, failDelete = false, partialDelete = false, conflict = false, pageSize = 0, omitTokenFor } = {}) {
   let all = records.map(entry => ({ ...entry }))
   const requests = []
   function replaceWords({ id, time }, text) {
@@ -142,12 +156,16 @@ function historyFixture({ records = entries, unreadable = [], failGet = false, f
     if (confirm !== token) {
       return { status: 409, json: { error: 'The history changed. Check the count and delete again.', matches: matches.length } }
     }
+    if (partialDelete) {
+      all = all.filter(entry => entry !== matches[0])
+      return { status: 503, json: { error: partialDeleteError } }
+    }
     if (failDelete) return { status: 503, json: { error: 'Fixture delete failure.' } }
     all = all.filter(entry => !matches.includes(entry))
     if (scope.all) unreadable = []
     return { json: { removed: matches.length, unreadable: damaged.length } }
   }
-  return { respond, requests, replaceWords }
+  return { respond, requests, replaceWords, get records() { return all } }
 }
 
 function matchesWord(entry, word) {
@@ -202,10 +220,9 @@ function assetServer() {
 }
 
 async function main() {
-  const pageErrors = [], unexpected = new Set()
-  const prefs = prefsStore({ zone })
+  const pageErrors = [], duplicateKeys = [], unexpected = new Set()
   const server = assetServer()
-  let browser, context, page, history, held, failed = 0
+  let browser, context, page, history, prefs, held, failed = 0
   try {
     await fs.mkdir(SHOTS, { recursive: true })
     await new Promise((resolve, reject) => { server.once('error', reject); server.listen(0, '127.0.0.1', resolve) })
@@ -215,6 +232,9 @@ async function main() {
     page = await context.newPage()
     page.setDefaultTimeout(7000)
     page.on('pageerror', error => pageErrors.push(error.stack || error.message))
+    page.on('console', message => {
+      if (message.text().includes('Encountered two children with the same key')) duplicateKeys.push(message.text())
+    })
     await page.clock.setFixedTime(now)
     await page.emulateMedia({ reducedMotion: 'reduce', colorScheme: 'light' })
     await page.routeWebSocket('**/*', socket => socket.close())
@@ -277,6 +297,7 @@ async function main() {
       response.request().method() === method && new URL(response.url()).pathname === `/mobile/api/${endpoint}`)
     async function open(width, options) {
       history = historyFixture(options)
+      prefs = prefsStore({ zone: options.timeZone ?? zone })
       await page.goto(`${origin}/chat/?session=%251`, { waitUntil: 'load' })
       if (width < 800) await page.getByRole('button', { name: /menu|sessions|open the list/i }).first().click()
       await page.getByRole('button', { name: 'Settings', exact: true }).first().click()
@@ -512,6 +533,31 @@ async function main() {
         await notice.getByText(/^The delete did not finish\./).waitFor()
         const errorCopies = (await section.innerText()).split(error).length - 1
         assert.equal(errorCopies, 1, 'The command history section repeats the server error')
+      })
+      await check('a partial row delete keeps its count visible after the exchange changes', {
+        records: crossMonthExchange, partialDelete: true,
+      }, async () => {
+        const question = await rowQuestion()
+        const reload = holdResponse('command-history', 'GET')
+        const deletion = historyResponse('POST', 'command-history/delete')
+        const countText = '1 entry was deleted before an error'
+        const countCopies = async () => (await section.innerText()).split(countText).length - 1
+        await question.getByRole('button', { name: 'Delete', exact: true }).click()
+        assert.equal((await deletion).status(), 503)
+        await reload.requested
+        await question.getByRole('alert').getByText(countText, { exact: false }).waitFor()
+        assert.equal(await countCopies(), 1, 'The open row alert should be the only copy of the partial count')
+
+        reload.release()
+        await section.getByText(/\b1 entry since\b/).waitFor()
+        await question.waitFor({ state: 'hidden' })
+        assert.deepEqual(await rows.locator('.history-words').allTextContents(), ['Set a reminder.'])
+        const pageStatus = notice.and(section.getByRole('status'))
+        assert.match(await pageStatus.innerText(), /The delete did not finish/)
+        assert.deepEqual({
+          copies: await countCopies(),
+          visibleInPageStatus: await pageStatus.getByText(countText, { exact: false }).isVisible(),
+        }, { copies: 1, visibleInPageStatus: true }, 'The partial count disappeared when the exchange changed')
       })
       await check('inline delete 409 shows the row alert and reloads the list', { conflict: true }, async () => {
         const question = await rowQuestion()
@@ -977,6 +1023,60 @@ async function main() {
         assert.deepEqual(reads(), [{ facets: '1' }, { before: `${boundary.time}:${boundary.id}` }])
         assert.equal(await rows.count(), 3)
         assert.deepEqual(await words.allTextContents(), [first.text, boundary.text, added.text])
+      })
+      const firstWarning = duplicateKeys.length
+      await check('deleting across a midnight clock rollback keeps each remaining row once', {
+        records: rollbackEntries, timeZone: rollbackZone,
+      }, async () => {
+        const clock = new Intl.DateTimeFormat('sv-SE', {
+          timeZone: rollbackZone, hour: '2-digit', minute: '2-digit', hourCycle: 'h23',
+        })
+        assert.deepEqual(rollbackEntries.map(entry => localDate(rollbackZone)(entry.time)),
+          ['2009-11-01', '2009-10-31', '2009-11-01'])
+        assert.deepEqual(rollbackEntries.map(entry => clock.format(entry.time)), ['00:30', '23:30', '00:00'])
+
+        // One group for each date: the 00:30 and 00:00 rows of 1 Nov share a heading although the repeated hour
+        // of 31 Oct comes between them in time.
+        const dayHeadings = section.locator('.audit-day h4')
+        const [late, repeated, early] = rollbackEntries
+        await section.getByText(early.text, { exact: true }).waitFor()
+        const headings = await dayHeadings.allTextContents()
+        assert.equal(headings.length, 2)
+        assert.equal(new Set(headings).size, 2, 'A date has two headings')
+        assert.deepEqual(await section.locator('.audit-day').first().locator('.history-words').allTextContents(),
+          [late.text, early.text])
+        assert.deepEqual(await rows.locator('.history-words').allTextContents(), [late.text, early.text, repeated.text])
+
+        // Deleting the first row of 1 Nov leaves the question and focus of the other 1 Nov row alone.
+        const target = rows.filter({ hasText: late.text })
+        const other = rows.filter({ hasText: early.text })
+        const deletion = holdResponse('command-history/delete')
+        await target.getByRole('button', { name: 'Delete this entry', exact: true }).click()
+        await target.getByRole('group').getByRole('button', { name: 'Delete', exact: true }).click()
+        await deletion.requested
+        await other.getByRole('button', { name: 'Delete this entry', exact: true }).click()
+        const otherDelete = other.getByRole('group').getByRole('button', { name: 'Delete', exact: true })
+        await otherDelete.focus()
+        await focused(otherDelete)
+        deletion.release()
+        await status('Deleted 1 entry.')
+        await section.getByText(/\b2 entries since\b/).waitFor()
+        await target.waitFor({ state: 'detached' })
+        await page.evaluate(() => new Promise(resolve => requestAnimationFrame(resolve)))
+        await focused(otherDelete)
+        assert.equal(await other.getByRole('group').count(), 1, 'The other question closed')
+        const remaining = history.records
+        assert.deepEqual(remaining, rollbackEntries.slice(1))
+        assert.deepEqual({
+          rows: await rows.count(),
+          words: await rows.locator('.history-words').allTextContents(),
+          duplicateKeyWarnings: duplicateKeys.slice(firstWarning),
+        }, {
+          rows: remaining.length,
+          // The repeated hour is now the newest row, so 31 Oct leads; 1 Nov moves below it without a remount.
+          words: [repeated.text, early.text],
+          duplicateKeyWarnings: [],
+        }, 'The reloaded history must show each remaining record once without duplicate React keys')
       })
     }
     assert.deepEqual([...unexpected], [], 'Requests outside the fixtures')

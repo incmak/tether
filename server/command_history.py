@@ -95,6 +95,10 @@ class Partial(Exception):
         self.unreadable = unreadable
 
 
+class Leftover(OSError):
+    """Everything could not remove a leftover staging copy, so it changed no month file."""
+
+
 class Changed(Exception):
     """The entries a delete would remove are no longer the ones the person confirmed."""
 
@@ -246,16 +250,38 @@ def search(query='', channel=None, failed=False, project=None, before=None, limi
 
 
 def _leftovers(directory):
-    """Staging copies left by a delete that stopped part way (a crash, a failed cleanup, or an older version). They
-    can still hold private words. Writers hold the store lock while their own staging files exist, so a reader never
-    sees those. Leftovers count as unreadable lines: only Everything shows and deletes them."""
+    """Staging copies left by a delete that stopped part way (a crash, a failed cleanup, or an older version).
+
+    They are never history: a month file is replaced in one step, so each leftover is a copy of lines that are still
+    in a month file or that the person deleted. Nothing counts them. They can still hold private words, so the
+    server removes them at start (clear_leftovers) and at the start of each delete (_clear_staging). Only this module
+    writes in the folder, and only under the store lock, so no other writer's file matches."""
     return sorted(path for path in directory.iterdir() if STAGING.fullmatch(path.name))
 
 
-def _leftover_lines(directory):
+def _clear_staging(directory, *, strict=False):
+    """Remove the leftovers. A failure is logged and the rest are still removed; strict (Everything) raises Leftover
+    instead, before any month file changes, so it never answers success while private words stay."""
     for path in _leftovers(directory):
-        with path.open('rb') as file:
-            yield from file
+        try:
+            os.unlink(path)
+        except FileNotFoundError:
+            pass
+        except OSError as error:
+            if strict:
+                raise Leftover(str(error)) from error
+            LOG.warning('Could not remove a command history staging file; the next delete or start removes it.')
+
+
+def clear_leftovers():
+    """Remove leftover staging copies once at server start. Never creates the store and never stops the start."""
+    try:
+        if not (paths.CONFIG / 'command').is_dir():
+            return
+        with _locked() as directory:
+            _clear_staging(directory)
+    except OSError:
+        LOG.warning('Could not clear command history staging files at start.')
 
 
 def facets():
@@ -277,7 +303,6 @@ def facets():
                     oldest = moment
                 if newest is None or moment > newest:
                     newest = moment
-        unreadable += sum(1 for _ in _leftover_lines(directory)) if directory else 0
     return {'total': total, 'projects': [{'name': name, 'count': projects[name]}
                                          for name in sorted(projects, key=str.casefold)],
             'oldest': oldest, 'newest': newest, 'unreadable': unreadable}
@@ -301,10 +326,6 @@ def _matching(directory, matches):
                     unreadable += 1
             elif matches is None or matches(entry):
                 tokens.append(line_token(raw))
-    if matches is None:
-        for raw in _leftover_lines(directory):
-            tokens.append(line_token(raw))
-            unreadable += 1
     return tokens, unreadable
 
 
@@ -328,12 +349,6 @@ def count(matches):
     return preview(matches)['matches']
 
 
-def _clear_staging(directory):
-    # The month files are the truth, so each delete removes leftover staging copies (see _leftovers).
-    for path in _leftovers(directory):
-        path.unlink(missing_ok=True)
-
-
 def _erase(matches, *, all_entries=False, confirm=None):
     """Delete the matching entries (all_entries: every line, unreadable ones too). Returns (entries, unreadable lines)
     removed.
@@ -350,11 +365,7 @@ def _erase(matches, *, all_entries=False, confirm=None):
             tokens, _ = _matching(directory, None if all_entries else matches)
             if not hmac.compare_digest(confirmation(tokens), confirm):
                 raise Changed(len(tokens))
-        # Everything counts leftover staging lines as unreadable lines it removed; other deletes remove them quietly.
-        if all_entries:
-            unreadable = sum(1 for _ in _leftover_lines(directory))
-        _clear_staging(directory)
-        touched = unreadable > 0
+        _clear_staging(directory, strict=all_entries)
         plans = []
         try:
             for path in _month_files(directory):
@@ -590,6 +601,9 @@ def post(handler):
             matches = _delete_selector(body)
             removed, unreadable = _erase(matches, all_entries=matches is None, confirm=confirm)
             result = {'removed': removed, 'unreadable': unreadable}
+    except Leftover:
+        handler.respond(503, {'error': 'An old temporary copy of the history could not be removed, so nothing was '
+                                       'deleted. Try again.'})
     except Partial as partial:
         parts = [_plural(partial.removed, 'entry', 'entries')] if partial.removed or not partial.unreadable else []
         if partial.unreadable:
