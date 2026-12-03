@@ -727,12 +727,12 @@ class IntentEvalTests(unittest.TestCase):
             self.assertEqual(result['passed'], int(text == 'OK.'), text)
 
     def test_step_limit_and_run_samples_and_usage(self):
-        lookup = assistant(tool_calls=[call('backlog_list')], _usage={'prompt_tokens': 10})
+        lookup = assistant(tool_calls=[call('backlog_list')], _usage={'prompt_tokens': 10, 'completion_tokens': 2})
         result, payloads = self.run_script(case(), *([lookup] * 12), runs=3)
         # Four lookups and no spoken reply: Friday would say nothing, so the run fails.
         self.assertEqual((len(payloads), result['passed'], result['runs']), (12, 0, 3))
         self.assertEqual(result['fails'], {'stray_text': 3})
-        self.assertEqual((result['prompt_tokens'], result['llm_calls']), (120, 12))
+        self.assertEqual((result['prompt_tokens'], result['output_tokens'], result['llm_calls']), (120, 24, 12))
         self.assertEqual([sample['steps'] for sample in result['samples']], [4, 4])
         self.assertNotIn('_usage', payloads[1]['messages'][-2])
         self.assertEqual(json.loads(payloads[1]['messages'][-1]['content']), {'ok': True})

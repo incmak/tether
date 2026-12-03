@@ -202,6 +202,7 @@ def _run_once(case, fixture, complete, brain, expected_tools, trace):
         message = dict(complete(payload))
         usage = message.pop('_usage', None) or {}
         trace['prompt_tokens'] += usage.get('prompt_tokens') or 0
+        trace['output_tokens'] += usage.get('completion_tokens') or 0  # Reasoning counts as output when billed.
         if not message.get('tool_calls'):
             trace['reply'] = message.get('content') or ''
             if (declined and declined.name == 'answer_approval' and not trace['actions']
@@ -297,10 +298,10 @@ def run_case(case, fixture, complete, runs=1, brain=None):
     expect = case['expect']
     expected_tools = expect.get('any_tool', []) + ([expect['tool']] if 'tool' in expect else [])
     fails, samples = Counter(), []
-    passed = prompt_tokens = llm_calls = 0
+    passed = prompt_tokens = output_tokens = llm_calls = 0
     for _ in range(runs):
         trace = {'steps': 0, 'reply': '', 'action': None, 'actions': [], 'blocked': [], 'reads': [],
-                 'proposal': None, 'prompt_tokens': 0}
+                 'proposal': None, 'prompt_tokens': 0, 'output_tokens': 0}
         try:
             _run_once(case, fixture, complete, brain, expected_tools, trace)
         except LiveError as exc:
@@ -311,12 +312,14 @@ def run_case(case, fixture, complete, runs=1, brain=None):
         fails.update(reasons)
         passed += not reasons
         prompt_tokens += trace.pop('prompt_tokens')
+        output_tokens += trace.pop('output_tokens')
         llm_calls += trace['steps']
         # Keep the first two runs, plus up to two failed runs, so a failure can be read.
         if len(samples) < 2 or (reasons and sum(bool(item.get('fails')) for item in samples) < 2):
             samples.append(dict(trace, fails=reasons))
     return dict(id=case['id'], group=case['group'], split=case['split'], runs=runs, passed=passed,
-                fails=dict(fails), samples=samples, prompt_tokens=prompt_tokens, llm_calls=llm_calls)
+                fails=dict(fails), samples=samples, prompt_tokens=prompt_tokens, output_tokens=output_tokens,
+                llm_calls=llm_calls)
 
 
 def load_fixture(path):
@@ -525,6 +528,7 @@ def _print_report(report):
             reasons = ', '.join(f'{reason} ({count})' for reason, count in sorted(result['fails'].items()))
             print(f'{result["id"]}: {reasons}')
     print(f'Mean prompt tokens per LLM call {report["prompt_tokens_mean"]:.1f}')
+    print(f'Prompt tokens {report["prompt_tokens"]}, output tokens {report["output_tokens"]}')
     print(f'System prompt characters {report["system_prompt_chars"]}')
 
 
@@ -571,9 +575,10 @@ def main(argv=None):
                     results = list(pool.map(lambda case: run_case(case, fixture, complete, args.runs, brain), cases))
         calls = sum(result['llm_calls'] for result in results)
         tokens = sum(result['prompt_tokens'] for result in results)
+        output = sum(result['output_tokens'] for result in results)
         report = {'cases': results, 'groups': _summary(results, 'group'), 'splits': _summary(results, 'split'),
                   'overall': {'passed': sum(r['passed'] for r in results), 'total': sum(r['runs'] for r in results)},
-                  'prompt_tokens': tokens, 'llm_calls': calls, 'prompt_tokens_mean': tokens / calls if calls else 0,
+                  'prompt_tokens': tokens, 'output_tokens': output, 'llm_calls': calls, 'prompt_tokens_mean': tokens / calls if calls else 0,
                   'system_prompt_chars': len(friday.SYSTEM_PROMPT), **error}
         _print_report(report)
     if args.out:
