@@ -177,7 +177,7 @@ def _pane_identity(run, pane, session):
     fields = status.stdout.strip().split('|')
     if len(fields) != 5 or not PID.fullmatch(fields[4]):
         raise CanaryError('Could not read the canary pane identity')
-    if fields[:3] == [pane, session, '1']:
+    if fields[:3] == [pane, session, session]:
         if not PID.fullmatch(fields[3]):
             raise CanaryError('Could not read the canary pane identity')
         return int(fields[3]), int(fields[4])
@@ -195,7 +195,7 @@ def _if_owned(run, session, pane, pid, server_pid, condition, command):
 
 def _kill_owned(run, session, pane, pid, server_pid):
     try:
-        _if_owned(run, session, pane, pid, server_pid, '#{==:#{@tether_canary},1}', f'kill-pane -t {pane}')
+        _if_owned(run, session, pane, pid, server_pid, f'#{{==:#{{@tether_canary}},{session}}}', f'kill-pane -t {pane}')
     except (OSError, subprocess.SubprocessError):
         pass  # The command may have reached tmux before the client failed.
     try:
@@ -209,7 +209,7 @@ def _kill_owned(run, session, pane, pid, server_pid):
 def _mark_split(run, session, pane, pid, server_pid, command):
     # A split interrupted before its initial mark must pass the same identity checks before adoption.
     condition = '#{&&:#{==:#{@tether_canary},},#{==:#{pane_start_command},' + command + '}}'
-    _if_owned(run, session, pane, pid, server_pid, condition, f'set-option -p -t {pane} @tether_canary 1')
+    _if_owned(run, session, pane, pid, server_pid, condition, f'set-option -p -t {pane} @tether_canary {session}')
 
 
 def _session_canaries(run, record):
@@ -240,7 +240,7 @@ def _session_canaries(run, record):
         server_pid = int(server_pid)
         if record.get('server_pid', server_pid) != server_pid:
             return []
-        if marked == '1':
+        if marked == session:
             panes.append((pane, int(pid), server_pid, True))
         elif not marked and command == command_pending:
             if pending_pane is not None:
@@ -691,8 +691,20 @@ def _b776_wrap(screen, question, card_question):
     # The refused card may omit its question text. The active transcript still identifies the question.
     if text != ' '.join(question['question'].split()) or (card_question and text != ' '.join(card_question.split())):
         return False
-    return any(re.match(r'^\s*❯\s{2,}(?!\d+\.)\S', cursor) and re.match(r'^\s?1\.\S', following)
-               for cursor, following in zip(frame[first_option:], frame[first_option + 1:]))
+    for index in range(first_option, len(frame) - 1):
+        cursor, following = frame[index:index + 2]
+        if not (re.match(r'^\s*❯\s{2,}(?!\d+\.)\S', cursor) and re.match(r'^\s?1\.\S', following)):
+            continue
+        box = re.search(r'[┌│└]', cursor[10:])
+        option_end = next((row for row in range(index + 2, len(frame)) if re.match(r'^\s*2\.', frame[row])), None)
+        if box is None or option_end is None:
+            return False
+        column = 10 + box.start()
+        pieces = [row[:column].strip() for row in frame[index:option_end]]
+        pieces[0] = pieces[0].removeprefix('❯')
+        pieces[1] = pieces[1].removeprefix('1.')
+        return ' '.join(' '.join(pieces).split()) == ' '.join(question['options'][0]['label'].split())
+    return False
 
 
 def _row_width(row):
@@ -818,7 +830,7 @@ class Trial:
         if not terminal_input.valid_name(self.name):
             raise CanaryError('Invalid canary session name')
         reply = self.run([*paths.tmux_new_session(), 'new-session', '-d', '-s', self.name, '-c', str(self.work),
-                          '-P', '-F', IDENTITY, ';', 'set-option', '-p', '-t', f'={self.name}:', '@tether_canary', '1'],
+                          '-P', '-F', IDENTITY, ';', 'set-option', '-p', '-t', f'={self.name}:', '@tether_canary', self.name],
                          check=True, capture_output=True, text=True, timeout=5)
         fields = reply.stdout.strip().split('|')
         if len(fields) != 3 or not PANE.fullmatch(fields[0]) or not all(PID.fullmatch(value) for value in fields[1:]):

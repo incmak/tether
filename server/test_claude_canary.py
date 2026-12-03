@@ -28,6 +28,7 @@ PANE, SPLIT, OTHER = '%1', '%2', '%3'
 IDLE = '────────────\n❯\n────────────\n'
 LOGIN_CODE = '1234-5678'
 SERVER_PID = 300
+OTHER_SESSION = 'tether-canary-20261203-112100-deadbeef'
 
 
 class Clock:
@@ -56,7 +57,7 @@ class World:
         self.kill_blocked = False
         self.foreign_joined = False
         self.thread = str(uuid4())
-        self.options = {OTHER: {'@tether_canary': '1'}}
+        self.options = {OTHER: {'@tether_canary': OTHER_SESSION}}
         self.pane_pids = {PANE: 321, SPLIT: 322, OTHER: 323}
         self.agent, self.stage, self.count = 'shell', 'idle', 0
 
@@ -76,8 +77,8 @@ class World:
                 assert 'pane' not in running
                 out = f'{PANE}|{self.pane_pids[PANE]}|{self.server_pid}'
                 assert words[words.index(';'):] == [';', 'set-option', '-p', '-t', f'={self.session}:',
-                                                    '@tether_canary', '1']
-                self.options[PANE]['@tether_canary'] = '1'
+                                                    '@tether_canary', self.session]
+                self.options[PANE]['@tether_canary'] = self.session
         elif command == 'set-option':
             self.options[pane][words[-2]] = words[-1]
         elif command == 'display-message' and words[-1] == '#{pane_width}':
@@ -85,7 +86,7 @@ class World:
         elif command == 'display-message' and words[-1] == '#{pane_pid}':
             out = str(self.pane_pids[pane])
         elif command == 'display-message':
-            session = 'another-session' if pane == OTHER and not self.foreign_joined else self.session
+            session = OTHER_SESSION if pane == OTHER and not self.foreign_joined else self.session
             fields = dict(pid=self.server_pid)
             if pane in self.options:
                 fields.update(pane_id=pane, session_name=session, pane_pid=self.pane_pids[pane])
@@ -117,7 +118,7 @@ class World:
             assert words[:3] == ['-F', '-t', pane]
             if pane not in self.options:
                 return subprocess.CompletedProcess(args, 1, '', f"can't find pane: {pane}\n")
-            session = 'another-session' if pane == OTHER and not self.foreign_joined else self.session
+            session = OTHER_SESSION if pane == OTHER and not self.foreign_joined else self.session
             fields = dict(pid=self.server_pid, pane_pid=self.pane_pids[pane], session_name=session,
                           pane_start_command=self.start_commands.get(pane, ''))
             fields.update(self.options[pane])
@@ -136,14 +137,14 @@ class World:
                         if pane == SPLIT:
                             self.width = self.full_width
                 else:
-                    assert words[4] == f'set-option -p -t {pane} @tether_canary 1'
-                    self.options[pane]['@tether_canary'] = '1'
+                    assert words[4] == f'set-option -p -t {pane} @tether_canary {self.session}'
+                    self.options[pane]['@tether_canary'] = self.session
         elif command == 'kill-pane':
             del self.options[pane]
             if pane == SPLIT:
                 self.width = self.full_width
         elif command == 'kill-session':
-            assert pane == '=' + self.session and self.options[PANE]['@tether_canary'] == '1'
+            assert pane == '=' + self.session and self.options[PANE]['@tether_canary'] == self.session
             del self.options[PANE]
         else:
             raise AssertionError(args)
@@ -152,7 +153,7 @@ class World:
     def launch(self, entry, agent, *, run, arguments):
         assert (entry['agent'], agent, arguments) == ('shell', 'claude', ('--model', 'haiku'))
         assert (entry['pane_pid'], entry['pane_start']) == (321, 'start-tick')
-        assert self.options[PANE] == {'@tether_canary': '1', '@tether_role': 'canary', '@chat_name_by': 'tether',
+        assert self.options[PANE] == {'@tether_canary': self.session, '@tether_role': 'canary', '@chat_name_by': 'tether',
                                       '@chat_name': f'Claude canary {VERSION}'}
         self.agent = agent
         self.stage = 'startup problem' if self.fail in ('login', 'login URL', 'wrapped code', 'startup error') else 'idle'
@@ -243,7 +244,7 @@ class World:
                 return dict(chat, attention=self.card(), state='Input needed')
             return chat
         assert body['session'] == PANE and body['thread'] == self.thread
-        assert self.options[PANE].get('@tether_canary') == '1'
+        assert self.options[PANE].get('@tether_canary') == self.session
         self.writes.append((self.width, endpoint, body))
         if self.fail == 'hold' and endpoint in ('menu', 'pick'):
             raise canary.ApiError('/mobile/api/' + endpoint, 409, hold=True)
@@ -425,7 +426,7 @@ class CanaryTest(unittest.TestCase):
             with self.subTest(case=case):
                 world = World(self.clock)
                 world.session = 'tether-canary-interrupted'
-                world.options.update({PANE: {'@tether_canary': '1'}, SPLIT: {'@tether_canary': '1'}})
+                world.options.update({pane: {'@tether_canary': world.session} for pane in (PANE, SPLIT)})
                 base = paths.TETHER / 'claude-canary'
                 work = base / f'work-{case}'
                 if case == 'outside work':
@@ -501,7 +502,7 @@ class CanaryTest(unittest.TestCase):
         split = dict(base, split=SPLIT, split_pid=322)
         self.assertEqual([{key: record[key] for key in split if key in record} for record in world.running_records],
                          [base, split, base, split])
-        self.assertEqual(world.options, {OTHER: {'@tether_canary': '1'}})
+        self.assertEqual(world.options, {OTHER: {'@tether_canary': OTHER_SESSION}})
         self.assertFalse(world.work.exists())
         self.assertLessEqual(max(b - a for a, b in zip(world.chat_reads, world.chat_reads[1:])), 2)
         self.assertEqual(self.items, [])
@@ -707,6 +708,24 @@ class CanaryTest(unittest.TestCase):
         self.assertEqual(self.items, [])
         self.assertEqual(set(world.options), {OTHER})
 
+    def test_known_refusal_rejects_changed_first_option_text(self):
+        fixture = (PREVIEWS / 'wrap3-47.ansi').read_text()
+        for index, (visible, replacement) in enumerate((('A very long option', 'A new bogus option'),
+                                                        ('label that has to', 'label that can go'))):
+            with self.subTest(visible=visible), patch.object(paths, 'CACHE', self.root / f'changed-label-{index}'):
+                self.items.clear()
+                screen = self.root / 'changed-label.ansi'
+                redraw = fixture.replace(visible, replacement)
+                self.assertNotEqual(redraw, fixture)
+                screen.write_text(redraw)
+
+                result, _ = self.run_canary(refusal=('wrap', 47), refusal_screen=screen)
+
+                self.assertEqual(result['asks']['wrap-47']['status'], 'refused')
+                self.assertEqual(result['asks']['wrap-47']['reason'], 'Question screen did not verify')
+                self.assertEqual(result['result'], 'refused')
+                self.assertEqual(self.items, ['B1'])
+
     def test_redrawn_screen_in_known_slot_is_refused_and_raises_one_item(self):
         result, _ = self.run_canary(refusal=('wrap', 47))
         self.assertEqual(result['asks']['wrap-47']['status'], 'refused')
@@ -750,7 +769,7 @@ class CanaryTest(unittest.TestCase):
                 kills.append(target)
         self.assertEqual(kills, [SPLIT, SPLIT, PANE])
         self.assertFalse(any(cmd[0] in ('kill-pane', 'kill-session') for cmd in world.commands))
-        self.assertEqual(set(world.options), {OTHER})
+        self.assertEqual(world.options, {OTHER: {'@tether_canary': OTHER_SESSION}})
 
     def test_changelog_reads_tested_version_and_saves_only_flags(self):
         folder = paths.CLAUDE / 'cache'
@@ -804,7 +823,7 @@ class CanaryTest(unittest.TestCase):
                 work = paths.TETHER / 'claude-canary' / f'work-{case}'
                 work.mkdir(parents=True)
                 record = dict(version=VERSION, session=world.session, work=str(work))
-                world.options[PANE] = {'@tether_canary': '1'}
+                world.options[PANE] = {'@tether_canary': world.session}
                 if case == 'split':
                     command = f'env TETHER_CANARY_SPLIT={uuid4().hex} sleep 900'
                     record.update(pane=PANE, pane_pid=321, server_pid=SERVER_PID, split_pending=command)
@@ -840,6 +859,27 @@ class CanaryTest(unittest.TestCase):
                     self.assertFalse(work.exists())
                 self.assertIsNone(self.state()['running'])
                 self.spawn.assert_not_called()
+
+    def test_recovery_leaves_a_joined_pane_marked_for_another_run(self):
+        canary.main(['enable'])
+        command = f'env TETHER_CANARY_SPLIT={uuid4().hex} sleep 900'
+        for marker in (OTHER_SESSION, '1'):
+            with self.subTest(marker=marker):
+                world = World(self.clock)
+                world.session = 'tether-canary-20261203-112100-0123abcd'
+                world.foreign_joined = True
+                world.options = {PANE: {'@tether_canary': world.session}, SPLIT: {}, OTHER: {'@tether_canary': marker}}
+                world.start_commands.update({SPLIT: command, OTHER: command})
+                with canary._state() as state:
+                    state['running'] = dict(version=VERSION, session=world.session, server_pid=SERVER_PID,
+                                            split_pending=command)
+                    canary._save(state)
+
+                self.observe(run=world.tmux)
+
+                self.assertEqual(world.options, {OTHER: {'@tether_canary': marker}})
+                self.assertIsNone(self.state()['running'])
+                self.assertFalse(any(cmd[0] == 'if-shell' and cmd[3] == OTHER for cmd in world.commands))
 
     def test_known_refusal_ignores_an_earlier_question_frame(self):
         frame = (PREVIEWS / 'wrap3-47.ansi').read_text()
