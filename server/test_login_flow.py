@@ -577,6 +577,22 @@ class LoginTests(unittest.TestCase):
                     self.assertEqual(self.runner.state('claude')['phase'], 'failed')
                     self.assertEqual(self.runner.cancel('claude'), login.empty('idle', 'Cleaned up.'))
 
+    def test_failed_stop_without_private_folder_shows_cleanup(self):
+        # No ccswap: no folder. A held tmux target alone must still offer Clean up, and Clean up must stop it.
+        for agent in saved_accounts.AGENTS:
+            with self.subTest(agent=agent):
+                flow = self.start(agent)
+                self.assertIsNone(flow['home'])
+                with patch.object(self.runner, 'tmux', side_effect=RuntimeError('Could not reach the login session.')):
+                    self.runner.watch(agent, flow)
+                self.assertTrue(flow['session'])
+                state = self.runner.state(agent)
+                self.assertEqual((state['phase'], state['cleanup']), ('failed', True))
+                with self.assertRaisesRegex(ValueError, 'Try Clean up again'):
+                    self.runner.start(agent)
+                self.assertFalse(self.runner.cancel(agent)['cleanup'])
+                self.assertIsNone(flow['session'])
+
     def test_sweep_only_removes_abandoned_pid_owned_folders(self):
         _, owned = self.add_flow('claude')
         parent = self.root / 'cache/login-homes'
@@ -662,14 +678,14 @@ class LoginTests(unittest.TestCase):
         for agent, phase in (('claude', 'done'), ('codex', 'failed')):
             with self.subTest(agent=agent, phase=phase):
                 flow, home = self.add_flow(agent)
-                self.assertIs(self.runner.state(agent)['cleanup'], True)
+                self.assertIs(self.runner.state(agent)['cleanup'], False)  # running: the UI offers Cancel
                 result = (phase, 'Save result.', {'email': 'new@example.com', 'plan': None} if phase == 'done' else None)
                 self.runner.save = Mock(return_value=result)
                 with patch.object(login.shutil, 'rmtree', side_effect=PermissionError) as remove:
                     self.runner.watch(agent, flow)
                     remove.assert_called_once_with(str(home))
                     self.assertEqual(self.runner.state(agent), dict(login.empty(phase,
-                        'Save result. Cancel to finish cleaning up.'), account=result[2], cleanup=True))
+                        'Save result. Clean up to finish.'), account=result[2], cleanup=True))
                     with self.assertRaisesRegex(ValueError, r'^Tether could not delete the last sign-in folder\. Try Clean up again\.$'):
                         self.runner.start(agent)
                     self.assertEqual(remove.call_count, 2)

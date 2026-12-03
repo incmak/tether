@@ -85,6 +85,16 @@ def empty(phase='idle', message='', *, home=None, account=None):
             'cleanup': bool(home) and phase != 'saving'}
 
 
+RUNNING = ('waiting_browser', 'waiting_code')
+
+
+def public(flow):
+    """The state the UI sees. Cleanup is pending while a finished flow still holds a folder or a tmux target."""
+    state = dict(flow['state'])
+    state['cleanup'] = state['phase'] in ('idle', 'done', 'failed') and bool(flow['home'] or flow['session'])
+    return state
+
+
 class LoginRunner:
     def __init__(self, *, save=saved_accounts.add_from_home):
         self.socket = 'tether-login-' + uuid.uuid4().hex
@@ -191,7 +201,7 @@ class LoginRunner:
                     raise RuntimeError(message) from None
                 raise
             self.flows[agent] = flow
-            return dict(flow['state'])
+            return public(flow)
 
     @staticmethod
     def remove_home(flow):
@@ -214,12 +224,12 @@ class LoginRunner:
             if phase == 'idle':
                 phase, message = 'failed', CLEANUP_ERROR
             else:
-                message += ' Cancel to finish cleaning up.'
+                message += ' Clean up to finish.'
         flow['state'] = empty(phase, message, home=flow['home'], account=account)
 
     def update(self, agent, flow):
         # Only a running sign-in is read. A failed flow can still hold a tmux target for Clean up: never read it or send it keys.
-        if not flow['session'] or flow['state']['phase'] not in ('waiting_browser', 'waiting_code'):
+        if not flow['session'] or flow['state']['phase'] not in RUNNING:
             return
         if time.monotonic() >= flow['deadline']:
             self.finish(flow, 'failed', 'Sign-in timed out after 10 minutes. Try again.')
@@ -262,11 +272,12 @@ class LoginRunner:
                     try:
                         self.finish(flow, 'failed', 'The login session stopped. Try again.')
                     except RuntimeError:
-                        flow['state'] = empty('failed', 'Could not close the login session. Cancel to retry.', home=flow['home'])
+                        flow['state'] = empty('failed', 'Could not close the login session. Clean up to retry.', home=flow['home'])
                 if flow['state']['phase'] == 'saving':
                     home = flow['home']
                     break
-                if not flow['session'] or time.monotonic() >= flow['deadline'] + 5:
+                # A finished flow that still holds a target belongs to Clean up, not to this watcher.
+                if not flow['session'] or flow['state']['phase'] not in RUNNING or time.monotonic() >= flow['deadline'] + 5:
                     return
             time.sleep(.5)
         try:
@@ -279,7 +290,7 @@ class LoginRunner:
     def state(self, agent):
         agent_name(agent)
         with self.lock:
-            return dict(self.flows[agent]['state']) if agent in self.flows else empty()
+            return public(self.flows[agent]) if agent in self.flows else empty()
 
     def code(self, agent, code):
         agent_name(agent)
@@ -296,7 +307,7 @@ class LoginRunner:
             self.tmux('send-keys', '-t', target, 'Enter')
             flow['submitted'] = True
             flow['state'].update(phase='waiting_browser', message='Checking the sign-in code…')
-            return dict(flow['state'])
+            return public(flow)
 
     def cancel(self, agent):
         agent_name(agent)
@@ -305,7 +316,7 @@ class LoginRunner:
             if flow:
                 if flow['state']['phase'] != 'saving':
                     self.finish(flow, 'idle', 'Cleaned up.' if flow['home'] else 'Sign-in cancelled.')
-                return dict(flow['state'])
+                return public(flow)
             return empty()
 
 
