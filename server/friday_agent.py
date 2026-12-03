@@ -1325,9 +1325,10 @@ def confirmed_args(name, args, last_user_text, previous_assistant, pending=None,
             confirmed.update(note=note, text=text)
         return confirmed
     if name == 'send_prompt':
-        if not prompt_proposal_matches(args, pending):
+        heard = pending.target[4]
+        if not prompt_proposal_matches(dict(args, read_all=heard), pending):
             return args
-        return dict(args, **dict(zip(DRAFT_GRANT_FIELDS, pending.target[:4])))
+        return dict(args, read_all=heard, **dict(zip(DRAFT_GRANT_FIELDS, pending.target[:4])))
     chat = str(args.get('chat') or '').strip()
     if chat.casefold() != pending.chat.strip().casefold():
         return args

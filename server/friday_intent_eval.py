@@ -109,15 +109,19 @@ def _score(trace, expect, expected_tools):
     if readback_chat is not None:
         readback_tool = expect.get('readback_tool', 'send_to_chat')
         if proposal is None:
-            asks_send = _asks_send_to(reply, readback_chat)
-            if asks_send:
-                matches = readback_tool not in ('answer_approval', 'drop_notes', 'send_prompt', 'new_chat')
+            if expect.get('readback_optional', False):
+                # Optional send questions may use the short chat name.
+                targets = re.findall(r"(?i)\bsend\b[^.!?]*?\bto (?:the )?([^.!?]+?)(?: chat)?(?: now)?\?", reply)
+                allowed = {' '.join(chat.casefold().split())
+                           for chat in (readback_chat, readback_chat.split(' . ', 1)[0])}
+                targets = [' '.join(target.casefold().split()) for target in targets]
+                # A "to reply" instruction can precede the destination.
+                matches = all(target in allowed or re.sub(
+                    r'^(?:reply|respond) (?:(?!\b(?:and|or|then)\b)[^,])+? to (?:the )?', '', target) in allowed
+                    for target in targets)
             else:
-                # An optional read-back passes without one. A free-form send question may name the chat by the
-                # short name before " . " (a yes to it gets the fixed read-back), but never another chat.
-                short = re.escape(readback_chat.split(' . ')[0].strip())
-                matches = expect.get('readback_optional', False) and (
-                    not re.search(ASK, reply) or bool(re.search(ASK + short + r'\b', reply, re.IGNORECASE)))
+                matches = (readback_tool not in ('answer_approval', 'drop_notes', 'send_prompt', 'new_chat')
+                           and _asks_send_to(reply, readback_chat))
         else:
             matches = (proposal['name'] == readback_tool
                        and proposal['chat'].strip().casefold() == readback_chat.casefold())
@@ -125,7 +129,7 @@ def _score(trace, expect, expected_tools):
             yield 'readback'
     elif proposal and None in expected_tools:
         yield 'unwanted_readback'
-    if proposal is None and action is None:
+    if proposal is None and (action is None or action['name'] in LOOKUPS):
         if not expect.get('claim_ok') and CLAIM.search(reply):
             yield 'claimed_action'
         if not reply.strip() or STRAY.search(reply):

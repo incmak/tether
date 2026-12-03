@@ -541,7 +541,7 @@ class FridayRulesTests(unittest.TestCase):
         pending = draft_proposal()
         readback = friday.send_readback(pending)
         args = {'topic': '  aUTh ', 'chat': 'aPi  SERver'}
-        grant = dict(args, id='T1', rev=1, pane='%42', thread='api-thread')
+        grant = dict(args, id='T1', rev=1, pane='%42', thread='api-thread', read_all=False)
         unclear = ('send', 'send it', 'please send it', 'you can send it', 'can you send it?', 'Yes?', 'Send it?')
         for words in (*unclear, 'yes', 'Yes, please send it', 'go ahead'):
             with self.subTest(words=words):
@@ -554,6 +554,32 @@ class FridayRulesTests(unittest.TestCase):
                       'No, I mean I have read it, you can send it'):
             self.assertEqual(friday.check_tool('send_prompt', args, 'speech', words, set(), readback, pending, 1),
                              'The user declined the send.')
+
+    def test_send_prompt_yes_binds_the_read_all_the_user_heard(self):
+        args = {'topic': 'Auth', 'chat': 'API Server'}
+        for read_all, call_args in ((True, args), (False, dict(args, read_all=True))):
+            with self.subTest(read_all=read_all):
+                pending = draft_proposal(read_all=read_all)
+                readback = friday.send_readback(pending)
+                confirmed = friday.confirmed_args('send_prompt', call_args, 'yes', readback, pending, 1)
+                self.assertEqual(confirmed, dict(args, id='T1', rev=1, pane='%42', thread='api-thread',
+                                                 read_all=read_all))
+                self.assertIsNone(friday.check_tool('send_prompt', confirmed, 'speech', 'yes', set(),
+                                                    readback, pending, 1))
+
+    def test_send_prompt_does_not_bind_without_consent_to_the_same_chat(self):
+        pending = draft_proposal()
+        readback = friday.send_readback(pending)
+        for words, chat, reason in (
+                ('read all of it', 'API Server', friday.READBACK_REQUIRED),
+                ('yes', 'Docs', friday.READBACK_REQUIRED),
+                ('no', 'API Server', friday.DRAFT_SEND_DECLINED)):
+            with self.subTest(words=words, chat=chat):
+                args = {'topic': 'Auth', 'chat': chat, 'read_all': True}
+                confirmed = friday.confirmed_args('send_prompt', args, words, readback, pending, 1)
+                self.assertEqual(confirmed, args)
+                self.assertEqual(friday.check_tool('send_prompt', confirmed, 'speech', words, set(),
+                                                  readback, pending, 1), reason)
 
     def test_send_prompt_accepts_the_old_and_new_readback_endings(self):
         for read_all in (False, True):
@@ -4868,8 +4894,7 @@ class FridayAPITests(unittest.IsolatedAsyncioTestCase):
                 ('pane', ('T1', 1, '%44', 'api-thread', False), args, None, 'to API Server?'),
                 ('thread', ('T1', 1, '%42', 'new-thread', False), args, None, 'to API Server?'),
                 ('chat', ('T1', 1, '%44', 'new-thread', False), dict(args, chat='Docs'), None, 'to Docs?'),
-                ('question', pending.target, args, 'Should I open the sheet?', 'to API Server?'),
-                ('full', (*pending.target[:4], True), dict(args, read_all=True), None, 'Here is version 1')):
+                ('question', pending.target, args, 'Should I open the sheet?', 'to API Server?')):
             with self.subTest(change=change):
                 if change != 'revision':
                     listing.return_value = {'topics': [saved_draft(text)]}
@@ -4886,13 +4911,24 @@ class FridayAPITests(unittest.IsolatedAsyncioTestCase):
                         speech, = [frame.text for frame in frames if isinstance(frame, self.rt.TTSSpeakFrame)]
                         self.assertIn(expected, speech)
 
+    async def test_yes_after_a_full_readback_sends_when_the_model_omits_read_all(self):
+        # The user heard the whole draft and said yes; read_all only chose how much Friday read aloud.
+        self.mock_draft_source(saved_draft('Keep the token check.'))
+        pending = draft_proposal(read_all=True)
+        session, frames = await self.draft_tool_turn('yes', {'topic': 'Auth', 'chat': 'API Server'}, pending=pending)
+        self.assertEqual(frames.count(('dispatch', 'send_prompt')), 1)
+        self.assertEqual(session.last_dispatch, dict(topic='Auth', chat='API Server', id='T1', rev=1, pane='%42',
+                                                     thread='api-thread', read_all=True))
+        self.assertIsNone(session.pending_proposal)
+
     async def test_send_prompt_consumes_grant_before_first_dispatch_even_when_send_fails(self):
         self.mock_draft_source(saved_draft('Keep the token check.'))
         pending = draft_proposal()
         session, frames = await self.draft_tool_turn('yes send it', pending=pending,
                                                     result={'error': 'The conversation changed.'}, count=2)
         self.assertEqual(frames.count(('dispatch', 'send_prompt')), 1)
-        self.assertEqual(session.last_dispatch, dict(topic='Auth', id='T1', rev=1, pane='%42', thread='api-thread'))
+        self.assertEqual(session.last_dispatch,
+                         dict(topic='Auth', id='T1', rev=1, pane='%42', thread='api-thread', read_all=False))
         self.assertIsNone(session.pending_proposal)
         self.assertIn({'error': 'Only one send is allowed per spoken turn.'},
                       [frame.result for frame in frames if isinstance(frame, self.rt.FunctionCallResultFrame)])

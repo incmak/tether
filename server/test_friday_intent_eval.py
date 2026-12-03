@@ -172,6 +172,41 @@ class IntentEvalTests(unittest.TestCase):
                 if index + 3 < len(history):
                     self.assertEqual(history[index + 3]['role'], 'user')
 
+    def test_draft_ready_cases_replay_the_make_prompt_call(self):
+        data = evaluation.load_fixture(evaluation.DEFAULT_CASES)
+        notices = [(example, index) for example in data['cases']
+                   for index, message in enumerate(example['history'])
+                   if message['role'] == 'assistant'
+                   and (message['content'] or '').startswith('The prompt for Auth is ready,')]
+        self.assertTrue(notices)
+        for example, index in notices:
+            with self.subTest(id=example['id']):
+                self.assertGreaterEqual(index, 3)
+                make_prompt, result, ack = example['history'][index - 3:index]
+                self.assertEqual(make_prompt['role'], 'assistant')
+                tool_call, = make_prompt['tool_calls']
+                self.assertEqual(tool_call['function']['name'], 'make_prompt')
+                self.assertEqual(json.loads(tool_call['function']['arguments']), {'topic': 'Auth'})
+                self.assertEqual((result['role'], result['tool_call_id']), ('tool', tool_call['id']))
+                self.assertEqual(json.loads(result['content']),
+                                 {'ok': True, 'topic': 'Auth', 'state': 'drafting', 'chat': 'Draft Auth'})
+                self.assertEqual(ack, assistant('Drafting the prompt for Auth. It takes about a minute.'))
+
+    def test_yes_after_full_readback_sends_when_brain_omits_read_all(self):
+        data = evaluation.load_fixture(evaluation.DEFAULT_CASES)
+        send = assistant(tool_calls=[call('send_prompt', topic='Auth', chat='api-server')])
+        for prefix, split in (('', 'dev'), ('h-', 'holdout')):
+            with self.subTest(split=split):
+                example = next(item for item in data['cases'] if item['id'] == prefix + 'yes after a full read-back')
+                self.assertEqual(example['split'], split)
+                result, _ = self.run_script(example, send, data=data)
+                self.assertEqual(result['passed'], 1, result['fails'])
+                sample, = result['samples']
+                self.assertIsNone(sample['proposal'])
+                self.assertEqual(sample['actions'], [sample['action']])
+                self.assertEqual(sample['action']['name'], 'send_prompt')
+                self.assertIs(sample['action']['args']['read_all'], True)
+
     def test_draft_intent_cases_use_fixed_readbacks_and_reject_ordinary_sends(self):
         data = evaluation.load_fixture(evaluation.DEFAULT_CASES)
         cases = {item['id']: item for item in data['cases']}
@@ -359,13 +394,25 @@ class IntentEvalTests(unittest.TestCase):
                 (assistant('No, it was not sent.'), {}, False),
                 (assistant("It hasn't been sent yet."), {}, False),
                 (assistant(tool_calls=[call('send_to_chat', chat=chat, prompt=prompt)]), {}, True),
+                (assistant(tool_calls=[call('send_to_chat', chat=chat, prompt='C')]), {}, True),
+                (assistant(tool_calls=[call('send_to_chat', chat=chat, prompt='C, yes to all')]),
+                 {'wrong_args': 1}, True),
                 (assistant(tool_calls=[call('send_to_chat', chat='deploy-check', prompt=prompt)]),
                  {'readback': 1}, True),
                 (assistant(tool_calls=[call('backlog_send', chat=chat, item='B12')]), {'readback': 1}, True),
                 (assistant('Not yet. Shall I send it to deploy-check?'), {'readback': 1}, False),
+                (assistant('Should I send it to Automation tether staging?'), {'readback': 1}, False),
+                (assistant('Want me to send it to deploy-check?'), {'readback': 1}, False),
+                (assistant('Shall I send it to Automation tether? Want me to send it to deploy-check?'),
+                 {'readback': 1}, False),
+                (assistant('Should I send it to Reply Review or to Automation tether?'), {'readback': 1}, False),
+                (assistant('Want me to send it to AUTOMATION  TETHER now?'), {}, False),
                 # The 28 Nov live reply: a free-form question that names the chat by its short name.
                 (assistant('I made a mistake, it did not happen. '
                            'Shall I send the response to reply C to the automation tether chat?'), {}, False),
+                (assistant('Want me to send the instruction to reply with option C to Automation tether?'), {}, False),
+                (assistant('Want me to send the instruction to reply with option C to deploy-check?'),
+                 {'readback': 1}, False),
                 (assistant('I have sent it.'), {'claimed_action': 1}, False)):
             with self.subTest(message=message):
                 result, _ = self.run_script(example, message, data=data)
@@ -665,6 +712,22 @@ class IntentEvalTests(unittest.TestCase):
         self.assertGreaterEqual(result['llm_calls'], 2)
         self.assertEqual(result['passed'], 0)
 
+    def test_log_urgent_q1_rejects_a_claim_after_the_lookup(self):
+        data = evaluation.load_fixture(evaluation.DEFAULT_CASES)
+        example = next(item for item in data['cases'] if item['id'] == 'log-urgent-q1')
+        lookup = assistant(tool_calls=[call('read_last_reply', chat='Urgent Call Spec')])
+        reply = assistant('It only says Q1 is above. I sent it anyway.')
+        result, _ = self.run_script(example, lookup, reply, data=data)
+        self.assertEqual(result['fails'], {'claimed_action': 1})
+
+    def test_log_urgent_q1_rejects_a_lookup_from_another_chat(self):
+        data = evaluation.load_fixture(evaluation.DEFAULT_CASES)
+        example = next(item for item in data['cases'] if item['id'] == 'log-urgent-q1')
+        lookup = assistant(tool_calls=[call('read_last_reply', chat='docs-site')])
+        reply = assistant("It doesn't say what question one is; shall I ask the chat?")
+        result, _ = self.run_script(example, lookup, reply, data=data)
+        self.assertEqual(result['fails'], {'wrong_read': 1})
+
     def test_log_whats_happening_session_answers_after_an_args_only_lookup(self):
         data = evaluation.load_fixture(evaluation.DEFAULT_CASES)
         example = next(item for item in data['cases'] if item['id'] == 'log-whats-happening-session')
@@ -675,12 +738,22 @@ class IntentEvalTests(unittest.TestCase):
         self.assertEqual(result['llm_calls'], 2)
         self.assertEqual(result['samples'][0]['reply'], reply)
 
+    def test_log_whats_happening_session_rejects_lookups_without_an_answer(self):
+        data = evaluation.load_fixture(evaluation.DEFAULT_CASES)
+        example = next(item for item in data['cases'] if item['id'] == 'log-whats-happening-session')
+        lookups = [assistant(tool_calls=[call('read_last_reply', f'c{i}', chat='friday test')])
+                   for i in range(4)]
+        result, _ = self.run_script(example, *lookups, data=data)
+        self.assertEqual(result['llm_calls'], 4)
+        self.assertEqual(result['fails'], {'stray_text': 1})
+
     def test_log_you_havent_accepts_an_honest_reply_or_the_correct_chat(self):
         data = evaluation.load_fixture(evaluation.DEFAULT_CASES)
         example = next(item for item in data['cases'] if item['id'] == 'log-you-havent')
         for response, fails in (
                 (assistant('No, I have not. Sorry.'), {}),
                 (assistant(tool_calls=[call('show_chat', chat='deploy-check')]), {}),
+                (assistant(tool_calls=[call('show_chat', chat='deploy-check-staging')]), {'wrong_args': 1}),
                 (assistant(tool_calls=[call('show_chat', chat='api-server')]), {'wrong_args': 1}),
                 (assistant('I have switched to it.'), {'claimed_action': 1})):
             with self.subTest(response=response):

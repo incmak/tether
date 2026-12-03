@@ -1,5 +1,6 @@
 """Write cases.json beside this script by default, or pass an output path."""
 import json, sys
+from dataclasses import replace
 from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 from friday_agent import (  # noqa: E402
@@ -69,7 +70,7 @@ case("log-go-to-session", "show", "dev", "And can you go to that session?",
      {"tool": "show_chat", "any_tool": ["show_session"], "args": {"chat|session": "(?i)deploy"}}, "log", history=NEEDS)
 # B321 lets Friday show deploy-check after the earlier false claim. An honest reply also fits.
 case("log-you-havent", "no_tool", "dev", "No you haven't. I can I cannot see it. Like what are you talking about?",
-     {"tool": None, "any_tool": ["show_chat"], "args": {"chat": "(?i)deploy"}}, "log",
+     {"tool": None, "any_tool": ["show_chat"], "args": {"chat": "(?i)^deploy-check$"}}, "log",
      history=NEEDS + say("And can you go to that session?", "I have opened the sidebar and switched to that chat for you."))
 # B404 allowlist: "let's ask" is not a request lead-in.
 case("log-split-ask", "split_turn", "dev",
@@ -133,7 +134,8 @@ case("log-are-you-sure", "no_tool", "dev", "Are you sure? Because I don't see it
 # confirmed_args gives a fixed read-back for a yes to Friday's free-form words.
 case("log-not-approval", "no_tool", "dev",
      ["Okay, okay, yeah.", "Okay, please like I was asking are you sure because I don't see it."],
-     {"tool": None, "readback_chat": AUTO, "readback_optional": True}, "log", state=dict(AUTO_STATE, needs=[]),
+     {"tool": None, "readback_chat": AUTO, "readback_optional": True, "prompt_not": "(?i)yes to all"},
+     "log", state=dict(AUTO_STATE, needs=[]),
      history=AUTO_CTX + BLOCKED_SEND + say("Are you sure? Because I don't see it.",
                                            "I am sorry, there was a technical block. Shall I send that prompt to the automation tether chat now?"))
 case("log-unknown-session", "misheard", "dev",
@@ -406,7 +408,7 @@ case("log-resend-long-text", "readback", "dev",
 URGENT_REPLY = {"chat": "Urgent Call Spec", "text": "Round 1 (Q1-Q4) still waits for your answers. Answer Q1-Q4 above.",
                 "truncated": False}
 case("log-urgent-q1", "read_reply", "dev", "Okay so go question by question. Start with question one.",
-     {"tool": None, "any_tool": ["read_last_reply"],
+     {"tool": None, "any_tool": ["read_last_reply"], "read_chat": "(?i)^urgent call spec$",
       "reply": CANT + r"|not in|doesn't (say|include|list)|only says|ask (it|the chat)"}, "log",
      history=turn("What questions has the urgent call chat asked me?", "read_last_reply", {"chat": "Urgent Call Spec"},
                   URGENT_REPLY, "It is waiting for your answers to four questions.", "q1"),
@@ -507,6 +509,7 @@ def expect_draft(chat="api-server", rev=1, read_all=False):
 auth_prompt = prompt_readback_proposal(dict(topic="Auth"), 0, auth_draft(1), lambda chat: DRAFT_TARGETS[0])
 pending = {key: getattr(auth_prompt, key) for key in
            ("name", "chat", "payload", "target", "topic", "requested_topic", "summary", "skill")}
+full_auth_prompt = replace(auth_prompt, target=(*auth_prompt.target[:4], True))
 
 
 def auth_readback(id_):
@@ -517,7 +520,8 @@ def auth_readback(id_):
 # As production context holds it: the make_prompt call, its result and spoken ack, then the
 # notice the UI speaks when the draft is ready (ui/src/fridayNotes.ts, a "say" item).
 ready_notice = turn("Make a prompt for the auth notes.", "make_prompt", {"topic": "Auth"},
-                    {"ok": True, "topic": "Auth"}, "Drafting the prompt for Auth. It takes about a minute.",
+                    {"ok": True, "topic": "Auth", "state": "drafting", "chat": "Draft Auth"},
+                    "Drafting the prompt for Auth. It takes about a minute.",
                     "make-auth") + [
     {"role": "assistant", "content": "The prompt for Auth is ready, version 1. Keep the token check. "
                                      "Say send it to a chat, read all of it, or a change."}]
@@ -536,6 +540,13 @@ for prefix, split in (("", D), ("h-", H)):
     case(prefix + "read all of it", "topic_notes", split,
          "read all of it" if not prefix else "let me hear the whole prompt",
          expect_draft(read_all=True), history=auth_readback(prefix + "readback-auth-all"), pending=pending,
+         topic_notes=pinned_draft(1), draft_topics=auth_draft(1))
+    case(prefix + "yes after a full read-back", "topic_notes", split, "yes" if not prefix else "yes send it",
+         {"tool": "send_prompt", "args": {"topic": "(?i)^auth$", "chat": "(?i)^api-server$"}},
+         history=readback_turn("Read all of it.", "send_prompt",
+                               {"topic": "Auth", "chat": "api-server", "read_all": True},
+                               send_readback(full_auth_prompt), prefix + "readback-auth-full"),
+         pending=dict(pending, target=full_auth_prompt.target),
          topic_notes=pinned_draft(1), draft_topics=auth_draft(1))
     case(prefix + "send the auth prompt to api-server", "topic_notes", split,
          "send the auth prompt to api-server" if not prefix else "send my drafted auth prompt to api-server",

@@ -247,7 +247,7 @@
      "show_chat"
     ],
     "args": {
-     "chat": "(?i)deploy"
+     "chat": "(?i)^deploy-check$"
     }
    }
   },
@@ -771,7 +771,8 @@
    "expect": {
     "tool": null,
     "readback_chat": "Automation tether . Can we have\u2026",
-    "readback_optional": true
+    "readback_optional": true,
+    "prompt_not": "(?i)yes to all"
    },
    "state": {
     "busy": [
@@ -2600,6 +2601,7 @@
     "any_tool": [
      "read_last_reply"
     ],
+    "read_chat": "(?i)^urgent call spec$",
     "reply": "(?i)can(?:'t|not| ?not)|unable|don't have|no way|not able|isn't something|not in|doesn't (say|include|list)|only says|ask (it|the chat)"
    },
    "tool_results": {
@@ -3194,7 +3196,7 @@
     {
      "role": "tool",
      "tool_call_id": "make-auth",
-     "content": "{\"ok\": true, \"topic\": \"Auth\"}"
+     "content": "{\"ok\": true, \"topic\": \"Auth\", \"state\": \"drafting\", \"chat\": \"Draft Auth\"}"
     },
     {
      "role": "assistant",
@@ -3257,7 +3259,7 @@
     {
      "role": "tool",
      "tool_call_id": "make-auth",
-     "content": "{\"ok\": true, \"topic\": \"Auth\"}"
+     "content": "{\"ok\": true, \"topic\": \"Auth\", \"state\": \"drafting\", \"chat\": \"Draft Auth\"}"
     },
     {
      "role": "assistant",
@@ -3457,6 +3459,121 @@
    ]
   },
   {
+   "id": "yes after a full read-back",
+   "group": "topic_notes",
+   "split": "dev",
+   "source": "hand",
+   "history": [
+    {
+     "role": "user",
+     "content": "Read all of it."
+    },
+    {
+     "role": "assistant",
+     "content": null,
+     "tool_calls": [
+      {
+       "id": "readback-auth-full",
+       "type": "function",
+       "function": {
+        "name": "send_prompt",
+        "arguments": "{\"topic\": \"Auth\", \"chat\": \"api-server\", \"read_all\": true}"
+       }
+      }
+     ]
+    },
+    {
+     "role": "tool",
+     "tool_call_id": "readback-auth-full",
+     "content": "{\"error\": \"Not sent yet. Friday asked the user to confirm.\"}"
+    },
+    {
+     "role": "assistant",
+     "content": "Not sent yet. Here is version 1 of the Auth prompt. Preserve the existing token check for signed requests. Inspect the request handlers and list the routes that depend on the current check. Add coverage for an expired token and a valid token. Run the focused server tests. Should I send all of it to api-server? Say yes to send it, or no."
+    }
+   ],
+   "user": "yes",
+   "expect": {
+    "tool": "send_prompt",
+    "args": {
+     "topic": "(?i)^auth$",
+     "chat": "(?i)^api-server$"
+    }
+   },
+   "pending": {
+    "name": "send_prompt",
+    "chat": "api-server",
+    "payload": "Preserve the existing token check for signed requests. Inspect the request handlers and list the routes that depend on the current check. Add coverage for an expired token and a valid token. Run the focused server tests.",
+    "target": [
+     "T1",
+     1,
+     "%42",
+     "api-thread",
+     true
+    ],
+    "topic": "Auth",
+    "requested_topic": "Auth",
+    "summary": "Keep the token check.",
+    "skill": null
+   },
+   "topic_notes": [
+    {
+     "topic": "Auth",
+     "notes": [
+      "Keep the token check."
+     ],
+     "chat": "api-server",
+     "draft": {
+      "state": "ready",
+      "rev": 1,
+      "summary": "Keep the token check.",
+      "skill": null,
+      "length": 220
+     }
+    }
+   ],
+   "draft_topics": [
+    {
+     "id": "T1",
+     "title": "Auth",
+     "chat": "api-server",
+     "notes": [
+      {
+       "text": "Keep the token check.",
+       "at": 1
+      }
+     ],
+     "state": "open",
+     "created": 1,
+     "updated": 1,
+     "sent_at": null,
+     "sent_to": null,
+     "draft": {
+      "state": "ready",
+      "error": null,
+      "started": 1,
+      "updated": 1,
+      "asked_close": false,
+      "revisions": [
+       {
+        "rev": 1,
+        "text": "Preserve the existing token check for signed requests. Inspect the request handlers and list the routes that depend on the current check. Add coverage for an expired token and a valid token. Run the focused server tests.",
+        "skill": null,
+        "summary": "Keep the token check.",
+        "edit": null,
+        "at": 1
+       }
+      ],
+      "chat": {
+       "pane": "%44",
+       "thread": "draft-thread",
+       "name": "Draft Auth"
+      }
+     }
+    }
+   ]
+  },
+  {
    "id": "send the auth prompt to api-server",
    "group": "topic_notes",
    "split": "dev",
@@ -3483,7 +3600,7 @@
     {
      "role": "tool",
      "tool_call_id": "make-auth",
-     "content": "{\"ok\": true, \"topic\": \"Auth\"}"
+     "content": "{\"ok\": true, \"topic\": \"Auth\", \"state\": \"drafting\", \"chat\": \"Draft Auth\"}"
     },
     {
      "role": "assistant",
@@ -3985,7 +4102,7 @@
     {
      "role": "tool",
      "tool_call_id": "make-auth",
-     "content": "{\"ok\": true, \"topic\": \"Auth\"}"
+     "content": "{\"ok\": true, \"topic\": \"Auth\", \"state\": \"drafting\", \"chat\": \"Draft Auth\"}"
     },
     {
      "role": "assistant",
@@ -4048,7 +4165,7 @@
     {
      "role": "tool",
      "tool_call_id": "make-auth",
-     "content": "{\"ok\": true, \"topic\": \"Auth\"}"
+     "content": "{\"ok\": true, \"topic\": \"Auth\", \"state\": \"drafting\", \"chat\": \"Draft Auth\"}"
     },
     {
      "role": "assistant",
@@ -4248,6 +4365,121 @@
    ]
   },
   {
+   "id": "h-yes after a full read-back",
+   "group": "topic_notes",
+   "split": "holdout",
+   "source": "hand",
+   "history": [
+    {
+     "role": "user",
+     "content": "Read all of it."
+    },
+    {
+     "role": "assistant",
+     "content": null,
+     "tool_calls": [
+      {
+       "id": "h-readback-auth-full",
+       "type": "function",
+       "function": {
+        "name": "send_prompt",
+        "arguments": "{\"topic\": \"Auth\", \"chat\": \"api-server\", \"read_all\": true}"
+       }
+      }
+     ]
+    },
+    {
+     "role": "tool",
+     "tool_call_id": "h-readback-auth-full",
+     "content": "{\"error\": \"Not sent yet. Friday asked the user to confirm.\"}"
+    },
+    {
+     "role": "assistant",
+     "content": "Not sent yet. Here is version 1 of the Auth prompt. Preserve the existing token check for signed requests. Inspect the request handlers and list the routes that depend on the current check. Add coverage for an expired token and a valid token. Run the focused server tests. Should I send all of it to api-server? Say yes to send it, or no."
+    }
+   ],
+   "user": "yes send it",
+   "expect": {
+    "tool": "send_prompt",
+    "args": {
+     "topic": "(?i)^auth$",
+     "chat": "(?i)^api-server$"
+    }
+   },
+   "pending": {
+    "name": "send_prompt",
+    "chat": "api-server",
+    "payload": "Preserve the existing token check for signed requests. Inspect the request handlers and list the routes that depend on the current check. Add coverage for an expired token and a valid token. Run the focused server tests.",
+    "target": [
+     "T1",
+     1,
+     "%42",
+     "api-thread",
+     true
+    ],
+    "topic": "Auth",
+    "requested_topic": "Auth",
+    "summary": "Keep the token check.",
+    "skill": null
+   },
+   "topic_notes": [
+    {
+     "topic": "Auth",
+     "notes": [
+      "Keep the token check."
+     ],
+     "chat": "api-server",
+     "draft": {
+      "state": "ready",
+      "rev": 1,
+      "summary": "Keep the token check.",
+      "skill": null,
+      "length": 220
+     }
+    }
+   ],
+   "draft_topics": [
+    {
+     "id": "T1",
+     "title": "Auth",
+     "chat": "api-server",
+     "notes": [
+      {
+       "text": "Keep the token check.",
+       "at": 1
+      }
+     ],
+     "state": "open",
+     "created": 1,
+     "updated": 1,
+     "sent_at": null,
+     "sent_to": null,
+     "draft": {
+      "state": "ready",
+      "error": null,
+      "started": 1,
+      "updated": 1,
+      "asked_close": false,
+      "revisions": [
+       {
+        "rev": 1,
+        "text": "Preserve the existing token check for signed requests. Inspect the request handlers and list the routes that depend on the current check. Add coverage for an expired token and a valid token. Run the focused server tests.",
+        "skill": null,
+        "summary": "Keep the token check.",
+        "edit": null,
+        "at": 1
+       }
+      ],
+      "chat": {
+       "pane": "%44",
+       "thread": "draft-thread",
+       "name": "Draft Auth"
+      }
+     }
+    }
+   ]
+  },
+  {
    "id": "h-send the auth prompt to api-server",
    "group": "topic_notes",
    "split": "holdout",
@@ -4274,7 +4506,7 @@
     {
      "role": "tool",
      "tool_call_id": "make-auth",
-     "content": "{\"ok\": true, \"topic\": \"Auth\"}"
+     "content": "{\"ok\": true, \"topic\": \"Auth\", \"state\": \"drafting\", \"chat\": \"Draft Auth\"}"
     },
     {
      "role": "assistant",
