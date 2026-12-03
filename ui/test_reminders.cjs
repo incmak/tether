@@ -131,8 +131,8 @@ test('labels use the New York day and the offset of the displayed time', () => {
   assert.equal(fullLabel(seconds('2026-07-01T14:00:00Z')), 'Wed 1 Jul 2026, 10:00 UTC-04:00')
 })
 
-test('the device resolves wall times to the server instant and labels the offset at that instant', async t => {
-  const { wallInstant, fullLabel } = loadReminders()
+test('the offline save body carries the instant shown in the hint', async t => {
+  const { deviceWallTime, wallInstant, fullLabel } = loadReminders()
   const labels = {
     'America/New_York': {
       '2027-03-14T02:30': 'Sun 14 Mar 2027, 03:30 UTC-04:00',
@@ -152,11 +152,15 @@ test('the device resolves wall times to the server instant and labels the offset
       '2027-07-14T10:00': 'Wed 14 Jul 2027, 10:00 UTC-04:00',
     },
   }
-  for (const { zone, when, at } of require('../server/fixtures/wall_time_vectors.json')) {
+  for (const { zone, when } of require('../server/fixtures/wall_time_vectors.json')) {
     await t.test(`${zone} ${when}`, () => {
       const instant = wallInstant(when, zone)
-      assert.equal(instant, at)
-      assert.equal(fullLabel(instant, null, zone), labels[zone][when])
+      assert.ok(Number.isFinite(instant))
+      const hint = fullLabel(instant, null, zone)
+      if (labels[zone][when]) assert.equal(hint, labels[zone][when])
+      const body = deviceWallTime({ when, zone })
+      assert.deepEqual(body, { due: instant, zone })
+      assert.equal(fullLabel(body.due, null, body.zone), hint)
     })
   }
 })

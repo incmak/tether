@@ -860,7 +860,7 @@ def get(handler):
 
 
 def serve(handler, body):
-    """Resolve wall times and add quick picks from their click time."""
+    """Accept explicit instants, resolve wall times, and add quick picks from their click time."""
     received = time.time()
     action = handler.path.split('?', 1)[0][len(PREFIX) + 1:]
     import backlog
@@ -880,6 +880,8 @@ def serve(handler, body):
             # A queued bare clock time is relative to submission. Keep the original body for the receipt hash.
             due, tz = _wall_due(body, op.created if op else now)
             request = dict(body, due=due)
+        elif action in ('add', 'edit') and 'due' in body and 'zone' in body and 'when' not in body and 'pick' not in body:
+            tz = _request_zone(body)
         zone = tz.key if tz else None
         if action == 'add':
             # A queued add whose time passed while offline is saved as sent late, for typed times and quick picks.

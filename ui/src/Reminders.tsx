@@ -8,7 +8,7 @@ import { useModal } from './hooks'
 import { Bone } from './Skeleton'
 import { SelectMenu } from './SelectMenu'
 import { chatTitle } from './Sidebar'
-import { act, choiceLabel, choiceOf, choiceValid, fullLabel, groupReminders, INTERVAL_MAX, NO_REPEAT, parseWhen, quickPicks, reminderZoneLabel, repeatBody, repeatLabel, repeatOptions, sameChoice, snoozePicks, TEXT_LIMIT, unitName, wallInstant, whenLabel } from './reminders'
+import { act, choiceLabel, choiceOf, choiceValid, deviceWallTime, fullLabel, groupReminders, INTERVAL_MAX, NO_REPEAT, parseWhen, quickPicks, reminderZoneLabel, repeatBody, repeatLabel, repeatOptions, sameChoice, snoozePicks, TEXT_LIMIT, unitName, whenLabel } from './reminders'
 import type { Listing, Pick, Reminder, RepeatChoice, RepeatPick, RepeatRule, RepeatUnit, ResolvedTime, Schedule, useReminders, WallOffset } from './reminders'
 import { TodosPanel } from './Todos'
 import { useTasks } from './tasks'
@@ -67,8 +67,8 @@ function useSchedule(api: Api, when: When, now: number, onClock: (now: number) =
   const resolved = preview?.key === key && preview.input === when ? preview : undefined
   const offline = resolved?.unavailable === true
   const dated = wall?.includes('T')
-  const estimate = offline && dated && wallTime ? wallInstant(wallTime.when, wallTime.zone) : null
-  const time: ResolvedTime | undefined = request && 'due' in request ? request : estimate === null ? resolved?.time : { due: estimate }
+  const estimate = offline && dated && wallTime ? deviceWallTime(wallTime) : null
+  const time: ResolvedTime | undefined = request && 'due' in request ? request : estimate ?? resolved?.time
   const nextClockTime = wall && !dated ? resolved?.time?.due : undefined
   useEffect(() => {
     if (nextClockTime === undefined) return
@@ -80,11 +80,11 @@ function useSchedule(api: Api, when: When, now: number, onClock: (now: number) =
   const body = nextClockTime !== undefined && wallZone
     ? { when: new Date(nextClockTime * 1000).toISOString(), zone: wallZone }
     : request
-  // A reply can correct the clock between render and submit. Refresh typed instants and keep previewed wall times.
-  const save = (submittedAt: number) => body && 'due' in body ? parseWhen(when.text, submittedAt, zone, reference) ?? body : body
-  return { time, save, invalid: !!when.text.trim() && request === null,
+  // Keep the device instant from this render. Elapsed times need the clock estimate at submit.
+  const save = (submittedAt: number) => estimate ?? (body && 'due' in body ? parseWhen(when.text, submittedAt, zone, reference) ?? body : body)
+  return { time, save, wallTime, invalid: !!when.text.trim() && request === null,
     pending: wallTime !== null && resolved === undefined, unavailable: offline && !dated,
-    offline, estimateZone: estimate === null ? undefined : wallZone,
+    offline, estimateZone: estimate?.zone,
     error: resolved?.error, retry: () => setAttempt(value => value + 1) }
 }
 
@@ -331,10 +331,10 @@ export function RemindersSheet({ api, polled, panes, current, onOpenPane, onOpen
     if (!ready || saving) return
     const submittedAt = nowSeconds()
     const elapsedPick = picked?.click ? picked : undefined
-    const timing = elapsedPick ? { pick: when.text, picked_at: pickedAt(elapsedPick, submittedAt), zone } : schedule.save(submittedAt)
-    if (picked && timing && 'when' in timing) {
+    const shown = schedule.wallTime
+    if (picked && shown) {
       const current = pickedSchedule(when, zone, reference, submittedAt)
-      if (!current || !('when' in current) || current.when !== timing.when || current.zone !== timing.zone) {
+      if (!current || !('when' in current) || current.when !== shown.when || current.zone !== shown.zone) {
         setNow(submittedAt)
         setWhen({ ...when })
         setProblem('')
@@ -342,6 +342,7 @@ export function RemindersSheet({ api, polled, panes, current, onOpenPane, onOpen
         return
       }
     }
+    const timing = elapsedPick ? { pick: when.text, picked_at: pickedAt(elapsedPick, submittedAt), zone } : schedule.save(submittedAt)
     const due = timing && 'due' in timing ? timing.due : at
     if (!elapsedPick && due !== null && due <= submittedAt) { setNow(submittedAt); return }
     setSaving(true); setProblem(''); setNotice('')

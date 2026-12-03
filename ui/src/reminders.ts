@@ -189,7 +189,7 @@ export function fullLabel(at: number, local?: WallOffset | null, zone = tetherZo
   return `${DAYS[p.weekday]} ${p.date} ${MONTHS[p.month]} ${p.year}, ${clock(p)} ${reminderZoneLabel(zone, at, local)}`
 }
 
-/** Device estimate of the server's wall_times[0]: earliest in a fold, shifted forward in a gap. */
+/** Resolve on the device: earliest in a fold, shifted forward in a gap. */
 export function wallInstant(when: string, zone: string): number | null {
   const match = /^(\d{4}-\d\d-\d\d)T([01]\d|2[0-3]):([0-5]\d)(?::([0-5]\d))?$/.exec(when)
   if (!match || !canFormat(zone)) return null
@@ -198,6 +198,12 @@ export function wallInstant(when: string, zone: string): number | null {
   if (!parts?.year) return null
   const at = zonedTime(parts.year, parts.month, parts.date, Number(hour), Number(minute), zone, Number(second))
   return Number.isFinite(at) ? at / 1000 : null
+}
+
+/** The instant to show and send when the server preview is unavailable. */
+export function deviceWallTime({ when, zone }: WallTime) {
+  const due = wallInstant(when, zone)
+  return due === null ? null : { due, zone }
 }
 
 /** typed: the When text a pick fills in, so the field stays the one source of the time. */

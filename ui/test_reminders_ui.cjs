@@ -6,6 +6,7 @@ const http = require('node:http')
 const path = require('node:path')
 const { test } = require('node:test')
 const { getBrowser, serveLocal, prefsStore, emptyApiFixtures } = require('./browser_test_helper.cjs')
+const wallVectors = require('../server/fixtures/wall_time_vectors.json')
 
 const DIST = path.resolve(process.env.DIST || path.join(__dirname, 'dist'))
 const NOW = Date.parse('2026-11-18T06:30:00Z') / 1000
@@ -235,8 +236,19 @@ async function open(t, browser, origin, viewport, {
       // Keep the older browser rules in this regression after Chromium updates its time-zone data.
       Intl.DateTimeFormat = new Proxy(Intl.DateTimeFormat, {
         construct(target, [locale, options]) {
-          const adjusted = options?.timeZone === zone ? { ...options, timeZone: browserZone } : options
-          return new target(locale, adjusted)
+          if (options?.timeZone !== zone) return new target(locale, options)
+          if (typeof browserZone === 'string') return new target(locale, { ...options, timeZone: browserZone })
+          const before = new target(locale, { ...options, timeZone: browserZone.before })
+          const after = new target(locale, { ...options, timeZone: browserZone.after })
+          return new Proxy(before, {
+            get(formatter, property) {
+              if (property === 'format' || property === 'formatToParts') {
+                return at => (at < browserZone.transition ? before : after)[property](at)
+              }
+              const value = Reflect.get(formatter, property, formatter)
+              return typeof value === 'function' ? value.bind(formatter) : value
+            },
+          })
         },
       })
     }
@@ -284,6 +296,21 @@ async function post(page, action, trigger, status = 200) {
   assert.ok(Number.isFinite(created) && Math.abs(now - created) < 60)
   assert.equal(request.headers()['x-tether-op-created'], String(created))
   return reminder
+}
+
+async function queuedBody(page, request) {
+  const op = request.headers()['x-tether-op']
+  return page.evaluate(op => new Promise((resolve, reject) => {
+    const opening = indexedDB.open('tether-outbox')
+    opening.onerror = () => reject(opening.error)
+    opening.onsuccess = () => {
+      const db = opening.result
+      const tx = db.transaction('entries')
+      const entry = tx.objectStore('entries').get(op)
+      tx.onabort = () => { db.close(); reject(tx.error) }
+      tx.oncomplete = () => { db.close(); resolve(entry.result?.body) }
+    }
+  }), op)
 }
 
 function assertPick(request, expected, age) {
@@ -767,25 +794,29 @@ test('Reminders in Chromium', async t => {
     await postWallPick(page, () => add.click(), { text, ...KOLKATA_TOMORROW, repeat: null })
   })
 
-  await t.test('A wall pick asks for confirmation when the clock changes after the preview renders', async t => {
+  const offlineHint = 'Tether checks this time when the server answers.'
+  for (const offline of [false, true]) await t.test(`A wall pick asks for confirmation after a clock change (${offline ? 'offline' : 'online'})`, async t => {
     const now = Date.parse('2026-11-18T17:30:00Z') / 1000
     const skew = 10800
     const dated = { at: null }
     const { page, sheet } = await open(t, browser, origin, { width: 320, height: 780 }, { now, skew, dated })
     const text = 'Check the corrected date before saving'
     const preview = sheet.locator('.reminder-parsed')
-    const oldDate = preview.getByText(`Fri 20 Nov 2026, 10:00 ${KOLKATA_LABEL}`, { exact: true })
-    const newDate = preview.getByText(`Thu 19 Nov 2026, 10:00 ${KOLKATA_LABEL}`, { exact: true })
-    await sheet.getByRole('textbox', { name: 'Remind me to' }).fill(text)
-    await button(sheet, 'Tomorrow 10:00').click()
-    await oldDate.waitFor()
-
+    const suffix = offline ? `. ${offlineHint}` : ''
+    const oldHint = `Fri 20 Nov 2026, 10:00 ${KOLKATA_LABEL}${suffix}`
+    const oldDate = preview.getByText(oldHint, { exact: true })
+    const newDate = preview.getByText(`Thu 19 Nov 2026, 10:00 ${KOLKATA_LABEL}${suffix}`, { exact: true })
     const check = Promise.withResolvers()
     t.after(() => check.resolve())
     await page.route(`**${API}reminders/resolve`, async route => {
       if (route.request().postDataJSON().when === KOLKATA_TOMORROW.when) await check.promise
-      await route.fallback()
+      return offline ? route.abort('internetdisconnected') : route.fallback()
     })
+    if (offline) await page.route(`**${API}reminders/add`, route => route.abort('internetdisconnected'))
+    await sheet.getByRole('textbox', { name: 'Remind me to' }).fill(text)
+    await button(sheet, 'Tomorrow 10:00').click()
+    await oldDate.waitFor()
+
     const notice = sheet.getByRole('status').filter({ hasText: 'The date changed after a clock update. Check it, then press Add again.' })
     const requests = []
     const isAdd = request => new URL(request.url()).pathname === `${API}reminders/add`
@@ -806,7 +837,7 @@ test('Reminders in Chromium', async t => {
     dated.at = now
     await page.evaluate(() => window.dispatchEvent(new Event('tether-reminders-changed')))
     assert.equal(await outcome, 'showed the notice')
-    assert.equal(await page.evaluate(() => window.fixturePreviewAtSubmit), `Fri 20 Nov 2026, 10:00 ${KOLKATA_LABEL}`)
+    assert.equal(await page.evaluate(() => window.fixturePreviewAtSubmit), oldHint)
     assert.equal(requests.length, 0)
     await preview.getByText('Checking time…', { exact: true }).waitFor()
     await add.evaluate(button => button.click())
@@ -815,16 +846,22 @@ test('Reminders in Chromium', async t => {
 
     check.resolve()
     await newDate.waitFor()
-    await postWallPick(page, () => add.click(), { text, ...KOLKATA_TOMORROW, repeat: null })
+    if (offline) {
+      const failed = page.waitForEvent('requestfailed', isAdd)
+      await add.click()
+      const { created, ...body } = (await failed).postDataJSON()
+      assert.deepEqual(body, { text, due: TOMORROW, zone: KOLKATA, repeat: null })
+    } else {
+      await postWallPick(page, () => add.click(), { text, ...KOLKATA_TOMORROW, repeat: null })
+    }
     assert.equal(requests.length, 1)
   })
 
-  const offlineHint = 'Tether checks this time when the server answers.'
   const tomorrowHint = `Thu 19 Nov 2026, 10:00 ${KOLKATA_LABEL}. ${offlineHint}`
-  for (const [input, pick, hint, when] of [
-    ['This evening 18:00', true, `Wed 18 Nov 2026, 18:00 ${KOLKATA_LABEL}. ${offlineHint}`, '2026-11-18T18:00:00'],
-    ['tomorrow 10:00', false, tomorrowHint, KOLKATA_TOMORROW.when],
-    ['18:00', false, offlineHint, '18:00:00'],
+  for (const [input, pick, hint, timing] of [
+    ['This evening 18:00', true, `Wed 18 Nov 2026, 18:00 ${KOLKATA_LABEL}. ${offlineHint}`, { due: Date.parse('2026-11-18T12:30:00Z') / 1000 }],
+    ['tomorrow 10:00', false, tomorrowHint, { due: TOMORROW }],
+    ['18:00', false, offlineHint, { when: '18:00:00' }],
   ]) {
     await t.test(`Offline Add queues ${input} as shown in the hint`, async t => {
       const { page, sheet } = await open(t, browser, origin, { width: 320, height: 780 })
@@ -841,8 +878,8 @@ test('Reminders in Chromium', async t => {
 
       const failed = page.waitForEvent('requestfailed', request => new URL(request.url()).pathname === `${API}reminders/add`)
       await button(form, 'Add reminder').click()
-      const body = (await failed).postDataJSON()
-      assert.deepEqual({ when: body.when, zone: body.zone }, { when, zone: KOLKATA })
+      const { created, ...body } = (await failed).postDataJSON()
+      assert.deepEqual(body, { text, ...timing, zone: KOLKATA, repeat: null })
       await sheet.getByRole('list', { name: 'Reminders saved on this device' }).getByText(text, { exact: true }).waitFor()
     })
   }
@@ -860,25 +897,29 @@ test('Reminders in Chromium', async t => {
 
     const failed = page.waitForEvent('requestfailed', request => new URL(request.url()).pathname === `${API}reminders/edit`)
     await button(form, 'Save').click()
-    assert.deepEqual((await failed).postDataJSON(), { id: upcoming.id, ...KOLKATA_TOMORROW })
+    assert.deepEqual((await failed).postDataJSON(), { id: upcoming.id, due: TOMORROW, zone: KOLKATA })
     await sheet.getByRole('list', { name: 'Reminders saved on this device' }).getByText(upcoming.text, { exact: true }).waitFor()
   })
 
-  for (const [mode, width, when, label] of [
-    ['quick pick', 320, '2027-03-14T10:00:00', '10:00 UTC-04:00'],
-    ['typed Add', 1280, '2027-03-14T02:30:00', '03:30 UTC-04:00'],
-    ['typed Edit', 320, '2027-03-14T02:30:00', '03:30 UTC-04:00'],
+  for (const [mode, width, zone, when, shownAt, label, browserZone] of [
+    ['quick pick', 320, 'America/New_York', '2027-03-14T10:00', '2027-03-14T14:00:00Z', 'Sun 14 Mar 2027, 10:00 UTC-04:00'],
+    ['typed Add', 1280, 'America/New_York', '2027-03-14T02:30', '2027-03-14T07:30:00Z', 'Sun 14 Mar 2027, 03:30 UTC-04:00'],
+    ['typed Edit', 320, 'America/New_York', '2027-03-14T02:30', '2027-03-14T07:30:00Z', 'Sun 14 Mar 2027, 03:30 UTC-04:00'],
+    ['typed Add', 320, 'America/Havana', '2027-03-14T00:30', '2027-03-14T05:30:00Z', 'Sun 14 Mar 2027, 01:30 UTC-04:00',
+      { before: 'Etc/GMT+5', after: 'Etc/GMT+4', transition: Date.parse('2027-03-14T05:00:00Z') }],
+    ['typed Add', 1280, 'America/Havana', '2026-11-01T01:30', '2026-11-01T06:30:00Z', 'Sun 1 Nov 2026, 01:30 UTC-05:00', 'Etc/GMT+5'],
   ]) {
-    await t.test(`Offline New York ${mode} shows the time after the spring change`, async t => {
-      const now = Date.parse('2027-03-13T16:00:00Z') / 1000
-      const zone = 'America/New_York'
+    await t.test(`Offline ${mode} queues the instant shown for ${zone} ${when}`, async t => {
+      assert.ok(wallVectors.some(row => row.when === when && row.zone === zone))
+      const now = Date.parse(`${when.slice(0, 10)}T16:00:00Z`) / 1000 - 86400
+      const due = Date.parse(shownAt) / 1000
       const item = reminder('R1', 'Change the schedule across DST', { due: now + 3600 })
       const edit = mode === 'typed Edit'
       const action = edit ? 'edit' : 'add'
       const { page, sheet } = await open(t, browser, origin, { width, height: 800 }, {
-        now, zone, records: edit ? [item] : [],
+        now, zone, browserZone, records: edit ? [item] : [],
       })
-      await sheet.getByText(/Times are in UTC-05:00 \(America\/New_York\)/).waitFor()
+      await sheet.getByText(`Times are in UTC-05:00 (${zone})`, { exact: false }).waitFor()
       for (const endpoint of ['resolve', action]) {
         await page.route(`**${API}reminders/${endpoint}`, route => route.abort('internetdisconnected'))
       }
@@ -886,17 +927,20 @@ test('Reminders in Chromium', async t => {
       const form = sheet.getByRole('form', { name: edit ? `Edit reminder: ${item.text}` : 'New reminder' })
       if (!edit) await form.getByRole('textbox', { name: 'Remind me to' }).fill(item.text)
       if (mode === 'quick pick') await button(form, 'Tomorrow 10:00').click()
-      else await form.getByRole('textbox', { name: /^When/ }).fill('2027-03-14 02:30')
+      else await form.getByRole('textbox', { name: /^When/ }).fill(when.replace('T', ' '))
 
       const preview = form.locator('.reminder-parsed')
       await preview.getByText(offlineHint).waitFor()
-      assert.equal(await preview.textContent(), `Sun 14 Mar 2027, ${label}. ${offlineHint}`)
+      assert.equal(await preview.textContent(), `${label}. ${offlineHint}`)
       assert.ok(await preview.evaluate(node => node.scrollWidth <= node.clientWidth), 'the hint fits')
       const failed = page.waitForEvent('requestfailed', request => new URL(request.url()).pathname === `${API}reminders/${action}`)
       await button(form, edit ? 'Save' : 'Add reminder').click()
-      const body = (await failed).postDataJSON()
-      assert.deepEqual({ when: body.when, zone: body.zone }, { when, zone })
+      const request = await failed
       await sheet.getByRole('list', { name: 'Reminders saved on this device' }).getByText(item.text, { exact: true }).waitFor()
+      const queued = JSON.parse(JSON.stringify(await queuedBody(page, request)))
+      assert.deepEqual(queued, request.postDataJSON())
+      const { created, ...body } = queued
+      assert.deepEqual(body, edit ? { id: item.id, due, zone } : { text: item.text, due, zone, repeat: null })
     })
   }
 

@@ -327,13 +327,20 @@ test('Offline outbox through Tether', { timeout: 600_000 }, async t => {
   const route = 'reminders/add'
   const backlogRoute = 'projects/backlog-add'
   const storageError = 'Tether could not save this change on this device. Nothing was sent.'
-  await t.test('An offline wall-time reminder replays the same body and uses the server time zone', async t => {
+  await t.test('An offline dated reminder replays and saves the same instant', async t => {
     const { origin, offline } = await proxy(t, info)
     const { page, sheet } = await open(t, browser, origin, info, { width: 320 })
+    const listing = await (await api('reminders')).json()
+    const { zone, offset } = listing.now_local
+    const tomorrow = new Date((listing.now + offset) * 1000 + day).toISOString().slice(0, 10)
+    const when = `${tomorrow} 10:00`
+    const preview = await api('reminders/resolve', { body: { when, zone } })
+    assert.equal(preview.status, 200)
+    const expected = await preview.json()
     const label = 'Send the wall-time reminder after reconnecting'
     offline(true)
     await sheet.getByRole('textbox', { name: 'Remind me to' }).fill(label)
-    await sheet.getByRole('textbox', { name: /^When/ }).fill('tomorrow 10:00')
+    await sheet.getByRole('textbox', { name: /^When/ }).fill(when)
     await sheet.getByText(/\. Tether checks this time when the server answers\.$/).waitFor()
     const first = page.waitForRequest(isPost(route))
     await sheet.getByRole('button', { name: 'Add reminder' }).click()
@@ -342,19 +349,17 @@ test('Offline outbox through Tether', { timeout: 600_000 }, async t => {
     const request = await first
     const op = request.headers()['x-tether-op']
     const body = request.postDataJSON()
-    assert.match(body.when, /^\d{4}-\d{2}-\d{2}T10:00:00$/)
-    assert.equal(String(body.created), request.headers()['x-tether-op-created'])
+    const { created, ...saved } = body
+    assert.deepEqual(saved, { text: label, due: expected.due, zone, repeat: null })
+    assert.equal(String(created), request.headers()['x-tether-op-created'])
     assert.deepEqual(JSON.parse(JSON.stringify((await storedEntry(page, op)).body)), body)
-    const direct = await api('reminders/resolve', { body: { when: body.when, zone: body.zone } })
-    assert.equal(direct.status, 200)
-    const expected = await direct.json()
     const reply = page.waitForResponse(response => response.request().headers()['x-tether-op'] === op)
     offline(false)
     await wake(page)
     const response = await reply
     assert.equal(response.status(), 200)
     assert.equal(response.request().postData(), request.postData())
-    assert.equal(response.request().headers()['x-tether-op-created'], String(body.created))
+    assert.equal(response.request().headers()['x-tether-op-created'], String(created))
     const { reminder } = await response.json()
     assert.equal(reminder.due, expected.due)
     assert.deepEqual(reminder.due_local, expected.due_local)

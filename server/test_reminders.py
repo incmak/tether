@@ -647,6 +647,61 @@ class HttpTests(Base):
         self.assertEqual(self.call('add', {'text': 'Call', 'when': 17}), (400, {'error': 'Pick a time.'}))
         self.assertFalse((self.folder / 'reminders.json').exists())
 
+    def test_explicit_due_and_zone_save_the_submitted_instant_for_each_wall_vector(self):
+        rows = json.loads((Path(__file__).parent / 'fixtures' / 'wall_time_vectors.json').read_text())
+        for row in rows:
+            zone, wall = row['zone'], datetime.fromisoformat(row['when'])
+            tz = ZoneInfo(zone)
+            # Use the later candidate in a fold so these requests need not agree with parse_when.
+            due = tether_zone.wall_times(wall, tz)[-1]
+            now = due - 7200
+            local = {'zone': zone, 'offset': datetime.fromtimestamp(due, tz).utcoffset().total_seconds()}
+            with mock.patch.object(tether_zone, 'name', return_value='UTC'):
+                original = reminders.add('Edit this', due + 3600, repeat='week', now=now)
+                with mock.patch.object(reminders, 'parse_when') as parse, \
+                        mock.patch.object(tether_zone, 'wall_times') as resolve:
+                    for action, fields in (('add', {'text': 'Add this', 'repeat': 'week'}),
+                                           ('edit', {'id': original['id']})):
+                        with self.subTest(action=action, **row):
+                            status, reply = self.call(action, {'due': due, 'zone': zone, **fields}, now)
+                            self.assertEqual(status, 200, reply)
+                            saved = reply['reminder']
+                            self.assertEqual(saved['due'], due)
+                            self.assertEqual(saved.get('due_local'), local)
+                            self.assertEqual(saved['repeat'], {'every': 'week', 'anchor': due, 'zone': zone})
+                            stored = next(record for record in self.stored()['reminders'] if record['id'] == saved['id'])
+                            self.assertEqual((stored['due'], stored['repeat']), (due, saved['repeat']))
+                            parse.assert_not_called()
+                            resolve.assert_not_called()
+
+    def test_explicit_due_and_zone_validate_the_zone_and_keep_due_checks(self):
+        original = self.add()
+        before = self.stored()
+        for action, fields in (('add', {'text': 'Call'}), ('edit', {'id': original['id']})):
+            with self.subTest(action=action):
+                self.assertEqual(self.call(action, {**fields, 'due': NOW + 60, 'zone': 'Invalid/Zone'}),
+                                 (400, {'error': 'Pick a valid time zone.'}))
+                self.assertEqual(self.call(action, {**fields, 'due': 'later', 'zone': 'UTC'}),
+                                 (400, {'error': 'Pick a time.'}))
+                self.assertEqual(self.call(action, {**fields, 'due': NOW - 60, 'zone': 'UTC'}),
+                                 (400, {'error': 'Pick a time in the future.', 'code': 'time-passed'}))
+                self.assertEqual(self.stored(), before)
+
+    def test_queued_explicit_due_and_zone_save_as_sent_late_and_replay_the_same_receipt(self):
+        body = {'text': 'Call', 'due': NOW - 60, 'zone': 'Asia/Kolkata', 'created': NOW - 120}
+        headers = {'X-Tether-Op': '12345678-1234-4321-9876-0123456789ab',
+                   'X-Tether-Op-Created': str(body['created'])}
+        first = self.call('add', body, headers=headers)
+        status, reply = first
+        self.assertEqual(status, 200, reply)
+        saved = reply['reminder']
+        self.assertEqual((saved['due'], saved['state'], saved['late']), (body['due'], 'due', True))
+        self.assertEqual(saved.get('due_local'), {'zone': body['zone'], 'offset': 19800})
+        before = self.stored()
+        self.assertEqual(self.call('add', body, NOW + 30, headers=headers), first)
+        self.assertEqual(self.call('add', {**body, 'zone': 'UTC'}, NOW + 30, headers=headers), op_log.CONFLICT)
+        self.assertEqual(self.stored(), before)
+
     def test_past_times_return_the_same_code_for_add_edit_and_snooze(self):
         _, body = self.call('add', {'text': 'Call', 'due': NOW + 60})
         record = body['reminder']
