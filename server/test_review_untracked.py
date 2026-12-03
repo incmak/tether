@@ -75,7 +75,9 @@ class ReviewUntrackedTests(ApprovalTurnFixture):
         self.write('helper.py', 'value = 2\n')
         target = self.scope(self.worker)
         request = self.request()
-        self.assertIn(f"Commit under review: {target['commit']} in {self.repo}. Untracked files", request)
+        # B542 review 1, finding 1: the note comes after the fixed header that the review card parses.
+        self.assertIn(f"Commit under review: {target['commit']} in {self.repo}. An approval counts only for this "
+                      f"commit: start it with `APPROVED {target['commit']}` (the full hash). Untracked files", request)
         self.assertIn('not reviewed: helper.py.', request)
         self.assertIn('If the commit needs one of them, do not approve.', request)
         self.assertIn('in a clean checkout of the commit, or cite a CI run of this hash.', request)
@@ -187,3 +189,47 @@ class ReviewUntrackedTests(ApprovalTurnFixture):
         self.assertIn(', '.join(paths) + ' (and 3 more).', request)
         self.assertNotIn('shot-20.png', request)
         self.assertEqual(target['untracked'], {'paths': paths, 'count': 23})
+
+    def test_request_header_with_rules_stays_whole_before_the_untracked_note(self):
+        self.write('REVIEW.md', 'rules\n')
+        self.git('add', 'REVIEW.md')
+        self.git('commit', '-qm', 'Rules')
+        self.git('update-ref', 'refs/remotes/origin/main', 'HEAD')
+        self.write('notes.txt')
+        commit = self.commit(self.worker)
+        folder = str(self.repo)
+        self.assertIn(f'Commit under review: {commit} in {folder}. Read the review rules first: '
+                      f'`git -C {folder} show origin/main:REVIEW.md`. An approval counts only for this commit: '
+                      f'start it with `APPROVED {commit}` (the full hash). Untracked files in the folder are not part '
+                      'of the commit and are not reviewed: notes.txt.', self.request())
+
+    def test_clean_scope_reads_ui_files_of_the_named_commit_after_head_moves(self):
+        # B542 review 1, finding 2: HEAD can move after the status read. The UI list must still be the named commit's.
+        self.git('switch', '-qc', 'feature')
+        self.write('ui/src/card.tsx')
+        self.git('add', '.')
+        self.git('commit', '-qm', 'Card')
+        commit = self.commit(self.worker)
+        self.git('switch', '-q', 'main')
+        self.assertEqual(review_scope.ui_paths(self.repo, commit=commit), ['ui/src/card.tsx'])
+        self.assertEqual(review_scope.ui_paths(self.repo), [])  # the live worktree: main has no UI change
+        with patch.object(review_scope, 'ui_paths', wraps=review_scope.ui_paths) as ui_paths:
+            target = self.scope(self.worker)
+        self.assertIs(target['dirty'], False)
+        ui_paths.assert_called_once_with(self.worker['cwd'], commit=target['commit'])
+        self.git('switch', '-q', 'feature')
+        self.write('ui/src/draft.tsx')
+        with patch.object(review_scope, 'ui_paths', wraps=review_scope.ui_paths) as ui_paths:
+            self.assertEqual(self.scope(self.worker)['ui'], ['ui/src/card.tsx'])
+        ui_paths.assert_called_once_with(self.worker['cwd'], commit=commit)
+
+    def test_clean_scope_without_a_base_refuses_a_commit_with_ui_files(self):
+        self.write('ui/src/card.tsx')
+        self.git('add', '.')
+        self.git('commit', '-qm', 'Card')
+        self.git('update-ref', '-d', 'refs/remotes/origin/main')
+        commit = self.commit(self.worker)
+        self.assertIsNone(review_scope.ui_paths(self.repo, commit=commit))
+        self.git('rm', '-q', 'ui/src/card.tsx')
+        self.git('commit', '-qm', 'No UI')
+        self.assertEqual(review_scope.ui_paths(self.repo, commit=self.commit(self.worker)), [])

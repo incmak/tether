@@ -22,6 +22,15 @@ TIMEOUT = 5
 READ_CHUNK_SIZE = 64 * 1024
 MAX_UNTRACKED_PATHS = 20
 HASH = re.compile(r'[0-9a-f]{40}|[0-9a-f]{64}')  # SHA-1 or SHA-256 repositories
+# The records of `git status --porcelain=v2` (git-status(1)): changed, renamed or copied, unmerged, untracked, ignored,
+# and the `# ` headers. A line that matches none of them (cut off, or a format Git changed) leaves the tree unknown.
+_OBJ = r'(?:[0-9a-f]{40}|[0-9a-f]{64})'
+_XY = r'[.MTADRCU]{2} (?:N\.\.\.|S[C.][M.][U.])'
+STATUS_RECORD = re.compile(
+    rf'1 {_XY} [0-7]{{6}} [0-7]{{6}} [0-7]{{6}} {_OBJ} {_OBJ} [^\t]+'
+    rf'|2 {_XY} [0-7]{{6}} [0-7]{{6}} [0-7]{{6}} {_OBJ} {_OBJ} [RC][0-9]{{1,3}} [^\t]+\t[^\t]+'
+    rf'|u {_XY} [0-7]{{6}} [0-7]{{6}} [0-7]{{6}} [0-7]{{6}} {_OBJ} {_OBJ} {_OBJ} [^\t]+'
+    r'|[?!] [^\t]+|# [^\t]+')
 UI_PATH = re.compile(
     r'^ui/(src|public)/|^ui/(index\.html|vite\.config\.ts|package\.json|package-lock\.json)$'
     r'|^server/(index\.html|app\.js|ui_manifest\.json)$')
@@ -137,9 +146,10 @@ def _names(result):
     return [path for path in result.stdout.decode('utf-8', 'replace').split('\0') if path]
 
 
-def ui_paths(folder, *, untracked=True):
+def ui_paths(folder, *, commit=None):
     """The changed UI paths, or None when they are not known (git failed, or there is no base to compare with
-    in a repository that has UI files)."""
+    in a repository that has UI files). commit: read only that commit against its merge base with origin/main, not
+    the live worktree, index or HEAD (a clean scope: HEAD can move after the status read)."""
     root = git_result(folder, 'rev-parse', '--show-toplevel')
     if root is None or root.returncode != 0 or root.stderr:
         return None
@@ -149,25 +159,32 @@ def ui_paths(folder, *, untracked=True):
         return None
     start = None
     if base.returncode == 0:
-        start = (git(root, 'merge-base', base.stdout.decode('ascii', 'replace').strip(), 'HEAD') or '').strip()
+        start = (git(root, 'merge-base', base.stdout.decode('ascii', 'replace').strip(), commit or 'HEAD') or '').strip()
         if not start:
             return None
+    if commit is not None:
+        result = git_result(root, *(('diff', '--name-only', '-z', '--no-renames', '--no-relative', start, commit)
+                                    if start else ('ls-tree', '-r', '-z', '--name-only', commit)), '--', *UI_SPECS)
+        if result is None or result.returncode != 0 or result.stderr:
+            return None
+        found = sorted({path for path in _names(result) if UI_PATH.search(path)})
+        # No base: the commit's own UI files cannot be compared with anything.
+        return found if start else (None if found else [])
     # Without origin/main the committed work cannot be compared. The uncommitted and untracked files still can.
     commands = [('diff', '--name-only', '-z', '--no-renames', '--no-relative', start or 'HEAD'),
-                ('diff', '--cached', '--name-only', '-z', '--no-renames', '--no-relative', start or 'HEAD')]
-    if untracked:
-        commands.append(('ls-files', '--others', '--exclude-standard', '-z'))
-    # The commit under review itself: a staged or uncommitted revert must not hide what it holds.
-    commands.append(('diff', '--name-only', '-z', '--no-renames', '--no-relative', start, 'HEAD') if start
-                    else ('ls-files', '-z'))  # no base: does this repository have UI files at all?
+                ('diff', '--cached', '--name-only', '-z', '--no-renames', '--no-relative', start or 'HEAD'),
+                ('ls-files', '--others', '--exclude-standard', '-z'),
+                # The commit under review itself: a staged or uncommitted revert must not hide what it holds.
+                ('diff', '--name-only', '-z', '--no-renames', '--no-relative', start, 'HEAD') if start
+                else ('ls-files', '-z')]  # no base: does this repository have UI files at all?
     found = []
     for command in commands:
         result = git_result(root, *command, '--', *UI_SPECS)
         if result is None or result.returncode != 0 or result.stderr:
             return None
         found.append({path for path in _names(result) if UI_PATH.search(path)})
-    changed = sorted(set().union(*(found if start else found[:-1])))
-    if start is None and not changed and found[-1]:
+    changed = sorted(set().union(*(found if start else found[:3])))
+    if start is None and not changed and found[3]:
         return None  # UI files exist, and commits that are not on a known base may have changed them
     return changed
 
@@ -236,7 +253,9 @@ def scope(folder, *, light=False):
         lines = status.split('\n')
         found = [line.split(' ', 2)[2] for line in lines if line.startswith('# branch.oid ')]
         commit = found[0] if len(found) == 1 and HASH.fullmatch(found[0]) else None
-        if commit is not None:
+        # Every record whole, and the output ends with a newline: a partial or malformed status is never clean.
+        readable = lines[-1] == '' and all(STATUS_RECORD.fullmatch(line) for line in lines[:-1])
+        if commit is not None and readable:
             dirty = any(line.startswith(('1 ', '2 ', 'u ')) for line in lines)
             if not light:
                 paths = [line[2:] for line in lines if line.startswith('? ')]
@@ -250,5 +269,5 @@ def scope(folder, *, light=False):
     if not light:
         found.update(rules=git(folder, 'cat-file', '-e', RULES) is not None,
                      checklist=checklist(folder, head=commit if dirty is False else None),
-                     ui=ui_paths(folder, untracked=dirty is not False), untracked=untracked)
+                     ui=ui_paths(folder, commit=commit if dirty is False else None), untracked=untracked)
     return found

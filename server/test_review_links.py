@@ -9289,13 +9289,21 @@ class ServerWatcherTests(unittest.TestCase):
              ['git', 'rev-parse', '--verify', '--quiet', 'origin/main'],
              ['git', 'rev-parse', '--show-toplevel'],
              ['git', 'rev-parse', '--verify', '--quiet', 'origin/main'],
-             ['git', 'diff', '--name-only', '-z', '--no-renames', '--no-relative', 'HEAD', '--', *review_scope.UI_SPECS],
-             ['git', 'diff', '--cached', '--name-only', '-z', '--no-renames', '--no-relative', 'HEAD', '--',
-              *review_scope.UI_SPECS],
-             ['git', 'ls-files', '-z', '--', *review_scope.UI_SPECS]])
-        changed = subprocess.CompletedProcess([], 0, status.stdout + b'1 .M N... 100644 100644 100644 a b work.txt\n')
+             # B542 review 1, finding 2: a clean scope reads the UI files of the commit it names, not of HEAD.
+             ['git', 'ls-tree', '-r', '-z', '--name-only', '1f0e' * 10, '--', *review_scope.UI_SPECS]])
+        record = b'1 .M N... 100644 100644 100644 ' + b'a' * 40 + b' ' + b'b' * 40 + b' work.txt\n'
+        changed = subprocess.CompletedProcess([], 0, status.stdout + record)
         with patch.object(review_scope.subprocess, 'run', return_value=changed):
             self.assertIs(review_scope.scope('/project')['dirty'], True)
+        # B542 review 1, finding 3: a record that is cut off or has an unknown form is never read as clean.
+        for broken in (b'1\n', b'1 .M N... 100644 100644 100644 a b work.txt\n', b'X unknown\n', record[:-1]):
+            with self.subTest(broken=broken), patch.object(review_scope.subprocess, 'run',
+                                                           return_value=subprocess.CompletedProcess(
+                                                               [], 0, status.stdout + broken)):
+                target = review_scope.scope('/project')
+                self.assertEqual(target['commit'], '1f0e' * 10)
+                self.assertIsNone(target['dirty'])
+                self.assertIsNone(target['untracked'])
         untracked = subprocess.CompletedProcess([], 0, status.stdout + b'? new.txt\n')
         with patch.object(review_scope.subprocess, 'run', return_value=untracked):
             target = review_scope.scope('/project')
@@ -10098,7 +10106,8 @@ class ApprovalTurnWorktreeTests(ApprovalTurnFixture):
         self.observe()
         text = self.assert_follow_up_requested()
         expected_folder = shlex.quote(str(self.reviewed))
-        self.assertIn(f"in {expected_folder}. Untracked files", text)
+        self.assertIn(f"in {expected_folder}. An approval counts only for this commit: start it with `APPROVED ", text)
+        self.assertIn("(the full hash). Untracked files", text)
         self.assertIn("not reviewed: notes.txt.", text)
 
     def test_new_commit_in_another_worktree_after_clean_approval_requests_review(self):

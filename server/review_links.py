@@ -2361,11 +2361,13 @@ def _step(link, cap, snapshot, entries, status, send, last_reply, awaiting, clea
                     f"Commit under review: {target['commit']} in {folder}"
                     + (' plus uncommitted changes' if target.get('dirty') else
                        '' if target.get('dirty') is False else ' (Tether could not read the status of its files)') + '. '
-                    + untracked_note
                     + (f'Read the review rules first: `git -C {folder} show origin/main:REVIEW.md`. '
                        if target.get('rules') else '')
                     + f"An approval counts only for this commit: start it with `APPROVED {target['commit']}` "
                     '(the full hash). '
+                    # After the header: the review card (ui/src/reviewText.ts HEADER) reads the commit, status, rules
+                    # and reply format as one fixed run of text.
+                    + untracked_note
                     + binding
                     + _checklist_binding(target.get('checklist'), folder))
                 confirm = link.get('confirm_commit')
