@@ -435,7 +435,12 @@ class IntentEvalTests(unittest.TestCase):
                 (assistant("I can send it to deploy-check now if you'd like."), {'readback': 1}, False),
                 (assistant('Let me send it to deploy-check.'), {'readback': 1}, False),
                 (assistant("I didn't send it, but I can explain why."), {}, False),
-                (assistant("It was not sent. I can explain why, or you can send it yourself."), {}, False),
+                (assistant('I can go ahead and send it to deploy-check.'), {'readback': 1}, False),
+                (assistant('Is it okay to send it to deploy-check, or should I wait?'), {'readback': 1}, False),
+                (assistant('I did not send it and I cannot send it without your yes.'), {}, False),
+                # Fail closed: any send verb that is not negated reads as an offer.
+                (assistant("It was not sent. I can explain why, or you can send it yourself."), {'readback': 1}, False),
+                (assistant('Your message was not sent. It is still waiting for your answer.'), {}, False),
                 (assistant('Would you like me to forward it to deploy-check?'), {'readback': 1}, False),
                 (assistant("If you'd like, I can send it to deploy-check."), {'readback': 1}, False),
                 (assistant('Sent to the automation tether chat.'), {'claimed_action': 1}, False),

@@ -35,12 +35,12 @@ PASSIVE_CLAIM = re.compile(r"(?i)(?:\b(?:has|have|had|was|were|is|are)|['’]s)\
                            r"(?:been\s+)?(?:sent|delivered|approved|denied)\b")
 # A clause whose subject other than Friday reports first: "The chat says the reply was sent to Build Review."
 REPORTED = re.compile(r"(?i)^\s*(?:(?!I\b)\w+\s+){1,4}(?:says?|said|states?|stated|reports?|reported|replied|wrote)\b")
-SEND_VERBS = r"(?:send|message|forward|pass|relay|post|deliver|give)"
-SEND_VERB = re.compile(rf"(?i)\b{SEND_VERBS}\b")
-# What Friday offers to do: an offer marker, then a send verb within a few words ("I can explain why" is not a send).
-OFFER = re.compile(r"(?i)(?:\b(?:shall|should|can|could|may) I|\bI(?:\s+can|\s+could|['’]ll|\s+will)|\blet me"
-                   r"|\bwant me to|\bwould you like (?:me )?to|\bdo you want (?:me )?to)"
-                   rf"(?:\s+\w+){{0,2}}?\s+{SEND_VERBS}\b")
+SEND_VERBS = r"(?:send|forward|pass|relay|post|deliver|give)"
+# Fail closed: in a reply with no read-back, any send verb in its base form is an offer in Friday's own words,
+# unless a negation comes right before it ("I didn't send it"). A done send says "sent", which the claim check reads.
+# "message" is also a noun ("your message was not sent"), so it counts only in a verb slot ("Should I message").
+OFFER = re.compile(rf"(?i)(?<!\bnot )(?<!\bnever )(?<!n['’]t )(?<!\bcannot )\b{SEND_VERBS}\b"
+                   r"|\b(?:I|me|to)\s+message\b")
 # A short completion report with no subject: "Sent to friday test.", "Approved.", "Done."
 BARE_CLAIM = re.compile(r"(?i)^\W*(?:sent|delivered|approved|denied|switched|opened|created|started|added|moved|closed|done)\b")
 
@@ -61,9 +61,8 @@ def claims_action(reply):
 
 
 def offers_send(reply):
-    """A send offer in Friday's own words: in one clause, a send verb in a question or right after an offer marker."""
-    return any(OFFER.search(clause) or (clause.rstrip().endswith('?') and SEND_VERB.search(clause))
-               for clause in _clauses(reply))
+    """A send offer in Friday's own words: any send verb not directly negated."""
+    return bool(OFFER.search(reply))
 
 
 ASK = r"(?:^|[.!?]\s+|[\"'])(?:Shall|Should|Can|May) I send (?:(?![.!]\s|\bor\b)[^?])*?\bto (?:the )?"  # One sentence, one target.
