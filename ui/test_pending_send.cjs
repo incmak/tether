@@ -3,7 +3,7 @@ const assert = require('node:assert/strict')
 const { createHash } = require('node:crypto')
 const http = require('node:http')
 const path = require('node:path')
-const { getBrowser, emptyApiFixtures } = require('./browser_test_helper.cjs')
+const { getBrowser, emptyApiFixtures, prefsStore } = require('./browser_test_helper.cjs')
 
 const dist = path.resolve(process.env.DIST || path.join(__dirname, 'dist'))
 const thread = 'codex-fixture'
@@ -46,12 +46,14 @@ async function main() {
       localStorage.setItem('tmux-chat.prefs.v1', JSON.stringify({ selected: '%45', voiceOff: true, voiceSound: false }))
     }, stored)
     await page.routeWebSocket('**/*', socket => socket.close())
+    const prefs = prefsStore()
     await page.route('**/*', async route => {
       const request = route.request(), url = new URL(request.url())
       if (url.origin !== origin) return route.abort('blockedbyclient')
       if (url.pathname.endsWith('/sw.js')) return route.fulfill({ status: 404 })
       if (url.pathname.startsWith('/mobile/api/')) {
         const endpoint = url.pathname.slice('/mobile/api/'.length)
+        if (endpoint === 'prefs') return route.fulfill({ json: request.method() === 'GET' ? prefs.get() : prefs.post(request.postDataJSON()) })
         if (endpoint === 'stream') return route.fulfill({ status: 204 })
         if (endpoint === 'message') {
           const sent = request.postDataJSON()
@@ -72,7 +74,7 @@ async function main() {
           chat: { messages: retryMessages && !url.searchParams.has('preview') ? retryMessages : messages,
             busy: false, thread: currentThread, agent: currentAgent, writable: true,
             session: pane.id, earlier: 0, limit: 100, state: pane.state, approval: null },
-          prefs: { prefs: {}, version: 1 }, 'work/board': { revision: 1, projects: [], items: [], stages: [] },
+          'work/board': { revision: 1, projects: [], items: [], stages: [] },
           'projects/marks': {}, 'projects/backlog': { text: '' }, 'side-shells': { shells: [] },
           undo: { entries: [], next_undo: null, next_redo: null, next_undo_label: null, next_redo_label: null },
           update: { current: '0.0.0', latest: '0.0.0', available: false }, host: { name: 'Test fixture', office: false },
