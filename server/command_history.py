@@ -96,7 +96,7 @@ class Partial(Exception):
 
 
 class Leftover(OSError):
-    """Everything could not remove a leftover staging copy, so it changed no month file."""
+    """A delete could not remove a leftover staging copy, so it changed no month file."""
 
 
 class Changed(Exception):
@@ -254,14 +254,16 @@ def _leftovers(directory):
 
     They are never history: a month file is replaced in one step, so each leftover is a copy of lines that are still
     in a month file or that the person deleted. Nothing counts them. They can still hold private words, so the
-    server removes them at start (clear_leftovers) and at the start of each delete (_clear_staging). Only this module
-    writes in the folder, and only under the store lock, so no other writer's file matches."""
+    server removes them at start (clear_leftovers) and at the start of each delete (_clear_staging), before it
+    changes a month file. Only this module writes in the folder, and only under the store lock, so no other writer's
+    file matches."""
     return sorted(path for path in directory.iterdir() if STAGING.fullmatch(path.name))
 
 
-def _clear_staging(directory, *, strict=False):
-    """Remove the leftovers. A failure is logged and the rest are still removed; strict (Everything) raises Leftover
-    instead, before any month file changes, so it never answers success while private words stay."""
+def _clear_staging(directory, *, strict):
+    """Remove the leftovers. strict (each delete): the first failure raises Leftover, before any month file changes,
+    so a delete never answers success while a copy with private words stays (the list could then look empty with
+    nothing left to delete). Else (server start) a failure is logged and the rest are still removed."""
     for path in _leftovers(directory):
         try:
             os.unlink(path)
@@ -279,7 +281,7 @@ def clear_leftovers():
         if not (paths.CONFIG / 'command').is_dir():
             return
         with _locked() as directory:
-            _clear_staging(directory)
+            _clear_staging(directory, strict=False)
     except OSError:
         LOG.warning('Could not clear command history staging files at start.')
 
@@ -365,7 +367,7 @@ def _erase(matches, *, all_entries=False, confirm=None):
             tokens, _ = _matching(directory, None if all_entries else matches)
             if not hmac.compare_digest(confirmation(tokens), confirm):
                 raise Changed(len(tokens))
-        _clear_staging(directory, strict=all_entries)
+        _clear_staging(directory, strict=True)
         plans = []
         try:
             for path in _month_files(directory):

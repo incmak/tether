@@ -249,6 +249,17 @@ export function CommandHistory({ api }: { api: Api }) {
     if (!document.activeElement || document.activeElement === document.body) { heading.current?.focus(); refocus.current = false }
   })
 
+  // After a failed row delete, its row returns focus to its delete button when the question closes (Row). If the
+  // reload removed the row instead, focus goes to the heading. Focus that is anywhere else stays.
+  const refocusRow = useRef('')
+  useEffect(() => {
+    const key = refocusRow.current
+    if (!key) return
+    const active = document.activeElement
+    if (active && active !== document.body) { refocusRow.current = ''; return }
+    const rows = heading.current?.closest('section')?.querySelectorAll<HTMLElement>('.history-row') ?? []
+    if (![...rows].some(row => row.dataset.key === key)) { heading.current?.focus(); refocusRow.current = '' }
+  })
   useEffect(() => { const timer = setTimeout(() => setQuery(text.trim()), 250); return () => clearTimeout(timer) }, [text])
   const path = useCallback((before?: string) => {
     const params = new URLSearchParams()
@@ -335,6 +346,9 @@ export function CommandHistory({ api }: { api: Api }) {
     } catch (failure) {
       // The reload can change the row's records; the question then closes, so the page status says it too.
       // Any failure reloads: an error part way can still have deleted some records (the server says how many).
+      // Focus was in this row (its disabled Delete button leaves it on the page body): see refocusRow.
+      const active = document.activeElement
+      refocusRow.current = !active || active === document.body || active.closest<HTMLElement>('.history-row')?.dataset.key === exchange.key ? exchange.key : ''
       const status = changed(failure) ? 'That entry changed on the server, so nothing was deleted. Check it, then delete again.' : 'The delete did not finish. The list shows what is left.'
       setNotice(status)
       setUnfinished(changed(failure) ? null : { records, status, detail: failed(failure) })

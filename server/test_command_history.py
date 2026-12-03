@@ -853,12 +853,15 @@ class RouteTests(HistoryFixture):
                 self.assertEqual((before[0], before[1]['facets']['total'], before[1]['facets']['unreadable']),
                                  (200, 1, 0), 'Leftovers appeared in facets before the selective delete')
 
-    def test_delete_skips_a_leftover_it_cannot_remove(self):
-        for selector in ('all', 'entries'):
+    def test_delete_stops_before_any_change_when_a_leftover_cannot_be_removed(self):
+        # No delete may answer success while a copy with private words stays: the list could then look empty with
+        # nothing left to delete. Each delete stops before any month file changes, and a retry finishes.
+        for selector in ('all', 'entries', 'project'):
             with self.subTest(selector=selector), patch.object(paths, 'CONFIG', self.root / selector):
                 studio = history.append(entry('studio-1', project='Studio'))
-                scope = ({'all': True} if selector == 'all'
-                         else {'entries': [{'id': studio['id'], 'time': studio['time']}]})
+                scope = {'all': {'all': True},
+                         'entries': {'entries': [{'id': studio['id'], 'time': studio['time']}]},
+                         'project': {'project': 'Studio'}}[selector]
                 leftovers = self.write_leftovers('.staging-a.jsonl', '.staging-b.jsonl', 'tmpab12cd34')
                 payload = self.confirmed(scope)
                 attempts = []
@@ -871,26 +874,19 @@ class RouteTests(HistoryFixture):
                             raise OSError('Could not remove the second leftover staging file')
                     return unlink(path, *args, **kwargs)
 
-                if selector == 'all':
-                    # Everything must not answer success while a copy with private words stays: it stops before any
-                    # month file changes, and a retry deletes everything.
-                    with patch.object(history.os, 'unlink', side_effect=fail_second_leftover):
-                        status, answer = self.request(history.DELETE_PATH, payload, self.browser)
-                    self.assertEqual(status, 503)
-                    self.assertIn('nothing was deleted', answer['error'])
-                    self.assertNotIn('removed', answer)
-                    self.assertTrue(attempts[1].exists(), 'The leftover that could not be removed is gone')
-                    self.assertEqual(history.facets()['total'], 1, 'Everything changed a month file after the error')
-                    self.assertEqual(self.request(history.DELETE_PATH, self.confirmed(scope), self.browser),
-                                     (200, {'removed': 1, 'unreadable': 0}))
-                    self.assertEqual([path for path in leftovers if path.exists()], [])
-                    continue
-                with (patch.object(history.os, 'unlink', side_effect=fail_second_leftover),
-                      self.assertLogs(history.LOG, level='WARNING')):
-                    self.assertEqual(self.request(history.DELETE_PATH, payload, self.browser),
-                                     (200, {'removed': 1, 'unreadable': 0}))
-                    self.assertCountEqual(attempts, leftovers)
-                    self.assertEqual([path for path in leftovers if path.exists()], [attempts[1]])
+                with patch.object(history.os, 'unlink', side_effect=fail_second_leftover):
+                    status, answer = self.request(history.DELETE_PATH, payload, self.browser)
+                self.assertEqual(status, 503)
+                self.assertIn('nothing was deleted', answer['error'])
+                self.assertNotIn('removed', answer)
+                self.assertTrue(attempts[1].exists(), 'The leftover that could not be removed is gone')
+                self.assertEqual(history.facets()['total'], 1, 'The delete changed a month file after the error')
+                self.assertEqual(self.request(history.DELETE_PATH, self.confirmed(scope), self.browser),
+                                 (200, {'removed': 1, 'unreadable': 0}))
+                directory = paths.CONFIG / 'command'
+                self.assertEqual([path.name for path in directory.iterdir()
+                                  if history.STAGING.fullmatch(path.name)], [],
+                                 'A delete answered 200 while a staging copy stayed')
 
     def test_browser_delete_counts_unreadable_lines_only_for_everything(self):
         history.append(entry('studio-1', project='Studio'))

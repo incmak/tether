@@ -57,6 +57,7 @@ const crossMonthExchange = [
   { ...entries[1], time: Date.parse('2026-10-31T23:59:59Z') },
 ]
 const partialDeleteError = '1 entry was deleted before an error. Check what is left, then try again.'
+const partialDeleteAllError = '2 entries were deleted before an error. Check what is left, then try again.'
 
 const rollbackZone = 'America/St_Johns'
 // Same first local midnight as the server's Days test on the 2009 DST rollback.
@@ -155,6 +156,11 @@ function historyFixture({ records = entries, unreadable = [], failGet = false, f
     if (!deleting) return { json: { matches: matches.length, unreadable: damaged.length, confirm: token } }
     if (confirm !== token) {
       return { status: 409, json: { error: 'The history changed. Check the count and delete again.', matches: matches.length } }
+    }
+    if (partialDelete === 'all') {
+      // Every record of the row went, then the answer failed: the row leaves the list.
+      all = all.filter(entry => !matches.includes(entry))
+      return { status: 503, json: { error: partialDeleteAllError } }
     }
     if (partialDelete) {
       all = all.filter(entry => entry !== matches[0])
@@ -558,6 +564,23 @@ async function main() {
           copies: await countCopies(),
           visibleInPageStatus: await pageStatus.getByText(countText, { exact: false }).isVisible(),
         }, { copies: 1, visibleInPageStatus: true }, 'The partial count disappeared when the exchange changed')
+        // Focus was on the closed question's Delete button: it goes back to the row's trash button, not the page body.
+        await page.evaluate(() => new Promise(resolve => requestAnimationFrame(resolve)))
+        await focused(rows.filter({ hasText: 'Set a reminder.' }).getByRole('button', { name: /^Delete this / }))
+      })
+      await check('a partial row delete keeps its count visible after the row leaves the list', {
+        records: crossMonthExchange, partialDelete: 'all',
+      }, async () => {
+        const question = await rowQuestion()
+        const countText = '2 entries were deleted before an error'
+        await question.getByRole('button', { name: 'Delete', exact: true }).click()
+        await section.getByRole('heading', { name: 'No commands yet' }).waitFor()
+        const pageStatus = notice.and(section.getByRole('status'))
+        assert.equal(await pageStatus.innerText(), `The delete did not finish. ${partialDeleteAllError}`)
+        assert.equal((await section.innerText()).split(countText).length - 1, 1, 'The count shows more or less than once')
+        // The focused Delete button left the page with its row: focus goes to the section heading.
+        await page.evaluate(() => new Promise(resolve => requestAnimationFrame(resolve)))
+        await focused(section.getByRole('heading', { name: 'Command history', exact: true }))
       })
       await check('inline delete 409 shows the row alert and reloads the list', { conflict: true }, async () => {
         const question = await rowQuestion()
