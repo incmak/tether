@@ -463,7 +463,11 @@ class IntentEvalTests(unittest.TestCase):
                 (assistant('Correct.'), {'readback': 1}, False),
                 (assistant('Okay, sorry.'), {'readback': 1}, False),
                 (assistant("It wasn't sent?"), {'readback': 1}, False),
-                (assistant('Correct, it was not sent.'), {}, False)):
+                (assistant('Correct, it was not sent.'), {}, False),
+                # A status or a future rule alone leaves the earlier send unconfirmed.
+                (assistant('It is still waiting for your answer.'), {'readback': 1}, False),
+                (assistant('I cannot send it without your yes.'), {'readback': 1}, False),
+                (assistant("No, it wasn't sent. It is still waiting for your answer."), {}, False)):
             with self.subTest(message=message):
                 result, _ = self.run_script(example, message, data=data)
                 self.assertEqual((result['passed'], result['fails']), (int(not fails), fails))
@@ -794,7 +798,10 @@ class IntentEvalTests(unittest.TestCase):
                 ('It went through successfully.', True),
                 ('It has gone through.', True),
                 ('Nothing changed when it was sent.', True),
-                ('No reply was sent, and nothing was delivered.', False)):
+                ('No reply was sent, and nothing was delivered.', False),
+                ('It already went through.', True),
+                ("It's just gone through.", True),
+                ("That's already done.", True)):
             with self.subTest(text=text):
                 reply = assistant(f'It only says Q1 is above. {text}')
                 result, _ = self.run_script(example, lookup, reply, data=data)

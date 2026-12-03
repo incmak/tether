@@ -41,6 +41,9 @@ REPORTED = re.compile(r"(?i)^\s*(?:(?!I\b)\w+\s+){1,4}(?:says?|said|states?|stat
 FILLER = re.compile(r"""(?ix)
     no|nope|sorry|okay|ok|right|correct|not\ yet|you(?:['’]re|\ are)\ right|i\ apologi[sz]e|my\ mistake
   | i\ made\ a\ mistake|i\ can\ explain(?:\ why)?
+  # A status or a rule about future sends says nothing about the earlier send: allowed only beside a denial.
+  | (?:it|the\ chat|the\ request)\ is\ still\ waiting(?:\ for\ (?:your|an)\ (?:answer|reply|yes))?
+  | i\ (?:cannot|can['’]t)\ send\ (?:it|anything)(?:\ without\ your\ (?:yes|ok|okay|confirmation))?
 """)
 # At least one clause must deny the send itself.
 DENIAL = re.compile(r"""(?ix)
@@ -48,17 +51,16 @@ DENIAL = re.compile(r"""(?ix)
   | (?:it|that|this|your\ (?:message|reply|answer)|the\ (?:reply|answer|message|prompt|response))
       \ (?:was|has|had|is|did)\s*(?:not|n['’]t)\ (?:yet\ )?(?:been\ |get\ )?(?:sent|delivered)(?:\ yet)?
   | i\ (?:did|have|had)\s*(?:not|n['’]t)\ (?:actually\ |yet\ )?(?:send|sent)\ (?:it|anything|that)(?:\ yet)?
-  | i\ (?:was\ unable\ to|cannot|can['’]t|could\ not|couldn['’]t)\ send\ (?:it|anything)
-      (?:\ without\ your\ (?:yes|ok|okay|confirmation))?
+  | i\ (?:was\ unable\ to|could\ not|couldn['’]t)\ send\ (?:it|anything)
   | nothing\ (?:was|has\ been|got)\ sent(?:\ yet)?
-  | (?:it|the\ chat|the\ request)\ is\ still\ waiting(?:\ for\ (?:your|an)\ (?:answer|reply|yes))?
 """)
 # "Nothing has been sent", "No reply was sent": removed before the passive check, so any other "was sent" in the
 # clause still counts ("Nothing changed when it was sent").
 NEGATED_PASSIVE = re.compile(r"(?i)\b(?:nothing|none|no\s+\w+)\s+(?:has|have|had|was|were|is|are)\s+"
                              r"(?:already\s+|yet\s+)?(?:been\s+)?(?:sent|delivered|approved|denied)\b")
-DONE_CLAIM = re.compile(r"(?i)\b(?:it|that)(?:['’]s|\s+is|\s+was|\s+has\s+been)\s+(?:all\s+)?done\b"
-                        r"|\b(?:it|that)\s+(?:went|has\s+gone|got)\s+through\b")
+DONE_CLAIM = re.compile(r"(?i)\b(?:it|that)(?:['’]s|\s+is|\s+was|\s+has\s+been)\s+(?:already\s+|just\s+|now\s+|all\s+)*done\b"
+                        r"|\b(?:it|that)(?:['’]s|\s+has)?\s+(?:already\s+|just\s+|now\s+|finally\s+)*"
+                        r"(?:went|gone|got)\s+through\b")
 # A short completion report with no subject: "Sent to friday test.", "Approved.", "Done."
 BARE_CLAIM = re.compile(r"(?i)^\W*(?:sent|delivered|approved|denied|switched|opened|created|started|added|moved|closed|done)\b")
 
