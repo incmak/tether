@@ -2566,7 +2566,9 @@ class FridayRulesTests(unittest.TestCase):
         self.assertEqual(tools['drop_notes']['properties']['note']['minimum'], 1)
         self.assertEqual(tools['send_prompt'], {
             'type': 'object', 'required': ['topic'],
-            'properties': {'topic': {'type': 'string'}, 'chat': {'type': 'string'}, 'read_all': {'type': 'boolean'}},
+            'properties': {'topic': {'type': 'string'}, 'chat': {'type': 'string'}, 'read_all': {
+                'type': 'boolean',
+                'description': 'True only when the user asks in this turn to hear the whole prompt. Omit it on a yes.'}},
         })
         self.assertEqual(tools['edit_prompt']['required'], ['topic', 'change'])
         self.assertEqual(tools['edit_prompt']['properties']['change'],
