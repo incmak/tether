@@ -1187,6 +1187,16 @@ class DraftTests(unittest.TestCase):
             'pane': '%5', 'thread': TARGET, 'name': 'weekly-reporting', 'agent': 'claude',
         }))
 
+    def test_target_resolve_refuses_empty_spoken_names(self):
+        self.sign_in()
+        self.panes = {'%41': agent('%41', REUSED, '🔥'), '%42': agent('%42', TARGET, 'Docs')}
+        for name in ('🚀', '...', '?!', '🔥', 'the chat'):
+            with self.subTest(name=name):
+                self.assertEqual(self.request('GET', '/target?' + urlencode({'chat': name})),
+                                 (404, {'error': f'No chat called {name}.'}))
+        self.assertEqual(self.request('GET', '/target?chat=Docs'),
+                         (200, {'pane': '%42', 'thread': TARGET, 'name': 'Docs', 'agent': 'claude'}))
+
 
 class TranscriptTests(unittest.TestCase):
     def test_reply_reader_uses_the_matching_completed_turn_after_the_baseline(self):

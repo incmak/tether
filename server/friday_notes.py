@@ -65,6 +65,8 @@ def spoken_form(text):
 
 def spoken_chat_names(chat):
     full = spoken_form(chat)
+    if not full:
+        return ()
     return full, re.sub(r' (pane|chat|tab|session)$', '', full.removeprefix('the '))
 
 

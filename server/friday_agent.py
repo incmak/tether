@@ -528,7 +528,7 @@ def approval_target(approvals, chat):
         return OUTDATED_PAGE
 
     names = friday_notes.spoken_chat_names(chat)
-    matches = [entry for entry in approvals if friday_notes.spoken_form(entry['chat']) in names]
+    matches = [entry for entry in approvals if (title := friday_notes.spoken_form(entry['chat'])) and title in names]
     if len(matches) == 1:
         return tuple(matches[0][field] for field in APPROVAL_BINDING_FIELDS)
     if matches:
@@ -733,7 +733,8 @@ def prompt_readback_proposal(args, turn, topics, resolve):
         raise friday_notes.NotesError(error or f'There is no finished prompt for {title} yet.')
     revision = draft['revisions'][-1]
     text = revision['text']
-    chat = (args.get('chat') or '').strip() or topic['chat']
+    requested_chat = args.get('chat') or ''
+    chat = requested_chat.strip() or topic['chat']
     if not chat.strip():
         raise friday_notes.NotesError('Say which chat it should go to.')
     read_all = args.get('read_all', False)
@@ -744,7 +745,8 @@ def prompt_readback_proposal(args, turn, topics, resolve):
     friday_notes.check_draft_destination(draft, pane, thread)
     return SendProposal('send_prompt', dest['name'], text, turn,
                         target=(topic['id'], revision['rev'], pane, thread, read_all),
-                        topic=title, requested_topic=name, summary=revision['summary'], skill=revision['skill'])
+                        topic=title, requested_topic=name, summary=revision['summary'], skill=revision['skill'],
+                        requested_chat=requested_chat)
 
 
 def prompt_proposal_matches(args, pending):
@@ -752,7 +754,7 @@ def prompt_proposal_matches(args, pending):
         return ' '.join(value.casefold().split()) if isinstance(value, str) else ''
 
     return (normalized(args.get('topic')) in (normalized(pending.topic), normalized(pending.requested_topic))
-            and (not normalized(args.get('chat')) or normalized(args['chat']) == normalized(pending.chat))
+            and normalized(args.get('chat')) in ('', normalized(pending.chat), normalized(pending.requested_chat))
             and args.get('read_all', False) is pending.target[4])
 
 

@@ -113,7 +113,8 @@ def resolve(chat, *, runtime):
         raise notes.NotesError('Use a chat name.')
     wanted = notes.spoken_chat_names(chat)
     matches = [entry for entry in runtime.entries() if entry.get('agent') in AGENT_NAMES
-               and notes.PANE.fullmatch(entry['id']) and notes.spoken_form(_chat_name(entry)) in wanted]
+               and notes.PANE.fullmatch(entry['id']) and (title := notes.spoken_form(_chat_name(entry)))
+               and title in wanted]
     if not matches:
         raise notes.NotesError(f'No chat called {chat}.', 404)
     if len(matches) > 1:

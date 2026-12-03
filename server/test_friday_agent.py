@@ -1474,6 +1474,13 @@ class FridayRulesTests(unittest.TestCase):
         self.assertEqual(friday.approval_target([docs, dict(weekly, chat='Docs chat')], 'Docs chat'),
                          'Multiple chats are waiting for approval: Docs, Docs chat. Ask which one.')
 
+    def test_approval_target_refuses_empty_spoken_names(self):
+        approvals = [dict(chat='🔥', **APPROVAL_BINDING)]
+        for chat in ('🚀', '?!', '🔥', 'the chat'):
+            with self.subTest(chat=chat):
+                self.assertEqual(friday.approval_target(approvals, chat),
+                                 f'No chat called {chat} is waiting for approval. Waiting: 🔥.')
+
     def test_approval_needs_an_exact_two_string_binding(self):
         proposal = friday.SendProposal('answer_approval', 'Docs', 'approve', 0, heard=True, target=APPROVAL_TARGET)
         args = dict(chat='Docs', decision='approve', **APPROVAL_BINDING)
@@ -4937,6 +4944,34 @@ class FridayAPITests(unittest.IsolatedAsyncioTestCase):
         self.assertIn({'error': 'Only one send is allowed per spoken turn.'},
                       [frame.result for frame in frames if isinstance(frame, self.rt.FunctionCallResultFrame)])
 
+    async def test_send_prompt_accepts_requested_and_resolved_chat_on_yes(self):
+        _, _, destination = self.mock_draft_source(saved_draft('Keep the token check.'))
+        destination['name'] = 'weekly-reporting'
+        for requested, repeated in (
+                ('the weekly reporting chat', 'the weekly reporting chat'),
+                ('Weekly Reporting', 'Weekly Reporting'),
+                ('the weekly reporting chat', 'weekly-reporting'),
+                ('the weekly reporting chat', '  THE weekly\t reporting chat  ')):
+            with self.subTest(requested=requested, repeated=repeated):
+                args = {'topic': 'Auth', 'chat': requested, 'read_all': True}
+                session, frames = await self.draft_tool_turn('Read all of it and send it.', args)
+                self.assertNotIn(('dispatch', 'send_prompt'), frames)
+                pending = replace(session.pending_proposal, turn=0, heard=True)
+                self.assertEqual(pending.chat, 'weekly-reporting')
+                self.assertEqual(pending.target, ('T1', 1, '%42', 'api-thread', True))
+
+                call = dict(args, chat=repeated)
+                confirmed, frames = await self.draft_tool_turn('Yes.', call, pending=pending, result={'ok': True})
+                self.assertIn(('dispatch', 'send_prompt'), frames)
+                self.assertEqual(confirmed.last_dispatch, dict(call, id='T1', rev=1, pane='%42', thread='api-thread'))
+                self.assertIsNone(confirmed.pending_proposal)
+
+                other = dict(args, chat='Docs')
+                previous = friday.send_readback(pending)
+                checked = friday.confirmed_args('send_prompt', other, 'Yes.', previous, pending, 1)
+                self.assertEqual(friday.check_tool('send_prompt', checked, 'speech', 'Yes.', set(),
+                                                   previous, pending, 1), friday.READBACK_REQUIRED)
+
     async def test_friday_target_errors_refuse_readback(self):
         _, opener, destination = self.mock_draft_source(saved_draft('Keep the token check.'))
         for status, reason in ((404, 'No chat called API Server.'), (409, 'Several chats are called API Server.'),
@@ -7577,9 +7612,18 @@ class FridayAPITests(unittest.IsolatedAsyncioTestCase):
 
         loop = asyncio.get_running_loop()
         event_thread = threading.get_ident()
+        second_chat = 'Archive'
+        resolvers = {name: (asyncio.Event(), asyncio.Event()) for name in (requested_chat, second_chat)
+                     if scenario == 'concurrent-send'}
 
         def resolve(wanted):
             self.assertNotEqual(threading.get_ident(), event_thread)
+            if resolvers:
+                entered, release = resolvers[wanted]
+                loop.call_soon_threadsafe(entered.set)
+                asyncio.run_coroutine_threadsafe(release.wait(), loop).result()
+                if wanted == second_chat:
+                    return dict(name=second_chat, agent='codex', pane='%43', thread='archive-thread')
             self.assertEqual(wanted, requested_chat)
             if binding_case == 'missing':
                 raise friday.friday_notes.NotesError(binding_error, 404)
@@ -7622,6 +7666,9 @@ class FridayAPITests(unittest.IsolatedAsyncioTestCase):
                     yield self.chunk(content='One moment. ')
                 yield self.chunk(tool_calls=[{'index': 0, 'id': f'call-{index}', 'type': 'function',
                     'function': {'name': tool, 'arguments': json.dumps(args)}}])
+                if resolvers:
+                    yield self.chunk(tool_calls=[{'index': 1, 'id': 'second-send', 'type': 'function',
+                        'function': {'name': tool, 'arguments': json.dumps(dict(args, chat=second_chat))}}])
 
             return chunks()
 
@@ -7772,9 +7819,24 @@ class FridayAPITests(unittest.IsolatedAsyncioTestCase):
                     await started.wait()
                     failed_playback = failed_synthesis or failed_output
                     early = scenario not in ('complete', 'preface', 'debt-cleared', 'heard-reset',
-                                             'approval-no', 'approval-no-call', 'draft-answers')
+                                             'approval-no', 'approval-no-call', 'draft-answers', 'concurrent-send')
                     await speak(initial, hold=early and not failed_playback)
+                    if resolvers:
+                        for entered, _ in resolvers.values():
+                            await entered.wait()
+                        self.assertIsNone(session.pending_proposal)
+                        resolvers[requested_chat][1].set()
                     self.assertEqual((await results.get())['error'], binding_error or proposal_error)
+                    if resolvers:
+                        await complete()
+                        first = session.pending_proposal
+                        self.assertEqual((first.chat, first.payload, first.target), (chat, payload, SEND_TARGET))
+                        resolvers[second_chat][1].set()
+                        self.assertEqual(await results.get(), {'error': friday.READBACK_REQUIRED})
+                        self.assertIs(session.pending_proposal, first)
+                        self.assertEqual(speech, [expected])
+                        self.assertEqual(sends, [])
+                        return
                     if binding_error:
                         self.assertIsNone(session.pending_proposal)
                         self.assertEqual(sends, [])
@@ -8090,6 +8152,8 @@ class FridayAPITests(unittest.IsolatedAsyncioTestCase):
                             self.assertEqual(sends, [expected_args])
             finally:
                 release_output.set()
+                for _, release in resolvers.values():
+                    release.set()
                 if not running.done() and not worker.has_finished():
                     await worker.queue_frame(EndFrame())
                 await asyncio.wait_for(asyncio.shield(running), timeout=4)
@@ -8112,6 +8176,9 @@ class FridayAPITests(unittest.IsolatedAsyncioTestCase):
         for tool in sorted(friday.SEND_TOOLS):
             with self.subTest(tool=tool):
                 await self.readback_pipeline(tool, 'client', 'complete', binding_case='bound')
+
+    async def test_send_pipeline_keeps_first_readback_when_two_resolvers_overlap(self):
+        await self.readback_pipeline('send_to_chat', 'client', 'concurrent-send')
 
     async def test_send_pipeline_refuses_unresolved_unsupported_and_stale_requests(self):
         cases = [(tool, case) for tool in sorted(friday.SEND_TOOLS)
