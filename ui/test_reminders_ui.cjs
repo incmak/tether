@@ -80,7 +80,7 @@ async function fixtureServer(t) {
 async function open(t, browser, origin, viewport, {
   records = [], panes = [PANE], selected = PANE.id, layout = 'islands', theme = 'light', now = NOW,
   loadGate, failFirst = false, go = true, zone = KOLKATA, holdPrefsSave = false, wallTimes = KOLKATA_TIMES,
-  nowLocal, browserZone, skew = 0, dated,
+  nowLocal, browserZone, skew = 0, dated, pausedClock = false,
 } = {}) {
   const context = await browser.newContext({ viewport, serviceWorkers: 'block', reducedMotion: 'reduce', timezoneId: 'UTC' })
   const prefs = prefsStore({ zone })
@@ -231,19 +231,6 @@ async function open(t, browser, origin, viewport, {
     localStorage.setItem('tmux-chat.prefs.synced', '1')
     localStorage.setItem('tmux-chat.prefs.v1', JSON.stringify({ theme, voiceOff: true, voiceSound: false,
       selected, look: { layout, surface: 'flat', backdrop: 'ember' } }))
-    // Measure the browser's elapsed time at the click and fetch events, including time spent in the UI.
-    const pickAges = window.fixturePickAges = new Map()
-    let pickSteady
-    document.addEventListener('click', event => {
-      if (event.target instanceof Element && event.target.closest('button.reminder-pick')) pickSteady = performance.now()
-    }, true)
-    const fetch = window.fetch
-    window.fetch = (input, init) => {
-      if (input === '/mobile/api/reminders/add' && pickSteady !== undefined) {
-        pickAges.set(init.headers['X-Tether-Op'], performance.now() - pickSteady)
-      }
-      return fetch(input, init)
-    }
     if (browserZone) {
       // Keep the older browser rules in this regression after Chromium updates its time-zone data.
       Intl.DateTimeFormat = new Proxy(Intl.DateTimeFormat, {
@@ -254,10 +241,17 @@ async function open(t, browser, origin, viewport, {
       })
     }
   }, { selected, layout, theme, zone, browserZone })
+  const time = new Date((now + skew) * 1000)
+  if (pausedClock) {
+    // Pause Date and performance.now() before any page script runs, including on reload.
+    await context.clock.install({ time })
+    await context.clock.pauseAt(time)
+  } else {
+    await context.clock.setFixedTime(time)
+  }
   const page = await context.newPage()
   page.setDefaultTimeout(5000)
   page.on('pageerror', error => errors.push(error.message))
-  await page.clock.setFixedTime(new Date((now + skew) * 1000))
   await page.goto(`${origin}/chat/${go ? '?go=reminders' : ''}`)
   const sheet = page.getByRole('dialog', { name: 'Reminders', exact: true })
   return { page, sheet, releasePrefsSave }
@@ -292,30 +286,17 @@ async function post(page, action, trigger, status = 200) {
   return reminder
 }
 
-async function assertPick(page, request, expected, advanced) {
-  const { created, picked_at, ...body } = request.postDataJSON()
-  const { picked_at: expectedPick, ...expectedBody } = expected
-  assert.deepEqual(body, expectedBody)
-  // The fixed wall clock and elapsed clock can differ by the time spent on browser actions.
-  assert.ok(Math.abs(picked_at - expectedPick) < 1, `Expected picked_at near ${expectedPick}, got ${picked_at}`)
+function assertPick(request, expected, age) {
+  const { created, ...body } = request.postDataJSON()
+  assert.deepEqual(body, expected)
   assert.ok(Number.isFinite(created))
   assert.equal(request.headers()['x-tether-op-created'], String(created))
-  const header = request.headers()['x-tether-pick-age']
-  if (advanced === null) {
-    assert.equal(header, undefined)
-  } else {
-    assert.match(header, /^[0-9]+$/)
-    if (advanced !== undefined) {
-      const elapsed = await page.evaluate(op => window.fixturePickAges.get(op), request.headers()['x-tether-op'])
-      assert.ok(elapsed >= advanced, `Browser measured ${elapsed} ms after advancing ${advanced} ms`)
-      assert.ok(Math.abs(Number(header) - elapsed) <= 1000, `Pick age ${header} ms, browser measured ${elapsed} ms`)
-    }
-  }
+  assert.equal(request.headers()['x-tether-pick-age'], age === null ? undefined : String(age))
 }
 
-async function postPick(page, trigger, body, advanced, status = 200) {
+async function postPick(page, trigger, body, age, status = 200) {
   const request = await postRequest(page, 'add', trigger, status)
-  await assertPick(page, request, body, advanced)
+  assertPick(request, body, age)
   return request
 }
 
@@ -719,12 +700,11 @@ test('Reminders in Chromium', async t => {
     ['Tomorrow 10:00', 'tomorrow 10:00', Date.parse('2026-11-18T18:29:00Z') / 1000, false],
   ]) {
     await t.test(`${label} keeps its picked instant across the sheet clock refresh`, async t => {
-      const { page, sheet } = await open(t, browser, origin, phone, { now: clickTime })
+      const { page, sheet } = await open(t, browser, origin, phone, { now: clickTime, pausedClock: true })
       const evening = button(sheet, 'This evening 18:00')
       await sheet.getByRole('textbox', { name: 'Remind me to' }).fill('Keep the time I picked')
       assert.equal(await evening.isVisible(), eveningBefore)
       await button(sheet, label).click()
-      await page.clock.setFixedTime(new Date((clickTime + 120) * 1000))
       await page.clock.fastForward(120000)
       // Crossing 17:00 or midnight changes the evening pick only after the sheet reads the new time.
       await evening.waitFor({ state: eveningBefore ? 'hidden' : 'visible' })
@@ -744,7 +724,7 @@ test('Reminders in Chromium', async t => {
     await t.test(`${label} saves the corrected time after a server clock correction`, async t => {
       // The device clock is ahead and no reply has stated the server time yet, so the first estimate is the device clock.
       const dated = { at: null }
-      const { page, sheet } = await open(t, browser, origin, phone, { now, skew, dated })
+      const { page, sheet } = await open(t, browser, origin, phone, { now, skew, dated, pausedClock: pick === 'in 1 hour' })
       await sheet.getByRole('textbox', { name: 'Remind me to' }).fill('Use the corrected clock')
       await button(sheet, label).click()
       const preview = sheet.locator('.reminder-parsed')
@@ -752,7 +732,7 @@ test('Reminders in Chromium', async t => {
         await preview.getByText(`Fri 20 Nov 2026, 10:00 ${KOLKATA_LABEL}`, { exact: true }).waitFor()
       }
       await page.clock.fastForward(3000)
-      await page.clock.setFixedTime(new Date((now + skew + 3) * 1000))
+      if (pick === 'tomorrow 10:00') await page.clock.setFixedTime(new Date((now + skew + 3) * 1000))
       dated.at = now + 3
       await page.evaluate(() => window.dispatchEvent(new Event('tether-reminders-changed')))
       await page.waitForFunction(offset => Number(localStorage.getItem('tether.server-clock-offset')) === offset, -skew * 1000)
@@ -808,14 +788,13 @@ test('Reminders in Chromium', async t => {
 
   await t.test('In 1 h keeps the picked time when the device clock goes back and a reply corrects the estimate', async t => {
     const dated = { at: NOW }
-    const { page, sheet } = await open(t, browser, origin, phone, { now: NOW, dated })
+    const { page, sheet } = await open(t, browser, origin, phone, { dated, pausedClock: true })
     await page.waitForFunction(() => localStorage.getItem('tether.server-clock-offset') === '0')
     dated.at = null
     await sheet.getByRole('textbox', { name: 'Remind me to' }).fill('Keep the time I picked')
     await button(sheet, 'In 1 h').click()
     await page.clock.setSystemTime(new Date(NOW * 1000 - 1_800_000))
     await page.clock.fastForward(5000)
-    await page.clock.setFixedTime(new Date((NOW + 5) * 1000 - 1_800_000))
     dated.at = NOW + 5
     await page.evaluate(() => window.dispatchEvent(new Event('tether-reminders-changed')))
     await page.waitForFunction(() => Number(localStorage.getItem('tether.server-clock-offset')) > 1_700_000)
@@ -827,20 +806,19 @@ test('Reminders in Chromium', async t => {
     const before = Date.parse('2026-11-18T18:29:58Z') / 1000
     let release
     const dated = { at: before }
-    const { page, sheet } = await open(t, browser, origin, phone, { now: before, dated })
+    const { page, sheet } = await open(t, browser, origin, phone, { now: before, dated, pausedClock: true })
     await page.waitForFunction(() => localStorage.getItem('tether.server-clock-offset') === '0')
     dated.at = null
     dated.hold = new Promise(resolve => { release = resolve })
-    await page.clock.setFixedTime(new Date((before + 1) * 1000))
+    await page.clock.fastForward(1000)
     const sent = page.waitForRequest(request => new URL(request.url()).pathname === `${API}reminders`)
     const slow = page.waitForResponse(response => new URL(response.url()).pathname === `${API}reminders`)
     await page.evaluate(() => window.dispatchEvent(new Event('tether-reminders-changed')))
     await sent
     // The click is at 00:00:01 in Kolkata, so Tomorrow is 20 November.
-    await page.clock.setFixedTime(new Date((before + 3) * 1000))
+    await page.clock.fastForward(2000)
     await sheet.getByRole('textbox', { name: 'Remind me to' }).fill('Keep the day I picked')
     await button(sheet, 'Tomorrow 10:00').click()
-    await page.clock.setFixedTime(new Date((before + 5) * 1000))
     await page.clock.fastForward(2000)
     dated.at = before + 1
     dated.hold = null
@@ -851,7 +829,7 @@ test('Reminders in Chromium', async t => {
   })
 
   await t.test('An offline quick pick sends a fresh age in the same page and omits it after reload', async t => {
-    const { page, sheet } = await open(t, browser, origin, phone)
+    const { page, sheet } = await open(t, browser, origin, phone, { pausedClock: true })
     const body = pickBody('Send my offline pick', 'in 1 hour', NOW)
     const path = `${API}reminders/add`
     const matches = request => new URL(request.url()).pathname === path
@@ -863,13 +841,13 @@ test('Reminders in Chromium', async t => {
     await button(sheet, 'Add reminder').click()
     await sheet.getByRole('status').filter({ hasText: 'Saved on this device.' }).waitFor()
     const first = await firstFailed
-    await assertPick(page, first, body, 0)
+    assertPick(first, body, 0)
 
     await page.clock.fastForward(5000)
     const retryFailed = page.waitForEvent('requestfailed', matches)
     await page.evaluate(() => window.dispatchEvent(new Event('online')))
     const retry = await retryFailed
-    await assertPick(page, retry, body, 5000)
+    assertPick(retry, body, 5000)
     assert.equal(retry.postData(), first.postData())
     assert.equal(retry.headers()['x-tether-op'], first.headers()['x-tether-op'])
 
@@ -879,14 +857,14 @@ test('Reminders in Chromium', async t => {
     const reply = await replayed
     assert.equal(reply.status(), 200)
     const replay = reply.request()
-    await assertPick(page, replay, body, null)
+    assertPick(replay, body, null)
     assert.equal(replay.postData(), first.postData())
     assert.equal(replay.headers()['x-tether-op'], first.headers()['x-tether-op'])
   })
 
   await t.test('A clock refusal uses the corrected picked_at on the next submit', async t => {
     const skew = 3 * 3600
-    const { page, sheet } = await open(t, browser, origin, phone, { skew, dated: { at: null } })
+    const { page, sheet } = await open(t, browser, origin, phone, { skew, dated: { at: null }, pausedClock: true })
     const body = pickBody('Keep my pick after a refusal', 'in 1 hour', NOW + skew)
     await page.route(`**${API}reminders/add`, route => route.fulfill({
       status: 409, headers: { Date: new Date(NOW * 1000).toUTCString(), 'Cache-Control': 'no-store' },
@@ -898,7 +876,6 @@ test('Reminders in Chromium', async t => {
     const first = await postPick(page, () => submit.click(), body, 0, 409)
     await sheet.getByRole('alert').filter({ hasText: 'Tether has corrected it.' }).waitFor()
     await page.clock.fastForward(5000)
-    await page.clock.setFixedTime(new Date((NOW + skew + 5) * 1000))
     const second = await postPick(page, () => submit.click(), { ...body, picked_at: NOW }, 5000)
     assert.notEqual(second.headers()['x-tether-op'], first.headers()['x-tether-op'])
     assert.equal(Number(second.headers()['x-tether-op-created']), NOW + 5)

@@ -67,10 +67,11 @@ def _q(name):
 # ---------------------------------------------------------------- recording wrappers (who acts: undo_store.acting)
 
 def _group_place(session_id, group_id, run):
-    found = groups.read(session_id, run)
-    index = next((i for i, g in enumerate(found) if g['id'] == group_id), len(found))
-    group = next((dict(g) for g in found if g['id'] == group_id), None)
-    return group, index
+    _, found, position = groups._session_layout(session_id, run)
+    for index, group in enumerate(found):
+        if group['id'] == group_id:
+            return groups._remember_position(group, index, position), index
+    return None, len(found)
 
 
 def _pane_name(pane, run):
@@ -95,24 +96,15 @@ def group_create(session_id, name, run=subprocess.run, pane=None, by_user=False)
         from_group, from_index = _group_place(session_id, before[0], run) if before[0] else (None, 0)
         group = groups.create(session_id, name, run, pane=pane, by_user=by_user)
         try:
-            _, index = _group_place(session_id, group['id'], run)
+            saved, index = _group_place(session_id, group['id'], run)
             label = f'Made stack {_q(group["name"])}' + (f' with {_q(_pane_name(pane, run))}' if pane else '')
         except Exception as error:  # noqa: BLE001 - the stack exists
             _unrecorded(f'stack {group["id"]}', error)
             return group
-        undo_store.record('group.create', label, session=session_id, group=group, index=index, pane=pane,
+        undo_store.record('group.create', label, session=session_id, group=saved or group, index=index, pane=pane,
                           pane_from=before[0] if from_group else '', by_before=before[1], from_group=from_group,
                           from_index=from_index)
     return group
-
-
-def _created_at(session_id, group, run):
-    """The place of a stack just made, for its record; None when the read failed (the stack stays, unrecorded)."""
-    try:
-        return _group_place(session_id, group['id'], run)[1]
-    except Exception as error:  # noqa: BLE001 - the stack exists
-        _unrecorded(f'stack {group["id"]}', error)
-        return None
 
 
 def group_find_or_create(session_id, name, run=subprocess.run):
@@ -123,10 +115,12 @@ def group_find_or_create(session_id, name, run=subprocess.run):
         known = {g['id'] for g in groups.read(session_id, run)}
         group = groups.find_or_create(session_id, name, run)
         if group and group['id'] not in known:
-            index = _created_at(session_id, group, run)
-            if index is None:
+            try:
+                saved, index = _group_place(session_id, group['id'], run)
+            except Exception as error:  # noqa: BLE001 - the stack exists
+                _unrecorded(f'stack {group["id"]}', error)
                 return group
-            undo_store.record('group.create', f'Made stack {_q(group["name"])}', session=session_id, group=group,
+            undo_store.record('group.create', f'Made stack {_q(group["name"])}', session=session_id, group=saved or group,
                               index=index, pane=None, pane_from='', by_before=False)
     return group
 
@@ -158,12 +152,10 @@ def _move_record(session_id, pane, group_id, run, by_user, mover):
 
 
 def _move_locked(session_id, pane, group_id, run, by_user, mover):
-    found = groups.read(session_id, run)
     _, old = groups._pane(pane, run)
-    old = old if any(g['id'] == old for g in found) else ''
+    old_group, old_index = _group_place(session_id, old, run)
+    old = old if old_group else ''
     by_before = groups.placed_by_user(pane, run)
-    old_group = next((dict(g) for g in found if g['id'] == old), None)
-    old_index = next((i for i, g in enumerate(found) if g['id'] == old), 0)
     others = [p for p in groups.panes_in(session_id, old, run) if p != pane] if old else []
     moved = mover()
     if moved is False or old == (group_id or ''):
@@ -710,11 +702,15 @@ def _pane_in(pane, run):
     return fields[1], fields[2], fields[3]
 
 
-def _groups(session_id, run):
+def _stack_layout(session_id, run):
     try:
-        return groups.read(session_id, run)
+        return groups._session_layout(session_id, run)[1:]
     except groups.GroupError:
         raise Refused(groups.GONE_SESSION) from None
+
+
+def _groups(session_id, run):
+    return _stack_layout(session_id, run)[0]
 
 
 def _need_pane(pane, run, what='That tab', ctx=None):
@@ -735,13 +731,25 @@ def _need_pane(pane, run, what='That tab', ctx=None):
 
 def _readd(session_id, group, index, run):
     with groups.LOCK():
-        found = _groups(session_id, run)
+        found, position = _stack_layout(session_id, run)
         if any(g['id'] == group['id'] for g in found):
             raise Refused(f'Stack {_q(group["name"])} exists again.')
         if any(g['name'].lower() == group['name'].lower() for g in found):
             raise Refused(f'Another stack is named {_q(group["name"])} now.')
-        found.insert(min(index, len(found)), dict(group))
-        groups.write(session_id, found, run)
+        index = min(index, len(found))
+        before = group.get('before_unstacked')
+        if before is False and position is None:
+            position = len(found)
+        if position is not None:
+            if before is True:
+                index = min(index, position)
+                position += 1
+            elif before is False:
+                index = max(index, position)
+            elif index < position:  # older Undo entries only recorded the named-stack index
+                position += 1
+        found.insert(index, group)
+        groups._write_layout(session_id, found, position, run)
     _bundle_back(group)
 
 
@@ -927,9 +935,7 @@ class GroupMove:
         """Keep the dropped stack and its place in a[key], so the other way brings it back. Redo leaves the stack the
         tab came from as the move did (groups.move: drop_if_alone, which also puts a lone main session in Unstacked);
         undo leaves the stack it went to only when that is empty (drop_if_empty), as it was before the move."""
-        found = _groups(a['session'], run)
-        index = next((i for i, g in enumerate(found) if g['id'] == group_id), 0)
-        group = next((dict(g) for g in found if g['id'] == group_id), None)
+        group, index = _group_place(a['session'], group_id, run)
         if group is None:
             return
         if key == 'dropped':
@@ -1259,7 +1265,13 @@ def _options_for(tab, existing):
     options = dict(tab['options'])
     if own is None and options.pop('@group', None):
         options.pop('@group_by', None)
-    session_options = {'@groups': json.dumps([own])} if own else {}
+    session_options = {}
+    if own:
+        saved, position = groups._parse_layout(tab['session_options'].get('@groups', ''))
+        layout = [own]
+        if position is not None:
+            layout.insert(int(own in saved[:position]), groups.UNSTACKED)
+        session_options['@groups'] = json.dumps(layout)
     return dict(tab, options=options, session_options=session_options)
 
 
