@@ -68,14 +68,20 @@ const LEASE_MS = 60_000 // Longer than a request's deadline. A closed tab's leas
 const FIRST_SEND_MS = 30_000 // Longer than the 10 s request deadline, with time to finish the local transaction.
 let database: Promise<IDBDatabase> | undefined
 let pageSession: string | undefined
+const pickLockName = (session: string) => 'tether-pick-session-' + session
 
 export function pickSessionId() {
-  return pageSession ??= crypto.randomUUID()
+  if (pageSession === undefined) {
+    pageSession = crypto.randomUUID()
+    // The browser releases this lock when the page closes.
+    void navigator.locks?.request(pickLockName(pageSession), () => new Promise<void>(() => {})).catch(console.error)
+  }
+  return pageSession
 }
 
 function operation({ op, created, click }: Entry) {
   // performance.now() and the stored click share a time origin only in the page that recorded it.
-  const pickAge = click && click.session === pickSessionId()
+  const pickAge = click && click.session === pageSession
     ? Math.max(0, Math.round(performance.now() - click.steady)) : undefined
   return { id: op, created, pickAge }
 }
@@ -385,6 +391,10 @@ async function replay(owner?: string) {
   }
   for (let entry of rows) {
     if (entry.state !== 'pending' || inLocalWindow(entry.sendingUntil, FIRST_SEND_MS)) continue
+    // A frozen or sleeping origin page keeps its lock. Its "In 1 h" entry waits for it, while other entries can send.
+    const session = entry.click?.session
+    if (session !== undefined && session !== pageSession &&
+        (await navigator.locks?.query())?.held?.some(lock => lock.name === pickLockName(session))) continue
     if (entry.sendingUntil !== undefined) {
       const claimed = { ...entry }
       delete claimed.sendingUntil

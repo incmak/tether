@@ -817,7 +817,7 @@ def _wall_due(body, now):
     return parse_when(when, now, tz=tz), tz
 
 
-def _pick_due(body, headers, now):
+def _pick_due(body, headers, now, received):
     error = 'Pick a time again.'
     pick = body['pick']
     if pick not in ('in 1 hour', 'today 18:00', 'tomorrow 10:00') or 'due' in body or 'when' in body:
@@ -839,7 +839,7 @@ def _pick_due(body, headers, now):
             raise ReminderError(error) from None
         if age_ms > op_log.MAX_AGE * 1000:
             raise ReminderError(error)
-        click = now - age_ms / 1000
+        click = received - age_ms / 1000
     tz = _request_zone(body)
     if pick == 'today 18:00':
         wall = datetime.fromtimestamp(click, tz).replace(tzinfo=None, hour=18, minute=0, second=0, microsecond=0)
@@ -861,6 +861,7 @@ def get(handler):
 
 def serve(handler, body):
     """Resolve wall times and add quick picks from their click time."""
+    received = time.time()
     action = handler.path.split('?', 1)[0][len(PREFIX) + 1:]
     import backlog
     from projects import ProjectError
@@ -873,7 +874,7 @@ def serve(handler, body):
         tz = None
         is_pick = action == 'add' and 'pick' in body
         if is_pick:
-            due, tz = _pick_due(body, getattr(handler, 'headers', {}), now)
+            due, tz = _pick_due(body, getattr(handler, 'headers', {}), now, received)
             request = dict(body, due=due)
         elif action in ('add', 'edit') and 'due' not in body and 'when' in body:
             # A queued bare clock time is relative to submission. Keep the original body for the receipt hash.

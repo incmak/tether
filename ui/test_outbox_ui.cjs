@@ -1443,9 +1443,115 @@ test('Offline outbox through Tether', { timeout: 600_000 }, async t => {
     assert.equal((await reminders(label)).length, 1)
   })
 
+  await t.test('A queued wall pick replays in a second page while the origin stays open', async t => {
+    const { origin } = await proxy(t, info)
+    const { context, page, sheet } = await open(t, browser, origin, info)
+    await holdOtherApi(t, page, [route, 'reminders/resolve'])
+    await page.route('**/' + route, request => request.abort('internetdisconnected'))
+    const text = 'Send the wall pick from another page'
+    await sheet.getByRole('textbox', { name: 'Remind me to' }).fill(text)
+    await sheet.getByRole('button', { name: 'Tomorrow 10:00', exact: true }).click()
+    const failed = page.waitForEvent('requestfailed', isPost(route))
+    await sheet.getByRole('button', { name: 'Add reminder' }).click()
+    const first = await failed
+    await queued(sheet, text).waitFor()
+    await replayIdle(page)
+
+    const op = first.headers()['x-tether-op']
+    let replayed
+    const other = await openSecondPage(context, origin, {
+      beforeOpen: otherPage => {
+        replayed = otherPage.waitForResponse(response => response.request().headers()['x-tether-op'] === op)
+      },
+    })
+    await wake(other.page)
+    const response = await replayed
+    assert.equal(response.status(), 200)
+    const sent = response.request()
+    assert.equal(sent.headers()['x-tether-pick-age'], undefined)
+    assert.equal(sent.postData(), first.postData())
+    const { when, zone, pick, picked_at } = sent.postDataJSON()
+    assert.match(when, /^\d{4}-\d\d-\d\dT10:00:00$/)
+    assert.ok(zone)
+    assert.equal(pick, undefined)
+    assert.equal(picked_at, undefined)
+    await replayIdle(other.page)
+    assert.equal(await storedEntry(other.page, op), undefined)
+    assert.equal(page.isClosed(), false)
+  })
+
+  await t.test('A queued quick pick keeps its replay page until that page closes', async t => {
+    const { origin } = await proxy(t, info)
+    const { context, page, sheet } = await open(t, browser, origin, info)
+    await holdOtherApi(t, page, [route])
+    let offline = true
+    await page.route('**/' + route, request => offline ? request.abort('internetdisconnected') : request.continue())
+
+    const queuePick = async text => {
+      await sheet.getByRole('textbox', { name: 'Remind me to' }).fill(text)
+      await sheet.getByRole('button', { name: 'In 1 h', exact: true }).click()
+      const failed = page.waitForEvent('requestfailed', isPost(route))
+      await sheet.getByRole('button', { name: 'Add reminder' }).click()
+      const request = await failed
+      await queued(sheet, text).waitFor()
+      await replayIdle(page)
+      return request
+    }
+
+    const first = await queuePick('Send the pick from the page that clicked')
+    const op = first.headers()['x-tether-op']
+    const queuedPick = await storedEntry(page, op)
+    assert.equal(queuedPick.attempts, 0)
+    const next = pending(route, { text: 'Send the later reminder', due: queuedPick.created + 3600 }, 'Send the later reminder')
+    next.created = queuedPick.created + 1
+    const sentByOther = []
+    const other = await openSecondPage(context, origin, {
+      beforeOpen: async otherPage => {
+        otherPage.on('request', request => {
+          if (isPost(route)(request)) sentByOther.push(request)
+        })
+        await holdOtherApi(t, otherPage, [route])
+      },
+    })
+    assert.equal((await replayEntry(other.page, next)).status(), 200)
+    assert.deepEqual(sentByOther.map(request => request.headers()['x-tether-op']), [next.op])
+    assert.deepEqual(await storedEntry(other.page, op), queuedPick)
+
+    offline = false
+    const fromOrigin = page.waitForResponse(response => response.request().headers()['x-tether-op'] === op)
+    await wake(page)
+    const sent = await fromOrigin
+    assert.equal(sent.status(), 200)
+    assert.match(sent.request().headers()['x-tether-pick-age'], /^[0-9]+$/)
+    assert.equal(sent.request().postData(), first.postData())
+    await replayIdle(page)
+    assert.equal(await storedEntry(page, op), undefined)
+
+    offline = true
+    const last = await queuePick('Send the pick after its page closes')
+    const lastOp = last.headers()['x-tether-op']
+    const { click: { session } } = await storedEntry(page, lastOp)
+    const afterClose = other.page.waitForResponse(response => response.request().headers()['x-tether-op'] === lastOp)
+    await page.close()
+    // Wait for Chromium to release the closed page's lock before waking replay.
+    await other.page.evaluate(session => navigator.locks.request('tether-pick-session-' + session,
+      { signal: AbortSignal.timeout(5000) }, () => {}), session)
+    await wake(other.page)
+    const delivered = await afterClose
+    assert.equal(delivered.status(), 200)
+    assert.equal(delivered.request().headers()['x-tether-pick-age'], undefined)
+    assert.equal(delivered.request().postData(), last.postData())
+    await replayIdle(other.page)
+    assert.equal(await storedEntry(other.page, lastOp), undefined)
+  })
+
   await t.test('Two pages without Web Locks use one replayer', async t => {
     const { origin, fault, attempts } = await proxy(t, info)
-    const { context, page, sheet } = await open(t, browser, origin, info, { fallback: true })
+    const { context, page, sheet } = await open(t, browser, origin, info, {
+      fallback: true,
+      // Share one wall clock so this test isolates lease contention from clock skew.
+      beforeOpen: page => page.clock.setFixedTime(Date.now()),
+    })
     const other = await context.newPage()
     await other.goto(origin + '/chat/?go=reminders')
     const otherSheet = other.getByRole('dialog', { name: 'Reminders', exact: true })

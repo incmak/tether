@@ -760,6 +760,62 @@ class HttpTests(Base):
                 self.assertEqual(status, 200)
                 self.assertEqual(reply['reminder']['due'], NOW + 3600)
 
+    def test_pick_age_wins_over_a_page_estimate_eight_seconds_early(self):
+        click = datetime.fromisoformat('2026-11-19T00:00:05+05:30').timestamp()
+        body = {'text': 'Call', 'pick': 'in 1 hour', 'picked_at': click - 8, 'zone': 'Asia/Kolkata'}
+        status, reply = self.call('add', body, click + 1, headers={'X-Tether-Pick-Age': '1000'})
+        self.assertEqual(status, 200, reply)
+        self.assertEqual(reply['reminder']['due'], click + 3600)
+
+    def test_wall_pick_saves_the_displayed_day_after_midnight(self):
+        received = datetime.fromisoformat('2026-11-19T00:00:02+05:30').timestamp()
+        body = {'text': 'Call', 'when': '2026-11-19T10:00', 'zone': 'Asia/Kolkata', 'created': received - 3}
+        headers = {'X-Tether-Op': '12345678-1234-4321-9876-0123456789ab',
+                   'X-Tether-Op-Created': str(body['created'])}
+        status, reply = self.call('add', body, received, headers=headers)
+        self.assertEqual(status, 200, reply)
+        self.assertEqual(reply['reminder']['due'], datetime.fromisoformat('2026-11-19T10:00:00+05:30').timestamp())
+        self.assertEqual(reply['reminder']['due_local'], {'zone': 'Asia/Kolkata', 'offset': 19800})
+
+    def test_queued_evening_wall_pick_keeps_its_day_when_sent_late(self):
+        created = datetime.fromisoformat('2026-11-19T17:59:58+05:30').timestamp()
+        body = {'text': 'Call', 'when': '2026-11-19T18:00', 'zone': 'Asia/Kolkata', 'created': created}
+        headers = {'X-Tether-Op': '12345678-1234-4321-9876-0123456789ab',
+                   'X-Tether-Op-Created': str(created)}
+        status, reply = self.call('add', body, created + 4, headers=headers)
+        self.assertEqual(status, 200, reply)
+        record = reply['reminder']
+        self.assertEqual((record['due'], record['state'], record['late']), (created + 2, 'due', True))
+
+    def test_pick_receive_time_precedes_the_store_lock_wait(self):
+        handler = Handler(f'{reminders.PREFIX}/add')
+        handler.headers = {'X-Tether-Op': '12345678-1234-4321-9876-0123456789ab',
+                           'X-Tether-Op-Created': str(NOW), 'X-Tether-Pick-Age': '1000'}
+        body = {'text': 'Call', 'pick': 'in 1 hour', 'picked_at': NOW + 10800}
+        clock = NOW + 1
+        waiting = threading.Event()
+        locked = reminders._locked
+
+        def wait_for_store():
+            waiting.set()
+            return locked()
+
+        thread = threading.Thread(target=reminders.serve, args=(handler, body), daemon=True)
+        with mock.patch.object(reminders.time, 'time', side_effect=lambda: clock), \
+                mock.patch.object(reminders, '_locked', wait_for_store):
+            try:
+                with locked():
+                    thread.start()
+                    self.assertTrue(waiting.wait(5))
+                    clock += 60
+            finally:
+                thread.join(5)
+        self.assertFalse(thread.is_alive())
+        status, reply = handler.sent
+        self.assertEqual(status, 200, reply)
+        self.assertEqual(reply['reminder']['due'], NOW + 3600)
+        self.assertEqual(reply['reminder']['created'], NOW + 61)
+
     def test_tomorrow_pick_uses_the_clicks_calendar_day_across_midnight(self):
         now = datetime.fromisoformat('2026-11-19T00:00:01+05:30').timestamp()
         body = {'text': 'Call', 'pick': 'tomorrow 10:00', 'picked_at': now, 'zone': 'Asia/Kolkata'}
@@ -781,6 +837,14 @@ class HttpTests(Base):
         self.assertEqual(reply['reminder']['due'], due)
         self.assertEqual(reply['reminder']['repeat']['zone'], zone.key)
         self.assertEqual(reply['reminder']['due_local'], {'zone': zone.key, 'offset': -18000})
+
+    def test_old_queued_tomorrow_pick_uses_its_estimated_click_without_age(self):
+        click = datetime.fromisoformat('2026-11-18T23:59:59+05:30').timestamp()
+        body = {'text': 'Call', 'pick': 'tomorrow 10:00', 'picked_at': click, 'zone': 'Asia/Kolkata', 'created': click}
+        headers = {'X-Tether-Op': '12345678-1234-4321-9876-0123456789ab', 'X-Tether-Op-Created': str(click)}
+        status, reply = self.call('add', body, click + 3, headers=headers)
+        self.assertEqual(status, 200, reply)
+        self.assertEqual(reply['reminder']['due'], datetime.fromisoformat('2026-11-19T10:00:00+05:30').timestamp())
 
     def test_pick_without_age_uses_the_original_estimate_within_bounds(self):
         body = {'text': 'Call', 'pick': 'in 1 hour', 'zone': 'UTC'}

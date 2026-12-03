@@ -14,7 +14,7 @@ import { TodosPanel } from './Todos'
 import { useTasks } from './tasks'
 import { useTetherZone } from './zone'
 import { OutboxFeedback } from './OutboxFeedback'
-import { isClockRefusal, pickSessionId, useOutbox, useOutboxNotice, type PickClick } from './outbox'
+import { isClockRefusal, pickSessionId, useOutbox, useOutboxNotice } from './outbox'
 import './Reminders.css'
 
 type Polled = ReturnType<typeof useReminders>
@@ -23,13 +23,20 @@ const nowSeconds = () => serverNow() / 1000
 const WHO: Record<string, string> = { you: '', codex: 'Codex', claude: 'Claude', antigravity: 'Antigravity' }
 const byLabel = (by: string) => by === 'you' ? '' : `Set by ${WHO[by.split(':')[0]] || by}`
 
-/** Keep the click and its server-time estimate until the text changes. */
-export interface When { text: string; picked?: PickClick & { at: number } }
+/** Keep the steady click time and a fallback estimate until the text changes. */
+export interface When { text: string; picked?: { steady: number; at: number } }
 const EMPTY: When = { text: '' }
 
-const pickedSchedule = (when: When, zone: string, reference?: WallOffset | null): Schedule | null =>
-  when.picked === undefined ? null
-    : quickPicks(when.picked.at, zone, reference).find(pick => pick.typed === when.text)?.schedule ?? null
+function pickedAt(picked: NonNullable<When['picked']>, now = nowSeconds()) {
+  return Number.isFinite(picked.steady) ? now - (performance.now() - picked.steady) / 1000 : picked.at
+}
+
+function pickedSchedule(when: When, zone: string, reference?: WallOffset | null, now?: number): Schedule | null {
+  if (when.picked === undefined) return null
+  const at = pickedAt(when.picked, now)
+  return quickPicks(at, zone, reference).find(pick => pick.typed === when.text)?.schedule
+    ?? parseWhen(when.text, at, zone, reference)
+}
 
 function useSchedule(api: Api, when: When, now: number, onClock: (now: number) => void, zone: string, reference?: WallOffset | null) {
   const request = useMemo(() => pickedSchedule(when, zone, reference) ?? parseWhen(when.text, now, zone, reference),
@@ -97,7 +104,7 @@ function WhenField({ id, when, onChange, schedule, now, label, picks }: {
     {picks && <div className="reminder-picks" role="group" aria-label="Quick times">
       {picks.map(pick => <button key={pick.label} type="button" className="secondary sm reminder-pick"
         aria-pressed={when.picked !== undefined && value === pick.typed} onClick={() => onChange({
-          text: pick.typed, picked: { steady: performance.now(), session: pickSessionId(), at: nowSeconds() },
+          text: pick.typed, picked: { steady: performance.now(), at: nowSeconds() },
         })}>{pick.label}</button>)}
     </div>}
   </div>
@@ -315,13 +322,24 @@ export function RemindersSheet({ api, polled, panes, current, onOpenPane, onOpen
     event.preventDefault()
     if (!ready || saving) return
     const submittedAt = nowSeconds()
-    const timing = picked ? { pick: when.text, picked_at: picked.at, zone } : schedule.save(submittedAt)
+    const elapsedPick = when.text === 'in 1 hour' ? picked : undefined
+    const timing = elapsedPick ? { pick: when.text, picked_at: pickedAt(elapsedPick, submittedAt), zone } : schedule.save(submittedAt)
+    if (picked && timing && 'when' in timing) {
+      const current = pickedSchedule(when, zone, reference, submittedAt)
+      if (!current || !('when' in current) || current.when !== timing.when || current.zone !== timing.zone) {
+        setNow(submittedAt)
+        setWhen({ ...when })
+        setProblem('')
+        setNotice('The date changed after a clock update. Check it, then press Add again.')
+        return
+      }
+    }
     const due = timing && 'due' in timing ? timing.due : at
     if (!picked && due !== null && due <= submittedAt) { setNow(submittedAt); return }
     setSaving(true); setProblem(''); setNotice('')
     try {
       const link = linkTab && current ? { pane: current.id, thread: current.thread || undefined } : undefined
-      const click = picked && { session: picked.session, steady: picked.steady }
+      const click = elapsedPick && { session: pickSessionId(), steady: elapsedPick.steady }
       const result = await act(api, 'add', { text: text.trim(), ...timing, link, repeat: repeatBody(repeat) }, text.trim(), click)
       if (result.queued) setNotice('Saved on this device. Tether sends it when the server answers. It cannot remind you until then.')
       setText(''); setWhen(EMPTY); setRepeat(NO_REPEAT); setLinkTab(false)
