@@ -1369,6 +1369,10 @@ def _probe_deferred(link, worker, scope, commit, folder):
                 and type(target.get('dirty')) is bool and isinstance(target.get('mark'), str)
                 and not _same_scope(deferred, target)):
             return None, target
+    # This read shows no change and no commit attempt that Git cannot confirm. A scope timer on the link belongs to an
+    # earlier attempt. Drop it: an expired timer would pause a later attempt on its first poll, before any retry.
+    for field in SCOPE_RETRY_FIELDS:
+        link.pop(field, None)
     return None, None
 
 
@@ -2301,7 +2305,13 @@ def _step(link, cap, snapshot, entries, status, send, last_reply, awaiting, clea
             if target is None and was_bound:
                 # Only a turn can settle the timeout. A probe keeps the cap and the binding and reads again: a pause
                 # here would block the probe after Git recovers, with a confirmed commit that nobody reviews.
-                return _wait_for_scope(link, cap, reply_effect, settle=turn_trigger)
+                if turn_trigger:
+                    return _wait_for_scope(link, cap, reply_effect)
+                # The probe reads again after DEFER_PROBE_GAP and needs no timer. One that is left here is from an
+                # earlier commit attempt and must not count against the next one.
+                for key in SCOPE_RETRY_FIELDS:
+                    link.pop(key, None)
+                return link
             stale = link.get('stale_commit')
             if isinstance(stale, str) and stale and link.get('stale_unreadable'):
                 if link.get('stale_delivered'):

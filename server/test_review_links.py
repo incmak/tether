@@ -6852,6 +6852,73 @@ class ReviewLinksTests(unittest.TestCase):
 
                 self.assert_deferred_request(self.NEXT)
 
+    def unconfirmed_attempt(self):
+        self.folder.return_value = None
+        self.scope.side_effect = lambda entry: review_links.SCOPE_UNCONFIRMED
+
+    def second_attempt_gets_its_own_scope_wait(self, wait, wall):
+        """A new unconfirmed attempt starts after the first timer would have expired. It must get its own retries."""
+        self.alert.reset_mock()
+        cap = self.saved_review_cap()
+        self.unconfirmed_attempt()
+        wall.return_value += review_links.SCOPE_WAIT + 30
+        self.observe(elapsed=review_links.SCOPE_WAIT + 30)
+        self.send.assert_not_called()
+        self.alert.assert_not_called()
+        self.assertEqual(self.saved_review_cap(), cap)
+        self.assertIn('scope_retry_at', self.links()[0])
+
+        # Git confirms the second attempt.
+        self.folder.return_value = '/work/my tree'
+        self.head = self.NEXT
+        self.scope.side_effect = None
+        self.scope.return_value = dict(commit=self.NEXT, dirty=False, mark='new tree', folder='/work/my tree')
+        wall.return_value += 10
+        self.observe(elapsed=10)
+        self.alert.assert_not_called()
+        self.assert_deferred_request(self.NEXT)
+
+    def test_second_commit_attempt_after_an_aborted_one_gets_its_own_scope_wait(self):
+        for wait in ('commit', 'change'):
+            with self.subTest(wait=wait):
+                self.defer_between_polls('claude', wait)
+                unchanged = self.scope.return_value
+                with own_time(review_links, time=Mock(return_value=self.notice_at + 1)) as wall:
+                    self.unconfirmed_attempt()
+                    self.observe(elapsed=0)
+                    self.assertIn('scope_since', self.links()[0])
+
+                    # The attempt is aborted: the work is as it was at the deferral.
+                    self.folder.return_value = '/work/my tree'
+                    self.scope.side_effect = None
+                    self.scope.return_value = unchanged
+                    wall.return_value += 10
+                    self.observe(elapsed=10)
+                    self.send.assert_not_called()
+                    self.assertNotIn('scope_since', self.links()[0])
+
+                    self.second_attempt_gets_its_own_scope_wait(wait, wall)
+
+    def test_commit_attempt_after_a_scope_read_outage_gets_its_own_scope_wait(self):
+        for wait in ('commit', 'change'):
+            with self.subTest(wait=wait):
+                self.defer_between_polls('claude', wait)
+                with own_time(review_links, time=Mock(return_value=self.notice_at + 1)) as wall:
+                    # An earlier unconfirmed attempt left a timer. Then Git shows a new HEAD but the scope read fails.
+                    self.unconfirmed_attempt()
+                    self.observe(elapsed=0)
+                    self.assertIn('scope_since', self.links()[0])
+                    self.folder.return_value = '/work/my tree'
+                    self.head = self.NEXT
+                    self.scope.side_effect = OSError('Git is unavailable')
+                    wall.return_value += 10
+                    self.observe(elapsed=10)
+                    self.send.assert_not_called()
+                    self.assertNotIn('scope_since', self.links()[0])
+                    self.head = self.HASH
+
+                    self.second_attempt_gets_its_own_scope_wait(wait, wall)
+
     def test_unreadable_turn_does_not_pause_cap_when_an_unconfirmed_gate_row_times_out(self):
         self.observe_working_during_deferral('commit')
         self.change_deferred_work('commit')
@@ -6958,7 +7025,7 @@ class ReviewLinksTests(unittest.TestCase):
             self.observe(elapsed=0)  # The scope callback still gives the original worktree.
             self.send.assert_not_called()
             self.assertIn('deferred', self.links()[0])
-            self.assertIn('scope_retry_at', self.links()[0])
+            self.assertNotIn('scope_since', self.links()[0])  # a probe starts no scope timer for a failed read
 
             self.scope.return_value = dict(commit=self.NEXT, dirty=False, mark='new tree', folder=selected)
             wall.return_value += 10
