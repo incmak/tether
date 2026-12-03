@@ -100,7 +100,7 @@ export function AccountLogin({ agent, api, account, onDone }: { agent: 'claude' 
     </>}
     {state?.message && !active && !choosing && <p className={state.phase === 'failed' ? 'error' : 'hint'} role={state.phase === 'failed' ? 'alert' : 'status'}>{state.message}</p>}
     {/* A private sign-in folder that the server could not delete yet: retrying is the same request as Cancel. */}
-    {state?.cleanup && !active && !choosing && <button type="button" className="secondary" disabled={pending} onClick={() => void run('cancel')}>{pending ? 'Cleaning up…' : 'Clean up'}</button>}
+    {state?.cleanup && !active && <button type="button" className="secondary" disabled={pending} onClick={() => void run('cancel')}>{pending ? 'Cleaning up…' : 'Clean up'}</button>}
     {note && <p className="hint" role="status">{note}</p>}
     {(error || pollError) && <p className="error" role="alert">{error || pollError}</p>}
   </div>

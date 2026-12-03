@@ -514,6 +514,41 @@ class LoginTests(unittest.TestCase):
                 self.assertEqual(self.runner.cancel(agent), login.empty('idle', 'Cleaned up.'))
                 self.assertFalse(home.exists())
 
+    def test_startup_keeps_session_target_when_stop_fails(self):
+        # A failed kill-session must not drop the target: Clean up retries the stop, then the delete.
+        self.binary.return_value = '/fake/ccswap'
+        login.threading.Thread.return_value.start.side_effect = OSError('thread limit')
+        for agent, fail_new in (('claude', True), ('codex', False)):
+            with self.subTest(agent=agent):
+                kills = []
+
+                def tmux(*args, **kwargs):
+                    if args[0] == 'new-session':
+                        if fail_new:
+                            raise RuntimeError('Could not reach the login session.')
+                        return '$1'
+                    if args[0] == 'kill-session':
+                        kills.append(args[2])
+                        if len(kills) == 1:
+                            raise RuntimeError('Could not reach the login session.')
+                    return ''
+
+                target = '=tether-login-' + agent if fail_new else '$1'
+                with patch.object(self.runner, 'tmux', side_effect=tmux):
+                    with self.assertRaisesRegex(RuntimeError, 'Clean up, then try again'):
+                        self.runner.start(agent)
+                    flow = self.runner.flows[agent]
+                    home = Path(flow['home'])
+                    self.assertEqual(flow['session'], target)
+                    self.assertTrue(home.is_dir())
+                    self.assertTrue(self.runner.state(agent)['cleanup'])
+                    with self.assertRaisesRegex(ValueError, 'Try Clean up again'):
+                        self.runner.start(agent)
+                    self.assertEqual(self.runner.cancel(agent), login.empty('idle', 'Cleaned up.'))
+                self.assertEqual(kills, [target, target])
+                self.assertIsNone(flow['session'])
+                self.assertFalse(home.exists())
+
     def test_sweep_only_removes_abandoned_pid_owned_folders(self):
         _, owned = self.add_flow('claude')
         parent = self.root / 'cache/login-homes'

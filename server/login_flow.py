@@ -136,6 +136,8 @@ class LoginRunner:
             old = self.flows.get(agent)
             if old and old['state']['phase'] == 'saving':
                 raise ValueError('Tether is saving a new account. Try again in a moment.')
+            if old and old['session'] and old['state']['phase'] == 'failed':
+                raise ValueError('Tether could not stop the last sign-in. Try Clean up again.')
             if old and old['session']:
                 raise ValueError('A sign-in is already active. Cancel it before starting again.')
             if old and old['home']:
@@ -174,14 +176,17 @@ class LoginRunner:
                 except Exception:
                     raise RuntimeError('Could not start the login watcher.') from None
             except RuntimeError:
+                # Keep the session target and the folder until tmux confirms the stop and the delete works.
+                target = flow['session'] or '=' + name
                 try:
-                    self.tmux('kill-session', '-t', flow['session'] or '=' + name, missing_ok=True)
+                    self.tmux('kill-session', '-t', target, missing_ok=True)
                 except RuntimeError:
-                    pass
-                flow['session'] = None
-                if not self.remove_home(flow):
+                    flow['session'] = target
+                else:
+                    flow['session'] = None
+                if flow['session'] or not self.remove_home(flow):
                     message = 'Could not start sign-in. Clean up, then try again.'
-                    flow['state'] = empty('failed', message, home=flow['home'])
+                    flow['state'] = dict(empty('failed', message, home=flow['home']), cleanup=True)
                     self.flows[agent] = flow
                     raise RuntimeError(message) from None
                 raise
