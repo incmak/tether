@@ -45,6 +45,7 @@ import activity
 import broadcast
 import catalog
 import claude_probe
+import claude_canary
 import claude_hooks
 import ask_bridge
 import footer
@@ -87,6 +88,7 @@ import suggest_groups
 import suggest_names
 import thread_started
 import shell_log
+import send_timing
 import terminal_replies
 import side_question
 import reply_preview
@@ -193,7 +195,7 @@ def live_ancestors(host):
     if not re.fullmatch(r'[a-z0-9.-]{1,253}', name):
         return "'none'"
     return ' '.join(['https://%s http://%s:%d https://%s:%d' % (name, name, MAIN_PORT, name, MAIN_PORT)] + prefs_sync.host_origins())
-SEND_LOCK = threading.Lock()
+SEND_LOCK = send_timing.SendLock()
 side_question.SEND_LOCK = SEND_LOCK  # the copy key waits for a message that Tether types
 WATCHING = {}
 WATCHED = {}
@@ -769,6 +771,10 @@ def monitor_notices():
             time.sleep(2)
             continue
         _observe_push(entries)
+        try:
+            claude_canary.CANARY.observe(entries, lambda payload: push.send_all(payload, False))
+        except Exception as exc:
+            print(f'Claude canary observe failed: {exc!r}', file=sys.stderr)
         REVIEW_PARSERS.prune({entry['id'] for entry in entries})
         review_links.observe(entries, shared_status, partial(review_send, receipt=True), last_reply,
                              alert=review_alert, work_mark=review_work_mark, review_reply=review_reply,
@@ -1196,7 +1202,7 @@ def session_row(entry):
     context = None if codex_fresh else session_context_percent(entry)
     return dict({key: entry.get(key) for key in ('id', 'tmux_session', 'label', 'agent', 'thread', 'writable', 'pane_name', 'tmux_pane_name', 'pane_icon', 'agent_name', 'codex_profile', 'worktree', 'group', 'role')},
                 **({'coordinator': entry['coordinator']} if entry.get('coordinator') in coordinator.MODES else {}),
-                dir=home_path(tab_folder(entry)), **status, **timeline(entry['id']), needs=needs.summary(status), context_percent=context,
+                dir=home_path(tab_folder(entry)), **status, **timeline(entry['id']), needs=None if entry.get('canary') else needs.summary(status), context_percent=context,
                 ask=attention.STORE.ask(entry['id'], entry.get('thread')),
                 brief=tab_brief.public(tab_brief.STORE.get(entry.get('thread'))) if entry.get('thread') else None)
 
@@ -2094,7 +2100,8 @@ def submit_locked(message, config, *, user=False, exact=False):
     if marker:
         continuations.stage(config, wrapped, marker)
     started = time.time()
-    delivery = terminal_submit(config, wrapped)
+    with send_timing.phase('submit'):
+        delivery = terminal_submit(config, wrapped)
     pane, thread = config['id'], helper_tabs.verified_thread(config)
     TASK_SEND_AT[pane] = time.monotonic()
     if user:
@@ -2130,7 +2137,9 @@ def send_text(config, message, state=None, *, held=False, user=False, exact=Fals
     agent was working or 'submitted' if idle. Antigravity raises DeliveryUnknown if a prompt has no receipt.
     held: the caller already holds SEND_LOCK.
     exact: deliver an approved text without the composer's normalization or added context."""
-    state = state or live_status(config)['state']
+    if not state:
+        with send_timing.phase('status'):
+            state = live_status(config)['state']
     if not exact and config['agent'] == 'codex' and re.match(r'/ls(\s|$)', message.strip()):
         message = '!' + message.strip()[1:]   # Codex has no /ls; "!ls" runs it in the shell
     # Exact drafts read the transcript. A busy pane is still showing the current turn's output.
@@ -2436,6 +2445,8 @@ class Handler(BaseHTTPRequestHandler):
                     and accepts_gzip(request.get('Accept-Encoding'))):
                 data = gzip.compress(data, compresslevel=6, mtime=0)
                 headers['Content-Encoding'] = 'gzip'
+        if (timing := send_timing.header()) is not None:
+            headers['Server-Timing'] = timing
         self.send_response(status)
         self.send_header('Content-Type', content_type + '; charset=utf-8')
         if status != 304:  # a 304 may only repeat the 200's length (RFC 9110 8.6), so it sends none
@@ -3279,6 +3290,7 @@ class Handler(BaseHTTPRequestHandler):
         except (OSError, ValueError, subprocess.TimeoutExpired, subprocess.CalledProcessError):
             self.respond(503, {'error': 'The conversation is currently unavailable.'})
 
+    @send_timing.timed_post
     def do_POST(self):
         if self.path in ('/mobile/api/office/open', '/mobile/api/files/save'):
             text_save = self.path == '/mobile/api/files/save'
@@ -4059,7 +4071,8 @@ class Handler(BaseHTTPRequestHandler):
                 label = body.get('label')
                 if not isinstance(label, str) or not label.strip():
                     raise ValueError('Refresh the page, then choose the model again.')
-            config = choose(body.get('session'), allow_stale=False)
+            with send_timing.phase('choose'):
+                config = choose(body.get('session'), allow_stale=False)
             if (self.path != '/mobile/api/subagent-stop' or 'thread' in body) and body.get('thread') != config.get('thread'):
                 self.respond(409, {'error': 'This session changed conversations. Reload its tab before sending.'})
                 return

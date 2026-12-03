@@ -2,6 +2,7 @@
 import unittest_isolated  # noqa: F401  (B290: isolate before fixtures)
 from contextlib import redirect_stderr, redirect_stdout
 from copy import deepcopy
+import dataclasses
 import io
 import json
 from pathlib import Path
@@ -124,6 +125,30 @@ class IntentEvalTests(unittest.TestCase):
             result, _ = self.run_script(example, drop, reply, data=data)
             self.assertEqual(result['fails'], {'blocked': 1})
             self.assertIsNone(result['samples'][0]['proposal'])
+
+    def test_drop_yes_naming_another_topic_reads_back_for_a_plain_yes(self):
+        # B506: as in the runtime, a yes that names another saved topic deletes nothing and gets a plain-yes read-back.
+        notes = [{'topic': 'Auth', 'notes': ['Keep the token check.']}, {'topic': 'IT', 'notes': ['Order laptops.']}]
+        topics = [dict(id=f'T{i}', title=item['topic'], state='open', updated=0,
+                       notes=[{'text': text} for text in item['notes']]) for i, item in enumerate(notes, 1)]
+        proposal = friday.drop_readback_proposal({'topic': 'auth'}, 0, topics)
+        pending = {field.name: getattr(proposal, field.name) for field in dataclasses.fields(proposal)
+                   if field.name not in ('turn', 'heard')}
+        history = [{'role': 'user', 'content': 'drop the auth notes'}, assistant(friday.send_readback(proposal))]
+        drop = assistant(tool_calls=[call('drop_notes', topic='auth')])
+        for answer, plain_yes in (('Yes, delete IT.', True), ('Yes', False)):
+            with self.subTest(answer=answer):
+                example = case('drop_notes', group='topic_notes', user=answer, history=history,
+                               pending=pending, topic_notes=notes)
+                result, _ = self.run_script(example, drop, assistant('Deleted the Auth notes.'))
+                sample, = result['samples']
+                if plain_yes:
+                    self.assertEqual(sample['actions'], [])
+                    self.assertEqual(sample['reply'], 'Not deleted yet. Should I delete Auth and its note? '
+                                                      'Your answer could name another topic. Just yes or no?')
+                else:
+                    action, = sample['actions']
+                    self.assertEqual((action['name'], action['args']['id']), ('drop_notes', 'T1'))
 
     def test_draft_intent_cases_use_fixed_readbacks_and_reject_ordinary_sends(self):
         data = evaluation.load_fixture(evaluation.DEFAULT_CASES)

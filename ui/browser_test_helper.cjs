@@ -139,6 +139,12 @@ function shotsDir(name, ...sub) {
   return path.join(os.tmpdir(), 'tether-ui-shots', name, ...sub)
 }
 
+// Playwright 1.56 opens a browser-wide CDP session before it attaches to a page.
+// Tether permits commands on the already attached page and denies browser-wide sessions.
+function pageCdp(page) {
+  return page._connection.toImpl(page).delegate._mainFrameSession._client
+}
+
 // Mirror the stored copy returned by the prefs API. Create one store for each page or case.
 function prefsStore({ prefs = {}, version = 1, zone = 'UTC' } = {}) {
   const get = () => ({ prefs, version, zone: prefs.timeZone ?? zone })
@@ -157,4 +163,4 @@ const emptyApiFixtures = {
   undo: { entries: [], next_undo: null, next_redo: null, next_undo_label: null, next_redo_label: null },
 }
 
-module.exports = { getBrowser, guardCrashScreen, allowCrashScreen, sharedEndpoint, serveLocal, shotsDir, prefsStore, emptyApiFixtures }
+module.exports = { getBrowser, guardCrashScreen, allowCrashScreen, sharedEndpoint, serveLocal, shotsDir, prefsStore, emptyApiFixtures, pageCdp }

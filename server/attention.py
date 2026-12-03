@@ -337,7 +337,7 @@ class Attention:
         moved, followups = False, []
         for entry in entries:
             pane = entry['id']
-            if entry.get('agent') in AGENTS and PANE.fullmatch(pane) and not entry.get('ambiguous'):
+            if entry.get('agent') in AGENTS and PANE.fullmatch(pane) and not (entry.get('ambiguous') or entry.get('canary')):
                 live[pane] = None if entry.get('pending_conversation') else (entry.get('thread') or None)
         with self.lock:
             changed = self._needs_save
