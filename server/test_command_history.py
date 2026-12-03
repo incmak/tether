@@ -1,4 +1,5 @@
 import unittest_isolated  # noqa: F401  (B290: isolate before fixtures)
+from contextlib import contextmanager
 from datetime import datetime, timezone
 import fcntl
 from http.client import HTTPMessage
@@ -488,6 +489,37 @@ class RouteTests(HistoryFixture):
                 expected = dict(page, facets=summary) if flag == '&facets=1' else page
                 self.assertEqual(self.request(history.PATH + query + flag, headers=self.browser, method='GET'),
                                  (200, expected))
+
+    def read_with_append_after_first_hold(self, query):
+        reading = history._reading
+        appended = False
+
+        @contextmanager
+        def append_after_read():
+            nonlocal appended
+            with reading() as directory:
+                yield directory
+            if not appended:
+                appended = True
+                history.append(entry('appended-during-get'))
+
+        with patch.object(history, '_reading', append_after_read):
+            status, answer = self.request(history.PATH + query, headers=self.browser, method='GET')
+        self.assertEqual(status, 200)
+        self.assertTrue(appended, 'The fixture must append after the first read hold')
+        return answer
+
+    def test_browser_list_and_facets_share_the_empty_store_snapshot(self):
+        answer = self.read_with_append_after_first_hold('?facets=1')
+        self.assertEqual(answer['entries'], [])
+        self.assertEqual(len(answer['entries']), answer['facets']['total'],
+                         'The facets saw an append after the list read')
+
+    def test_browser_filtered_list_and_facets_share_the_store_snapshot(self):
+        history.append(entry('already-saved'))
+        answer = self.read_with_append_after_first_hold('?q=calendar&facets=1')
+        self.assertEqual(answer['entries'], [])
+        self.assertEqual(answer['facets']['total'], 1, 'The facets saw an append after the filtered list read')
 
     def test_browser_list_and_facets_leave_missing_and_existing_stores_unchanged(self):
         config = self.root / 'read-only'

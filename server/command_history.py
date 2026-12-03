@@ -223,6 +223,11 @@ def _cursor(before):
 
 
 def search(query='', channel=None, failed=False, project=None, before=None, limit=50, tokens=False):
+    with _reading() as directory:
+        return _search(directory, query, channel, failed, project, before, limit, tokens)
+
+
+def _search(directory, query, channel, failed, project, before, limit, tokens):
     older_than = _cursor(before) if before is not None else None
     limit = min(limit, 50)
     if limit <= 0:
@@ -237,15 +242,14 @@ def search(query='', channel=None, failed=False, project=None, before=None, limi
                 and (not word or _matches(entry, word)))
 
     entries = []
-    with _reading() as directory:
-        for path in _month_files(directory) if directory else ():
-            # With tokens, each entry carries the token of its stored line, for a row delete (see confirmation).
-            candidates = ((dict(entry, token=line_token(raw)) if tokens else entry)
-                          for raw, entry in _lines(path) if entry is not None and matches(entry))
-            entries.extend(nlargest(limit + 1 - len(entries), candidates, key=_entry_key))
-            if len(entries) > limit:
-                moment, entry_id = _entry_key(entries[limit - 1])
-                return {'entries': entries[:limit], 'next': f'{moment}:{entry_id}'}
+    for path in _month_files(directory) if directory else ():
+        # With tokens, each entry carries the token of its stored line, for a row delete (see confirmation).
+        candidates = ((dict(entry, token=line_token(raw)) if tokens else entry)
+                      for raw, entry in _lines(path) if entry is not None and matches(entry))
+        entries.extend(nlargest(limit + 1 - len(entries), candidates, key=_entry_key))
+        if len(entries) > limit:
+            moment, entry_id = _entry_key(entries[limit - 1])
+            return {'entries': entries[:limit], 'next': f'{moment}:{entry_id}'}
     return {'entries': entries, 'next': None}
 
 
@@ -287,24 +291,28 @@ def clear_leftovers():
 
 
 def facets():
+    with _reading() as directory:
+        return _facets(directory)
+
+
+def _facets(directory):
     projects = Counter()
     total = unreadable = 0
     oldest = newest = None
-    with _reading() as directory:
-        for path in _month_files(directory) if directory else ():
-            for _, entry in _lines(path):
-                if entry is None:
-                    unreadable += 1
-                    continue
-                total += 1
-                project = entry.get('project')
-                if project:
-                    projects[project] += 1
-                moment = entry['time']
-                if oldest is None or moment < oldest:
-                    oldest = moment
-                if newest is None or moment > newest:
-                    newest = moment
+    for path in _month_files(directory) if directory else ():
+        for _, entry in _lines(path):
+            if entry is None:
+                unreadable += 1
+                continue
+            total += 1
+            project = entry.get('project')
+            if project:
+                projects[project] += 1
+            moment = entry['time']
+            if oldest is None or moment < oldest:
+                oldest = moment
+            if newest is None or moment > newest:
+                newest = moment
     return {'total': total, 'projects': [{'name': name, 'count': projects[name]}
                                          for name in sorted(projects, key=str.casefold)],
             'oldest': oldest, 'newest': newest, 'unreadable': unreadable}
@@ -554,10 +562,12 @@ def get(handler):
     query = parse_qs(urlsplit(handler.path).query, keep_blank_values=True)
     param = lambda name, default=None: query.get(name, [default])[0]
     try:
-        result = search(query=param('q', ''), channel=param('channel') or None, failed=param('failed') == '1',
-                        project=param('project') or None, before=param('before') or None, tokens=True)
-        if param('facets') == '1':
-            result['facets'] = facets()
+        # The list and its totals come from one read, so an entry added meanwhile is in both or in neither.
+        with _reading() as directory:
+            result = _search(directory, param('q', ''), param('channel') or None, param('failed') == '1',
+                             param('project') or None, param('before') or None, 50, True)
+            if param('facets') == '1':
+                result['facets'] = _facets(directory)
     except ValueError:
         handler.respond(400, {'error': 'Invalid history search.'})
     except OSError:

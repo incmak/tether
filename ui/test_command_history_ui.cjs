@@ -88,7 +88,10 @@ function expectedDay(timeZone = zone) {
   return { today, scope: { from: today, to: today, zone: timeZone } }
 }
 
-function historyFixture({ records = entries, unreadable = [], failGet = false, failDelete = false, partialDelete = false, conflict = false, pageSize = 0, omitTokenFor } = {}) {
+function historyFixture({
+  records = entries, unreadable = [], failGet = false, failGetAfterDelete = false, failDelete = false,
+  partialDelete = false, conflict = false, pageSize = 0, omitTokenFor,
+} = {}) {
   let all = records.map(entry => ({ ...entry }))
   const requests = []
   function replaceWords({ id, time }, text) {
@@ -169,6 +172,7 @@ function historyFixture({ records = entries, unreadable = [], failGet = false, f
     if (failDelete) return { status: 503, json: { error: 'Fixture delete failure.' } }
     all = all.filter(entry => !matches.includes(entry))
     if (scope.all) unreadable = []
+    if (failGetAfterDelete) failGet = true
     return { json: { removed: matches.length, unreadable: damaged.length } }
   }
   return { respond, requests, replaceWords, get records() { return all } }
@@ -539,6 +543,73 @@ async function main() {
         await notice.getByText(/^The delete did not finish\./).waitFor()
         const errorCopies = (await section.innerText()).split(error).length - 1
         assert.equal(errorCopies, 1, 'The command history section repeats the server error')
+      })
+      await check('a failed row delete keeps focus inside the unchanged row after reload', {
+        failDelete: true,
+      }, async () => {
+        const question = await rowQuestion()
+        const button = question.getByRole('button', { name: 'Delete', exact: true })
+        await button.focus()
+        await focused(button)
+        const deletion = historyResponse('POST', 'command-history/delete')
+        const reload = historyResponse('GET', 'command-history')
+        const pending = holdResponse('command-history/delete')
+        await button.click()
+        await pending.requested
+        await question.getByRole('button', { name: 'Deleting…', exact: true }).waitFor()
+        pending.release()
+        const rejected = await deletion
+        assert.equal(rejected.status(), 503)
+        assert.deepEqual(await rejected.json(), { error: 'Fixture delete failure.' })
+        const reloaded = await reload
+        assert.equal(reloaded.status(), 200)
+        assert.equal(await reloaded.finished(), null)
+        await status('The delete did not finish. The list shows what is left.')
+        assert.deepEqual(await exchange.locator('.history-words').allTextContents(), ['Set a reminder.', 'Your reminder is set.'])
+        await page.evaluate(() => new Promise(resolve => requestAnimationFrame(resolve)))
+        const rowControls = exchange.getByRole('button', { name: /^(Cancel|Delete|Delete this exchange)$/ })
+        assert.deepEqual({
+          focusOnBody: await page.evaluate(() => document.activeElement === document.body),
+          rowControlFocused: await rowControls.and(page.locator(':focus')).count() === 1,
+        }, { focusOnBody: false, rowControlFocused: true }, 'The failed delete lost focus from the unchanged row')
+      })
+      await check('a partial row delete focuses its trash button when the row moves to the previous day', {
+        records: [
+          { ...entries[0], time: Date.parse('2026-11-01T00:00:10Z') },
+          { ...entries[1], time: Date.parse('2026-10-31T23:59:50Z') },
+        ],
+        timeZone: 'UTC', partialDelete: true,
+      }, async () => {
+        const dayHeading = section.locator('.audit-day h4')
+        await section.getByRole('heading', { name: 'Today', exact: true }).waitFor()
+        assert.deepEqual(await dayHeading.allTextContents(), ['Today'])
+        assert.equal(await rows.count(), 1)
+        const key = await exchange.getAttribute('data-key')
+        const question = await rowQuestion()
+        const button = question.getByRole('button', { name: 'Delete', exact: true })
+        await button.focus()
+        await focused(button)
+        const deletion = historyResponse('POST', 'command-history/delete')
+        const pending = holdResponse('command-history/delete')
+        await button.click()
+        await pending.requested
+        await question.getByRole('button', { name: 'Deleting…', exact: true }).waitFor()
+        pending.release()
+        const rejected = await deletion
+        assert.equal(rejected.status(), 503)
+        assert.deepEqual(await rejected.json(), { error: partialDeleteError })
+        await section.getByRole('heading', { name: 'Yesterday', exact: true }).waitFor()
+        assert.deepEqual(await dayHeading.allTextContents(), ['Yesterday'])
+        assert.equal(await rows.count(), 1)
+        assert.equal(await exchange.getAttribute('data-key'), key)
+        assert.deepEqual(await exchange.locator('.history-words').allTextContents(), ['Set a reminder.'])
+        const trash = exchange.getByRole('button', { name: 'Delete this entry', exact: true })
+        await trash.waitFor()
+        await page.evaluate(() => new Promise(resolve => requestAnimationFrame(resolve)))
+        assert.deepEqual({
+          focusOnBody: await page.evaluate(() => document.activeElement === document.body),
+          trashFocused: await trash.and(page.locator(':focus')).count() === 1,
+        }, { focusOnBody: false, trashFocused: true }, 'The row moved to the previous day without restoring focus to its trash button')
       })
       await check('a partial row delete keeps its count visible after the exchange changes', {
         records: crossMonthExchange, partialDelete: true,
@@ -936,6 +1007,38 @@ async function main() {
         await exchange.waitFor()
         assert.deepEqual(reads(), [{ facets: '1' }, { facets: '1' }])
         assert.equal(await alert.count(), 0)
+      })
+      await check('a reload failure after deleting the last row shows Retry before the empty state', {
+        records: entries.slice(0, 2), failGetAfterDelete: true,
+      }, async () => {
+        const question = await rowQuestion()
+        assert.equal(await rows.count(), 1)
+        const deletion = historyResponse('POST', 'command-history/delete')
+        const reload = historyResponse('GET', 'command-history')
+        await question.getByRole('button', { name: 'Delete', exact: true }).click()
+        assert.equal((await deletion).status(), 200)
+        const failedLoad = await reload
+        assert.equal(failedLoad.status(), 503)
+        assert.deepEqual(await failedLoad.json(), { error: 'Fixture load failure.' })
+        await status('Deleted 2 entries.')
+        assert.deepEqual(reads(), [{ facets: '1' }, { facets: '1' }])
+        await page.evaluate(() => new Promise(resolve => requestAnimationFrame(resolve)))
+
+        const alert = section.getByRole('alert').filter({ hasText: 'Fixture load failure.' })
+        const retry = alert.getByRole('button', { name: 'Retry', exact: true })
+        const empty = section.getByRole('heading', { name: 'No commands yet', exact: true })
+        assert.deepEqual({
+          loadErrorVisible: await alert.isVisible(),
+          retryVisible: await retry.isVisible(),
+          emptyVisible: await empty.isVisible(),
+        }, { loadErrorVisible: true, retryVisible: true, emptyVisible: false }, 'The failed reload showed an empty history instead of the load error and Retry')
+
+        const retryLoad = historyResponse('GET', 'command-history')
+        await retry.click()
+        assert.equal((await retryLoad).status(), 200)
+        await empty.waitFor()
+        assert.equal(await alert.isVisible(), false)
+        assert.deepEqual(reads(), [{ facets: '1' }, { facets: '1' }, { facets: '1' }])
       })
       await check('Load more sends the cursor and appends rows without duplicates', { pageSize: 3 }, async () => {
         await exchange.waitFor()

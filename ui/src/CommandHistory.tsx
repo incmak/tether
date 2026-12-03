@@ -249,16 +249,20 @@ export function CommandHistory({ api }: { api: Api }) {
     if (!document.activeElement || document.activeElement === document.body) { heading.current?.focus(); refocus.current = false }
   })
 
-  // After a failed row delete, its row returns focus to its delete button when the question closes (Row). If the
-  // reload removed the row instead, focus goes to the heading. Focus that is anywhere else stays.
+  // After a failed row delete, focus never stays on the page body (the disabled Delete button, a reload that moves
+  // the row to another day and so remounts it). It goes to the row: its delete button, or the first enabled button of
+  // its open question. If the reload removed the row, it goes to the heading. Focus moved elsewhere stays there.
   const refocusRow = useRef('')
   useEffect(() => {
     const key = refocusRow.current
     if (!key) return
-    const active = document.activeElement
-    if (active && active !== document.body) { refocusRow.current = ''; return }
     const rows = heading.current?.closest('section')?.querySelectorAll<HTMLElement>('.history-row') ?? []
-    if (![...rows].some(row => row.dataset.key === key)) { heading.current?.focus(); refocusRow.current = '' }
+    const row = [...rows].find(item => item.dataset.key === key)
+    const active = document.activeElement
+    if (active && active !== document.body) { if (!row?.contains(active)) refocusRow.current = ''; return }
+    if (!row) { heading.current?.focus(); refocusRow.current = ''; return }
+    const target = row.querySelector<HTMLButtonElement>('.history-delete') ?? [...row.querySelectorAll<HTMLButtonElement>('button')].find(button => !button.disabled)
+    target?.focus()
   })
   useEffect(() => { const timer = setTimeout(() => setQuery(text.trim()), 250); return () => clearTimeout(timer) }, [text])
   const path = useCallback((before?: string) => {
@@ -325,6 +329,7 @@ export function CommandHistory({ api }: { api: Api }) {
     const confirm = confirmation(exchange.entries)
     if (!confirm) { question(records, { busy: false, error: 'This entry came without its check. Reload the list, then try again.' }); return }
     question(records, { busy: true, error: '' })
+    refocusRow.current = ''
     try {
       // Each shown record by id and time, with their token: the server deletes these and nothing else.
       const shown = exchange.entries.map(entry => ({ id: entry.id, time: entry.time }))
@@ -380,7 +385,9 @@ export function CommandHistory({ api }: { api: Api }) {
   }
 
   let body
-  if (!live && error) body = <div className="audit-state" role="alert"><p className="error">Could not load the command history. {error}</p><button type="button" className="secondary" onClick={() => setReload(value => value + 1)}><RotateCw size={15} aria-hidden="true" />Retry</button></div>
+  // A failed load shows its error and Retry whenever no rows are on screen: an empty list from before the failure
+  // (a delete removed the last row) is not known to be empty.
+  if (error && (!live || !groups.length)) body = <div className="audit-state" role="alert"><p className="error">Could not load the command history. {error}</p><button type="button" className="secondary" onClick={() => setReload(value => value + 1)}><RotateCw size={15} aria-hidden="true" />Retry</button></div>
   else if (!live) body = <SkeletonRows count={5} label="Loading the command history" className="audit-skeleton" icon={false} />
   else if (!groups.length && !filtered && unreadable) body = <div className="audit-state audit-empty">
     <h4>No readable commands</h4>
@@ -402,7 +409,7 @@ export function CommandHistory({ api }: { api: Api }) {
       <h4>{dayHeading(day[0].time, now, zone)}</h4>
       <ul className="audit-list">{day.map(exchange => <Row key={exchange.key} exchange={exchange}
         asking={!!questions[rowRecords(exchange)]} busy={!!questions[rowRecords(exchange)]?.busy} error={questions[rowRecords(exchange)]?.error ?? ''}
-        onAsk={() => { refocus.current = false; setNotice(''); closeIdle(); question(rowRecords(exchange), { busy: false, error: '' }) }} onCancel={() => question(rowRecords(exchange), null)} onDelete={() => void deleteOne(exchange, groups.indexOf(exchange))} />)}</ul>
+        onAsk={() => { refocus.current = false; refocusRow.current = ''; setNotice(''); closeIdle(); question(rowRecords(exchange), { busy: false, error: '' }) }} onCancel={() => question(rowRecords(exchange), null)} onDelete={() => void deleteOne(exchange, groups.indexOf(exchange))} />)}</ul>
     </li>)}</ol>
     {more && more !== 'loading' && <p className="error" role="alert">Could not load more. {more}</p>}
     {live.next ? <button type="button" className="secondary audit-more" disabled={more === 'loading'} onClick={() => void loadMore()}>{more === 'loading' ? 'Loading…' : more ? 'Try again' : 'Load more'}</button>
