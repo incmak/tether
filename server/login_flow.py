@@ -21,6 +21,7 @@ ANSI = re.compile(r'\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07]*(?:\x07|\x1b\\))')
 LIMIT = 600
 URL_PART = re.compile(r"^[A-Za-z0-9%._~:/?#\[\]@!$&'()*+,;=-]+$")
 CODE_ERROR = re.compile(r'invalid (?:authentication |authorization |sign.in )?code|code (?:is )?(?:invalid|expired)|authentication failed|sign.in failed', re.I)
+CLEANUP_ERROR = 'Tether could not delete the last sign-in folder. Try Clean up again.'
 
 
 def agent_name(agent):
@@ -79,8 +80,9 @@ def parse_screen(agent, screen):
     return {'url': url, 'user_code': code.group(1) if code else None}
 
 
-def empty(phase='idle', message=''):
-    return {'phase': phase, 'url': None, 'user_code': None, 'message': message, 'account': None}
+def empty(phase='idle', message='', *, home=None, account=None):
+    return {'phase': phase, 'url': None, 'user_code': None, 'message': message, 'account': account,
+            'cleanup': bool(home) and phase != 'saving'}
 
 
 class LoginRunner:
@@ -118,7 +120,7 @@ class LoginRunner:
         try:
             result = subprocess.run([paths.TMUX, '-L', self.socket, '-f', '/dev/null', *args],
                                     capture_output=True, text=True, timeout=5, env=env)
-        except (OSError, subprocess.SubprocessError):
+        except (OSError, UnicodeError, subprocess.SubprocessError):
             raise RuntimeError('Could not reach the login session.') from None
         if result.returncode:
             if missing_ok and re.search(r"can't find session|no server running|No such file or directory", result.stderr or ''):
@@ -129,9 +131,6 @@ class LoginRunner:
     def start(self, agent, method=None, email=None, mode=None):
         if mode not in (None, 'add'):
             raise ValueError('Select a sign-in mode.')
-        tool = saved_accounts.binary()
-        if mode == 'add' and not tool:
-            raise ValueError('ccswap is not installed on the server any more. Reload Plan usage.')
         argv = command(agent, method, email)
         with self.lock:
             old = self.flows.get(agent)
@@ -140,7 +139,12 @@ class LoginRunner:
             if old and old['session']:
                 raise ValueError('A sign-in is already active. Cancel it before starting again.')
             if old and old['home']:
-                raise ValueError('Cancel to finish cleaning up before starting another sign-in.')
+                if not self.remove_home(old):
+                    raise ValueError(CLEANUP_ERROR)
+                old['state'] = empty('idle', 'Cleaned up.')
+            tool = saved_accounts.binary()
+            if mode == 'add' and not tool:
+                raise ValueError('ccswap is not installed on the server any more. Reload Plan usage.')
             home = None
             env = ['env', 'BROWSER=true']
             if tool:
@@ -156,28 +160,32 @@ class LoginRunner:
             # Set remain-on-exit before exec, so an early CLI failure still has a reliable exit status.
             setup = shlex.join([paths.TMUX, '-L', self.socket, 'set-option', '-p', 'remain-on-exit', 'on'])
             script = setup + ' && exec ' + shlex.join([*env, *argv])
+            name = 'tether-login-' + agent
+            flow = {'session': None, 'home': home, 'deadline': time.monotonic() + LIMIT,
+                    'state': empty('waiting_browser', 'Starting sign-in…', home=home), 'submitted': False}
             try:
-                session = self.tmux('new-session', '-d', '-P', '-F', '#{session_id}', '-s', 'tether-login-' + agent,
+                session = self.tmux('new-session', '-d', '-P', '-F', '#{session_id}', '-s', name,
                                     '-x', '300', '-y', '60', script)
                 if not re.fullmatch(r'\$\d+', session):
                     raise RuntimeError('Could not create the login session.')
-            except RuntimeError:
-                if home:
-                    shutil.rmtree(home, ignore_errors=True)
-                raise
-            flow = {'session': session, 'home': home, 'deadline': time.monotonic() + LIMIT,
-                    'state': empty('waiting_browser', 'Starting sign-in…'), 'submitted': False}
-            self.flows[agent] = flow
-            try:
-                threading.Thread(target=self.watch, args=(agent, flow), daemon=True, name='login-' + agent).start()
-            except Exception:
+                flow['session'] = session
                 try:
-                    self.tmux('kill-session', '-t', session, missing_ok=True)
+                    threading.Thread(target=self.watch, args=(agent, flow), daemon=True, name='login-' + agent).start()
+                except Exception:
+                    raise RuntimeError('Could not start the login watcher.') from None
+            except RuntimeError:
+                try:
+                    self.tmux('kill-session', '-t', flow['session'] or '=' + name, missing_ok=True)
                 except RuntimeError:
                     pass
-                self.remove_home(flow)
-                del self.flows[agent]
-                raise RuntimeError('Could not start the login watcher.') from None
+                flow['session'] = None
+                if not self.remove_home(flow):
+                    message = 'Could not start sign-in. Clean up, then try again.'
+                    flow['state'] = empty('failed', message, home=flow['home'])
+                    self.flows[agent] = flow
+                    raise RuntimeError(message) from None
+                raise
+            self.flows[agent] = flow
             return dict(flow['state'])
 
     @staticmethod
@@ -198,8 +206,11 @@ class LoginRunner:
             self.tmux('kill-session', '-t', flow['session'], missing_ok=True)
             flow['session'] = None
         if phase != 'saving' and not self.remove_home(flow):
-            message += ' Cancel to finish cleaning up.'
-        flow['state'] = dict(empty(phase, message), account=account)
+            if phase == 'idle':
+                phase, message = 'failed', CLEANUP_ERROR
+            else:
+                message += ' Cancel to finish cleaning up.'
+        flow['state'] = empty(phase, message, home=flow['home'], account=account)
 
     def update(self, agent, flow):
         if not flow['session']:
@@ -217,18 +228,23 @@ class LoginRunner:
                 self.finish(flow, 'done' if success else 'failed', 'Signed in.' if success else 'Sign-in failed. Try again.',
                             getattr(accounts, agent)() if success else None)
             return
-        screen = self.tmux('capture-pane', '-p', '-J', '-S', '-200', '-t', target)
-        failed_code = bool(CODE_ERROR.search(screen))
-        if flow['submitted'] and failed_code:
-            self.finish(flow, 'failed', 'Sign-in code failed. Start sign-in again.')
+        # Only the visible Claude pane can authorize input. Keep history for Codex's device code.
+        history = ('-S', '-200') if agent == 'codex' else ()
+        screen = self.tmux('capture-pane', '-p', '-J', *history, '-t', target)
+        if flow['submitted']:
+            if CODE_ERROR.search(screen):
+                self.finish(flow, 'failed', 'Sign-in code failed. Start sign-in again.')
             return
-        if not flow['submitted'] or failed_code:
-            parsed = parse_screen(agent, screen)
-            flow['state'].update({key: value or flow['state'][key] for key, value in parsed.items()})
-            ready = flow['state']['url']
-            flow['state'].update(phase='waiting_code' if agent == 'claude' and ready else 'waiting_browser',
-                                 message='Sign-in code failed. Check the code and try again.' if failed_code else
-                                 ('Open the sign-in link, then paste the code here.' if agent == 'claude' else 'Open the sign-in link and enter the device code.') if ready else 'Waiting for the CLI sign-in link…')
+        parsed = parse_screen(agent, screen)
+        flow['state'].update({key: value or flow['state'][key] for key, value in parsed.items()})
+        phase, message = 'waiting_browser', 'Waiting for the CLI sign-in link…'
+        if agent == 'claude':
+            prompt = ANSI.sub('', screen).rstrip().rpartition('\n')[2].strip()
+            if parsed['url'] and prompt == 'Paste code here if prompted >':
+                phase, message = 'waiting_code', 'Open the sign-in link, then paste the code here.'
+        elif flow['state']['url']:
+            message = 'Open the sign-in link and enter the device code.'
+        flow['state'].update(phase=phase, message=message)
 
     def watch(self, agent, flow):
         while True:
@@ -240,7 +256,7 @@ class LoginRunner:
                     try:
                         self.finish(flow, 'failed', 'The login session stopped. Try again.')
                     except RuntimeError:
-                        flow['state'] = empty('failed', 'Could not close the login session. Cancel to retry.')
+                        flow['state'] = empty('failed', 'Could not close the login session. Cancel to retry.', home=flow['home'])
                 if flow['state']['phase'] == 'saving':
                     home = flow['home']
                     break
@@ -282,7 +298,7 @@ class LoginRunner:
             flow = self.flows.get(agent)
             if flow:
                 if flow['state']['phase'] != 'saving':
-                    self.finish(flow, 'idle', 'Sign-in cancelled.')
+                    self.finish(flow, 'idle', 'Cleaned up.' if flow['home'] else 'Sign-in cancelled.')
                 return dict(flow['state'])
             return empty()
 

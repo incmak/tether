@@ -3,6 +3,7 @@ import base64
 import json
 import os
 from pathlib import Path
+import tomllib
 
 import paths
 
@@ -31,12 +32,30 @@ def codex_home(home=None):
     return Path(os.path.expanduser(configured)) if configured else paths.CODEX
 
 
+def codex_file_store(home):
+    config = home / 'config.toml'
+    try:
+        config.lstat()
+    except FileNotFoundError:
+        return True
+    except OSError:
+        return False
+    try:
+        with config.open('rb') as file:
+            return tomllib.load(file).get('cli_auth_credentials_store', 'file') == 'file'
+    except (OSError, ValueError):
+        return False
+
+
 def live_login_empty(agent):
     if agent == 'claude':
         config, credentials = claude_homes()
         files = (config / '.claude.json', credentials / '.credentials.json', credentials / '.config.json')
     else:
-        files = (codex_home() / 'auth.json',)
+        home = codex_home()
+        if not codex_file_store(home):
+            return False
+        files = (home / 'auth.json',)
     for file in files:
         try:
             file.lstat()

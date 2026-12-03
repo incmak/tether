@@ -8,7 +8,7 @@ import { useHost } from './host'
 import { LoginLink } from './LoginLink'
 import { CopyButton } from './Messages'
 
-type LoginState = { phase: 'idle' | 'waiting_code' | 'waiting_browser' | 'saving' | 'done' | 'failed'; url: string | null; user_code: string | null; message: string; account: UsageAccount | null }
+type LoginState = { phase: 'idle' | 'waiting_code' | 'waiting_browser' | 'saving' | 'done' | 'failed'; url: string | null; user_code: string | null; message: string; account: UsageAccount | null; cleanup?: boolean }
 
 // With ccswap on the server, "Add account" signs in inside a private folder and saves the new account for switching.
 // The account in use stays in use. Without ccswap, a sign-in replaces the login of every session (the old flow).
@@ -99,6 +99,8 @@ export function AccountLogin({ agent, api, account, onDone }: { agent: 'claude' 
       {state.phase !== 'saving' && <button type="button" className="secondary" disabled={pending} onClick={() => void run('cancel')}>Cancel</button>}
     </>}
     {state?.message && !active && !choosing && <p className={state.phase === 'failed' ? 'error' : 'hint'} role={state.phase === 'failed' ? 'alert' : 'status'}>{state.message}</p>}
+    {/* A private sign-in folder that the server could not delete yet: retrying is the same request as Cancel. */}
+    {state?.cleanup && !active && !choosing && <button type="button" className="secondary" disabled={pending} onClick={() => void run('cancel')}>{pending ? 'Cleaning up…' : 'Clean up'}</button>}
     {note && <p className="hint" role="status">{note}</p>}
     {(error || pollError) && <p className="error" role="alert">{error || pollError}</p>}
   </div>

@@ -107,6 +107,14 @@ class SavedAccounts(unittest.TestCase):
         self.assertEqual(out['claude'][1]['windows'], [{'label': '5h', 'percent': 0.0, 'resets_at': None}, {'label': '7d', 'percent': 99.0, 'resets_at': None}])
         self.assertEqual(out['codex'][0]['plan'], 'pro')
 
+    def test_snapshot_uses_current_ccswap_availability(self):
+        cached = saved_accounts.listing(self.runner([]))
+        self.assertEqual(saved_accounts.snapshot(), cached)
+        with patch.object(saved_accounts, 'binary', return_value=None):
+            self.assertEqual(saved_accounts.snapshot(), {'available': False, 'claude': [], 'codex': []})
+            saved_accounts.listing(self.runner([]))
+        self.assertEqual(saved_accounts.snapshot(), {'available': True, 'claude': [], 'codex': []})
+
     def test_switch_runs_the_right_command(self):
         calls = []
         saved_accounts.switch('claude', 2, self.runner(calls))

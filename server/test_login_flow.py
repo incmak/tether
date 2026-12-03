@@ -194,6 +194,29 @@ class LoginTests(unittest.TestCase):
             self.runner.code('codex', 'valid')
         self.assertFalse(any(argv[5] == 'send-keys' for argv, _ in self.calls))
 
+    def test_code_requires_a_fresh_url_and_empty_prompt(self):
+        for fixture in ('claude.txt', 'claude_2.1.335_private_home.txt'):
+            good = (FIXTURES / fixture).read_text().rstrip()
+            for changed in (good.replace('Paste code here if prompted >', 'Enter credentials >'),
+                            'Paste code here if prompted >',
+                            good + '\n❯ ready',
+                            good + ' existing draft'):
+                with self.subTest(fixture=fixture, changed=changed):
+                    self.screen = good
+                    self.start()
+                    try:
+                        self.assertEqual(self.runner.state('claude')['phase'], 'waiting_code')
+                        self.screen = changed
+                        with self.assertRaisesRegex(ValueError, r'^The login session is not waiting for a code\.$'):
+                            self.runner.code('claude', 'fixture-code')
+                        state = self.runner.state('claude')
+                        self.assertEqual(state['phase'], 'waiting_browser')
+                        self.assertEqual(state['message'], 'Waiting for the CLI sign-in link…')
+                    finally:
+                        self.runner.cancel('claude')
+        self.assertFalse(any(argv[5] == 'send-keys' for argv, _ in self.calls))
+        self.assertTrue(all('-S' not in argv for argv, _ in self.calls if argv[5] == 'capture-pane'))
+
     def test_duplicate_start_does_not_kill_any_session(self):
         self.start()
         with self.assertRaises(ValueError):
@@ -376,6 +399,41 @@ class LoginTests(unittest.TestCase):
                     finally:
                         evidence.unlink()
 
+    def test_codex_unknown_credentials_store_skips_live_add_and_switch(self):
+        live = self.root / 'codex-profile'
+        live.mkdir()
+        config = live / 'config.toml'
+        for value in ('"keyring"', '"auto"', '"other"', 'false', '['):
+            for stale_file in (False, True):
+                with self.subTest(value=value, stale_file=stale_file):
+                    self.saves.clear()
+                    config.write_text(f'cli_auth_credentials_store = {value}\n')
+                    if stale_file:
+                        self.write_account('codex', live, 'stale@example.com')
+                    else:
+                        (live / 'auth.json').unlink(missing_ok=True)
+                    with patch.dict(os.environ, CODEX_HOME=str(live)):
+                        self.assertFalse(login.accounts.live_login_empty('codex'))
+                        flow, home = self.add_flow('codex')
+                        account = self.write_account('codex', home, 'new@example.com')
+                        self.runner.watch('codex', flow)
+                    self.assertEqual(self.runner.state('codex'), dict(login.empty('done',
+                        'Saved new@example.com. Press Use to switch to it.'), account=account))
+                    self.assert_save_calls('codex', home, [['add'], ['list', '--json']])
+                    self.assertEqual(saved_accounts.switched_at('codex'), 0)
+
+    def test_codex_only_empty_file_store_allows_auto_activation(self):
+        live = login.paths.CODEX
+        live.mkdir(parents=True)
+        config = live / 'config.toml'
+        for content in (b'', b'cli_auth_credentials_store = "file"\n', b'\xff'):
+            with self.subTest(content=content):
+                config.write_bytes(content)
+                self.assertEqual(login.accounts.live_login_empty('codex'), content != b'\xff')
+        config.unlink()
+        config.mkdir()
+        self.assertFalse(login.accounts.live_login_empty('codex'))
+
     def test_add_failure_messages_and_cleanup(self):
         for agent in saved_accounts.AGENTS:
             for failure, live, calls, phase, message in (
@@ -427,6 +485,34 @@ class LoginTests(unittest.TestCase):
                 self.assertEqual(self.calls[-1][0][5:], ['kill-session', '-t', '$1'])
                 self.assertFalse(list((self.root / 'cache/login-homes').iterdir()))
                 self.assertEqual(self.runner.state(agent), login.empty())
+
+    def test_startup_keeps_home_when_cleanup_fails(self):
+        self.binary.return_value = '/fake/ccswap'
+        login.threading.Thread.return_value.start.side_effect = OSError('thread limit')
+        start_message = 'Could not start sign-in. Clean up, then try again.'
+        for agent, fail_tmux in (('claude', True), ('codex', False)):
+            with self.subTest(agent=agent):
+                def tmux(*args, **kwargs):
+                    if fail_tmux and args[0] == 'new-session':
+                        raise RuntimeError('Could not reach the login session.')
+                    return '$1' if args[0] == 'new-session' else ''
+
+                with patch.object(self.runner, 'tmux', side_effect=tmux) as mocked_tmux, \
+                        patch.object(login.shutil, 'rmtree', side_effect=PermissionError):
+                    with self.assertRaises(RuntimeError):
+                        self.runner.start(agent)
+                    mocked_tmux.assert_called_with('kill-session', '-t',
+                        '=tether-login-' + agent if fail_tmux else '$1', missing_ok=True)
+                    flow = self.runner.flows[agent]
+                    self.assertIsNone(flow['session'])
+                    home = Path(flow['home'])
+                    self.assertTrue(home.is_dir())
+                    state = self.runner.state(agent)
+                    self.assertEqual((state['phase'], state['message'], state['cleanup']), ('failed', start_message, True))
+                    self.assertTrue(self.runner.cancel(agent)['cleanup'])
+                    self.assertEqual(flow['home'], str(home))
+                self.assertEqual(self.runner.cancel(agent), login.empty('idle', 'Cleaned up.'))
+                self.assertFalse(home.exists())
 
     def test_sweep_only_removes_abandoned_pid_owned_folders(self):
         _, owned = self.add_flow('claude')
@@ -513,20 +599,28 @@ class LoginTests(unittest.TestCase):
         for agent, phase in (('claude', 'done'), ('codex', 'failed')):
             with self.subTest(agent=agent, phase=phase):
                 flow, home = self.add_flow(agent)
+                self.assertIs(self.runner.state(agent)['cleanup'], True)
                 result = (phase, 'Save result.', {'email': 'new@example.com', 'plan': None} if phase == 'done' else None)
                 self.runner.save = Mock(return_value=result)
-                with patch.object(login.shutil, 'rmtree', side_effect=PermissionError):
+                with patch.object(login.shutil, 'rmtree', side_effect=PermissionError) as remove:
                     self.runner.watch(agent, flow)
+                    remove.assert_called_once_with(str(home))
+                    self.assertEqual(self.runner.state(agent), dict(login.empty(phase,
+                        'Save result. Cancel to finish cleaning up.'), account=result[2], cleanup=True))
+                    with self.assertRaisesRegex(ValueError, r'^Tether could not delete the last sign-in folder\. Try Clean up again\.$'):
+                        self.runner.start(agent)
+                    self.assertEqual(remove.call_count, 2)
+                    self.assertTrue(self.runner.cancel(agent)['cleanup'])
+                    self.assertEqual(remove.call_count, 3)
                 self.runner.save.assert_called_once_with(agent, str(home))
-                self.assertEqual(self.runner.state(agent), dict(login.empty(phase,
-                    'Save result. Cancel to finish cleaning up.'), account=result[2]))
                 self.assertEqual(flow['home'], str(home))
                 self.assertTrue(home.exists())
-                with self.assertRaisesRegex(ValueError, 'Cancel to finish cleaning up'):
-                    self.runner.start(agent)
-                self.assertEqual(self.runner.cancel(agent), login.empty('idle', 'Sign-in cancelled.'))
-                self.assertIsNone(flow['home'])
+                if agent == 'claude':
+                    self.assertEqual(self.runner.cancel(agent), login.empty('idle', 'Cleaned up.'))
+                else:
+                    self.assertEqual(self.runner.start(agent)['phase'], 'waiting_browser')
                 self.assertFalse(home.exists())
+                self.assertIsNone(flow['home'])
 
     def test_ccswap_failure_does_not_echo_credentials_to_login_state(self):
         for agent, failure, channel, credential in (

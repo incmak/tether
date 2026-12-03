@@ -85,9 +85,12 @@ def switched_at(agent) -> float:
 
 def snapshot():
     """Passive reads never start ccswap: even `list` can rotate Claude credentials."""
+    available = bool(binary())
     with _snapshot_lock:
         current = _snapshot
-    return current or {'available': bool(binary()), 'claude': [], 'codex': []}
+    if available and current and current['available']:
+        return current
+    return {'available': available, 'claude': [], 'codex': []}
 
 
 def binary():
@@ -215,7 +218,11 @@ def add_from_home(agent, home, run=subprocess.run):
         return 'failed', 'The sign-in did not leave a login Tether can save. Nothing changed.', None
     email = account['email']
     with LOCKS[agent]:
-        live = read_account()
+        if agent == 'codex':
+            live_home = accounts.codex_home()
+            live = read_account(live_home) if accounts.codex_file_store(live_home) else None
+        else:
+            live = read_account()
         try:
             command = [require_tool(), *(['codex'] if agent == 'codex' else [])]
             invoke(run, [*command, 'add'], stdin=subprocess.DEVNULL,
