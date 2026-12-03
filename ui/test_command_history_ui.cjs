@@ -469,18 +469,49 @@ async function main() {
           }, 'Row A’s delete changed row B’s question, focus, or the scope of the error')
         })
       }
-      await check('inline delete 503 reloads the list and reports the server error in the page status', { failDelete: true }, async () => {
+      await check('deleting the first row of a day keeps focus on the second row’s Delete button', {
+        records: entries.slice(0, 3),
+      }, async () => {
+        const firstQuestion = await rowQuestion()
+        const secondRow = rows.filter({ hasText: 'Open the notes.' })
+        const secondQuestion = secondRow.getByRole('group', { name: 'Delete this entry?' })
+        const secondDelete = secondQuestion.getByRole('button', { name: 'Delete', exact: true })
+        const deletion = holdResponse('command-history/delete')
+        await firstQuestion.getByRole('button', { name: 'Delete', exact: true }).click()
+        await deletion.requested
+        await secondRow.getByRole('button', { name: 'Delete this entry', exact: true }).click()
+        await focused(secondQuestion.getByRole('button', { name: 'Cancel', exact: true }))
+        await secondDelete.focus()
+        await focused(secondDelete)
+
+        deletion.release()
+        await status('Deleted 2 entries.')
+        await exchange.waitFor({ state: 'hidden' })
+        await page.evaluate(() => new Promise(resolve => requestAnimationFrame(resolve)))
+        assert.equal(await secondQuestion.isVisible(), true, 'The second row’s question closed')
+        assert.deepEqual(await page.locator(':focus').allTextContents(), ['Delete'], 'Focus moved off the second row’s Delete button')
+      })
+      await check('inline delete 503 reloads the list and reports the unfinished delete in the page status', { failDelete: true }, async () => {
         const question = await rowQuestion()
         const listReload = historyResponse('GET', 'command-history')
         await question.getByRole('button', { name: 'Delete', exact: true }).click()
         const alert = exchange.getByRole('alert').getByText('Could not delete. Fixture delete failure.', { exact: true })
         await alert.waitFor()
         // The page status says it in other words, so the row's alert is the only copy of the error text.
-        await status('The delete did not finish. Fixture delete failure.')
+        await status('The delete did not finish. The list shows what is left.')
         assert.equal((await listReload).ok(), true)
         assert.deepEqual(reads(), [{ facets: '1' }, { facets: '1' }])
         assert.equal(await exchange.locator('.history-words').count(), 2)
         assert.deepEqual(bodies('delete'), [exchangeDelete])
+      })
+      await check('inline delete 503 shows the server error only once', { failDelete: true }, async () => {
+        const error = 'Fixture delete failure.'
+        const question = await rowQuestion()
+        await question.getByRole('button', { name: 'Delete', exact: true }).click()
+        await question.getByRole('alert').getByText(`Could not delete. ${error}`, { exact: true }).waitFor()
+        await notice.getByText(/^The delete did not finish\./).waitFor()
+        const errorCopies = (await section.innerText()).split(error).length - 1
+        assert.equal(errorCopies, 1, 'The command history section repeats the server error')
       })
       await check('inline delete 409 shows the row alert and reloads the list', { conflict: true }, async () => {
         const question = await rowQuestion()
@@ -847,6 +878,36 @@ async function main() {
           'Set a reminder.', 'Your reminder is set.', 'Open the notes.', 'Check the calendar.',
         ])
         assert.equal(await rows.count(), 3)
+      })
+      await check('a row delete refresh keeps the loaded second page and its open question', {
+        records: entries.slice(1), pageSize: 1,
+      }, async () => {
+        const firstRow = rows.filter({ hasText: 'Set a reminder.' })
+        const lastRow = rows.filter({ hasText: 'Check the calendar.' })
+        const lastQuestion = lastRow.getByRole('group', { name: 'Delete this entry?' })
+        const more = section.getByRole('button', { name: 'Load more', exact: true })
+        await more.waitFor()
+        assert.deepEqual(await rows.locator('.history-words').allTextContents(), ['Set a reminder.'])
+        await more.click()
+        await lastRow.waitFor()
+        await firstRow.getByRole('button', { name: 'Delete this entry', exact: true }).click()
+        const deletion = holdResponse('command-history/delete')
+        await firstRow.getByRole('group', { name: 'Delete this entry?' }).getByRole('button', { name: 'Delete', exact: true }).click()
+        await deletion.requested
+        await lastRow.getByRole('button', { name: 'Delete this entry', exact: true }).click()
+        await lastQuestion.waitFor()
+
+        deletion.release()
+        await status('Deleted 1 entry.')
+        // The list refresh updates the total. The delete response alone only removes the first row.
+        await section.getByText(/\b2 entries since\b/).waitFor()
+        assert.deepEqual({
+          words: await rows.locator('.history-words').allTextContents(),
+          questionVisible: await lastQuestion.isVisible(),
+        }, {
+          words: ['Open the notes.', 'Check the calendar.'],
+          questionVisible: true,
+        }, 'The refresh dropped loaded rows or closed the second page’s question')
       })
       await check('Load more closes the answer row question and returns focus to its trash button', { pageSize: 1 }, async () => {
         const answerRow = rows.filter({ hasText: 'Your reminder is set.' })

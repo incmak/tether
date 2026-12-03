@@ -758,6 +758,54 @@ class RouteTests(HistoryFixture):
             self.assertEqual((status, answer['removed']), (200, 0))
         self.assertFalse(month.exists())
 
+    def test_everything_counts_confirms_and_removes_leftover_staging_lines(self):
+        moment = self.now.return_value
+        records = [entry(f'staging-{index}', project='Studio', time=moment) for index in (1, 2)]
+        raw = ''.join(json.dumps(record) + '\n' for record in records).encode()
+        everything = {'all': True}
+        selectors = (
+            {'project': 'Studio'},
+            {'keyword': 'build'},
+            {'from': '2026-11-01', 'to': '2026-11-01', 'zone': 'UTC'},
+            {'entries': [{'id': record['id'], 'time': moment} for record in records]},
+        )
+        for name in ('tmpab12cd34', '.staging-a1_b2.jsonl'):
+            config = self.root / name
+            directory = config / 'command'
+            directory.mkdir(parents=True)
+            leftover = directory / name
+            leftover.write_bytes(raw)
+            with patch.object(paths, 'CONFIG', config):
+                with self.subTest(name=name, check='facets'):
+                    status, answer = self.request(history.PATH + '?facets=1', headers=self.browser, method='GET')
+                    self.assertEqual((status, answer['entries'], answer['facets']['total'],
+                                      answer['facets']['unreadable']), (200, [], 0, 2))
+
+                for selector in selectors:
+                    with self.subTest(name=name, selector=selector):
+                        status, count = self.request(history.COUNT_PATH, selector, self.browser)
+                        self.assertEqual((status, count['matches'], count['unreadable']), (200, 0, 0))
+
+                status, count = self.request(history.COUNT_PATH, everything, self.browser)
+                with self.subTest(name=name, check='count'):
+                    self.assertRegex(count['confirm'], r'^[0-9a-f]{64}$')
+                    self.assertEqual((status, count), (200, {'matches': 0, 'unreadable': 2, 'confirm': count['confirm']}))
+
+                with self.subTest(name=name, check='delete'):
+                    payload = dict(everything, confirm=count['confirm'])
+                    result = self.request(history.DELETE_PATH, payload, self.browser)
+                    self.assertEqual((result, leftover.exists()), ((200, {'removed': 0, 'unreadable': 2}), False))
+
+        with self.subTest(check='stale confirmation'):
+            seen = self.confirmed(everything)
+            leftover = self.directory / '.staging-new.jsonl'
+            leftover.write_bytes(raw)
+            refreshed = self.confirmed(everything)
+            status, _ = self.request(history.DELETE_PATH, seen, self.browser)
+            self.assertEqual((status, refreshed['confirm'] != seen['confirm']), (409, True),
+                             'A new staging file must change the token and reject the old delete')
+            self.assertEqual(leftover.read_bytes(), raw)
+
     def test_browser_delete_counts_unreadable_lines_only_for_everything(self):
         history.append(entry('studio-1', project='Studio'))
         history.append(entry('home-001', project='Home'))

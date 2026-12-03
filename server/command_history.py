@@ -245,6 +245,19 @@ def search(query='', channel=None, failed=False, project=None, before=None, limi
     return {'entries': entries, 'next': None}
 
 
+def _leftovers(directory):
+    """Staging copies left by a delete that stopped part way (a crash, a failed cleanup, or an older version). They
+    can still hold private words. Writers hold the store lock while their own staging files exist, so a reader never
+    sees those. Leftovers count as unreadable lines: only Everything shows and deletes them."""
+    return sorted(path for path in directory.iterdir() if STAGING.fullmatch(path.name))
+
+
+def _leftover_lines(directory):
+    for path in _leftovers(directory):
+        with path.open('rb') as file:
+            yield from file
+
+
 def facets():
     projects = Counter()
     total = unreadable = 0
@@ -264,6 +277,7 @@ def facets():
                     oldest = moment
                 if newest is None or moment > newest:
                     newest = moment
+        unreadable += sum(1 for _ in _leftover_lines(directory)) if directory else 0
     return {'total': total, 'projects': [{'name': name, 'count': projects[name]}
                                          for name in sorted(projects, key=str.casefold)],
             'oldest': oldest, 'newest': newest, 'unreadable': unreadable}
@@ -287,6 +301,10 @@ def _matching(directory, matches):
                     unreadable += 1
             elif matches is None or matches(entry):
                 tokens.append(line_token(raw))
+    if matches is None:
+        for raw in _leftover_lines(directory):
+            tokens.append(line_token(raw))
+            unreadable += 1
     return tokens, unreadable
 
 
@@ -311,11 +329,9 @@ def count(matches):
 
 
 def _clear_staging(directory):
-    # A delete that stopped part way (a crash, a failed cleanup) can leave staging copies that still hold history.
-    # The month files are the truth, so each delete removes these first.
-    for path in directory.iterdir():
-        if STAGING.fullmatch(path.name):
-            path.unlink(missing_ok=True)
+    # The month files are the truth, so each delete removes leftover staging copies (see _leftovers).
+    for path in _leftovers(directory):
+        path.unlink(missing_ok=True)
 
 
 def _erase(matches, *, all_entries=False, confirm=None):
@@ -329,12 +345,16 @@ def _erase(matches, *, all_entries=False, confirm=None):
     touched = False
     staged = []
     with _locked() as directory:
-        _clear_staging(directory)
         # The person confirmed these records. If any came, went or changed since, delete nothing.
         if confirm is not None:
             tokens, _ = _matching(directory, None if all_entries else matches)
             if not hmac.compare_digest(confirmation(tokens), confirm):
                 raise Changed(len(tokens))
+        # Everything counts leftover staging lines as unreadable lines it removed; other deletes remove them quietly.
+        if all_entries:
+            unreadable = sum(1 for _ in _leftover_lines(directory))
+        _clear_staging(directory)
+        touched = unreadable > 0
         plans = []
         try:
             for path in _month_files(directory):

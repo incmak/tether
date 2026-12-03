@@ -47,14 +47,15 @@ function Row({ exchange, asking, busy, error, onAsk, onCancel, onDelete }: {
   const date = new Date(first.time)
   const cancel = useRef<HTMLButtonElement>(null)
   const ask = useRef<HTMLButtonElement>(null)
-  const wasAsking = useRef(false)
+  // A row that mounts with its question open (its day group changed) leaves focus where it is.
+  const wasAsking = useRef(asking)
   const row = useRef<HTMLLIElement>(null)
   // Focus follows the question: to Cancel when it opens, back to the delete button when it closes, unless focus has
   // moved on (to another row's question, say).
   useEffect(() => {
     const active = document.activeElement
-    if (asking) cancel.current?.focus()
-    else if (wasAsking.current && (!active || active === document.body || row.current?.contains(active))) ask.current?.focus()
+    if (asking && !wasAsking.current) cancel.current?.focus()
+    else if (!asking && wasAsking.current && (!active || active === document.body || row.current?.contains(active))) ask.current?.focus()
     wasAsking.current = asking
   }, [asking])
   const what = exchange.entries.length === 1 ? 'entry' : 'exchange'
@@ -256,13 +257,27 @@ export function CommandHistory({ api }: { api: Api }) {
   const list = `${query}\n${project}`
   const key = `${list}\n${reload}`
 
+  // How many rows of this list are on screen: a reload (after a delete, say) asks for as many again, so rows from
+  // Load more and their open questions stay.
+  const loaded = useRef<{ list: string; count: number } | null>(null)
+  useEffect(() => { loaded.current = page ? { list: page.query, count: page.entries.length } : null }, [page])
   useEffect(() => {
     const controller = new AbortController()
-    api<HistoryPage>(path(), undefined, controller.signal).then(answer => {
-      setPage({ query: list, entries: rows(answer), next: answer.next ?? null })
+    const want = loaded.current?.list === list ? loaded.current.count : 0
+    void (async () => {
+      const answer = await api<HistoryPage>(path(), undefined, controller.signal)
+      let entries = rows(answer), next = answer.next ?? null
+      while (next && entries.length < want) {
+        const more = await api<HistoryPage>(path(next), undefined, controller.signal)
+        const seen = new Set(entries.map(recordKey))
+        entries = [...entries, ...rows(more).filter(entry => !seen.has(recordKey(entry)))]
+        next = more.next ?? null
+      }
+      if (controller.signal.aborted) return
+      setPage({ query: list, entries, next })
       setFailure(null)
       if (answer.facets && Array.isArray(answer.facets.projects)) setFacets(answer.facets)
-    }, reason => { if (!controller.signal.aborted) setFailure({ key, text: failed(reason) }) })
+    })().catch(reason => { if (!controller.signal.aborted) setFailure({ key, text: failed(reason) }) })
     return () => controller.abort()
   }, [api, path, list, key])
 
@@ -316,7 +331,7 @@ export function CommandHistory({ api }: { api: Api }) {
     } catch (failure) {
       // The reload can change the row's records; the question then closes, so the page status says it too.
       // Any failure reloads: an error part way can still have deleted some records (the server says how many).
-      setNotice(changed(failure) ? 'That entry changed on the server, so nothing was deleted. Check it, then delete again.' : `The delete did not finish. ${failed(failure)}`)
+      setNotice(changed(failure) ? 'That entry changed on the server, so nothing was deleted. Check it, then delete again.' : 'The delete did not finish. The list shows what is left.')
       setReload(value => value + 1)
       question(records, { busy: false, error: changed(failure) ? 'This entry changed on the server. The list is reloading.' : failed(failure) })
     }
@@ -359,7 +374,7 @@ export function CommandHistory({ api }: { api: Api }) {
       const last = days[days.length - 1]
       if (last && sameDay(last[0].time, exchange.time, zone)) last.push(exchange); else days.push([exchange])
       return days
-    }, []).map(day => <li key={day[0].key} className="audit-day">
+    }, []).map(day => <li key={dayKey(day[0].time, zone)} className="audit-day">
       <h4>{dayHeading(day[0].time, now, zone)}</h4>
       <ul className="audit-list">{day.map(exchange => <Row key={exchange.key} exchange={exchange}
         asking={!!questions[rowRecords(exchange)]} busy={!!questions[rowRecords(exchange)]?.busy} error={questions[rowRecords(exchange)]?.error ?? ''}
