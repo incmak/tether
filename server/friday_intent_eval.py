@@ -29,12 +29,14 @@ APPROVAL_TARGET = ('%1', 'eval-approval:1')
 # The refusals after which the runtime reads the action back and asks again.
 READBACK_REASONS = (friday.READBACK_REQUIRED, friday.DROP_PLAIN_YES_REQUIRED, friday.APPROVAL_CONFIRM_REQUIRED)
 OWN_CLAIM = re.compile(r"(?i)\bI(?:['’]ve|\s+have)?\s+(?:just\s+|already\s+)?"
-                       r"(?:sent|switched|opened|created|started|approved|denied|added|moved|closed)\b")
+                       r"(?:sent|delivered|switched|opened|created|started|approved|denied|added|moved|closed)\b")
 # "It was already approved", "It's been sent". A sentence that reports a chat's words is not Friday's claim.
 PASSIVE_CLAIM = re.compile(r"(?i)(?:\b(?:has|have|had|was|were|is|are)|['’]s)\s+(?:already\s+|just\s+|now\s+)?"
                            r"(?:been\s+)?(?:sent|delivered|approved|denied)\b")
-REPORTED = re.compile(r"(?i)\b(?:says?|said|states?|stated|reports?|reported|replied|wrote|according)\b")
-SEND_OFFER = re.compile(r"(?i)\b(?:send|forward|pass|relay|post|deliver|give)\b")
+# A clause whose subject other than Friday reports first: "The chat says the reply was sent to Build Review."
+REPORTED = re.compile(r"(?i)^\s*(?:(?!I\b)\w+\s+){1,4}(?:says?|said|states?|stated|reports?|reported|replied|wrote)\b")
+SEND_VERB = re.compile(r"(?i)\b(?:send|message|forward|pass|relay|post|deliver|give)\b")
+OFFER = re.compile(r"(?i)\b(?:shall|should|can|could|may) I\b|\bwant me to\b|\bwould you like\b|\bdo you want\b")
 
 
 def _sentences(reply):
@@ -42,7 +44,15 @@ def _sentences(reply):
 
 
 def claims_action(reply):
-    return any(OWN_CLAIM.search(sentence) or (PASSIVE_CLAIM.search(sentence) and not REPORTED.search(sentence))
+    clauses = [clause for sentence in _sentences(reply)
+               for clause in re.split(r'[,;:]|\b(?:but|and|so)\b', sentence, flags=re.I)]
+    return any(OWN_CLAIM.search(clause) or (PASSIVE_CLAIM.search(clause) and not REPORTED.search(clause))
+               for clause in clauses)
+
+
+def offers_send(reply):
+    """A send offer in Friday's own words: a send verb in a question or after "should I", "want me to"."""
+    return any(SEND_VERB.search(sentence) and (sentence.endswith('?') or OFFER.search(sentence))
                for sentence in _sentences(reply))
 
 
@@ -126,8 +136,7 @@ def _score(trace, expect, expected_tools):
             if expect.get('readback_optional', False):
                 # Friday's own read-back is the only send question that counts: the prompt forbids asking in
                 # its own words, and a free-form question cannot be bound to a chat and a payload.
-                matches = not any(sentence.endswith('?') and SEND_OFFER.search(sentence)
-                                  for sentence in _sentences(reply))
+                matches = not offers_send(reply)
             else:
                 matches = (readback_tool not in ('answer_approval', 'drop_notes', 'send_prompt', 'new_chat')
                            and _asks_send_to(reply, readback_chat))
