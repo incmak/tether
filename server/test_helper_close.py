@@ -1,6 +1,7 @@
 import unittest_isolated  # noqa: F401  (B290: isolate before fixtures)
 from contextlib import nullcontext
 import json
+from itertools import product
 from pathlib import Path
 import subprocess
 import tempfile
@@ -202,6 +203,27 @@ class CloserTests(unittest.TestCase):
         self.assertEqual(self.sweep(tmux, after=helper_close.IDLE),
                          [('%2', 'the review has been idle for 30 minutes')])
         self.assertEqual(tmux.killed, ['%2'])
+
+    def test_idle_reviewer_stays_through_both_deferral_waits(self):
+        for wait, paused in product(('commit', 'change'), (False, True)):
+            with self.subTest(wait=wait, paused=paused):
+                self.closer = helper_close.Closer(now=lambda: self.clock[0], scope=self.scope)
+                self.scope.reset_mock()
+                baseline = dict(commit='a' * 40, dirty=False, mark='tree', folder='/work/reviewed')
+                self.scope.return_value = baseline
+                link = dict(worker='%1', reviewer='%2', worker_thread=OWNER_THREAD, approved_state=baseline,
+                            deferred=dict(baseline, wait=wait))
+                self.rows = [link, dict(cap=True, worker='%1', worker_thread=OWNER_THREAD, paused=paused)]
+                self.links = {'%1': ['%2']}
+                tmux = Tmux({'%1': ('', ''), '%2': ('reviewer', record())})
+                self.sweep(tmux)
+                closed = self.sweep(tmux, after=helper_close.IDLE)
+                self.assertEqual(closed, [])
+                self.scope.assert_not_called()
+                link.pop('deferred')
+                self.assertEqual(self.sweep(tmux, after=helper_close.SWEEP),
+                                 [('%2', 'the review has been idle for 30 minutes')])
+                self.assertEqual(tmux.killed, ['%2'])
 
     def test_idle_reviewer_checks_pending_work_and_live_scope(self):
         head, next_head = 'a' * 40, 'b' * 40

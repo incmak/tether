@@ -130,7 +130,7 @@ const colorRatios = chip => chip.evaluate(el => {
 async function desktop(browser) {
   const context = await browser.newContext({ viewport: { width: 1280, height: 900 }, serviceWorkers: 'block' })
   try {
-    const { page, writes, errors, setLive } = await setup(context)
+    const { page, writes, errors, setLive } = await setup(context, { saved: { tabFit: 'scroll' } })
     const rail = page.locator('.app-rail')
     const group = rail.getByRole('group', { name: 'History' })
     const layoutButton = rail.getByRole('button', { name: /^Layout:/ })
@@ -140,8 +140,8 @@ async function desktop(browser) {
     const strip = page.getByRole('toolbar', { name: 'Recent tabs', exact: true })
     const choices = page.locator('.recent-tabs-row').getByRole('group', { name: 'Layout choices' })
     const chips = strip.locator('.recent-open')
-    const chip = name => strip.getByRole('button', { name, exact: true })
-    const labels = () => chips.allTextContents()
+    const chip = name => strip.getByRole('button', { name: name + ', project', exact: true })
+    const labels = () => chips.locator('.recent-name').allTextContents()
     const sidebar = page.locator('aside.sidebar')
     const row = id => sidebar.locator(`[data-select-pane="${id}"]`)
     const menu = page.getByRole('dialog', { name: 'Search', exact: true })
@@ -201,7 +201,7 @@ async function desktop(browser) {
     await toggle.click()
     await current(names[0])
     assert.equal(await hide.getAttribute('aria-controls'), 'tabs-and-layout-strip')
-    assert.equal(await page.locator('.recent-tabs-row').evaluate(row => row.getBoundingClientRect().height), 30)
+    assert.equal(await page.locator('.recent-tabs-row').evaluate(row => row.getBoundingClientRect().height), 32)
     assert.equal(await page.locator('.workspace > .recent-tabs-row:first-child').count(), 1)
     assert.deepEqual(await labelsAndState(choices.getByRole('button')), expectedChoices)
     const split = choices.getByRole('button', { name: /^Show 2 side by side/ })
@@ -254,7 +254,7 @@ async function desktop(browser) {
     assert.equal(await strip.evaluate(el => el.contains(document.activeElement)), false)
     assert.equal(await row('%2').getAttribute('aria-current'), 'page')
     assert.deepEqual(writes.slice(firstWrite).filter(write => write.path !== '/mobile/api/prefs'), [])
-    assert.ok(writes.filter(write => write.path === '/mobile/api/prefs').every(write => !/recentTabs|recentStrip/.test(write.body)))
+    assert.ok(writes.filter(write => write.path === '/mobile/api/prefs').every(write => !/recentTabs|recentStrip|recentMode|tabFit/.test(write.body)))
     console.log('ok remove only changes the device list and preserves sidebar selection')
 
     await sidebar.getByRole('button', { name: 'Undo history', exact: true }).focus()
@@ -295,11 +295,11 @@ async function desktop(browser) {
     assert.deepEqual(await labelsAndState(stripButtons), expectedChoices)
     await hide.press('Enter')
     await strip.waitFor({ state: 'detached' })
-    assert.equal(await focused(layoutButton), true)
+    assert.equal(await focused(page.locator('.recent-picker-toggle')), true)
     await layoutButton.click()
     assert.equal(await toggle.getAttribute('aria-pressed'), 'false')
     await toggle.click()
-    console.log('ok one chip tab stop, arrows and endpoints, Enter, Delete, Backspace, empty state and return focus to Layout')
+    console.log('ok one chip tab stop, arrows and endpoints, Enter, Delete, Backspace, empty state and return focus to the Recent button')
 
     await row('%4').click()
     await current(names[3])
@@ -566,12 +566,12 @@ async function narrowStrip(browser) {
     const { page, errors } = await setup(context, { live, saved: {
       layout: { desktop: { count: 1, sidebar: true, inbox: true } },
       panelSizes: { classic: { sessions: 260 } },
-      recentTabs: live.map(pane => pane.id), recentStrip: true,
+      recentTabs: live.map(pane => pane.id), recentStrip: true, tabFit: 'scroll',
     } })
     await page.goto(chatUrl)
     const row = page.locator('.workspace > .recent-tabs-row')
     const chips = row.getByRole('toolbar', { name: 'Recent tabs' })
-    await chips.getByRole('button', { name: names[0], exact: true }).waitFor()
+    await chips.getByRole('button', { name: names[0] + ', project', exact: true }).waitFor()
     await page.locator('.inbox').waitFor()
     const geometry = () => row.evaluate(el => {
       const box = el.getBoundingClientRect()
@@ -694,15 +694,18 @@ async function compactTitlebar(browser) {
     await fitCase(browser, { layout, width, count, inbox: false, overlay: { left, right } }, async page => {
       await applyOverlayStyles(page, { left, right, height })
       const railTop = page.locator('.app-rail[data-wco*="l"] .desktop-rail-panel')
-      const slot = page.locator(`.workspace .slot[data-slot="${count - 1}"][data-wco*="r"]`)
+      const slot = page.locator(`.workspace .slot[data-slot="${count - 1}"]`)
       const header = slot.locator('.chat-header')
       const tools = header.locator('.chat-header-tools')
+      const tabRow = page.locator('.workspace[data-wco*="r"] > .workspace-tabs')
+      await tabRow.waitFor()
       await tools.waitFor()
       await railTop.waitFor()
       const geometry = await tools.evaluate(el => {
         const toolsBox = el.getBoundingClientRect()
         const header = el.closest('.chat-header')
-        const slotStyle = getComputedStyle(header.closest('.slot'))
+        const row = header.closest('.workspace').querySelector('.workspace-tabs')
+        const rowBox = row.getBoundingClientRect()
         const region = element => getComputedStyle(element).getPropertyValue('app-region') ||
           getComputedStyle(element).getPropertyValue('-webkit-app-region')
         const railTop = document.querySelector('.desktop-rail-panel')
@@ -712,8 +715,11 @@ async function compactTitlebar(browser) {
           toolsBottom: toolsBox.bottom,
           toolsTop: toolsBox.top,
           sessionsTop: sessions.getBoundingClientRect().top,
-          insetRight: parseFloat(slotStyle.getPropertyValue('--wco-r')),
-          insetHeight: parseFloat(slotStyle.getPropertyValue('--wco-h')),
+          rowTop: rowBox.top, rowBottom: rowBox.bottom,
+          addRight: row.querySelector('.tab-add').getBoundingClientRect().right,
+          insetRight: parseFloat(getComputedStyle(row).getPropertyValue('--wco-r')),
+          rowRegion: region(row),
+          recentRegion: region(row.querySelector('.recent-picker-toggle')),
           railRegion: region(railTop),
           headerRegion: region(header),
           headerButtonRegion: region(header.querySelector('.keys-container > button')),
@@ -722,9 +728,10 @@ async function compactTitlebar(browser) {
         }
       })
       const label = `${layout} ${count} slot${count === 1 ? '' : 's'}`
-      assert.ok(geometry.insetRight > 0 && geometry.insetHeight > 0, JSON.stringify(geometry))
-      assert.ok(geometry.toolsTop < height && geometry.toolsRight <= width - right + 0.5,
-        `${label}: tools reach x=${geometry.toolsRight}, controls start at x=${width - right}`)
+      assert.ok(geometry.insetRight > 0 && geometry.rowTop < height && geometry.rowBottom >= height, JSON.stringify(geometry))
+      assert.ok(geometry.addRight <= width - right + 0.5 && geometry.toolsTop >= geometry.rowBottom - 0.5, JSON.stringify(geometry))
+      assert.equal(geometry.rowRegion, 'no-drag')
+      assert.equal(geometry.recentRegion, 'no-drag')
       assert.ok(geometry.sessionsTop >= height, `${label}: Sessions starts at y=${geometry.sessionsTop}`)
       assert.equal(geometry.railRegion, 'drag')
       assert.equal(geometry.headerButtonRegion, 'no-drag')
@@ -732,6 +739,12 @@ async function compactTitlebar(browser) {
       assert.equal(geometry.headerRegion === 'drag', count === 1)
       assert.equal(geometry.draggable, count === 2)
       assert.deepEqual(await outsideShell(page), [])
+      const { width: rowWidth } = await tabRow.boundingBox()
+      await tabRow.click({ button: 'right', position: { x: rowWidth - geometry.insetRight - 2, y: 16 } })
+      const tabMenu = page.getByRole('dialog', { name: 'Tab row', exact: true })
+      await tabMenu.getByRole('menuitemradio', { name: 'Squeeze to fit' }).waitFor()
+      await page.keyboard.press('Escape')
+      await tabMenu.waitFor({ state: 'hidden' })
       console.log(`ok overlay ${label}: ${JSON.stringify(geometry)}`)
       if (process.env.SHOTS) await page.screenshot({ path: path.join(process.env.SHOTS, `overlay-${layout}-${count}slot.png`) })
 
@@ -740,7 +753,7 @@ async function compactTitlebar(browser) {
       await page.getByRole('button', { name: 'Tabs and layout strip', exact: true }).click()
       const strip = page.locator('.workspace[data-wco*="r"] > .recent-tabs-row')
       await strip.waitFor()
-      await slot.waitFor({ state: 'detached' })
+      assert.equal(await slot.getAttribute('data-wco'), null)
       const stripGeometry = await strip.evaluate(el => {
         const region = node => getComputedStyle(node).appRegion || getComputedStyle(node).webkitAppRegion
         const buttons = [...el.querySelectorAll('.layout-switch button, .recent-toggle')]
@@ -766,7 +779,7 @@ async function compactTitlebar(browser) {
       if (process.env.SHOTS) await page.screenshot({ path: path.join(process.env.SHOTS, `overlay-${layout}-${count}slot-strip.png`) })
       await strip.getByRole('button', { name: 'Hide tabs and layout strip' }).click()
       await tools.waitFor()
-      assert.equal(await focused(layoutButton), true)
+      assert.equal(await focused(page.locator('.recent-picker-toggle')), true)
     })
   }
 }
@@ -1114,7 +1127,7 @@ async function otherStates(browser) {
 }
 
 async function main() {
-  const browser = await getBrowser({ local: true })
+  const browser = await getBrowser()
   try {
     await compactTitlebar(browser)
     await fitLayouts(browser)

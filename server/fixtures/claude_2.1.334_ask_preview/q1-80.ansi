@@ -1,0 +1,40 @@
+[38;5;220m⚠[39m [38;5;220m1 MCP server needs authentication[38;5;246m · run /mcp[39m
+[38;5;220m⚠[39m [38;5;220mYour login expires in 3 days[38;5;246m · run /login to renew[39m
+
+[38;5;246m[48;5;237m❯ [38;5;231mTest fixture capture. Read ask.json in this folder. Call the AskUserQuestion [39m
+  [38;5;231mtool once with exactly that questions array (same headers, questions, labels,[39m
+  [38;5;231mdescriptions, previews, multiSelect). Do nothing else, and do not answer it [39m
+  [38;5;231myourself.[39m
+
+[49m  [38;5;246mRead [1m1[0m[38;5;246m file [39m
+
+[38;5;246m────────────────────────────────────────────────────────────────────────────────
+← [38;5;16m[48;5;153m ☐ Open mode [39m[49m ☐ Unstacked  ✔ Submit  →
+
+[2m│[0m [1m[38;5;231mRebuild stacks as Chrome tab groups: each stack is a pill filled with its own
+[0;2m│[0m [1m[38;5;231mcolor (Chrome's 9 colors, auto-picked, change by right-click), and a colored [0m
+[2m│[0m [1m[38;5;231mline runs under the open stack's tabs. No dropdown button, no '+2' fold. How [0m
+[2m│[0m [1m[38;5;231mshould pills open?
+
+[0m[38;5;153m❯[38;5;246m 1.[1m[38;5;153m One open at a time [0m          [38;5;246m┌────────────────────────────────────────────┐
+[39m    [1m[38;5;153m(Recommended)[0m                 [38;5;246m│ [39m(Parent of all 1) lets start…  B649…  [38;5;246m     │
+[39m [38;5;246m 2.[39m Many open, like Chrome       [38;5;246m│ [39m[Compact tablet… ×]  Audit…  (Factory 1) [38;5;246m  │
+[39m                                  [38;5;246m│ [39m(Tether UI 2) (Unstacked 39)  +[38;5;246m            │
+[39m                                  [38;5;246m│ [39m ═══════════════ blue line under the open [38;5;246m │
+[39m                                  [38;5;246m│ [39mstack ═══════════════[38;5;246m                      │
+[39m                                  [38;5;246m│                                            │
+[39m                                  [38;5;246m│ [39mClick (Factory 1): Factory opens, Parent [38;5;246m  │
+[39m                                  [38;5;246m│ [39mof all closes:[38;5;246m                             │
+[39m                                  [38;5;246m│                                            │
+[39m                                  [38;5;246m│ [39m(Parent of all 1) (Factory 1) Factory tab [38;5;246m │
+[39m                                  [38;5;246m│ [39m (Tether UI 2) (Unstacked 39)  +[38;5;246m           │
+[39m                                  [38;5;246m│ [39m                   ═══ green ═══[38;5;246m           │
+[39m                                  [38;5;246m└────────────────────────────────────────────┘
+
+[39m                                  [38;5;153mNotes:[39m [3m[38;5;246mpress n to add notes[0m
+
+[38;5;246m────────────────────────────────────────────────────────────────────────────────
+[39m  Chat about this
+
+[38;5;246mEnter to select · ↑/↓ to navigate · n to add notes · Tab to switch questions · [39m
+[38;5;246mEsc to cancel[39m

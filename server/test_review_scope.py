@@ -2,6 +2,7 @@
 import unittest_isolated  # noqa: F401  (B290: isolate before fixtures)
 from collections import Counter
 from contextlib import contextmanager, nullcontext
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -22,6 +23,7 @@ from test_commit_msg_hook import EXITED_GIT_IDENTITY
 
 
 SESSION = '17b9c72a-a916-46a0-bc10-bc41a8c6249a'
+HELPER_SESSION = '93a629d1-5df4-47e3-8de2-a56da161ceb4'
 UNREADABLE_ENTRY = ('unreadable', None, ())
 
 
@@ -297,6 +299,99 @@ class ReviewFolderTests(unittest.TestCase):
             self.git('init', '-q', str(nested))
             self.git('commit', '-qm', 'Replacement nested', '--allow-empty', cwd=nested)
 
+    def helper_state(self, *lineage):
+        self.entry['owner_pid'] = 42
+        path = server.paths.CACHE / 'hooks' / (HELPER_SESSION + '.json')
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps({'session_id': HELPER_SESSION, 'lineage': lineage}))
+        return path
+
+    def test_claude_review_binds_to_codex_helper_worktree(self):
+        self.helper_state({'at': 100, 'chain': [[43, '2345'], [42, '1234']]})
+        self.log.write_bytes(self.line(source='codex', session=HELPER_SESSION))
+        self.assertEqual(server.review_folder(self.entry), str(self.work))
+
+    def test_codex_review_binds_to_claude_helper_worktree(self):
+        self.entry['agent'] = 'codex'
+        self.helper_state({'at': 101, 'chain': [[45, '3456'], [44, '2345'], [42, '1234']]})
+        self.log.write_bytes(self.line(session=HELPER_SESSION))
+        self.assertEqual(server.review_folder(self.entry), str(self.work))
+
+    def test_unrelated_helper_does_not_move_review(self):
+        self.log.write_bytes(self.line(source='codex', session=HELPER_SESSION))
+        for pair in ([99, '1234'], [42, '4321']):
+            with self.subTest(pair=pair):
+                self.helper_state({'at': 100, 'chain': [pair]})
+                self.assertEqual(server.review_folder(self.entry), str(self.start))
+
+    def test_missing_or_invalid_helper_state_falls_back(self):
+        path = self.helper_state({'at': 100, 'chain': [[42, '1234']]})
+        self.log.write_bytes(self.line(source='codex', session=HELPER_SESSION))
+        valid = json.loads(path.read_text())
+        path.unlink()
+        self.assertEqual(server.review_folder(self.entry), str(self.start))
+        for data in ('{', json.dumps({**valid, 'session_id': SESSION}),
+                     json.dumps({**valid, 'lineage': [{'at': 102, 'chain': [[42, '1234']]}]}),
+                     json.dumps({**valid, 'lineage': [{'at': '100', 'chain': [[42, '1234']]}]})):
+            with self.subTest(data=data):
+                path.write_text(data)
+                self.assertEqual(server.review_folder(self.entry), str(self.start))
+
+    def test_newest_landed_row_wins_across_worker_and_helper(self):
+        self.helper_state({'at': 100, 'chain': [[42, '1234']]})
+        self.log.write_bytes(self.line(at=101, **self.start_check)
+                             + self.line(at=102, source='codex', session=HELPER_SESSION))
+        self.assertEqual(server.review_folder(self.entry), str(self.work))
+        with self.log.open('ab') as stream:
+            stream.write(self.line(at=103, **self.start_check))
+        self.assertEqual(server.review_folder(self.entry), str(self.start))
+
+    def test_pending_helper_commit_holds_review(self):
+        self.helper_state({'at': 100, 'chain': [[42, '1234']]})
+        self.log.write_bytes(self.line(at=101, **self.start_check) + self.line(
+            at=102, source='codex', session=HELPER_SESSION, **self.gate_fields(self.work, 'Pending helper commit')))
+        with patch.object(server.commit_gate, '_hook_git_alive', return_value=True):
+            self.assert_unconfirmed_target()
+
+    def test_helper_row_uses_ancestry_at_commit_time(self):
+        worker = {'at': 100, 'chain': [[42, '1234']]}
+        other = {'at': 102, 'chain': [[99, '1234']]}
+        self.log.write_bytes(self.line(source='codex', session=HELPER_SESSION))
+        path = self.helper_state(worker, other)
+        self.assertEqual(server.review_folder(self.entry), str(self.work))
+        info = path.stat()
+        self.helper_state({**other, 'at': 100}, {**worker, 'at': 102})
+        os.utime(path, ns=(info.st_atime_ns, info.st_mtime_ns + 1_000_000_000))
+        self.assertEqual(server.review_folder(self.entry), str(self.start))
+
+    def test_helper_state_is_cached_and_read_only_for_recent_rows(self):
+        path = self.helper_state({'at': 100, 'chain': [[42, '1234']]})
+        self.log.write_bytes(self.line(at=100, source='codex', session=HELPER_SESSION))
+        with patch('server.open', wraps=open, create=True) as opened:
+            self.assertEqual(server.review_folder(self.entry), str(self.start))
+            self.assertFalse(any(call.args[0] == path for call in opened.call_args_list))
+            with self.log.open('ab') as stream:
+                stream.write(self.line(at=101, source='codex', session=HELPER_SESSION))
+            for _ in range(2):
+                self.assertEqual(server.review_folder(self.entry), str(self.work))
+            self.assertEqual(sum(call.args[0] == path for call in opened.call_args_list), 1)
+            info = path.stat()
+            self.helper_state({'at': 100, 'chain': [[42, '4321']]})
+            self.assertEqual(path.stat().st_size, info.st_size)
+            os.utime(path, ns=(info.st_atime_ns, info.st_mtime_ns + 1_000_000_000))
+            self.assertEqual(server.review_folder(self.entry), str(self.start))
+            self.assertEqual(sum(call.args[0] == path for call in opened.call_args_list), 2)
+
+    def test_missing_or_invalid_worker_process_identity_uses_own_rows(self):
+        self.helper_state({'at': 100, 'chain': [[42, '1234']]})
+        self.log.write_bytes(self.line(at=101, **self.start_check)
+                             + self.line(at=102, source='codex', session=HELPER_SESSION))
+        for fields in ({'owner_pid': None}, {'owner_pid': '42'}, {'owner_pid': 42.0},
+                       {'process_start': None}, {'process_start': 'invalid'}):
+            with self.subTest(fields=fields):
+                entry = {**self.entry, 'review_after': 100, 'review_folder': str(self.work), **fields}
+                self.assertEqual(server.review_folder(entry), str(self.start))
+
     def test_aborted_new_request_uses_older_landed_worktree(self):
         self.entry['agent'] = 'codex'
         self.log.write_bytes(self.line(source='codex') + self.line(source='codex', at=102,
@@ -436,7 +531,9 @@ class ReviewFolderTests(unittest.TestCase):
                     self.assertIsNotNone(replacement_key)
                     self.assertNotEqual(replacement_key, row_key)
                     if lookup is server._review_target:
-                        self.assertEqual(found, (str(fallback), row_key))
+                        resolved_folder, resolved_key = found
+                        self.assertEqual(resolved_folder, str(fallback))
+                        self.assertEqual(resolved_key, row_key)
                     else:
                         self.assertIsNone(found)
 
@@ -479,14 +576,15 @@ class ReviewFolderTests(unittest.TestCase):
                 with self.subTest(fallback=fallback.relative_to(outer)):
                     entry = {**self.entry, 'cwd': str(fallback)}
                     with self.failed_row_head_read(outer, simulate=True):
-                        target = server._review_target(entry)
+                        resolved_folder, resolved_key = server._review_target(entry)
                     with self.failed_row_head_read(outer, simulate=True):
                         scope = server.review_scope_of(entry)
                     self.assertIsNotNone(scope)
                     self.assertEqual(scope['commit'], expected_head)
                     key = server.commit_gate.live_git_dir_key(str(fallback))
                     self.assertIsNotNone(key)
-                    self.assertEqual(target, (str(fallback), key))
+                    self.assertEqual(resolved_folder, str(fallback))
+                    self.assertEqual(resolved_key, key)
                     self.assertEqual(scope['git_dir'], dict(zip(('path', 'dev', 'ino'), key)))
 
     def test_failed_row_head_read_pins_row_identity_when_top_level_unreadable(self):
@@ -528,7 +626,9 @@ class ReviewFolderTests(unittest.TestCase):
                     self.assertIsNotNone(replacement_key)
                     self.assertNotEqual(replacement_key, row_key)
                     if lookup is server._review_target:
-                        self.assertEqual(found, (str(fallback), row_key))
+                        resolved_folder, resolved_key = found
+                        self.assertEqual(resolved_folder, str(fallback))
+                        self.assertEqual(resolved_key, row_key)
                     else:
                         self.assertIsNone(found)
 
@@ -553,10 +653,10 @@ class ReviewFolderTests(unittest.TestCase):
         self.log.write_bytes(self.line())
         with patch.object(server.commit_gate, 'live_checkout', return_value=None):
             with self.failed_row_head_read(self.work, simulate=True):
-                target = server._review_target(self.entry)
+                _, resolved_key = server._review_target(self.entry)
             with self.failed_row_head_read(self.work, simulate=True):
                 scope = server.review_scope_of(self.entry)
-        self.assertIsNone(target[1])
+        self.assertIsNone(resolved_key)
         self.assertIsNotNone(scope)
         self.assertEqual(scope['commit'], self.start_head)
         key = server.commit_gate.live_git_dir_key(str(self.start))
@@ -611,7 +711,9 @@ class ReviewFolderTests(unittest.TestCase):
                         live.assert_called_once_with(str(fallback.resolve()))
                         self.assertIsNotNone(row_key)
                         if lookup is server._review_target:
-                            self.assertEqual(result, (str(fallback), row_key))
+                            resolved_folder, resolved_key = result
+                            self.assertEqual(resolved_folder, str(fallback))
+                            self.assertEqual(resolved_key, row_key)
                         else:
                             self.assertIsNone(result)
 
@@ -675,7 +777,9 @@ class ReviewFolderTests(unittest.TestCase):
                     self.assertEqual(gap_reads, [str(nested.resolve())])
                     self.assertIsNotNone(row_key)
                     if lookup is server._review_target:
-                        self.assertEqual(result, (str(nested), row_key))
+                        resolved_folder, resolved_key = result
+                        self.assertEqual(resolved_folder, str(nested))
+                        self.assertEqual(resolved_key, row_key)
                     else:
                         self.assertIsNone(result)
 
@@ -733,7 +837,9 @@ class ReviewFolderTests(unittest.TestCase):
                     with self.failed_row_head_read(folder, read_first=move_then_read):
                         result = lookup(entry)
                     if lookup is server._review_target:
-                        self.assertEqual(result, (str(fallback), row_key))
+                        resolved_folder, resolved_key = result
+                        self.assertEqual(resolved_folder, str(fallback))
+                        self.assertEqual(resolved_key, row_key)
                     else:
                         self.assertIsNone(result)
 
@@ -770,7 +876,9 @@ class ReviewFolderTests(unittest.TestCase):
                     self.assertNotEqual(found[1][2], old_nested_key[2])
                     self.assertEqual(pre_reads, [{str(nested): ('dir', found[1], ('HEAD', 'objects', 'refs'))}, {}])
                     if lookup is server._review_target:
-                        self.assertEqual(result, (str(fallback), row_key))
+                        resolved_folder, resolved_key = result
+                        self.assertEqual(resolved_folder, str(fallback))
+                        self.assertEqual(resolved_key, row_key)
                     else:
                         self.assertIsNone(result)
 
@@ -831,7 +939,9 @@ class ReviewFolderTests(unittest.TestCase):
                           self.change_nested_checkout_at_git_read(nested, replace_nested, after_git=after_git)):
                         result = lookup({**self.entry, 'cwd': str(fallback)})
                     if lookup is server._review_target:
-                        self.assertEqual(result, (str(fallback), row_key))
+                        resolved_folder, resolved_key = result
+                        self.assertEqual(resolved_folder, str(fallback))
+                        self.assertEqual(resolved_key, row_key)
                     else:
                         self.assertIsNone(result)
 
@@ -854,8 +964,9 @@ class ReviewFolderTests(unittest.TestCase):
             self.assertEqual(server.commit_gate.live_git_dir_key(str(outer)), row_key)
 
         with self.failed_row_head_read(outer, simulate=True), self.change_nested_checkout_at_git_read(nested, repoint_gitfile):
-            target = server._review_target({**self.entry, 'cwd': str(nested)})
-        self.assertEqual(target, (str(nested), row_key))
+            resolved_folder, resolved_key = server._review_target({**self.entry, 'cwd': str(nested)})
+        self.assertEqual(resolved_folder, str(nested))
+        self.assertEqual(resolved_key, row_key)
 
     def use_relative_gitfile(self, outer, nested):
         git_dir = outer / '.git' / 'modules' / nested.name
@@ -881,10 +992,10 @@ class ReviewFolderTests(unittest.TestCase):
                     key = server.commit_gate.live_git_dir_key(str(fallback))
                     self.assertIsNotNone(key)
                     with self.failed_row_head_read(outer, simulate=True):
-                        target = server._review_target(entry)
+                        _, resolved_key = server._review_target(entry)
                     with self.failed_row_head_read(outer, simulate=True):
                         scope = server.review_scope_of(entry)
-                    self.assertEqual(target[1], key)
+                    self.assertEqual(resolved_key, key)
                     self.assertIsNotNone(scope)
                     self.assertEqual(scope['commit'], expected_head)
                     self.assertEqual(scope['git_dir'], dict(zip(('path', 'dev', 'ino'), key)))
@@ -931,7 +1042,12 @@ class ReviewFolderTests(unittest.TestCase):
                     self.assertEqual(new_key[0], old_key[0])
                     self.assertNotEqual(new_key[2], old_key[2])
                     self.assertEqual(gate.live_git_dir_key(str(outer)), row_key)
-                    self.assertEqual(result, (str(fallback), row_key) if lookup is server._review_target else None)
+                    if lookup is server._review_target:
+                        resolved_folder, resolved_key = result
+                        self.assertEqual(resolved_folder, str(fallback))
+                        self.assertEqual(resolved_key, row_key)
+                    else:
+                        self.assertIsNone(result)
 
     def test_failed_row_head_read_pins_row_when_worktree_swaps_between_gitfile_and_git_dir(self):
         gate = server.commit_gate
@@ -978,7 +1094,7 @@ class ReviewFolderTests(unittest.TestCase):
                 hook = (patch.object(os, 'close', side_effect=close_then_swap) if change == 'target after close'
                         else patch.object(gate, '_parse_gitfile', side_effect=parse_then_swap))
                 with self.failed_row_head_read(outer, simulate=True), hook:
-                    target = server._review_target({**self.entry, 'cwd': str(nested)})
+                    resolved_folder, resolved_key = server._review_target({**self.entry, 'cwd': str(nested)})
                 self.assertEqual(swaps, [old_key[0]])
                 new_key = gate.live_git_dir_key(str(nested))
                 self.assertIsNotNone(new_key)
@@ -992,7 +1108,8 @@ class ReviewFolderTests(unittest.TestCase):
                 else:
                     self.assertNotEqual(dot_git.stat().st_ino, old_file.st_ino)
                 self.assertEqual(gate.live_git_dir_key(str(outer)), row_key)
-                self.assertEqual(target, (str(nested), row_key))
+                self.assertEqual(resolved_folder, str(nested))
+                self.assertEqual(resolved_key, row_key)
 
     def test_failed_row_head_read_pins_row_when_deeper_repository_moves_away_for_git(self):
         read_checkout = server.commit_gate.live_checkout
@@ -1028,7 +1145,12 @@ class ReviewFolderTests(unittest.TestCase):
                         result = lookup({**self.entry, 'cwd': str(sub)})
                     live.assert_called_once_with(str(sub))
                     self.assertEqual(read_checkout(str(sub)), deeper_checkout)
-                    self.assertEqual(result, (str(sub), row_key) if lookup is server._review_target else None)
+                    if lookup is server._review_target:
+                        resolved_folder, resolved_key = result
+                        self.assertEqual(resolved_folder, str(sub))
+                        self.assertEqual(resolved_key, row_key)
+                    else:
+                        self.assertIsNone(result)
 
     def test_failed_row_head_read_pins_row_when_skipped_entry_changes_after_git(self):
         read_checkout = server.commit_gate.live_checkout
@@ -1056,7 +1178,7 @@ class ReviewFolderTests(unittest.TestCase):
 
                 with (self.failed_row_head_read(outer, simulate=True),
                       patch.object(server.commit_gate, 'live_checkout', side_effect=checkout) as live):
-                    result = server._review_target({**self.entry, 'cwd': str(sub)})
+                    resolved_folder, resolved_key = server._review_target({**self.entry, 'cwd': str(sub)})
                 live.assert_called_once_with(str(sub))
                 if change == 'markers':
                     self.assertEqual(dot_git.stat().st_ino, old_inode)
@@ -1064,7 +1186,8 @@ class ReviewFolderTests(unittest.TestCase):
                 else:
                     self.assertNotEqual(dot_git.stat().st_ino, old_inode)
                     self.assertEqual(read_checkout(str(sub)), nested_checkout)
-                self.assertEqual(result, (str(sub), row_key))
+                self.assertEqual(resolved_folder, str(sub))
+                self.assertEqual(resolved_key, row_key)
 
     def test_failed_row_head_read_carries_nested_identity_when_git_skips_the_entry(self):
         ref = 'ref: refs/heads/main\n'
@@ -1165,7 +1288,8 @@ class ReviewFolderTests(unittest.TestCase):
                 expected_key = str(expected_dir.resolve()), info.st_dev, info.st_ino
                 entry = {**self.entry, 'cwd': str(sub)}
                 with self.failed_row_head_read(outer, simulate=True):
-                    self.assertEqual(server._review_target(entry)[1], expected_key)
+                    _, resolved_key = server._review_target(entry)
+                    self.assertEqual(resolved_key, expected_key)
                 with self.failed_row_head_read(outer, simulate=True):
                     scope = server.review_scope_of(entry)
                 self.assertIsNotNone(scope)
@@ -1180,7 +1304,9 @@ class ReviewFolderTests(unittest.TestCase):
         self.assertEqual(self.git('rev-parse', '--absolute-git-dir', cwd=nested), str(nested / '.git'))
         entry = {**self.entry, 'cwd': str(nested)}
         with self.failed_row_head_read(outer, simulate=True):
-            self.assertEqual(server._review_target(entry), (str(nested), row_key))
+            resolved_folder, resolved_key = server._review_target(entry)
+            self.assertEqual(resolved_folder, str(nested))
+            self.assertEqual(resolved_key, row_key)
         with self.failed_row_head_read(outer, simulate=True):
             self.assertIsNone(server.review_scope_of(entry))
 
@@ -1340,11 +1466,17 @@ class ReviewFolderTests(unittest.TestCase):
                 away.rename(dot_git)
 
         entry = {**self.entry, 'cwd': str(sub)}
-        for lookup, expected in ((server._review_target, (str(sub), row_key)), (server.review_scope_of, None)):
+        for lookup in (server._review_target, server.review_scope_of):
             with (self.failed_row_head_read(outer, simulate=True),
                   patch.object(gate, 'live_checkout', side_effect=checkout) as live):
-                self.assertEqual(lookup(entry), expected)
+                result = lookup(entry)
             live.assert_called_once_with(str(sub))
+            if lookup is server._review_target:
+                resolved_folder, resolved_key = result
+                self.assertEqual(resolved_folder, str(sub))
+                self.assertEqual(resolved_key, row_key)
+            else:
+                self.assertIsNone(result)
 
     @contextmanager
     def avoid_git_with_commondir_fifo(self, sub):
@@ -1376,7 +1508,8 @@ class ReviewFolderTests(unittest.TestCase):
                 self.assertTrue(gate.passed_over(gate.checkout_entries(str(sub), str(outer))[str(sub)]))
                 entry = {**self.entry, 'cwd': str(sub)}
                 with self.failed_row_head_read(outer, simulate=True):
-                    self.assertEqual(server._review_target(entry)[1], key)
+                    _, resolved_key = server._review_target(entry)
+                    self.assertEqual(resolved_key, key)
                 with self.failed_row_head_read(outer, simulate=True):
                     scope = server.review_scope_of(entry)
                 self.assertIsNotNone(scope)
@@ -1400,7 +1533,8 @@ class ReviewFolderTests(unittest.TestCase):
                 self.assertFalse(gate.passed_over(gate.checkout_entries(str(sub), str(outer))[str(sub)]))
                 entry = {**self.entry, 'cwd': str(sub)}
                 with self.failed_row_head_read(outer, simulate=True):
-                    self.assertEqual(server._review_target(entry)[1], key)
+                    _, resolved_key = server._review_target(entry)
+                    self.assertEqual(resolved_key, key)
                 if layout != 'cl':
                     expected_head = self.git('rev-parse', '--verify', 'HEAD^{commit}', cwd=sub)
                     with self.failed_row_head_read(outer, simulate=True):
@@ -1433,7 +1567,9 @@ class ReviewFolderTests(unittest.TestCase):
                 with git_guard:
                     self.assertFalse(gate.passed_over(gate.checkout_entries(str(sub), str(outer))[str(sub)]))
                     with self.failed_row_head_read(outer, simulate=True):
-                        self.assertEqual(server._review_target({**self.entry, 'cwd': str(sub)}), (str(sub), row_key))
+                        resolved_folder, resolved_key = server._review_target({**self.entry, 'cwd': str(sub)})
+                        self.assertEqual(resolved_folder, str(sub))
+                        self.assertEqual(resolved_key, row_key)
                     self.assert_row_bound_with_git_entry_away(outer, nested, row_key)
 
     def test_failed_row_head_read_pins_row_when_common_dir_changes_after_git(self):
@@ -1468,7 +1604,12 @@ class ReviewFolderTests(unittest.TestCase):
                           patch.object(gate, 'live_checkout', side_effect=checkout) as live):
                         result = lookup({**self.entry, 'cwd': str(sub)})
                     live.assert_called_once_with(str(sub))
-                    self.assertEqual(result, (str(sub), row_key) if lookup is server._review_target else None)
+                    if lookup is server._review_target:
+                        resolved_folder, resolved_key = result
+                        self.assertEqual(resolved_folder, str(sub))
+                        self.assertEqual(resolved_key, row_key)
+                    else:
+                        self.assertIsNone(result)
 
     def assert_git_entry_replacement_pins_row(self, layout, name, operation, *, occurrence=1):
         gate = server.commit_gate
@@ -1795,7 +1936,9 @@ class ReviewFolderTests(unittest.TestCase):
                 entry = {**self.entry, 'cwd': str(sub)}
                 with patch.object(server.commit_gate, '_DIR_PATH_OPEN', 0):
                     with self.failed_row_head_read(outer, simulate=True):
-                        self.assertEqual(server._review_target(entry), (str(sub), row_key))
+                        resolved_folder, resolved_key = server._review_target(entry)
+                        self.assertEqual(resolved_folder, str(sub))
+                        self.assertEqual(resolved_key, row_key)
                     with self.failed_row_head_read(outer, simulate=True):
                         self.assertIsNone(server.review_scope_of(entry))
 
@@ -1845,7 +1988,8 @@ class ReviewFolderTests(unittest.TestCase):
                 info = git_dir.stat()
                 key = str(git_dir), info.st_dev, info.st_ino
                 with self.failed_row_head_read(outer, simulate=True):
-                    self.assertEqual(server._review_target({**self.entry, 'cwd': str(nested)})[1], key)
+                    _, resolved_key = server._review_target({**self.entry, 'cwd': str(nested)})
+                    self.assertEqual(resolved_key, key)
                 expected = ('dir', key, markers) if kind == 'directory' else ('file', key, ())
                 self.assertEqual(gate.checkout_entries(str(nested), str(outer)), {str(nested): expected})
 
@@ -1879,7 +2023,8 @@ class ReviewFolderTests(unittest.TestCase):
         key = gate.live_git_dir_key(str(nested))
         self.assertIsNotNone(key)
         with self.failed_row_head_read(outer, simulate=True):
-            self.assertEqual(server._review_target({**self.entry, 'cwd': str(nested)})[1], key)
+            _, resolved_key = server._review_target({**self.entry, 'cwd': str(nested)})
+            self.assertEqual(resolved_key, key)
         sub = nested / 'subdir'
         deep = sub / 'deep'
         deep.mkdir()
@@ -2030,7 +2175,7 @@ class ReviewFolderTests(unittest.TestCase):
         row, = server.review_gate_records()['claude', SESSION]
         self.assertIsNone(server.commit_gate.record_landed(row))
         with patch.object(review_scope, 'fingerprint') as fingerprint:
-            self.assertIs(server.review_scope_of(self.entry), review_links.SCOPE_UNCONFIRMED)
+            self.assertIsInstance(server.review_scope_of(self.entry), review_links.ScopeUnconfirmed)
         fingerprint.assert_not_called()
 
     def test_scope_reports_identity_for_gate_rows_and_subdirectory_fallback(self):
@@ -2048,7 +2193,7 @@ class ReviewFolderTests(unittest.TestCase):
         self.log.write_text(json.dumps(legacy) + '\n')
         with self.subTest('legacy row'):
             scope = server.review_scope_of(self.entry)
-            self.assertIs(scope, review_links.SCOPE_UNCONFIRMED)
+            self.assertIsInstance(scope, review_links.ScopeUnconfirmed)
         self.log.unlink()
         subdir = self.work / 'subdir'
         subdir.mkdir()
@@ -2243,7 +2388,10 @@ class ReviewFolderTests(unittest.TestCase):
                         self.assertIsNone(server.review_folder(entry))
                         self.assertIsNone(server.review_commit(entry))
                         for light in (False, True):
-                            self.assertIs(server.review_scope_of(entry, light=light), review_links.SCOPE_UNCONFIRMED)
+                            found = server.review_scope_of(entry, light=light)
+                            self.assertIsInstance(found, review_links.ScopeUnconfirmed)
+                            # The marker names the gate row, so a later attempt is told apart from this one.
+                            self.assertEqual(found.attempt, hashlib.sha256(self.log.read_bytes().splitlines()[-1]).hexdigest())
                 if land:
                     read_entries = server.commit_gate._head_reflog_entries
 

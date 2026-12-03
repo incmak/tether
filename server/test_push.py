@@ -230,103 +230,91 @@ class PushTests(unittest.TestCase):
         self.assertEqual(send.call_args.args[0]['session'], '%7')
 
 
-class HelperPushTests(unittest.TestCase):
+class OpenedTabPushTests(unittest.TestCase):
     def setUp(self):
         self.send = Mock()
-        self.clock = Mock(return_value=100)
-        self.status = self.enterContext(patch.object(server, 'shared_status', return_value={'state': 'Working'}))
+        self.clock = Mock(return_value=1_800_000_000)
+        self.entry = {'id': '%1', 'agent': 'antigravity', 'thread': None, 'owner_pid': 1, 'writable': True}
+        self.enterContext(patch.multiple(server, NOTIFIER=self.notifier(), TASK_SEND_AT={}, TASK_USER_AT={}))
+        self.status = self.enterContext(patch.object(server, 'shared_status'))
+        self.run = self.enterContext(patch.object(server.subprocess, 'run'))
         self.prefs = self.enterContext(patch.object(server.prefs_sync, 'load', return_value={'prefs': {}}))
-        self.folder = Path.home() / 'project'
-        self.enterContext(patch.object(server.shell_log, 'moved', return_value=None))
-        self.entries = [
-            {'id': pane, 'agent': 'claude', 'thread': 'current', 'cwd': str(self.folder),
-             'owner_pid': 1, 'writable': True}
-            for pane in ('%1', '%2', '%3')
-        ]
-        helper = {'owner_pane': '%2', 'sent_at': 0, 'kind': 'helper'}
-        own = dict(helper, kind='own')
-        listing = ''.join(f'{pane}\t{group_by}\t\t{json.dumps(record)}\t$1\t\t\t\t\n'
-                          for pane, group_by, record in (('%1', '', helper), ('%2', '', own), ('%3', 'user', helper)))
-        self.listing = SimpleNamespace(returncode=0, stdout=listing)
-        self.run = self.enterContext(patch.object(server.subprocess, 'run', return_value=self.listing))
-        self.context = Mock(return_value=('', []))
-        self.finished_low = Mock(return_value=False)
-        self.notifier = server.NOTIFIER
-        self.enterContext(patch.object(server, '_QUIET_HELPERS', set()))
-        self.enterContext(patch.multiple(self.notifier, send=self.send, clock=self.clock, seen={},
-                                         watching=lambda _: False, levels=lambda: {}, context=self.context,
-                                         finished_low=self.finished_low, delivery=lambda: dict(push.DEFAULT_DELIVERY, low='silent')))
+        self.list_panes(('%1', '', {'owner_pane': '%2', 'sent_at': 0, 'kind': 'own'}))
 
-    def finish(self, state='Idle'):
-        self.clock.return_value = 100
+    def notifier(self, **options):
+        options.setdefault('delivery', lambda: dict(push.DEFAULT_DELIVERY, low='silent'))
+        options.setdefault('settle', 0)
+        return push.Notifier(self.send, clock=self.clock, **options)
+
+    def list_panes(self, *rows):
+        self.run.return_value = SimpleNamespace(returncode=0, stdout=''.join(
+            f'{pane}\t{group_by}\t\t{json.dumps(record) if record else ""}\t$1\t\t\t\t\n'
+            for pane, group_by, record in rows))
+
+    def observe(self, state, **status):
+        self.status.return_value = dict(status, state=state)
+        server._observe_push([self.entry])
+
+    def finish(self, duration=6, state='Idle', **status):
+        self.clock.return_value += duration
+        self.observe(state, **status)
+
+    def deliveries(self):
+        return [(payload['priority'], urgent) for payload, urgent in (call.args for call in self.send.call_args_list)]
+
+    def test_tmux_opener_controls_priority_even_if_dead_or_moved(self):
+        opened = {'owner_pane': '%9', 'sent_at': 0}
+        self.list_panes(('%1', '', dict(opened, kind='helper', owner_pane='%2')),
+                        ('%2', '', None), ('%3', '', dict(opened, kind='own')),
+                        ('%4', 'user', dict(opened, moved_by='user')),
+                        ('%5', 'user', dict(opened, kind='own', owner_pane='%5')))
+        entries = [dict(self.entry, id=pane) for pane in ('%1', '%2', '%3', '%4', '%5')]
         self.status.return_value = {'state': 'Working'}
-        server._observe_push(self.entries)
-        self.clock.return_value = 106
-        self.status.return_value = {'state': state}
-        server._observe_push(self.entries)
-        self.clock.return_value = 110
-        server._observe_push(self.entries)
-        return {payload['session']: (payload['priority'], urgent) for payload, urgent in
-                (call.args for call in self.send.call_args_list)}
+        server._observe_push(entries)
+        self.clock.return_value += 6
+        self.status.return_value = {'state': 'Idle'}
+        server._observe_push(entries)
+        self.assertEqual({payload['session']: payload['priority'] for payload, _ in
+                          (call.args for call in self.send.call_args_list)},
+                         {'%1': 'low', '%2': 'important', '%3': 'low', '%4': 'low', '%5': 'important'})
+        self.assertEqual(self.run.call_count, 2)
+        self.assertIn('#{@tether_helper}', self.run.call_args.args[0][-1])
+        self.prefs.assert_not_called()
 
-    def test_only_hidden_helpers_skip_important_completion(self):
-        self.assertEqual(self.finish(), {'%2': ('important', False), '%3': ('important', False)})
-        self.assertEqual(self.run.call_count, 3)  # one listing read per pass for all three panes
-        self.assertEqual(self.prefs.call_count, 3)
+    def test_opened_tab_obeys_low_delivery_off(self):
+        server.NOTIFIER = self.notifier(delivery=lambda: push.DEFAULT_DELIVERY)
+        self.observe('Working')
+        self.finish()
+        self.send.assert_not_called()
 
-    def test_hidden_helper_skips_low_completion_even_with_low_delivery_enabled(self):
-        self.finished_low.return_value = True
-        self.assertEqual(self.finish(), {'%2': ('low', False), '%3': ('low', False)})
-
-    def test_hidden_helper_sends_urgent_notifications(self):
-        self.entries = self.entries[:1]
-        cases = [
-            ('Idle', 'Please choose a branch.\n\nNeeds you: yes', 'Finished: Please choose a branch.'),
-            ('Approval', '', 'Needs approval'),
-            ('Input needed', '', 'Needs your input'),
-        ]
-        for state, reply, body in cases:
-            with self.subTest(state=state):
-                self.notifier.seen.clear()
+    def test_mak_send_to_an_opened_tab_does_not_raise_its_finish(self):
+        # Only the tab's opener decides; Mak gets these finishes with Low delivery on.
+        for steer in (False, True):
+            with self.subTest(steer=steer):
                 self.send.reset_mock()
-                self.context.return_value = (reply, [])
-                self.assertEqual(self.finish(state), {'%1': ('urgent', True)})
-                self.send.assert_called_once()
-                self.assertEqual(self.send.call_args.args[0]['body'], body)
+                server.task_user_delivery(self.entry)
+                self.observe('Working')
+                if steer:
+                    server.task_user_delivery(self.entry)
+                self.finish()
+                self.assertEqual(self.deliveries(), [('low', False)])
 
-    def test_preferences_use_the_listing_conversation_and_display_folder(self):
-        self.entries = self.entries[:1]
-        cases = [
-            ({'hideHelpers': False}, 'current', True),
-            ({'hideHelpers': 'false'}, 'current', False),
-            ({'shownHelpers': {'%1': {'dir': '~/project', 'thread': 'current'}}}, 'current', True),
-            ({'shownHelpers': {'%1': {'dir': '~/project', 'thread': 'other'}}}, 'current', False),
-            ({'shownHelpers': {'%1': {'dir': '~/other', 'thread': 'current'}}}, 'current', False),
-            ({'shownHelpers': {'%1': {'dir': '~/project', 'thread': None}}}, 'current', True),
-            ({'shownHelpers': {'%1': {'dir': '~/project', 'thread': 'other'}}}, None, True),
-            ({'shownHelpers': {'%1': {'dir': '~/project'}}}, None, False),
-            ({'shownHelpers': {'%1': {'dir': '~/project', 'thread': 3}}}, None, False),
-            ({'shownHelpers': {'%1': ['~/project', None]}}, None, False),
-        ]
-        for prefs, thread, should_send in cases:
-            with self.subTest(prefs=prefs, thread=thread):
-                self.notifier.seen.clear()
-                self.send.reset_mock()
-                self.entries[0]['thread'] = thread
-                self.prefs.return_value = {'prefs': prefs}
-                self.assertEqual(self.finish(), {'%1': ('important', False)} if should_send else {})
+    def test_opened_tab_keeps_urgent_notifications(self):
+        server.NOTIFIER = self.notifier(reply=lambda _: 'Work continues.\nNext: Choose a branch.\nNeeds you: yes')
+        for state in ('Approval', 'Input needed', 'Idle'):
+            self.observe('Working')
+            self.finish(state=state)
+        self.assertEqual(self.deliveries(), [('urgent', True)] * 3)
+        self.assertEqual(self.send.call_args.args[0]['body'], 'Needs you: Choose a branch.')
 
-    def test_visibility_read_failure_clears_previous_quiet_helpers(self):
-        self.entries = self.entries[:1]
-        for read, value in ((self.run, self.listing), (self.prefs, {'prefs': {}})):
-            with self.subTest(read='listing' if read is self.run else 'preferences'):
-                self.notifier.seen.clear()
-                self.send.reset_mock()
-                read.side_effect = [value, value, RuntimeError('unavailable')]
-                with patch('server.sys.stderr', new_callable=io.StringIO) as stderr:
-                    self.assertEqual(self.finish(), {'%1': ('important', False)})
-                self.assertEqual(stderr.getvalue(), "helper notification visibility failed: RuntimeError('unavailable')\n")
-                read.side_effect = None
+    def test_tmux_read_failure_clears_previous_opened_tabs(self):
+        self.observe('Working')
+        self.finish()
+        self.observe('Working')
+        self.run.return_value = SimpleNamespace(returncode=1, stdout='')
+        with redirect_stderr(io.StringIO()):
+            self.finish()
+        self.assertEqual(self.deliveries(), [('low', False), ('important', False)])
 
 
 class ReplyPreviewTests(unittest.TestCase):
@@ -355,7 +343,16 @@ class ReplyPreviewTests(unittest.TestCase):
         self.assertEqual(push.reply_summary('| Window | Now |\n| :--- | ---: |\n| one | done |'), 'Window · Now one · done')
 
     def test_done_body_uses_reply(self):
-        self.assertEqual(self.notify('Idle', Mock(return_value='**All done.**')), 'Finished: All done.')
+        self.assertEqual(self.notify('Idle', Mock(return_value='**Work continues.**\nNeeds you: no')), 'Work continues.')
+
+    def test_done_body_uses_urgent_text_then_next_then_the_last_line(self):
+        for reply, expected in (
+                ('Work continues.\nNext: Choose a branch.', 'Needs you: Choose a branch.'),
+                ('Work continues.\nNext: Choose a branch.\n**Urgent:** Restore access now.', 'Urgent: Restore access now.'),
+                ('Work continues.\nChoose a branch.', 'Needs you: Choose a branch.'),
+                ('', 'Needs you')):
+            with self.subTest(reply=reply):
+                self.assertEqual(self.notify('Idle', Mock(return_value=reply + '\nNeeds you: yes')), expected)
 
     def test_input_prefers_question_then_attention_text_then_reply(self):
         reply = Mock(return_value='Which **file**?')
@@ -483,11 +480,11 @@ class MuteTests(unittest.TestCase):
 class TitleTests(unittest.TestCase):
     def test_title_uses_the_pane_name(self):
         title = push.notification_title
-        self.assertEqual(title({'label': 'web:0.1', 'tmux_session': '$0', 'pane_name': 'api'}), 'web · api')
-        self.assertEqual(title({'label': 'web:0.1', 'tmux_session': '$0', 'agent_name': 'fix login'}), 'web · fix login')
+        self.assertEqual(title({'label': 'web:0.1', 'tmux_session': '$0', 'pane_name': 'api'}), 'api · web')
+        self.assertEqual(title({'label': 'web:0.1', 'tmux_session': '$0', 'agent_name': 'fix login'}), 'fix login · web')
         self.assertEqual(title({'label': 'explorer-tether', 'tmux_session': '$0', 'agent_name': 'explorer-tether'}), 'explorer-tether')
         self.assertEqual(title({'label': 'web:0.0', 'tmux_session': '$0'}), 'web')
-        self.assertEqual(title({'label': 'edgarization-31-oct', 'tmux_session': '$3', 'pane_name': 'review'}), 'edgarization-31-oct · review')
+        self.assertEqual(title({'label': 'edgarization-31-oct', 'tmux_session': '$3', 'pane_name': 'review'}), 'review · edgarization-31-oct')
         self.assertEqual(title({'label': 'Agent task'}), 'Agent task')
         self.assertEqual(title({}), 'Agent')
 
