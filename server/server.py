@@ -1411,13 +1411,19 @@ def codex_consume(state, index, entry, *, offset=None):
         messages.append(message)
 
 
+# Consume a run of ordinary characters at once. Escape pairs stay indivisible.
+_JSON_CWD = rb'"cwd":"([^"\\]*(?:\\.[^"\\]*)*)"'
+_AGY_CWD = rb'"Cwd":"(?:\\")?(/[^"\\]+)'
+_CODEX_CWD = re.compile(rb'"type":"turn_context","payload":\{.*?' + _JSON_CWD)
+
+
 def claude_cwd(entry):
     """Where a Claude or Antigravity session is working now: its transcript records the folder, which changes as it moves around."""
     try:
         with open(entry['transcript'], 'rb') as handle:
             size = handle.seek(0, 2)
             window = 131072
-            pattern = rb'"Cwd":"(?:\\")?(/[^"\\]+)' if entry.get('agent') == 'antigravity' else rb'"cwd":"((?:[^"\\]|\\.)*)"'
+            pattern = _AGY_CWD if entry.get('agent') == 'antigravity' else _JSON_CWD
             while True:  # a long run of tool output can push the last folder record far from the end: widen until found
                 handle.seek(max(0, size - window))
                 found = re.findall(pattern, handle.read())
@@ -1437,7 +1443,7 @@ def codex_cwd(entry):
             window = 262144
             while True:  # long tool output can push the last turn record far from the end, so widen the search until it is found
                 handle.seek(max(0, size - window))
-                found = re.findall(rb'"type":"turn_context","payload":\{[^\n]*?"cwd":"((?:[^"\\]|\\.)*)"', handle.read())
+                found = _CODEX_CWD.findall(handle.read())
                 if found or window >= size or window >= 33554432:
                     break
                 window *= 4
