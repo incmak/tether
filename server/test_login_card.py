@@ -1,8 +1,13 @@
 """The /login menu in a narrow pane, the sign-in link screen, and saved accounts from ccswap (with a fake runner)."""
 import unittest_isolated  # noqa: F401  (B290: isolate before fixtures)
 import json
+import os
+from pathlib import Path
+import shutil
 import subprocess
+import tempfile
 import unittest
+from unittest.mock import Mock, patch
 
 import saved_accounts
 import terminal_input
@@ -89,20 +94,10 @@ class SavedAccounts(unittest.TestCase):
         return run
 
     def setUp(self):
-        import tempfile
-        from pathlib import Path
-        from unittest.mock import patch
-        self.old = saved_accounts.binary
-        saved_accounts.binary = lambda: '/fake/ccswap'
+        self.enterContext(patch.object(saved_accounts, 'binary', return_value='/fake/ccswap'))
+        self.enterContext(patch.object(saved_accounts, '_snapshot', None))
         # A switch records its time in the cache folder: keep it out of the real one.
-        self.cache = tempfile.TemporaryDirectory()
-        self.cache_patch = patch.object(saved_accounts.paths, 'CACHE', Path(self.cache.name))
-        self.cache_patch.start()
-
-    def tearDown(self):
-        saved_accounts.binary = self.old
-        self.cache_patch.stop()
-        self.cache.cleanup()
+        self.enterContext(patch.object(saved_accounts.paths, 'CACHE', Path(self.enterContext(tempfile.TemporaryDirectory()))))
 
     def test_listing_keeps_usage_only(self):
         out = saved_accounts.listing(self.runner([]))
@@ -125,6 +120,75 @@ class SavedAccounts(unittest.TestCase):
     def test_switch_failure_reports_the_reason(self):
         with self.assertRaisesRegex(ValueError, 'boom'):
             saved_accounts.switch('claude', 2, self.runner([], code=1))
+
+    def test_add_token_sends_only_on_stdin_and_returns_one_snapshot(self):
+        for token, email in (('sk-ant-oat-fixture-only', None), ('a' * 4096, 'a@example.com')):
+            with self.subTest(email=email):
+                calls = []
+
+                def run(argv, **kwargs):
+                    calls.append(argv[1:])
+                    self.assertNotIn(token, ' '.join(argv))
+                    if argv[-2:] == ['list', '--json']:
+                        self.assertNotIn('input', kwargs)
+                        data = {'claude': {'accounts': [{'number': 1, 'email': email, 'organizationName': token}]}}
+                        return subprocess.CompletedProcess(argv, 0, json.dumps(data))
+                    self.assertEqual(kwargs['input'], token + '\n')
+                    self.assertNotIn('stdin', kwargs)
+                    self.assertEqual(kwargs['timeout'], 60)
+                    return subprocess.CompletedProcess(argv, 0, token, token)
+
+                result = saved_accounts.add_token('claude', token, email, run)
+                self.assertIs(result, saved_accounts.snapshot())
+                self.assertNotIn(token, json.dumps(result))
+                self.assertEqual(calls, [['add-token', '-'] + (['--email', email] if email else []), ['list', '--json']])
+
+    def test_add_token_redacts_exact_token_and_all_anthropic_keys_before_truncation(self):
+        token = 'fixture-opaque-credential'
+        line = f'\x1b[31m{token} sk-ant-sample {token} sk-ant-oat-sample\x1b[0m ' + 'x' * 220
+        for stderr in ('\nignored\n' + line + '\n\n', ' \n'):
+            with self.subTest(stderr=bool(stderr.strip())):
+                run = Mock(return_value=subprocess.CompletedProcess([], 1, line, stderr))
+                with self.assertRaises(ValueError) as caught:
+                    saved_accounts.add_token('claude', token, run=run)
+                detail = ('[token] ' * 4 + 'x' * 220)[:200]
+                self.assertEqual(str(caught.exception), f'Could not save the token: {detail}.')
+                run.assert_called_once()
+
+        run = Mock(side_effect=subprocess.TimeoutExpired('ccswap', 60, stderr=line.encode()))
+        with self.assertRaisesRegex(ValueError, r'Could not save the token: \[token\]') as caught:
+            saved_accounts.add_token('claude', token, run=run)
+        self.assertNotIn(token, str(caught.exception))
+
+    def test_add_token_rejects_invalid_input_without_running_ccswap(self):
+        run = Mock()
+        for token in (None, 42, '', 'x' * 19, 'x' * 4097, 'x' * 20 + ' ', 'x' * 20 + '\n',
+                      'x' * 20 + '\x00', 'x' * 20 + '\u200b', 'x' * 20 + '\u00a0'):
+            with self.assertRaisesRegex(ValueError, '^Paste the whole token or API key[.]$'):
+                saved_accounts.add_token('claude', token, run=run)
+        token = 'fixture-opaque-credential'
+        for email in (12, 'without-at', 'two@@example.com', 'a\x00@example.com', 'a' * 320 + '@b', token + '@b'):
+            with self.assertRaisesRegex(ValueError, '^Email must contain'):
+                saved_accounts.add_token('claude', token, email, run)
+        with self.assertRaisesRegex(ValueError, 'only be added for Claude'):
+            saved_accounts.add_token('codex', token, run=run)
+        run.assert_not_called()
+
+
+class CcswapTestIsolation(unittest.TestCase):
+    def test_isolation_ignores_path_home_fallback_and_binary_override(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        for folder in (root / 'bin', root / '.local/bin'):
+            folder.mkdir(parents=True)
+            tool = folder / 'ccswap'
+            tool.touch(mode=0o700)
+        with patch.object(saved_accounts.paths, 'HOME', root), patch.dict(os.environ, PATH=str(root / 'bin')):
+            self.assertEqual(shutil.which('ccswap'), str(root / 'bin/ccswap'))
+            self.assertIsNone(saved_accounts.binary())
+            with patch.dict(os.environ, PATH=''):
+                self.assertIsNone(saved_accounts.binary())
+            with patch.dict(os.environ, MOBILE_TMUX_CCSWAP=str(root / 'bin/ccswap')):
+                self.assertIsNone(saved_accounts.binary())
 
 
 class LoginRegressions(unittest.TestCase):

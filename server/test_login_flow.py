@@ -1,12 +1,20 @@
 import unittest_isolated  # noqa: F401  (B290: isolate before fixtures)
+import base64
+from contextlib import redirect_stderr
+from functools import partial
 import io
 import json
 from pathlib import Path
+import shlex
+import stat
 import subprocess
+import tempfile
+from threading import Event, Thread
 import unittest
 from unittest.mock import Mock, patch
 
 import login_flow as login
+import saved_accounts
 import server
 
 FIXTURES = Path(__file__).parent / 'test_fixtures/login'
@@ -14,13 +22,69 @@ FIXTURES = Path(__file__).parent / 'test_fixtures/login'
 
 class LoginTests(unittest.TestCase):
     def setUp(self):
-        self.runner = login.LoginRunner()
+        folder = self.enterContext(tempfile.TemporaryDirectory())
+        self.root = Path(folder)
+        for key, folder in (('CACHE', 'cache'), ('HOME', 'live'), ('CLAUDE', 'live/.claude'), ('CODEX', 'live/.codex')):
+            self.enterContext(patch.object(login.paths, key, self.root / folder))
+        self.binary = self.enterContext(patch.object(saved_accounts, 'binary', return_value=None))
+        self.enterContext(patch.object(saved_accounts, '_snapshot', None))
+        self.runner = login.LoginRunner(save=partial(saved_accounts.add_from_home, run=self.ccswap))
         self.screen = (FIXTURES / 'claude.txt').read_text()
         self.dead = '0:'
         self.calls = []
-        self.thread = patch.object(login.threading, 'Thread').start()
-        self.run = patch.object(login.subprocess, 'run', side_effect=self.tmux).start()
-        self.addCleanup(patch.stopall)
+        self.saved = {}
+        self.saves = []
+        self.save_failure = None
+        self.before_save = None
+        self.enterContext(patch.object(login.threading, 'Thread'))
+        self.run = self.enterContext(patch.object(login.subprocess, 'run', side_effect=self.tmux))
+
+    def ccswap(self, argv, **kwargs):
+        self.assertEqual(argv[0], '/fake/ccswap')
+        self.assertEqual(kwargs['stdin'], subprocess.DEVNULL)
+        self.saves.append((argv[1:], kwargs))
+        if argv[-2:] == ['list', '--json']:
+            self.assertFalse(any((self.root / 'cache/login-homes').iterdir()))
+            return subprocess.CompletedProcess(argv, 0, json.dumps(self.saved))
+        self.assertEqual(kwargs['timeout'], 60)
+        if len(self.saves) == 1 and self.before_save:
+            self.before_save()
+        if len(self.saves) == self.save_failure:
+            return subprocess.CompletedProcess(argv, 1, '', 'skip this\n\x1b[31mpermission denied sk-ant-secret\x1b[0m\n')
+        return subprocess.CompletedProcess(argv, 0, '')
+
+    def write_account(self, agent, home, email):
+        home = Path(home)
+        home.mkdir(parents=True, exist_ok=True)
+        if agent == 'claude':
+            (home / '.claude.json').write_text(json.dumps({'oauthAccount': {'emailAddress': email}}))
+            credentials = login.paths.CLAUDE if home == login.paths.HOME else home
+            credentials.mkdir(exist_ok=True)
+            (credentials / '.credentials.json').write_text(json.dumps({'claudeAiOauth': {
+                'subscriptionType': 'max', 'rateLimitTier': 'default_claude_max_5x'}}))
+            return {'email': email, 'plan': 'Max 5x'}
+        claims = {'email': email, 'https://api.openai.com/auth': {'chatgpt_plan_type': 'pro'}}
+        encoded = base64.urlsafe_b64encode(json.dumps(claims).encode()).decode().rstrip('=')
+        (home / 'auth.json').write_text(json.dumps({'tokens': {'id_token': f'header.{encoded}.signature'}}))
+        return {'email': email, 'plan': 'Pro'}
+
+    def add_flow(self, agent):
+        self.binary.return_value = '/fake/ccswap'
+        self.dead = '0:'
+        flow = self.start(agent)
+        self.dead = '1:0'
+        return flow, Path(flow['home'])
+
+    def assert_save_calls(self, agent, home, commands):
+        prefix = ['codex'] if agent == 'codex' else []
+        expected = [prefix + command for command in commands if command != ['list', '--json']]
+        if commands and commands[-1] == ['list', '--json']:
+            expected.append(['list', '--json'])
+        self.assertEqual([argv for argv, _ in self.saves], expected)
+        if commands:
+            self.assertEqual(self.saves[0][1]['env'][saved_accounts.LOGIN_HOME_ENV[agent]], str(home))
+            self.assertTrue(all('env' not in kwargs for _, kwargs in self.saves[1:]))
+        self.assertFalse(home.exists())
 
     def tmux(self, argv, **kwargs):
         self.calls.append((argv, kwargs))
@@ -38,6 +102,14 @@ class LoginTests(unittest.TestCase):
         self.assertIsNone(login.parse_screen('codex', 'token: secret\n1234-5678-not-a-code')['user_code'])
         self.assertEqual(login.parse_screen('codex', '2. Enter this one-time code after you are signed in (expires in 15 minutes)\n   K7QX-P2MZ9')['user_code'], 'K7QX-P2MZ9')
         self.assertEqual(login.parse_screen('codex', '2. Enter this one-time\n code (expires in 15\n minutes)\n   ABCD-1234')['user_code'], 'ABCD-1234')
+
+    def test_private_home_screens(self):
+        # B642 runs sign-in with an empty CODEX_HOME / CLAUDE_CONFIG_DIR. Codex 0.172 then prints a PATH-alias warning first.
+        codex = login.parse_screen('codex', (FIXTURES / 'codex_0.172_private_home.txt').read_text())
+        self.assertEqual(codex, {'url': 'https://auth.openai.com/codex/device', 'user_code': 'WXYZ-K7QX9'})
+        claude = login.parse_screen('claude', (FIXTURES / 'claude_2.1.335_private_home.txt').read_text())
+        self.assertTrue(claude['url'].startswith('https://claude.ai/oauth/authorize?code=true&'))
+        self.assertTrue(claude['url'].endswith('&state=FIXTURE'))
 
     def test_claude_cli_2_1_link_on_claude_com(self):
         # Claude Code 2.1.316 prints its sign-in link on claude.com. Tether waited for a link forever.
@@ -169,6 +241,181 @@ class LoginTests(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, '^Could not reach the login session.$'):
             self.runner.code('claude', 'secret-code')
 
+    def test_add_mode_always_isolates_cli_and_pins_codex_to_file(self):
+        for agent, method, email, cli in (
+            ('claude', None, None, ['claude', 'auth', 'login', '--claudeai']),
+            ('claude', 'sso', 'a@example.com', ['claude', 'auth', 'login', '--sso', '--email', 'a@example.com']),
+            ('codex', None, None, ['codex', 'login', '--device-auth', '-c', 'cli_auth_credentials_store="file"']),
+        ):
+            with self.subTest(agent=agent, method=method):
+                self.binary.return_value = '/fake/ccswap'
+                self.runner.start(agent, method, email)
+                home = Path(self.runner.flows[agent]['home'])
+                self.assertEqual(home.parent, self.root / 'cache/login-homes')
+                self.assertTrue(home.name.startswith('login-'))
+                for path in (home, home.parent):
+                    self.assertEqual(stat.S_IMODE(path.stat().st_mode), 0o700)
+                process = shlex.split(self.calls[-1][0][-1].split(' && exec ', 1)[1])
+                self.assertEqual(process, ['env', 'BROWSER=true', f'{saved_accounts.LOGIN_HOME_ENV[agent]}={home}', *cli])
+                self.runner.cancel(agent)
+                self.assertFalse(home.exists())
+
+    def test_console_refused_only_in_add_mode_and_legacy_cli_is_unchanged(self):
+        self.binary.return_value = '/fake/ccswap'
+        with self.assertRaisesRegex(ValueError, '^Anthropic Console sign-in makes an API key. Use Add with a token or API key instead[.]$'):
+            self.runner.start('claude', 'console')
+        self.assertFalse(self.calls)
+        self.binary.return_value = None
+        for agent, method, command in (('claude', 'console', 'claude auth login --console'),
+                                       ('codex', None, 'codex login --device-auth')):
+            self.runner.start(agent, method)
+            self.assertEqual(self.calls[-1][0][-1].split(' && exec ', 1)[1], 'env BROWSER=true ' + command)
+            self.assertIsNone(self.runner.flows[agent]['home'])
+        self.assertFalse((self.root / 'cache/login-homes').exists())
+
+    def test_add_keeps_live_login_and_refreshes_an_existing_saved_account(self):
+        for agent in saved_accounts.AGENTS:
+            live = login.paths.HOME if agent == 'claude' else login.paths.CODEX
+            self.write_account(agent, live, 'live@example.com')
+            for email, already_saved in (('new@example.com', False), ('saved@example.com', True)):
+                with self.subTest(agent=agent, already_saved=already_saved):
+                    self.saves.clear()
+                    self.saved = {agent: {'accounts': [{'number': 1, 'email': email}]}} if already_saved else {}
+                    flow, home = self.add_flow(agent)
+                    account = self.write_account(agent, home, email)
+                    self.runner.watch(agent, flow)
+                    message = f'Added {email}. live@example.com is still in use. Press Use to switch to it.'
+                    self.assertEqual(self.runner.state(agent), dict(login.empty('done', message), account=account))
+                    self.assertEqual(getattr(login.accounts, agent)()['email'], 'live@example.com')
+                    self.assert_save_calls(agent, home, [['add'], ['add'], ['list', '--json']])
+                    self.assertEqual(saved_accounts.snapshot()[agent] != [], already_saved)
+                    self.assertEqual(saved_accounts.switched_at(agent), 0)
+
+    def test_first_account_is_activated_by_email_and_resets_usage(self):
+        import claude_probe
+        import live_usage
+        for agent in saved_accounts.AGENTS:
+            with self.subTest(agent=agent), patch.object(claude_probe, '_usage', {'at': 90}), \
+                    patch.object(live_usage, '_cache', {'old': True}):
+                self.saves.clear()
+                flow, home = self.add_flow(agent)
+                account = self.write_account(agent, home, 'first@example.com')
+                self.runner.watch(agent, flow)
+                self.assertEqual(self.runner.state(agent), dict(login.empty('done', 'Signed in as first@example.com.'), account=account))
+                self.assert_save_calls(agent, home, [['add'], ['switch', 'first@example.com'], ['list', '--json']])
+                self.assertGreater(saved_accounts.switched_at(agent), 0)
+                self.assertEqual(claude_probe._usage['at'], 0 if agent == 'claude' else 90)
+                self.assertEqual(live_usage._cache, {} if agent == 'codex' else {'old': True})
+
+    def test_add_failure_messages_and_cleanup(self):
+        for agent in saved_accounts.AGENTS:
+            for failure, live, calls, phase, message in (
+                ('missing', True, [], 'failed', 'The sign-in did not leave a login Tether can save. Nothing changed.'),
+                (1, True, [['add']], 'failed', 'Could not save new@example.com: permission denied [token]. Nothing changed.'),
+                (2, True, [['add'], ['add'], ['list', '--json']], 'done',
+                 'Saved new@example.com. Could not refresh the saved copy of old@example.com: permission denied [token].'),
+                (2, False, [['add'], ['switch', 'new@example.com'], ['list', '--json']], 'done',
+                 'Saved new@example.com. Could not make it the active account: permission denied [token]. Press Use to switch to it.'),
+            ):
+                with self.subTest(agent=agent, failure=failure, live=live):
+                    self.saves.clear()
+                    self.save_failure = failure
+                    live_home = login.paths.HOME if agent == 'claude' else login.paths.CODEX
+                    if live:
+                        self.write_account(agent, live_home, 'old@example.com')
+                    else:
+                        (live_home / ('.claude.json' if agent == 'claude' else 'auth.json')).unlink()
+                    flow, home = self.add_flow(agent)
+                    account = self.write_account(agent, home, '' if failure == 'missing' else 'new@example.com')
+                    self.runner.watch(agent, flow)
+                    self.assertEqual(self.runner.state(agent), dict(login.empty(phase, message), account=account if phase == 'done' else None))
+                    self.assert_save_calls(agent, home, calls)
+                    self.assertEqual(saved_accounts.switched_at(agent), 0)
+
+    def test_private_home_cleanup_on_cli_failure_timeout_start_failure_and_restart(self):
+        for agent in saved_accounts.AGENTS:
+            for dead, deadline in (('1:1', None), ('0:', 0)):
+                flow, home = self.add_flow(agent)
+                self.dead = dead
+                if deadline is not None:
+                    flow['deadline'] = deadline
+                self.runner.watch(agent, flow)
+                self.assertFalse(home.exists())
+                self.assertEqual(self.runner.state(agent)['phase'], 'failed')
+            with patch.object(self.runner, 'tmux', return_value='invalid'), self.assertRaisesRegex(RuntimeError, 'Could not create'):
+                self.runner.start(agent)
+            self.assertFalse(list(home.parent.iterdir()))
+        for agent in saved_accounts.AGENTS:
+            self.add_flow(agent)
+        parent = self.root / 'cache/login-homes'
+        self.assertEqual(len(list(parent.iterdir())), 2)
+        outside = self.root / 'outside'
+        outside.mkdir()
+        (parent / 'link').symlink_to(outside, target_is_directory=True)
+        login.LoginRunner()
+        self.assertFalse(list(parent.iterdir()))
+        self.assertTrue(outside.is_dir())
+
+    def test_state_and_busy_writes_while_save_is_blocked(self):
+        for agent in saved_accounts.AGENTS:
+            with self.subTest(agent=agent):
+                self.saves.clear()
+                started, release = Event(), Event()
+
+                def block():
+                    started.set()
+                    self.assertTrue(release.wait(5))
+
+                self.before_save = block
+                flow, home = self.add_flow(agent)
+                self.write_account(agent, home, 'new@example.com')
+                watcher = Thread(target=self.runner.watch, args=(agent, flow), daemon=True)
+                watcher.start()
+                try:
+                    self.assertTrue(started.wait(5))
+                    self.assertEqual(self.calls[-1][0][5], 'kill-session')
+                    self.assertEqual(self.runner.state(agent), login.empty('saving', 'Saving the account…'))
+                    self.assertEqual(self.runner.cancel(agent)['phase'], 'saving')
+                    with self.assertRaisesRegex(ValueError, 'Tether is saving a new account'):
+                        self.runner.start(agent)
+                    with self.assertRaisesRegex(ValueError, 'Tether is saving a new account'):
+                        saved_accounts.switch(agent, 1, run=self.ccswap)
+                    if agent == 'claude':
+                        with self.assertRaisesRegex(ValueError, 'Tether is saving a new account'):
+                            saved_accounts.add_token(agent, 'x' * 20, run=self.ccswap)
+                    self.assertEqual(len(self.saves), 1)
+                finally:
+                    release.set()
+                    watcher.join(5)
+                self.assertFalse(watcher.is_alive())
+                self.assertEqual(self.runner.state(agent)['phase'], 'done')
+                self.assertFalse(home.exists())
+
+    def test_watcher_saves_when_code_request_observes_exit_first(self):
+        flow, home = self.add_flow('claude')
+        self.write_account('claude', home, 'new@example.com')
+        with self.assertRaisesRegex(ValueError, 'The login session is not waiting for a code'):
+            self.runner.code('claude', 'fixture-code')
+        self.assertEqual(self.runner.state('claude')['phase'], 'saving')
+        self.assertIsNone(flow['session'])
+        self.assertFalse(self.saves)
+        self.runner.watch('claude', flow)
+        self.assertEqual(self.runner.state('claude')['phase'], 'done')
+        self.assert_save_calls('claude', home, [['add'], ['switch', 'new@example.com'], ['list', '--json']])
+
+    def test_unexpected_save_error_ends_saving_and_allows_a_new_sign_in(self):
+        # Any error type must end `saving`; otherwise start() refuses until the server restarts.
+        for error in (KeyError('email'), TypeError('bad shape')):
+            with self.subTest(error=type(error).__name__):
+                flow, _home = self.add_flow('codex')
+                self.runner.save = Mock(side_effect=error)
+                self.runner.watch('codex', flow)
+                state = self.runner.state('codex')
+                self.assertEqual(state['phase'], 'failed')
+                self.assertNotIn(str(error), state['message'])
+                self.assertEqual(self.runner.start('codex')['phase'], 'waiting_browser')
+                self.runner.cancel('codex')
+
 
 class LoginRouteTests(unittest.TestCase):
     def handler(self, action, body):
@@ -242,6 +489,56 @@ class LoginRouteTests(unittest.TestCase):
             handler.path = '/mobile/api/usage'
             handler.do_GET()
             summary.assert_called_once_with(live_age=float('inf'))
+
+    def test_add_token_route_and_write_guards(self):
+        token = 'fixture-token-not-a-secret'
+        body = {'agent': 'claude', 'token': token, 'email': 'a@example.com'}
+        snapshot = {'available': True, 'claude': [], 'codex': []}
+
+        def request():
+            handler = self.handler('state', body)
+            handler.path = '/mobile/api/accounts/add-token'
+            return handler
+
+        with patch.object(saved_accounts, 'add_token', return_value=snapshot) as add:
+            handler = request()
+            handler.deny.return_value = True
+            handler.do_POST()
+            handler.deny.assert_called_once_with()
+            for header in ('Origin', 'X-Codex-Mobile'):
+                handler = request()
+                handler.headers.pop(header)
+                handler.do_POST()
+                handler.respond.assert_called_once_with(403, {'error': 'Reload the page and try again.'})
+            add.assert_not_called()
+            handler = request()
+            handler.do_POST()
+            add.assert_called_once_with('claude', token, 'a@example.com')
+            handler.respond.assert_called_once_with(200, snapshot)
+            add.side_effect = ValueError('Paste the whole token or API key.')
+            handler = request()
+            handler.do_POST()
+            handler.respond.assert_called_once_with(400, {'error': 'Paste the whole token or API key.'})
+
+    def test_add_token_route_keeps_an_echoed_token_out_of_error_response_and_log(self):
+        token = 'fixture-token-not-a-secret'
+        handler = self.handler('state', {'agent': 'claude', 'token': token})
+        handler.path = '/mobile/api/accounts/add-token'
+        errors = io.StringIO()
+
+        def run(argv, **kwargs):
+            self.assertIsNone(server.send_timing.header())
+            if argv[-2:] == ['list', '--json']:
+                return subprocess.CompletedProcess(argv, 1, '', f'list failed: {token}')
+            self.assertEqual(kwargs['input'], token + '\n')
+            return subprocess.CompletedProcess(argv, 0, token)
+
+        add = partial(saved_accounts.add_token, run=run)
+        with patch.object(saved_accounts, 'binary', return_value='/fake/ccswap'), \
+                patch.object(saved_accounts, 'add_token', add), redirect_stderr(errors):
+            handler.do_POST()
+        handler.respond.assert_called_once_with(503, {'error': 'ccswap list failed: list failed: [token]', 'draft': False})
+        self.assertNotIn(token, errors.getvalue())
 
 
 if __name__ == '__main__':
