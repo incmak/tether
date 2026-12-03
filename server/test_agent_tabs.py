@@ -257,6 +257,19 @@ class AgentTabsTests(unittest.TestCase):
                                            'thread': 'ignored', 'name': 'New tab', 'cwd': str(self.root)}),
                              (201, {'pane': '%15', 'name': 'New tab'}))
 
+    def test_agent_tab_start_refuses_antigravity_with_or_without_worktree(self):
+        with patch.object(delegate, 'task_models', return_value={'antigravity': []}), \
+                patch.object(delegate.antigravity_provider, 'launch', return_value=None), \
+                patch.object(agent_tabs.worktrees, 'from_body') as make, patch.object(delegate, 'start') as start:
+            for placement in ({}, {'worktree': 'feature/tab'}):
+                with self.subTest(placement=placement):
+                    request = dict(action='start', agent='antigravity', message='Task', **placement)
+                    self.assertEqual(self.request(request), (400, {'error': 'Choose Claude or Codex for the new task.'}))
+            make.assert_not_called()
+            start.assert_not_called()
+        self.assertEqual(self.stack_calls, [])
+        self.run.assert_not_called()
+
     def mock_placement(self):
         for entry in self.entries:
             entry['tmux_session'] = 'here'

@@ -332,16 +332,8 @@ def elapsed(started, now):
     return f'{seconds // 60}m {seconds % 60}s' if seconds >= 60 else f'{seconds}s'
 
 
-def codex_transcript_newer(path, reported):
-    """Read at most 256 KiB; only rollout lifecycle records invalidate hooks."""
+def _newer_codex_event(tail, reported):
     from datetime import datetime
-    with open(path, 'rb') as stream:
-        stream.seek(0, 2)
-        start = max(0, stream.tell() - 262144)
-        stream.seek(start)
-        tail = stream.read(262144)
-    if start:
-        tail = tail.partition(b'\n')[2]
     for line in tail.splitlines():
         try:
             record = json.loads(line)
@@ -355,7 +347,19 @@ def codex_transcript_newer(path, reported):
     return False
 
 
-def codex_live(entry, now=None):
+def codex_transcript_newer(path, reported, *, parse_screen=None):
+    """Read at most 256 KiB; only rollout lifecycle records invalidate hooks."""
+    with open(path, 'rb') as stream:
+        stream.seek(0, 2)
+        start = max(0, stream.tell() - 262144)
+        stream.seek(start)
+        tail = stream.read(262144)
+    if start:
+        tail = tail.partition(b'\n')[2]
+    return parse_screen(_newer_codex_event, tail, reported) if parse_screen else _newer_codex_event(tail, reported)
+
+
+def codex_live(entry, now=None, *, parse_screen=None):
     """Return trusted Codex lifecycle state, or let callers use their fallback."""
     if entry.get('ambiguous') or not valid_session(entry.get('thread')):
         return None
@@ -376,7 +380,7 @@ def codex_live(entry, now=None):
             return None
         if state.get('busy') and not tools and now - reported > TURN_MAX_AGE:
             return None
-        if entry.get('transcript') and codex_transcript_newer(entry['transcript'], reported):
+        if entry.get('transcript') and codex_transcript_newer(entry['transcript'], reported, parse_screen=parse_screen):
             return None
         tool = max(tools.values(), key=lambda item: item['started']) if tools else None
         return {'busy': bool(state.get('busy')), 'waiting': bool(state.get('waiting')),

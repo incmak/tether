@@ -263,11 +263,13 @@ def fd_targets(pid, proc=Path('/proc')):
     if DARWIN:
         return [(name, target) for name, target in _darwin_lsof(pid).items() if name.isdigit()]
     targets = []
-    for name in fd_names(pid, proc):
-        try:
-            targets.append((name, fd_target(pid, name, proc)))
-        except OSError:
-            continue
+    folder = os.path.join(proc, str(pid), 'fd')
+    with os.scandir(folder) as entries:
+        for entry in entries:
+            try:
+                targets.append((entry.name, os.readlink(entry.path)))
+            except OSError:
+                continue
     return targets
 
 

@@ -231,7 +231,7 @@ export function GroupBar({ api, session, pane, hooks, onOpenPane, onUpdate, onNo
     {!compact && <nav ref={row} className="group-row" aria-label={`Stacks of ${session.name}`}>
       {places.map(place => renderStack(place, topState(place.panes, seen, selected)))}
       {error && <p className="error group-row-error" role="alert">{error}</p>}
-      <button type="button" className="group-add" aria-label="New stack" title="New stack" aria-haspopup="dialog" onClick={event => { const box = event.currentTarget.getBoundingClientRect(); hooks.onNewStack(pane, { x: box.right - 392, y: box.bottom + 6 }) }}><Plus size={16} /></button>
+      <button type="button" className="group-add" aria-label="New stack" title="New stack" aria-haspopup="dialog" onClick={event => { const box = event.currentTarget.getBoundingClientRect(); hooks.onNewStack(pane, { x: box.right - 416, y: box.bottom + 6 }) }}><Plus size={16} /></button>
     </nav>}
     <div className="group-strip">
       <button type="button" className="group-switch" aria-haspopup="dialog" aria-expanded={desktop ? !!picking : undefined}
