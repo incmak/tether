@@ -5,12 +5,14 @@ import hashlib
 import hmac
 import json
 from http.client import HTTPConnection, HTTPException
+import logging
 import os
 from pathlib import Path
 import re
 import secrets
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import unicodedata
@@ -32,6 +34,7 @@ MAX_PER_PANE = 8
 # Claude Code 2.1.332 redraws about 80 ms after the hook exits. Keep the pane reserved for that redraw.
 SETTLE_SECONDS = 1
 MAX_PENDING = 32
+MAX_RESERVATION_BYTES = MAX_PENDING * 4096
 MAX_PAYLOAD = 262144
 MAX_SUGGESTIONS = 65536
 MAX_REGISTER = MAX_PAYLOAD + MAX_SUGGESTIONS + 4096
@@ -41,6 +44,7 @@ PLAN_MODES = {'auto': 'auto mode', 'default': 'ask before edits', 'acceptEdits':
 DENIED = 'The user denied this in Tether.'
 SUBAGENT_FEEDBACK = 'The user denied this in Tether and wrote: '
 TOKEN = re.compile(r'[a-zA-Z0-9_-]{20,100}')
+LOG = logging.getLogger(__name__)
 
 
 def install_settings():
@@ -399,13 +403,18 @@ class Conflict(Exception):
     """A stale, consumed, disconnected, or expired invocation."""
 
 
-class ScreenReplyBlocked(RuntimeError):
+class HoldConflict(RuntimeError):
+    def response(self):
+        return {'error': str(self), 'hold': True}
+
+
+class ScreenReplyBlocked(HoldConflict):
     def __init__(self, *, applying=False):
         super().__init__('Claude is applying the answer. Try again in a moment.' if applying
                          else 'Answer on the Tether card or in the terminal.')
 
 
-class HoldEpochChanged(RuntimeError):
+class HoldEpochChanged(HoldConflict):
     def __init__(self, *, missing=False):
         super().__init__(
             'Tether changed since this screen was shown. Reload the page, then try again.' if missing
@@ -414,16 +423,75 @@ class HoldEpochChanged(RuntimeError):
 
 
 class Pending:
-    def __init__(self, clock=time.time, monotonic=time.monotonic, lifecycle=claude_hooks.prompt_resolution):
+    def __init__(self, clock=time.time, monotonic=time.monotonic, lifecycle=claude_hooks.prompt_resolution, *, path=None):
         self.clock = clock
         self.monotonic = monotonic
         self.lifecycle = lifecycle
+        self.path = path
         self.lock = threading.Lock()
         self.records = {}
         self.receipts = {}
         self.screen_actions = set()
         self.boot = secrets.token_urlsafe(12)
         self.hold_counts = {}
+        if self.path is not None:
+            self.restore()
+
+    def restore(self):
+        try:
+            with self.path.open('rb') as stream:
+                raw = stream.read(MAX_RESERVATION_BYTES + 1)
+            if len(raw) > MAX_RESERVATION_BYTES:
+                raise ValueError()
+            rows = json.loads(raw)
+            if not isinstance(rows, list) or len(rows) > MAX_PENDING:
+                raise ValueError()
+        except FileNotFoundError:
+            return
+        except (OSError, ValueError, RecursionError):
+            LOG.warning('Could not read saved ask bridge reservations. Starting with an empty store.')
+            return
+        wall, mono = self.clock(), self.monotonic()
+        for index, row in enumerate(rows):
+            if not isinstance(row, dict):
+                continue
+            bound, pid, started, main, expiry = (row.get(key) for key in ('identity', 'pid', 'started', 'main', 'expires'))
+            if not isinstance(bound, list) or len(bound) != 4:
+                continue
+            pane, thread, owner, process_start = bound
+            if (not isinstance(pane, str) or not re.fullmatch(r'%[0-9]+', pane)
+                    or not claude_hooks.valid_session(thread)
+                    or type(owner) is not int or not 1 < owner < 2**31 or not bounded_text(process_start, 200)
+                    or type(pid) is not int or not 1 < pid < 2**31 or not bounded_text(started, 200)
+                    or type(main) is not bool or type(expiry) not in (int, float) or not wall < expiry < float('inf')):
+                continue
+            item = dict(identity=tuple(bound), nonce=None, agent=None if main else {}, pid=pid, started=started,
+                        state='restored', wall_expiry=expiry, expires=mono + (min(expiry, wall + MAX_WAIT) - wall))
+            if not process_alive(pid, started):
+                # The hook may have exited just before this boot. Claude can still redraw: settle from now.
+                item['dead_at'] = mono
+            self.records[index] = item  # Hook request identifiers are strings and cannot match a restored row.
+            self.advance_hold(item)
+
+    def persist(self):
+        """Replace the reservation snapshot under the record lock."""
+        if self.path is None:
+            return
+        rows = [dict(identity=item['identity'], pid=item['pid'], started=item['started'],
+                     main=item['agent'] is None, expires=item['wall_expiry'])
+                for item in self.records.values() if item['state'] != 'retired']
+        temporary = None
+        try:
+            self.path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+            with tempfile.NamedTemporaryFile('w', encoding='utf-8', dir=self.path.parent, delete=False) as stream:
+                temporary = Path(stream.name)
+                os.fchmod(stream.fileno(), 0o600)
+                json.dump(rows, stream, separators=(',', ':'))
+            os.replace(temporary, self.path)
+            temporary = None
+        finally:
+            if temporary is not None:
+                temporary.unlink(missing_ok=True)
 
     def epoch(self, pane):
         with self.lock:
@@ -452,18 +520,10 @@ class Pending:
             self.hold_counts[pane] = self.hold_counts.get(pane, 0) + 1
 
     def close(self, item, *, hook_retired=False):
-        if hook_retired:
-            item['hook_retired'] = True
-        if item['state'] == 'answered':
-            keep = ('identity', 'nonce', 'agent', 'pid', 'started', 'expires', 'receipt', 'hook_retired')
-            closing = {key: item[key] for key in keep if key in item}
-            if hook_retired:
-                # The hook prints its decision after this acknowledgement. Claude then needs time to redraw.
-                closing['settle'] = self.monotonic() + SETTLE_SECONDS
-            item.clear()
-            item.update(closing, state='closing')
-            return
-        self.mark_retired(item)
+        keep = ('identity', 'nonce', 'agent', 'pid', 'started', 'expires', 'wall_expiry', 'receipt')
+        closing = {key: item[key] for key in keep if key in item}
+        item.clear()
+        item.update(closing, state='closing', hook_retired=hook_retired)
 
     def mark_retired(self, item):
         now = self.monotonic()
@@ -486,16 +546,23 @@ class Pending:
     def prune(self, dead):
         now = self.monotonic()
         retired = []
+        changed = False
         for key, item in list(self.records.items()):
             if item['expires'] <= now:
                 if item['state'] != 'retired':
                     self.advance_hold(item)
+                    changed = True
                 self.records.pop(key)
                 continue
             if item['state'] != 'retired':
-                if dead.get(key) is item and item.get('settle', 0) <= now:
+                if dead.get(key) is item:
+                    if item['state'] in ('pending', 'answered'):
+                        self.close(item)
+                    item.setdefault('dead_at', now)
+                if 'dead_at' in item and now - item['dead_at'] >= SETTLE_SECONDS:
                     self.mark_retired(item)
-                elif item['state'] != 'closing' and item['lease'] <= now:
+                    changed = True
+                elif item['state'] in ('pending', 'answered') and item['lease'] <= now:
                     self.close(item)
             if item['state'] == 'retired':
                 retired.append(key)
@@ -506,6 +573,11 @@ class Pending:
                 self.receipts.pop(nonce)
         for nonce in list(self.receipts)[:-MAX_PENDING]:
             self.receipts.pop(nonce)
+        if changed:
+            try:
+                self.persist()
+            except OSError:
+                LOG.warning('Could not update saved ask bridge reservations. Will retry on the next change.')
 
     def register(self, entry, body):
         nonce, tool, data = (body.get(key) for key in ('nonce', 'tool_name', 'tool_input'))
@@ -528,7 +600,7 @@ class Pending:
         suggestions = suggestion_choices(body.get('permission_suggestions'))
         mcp_server = body.get('mcp_server', data.get('mcp_server'))
         dead = self.dead_processes()
-        # A pending permission fires no lifecycle event. The config proves the hooks can retire a long, quiet hold.
+        # A pending permission fires no lifecycle event. Completion hooks help close the card after terminal input.
         if not claude_hooks.completion_hooks_configured(paths.CLAUDE / 'settings.json', Path(claude_hooks.__file__).resolve()):
             raise Conflict()
         _, _, seen = self.lifecycle(entry)
@@ -556,7 +628,12 @@ class Pending:
                 mcp_server=mcp_server if bounded_text(mcp_server, 300) else None,
                 agent={'id': agent_id, 'type': agent_type} if agent_id else None, input_digest=digest,
                 pid=body['pid'], started=started, registered=registered, registered_mono=now,
-                expires=now + MAX_WAIT, lease=now + LEASE_SECONDS, state='pending')
+                expires=now + MAX_WAIT, wall_expiry=registered + MAX_WAIT, lease=now + LEASE_SECONDS, state='pending')
+            try:
+                self.persist()
+            except OSError as exc:
+                self.records.pop(identifier)
+                raise Conflict() from exc
             self.advance_hold(self.records[identifier])
             return dict(id=identifier, nonce=nonce)
 
@@ -642,7 +719,7 @@ class Pending:
             result = {'status': 'submitted' if decision is not None else 'handoff'}
             item['receipt'] = (request_id, digest, result)
             if decision is None:
-                self.mark_retired(item)
+                self.close(item)
             else:
                 item.pop('display')
                 item.pop('suggestions')
@@ -653,15 +730,21 @@ class Pending:
     def attention(self, entry, *, spinner=None, screen_at=None):
         return self.screen_attention(entry, spinner=spinner, screen_at=screen_at)[0]
 
-    def screen_attention(self, entry, *, spinner=None, screen_at=None):
-        dead, lifecycle = self.dead_processes(entry), self.lifecycle(entry)
+    def screen_attention(self, entry, *, spinner=None, screen_at=None, bridge_on=True):
+        dead = self.dead_processes(entry)
+        lifecycle = self.lifecycle(entry) if bridge_on else None
         with self.lock:
             self.prune(dead)
-            self.resolve(entry, lifecycle, spinner=spinner, screen_at=screen_at)
+            if bridge_on:
+                self.resolve(entry, lifecycle, spinner=spinner, screen_at=screen_at)
+            else:
+                for item in self.records.values():
+                    if item['state'] in ('pending', 'answered'):
+                        self.close(item)
             records = [(key, item) for key, item in self.records.items() if item['identity'] == identity(entry)]
             matching = [(key, item) for key, item in records if item['state'] == 'pending']
             if not matching:
-                return None, any(item['state'] in ('answered', 'closing') for _, item in records)
+                return None, any(item['state'] in ('answered', 'closing', 'restored') for _, item in records)
             key, item = matching[0]  # Insertions are serialized in registration order.
             item = item.copy()
         kind, display = item['kind'], item['display']
@@ -689,7 +772,7 @@ class Pending:
                        for item in self.records.values())
 
 
-pending = Pending()
+pending = Pending(path=paths.ASK_RESERVATIONS if __name__ != '__main__' else None)
 _reserved_panes = ContextVar('ask_bridge_reserved_panes', default=frozenset())
 
 
@@ -711,7 +794,7 @@ def screen_reply(entry, *, possible_claude=False):
         holds = [item['state'] for item in store.records.values()
                  if item['state'] != 'retired' and item['identity'][0] == pane and item['agent'] is None]
         if pane in store.screen_actions or holds:
-            # No pending card is left to answer when every hold already has its answer.
+            # With no card left to answer, wait for the hook to finish and the screen to settle.
             raise ScreenReplyBlocked(applying=bool(holds) and 'pending' not in holds)
         store.screen_actions.add(pane)
     token = _reserved_panes.set(reserved | {reservation})
@@ -742,23 +825,13 @@ def status_sample(entry):
 
 
 def overlay(entry, status, *, spinner=None, screen_at=None):
-    if not enabled():
-        with pending.lock:
-            for key, item in list(pending.records.items()):
-                if item['state'] == 'answered':
-                    pending.close(item)
-                elif item['state'] != 'closing':
-                    if item['state'] == 'pending':
-                        pending.advance_hold(item)
-                    pending.records.pop(key)
-        return status
     sample = _screen_sample.get()
     if sample and sample[0] is entry and sample[2] is not None:
         from terminal_input import claude_screen_working
         screen_at = sample[1]
         spinner = (status['state'] == 'Working' and not status.get('attention')
                    and claude_screen_working(sample[2]) is True)
-    ask, answering = pending.screen_attention(entry, spinner=spinner, screen_at=screen_at)
+    ask, answering = pending.screen_attention(entry, spinner=spinner, screen_at=screen_at, bridge_on=enabled())
     if not ask:
         if not answering:
             return status

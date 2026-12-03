@@ -32,6 +32,7 @@ class PaneGuardTests(unittest.TestCase):
     registration = fixtures.StoreTests.registration
     register = fixtures.StoreTests.register
     answer = fixtures.StoreTests.answer
+    settle_hooks = fixtures.StoreTests.settle_hooks
     post = fixtures.RouteTests.post
 
     def setUp(self):
@@ -50,6 +51,214 @@ class PaneGuardTests(unittest.TestCase):
                 patch.object(terminal_input, '_live_status', return_value=native):
             return server.read_screen_status(ENTRY)
 
+    def test_slow_hook_starts_settle_on_first_dead_sample(self):
+        handle = self.register()
+        self.answer(handle, 'allow')
+        self.assertEqual(self.store.retire(ENTRY, handle), {'state': 'retired'})
+        native = {'state': 'Approval', 'approval': {'id': 'native'}}
+        before = self.sampled_status(native)['holdEpoch']
+        self.now += 5
+        self.alive.return_value = False
+        with patch.object(server, 'verify'), patch.object(server.subprocess, 'run') as run:
+            status = self.sampled_status(native)
+            self.assertEqual(status['holdEpoch'], before)
+            code, payload = self.post('/mobile/api/key', {'key': 'Enter', 'holdEpoch': before})
+            self.assertEqual(code, 409)
+            self.assertIn('Claude is applying the answer', payload['error'])
+            run.assert_not_called()
+            self.now += bridge.SETTLE_SECONDS
+            fresh = self.sampled_status(native)['holdEpoch']
+            self.assertNotEqual(fresh, before)
+            self.assertEqual(self.post('/mobile/api/key', {'key': 'Enter', 'holdEpoch': fresh})[0], 200)
+            run.assert_called_once()
+
+    def test_pending_lease_expiry_keeps_live_hook_reserved(self):
+        handle = self.register()
+        epoch = self.store.epoch(ENTRY['id'])
+        self.now += bridge.LEASE_SECONDS
+        self.assertEqual(self.store.poll(ENTRY, handle), {'state': 'retired'})
+        self.assertIsNone(self.store.attention(ENTRY))
+        self.assertEqual(self.store.epoch(ENTRY['id']), epoch)
+        self.assert_blocked()
+        self.alive.return_value = False
+        self.assert_blocked()
+        self.now += bridge.SETTLE_SECONDS
+        with bridge.screen_reply(ENTRY):
+            self.assertNotEqual(self.store.epoch(ENTRY['id']), epoch)
+
+    def test_lifecycle_and_spinner_close_cards_without_releasing_the_pane(self):
+        for reason in ('tool', 'turn', 'spinner'):
+            with self.subTest(reason=reason):
+                handle = self.register()
+                epoch = self.store.epoch(ENTRY['id'])
+                if reason == 'spinner':
+                    self.now += 2
+                    self.assertIsNotNone(self.store.attention(ENTRY, spinner=True, screen_at=self.now))
+                    self.now += 1
+                    self.assertIsNone(self.store.attention(ENTRY, spinner=True, screen_at=self.now))
+                else:
+                    self.resolution = (([fixtures.resolution(BASH, self.now)], 0) if reason == 'tool'
+                                       else ([], self.now))
+                    self.assertIsNone(self.store.attention(ENTRY))
+                self.assertEqual(self.store.poll(ENTRY, handle), {'state': 'retired'})
+                self.assertEqual(self.store.epoch(ENTRY['id']), epoch)
+                self.assert_blocked()
+                self.settle_hooks(ENTRY)
+                self.assertNotEqual(self.store.epoch(ENTRY['id']), epoch)
+                self.resolution = ([], 0)
+
+    def test_guard_conflicts_are_marked_but_thread_conflicts_are_not(self):
+        key = {'key': 'Enter'}
+        with patch.object(server, 'verify'), patch.object(server.subprocess, 'run') as run:
+            with self.subTest(guard='epoch'):
+                code, payload = self.post('/mobile/api/key', key)
+                self.assertEqual((code, payload.get('hold')), (409, True))
+            with self.subTest(guard='reservation'):
+                self.register()
+                code, payload = self.post('/mobile/api/key', dict(key, holdEpoch=self.store.epoch(ENTRY['id'])))
+                self.assertEqual((code, payload.get('hold')), (409, True))
+            with self.subTest(guard='thread'):
+                code, payload = self.post('/mobile/api/key', dict(key, thread='other-thread'))
+                self.assertEqual(code, 409)
+                self.assertNotIn('hold', payload)
+            run.assert_not_called()
+
+    def make_persistent_store(self, path):
+        return bridge.Pending(clock=lambda: self.now, monotonic=lambda: self.now,
+                              lifecycle=self.lifecycle, path=path)
+
+    def test_restart_with_live_hook_blocks_fresh_epoch_until_death_settles(self):
+        for state in ('pending', 'closing'):
+            with self.subTest(state=state), tempfile.TemporaryDirectory() as folder:
+                path = Path(folder) / 'reservations.json'
+                self.alive.return_value = True
+                self.store = self.make_persistent_store(path)
+                handle = self.register()
+                if state == 'closing':
+                    self.answer(handle, 'allow')
+                    self.assertEqual(self.store.retire(ENTRY, handle), {'state': 'retired'})
+                old = self.store.epoch(ENTRY['id'])
+                self.assertEqual(path.stat().st_mode & 0o777, 0o600)
+                self.assertEqual(json.loads(path.read_text()), [
+                    dict(identity=list(bridge.identity(ENTRY)), pid=456, started='hook-start',
+                         main=True, expires=self.now + bridge.MAX_WAIT)])
+                self.store = self.make_persistent_store(path)
+                with patch.object(bridge, 'pending', self.store), patch.object(server, 'verify'), \
+                        patch.object(server.subprocess, 'run') as run:
+                    native = dict(state='Input needed', approval={'id': 'old'}, attention={'id': 'old'},
+                                  plan={}, menu={}, picker={}, dialog={}, heads_up={})
+                    during = self.sampled_status(native)
+                    epoch = during['holdEpoch']
+                    self.assertNotEqual(epoch, old)
+                    self.assertTrue(self.store.held(ENTRY['id']))
+                    self.assertEqual(during['state'], 'Working')
+                    for field in set(native) - {'state'}:
+                        self.assertIsNone(during[field], field)
+                    code, payload = self.post('/mobile/api/key', {'key': 'Enter', 'holdEpoch': epoch})
+                    self.assertEqual(code, 409)
+                    self.assertIn('Claude is applying the answer', payload['error'])
+                    run.assert_not_called()
+                    with self.assertRaises(bridge.Conflict):
+                        self.store.poll(ENTRY, handle)
+                    with self.assertRaises(bridge.Conflict):
+                        self.answer(handle, 'allow')
+                    self.alive.return_value = False
+                    self.assertEqual(self.sampled_status(native)['holdEpoch'], epoch)
+                    self.now += bridge.SETTLE_SECONDS
+                    after = self.sampled_status(native)
+                    self.assertEqual(after['attention'], native['attention'])
+                    self.assertNotEqual(after['holdEpoch'], epoch)
+                    self.assertEqual(self.post('/mobile/api/key', {'key': 'Enter', 'holdEpoch': epoch})[0], 409)
+                    run.assert_not_called()
+                    self.assertEqual(self.post('/mobile/api/key', {'key': 'Enter', 'holdEpoch': after['holdEpoch']})[0], 200)
+                    run.assert_called_once()
+                    self.assertEqual(json.loads(path.read_text()), [])
+
+    def test_restart_settles_dead_rows_and_drops_expired_rows(self):
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / 'reservations.json'
+            self.store = self.make_persistent_store(path)
+            self.register()
+            self.alive.return_value = False
+            # The hook may have exited just before the boot: the row settles from the boot, then it is released.
+            restored = self.make_persistent_store(path)
+            held = restored.sample_epoch(ENTRY)
+            self.assertTrue(restored.has_request(ENTRY))
+            self.now += bridge.SETTLE_SECONDS
+            self.assertNotEqual(restored.sample_epoch(ENTRY), held)
+            self.assertFalse(restored.has_request(ENTRY))
+            self.assertEqual(json.loads(path.read_text()), [])
+            self.store = self.make_persistent_store(path)
+            self.register()
+            self.alive.return_value = True
+            self.now += bridge.MAX_WAIT
+            self.assertFalse(self.make_persistent_store(path).has_request(ENTRY))
+
+    def test_corrupt_reservations_load_as_empty_without_logging_the_contents(self):
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / 'reservations.json'
+            path.write_text('{fixture private text')
+            with self.assertLogs(bridge.__name__, 'WARNING') as logged:
+                self.assertFalse(self.make_persistent_store(path).has_request(ENTRY))
+            self.assertEqual(len(logged.output), 1)
+            self.assertNotIn('fixture private text', logged.output[0])
+
+    def test_reservation_loader_skips_bad_rows_and_rejects_oversized_file(self):
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / 'reservations.json'
+            self.store = self.make_persistent_store(path)
+            self.register()
+            [valid] = json.loads(path.read_text())
+            another = dict(valid, identity=['%12', *valid['identity'][1:]], main='yes')
+            path.write_text(json.dumps([None, dict(valid, pid=True), another, valid]))
+            with patch.object(bridge, 'process_alive', return_value=True) as alive:
+                restored = self.make_persistent_store(path)
+                alive.assert_called_once_with(456, 'hook-start')
+            self.assertTrue(restored.has_request(ENTRY))
+            self.assertFalse(restored.held('%12'))
+            path.write_text(json.dumps([valid] * (bridge.MAX_PENDING + 1)))
+            with self.assertLogs(bridge.__name__, 'WARNING'):
+                self.assertFalse(self.make_persistent_store(path).has_request(ENTRY))
+            path.write_text(' ' * (bridge.MAX_RESERVATION_BYTES + 1))
+            with self.assertLogs(bridge.__name__, 'WARNING'):
+                self.assertFalse(self.make_persistent_store(path).has_request(ENTRY))
+            with patch.object(Path, 'open', side_effect=PermissionError('fixture unreadable')), \
+                    self.assertLogs(bridge.__name__, 'WARNING'):
+                self.assertFalse(self.make_persistent_store(path).has_request(ENTRY))
+
+    def test_failed_reservation_write_refuses_registration(self):
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / 'reservations.json'
+            self.store = self.make_persistent_store(path)
+            epoch = self.store.epoch(ENTRY['id'])
+            with patch.object(os, 'replace', side_effect=OSError('fixture write failed')), \
+                    self.assertRaises(bridge.Conflict):
+                self.register()
+            self.assertFalse(self.store.has_request(ENTRY))
+            self.assertEqual(self.store.epoch(ENTRY['id']), epoch)
+            self.assertEqual(list(Path(folder).iterdir()), [])
+
+    def test_failed_retirement_write_retries_on_next_change(self):
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / 'reservations.json'
+            self.store = self.make_persistent_store(path)
+            self.register()
+            before = path.read_text()
+            with patch.object(os, 'replace', side_effect=OSError('fixture write failed')), \
+                    self.assertLogs(bridge.__name__, 'WARNING'):
+                self.settle_hooks(ENTRY)
+            self.assertFalse(self.store.has_request(ENTRY))
+            self.assertEqual(path.read_text(), before)
+            with patch.object(bridge, 'process_alive', return_value=False):
+                stale = self.make_persistent_store(path)
+                self.now += bridge.SETTLE_SECONDS  # A stale row costs one settle period after a boot, never more.
+                stale.sample_epoch(ENTRY)
+                self.assertFalse(stale.has_request(ENTRY))
+            path.write_text(before)
+            self.register(entry=dict(ENTRY, id='%12'))
+            [row] = json.loads(path.read_text())
+            self.assertEqual(row['identity'][0], '%12')
+
     def test_hook_retire_ack_keeps_live_process_reserved(self):
         handle = self.register()
         with self.assertRaisesRegex(bridge.ScreenReplyBlocked, 'Answer on the Tether card'), bridge.screen_reply(ENTRY):
@@ -67,6 +276,7 @@ class PaneGuardTests(unittest.TestCase):
         self.assertEqual(self.sampled_status(native)['holdEpoch'], epoch)
         self.alive.return_value = False
         # The hook is gone, but Claude may not have redrawn yet: the pane and the epoch hold for the settle time.
+        self.assert_blocked()
         self.now += bridge.SETTLE_SECONDS - .01
         self.assert_blocked()
         self.assertEqual(self.sampled_status(native)['holdEpoch'], epoch)
@@ -82,10 +292,14 @@ class PaneGuardTests(unittest.TestCase):
         with server.screen_write(ENTRY, {'holdEpoch': fresh}):
             pass
 
-    def test_unanswered_hook_releases_at_retire(self):
+    def test_unanswered_hook_keeps_reservation_at_retire(self):
         handle = self.register()
         before = self.store.epoch(ENTRY['id'])
         self.assertEqual(self.store.retire(ENTRY, handle), {'state': 'retired'})
+        self.assertEqual(self.store.retire(ENTRY, handle), {'state': 'retired'})
+        self.assert_blocked()
+        self.assertEqual(self.store.epoch(ENTRY['id']), before)
+        self.settle_hooks(ENTRY)
         fresh = self.store.epoch(ENTRY['id'])
         self.assertNotEqual(fresh, before)
         with server.screen_write(ENTRY, {'holdEpoch': fresh}):
@@ -100,6 +314,8 @@ class PaneGuardTests(unittest.TestCase):
         with self.assertRaises(bridge.Conflict):
             self.store.retire(ENTRY, handle)
         self.alive.return_value = False
+        self.assert_blocked()
+        self.now += bridge.SETTLE_SECONDS
         with bridge.screen_reply(ENTRY):
             pass
 
@@ -121,7 +337,7 @@ class PaneGuardTests(unittest.TestCase):
                     before = self.store.epoch(ENTRY['id'])
                     self.store = bridge.Pending()
                     self.assertEqual(self.post('/mobile/api/key', {'key': 'Enter', 'holdEpoch': before})[0], 409)
-                self.assertEqual(self.post('/mobile/api/key', {'key': 'Enter'}), (409, {'error': missing}))
+                self.assertEqual(self.post('/mobile/api/key', {'key': 'Enter'}), (409, {'error': missing, 'hold': True}))
                 run.assert_not_called()
 
     def test_nested_reservation_checks_the_nested_epoch(self):
@@ -154,9 +370,7 @@ class PaneGuardTests(unittest.TestCase):
                             notify = Mock()
                             push.Notifier(notify, settle=0, clock=lambda: self.now).observe(ENTRY, status)
                             notify.assert_not_called()
-                self.alive.return_value = False
-                self.store.attention(ENTRY)
-                self.alive.return_value = True
+                self.settle_hooks(ENTRY)
 
     def test_mode_reserves_before_the_first_footer_read(self):
         def footer_read(*_, **__):
@@ -220,9 +434,11 @@ class PaneGuardTests(unittest.TestCase):
                     write = stack.enter_context(patch.object(module, target, return_value=result))
                     status, payload = self.post('/mobile/api/' + route, dict(body, **epoch))
                     self.assertEqual(status, expected, payload)
+                    self.assertEqual(payload.get('hold', False), expected == 409)
                     self.assertEqual(write.call_count, int(expected == 200))
             if hold:
                 self.store.retire(ENTRY, hold)
+                self.settle_hooks(ENTRY)
 
     def test_prompt_action_resolves_under_the_same_guard(self):
         panel = dict(promptId='panel', expectedRevision='revision', actionId='close', requestId='id')
@@ -237,6 +453,7 @@ class PaneGuardTests(unittest.TestCase):
             write = Mock()
             self.assertEqual(self.post('/mobile/api/prompt-action', panel)[0], 409)
             self.store.retire(ENTRY, hold)
+            self.settle_hooks(ENTRY)
             self.assertEqual(self.post('/mobile/api/prompt-action', panel)[0], 409)
             write.assert_not_called()
             self.assertEqual(self.post('/mobile/api/prompt-action',
@@ -251,7 +468,7 @@ class PaneGuardTests(unittest.TestCase):
                 patch.object(server, 'terminal_submit') as submit, \
                 patch.object(server, 'stash_quiet_draft') as stash:
             self.assertEqual(self.post('/mobile/api/message', {'message': 'hello'}),
-                             (409, {'error': str(bridge.ScreenReplyBlocked())}))
+                             (409, {'error': str(bridge.ScreenReplyBlocked()), 'hold': True}))
             with self.assertRaises(bridge.ScreenReplyBlocked):
                 server.review_send(ENTRY, 'review')
             stash.assert_not_called()
@@ -353,10 +570,9 @@ print(json.dumps(result), flush=True)
                         else:
                             child.send_signal(signal.SIGKILL)
                         os.waitid(os.P_PID, child.pid, os.WEXITED | os.WNOWAIT)
-                        if end == 'ack':
-                            with self.assertRaises(bridge.ScreenReplyBlocked), bridge.screen_reply(entry):
-                                self.fail('Claude may not have redrawn yet')
-                            mono[0] += bridge.SETTLE_SECONDS
+                        with self.assertRaises(bridge.ScreenReplyBlocked), bridge.screen_reply(entry):
+                            self.fail('Claude may not have redrawn yet')
+                        mono[0] += bridge.SETTLE_SECONDS
                         with bridge.screen_reply(entry):
                             self.assertNotEqual(store.epoch(entry['id']), epoch)
                     finally:

@@ -369,7 +369,7 @@ export async function postAskAnswer(api: Api, session: string, thread: string | 
 }
 
 export function askAnswerError(failure: unknown) {
-  return failure instanceof ApiError && failure.status === 409 ? ASK_NO_LONGER_WAITING : errorText(failure)
+  return failure instanceof ApiError && failure.status === 409 && !failure.hold ? ASK_NO_LONGER_WAITING : errorText(failure)
 }
 interface AskAnswerRequest extends AskAnswer { session: string; thread: string | null; id: string; nonce: string; requestId: string }
 export interface AskAnswerResult { status: 'submitted' | 'handoff' }
@@ -448,9 +448,11 @@ export class ApiError extends Error {
   status: number
   draft: boolean  // the agent's own input box has text that blocks this action
   approval: boolean  // the action needs a passkey approval (approval.ts)
+  hold: boolean  // the Claude pane reservation or its epoch refused a write
   deliveryUnknown?: AntigravityDelivery | null
-  constructor(status: number, message: string, draft = false, approval = false, deliveryUnknown?: AntigravityDelivery | null) {
+  constructor(status: number, message: string, draft = false, approval = false, deliveryUnknown?: AntigravityDelivery | null, hold = false) {
     super(message); this.status = status; this.draft = draft; this.approval = approval; this.deliveryUnknown = deliveryUnknown
+    this.hold = status === 409 && hold
   }
 }
 /** timeout: milliseconds before the request gives up (10 s). A broadcast types into many panes one after another, so it waits longer.
@@ -475,7 +477,8 @@ export async function request<T>(path: string, body?: unknown, signal?: AbortSig
   })
   if (init.method !== 'GET') announceUndo(response, data, path)
   if (!response.ok) throw new ApiError(response.status, data.error || `Request failed (${response.status}). Please try again.`,
-    data.draft === true, data.approval === 'required', path === 'message' && data.delivery === 'unknown' ? readDelivery(data.evidence) : undefined)
+    data.draft === true, data.approval === 'required', path === 'message' && data.delivery === 'unknown' ? readDelivery(data.evidence) : undefined,
+    data.hold === true)
   return data as T
 }
 
@@ -570,6 +573,11 @@ export function errorText(error: unknown) {
   if (!codeError && error instanceof Error && error.message) return error.message
   console.error('Tether app error:', error)
   return `Something went wrong in Tether.${error instanceof Error && error.message ? ` (${error.name}: ${error.message})` : ''}`
+}
+
+export function prefixedErrorText(error: unknown, prefix: string) {
+  const text = errorText(error)
+  return error instanceof ApiError && error.hold ? text : prefix + text
 }
 export interface CatalogItem { name: string; description: string; kind: 'builtin' | 'skill' | 'command'; aliases?: string[]; hint?: string }
 export interface Catalog { commands: CatalogItem[]; plugins: { name: string; source: string; enabled: boolean }[]; mcp: { name: string; source: string }[]; note: string }

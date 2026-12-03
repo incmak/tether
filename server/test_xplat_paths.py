@@ -59,15 +59,19 @@ class TestStoreIsolation(unittest.TestCase):
                 original_home = Path.home()
 
                 def test():
+                    import ask_bridge
                     import paths
                     assert Path.home() != original_home, 'late import left HOME unchanged'
                     assert paths.HOME == Path.home() == Path(os.path.expanduser('~'))
                     assert not paths.CACHE.is_relative_to(original_home)
                     assert paths.friday_drafts() == paths.TETHER / 'friday-drafts'
+                    assert ask_bridge.pending.path == paths.private_file('ask-reservations.json')
+                    assert not ask_bridge.pending.path.is_relative_to(original_home)
 
                 result = unittest.FunctionTestCase(test).run()
                 assert result.wasSuccessful(), result.failures + result.errors
-            ''', HOME=original_home, TETHER_FRIDAY_DRAFTS=str(Path(original_home) / 'drafts'))
+            ''', HOME=original_home, TETHER_FRIDAY_DRAFTS=str(Path(original_home) / 'drafts'),
+                           TETHER_ASK_RESERVATIONS=str(Path(original_home) / 'ask-reservations.json'))
 
     def test_tempdir_under_original_home_is_replaced_even_if_cached(self):
         with tempfile.TemporaryDirectory() as original_home:

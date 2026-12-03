@@ -17,7 +17,7 @@ import { requestUndo, useUndoNext } from './undoState'
 import { MineBar, MINE_BAR_SPACE, startedLabel } from './MineBar'
 import { useTetherZone } from './zone'
 import { AssistantRuntimeProvider, ThreadPrimitive, useExternalStoreRuntime } from '@assistant-ui/react'
-import { ApiError, askAnswerError, bridgeNoticeMatches, bridgeReplyNotice, canFork, chatMessages, cleanChat, creditsLabel, cronsLabel, cronSummary, errorText, goalStatusLabel, latestHoldEpoch, postAskAnswer } from './api'
+import { ApiError, askAnswerError, bridgeNoticeMatches, bridgeReplyNotice, canFork, chatMessages, cleanChat, creditsLabel, cronsLabel, cronSummary, errorText, goalStatusLabel, latestHoldEpoch, postAskAnswer, prefixedErrorText } from './api'
 import type { AdvisorCall, AntigravityDelivery, Api, Approval, AskAnswer, AskBridge, Attention, BridgeNotice, ChatData, ChatMessage, Choice, DialogAction, Footer, Pane, PromptAction } from './api'
 import { usePolling } from './hooks'
 import { cacheChat, chatCache } from './chatCache'
@@ -1076,7 +1076,7 @@ export function Chat({ inWorkspace, compactChrome = false, tablet = false, showT
     } catch (error) {
       if (error instanceof ApiError && error.status === 409) {
         await refresh()
-        if (shownDraft.current === draftMount) setToast(['key', 'pick', 'menu', 'approval', 'type'].includes(path) ? errorText(error) : 'The thread changed. Review the chat, then try again.')
+        if (shownDraft.current === draftMount) setToast(error.hold || ['key', 'pick', 'menu', 'approval', 'type'].includes(path) ? errorText(error) : 'The thread changed. Review the chat, then try again.')
       } else {
         lastFailure.current = error
         if (shownDraft.current === draftMount) { setSendError(errorText(error)); setDraftBlocked(error instanceof ApiError && error.draft) }
@@ -1105,7 +1105,7 @@ export function Chat({ inWorkspace, compactChrome = false, tablet = false, showT
     } catch (error) {
       if (shownDraft.current !== draftMount) return
       setPending(list => list.filter(other => other.id !== id))
-      setToast(`Not cancelled: ${errorText(error)}`)
+      setToast(prefixedErrorText(error, 'Not cancelled: '))
     }
   }
   // Stop before Claude replies: Claude drops the turn and puts the message (and any queued ones) back in its input box.
@@ -1325,7 +1325,9 @@ export function Chat({ inWorkspace, compactChrome = false, tablet = false, showT
     setModeMenu(false)
     if (target === modeKey(footer.mode)) return
     setModeBusy(target)
-    try { await api('mode', { session: pane.id, thread: data?.thread ?? null, holdEpoch: controlEpoch, mode: target }) } catch (failure) { setToast(`Mode not changed: ${errorText(failure)}`) }
+    try { await api('mode', { session: pane.id, thread: data?.thread ?? null, holdEpoch: controlEpoch, mode: target }) } catch (failure) {
+      setToast(prefixedErrorText(failure, 'Mode not changed: '))
+    }
     readFooter.current(); setModeBusy('')
   }
   const background = (footer.agents ?? []).filter(agent => !agent.main)

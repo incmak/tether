@@ -70,7 +70,7 @@ export function QuickReply({ api, pane, id, focus, onOpen, onSuccess }: Props) {
       return true
     } catch (failure) {
       if (failure instanceof ApiError && failure.status === 409) {
-        setSendError('The chat changed. Check it, then try again.')
+        setSendError(failure.hold ? errorText(failure) : 'The chat changed. Check it, then try again.')
         await refresh()
       } else setSendError(errorText(failure))
       return false

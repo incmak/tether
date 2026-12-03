@@ -84,6 +84,14 @@ class StoreTests(unittest.TestCase):
     def answer(self, handle, choice, entry=ENTRY, **fields):
         return self.store.answer(entry, dict(handle, choice=choice, requestId='tap-1', **fields))
 
+    def settle_hooks(self, *entries):
+        with patch.object(bridge, 'process_alive', return_value=False):
+            for entry in entries:
+                self.store.sample_epoch(entry)
+            self.now += bridge.SETTLE_SECONDS
+            for entry in entries:
+                self.store.sample_epoch(entry)
+
     def test_registration_requires_recent_matching_active_claude_hook_state(self):
         with tempfile.TemporaryDirectory() as folder:
             cache = Path(folder)
@@ -204,7 +212,7 @@ class StoreTests(unittest.TestCase):
         self.assertEqual((card['id'], card['waiting'], card['agent']), (second['id'], 1, {'type': child['agent_type']}))
 
     def test_caps_and_duplicate_nonce(self):
-        body = self.registration()
+        body = dict(self.registration(), pid=457)
         first = self.store.register(ENTRY, body)
         with self.assertRaises(bridge.Conflict):
             self.store.register(ENTRY, body)
@@ -218,6 +226,10 @@ class StoreTests(unittest.TestCase):
         with self.assertRaises(bridge.Conflict):
             self.register(entry=dict(ENTRY, id='%13'))
         self.store.retire(ENTRY, first)
+        with patch.object(bridge, 'process_alive', side_effect=lambda pid, _: pid != 457):
+            self.store.sample_epoch(ENTRY)
+            self.now += bridge.SETTLE_SECONDS
+            self.store.sample_epoch(ENTRY)
         self.register(entry=dict(ENTRY, id='%13'))
 
     def test_id_nonce_process_and_conversation_bind_every_operation(self):
@@ -525,8 +537,11 @@ class StoreTests(unittest.TestCase):
             send.assert_called_once()
             self.assertIn('Claude needs your permission: Bash.', send.call_args.args[0]['body'])
         with patch.object(bridge, 'enabled', return_value=False), patch.object(bridge, 'pending', self.store):
+            self.assertEqual(bridge.overlay(ENTRY, fallback)['state'], 'Working')
+            with self.assertRaises(bridge.ScreenReplyBlocked), bridge.screen_reply(ENTRY):
+                self.fail('Disabling the bridge released a live hook')
+            self.settle_hooks(ENTRY)
             self.assertIs(bridge.overlay(ENTRY, fallback), fallback)
-            self.assertEqual(self.store.records, {})
 
     def test_status_cache_does_not_retain_bridge_payloads(self):
         status = {'state': 'Input needed', 'attention': {'askBridge': self.register()}}
@@ -893,6 +908,7 @@ class RouteTests(unittest.TestCase):
     setUp = StoreTests.setUp
     registration = StoreTests.registration
     register = StoreTests.register
+    settle_hooks = StoreTests.settle_hooks
 
     def post(self, path, body, address='127.0.0.1', *, entry=ENTRY, **headers):
         value = handler(path, dict({'session': entry['id'], 'thread': entry['thread']}, **body))
@@ -1026,6 +1042,7 @@ class RouteTests(unittest.TestCase):
                 self.store.retire(pane_b, waiting)
                 new = self.store.register(pane_a, body)
                 self.store.retire(pane_a, new)
+                self.settle_hooks(pane_a, pane_b)
 
     def test_old_hello_route_is_gone(self):
         value = handler('/mobile/api/hook-hello?challenge=AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA', method='GET')
@@ -1065,7 +1082,7 @@ class RouteTests(unittest.TestCase):
         for path, body, _ in requests:
             with self.subTest(path=path, body=body):
                 self.assertEqual(self.post('/mobile/api/' + path, body),
-                                 (409, {'error': 'Answer on the Tether card or in the terminal.'}))
+                                 (409, {'error': 'Answer on the Tether card or in the terminal.', 'hold': True}))
 
     @staticmethod
     def screen_requests():
@@ -1086,7 +1103,7 @@ class RouteTests(unittest.TestCase):
         methods = {
             'run': server.subprocess, 'stop_turn': terminal_input, 'act': claude_dialog,
         }
-        stale = (409, {'error': str(bridge.HoldEpochChanged())})
+        stale = (409, {'error': str(bridge.HoldEpochChanged()), 'hold': True})
         approval = {'state': 'Approval', 'approval': {'id': 'visible', 'actionable': True}}
         with patch.object(server, 'live_status', return_value=approval), \
                 patch.object(bridge, 'pending', self.store), patch.object(server, 'verify'), \
@@ -1111,8 +1128,7 @@ class RouteTests(unittest.TestCase):
             self.assertNotEqual(answered, before)
             self.assertEqual(self.post('/mobile/api/key', {'key': 'Enter', 'holdEpoch': answered})[0], 409)
             self.store.retire(ENTRY, main)
-            self.alive.return_value = False
-            self.now += bridge.SETTLE_SECONDS
+            self.settle_hooks(ENTRY)
             fresh = server.read_screen_status(ENTRY)['holdEpoch']
             self.assertNotEqual(fresh, answered)
             for path, body, target in self.screen_requests():
@@ -1121,7 +1137,8 @@ class RouteTests(unittest.TestCase):
                     route = '/mobile/api/' + path
                     self.assertEqual(self.post(route, dict(body, holdEpoch=before)), stale)
                     self.assertEqual(self.post(route, dict(body, holdEpoch=answered)), stale)
-                    self.assertEqual(self.post(route, body), (409, {'error': str(bridge.HoldEpochChanged(missing=True))}))
+                    self.assertEqual(self.post(route, body),
+                                     (409, {'error': str(bridge.HoldEpochChanged(missing=True)), 'hold': True}))
                     write.assert_not_called()
                     self.assertEqual(self.post(route, dict(body, holdEpoch=fresh))[0], 200)
                     write.assert_called_once()
@@ -1148,13 +1165,15 @@ class RouteTests(unittest.TestCase):
                 self.assertNotEqual(registered, prior)
                 if exit_hold == 'handoff':
                     self.assertEqual(self.post(bridge.ANSWER_PATH, dict(main, requestId='handoff', choice='handoff'))[0], 200)
-                else:
-                    if exit_hold == 'dead':
-                        self.alive.return_value = False
-                    else:
-                        self.now += bridge.LEASE_SECONDS if exit_hold == 'lease' else bridge.MAX_WAIT
+                elif exit_hold in ('lease', 'deadline'):
+                    self.now += bridge.LEASE_SECONDS if exit_hold == 'lease' else bridge.MAX_WAIT
                     self.store.attention(ENTRY)
-                    self.alive.return_value = True
+                if exit_hold != 'deadline':
+                    self.assertEqual(epoch(), registered)
+                    with patch.object(server.subprocess, 'run') as run:
+                        self.assertEqual(self.post('/mobile/api/key', {'key': 'Enter', 'holdEpoch': registered})[0], 409)
+                        run.assert_not_called()
+                    self.settle_hooks(ENTRY)
                 self.assertNotEqual(epoch(), registered)
                 self.assertEqual(self.post('/mobile/api/key', {'key': 'Enter', 'holdEpoch': prior})[0], 409)
 
@@ -1164,6 +1183,7 @@ class RouteTests(unittest.TestCase):
         def capture_and_hold(*_, **__):
             main = self.register()
             self.store.retire(ENTRY, main)
+            self.settle_hooks(ENTRY)
             return ''
 
         with patch.object(bridge, 'enabled', return_value=True), patch.object(bridge, 'pending', self.store), \
@@ -1177,6 +1197,7 @@ class RouteTests(unittest.TestCase):
     def test_helper_and_prompt_action_use_the_submitted_epoch(self):
         old = self.store.epoch(ENTRY['id'])
         self.store.retire(ENTRY, self.register())
+        self.settle_hooks(ENTRY)
         fresh = self.store.epoch(ENTRY['id'])
         tree = Mock(fields={ENTRY['id']: {}}, bound=Mock(return_value=ENTRY))
         panel = dict(promptId='panel', expectedRevision='revision', actionId='close', requestId='request')
@@ -1189,10 +1210,13 @@ class RouteTests(unittest.TestCase):
             for path, body in [('task-tree/answer', helper), ('prompt-action', panel)]:
                 status, payload = self.post('/mobile/api/' + path, dict(body, holdEpoch=old))
                 self.assertEqual((status, payload['error']), (409, str(bridge.HoldEpochChanged())))
+                self.assertIs(payload.get('hold'), True)
             answer.assert_not_called()
             verify.assert_not_called()
             self.assertEqual(self.post('/mobile/api/task-tree/answer', dict(helper, holdEpoch=fresh))[0], 200)
-            self.assertEqual(self.post('/mobile/api/prompt-action', dict(panel, requestId='fresh', holdEpoch=fresh))[0], 409)
+            status, payload = self.post('/mobile/api/prompt-action', dict(panel, requestId='fresh', holdEpoch=fresh))
+            self.assertEqual(status, 409)
+            self.assertNotIn('hold', payload)
             answer.assert_called_once()
             verify.assert_called_once()
 

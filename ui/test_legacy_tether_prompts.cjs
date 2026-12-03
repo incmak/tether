@@ -35,6 +35,7 @@ const folded = [
 ]
 
 const state = { messages, busy: false }
+const applying = 'Claude is applying the answer. Try again in a moment.'
 // The page polls the chat every 2 s while its stream is down (the mock has no stream), so a state change shows within one poll.
 const settle = (page, check, arg) => page.waitForFunction(check, arg, { timeout: 8000 })
 
@@ -54,6 +55,10 @@ async function main() {
         const endpoint = url.pathname.slice('/mobile/api/'.length)
         if (endpoint === 'ask-answer') {
           answers.push(request.postDataJSON())
+          if (state.holdConflict) {
+            state.holdConflict = false
+            return route.fulfill({ status: 409, json: { error: applying, hold: true } })
+          }
           state.attention = null
           return route.fulfill({ json: { status: 'submitted' } })
         }
@@ -149,7 +154,18 @@ async function main() {
       await page.goto(`${origin}/mobile/chat/?session=%2521`)
       const message = page.locator('#message')
       await message.fill('Existing draft.')
-      await page.locator('#hook-card').getByRole('button', { name: label, exact: true }).click()
+      const card = page.locator('#hook-card')
+      const button = card.getByRole('button', { name: label, exact: true })
+      if (kind === 'permission') {
+        state.holdConflict = true
+        await button.click()
+        const alert = card.getByRole('alert').filter({ hasText: applying })
+        await alert.waitFor()
+        assert.equal(await alert.textContent(), applying)
+        assert.equal(await button.isEnabled(), true)
+        assert.equal(await message.inputValue(), 'Existing draft.')
+      }
+      await button.click()
       await settle(page, expected => document.querySelector('#notice')?.textContent === expected, expected)
       await settle(page, () => document.activeElement?.id === 'message')
       assert.equal(await message.inputValue(), 'Existing draft.')

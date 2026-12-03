@@ -15,7 +15,7 @@ export async function sendAnswer(api: Api, item: InboxItem, option: Choice) {
 }
 
 export function answerError(error: unknown) {
-  return error instanceof ApiError && error.status === 409 ? 'This pane changed. Open it to check.' : errorText(error)
+  return error instanceof ApiError && error.status === 409 && !error.hold ? 'This pane changed. Open it to check.' : errorText(error)
 }
 
 export function optionForKey(code: string, item: InboxItem): Choice | undefined {

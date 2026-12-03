@@ -241,8 +241,9 @@ async function answerHookCard(card, choice) {
       headers: {'Content-Type': 'application/json', 'X-Codex-Mobile': '1'},
       body: JSON.stringify({session, thread: conversation, id, nonce, requestId, choice})});
     if (response.status === 409) {
-      card.done = true;
-      alert.textContent = 'This request is no longer waiting.';
+      const failure = await response.json().catch(() => ({}));
+      card.done = failure?.hold !== true;
+      alert.textContent = card.done ? 'This request is no longer waiting.' : failure.error;
     } else if (response.ok && (await response.json()).status === (choice === 'handoff' ? 'handoff' : 'submitted')) {
       card.done = true;
       if (selected === session && thread === conversation) {

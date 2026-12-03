@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react'
 import { ArrowDown, ArrowUp, AudioLines, Check, ChevronDown, GripHorizontal, Maximize2, Mic, MicOff, Minimize2, Minus, PhoneOff, Square } from 'lucide-react'
-import { chatMessages, errorText, SESSION_NAME, type Api, type Approval, type ChatData, type Choice, type Pane, type SessionsData } from './api'
+import { chatMessages, errorText, prefixedErrorText, SESSION_NAME, type Api, type Approval, type ChatData, type Choice, type Pane, type SessionsData } from './api'
 import type { Command } from './CommandMenu'
 import { agentNames, groupSessions, paneTitle, type Session } from './Sidebar'
 import { agentReady, FridayAgent, UNBOUND_APPROVAL, type AgentChats, type AgentEvent, type ToolHandler } from './fridayAgent'
@@ -474,7 +474,7 @@ export function Live({ api, panes, attention, selected, commands, acts, onShowPa
         showReply({ who: name(pane), text: '' })
         flow.current.listenOrWork()
       } catch (failure) {
-        await flow.current.say(ASSISTANT, `That did not send. ${errorText(failure)}`)
+        await flow.current.say(ASSISTANT, prefixedErrorText(failure, 'That did not send. '))
       }
     },
     /** After a send: keep the floor open for the next command while the agent works. */
@@ -490,7 +490,7 @@ export function Live({ api, panes, attention, selected, commands, acts, onShowPa
         await flow.current.answer(pane, pane.thread ?? null, approval.id, option, pane.holdEpoch)
         if (agent.current) { agent.current.note(`You ${spoken === 'Approved.' ? 'approved' : 'denied'} the request in ${paneTitle(pane)}.`); flow.current.listen(); return }
         await flow.current.say(ASSISTANT, spoken)
-      } catch (failure) { await flow.current.say(ASSISTANT, `That did not go through. ${errorText(failure)}`) }
+      } catch (failure) { await flow.current.say(ASSISTANT, prefixedErrorText(failure, 'That did not go through. ')) }
     },
     /** Show or hide a panel. Returns what happened, in words. */
     toggle(open: boolean, kind: string) {
@@ -531,7 +531,7 @@ export function Live({ api, panes, attention, selected, commands, acts, onShowPa
         for (let tries = 0; tries < 40; tries++) {
           await wait(750)
           const ready = (await api<SessionsData>('sessions').catch(() => null))?.sessions.find(item => item.id === id && item.agent === kind)
-          if (ready) { await flow.current.deliver(ready, prompt).catch(failure => flow.current.announce(ASSISTANT, `The prompt did not reach ${made.name}. ${errorText(failure)}`, { id: `new-${id}`, kind: 'error', priority: 'idle' })); return }
+          if (ready) { await flow.current.deliver(ready, prompt).catch(failure => flow.current.announce(ASSISTANT, prefixedErrorText(failure, `The prompt did not reach ${made.name}. `), { id: `new-${id}`, kind: 'error', priority: 'idle' })); return }
         }
         flow.current.announce(ASSISTANT, `${made.name} did not start in time, so the prompt was not sent.`, { id: `new-${id}`, kind: 'error', priority: 'idle' })
       })()

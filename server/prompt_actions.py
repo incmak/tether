@@ -14,6 +14,7 @@ import threading
 import time
 import uuid
 
+from ask_bridge import HoldConflict
 import detection_rules
 import paths
 
@@ -303,6 +304,8 @@ class Ledger:
                 except (OSError, RuntimeError, subprocess.SubprocessError):
                     current = None
                 return record(200, {'ok': True, 'attention': current})
+            except HoldConflict as exc:
+                return record(409, dict(exc.response(), attention=current))
             except (OSError, RuntimeError, subprocess.SubprocessError) as exc:
                 return record(409, {'error': str(exc) if isinstance(exc, RuntimeError) else
                                    'The terminal is unavailable. Reload its tab.', 'attention': current})

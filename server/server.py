@@ -683,12 +683,9 @@ def task_answer(body, tree):
     entry = tree.bound(pane, body.get('thread'))
     if pane not in tree.fields:
         raise helper_tabs.Stale('That tab is no longer a helper. Open its chat to reply.')
-    try:
-        with screen_write(entry, body):
-            result = task_tree_answer.answer(body, entry, tree.run, fresh_status, partial(send_text, held=True, user=True),
-                                             reply_turn=notification_reply_turn)
-    except (ask_bridge.ScreenReplyBlocked, ask_bridge.HoldEpochChanged) as exc:
-        raise helper_tabs.Stale(str(exc)) from exc
+    with screen_write(entry, body):
+        result = task_tree_answer.answer(body, entry, tree.run, fresh_status, partial(send_text, held=True, user=True),
+                                         reply_turn=notification_reply_turn)
     if body.get('text') is not None:
         task_user_delivery(entry)
     else:
@@ -821,14 +818,11 @@ STATUS_PANE_LOCKS = {}
 def read_screen_status(entry, *, on_screen=None):
     """Read one status. A Claude pane also gets the hold epoch from before the screen capture."""
     if entry.get('agent') == 'claude':
-        if ask_bridge.enabled():
+        if ask_bridge.enabled() or ask_bridge.pending.held(entry['id']):
             with ask_bridge.status_sample(entry) as (epoch, observe):
                 status = live_status(entry, on_screen=observe)
             return dict(status, holdEpoch=epoch)
-        # Bridge off: read as before. A pane that had a hold in this run still gets its epoch, so its writes can pass.
-        epoch = ask_bridge.pending.epoch(entry['id'])
-        status = live_status(entry)
-        return dict(status, holdEpoch=epoch) if ask_bridge.pending.held(entry['id']) else status
+        return live_status(entry)
     return live_status(entry, on_screen=on_screen) if on_screen else live_status(entry)
 
 
@@ -2926,7 +2920,7 @@ class Handler(BaseHTTPRequestHandler):
                     metrics = agents.claude_metrics(config.get('thread'))
                     result = claude_hooks.overlay(config, result, screen_read_at=screen_read_at, metrics=metrics)
                     result['heads_up'] = footer.card_note(result.get('heads_up'), config.get('thread'), screen=screen)
-                    if ask_bridge.enabled() and ask_bridge.pending.has_request(config):
+                    if ask_bridge.pending.has_request(config):
                         result['heads_up'] = None
                     result['model'] = agents.claude_model(config.get('thread'), metrics=metrics)
                     result['advisor'] = claude_advisor.tab_state(claude_advisor.pane_mark(config.get('id')), result['model'])
@@ -4203,8 +4197,8 @@ class Handler(BaseHTTPRequestHandler):
                 self.respond(200, {'accepted': True, 'delivery': delivery})
         except undo.CloseInterrupted as exc:
             task_tree_api.interrupted_response(self, exc)
-        except (ask_bridge.ScreenReplyBlocked, ask_bridge.HoldEpochChanged) as exc:
-            self.respond(409, {'error': str(exc)})
+        except ask_bridge.HoldConflict as exc:
+            self.respond(409, exc.response())
         except (ValueError, UnicodeError) as exc:
             self.respond(400, {'error': str(exc) if self.path in (*quick_tab.PATHS, coordinator.PATH, '/mobile/api/history/hide', '/mobile/api/session', '/mobile/api/tmux-sessions', '/mobile/api/broadcast', '/mobile/api/merge', '/mobile/api/model', '/mobile/api/shell', '/mobile/api/split', '/mobile/api/fork', '/mobile/api/delegate', '/mobile/api/agent-tab', '/mobile/api/continue-preview', '/mobile/api/continue', '/mobile/api/review-stop', '/mobile/api/review-stalled', '/mobile/api/review-link', '/mobile/api/review-grant', '/mobile/api/resume', '/mobile/api/restart-tab', '/mobile/api/auto-resume', '/mobile/api/pane-name', coordinator.ROLE_PATH, '/mobile/api/pane-icon', '/mobile/api/pane-icon/draw', tab_brief.PATH, '/mobile/api/mode', '/mobile/api/stop-task', '/mobile/api/side-shell', '/mobile/api/side-shell/end', '/mobile/api/menu', '/mobile/api/pick', '/mobile/api/push/mute', '/mobile/api/push/level', '/mobile/api/push/settings', '/mobile/api/login/start', '/mobile/api/login/code', '/mobile/api/login/cancel', '/mobile/api/accounts/refresh', '/mobile/api/accounts/switch') else 'Invalid message.'})
         except (OSError, RuntimeError, subprocess.TimeoutExpired, subprocess.CalledProcessError) as exc:
