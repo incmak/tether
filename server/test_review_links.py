@@ -9948,14 +9948,17 @@ class ApprovalTurnWorktreeTests(ReviewGateLayout, ApprovalTurnFixture):
         rows = review_links._read()
         return next(row for row in rows if row.get("reviewer") == self.reviewer["id"])
 
-    def replace_reviewed_worktree(self, *, during_move=None):
+    def replace_reviewed_worktree(self, *, during_move=None, same_commit=False):
         before = self.git("rev-parse", "HEAD", cwd=self.reviewed)
         self.git("worktree", "move", str(self.reviewed), str(self.root / "moved"))
         if during_move is not None:
             during_move()
-        self.git("worktree", "add", "-qb", "replacement", str(self.reviewed), "main")
+        self.git("worktree", "add", "-qb", "replacement", str(self.reviewed), before if same_commit else "main")
         replacement = self.git("rev-parse", "HEAD", cwd=self.reviewed)
-        self.assertNotEqual(replacement, before)
+        if same_commit:
+            self.assertEqual(replacement, before)
+        else:
+            self.assertNotEqual(replacement, before)
         return replacement
 
     def defer_review(self, wait="commit"):
@@ -11222,32 +11225,123 @@ class ApprovalTurnWorktreeTests(ReviewGateLayout, ApprovalTurnFixture):
         self.assertIs(state["dirty"], False)
         scope.assert_called_once_with(dict(self.worker, review_folder=str(self.reviewed), review_git_dir=identity))
 
-    def test_named_approval_pins_gate_identity_when_verdict_scope_is_unreadable(self):
-        head, identity = self.named_approval_without_bound_request()
-        entry = dict(self.worker, review_folder=str(self.reviewed), review_git_dir=identity)
-        with self.unreadable_git_dir(self.reviewed):
-            self.assertIsNone(server.review_scope_of(entry))
-            with patch.object(self, "scope", wraps=self.scope) as scope:
-                self.deliver_approval(head)
-        self.assertEqual(self.send.call_count, 2)
-        self.assertEqual(self.send.call_args.args[0], self.worker)
+    def assert_stale_named_approval(self, head, *, unreadable):
         link = self.saved_link()
-        self.assertTrue(link["approved_turn"])
-        self.assertNotIn("approved_commit", link)
-        state = link["approved_state"]
-        self.assertEqual(state["commit"], head)
-        self.assertEqual(state["folder"], str(self.reviewed))
-        with self.subTest(effect="scope entry"):
-            scope.assert_called_once_with(entry)
-        with self.subTest(effect="verdict baseline"):
+        with self.subTest(effect="no approval sent to the worker"):
+            self.send.assert_called_once()
+        with self.subTest(effect="stale commit and reason"):
+            self.assertEqual(link.get("stale_commit"), head)
+            self.assertIs(link.get("stale_unreadable"), unreadable)
+        for field in ("approved_state", "follow_up_folder", "follow_up_git_dir", "verify_ticks"):
+            with self.subTest(field=field):
+                self.assertNotIn(field, link)
+
+    def assert_stale_named_approval_requests_review(self, head, folder):
+        for _ in range(review_links.VERIFY_TICKS + 1):
+            self.observe()
+        requests = [call.args[1] for call in self.send.call_args_list if call.args[0] == self.reviewer]
+        self.assertEqual(len(requests), 2, "The reviewer did not get a new request")
+        self.assertIn(f"Commit under review: {head} in {shlex.quote(str(folder))}", requests[-1])
+        return requests[-1]
+
+    def test_named_approval_rejects_nested_folder_with_outer_gate_identity(self):
+        self.named_approval_without_bound_request()
+        outer, nested, outer_key = self.nested_gate_row("above-top")
+        self.git("config", "core.worktree", str(nested / "subdir"), cwd=nested)
+        self.worker["cwd"] = str(nested)
+        head = self.git("rev-parse", "HEAD", cwd=nested)
+        with self.failed_row_head_read(outer, simulate=True):
+            folder, identity = self.folder(self.worker)
+            self.assertEqual(folder, str(nested))
+            self.assertEqual(commit_gate.git_dir_key(identity), outer_key)
+        with self.failed_row_head_read(outer, simulate=True):
+            self.deliver_approval(head)
+        self.assert_stale_named_approval(head, unreadable=False)
+
+        self.observe("Working")
+        next_head = self.commit_in(nested, "Follow-up nested commit")
+        # The next scope must also work when the gate log has rotated since the commit.
+        self.gate_log.replace(self.gate_log.with_suffix(".log.1"))
+        self.gate_log.touch()
+        self.assert_stale_named_approval_requests_review(next_head, nested)
+
+    def test_named_approval_keeps_reviewer_for_edit_after_identity_times_out(self):
+        path = self.make_tracked_file()
+        head, _ = self.named_approval_without_bound_request()
+        with self.unreadable_git_dir(self.reviewed):
+            for tick in range(1, review_links.VERIFY_TICKS + 1):
+                self.deliver_approval(head)
+                if tick < review_links.VERIFY_TICKS:
+                    with self.subTest(tick=tick):
+                        link = self.saved_link()
+                        self.assertNotIn("stale_commit", link)
+                        self.assertEqual(link.get("verify_ticks"), tick)
+        self.assert_stale_named_approval(head, unreadable=True)
+        self.observe("Working")
+        path.write_text("Follow-up edit.\n", encoding="utf-8")
+        with self.subTest(effect="request after tracked edit"):
+            self.assert_stale_named_approval_requests_review(head, self.reviewed)
+        self.assertTrue(self.reviewer_should_stay_open())
+
+    def test_named_approval_recovers_identity_and_reviews_tracked_edit(self):
+        path = self.make_tracked_file()
+        head, identity = self.named_approval_without_bound_request()
+        with self.unreadable_git_dir(self.reviewed):
+            self.deliver_approval(head)
+        with self.subTest(effect="pending approval"):
+            self.send.assert_called_once()
+            self.assertEqual(self.saved_link().get("verify_ticks"), 1)
+        self.deliver_approval(head)
+        link = self.saved_link()
+        with self.subTest(effect="approval delivered once after recovery"):
+            self.assertEqual([call.args[0] for call in self.send.call_args_list], [self.reviewer, self.worker])
+            self.assertIn(f"APPROVED {head}", self.send.call_args.args[1])
+            self.assertNotIn("verify_ticks", link)
+        with self.subTest(effect="full verdict baseline"):
+            state = link.get("approved_state", {})
+            self.assertEqual(state.get("commit"), head)
+            self.assertIs(type(state.get("dirty")), bool)
+            self.assertIsInstance(state.get("mark"), str)
             self.assertEqual(state.get("git_dir"), identity)
-            self.assertIsNone(state["dirty"])
-            self.assertIsNone(state["mark"])
-        self.assertFalse(review_links._replaced(link))
-        self.replace_reviewed_worktree()
-        with self.subTest(effect="replacement"):
-            self.assertTrue(review_links._replaced(link))
-            self.assertEqual(review_links._follow_up_change(link, self.worker, self.scope), (None, None))
+
+        self.observe("Working")
+        path.write_text("Follow-up edit.\n", encoding="utf-8")
+        for _ in range(review_links.VERIFY_TICKS + 1):
+            self.observe()
+        self.assertIn("plus uncommitted changes", self.assert_follow_up_requested())
+
+    def test_named_approval_rejects_replacement_at_same_commit_on_first_tick(self):
+        head, identity = self.named_approval_without_bound_request()
+        locate = self.folder
+        selected = []
+
+        def locate_then_replace(entry):
+            location = locate(entry)
+            selected.append(location)
+            self.replace_reviewed_worktree(same_commit=True)
+            return location
+
+        with patch.object(self, "folder", side_effect=locate_then_replace):
+            self.deliver_approval(head)
+        self.assertEqual(selected, [(str(self.reviewed), identity)])
+        self.assertNotEqual(commit_gate.live_git_dir_key(str(self.reviewed)), commit_gate.git_dir_key(identity))
+        self.assert_stale_named_approval(head, unreadable=False)
+
+        self.observe("Working")
+        next_head = self.commit_in(self.reviewed, "Follow-up replacement commit")
+        self.assert_stale_named_approval_requests_review(next_head, self.reviewed)
+
+    def test_named_approval_retries_unreadable_verdict_scope_then_goes_stale(self):
+        head, _ = self.named_approval_without_bound_request()
+        with self.unreadable_git_dir(self.reviewed):
+            self.deliver_approval(head)
+            with self.subTest(effect="first tick waits for Git"):
+                self.assertEqual(self.saved_link().get("verify_ticks"), 1)
+            for _ in range(review_links.VERIFY_TICKS - 1):
+                self.deliver_approval(head)
+        self.assert_stale_named_approval(head, unreadable=True)
+        request = self.assert_stale_named_approval_requests_review(head, self.reviewed)
+        self.assertIn("Tether could not read the tab's commit", request)
 
     def test_bound_approval_keeps_existing_git_lookup_entries(self):
         self.worker_turn()

@@ -1456,13 +1456,13 @@ def _probe_deferred(link, worker, scope, commit, folder):
     return None, None
 
 
-def _verdict_state(link, worker, scope, commit=None, verified_folder=None, verified_git_dir=None):
+def _verdict_state(link, worker, scope, commit=None, verified_folder=None):
     """Read the verdict's worktree before delivery can start another worker turn. When the scope read fails, keep the
     approved commit and the worktree that the HEAD read just verified, so a later commit there is still a change.
     An unconfirmed gate row gives no verdict scope."""
     bound_folder = link.get('review_folder')
     folder = bound_folder or verified_folder
-    git_dir = link.get('review_git_dir') if bound_folder else verified_git_dir
+    git_dir = link.get('review_git_dir') if bound_folder else None
     live = _call(scope, _review_entry(worker, folder, git_dir))
     if isinstance(live, ScopeUnconfirmed):
         return None
@@ -1471,10 +1471,20 @@ def _verdict_state(link, worker, scope, commit=None, verified_folder=None, verif
                    folder=folder or live.get('folder'))
     if _is_git_dir(live.get('git_dir')):
         git_dir = live['git_dir']
-    # Keep the selected identity when Git could not read the scope.
+    # Keep the bound identity when Git could not read the scope.
     if _is_git_dir(git_dir):
         verdict['git_dir'] = dict(git_dir)
     return verdict
+
+
+def _gate_verdict_state(live, folder, gate_key):
+    """Build a named verdict only from a full scope read in the Git directory the gate selected."""
+    if (isinstance(live, dict) and isinstance(live.get('commit'), str) and FULL.fullmatch(live['commit'])
+            and type(live.get('dirty')) is bool and isinstance(live.get('mark'), str)
+            and _is_git_dir(live.get('git_dir')) and commit_gate.git_dir_key(live['git_dir']) == gate_key):
+        return dict(commit=live['commit'], dirty=live['dirty'], mark=live['mark'], folder=folder,
+                    git_dir=dict(live['git_dir']))
+    return None
 
 
 def _request_text(value):
@@ -2131,11 +2141,22 @@ def _step(link, cap, snapshot, entries, status, send, last_reply, awaiting, clea
                     verified_git_dir = None  # A bound verdict gets its identity from the saved request.
                 if verified_folder:
                     review_entry = _review_entry(worker, verified_folder, verified_git_dir)
-                current = _call(commit, review_entry) if bound or named else None
-                current = current if isinstance(current, str) else None
                 misnamed = bool(bound) and named != bound  # the full hash: a prefix can be ambiguous
-                # A named commit that cannot be compared is not verified, also when the request was not bound.
-                unverified = current is None and (bool(bound) and not misnamed or not bound and bool(named))
+                gate_key = commit_gate.git_dir_key(verified_git_dir)
+                if gate_key is not None:
+                    # The path-only HEAD read cannot verify a named approval against the gate's Git directory.
+                    checked_scope = _call(scope, review_entry)
+                    verdict = _gate_verdict_state(checked_scope, verified_folder, gate_key)
+                    current = verdict['commit'] if verdict is not None else None
+                    unverified = False
+                    if verdict is None and not isinstance(checked_scope, ScopeUnconfirmed):
+                        live_key = commit_gate.live_git_dir_key(verified_folder)
+                        unverified = live_key is None or live_key == gate_key
+                else:
+                    current = _call(commit, review_entry) if bound or named else None
+                    current = current if isinstance(current, str) else None
+                    # A named commit that cannot be compared is not verified, even without a request binding.
+                    unverified = current is None and (bool(bound) and not misnamed or not bound and bool(named))
                 if unverified and link.get('verify_ticks', 0) + 1 < VERIFY_TICKS:
                     # The worker's commit is unreadable now (a slow git, a folder that moved). Ask again next tick.
                     link['verify_ticks'] = link.get('verify_ticks', 0) + 1
@@ -2146,10 +2167,10 @@ def _step(link, cap, snapshot, entries, status, send, last_reply, awaiting, clea
                     stale = (named if named and FULL.fullmatch(named) else '') if misnamed else bound
                 elif not bound and named and not (current and current == named):
                     stale = named  # no binding (no readable commit at the request), but the reply names a commit
-                if approved and stale is None:
+                if approved and stale is None and gate_key is None:
                     verdict = _verdict_state(link, worker, scope,
                                              current if current and current == (bound or named) else None,
-                                             verified_folder, verified_git_dir)
+                                             verified_folder)
                     if verdict is None:
                         stale = bound or named or ''
                     elif (bound or named) and verdict['commit'] is not None and verdict['commit'] != (bound or named):
@@ -2165,7 +2186,7 @@ def _step(link, cap, snapshot, entries, status, send, last_reply, awaiting, clea
                     for key in ('approved_commit', 'approved_at', 'approved_folder', 'approved_repo'):
                         link.pop(key, None)
                     link['stale_commit'] = stale
-                    link['stale_unreadable'] = bool(stale) and current is None
+                    link['stale_unreadable'] = unverified if gate_key is not None else bool(stale) and current is None
                     if verdict is not None and verdict['folder']:
                         _save_follow_up_folder(link, verdict)
                     _record_round(cap, link, 'stale_rounds')
