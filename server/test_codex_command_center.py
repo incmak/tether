@@ -511,6 +511,29 @@ class ActionTests(unittest.TestCase):
             self.action(replay, 'open', row=row)
         self.assertEqual(replay.keys, [])
 
+    def test_open_refuses_a_filter_that_hides_a_twin(self):
+        # The reviewer's 80-column Ready-filter replay: two tasks named "Run sleep command" in one group, only the Ready
+        # one shown. A status change swaps which one Ready shows; the frame and digest stay equal. No Show more here.
+        lines = frame('all_80').splitlines()
+        lines[1] = lines[1].replace('\x1b[1;4m All 21 ', '\x1b[2m All 21 ').replace('\x1b[2m Ready 1 ', '\x1b[1;4m Ready 1 ')
+        header, ready = lines[26], lines[27]
+        name = 'Run sleep command'
+        row = {'section': '/tmp/agent-00000/s/000000000000/scratchpad/b832-codex/', 'name': name, 'occurrence': 0}
+        for count in ('1 of 2', '1'):
+            with self.subTest(header=count):
+                filtered = lines[:4] + [header.replace('  2\x1b[0m', f'  {count}\x1b[0m'), ready] + [''] * 33 + lines[39:]
+                screen = selected('\n'.join(filtered), name)
+                parsed = center.parse(screen)
+                self.assertEqual(next(chip['name'] for chip in parsed['filters'] if chip['selected']), 'Ready')
+                self.assertEqual(([s['title'] for s in parsed['sections']], parsed['show_more'], parsed['more_below']),
+                                 ([row['section']], None, False))
+                self.assertEqual(open_refusal(screen, row), OPEN_REFUSAL)
+                swapped = screen  # the same row text, now the other twin
+                replay = Replay(screen, swapped, frame('chat_after_new_120'))
+                with self.assertRaisesRegex(center.Changed, re.escape(OPEN_REFUSAL)):
+                    self.action(replay, 'open', row=row)
+                self.assertEqual(replay.keys, [])
+
     def test_open_checks_the_details_identity_before_enter(self):
         screen = complete_frame('all_120')
         identity = center.parse(screen)['details']['identity'].upper()
@@ -559,6 +582,8 @@ class ActionTests(unittest.TestCase):
             ('second twin', twins, dict(ASSESS, name=name, occurrence=1)),
             ('wrong details title', wrong_details, REPLY),
             ('show more', frame('all_120'), REPLY),
+            ('group k of n', full.replace('~/apps/tether  9', '~/apps/tether  9 of 10', 1)
+             .replace(' of 10\x1b[0m' + ' ' * 6, ' of 10\x1b[0m', 1), REPLY),
             ('more above', full.replace('      \x1b[2mTasks', '  \x1b[2m↑\x1b[0m   \x1b[2mTasks', 1), REPLY),
             ('more below', full.replace('      \x1b[2mTasks', '  \x1b[2m↓\x1b[0m   \x1b[2mTasks', 1), REPLY),
         ):
@@ -569,9 +594,6 @@ class ActionTests(unittest.TestCase):
                     self.action(replay, 'open', row=row)
                 self.assertEqual(replay.keys, [])
         self.assertIsNone(open_refusal(full, REPLY))
-        # "9 of 10" is what a filter shows: the group has other tasks in other filters. The list is still complete.
-        filtered = full.replace('~/apps/tether  9', '~/apps/tether  9 of 10', 1).replace(' of 10\x1b[0m' + ' ' * 6, ' of 10\x1b[0m', 1)
-        self.assertIsNone(open_refusal(filtered, REPLY))
         replay = Replay(full, full, frame('chat_after_new_120'))
         self.action(replay, 'open', row=REPLY)
         self.assertEqual(replay.keys, ['Enter'])

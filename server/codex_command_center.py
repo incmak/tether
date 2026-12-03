@@ -174,10 +174,18 @@ def _open_refusal(center, target):
     # Codex acts on the thread id under its cursor. Behind "Show more" (and "Loading more…") a task with the same title
     # can replace the visible row without changing the digest, and Codex's own store cannot prove the count: the list
     # also holds live rows with no store row, and renames reach the screen late (B832 round 4 research, rust-v0.172.0
-    # agents_overview_discovery.rs and agents_overview_threads.rs). So Open needs every task of the list on screen.
+    # agents_overview_discovery.rs and agents_overview_threads.rs). A filter hides tasks the same way: a status change
+    # can swap a shown task for a hidden twin. So Open needs the frame to show every task Codex has: no scroll marker,
+    # no Show more or Loading more…, every group complete ("k of n" only with k == n), the selected filter holding
+    # every task (its count equals All's), and as many task rows on screen as that count.
+    chips = center['filters']
+    shown = next((chip for chip in chips if chip['selected']), None)
+    everything = next((chip for chip in chips if chip['name'] == 'All'), None)
+    rows = sum(len(section['rows']) for section in center['sections'])
     if (center['more_above'] or center['more_below'] or center['show_more'] is not None
-            # "1 of 5" under a filter is complete for that filter: only a count above the visible rows is cut.
-            or any(section['count'] != len(section['rows']) for section in center['sections'])):
+            or shown is None or everything is None or shown['count'] != everything['count'] or rows != shown['count']
+            or any(section['count'] != len(section['rows']) or section['total'] != section['count']
+                   for section in center['sections'])):
         return OPEN_REFUSAL
     name = target['name']
     matches = [row for section in center['sections'] if section['title'] == target['section']
