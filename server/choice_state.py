@@ -475,19 +475,23 @@ def ask_current(frame):
         return None
     stop, end, hints = footer
     hint = ' '.join(hints)
-    legacy = hint == 'Enter to select ↑/↓ to navigate Esc to cancel'
+    # Claude 2.1.335 adds the Vim hint when the cursor sits on the own-answer row of a one-question ask.
+    single_hint = hint in {
+        'Enter to select ↑/↓ to navigate Esc to cancel',
+        'Enter to select ↑/↓ to navigate ctrl+g to edit in Vim Esc to cancel',
+    }
     preview_hint = ' '.join(text.strip() for text, _ in rows[stop:end])
     preview_start = 'Enter to select · ↑/↓ to navigate · n to add notes · '
     preview_single = preview_hint == preview_start + 'Esc to cancel'
     preview = preview_single or preview_hint == preview_start + 'Tab to switch questions · Esc to cancel'
-    if not (legacy or preview) and hint not in ('Enter to select ↑/↓ to navigate ctrl+g to edit in Vim Esc to cancel',
-                                   'Enter to select Tab/Arrow keys to navigate Esc to cancel',
-                                   # Claude 2.1.330, an ask of several questions, cursor on the free or Next row.
-                                   'Enter to select Tab/Arrow keys to navigate ctrl+g to edit in Vim Esc to cancel'):
+    if not (single_hint or preview) and hint not in (
+            'Enter to select Tab/Arrow keys to navigate Esc to cancel',
+            # Claude 2.1.330, an ask of several questions, cursor on the free or Next row.
+            'Enter to select Tab/Arrow keys to navigate ctrl+g to edit in Vim Esc to cancel'):
         return None
     pattern = r'\s*←\s+(.+?)\s+✔ Submit\s+→\s*'
     chips = [(i, re.fullmatch(pattern, text) or
-              ((legacy or preview_single) and re.fullmatch(r'\s*(☐ [^☐☒←→]+?)\s*', text)))
+              ((single_hint or preview_single) and re.fullmatch(r'\s*(☐ [^☐☒←→]+?)\s*', text)))
              for i, (text, _) in enumerate(rows[:stop])]
     chips = [(i, match) for i, match in chips if match]
     if len(chips) != 1:

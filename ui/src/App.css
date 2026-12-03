@@ -1116,6 +1116,8 @@ button.live-chip:active { background: var(--line); }
 .account-login input { font-size: 16px; }
 .account-login .usage-account, .account-login .hint, .account-login .error { margin: 0; }
 .account-login form > .login-warning { margin: 0 0 14px; color: var(--text); }
+.account-login .login-saving { display: flex; align-items: center; gap: 8px; }
+.account-login form > .hint { margin: -8px 0 16px; }
 .saved-accounts { width: 100%; display: grid; gap: 10px; }
 .saved-accounts ul { list-style: none; margin: 0; padding: 0; display: grid; gap: 6px; }
 .saved-accounts li { display: flex; align-items: center; gap: 10px; min-height: 52px; padding: 8px 10px 8px 12px; border: 1px solid var(--line); border-radius: var(--radius-sm); }

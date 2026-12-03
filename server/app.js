@@ -842,6 +842,8 @@ document.querySelector('#screen-copy').addEventListener('click', async event => 
 });
 const modelDialog = document.querySelector('#model-dialog');
 const modelFrame = document.querySelector('#model-frame');
+if (!window.TetherTerminalIme) console.warn('Terminal IME fix could not load.');
+window.TetherTerminalIme?.attachTerminalIme(modelFrame);
 let modelSession = null, modelThread = null;
 // The live view and the key buttons act on the same pane: "z%N" shows that pane (zoomed), never the session's active tab.
 function openModelPicker(session, conversation) {
