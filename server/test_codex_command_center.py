@@ -585,12 +585,22 @@ class ActionTests(unittest.TestCase):
             self.assertFalse(center._folder_on_disk(os.path.join(root, 'b', 'team')))
         with tempfile.TemporaryDirectory() as root:
             # The reviewer's stale-listing replay: a twin added after a good check, with the folder's old mtime put back.
+            # The folder is aged first, so a listing cache keyed by mtime would hold the first listing.
             os.mkdir(os.path.join(root, 'team'))
-            before = os.stat(root)
+            aged = time.time_ns() - 5_000_000_000
+            os.utime(root, ns=(aged, aged))
             self.assertTrue(center._folder_on_disk(os.path.join(root, 'team')))
             os.mkdir(os.path.join(root, 'team\u200b'))
-            os.utime(root, ns=(before.st_atime_ns, before.st_mtime_ns))
+            os.utime(root, ns=(aged, aged))
             self.assertFalse(center._folder_on_disk(os.path.join(root, 'team')))
+        with tempfile.TemporaryDirectory() as root:
+            # A component made only of hidden characters shows as an empty one: base/\u200b/team reads base//team.
+            for hidden in (os.path.join(root, 'base', '\u200b', 'team'), os.path.join(root, 'base', 'team', '\u200b')):
+                os.makedirs(hidden)
+            os.makedirs(os.path.join(root, 'base', 'team'), exist_ok=True)
+            for shown in (root + '/base//team', root + '/base/team/', root + '/base/./team', root + '/base/x/../team'):
+                self.assertFalse(center._folder_on_disk(shown), shown)
+            self.assertTrue(center._folder_on_disk(root + '/base/team'))
             # A name with a letter outside printable ASCII gets the terminal fallback: Tether cannot tell what shows.
             os.mkdir(os.path.join(root, '\u00e9quipe'))
             self.assertFalse(center._folder_on_disk(os.path.join(root, '\u00e9quipe')))

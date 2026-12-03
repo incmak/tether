@@ -208,7 +208,11 @@ def _folder_on_disk(shown):
     path = os.path.expanduser(shown) if shown == '~' or shown.startswith('~/') else shown
     if not os.path.isabs(path) or path != path.strip() or not (path.isascii() and path.isprintable()):
         return False
-    parts = [part for part in path.split('/') if part]
+    # A component made only of hidden characters shows as an empty one (base/\u200b/team reads base//team), so the
+    # shown path must name every component: no empty one, no trailing slash, no . or ..
+    parts = path.split('/')[1:] if path != '/' else []
+    if any(part in ('', '.', '..') for part in parts):
+        return False
     current = '/'
     for index, part in enumerate(parts):
         last = index == len(parts) - 1
