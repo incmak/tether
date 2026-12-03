@@ -104,6 +104,9 @@ export function CommandCenterCard({ center, disabled, onAction }: { center: Comm
       {button('new', folder ? `New task in ${folder}` : 'New task', 'N', project ? { action: 'new', folder: project } : null)}
       {center.back && button('back', 'Back to chat', 'Esc', { action: 'back' })}
     </div>
+    {/* Why a key is off, next to the keys. */}
+    {twin && <p className="dlg-text dim cc-why">Two tasks have this name here. Open it in the terminal.</p>}
+    {!project && <p className="dlg-text dim cc-why">Codex does not show which folder a new task starts in. Mark a task, or widen the terminal so Codex shows its details.</p>}
     {error}
     <div className={details ? "cc-body" : "cc-body solo"}>
       <ul ref={list} className="dlg-list cc-list" aria-label={filter ? `Tasks: ${filter}` : 'Tasks'} onKeyDown={rovingRows} onFocus={roving.onFocus}>
@@ -127,8 +130,6 @@ export function CommandCenterCard({ center, disabled, onAction }: { center: Comm
         </dl>
       </section>}
     </div>
-    {twin && <p className="dlg-text dim">Two tasks have this name here. Open it in the terminal.</p>}
-    {!project && <p className="dlg-text dim">Codex does not show which folder a new task starts in. Mark a task, or widen the terminal so Codex shows its details.</p>}
     <p className="dlg-text dim dlg-help">{center.back ? 'Click a task to see it. Click it again to open it in this tab.' : 'This tab has no open conversation yet. Open a task, or start a new one.'}{selected ? ' A new task starts in the folder of the marked task.' : ''}</p>
   </div>
 }
