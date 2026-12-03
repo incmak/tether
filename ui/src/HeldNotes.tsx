@@ -25,8 +25,13 @@ const clearKey = (topic: HeldTopic) => `${topic.id}\nclear`
 const FOCUSABLE = 'button:not(:disabled), [href], input, select, textarea, [tabindex]:not([tabindex="-1"])'
 
 // `show` asks to put one draft on screen: Friday sends it with a send read-back and when a draft is ready.
-type Shown = { id: string; rev: number; at: number }
-type Props = { api: Api; topics: HeldTopic[]; refresh: (mark?: (topics: HeldTopic[]) => void) => Promise<void>; onEmpty?: () => void; show?: Shown | null }
+export type HeldDraftRequest = { id: string; rev: number; onShown?: () => void }
+type Props = { api: Api; topics: HeldTopic[]; refresh: () => Promise<boolean>; onEmpty?: () => void; show?: HeldDraftRequest | null }
+
+function matchesDraft(topic: HeldTopic, request: HeldDraftRequest | null) {
+  const draft = topic.draft
+  return request?.id === topic.id && draft?.state === 'ready' && draft.revisions[draft.revisions.length - 1]?.rev === request.rev
+}
 
 export function HeldNotes({ api, topics, refresh, onEmpty, show }: Props) {
   const [open, setOpen] = useState(false)
@@ -39,7 +44,6 @@ export function HeldNotes({ api, topics, refresh, onEmpty, show }: Props) {
   // After a remove, follow a note through the refresh before trying the fallback keys.
   const focusNext = useRef<FocusPlan | null>(null)
   const inFlight = useRef<FocusPlan | null>(null)
-  const dropListing = useRef<HeldTopic[] | null>(null)
   // True while focus is on the chip or in the sheet; both unmount with the last note (no blur event then).
   const focusInside = useRef(false)
   // The note button that had focus last, with the list it was in. Anything else in the widget that takes focus clears it.
@@ -47,13 +51,13 @@ export function HeldNotes({ api, topics, refresh, onEmpty, show }: Props) {
   const sheetId = useId()
   const shape = JSON.stringify(topics.map(topic => [topic.id, topic.notes.map(note => [note.at, note.text])]))
   // The draft Friday last put on screen. It opens the sheet once per request, when the list holds that revision.
-  const [shown, setShown] = useState<Shown | null>(null)
-  const pending = useRef<Shown | null>(null)
-  const scrollTo = useRef('')
-  const lastRev = (topic: HeldTopic) => topic.draft?.revisions[topic.draft.revisions.length - 1]?.rev ?? 0
-  const drafts = topics.map(topic => `${topic.id}:${lastRev(topic)}`).join()
+  const [checked, setChecked] = useState<HeldDraftRequest | null>(null)
+  const [shown, setShown] = useState<HeldDraftRequest | null>(null)
+  const pending = useRef<HeldDraftRequest | null>(null)
 
   const close = useCallback((focus = true) => {
+    pending.current = null
+    setChecked(null)
     setOpen(false); setArming({ key: '', shape: '' }); setProblem(''); lastNote.current = null
     if (focus) chip.current?.focus()
   }, [])
@@ -62,20 +66,20 @@ export function HeldNotes({ api, topics, refresh, onEmpty, show }: Props) {
   const armed = arming.shape === shape ? arming.key : ''
   // An empty list closes the sheet, so a later note shows the chip, not an open sheet.
   if (open && !topics.length) { setOpen(false); setProblem('') }
+  if (checked && checked === show && checked !== shown && topics.some(topic => matchesDraft(topic, checked))) {
+    setShown(checked)
+    setOpen(true)
+  }
 
   useLayoutEffect(() => {
-    if (busy) {
-      const dropping = inFlight.current?.topic
-      if (dropping && topics !== dropListing.current) {
-        const topic = topics.find(item => item.id === dropping.id)
-        if (topic) dropping.before = withAppended(dropping.before, topic.notes)
-      }
-      return
+    const dropping = inFlight.current?.topic
+    if (dropping) {
+      const topic = topics.find(item => item.id === dropping.id)
+      if (topic) dropping.before = withAppended(dropping.before, topic.notes)
     }
+    if (busy) return
     let plan = focusNext.current
     focusNext.current = null
-    inFlight.current = null
-    dropListing.current = null
     // Focus that moved during the drop stays where it went. When the drop removed that element (the draft of a
     // cleared topic, Close with the last note), focus fell to the page with no blur, so the plan applies after all.
     if (plan?.moved) {
@@ -128,29 +132,39 @@ export function HeldNotes({ api, topics, refresh, onEmpty, show }: Props) {
     ;(target ?? sheet.current)?.focus()
   }, [busy, topics, onEmpty])
 
-  // A new request waits for a list that has its revision; a refresh is asked for once.
+  // A failed refresh can leave an old draft in the sheet. Wait for a successful read for this request.
   useEffect(() => {
     if (!show) return
+    let active = true
     pending.current = show
-    void refresh()
+    void refresh().then(ok => {
+      if (!active || pending.current !== show) return
+      if (ok) setChecked(show)
+      else pending.current = null
+    })
+    return () => {
+      active = false
+      if (pending.current === show) pending.current = null
+    }
   }, [show, refresh])
-  useEffect(() => {
-    const want = pending.current
-    if (!want) return
-    const topic = topics.find(item => item.id === want.id)
-    if (!topic || lastRev(topic) < want.rev) return
-    pending.current = null
-    scrollTo.current = want.id
-    setShown(want)
-    setOpen(true)
-  }, [drafts, topics])
   useLayoutEffect(() => {
-    if (!open || !scrollTo.current) return
-    const id = scrollTo.current
-    scrollTo.current = ''
-    const block = [...(sheet.current?.querySelectorAll<HTMLElement>('[data-draft]') ?? [])].find(item => item.dataset.draft === id)
-    block?.scrollIntoView({ block: 'nearest' })
-  })
+    if (!open || !shown || shown !== show || pending.current !== shown) return
+    const block = sheet.current?.querySelector<HTMLElement>('[data-shown="true"]')
+    const text = block?.querySelector<HTMLElement>('.live-held-draft-text')
+    if (!block || !text) return
+    block.scrollIntoView({ block: 'nearest' })
+    if (!shown.onShown) { pending.current = null; return }
+    // Check the committed text after layout. A collapsed Live window has no visible draft.
+    const observer = new IntersectionObserver(([entry]) => {
+      if (entry.intersectionRatio <= 0 || document.visibilityState !== 'visible' ||
+          pending.current !== shown || block.dataset.shown !== 'true' || !text.getClientRects().length) return
+      pending.current = null
+      observer.disconnect()
+      shown.onShown?.()
+    }, { threshold: [0, 0.01] })
+    observer.observe(text)
+    return () => observer.disconnect()
+  }, [open, show, shown, topics])
 
   useEffect(() => {
     if (!open) return
@@ -218,9 +232,10 @@ export function HeldNotes({ api, topics, refresh, onEmpty, show }: Props) {
       if (next.topic) next.topic.dropped = false
       else next.keys.unshift(key)
     } finally {
-      // Keep other lists shown before the plan applies and skip the drop's own list.
+      // The drop's own refresh is too late to add to the list the user saw.
+      inFlight.current = null
       focusNext.current = next
-      await refresh(list => { dropListing.current = list })
+      await refresh()
       document.removeEventListener('focusin', onMove)
       next.moved = moved
       setBusy(false)
@@ -260,7 +275,7 @@ export function HeldNotes({ api, topics, refresh, onEmpty, show }: Props) {
           })}
         </ol>
         {topic.draft && topic.draft.state !== 'closed' && <HeldDraft topicId={topic.id} title={topic.title} draft={topic.draft}
-          shown={shown?.id === topic.id && shown.rev === lastRev(topic)} />}
+          shown={matchesDraft(topic, shown)} />}
         <button type="button" className="live-held-clear" data-key={clearKey(topic)} data-armed={armed === clearKey(topic)} disabled={busy}
           onClick={() => void remove(topicIndex)}>
           {armed === clearKey(topic) ? `Tap again to clear ${topic.notes.length} ${topic.notes.length === 1 ? 'note' : 'notes'}` : 'Clear topic'}

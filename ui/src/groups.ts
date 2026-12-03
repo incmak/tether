@@ -8,6 +8,18 @@ import { isDone, needsYou } from './paneState'
 export interface Place { id: string; name: string; panes: Pane[] }
 export type GroupState = 'needs' | 'done' | 'working' | 'idle'
 
+export const STACK_COLORS = ['grey', 'blue', 'red', 'yellow', 'green', 'pink', 'purple', 'cyan', 'orange'] as const
+export type StackColor = typeof STACK_COLORS[number]
+
+/** An unsaved color follows the stack id, even when its name or position changes. */
+export function stackColor(id: string, saved?: StackColor): StackColor {
+  if (!id) return 'grey'
+  if (saved && STACK_COLORS.includes(saved)) return saved
+  let hash = 2166136261
+  for (const char of id) hash = Math.imul(hash ^ char.charCodeAt(0), 16777619)
+  return STACK_COLORS[1 + (hash >>> 0) % (STACK_COLORS.length - 1)]
+}
+
 /** The group id of a tab in its session: '' for Unstacked. */
 export function groupOf(pane: Pane, groups: GroupInfo[] | undefined): string {
   return pane.group && groups?.some(group => group.id === pane.group) ? pane.group : ''
@@ -41,9 +53,10 @@ export function groupPanes(panes: Pane[], groups: GroupInfo[] | undefined, pane:
  */
 export function revealLeft(scroll: number, view: number, total: number, start: number, width: number, gap = 12): number {
   const most = Math.max(0, total - view)
+  const margin = width <= view ? Math.min(gap, (view - width) / 2) : gap
   let next = scroll
-  if (start + width + gap > next + view) next = start + width + gap - view
-  if (start - gap < next) next = start - gap
+  if (start + width + margin > next + view) next = start + width + margin - view
+  if (start - margin < next) next = start - margin
   return Math.max(0, Math.min(most, next))
 }
 

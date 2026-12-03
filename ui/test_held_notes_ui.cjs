@@ -17,14 +17,19 @@ import { HeldNotes } from './HeldNotes'
 import { NOTES_PATH, useHeldNotes } from './fridayNotes'
 const w = window as any
 w.listing = []; w.calls = []; w.failListing = false; w.onDrop = () => ({ ok: true })
+w.reads = 0; w.readDone = new Set(); w.receipts = []
+w.onList = () => ({ topics: w.listing })
 const api: any = async (path: string, body?: unknown) => {
   if (path === NOTES_PATH) {
-    if (w.holdListing) {
-      w.holdListing = false
-      return new Promise(resolve => { w.releaseListing = topics => resolve({ topics }) })
-    }
-    if (w.failListing) throw new Error('Listing unavailable.')
-    return { topics: w.listing }
+    const read = ++w.reads
+    try {
+      if (w.holdListing) {
+        w.holdListing = false
+        return await new Promise(resolve => { w.releaseListing = topics => resolve({ topics }) })
+      }
+      if (w.failListing) throw new Error('Listing unavailable.')
+      return await w.onList()
+    } finally { w.readDone.add(read) }
   }
   w.calls.push([path, body])
   return w.onDrop(body)
@@ -33,7 +38,17 @@ const focusControls = () => document.getElementById('talk')?.focus()
 function Harness() {
   const notes = useHeldNotes(api)
   const [show, setShow] = useState(null)
-  useEffect(() => { w.refresh = notes.refresh; w.setShow = setShow }, [notes.refresh])
+  useEffect(() => {
+    w.refresh = notes.refresh
+    w.showDraft = ({ id, rev }) => {
+      const read = w.reads + 1
+      setShow({ id, rev, onShown: () => {
+        const text = document.querySelector('[data-shown="true"] .live-held-draft-text')
+        w.receipts.push({ id, rev, text: text?.textContent })
+      } })
+      return read
+    }
+  }, [notes.refresh])
   return <HeldNotes api={api} topics={notes.topics} refresh={notes.refresh} onEmpty={focusControls} show={show} />
 }
 createRoot(document.getElementById('root')!).render(<Harness />)
@@ -382,19 +397,25 @@ async function main() {
           start: [t1([A, B]), t2zy], tapped: 'clear', rest: [t2y], expected: ['BODY', 'Y'] },
         { name: 'clearing a topic focuses Z when it stays the next topic’s first note',
           start: [t1([A, B]), t2zy], tapped: 'clear', rest: [t2zy], expected: ['BODY', 'Z'] },
-        { name: 'dropping B focuses C when a different refresh shows C during the drop refresh',
-          start: [t1([A, B])], tapped: 2, wait: [['list', [t1([A, C])]]], rest: [t1([A, C])], expected: ['BODY', 'BODY', 'C'] },
-        { name: 'dropping A focuses B when a different refresh shows B during the drop refresh',
-          start: [t1([A])], tapped: 1, wait: [['list', [t1([B])]]], rest: [t1([B])], expected: ['BODY', 'BODY', 'B'] },
-        { name: 'dropping twin 2 focuses X when a different refresh shows X during the drop refresh',
-          start: [t1([T, T])], tapped: 2, wait: [['list', [t1([T, X])]]], rest: [t1([T, X])], expected: ['BODY', 'BODY', 'X'] },
-        { name: 'clearing a topic focuses Y when a different refresh removes Z during the drop refresh',
-          start: [t1([A, B]), t2zy], tapped: 'clear', wait: [['list', [t2y]]], rest: [t2y], expected: ['BODY', 'BODY', 'Y'] },
+        // B520: overlapping refreshes share one read, and the newest answer ends them all. A refresh during the drop
+        // refresh therefore ends the drop refresh with its list, and the drop plan applies at once (step 2). A note that
+        // first shows in that list was never on screen before the plan, so it does not get focus (decision 11).
+        { name: 'dropping B focuses A when a refresh during the drop refresh ends it with the unseen C',
+          start: [t1([A, B])], tapped: 2, wait: [['list', [t1([A, C])]]], rest: [t1([A, C])], expected: ['BODY', 'A', 'A'],
+          label: 'Remove note 1' },
+        { name: 'dropping A focuses Clear topic when a refresh during the drop refresh ends it with the unseen B',
+          start: [t1([A])], tapped: 1, wait: [['list', [t1([B])]]], rest: [t1([B])], expected: ['BODY', 'clear', 'clear'] },
+        { name: 'dropping twin 2 focuses the other twin when a refresh during the drop refresh ends it with the unseen X',
+          start: [t1([T, T])], tapped: 2, wait: [['list', [t1([T, X])]]], rest: [t1([T, X])], expected: ['BODY', 'Twin', 'Twin'],
+          label: 'Remove note 1' },
+        { name: 'clearing a topic focuses Y when a refresh during the drop refresh ends it without Z',
+          start: [t1([A, B]), t2zy], tapped: 'clear', wait: [['list', [t2y]]], rest: [t2y], expected: ['BODY', 'Y', 'Y'],
+          label: 'Remove note 1' },
         { name: 'control: dropping B focuses A when only the held drop refresh shows C',
           start: [t1([A, B])], tapped: 2, wait: [], rest: [t1([A, C])], expected: ['BODY', 'A'] },
-        { name: 'control: a failed drop keeps focus on B when a refresh shows C during the drop refresh',
+        { name: 'control: a failed drop keeps focus on B when a refresh during the drop refresh shows C',
           start: [t1([A, B])], tapped: 2, wait: [['list', [t1([A, B, C])]]], fail: true, rest: [t1([A, B, C])],
-          expected: ['BODY', 'BODY', 'B'] },
+          expected: ['BODY', 'B', 'B'], label: 'Remove note 2' },
         { name: 'focus moved during the drop refresh stays on the outside control',
           start: [t1([A, B, C])], tapped: 1, wait: ['other'], rest: [t1([B, C])], expected: ['BODY', 'other', 'other'] },
       ]
@@ -666,14 +687,30 @@ async function main() {
     const rev = n => ({ rev: n, text: `Version ${n}. ` + 'Ring for 30 seconds, then push. '.repeat(30), skill: '/feature-dev', summary: 'S.', at: now + n })
     const drafted = (state, revs) => [topic('T9', 'Other', long[0].notes),
       { ...topic('T1', 'Urgent Call Spec', two[0].notes), draft: { state, error: null, chat: null, asked_close: false, revisions: revs.map(rev) } }]
-    for (const size of [[320, 640], [1280, 900]]) {
-      await open(drafted('drafting', [1]), size)
+    const requestDraft = (id, rev) => page.evaluate(args => window.showDraft(args), { id, rev })
+    const readDone = read => page.waitForFunction(read => window.readDone.has(read), read)
+    const receipts = () => page.evaluate(() => window.receipts)
+    const afterLayout = () => page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))))
+    const closeSheet = async () => {
       await page.keyboard.press('Escape')
       await page.locator('.live-held-sheet').waitFor({ state: 'detached' })
-      // The read-back names version 2 before the list has it: nothing opens yet.
-      await page.evaluate(() => window.setShow({ id: 'T1', rev: 2, at: 1 }))
-      await page.evaluate(() => window.refresh())
-      check(`show waits for its revision at ${size[0]}`, await page.locator('.live-held-sheet').count() === 0)
+    }
+    for (const size of [[320, 640], [1280, 900]]) {
+      await open(drafted('drafting', [1, 2]), size)
+      await closeSheet()
+      // The revision is present, but Friday is still drafting it.
+      await readDone(await requestDraft('T1', 2))
+      await afterLayout()
+      check(`a drafting revision does not open the sheet at ${size[0]}`, await page.locator('.live-held-sheet').count() === 0)
+      check(`a drafting revision sends no receipt at ${size[0]}`, (await receipts()).length === 0)
+
+      // A ready list can still lag behind the requested revision.
+      await open(drafted('ready', [1]), size)
+      await closeSheet()
+      await readDone(await requestDraft('T1', 2))
+      await afterLayout()
+      check(`an older ready revision keeps the sheet closed at ${size[0]}`, await page.locator('.live-held-sheet').count() === 0)
+      check(`an older ready revision sends no receipt at ${size[0]}`, (await receipts()).length === 0)
       await setListing(drafted('ready', [1, 2]))
       await page.locator('.live-held-sheet').waitFor()
       const block = page.locator('.live-held-draft[data-draft="T1"]')
@@ -684,17 +721,116 @@ async function main() {
       })
       check(`show scrolls the draft into view at ${size[0]}`, seen)
       check(`the draft text is the new revision at ${size[0]}`, (await block.locator('.live-held-draft-text').textContent()).startsWith('Version 2.'))
+      await page.waitForFunction(() => window.receipts.length === 1)
+      const [receipt] = await receipts()
+      check(`receipt names the draft drawn at ${size[0]}`, receipt.id === 'T1' && receipt.rev === 2 && receipt.text === rev(2).text)
       await page.screenshot({ path: path.join(SHOTS, `show-draft-${size[0]}.png`) })
+
+      // A failed request cannot use a matching draft from the last successful read.
+      await page.evaluate(() => { window.onList = () => { throw new Error('Refresh failed.') } })
+      await readDone(await requestDraft('T1', 2))
+      await page.evaluate(() => { window.onList = () => ({ topics: window.listing }) })
+      await setListing(drafted('ready', [1, 2]))
+      check(`a failed request sends no receipt at ${size[0]}`, (await receipts()).length === 1)
+
+      // Dismiss the sheet before this request loads. A late read must leave it closed.
+      await page.evaluate(list => {
+        window.onList = () => new Promise(resolve => {
+          window.finishList = () => { window.listing = list; resolve({ topics: list }) }
+        })
+      }, drafted('ready', [1, 2, 3]))
+      const delayed = await requestDraft('T1', 3)
+      await page.waitForFunction(() => typeof window.finishList === 'function')
+      await closeSheet()
+      await page.evaluate(() => { window.finishList(); window.onList = () => ({ topics: window.listing }) })
+      await readDone(delayed)
+      check(`a late refresh leaves the dismissed sheet closed at ${size[0]}`, await page.locator('.live-held-sheet').count() === 0)
+      await requestDraft('T1', 3)
+      await page.waitForFunction(() => window.receipts.length === 2)
+      check(`only the fresh offer gets a receipt after close at ${size[0]}`, (await receipts())[1].text === rev(3).text)
+
       // Closed again, a later refresh does not reopen it: one open per request.
-      await page.keyboard.press('Escape')
-      await page.locator('.live-held-sheet').waitFor({ state: 'detached' })
-      await setListing(drafted('ready', [1, 2, 3]))
-      await page.evaluate(() => window.refresh())
+      await closeSheet()
+      await setListing(drafted('ready', [1, 2, 3, 4]))
       check(`a refresh after close keeps the sheet closed at ${size[0]}`, await page.locator('.live-held-sheet').count() === 0)
       // A request for a topic that is not in the list never opens the sheet.
-      await page.evaluate(() => window.setShow({ id: 'gone', rev: 1, at: 2 }))
-      await page.evaluate(() => window.refresh())
+      await readDone(await requestDraft('gone', 1))
       check(`show for an unknown topic opens nothing at ${size[0]}`, await page.locator('.live-held-sheet').count() === 0)
+      await readDone(await requestDraft('T1', 3))
+      check(`a newer revision sends no receipt for an older one at ${size[0]}`, (await receipts()).length === 2)
+
+      // The collapsed call keeps the sheet mounted inside a hidden stage.
+      await open(drafted('ready', [1, 2]).slice(-1), size)
+      await closeSheet()
+      const stage = page.locator('.live-center')
+      await stage.evaluate(el => { el.style.display = 'none' })
+      await requestDraft('T1', 2)
+      const shownText = page.locator('[data-shown="true"] .live-held-draft-text')
+      await shownText.waitFor({ state: 'attached' })
+      await afterLayout()
+      check(`hidden draft text sends no receipt at ${size[0]}`, !(await shownText.isVisible()) && (await receipts()).length === 0)
+      await stage.evaluate(el => { el.style.display = '' })
+      await page.waitForFunction(() => window.receipts.length === 1)
+      check(`the same request gets a receipt when the text appears at ${size[0]}`, (await receipts())[0].text === rev(2).text)
+
+      // A background page can still have draft text with a positive intersection.
+      await open(drafted('ready', [1, 2]).slice(-1), size)
+      await closeSheet()
+      await page.evaluate(() => {
+        Object.defineProperty(document, 'visibilityState', { configurable: true, get: () => 'hidden' })
+        const NativeObserver = window.IntersectionObserver
+        window.IntersectionObserver = class extends NativeObserver {
+          constructor(callback, options) {
+            super((entries, observer) => {
+              callback(entries, observer)
+              if (entries.some(entry => entry.intersectionRatio > 0 && entry.target.matches('.live-held-draft-text'))) {
+                window.draftIntersectionChecked = true
+              }
+            }, options)
+          }
+        }
+      })
+      await requestDraft('T1', 2)
+      await page.waitForFunction(() => window.draftIntersectionChecked)
+      check(`a hidden page sends no draft receipt at ${size[0]}`, (await receipts()).length === 0)
+    }
+
+    // 7. A second refresh takes over the open request, regardless of when the first fetch settles.
+    for (const size of [[320, 640], [1280, 900]]) {
+      for (const newerFirst of [false, true]) {
+        const label = `${newerFirst ? 'newer first' : 'older first'} at ${size[0]}`
+        await open(drafted('ready', [1]), size)
+        await closeSheet()
+        await page.evaluate(() => {
+          window.readsPending = []
+          window.onList = () => new Promise(resolve => window.readsPending.push(resolve))
+        })
+        const answer = (index, topics) => page.evaluate(({ index, topics }) => window.readsPending[index]({ topics }), { index, topics })
+        const first = await requestDraft('T1', 2)
+        await page.waitForFunction(() => window.readsPending.length === 1)
+        const second = await page.evaluate(() => { void window.refresh(); return window.reads })
+        await page.waitForFunction(() => window.readsPending.length === 2)
+        if (!newerFirst) {
+          await answer(0, drafted('ready', [1, 2]))
+          await readDone(first)
+          await afterLayout()
+          check(`the superseded response cannot open the sheet, ${label}`, await page.locator('.live-held-sheet').count() === 0)
+          check(`the superseded response sends no receipt, ${label}`, (await receipts()).length === 0)
+        }
+        await answer(1, drafted('ready', [1, 2]))
+        await readDone(second)
+        await page.waitForFunction(() => window.receipts.length > 0).catch(() => {})
+        const [receipt] = await receipts()
+        check(`the newer refresh opens the matching draft and sends a receipt, ${label}`, receipt?.rev === 2 && receipt.text === rev(2).text)
+        if (newerFirst) {
+          await answer(0, drafted('ready', [1]))
+          await readDone(first)
+          await afterLayout()
+          const text = page.locator('.live-held-draft-text')
+          check(`the late response keeps the newer draft on screen, ${label}`, await text.count() === 1 && await text.textContent() === rev(2).text)
+        }
+        check(`two refreshes produce one receipt, ${label}`, (await receipts()).length === 1)
+      }
     }
   } catch (error) {
     failed++

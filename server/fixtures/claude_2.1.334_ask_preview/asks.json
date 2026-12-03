@@ -1,0 +1,223 @@
+{
+ "chrome": {
+  "questions": [
+   {
+    "question": "Rebuild stacks as Chrome tab groups: each stack is a pill filled with its own color (Chrome's 9 colors, auto-picked, change by right-click), and a colored line runs under the open stack's tabs. No dropdown button, no '+2' fold. How should pills open?",
+    "header": "Open mode",
+    "multiSelect": false,
+    "options": [
+     {
+      "label": "One open at a time (Recommended)",
+      "description": "Click a pill: that stack opens and the open one closes. Keeps the tab row short and works like stacks do today.",
+      "preview": "(Parent of all 1) lets start…  B649…  [Compact tablet… ×]  Audit…  (Factory 1) (Tether UI 2) (Unstacked 39)  +\n ═══════════════ blue line under the open stack ═══════════════\n\nClick (Factory 1): Factory opens, Parent of all closes:\n\n(Parent of all 1) (Factory 1) Factory tab  (Tether UI 2) (Unstacked 39)  +\n                   ═══ green ═══"
+     },
+     {
+      "label": "Many open, like Chrome",
+      "description": "Click a pill: only that stack opens or closes. Several stacks can show their tabs at once. The row fills up faster.",
+      "preview": "(Parent of all 1) lets start…  B649…  [Compact… ×]  (Factory 1) Factory tab  (Tether UI 2)  (Unstacked 39)  +\n ═════════════ blue ═════════════════════          ═══ green ═══\n\nClick (Tether UI 2): it opens too; the others stay as they are."
+     }
+    ]
+   },
+   {
+    "question": "Unstacked holds about 39 tabs. In the Chrome-style row, how should those tabs look?",
+    "header": "Unstacked",
+    "multiSelect": false,
+    "options": [
+     {
+      "label": "Grey pill (Recommended)",
+      "description": "Unstacked is a grey pill like the other stacks. Its 39 tabs show only when you open it.",
+      "preview": "(Parent of all 1) tab  tab  [tab ×]  (Factory 1) (Tether UI 2) (Unstacked 39)  +\n                                                              grey pill"
+     },
+     {
+      "label": "Loose tabs, no pill",
+      "description": "As Chrome shows tabs that are not in a group: no label, always shown. The 39 tabs then share the row with the open stack."
+     }
+    ]
+   }
+  ]
+ },
+ "single": {
+  "questions": [
+   {
+    "header": "Layout",
+    "question": "Which layout should the settings page use?",
+    "multiSelect": false,
+    "options": [
+     {
+      "label": "Sidebar",
+      "description": "Sections in a left column.",
+      "preview": "+------+-----------+\n| Gen  | Name: ___ |\n| Keys | Theme: [] |\n+------+-----------+"
+     },
+     {
+      "label": "Tabs",
+      "description": "Sections as tabs on top.",
+      "preview": "[General] [Keys] [Theme]\n------------------------\nName: ___"
+     },
+     {
+      "label": "Single long page with every section stacked one after another",
+      "description": "One scrolling page.",
+      "preview": "General\n  Name: ___\nKeys\n  ...\nTheme\n  ..."
+     }
+    ]
+   }
+  ]
+ },
+ "mixed": {
+  "questions": [
+   {
+    "header": "Color",
+    "question": "Pick a pill color.",
+    "multiSelect": false,
+    "options": [
+     {
+      "label": "Blue",
+      "description": "Calm default.",
+      "preview": "(Blue pill)"
+     },
+     {
+      "label": "Green",
+      "description": "Matches success.",
+      "preview": "(Green pill)"
+     }
+    ]
+   },
+   {
+    "header": "Size",
+    "question": "How big should pills be?",
+    "multiSelect": false,
+    "options": [
+     {
+      "label": "Small",
+      "description": "20 px high."
+     },
+     {
+      "label": "Large",
+      "description": "28 px high."
+     }
+    ]
+   }
+  ]
+ },
+ "long": {
+  "questions": [
+   {
+    "header": "Long",
+    "question": "Which long layout?",
+    "multiSelect": false,
+    "options": [
+     {
+      "label": "Tall",
+      "description": "A tall preview.",
+      "preview": "line 01: xxxxxxxxxxxxxxxxxxxx\nline 02: xxxxxxxxxxxxxxxxxxxx\nline 03: xxxxxxxxxxxxxxxxxxxx\nline 04: xxxxxxxxxxxxxxxxxxxx\nline 05: xxxxxxxxxxxxxxxxxxxx\nline 06: xxxxxxxxxxxxxxxxxxxx\nline 07: xxxxxxxxxxxxxxxxxxxx\nline 08: xxxxxxxxxxxxxxxxxxxx\nline 09: xxxxxxxxxxxxxxxxxxxx\nline 10: xxxxxxxxxxxxxxxxxxxx\nline 11: xxxxxxxxxxxxxxxxxxxx\nline 12: xxxxxxxxxxxxxxxxxxxx\nline 13: xxxxxxxxxxxxxxxxxxxx\nline 14: xxxxxxxxxxxxxxxxxxxx\nline 15: xxxxxxxxxxxxxxxxxxxx\nline 16: xxxxxxxxxxxxxxxxxxxx\nline 17: xxxxxxxxxxxxxxxxxxxx\nline 18: xxxxxxxxxxxxxxxxxxxx\nline 19: xxxxxxxxxxxxxxxxxxxx\nline 20: xxxxxxxxxxxxxxxxxxxx\nline 21: xxxxxxxxxxxxxxxxxxxx\nline 22: xxxxxxxxxxxxxxxxxxxx\nline 23: xxxxxxxxxxxxxxxxxxxx\nline 24: xxxxxxxxxxxxxxxxxxxx\nline 25: xxxxxxxxxxxxxxxxxxxx\nline 26: xxxxxxxxxxxxxxxxxxxx\nline 27: xxxxxxxxxxxxxxxxxxxx\nline 28: xxxxxxxxxxxxxxxxxxxx\nline 29: xxxxxxxxxxxxxxxxxxxx\nline 30: xxxxxxxxxxxxxxxxxxxx\nline 31: xxxxxxxxxxxxxxxxxxxx\nline 32: xxxxxxxxxxxxxxxxxxxx\nline 33: xxxxxxxxxxxxxxxxxxxx\nline 34: xxxxxxxxxxxxxxxxxxxx\nline 35: xxxxxxxxxxxxxxxxxxxx\nline 36: xxxxxxxxxxxxxxxxxxxx\nline 37: xxxxxxxxxxxxxxxxxxxx\nline 38: xxxxxxxxxxxxxxxxxxxx\nline 39: xxxxxxxxxxxxxxxxxxxx\nline 40: xxxxxxxxxxxxxxxxxxxx\nline 41: xxxxxxxxxxxxxxxxxxxx\nline 42: xxxxxxxxxxxxxxxxxxxx\nline 43: xxxxxxxxxxxxxxxxxxxx\nline 44: xxxxxxxxxxxxxxxxxxxx\nline 45: xxxxxxxxxxxxxxxxxxxx\nline 46: xxxxxxxxxxxxxxxxxxxx\nline 47: xxxxxxxxxxxxxxxxxxxx\nline 48: xxxxxxxxxxxxxxxxxxxx\nline 49: xxxxxxxxxxxxxxxxxxxx\nline 50: xxxxxxxxxxxxxxxxxxxx\nline 51: xxxxxxxxxxxxxxxxxxxx\nline 52: xxxxxxxxxxxxxxxxxxxx\nline 53: xxxxxxxxxxxxxxxxxxxx\nline 54: xxxxxxxxxxxxxxxxxxxx\nline 55: xxxxxxxxxxxxxxxxxxxx\nline 56: xxxxxxxxxxxxxxxxxxxx\nline 57: xxxxxxxxxxxxxxxxxxxx\nline 58: xxxxxxxxxxxxxxxxxxxx\nline 59: xxxxxxxxxxxxxxxxxxxx\nline 60: xxxxxxxxxxxxxxxxxxxx"
+     },
+     {
+      "label": "Short",
+      "description": "A short preview.",
+      "preview": "one line"
+     }
+    ]
+   }
+  ]
+ },
+ "tall": {
+  "questions": [
+   {
+    "header": "Size",
+    "question": "Which pill size?",
+    "multiSelect": false,
+    "options": [
+     {
+      "label": "Small",
+      "description": "Compact pills.",
+      "preview": "(s)"
+     },
+     {
+      "label": "Medium",
+      "description": "Default pills.",
+      "preview": "(m)"
+     },
+     {
+      "label": "Large",
+      "description": "Big pills.",
+      "preview": "(L)"
+     },
+     {
+      "label": "Huge",
+      "description": "Huge pills, no preview."
+     }
+    ]
+   }
+  ]
+ },
+ "wrap": {
+  "questions": [
+   {
+    "header": "Wrap",
+    "question": "Which wrapped label?",
+    "multiSelect": false,
+    "options": [
+     {
+      "label": "A very long option label that has to wrap onto more than one line in the narrow left column",
+      "description": "Long.",
+      "preview": "one"
+     },
+     {
+      "label": "Short",
+      "description": "Short.",
+      "preview": "two"
+     },
+     {
+      "label": "Plain",
+      "description": "No preview."
+     }
+    ]
+   }
+  ]
+ },
+ "multi": {
+  "questions": [
+   {
+    "header": "Pick",
+    "question": "Pick any fruits.",
+    "multiSelect": true,
+    "options": [
+     {
+      "label": "Apple",
+      "description": "Red."
+     },
+     {
+      "label": "Pear",
+      "description": "Green."
+     },
+     {
+      "label": "Plum",
+      "description": "Purple."
+     }
+    ]
+   }
+  ]
+ },
+ "multiwrap": {
+  "questions": [
+   {
+    "header": "Fruits",
+    "question": "Which fruits should the weekly order include for the team kitchen? Pick every fruit that should be on the list, because the order goes out on Friday morning and cannot change after that.",
+    "multiSelect": true,
+    "options": [
+     {
+      "label": "Apple",
+      "description": "Red."
+     },
+     {
+      "label": "Pear",
+      "description": "Green."
+     },
+     {
+      "label": "Plum",
+      "description": "Purple."
+     }
+    ]
+   }
+  ]
+ }
+}

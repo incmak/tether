@@ -185,25 +185,39 @@ export function createDraftWatch(api: Api, announce: (text: string, show?: { id:
 export function useHeldNotes(api: Api) {
   const [topics, setTopics] = useState<HeldTopic[]>([])
   const live = useRef(true)
+  const pending = useRef<{ result: Promise<boolean>; resolve: (ok: boolean) => void; latest: number } | null>(null)
   // The chip keeps the last list when a read fails; the sheet shows errors from its own actions.
-  const refresh = useCallback((mark?: (topics: HeldTopic[]) => void) => api<{ topics: HeldTopic[] }>(PATH)
-    .then(({ topics: all }) => {
-      if (live.current) {
-        const list = all.filter(topic => topic.state === 'open' && topic.notes.length)
-        mark?.(list)
-        setTopics(list)
-      }
-    })
-    .catch(() => undefined), [api])
+  const refresh = useCallback(() => {
+    if (!live.current) return Promise.resolve(false)
+    // All overlapping callers get the latest read's result, even if the older fetch is still pending.
+    if (!pending.current) {
+      let resolve!: (ok: boolean) => void
+      const result = new Promise<boolean>(done => { resolve = done })
+      pending.current = { result, resolve, latest: 0 }
+    }
+    const waiting = pending.current
+    const request = ++waiting.latest
+    const finish = (all: HeldTopic[] | null) => {
+      if (pending.current !== waiting || request !== waiting.latest) return
+      if (all !== null) setTopics(all.filter(topic => topic.state === 'open' && topic.notes.length))
+      pending.current = null
+      waiting.resolve(all !== null)
+    }
+    void api<{ topics: HeldTopic[] }>(PATH).then(({ topics: all }) => finish(all)).catch(() => finish(null))
+    return waiting.result
+  }, [api])
   useEffect(() => {
     live.current = true
-    api<{ topics: HeldTopic[] }>(PATH)
-      .then(({ topics: all }) => { if (live.current) setTopics(all.filter(topic => topic.state === 'open' && topic.notes.length)) })
-      .catch(() => undefined)
+    void refresh()
     const show = () => { if (document.visibilityState === 'visible') void refresh() }
     document.addEventListener('visibilitychange', show)
-    return () => { live.current = false; document.removeEventListener('visibilitychange', show) }
-  }, [api, refresh])
+    return () => {
+      live.current = false
+      pending.current?.resolve(false)
+      pending.current = null
+      document.removeEventListener('visibilitychange', show)
+    }
+  }, [refresh])
   return { topics, refresh }
 }
 

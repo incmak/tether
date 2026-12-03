@@ -22,6 +22,7 @@ interface WorkspaceProps {
   onFocus: (index: number) => void
   onLayout: (patch: Partial<DesktopLayout>) => void
   renderSlot: (pane: Pane, index: number, shown: number) => ReactNode
+  tabs?: ReactNode
   recent?: { strip: ReactNode; choices: ReactNode; onHide: () => void }
   panels?: ReactNode
   /** Drops from the sidebar (a pane or a whole session) and from another slot's header. A side means "next to this slot". */
@@ -37,7 +38,7 @@ type Drop = { index: number; mode: 'replace' | 'swap' | 'session' | Side }
 const EDGE = 0.28
 
 /** Desktop workspace: a grid of slots with dividers you can drag, or move with the arrow keys. */
-export function Workspace({ bare, layout, slots, focus, zoomed, onFocus, onLayout, renderSlot, recent, panels, onDropPane, onDropSession, onDropChat, onSwap }: WorkspaceProps) {
+export function Workspace({ bare, layout, slots, focus, zoomed, onFocus, onLayout, renderSlot, tabs, recent, panels, onDropPane, onDropSession, onDropChat, onSwap }: WorkspaceProps) {
   const shown = zoomed ? slots.slice(focus, focus + 1) : slots
   const count = shown.length
   const stacked = count === 2 && !!layout.stack
@@ -151,6 +152,7 @@ export function Workspace({ bare, layout, slots, focus, zoomed, onFocus, onLayou
       <button type="button" className="icon-button recent-toggle" aria-label="Hide tabs and layout strip" title="Hide tabs and layout strip"
         aria-controls="tabs-and-layout-strip" onClick={recent.onHide}><ChevronUp size={16} aria-hidden="true" /></button>
     </div>}
+    {!bare && tabs}
     <div className={bare ? 'pane-host-body' : 'workspace-body'}>
       <div ref={grid} className={bare ? 'pane-host-slots' : count > 1 ? 'slots multi' : 'slots single'}
         style={bare ? undefined : { gridTemplateColumns: columns > 1 ? tracks(bounds) : undefined, gridTemplateRows: rows > 1 ? tracks([row]) : undefined }}>
@@ -158,6 +160,7 @@ export function Workspace({ bare, layout, slots, focus, zoomed, onFocus, onLayou
           const index = zoomed ? focus : at
           const focusSlot = bare ? undefined : () => { if (index !== focus) onFocus(index) }
           return <section key={pane.id} className={bare ? 'pane-host-slot' : index === focus ? 'slot focused' : 'slot'}
+            id={tabs ? `workspace-slot-${index}` : undefined}
             data-slot={bare ? undefined : index} aria-label={bare ? undefined : `Slot ${index + 1}`}
             onPointerDownCapture={focusSlot} onFocusCapture={focusSlot} {...(bare ? undefined : dropProps(index))}>
             {renderSlot(pane, index, count)}

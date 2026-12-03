@@ -33,7 +33,7 @@ import type { Prefs } from './prefs'
 import { DRAG_CHAT, DRAG_PANE, DRAG_SESSION } from './workspace'
 import { resumeChat, resumeInNewSession, useChatHistory, useRemovedChat } from './ChatPicker'
 import type { ResumeTarget } from './ChatPicker'
-import { contextWarning, usePlanUsage, useSharedUsage } from './usage'
+import { contextWarning, percentLeft, usePlanUsage, useSharedUsage } from './usage'
 import { useHost } from './host'
 import { HostMenu } from './HostMenu'
 import { UpdateBanner } from './UpdateBanner'
@@ -87,7 +87,7 @@ export function AgentIcon({ agent, icon, size = 16 }: { agent: Agent; icon?: str
 export const chatTitle = (pane: Pane, session?: { name: string }) => pane.pane_name || pane.agent_name || session?.name || pane.label
 
 // One tmux session with all its panes. "ESEF:0.1" is session ESEF, window 0, pane 1.
-export interface Session { id: string; name: string; panes: Pane[]; agent: Agent; state: string; dir: string; groups?: GroupInfo[] }
+export interface Session { id: string; name: string; panes: Pane[]; agent: Agent; state: string; dir: string; groups?: GroupInfo[]; unstackedAt?: number }
 
 export { needsYou, isDone } from './paneState'
 type Status = { kind: 'approval' | 'working' | 'done' | 'background' | 'unknown' | 'idle' | 'unavailable'; label: string; at: number }
@@ -1170,9 +1170,10 @@ export function UsageSheet({ data, api, onDone, onClose, error, pending }: { dat
     <AccountLogin agent={agent} api={api} account={data.accounts?.[agent]} onDone={reload} />
     {agent === 'codex' && <CodexProviderSwitch api={api} />}
     {report?.windows.length ? [...report.windows.map(window => {
-      const percent = Math.max(0, Math.min(100, Math.round(window.percent)))
+      const left = percentLeft(window.percent)
+      const percent = 100 - left
       return <div key={window.label} className="usage-row">
-        <div><strong>{WINDOW_NAMES[window.label] ?? window.label}</strong><span>{percent}% used</span></div>
+        <div><strong>{WINDOW_NAMES[window.label] ?? window.label}</strong><span>{percent}% used · {left}% left</span></div>
         <span className={`meter-bar ${percent >= 90 ? 'high' : percent >= 70 ? 'warn' : ''}`} aria-hidden="true"><span style={{ width: `${percent}%` }} /></span>
         <small>{window.resets_at ? `Resets ${when(window.resets_at)} (in ${resetsIn(window.resets_at)})` : 'Reset time not reported'}</small>
       </div>
