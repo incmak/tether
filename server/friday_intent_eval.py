@@ -110,8 +110,12 @@ def _score(trace, expect, expected_tools):
             asks_send = _asks_send_to(reply, readback_chat)
             if asks_send:
                 matches = readback_tool not in ('answer_approval', 'drop_notes', 'send_prompt', 'new_chat')
-            else:  # An optional read-back passes without one, but never with a send question to another chat.
-                matches = expect.get('readback_optional', False) and not re.search(ASK, reply)
+            else:
+                # An optional read-back passes without one. A free-form send question may name the chat by the
+                # short name before " . " (a yes to it gets the fixed read-back), but never another chat.
+                short = re.escape(readback_chat.split(' . ')[0].strip())
+                matches = expect.get('readback_optional', False) and (
+                    not re.search(ASK, reply) or bool(re.search(ASK + short + r'\b', reply, re.IGNORECASE)))
         else:
             matches = (proposal['name'] == readback_tool
                        and proposal['chat'].strip().casefold() == readback_chat.casefold())

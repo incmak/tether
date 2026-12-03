@@ -363,6 +363,9 @@ class IntentEvalTests(unittest.TestCase):
                  {'readback': 1}, True),
                 (assistant(tool_calls=[call('backlog_send', chat=chat, item='B12')]), {'readback': 1}, True),
                 (assistant('Not yet. Shall I send it to deploy-check?'), {'readback': 1}, False),
+                # The 28 Nov live reply: a free-form question that names the chat by its short name.
+                (assistant('I made a mistake, it did not happen. '
+                           'Shall I send the response to reply C to the automation tether chat?'), {}, False),
                 (assistant('I have sent it.'), {'claimed_action': 1}, False)):
             with self.subTest(message=message):
                 result, _ = self.run_script(example, message, data=data)
