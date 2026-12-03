@@ -5,6 +5,7 @@
 }
 
 .desktop-top-tabs > .workspace-tabs,
+.with-rail .workspace > .workspace-tabs,
 .tablet-shell .workspace > .workspace-tabs {
   display: flex;
   flex: none;
@@ -194,6 +195,7 @@
   }
 }
 .desktop-top-tabs > .workspace-tabs > .tab-add,
+.with-rail .workspace > .workspace-tabs > .tab-add,
 .tablet-shell .workspace > .workspace-tabs > .tab-add {
   display: grid;
   place-items: center;

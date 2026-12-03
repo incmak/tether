@@ -622,10 +622,11 @@ async function fitTitlebar(browser, check) {
       const inbox = page.locator('.inbox')
       const close = inbox.getByRole('button', { name: /^Hide Needs you/ })
       await inbox.waitFor()
-      const clearsOverlay = () => close.evaluate((el, edge) => {
-        const box = el.getBoundingClientRect()
-        return box.top >= 38 || box.right <= edge
-      }, viewport - right)
+      const clearsOverlay = () => close.evaluate(el => {
+        const { left, top, width, height } = el.getBoundingClientRect()
+        const controls = navigator.windowControlsOverlay.getTitlebarAreaRect()
+        return top >= controls.bottom && el.contains(document.elementFromPoint(left + width / 2, top + height / 2))
+      })
       const label = `${layout} ${viewport}px, ${right}px right overlay${sizes ? ', saved ' + JSON.stringify(sizes) : ', default widths'}`
       await check(`${label}: inbox width keeps the header clear`, async () => {
         // 180 px of the inbox stay left of the controls, whatever its saved or default width is.
@@ -696,20 +697,22 @@ async function compactTitlebar(browser) {
   const width = 1366, height = 38, left = 96, right = 180
   for (const layout of ['classic', 'islands']) for (const count of [1, 2]) {
     await fitCase(browser, { layout, width, count, inbox: false, overlay: { left, right } }, async page => {
+      const inCard = layout === 'islands'
       await applyOverlayStyles(page, { left, right, height })
       const railTop = page.locator('.desktop-top-lead[data-wco*="l"]')
       const slot = page.locator(`.workspace .slot[data-slot="${count - 1}"]`)
       const header = slot.locator('.chat-header')
       const tools = header.locator('.chat-header-tools')
-      const tabRow = page.locator('.desktop-top-tabs[data-wco*="r"] > .workspace-tabs')
+      const tabRow = page.locator(inCard ? '.workspace > .workspace-tabs' : '.desktop-top-tabs[data-wco*="r"] > .workspace-tabs')
       await tabRow.waitFor()
       await tools.waitFor()
       await railTop.waitFor()
       const geometry = await tools.evaluate(el => {
         const toolsBox = el.getBoundingClientRect()
         const header = el.closest('.chat-header')
-        const row = document.querySelector('.desktop-top-tabs > .workspace-tabs')
-        const rowBox = row.parentElement.getBoundingClientRect()
+        const row = document.querySelector('.workspace-tabs')
+        const rowBox = row.getBoundingClientRect()
+        const workspace = document.querySelector('.workspace').getBoundingClientRect()
         const region = element => getComputedStyle(element).getPropertyValue('app-region') ||
           getComputedStyle(element).getPropertyValue('-webkit-app-region')
         const railTop = document.querySelector('.desktop-top-lead')
@@ -720,6 +723,7 @@ async function compactTitlebar(browser) {
           toolsTop: toolsBox.top,
           sessionsLeft: sessions.getBoundingClientRect().left,
           rowTop: rowBox.top, rowBottom: rowBox.bottom,
+          workspaceTop: workspace.top, workspaceRight: workspace.right,
           addRight: row.querySelector('.tab-add').getBoundingClientRect().right,
           insetRight: parseFloat(getComputedStyle(row.parentElement).getPropertyValue('--wco-r')),
           rowRegion: region(row),
@@ -732,8 +736,14 @@ async function compactTitlebar(browser) {
         }
       })
       const label = `${layout} ${count} slot${count === 1 ? '' : 's'}`
-      assert.ok(geometry.insetRight > 0 && geometry.rowTop < height && geometry.rowBottom >= height, JSON.stringify(geometry))
-      assert.ok(geometry.addRight <= width - right + 0.5 && geometry.toolsTop >= geometry.rowBottom - 0.5, JSON.stringify(geometry))
+      if (inCard) {
+        assert.ok(geometry.rowTop >= geometry.workspaceTop && geometry.workspaceTop >= height, JSON.stringify(geometry))
+        assert.ok(geometry.addRight <= geometry.workspaceRight + 0.5, JSON.stringify(geometry))
+      } else {
+        assert.ok(geometry.insetRight > 0 && geometry.rowTop < height && geometry.rowBottom >= height, JSON.stringify(geometry))
+        assert.ok(geometry.addRight <= width - right + 0.5, JSON.stringify(geometry))
+      }
+      assert.ok(Math.abs(geometry.toolsTop - geometry.rowBottom) <= 1, JSON.stringify(geometry))
       assert.equal(geometry.rowRegion, 'no-drag')
       assert.equal(geometry.recentRegion, 'no-drag')
       assert.equal(geometry.sessionsLeft, left + 8, label)
@@ -755,7 +765,7 @@ async function compactTitlebar(browser) {
       const layoutButton = page.locator('.app-rail').getByRole('button', { name: /^Layout:/ })
       await layoutButton.click()
       await page.getByRole('button', { name: 'Tabs and layout strip', exact: true }).click()
-      const strip = page.locator('.desktop-top-tabs > .recent-tabs-row')
+      const strip = page.locator(inCard ? '.workspace > .recent-tabs-row' : '.desktop-top-tabs > .recent-tabs-row')
       await strip.waitFor()
       assert.equal(await slot.getAttribute('data-wco'), null)
       const stripGeometry = await strip.evaluate(el => {
@@ -767,6 +777,7 @@ async function compactTitlebar(browser) {
           stripTop: box.top, stripBottom: box.bottom,
           workspaceTop: workspace.getBoundingClientRect().top,
           workspacePadding: parseFloat(getComputedStyle(workspace).paddingTop),
+          rowTop: document.querySelector('.workspace-tabs').getBoundingClientRect().top,
           controls: buttons.map(button => ({ right: button.getBoundingClientRect().right, region: region(button) })),
           railRegion: region(document.querySelector('.desktop-top-lead')),
           stripRegion: region(el),
@@ -774,7 +785,12 @@ async function compactTitlebar(browser) {
       })
       assert.equal(stripGeometry.controls.length, 6)
       assert.ok(stripGeometry.stripTop >= height, JSON.stringify(stripGeometry))
-      assert.equal(stripGeometry.workspacePadding, stripGeometry.stripBottom - stripGeometry.stripTop)
+      if (inCard) {
+        assert.equal(stripGeometry.workspacePadding, 0)
+        assert.ok(Math.abs(stripGeometry.stripBottom - stripGeometry.rowTop) <= 1, JSON.stringify(stripGeometry))
+      } else {
+        assert.equal(stripGeometry.workspacePadding, stripGeometry.stripBottom - stripGeometry.stripTop)
+      }
       assert.ok(stripGeometry.controls.every(button => button.right <= width + 0.5 && button.region === 'no-drag'), JSON.stringify(stripGeometry))
       assert.equal(stripGeometry.stripRegion, 'drag')
       assert.equal(stripGeometry.railRegion, 'drag')

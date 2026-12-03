@@ -162,7 +162,8 @@ async function main() {
           }
           await page.keyboard.press('Escape')
           await menu.waitFor({ state: 'detached' })
-          await page.getByRole('button', { name: 'Files', exact: true }).click()
+          const nav = page.locator(width < 900 ? '.phone-tabbar' : '.app-rail')
+          await nav.getByRole('button', { name: 'Files', exact: true }).click()
           await page.locator(width < 900 ? '.phone-files' : '.screen-files').waitFor()
           // Wait for the listing, so it lands before search opens and not at a random later point.
           await page.getByText('notes.md', { exact: true }).first().waitFor()

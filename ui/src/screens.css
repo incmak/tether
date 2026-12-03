@@ -40,6 +40,11 @@
   padding-right: max(var(--desktop-wco-r, 0px), var(--desktop-workspace-inset, 0px));
   z-index: 1;
 }
+.app-shell.with-rail > .desktop-top-tabs:empty,
+.app-shell.with-rail:is([data-gap], [data-surface="glass"]) > .desktop-top-lead {
+  background: transparent;
+  border-bottom-color: transparent;
+}
 .history-buttons { display: flex; gap: var(--desktop-step-gap); flex: none; }
 .history-step:nth-child(3) { margin-left: calc(var(--desktop-group-gap) - var(--desktop-step-gap)); }
 .desktop-top-lead :is(.desktop-panel-toggle, .history-step) {
@@ -145,8 +150,10 @@
   display: grid;
   margin-top: auto;
 }
-.desktop-rail-connection { height: 20px; color: var(--attention); }
-.app-rail .desktop-rail-oldest { height: 24px; background: var(--attention); color: var(--bg); }
+.desktop-rail-connection { height: 16px; color: var(--attention); }
+.desktop-rail-connection svg { width: 16px; height: 16px; }
+.app-rail .desktop-rail-oldest { height: 28px; gap: 0; background: var(--attention); color: var(--bg); }
+.desktop-rail-oldest svg { width: 12px; height: 12px; }
 .app-rail .desktop-rail-oldest:hover { background: var(--attention); color: var(--bg); filter: brightness(1.08); }
 .desktop-rail-oldest .desktop-rail-badge { background: var(--bg); color: var(--attention); }
 .desktop-rail-running, .desktop-rail-usage { font-size: 12px; font-weight: 600; font-variant-numeric: tabular-nums; }

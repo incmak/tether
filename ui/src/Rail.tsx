@@ -232,7 +232,7 @@ export function Rail({ api, screen, desk, workspace, waiting, now, inboxCount, o
   const panelCount = panelCols(desk).reduce((count, column) => count + column.items.length, 0)
   const panelsName = panelCount ? `Panels, ${panelCount} open` : 'Panels'
   const inboxName = `Needs you${inboxCount ? `, ${inboxCount}` : ''} (${MOD}I)`
-  const oldestName = oldest && `Open the oldest waiting tab, ${oldest.count} waiting`
+  const oldestName = oldest && `Waiting, open the oldest waiting tab, ${oldest.count} waiting`
   const connectionName = error ? 'Reconnecting…' : loading ? 'Connecting…' : null
   return <>
     <nav className="app-rail" aria-label="Tether">
@@ -280,7 +280,7 @@ export function Rail({ api, screen, desk, workspace, waiting, now, inboxCount, o
         {connectionName && <span className="app-rail-button desktop-rail-connection" role="status" aria-label={connectionName}
           title={error || connectionName}><WifiOff aria-hidden="true" /></span>}
         {oldest && <button type="button" className="app-rail-button desktop-rail-oldest" aria-label={oldestName} title={oldestName}
-          onClick={oldest.onOpen}><Figure count={oldest.count}><Hand /></Figure></button>}
+          onClick={oldest.onOpen}><Figure count={oldest.count}><Hand /></Figure><span className="desktop-rail-label">Waiting</span></button>}
         <button type="button" className="app-rail-button desktop-rail-running" aria-label={runningName} title={runningName}
           aria-haspopup="dialog" aria-expanded={menu?.kind === 'running'}
           onClick={event => setMenu({ kind: 'running', at: menuAnchor(event) })}>
