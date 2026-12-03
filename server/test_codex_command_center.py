@@ -4,8 +4,10 @@ from collections import deque
 import hashlib
 import io
 import json
+import os
 from pathlib import Path
 import re
+import tempfile
 import threading
 from types import SimpleNamespace
 import unittest
@@ -181,18 +183,18 @@ class ParseTests(unittest.TestCase):
     def test_details_identity_uses_only_task_content(self):
         screen = frame('all_120')
         identity = center.parse(screen)['details']['identity']
-        content = ['Reply ready', REPLY['section'].rstrip('/'), None,
-                   'Reply with the single word ready and do nothing else.']
-        self.assertEqual(identity, hashlib.sha256(json.dumps(content).encode()).hexdigest())
         updated = screen.replace('○\x1b[39m Ready', '○\x1b[39m Working').replace('30.6K in', '31.6K in').replace(
-            'gpt-6.2-sol', 'gpt-6.2-astra').replace('Reasoning: \x1b[0mmax', 'Reasoning: \x1b[0mhigh').replace(
             DIVIDER + ' ready', DIVIDER + ' still working')
         details = center.parse(updated)['details']
         original = center.parse(screen)['details']
         self.assertNotEqual(details['status'], original['status'])
-        self.assertTrue(all(new['value'] != old['value'] for new, old in zip(details['fields'], original['fields'])))
+        self.assertNotEqual(details['fields'][-1], original['fields'][-1])
         self.assertNotEqual(details['blocks'][1], original['blocks'][1])
         self.assertEqual(details['identity'], identity)
+        for field, value in (('gpt-6.2-sol', 'gpt-6.2-astra'), ('max', 'high')):
+            with self.subTest(field=field):
+                updated = screen.replace(field, value, 1)
+                self.assertNotEqual(center.parse(updated)['details']['identity'], identity)
 
         screen = frame('no_thread_120')
         identity = center.parse(screen)['details']['identity']
@@ -319,6 +321,52 @@ class StatusTests(unittest.TestCase):
         self.assertFalse(center.on_screen(quoted))
         self.assertIsNone(center.read(ENTRY, quoted))
 
+    def test_center_task_auth_links_do_not_trigger_sign_in(self):
+        url = 'https://auth.openai.com/oauth/authorize'
+        original = frame('all_120')
+        # Change only the detail text to the right of the divider. The URL fits within the 120-column pane.
+        last = original.replace(DIVIDER + ' ready\n', DIVIDER + ' ' + url + '\n')
+        prompt = original.replace(
+            DIVIDER + ' Reply with the single word ready and\n', DIVIDER + ' ' + url + '\n')
+        unread = last.replace('○', '◆', 3)
+        for label, styled, recognized in (('Last message', last, True), ('Prompt', prompt, True),
+                                          ('Last message', unread, False)):
+            with self.subTest(label=label, recognized=recognized):
+                self.assertTrue(center.on_screen(styled))
+                parsed = center.parse(styled)
+                self.assertEqual(parsed is not None, recognized)
+                if parsed is not None:
+                    block = next(block for block in parsed['details']['blocks'] if block['label'] == label)
+                    self.assertIn(url, block['text'])
+                plain = prompt_actions.plain(styled)
+                self.assertEqual(terminal_input.login_link(plain.splitlines(), 'codex')['url'], url)
+                with patch.object(terminal_input, '_attention_seen', {}), patch.object(
+                        terminal_input, '_login_progress', {}) as login_state, patch.object(
+                        terminal_input.claude_hooks, 'codex_live', return_value=None), patch.object(
+                        terminal_input, 'capture_quota_notices'), patch.object(
+                        terminal_input, 'transcript_busy', return_value=False):
+                    run = Mock(return_value=SimpleNamespace(stdout=styled))
+                    statuses = []
+                    for now in (100.0, 100.0 + terminal_input.ATTENTION_DELAY + 1):
+                        with patch.object(terminal_input.time, 'monotonic', return_value=now):
+                            statuses.append(terminal_input.live_status(ENTRY, run))
+                    for status in reversed(statuses):
+                        self.assertEqual(status['state'], 'Idle')
+                        self.assertIsNone(needs.summary(status))
+                        self.assertEqual(status['attention']['reason'], 'command-center')
+                        self.assertEqual(status['attention'].get('center'), parsed)
+                        self.assertNotIn('login', status['attention'])
+                        self.assertNotIn('login_result', status)
+                    self.assertEqual(login_state, {})
+
+    def test_sign_in_code_request_refuses_codex_before_reading_the_screen(self):
+        run = Mock(return_value=SimpleNamespace(stdout=prompt_actions.plain(frame('all_120'))))
+        with patch.object(terminal_input, 'verify'), self.assertRaisesRegex(
+                RuntimeError, 'The sign-in prompt changed'):
+            terminal_input.type_text(ENTRY, 'code', enter=True, run=run,
+                                     login_url='https://auth.openai.com/oauth/authorize')
+        run.assert_not_called()
+
 
 class Replay:
     def __init__(self, *frames, copy_mode_after=None):
@@ -404,7 +452,7 @@ class ActionTests(unittest.TestCase):
             self.action(replay, 'open', row=row, identity=identity)
         self.assertEqual(replay.keys, [])
 
-    def test_open_refuses_swapped_tasks_with_the_same_clipped_name(self):
+    def test_open_refuses_twins_even_with_details_identity(self):
         original = frame('working_120')
         title = 'Read and implement the spec in /srv/work/apps…'
         rows = original.splitlines()
@@ -413,24 +461,36 @@ class ActionTests(unittest.TestCase):
         swapped = '\n'.join(rows)
         row = dict(section='~/apps/tether', name=title, occurrence=0)
         # The original frame has no details while Show more is marked. Add the captured details for the marked
-        # task, with the twin's different branch text on the swapped frame.
+        # task, with the twin's different model on the swapped frame.
         detail_rows = frame('no_thread_120').splitlines()
         before, after = [
             '\n'.join(left + right.partition(DIVIDER)[2] for left, right in
                       zip(selected(screen, title).splitlines(), details, strict=True))
             for screen, details in (
                 (original, detail_rows),
-                (swapped, [line.replace('send-timing', 'recv-timing') for line in detail_rows]),
+                (swapped, [line.replace('gpt-6.2-sol', 'gpt-6.2-foo') for line in detail_rows]),
             )
         ]
         shown, fresh = center.parse(before), center.parse(after)
         self.assertEqual(shown['digest'], fresh['digest'])
+        self.assertEqual(shown['details']['blocks'], fresh['details']['blocks'])
         self.assertEqual(shown['details']['title'], fresh['details']['title'])
+        self.assertNotEqual(shown['details']['fields'], fresh['details']['fields'])
+        unique = '\n'.join(line.replace(title, 'Another task'.ljust(len(title)), 1)
+                           if prompt_actions.plain(line).startswith(('    ○ ' + title, '    ● ' + title))
+                           else line for line in before.splitlines())
+        message = r'Two tasks have this name here\. Open it in the terminal view\..*Codex 0\.172\.0'
+        for start, final, occurrence, captures in (
+            (before, after, 0, 1), (before, before, 1, 1), (unique, after, 0, 2),
+        ):
+            with self.subTest(occurrence=occurrence, captures=captures):
+                replay = Replay(start, final, frame('chat_after_new_120'))
+                with self.assertRaisesRegex(center.Changed, message):
+                    self.action(replay, 'open', row=dict(row, occurrence=occurrence),
+                                digest=center.parse(start)['digest'], identity=shown['details']['identity'])
+                self.assertEqual(replay.keys, [])
+                self.assertEqual(replay.captures, captures)
         self.assertNotEqual(shown['details']['identity'], fresh['details']['identity'])
-        replay = Replay(before, after)
-        with self.assertRaisesRegex(center.Changed, 'The task details changed. Pick the task again.'):
-            self.action(replay, 'open', row=row, digest=shown['digest'], identity=shown['details']['identity'])
-        self.assertEqual(replay.keys, [])
 
     def test_open_without_identity_requires_a_unique_name_in_its_section(self):
         for stem, name in (('working_120', 'Read and implement the spec in /srv/work/apps…'),
@@ -469,17 +529,33 @@ class ActionTests(unittest.TestCase):
     def test_new_requires_the_folder_shown_on_the_button(self):
         folder = REPLY['section'].rstrip('/')
         chat = frame('chat_after_new_120')
-        for screen in ('cursor_up2_120', 'cursor_show_more_120'):
-            with self.subTest(screen=screen):
-                replay = Replay(frame(screen))
-                with self.assertRaisesRegex(center.Changed, 'The marked task changed. Check the folder on the New button'):
-                    self.action(replay, 'new', folder=folder)
-                self.assertEqual(replay.keys, [])
-        for screen, folder in (('all_120', folder), ('cursor_up1_120', folder), ('cursor_show_more_120', None)):
+        replay = Replay(frame('cursor_up2_120'))
+        with self.assertRaisesRegex(center.Changed, 'The marked task changed. Check the folder on the New button'):
+            self.action(replay, 'new', folder=folder)
+        self.assertEqual(replay.keys, [])
+        for screen in ('all_120', 'cursor_up1_120'):
             with self.subTest(screen=screen):
                 replay = Replay(frame(screen), chat)
                 self.action(replay, 'new', folder=folder)
                 self.assertEqual(replay.keys, ['n'])
+
+    def test_new_requires_a_marked_task_and_a_visible_project(self):
+        narrow = frame('all_80')
+        stale_folder = REPLY['section'].rstrip('/')
+        moved = selected(narrow, 'Build B774 auto-grant cap')
+        for label, screen, folder in (
+            ('stale null folder', moved, None),  # replay the old payload at the action boundary
+            ('different project, hidden details', moved, stale_folder),
+            ('same project, hidden details', selected(narrow, 'Reply ready'), stale_folder),
+            ('Show more marked', frame('cursor_show_more_120'), stale_folder),
+            ('missing Project block', frame('all_120').replace('Project\x1b[0m', 'Folder \x1b[0m', 1), stale_folder),
+        ):
+            with self.subTest(label=label):
+                self.assertIsNotNone(center.parse(screen))
+                replay = Replay(screen, frame('chat_after_new_120'))
+                with self.assertRaisesRegex(center.Changed, 'Codex does not show which folder the new task starts in'):
+                    self.action(replay, 'new', folder=folder)
+                self.assertEqual(replay.keys, [])
 
     def test_scroll_marks_the_edge_row_then_moves_past_it(self):
         # Live 0.172.0: the cursor on the top visible row of a scrolled list, then one Up shows the row above it.
@@ -581,6 +657,58 @@ class ActionTests(unittest.TestCase):
                 self.assertEqual(replay.keys, [])
 
 
+class VersionTests(unittest.TestCase):
+    """A Codex tab with no conversation has no transcript: the refusal still names the version (B832 live check)."""
+
+    def entry(self, root, exe, *, pid=4321):
+        proc = Path(root, 'proc', str(pid))
+        proc.mkdir(parents=True)
+        os.symlink(exe, proc / 'exe')
+        return dict(ENTRY, owner_pid=pid, process_start=pid, transcript=None, agent_version=None)
+
+    def package(self, root, version):
+        folder = Path(root, 'lib/@openai/codex-linux-x64')
+        (folder / 'vendor/bin').mkdir(parents=True)
+        (folder / 'vendor/bin/codex').write_text('')
+        (folder / 'package.json').write_text(json.dumps({'name': '@openai/codex', 'version': version}))
+        return str(folder / 'vendor/bin/codex')
+
+    def test_version_from_the_running_binary_package(self):
+        with tempfile.TemporaryDirectory() as root, patch.object(terminal_input.procinfo, 'ROOT', str(Path(root, 'proc'))), \
+                patch.object(terminal_input, '_package_versions', {}):
+            entry = self.entry(root, self.package(root, '0.172.0-linux-x64'))
+            self.assertEqual(terminal_input._agent_version(entry), '0.172.0')
+
+    def test_a_replaced_binary_names_no_version(self):
+        with tempfile.TemporaryDirectory() as root, patch.object(terminal_input.procinfo, 'ROOT', str(Path(root, 'proc'))), \
+                patch.object(terminal_input, '_package_versions', {}):
+            entry = self.entry(root, self.package(root, '0.172.0-linux-x64') + ' (deleted)')
+            self.assertIsNone(terminal_input._agent_version(entry))
+
+
+class VerifyTests(unittest.TestCase):
+    """The route proves the process and pane, not a conversation: the command center shows none (B832 live check)."""
+
+    def check(self, *, conversation, pane_root='1', mode='0'):
+        entry = dict(ENTRY, owner_pid=1, process_start=5)
+        run = Mock(return_value=SimpleNamespace(stdout=f'{pane_root}\tnode\t{mode}\n'))
+        with patch.object(terminal_input.detection_rules, 'available', return_value=True), \
+                patch.object(terminal_input.procinfo, 'comm', return_value='codex'), \
+                patch.object(terminal_input, 'process_start', return_value=5), \
+                patch.object(terminal_input, 'verify_codex', side_effect=RuntimeError('title')) as codex:
+            terminal_input.verify(entry, run, conversation=conversation)
+        return codex
+
+    def test_command_center_skips_only_the_conversation_proof(self):
+        self.assertFalse(self.check(conversation=False).called)
+        with self.assertRaisesRegex(RuntimeError, 'title'):
+            self.check(conversation=True)
+
+    def test_command_center_still_checks_the_pane(self):
+        with self.assertRaisesRegex(RuntimeError, 'Return to the agent prompt'):
+            self.check(conversation=False, mode='1')  # copy mode
+
+
 class RouteTests(unittest.TestCase):
     def post(self, *, entry=ENTRY, failure=None, headers=None, denied=False, **body):
         payload = json.dumps({'session': ENTRY['id'], 'thread': ENTRY['thread'], 'action': 'group',
@@ -595,9 +723,10 @@ class RouteTests(unittest.TestCase):
         lock = threading.Lock()
         calls = []
 
-        def verify(config):
+        def verify(config, *, conversation=True):
             self.assertTrue(lock.locked())
             self.assertEqual(config, entry)
+            self.assertFalse(conversation)  # a pane on the command center has no conversation to prove
             calls.append('verify')
 
         def act(config, supplied):
@@ -624,6 +753,7 @@ class RouteTests(unittest.TestCase):
             {'action': 'select', 'row': REPLY, 'identity': None},
             {'action': 'new', 'identity': None, 'folder': None},
             {'action': 'new'}, {'action': 'new', 'folder': []},
+            *({'action': 'new', 'folder': folder} for folder in (None, '', '  ', '/srv/work\x85', '/srv/work\ud800')),
             {'action': 'open', 'row': REPLY, 'folder': None},
             {'action': 'select', 'row': dict(REPLY, occurrence=True)},
             {'action': 'select', 'row': dict(REPLY, occurrence=-1)},
@@ -640,7 +770,7 @@ class RouteTests(unittest.TestCase):
         for body in (
             {'action': 'open', 'row': REPLY}, {'action': 'open', 'row': REPLY, 'identity': None},
             {'action': 'open', 'row': REPLY, 'identity': 'aF' * 32},
-            {'action': 'new', 'folder': None}, {'action': 'new', 'folder': '/srv/work'},
+            {'action': 'new', 'folder': '/srv/work'},
         ):
             with self.subTest(body=body):
                 self.assertEqual(self.post(**body), ((200, {'accepted': True}), ['verify', 'act']))

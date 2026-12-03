@@ -146,6 +146,7 @@ def _details(rows):
         return None
     title = ' '.join(title)
     content = [title, *(_block_text(blocks, label) for label in ('Project', 'Branch', 'Prompt'))]
+    content.extend((field['label'], field['value']) for field in fields if field['label'] != 'Tokens')
     identity = hashlib.sha256(json.dumps(content, ensure_ascii=True).encode()).hexdigest()
     return dict(title=title, status=status[2:], fields=fields, blocks=blocks, identity=identity)
 
@@ -332,7 +333,7 @@ def validate(body):
     identity = body.get('identity')
     if action == 'open' and identity is not None and (not isinstance(identity, str) or not HEX_DIGEST.fullmatch(identity)):
         raise ValueError('Invalid command center identity.')
-    if action == 'new' and ('folder' not in body or (body['folder'] is not None and not isinstance(body['folder'], str))):
+    if action == 'new' and not _clean(body.get('folder')):
         raise ValueError('Check the folder on the New button.')
     if action == 'scroll' and body.get('direction') not in ('Up', 'Down'):
         raise ValueError('Choose a scroll direction.')
@@ -383,8 +384,14 @@ def act(entry, body, run=subprocess.run, sleep=time.sleep):
             raise changed(f'The agent command center did not match what Tether reads ({result})')
         if state != result['state']:
             raise changed('The agent command center changed. Review the screen before trying again')
-        if action == 'open' and digest is not None and digest.lower() != result['digest']:
-            raise changed('The task list changed. Pick the task again.')
+        if action == 'open' and state == 'list':
+            row = body['row']
+            # The screen has no stable task ID, and database rows cannot be matched to screen rows.
+            if sum(task['name'] == row['name'] for section in result['sections']
+                   if section['title'] == row['section'] for task in section['rows']) > 1:
+                raise changed('Two tasks have this name here. Open it in the terminal view.')
+            if digest is not None and digest.lower() != result['digest']:
+                raise changed('The task list changed. Pick the task again.')
         return result
 
     def send_key(key):
@@ -504,11 +511,8 @@ def act(entry, body, run=subprocess.run, sleep=time.sleep):
         if action == 'open':
             details = center['details']
             identity = body.get('identity')
-            if identity is not None:
-                if details is None or details['identity'] != identity.lower():
-                    raise changed('The task details changed. Pick the task again.')
-            elif sum(row_key is not None and row_key[:2] == target[:2] for row_key, _ in positions) > 1:
-                raise changed('Two tasks have this name here. Open it in the terminal view.')
+            if identity is not None and (details is None or details['identity'] != identity.lower()):
+                raise changed('The task details changed. Pick the task again.')
             step('Enter', left_center, leaving=True)
         else:
             before = [chip['count'] for chip in center['filters']]
@@ -518,6 +522,9 @@ def act(entry, body, run=subprocess.run, sleep=time.sleep):
         details = center['details']
         marked_task = any(row_key is not None and selected for row_key, selected in _positions(center))
         folder = _block_text(details['blocks'], 'Project') if details is not None and marked_task else None
+        if folder is None:
+            raise changed('Codex does not show which folder the new task starts in. Mark a task and '
+                          'widen the terminal so Codex shows its details, or use the terminal view.')
         if folder != body['folder']:
             raise changed('The marked task changed. Check the folder on the New button, then try again.')
         step('n', left_center, leaving=True)

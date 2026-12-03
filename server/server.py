@@ -4197,7 +4197,10 @@ class Handler(BaseHTTPRequestHandler):
                     raise ValueError('The command center is for Codex sessions.')
                 try:
                     with SEND_LOCK:
-                        verify(config)
+                        # The command center shows no conversation (from the trust prompt it has none, and Codex then
+                        # titles the pane with the project only), so verify the process and pane, not the thread. act()
+                        # checks the screen itself before each key.
+                        verify(config, conversation=False)
                         codex_command_center.act(config, body)
                 except codex_command_center.Changed as exc:
                     self.respond(409, {'error': str(exc)})

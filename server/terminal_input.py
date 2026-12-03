@@ -549,9 +549,40 @@ def _agent_version(entry):
                 version = first['payload'].get('cli_version')
         except (KeyError, AttributeError, OSError, TypeError, ValueError):
             pass
+    if entry['agent'] == 'codex' and not version:
+        # A tab with no conversation yet (a new task, or the command center from the trust prompt) has no transcript.
+        version = _codex_package_version(entry)
     if isinstance(version, str) and re.fullmatch(r'v?\d+\.\d+\.\d+(?:[-+][\w.-]+)?', version):
         return version
     return None
+
+
+_package_versions = {}
+
+
+def _codex_package_version(entry):
+    """The version in the package.json of the running Codex binary (npm ships it as @openai/codex, with a platform
+    suffix such as 0.172.0-linux-x64). None when the binary on disk was replaced since the process started."""
+    key = (entry.get('owner_pid'), entry.get('process_start'))
+    if key in _package_versions:
+        return _package_versions[key]
+    version = None
+    try:
+        exe = os.readlink(os.path.join(procinfo.ROOT, str(entry['owner_pid']), 'exe'))
+        if not exe.endswith(' (deleted)'):
+            for folder in list(Path(exe).parents)[:6]:
+                package = folder / 'package.json'
+                if package.is_file():
+                    data = json.loads(package.read_text())
+                    if data.get('name') == '@openai/codex' and isinstance(data.get('version'), str):
+                        version = re.sub(r'-(?:linux|darwin|win32)-[\w-]+$', '', data['version'])
+                    break
+    except (KeyError, OSError, TypeError, ValueError):
+        version = None
+    if len(_package_versions) > 64:
+        _package_versions.clear()
+    _package_versions[key] = version
+    return version
 
 
 def menu_refusal(entry, *, helper=False, check=False):
@@ -1113,14 +1144,15 @@ def attention(entry, screen, working, now=None, login_screen=None, styled_screen
     current = None
     menu = revision = None
     menu_fingerprint = None
-    link = parse_screen(_screen_login_link, login_screen, entry['agent']) if login_screen is not None else parse_screen(login_link, lines, entry['agent'])
+    link = None
     tabs = parse_screen(_settings_row, lines) if entry['agent'] == 'claude' else None
     permissions = parse_screen(permissions_dialog.parse, screen, styled_screen) if entry['agent'] == 'claude' else None
-    if link:
-        reason = 'prompt'
-    elif center is not None or center_unread:
+    if center is not None or center_unread:
         # A layout the reader refused still belongs to navigation. Show its screen without controls.
         reason, tail = 'command-center', lines
+    elif (link := (parse_screen(_screen_login_link, login_screen, entry['agent']) if login_screen is not None
+                   else parse_screen(login_link, lines, entry['agent']))):
+        reason = 'prompt'
     elif permissions is not None:
         tab_row = max(index for index, line in enumerate(lines) if permissions_dialog.TAB_ROW.match(line))
         reason, tail = 'permissions', lines[tab_row:]
@@ -1421,9 +1453,9 @@ def live_status(entry, run=subprocess.run, *, on_screen=None):
     if entry['agent'] == 'claude':
         import ask_bridge
         status = ask_bridge.overlay(entry, status)
-    progress = login_progress(entry, login_screen, parse_screen=parse_screen)
-    if progress:
-        status['login_result'] = progress
+    if (status.get('attention') or {}).get('reason') != 'command-center':
+        if progress := login_progress(entry, login_screen, parse_screen=parse_screen):
+            status['login_result'] = progress
     if entry['agent'] == 'claude':
         # Background work from Claude's footer line ("1 shell", "2 local agents"), so the session list can show it.
         status['tasks'] = list(parse_screen(_screen_tasks, screen))
@@ -1590,7 +1622,9 @@ class ConversationChanged(RuntimeError):
     pass
 
 
-def verify(entry, run=subprocess.run, *, leave_copy_mode=False):
+def verify(entry, run=subprocess.run, *, leave_copy_mode=False, conversation=True):
+    # conversation=False keeps the process, pane and mode checks and skips the proof of which conversation the pane
+    # shows: for keys that act on a screen with no conversation in it (Codex's agent command center).
     if not detection_rules.available(entry['agent']):
         raise RuntimeError('Tether could not load its prompt rules for this agent. Check the server log.')
     pid = entry['owner_pid']
@@ -1655,7 +1689,7 @@ def verify(entry, run=subprocess.run, *, leave_copy_mode=False):
                             raise ConversationChanged('The Antigravity conversation changed. Reload its tab.')
                     except (OSError, ValueError):
                         pass
-    elif entry['agent'] == 'codex':
+    elif entry['agent'] == 'codex' and conversation:
         verify_codex(entry, run)
     if scrollback:
         leave_scrollback(entry, run, mode='\t'.join((in_mode, modes[0])))
@@ -2120,13 +2154,15 @@ def type_text(entry, text, enter=False, run=subprocess.run, login_url=None):
         raise ValueError('Enter up to 500 characters of text.')
     verify(entry, run)
     if login_url is not None:
+        if entry['agent'] != 'claude':
+            raise RuntimeError('The sign-in prompt changed. Reload and try again.')
         screen = capture(entry, run)
         if login_code_draft(screen):
             raise DraftError('The sign-in field has text. Check the terminal before sending.')
         screen = login_capture(entry, screen, run)
         lines = screen.splitlines()
         link = login_link(lines, entry['agent'])
-        if entry['agent'] != 'claude' or not link or not link['code'] or link['url'] != login_url:
+        if not link or not link['code'] or link['url'] != login_url:
             raise RuntimeError('The sign-in prompt changed. Reload and try again.')
         if login_code_draft(screen) != '':
             raise DraftError('The sign-in field has text or is not visible. Check the terminal before sending.')

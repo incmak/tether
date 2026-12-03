@@ -358,7 +358,7 @@ export type CenterTarget = { section: string | null; name: string; occurrence: n
 export type CenterAction = { action: 'filter'; name: string } | { action: 'select'; row: CenterTarget } | { action: 'open'; row: CenterTarget; digest: string; identity: string | null }
   | { action: 'scroll'; direction: 'Up' | 'Down' }
   /** folder: the marked task's Project, which the New button names. The server refuses New when another folder is marked. */
-  | { action: 'new'; folder: string | null }
+  | { action: 'new'; folder: string }
   | { action: 'group' | 'more' | 'back' | 'close' | 'retry' | 'fork' | 'center' }
 /** The server refuses an action when the screen is no longer in this state. */
 export type CenterRequest = CenterAction & { state: CommandCenter['state'] }
