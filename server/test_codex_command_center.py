@@ -557,6 +557,9 @@ class ActionTests(unittest.TestCase):
                 # the reviewer's replay, the same kind with other dropped characters, and a plain twin.
                 (['team\u200b'], False), (['team', 'team\u200b'], False), (['te\u00adam'], False),
                 (['team\u200e'], False), (['\u202eteam'], False), (['team', 'te\u00adam'], False),
+                # Zero-width letters (category Lo): a Hangul jungseong filler and a Hangul filler.
+                (['team', 'team\u1160'], False), (['team', '\u3164team'], False), (['team\u1160'], False),
+                (['team', 'team\t'], False),
             ):
                 with self.subTest(present=present):
                     for name in os.listdir(root):
@@ -581,18 +584,16 @@ class ActionTests(unittest.TestCase):
             os.makedirs(os.path.join(root, 'b\u2060', 'other'))
             self.assertFalse(center._folder_on_disk(os.path.join(root, 'b', 'team')))
         with tempfile.TemporaryDirectory() as root:
-            # The listing cache: a twin added in the same mtime tick as the cached listing is still seen.
+            # The reviewer's stale-listing replay: a twin added after a good check, with the folder's old mtime put back.
             os.mkdir(os.path.join(root, 'team'))
-            old = time.time_ns() - 5_000_000_000
-            os.utime(root, ns=(old, old))
+            before = os.stat(root)
             self.assertTrue(center._folder_on_disk(os.path.join(root, 'team')))
-            self.assertIn(root, center._listings)
             os.mkdir(os.path.join(root, 'team\u200b'))
-            os.utime(root, ns=(old, old))  # the worst case: the folder keeps its mtime
-            center._listings.pop(root)  # a listing is cached only when its folder is older than a second
-            os.utime(root, None)
+            os.utime(root, ns=(before.st_atime_ns, before.st_mtime_ns))
             self.assertFalse(center._folder_on_disk(os.path.join(root, 'team')))
-            self.assertNotIn(root, center._listings)
+            # A name with a letter outside printable ASCII gets the terminal fallback: Tether cannot tell what shows.
+            os.mkdir(os.path.join(root, '\u00e9quipe'))
+            self.assertFalse(center._folder_on_disk(os.path.join(root, '\u00e9quipe')))
         self.assertEqual(center._folder_on_disk('~'), os.path.isdir(os.path.expanduser('~')))
         for shown in ('relative/path', '/srv/wo…/tether', '/tmp ', ''):
             self.assertFalse(center._folder_on_disk(shown), shown)

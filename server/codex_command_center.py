@@ -186,64 +186,37 @@ def _new_target(center):
     return block['text'], None
 
 
-# Characters the terminal renderer drops or cannot show as themselves: zero-width and format characters (U+200B,
-# soft hyphen, bidi marks), controls, combining marks, line and paragraph separators, unassigned and private code
-# points, and whitespace other than a plain space. Ratatui skips zero-width graphemes even on one row
-# (ratatui-widgets 0.3.2 paragraph.rs), so a name that holds one can show as another name.
-_DROPPED = frozenset(('Cc', 'Cf', 'Cs', 'Co', 'Cn', 'Mn', 'Me', 'Zl', 'Zp'))
+def _shown_as(name, last):
+    """A superset of what the screen can show for a folder name: the name with every character outside printable ASCII
+    removed, and at the end of the path any trailing space too.
 
-
-def _dropped(char):
-    return unicodedata.category(char) in _DROPPED or (char.isspace() and char != ' ')
-
-
-def _rendered(name, last):
-    """A folder name as the Codex 0.172.0 screen shows it. A trailing space at the end of the path does not show."""
-    shown = ''.join(char for char in name if not _dropped(char))
-    return shown.rstrip() if last else shown
-
-
-_listings = {}  # folder -> (mtime_ns, {rendered name: [names]}, {rendered name without trailing space: [names]})
-
-
-def _listing(folder):
-    """The folder's names by how the screen shows them. A folder's mtime changes when an entry is added, removed or
-    renamed. File times move in coarse kernel ticks, so a listing is kept only when the folder last changed more than
-    a second ago: a later change then always gives another mtime."""
-    mtime = os.stat(folder).st_mtime_ns
-    cached = _listings.get(folder)
-    if cached is None or cached[0] != mtime:
-        inner, last = {}, {}
-        for name in os.listdir(folder):
-            inner.setdefault(_rendered(name, False), []).append(name)
-            last.setdefault(_rendered(name, True), []).append(name)
-        cached = (mtime, inner, last)
-        if time.time_ns() - mtime > 1_000_000_000:
-            if len(_listings) > 256:
-                _listings.clear()
-            _listings[folder] = cached
-    return cached
+    The renderer drops zero-width characters, and which ones are zero-width depends on unicode-width tables, not on a
+    character's category (U+1160 is a letter, category Lo, and has zero width). Every such character lies outside
+    printable ASCII, so two names that can look the same on screen always match here.
+    """
+    shown = name if name.isascii() and name.isprintable() else ''.join(char for char in name if ' ' <= char <= '~')
+    return shown.rstrip(' ') if last else shown
 
 
 def _folder_on_disk(shown):
     """True when the one-row path Codex shows names exactly one folder here.
 
-    Tether compares in the renderer's space. At each level of the path, exactly one name on disk must render as the
-    shown name, and that name must equal it: no character the renderer drops, no trailing whitespace. Codex writes
-    the home folder as ~.
+    The path must be printable ASCII, so nothing in it can be hidden. At each level, exactly one name on disk may look
+    like the shown name (see _shown_as), and it must be the shown name itself. Each check lists the folders fresh: a
+    cached listing can miss a twin added since. Codex writes the home folder as ~.
     """
     path = os.path.expanduser(shown) if shown == '~' or shown.startswith('~/') else shown
-    if not os.path.isabs(path) or '…' in path or path != path.strip() or any(_dropped(char) for char in path):
+    if not os.path.isabs(path) or path != path.strip() or not (path.isascii() and path.isprintable()):
         return False
     parts = [part for part in path.split('/') if part]
     current = '/'
     for index, part in enumerate(parts):
         last = index == len(parts) - 1
         try:
-            listing = _listing(current)
+            names = os.listdir(current)
         except OSError:
             return False
-        if listing[2 if last else 1].get(part) != [part]:
+        if [name for name in names if _shown_as(name, last) == part] != [part]:
             return False
         current = os.path.join(current, part)
     return os.path.isdir(current)
