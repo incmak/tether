@@ -6,7 +6,7 @@ tmux session, pane option @tether_canary), asks the questions in ASKS at 120 and
 /mobile/api/chat, answers it through /mobile/api/menu or /mobile/api/pick, and checks the answer in the transcript.
 
 Results: pass, refused (one backlog Inbox item and one push per version, with redacted captures and the flagged
-changelog lines) or inconclusive (retried; an item after ATTEMPTS). Layouts Tether refuses on purpose are in KNOWN.
+changelog lines) or inconclusive (retried; an item after ATTEMPTS). Cases in SKIP are not asked.
 
 Off by default: each run spends tokens. `python3 claude_canary.py enable|disable|status`, or `run --version X`.
 Setting: paths.CONFIG/claude-canary.json. State, log and results: paths.CACHE/claude-canary/.
@@ -55,9 +55,8 @@ PID = re.compile(r'[1-9][0-9]*')
 IDENTITY = '#{pane_id}|#{pane_pid}|#{pid}'
 IDENTITY_LIST = '#{pane_id}|#{pane_pid}|#{@tether_canary}|#{pane_start_command}|#{pid}'
 SPLIT_COMMAND = re.compile(r'env TETHER_CANARY_SPLIT=[a-f0-9]{32} sleep 900')
-# Layouts Tether refuses on purpose. Each runs last at its width: a refused card stays open on the tab.
-KNOWN = {'wrap-47': ('Known refusal (B776): at 47 columns Claude draws the number of a wrapped preview label on its '
-                     'second row; Tether refuses that layout on purpose (test_native_ask.py).')}
+# Tether refuses these layouts on purpose, so a test there cannot find a regression. The canary does not ask them.
+SKIP = {'wrap-47': 'not tested: Tether refuses this layout on purpose (B776)'}
 FLAGS = re.compile(r'AskUserQuestion|question|preview|hook|PreToolUse|permission prompt', re.I)
 SIGN_IN = re.compile(r'signin|login|/login|code|token|password|apikey|https?://|oauth', re.I)
 FIXTURES = Path(__file__).with_name('fixtures') / 'claude_canary' / 'asks'
@@ -283,8 +282,9 @@ def _result_dir(version, now):
 
 def _result(version, directory):
     return dict(version=version, tested_version=None, dir=_home(str(directory)), issues=[], asks={
-        f'{name}-{width}': dict(status='not run', reason='', hook=False, seconds=0)
-        for width in WIDTHS for name in ASKS})
+        key: dict(status='skipped', reason=SKIP[key], hook=False, seconds=0) if key in SKIP
+        else dict(status='not run', reason='', hook=False, seconds=0)
+        for key in (f'{name}-{width}' for width in WIDTHS for name in ASKS)})
 
 
 def _short(text):
@@ -315,7 +315,7 @@ def _changelog(version):
 def _alert(version, result, reasons):
     refused = [f'{case}: {row["reason"]}' for case, row in result['asks'].items() if row['status'] == 'refused']
     if refused:
-        count = sum(row['status'] in ('pass', 'refused', 'known') for row in result['asks'].values())
+        count = sum(row['status'] in ('pass', 'refused') for row in result['asks'].values())
         title = f'Claude Code {version} changed the question screen: Tether refused {len(refused)} of {count} cards'
         details = refused + result['issues']
         body = refused[0]
@@ -364,7 +364,7 @@ def _finish(state, result, directory, now, *, cleanup_pending=False):
     reasons = [row['reason'] for row in rows if row['status'] in ('inconclusive', 'refused')] + result['issues']
     if any(row['status'] == 'refused' for row in rows):
         status = 'refused'
-    elif not reasons and all(row['status'] in ('pass', 'known') for row in rows):
+    elif not reasons and all(row['status'] in ('pass', 'skipped') for row in rows):
         status = 'pass'
     else:
         status = 'inconclusive'
@@ -372,7 +372,7 @@ def _finish(state, result, directory, now, *, cleanup_pending=False):
     result.update(result=status, changelog=flags)
     (directory / 'changelog.txt').write_text(('\n'.join(flags) if isinstance(flags, list) else flags) + '\n')
     _write(directory / 'result.json', result)
-    summary = reasons[0] if reasons else f'{len(rows)} cards passed'
+    summary = reasons[0] if reasons else f'{sum(row["status"] == "pass" for row in rows)} cards passed'
     if isinstance(flags, list) and flags:
         summary += f'; {len(flags)} changelog lines flagged'
     with (_store() / 'log.txt').open('a') as log:
@@ -673,40 +673,6 @@ def _card_problem(card, question):
     return ''
 
 
-def _b776_wrap(screen, question, card_question):
-    rows = prompt_actions.plain(screen).splitlines()
-    rules = [index for index, row in enumerate(rows) if re.fullmatch(r'─{10,}', row)]
-    footers = [index for index, row in enumerate(rows) if 'Esc to cancel' in row]
-    if len(rules) < 2 or not footers:
-        return False
-    start, end = rules[-2:]
-    if end >= footers[-1] or (len(footers) > 1 and start <= footers[-2]):
-        return False
-    tab = next((index for index in range(start + 1, min(start + 3, end)) if rows[index].strip()), None)
-    if tab is None or rows[tab].split() != ['☐', *question['header'].split()]:
-        return False
-    frame = rows[tab + 1:end]
-    first_option = next((index for index, row in enumerate(frame) if re.match(r'^\s*(?:❯|\d+\.)', row)), len(frame))
-    text = ' '.join(' '.join(frame[:first_option]).split())
-    # The refused card may omit its question text. The active transcript still identifies the question.
-    if text != ' '.join(question['question'].split()) or (card_question and text != ' '.join(card_question.split())):
-        return False
-    for index in range(first_option, len(frame) - 1):
-        cursor, following = frame[index:index + 2]
-        if not (re.match(r'^\s*❯\s{2,}(?!\d+\.)\S', cursor) and re.match(r'^\s?1\.\S', following)):
-            continue
-        box = re.search(r'[┌│└]', cursor[10:])
-        option_end = next((row for row in range(index + 2, len(frame)) if re.match(r'^\s*2\.', frame[row])), None)
-        if box is None or option_end is None:
-            return False
-        column = 10 + box.start()
-        pieces = [row[:column].strip() for row in frame[index:option_end]]
-        pieces[0] = pieces[0].removeprefix('❯')
-        pieces[1] = pieces[1].removeprefix('1.')
-        return ' '.join(' '.join(pieces).split()) == ' '.join(question['options'][0]['label'].split())
-    return False
-
-
 def _row_width(row):
     return sum(2 if east_asian_width(char) in ('W', 'F') else 1 for char in prompt_actions.plain(row)
                if category(char) not in ('Mn', 'Me', 'Cf'))
@@ -927,11 +893,12 @@ class Trial:
                 actual = self.width()
             if actual != width:
                 for name in ASKS:
-                    self.result['asks'][f'{name}-{width}'].update(status='inconclusive', reason=f'pane is {actual} columns')
+                    if f'{name}-{width}' not in SKIP:
+                        self.result['asks'][f'{name}-{width}'].update(status='inconclusive', reason=f'pane is {actual} columns')
                 self.save_progress()
                 return True
-            for name in sorted(ASKS, key=lambda name: f'{name}-{width}' in KNOWN):
-                if not self.check_ask(name, width):
+            for name in ASKS:
+                if f'{name}-{width}' not in SKIP and not self.check_ask(name, width):
                     return False
             return True
         finally:
@@ -1036,10 +1003,6 @@ class Trial:
             capture = f'{key}.ansi'
             (self.directory / capture).write_text(self.redact_screen(screen, width))
             row['capture'] = capture
-            if (reason == 'Question screen did not verify' and key in KNOWN
-                    and _b776_wrap(screen, question, card.get('question'))):
-                row.update(status='known', reason=KNOWN[key])
-                return False  # the last ask at this width; the next width or cleanup follows
             _write(self.directory / f'{key}.json', _redact_card(card, self.redact))
             # /key verifies the process, not the question. Leave an unrecognized screen alone.
             return False

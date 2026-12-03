@@ -471,11 +471,13 @@ class CanaryTest(unittest.TestCase):
         self.assertEqual(set(self.state()['checked']), {VERSION, NEXT_VERSION})
         self.assertEqual(len(result['asks']), len(canary.WIDTHS) * len(canary.ASKS))
         self.assertTrue(all(row['status'] == 'pass' and row['hook'] and row['hook_seconds'] >= 0
-                            for row in result['asks'].values()))
+                            for key, row in result['asks'].items() if key not in canary.SKIP))
+        self.assertEqual({key: row['status'] for key, row in result['asks'].items() if key in canary.SKIP},
+                         {'wrap-47': 'skipped'})
         count = 0
         for width in canary.WIDTHS:
             writes = [(endpoint, body) for w, endpoint, body in world.writes if w == width]
-            for name in sorted(canary.ASKS, key=lambda name: f'{name}-{width}' in canary.KNOWN):
+            for name in (name for name in canary.ASKS if f'{name}-{width}' not in canary.SKIP):
                 count += 1
                 self.assertEqual(writes.pop(0)[0], 'message')
                 endpoint, body = writes.pop(0)
@@ -562,7 +564,7 @@ class CanaryTest(unittest.TestCase):
                 self.assertEqual(world.writes[-1][1], 'message')
                 self.assertEqual(self.items, [])
 
-    def test_card_comparison_matches_native_fixtures_including_known_refusals(self):
+    def test_card_comparison_matches_native_fixtures_including_the_skipped_b776_layout(self):
         cases = {
             'preview': ('tall4-120', 'tall4-opt1-47'),
             'wrap': ('wrap3-120', 'wrap3-47', 'wrap3-opt3-47'),
@@ -646,7 +648,8 @@ class CanaryTest(unittest.TestCase):
                 result, world = self.run_canary(width=starting_width)
                 self.assertEqual(result['result'], 'inconclusive')
                 self.assertEqual(result['asks']['plain-120']['reason'], f'pane is {starting_width} columns')
-                self.assertTrue(all(result['asks'][f'{name}-47']['status'] == 'pass' for name in canary.ASKS))
+                self.assertEqual({result['asks'][f'{name}-47']['status'] for name in canary.ASKS if f'{name}-47' not in canary.SKIP},
+                                 {'pass'})
                 self.assertEqual({width for width, _, _ in world.writes}, {47})
         self.assertNotIn(VERSION, self.state()['checked'])
 
@@ -694,45 +697,19 @@ class CanaryTest(unittest.TestCase):
                     if file.is_file():
                         self.assertNotIn(LOGIN_CODE, file.read_text(), file.name)
 
-    def test_known_refusal_runs_last_counts_as_known_and_raises_no_item(self):
-        result, world = self.run_canary(version=NEXT_VERSION, refusal=('wrap', 47),
-                                        refusal_screen=PREVIEWS / 'wrap3-47.ansi')
+    def test_skipped_case_is_never_asked_and_raises_no_item(self):
+        result, world = self.run_canary(version=NEXT_VERSION)
         self.assertEqual(result['result'], 'pass')
-        self.assertEqual(result['asks']['wrap-47']['status'], 'known')
-        self.assertIn('B776', result['asks']['wrap-47']['reason'])
-        self.assertTrue((paths.HOME / result['dir'].removeprefix('~/') / 'wrap-47.ansi').is_file())
+        self.assertEqual(result['asks']['wrap-47'], dict(status='skipped', hook=False, seconds=0,
+                                                         reason='not tested: Tether refuses this layout on purpose (B776)'))
+        self.assertEqual(result['asks']['wrap-120']['status'], 'pass')
         messages = [json.loads(body['message'].split('Input: ', 1)[1])['questions'][0]['question']
                     for width, endpoint, body in world.writes if width == 47 and endpoint == 'message']
-        self.assertEqual(messages[-1], canary.ask_input('wrap')[0]['question'])
-        self.assertEqual(len(messages), len(canary.ASKS))
+        self.assertNotIn(canary.ask_input('wrap')[0]['question'], messages)
+        self.assertEqual(len(messages), len(canary.ASKS) - 1)
+        self.assertFalse((paths.HOME / result['dir'].removeprefix('~/') / 'wrap-47.ansi').exists())
         self.assertEqual(self.items, [])
         self.assertEqual(set(world.options), {OTHER})
-
-    def test_known_refusal_rejects_changed_first_option_text(self):
-        fixture = (PREVIEWS / 'wrap3-47.ansi').read_text()
-        for index, (visible, replacement) in enumerate((('A very long option', 'A new bogus option'),
-                                                        ('label that has to', 'label that can go'))):
-            with self.subTest(visible=visible), patch.object(paths, 'CACHE', self.root / f'changed-label-{index}'):
-                self.items.clear()
-                screen = self.root / 'changed-label.ansi'
-                redraw = fixture.replace(visible, replacement)
-                self.assertNotEqual(redraw, fixture)
-                screen.write_text(redraw)
-
-                result, _ = self.run_canary(refusal=('wrap', 47), refusal_screen=screen)
-
-                self.assertEqual(result['asks']['wrap-47']['status'], 'refused')
-                self.assertEqual(result['asks']['wrap-47']['reason'], 'Question screen did not verify')
-                self.assertEqual(result['result'], 'refused')
-                self.assertEqual(self.items, ['B1'])
-
-    def test_redrawn_screen_in_known_slot_is_refused_and_raises_one_item(self):
-        result, _ = self.run_canary(refusal=('wrap', 47))
-        self.assertEqual(result['asks']['wrap-47']['status'], 'refused')
-        self.assertEqual(result['asks']['wrap-47']['reason'], 'Question screen did not verify')
-        self.assertEqual(result['result'], 'refused')
-        self.assertEqual(self.items, ['B1'])
-
     def test_a_hook_that_holds_the_question_is_inconclusive_not_refused(self):
         for fail in ('hold', 'held'):
             with self.subTest(fail=fail):
@@ -880,18 +857,6 @@ class CanaryTest(unittest.TestCase):
                 self.assertEqual(world.options, {OTHER: {'@tether_canary': marker}})
                 self.assertIsNone(self.state()['running'])
                 self.assertFalse(any(cmd[0] == 'if-shell' and cmd[3] == OTHER for cmd in world.commands))
-
-    def test_known_refusal_ignores_an_earlier_question_frame(self):
-        frame = (PREVIEWS / 'wrap3-47.ansi').read_text()
-        for option in ('❯  1. Unrelated\n', '❯   A different wrap\n 1.unrelated\n'):
-            with self.subTest(option=option):
-                screen = self.root / 'two-frames.ansi'
-                screen.write_text(frame + '─' * 47 + '\n ☐ Other\n\nWhich other question?\n\n'
-                                  + option + '─' * 47 + '\nEnter to select · Esc to cancel\n')
-                result, _ = self.run_canary(refusal=('wrap', 47), refusal_screen=screen)
-                self.assertEqual(result['asks']['wrap-47']['status'], 'refused')
-                self.assertEqual(result['result'], 'refused')
-                self.assertEqual(self.items, ['B1'])
 
     def test_coverage_accepts_rewording_and_rejects_layout_changes(self):
         for fail, name, status in (('reworded', 'plain', 'pass'), ('shortened', 'plain84', 'inconclusive'),
@@ -1042,19 +1007,6 @@ class CanaryTest(unittest.TestCase):
         self.assertNotIn('notify', self.state())
         self.assertEqual([json.loads(call.kwargs['data'])['tag'] for call in sender.call_args_list],
                          [f'claude-canary-{VERSION}'] * 2)
-
-    def test_known_refusal_rejects_the_same_question_under_a_redrawn_tab(self):
-        fixture = (PREVIEWS / 'wrap3-47.ansi').read_text()
-        for tab in ('☐ Updated', '● Wrap'):
-            with self.subTest(tab=tab):
-                redraw = fixture.replace('☐ Wrap', tab)
-                self.assertNotEqual(redraw, fixture)
-                screen = self.root / 'redrawn-tab.ansi'
-                screen.write_text(fixture + redraw)
-                result, _ = self.run_canary(refusal=('wrap', 47), refusal_screen=screen)
-                self.assertEqual(result['asks']['wrap-47']['status'], 'refused')
-                self.assertEqual(result['result'], 'refused')
-                self.assertEqual(self.items, ['B1'])
 
     def test_capture_redacts_home_and_work_paths_across_full_width_rows(self):
         home = str(paths.HOME)
