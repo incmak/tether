@@ -773,30 +773,102 @@ def draft_bypass(prompt, topics=None):
     return None
 
 
-def false_success(text):
-    """Apply main's rule first, so every reply that main replaces is replaced here too.
+CLAIM_WORD = re.compile(r'(?:sent|done|approved|denied|switched|started|added|showing|opened|queued|closed|set|'
+                        r'noted|dropped|drafting|changing|saved|deleted|removed|cleared|'
+                        r'kept|held|stored|recorded|remembered)', re.I)
+NOT_WORD = re.compile(r"\bnot\b|n['’]t\b", re.I)
+NO_WORD = re.compile(r'\b(?:no|nothing|never|none|neither|nor|nobody|cannot|zero|unable|failed)\b', re.I)
+CLAUSE_END = re.compile(r'[,，、:：]|\s[-–]\s|—|(?=\b(?:and|but)\b)', re.I)
+LIST_JOINERS = frozenset(('and', 'or', 'nor'))
+CLAIM_ADVERBS = frozenset('now just already all also both successfully finally'.split())
+CLAIM_LEADS = CLAIM_ADVERBS | frozenset('and but then so okay ok'.split())
+CLAIM_AUXILIARIES = CLAIM_ADVERBS | frozenset('am is are was were been have had'.split())
+BE_WORDS = frozenset('am is are was were been'.split())
+NOTE_NOUNS = frozenset('note notes topic topics prompt prompts draft drafts reminder reminders item items'.split())
+RELATIVE_LEADS = frozenset('what which one ones'.split())
 
-    Then a question mark of any script exempts the reply: the user must hear a question to answer it.
-    Then check each sentence for a claim word without a negation. A newline ends a sentence.
-    A period, exclamation mark or semicolon also ends it before whitespace or at the end of the reply.
-    Marks are folded first, as for a delete yes: "！" and "。" end a sentence, and "wasn＇t" is a negation.
-    "Done. Anything else？" is replaced, as on main. "Saved. Anything else?" and "Noted. Anything else？"
-    are spoken, as on main. B481 replaces the word list with a rule on tool results.
+
+def _claim_shape(words, index):
+    """True when the claim word at words[index] (casefolded words of one clause) is said as a done action.
+
+    It opens the clause after only adverbs or a joiner ("Saved.", "All done.", "and saved it"), or it follows I or we
+    ("I saved it", "I've just noted it"), or a form of be ("It's saved", "Your note is saved", "You're all set").
+    It describes when a note noun follows ("saved notes"), when "there", "here" or a question word leads the be
+    ("There are notes saved", "Here's what's saved"), or when I or we start a relative clause ("the notes I saved",
+    "what we kept"). "You have notes saved under Auth" has no claim shape.
+    """
+    describes = index + 1 < len(words) and words[index + 1] in NOTE_NOUNS
+    if all(word in CLAIM_LEADS for word in words[:index]):
+        return not describes
+    start = index
+    while start and words[start - 1] in CLAIM_ADVERBS:
+        start -= 1
+    subject = start
+    while subject and words[subject - 1] in CLAIM_AUXILIARIES:
+        subject -= 1
+    if subject and re.fullmatch(r"(?:i|we)(?:'\w+)?", words[subject - 1]):
+        return subject < 2 or words[subject - 2] not in NOTE_NOUNS | RELATIVE_LEADS
+    if describes or not start:
+        return False
+    before = words[start - 1]
+    if before in BE_WORDS:
+        return start < 2 or words[start - 2] not in ('there', 'here', 'what', 'where', 'who')
+    return (bool(re.fullmatch(r"\w+'(?:s|re|m)", before))
+            and before not in ("there's", "here's", "what's", "where's", "who's"))
+
+
+def false_success(text):
+    """After a failed action, True when Friday's reply still claims an action.
+
+    Main's rule comes first, so every reply that main replaces is replaced here too.
+    Sentences: a newline ends one. A period, exclamation mark, semicolon or question mark of any script ends one
+    before whitespace, so "v2.1" does not split. Marks are folded first, as for a delete yes: "！" and "。" end a
+    sentence, and "wasn＇t" is a negation. A sentence with a question mark asks, and the user must hear it.
+    Clauses: a comma, a colon, a dash, "and" or "but" starts a new one.
+    Negations: "not" or "n't" exempts its sentence. No, nothing, never, none, neither, nor, nobody, cannot, zero,
+    unable and failed exempt only their clause, so "No problem, I saved it." claims. Items of a list after a negated claim share its negation
+    when the last item starts with and, or or nor: "Nothing was saved, deleted, or removed."
+    A claim is a claim word in a clause with no negation. When the reply asks something, the claim in a statement must
+    also have a claim shape (_claim_shape): "I saved it under Auth. Anything else?" claims, and "You have notes saved
+    under Auth v2.1 and v3.1. Which one?" is spoken.
+    Limits: a claim in the same sentence as a question ("Saved it, anything else?") is spoken, as on main. A
+    description with a claim shape before a question ("The notes are saved under v2.1 and v3.1. Which one?") is
+    replaced; the user hears the tool's reason, which asks the question again. A negated list with no joiner
+    ("Nothing was saved, deleted.") is replaced. B481 replaces the word list with a rule on tool results.
     """
     if (bool(re.search(r'\b(?:sent|done|approved|denied|switched|started|added|showing|opened)\b', text, re.I))
             and not re.search(r'\bnot\b|n[’\']t|\?', text, re.I)):
         return True
-    if QUESTION_MARK.search(text):
-        return False
-    claim = re.compile(r'\b(?:sent|done|approved|denied|switched|started|added|showing|opened|queued|closed|set|'
-                       r'noted|dropped|drafting|changing|saved|deleted|removed|cleared|'
-                       r'kept|held|stored|recorded|remembered)\b', re.I)
-    negation = re.compile(r"\bnot\b|n['’]t\b", re.I)
-    # The marks are folded one character for one character first, as for a delete yes: "Saved！ It is not sent yet."
-    # splits like "Saved! It is not sent yet.", and "wasn＇t" is a negation like "wasn't".
-    folded = ''.join(mark if (mark := _fold_mark(char)) in ".!;'" else char for char in text)
-    sentences = re.split(r'(?<=[.!;])\s+|\n', folded)
-    return any(claim.search(sentence) and not negation.search(sentence) for sentence in sentences)
+    asks = QUESTION_MARK.search(text)
+    # Fold one character for one character. A question mark of any script becomes "?" first: NFKC folds the Greek
+    # question mark to ";".
+    folded = ''.join('?' if QUESTION_MARK.search(char) else mark if (mark := _fold_mark(char)) in ".!;'" else char
+                     for char in text)
+    for sentence in re.split(r'(?<=[.!;?])\s+|\n', folded):
+        if '?' in sentence or NOT_WORD.search(sentence):
+            continue
+        clauses = [words for clause in CLAUSE_END.split(sentence) if (words := re.findall(r"\w+(?:'\w+)*", clause))]
+        negated = False
+        for number, words in enumerate(clauses):
+            claims = [index for index, word in enumerate(words) if CLAIM_WORD.fullmatch(word)]
+            if not claims:
+                negated = False
+                continue
+            if NO_WORD.search(' '.join(words)):
+                negated = True
+                continue
+            if negated:
+                items = clauses[number:]
+                end = next((n for n, item in enumerate(items)
+                            if not all(CLAIM_WORD.fullmatch(word) or word.casefold() in LIST_JOINERS for word in item)),
+                           len(items))
+                if end and items[end - 1][0].casefold() in LIST_JOINERS:
+                    continue
+            negated = False
+            lowered = [word.casefold() for word in words]
+            if not asks or any(_claim_shape(lowered, index) for index in claims):
+                return True
+    return False
 
 
 def spoken_failure(reason):

@@ -2338,7 +2338,21 @@ class FridayRulesTests(unittest.TestCase):
                      'Kept for Auth.', 'Held for Auth.', 'Stored under Auth.', 'Recorded for Auth.', 'Remembered.',
                      'Done. Anything else？', 'Sent。 Anything else？',
                      # Marks are folded before the split, as for a delete yes.
-                     'Saved！ It is not sent yet.', 'Noted． Not sent yet.', 'Saved； It is not sent yet.'):
+                     'Saved！ It is not sent yet.', 'Noted． Not sent yet.', 'Saved； It is not sent yet.',
+                     # A question exempts only its own sentence. A statement before it claims with a claim shape.
+                     'I saved it under Auth. Anything else?', 'Noted. Anything else?', 'Saved. Anything else?',
+                     'Noted. Anything else？', 'Noted！ What next？', 'Saved. Anything else؟', 'Saved. Anything else\u037e',
+                     'Your note is saved under Auth. Anything else?', "Okay, I've deleted the note. What next?",
+                     'All done. Anything else?', "It’s saved under Auth. Anything else?",
+                     'Your note has been saved. Anything else?', 'I checked Auth and saved it. Anything else?',
+                     "You're all set. Anything else?", 'I saved it under Auth.\nAnything else?',
+                     # No, nothing and never negate only their own clause.
+                     'No problem, I saved it under Auth.', "No worries, it's saved.", 'Never mind, I saved it.',
+                     'No problem, noted.', 'There was no problem and it is saved under Auth.',
+                     'Nothing was deleted and the note is saved under Auth.', 'Okay, I saved it. Which topic next?',
+                     'The send failed, but I saved the note.',
+                     # Kept limit: a negated list with no joiner is replaced.
+                     'Nothing was saved, deleted.'):
             with self.subTest(text=text):
                 self.assertTrue(friday.false_success(text))
         for text in ('It was not sent.', "It wasn't sent.", 'It wasn’t approved.',
@@ -2348,16 +2362,24 @@ class FridayRulesTests(unittest.TestCase):
                      'Should I delete it？', 'The note was not dropped, and it was not removed.',
                      "I couldn't save it under v2.1.", 'Saved under v2.1 but not sent.',
                      'Noted for Auth, not sent yet.',
-                     'Noted. Anything else?',
-                     # An ASCII question exempts the whole reply as on main. B481 replaces the word list.
-                     'Saved. Anything else?',
+                     # A sentence with a question mark of any script asks, and the user must hear it.
                      'Did you mean the notes saved under Auth v2.1 or Auth v3.1?',
                      'Did you mean the notes saved under Release . Staging or Release . Production?',
-                     'You have notes saved under Auth v2.1 and v3.1. Which one?',
-                     # After main's rule, a question mark of any script exempts the reply, as on main.
                      'Did you mean the notes saved under Auth v2.1 or Auth v3.1？',
+                     'Saved the note "Why？" under Auth.', 'Saved it, anything else?',
+                     # Before a question, a description of saved notes has no claim shape.
+                     'You have notes saved under Auth v2.1 and v3.1. Which one?',
                      'You have notes saved under Auth v2.1 and v3.1. Which one？',
-                     'Noted. Anything else？', 'Noted！ What next？', 'Saved the note "Why？" under Auth.',
+                     'You have saved notes under Auth v2.1 and v3.1. Which one?',
+                     'There are saved notes under Auth. Which one?', "Auth's saved notes are v2.1 and v3.1. Which one?",
+                     'There is a note saved under Auth. Which one?', "Here's what's saved: v2.1 and v3.1. Which one?",
+                     'These are the notes I saved under Auth: v2.1 and v3.1. Which one?',
+                     "Here's what I saved: v2.1 and v3.1. Which one?",
+                     # Accurate failure reports: no, nothing, never and none negate their clause.
+                     'No notes were deleted.', 'Nothing was saved.', 'Nothing was saved, deleted, or removed.',
+                     'No notes were deleted, and nothing was saved.', 'I never saved it.',
+                     'None of the notes were deleted.', 'Neither note was dropped.', 'I cannot confirm it was saved.',
+                     'Zero notes were deleted.', 'I was unable to get it saved.', 'It failed, and nothing was saved.',
                      # A folded apostrophe is a negation, as on main for "wasn't".
                      'It wasn＇t saved.', 'It wasn´t saved.'):
             with self.subTest(text=text):
@@ -2415,11 +2437,8 @@ class FridayRulesTests(unittest.TestCase):
             ack = friday.action_ack(name, args, {'ok': True, **result}, call_turn_count=call_turn_count)
             with self.subTest(name=name, ack=ack):
                 self.assertTrue(ack)
-                if friday.QUESTION_MARK.search(ack):
-                    # A question exempts the whole reply, so this ack after a failed send passes. B481 replaces the list.
-                    self.assertFalse(friday.false_success(ack))
-                else:
-                    self.assertTrue(friday.false_success(ack))
+                # "Sent the prompt to Docs. Should I close the draft chat?" claims too: the question asks only itself.
+                self.assertTrue(friday.false_success(ack))
 
     def test_spoken_failure_normalizes_and_bounds_the_reason(self):
         for reason, suffix in (
@@ -5128,23 +5147,50 @@ class FridayAPITests(unittest.IsolatedAsyncioTestCase):
                                        target=('T8', 2, 'Rotate the key.'))
         confirmation = [{'role': 'assistant', 'content': friday.send_readback(proposal)},
                         {'role': 'user', 'content': 'yes'}]
+        # Review 10: a later question does not exempt a claim, and "No problem" does not negate the claim after it.
         cases = (
-            ('Keep this for Auth: Rotate the key.', None, 'hold_note',
-             {'topic': 'Auth', 'notes': ['Rotate the key.']}, 'Noted for Auth. Not sent yet.'),
-            (confirmation, proposal, 'drop_notes', {'topic': 'Auth', 'note': 2}, 'Dropped the note.'),
+            ('Keep this for Auth: Rotate the key.', None, 'hold_note', {'topic': 'Auth', 'notes': ['Rotate the key.']},
+             ('Noted for Auth. Not sent yet.', 'I saved it under Auth. Anything else?',
+              "It's saved under Auth. What next?", 'No problem, I saved it under Auth.')),
+            (confirmation, proposal, 'drop_notes', {'topic': 'Auth', 'note': 2},
+             ('Dropped the note.', 'Okay, I deleted the note. Anything else?', 'No problem, I removed it.')),
         )
-        for user, pending, name, args, claim in cases:
-            with self.subTest(name=name), patch('sys.stderr') as stderr:
-                _, frames = await self.tool_flow(user, [('', 1, [(name, args, error)]), (claim, 1, [])], pending)
-                self.assertIn(('dispatch', name), frames)
-                with self.subTest(check='speech'):
-                    self.assertEqual([f.text for f in frames if isinstance(f, self.rt.TTSSpeakFrame)],
-                                     ['That did not go through. Saved topic notes could not be read.'])
-                with self.subTest(check='claim'):
-                    self.assertEqual([f.text for f in frames if isinstance(f, self.rt.LLMTextFrame)], [])
-                with self.subTest(check='stderr'):
-                    self.assertIn('Friday corrected false success',
-                                  ''.join(c.args[0] for c in stderr.write.call_args_list))
+        for user, pending, name, args, claims in cases:
+            for claim in claims:
+                with self.subTest(name=name, claim=claim), patch('sys.stderr') as stderr:
+                    _, frames = await self.tool_flow(user, [('', 1, [(name, args, error)]), (claim, 1, [])], pending)
+                    self.assertIn(('dispatch', name), frames)
+                    with self.subTest(check='speech'):
+                        self.assertEqual([f.text for f in frames if isinstance(f, self.rt.TTSSpeakFrame)],
+                                         ['That did not go through. Saved topic notes could not be read.'])
+                    with self.subTest(check='claim'):
+                        self.assertEqual([f.text for f in frames if isinstance(f, self.rt.LLMTextFrame)], [])
+                    with self.subTest(check='stderr'):
+                        self.assertIn('Friday corrected false success',
+                                      ''.join(c.args[0] for c in stderr.write.call_args_list))
+
+    async def test_false_success_speaks_accurate_failure_reports(self):
+        # Review 10: "No notes were deleted" and "Nothing was saved" report the failure. Main speaks both.
+        error = {'error': 'Saved topic notes could not be read.'}
+        proposal = friday.SendProposal('drop_notes', 'Auth', 'Rotate the key.', 0, heard=True,
+                                       target=('T8', 2, 'Rotate the key.'))
+        confirmation = [{'role': 'assistant', 'content': friday.send_readback(proposal)},
+                        {'role': 'user', 'content': 'yes'}]
+        cases = (
+            ('Keep this for Auth: Rotate the key.', None, 'hold_note', {'topic': 'Auth', 'notes': ['Rotate the key.']}),
+            (confirmation, proposal, 'drop_notes', {'topic': 'Auth', 'note': 2}),
+        )
+        replies = ('No notes were deleted.', 'Nothing was saved.', 'Nothing was saved, deleted, or removed.',
+                   'I never saved it.', 'None of the notes were deleted. The notes could not be read.')
+        for user, pending, name, args in cases:
+            for reply in replies:
+                with self.subTest(name=name, reply=reply), patch('sys.stderr') as stderr:
+                    _, frames = await self.tool_flow(user, [('', 1, [(name, args, error)]), (reply, 1, [])], pending)
+                    self.assertIn(('dispatch', name), frames)
+                    self.assertEqual([f.text for f in frames if isinstance(f, (self.rt.LLMTextFrame,
+                                                                                 self.rt.TTSSpeakFrame))], [reply])
+                    self.assertNotIn('Friday corrected false success',
+                                     ''.join(c.args[0] for c in stderr.write.call_args_list))
 
     async def test_false_success_keeps_the_question_after_a_failed_drop(self):
         proposal = friday.SendProposal('drop_notes', 'Auth', 'Rotate the key.', 0, heard=True,
@@ -5152,13 +5198,17 @@ class FridayAPITests(unittest.IsolatedAsyncioTestCase):
         confirmation = [{'role': 'assistant', 'content': friday.send_readback(proposal)},
                         {'role': 'user', 'content': 'yes'}]
         action = ('drop_notes', {'topic': 'Auth', 'note': 2}, {'error': 'Saved topic notes could not be read.'})
-        question = 'Did you mean the notes saved under Auth v2.1 or Auth v3.1?'
-        with patch('sys.stderr') as stderr:
-            _, frames = await self.tool_flow(confirmation, [('', 1, [action]), (question, 1, [])], proposal)
-        self.assertIn(('dispatch', 'drop_notes'), frames)
-        self.assertEqual([f.text for f in frames if isinstance(f, (self.rt.LLMTextFrame, self.rt.TTSSpeakFrame))],
-                         [question])
-        self.assertNotIn('Friday corrected false success', ''.join(c.args[0] for c in stderr.write.call_args_list))
+        for question in ('Did you mean the notes saved under Auth v2.1 or Auth v3.1?',
+                         # Review 2: a description of saved notes before the question is spoken.
+                         'You have notes saved under Auth v2.1 and v3.1. Which one?',
+                         'There are saved notes under Auth v2.1 and v3.1. Which one?'):
+            with self.subTest(question=question), patch('sys.stderr') as stderr:
+                _, frames = await self.tool_flow(confirmation, [('', 1, [action]), (question, 1, [])], proposal)
+                self.assertIn(('dispatch', 'drop_notes'), frames)
+                self.assertEqual([f.text for f in frames
+                                  if isinstance(f, (self.rt.LLMTextFrame, self.rt.TTSSpeakFrame))], [question])
+                self.assertNotIn('Friday corrected false success',
+                                 ''.join(c.args[0] for c in stderr.write.call_args_list))
 
     async def test_failed_show_tools_replace_false_success_and_keep_the_error_reply(self):
         error = {'error': 'Friday can act in Tether is off in Settings.'}
