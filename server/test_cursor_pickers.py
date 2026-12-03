@@ -131,7 +131,7 @@ class CursorPickerTests(unittest.TestCase):
                     patch.object(terminal.subprocess, 'run') as send:
                 with self.assertRaisesRegex(RuntimeError, r'^Claude has the Rewind picker open\. Choose an item or press Esc in the card\.$'):
                     terminal.submit(self.entry, 'hello', run=send)
-                send.assert_not_called()
+                self.assertFalse({'paste-buffer', 'send-keys'} & {call.args[0][1] for call in send.call_args_list})
 
 
 if __name__ == '__main__':

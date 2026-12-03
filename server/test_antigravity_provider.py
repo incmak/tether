@@ -280,7 +280,7 @@ class AntigravityProviderTest(unittest.TestCase):
             patch.object(terminal_input, 'empty_prompt'),
             patch.object(terminal_input, 'capture', return_value=screen),
             patch.object(terminal_input, 'capture_screen', return_value=screen),
-            patch.object(terminal_input, 'prompt_draft', return_value=[] if draft is None else draft),
+            patch.object(terminal_input, 'prompt_draft', return_value=prompt.splitlines() if draft is None else draft),
             patch.object(terminal_input.time, 'sleep'),
             patch.object(terminal_input.time, 'time', return_value=now),
             patch.object(antigravity, 'live_entry', side_effect=lambda _: bound if enters and bound else entry),

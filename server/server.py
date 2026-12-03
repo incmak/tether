@@ -36,7 +36,7 @@ import parser_store
 import antigravity
 import antigravity_provider
 from antigravity import snapshot as antigravity_snapshot, transcript_message as antigravity_message, window_active
-from terminal_input import NAME_HELP, valid_name, fork_chat, new_window_after, DeliveryUnknown, DraftError, card_key, menu_choose, picker_choose, unqueue, clear_draft as terminal_clear_draft, type_text, live_status, capture, capture_screen, submit as terminal_submit, respond_approval, plan_menu, start_agent, create_session, shell_snapshot, shell_submit, verify
+from terminal_input import NAME_HELP, valid_name, fork_chat, new_window_after, ConversationChanged, DeliveryUnknown, DraftError, card_key, menu_choose, picker_choose, unqueue, clear_draft as terminal_clear_draft, type_text, live_status, capture, capture_screen, submit as terminal_submit, respond_approval, plan_menu, start_agent, create_session, shell_snapshot, shell_submit, verify
 from quota_notices import error_message, merge as merge_quota_notices
 import tool_details
 import subagents
@@ -981,10 +981,11 @@ def fresh_sessions():
     return discover(settings(), subprocess.run)
 
 
-def sessions(*, allow_stale=True, refresh=False):
+def sessions(*, allow_stale=True, refresh=False, prefer_recent=False):
     """Share one discovery. Readers can use a recent list while it runs.
 
     refresh asks for a new scan without invalidating the list for other callers.
+    prefer_recent is for a caller that proves the selected entry's identity live.
     """
     global SESSIONS_REFRESHING
     while True:
@@ -992,7 +993,7 @@ def sessions(*, allow_stale=True, refresh=False):
             at, entries = SESSIONS_CACHE
             age = time.monotonic() - at
             if not refresh and at:
-                if SESSIONS_REFRESHING and allow_stale and age <= SESSIONS_MAX_AGE:
+                if allow_stale and (SESSIONS_REFRESHING or prefer_recent) and age <= SESSIONS_MAX_AGE:
                     return entries
                 if age <= SESSIONS_TTL:
                     return entries  # within the one-second freshness, even while a scan (auto_resume) runs
@@ -1302,8 +1303,11 @@ def name_together(pane, name, from_session, keep_session=False):
     return rename_agent(entry, name)
 
 
-def choose(identifier=None, *, allow_stale=True):
-    entries = sessions() if allow_stale else current_sessions()
+def choose(identifier=None, *, allow_stale=True, prefer_recent=False):
+    if not allow_stale:
+        entries = current_sessions()
+    else:
+        entries = sessions(prefer_recent=True) if prefer_recent else sessions()
     if identifier is None:
         if not entries:
             raise ValueError('No tmux sessions found. Start one (tmux new -s work) and run an agent in it.')
@@ -1312,6 +1316,22 @@ def choose(identifier=None, *, allow_stale=True):
     if not entry:
         raise ValueError('That session has ended. Select another tab.')
     return entry
+
+
+def choose_message(identifier, thread):
+    """A recent list can locate a Claude or Codex tab. submit proves its identity before writing.
+    A row whose thread differs from the client's may only be old, so it gets one fresh lookup before a 409."""
+    try:
+        entry = choose(identifier, prefer_recent=True)
+    except ValueError:
+        pass  # A new pane may not be in the list yet.
+    else:
+        if entry['agent'] in ('claude', 'codex') and entry.get('thread') == thread:
+            return entry
+    return choose(identifier, allow_stale=False)
+
+
+SEND_CONVERSATION_CHANGED = 'This session changed conversations. Reload its tab before sending.'
 
 
 CODEX_COMMAND = re.compile(r'\bcmd\s*:\s*("(?:[^"\\]|\\.)*")')
@@ -3352,7 +3372,7 @@ class Handler(BaseHTTPRequestHandler):
                     self.respond(403, {'error': 'Reload the page and try again.'})
             return
         if self.path not in task_tree_api.WRITES and not backgrounds.handles(self.path) and self.path not in (factory_history.PATH, '/mobile/api/update', '/mobile/api/history/hide', '/mobile/api/file-check', '/mobile/api/preview', '/mobile/api/dev-preview', '/mobile/api/dev-preview/release', '/mobile/api/dev-preview/stop', '/mobile/api/ask-hook', '/mobile/api/ask-answer', '/mobile/api/ask-engage', '/mobile/api/message', '/mobile/api/broadcast', '/mobile/api/approval', '/mobile/api/menu', '/mobile/api/pick', '/mobile/api/prompt-action', '/mobile/api/start', '/mobile/api/session', '/mobile/api/tmux-sessions', '/mobile/api/key', '/mobile/api/dialog', '/mobile/api/clear-draft', '/mobile/api/unqueue', '/mobile/api/mode', '/mobile/api/type',
-                         '/mobile/api/push/subscribe', '/mobile/api/push/unsubscribe', '/mobile/api/push/test', '/mobile/api/push/mute', '/mobile/api/push/level', '/mobile/api/push/settings', '/mobile/api/shortcuts', '/mobile/api/prefs', '/mobile/api/codex-provider', antigravity_provider.PATH, '/mobile/api/task-models', '/mobile/api/model-options', '/mobile/api/model', '/mobile/api/subagent-stop', '/mobile/api/rename', '/mobile/api/merge', suggest_groups.PATH, *quick_tab.PATHS, suggest_names.PATH, '/mobile/api/shell', '/mobile/api/upload', '/mobile/api/transcribe', '/mobile/api/split', '/mobile/api/fork', '/mobile/api/delegate', '/mobile/api/agent-tab', '/mobile/api/continue-preview', '/mobile/api/continue', '/mobile/api/review-stop', '/mobile/api/review-stalled', '/mobile/api/review-link', '/mobile/api/review-grant', '/mobile/api/resume', '/mobile/api/restart-tab', '/mobile/api/auto-resume', '/mobile/api/pane-name', coordinator.ROLE_PATH, '/mobile/api/pane-icon', '/mobile/api/pane-icon/draw', tab_brief.PATH, '/mobile/api/stop-task', '/mobile/api/side-shell', '/mobile/api/side-shell/end', '/mobile/api/login/start', '/mobile/api/login/code', '/mobile/api/login/cancel', '/mobile/api/accounts/refresh', '/mobile/api/accounts/switch') and not browser_api.handles(self.path) and not projects_api.handles(self.path) and not work_api.handles(self.path) and not groups_api.handles(self.path) and not codex_level.handles(self.path) and not commit_gate.handles(self.path) and not claude_advisor.handles(self.path) and not auto_merge.handles(self.path) and not app_identity.handles(self.path) and not codex_trust.handles(self.path) and not autonomy.handles(self.path) and not approval.handles(self.path) and not custom_layouts.handles(self.path) and not tts.handles(self.path) and not voice_log.handles(self.path) and not friday_proxy.handles(self.path) and not live_mode.handles(self.path) and not attention.handles(self.path) and not reminders.handles(self.path) and not friday_notes.handles(self.path) and not task_sources.handles(self.path) and not activity_time.handles(self.path) and not ui_usage.handles(self.path) and not feedback.handles(self.path) and not undo_api.handles(self.path) and not upkeep_api.handles(self.path) and not command_history.handles(self.path) and self.path not in (coordinator.PATH, op_log.DISCARD_PATH):
+                         '/mobile/api/push/subscribe', '/mobile/api/push/unsubscribe', '/mobile/api/push/test', '/mobile/api/push/mute', '/mobile/api/push/level', '/mobile/api/push/settings', '/mobile/api/shortcuts', '/mobile/api/prefs', '/mobile/api/codex-provider', antigravity_provider.PATH, '/mobile/api/task-models', '/mobile/api/model-options', '/mobile/api/model', '/mobile/api/subagent-stop', '/mobile/api/rename', '/mobile/api/merge', suggest_groups.PATH, *quick_tab.PATHS, suggest_names.PATH, '/mobile/api/shell', '/mobile/api/upload', '/mobile/api/transcribe', '/mobile/api/split', '/mobile/api/fork', '/mobile/api/delegate', '/mobile/api/agent-tab', '/mobile/api/continue-preview', '/mobile/api/continue', '/mobile/api/review-stop', '/mobile/api/review-stalled', '/mobile/api/review-link', '/mobile/api/review-grant', '/mobile/api/resume', '/mobile/api/restart-tab', '/mobile/api/auto-resume', '/mobile/api/pane-name', coordinator.ROLE_PATH, '/mobile/api/pane-icon', '/mobile/api/pane-icon/draw', tab_brief.PATH, '/mobile/api/stop-task', '/mobile/api/side-shell', '/mobile/api/side-shell/end', '/mobile/api/login/start', '/mobile/api/login/code', '/mobile/api/login/cancel', '/mobile/api/accounts/refresh', '/mobile/api/accounts/switch', '/mobile/api/accounts/add-token') and not browser_api.handles(self.path) and not projects_api.handles(self.path) and not work_api.handles(self.path) and not groups_api.handles(self.path) and not codex_level.handles(self.path) and not commit_gate.handles(self.path) and not claude_advisor.handles(self.path) and not auto_merge.handles(self.path) and not app_identity.handles(self.path) and not codex_trust.handles(self.path) and not autonomy.handles(self.path) and not approval.handles(self.path) and not custom_layouts.handles(self.path) and not tts.handles(self.path) and not voice_log.handles(self.path) and not friday_proxy.handles(self.path) and not live_mode.handles(self.path) and not attention.handles(self.path) and not reminders.handles(self.path) and not friday_notes.handles(self.path) and not task_sources.handles(self.path) and not activity_time.handles(self.path) and not ui_usage.handles(self.path) and not feedback.handles(self.path) and not undo_api.handles(self.path) and not upkeep_api.handles(self.path) and not command_history.handles(self.path) and self.path not in (coordinator.PATH, op_log.DISCARD_PATH):
             self.respond(404, {'error': 'Not found'})
             return
         # Reject unauthenticated and cross-origin submissions.
@@ -3594,10 +3614,13 @@ class Handler(BaseHTTPRequestHandler):
             if self.path == '/mobile/api/accounts/switch':
                 self.respond(200, saved_accounts.switch(body.get('agent'), body.get('number')))
                 return
+            if self.path == '/mobile/api/accounts/add-token':
+                self.respond(200, saved_accounts.add_token(body.get('agent'), body.get('token'), body.get('email')))
+                return
             if self.path.startswith('/mobile/api/login/'):
                 action, agent = self.path.rsplit('/', 1)[1], body.get('agent')
                 if action == 'start':
-                    result = login_flow.runner.start(agent, body.get('method'), body.get('email'))
+                    result = login_flow.runner.start(agent, body.get('method'), body.get('email'), body.get('mode'))
                 elif action == 'code':
                     result = login_flow.runner.code(agent, body.get('code'))
                 else:
@@ -4076,9 +4099,10 @@ class Handler(BaseHTTPRequestHandler):
                 if not isinstance(label, str) or not label.strip():
                     raise ValueError('Refresh the page, then choose the model again.')
             with send_timing.phase('choose'):
-                config = choose(body.get('session'), allow_stale=False)
+                config = (choose_message(body.get('session'), body.get('thread')) if self.path == '/mobile/api/message'
+                          else choose(body.get('session'), allow_stale=False))
             if (self.path != '/mobile/api/subagent-stop' or 'thread' in body) and body.get('thread') != config.get('thread'):
-                self.respond(409, {'error': 'This session changed conversations. Reload its tab before sending.'})
+                self.respond(409, {'error': SEND_CONVERSATION_CHANGED})
                 return
             if self.path == '/mobile/api/message' and config['agent'] == 'shell' and body.get('mode') == 'shell':
                 with SEND_LOCK:
@@ -4246,6 +4270,11 @@ class Handler(BaseHTTPRequestHandler):
             else:
                 try:
                     delivery = send_text(config, message, user=True)
+                except ConversationChanged:
+                    if self.path != '/mobile/api/message':
+                        raise
+                    self.respond(409, {'error': SEND_CONVERSATION_CHANGED})
+                    return
                 except DeliveryUnknown as exc:
                     self.respond(503, {'error': str(exc), 'delivery': 'unknown', 'evidence': exc.evidence})
                     return
@@ -4254,7 +4283,7 @@ class Handler(BaseHTTPRequestHandler):
         except undo.CloseInterrupted as exc:
             task_tree_api.interrupted_response(self, exc)
         except (ValueError, UnicodeError) as exc:
-            self.respond(400, {'error': str(exc) if self.path in (*quick_tab.PATHS, coordinator.PATH, '/mobile/api/history/hide', '/mobile/api/session', '/mobile/api/tmux-sessions', '/mobile/api/broadcast', '/mobile/api/merge', '/mobile/api/model', '/mobile/api/shell', '/mobile/api/split', '/mobile/api/fork', '/mobile/api/delegate', '/mobile/api/agent-tab', '/mobile/api/continue-preview', '/mobile/api/continue', '/mobile/api/review-stop', '/mobile/api/review-stalled', '/mobile/api/review-link', '/mobile/api/review-grant', '/mobile/api/resume', '/mobile/api/restart-tab', '/mobile/api/auto-resume', '/mobile/api/pane-name', coordinator.ROLE_PATH, '/mobile/api/pane-icon', '/mobile/api/pane-icon/draw', tab_brief.PATH, '/mobile/api/mode', '/mobile/api/stop-task', '/mobile/api/side-shell', '/mobile/api/side-shell/end', '/mobile/api/menu', '/mobile/api/pick', '/mobile/api/push/mute', '/mobile/api/push/level', '/mobile/api/push/settings', '/mobile/api/login/start', '/mobile/api/login/code', '/mobile/api/login/cancel', '/mobile/api/accounts/refresh', '/mobile/api/accounts/switch') else 'Invalid message.'})
+            self.respond(400, {'error': str(exc) if self.path in (*quick_tab.PATHS, coordinator.PATH, '/mobile/api/history/hide', '/mobile/api/session', '/mobile/api/tmux-sessions', '/mobile/api/broadcast', '/mobile/api/merge', '/mobile/api/model', '/mobile/api/shell', '/mobile/api/split', '/mobile/api/fork', '/mobile/api/delegate', '/mobile/api/agent-tab', '/mobile/api/continue-preview', '/mobile/api/continue', '/mobile/api/review-stop', '/mobile/api/review-stalled', '/mobile/api/review-link', '/mobile/api/review-grant', '/mobile/api/resume', '/mobile/api/restart-tab', '/mobile/api/auto-resume', '/mobile/api/pane-name', coordinator.ROLE_PATH, '/mobile/api/pane-icon', '/mobile/api/pane-icon/draw', tab_brief.PATH, '/mobile/api/mode', '/mobile/api/stop-task', '/mobile/api/side-shell', '/mobile/api/side-shell/end', '/mobile/api/menu', '/mobile/api/pick', '/mobile/api/push/mute', '/mobile/api/push/level', '/mobile/api/push/settings', '/mobile/api/login/start', '/mobile/api/login/code', '/mobile/api/login/cancel', '/mobile/api/accounts/refresh', '/mobile/api/accounts/switch', '/mobile/api/accounts/add-token') else 'Invalid message.'})
         except (OSError, RuntimeError, subprocess.TimeoutExpired, subprocess.CalledProcessError) as exc:
             # The journal keeps why a send was refused; the access log shows only "503".
             print(f'{self.path} refused: {type(exc).__name__}: {str(exc)[:200]}', file=sys.stderr, flush=True)
@@ -4533,6 +4562,7 @@ if __name__ == '__main__':
     port = int(os.environ.get('MOBILE_TMUX_PORT', '7683'))
     auth.check_startup(host)
     http = ThreadingHTTPServer((host, port), Handler)
+    login_flow.runner.sweep()
     browser_cdp.start(notify, agent_finder=lambda pane: next(
         (entry['agent'] for entry in sessions() if entry['id'] == pane), 'agent'), identity_finder=pane_identity)
     if auth.MODE == 'token':
