@@ -2259,10 +2259,11 @@ def leave_scrollback(entry, run=subprocess.run, *, mode=None):
 CLAUDE_PASTE_PLACEHOLDER = re.compile(r'^\[(?:Image #\d+\]|Pasted text #\d+)')
 
 
-def wait_for_draft(entry, run, *, present, budget):
+def wait_for_draft(entry, run, *, present, budget, strict=False):
     """Wait for bracketed paste to appear, or for Enter to clear it."""
     deadline = time.monotonic() + budget
     while True:
+        error = None
         try:
             draft = prompt_draft(entry, run)
         except PaneTooSmall:
@@ -2270,9 +2271,13 @@ def wait_for_draft(entry, run, *, present, budget):
         except RuntimeError as exc:
             if 'approval' in str(exc):
                 raise
+            error = exc
             draft = None  # Wait through a redraw: the input box may be missing for a frame.
         remaining = deadline - time.monotonic()
         if remaining <= 0 or draft is not None and bool(any(draft)) == present:
+            if strict and error is not None:
+                raise RuntimeError('Tether pasted the message but did not press Enter: the input box did not come back '
+                                   f'({error}). Check the tab before you retry.') from error
             return draft or []
         time.sleep(min(.05, remaining))
 
@@ -2321,10 +2326,10 @@ def submit(entry, message, run=subprocess.run, *, hold=None):
             if approval(capture(entry, run)):
                 raise RuntimeError('An approval appeared during delivery. Check Termius before retrying.')
             return antigravity_submit(entry, message, run)
-        # A slow redraw is not a failure: Enter queues behind the paste, and the loop below confirms the send.
+        # Enter can queue behind a slow paste if the input box is still visible.
         poll = entry['agent'] in ENTER_POLL
         if poll:
-            seen = any(wait_for_draft(entry, run, present=True, budget=.2))
+            seen = any(wait_for_draft(entry, run, present=True, budget=.2, strict=True))
         else:
             seen = False
             if approval(capture(entry, run)):

@@ -157,7 +157,10 @@ class SubmitTimingTests(unittest.TestCase):
             if not self.enters:
                 self.clock_at_last_capture = self.clock.now
             draft = self.message if self.pasted <= self.clock.now < self.clears else ''
-            output = f'──────\n❯ {draft}\n──────\n'
+            if self.entry['agent'] == 'codex':
+                output = f'› {draft}\n\n  ? for shortcuts\n'
+            else:
+                output = f'──────\n❯ {draft}\n──────\n'
         return Mock(stdout=output)
 
     def test_fast_paste_and_enter_finish_with_no_sleep_or_redundant_capture(self):
@@ -218,6 +221,46 @@ class SubmitTimingTests(unittest.TestCase):
         terminal.submit(self.entry, self.message, run)
         self.assertEqual(len(self.enters), 1)
         self.assertAlmostEqual(self.enters[0], .1)
+
+    def assert_refuses_unverified_input(self, screen, original_error):
+        def run(command, **kwargs):
+            if command[1] == 'capture-pane' and self.pasted != float('inf'):
+                return Mock(stdout=screen)
+            return self.run_tmux(command, **kwargs)
+
+        with self.assertRaises(RuntimeError) as caught:
+            terminal.submit(self.entry, self.message, run)
+
+        self.assertIn('paste-buffer', self.commands)
+        self.assertFalse(self.enters)
+        self.assertEqual(str(caught.exception),
+                         'Tether pasted the message but did not press Enter: the input box did not come back '
+                         f'({original_error}). Check the tab before you retry.')
+        self.assertIsInstance(caught.exception.__cause__, RuntimeError)
+        self.assertEqual(str(caught.exception.__cause__), original_error)
+        self.assertAlmostEqual(self.clock.now, .2)
+
+    def test_claude_model_picker_after_paste_refuses_enter(self):
+        picker = (FIXTURES / 'claude_2.1.332_model_picker' / 'tall_120x40.txt').read_text()
+        self.assert_refuses_unverified_input(picker,
+                                             'Claude is asking you to pick an option. Answer it above, then send again.')
+
+    def test_codex_missing_input_box_after_paste_refuses_enter(self):
+        self.entry = {'id': '%45', 'agent': 'codex'}
+        self.assert_refuses_unverified_input('redrawing', 'Cannot find the Codex input box on screen. '
+                                             'Open the pane in Terminals to see what it shows.')
+
+    def test_unverified_input_during_retry_window_does_not_get_second_enter(self):
+        self.swallow = 1
+
+        def run(command, **kwargs):
+            if command[1] == 'capture-pane' and self.clock.now >= .35:
+                return Mock(stdout='redrawing')
+            return self.run_tmux(command, **kwargs)
+
+        terminal.submit(self.entry, self.message, run)
+        self.assertEqual(self.enters, [0])
+        self.assertAlmostEqual(self.clock.now, .5)
 
     def test_delayed_enter_clears_in_the_retry_window_without_another_enter(self):
         self.enter_delay = .44

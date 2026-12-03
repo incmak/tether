@@ -16,7 +16,7 @@ type UrgentState = {
   settings: CallSettings
   pin: { set: boolean; locked: boolean; wrong_24h: number }
   available: boolean
-  /** False while a call cannot approve (B554). Missing from servers before B350's merge: approval is on there. */
+  /** True only when a call can approve with the PIN. Missing means off: servers from ca85d360 on omit it and approve nothing (B554). */
   phone_approvals?: boolean
   state: { dnd_until: number; hold_until: number; calls_today: number; calls_max: number; live: boolean } | null
 }
@@ -61,7 +61,7 @@ export function UrgentCalls({ api }: { api: Api }) {
       {!view.available && <p className="setting-note urgent-calls-off" role="note">Calls are not set up on this server: BriskBot is not connected. You can still choose the settings below.</p>}
       <Modes view={view} busy={busy} send={send} />
       {view.state && <CallState state={view.state} busy={busy} send={send} />}
-      <PinSetting pin={view.pin} approvals={view.phone_approvals !== false} busy={busy} send={send} />
+      <PinSetting pin={view.pin} approvals={view.phone_approvals === true} busy={busy} send={send} />
       <div className="review-entry"><span><strong>Test call</strong>
         <small>{view.state?.live ? 'A call is live now. Try the test when it ends.' : 'Tether calls your phone now with a short test. Nothing is sent to a tab.'}</small></span>
         <button type="button" className="secondary" disabled={!!busy || !view.available || !!view.state?.live} onClick={() => void send('test', { action: 'test_call' }, 'Calling your phone now. Answer, then press 1.')}>
