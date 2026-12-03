@@ -2,7 +2,7 @@ const { createHash } = require('node:crypto')
 const { existsSync, readFileSync, writeFileSync } = require('node:fs')
 const path = require('node:path')
 
-const sources = ['terminalIme.ts', 'legacyTerminalIme.ts'].map(name => path.join(__dirname, '../src', name))
+const sources = ['terminalIme.ts', 'legacyTerminalIme.ts', 'androidBrowser.ts'].map(name => path.join(__dirname, '../src', name))
 const output = path.join(__dirname, '../../server/terminal_ime.js')
 const regenerate = 'cd ui && node tools/build-legacy-ime.cjs'
 
