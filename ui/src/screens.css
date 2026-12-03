@@ -3,6 +3,7 @@
    workspace before the chunk arrives. */
 
 /* The mouse rail holds the global workspace controls. Tablet navigation has its own touch rules. */
+:root { --rail-width: 60px; }
 .app-shell.with-rail {
   --desktop-row-height: max(36px, var(--desktop-wco-h, 0px));
   --desktop-step-size: 28px;
@@ -22,7 +23,7 @@
   top: 0;
   height: var(--desktop-row-height);
   background: var(--sidebar);
-  border-bottom: 1px solid var(--line);
+  border-bottom: 1px solid var(--g-line, var(--line));
   isolation: isolate;
 }
 .desktop-top-lead {
@@ -67,9 +68,9 @@
   display: flex;
   flex-direction: column;
   align-items: center;
-  width: var(--rail-width, 48px);
+  width: var(--rail-width);
   min-height: 0;
-  padding-bottom: 6px;
+  padding-block: 4px;
   background: var(--sidebar);
   border-right: 1px solid var(--line);
 }
@@ -77,26 +78,39 @@
   display: flex;
   flex-direction: column;
   align-items: center;
-  gap: 1px;
   width: 100%;
   min-height: 0;
   overflow-y: auto;
   scrollbar-width: none;
   overscroll-behavior: contain;
 }
-.desktop-rail-divider { flex: none; width: 24px; height: 1px; margin-block: 4px; background: var(--line); }
+.desktop-rail-divider { flex: none; width: 28px; height: 1px; margin-block: 2px; background: var(--line); }
 .app-rail-button {
   position: relative;
   flex: none;
-  display: grid;
-  place-items: center;
-  width: 36px;
-  height: 34px;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 3px;
+  width: 54px;
+  height: 44px;
   min-height: 0;
+  padding: 0;
   border-radius: var(--radius);
   color: var(--muted);
 }
-.app-rail-button svg { width: 19px; height: 19px; }
+.app-rail-button svg { width: 20px; height: 20px; flex: none; }
+.desktop-rail-label {
+  flex: none;
+  max-width: 100%;
+  height: 16px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font: 500 10.5px/13px system-ui, sans-serif;
+}
+.app-rail-button[aria-current=page] .desktop-rail-label { font-weight: 600; }
 .app-rail .app-rail-button:not([aria-disabled=true]):hover { background: var(--hover); color: var(--text); }
 .app-rail-button:where(:not([aria-disabled=true])):is([aria-current=page], [aria-expanded=true], [aria-pressed=true], [data-selected]) {
   background: var(--surface);
@@ -125,18 +139,18 @@
   line-height: 12px;
   text-align: center;
 }
+.app-rail .desktop-rail-badge { inset-block-start: 4px; inset-inline-end: 4px; }
 .desktop-rail-bottom {
   flex: none;
   display: grid;
-  gap: 2px;
   margin-top: auto;
 }
-.desktop-rail-connection { color: var(--attention); }
-.app-rail .desktop-rail-oldest { background: var(--attention); color: var(--bg); }
+.desktop-rail-connection { height: 20px; color: var(--attention); }
+.app-rail .desktop-rail-oldest { height: 24px; background: var(--attention); color: var(--bg); }
 .app-rail .desktop-rail-oldest:hover { background: var(--attention); color: var(--bg); filter: brightness(1.08); }
 .desktop-rail-oldest .desktop-rail-badge { background: var(--bg); color: var(--attention); }
 .desktop-rail-running, .desktop-rail-usage { font-size: 12px; font-weight: 600; font-variant-numeric: tabular-nums; }
-.desktop-rail-usage[data-tone] { display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 2px; line-height: 1; color: var(--text); }
+.desktop-rail-usage[data-tone] { gap: 1px; line-height: 1; color: var(--text); }
 .desktop-rail-usage > .meter-bar { width: 26px; height: 3px; }
 .desktop-rail-usage > .meter-bar.normal > span { background: var(--done); }
 .desktop-rail-usage > small { max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 9px; font-weight: 500; color: var(--muted); }

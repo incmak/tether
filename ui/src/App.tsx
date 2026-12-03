@@ -109,7 +109,7 @@ import { decisions as workDecisions, itemsByPane, useWork } from './work'
 import { DecisionsGroup, useDecisionAnswers } from './WorkItems'
 import { WorkSheet } from './WorkBoard'
 import type { WorkView } from './WorkBoard'
-import { PANELS as SIDE_PANEL_SELECTORS, RAIL_NARROW, columnOverhead, sizeVars } from './panelEdges'
+import { PANELS as SIDE_PANEL_SELECTORS, RAIL_WIDTH, columnOverhead, sizeVars } from './panelEdges'
 import { useActivityPing } from './activityPing'
 import { useUsageLog } from './uiUsage'
 import { useQuickCreate } from './QuickToast'
@@ -1307,7 +1307,7 @@ function App() {
   const shown = { rail: wide, sessions: desk.sidebar && layoutHas(fitLayout, 'sessions'), inbox: desk.inbox, closed: panelsClosed }
   const columns = panelsOn ? gridColumns(fitLayout, shown) : []
   const columnNames = columns.map(column => column.main).join(' ')
-  const rail = RAIL_NARROW
+  const rail = RAIL_WIDTH
   const [measured, setMeasured] = useState<ReturnType<typeof measureColumnRoom> | null>(null)
   useLayoutEffect(() => {
     if (!panelsOn || !shellRef.current) return

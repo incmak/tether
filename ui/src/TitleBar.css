@@ -5,7 +5,6 @@
     --titlebar-left: env(titlebar-area-x, 0px);
     --titlebar-right: calc(100vw - env(titlebar-area-x, 0px) - env(titlebar-area-width, 100vw));
     --titlebar-height: env(titlebar-area-height, 0px);
-    --rail-width: 48px;
   }
 
   /* Keep content clear of the controls. titlebar.ts measures every panel of the app shell and sets, on each panel

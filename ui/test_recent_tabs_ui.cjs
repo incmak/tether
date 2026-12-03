@@ -10,7 +10,7 @@ const panelEdges = {}
 runInNewContext(ts.transpileModule(readFileSync(path.join(__dirname, 'src/panelEdges.ts'), 'utf8'), {
   compilerOptions: { target: ts.ScriptTarget.ES2020, module: ts.ModuleKind.CommonJS },
 }).outputText, { exports: panelEdges })
-const { CHAT_MIN, WIDTH, RAIL_NARROW } = panelEdges
+const { CHAT_MIN, WIDTH, RAIL_WIDTH } = panelEdges
 
 const dist = path.resolve(process.env.DIST || path.join(__dirname, 'dist'))
 const origin = 'http://localhost:43178'
@@ -317,7 +317,10 @@ async function desktop(browser) {
     console.log('ok a closed pane disappears and a long title truncates')
 
     for (const [screen, header] of [['Home', '.home-head'], ['Files', '.fx-places-head'], ['Share', '.sh-head']]) {
-      await rail.getByRole('button', { name: new RegExp('^' + screen) }).click()
+      if (screen === 'Share') {
+        await rail.getByRole('button', { name: 'More', exact: true }).click()
+        await page.getByRole('dialog', { name: 'More', exact: true }).getByRole('button', { name: 'Share', exact: true }).click()
+      } else await rail.getByRole('button', { name: new RegExp('^' + screen) }).click()
       await page.locator(header).waitFor()
       assert.equal(await page.locator(header).getByRole('group', { name: 'History' }).count(), 0)
       await group.waitFor()
@@ -590,7 +593,7 @@ async function narrowStrip(browser) {
         await page.locator('.workspace .slot[data-slot="1"]').waitFor()
       }
       const before = await geometry()
-      assert.ok(Math.abs(before.width - 690) <= 1, JSON.stringify(before))
+      assert.ok(Math.abs(before.width - 678) <= 1, JSON.stringify(before))
       assert.equal(before.controls.length, 6)
       assert.ok(before.controls.every(button => button.inside && button.width === 30), JSON.stringify(before))
       await chips.evaluate(el => { el.scrollLeft = 0 })
@@ -599,7 +602,7 @@ async function narrowStrip(browser) {
       await page.waitForFunction(() => document.querySelector('.recent-tabs').scrollLeft > 0)
       assert.deepEqual(await geometry(), before, 'Only the recent chips scroll')
       console.log(`ok ${count} slot layout: ${before.width}px workspace, all 6 controls stay in view as the chips scroll`)
-      if (process.env.SHOTS) await page.screenshot({ path: path.join(process.env.SHOTS, `strip-690px-${count}slot.png`) })
+      if (process.env.SHOTS) await page.screenshot({ path: path.join(process.env.SHOTS, `strip-678px-${count}slot.png`) })
     }
     assert.deepEqual(errors, [])
   } finally {
@@ -670,7 +673,7 @@ async function fitTitlebar(browser, check) {
   await fitCase(browser, { layout: 'custom:fit-right', custom: customB, width: 900, sizes: wideSizes, overlay: { left: 220, right: 0 } }, async page => {
     const sidebar = page.locator('.sidebar')
     const left = await sidebar.evaluate(el => el.getBoundingClientRect().left)
-    assert.equal(left, 72, 'shell padding, rail and gap precede Sessions')
+    assert.equal(left, 84, 'shell padding, rail and gap precede Sessions')
     await check('custom:fit-right: left controls keep the first side column wide enough', async () => {
       const width = await widthOf(sidebar)
       const hard = 220 - left + 180
@@ -979,7 +982,7 @@ async function fitLayouts(browser) {
               await page.screenshot({ path: path.join(process.env.SHOTS, `round6-${custom.id}-${surface}-${width}.png`) })
             }
             await check(`${label}: rail width`, async () => {
-              assert.equal(await widthOf(rail), RAIL_NARROW)
+              assert.equal(await widthOf(rail), RAIL_WIDTH)
             })
             await check(`${label}: rail and chat bar hit targets`, async () => {
               assert.ok(await sidebar.isVisible())
@@ -1103,12 +1106,12 @@ async function otherStates(browser) {
     const { page, errors, setSessionsStatus } = await setup(context, { live: [], saved: { selected: null, recentTabs: 'old invalid value' } })
     await page.goto(origin + '/chat/')
     await page.locator('.home-blank').getByRole('heading', { name: 'Space for your next task.' }).waitFor()
-    await page.locator('.app-rail').getByRole('group', { name: 'History' }).waitFor()
+    await page.locator('.desktop-top-lead').getByRole('group', { name: 'History' }).waitFor()
     assert.equal(await page.locator('.home-blank .history-buttons').count(), 0)
     setSessionsStatus(500)
     await page.reload()
     await page.locator('.home-blank').getByRole('heading', { name: 'Could not load sessions' }).waitFor()
-    await page.locator('.app-rail').getByRole('group', { name: 'History' }).waitFor()
+    await page.locator('.desktop-top-lead').getByRole('group', { name: 'History' }).waitFor()
     assert.equal(await page.locator('.home-blank .history-buttons').count(), 0)
     assert.deepEqual(errors, [])
     console.log('ok wide Home empty and session error')

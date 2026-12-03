@@ -112,7 +112,7 @@ async function main() {
         await page.goto(`${origin}/chat/${width < 900 ? '?go=search' : ''}`)
         if (workspace) {
           await page.waitForFunction(id => history.state?.place?.pane === id, pane.id)
-          const historyGroup = page.locator('.app-rail').getByRole('group', { name: 'History' })
+          const historyGroup = page.locator('.desktop-top-lead').getByRole('group', { name: 'History' })
           assert.deepEqual(await historyGroup.getByRole('button').evaluateAll(buttons => buttons.map(button => button.getAttribute('aria-label'))),
             ['Back', 'Forward', 'Undo', 'Redo'])
           await page.getByRole('button', { name: 'Command menu' }).click()

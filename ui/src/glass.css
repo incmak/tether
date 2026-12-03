@@ -61,7 +61,7 @@
 .app-shell[data-surface="glass"] :is(.slots.multi .slot, .swipe-row > .session-row, .home) { background: transparent; }
 
 /* Inside the panels. */
-.app-shell[data-surface="glass"] :is(.chat-header, .pane-tabs, .recent-tabs-row, .desktop-top-lead, .desktop-top-tabs) { border-bottom-color: var(--g-line); }
+.app-shell[data-surface="glass"] :is(.chat-header, .pane-tabs, .recent-tabs-row) { border-bottom-color: var(--g-line); }
 .app-shell[data-surface="glass"] :where(.chat-panel) :is(.pane-tab-pill, .pane-tabs button.active) { background: var(--g-fill-strong); box-shadow: 0 1px 0 var(--g-edge) inset, 0 0 0 1px var(--g-line); }
 .app-shell[data-surface="glass"] :is(.sidebar-search, .composer) { background: var(--g-fill-strong); border-color: var(--g-edge); -webkit-backdrop-filter: blur(14px); backdrop-filter: blur(14px); box-shadow: 0 1px 0 var(--g-edge) inset; }
 .app-shell[data-surface="glass"] .composer { box-shadow: 0 1px 0 var(--g-edge) inset, 0 8px 24px rgb(0 0 0 / .12); }

@@ -1,6 +1,6 @@
 import { useLayoutEffect, useRef, useState, type MouseEvent, type ReactNode, type Ref } from 'react'
 import {
-  AudioLines, BellRing, Check, ClipboardList, Columns2, Columns3, Folder,
+  AudioLines, BellRing, Check, ClipboardList, Columns2, Columns3, Ellipsis, Folder,
   Hand, Home, Images, Inbox, LayoutDashboard, LayoutGrid, ListFilter, MessageCircle, PanelLeft, PanelsTopLeft,
   Rows2, Settings, Square, SquareKanban, SquareSplitHorizontal, SquareSplitVertical, SquareTerminal, WifiOff,
 } from 'lucide-react'
@@ -28,7 +28,6 @@ const SCREENS = [
   { id: 'chats', label: 'Chats', key: '⌘1', icon: MessageCircle },
   { id: 'files', label: 'Files', key: '⌘2', icon: Folder },
   { id: 'terminals', label: 'Terminals', key: '⌘3', icon: SquareTerminal },
-  { id: 'share', label: 'Share', key: '⌘4', icon: Images },
 ] as const
 
 const LAYOUTS = [
@@ -65,7 +64,7 @@ interface RailProps {
   selected?: string
   onOpenPane: (pane: Pane) => void
   onScreen: (screen: Screen) => void
-  onLive: () => void
+  onLive: (event: { currentTarget: Element | null }) => void
   layoutButton: Ref<HTMLButtonElement>
   onToggleInbox: () => void
   onBacklog: () => void
@@ -216,7 +215,8 @@ function PanelsMenu({ at, workspace, desk, close }: { at: Anchor; workspace: Rai
 
 export function Rail({ api, screen, desk, workspace, waiting, now, inboxCount, oldest, loading, error, sessions, selected,
   onOpenPane, onScreen, onLive, layoutButton, onToggleInbox, onBacklog, reminders, work, usageOpen, onUsage, onSettings }: RailProps) {
-  const [menu, setMenu] = useState<{ kind: 'layout' | 'panels' | 'running'; at: Anchor } | null>(null)
+  const [menu, setMenu] = useState<{ kind: 'more' | 'layout' | 'panels' | 'running'; at: Anchor } | null>(null)
+  const moreButton = useRef<HTMLButtonElement>(null)
   const close = () => setMenu(null)
   const { open: backlog, fresh } = useBacklogNews(api)
   const { data: usage } = usePlanUsage(api)
@@ -240,25 +240,41 @@ export function Rail({ api, screen, desk, workspace, waiting, now, inboxCount, o
         {SCREENS.map(({ id, label, key, icon: Icon }) =>
           <button key={id} type="button" className="app-rail-button" aria-label={id === 'home' && waiting ? `${label}, ${waiting} need you` : label}
             title={`${label}  ${keyLabel(key)}`} aria-current={screen === id ? 'page' : undefined} onClick={() => onScreen(id)}>
-            <Figure count={id === 'home' ? waiting : 0}><Icon /></Figure>
+            <Figure count={id === 'home' ? waiting : 0}><Icon /></Figure><span className="desktop-rail-label">{label}</span>
           </button>)}
-        <button type="button" className="app-rail-button app-rail-live" aria-label={`${ASSISTANT} Live mode`} title={`${ASSISTANT} Live mode: talk hands-free`} onClick={onLive}><AudioLines aria-hidden="true" /></button>
+        <button ref={moreButton} type="button" className="app-rail-button" title="More" aria-haspopup="dialog"
+          aria-expanded={menu?.kind === 'more'} aria-current={screen === 'share' ? 'page' : undefined}
+          onClick={event => setMenu({ kind: 'more', at: menuAnchor(event) })}>
+          <Ellipsis aria-hidden="true" /><span className="desktop-rail-label">More</span>
+        </button>
         <RailDivider />
         <button ref={layoutButton} type="button" className="app-rail-button" aria-label={layoutName} title={layoutName}
           aria-haspopup="dialog" aria-expanded={menu?.kind === 'layout' && !!workspace} aria-disabled={!workspace}
-          onClick={event => { if (workspace) setMenu({ kind: 'layout', at: menuAnchor(event) }) }}><LayoutIcon aria-hidden="true" /></button>
+          onClick={event => { if (workspace) setMenu({ kind: 'layout', at: menuAnchor(event) }) }}>
+          <LayoutIcon aria-hidden="true" /><span className="desktop-rail-label">Layout</span>
+        </button>
         <button type="button" className="app-rail-button" aria-label={panelsName} title={panelsName}
           aria-haspopup="dialog" aria-expanded={menu?.kind === 'panels' && !!workspace} aria-disabled={!workspace} data-selected={panelCount > 0 || undefined}
-          onClick={event => { if (workspace) setMenu({ kind: 'panels', at: menuAnchor(event) }) }}><PanelsTopLeft aria-hidden="true" /></button>
+          onClick={event => { if (workspace) setMenu({ kind: 'panels', at: menuAnchor(event) }) }}>
+          <PanelsTopLeft aria-hidden="true" /><span className="desktop-rail-label">Panels</span>
+        </button>
         <button type="button" className="app-rail-button" aria-label={inboxName} title={inboxName} aria-pressed={desk.inbox}
-          aria-disabled={!workspace} onClick={() => { if (workspace) onToggleInbox() }}><Figure count={inboxCount}><Inbox /></Figure></button>
+          aria-disabled={!workspace} onClick={() => { if (workspace) onToggleInbox() }}>
+          <Figure count={inboxCount}><Inbox /></Figure><span className="desktop-rail-label">Needs you</span>
+        </button>
         <RailDivider />
         <button type="button" className="app-rail-button" aria-label={['Backlog', fresh.length && `${fresh.length} new`, backlog && `${backlog} open`].filter(Boolean).join(', ')}
-          title={`Backlog (${keyLabel('⌥B')})`} aria-haspopup="dialog" onClick={onBacklog}><Figure count={fresh.length}><ClipboardList /></Figure></button>
+          title={`Backlog (${keyLabel('⌥B')})`} aria-haspopup="dialog" onClick={onBacklog}>
+          <Figure count={fresh.length}><ClipboardList /></Figure><span className="desktop-rail-label">Backlog</span>
+        </button>
         <button type="button" className="app-rail-button" aria-label={reminders.due ? `Reminders, ${reminders.due} due` : 'Reminders'}
-          title="Reminders" aria-haspopup="dialog" onClick={reminders.onOpen}><Figure count={reminders.due}><BellRing /></Figure></button>
+          title="Reminders" aria-haspopup="dialog" onClick={reminders.onOpen}>
+          <Figure count={reminders.due}><BellRing /></Figure><span className="desktop-rail-label">Reminders</span>
+        </button>
         {work && <button type="button" className="app-rail-button" aria-label={['Work board', work.asking && `${work.asking} need you`, work.open && `${work.open} open`].filter(Boolean).join(', ')}
-          title="Work board" onClick={work.onOpen}><Figure count={work.asking}><SquareKanban /></Figure></button>}
+          title="Work board" onClick={work.onOpen}>
+          <Figure count={work.asking}><SquareKanban /></Figure><span className="desktop-rail-label">Board</span>
+        </button>}
       </div>
       <div className="desktop-rail-bottom">
         {connectionName && <span className="app-rail-button desktop-rail-connection" role="status" aria-label={connectionName}
@@ -267,19 +283,38 @@ export function Rail({ api, screen, desk, workspace, waiting, now, inboxCount, o
           onClick={oldest.onOpen}><Figure count={oldest.count}><Hand /></Figure></button>}
         <button type="button" className="app-rail-button desktop-rail-running" aria-label={runningName} title={runningName}
           aria-haspopup="dialog" aria-expanded={menu?.kind === 'running'}
-          onClick={event => setMenu({ kind: 'running', at: menuAnchor(event) })}><Figure><span className={`running-mark ${tone}`} />{working}</Figure></button>
+          onClick={event => setMenu({ kind: 'running', at: menuAnchor(event) })}>
+          <Figure><span className={`running-mark ${tone}`} />{working}</Figure><span className="desktop-rail-label">Running</span>
+        </button>
         {meters.length ? meters.map(({ id, name, left, tone, label }) =>
           <button key={id} type="button" className="app-rail-button desktop-rail-usage" data-tone={tone}
-            aria-label={label} title={label} aria-haspopup="dialog" aria-expanded={usageOpen} onClick={onUsage}>
+            aria-label={`Usage: ${label}`} title={`Usage: ${label}`} aria-haspopup="dialog" aria-expanded={usageOpen} onClick={onUsage}>
             <strong>{left}%</strong>
             <span className={`meter-bar ${tone}`} aria-hidden="true"><span style={{ width: `${left}%` }} /></span>
-            <small>{name}</small>
+            {meters.length > 1 && <small>{name}</small>}
+            <span className="desktop-rail-label">Usage</span>
           </button>) : <button type="button" className="app-rail-button desktop-rail-usage" aria-label="Plan usage"
-            title="Plan usage" aria-haspopup="dialog" aria-expanded={usageOpen} onClick={onUsage}>–</button>}
+            title="Plan usage" aria-haspopup="dialog" aria-expanded={usageOpen} onClick={onUsage}>
+            <span aria-hidden="true">–</span><span className="desktop-rail-label">Usage</span>
+          </button>}
         <button type="button" className="app-rail-button desktop-rail-settings" aria-label="Settings" title="Settings"
-          aria-haspopup="dialog" onClick={onSettings}><Settings aria-hidden="true" /></button>
+          aria-haspopup="dialog" onClick={onSettings}>
+          <Settings aria-hidden="true" /><span className="desktop-rail-label">Settings</span>
+        </button>
       </div>
     </nav>
+    {menu?.kind === 'more' && <PopMenu at={menu.at} label="More" onClose={close} className="desktop-rail-menu">
+      <div className="action-list">
+        <button type="button" aria-current={screen === 'share' ? 'page' : undefined} title={`Share  ${keyLabel('⌘4')}`}
+          onClick={() => { close(); onScreen('share') }}>
+          <Images size={17} aria-hidden="true" />Share<kbd aria-hidden="true">{keyLabel('⌘4')}</kbd>
+        </button>
+        <button type="button" title={`${ASSISTANT} Live mode: talk hands-free`}
+          onClick={() => { close(); onLive({ currentTarget: moreButton.current }) }}>
+          <AudioLines size={17} aria-hidden="true" />{ASSISTANT} Live mode
+        </button>
+      </div>
+    </PopMenu>}
     {menu?.kind === 'layout' && workspace && <LayoutMenu at={menu.at} workspace={workspace} desk={desk} close={close} />}
     {menu?.kind === 'panels' && workspace && <PanelsMenu at={menu.at} workspace={workspace} desk={desk} close={close} />}
     {menu?.kind === 'running' && <PopMenu at={menu.at} label="Running now" onClose={close} className="desktop-rail-menu">
