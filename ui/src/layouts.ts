@@ -2,7 +2,7 @@ import { useEffect, useState } from 'react'
 import { fitPanelWidths } from './panelEdges'
 import type { Api } from './api'
 import manifest from '../../server/ui_manifest.json'
-import { accentFill, accentInk, contrast, luminance } from './tones'
+import { TAG_TONES, accentFill, accentInk, contrast, luminance, markTone } from './tones'
 import type { TitlebarSides } from './titlebar'
 
 // Layouts are data: { id, name, grid, panels, style, theme }. The desktop shell draws the same panels in a different
@@ -227,7 +227,11 @@ export function applyLayoutTheme(value: LayoutTheme | null) {
     '--error': value.error ?? (mode === 'dark' ? '#f09888' : '#a43b31'), '--done': value.done, '--pin': value.pin,
   }
   tokens['--accent-fill'] = accentFill(value.accent, accentText)
-  tokens['--accent-ink'] = accentInk(value.accent, ['--bg', '--sidebar', '--surface', '--bubble', '--hover'].map(name => tokens[name]!))
+  const surfaces = ['--bg', '--sidebar', '--surface', '--bubble', '--hover'].map(name => tokens[name]!)
+  tokens['--accent-ink'] = accentInk(value.accent, surfaces)
+  // Tab and session color dots: this theme's set (App.tsx gives the page the theme's mode), each moved only as far as
+  // a custom layout's surfaces need. A mid-grey background can fail both sets.
+  for (const [tag, colour] of Object.entries(TAG_TONES[mode])) tokens[`--tag-${tag}`] = markTone(colour, surfaces)
   // Every value passed the hex check, so the text holds no CSS other than these tokens.
   style.textContent = `:root:root:root:root{color-scheme:${mode};color:${value.text};background:${value.bg};${Object.entries(tokens).filter(([, colour]) => colour).map(([name, colour]) => `${name}:${colour};`).join('')}}`
   document.querySelectorAll<HTMLMetaElement>('meta[name="theme-color"]').forEach(meta => { meta.content = value.bg })

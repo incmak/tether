@@ -323,6 +323,9 @@ label.broadcast-row:hover { background: var(--hover); }
 .pane-tabs { display: flex; gap: 2px; overflow-x: auto; padding: 8px max(10px, env(safe-area-inset-left)) 0; border-bottom: 1px solid var(--line); background: var(--sidebar); scrollbar-width: none; }
 .pane-tabs button { display: flex; align-items: center; gap: 6px; flex-shrink: 0; min-height: var(--control); padding: 0 12px; border-radius: var(--radius) var(--radius) 0 0; font-size: 13px; color: var(--muted); border: 1px solid transparent; }
 .pane-tabs button.active { background: var(--bg); color: var(--text); }
+/* A tab is never wider than its strip. Next to a stack switch on a phone, the open tab's name gives way, so its color dot,
+   marks and close button stay on screen (B860; test_tab_colour_ui.cjs). */
+.pane-tabs [role="tab"] { max-width: 100%; }
 .pane-tabs .tab-add { padding: 0 10px; }
 .pane-tabs { position: relative; }
 .pane-tabs button { position: relative; }
@@ -2101,9 +2104,10 @@ button.live-chip:active { background: var(--line); }
 .header-started svg { width: 12px; height: 12px; }
 @media (max-width: 440px) { .header-started svg { display: none; } }
 
-/* Tab and session colors (Organize.tsx): a dot in the sidebar and the tab row, and the swatches in the tab menu. Each dot is a
-   mark, so it needs 3:1 on every surface of every scheme and layout theme (test_contrast.cjs): a darker set for light themes,
-   a lighter set for dark ones. The swatch tick uses --bg, which is light under the dark set and dark under the light one. */
+/* Tab and session colors (Organize.tsx): a dot in the sidebar and the tab row, and the swatches in the tab and session menus.
+   Each dot is a mark, so it needs 3:1 on every surface of every scheme and layout theme (test_contrast.cjs): a darker set for
+   light themes, a lighter set for dark ones. tones.ts TAG_TONES holds the same sets; a layout theme moves them as far as
+   its own surfaces need (layouts.ts). The swatch tick uses --bg, which is light under the dark set and dark under the light one. */
 :root { --tag-red: #ce2c31; --tag-orange: #cc4e00; --tag-yellow: #ab6400; --tag-green: #218358; --tag-blue: #0d74ce; --tag-purple: #8145b5; }
 @media (prefers-color-scheme: dark) {
   :root:not([data-theme="light"]) { --tag-red: #ff9592; --tag-orange: #ffa057; --tag-yellow: #ffca16; --tag-green: #3dd68c; --tag-blue: #70b8ff; --tag-purple: #d19dff; }

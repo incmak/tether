@@ -1,6 +1,8 @@
 // Fixture-only regression: a tab's colour (tab menu › colour swatches, prefs.colors) shows on the tab itself, not only
 // in the sidebar. Phone tab row (Chat.tsx) and desktop workspace tab row (App.tsx) both draw a dot after the name.
-// The stacked case copies the reported phone screen: a stack row, a coordinator tab and a long name.
+// The stacked case copies the reported phone screen: a stack row, a coordinator tab and a long name. At 320 px the open tab
+// must still fit beside the stack switch, with its dot, coordinator mark and close button on screen (review of db6f78f0).
+// The custom layouts use mid-grey backgrounds, where both fixed color sets fail: the dots must move to reach 3:1.
 const assert = require('node:assert/strict')
 const http = require('node:http')
 const fs = require('node:fs/promises')
@@ -40,10 +42,18 @@ const fixture = {
   feedback: { ratings: {} }, subagents: { main: {}, agents: [], tasks: [] },
 }
 
-async function openPage(page, origin, sessions, theme) {
+// A custom layout as the layout importer accepts it: text reaches 4.5:1 on bg and surface, nothing else is checked.
+const greyLayout = (bg, text) => ({
+  id: 'grey', name: 'Grey', panels: ['sessions', 'chat'], grid: { columns: [{ main: 'sessions', width: 240 }, { main: 'chat' }] },
+  style: { gap: 8, radius: 10, surface: 'flat' },
+  theme: { bg, surface: bg, text, muted: text, line: bg, accent: text, attention: text },
+})
+const custom = layout => ({ layout: 'custom:' + layout.id, surface: 'flat', backdrop: 'ember', custom: layout })
+
+async function openPage(page, origin, sessions, theme, colors = COLOURS, look) {
   page.setDefaultTimeout(10000)
   await page.routeWebSocket('**/*', socket => socket.close())
-  const prefs = prefsStore({ prefs: { colors: COLOURS, theme } })
+  const prefs = prefsStore({ prefs: { colors, theme, ...look && { look } } })
   await page.route('**/*', route => {
     const request = route.request(), url = new URL(request.url())
     if (url.origin !== origin) return route.abort()
@@ -56,10 +66,10 @@ async function openPage(page, origin, sessions, theme) {
     }
     return serveLocal(route)
   })
-  await page.addInitScript(theme => {
+  await page.addInitScript(({ theme, look }) => {
     localStorage.setItem('tmux-chat.prefs.synced', '1')
-    localStorage.setItem('tmux-chat.prefs.v1', JSON.stringify({ selected: '%1', theme, voiceOff: true, agentBubble: false }))
-  }, theme)
+    localStorage.setItem('tmux-chat.prefs.v1', JSON.stringify({ selected: '%1', theme, voiceOff: true, agentBubble: false, ...look && { look } }))
+  }, { theme, look })
   await page.goto(`${origin}/chat/?session=%251`)
   await page.locator('[role="tab"][data-pane="%1"]:visible').first().waitFor()
 }
@@ -85,7 +95,12 @@ const readTabs = page => page.evaluate(() => [...document.querySelectorAll('[rol
   }
   const luminance = rgb => rgb.map(c => c / 255).map(c => c <= 0.04045 ? c / 12.92 : ((c + 0.055) / 1.055) ** 2.4).reduce((sum, c, i) => sum + c * [0.2126, 0.7152, 0.0722][i], 0)
   const ratio = (a, b) => { const [hi, lo] = [luminance(a), luminance(b)].sort((x, y) => y - x); return (hi + 0.05) / (lo + 0.05) }
+  // On screen: inside the visible part of the tab strip and of the window, so no scroll is needed to see it.
+  const strip = tab.closest('.pane-tabs').getBoundingClientRect()
+  const onScreen = node => { if (!node || !node.checkVisibility({ opacityProperty: true })) return null; const r = node.getBoundingClientRect(); return r.left >= Math.max(strip.left, 0) - 0.5 && r.right <= Math.min(strip.right, innerWidth) + 0.5 }
+  const close = tab.nextElementSibling?.classList.contains('tab-close') ? tab.nextElementSibling : null
   return { id: tab.dataset.pane, row, label: tab.getAttribute('aria-label'), dot: dot ? getComputedStyle(dot).backgroundColor : null,
+    dotShown: onScreen(dot), markShown: onScreen(tab.querySelector('.tab-coordinator')), closeShown: onScreen(close),
     contrast: dot ? ratio(rgba(getComputedStyle(dot).backgroundColor).slice(0, 3), behind(dot.parentElement)) : null,
     inside: dotBox ? dotBox.width >= 6 && dotBox.left >= box.left && dotBox.right <= box.right + 0.5 && dotBox.top >= box.top && dotBox.bottom <= box.bottom : null,
     exposed: dotBox ? tab.contains(document.elementFromPoint(dotBox.left + dotBox.width / 2, dotBox.top + dotBox.height / 2)) : null }
@@ -110,33 +125,52 @@ async function main() {
     await new Promise((resolve, reject) => { server.once('error', reject); server.listen(0, '127.0.0.1', resolve) })
     const origin = `http://127.0.0.1:${server.address().port}`
     browser = await getBrowser({ local: true })
-    const cases = [[320, 640, true, 'chat'], [390, 844, true, 'chat'], [390, 844, true, 'chat', true], [1280, 800, false, 'workspace'], [1280, 800, false, 'workspace', true]]
-    for (const [width, height, touch, row, stack, theme] of [...cases.map(item => [...item.slice(0, 4), !!item[4], 'light']), ...cases.slice(2).map(item => [...item.slice(0, 4), !!item[4], 'dark'])]) {
+    const plain = [[320, 640, true, 'chat'], [390, 844, true, 'chat'], [390, 844, true, 'chat', true], [1280, 800, false, 'workspace'], [1280, 800, false, 'workspace', true]]
+      .map(([width, height, touch, row, stack]) => ({ width, height, touch, row, stack: !!stack }))
+    const LONG = 'Parent of all the work in here'
+    const cases = [
+      ...plain.map(item => ({ ...item, theme: 'light' })),
+      ...plain.slice(2).map(item => ({ ...item, theme: 'dark' })),
+      // The reported phone width, with the reported stack name and a longer one.
+      { width: 320, height: 640, touch: true, row: 'chat', stack: true, theme: 'light' },
+      { width: 320, height: 640, touch: true, row: 'chat', stack: LONG, theme: 'light' },
+      { width: 320, height: 640, touch: true, row: 'chat', stack: LONG, theme: 'dark' },
+      // Custom mid-grey layouts: every tab has a color, and the colors move away from the fixed sets.
+      { width: 390, height: 844, touch: true, row: 'chat', stack: true, theme: 'light', look: custom(greyLayout('#888888', '#000000')), colors: { '%1': 'orange', '%2': 'red', '%3': 'yellow' } },
+      { width: 390, height: 844, touch: true, row: 'chat', stack: true, theme: 'light', look: custom(greyLayout('#717171', '#ffffff')), colors: { '%1': 'red', '%2': 'purple', '%3': 'green' } },
+    ]
+    for (const { width, height, touch, row, stack, theme, look, colors = COLOURS } of cases) {
       const context = await browser.newContext({ viewport: { width, height }, hasTouch: touch, isMobile: touch, serviceWorkers: 'block' })
       const page = await context.newPage()
       try {
-        await openPage(page, origin, stack ? stacked : fixture.sessions, theme)
-        if (stack) await page.getByRole('button', { name: /Parent of all/ }).first().waitFor()
+        const sessions = stack ? JSON.parse(JSON.stringify(stacked)) : fixture.sessions
+        if (typeof stack === 'string') sessions.groups.$1[0].name = stack
+        await openPage(page, origin, sessions, theme, colors, look)
+        if (stack) await page.getByRole('button', { name: new RegExp(typeof stack === 'string' ? stack : 'Parent of all') }).first().waitFor()
         await page.locator('[role="tab"][data-pane="%1"]:visible .tag-dot').first().waitFor()
-        if (process.env.SHOTS) await page.screenshot({ path: path.join(process.env.SHOTS, `tab-colour-${width}${stack ? '-stack' : ''}-${theme}.png`) })
         const tabs = await readTabs(page)
-        const label = `${width} px ${theme}${stack ? ' in a stack' : ''}`
+        const label = `${width} px ${look ? `custom ${look.custom.theme.bg}` : theme}${stack ? ` in the stack "${typeof stack === 'string' ? stack : 'Parent of all'}"` : ''}`
+        if (process.env.SHOTS) await page.screenshot({ path: path.join(process.env.SHOTS, label.replace(/\W+/g, '-') + '.png') })
         for (const id of ['%1', '%2', '%3']) {
           const tab = tabs.find(item => item.id === id)
           assert.ok(tab, `${label}: tab ${id} shows`)
           assert.equal(tab.row, row, `${label}: tab ${id} is in the ${row} tab row`)
-          const colour = COLOURS[id]
+          const colour = colors[id]
           if (!colour) {
             assert.equal(tab.dot, null, `${label}: tab ${id} has no colour and no dot`)
             assert.ok(!/ color/.test(tab.label), `${label}: tab ${id} names no colour: ${tab.label}`)
             continue
           }
-          assert.equal(tab.dot, RGB[theme][colour], `${label}: tab ${id} dot is ${colour}`)
+          if (!look) assert.equal(tab.dot, RGB[theme][colour], `${label}: tab ${id} dot is ${colour}`)
           assert.ok(tab.contrast >= 3, `${label}: tab ${id} ${colour} dot is ${tab.contrast.toFixed(2)}:1 on its tab, needs 3:1`)
           assert.ok(tab.label.includes(`, ${colour} color`), `${label}: tab ${id} names its colour: ${tab.label}`)
-          if (id === '%1') {  // the open tab with a long name: the name shrinks, the dot stays whole and on top
+          if (id === '%1') {  // the open tab with a long name: the name shrinks, the dot and marks stay whole, on top and on screen
             assert.ok(tab.inside, `${label}: tab ${id} dot sits inside the tab`)
             assert.ok(tab.exposed, `${label}: tab ${id} dot is not covered`)
+            assert.ok(tab.dotShown, `${label}: tab ${id} dot is on screen`)
+            // The phone row always draws the coordinator mark; squeeze-to-fit hides it on the open desktop tab (WorkspaceTabs.css).
+            if ((stack && row === 'chat') || tab.markShown !== null) assert.ok(tab.markShown, `${label}: tab ${id} coordinator mark is on screen`)
+            if (tab.closeShown !== null) assert.ok(tab.closeShown, `${label}: tab ${id} close button is on screen`)
           }
         }
         console.log(`PASS ${label} (${row} row)`)

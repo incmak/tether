@@ -13,7 +13,7 @@ const load = (file, require) => {
 }
 const tones = load('src/tones.ts')
 const schemes = load('src/schemes.ts', name => { assert.equal(name, './tones'); return tones })
-const { contrast, mix, luminance, accentFill, accentInk, HOVER_SHARE, TINT_SHARE } = tones
+const { contrast, mix, luminance, accentFill, accentInk, markTone, TAG_TONES, HOVER_SHARE, TINT_SHARE } = tones
 const SURFACES = ['bg', 'sidebar', 'surface', 'bubble', 'hover']
 const warningShare = Number(readFileSync('src/App.css', 'utf8').match(/\.context-mark \{[^}]+var\(--error\) (\d+)%/)[1]) / 100
 const tabletUsageShare = Number(readFileSync('src/TabletRail.css', 'utf8').match(/\.tablet-rail-attention \{[^}]+var\(--attention\) (\d+)%/)[1]) / 100
@@ -28,6 +28,10 @@ const tagDark = tagSet(appCss.match(/^:root\[data-theme="dark"\] \{ (--tag-[^}]*
 assert.deepEqual(tagSet(appCss.match(/:root:not\(\[data-theme="light"\]\) \{ (--tag-[^}]*)\}/)[1]), tagDark, 'App.css: the two dark tag blocks hold the same colors')
 assert.deepEqual(Object.keys(tagLight), ['red', 'orange', 'yellow', 'green', 'blue', 'purple'], 'App.css: every tag color has a light value')
 assert.deepEqual(Object.keys(tagDark), Object.keys(tagLight), 'App.css: every tag color has a dark value')
+assert.deepEqual({ ...TAG_TONES.light }, tagLight, 'tones.ts TAG_TONES.light and App.css hold the same colors')
+assert.deepEqual({ ...TAG_TONES.dark }, tagDark, 'tones.ts TAG_TONES.dark and App.css hold the same colors')
+// The dots of a layout theme, as applyLayoutTheme makes them: the set for its mode, moved as far as its surfaces need.
+const layoutTags = surfaces => Object.fromEntries(Object.entries(luminance(surfaces[0]) < 0.2 ? tagDark : tagLight).map(([tag, colour]) => [tag, markTone(colour, surfaces)]))
 
 // One palette: { bg, sidebar, surface, bubble, hover, muted, accent, accentText, fill, ink }.
 function check(name, p) {
@@ -81,8 +85,28 @@ for (const scheme of schemes.SCHEMES) for (const mode of ['light', 'dark']) {
 const themes = [...readFileSync('src/layouts.ts', 'utf8').matchAll(/theme: \{ (bg: '#[^}]+) \}/g)].map(m => Object.fromEntries([...m[1].matchAll(/(\w+): '(#[0-9a-f]{6})'/g)].map(x => [x[1], x[2]])))
 assert.ok(themes.length >= 3, 'found the layout themes')
 themes.forEach((t, index) => {
-  check(`layout theme ${index + 1}`, { ...t, fill: accentFill(t.accent, t.accentText), ink: accentInk(t.accent, SURFACES.map(key => t[key])) }); checked++
+  check(`layout theme ${index + 1}`, { ...t, fill: accentFill(t.accent, t.accentText), ink: accentInk(t.accent, SURFACES.map(key => t[key])), tags: layoutTags(SURFACES.map(key => t[key] ?? t.bg)) }); checked++
 })
+
+// 3b. Custom layout themes: the importer takes any background whose text reaches 4.5:1. A mid-grey fails both fixed sets
+// (review of db6f78f0: orange on #888888, red on #717171), so the dots move. Sidebar defaults to bg, bubble and hover to line.
+const dots = (name, t, tags) => {
+  for (const [tag, colour] of Object.entries(tags)) for (const key of SURFACES) {
+    const surface = t[key] ?? (key === 'sidebar' ? t.bg : t.line)
+    assert.ok(contrast(colour, surface) >= 3, `${name}: ${tag} color dot on ${key} is ${contrast(colour, surface).toFixed(2)}:1 (${colour} on ${surface}), needs 3:1`)
+  }
+}
+const customTheme = bg => {
+  const text = contrast('#000000', bg) >= contrast('#ffffff', bg) ? '#000000' : '#ffffff'
+  return { bg, surface: bg, text, line: mix(text, bg, 0.12) }
+}
+const custom = t => layoutTags(SURFACES.map(key => t[key] ?? (key === 'sidebar' ? t.bg : t.line)))
+const hsl = (h, s, l) => '#' + [0, 8, 4].map(n => { const k = (n + h / 30) % 12, a = s * Math.min(l, 1 - l); return Math.round(255 * (l - a * Math.max(-1, Math.min(k - 3, 9 - k, 1)))).toString(16).padStart(2, '0') }).join('')
+const greys = Array.from({ length: 256 }, (_, v) => '#' + v.toString(16).padStart(2, '0').repeat(3))
+const hues = Array.from({ length: 12 }, (_, i) => [0.35, 0.45, 0.55, 0.65].map(l => hsl(i * 30, 0.45, l))).flat()
+for (const bg of ['#888888', '#717171', ...greys, ...hues]) { const t = customTheme(bg); dots(`custom layout on ${bg}`, t, custom(t)); checked++ }
+assert.throws(() => dots('custom #888888, fixed light set', customTheme('#888888'), tagLight), /red color dot on bg is 1\.47:1/)
+assert.throws(() => dots('custom #717171, fixed dark set', customTheme('#717171'), tagDark), /red color dot on bg is 2\.32:1/)
 
 // 4. The check is real: the old pair fails, and the functions change only what fails.
 assert.throws(() => check('old claude light', { ...palette(light), fill: '#c96442', ink: '#c96442', hover: '#e4e1d8' }), /text on a filled control is 3\.76:1/)
