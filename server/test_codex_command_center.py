@@ -8,6 +8,7 @@ import json
 import os
 from pathlib import Path
 import re
+import subprocess
 import tempfile
 import threading
 from types import SimpleNamespace
@@ -448,6 +449,8 @@ class Replay:
 
 class ActionTests(unittest.TestCase):
     def action(self, replay, action, state='list', entry=ENTRY, **fields):
+        if action == 'open' and 'digest' not in fields:
+            fields['digest'] = center.parse(replay.frames[0])['digest']  # the card's digest: the first frame
         center.act(entry, dict(state=state, action=action, **fields), run=replay, sleep=lambda _: None)
 
     def test_select_moves_down_across_groups_and_waits_out_a_tick(self):
@@ -482,6 +485,31 @@ class ActionTests(unittest.TestCase):
                     self.action(replay, 'open', digest=digest, row=REPLY)
                 self.assertEqual(replay.keys, [])
                 self.assertEqual(replay.captures, 2)
+
+    def test_open_refuses_full_title_twins_behind_show_more(self):
+        # The reviewer's round-4 replay: two tasks with one full title, one loaded at a time above Show more. The rows,
+        # the counts and the digest stay equal, so only the Show more row can refuse it.
+        shown = frame('all_120')
+        twin = shown  # the same screen text, now from the other thread
+        self.assertIsNotNone(center.parse(shown)['show_more'])
+        self.assertEqual(center.parse(shown)['digest'], center.parse(twin)['digest'])
+        self.assertEqual(open_refusal(shown, REPLY), OPEN_REFUSAL)
+        for frames in ((shown, twin, frame('chat_after_new_120')), (complete_frame('all_120'), twin)):
+            with self.subTest(first_complete=frames[0] != shown):
+                replay = Replay(*frames)
+                with self.assertRaisesRegex(center.Changed, re.escape(OPEN_REFUSAL)):
+                    self.action(replay, 'open', row=REPLY)
+                self.assertEqual(replay.keys, [])
+
+    def test_open_refuses_while_codex_loads_more(self):
+        loading = frame('loading_more_120')
+        section = center.parse(loading)['sections'][0]
+        row = {'section': section['title'], 'name': section['rows'][0]['name'], 'occurrence': 0}
+        self.assertEqual(open_refusal(loading, row), OPEN_REFUSAL)
+        replay = Replay(loading, loading)
+        with self.assertRaisesRegex(center.Changed, re.escape(OPEN_REFUSAL)):
+            self.action(replay, 'open', row=row)
+        self.assertEqual(replay.keys, [])
 
     def test_open_checks_the_details_identity_before_enter(self):
         screen = complete_frame('all_120')
@@ -551,8 +579,9 @@ class ActionTests(unittest.TestCase):
     def test_open_rechecks_completeness_and_details_title_before_enter(self):
         full = complete_frame('all_120')
         start = complete_frame('cursor_up2_120')
-        for changed in (frame('all_120'), full.replace('Reply ready\x1b[0m', 'Another task\x1b[0m', 1)):
-            with self.subTest(show_more=center.parse(changed)['show_more']):
+        for changed in (full.replace('      \x1b[2mTasks', '  \x1b[2m↓\x1b[0m   \x1b[2mTasks', 1),
+                        full.replace('Reply ready\x1b[0m', 'Another task\x1b[0m', 1)):
+            with self.subTest(more_below=center.parse(changed)['more_below']):
                 self.assertEqual(center.parse(changed)['digest'], center.parse(full)['digest'])
                 self.assertIsNone(open_refusal(full, REPLY))
                 self.assertEqual(open_refusal(changed, REPLY), OPEN_REFUSAL)
@@ -666,6 +695,16 @@ class ActionTests(unittest.TestCase):
             self.action(replay, 'more')
         self.assertEqual(replay.keys, ['Enter'])
         self.assertEqual(replay.captures, 2 + center.SETTLE)
+
+    def test_more_sends_no_key_while_codex_loads(self):
+        # The reviewer's cases: the request starts on "Loading more…", or Show more turns into it before Enter.
+        before = frame('cursor_show_more_120')
+        for frames in ((frame('loading_more_120'),), (before, frame('loading_more_120'))):
+            with self.subTest(frames=len(frames)):
+                replay = Replay(*frames)
+                with self.assertRaisesRegex(center.Changed, 'still loading more tasks'):
+                    self.action(replay, 'more')
+                self.assertEqual(replay.keys, [])
 
     def test_more_waits_while_codex_shows_loading_more(self):
         # The live "Loading more…" frame comes from another list, so its digest differs: only the loading flag may
@@ -810,6 +849,8 @@ class RouteTests(unittest.TestCase):
             self.assertTrue(lock.locked())
             self.assertEqual(config, entry)
             calls.append('recheck')
+            if isinstance(live_entry, Exception):
+                raise live_entry
             return live_entry
 
         def act(config, supplied):
@@ -834,6 +875,7 @@ class RouteTests(unittest.TestCase):
             {'digest': 'z' * 64}, {'digest': None}, {'action': 'open', 'row': []},
             {'action': 'open', 'row': REPLY, 'identity': 'z' * 64},
             {'action': 'open', 'row': REPLY, 'identity': 64},
+            {'action': 'open', 'row': REPLY, 'identity': None},
             {'action': 'select', 'row': REPLY, 'identity': None},
             {'action': 'new', 'identity': None, 'folder': None},
             {'action': 'new'}, {'action': 'new', 'folder': []},
@@ -852,8 +894,9 @@ class RouteTests(unittest.TestCase):
 
     def test_open_identity_and_new_folder_payloads(self):
         for body in (
-            {'action': 'open', 'row': REPLY}, {'action': 'open', 'row': REPLY, 'identity': None},
-            {'action': 'open', 'row': REPLY, 'identity': 'aF' * 32},
+            {'action': 'open', 'row': REPLY, 'digest': '0' * 64},
+            {'action': 'open', 'row': REPLY, 'digest': '0' * 64, 'identity': None},
+            {'action': 'open', 'row': REPLY, 'digest': 'aF' * 32, 'identity': 'aF' * 32},
             {'action': 'new', 'folder': '/srv/work'},
         ):
             with self.subTest(body=body):
@@ -867,8 +910,19 @@ class RouteTests(unittest.TestCase):
                                  ((409, error), ['verify', 'recheck']))
                 self.assertEqual(self.post(action=action, state='locked', switch_to=dict(ENTRY, pending_conversation=True)),
                                  ((409, error), ['verify', 'recheck']))
-                self.assertEqual(self.post(action=action, state='locked'),
-                                 ((200, {'accepted': True}), ['verify', 'recheck', 'act']))
+                # The reviewer's case: the same thread, but only a guess names it.
+                unproven = {'error': 'Tether cannot confirm which Codex conversation this tab shows. Use the terminal view.'}
+                for live in (dict(ENTRY, codex_binding='guess', codex_unresolved=True), dict(ENTRY, codex_binding='guess'),
+                             dict(ENTRY, codex_binding='title', codex_unresolved=True), ENTRY):
+                    self.assertEqual(self.post(action=action, state='locked', switch_to=live),
+                                     ((409, unproven), ['verify', 'recheck']))
+                for failure in (OSError('no /proc'), subprocess.TimeoutExpired('tmux', 5), ValueError('bad pane')):
+                    self.assertEqual(self.post(action=action, state='locked', switch_to=failure),
+                                     ((409, {'error': 'Tether could not check the Codex conversation. Try again.'}),
+                                      ['verify', 'recheck']))
+                for binding in ('open', 'title'):
+                    self.assertEqual(self.post(action=action, state='locked', switch_to=dict(ENTRY, codex_binding=binding)),
+                                     ((200, {'accepted': True}), ['verify', 'recheck', 'act']))
 
     def test_navigation_does_not_recheck_the_conversation(self):
         for body in ({'action': 'filter', 'name': 'Ready'}, {'action': 'new', 'folder': '/srv/work'}):

@@ -1,6 +1,6 @@
 // Codex's full-screen "Agent command center" (/agents, or ← in an empty message box), read from the screen by
 // server/codex_command_center.py. Every tap is one action that the server checks against a fresh screen first.
-import { useEffect, useRef, useState } from 'react'
+import { useEffect, useId, useRef, useState } from 'react'
 import type { CenterAction, CenterRequest, CenterRow, CommandCenter } from './api'
 import { Linked } from './Messages'
 import { rovingRows, useRovingStop } from './rovingRows'
@@ -34,8 +34,11 @@ export function CommandCenterCard({ center, disabled, onAction }: { center: Comm
   }, [selectedKey])
 
   // A null action shows the key but does nothing: Open with no marked task.
-  const button = (id: string, label: string, kbd: string, action: CenterAction | null, primary = false) =>
-    <button key={id} type="button" className={primary ? 'primary' : ''} aria-disabled={off || !action || undefined} aria-busy={busy === id || undefined}
+  const why = useId()
+  // A key that cannot act loses its primary look and points at the note that says why.
+  const button = (id: string, label: string, kbd: string, action: CenterAction | null, primary = false, note?: string) =>
+    <button key={id} type="button" className={primary && action ? 'primary' : ''} aria-disabled={off || !action || undefined} aria-busy={busy === id || undefined}
+      aria-describedby={!action && note ? note : undefined}
       onClick={() => { if (action) void act(id, action) }}><span>{busy === id ? `${label}…` : label}</span><kbd>{kbd}</kbd></button>
   const error = failed && <p className="info-error dlg-error" role="alert">{failed}</p>
 
@@ -101,13 +104,13 @@ export function CommandCenterCard({ center, disabled, onAction }: { center: Comm
       <button type="button" className="cc-link" aria-disabled={off || undefined} aria-busy={busy === 'group' || undefined} onClick={() => void act('group', { action: 'group' })}>{busy === 'group' ? 'Changing…' : 'Change'}</button></p>}
     {/* The keys come before the list: the dock is short, and Back to chat must show without scrolling. */}
     <div className="info-actions dlg-actions cc-actions" role="group" aria-label="Task actions">
-      {button('open', selected ? `Open “${selected.row.name}”` : 'Open task', 'Enter', selected && !refusal ? { action: 'open', row: { section: selected.section, name: selected.row.name, occurrence: selected.row.occurrence }, digest: center.digest, identity: details?.identity ?? null } : null, true)}
-      {button('new', folder ? `New task in ${folder}` : 'New task', 'N', project ? { action: 'new', folder: project } : null)}
+      {button('open', selected ? `Open “${selected.row.name}”` : 'Open task', 'Enter', selected && !refusal ? { action: 'open', row: { section: selected.section, name: selected.row.name, occurrence: selected.row.occurrence }, digest: center.digest, identity: details?.identity ?? null } : null, true, refusal ? `${why}-open` : undefined)}
+      {button('new', folder ? `New task in ${folder}` : 'New task', 'N', project ? { action: 'new', folder: project } : null, false, `${why}-new`)}
       {center.back && button('back', 'Back to chat', 'Esc', { action: 'back' })}
     </div>
     {/* Why a key is off, next to the keys. */}
-    {refusal && <p className="dlg-text dim cc-why">{refusal}</p>}
-    {!project && <p className="dlg-text dim cc-why">Codex does not show which folder a new task starts in. Mark a task, or widen the terminal so Codex shows its details.</p>}
+    {refusal && <p id={`${why}-open`} className="dlg-text dim cc-why">{refusal}</p>}
+    {!project && <p id={`${why}-new`} className="dlg-text dim cc-why">Codex does not show which folder a new task starts in. Mark a task, or widen the terminal so Codex shows its details.</p>}
     {error}
     <div className={details ? "cc-body" : "cc-body solo"}>
       <ul ref={list} className="dlg-list cc-list" aria-label={filter ? `Tasks: ${filter}` : 'Tasks'} onKeyDown={rovingRows} onFocus={roving.onFocus}>
@@ -120,7 +123,7 @@ export function CommandCenterCard({ center, disabled, onAction }: { center: Comm
           ...section.rows.map(item => row(section.title, item))])}
         {center.more_below && scroll('Down')}
         {center.show_more && <li className="dlg-more"><button type="button" data-row="more" tabIndex={tab('more')} className={center.show_more.selected ? 'current' : ''} aria-current={center.show_more.selected || undefined}
-          aria-disabled={off || undefined} aria-busy={busy === 'more' || undefined} onClick={() => void act('more', { action: 'more' })}>{busy === 'more' || center.show_more.loading ? 'Loading…' : 'Show more tasks'}</button></li>}
+          aria-disabled={off || center.show_more.loading || undefined} aria-busy={busy === 'more' || center.show_more.loading || undefined} onClick={() => { if (!center.show_more?.loading) void act('more', { action: 'more' }) }}>{busy === 'more' || center.show_more.loading ? 'Loading…' : 'Show more tasks'}</button></li>}
       </ul>
       {details && <section className="cc-details" aria-label="Task details">
         <h3 className="dlg-heading">{details.title}</h3>

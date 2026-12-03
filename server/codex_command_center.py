@@ -171,6 +171,10 @@ def _column_index(text, column):
 def _open_refusal(center, target):
     # ~/.codex/agents/ contains agent definitions. state_5.sqlite, the session index and rollouts
     # store thread IDs, but the Codex 0.172.0 command center renders a name or preview without its ID.
+    # Codex acts on the thread id under its cursor. Behind "Show more" (and "Loading more…") a task with the same title
+    # can replace the visible row without changing the digest, and Codex's own store cannot prove the count: the list
+    # also holds live rows with no store row, and renames reach the screen late (B832 round 4 research, rust-v0.172.0
+    # agents_overview_discovery.rs and agents_overview_threads.rs). So Open needs every task of the list on screen.
     if (center['more_above'] or center['more_below'] or center['show_more'] is not None
             # "1 of 5" under a filter is complete for that filter: only a count above the visible rows is cut.
             or any(section['count'] != len(section['rows']) for section in center['sections'])):
@@ -356,7 +360,8 @@ def validate(body):
     session, thread = body.get('session'), body.get('thread')
     if not isinstance(session, str) or not re.fullmatch(r'%[0-9]+', session) or (thread is not None and not _clean(thread)):
         raise ValueError('Select a Codex tab.')
-    if 'digest' in body and (not isinstance(body['digest'], str) or not HEX_DIGEST.fullmatch(body['digest'])):
+    # Open must name the list it was picked from: act() refuses Enter when the loaded rows changed.
+    if ('digest' in body or action == 'open') and (not isinstance(body.get('digest'), str) or not HEX_DIGEST.fullmatch(body['digest'])):
         raise ValueError('Invalid command center digest.')
     identity = body.get('identity')
     if action == 'open' and identity is not None and (not isinstance(identity, str) or not HEX_DIGEST.fullmatch(identity)):
@@ -526,10 +531,19 @@ def act(entry, body, run=subprocess.run, sleep=time.sleep):
     elif action in ROW_ACTIONS or action == 'more':
         row = body.get('row')
         target = (row['section'], row['name'], row['occurrence']) if action in ROW_ACTIONS else None
+
+        def loading(result):
+            # Codex 0.172.0 shows "Loading more…" while a page loads; a key then would queue behind it. Refuse before
+            # any key, on the first frame and on the frame read just before Enter.
+            if action == 'more' and (result['show_more'] or {}).get('loading'):
+                raise changed('Codex is still loading more tasks. Wait for the list, then try again')
+
+        loading(center)
         move(center, target)
         if action == 'select':
             return
         center = check(_parse(capture()))
+        loading(center)
         positions = _positions(center)
         if (target, True) not in positions:
             raise changed('The task list changed. Pick the task again.')
