@@ -748,6 +748,8 @@ def discover(config, run, *, repair_zoom=True):
                 entry['friday_draft'] = True
             elif role == FRIDAY_THINK_ROLE:
                 entry['friday_think'] = True
+            elif role == 'canary':
+                entry['canary'] = True
             elif role in ('coordinator', 'coordinator-needs', 'coordinator-off'):
                 entry['coordinator'] = role.partition('-')[2] or 'all'  # the session's coordinator tab and what it gets (coordinator.py)
             live = registered.get(owner) if agent == 'claude' else None

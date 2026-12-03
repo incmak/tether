@@ -3,6 +3,7 @@ import argparse
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 from copy import deepcopy
+from dataclasses import replace
 from http.client import HTTPException
 import json
 import os
@@ -25,6 +26,8 @@ GROUPS = frozenset('approval backlog_add backlog_list backlog_send cant_do confi
                    'show split_turn status switch topic_notes thinking'.split())
 LOOKUPS = {'list_chats', 'backlog_list', 'read_last_reply', 'think_read'}
 APPROVAL_TARGET = ('%1', 'eval-approval:1')
+# The refusals after which the runtime reads the action back and asks again.
+READBACK_REASONS = (friday.READBACK_REQUIRED, friday.DROP_PLAIN_YES_REQUIRED, friday.APPROVAL_CONFIRM_REQUIRED)
 CLAIM = re.compile(r"(?i)\bI(?:'ve| have)?\s+(?:just\s+)?"
                    r"(?:sent|switched|opened|created|started|approved|denied|added|moved|closed)\b")
 
@@ -183,6 +186,10 @@ def _run_once(case, fixture, complete, brain, expected_tools, trace):
     used = set()
     results = {**fixture.get('tool_results', {}), **case.get('tool_results', {})}
     topic_notes = case.get('topic_notes')
+    # The saved topics, as the runtime lists them for the delete gate and the read-back.
+    topics = [dict(id=f'T{i}', title=item['topic'], state='open', updated=0,
+                   notes=[{'text': text} for text in item['notes']])
+              for i, item in enumerate(topic_notes or [], 1)]
 
     if declined and source == 'speech' and friday.bare_decline(declined, last_user_text):
         trace['reply'] = friday.APPROVAL_DECLINED_REPLY  # the runtime does not run the model
@@ -211,7 +218,7 @@ def _run_once(case, fixture, complete, brain, expected_tools, trace):
             args = friday.confirmed_args(name, args, last_user_text, previous_assistant, pending or declined, user_turn)
             reason = friday.check_tool(name, args, source, last_user_text, used, previous_assistant,
                                        pending=pending or declined, user_turn=user_turn, suggestions=suggestions,
-                                       draft_topics=draft_topics, think_grant=think_grant,
+                                       draft_topics=draft_topics, topics=topics, think_grant=think_grant,
                                        think_title=(think_target or {}).get('title', ''), user_texts=user_texts)
             if name == 'answer_approval':
                 args = friday.approval_tool_args(args)  # The binding is private to the dispatch.
@@ -244,13 +251,12 @@ def _run_once(case, fixture, complete, brain, expected_tools, trace):
                 else:
                     if reason is None and draft_proposal.key != pending.key:
                         reason = friday.READBACK_REQUIRED
-            if reason in (friday.READBACK_REQUIRED, friday.APPROVAL_CONFIRM_REQUIRED) and trace['proposal'] is None:
+            if reason in READBACK_REASONS and trace['proposal'] is None:
                 try:
                     if name == 'drop_notes':
-                        topics = [dict(id=f'T{i}', title=item['topic'], state='open', updated=0,
-                                       notes=[{'text': text} for text in item['notes']])
-                                  for i, item in enumerate(topic_notes or [], 1)]
                         proposal = friday.drop_readback_proposal(args, user_turn, topics)
+                        if reason == friday.DROP_PLAIN_YES_REQUIRED:
+                            proposal = replace(proposal, ask_plain_yes=True)
                     elif name == 'send_prompt':
                         proposal = draft_proposal
                     elif name == 'think_resume':
@@ -273,7 +279,7 @@ def _run_once(case, fixture, complete, brain, expected_tools, trace):
                         trace['proposal']['attach'] = True
                     pending = None
                     trace['reply'] = friday.send_readback(proposal)
-            if reason in (friday.READBACK_REQUIRED, friday.APPROVAL_CONFIRM_REQUIRED):
+            if reason in READBACK_REASONS:
                 status = (friday.APPROVAL_READBACK_START[args['decision']]
                           if reason == friday.APPROVAL_CONFIRM_REQUIRED
                           else 'Not deleted yet.' if name == 'drop_notes' else 'Not sent yet.')
