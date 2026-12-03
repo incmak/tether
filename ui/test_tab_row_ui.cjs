@@ -5,7 +5,7 @@ const { getBrowser } = require('./browser_test_helper.cjs')
 const { checkStackPaint, open, pill, tab } = require('./test_stack_groups_ui.cjs')
 
 const viewport = { width: 1366, height: 800 }
-const workspaceTabs = '.workspace > .workspace-tabs'
+const workspaceTabs = '.desktop-top-tabs > .workspace-tabs'
 const tools = '.slots > .slot .workspace-slot-tools'
 
 async function fixture(browser, options) {
@@ -26,7 +26,7 @@ test('one workspace tab row serves one to four slots', async t => {
         assert.equal(await row.locator('.stack-pill').count(), 4)
         assert.equal(await page.locator('.slots .pane-tabs').count(), 0)
         assert.equal(await page.locator(tools).count(), count)
-        const body = await row.boundingBox()
+        const body = await page.locator('.desktop-top-tabs').boundingBox()
         assert.equal(body.height, 36)
         const add = await row.locator('.tab-add').boundingBox()
         assert.equal(add.width, 28)
@@ -409,7 +409,7 @@ test('Recent strip shares the tab sizing and remembers its mode, with keyboard, 
   await mode('Strip').click()
   assert.equal(await toggle.getAttribute('aria-expanded'), 'false')
   await toggle.click()
-  const shell = page.locator('.workspace > .recent-tabs-row')
+  const shell = page.locator('.desktop-top-tabs > .recent-tabs-row')
   const strip = shell.getByRole('toolbar', { name: 'Recent tabs', exact: true })
   const active = strip.locator('.workspace-tab-cell[data-current]')
   await active.waitFor()
@@ -480,7 +480,7 @@ test('Recent strip session names are readable on both current and inactive tabs'
         theme, prefsOverrides: { recentTabs: ['%1', '%2', '%3'], recentMode: 'strip', recentStrip: true },
       })
       try {
-        const row = page.locator('.workspace > .recent-tabs-row')
+        const row = page.locator('.desktop-top-tabs > .recent-tabs-row')
         const captions = row.locator('.recent-tab-label small')
         await captions.first().waitFor()
         assert.equal((await row.boundingBox()).height, 32)

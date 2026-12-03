@@ -48,7 +48,7 @@ import { resumeChat } from './ChatPicker'
 import type { ChatAgent } from './api'
 import { Chat } from './Chat'
 import type { SlotControls } from './Chat'
-import { SlotPicker, Workspace } from './Workspace'
+import { RecentStrip, SlotPicker, Workspace } from './Workspace'
 import { RecentTabs } from './RecentTabs'
 import { RecentChooser } from './RecentChooser'
 import { recordRecent, removeRecent, shownRecent } from './recentTabs'
@@ -75,7 +75,7 @@ import { Shortcuts } from './Shortcuts'
 import { UndoCenter } from './Undo'
 import { IS_MAC, toggleTerminal, toggleVoice } from './keys'
 import { copyPaneName, nameKindOf } from './CopyNames'
-import { LayoutChoices, Rail } from './Rail'
+import { DesktopLead, DesktopTopTabs, LayoutChoices, Rail } from './Rail'
 import type { Screen } from './Rail'
 import { mentionText } from './fileWrites'
 import type { FilesTarget } from './Explorer'
@@ -103,7 +103,7 @@ import './CompactChat.css'
 import './screens.css'
 import './TitleBar.css'
 import './WorkspaceTabs.css'
-import { useTitlebarSides, useWindowControls } from './titlebar'
+import { useTitlebarGeometry, useWindowControls } from './titlebar'
 import { PanelHandles } from './PanelHandles'
 import { decisions as workDecisions, itemsByPane, useWork } from './work'
 import { DecisionsGroup, useDecisionAnswers } from './WorkItems'
@@ -1229,7 +1229,7 @@ function App() {
   // Panel sizes and closed panels (PanelHandles.tsx), per layout on this device. Only the wide workspace uses them.
   const panelsOn = wide && !!view && !home && !files && !share
   const width = useSyncExternalStore(subscribeViewportWidth, viewportWidth)
-  const titlebar = useTitlebarSides()
+  const titlebar = useTitlebarGeometry()
   const gap = lookGrid ? lookShown.style.gap : 0
   const glass = deviceLook.surface === 'glass'
   const savedSizes = prefs.panelSizes[lookId]
@@ -1274,7 +1274,10 @@ function App() {
   const blur = glass && typeof deviceLook.blur === 'number' ? Math.min(40, Math.max(0, Math.round(deviceLook.blur))) : undefined
   const photoStage = usePhotoStage(api, photo ? deviceLook.photo : undefined, update)
   const glassVars = { ...tint ? { '--g-tint': tint } : {}, ...photoStage, ...fill !== undefined ? { '--g-alpha': `${Math.round(fill * 100)}%` } : {}, ...blur !== undefined ? { '--g-blur': `${blur}px` } : {} }
-  const shellStyle = Object.keys(glassVars).length ? { ...lookStyle, ...glassVars } as CSSProperties : lookStyle
+  const titlebarVars = wide && titlebar ? {
+    '--desktop-wco-l': `${titlebar.left}px`, '--desktop-wco-r': `${titlebar.right}px`, '--desktop-wco-h': `${titlebar.height}px`,
+  } : undefined
+  const shellStyle = titlebarVars || Object.keys(glassVars).length ? { ...lookStyle, ...glassVars, ...titlebarVars } as CSSProperties : lookStyle
   const backdrop = deviceLook.backdrop === 'photo' ? (photo ? 'photo' : 'ember') : ['graphite', 'dusk', 'colour'].includes(deviceLook.backdrop) ? deviceLook.backdrop : 'ember'
   const lookAttrs = {
     ...variantAttrs(lookKeep ? { ...lookShown, variants: undefined } : lookShown),
@@ -1313,7 +1316,12 @@ function App() {
   // The bare workspace shows this one chat. Build it during render, not in a slot callback:
   // the React Compiler lint then reads App as before and keeps checking it.
   const bareChat = pane && !view ? chatFor(pane) : null
+  const recentStrip = recentOpen && recentTabs ? <RecentStrip onHide={hideRecent}
+    choices={<LayoutChoices desk={desk} zoomed={zoomed && multi} onCount={setCount} />}
+    strip={<RecentTabs {...recentTabs} fit={sharedTabs ? prefs.tabFit : undefined} />} /> : undefined
   return <WordsContext.Provider value={words}><main ref={shellRef} className={shellClass} data-tablet-panel={tablet && !tabletPanelShown ? 'closed' : undefined} style={shellStyle} {...lookAttrs}>
+    {wide && <DesktopLead panelOpen={desk.sidebar} catchUp={waitCount(visiblePanes, now, prefs.attention)}
+      onToggle={() => setDesk({ sidebar: !desk.sidebar })} />}
     {wide && <Rail api={api} screen={home ? 'home' : screen} desk={desk}
       workspace={view && pane && !home && !files && !share ? {
         pane, zoomed: zoomed && multi, onCount: setCount,
@@ -1321,11 +1329,11 @@ function App() {
         recent: { open: recentOpen, onToggle: toggleRecent },
         onSplit: direction => void split(direction), setPanels, onSideChat: () => void sideChat(),
       } : undefined}
-      waiting={waitingCount} now={now} catchUp={waitCount(visiblePanes, now, prefs.attention)} inboxCount={inbox.length + decisionCount}
+      waiting={waitingCount} now={now} inboxCount={inbox.length + decisionCount}
       oldest={waiting.length ? { count: waiting.length, onOpen: () => openPane(waiting[0].pane) } : undefined}
       loading={loading} error={error} sessions={sessions} selected={openId} onOpenPane={openPane}
       onScreen={chooseScreen} onLive={openLive} layoutButton={layoutButton}
-      onToggleSidebar={() => setDesk({ sidebar: !desk.sidebar })} onToggleInbox={() => setDesk({ inbox: !desk.inbox })}
+      onToggleInbox={() => setDesk({ inbox: !desk.inbox })}
       onBacklog={sidebarProps.onBacklog} reminders={sidebarProps.reminders} work={workLinks}
       usageOpen={planSheet} onUsage={() => setPlanSheet(true)} onSettings={sidebarProps.onSettings} />}
     {tablet && phoneNavigation && <TabletRail api={api} navigation={phoneNavigation} panelOpen={tabletPanelShown} onTogglePanel={toggleTabletPanel}
@@ -1336,7 +1344,9 @@ function App() {
       <Sidebar {...sidebarProps} compact={compactChrome} onDropStack={view && !home ? moveTabToStack : undefined} />
     </aside>
     <dialog {...drawerModal} className="drawer" aria-label="Sessions" onClick={event => { const box = event.currentTarget.getBoundingClientRect(); if (event.target === event.currentTarget && (event.clientX > box.right || event.clientX < box.left || event.clientY < box.top || event.clientY > box.bottom)) setDrawer(false) }} onClose={() => setDrawerPresent(false)}>{(drawer || drawerPresent) && <Sidebar {...sidebarProps} onSharedUsage={onSharedUsage} onClose={() => setDrawer(false)} />}</dialog>
-    {pane && <Workspace bare={!view} layout={desk} slots={view ? slotPanes : [pane]} focus={view?.focus ?? 0} zoomed={!!view && zoomed && multi} tabs={workspaceRow}
+    {wide && <DesktopTopTabs recent={recentStrip} columnOrder={columnNames}>{workspaceRow}</DesktopTopTabs>}
+    {pane && <Workspace bare={!view} layout={desk} slots={view ? slotPanes : [pane]} focus={view?.focus ?? 0} zoomed={!!view && zoomed && multi}
+      tabs={wide ? undefined : workspaceRow} tabsOnTop={wide && !!workspaceRow}
       onFocus={focusSlot} onLayout={setDesk}
       renderSlot={view ? (target, index, shown) => chatFor(target, shown > 1 || (zoomed && multi) ? {
         index, zoomed, onZoom: toggleZoom, onClose: () => closeSlot(index), onPick: () => setPicking(index),
@@ -1344,9 +1354,7 @@ function App() {
         onDragStart: event => { event.dataTransfer.setData(DRAG_SLOT, String(index)); event.dataTransfer.effectAllowed = 'move' },
       } : undefined, showDesktopChips) : () => bareChat}
       onDropPane={dropPane} onDropSession={dropSession} onDropChat={dropChat} onSwap={swap}
-      recent={recentOpen && recentTabs ? { onHide: hideRecent,
-        choices: <LayoutChoices desk={desk} zoomed={zoomed && multi} onCount={setCount} />,
-        strip: <RecentTabs {...recentTabs} fit={sharedTabs ? prefs.tabFit : undefined} /> } : undefined}
+      recent={wide ? undefined : recentStrip}
       panels={view ? <PanelColumn api={api} desk={desk} pane={pane} setPanels={setPanels} renderChat={(id, panel) => { const target = panes.find(item => item.id === id); return target ? chatFor(target, undefined, undefined, panel) : null }} /> : undefined} />}
     {pane && view && wide && <BrowserFloat api={api} pane={pane} onDock={dockBrowser} onClose={() => { if (hasPanel(panelCols(desk), 'browser')) togglePanelKind(setPanels, 'browser') }} />}
     {showPanel('waiting') && <WaitingPanel api={api} cards={groups.needs} asks={(prefs.attention && (waiting.length || review)) || reminderEntry ? <WaitingBox items={waiting} sessions={sessions} selected={openId} limit={0} sort={waitSort} review={prefs.attention ? review : undefined} reminder={reminderEntry} onOpen={openPane} onDeck={() => setDeck(true)} /> : undefined} edge={lookShown.grid.columns.some(column => (column.top === 'waiting' || column.bottom === 'waiting') && (column.main !== 'sessions' || desk.sidebar))} onOpen={openPane} onUpdate={() => void refresh()} />}

@@ -1,4 +1,4 @@
-import { useState, type MouseEvent, type ReactNode, type Ref } from 'react'
+import { useLayoutEffect, useRef, useState, type MouseEvent, type ReactNode, type Ref } from 'react'
 import {
   AudioLines, BellRing, Check, ClipboardList, Columns2, Columns3, Folder,
   Hand, Home, Images, Inbox, LayoutDashboard, LayoutGrid, ListFilter, MessageCircle, PanelLeft, PanelsTopLeft,
@@ -57,7 +57,6 @@ interface RailProps {
   workspace?: RailWorkspace
   waiting: number
   now: number
-  catchUp: number
   inboxCount: number
   oldest?: { count: number; onOpen: () => void }
   loading: boolean
@@ -68,7 +67,6 @@ interface RailProps {
   onScreen: (screen: Screen) => void
   onLive: () => void
   layoutButton: Ref<HTMLButtonElement>
-  onToggleSidebar: () => void
   onToggleInbox: () => void
   onBacklog: () => void
   reminders: { due: number; onOpen: () => void }
@@ -80,6 +78,59 @@ interface RailProps {
 
 function Figure({ children, count = 0 }: { children: ReactNode; count?: number }) {
   return <span className="desktop-rail-figure" aria-hidden="true">{children}{count > 0 && <span className="desktop-rail-badge">{count > 99 ? '99+' : count}</span>}</span>
+}
+
+export function DesktopLead({ panelOpen, catchUp, onToggle }: { panelOpen: boolean; catchUp: number; onToggle: () => void }) {
+  return <div className="desktop-top-lead">
+    <button type="button" className="desktop-panel-toggle"
+      aria-label={!panelOpen && catchUp ? `Sessions panel, ${catchUp} in Catch up` : 'Sessions panel'}
+      title={`Sessions panel (${keyLabel('⌘B')})`} aria-expanded={panelOpen} aria-controls="desktop-sessions" onClick={onToggle}>
+      <Figure count={panelOpen ? 0 : catchUp}><PanelLeft size={18} /></Figure>
+    </button>
+    <HistoryButtons />
+  </div>
+}
+
+export function DesktopTopTabs({ children, recent, columnOrder }: { children: ReactNode; recent: ReactNode; columnOrder: string }) {
+  const ref = useRef<HTMLDivElement>(null)
+  const hasTabs = !!children
+  const hasRecent = !!recent
+  useLayoutEffect(() => {
+    const row = ref.current
+    const shell = row?.parentElement
+    if (!row || !shell) return
+    const sidebar = shell.querySelector(':scope > .sidebar')
+    const workspace = hasTabs || hasRecent ? shell.querySelector<HTMLElement>(':scope > .workspace') : null
+    const strip = row.querySelector(':scope > .recent-tabs-row')
+    const properties = ['--desktop-panel-edge', '--desktop-workspace-inset', '--desktop-recent-top', '--desktop-recent-left', '--desktop-recent-height']
+    const align = () => {
+      const bounds = shell.getBoundingClientRect()
+      const panel = sidebar?.getBoundingClientRect()
+      const chat = workspace?.getBoundingClientRect()
+      const left = panel?.width ? (chat?.left ?? panel.right) - bounds.left : 0
+      const right = chat ? bounds.right - chat.right : 0
+      shell.style.setProperty('--desktop-panel-edge', `${left}px`)
+      shell.style.setProperty('--desktop-workspace-inset', `${right}px`)
+      if (strip && workspace && chat) {
+        const origin = row.getBoundingClientRect()
+        shell.style.setProperty('--desktop-recent-top', `${chat.top + workspace.clientTop - origin.top}px`)
+        shell.style.setProperty('--desktop-recent-left', `${chat.left + workspace.clientLeft - origin.left}px`)
+        shell.style.setProperty('--desktop-recent-height', `${strip.getBoundingClientRect().height}px`)
+      }
+    }
+    // Live panel resizing changes the chat track before the new width is saved.
+    const sizes = new ResizeObserver(align)
+    sizes.observe(shell)
+    if (sidebar) sizes.observe(sidebar)
+    if (workspace) sizes.observe(workspace)
+    if (strip) sizes.observe(strip)
+    align()
+    return () => {
+      sizes.disconnect()
+      for (const property of properties) shell.style.removeProperty(property)
+    }
+  }, [hasTabs, hasRecent, columnOrder])
+  return <div className="desktop-top-tabs" ref={ref}>{recent}{children}</div>
 }
 
 function menuAnchor(event: MouseEvent<HTMLButtonElement>): Anchor {
@@ -163,8 +214,8 @@ function PanelsMenu({ at, workspace, desk, close }: { at: Anchor; workspace: Rai
   </PopMenu>
 }
 
-export function Rail({ api, screen, desk, workspace, waiting, now, catchUp, inboxCount, oldest, loading, error, sessions, selected,
-  onOpenPane, onScreen, onLive, layoutButton, onToggleSidebar, onToggleInbox, onBacklog, reminders, work, usageOpen, onUsage, onSettings }: RailProps) {
+export function Rail({ api, screen, desk, workspace, waiting, now, inboxCount, oldest, loading, error, sessions, selected,
+  onOpenPane, onScreen, onLive, layoutButton, onToggleInbox, onBacklog, reminders, work, usageOpen, onUsage, onSettings }: RailProps) {
   const [menu, setMenu] = useState<{ kind: 'layout' | 'panels' | 'running'; at: Anchor } | null>(null)
   const close = () => setMenu(null)
   const { open: backlog, fresh } = useBacklogNews(api)
@@ -185,14 +236,6 @@ export function Rail({ api, screen, desk, workspace, waiting, now, catchUp, inbo
   const connectionName = error ? 'Reconnecting…' : loading ? 'Connecting…' : null
   return <>
     <nav className="app-rail" aria-label="Tether">
-      <div className="desktop-rail-panel">
-        <button type="button" className="app-rail-button"
-          aria-label={!desk.sidebar && catchUp ? `Sessions panel, ${catchUp} in Catch up` : 'Sessions panel'}
-          title={`Sessions panel (${keyLabel('⌘B')})`} aria-expanded={desk.sidebar} aria-controls="desktop-sessions" onClick={onToggleSidebar}>
-          <Figure count={desk.sidebar ? 0 : catchUp}><PanelLeft /></Figure>
-        </button>
-      </div>
-      <HistoryButtons className="app-rail-history" />
       <div className="desktop-rail-scroll">
         {SCREENS.map(({ id, label, key, icon: Icon }) =>
           <button key={id} type="button" className="app-rail-button" aria-label={id === 'home' && waiting ? `${label}, ${waiting} need you` : label}

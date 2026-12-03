@@ -18,6 +18,7 @@
 
 /* Floating panels. */
 .app-shell[data-gap] { gap: var(--l-gap); padding: var(--l-gap); background: var(--bg); }
+.app-shell.with-rail[data-gap] { padding-top: calc(var(--desktop-row-height) + var(--l-gap)); }
 .app-shell[data-gap] > :is(.app-rail, .sidebar, .workspace, .inbox, .l-panel) { border: 1px solid var(--line); border-radius: var(--l-radius); overflow: clip; }
 .app-shell[data-gap] > .workspace { background: var(--surface); }
 

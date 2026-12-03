@@ -44,7 +44,7 @@ export function RecentTabs({ panes, selected, sessions, onOpen, onRemove, fit }:
     before.current = { ids: now, lost: undefined }
     if (!lost || now.includes(lost) || buttons.current.get(lost)?.isConnected) return
     const next = now[Math.min(old.indexOf(lost), now.length - 1)]
-    const target = next ? buttons.current.get(next) : strip.current?.closest('.workspace')?.querySelector<HTMLButtonElement>('.recent-toggle')
+    const target = next ? buttons.current.get(next) : strip.current?.closest('.recent-tabs-row')?.querySelector<HTMLButtonElement>('.recent-toggle')
     target?.focus()
   })
 
@@ -59,7 +59,7 @@ export function RecentTabs({ panes, selected, sessions, onOpen, onRemove, fit }:
       case 'Delete':
       case 'Backspace':
         if (panes.length > 1) focus(index < panes.length - 1 ? index + 1 : index - 1)
-        else event.currentTarget.closest('.workspace')?.querySelector<HTMLButtonElement>('.recent-toggle')?.focus()
+        else event.currentTarget.closest('.recent-tabs-row')?.querySelector<HTMLButtonElement>('.recent-toggle')?.focus()
         onRemove(panes[index].id)
         break
       default: return

@@ -89,8 +89,8 @@ async function fixture(context, server, options = {}) {
     if (navigator.connection) Object.defineProperty(navigator.connection, 'saveData', { value: true })
   }, preferences)
   if (options.overlay) await page.addInitScript(({ left, right, height }) => {
-    const overlay = Object.assign(new EventTarget(), { visible: true,
-      getTitlebarAreaRect: () => new DOMRect(left, 0, innerWidth - left - right, height),
+    const overlay = Object.assign(new EventTarget(), { visible: true, left, right, height,
+      getTitlebarAreaRect() { return new DOMRect(this.left, 0, innerWidth - this.left - this.right, this.height) },
     })
     Object.defineProperty(navigator, 'windowControlsOverlay', { value: overlay })
   }, options.overlay)
@@ -206,20 +206,20 @@ test('every desktop rail control and badge fits inside the rail', async t => {
         })) },
       } })
       const rail = page.locator('.app-rail')
-      const sessionsPanel = rail.getByRole('button', { name: 'Sessions panel', exact: true })
-      const inset = async () => {
-        const [box, button] = await Promise.all([rail.boundingBox(), sessionsPanel.boundingBox()])
-        return { top: button.y - box.y, side: Math.max(button.x - box.x, box.x + box.width - button.x - button.width) }
-      }
-      await visible(sessionsPanel)
-      const openInset = await inset()
-      t.diagnostic(`1366×768, Sessions open, top ${openInset.top}px, side ${openInset.side}px`)
-      if (openInset.top < openInset.side) failures.push(`Sessions open: ${JSON.stringify(openInset)}`)
+      const sessionsPanel = page.locator('.desktop-panel-toggle')
       await sessionsPanel.click()
-      const badges = [/^Sessions panel,/, /^Home,/, /^Needs you,/, /^Backlog,/, /^Reminders,/, /^Work board,/, /^Open the oldest waiting tab,/]
+      assert.match(await sessionsPanel.getAttribute('aria-label'), /^Sessions panel, \d+ in Catch up$/)
+      const countText = count > 99 ? /^99\+$/ : new RegExp(`^${count}$`)
+      const catchUp = sessionsPanel.locator('.desktop-rail-badge').filter({ hasText: countText })
+      await visible(catchUp)
+      assert.ok(await catchUp.evaluate(badge => {
+        const button = badge.closest('button').getBoundingClientRect(), box = badge.getBoundingClientRect()
+        return box.left >= button.left && box.right <= button.right && box.top >= button.top && box.bottom <= button.bottom
+      }))
+      const badges = [/^Home,/, /^Needs you,/, /^Backlog,/, /^Reminders,/, /^Work board,/, /^Open the oldest waiting tab,/]
       for (const name of badges) {
         const badge = rail.getByRole('button', { name }).locator('.desktop-rail-badge')
-        await visible(badge.filter({ hasText: count > 99 ? /^99\+$/ : new RegExp(`^${count}$`) }))
+        await visible(badge.filter({ hasText: countText }))
       }
       for (const [width, height] of [[1366, 768], [1280, 720]]) {
         await page.setViewportSize({ width, height })
@@ -239,10 +239,8 @@ test('every desktop rail control and badge fits inside the rail', async t => {
         const label = `${width}×${height} count ${count}`
         t.diagnostic(`${label}, minimum badge right inset ${geometry.badgeRight}px`)
         for (const { name, badge, insets, inButton } of geometry.bounds) {
-          if (!inButton || insets.some(px => px < 4)) failures.push(`${label}: ${name}${badge ? ' badge' : ''} ${insets.join(', ')} px`)
+          if (!inButton || insets[0] < 4 || insets[1] < 4 || insets[2] < 0) failures.push(`${label}: ${name}${badge ? ' badge' : ''} ${insets.join(', ')} px`)
         }
-        const [first] = geometry.bounds
-        if (first.insets[2] < Math.max(...first.insets.slice(0, 2))) failures.push(`${label}: Sessions top is smaller than its side inset`)
       }
       assert.deepEqual(errors, [])
     } finally {
@@ -252,26 +250,106 @@ test('every desktop rail control and badge fits inside the rail', async t => {
   assert.deepEqual(failures, [])
 })
 
-test('installed window keeps the same Sessions top inset below its controls', async t => {
+test('desktop top row puts five 28 px controls beside the tabs in both display modes', async t => {
   const server = await serverForTest()
   t.after(() => server.close())
   const browser = await getBrowser()
   t.after(() => browser.close())
-  const context = await browser.newContext({ viewport: { width: 1366, height: 768 }, serviceWorkers: 'block' })
-  t.after(() => context.close())
-  const overlay = { left: 96, right: 180, height: 38 }
-  const { page, errors } = await fixture(context, server, { overlay })
-  const rail = page.locator('.app-rail[data-wco="l"]')
-  const row = rail.locator('.desktop-rail-panel')
-  const button = row.getByRole('button', { name: 'Sessions panel', exact: true })
-  await visible(button)
-  const [railBox, rowBox, buttonBox] = await Promise.all([rail.boundingBox(), row.boundingBox(), button.boundingBox()])
-  const top = buttonBox.y - railBox.y
-  const side = railBox.x + railBox.width - buttonBox.x - buttonBox.width
-  t.diagnostic(`1366×768 installed window, top ${top}px, overlay ${overlay.height}px, side ${side}px`)
-  assert.equal(rowBox.height, overlay.height + 40)
-  assert.ok(top - overlay.height >= side)
-  assert.deepEqual(errors, [])
+  if (process.env.SHOTS) await mkdir(SHOTS, { recursive: true })
+  for (const [width, height, left, rowHeight, panelWidth] of [[1366, 800, 80, 38, 248], [1280, 720, 96, 42, 180]]) {
+    for (const installed of [false, true]) {
+      const overlay = installed ? { left, right: 118, height: rowHeight } : undefined
+      const context = await browser.newContext({ viewport: { width, height }, reducedMotion: 'reduce', serviceWorkers: 'block' })
+      try {
+        const { page, errors } = await fixture(context, server, { overlay, preferences: {
+          panelSizes: { classic: { sessions: panelWidth } }, tabFit: 'squeeze',
+        } })
+        await visible(page.locator('.workspace-tabs .workspace-stack-pill').first())
+        const lead = page.locator('.desktop-top-lead')
+        assert.equal(await lead.count(), 1, 'Desktop history and the Sessions toggle belong in the top row')
+        const toggle = lead.getByRole('button', { name: /^Sessions panel/ })
+        const undo = lead.getByRole('button', { name: 'Undo: Rename tab', exact: true })
+        await visible(undo)
+        const controls = lead.getByRole('button')
+        assert.deepEqual(await controls.evaluateAll(buttons => buttons.map(button => button.ariaLabel)),
+          ['Sessions panel', 'Back', 'Forward', 'Undo: Rename tab', 'Redo'])
+        assert.equal(await page.locator('.app-rail .history-step').count(), 0)
+        await toggle.focus()
+        for (const index of [1, 2, 3, 4]) {
+          await page.keyboard.press('Tab')
+          assert.ok(await controls.nth(index).evaluate(button => button === document.activeElement && button.matches(':focus-visible')))
+        }
+        await page.keyboard.press('Tab')
+        assert.ok(await page.locator('.app-rail button').first().evaluate(button => button === document.activeElement))
+        for (const open of [true, false]) {
+          if (!open) await toggle.click()
+          const sidebar = page.locator('#desktop-sessions')
+          if (open) await visible(sidebar)
+          else await hidden(sidebar)
+          for (const theme of ['light', 'dark']) {
+            await page.evaluate(value => { document.documentElement.dataset.theme = value }, theme)
+            const info = await lead.evaluate(el => {
+              const box = node => node.getBoundingClientRect().toJSON()
+              const css = node => getComputedStyle(node)
+              const region = node => css(node).appRegion || css(node).webkitAppRegion
+              const hit = node => {
+                const { x, y, width, height } = box(node)
+                return node.contains(document.elementFromPoint(x + width / 2, y + height / 2))
+              }
+              const row = document.querySelector('.desktop-top-tabs')
+              const tabControls = [...row.querySelectorAll('.recent-picker-toggle, .stack-pill, .tab-add')]
+              const line = node => css(node).borderBottom
+              return {
+                lead: box(el), row: box(row), sidebar: box(document.querySelector('#desktop-sessions')),
+                borders: [line(el), line(row)], region: region(el),
+                buttons: [...el.querySelectorAll('button')].map(button => ({
+                  ...box(button), region: region(button), hit: hit(button), icon: box(button.querySelector('svg')).width,
+                })),
+                tabControls: tabControls.map(node => ({ ...box(node), hit: hit(node) })),
+              }
+            })
+            const tag = `${installed ? 'installed' : 'browser'}-${open ? 'open' : 'closed'}-${width}x${height}-${theme}`
+            const { buttons, row, lead: zone, borders, region, tabControls } = info
+            assert.equal(buttons[0].left, (overlay?.left ?? 0) + 8, tag)
+            assert.ok(buttons.every(b => b.width === 28 && b.height === 28 && b.y === buttons[0].y &&
+              b.icon >= 16 && b.icon <= 18 && b.hit), tag)
+            assert.deepEqual(buttons.slice(1).map((b, i) => b.left - buttons[i].right), [10, 2, 10, 2], tag)
+            assert.equal(row.top, zone.top, tag)
+            assert.equal(row.height, zone.height, tag)
+            assert.equal(row.height, overlay?.height ?? 36, tag)
+            assert.equal(borders[0], borders[1], tag)
+            assert.equal(row.left, zone.right, tag)
+            assert.equal(row.left, Math.max(open ? info.sidebar.right : 0, buttons.at(-1).right + 8), tag)
+            assert.ok(await page.locator('.app-rail').evaluate(el => el.getBoundingClientRect().top >=
+              document.querySelector('.desktop-top-tabs').getBoundingClientRect().bottom), tag)
+            assert.ok(tabControls.length >= 3 && tabControls.every(b => b.hit && b.left >= row.left && b.right <= width - (overlay?.right ?? 0)), tag)
+            if (installed) {
+              assert.equal(region, 'drag', tag)
+              assert.ok(buttons.every(b => b.region === 'no-drag'), tag)
+            }
+            if (process.env.SHOTS) await capture(page, tag)
+          }
+        }
+        await undo.hover()
+        assert.match(await undo.getAttribute('title'), /^Undo: Rename tab\s+Ctrl Z$/)
+        if (process.env.SHOTS) await capture(page, `undo-hover-${installed ? 'installed' : 'browser'}-${width}`)
+        if (installed) {
+          await page.evaluate(() => {
+            Object.assign(navigator.windowControlsOverlay, { left: 110, height: 48 })
+            navigator.windowControlsOverlay.dispatchEvent(new Event('geometrychange'))
+          })
+          await page.waitForFunction(() => document.querySelector('.desktop-panel-toggle').getBoundingClientRect().left === 118)
+          assert.equal((await lead.boundingBox()).height, 48)
+          const settings = page.getByRole('button', { name: 'Settings', exact: true })
+          await settings.click()
+          await visible(page.getByRole('dialog', { name: 'Settings', exact: true }))
+        }
+        assert.deepEqual(errors, [])
+      } finally {
+        await context.close()
+      }
+    }
+  }
 })
 
 test('desktop rail owns workspace, tools, status and shortcuts', async t => {
@@ -285,6 +363,8 @@ test('desktop rail owns workspace, tools, status and shortcuts', async t => {
   const { page, errors, actions, requests } = await fixture(context, server)
   const rail = page.locator('.app-shell.compact-chrome.with-rail > .app-rail')
   const button = name => rail.getByRole('button', { name, exact: typeof name === 'string' })
+  const lead = page.locator('.desktop-top-lead')
+  const topButton = name => lead.getByRole('button', { name, exact: typeof name === 'string' })
   const workspace = page.locator('.workspace')
   const sidebar = page.locator('aside#desktop-sessions')
   const slots = workspace.locator('.slots > .slot')
@@ -295,26 +375,17 @@ test('desktop rail owns workspace, tools, status and shortcuts', async t => {
   assert.ok(await page.evaluate(() => matchMedia('(hover: hover) and (pointer: fine)').matches))
   assert.equal(await page.locator('.workspace-bar, .status-bar, .tablet-rail, .phone-tabbar').count(), 0)
   assert.equal((await rail.boundingBox()).width, 48)
-  assert.equal((await rail.locator('.desktop-rail-panel').boundingBox()).height, 40)
   const itemSizes = await rail.locator('button.app-rail-button').evaluateAll(items => items.map(item => {
     const { width, height } = item.getBoundingClientRect()
     return [width, height]
   }))
-  assert.deepEqual(itemSizes[0], [36, 32])
-  assert.ok(itemSizes.slice(1).every(([width, height]) => width === 36 && height === 34))
-  const history = await rail.locator('.app-rail-history button').evaluateAll(buttons => buttons.map(el => {
-    const { x, y, width, height } = el.getBoundingClientRect()
-    return { x, y, width, height }
-  }))
-  assert.deepEqual(history.map(({width,height}) => [width,height]), Array(4).fill([15,22]))
-  assert.equal(history[1].x - history[0].x, 24)
-  assert.equal(history[2].y - history[0].y, 24)
-  const sidebarToggle = button(/^Sessions panel/)
+  assert.ok(itemSizes.every(([width, height]) => width === 36 && height === 34))
+  const sidebarToggle = topButton(/^Sessions panel/)
   const usage = button(/^Codex: 7-day 16% left/)
   await visible(usage)
   await sidebarToggle.click()
   await hidden(sidebar)
-  await visible(button(/^Sessions panel, \d+ in Catch up$/))
+  await visible(topButton(/^Sessions panel, \d+ in Catch up$/))
   await visible(usage)
   assert.equal(requests.filter(endpoint => endpoint === 'usage').length, 1, 'the desktop rail owns the usage poll')
   await page.keyboard.press('Control+b')
@@ -462,9 +533,9 @@ test('desktop rail owns workspace, tools, status and shortcuts', async t => {
   await visible(workspace.getByRole('button', { name: 'Open terminal' }))
   await button('Files').click()
   await visible(page.locator('.app-shell.screen-files'))
-  await button('Back').click()
+  await topButton('Back').click()
   await visible(workspace)
-  await button('Forward').click()
+  await topButton('Forward').click()
   await visible(page.locator('.app-shell.screen-files'))
   await page.keyboard.press('Alt+ArrowLeft')
   await visible(workspace)
@@ -479,16 +550,16 @@ test('desktop rail owns workspace, tools, status and shortcuts', async t => {
     return innerHeight === 720 && scroller.scrollHeight === scroller.clientHeight
   })
   await capture(page, 'rail-1280x720')
-  const panelCell = rail.locator('.desktop-rail-panel'), bottom = rail.locator('.desktop-rail-bottom')
+  const bottom = rail.locator('.desktop-rail-bottom')
   await page.setViewportSize({ width: 1280, height: 600 })
   await page.waitForFunction(() => {
     const scroller = document.querySelector('.desktop-rail-scroll')
     return innerHeight === 600 && scroller.scrollHeight > scroller.clientHeight
   })
-  const fixed = await Promise.all([panelCell.boundingBox(), rail.locator('.app-rail-history').boundingBox(), bottom.boundingBox()])
+  const fixed = await Promise.all([lead.boundingBox(), bottom.boundingBox()])
   await button(/^Work board/).focus()
   await page.waitForFunction(() => document.querySelector('.desktop-rail-scroll').scrollTop > 0)
-  assert.deepEqual(await Promise.all([panelCell.boundingBox(), rail.locator('.app-rail-history').boundingBox(), bottom.boundingBox()]), fixed)
+  assert.deepEqual(await Promise.all([lead.boundingBox(), bottom.boundingBox()]), fixed)
   assert.equal(await scroll.evaluate(el => getComputedStyle(el).scrollbarWidth), 'none')
   await capture(page, 'rail-1280x600-scrolled')
   await page.setViewportSize({ width: 1366, height: 768 })
@@ -496,16 +567,16 @@ test('desktop rail owns workspace, tools, status and shortcuts', async t => {
   await capture(page, 'rail-1366-dark')
   await page.evaluate(() => { document.documentElement.dataset.theme = 'light' })
 
-  await visible(button('Undo: Rename tab'))
+  await visible(topButton('Undo: Rename tab'))
   await page.keyboard.press('Control+z')
-  await visible(button('Redo: Rename tab'))
+  await visible(topButton('Redo: Rename tab'))
   await page.keyboard.press('Control+Shift+z')
-  await visible(button('Undo: Rename tab'))
+  await visible(topButton('Undo: Rename tab'))
   assert.equal(actions.filter(item => item.endpoint === 'undo').length, 2)
   const paneBeforeOldest = await slots.first().locator('.chat-panel').getAttribute('data-pane')
   await button(/^Open the oldest waiting tab/).click()
   await visible(workspace.locator('.chat-panel[data-pane="%5"]'))
-  await button('Back').click()
+  await topButton('Back').click()
   await visible(workspace.locator(`.chat-panel[data-pane="${paneBeforeOldest}"]`))
   for (const [name, direction] of [['New tab','right'], ['New tab below','down']]) {
     await layout.click()
@@ -617,21 +688,20 @@ test('rail usage geometry keeps Work board reachable at both laptop sizes and un
     const context = await browser.newContext({ viewport: { width, height }, serviceWorkers: 'block' })
     try {
       const { page, errors } = await fixture(context, server, { overlay: titlebar })
-      const rail = page.locator(titlebar ? '.app-rail[data-wco="l"]' : '.app-rail')
+      const rail = page.locator('.app-rail')
       const usage = rail.locator('.desktop-rail-usage').filter({ hasNotText: '–' })
       await visible(usage.first())
       counts.push(await usage.count())
       const geometry = await rail.evaluate(el => {
         const rect = selector => el.querySelector(selector).getBoundingClientRect()
         const rail = el.getBoundingClientRect()
-        const top = rect('.desktop-rail-panel'), history = rect('.app-rail-history')
         const scroll = el.querySelector('.desktop-rail-scroll')
         const area = scroll.getBoundingClientRect(), bottom = rect('.desktop-rail-bottom')
         const controls = [...el.querySelectorAll('.desktop-rail-bottom > *')].map(item => item.getBoundingClientRect())
         return {
           railHeight: rail.height, scrollHeight: area.height, scrollRoom: bottom.top - area.top,
           hiddenScroll: scroll.scrollHeight - scroll.clientHeight, bottomHeight: bottom.height,
-          overlap: top.bottom > history.top || history.bottom > area.top || area.bottom > bottom.top ||
+          overlap: area.bottom > bottom.top ||
             controls.some((box, index) => index > 0 && controls[index - 1].bottom > box.top),
           inset: Math.min(...controls.flatMap(box => [box.left - rail.left, rail.right - box.right, box.top - rail.top, rail.bottom - box.bottom])),
         }
@@ -765,7 +835,7 @@ test('compact chat keeps its controls and composer inside the slot', async t => 
           const box = el.getBoundingClientRect()
           return {left: box.left, right: box.right, width: box.width, height: box.height}
         })
-      const row = element.closest('.workspace').querySelector('.workspace-tabs')
+      const row = document.querySelector('.desktop-top-tabs > .workspace-tabs')
       const tabs = row.getBoundingClientRect()
       const add = row.querySelector('.tab-add').getBoundingClientRect()
       return { left, right, height, tools, tabs: { left: tabs.left, right: tabs.right }, add: { left: add.left, right: add.right, width: add.width } }
@@ -780,7 +850,7 @@ test('compact chat keeps its controls and composer inside the slot', async t => 
   await hidden(page.locator('aside.inbox'))
   await assertHeader(1070)
   const chat = first.locator('.chat-panel')
-  await rail.getByRole('button', { name: 'Sessions panel', exact: true }).click()
+  await page.locator('.desktop-panel-toggle').click()
   await chat.evaluate(el => { el.style.flex = '0 0 150px' })
   await assertHeader(150)
   await bar.locator('.agent-status-chip').click()
@@ -790,7 +860,7 @@ test('compact chat keeps its controls and composer inside the slot', async t => 
   assert.ok(agentBox.x >= 0 && agentBox.x + agentBox.width <= 1366, JSON.stringify(agentBox))
   await close(page, agents)
   await chat.evaluate(el => el.style.removeProperty('flex'))
-  await rail.getByRole('button', { name: /^Sessions panel/ }).click()
+  await page.locator('.desktop-panel-toggle').click()
   await assertHeader(1070)
   await page.keyboard.press('Control+Period')
   const resize = page.getByRole('separator', { name: 'Resize the panel column' })
@@ -873,7 +943,7 @@ test('slot, tab and stack drags keep their own actions', async t => {
   const slots = page.locator('.slots.multi > .slot')
   const first = slots.first()
   const other = slots.nth(1).locator('.chat-pager > .chat-page .chat-scroll')
-  const row = page.locator('.workspace > .workspace-tabs')
+  const row = page.locator('.desktop-top-tabs > .workspace-tabs')
   const tabs = row.getByRole('tablist', { name: 'Tasks in Project' })
   const tab = id => tabs.locator('[role=tab][data-pane="' + id + '"]')
   const ids = () => slots.locator('.chat-panel').evaluateAll(els => els.map(el => el.dataset.pane))
@@ -1166,7 +1236,7 @@ test('desktop looks keep the compact chrome and reachable rail menus', async t =
         await visible(header.getByRole('button', { name: /^Session details: Review the release and deployment plan ·/ }))
         await visible(header.getByRole('button', { name: /^Stack: Release checks/ }))
       } else {
-        const tabs = shell.locator('.workspace > .workspace-tabs')
+        const tabs = shell.locator('.desktop-top-tabs > .workspace-tabs')
         await visible(tabs.getByRole('tablist').first())
         assert.equal(await header.getByRole('tablist').count(), 0)
         assert.equal(await tabs.locator('.workspace-tab-cell[data-current]').evaluate(cell => getComputedStyle(cell).borderTopLeftRadius), '8px')
@@ -1227,7 +1297,7 @@ test('Zed uses one workspace tab strip and reaches both ends when it overflows',
         layout: { desktop: { count, panes: ['%1', '%2'].slice(0, count), sidebar: true, inbox: false } },
       } })
       const workspace = page.locator('.app-shell[data-layout="zed"][data-grid] .workspace')
-      const strip = workspace.locator('.workspace-tabs > .pane-tabs')
+      const strip = page.locator('.desktop-top-tabs .workspace-tabs > .pane-tabs')
       await visible(strip)
       assert.equal(await strip.count(), 1)
       assert.equal(await workspace.locator('.slots > .slot').count(), count)

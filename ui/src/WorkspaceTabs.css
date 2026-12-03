@@ -1,15 +1,15 @@
-.workspace:has(> .workspace-tabs) {
+:is(.workspace:has(> .workspace-tabs), .workspace[data-top-tabs], .desktop-top-tabs) {
   --tab-row-fill: var(--sidebar);
   --tab-tools-fill: var(--surface);
   --tab-state-edge: var(--muted);
 }
 
-.with-rail .workspace > .workspace-tabs {
+.desktop-top-tabs > .workspace-tabs {
   display: flex;
   flex: none;
   align-items: center;
   min-width: 0;
-  height: 36px;
+  height: 100%;
   padding-inline: 0 6px;
   background: var(--tab-row-fill);
   cursor: var(--stack-cursor, default);
@@ -187,7 +187,7 @@
     background: var(--tab-icon-fill);
   }
 }
-.with-rail .workspace > .workspace-tabs > .tab-add {
+.desktop-top-tabs > .workspace-tabs > .tab-add {
   display: grid;
   place-items: center;
   flex: 0 0 28px;
@@ -218,10 +218,10 @@
   border-color: var(--text);
   color: var(--surface);
 }
-.workspace:has(> .workspace-tabs) > .workspace-body { background: linear-gradient(var(--tab-tools-fill) 34px, transparent 34px); }
-.workspace:has(> .workspace-tabs) .slots.multi { padding-block-start: 0; }
-.workspace:has(> .workspace-tabs) .slots.multi > .slot { border-block-start: 0; border-start-start-radius: 0; border-start-end-radius: 0; }
-.workspace:has(> .workspace-tabs) .slots.multi > .slot.focused { box-shadow: none; }
+.workspace:is([data-top-tabs], :has(> .workspace-tabs)) > .workspace-body { background: linear-gradient(var(--tab-tools-fill) 34px, transparent 34px); }
+.workspace:is([data-top-tabs], :has(> .workspace-tabs)) .slots.multi { padding-block-start: 0; }
+.workspace:is([data-top-tabs], :has(> .workspace-tabs)) .slots.multi > .slot { border-block-start: 0; border-start-start-radius: 0; border-start-end-radius: 0; }
+.workspace:is([data-top-tabs], :has(> .workspace-tabs)) .slots.multi > .slot.focused { box-shadow: none; }
 
 .with-rail .compact-chat > .chat-header.workspace-slot-tools {
   height: 34px;
@@ -262,14 +262,4 @@
 @container (max-width: 200px) {
   .with-rail .compact-chat > .chat-header.workspace-slot-tools { --header-control: 24px; }
   .with-rail .workspace-slot-tools .chat-header-tools { gap: 0; padding-inline: 4px; }
-}
-
-@media (display-mode: window-controls-overlay) {
-  :root .workspace[data-wco] > .workspace-tabs:first-child {
-    height: max(36px, var(--wco-h));
-    padding-inline: var(--wco-l) calc(6px + var(--wco-r));
-    /* The space after + also opens the tab menu in an installed window. */
-    -webkit-app-region: no-drag;
-    app-region: no-drag;
-  }
 }

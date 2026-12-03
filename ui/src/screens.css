@@ -3,6 +3,65 @@
    workspace before the chunk arrives. */
 
 /* The mouse rail holds the global workspace controls. Tablet navigation has its own touch rules. */
+.app-shell.with-rail {
+  --desktop-row-height: max(36px, var(--desktop-wco-h, 0px));
+  --desktop-step-size: 28px;
+  --desktop-step-gap: 2px;
+  --desktop-group-gap: 10px;
+  --desktop-lead-pad: 8px;
+  --desktop-controls-width: calc(var(--desktop-wco-l, 0px) + 2 * var(--desktop-lead-pad) + 5 * var(--desktop-step-size)
+    + 2 * var(--desktop-step-gap) + 2 * var(--desktop-group-gap));
+  --desktop-lead-width: max(var(--desktop-controls-width), var(--desktop-panel-edge, 0px));
+  padding-top: calc(var(--desktop-row-height) + var(--l-gap, 0px));
+}
+
+/* Keep the desktop controls first in focus order and the tabs after Sessions. */
+.app-shell.with-rail > :is(.desktop-top-lead, .desktop-top-tabs) {
+  position: absolute;
+  grid-area: auto;
+  top: 0;
+  height: var(--desktop-row-height);
+  background: var(--sidebar);
+  border-bottom: 1px solid var(--line);
+  isolation: isolate;
+}
+.desktop-top-lead {
+  left: 0;
+  width: var(--desktop-lead-width);
+  display: flex;
+  align-items: center;
+  gap: var(--desktop-group-gap);
+  padding-left: calc(var(--desktop-lead-pad) + var(--desktop-wco-l, 0px));
+}
+.desktop-top-tabs {
+  left: var(--desktop-lead-width);
+  right: 0;
+  padding-right: max(var(--desktop-wco-r, 0px), var(--desktop-workspace-inset, 0px));
+  z-index: 1;
+}
+.history-buttons { display: flex; gap: var(--desktop-step-gap); flex: none; }
+.history-step:nth-child(3) { margin-left: calc(var(--desktop-group-gap) - var(--desktop-step-gap)); }
+.desktop-top-lead :is(.desktop-panel-toggle, .history-step) {
+  flex: none;
+  display: grid;
+  place-items: center;
+  width: var(--desktop-step-size);
+  height: var(--desktop-step-size);
+  min-height: 0;
+  padding: 0;
+  border-radius: var(--radius);
+  color: var(--muted);
+}
+.desktop-top-lead button:not([aria-disabled=true]):hover { background: var(--hover); color: var(--text); }
+.desktop-top-lead .desktop-panel-toggle[aria-expanded=true] { background: var(--surface); color: var(--text); }
+.desktop-top-lead .history-step[aria-disabled=true] {
+  color: color-mix(in srgb, var(--muted) 45%, transparent);
+  cursor: default;
+}
+:is(.desktop-top-lead, .app-rail) button:focus-visible { outline: 2px solid var(--focus); outline-offset: -2px; }
+.desktop-panel-toggle { position: relative; }
+.desktop-panel-toggle .desktop-rail-badge { top: 0; right: 0; font-size: 9px; min-width: 13px; height: 13px; }
+
 .app-rail {
   flex: none;
   display: flex;
@@ -14,33 +73,6 @@
   background: var(--sidebar);
   border-right: 1px solid var(--line);
 }
-.desktop-rail-panel { display: grid; place-items: center; flex: none; height: 40px; }
-.desktop-rail-panel > .app-rail-button { align-self: end; height: 32px; margin-bottom: 1px; }
-.history-buttons { display: flex; gap: 2px; flex: none; }
-.app-shell:not(.with-rail) .history-buttons { display: none; }
-.app-rail .app-rail-history {
-  flex: none;
-  display: grid;
-  /* Fit inside a 48 px rail with 4 px side insets and 24 px between target centers. */
-  grid-template-columns: repeat(2, 15px);
-  gap: 2px 9px;
-  margin-bottom: 4px;
-}
-.history-step {
-  display: grid;
-  place-items: center;
-  width: 28px;
-  height: 28px;
-  min-height: 0;
-  padding: 0;
-  border-radius: var(--radius);
-  color: var(--muted);
-}
-.history-step:not([aria-disabled=true]):hover { background: var(--hover); color: var(--text); }
-.history-step[aria-disabled=true] { color: color-mix(in srgb, var(--muted) 45%, transparent); cursor: default; }
-.history-step:focus-visible { outline: 2px solid var(--focus); outline-offset: -2px; }
-.app-rail-history .history-step { width: 100%; height: 22px; border-radius: var(--radius-sm); }
-.app-rail-history svg { width: 14px; height: 14px; }
 .desktop-rail-scroll {
   display: flex;
   flex-direction: column;
@@ -75,7 +107,6 @@
   color: color-mix(in srgb, var(--muted) 45%, transparent);
   cursor: default;
 }
-.app-rail button:focus-visible { outline: 2px solid var(--focus); outline-offset: -2px; }
 @media (forced-colors: active) { :is(.app-rail button, .history-step)[aria-disabled=true] { color: GrayText; } }
 .desktop-rail-figure { display: flex; align-items: center; gap: 4px; }
 .desktop-rail-badge {
