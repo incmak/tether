@@ -99,6 +99,7 @@ button.compact-status-chip[aria-expanded=true] { background: var(--hover); }
   max-height: var(--compact-chip-menu-height, calc(100dvh - 56px));
   transform-origin: top right;
 }
+.compact-status-anchor > .agent-pop:popover-open { position: fixed; inset: auto; margin: 0; color: var(--text); }
 
 :where(.tablet-shell) .compact-chat .chat-header > .mobile-menu { display: none; }
 .compact-chat .chat-header-tools > .side-pin-toggle { display: inline-flex; }
