@@ -2358,6 +2358,26 @@ class FridayRulesTests(unittest.TestCase):
                      'Note saved under Auth. Anything else?', 'Okay, note deleted. What next?',
                      'All notes cleared. Anything else?', 'Deleted notes for Auth. Anything else?',
                      'Your note saved. What next?',
+                     # Advisor check of c009a0bf: still is a kept state only after be, and a NO-word reaches the
+                     # claim word only through the words of a noun phrase or a verb chain.
+                     'I still saved it.', 'The send failed, but I still saved the note.',
+                     'I still saved it under Auth. Anything else?', 'The send failed so I saved the note.',
+                     'I cannot reach Docs so I saved it for later.', 'No problem your note is saved.',
+                     'The send failed so your note is saved for later.', 'Never mind I saved it.',
+                     'No the note was saved.', 'No it was saved.', "Nothing more to say it's saved.",
+                     'It will stay saved under Auth.', "I'll make sure it stays saved.", 'Saved no problem.',
+                     # Before a question, a noun subject with no pronoun or verb claims; get or have it claims.
+                     'Note 2 deleted. Anything else?', 'Auth note saved. Anything else?',
+                     'Everything cleared. What next?', 'Auth saved. Anything else?',
+                     'I have it saved under Auth. Anything else?', 'Got it saved. What next?',
+                     'Two notes saved under Auth. Which one?',
+                     # Probe of round 11c: no before a verb, a NO-word across a report verb, get it after other
+                     # words, and be, stay or remain before the claim word.
+                     'No got it saved.', 'No saved it.', 'Nothing more to say the note was saved.',
+                     'No need to worry got it saved. Anything else?', 'Docs has it saved. Anything else?',
+                     'It will stay saved under Auth. Anything else?', "I'll make sure it stays saved. Which one?",
+                     # Read is a report verb: only never, cannot, unable and failed reach across it.
+                     'Nothing to read the note was saved.',
                      # Kept limits: a negated list with no joiner, a NO-word away from the claim word, and a
                      # description with no verb before a question are replaced.
                      'Nothing was saved, deleted.', 'I deleted absolutely nothing.',
@@ -2385,15 +2405,29 @@ class FridayRulesTests(unittest.TestCase):
                      'These are the notes I saved under Auth: v2.1 and v3.1. Which one?',
                      "Here's what I saved: v2.1 and v3.1. Which one?",
                      'The notes saved under Auth are v2.1 and v3.1. Which one?',
-                     'Two notes saved under Auth. Which one?', "Auth's saved notes: v2.1 and v3.1. Which one?",
+                     'Two saved notes under Auth. Which one?', "Auth's saved notes: v2.1 and v3.1. Which one?",
                      # Accurate failure reports: no, nothing, never and none negate their clause.
                      'No notes were deleted.', 'Nothing was saved.', 'Nothing was saved, deleted, or removed.',
                      'No notes were deleted, and nothing was saved.', 'I never saved it.',
                      'None of the notes were deleted.', 'Neither note was dropped.', 'I cannot confirm it was saved.',
                      'Zero notes were deleted.', 'I was unable to get it saved.', 'It failed, and nothing was saved.',
                      'I deleted nothing.', 'I saved no notes.', "I cannot confirm it's saved.",
-                     # Still, remain or stay names a kept state, not a done action.
+                     "Nothing's been deleted.", 'No notes under Auth were deleted.', 'No changes were saved.',
+                     'I never got it saved.', 'Neither the note nor the draft was saved.',
+                     'No Auth notes were deleted.', 'Nothing else was saved.', 'I never said it was saved.',
+                     # Be and still, or a noun subject and still, remain or stay, name a kept state.
                      "They're still saved under Auth.", 'Your notes are still stored.', 'Your notes remain saved.',
+                     'They remain saved.', 'Notes still saved under Auth.', 'All notes still saved.',
+                     # Probe of round 11c: no before a noun, never or cannot across a report verb, and you before
+                     # get or have.
+                     'No saved notes were found.', 'I cannot confirm the note was saved.',
+                     'I never said the note was saved.', 'You have them saved under Auth v2.1 and v3.1. Which one?',
+                     # Fable check of round 11c: a pronoun after of, read after cannot or unable, and a modal with
+                     # be before a question.
+                     'None of them were deleted.', 'Neither of them was saved.', 'None of it was saved.',
+                     'I cannot read the saved notes.', 'I was unable to read the saved topic notes.',
+                     'Two notes could be deleted. Which one?', 'It can be saved under Auth or Billing. Which topic?',
+                     'It will be saved. Anything else?',
                      # A folded apostrophe is a negation, as on main for "wasn't".
                      'It wasn＇t saved.', 'It wasn´t saved.'):
             with self.subTest(text=text):
@@ -5166,10 +5200,15 @@ class FridayAPITests(unittest.IsolatedAsyncioTestCase):
             ('Keep this for Auth: Rotate the key.', None, 'hold_note', {'topic': 'Auth', 'notes': ['Rotate the key.']},
              ('Noted for Auth. Not sent yet.', 'I saved it under Auth. Anything else?',
               "It's saved under Auth. What next?", 'No problem, I saved it under Auth.',
-              'Note saved under Auth. Anything else?', 'I saved it under Auth with no problems.')),
+              'Note saved under Auth. Anything else?', 'I saved it under Auth with no problems.',
+              'I still saved it under Auth.', 'The send failed so I saved the note.',
+              'Auth note saved. Anything else?', 'No need to worry got it saved. Anything else?',
+              'It will stay saved under Auth. Anything else?')),
             (confirmation, proposal, 'drop_notes', {'topic': 'Auth', 'note': 2},
              ('Dropped the note.', 'Okay, I deleted the note. Anything else?', 'No problem, I removed it.',
-              'All notes cleared. Anything else?', 'Deleted with zero errors.')),
+              'All notes cleared. Anything else?', 'Deleted with zero errors.',
+              'No problem your notes are cleared.', 'Note 2 deleted. Anything else?',
+              'Nothing more to say the note was deleted.', 'No got it cleared.')),
         )
         for user, pending, name, args, claims in cases:
             for claim in claims:
@@ -5198,7 +5237,10 @@ class FridayAPITests(unittest.IsolatedAsyncioTestCase):
         )
         replies = ('No notes were deleted.', 'Nothing was saved.', 'Nothing was saved, deleted, or removed.',
                    'I never saved it.', 'None of the notes were deleted. The notes could not be read.',
-                   'I deleted nothing.', "I couldn't delete the notes. They're still saved under Auth.")
+                   'I deleted nothing.', "I couldn't delete the notes. They're still saved under Auth.",
+                   "Nothing's been deleted.", 'No notes under Auth were deleted.',
+                   'I cannot confirm the note was deleted.', 'Notes still saved under Auth.',
+                   'None of them were deleted.', 'I cannot read the saved notes.')
         for user, pending, name, args in cases:
             for reply in replies:
                 with self.subTest(name=name, reply=reply), patch('sys.stderr') as stderr:
