@@ -1,5 +1,6 @@
 const assert = require('node:assert/strict')
-const { readFileSync, readdirSync } = require('node:fs')
+const { execFileSync } = require('node:child_process')
+const { readFileSync } = require('node:fs')
 const path = require('node:path')
 const { test } = require('node:test')
 const { hasCurrentSourceHash, sourceHash } = require('./tools/build-legacy-ime.cjs')
@@ -15,13 +16,15 @@ test('the legacy IME bundle records the current source hash', () => {
 })
 
 test('every legacy page that frames ttyd attaches the IME fix', () => {
-  for (const entry of readdirSync(server, { recursive: true, withFileTypes: true })) {
-    if (!entry.isFile() || !/\.(js|html)$/.test(entry.name)) continue
-    if (entry.name === 'terminal_ime.js' || /(^test_|\.test\.)/.test(entry.name)) continue
-    const file = path.join(entry.parentPath, entry.name)
-    const name = path.relative(server, file)
-    if (name.split(path.sep).some(part => ['test', 'tests', 'fixtures'].includes(part))) continue
-    const source = readFileSync(file, 'utf8')
+  // Committed files only: ignored build output and work notes under server/ are not served pages.
+  const tracked = execFileSync('git', ['ls-files', '-z', '--', '.'], { cwd: server, encoding: 'utf8' }).split('\0').filter(Boolean)
+  assert.ok(tracked.includes('app.js') && tracked.includes('termius.js'), 'git ls-files must list the legacy pages')
+  for (const name of tracked) {
+    const base = path.basename(name)
+    if (!/\.(js|html)$/.test(base)) continue
+    if (base === 'terminal_ime.js' || /(^test_|\.test\.)/.test(base)) continue
+    if (name.split('/').some(part => ['test', 'tests', 'fixtures'].includes(part))) continue
+    const source = readFileSync(path.join(server, name), 'utf8')
     if (source.includes('/terminal/live/')) assert.match(source, /\battachTerminalIme\b/, name)
   }
 })
