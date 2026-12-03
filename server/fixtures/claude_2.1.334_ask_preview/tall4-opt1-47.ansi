@@ -1,0 +1,40 @@
+
+[38;5;246m●[39m Declined to answer Claude's questions:
+[38;5;246m  ⎿  · Which pill size? (Small / Medium / Large
+[39m     [38;5;246m/ Huge)[39m
+
+[38;5;246m[48;5;237m❯ [38;5;231mNow call AskUserQuestion once with exactly [39m
+  [38;5;231mthe questions array in ask6.json. Do nothing[39m
+  [38;5;231melse.[39m
+
+[49m  [38;5;246mRead [1m1[0m[38;5;246m file [39m
+
+[38;5;246m●[39m Declined to answer Claude's questions:
+[38;5;246m  ⎿  · Which wrapped label? (A very long option
+[39m     [38;5;246mlabel that has to wrap onto more than one[39m
+     [38;5;246mline in the narrow left column / Short / [39m
+     [38;5;246mPlain)[39m
+
+[38;5;246m[48;5;237m❯ [38;5;231mNow call AskUserQuestion once with exactly [39m
+  [38;5;231mthe questions array in ask5.json. Do nothing[39m
+  [38;5;231melse.[39m
+
+[38;5;246m[49m───────────────────────────────────────────────
+[38;5;16m[48;5;153m ☐ Size [39m[49m
+
+[1m[38;5;231mWhich pill size?[0m
+
+[38;5;153m❯[38;5;246m 1.[1m[38;5;153m Small[0m                 [38;5;246m┌───────────┐[39m
+ [38;5;246m 2.[39m Medium                [38;5;246m│ [39m(s)[38;5;246m       │[39m
+ [38;5;246m 3.[39m Large                 [38;5;246m└───────────┘[39m
+ [38;5;246m 4.[39m Huge
+                           [38;5;153mNotes:[39m [3m[38;5;246mpress n to [0m
+                                  [3m[38;5;246madd notes[0m
+
+[38;5;246m───────────────────────────────────────────────
+[39m  Chat about this
+
+[38;5;246mEnter to select · ↑/↓ to navigate · n to add [39m
+[38;5;246mnotes · Esc to cancel[39m
+
+

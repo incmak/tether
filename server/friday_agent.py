@@ -193,6 +193,7 @@ _STT_FIXUP = re.compile(r'\b(?:' + '|'.join(re.escape(word) for word in STT_FIXU
 CLOSE_STEP_TIMEOUT = 2.0
 REQUEST_TIMEOUT = 9.0
 BROWSER_TOOL_TIMEOUT = 30.0
+DRAFT_DISPLAY_TIMEOUT = 1.0
 BROWSER_TIMEOUT_HISTORY = 256
 BROWSER_TIMEOUT_ACTION = "The browser did not answer, so I can't tell if that worked."
 BROWSER_TIMEOUT_READ = 'The browser did not answer, so I stopped waiting.'
@@ -566,6 +567,7 @@ class SendProposal:
     skill: str | None = None
     cue_given: bool = False
     ask_plain_yes: bool = False
+    draft_shown: bool = False
 
     @classmethod
     def from_args(cls, name, args, turn, *, target=()):
@@ -660,8 +662,10 @@ def send_readback(proposal):
                     f'Should I send all of it to {proposal.chat}?{PROMPT_READBACK_END}')
         skill = f'It starts with {proposal.skill}. ' if proposal.skill else ''
         summary = f'{proposal.summary} ' if proposal.summary else ''
+        length = f'{len(proposal.payload)} characters'
+        display = f'The full draft is on screen, {length}.' if proposal.draft_shown else f'The draft has {length}.'
         return (f'{SEND_READBACK_REQUEST}the {proposal.topic} prompt, version {rev}, to {proposal.chat}? '
-                f'{skill}{summary}The full draft is on screen, {len(proposal.payload)} characters.{PROMPT_READBACK_END}')
+                f'{skill}{summary}{display}{PROMPT_READBACK_END}')
     # The whole name: "Release . Staging" and "Release . Production" must sound different.
     chat = ' '.join(proposal.chat.replace(' . ', ', ').split())
     if proposal.name == 'new_chat':
@@ -724,7 +728,7 @@ def prompt_readback_proposal(args, turn, topics, resolve):
         raise friday_notes.NotesError('Say which chat it should go to.')
     read_all = args.get('read_all', False)
     if read_all and len(text) > 6000:
-        raise friday_notes.NotesError(f'That prompt is too long to read aloud: {len(text)} characters. It is on screen.')
+        raise friday_notes.NotesError(f'That prompt is too long to read aloud: {len(text)} characters.')
     dest = resolve(chat)
     pane, thread = dest['pane'], dest['thread']
     friday_notes.check_draft_destination(draft, pane, thread)
@@ -2874,18 +2878,31 @@ def runtime_types():
                 await self.push_frame(FridayReadbackSpeechFrame(READBACK_CUE, append_to_context=False))
             await self.push_frame(FridayReadbackSpeechFrame(text, marker_id=marker_id))
 
-        def offer_readback(self, proposal, marker_id):
-            self.session.readback_debt = True
+        async def offer_readback(self, proposal, marker_id):
+            session = self.session
+            session.readback_debt = True
             n = self.readback_budget.offer(proposal)
             if n:
                 print('Friday readback replay ' + json.dumps({'n': n, 'tool': proposal.name}, separators=(',', ':')),
                       file=sys.stderr, flush=True)
             if n > MAX_READBACK_REPLAYS:
-                self.session.pending_proposal = None
+                session.pending_proposal = None
                 return READBACK_CAP, None, False
-            self.session.pending_proposal = replace(proposal, marker_id=marker_id, heard=False,
-                                                    voice_turn=None, cue=n > 0)
-            return send_readback(proposal), marker_id, n > 0
+            offered = session.pending_proposal = replace(proposal, marker_id=marker_id, heard=False,
+                                                         voice_turn=None, cue=n > 0, draft_shown=False)
+            if offered.name == 'send_prompt':
+                topic, rev, _, _, read_all = offered.target
+                run, turn, generation = self.tool_run, session.turn, session.event_generation
+                shown = await session.show_draft(topic, rev, wait_for_display=not read_all)
+                if session.pending_proposal is not offered:
+                    return None
+                if (self.tool_run is not run or session.turn != turn or session.event_generation != generation
+                        or getattr(session, 'close_task', None) is not None):
+                    invalidate_readback(session, marker_id=marker_id)
+                    return None
+                if shown:
+                    offered = session.pending_proposal = replace(offered, draft_shown=True)
+            return send_readback(offered), marker_id, n > 0
 
         def mark_readback_heard(self, proposal):
             if proposal.heard:
@@ -3297,10 +3314,11 @@ def runtime_types():
                         else:
                             proposal = SendProposal.from_args(name, params.arguments, run.user_turn)
                         run.readback_spoken = True
-                        text, marker_id, cue = self.offer_readback(proposal, params.tool_call_id)
-                        if name == 'send_prompt' and marker_id:
-                            await self.session.rtvi.send_server_message(
-                                {'t': 'show_draft', 'd': {'id': proposal.target[0], 'rev': proposal.target[1]}})
+                        offer = await self.offer_readback(proposal, params.tool_call_id)
+                        if offer is None:
+                            await params.result_callback({'error': READBACK_REQUIRED}, properties=properties)
+                            return
+                        text, marker_id, cue = offer
                         properties = FridaySpokenToolResult(run_llm=False, text=text, readback_id=marker_id, cue=cue)
                     await params.result_callback({'error': f'{status} Friday asked the user to confirm.'},
                                                  properties=properties)
@@ -3405,11 +3423,11 @@ def runtime_types():
             context.set_messages(messages)
             response = self._active_response.get()
             if run and run.replay and self.run_source == 'speech':
-                text, marker_id, cue = self.offer_readback(replace(run.proposal, turn=run.user_turn), uuid4().hex)
+                offer = await self.offer_readback(replace(run.proposal, turn=run.user_turn), uuid4().hex)
+                if offer is None:
+                    return
+                text, marker_id, cue = offer
                 if marker_id:
-                    if run.proposal.name == 'send_prompt':
-                        topic_id, rev = run.proposal.target[:2]
-                        await self.session.rtvi.send_server_message({'t': 'show_draft', 'd': {'id': topic_id, 'rev': rev}})
                     # The normal response envelope owns the busy gate and reply snapshot.
                     # The marker follows the end so the replay is committed before it binds.
                     response.request_messages = messages[:]
@@ -3695,9 +3713,11 @@ def notify_held(since):
 
 class Session:
     _pending_metrics = None
+    _draft_display = None
     pending_proposal = None
     readback_debt = False
     approvals = None
+    event_generation = 0
 
     def __init__(self, rt, models, connection, call_log=None):
         self.started = time.time()
@@ -3722,7 +3742,6 @@ class Session:
         self.events = EventQueue()
         self.wake = asyncio.Event()
         self.user_speaking = self.bot_speaking = self.busy = self.llm_running = self.reply_open = False
-        self.event_generation = 0
         self.offline_spoken = False
         self.voice_mode = 'server'
         self.turn = 0
@@ -3863,6 +3882,30 @@ class Session:
             await self.send_idle()
         self.wake.set()
 
+    async def show_draft(self, topic, rev, *, wait_for_display):
+        data = {'id': topic, 'rev': rev}
+        pending = None
+        if wait_for_display:
+            # A replay of the same revision must get its own receipt.
+            data['request'] = uuid4().hex
+            receipt = asyncio.get_running_loop().create_future()
+            pending = self._draft_display = (data, receipt)
+
+        async def dispatch():
+            await self.rtvi.send_server_message({'t': 'show_draft', 'd': data})
+            return await receipt if pending else False
+
+        try:
+            return await bounded(dispatch(), DRAFT_DISPLAY_TIMEOUT)
+        except asyncio.TimeoutError:
+            return False
+        except Exception as exc:
+            print(f'Friday could not show draft: {type(exc).__name__}', file=sys.stderr, flush=True)
+            return False
+        finally:
+            if pending and self._draft_display is pending:
+                self._draft_display = None
+
     async def client_message(self, kind, data):
         if not isinstance(data, dict):
             return
@@ -3920,6 +3963,12 @@ class Session:
                                             separators=(',', ':')), file=sys.stderr, flush=True)
         elif kind == 'spoken':
             await self.tts.spoken(data)
+        elif kind == 'draft_shown':
+            pending = self._draft_display
+            if pending and type(data.get('rev')) is int:
+                expected, receipt = pending
+                if data == expected and not receipt.done():
+                    receipt.set_result(True)
         elif kind == 'stats':
             stats = filter_net_stats(data)
             if stats:

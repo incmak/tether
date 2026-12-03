@@ -33,7 +33,7 @@ export interface AgentChats {
   approvals: { chat: string; pane: string; ticket: string }[]
 }
 export interface AgentChatList { target: string; chats: string[]; sessions: string[] }
-export interface AgentShowDraft { id: string; rev: number }
+export interface AgentShowDraft { id: string; rev: number; request?: string }
 type PeerChannel = { pc_id?: string | null; dc?: RTCDataChannel | null }
 
 export interface AgentEvents {
@@ -43,7 +43,7 @@ export interface AgentEvents {
   onBotText: (text: string, fresh: boolean) => void
   onMetrics?: (metrics: AgentMetrics) => void
   onVoice?: (kind: VoiceKind | null) => void
-  onShowDraft?: (draft: AgentShowDraft) => void
+  onShowDraft?: (draft: AgentShowDraft, onShown?: () => void) => void
   onApprovalBinding?: () => void
   onClosed: (reason: string) => void
   tools: Record<string, ToolHandler>
@@ -175,7 +175,17 @@ export class FridayAgent {
         },
         onServerMessage: (message: { t?: string; d?: unknown }) => {
           if (message?.t === 'metrics') this.events.onMetrics?.(message.d as AgentMetrics)
-          else if (message?.t === 'show_draft') this.events.onShowDraft?.(message.d as AgentShowDraft)
+          else if (message?.t === 'show_draft' && !this.closed) {
+            const draft = message.d as AgentShowDraft | null
+            if (!draft || typeof draft.id !== 'string' || !Number.isSafeInteger(draft.rev)) return
+            const channel = transport.dc
+            this.events.onShowDraft?.(draft, typeof draft.request === 'string' && draft.request ? () => {
+              // A delayed render belongs to the call and channel that asked for it.
+              if (!this.closed && this.transport === transport && channel === transport.dc && channel?.readyState === 'open') {
+                this.send('draft_shown', draft)
+              }
+            } : undefined)
+          }
           else if (message?.t === 'approval_binding') {
             const peer = (message.d as { peer?: unknown } | null)?.peer
             const channel = transport.dc
@@ -290,7 +300,7 @@ export class FridayAgent {
     })
   }
 
-  send(t: 'state' | 'event' | 'say' | 'note' | 'voice' | 'spoken' | 'interrupt' | 'stats' | 'bye', d: unknown) {
+  send(t: 'state' | 'event' | 'say' | 'note' | 'voice' | 'spoken' | 'interrupt' | 'stats' | 'bye' | 'draft_shown', d: unknown) {
     try { this.client?.sendClientMessage(t, d) } catch { /* not connected yet */ }
   }
   private hasApprovalBinding() {

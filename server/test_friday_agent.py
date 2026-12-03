@@ -3756,7 +3756,7 @@ class FridayAPITests(unittest.IsolatedAsyncioTestCase):
         return {'id': ident, 'type': 'function',
                 'function': {'name': 'list_chats', 'arguments': '{}'}}
 
-    async def tool_flow(self, user, responses, proposal=None, *, aggregate=False, trim=False):
+    async def tool_flow(self, user, responses, proposal=None, *, aggregate=False, trim=False, display=None):
         """Drive Pipecat completions and return the downstream frame and dispatch order."""
         from pipecat.processors.aggregators.llm_context import LLMContext
         from pipecat.processors.aggregators.llm_response_universal import LLMAssistantAggregator
@@ -3823,6 +3823,8 @@ class FridayAPITests(unittest.IsolatedAsyncioTestCase):
 
         async def server_message(message):
             frames.append(('page', message))
+            if display is not None and message['t'] == 'show_draft':
+                await display(session, message['d'])
 
         session.rtvi.push_transport_message = dispatch
         session.rtvi.send_server_message = server_message
@@ -4788,7 +4790,7 @@ class FridayAPITests(unittest.IsolatedAsyncioTestCase):
         self.enterContext(patch('sys.stderr'))
         return listing, opener, destination
 
-    async def draft_tool_turn(self, words, args=None, *, pending=None, previous=None, result=None, count=1):
+    async def draft_tool_turn(self, words, args=None, *, pending=None, previous=None, result=None, count=1, display=None):
         messages = []
         if pending and previous is None:
             previous = friday.send_readback(pending)
@@ -4796,11 +4798,17 @@ class FridayAPITests(unittest.IsolatedAsyncioTestCase):
             messages.append({'role': 'assistant', 'content': previous})
         messages.append({'role': 'user', 'content': words})
         call = ('send_prompt', args if args is not None else {'topic': 'Auth'}, result or {})
-        return await self.tool_flow(messages, [('', 1, [call] * count)], pending)
+        return await self.tool_flow(messages, [('', 1, [call] * count)], pending, display=display)
 
     async def test_send_prompt_reads_store_and_resolved_chat_and_shows_exact_revision(self):
         text = '/research\n\nKeep the token check.\nRun the tests'
         listing, opener, _ = self.mock_draft_source(saved_draft(text, skill='/research'))
+
+        async def show(session, draft):
+            self.assertEqual((draft['id'], draft['rev']), ('T1', 1))
+            if 'request' in draft:
+                await session.client_message('draft_shown', draft)
+
         for full, expected in (
                 (False, 'Not sent yet. Should I send the Auth prompt, version 1, to API Server? '
                         'It starts with /research. Keep the token check. '
@@ -4809,24 +4817,86 @@ class FridayAPITests(unittest.IsolatedAsyncioTestCase):
                        'Should I send all of it to API Server? Say yes to send it, or no.')):
             with self.subTest(full=full):
                 session, frames = await self.draft_tool_turn('Send it to API Server now',
-                    {'topic': 'auth', 'read_all': full, 'text': 'Invented by model'})
+                    {'topic': 'auth', 'read_all': full, 'text': 'Invented by model'}, display=show)
                 self.assertNotIn(('dispatch', 'send_prompt'), frames)
-                self.assertIn(('page', {'t': 'show_draft', 'd': {'id': 'T1', 'rev': 1}}), frames)
+                message, = [frame[1] for frame in frames if isinstance(frame, tuple) and frame[0] == 'page']
+                self.assertEqual(message['t'], 'show_draft')
+                self.assertEqual('request' in message['d'], not full)
                 self.assertEqual([frame.text for frame in frames if isinstance(frame, self.rt.TTSSpeakFrame)], [expected])
                 self.assertEqual(session.pending_proposal.target, ('T1', 1, '%42', 'api-thread', full))
                 self.assertEqual(session.pending_proposal.payload, text)
                 self.assertFalse(session.pending_proposal.heard)
+                self.assertTrue(session.pending_proposal.follows(expected))
                 request = opener.call_args.args[0]
                 self.assertEqual(request.get_method(), 'GET')
                 self.assertEqual(request.full_url, 'http://127.0.0.1:7683/mobile/api/friday-notes/friday-target?chat=API+Server')
                 self.assertEqual(request.get_header(friday.command_history.FRIDAY_HEADER.capitalize()), 'test-friday')
                 self.assertEqual(opener.call_args.kwargs, {'timeout': 5})
         listing.assert_called_with(strict=True)
-        listing.return_value = {'topics': [saved_draft('Keep the token check.')]}
-        _, frames = await self.draft_tool_turn('Send it')
-        self.assertEqual([frame.text for frame in frames if isinstance(frame, self.rt.TTSSpeakFrame)],
-                         ['Not sent yet. Should I send the Auth prompt, version 1, to API Server? '
-                          'Keep the token check. The full draft is on screen, 21 characters. Say yes to send it, or no.'])
+
+    async def test_send_prompt_uses_neutral_readback_without_matching_display(self):
+        self.mock_draft_source(saved_draft('Keep the token check.'))
+        self.enterContext(patch.object(friday, 'DRAFT_DISPLAY_TIMEOUT', 0))
+        for override in (None, {'id': 'T2'}, {'rev': 2}, {'rev': True}, {'request': 'stale'}, 'disconnected'):
+            with self.subTest(override=override):
+                async def show(session, draft):
+                    if override == 'disconnected':
+                        raise ConnectionError('The page is closed.')
+                    if override is not None:
+                        await session.client_message('draft_shown', draft | override)
+
+                session, frames = await self.draft_tool_turn('Send it', display=show)
+                speech, = [frame.text for frame in frames if isinstance(frame, self.rt.TTSSpeakFrame)]
+                self.assertEqual(speech, 'Not sent yet. Should I send the Auth prompt, version 1, to API Server? '
+                                 'Keep the token check. The draft has 21 characters. Say yes to send it, or no.')
+                self.assertTrue(session.pending_proposal.follows(speech))
+                self.assertFalse(session.pending_proposal.heard)
+                self.assertNotIn(('dispatch', 'send_prompt'), frames)
+                self.assertIsNone(session._draft_display)
+
+    async def test_display_reply_cannot_restore_a_retired_draft_proposal(self):
+        self.mock_draft_source(saved_draft('Keep the token check.'))
+
+        for retire in ('cleared', 'invalidated'):
+            with self.subTest(retire=retire):
+                async def show(session, draft):
+                    if retire == 'cleared':
+                        session.pending_proposal = None
+                    else:
+                        friday.invalidate_readback(session)
+                    await session.client_message('draft_shown', draft)
+
+                session, frames = await self.draft_tool_turn('Send it', display=show)
+                if retire == 'cleared':
+                    self.assertIsNone(session.pending_proposal)
+                else:
+                    self.assertIsNone(session.pending_proposal.marker_id)
+                    self.assertFalse(session.pending_proposal.draft_shown)
+                self.assertFalse(any(isinstance(frame, self.rt.TTSSpeakFrame) for frame in frames))
+
+    async def test_display_reply_cannot_restart_an_interrupted_draft_readback(self):
+        self.mock_draft_source(saved_draft('Keep the token check.'))
+
+        # Change one part of the request context before the matching receipt arrives.
+        for changed in ('event_generation', 'tool_run', 'turn', 'close_task'):
+            with self.subTest(changed=changed):
+                async def show(session, draft):
+                    if changed == 'event_generation':
+                        session.event_generation += 1
+                    elif changed == 'tool_run':
+                        session.llm.tool_run = copy.copy(session.llm.tool_run)
+                    elif changed == 'turn':
+                        session.turn += 1
+                    else:
+                        session.close_task = asyncio.get_running_loop().create_future()
+                    await session.client_message('draft_shown', draft)
+
+                session, frames = await self.draft_tool_turn('Send it', display=show)
+                self.assertIsNone(session.pending_proposal.marker_id)
+                self.assertFalse(session.pending_proposal.draft_shown)
+                self.assertFalse(session.pending_proposal.heard)
+                self.assertNotIn(('dispatch', 'send_prompt'), frames)
+                self.assertFalse(any(isinstance(frame, self.rt.TTSSpeakFrame) for frame in frames))
 
     async def test_send_prompt_cue_requires_speech(self):
         self.mock_draft_source(saved_draft('Keep the token check.'))
@@ -4956,7 +5026,7 @@ class FridayAPITests(unittest.IsolatedAsyncioTestCase):
                 ({'topic': 'Auth'}, [saved_draft('Old', state='drafting')], 'There is no finished prompt for Auth yet.'),
                 ({'topic': 'Auth'}, [saved_draft(state='failed', error='Draft failed.')], 'Draft failed.'),
                 ({'topic': 'Auth', 'read_all': True}, [saved_draft('x' * 6001)],
-                 'That prompt is too long to read aloud: 6001 characters. It is on screen.')):
+                 'That prompt is too long to read aloud: 6001 characters.')):
             with self.subTest(error=error):
                 listing.return_value = {'topics': topics}
                 session, frames = await self.draft_tool_turn('Send it to a chat', args)
@@ -7470,6 +7540,9 @@ class FridayAPITests(unittest.IsolatedAsyncioTestCase):
             proposal_error = 'Not sent yet. Friday asked the user to confirm.'
         if draft:
             initial = 'Read all of it and send it to API Server.' if draft.target[4] else 'Send the Auth draft.'
+        display_requests = []
+        if scenario == 'draft-display-replay':
+            expected = friday.send_readback(replace(draft, draft_shown=True))
         cue = 'Let me finish, then say yes.'
         cap = 'I could not finish reading it back. Please say the whole request again.'
         started, output_paused, release_output = asyncio.Event(), asyncio.Event(), asyncio.Event()
@@ -7543,6 +7616,10 @@ class FridayAPITests(unittest.IsolatedAsyncioTestCase):
         session.llm.register_function(tool, session.llm.handle_browser_tool, cancel_on_interruption=False)
 
         async def message(data):
+            if data['t'] == 'show_draft' and scenario == 'draft-display-replay':
+                display_requests.append(data['d'])
+                # Both replies describe the same topic and revision, but the replay needs its own receipt.
+                await session.client_message('draft_shown', display_requests[0])
             if data['t'] == 'say':
                 speech.append(data['d']['text'])
             if data['t'] == 'say_end' and data['d']['count']:
@@ -8009,20 +8086,26 @@ class FridayAPITests(unittest.IsolatedAsyncioTestCase):
                         else:
                             if draft:
                                 self.assertFalse(session.pending_proposal.heard)
-                            await complete()
+                            replay_text = friday.send_readback(draft) if scenario == 'draft-display-replay' else expected
+                            await complete(readback=replay_text)
                             self.assertEqual(len(requests), 1)
                             self.assertLessEqual(session.llm_calls, 1)
                             self.assertEqual(sends, [])
-                            self.assertEqual(speech[-2:], [cue, expected])
+                            self.assertEqual(speech[-2:], [cue, replay_text])
                             logged = [text for _, who, text in session.llm.call_log.turns if who == 'friday']
                             self.assertEqual(logged.count(cue), 1)
-                            self.assertEqual(logged[-2:], [cue, expected])
+                            self.assertEqual(logged[-2:], [cue, replay_text])
                             self.assertFalse(session.llm.tool_work_pending)
+                            if scenario == 'draft-display-replay':
+                                first, second = display_requests
+                                self.assertEqual((first['id'], first['rev']), (second['id'], second['rev']))
+                                self.assertNotEqual(first['request'], second['request'])
+                                self.assertFalse(session.pending_proposal.draft_shown)
                             await speak('Yes, please do.')
                             self.assertEqual(await results.get(), {'ok': True})
                             expected_args = new_chat or {'chat': chat, key: payload}
                             if draft:
-                                expected_args = dict(topic=draft.topic, chat=draft.chat, read_all=True,
+                                expected_args = dict(topic=draft.topic, chat=draft.chat, read_all=draft.target[4],
                                                      **dict(zip(friday.DRAFT_GRANT_FIELDS, draft.target[:4])))
                             self.assertEqual(sends, [expected_args])
             finally:
@@ -8105,6 +8188,14 @@ class FridayAPITests(unittest.IsolatedAsyncioTestCase):
             for mode in ('server', 'client'):
                 with self.subTest(mode=mode):
                     await self.readback_pipeline('send_prompt', mode, 'replay', draft=draft)
+
+    async def test_draft_replay_ignores_old_display_receipt_and_still_requires_a_heard_yes(self):
+        draft = draft_proposal(heard=False)
+        with patch.object(friday, 'load_prompt_readback', side_effect=lambda args, turn: replace(draft, turn=turn)), \
+                patch.object(friday, 'DRAFT_DISPLAY_TIMEOUT', 0):
+            for mode in ('server', 'client'):
+                with self.subTest(mode=mode):
+                    await self.readback_pipeline('send_prompt', mode, 'draft-display-replay', draft=draft)
 
     async def test_heard_draft_cue_and_followup_use_the_same_proposal(self):
         for mode, read_all, answers in (

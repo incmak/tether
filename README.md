@@ -347,6 +347,19 @@ These checks guard against mistakes such as a stale approval, a change outside t
 Agents on this OS account can still use your Git credentials to push directly to `main`. To require auto-merge for
 updates to `main`, give it a separate identity and block direct pushes on the Git host.
 
+## Worktree release report
+
+Tether reports which linked Git worktrees could be released and why it holds the others.
+It finds repositories through tmux panes, saved tabs, project folders and any extra roots you configure.
+It checks process use, Git status and history, protected files and delivery to the target branch.
+For GitHub repositories it can also check merged pull requests with `gh`.
+
+The report runs every six hours and deletes nothing. Find `report.md` and `report.json`
+in `~/.cache/mobile-tmux/worktree-release/` by default. To scan now, run
+`python3 server/worktree_release_cli.py report`. Use `--out DIR` to save elsewhere outside a repository.
+Optional settings, including extra roots and per-repository targets, go in
+`~/.config/mobile-tmux/worktree-release.json`.
+
 ## Usage reports
 
 Claude Code and Antigravity supply usage through status-line hooks.

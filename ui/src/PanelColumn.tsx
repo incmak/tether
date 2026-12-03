@@ -64,7 +64,7 @@ interface ColumnProps {
   pane: Pane
   setPanels: SetPanels
   /** The app's chat for a side chat panel, or null when that pane has ended. */
-  renderChat: (pane: string) => ReactNode | null
+  renderChat: (pane: string, panel: string) => ReactNode | null
 }
 
 /** The right-hand panel column: one or two columns of stacked panels, a handle to resize it, and ⤢ to let one panel fill the workspace. */
@@ -126,7 +126,7 @@ export function PanelColumn({ api, desk, pane, setPanels, renderChat }: ColumnPr
             const spec = PANELS[item.kind]
             const Icon = spec.icon, Body = spec.body
             const big = shown === item.id
-            const chat = item.kind === 'chat' && item.pane ? renderChat(item.pane) : null
+            const chat = item.kind === 'chat' && item.pane ? renderChat(item.pane, item.id) : null
             const sub = item.kind === 'chat' ? '' : item.kind === 'terminal' ? item.folder ?? pane.dir : paneTitle(pane)
             return <section key={item.id} className={`panel${big ? ' expanded' : ''}${active === item.id ? ' active' : ''}`} aria-label={spec.title}
               onPointerDownCapture={() => setActive(item.id)} onFocusCapture={() => setActive(item.id)}>

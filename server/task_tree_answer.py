@@ -96,8 +96,9 @@ def answer(body, entry, run, status, send, *, reply_turn):
                 raise ValueError('This question takes a choice. Open the helper to answer in the terminal.')
             choice = options[0]['id']
         else:
+            # The built-in Chat row by its kind (Claude asks); a numbered option may carry the same label.
             options = [option for option in menu['options'] if option['id'] == choice and not option.get('free')
-                       and option['text'] != 'Chat about this']
+                       and (option['kind'] != 'chat' if 'kind' in option else option['text'] != 'Chat about this')]
             if not options:
                 raise ValueError('Choose one of the displayed options.')
         try:

@@ -15,8 +15,8 @@ export function TaskDot({ state, label, title }: { state: ReturnType<typeof task
     : <span className={`task-dot ${state}`} role={label ? 'img' : undefined} aria-label={label} aria-hidden={label ? undefined : true} />
 }
 
-export function TaskFrom({ pane }: { pane: Pane }) {
-  return pane.from && <span className="task-from" title={`Started by ${pane.from.name}`}>from {fromLabel(pane.from.name)}</span>
+export function TaskFrom({ pane, tooltip = true }: { pane: Pane; tooltip?: boolean }) {
+  return pane.from && <span className="task-from" title={tooltip ? `Started by ${pane.from.name}` : undefined}>from {fromLabel(pane.from.name)}</span>
 }
 
 export function helperLabel(pane: Pane) {
