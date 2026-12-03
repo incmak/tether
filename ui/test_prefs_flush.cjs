@@ -139,7 +139,7 @@ async function testFlush(error, newer, expected, retries, warns) {
   const timers = []
   const warnings = []
   const context = {
-    pending, busy, sending, persist, timer: { current: 0 }, rejectedKeep, savePending, ApiError: api.ApiError,
+    pending, busy, sending, persist, queued: () => true, timer: { current: 0 }, rejectedKeep, savePending, ApiError: api.ApiError,
     SYNCED: Object.keys(changes),
     forgetRejections() {},
     restoreRejected() {},
@@ -181,7 +181,7 @@ async function testFlush(error, newer, expected, retries, warns) {
   if (warns) assert.deepEqual(warnings[0].slice(1), [error.status, error.message])
 }
 
-function prefsHarness(initial, get, post, localStorage = storage(), { reader = false } = {}) {
+function prefsHarness(initial, get, post, localStorage = storage(), { reader = false, now } = {}) {
   if (!reader) localStorage.setItem('tmux-chat.prefs.synced', '1')
   if (initial) localStorage.setItem(prefsKey, JSON.stringify(initial))
   const slots = []
@@ -216,6 +216,7 @@ function prefsHarness(initial, get, post, localStorage = storage(), { reader = f
     },
   } }, {
     Object, Event, localStorage,  // Mock API bodies come from this realm.
+    ...(now ? { Date: class extends Date { static now() { return now() } } } : {}),
     document: { visibilityState: 'visible', addEventListener() {}, removeEventListener() {} },
     window: {
       setInterval() {}, clearInterval() {}, clearTimeout() { timer = undefined },
@@ -1113,7 +1114,9 @@ test('prefs drops a removed optional value and ignores unrelated, cleared and ma
   await b.pull()
   update(() => ({ timeZone: undefined, recentTabs: ['%1'] }))
   await settle()
-  assert.deepEqual(a.saved(), { recentTabs: ['%1'] })
+  const { _at, ...saved } = a.saved()
+  assert.ok(_at)
+  assert.deepEqual(saved, { recentTabs: ['%1'] })
   assert.equal(b.render()[0].timeZone, undefined)
   assert.deepEqual(plain(b.render()[0].recentTabs), ['%1'])
 
@@ -1148,7 +1151,7 @@ test('stored prefs reader follows same-window and cross-tab events without writi
   const writer = prefsHarness(undefined, offline, offline, localStorage)
   const [, update] = writer.render()
   assert.equal(writer.saved().drafts['%1'].text, 'Legacy draft')
-  assert.deepEqual(Object.keys(writer.saved()), ['drafts'])
+  assert.deepEqual(Object.keys(writer.saved()).filter(key => key !== '_at'), ['drafts'])
   update(() => ({ voiceSound: false }))
   assert.equal(reader.render().voiceSound, false)
   const before = writes
@@ -3164,4 +3167,816 @@ test('merge: a refused tabFit and recentMode edit over an old-format disk lands'
       assert.ok(!Object.hasOwn(changes, key), `POST carried ${key}`)
     }
   }
+})
+
+function round6Clock(start = 1_800_000_000_000) {
+  let time = start
+  return { now: () => time, step: () => { time += 1000 } }
+}
+
+const stamps = disk => JSON.parse(disk.getItem(prefsKey))?._at ?? {}
+
+for (const text of ['a second conversation draft', '']) {
+  test(`round 6: another conversation's ${text ? 'edit' : 'clear'} cannot discard a refused draft write`, async () => {
+    const tabs = storage({ tabs: true })
+    const disk = tabs.tab()
+    const clock = round6Clock()
+    const at = clock.now() / 1000
+    const first = '%71:a-thread'
+    const second = '%72:b-thread'
+    const original = { [second]: { text: 'B previously typed this', at: at - 2 } }
+    const draftA = { text: 'x'.repeat(20_001), at }
+    const draftB = { text, at: at + 1 }
+    const server = sharedPrefs({ drafts: original })
+    const setQuota = round5PrefsQuota(disk)
+    const a = prefsHarness({ drafts: original }, server.get, ({ drafts }) => {
+      assert.equal(drafts[first].text.length, 20_001)
+      throw new api.ApiError(400, 'Invalid preference: drafts.')
+    }, disk, clock)
+    const b = prefsHarness(undefined, server.get, server.post, tabs.tab(), clock)
+    const [, updateA] = await a.pull()
+    const [, updateB] = await b.pull()
+
+    setQuota(true)
+    updateA(current => ({ drafts: { ...current.drafts, [first]: draftA } }))
+    assert.equal(a.saved().drafts[first], undefined)
+    assert.equal(JSON.parse(a.queued()).drafts[first].text.length, 20_001)
+
+    clock.step()
+    updateB(current => ({ drafts: { ...current.drafts, [second]: draftB } }))
+    await b.flush()
+    await settle()
+    assert.deepEqual(plain(a.render()[0].drafts), { [second]: draftB, [first]: draftA })
+    setQuota(false)
+    await a.flush()
+    await a.pull()
+    assert.equal(a.queued(), null)
+    assert.deepEqual(JSON.parse(disk.getItem(rejectedKey)).keys, ['drafts'])
+    const [reload] = await prefsHarness(undefined, server.get, server.post, tabs.tab(), clock).pull()
+    assert.deepEqual({ diskA: a.saved().drafts[first]?.text.length, reloadA: reload.drafts[first]?.text.length, reloadB: plain(reload.drafts[second]) },
+      { diskA: 20_001, reloadA: 20_001, reloadB: draftB }, 'both conversations must survive reload')
+  })
+}
+
+
+for (const [key, initial, own, other] of [
+  ['textSize', 'default', 'large', 'small'],
+  ['tabFit', 'squeeze', 'scroll', 'scroll'],
+]) {
+  test(`round 6: later ${key} revert to the refused write baseline wins`, async () => {
+    const tabs = storage({ tabs: true })
+    const clock = round6Clock()
+    const disk = tabs.tab()
+    const setQuota = round5PrefsQuota(disk)
+    const server = sharedPrefs({})
+    const a = prefsHarness({ [key]: initial }, server.get, server.post, disk, clock)
+    const b = prefsHarness(undefined, server.get, server.post, tabs.tab(), clock)
+    const [, updateA] = await a.pull()
+    const [, updateB] = await b.pull()
+
+    setQuota(true)
+    updateA(() => ({ [key]: own }))
+    assert.equal(a.saved()[key], initial)
+    clock.step()
+    updateB(() => ({ [key]: other }))
+    await settle()
+    assert.equal(a.saved()[key], other)
+    assert.equal(a.render()[0][key], other, 'A has already observed B superseding the refused edit')
+    clock.step()
+    updateB(() => ({ [key]: initial }))
+    await settle()
+    assert.equal(a.saved()[key], initial, 'B reverted its edit')
+
+    setQuota(false)
+    await a.pull()
+    assert.deepEqual({ disk: a.saved()[key], view: a.render()[0][key] }, { disk: initial, view: initial },
+      'the earlier refused write cannot overwrite B’s revert')
+  })
+}
+
+for (const [key, rejected] of round4Values) {
+  test(`round 6: a refused queue write cannot lose a newer ${key} edit`, async () => {
+    const tabs = storage({ tabs: true })
+    const clock = round6Clock()
+    const disk = tabs.tab()
+    const server = sharedPrefs({ [key]: [] })
+    let posts = 0
+    const a = prefsHarness({ [key]: [] }, server.get, () => {
+      posts++
+      return round4Reject(key)()
+    }, disk, clock)
+    const b = prefsHarness(undefined, server.get, server.post, tabs.tab(), clock)
+    const [, updateA] = await a.pull()
+    const [, updateB] = await b.pull()
+    const { setItem } = disk
+    disk.setItem = (name, value) => {
+      if (name === pendingKey) throw new DOMException('Quota reached', 'QuotaExceededError')
+      setItem(name, value)
+    }
+
+    updateA(() => ({ [key]: structuredClone(rejected) }))
+    assert.equal(a.queued(), null, 'quota refused the pending key')
+    assert.deepEqual(a.saved()[key], [], 'a refused queue write leaves prefs alone')
+    await a.flush()
+    assert.equal(posts, 0, 'a refused queue write sends no POST')
+    await settle()
+    clock.step()
+    updateB(() => ({ theme: 'dark' }))
+    await b.flush()
+    await settle()
+    disk.setItem = setItem
+    await a.flush()
+    await a.pull()
+
+    const [reload] = await prefsHarness(undefined, server.get, server.post, tabs.tab(), clock).pull()
+    assert.deepEqual(plain(reload[key]), rejected, 'A keeps its rejected edit after B syncs a different preference')
+  })
+}
+
+const round6Pin = [{ pane: '%6', note: 'A new note' }]
+const round6OtherPin = [{ pane: '%7', note: 'Another note' }]
+
+async function round6Tabs(initial = { textSize: 'default' }, options = {}) {
+  const tabs = storage({ tabs: true })
+  const disk = tabs.tab()
+  const clock = options.clock ?? round6Clock()
+  const setQuota = round5PrefsQuota(disk)
+  const server = sharedPrefs(options.synced ?? {})
+  const posts = []
+  const a = prefsHarness(initial, server.get, changes => {
+    posts.push(changes)
+    return (options.post ?? server.post)(changes)
+  }, disk, clock)
+  const b = prefsHarness(undefined, server.get, server.post, tabs.tab(), options.clockB ?? clock)
+  const [, updateA] = await a.pull()
+  const [, updateB] = await b.pull()
+  return { tabs, disk, clock, setQuota, server, posts, a, b, updateA, updateB }
+}
+
+function round6QueueQuota(disk) {
+  const { setItem } = disk
+  let full = true
+  disk.setItem = (key, value) => {
+    if (key === pendingKey && full) throw new DOMException('Quota reached', 'QuotaExceededError')
+    setItem(key, value)
+  }
+  return () => { full = false }
+}
+
+for (const [key, initial, value] of [
+  ['textSize', 'default', 'large'],
+  ['sidePins', [], round6Pin],
+  ['drafts', {}, { '%6:a': { text: 'A’s draft', at: 1 } }],
+]) {
+  test(`round 6: a refused ${key} edit survives another tab changing another key`, async () => {
+    const synced = key === 'textSize' ? {} : { [key]: initial }
+    const { a, b, setQuota, updateA, updateB } = await round6Tabs({ [key]: initial }, { synced })
+    setQuota(true)
+    updateA(() => ({ [key]: value }))
+    updateB(() => ({ voiceOff: true }))
+    await b.flush()
+    await settle()
+    assert.equal(a.render()[0].voiceOff, true)
+    setQuota(false)
+    await a.flush()
+    assert.deepEqual(a.saved()[key], value)
+    assert.equal(a.saved().voiceOff, true)
+  })
+}
+
+for (const [label, other] of [['another key', { voiceOff: true }], ['the same key', { textSize: 'large' }], ['no key', null]]) {
+  test(`round 6: two refused edits with B then writing ${label}`, async () => {
+    const { a, disk, clock, setQuota, updateA, updateB } = await round6Tabs()
+    setQuota(true)
+    updateA(() => ({ textSize: 'large' }))
+    clock.step()
+    if (other) updateB(() => ({ textSize: 'small' }))
+    clock.step()
+    updateA(() => ({ textSize: other ? 'default' : 'small' }))
+    const second = clock.now()
+    clock.step()
+    if (other) updateB(() => other)
+    await settle()
+    setQuota(false)
+    const writes = []
+    const { setItem } = disk
+    disk.setItem = (key, value) => {
+      if (key === prefsKey) writes.push(value)
+      setItem(key, value)
+    }
+    await a.flush()
+    const expected = label === 'the same key' ? 'large' : other ? 'default' : 'small'
+    assert.equal(a.saved().textSize, expected, 'disk keeps the last change')
+    assert.equal(a.render()[0].textSize, expected, 'A shows the last change')
+    assert.equal(writes.length, label === 'the same key' ? 0 : 1, 'only the winning retry can write')
+    if (label !== 'the same key') assert.equal(stamps(disk).textSize, second, 'the retry keeps the second change time')
+  })
+}
+
+test('round 6: edits and a clear merge into a refused draft through events and a pull', async () => {
+  const first = '%6:a'
+  const second = '%7:b'
+  const original = { [second]: { text: 'Before clear', at: 1 } }
+  const clock = round6Clock()
+  const at = clock.now() / 1000
+  const { a, b, tabs, server, setQuota, updateA, updateB } =
+    await round6Tabs({ drafts: original }, { clock, synced: { drafts: original } })
+  const own = { text: 'A’s draft', at }
+  const clear = { text: '', at: at + 1 }
+  const edit = { text: 'After clear', at: at + 2 }
+  const newerOwn = { text: 'B edited A’s entry', at: at + 3 }
+  setQuota(true)
+  updateA(() => ({ drafts: { ...original, [first]: own } }))
+  clock.step()
+  updateB(prefs => ({ drafts: { ...prefs.drafts, [second]: clear } }))
+  await b.flush()
+  await settle()
+  assert.deepEqual(plain(a.render()[0].drafts), { [first]: own, [second]: clear }, 'A sees the clear tombstone at once')
+  await a.pull()
+  assert.deepEqual(plain(a.render()[0].drafts), { [first]: own, [second]: clear }, 'the pull keeps the clear')
+  clock.step()
+  updateB(prefs => ({ drafts: { ...prefs.drafts, [second]: edit } }))
+  await b.flush()
+  await settle()
+  assert.deepEqual(plain(a.render()[0].drafts), { [first]: own, [second]: edit }, 'A sees the edit at once')
+  clock.step()
+  updateB(prefs => ({ drafts: { ...prefs.drafts, [first]: newerOwn } }))
+  await b.flush()
+  await settle()
+  assert.deepEqual(plain(a.render()[0].drafts), { [first]: newerOwn, [second]: edit }, 'A also merges an edit to its own entry')
+  setQuota(false)
+  await a.pull()
+  const [reload] = await prefsHarness(undefined, server.get, server.post, tabs.tab(), clock).pull()
+  assert.deepEqual(plain(reload.drafts), { [first]: newerOwn, [second]: edit })
+})
+
+for (const [key, initial, own, other] of [
+  ['textSize', 'default', 'large', 'small'],
+  ['sidePins', [], round6Pin, round6OtherPin],
+]) {
+  test(`round 6: two ${key} writes back to the baseline arrive in one event`, async () => {
+    const synced = key === 'sidePins' ? { [key]: initial } : {}
+    const { a, b, clock, posts, server, setQuota, updateA, updateB } = await round6Tabs({ [key]: initial }, { synced })
+    setQuota(true)
+    updateA(() => ({ [key]: own }))
+    clock.step()
+    updateB(() => ({ [key]: other }))
+    clock.step()
+    updateB(() => ({ [key]: initial }))
+    if (key === 'sidePins') await b.flush()
+    await settle()
+    setQuota(false)
+    if (key === 'sidePins') await a.flush()
+    await a.pull()
+    assert.deepEqual(a.saved()[key], initial, 'the revert keeps the disk value')
+    assert.deepEqual(plain(a.render()[0][key]), initial, 'A adopts the revert')
+    assert.deepEqual(posts, [], 'A does not send the superseded refused edit')
+    if (key === 'sidePins') assert.deepEqual(server.get().prefs[key], initial)
+  })
+}
+
+async function round6DraftMarker() {
+  const clock = round6Clock()
+  const own = { text: 'x'.repeat(20_001), at: clock.now() / 1000 }
+  const other = { text: 'B’s draft', at: own.at + 1 }
+  const { a, b, disk, tabs, server, updateA, updateB } =
+    await round6Tabs({ drafts: {} }, { clock, synced: { drafts: {} }, post: round4Reject('drafts') })
+  const setMarksFull = round4bRefuseMarkerWrites(disk)
+  setMarksFull(true)
+  updateA(() => ({ drafts: { '%6:a': own } }))
+  await a.flush()
+  assert.equal(round4bHasMarker(disk, 'drafts'), false, 'the marker write failed')
+  clock.step()
+  updateB(current => ({ drafts: { ...current.drafts, '%7:b': other } }))
+  await settle()
+  assert.deepEqual(plain(a.render()[0].drafts), { '%6:a': own, '%7:b': other }, 'A sees B’s draft immediately')
+  setMarksFull(false)
+  await a.pull()
+  assert.equal(round4bHasMarker(disk, 'drafts'), true, 'A stores its marker')
+  assert.deepEqual(await round4bReload(tabs, server, 'drafts'), { '%6:a': own, '%7:b': other })
+}
+
+test('round 6: a refused drafts marker survives another conversation edit', round6DraftMarker)
+
+for (const kind of ['unstamped change', 'copied stamp and changed key', 'copied stamp and unchanged key']) {
+  test(`round 6: refused edit meets a raw writer with an ${kind}`, async () => {
+    const { a, disk, clock, tabs, setQuota, updateA } = await round6Tabs()
+    updateA(() => ({ textSize: 'small' }))
+    clock.step()
+    setQuota(true)
+    updateA(() => ({ textSize: 'large' }))
+    const value = a.saved()
+    if (kind === 'unstamped change') delete value._at
+    const changed = kind !== 'copied stamp and unchanged key'
+    if (changed) value.textSize = 'default'
+    else value.voiceOff = true
+    tabs.tab().setItem(prefsKey, JSON.stringify(value))
+    await settle()
+    const expected = changed ? 'default' : 'large'
+    assert.equal(a.render()[0].textSize, expected, 'A shows the winning value after the event')
+    setQuota(false)
+    await a.flush()
+    assert.equal(a.saved().textSize, expected)
+  })
+}
+
+test('round 6: mixed edit writes local prefs, then retries queue before prefs and POST', async () => {
+  const { a, disk, posts, updateA } = await round6Tabs()
+  const writes = []
+  const { setItem } = disk
+  disk.setItem = (key, value) => {
+    setItem(key, value)
+    writes.push(key)
+  }
+  const allowQueue = round6QueueQuota(disk)
+  updateA(() => ({ sidePins: round6Pin, textSize: 'large' }))
+  assert.equal(a.saved().textSize, 'large')
+  assert.equal(a.saved().sidePins, undefined, 'the synced key stays off disk')
+  assert.deepEqual(plain(a.render()[0].sidePins), round6Pin)
+  assert.equal(a.render()[0].textSize, 'large')
+  await a.flush()
+  assert.deepEqual(posts, [])
+  allowQueue()
+  writes.length = 0
+  await a.flush()
+  assert.deepEqual(writes.slice(0, 2), [pendingKey, prefsKey])
+  assert.deepEqual(a.saved().sidePins, round6Pin)
+  assert.deepEqual(posts, [{ sidePins: round6Pin }])
+})
+
+async function round6OlderRetry() {
+  const { a, disk, tabs, clock, server, setQuota, updateA } = await round6Tabs()
+  const diskC = tabs.tab()
+  const setQuotaC = round5PrefsQuota(diskC)
+  const c = prefsHarness(undefined, server.get, server.post, diskC, clock)
+  const [, updateC] = await c.pull()
+  setQuotaC(true)
+  updateC(() => ({ textSize: 'small' }))
+  clock.step()
+  setQuota(true)
+  updateA(() => ({ textSize: 'large' }))
+  const stamp = clock.now()
+  clock.step()
+  setQuotaC(false)
+  await c.flush()
+  assert.equal(a.saved().textSize, 'small', 'C retried first')
+  await settle()
+  assert.equal(a.render()[0].textSize, 'large', 'A’s newer claim wins over C’s older retry')
+  setQuota(false)
+  await a.flush()
+  assert.equal(a.saved().textSize, 'large')
+  assert.equal(stamps(disk).textSize, stamp)
+  await settle()
+  assert.equal(c.render()[0].textSize, 'large')
+}
+
+test('round 6: an older retry cannot replace a newer refused edit', round6OlderRetry)
+
+test('round 6: a stamp tie goes to disk', async () => {
+  const { a, disk, clock, setQuota, updateA, updateB } = await round6Tabs()
+  setQuota(true)
+  updateA(() => ({ textSize: 'large' }))
+  updateB(() => ({ textSize: 'small' }))
+  await settle()
+  assert.equal(a.render()[0].textSize, 'small')
+  assert.equal(stamps(disk).textSize, clock.now())
+  setQuota(false)
+  await a.flush()
+  assert.equal(a.saved().textSize, 'small')
+})
+
+test('round 6: stamps increase above a future stamp after the clock steps back', async () => {
+  const clock = round6Clock()
+  const future = clock.now() + 10_000
+  const { a, disk, updateA, updateB } = await round6Tabs({ textSize: 'default', _at: { textSize: future } }, { clock })
+  updateA(() => ({ textSize: 'large' }))
+  assert.equal(stamps(disk).textSize, future + 1)
+  updateB(() => ({ textSize: 'small' }))
+  assert.equal(stamps(disk).textSize, future + 2)
+  await settle()
+  assert.equal(a.render()[0].textSize, 'small')
+})
+
+for (const failure of ['queue', 'prefs']) {
+  for (const serverValue of ['equal', 'different']) {
+    test(`round 6: a ${serverValue} server copy preserves a refused ${failure} edit`, async () => {
+      const clock = round6Clock()
+      const clockB = round6Clock(clock.now() + 1000)
+      const { a, b, disk, server, posts, setQuota, updateA } =
+        await round6Tabs({ sidePins: [], _at: { sidePins: clock.now() } }, { clock, clockB, synced: { sidePins: [] } })
+      const original = stamps(disk).sidePins
+      server.post({ sidePins: serverValue === 'equal' ? [] : round6OtherPin })
+      clock.step()
+      clock.step()
+      const allowQueue = failure === 'queue' ? round6QueueQuota(disk) : () => setQuota(false)
+      if (failure === 'prefs') setQuota(true)
+      updateA(() => ({ sidePins: round6Pin }))
+      const changeTime = clock.now()
+      await b.pull()
+      await settle()
+      if (serverValue === 'equal' || failure === 'prefs') assert.equal(stamps(disk).sidePins, original)
+      else assert.equal(stamps(disk).sidePins, clockB.now(), 'the server write is older than A’s claim')
+      assert.deepEqual(plain(a.render()[0].sidePins), round6Pin)
+      clock.step()
+      allowQueue()
+      await a.flush()
+      assert.deepEqual(a.saved().sidePins, round6Pin)
+      assert.equal(stamps(disk).sidePins, changeTime, 'A kept its original claim')
+      assert.deepEqual(posts, [{ sidePins: round6Pin }])
+    })
+  }
+}
+
+test('round 6 table 1: successful write stores the change time', async () => {
+  const { a, disk, clock, updateA } = await round6Tabs()
+  updateA(() => ({ textSize: 'large' }))
+  assert.equal(a.saved().textSize, 'large')
+  assert.equal(stamps(disk).textSize, clock.now())
+  assert.equal(Object.hasOwn(a.render()[0], '_at'), false, 'prefs state has no stamp field')
+})
+
+test('round 6 table 2: a refused prefs write stays in memory', async () => {
+  const { a, setQuota, updateA } = await round6Tabs()
+  setQuota(true)
+  updateA(() => ({ textSize: 'large' }))
+  assert.equal(a.saved().textSize, 'default')
+  assert.equal(a.render()[0].textSize, 'large')
+})
+
+test('round 6 table 3: a refused queue write stays in memory and sends nothing', async () => {
+  const { a, disk, posts, updateA } = await round6Tabs()
+  round6QueueQuota(disk)
+  updateA(() => ({ sidePins: round6Pin }))
+  assert.equal(a.saved().sidePins, undefined)
+  assert.deepEqual(plain(a.render()[0].sidePins), round6Pin)
+  await a.flush()
+  assert.deepEqual(posts, [])
+})
+
+test('round 6 table 4: mixed edit stores the local-only key during queue refusal', async () => {
+  const { a, disk, posts, updateA } = await round6Tabs()
+  round6QueueQuota(disk)
+  updateA(() => ({ sidePins: round6Pin, textSize: 'large' }))
+  assert.equal(a.saved().textSize, 'large')
+  assert.equal(a.saved().sidePins, undefined)
+  await a.flush()
+  assert.deepEqual(posts, [])
+})
+
+test('round 6 table 5: a second change replaces the refused claim time', async () => {
+  const { a, disk, clock, setQuota, updateA } = await round6Tabs()
+  setQuota(true)
+  updateA(() => ({ textSize: 'large' }))
+  clock.step()
+  updateA(() => ({ textSize: 'small' }))
+  setQuota(false)
+  await a.flush()
+  assert.equal(a.saved().textSize, 'small')
+  assert.equal(stamps(disk).textSize, clock.now())
+})
+
+test('round 6 table 6: another key can land while a refused edit waits', async () => {
+  const { a, disk, clock, setQuota, updateA, updateB } = await round6Tabs()
+  setQuota(true)
+  updateA(() => ({ textSize: 'large' }))
+  clock.step()
+  updateA(() => ({ recentMode: 'strip' }))
+  updateB(() => ({ voiceOff: true }))
+  await settle()
+  assert.equal(a.render()[0].voiceOff, true)
+  setQuota(false)
+  await a.flush()
+  assert.equal(a.saved().textSize, 'large')
+  assert.equal(a.saved().recentMode, 'strip')
+  assert.ok(stamps(disk).textSize < stamps(disk).recentMode)
+})
+
+test('round 6 table 7: a clear of another draft merges and survives the retry', async () => {
+  const clock = round6Clock()
+  const at = clock.now() / 1000
+  const original = { '%7:b': { text: 'Old text', at: at - 1 } }
+  const { a, b, setQuota, updateA, updateB } = await round6Tabs({ drafts: original }, { clock, synced: { drafts: original } })
+  const own = { text: 'New draft', at }
+  const clear = { text: '', at: at + 1 }
+  setQuota(true)
+  updateA(() => ({ drafts: { ...original, '%6:a': own } }))
+  clock.step()
+  updateB(() => ({ drafts: { '%7:b': clear } }))
+  await b.flush()
+  await settle()
+  assert.deepEqual(plain(a.render()[0].drafts), { '%6:a': own, '%7:b': clear })
+  setQuota(false)
+  await a.flush()
+  assert.deepEqual(a.saved().drafts, { '%6:a': own, '%7:b': clear })
+})
+
+test('round 6 table 8: a newer stamp replaces an equal-valued disk baseline', async () => {
+  const { a, clock, setQuota, updateA, updateB } = await round6Tabs()
+  setQuota(true)
+  updateA(() => ({ textSize: 'large' }))
+  clock.step()
+  updateB(() => ({ textSize: 'small' }))
+  clock.step()
+  updateB(() => ({ textSize: 'default' }))
+  await settle()
+  assert.equal(a.render()[0].textSize, 'default')
+  setQuota(false)
+  await a.flush()
+  assert.equal(a.saved().textSize, 'default')
+})
+
+test('round 6 table 9: a late event for an already seen stamp leaves the refused claim', async () => {
+  const { a, clock, setQuota, updateA, updateB } = await round6Tabs()
+  updateB(() => ({ textSize: 'small' }))
+  clock.step()
+  setQuota(true)
+  updateA(() => ({ textSize: 'large' }))
+  await settle()
+  assert.equal(a.render()[0].textSize, 'large')
+  setQuota(false)
+  await a.flush()
+  assert.equal(a.saved().textSize, 'large')
+})
+
+test('round 6 table 10: an older retry can land while the newer claim waits', round6OlderRetry)
+
+test('round 6 table 11: an unstamped change replaces a refused edit', async () => {
+  const { a, tabs, setQuota, updateA } = await round6Tabs()
+  setQuota(true)
+  updateA(() => ({ textSize: 'large' }))
+  tabs.tab().setItem(prefsKey, '{"textSize":"small"}')
+  await settle()
+  assert.equal(a.render()[0].textSize, 'small')
+  setQuota(false)
+  await a.flush()
+  assert.equal(a.saved().textSize, 'small')
+})
+
+test('round 6 table 12: an unstamped edit of another key leaves the refused claim', async () => {
+  const { a, tabs, setQuota, updateA } = await round6Tabs()
+  setQuota(true)
+  updateA(() => ({ textSize: 'large' }))
+  tabs.tab().setItem(prefsKey, '{"textSize":"default","voiceOff":true}')
+  await settle()
+  assert.equal(a.render()[0].voiceOff, true)
+  assert.equal(a.render()[0].textSize, 'large')
+  setQuota(false)
+  await a.flush()
+  assert.equal(a.saved().textSize, 'large')
+})
+
+test('round 6 table 13: two stamped writes are visible when the value returns to the baseline', async () => {
+  const { a, disk, clock, setQuota, updateA, updateB } = await round6Tabs()
+  updateB(() => ({ textSize: 'small' }))
+  await settle()
+  clock.step()
+  setQuota(true)
+  updateA(() => ({ textSize: 'large' }))
+  clock.step()
+  updateB(() => ({ textSize: 'default' }))
+  clock.step()
+  updateB(() => ({ textSize: 'small' }))
+  await settle()
+  setQuota(false)
+  await a.flush()
+  assert.equal(a.saved().textSize, 'small')
+  assert.equal(a.render()[0].textSize, 'small')
+  assert.equal(stamps(disk).textSize, clock.now())
+})
+
+test('round 6 table 14: queue and prefs retry preserve the original change time', async () => {
+  const { a, disk, clock, updateA } = await round6Tabs()
+  const allowQueue = round6QueueQuota(disk)
+  updateA(() => ({ sidePins: round6Pin }))
+  const at = clock.now()
+  clock.step()
+  allowQueue()
+  await a.flush()
+  assert.deepEqual(a.saved().sidePins, round6Pin)
+  assert.equal(stamps(disk).sidePins, at)
+})
+
+test('round 6 table 15: a second queue refusal sends nothing and sets a retry', async () => {
+  const { a, disk, posts, updateA } = await round6Tabs()
+  const allowQueue = round6QueueQuota(disk)
+  updateA(() => ({ sidePins: round6Pin }))
+  await a.flush()
+  assert.equal(a.saved().sidePins, undefined)
+  assert.deepEqual(posts, [])
+  assert.equal(a.retryDelay(), 2000)
+  allowQueue()
+  await a.flush()
+  assert.deepEqual(posts, [{ sidePins: round6Pin }])
+})
+
+test('round 6 table 16: a refused prefs retry preserves the claim time', async () => {
+  const { a, disk, clock, setQuota, updateA } = await round6Tabs()
+  setQuota(true)
+  updateA(() => ({ textSize: 'large' }))
+  const at = clock.now()
+  clock.step()
+  await a.flush()
+  assert.equal(a.saved().textSize, 'default')
+  clock.step()
+  setQuota(false)
+  await a.pull()
+  assert.equal(a.saved().textSize, 'large')
+  assert.equal(stamps(disk).textSize, at)
+})
+
+test('round 6 table 17: blocked reads keep the first baseline and the second change time', async () => {
+  const { a, disk, clock, updateA } = await round6Tabs()
+  const block = round5BlockReads(disk)
+  block(true)
+  updateA(() => ({ textSize: 'large' }))
+  clock.step()
+  updateA(() => ({ textSize: 'small' }))
+  const at = clock.now()
+  await a.pull()
+  assert.equal(a.render()[0].textSize, 'small')
+  block(false)
+  clock.step()
+  await a.pull()
+  assert.equal(a.saved().textSize, 'small')
+  assert.equal(stamps(disk).textSize, at)
+})
+
+test('round 6: a drafts marker retry uses per-entry merge rules', round6DraftMarker)
+
+test('round 6: a refused marker survives a different key and drops for a newer same-key revert', async () => {
+  for (const sameKey of [false, true]) {
+    const { a, b, disk, clock, updateA, updateB } = await round6Tabs({ sidePins: [] }, {
+      synced: { sidePins: [] },
+      post: round4Reject('sidePins'),
+    })
+    const setMarksFull = round4bRefuseMarkerWrites(disk)
+    setMarksFull(true)
+    updateA(() => ({ sidePins: round6Pin }))
+    await a.flush()
+    clock.step()
+    if (sameKey) {
+      updateB(() => ({ sidePins: round6OtherPin }))
+      clock.step()
+      updateB(() => ({ sidePins: round6Pin }))
+    } else updateB(() => ({ voiceOff: true }))
+    await b.flush()
+    await settle()
+    setMarksFull(false)
+    await a.pull()
+    assert.equal(round4bHasMarker(disk, 'sidePins'), !sameKey, 'only the stamp on the same key replaces the marker claim')
+  }
+})
+
+test('round 6: a marker claim follows its prefs retry to the new disk stamp', async () => {
+  const { a, disk, clock, setQuota, updateA } = await round6Tabs({ sidePins: [] }, {
+    synced: { sidePins: [] },
+    post: round4Reject('sidePins'),
+  })
+  const setMarksFull = round4bRefuseMarkerWrites(disk)
+  setMarksFull(true)
+  setQuota(true)
+  updateA(() => ({ sidePins: round6Pin }))
+  const at = clock.now()
+  await a.flush()
+  assert.equal(round4bHasMarker(disk, 'sidePins'), false)
+  clock.step()
+  setQuota(false)
+  await a.pull()
+  assert.deepEqual(a.saved().sidePins, round6Pin)
+  assert.equal(stamps(disk).sidePins, at)
+  setMarksFull(false)
+  await a.pull()
+  assert.equal(round4bHasMarker(disk, 'sidePins'), true)
+})
+
+test('round 6: the stored stamp is private and invalid stamps cannot advance the clock', async () => {
+  const clock = round6Clock()
+  const disk = storage()
+  const raw = '{"textSize":"default","_at":{"textSize":"9000000000000","voiceOff":1e999}}'
+  disk.setItem(prefsKey, raw)
+  const a = prefsHarness(undefined, offline, offline, disk, clock)
+  const reader = prefsHarness(undefined, offline, offline, disk, { ...clock, reader: true })
+  const [, update] = await a.pull()
+  assert.equal(Object.hasOwn(a.render()[0], '_at'), false)
+  assert.equal(Object.hasOwn(reader.render(), '_at'), false)
+  update(() => ({ textSize: 'large' }))
+  assert.deepEqual(stamps(disk), { textSize: clock.now() })
+})
+
+test('round 6: an unrelated event checks an outstanding claim against current disk', async () => {
+  const { a, disk, clock, setQuota, updateA, updateB } = await round6Tabs()
+  const dispatch = disk.dispatchEvent
+  disk.dispatchEvent = event => {
+    if (event.key !== prefsKey || JSON.parse(event.newValue).voiceOff) dispatch(event)
+  }
+  setQuota(true)
+  updateA(() => ({ textSize: 'large' }))
+  clock.step()
+  updateB(() => ({ textSize: 'small' }))
+  await settle()
+  assert.equal(a.render()[0].textSize, 'large', 'A missed the first event')
+  updateB(() => ({ voiceOff: true }))
+  await settle()
+  assert.equal(a.render()[0].textSize, 'small', 'the event for another key also checks the claim')
+  setQuota(false)
+  await a.flush()
+  assert.equal(a.saved().textSize, 'small')
+})
+
+test('round 6: catch-up merges a draft when the refused draft write missed the event', async () => {
+  const clock = round6Clock()
+  const at = clock.now() / 1000
+  const own = { text: 'A’s draft', at }
+  const other = { text: 'B’s draft', at: at + 1 }
+  const { a, disk, setQuota, updateA, updateB } = await round6Tabs({ drafts: {} }, { clock, post: offline })
+  const dispatch = disk.dispatchEvent
+  disk.dispatchEvent = event => { if (event.key !== prefsKey) dispatch(event) }
+  setQuota(true)
+  updateA(() => ({ drafts: { '%6:a': own } }))
+  clock.step()
+  updateB(() => ({ drafts: { '%7:b': other } }))
+  await settle()
+  assert.deepEqual(plain(a.render()[0].drafts), { '%6:a': own }, 'A missed the event')
+  await a.flush()
+  assert.deepEqual(plain(a.render()[0].drafts), { '%6:a': own, '%7:b': other }, 'catch-up merges the two entries')
+})
+
+test('round 6: a late POST cannot clear the marker for a newer equal-valued edit', async () => {
+  const clock = round6Clock()
+  const tabs = storage({ tabs: true })
+  const server = sharedPrefs({ sidePins: [] })
+  const reply = Promise.withResolvers()
+  const a = prefsHarness({ sidePins: [] }, server.get, changes => {
+    const stored = server.post(changes)
+    return reply.promise.then(() => stored)
+  }, tabs.tab(), clock)
+  const b = prefsHarness(undefined, server.get, round4Reject('sidePins'), tabs.tab(), clock)
+  const [, updateA] = await a.pull()
+  const [, updateB] = await b.pull()
+  updateA(() => ({ sidePins: round6Pin }))
+  const saving = a.flush()
+  await settle()
+  clock.step()
+  updateB(() => ({ sidePins: round6OtherPin }))
+  clock.step()
+  updateB(() => ({ sidePins: round6Pin }))
+  await b.flush()
+  await settle()
+  assert.equal(round4bHasMarker(a.localStorage, 'sidePins'), true)
+  reply.resolve()
+  await saving
+  assert.equal(round4bHasMarker(a.localStorage, 'sidePins'), true, 'A’s reply leaves B’s newer marker on disk')
+})
+
+test('round 6: a stamp-only event with no refused claim still refreshes the view', async () => {
+  const { a, disk, tabs, clock } = await round6Tabs()
+  const writer = tabs.tab()
+  const dispatch = disk.dispatchEvent
+  disk.dispatchEvent = event => { if (event.key !== prefsKey) dispatch(event) }
+  writer.setItem(prefsKey, JSON.stringify({ textSize: 'small', _at: { textSize: clock.now() } }))
+  await settle()
+  assert.equal(a.render()[0].textSize, 'default', 'A missed the value change')
+  disk.dispatchEvent = dispatch
+  clock.step()
+  writer.setItem(prefsKey, JSON.stringify({ textSize: 'small', _at: { textSize: clock.now() } }))
+  await settle()
+  assert.equal(a.render()[0].textSize, 'small', 'the stamp-only event refreshes A')
+})
+
+test('round 6: a POST reply that retries the same value keeps the user change time', async () => {
+  const clock = round6Clock()
+  const server = sharedPrefs({ sidePins: [] })
+  const reply = Promise.withResolvers()
+  const disk = storage()
+  const setQuota = round5PrefsQuota(disk)
+  const a = prefsHarness({ sidePins: [] }, server.get, changes => reply.promise.then(() => server.post(changes)), disk, clock)
+  const [, update] = await a.pull()
+  setQuota(true)
+  update(() => ({ sidePins: round6Pin }))
+  const at = clock.now()
+  const saving = a.flush()
+  assert.deepEqual(a.saved().sidePins, [])
+  clock.step()
+  setQuota(false)
+  reply.resolve()
+  await saving
+  assert.deepEqual(a.saved().sidePins, round6Pin)
+  assert.equal(stamps(disk).sidePins, at)
+})
+
+test('round 6: catch-up takes an unstamped revert that matches the tab’s last stored value', async () => {
+  const clock = round6Clock()
+  const { a, disk, tabs, posts, updateA, updateB, setQuota } =
+    await round6Tabs({ sidePins: [] }, { clock, synced: { sidePins: [] } })
+  updateB(() => ({ sidePins: round6OtherPin }))
+  clock.step()
+  setQuota(true)
+  updateA(() => ({ sidePins: round6Pin }))
+  tabs.tab().setItem(prefsKey, '{"sidePins":[]}')
+  assert.deepEqual(plain(a.render()[0].sidePins), round6Pin, 'A has yet to process the revert')
+  setQuota(false)
+  await a.flush()
+  assert.deepEqual(plain(a.render()[0].sidePins), [], 'catch-up takes the unstamped revert')
+  assert.deepEqual(posts, [], 'A does not send the superseded edit')
+  assert.equal(disk.getItem(pendingKey), null)
 })
