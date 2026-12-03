@@ -193,7 +193,7 @@ export function TextViewer({ file, close, onShow }: { file: TextFile | null; clo
             : <SourceEditor key={`s${edit.mount}`} initial={edit.seed} path={file.path} line={edit.mount === 0 ? target : undefined} handleRef={handle} onDirty={onDirty} onSave={onSave} />}
         </Suspense>
         : preview ? <Suspense fallback={<Loading className="text-viewer-note" />}>
-          <DocPreview text={current.text ?? ''} />
+          <DocPreview text={current.text ?? ''} onSource={() => setChosen({ url: file.url, preview: false })} />
         </Suspense>
         : <pre className="text-viewer-source" style={{ '--gutter': `${String(first + shown.length).length + 1}ch` } as React.CSSProperties}>{first > 0 && <span className="text-viewer-skip">{first} lines above not shown</span>}
           {shown.map((text, at) => <span key={at} data-line={first + at + 1} className={first + at + 1 === target ? 'marked' : undefined}>{text || ' '}</span>)}

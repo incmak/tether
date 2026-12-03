@@ -1,4 +1,5 @@
-import ReactMarkdown from 'react-markdown'
+import { useMemo } from 'react'
+import Markdown from 'react-markdown'
 import type { Components } from 'react-markdown'
 import rehypeRaw from 'rehype-raw'
 import rehypeSanitize from 'rehype-sanitize'
@@ -25,8 +26,17 @@ const DOC: Components = {
   source: () => null,
 }
 
-export default function DocPreview({ text }: { text: string }) {
-  return <article className="text-viewer-doc">
-    <ReactMarkdown remarkPlugins={[remarkGfm]} rehypePlugins={[rehypeRaw, rehypeSanitize]} components={DOC}>{text}</ReactMarkdown>
-  </article>
+const PLUGINS = { remarkPlugins: [remarkGfm], rehypePlugins: [rehypeRaw, rehypeSanitize] }
+
+// The parser can run out of stack on deeply nested HTML. Catch that here, so one file cannot take down the app, and offer Source.
+export default function DocPreview({ text, onSource }: { text: string; onSource: () => void }) {
+  const doc = useMemo(() => {
+    try { return Markdown({ ...PLUGINS, components: DOC, children: text }) }
+    catch { return null }
+  }, [text])
+  if (!doc) return <div className="text-viewer-note" role="alert">
+    <p>Preview cannot show this file. Its HTML nests too deeply.</p>
+    <button type="button" className="secondary sm" onClick={onSource}>Show Source</button>
+  </div>
+  return <article className="text-viewer-doc">{doc}</article>
 }

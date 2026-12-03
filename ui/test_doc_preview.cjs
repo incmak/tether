@@ -14,7 +14,7 @@ async function main() {
     compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022, jsx: ts.JsxEmit.ReactJSX },
   })
   runInNewContext(outputText, { exports, require: name => imports[name] ?? require(name) })
-  const render = text => renderToStaticMarkup(React.createElement(exports.default, { text }))
+  const render = text => renderToStaticMarkup(React.createElement(exports.default, { text, onSource: () => {} }))
 
   const teams = render(`# Teams draft: UAT release v0.2.144 (late post, not sent)
 
@@ -35,6 +35,14 @@ Channel: Example / "Deployments and Releases". Waiting for approval.
   assert.deepEqual([...teams.matchAll(/<b>(.*?)<\/b>/g)].map(match => match[1]), ['UAT release v0.2.144', 'What changed', 'GitHub releases'])
   assert.match(teams, /<li>Compare: documents &gt; Tags\.<\/li>/)
   assert.match(teams, /<li><a href="https:\/\/github\.com\/example\/repo\/releases\/tag\/v0\.2\.144" target="_blank" rel="noopener noreferrer">pipeline v0\.2\.144<\/a><\/li>/)
+
+  // Deep nesting overflows the HTML parser's stack. Preview must show its note and the Source button, not throw to the app.
+  for (const deep of ['<div>'.repeat(200000), '<p>' + '<b><i>'.repeat(100000) + 'x']) {
+    const shown = render(deep)
+    assert.match(shown, /role="alert"/)
+    assert.match(shown, /Preview cannot show this file/)
+    assert.match(shown, /<button type="button" class="secondary sm">Show Source<\/button>/)
+  }
 
   const inline = render('Press <kbd>Ctrl</kbd>+<kbd>K</kbd> and <b>bold</b>, then <b>again</b>.\n\n<details><summary>More</summary>Hidden text</details>')
   assert.match(inline, /Press <kbd>Ctrl<\/kbd>\+<kbd>K<\/kbd> and <b>bold<\/b>, then <b>again<\/b>\./)
