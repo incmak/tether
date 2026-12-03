@@ -1,0 +1,4 @@
+[{"header": "Wrap", "question": "Which wrapped label?", "multiSelect": false, "options": [
+ {"label": "A very long option label that has to wrap onto more than one line in the narrow left column", "description": "Long.", "preview": "one"},
+ {"label": "Short", "description": "Short.", "preview": "two"},
+ {"label": "Plain", "description": "No preview."}]}]

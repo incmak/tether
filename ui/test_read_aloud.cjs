@@ -1,7 +1,7 @@
 // Read aloud uses the real chat UI and Web Audio, with fixture-only API routes.
 const http = require('node:http'), fs = require('node:fs/promises'), path = require('node:path')
 const assert = require('node:assert/strict')
-const { getBrowser, emptyApiFixtures } = require('./browser_test_helper.cjs')
+const { getBrowser, emptyApiFixtures, prefsStore } = require('./browser_test_helper.cjs')
 const DIST = path.resolve(process.env.DIST || path.join(__dirname, 'dist'))
 const MIME = { '.html': 'text/html', '.js': 'text/javascript', '.css': 'text/css', '.svg': 'image/svg+xml', '.png': 'image/png', '.json': 'application/json', '.webmanifest': 'application/manifest+json' }
 const sentences = [
@@ -18,7 +18,6 @@ const fixture = {
   undo: emptyApiFixtures.undo,
   sessions: { sessions: [{ id: '%1', tmux_session: '$1', label: 'project:0.1', pane_name: 'Read aloud', agent: 'claude', dir: '/srv/project', state: 'Idle', writable: true, thread: 't1', approval: null, ask: null }], default_thread: 't1' },
   chat: { messages: [{ id: 'u1', role: 'user', text: 'Check the statements', time: new Date().toISOString() }, { id: 'a1', role: 'assistant', text: reply, time: new Date().toISOString() }], busy: false, thread: 't1', agent: 'claude', writable: true, session: '%1', earlier: 0, limit: 100, state: 'Idle', approval: null },
-  prefs: { prefs: {}, version: 1 },
   footer: { observed: true, model: 'Opus 5.5', mode: 'default', notices: [] },
   subagents: { main: { model: null, context: null, title: null }, agents: [], tasks: [] },
   'projects/backlog': { text: '' }, 'side-shells': { shells: [] },
@@ -74,11 +73,13 @@ function silenceWav() {
   try {
     page.setDefaultTimeout(5000)
     await context.routeWebSocket('**/*', socket => socket.close())
+    const prefs = prefsStore()
     await context.route('**/*', async route => {
       const url = new URL(route.request().url())
       if (url.pathname.endsWith('/sw.js')) return route.fulfill({ status: 404, body: '' })
       if (url.pathname.startsWith('/mobile/api/')) {
         const ep = url.pathname.slice(12)
+        if (ep === 'prefs') return route.fulfill({ json: route.request().method() === 'GET' ? prefs.get() : prefs.post(route.request().postDataJSON()) })
         if (ep === 'tts') {
           const request = route.request()
           requests.push({ text: request.postDataJSON().text, method: request.method(), headers: request.headers() })

@@ -1210,23 +1210,53 @@ class DraftTests(unittest.TestCase):
                          (409, {'error': 'Several chats are called Work Chat: Work Chat, WORK CHAT. Which one?'}))
         self.assertEqual(self.jobs, [])
 
-    def test_target_resolve_matches_only_the_exact_visible_name(self):
+    def test_target_resolve_matches_the_spoken_chat_title(self):
         self.sign_in()
 
         def resolve(name):
             return self.request('GET', '/target?' + urlencode({'chat': name}))
 
-        self.assertEqual(resolve('  woRK \t CHat '), (200, {'pane': '%42', 'thread': TARGET,
-                                                            'name': 'Work Chat', 'agent': 'claude'}))
-        for name in ('Work', 'Work-Chat', 'Work Chats', 'Missing'):
+        expected = (200, {'pane': '%42', 'thread': TARGET, 'name': 'Work Chat', 'agent': 'claude'})
+        for name in ('  woRK \t CHat ', 'Work-Chat', 'the work chat tab'):
+            with self.subTest(name=name):
+                self.assertEqual(resolve(name), expected)
+        for name in ('Work', 'Work Chats', 'Missing'):
             self.assertEqual(resolve(name), (404, {'error': f'No chat called {name}.'}))
         self.panes['%41'] = agent('%41', REUSED, 'WORK  CHAT', kind='codex')
         self.assertEqual(resolve('Work Chat'),
                          (409, {'error': 'Several chats are called Work Chat: Work Chat, WORK  CHAT. Which one?'}))
         self.panes.pop('%41')
         self.target.update(pending_conversation=True)
-        self.assertEqual(resolve('Work Chat'), (404, {'error': 'No chat called Work Chat.'}))
+        self.assertEqual(resolve('Work Chat'), (409, {
+            'error': 'Tether cannot confirm the conversation in Work Chat yet, so nothing was sent.',
+        }))
         self.assertEqual(self.jobs, [])
+
+    def test_target_resolve_refuses_partial_titles_and_ambiguous_spoken_names(self):
+        self.sign_in()
+        self.panes = {f'%{i}': agent(f'%{i}', TARGET, name) for i, name in enumerate(
+            ('Docs', 'Docs Later Archive', 'Twin', 'Twin', 'weekly-reporting', 'Straße'), start=1)}
+
+        def resolve(name):
+            return self.request('GET', '/target?' + urlencode({'chat': name}))
+
+        for name in ('Docs Later', 'STRASSE', 'Claude', '$3'):
+            with self.subTest(name=name):
+                self.assertEqual(resolve(name), (404, {'error': f'No chat called {name}.'}))
+        self.assertEqual(resolve('Twin'), (409, {'error': 'Several chats are called Twin: Twin, Twin. Which one?'}))
+        self.assertEqual(resolve('the weekly reporting chat'), (200, {
+            'pane': '%5', 'thread': TARGET, 'name': 'weekly-reporting', 'agent': 'claude',
+        }))
+
+    def test_target_resolve_refuses_empty_spoken_names(self):
+        self.sign_in()
+        self.panes = {'%41': agent('%41', REUSED, '🔥'), '%42': agent('%42', TARGET, 'Docs')}
+        for name in ('🚀', '...', '?!', '🔥', 'the chat'):
+            with self.subTest(name=name):
+                self.assertEqual(self.request('GET', '/target?' + urlencode({'chat': name})),
+                                 (404, {'error': f'No chat called {name}.'}))
+        self.assertEqual(self.request('GET', '/target?chat=Docs'),
+                         (200, {'pane': '%42', 'thread': TARGET, 'name': 'Docs', 'agent': 'claude'}))
 
 
 class TranscriptTests(unittest.TestCase):

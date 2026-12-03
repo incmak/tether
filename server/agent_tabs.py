@@ -261,6 +261,14 @@ def _mark_done(body, tree_factory):
     return 200, {'done': True, 'pane': pane, 'by': 'agent'}
 
 
+def _start_request(body, caller):
+    request = dict(body, thread=caller.get('thread'))
+    request.setdefault('agent', caller['agent'] if caller.get('agent') in ('claude', 'codex') else 'claude')
+    if request['agent'] not in ('claude', 'codex'):
+        raise ValueError('Choose Claude or Codex for the new task.')
+    return request
+
+
 def _serve(handler, body, *, sessions, folder, snapshot, last_reply, run, lock, status, send, timeline, fresh=None,
            task_tree=None):
     if body.get('action') in ('send', 'wait'):
@@ -291,8 +299,7 @@ def _serve(handler, body, *, sessions, folder, snapshot, last_reply, run, lock, 
         caller = next((entry for entry in entries if entry['id'] == body.get('session')), None)
         if caller is None:
             raise ValueError('That session has ended. Select another tab.')
-        request = dict(body, thread=caller.get('thread'))
-        request.setdefault('agent', caller['agent'] if caller.get('agent') in ('claude', 'codex') else 'claude')
+        request = _start_request(body, caller)
         delegate.validate(request, entries)
         _start_home(body, caller, entries)  # before the worktree is made
         if 'group' in body:
@@ -327,8 +334,7 @@ def _serve(handler, body, *, sessions, folder, snapshot, last_reply, run, lock, 
         if action == 'done':
             result = _mark_done(body, task_tree)
         elif action == 'start':
-            request = dict(body, thread=caller.get('thread'))
-            request.setdefault('agent', caller['agent'] if caller.get('agent') in ('claude', 'codex') else 'claude')
+            request = _start_request(body, caller)
             delegate.validate(request, entries)
             if 'cwd' in body and (not isinstance(body['cwd'], str) or not os.path.isabs(body['cwd'])
                                   or not os.path.isdir(body['cwd'])):

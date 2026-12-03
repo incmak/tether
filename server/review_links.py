@@ -56,9 +56,20 @@ DELIVERY_ERROR = 'Review feedback is being delivered. Try linking again.'
 VERIFY_TICKS = 5  # ticks to wait for readable Git state at approval or after its follow-up
 SCOPE_WAIT = 60  # seconds from the first failed scope read before the review pauses
 SCOPE_BACKOFF = (2, 4, 8, 15)
-SCOPE_RETRY_FIELDS = ('scope_ticks', 'scope_since', 'scope_retry_at')
-SCOPE_UNCONFIRMED = object()  # A gate row exists but cannot establish a worktree for this request.
+SCOPE_RETRY_FIELDS = ('scope_ticks', 'scope_since', 'scope_retry_at', 'scope_attempt')
+
+
+class ScopeUnconfirmed:
+    """The gate log cannot establish a worktree for this request. `attempt` identifies the row or gap for retries."""
+
+    def __init__(self, attempt=None, reason=None):
+        self.attempt = attempt if isinstance(attempt, str) and attempt else None
+        self.reason = reason
+
+
+SCOPE_UNCONFIRMED = ScopeUnconfirmed()  # an unconfirmed scope with no known attempt
 NAMED = re.compile(r'APPROVED[\s:,.(`*\u2013\u2014-]*(?:for\s+)?(?:commit\s+)?[`*]*([0-9a-f]{7,64})\b', re.I)
+DEFERRED = re.compile(r'DEFERRED\b')
 MENTIONED_COMMIT = re.compile(r'\bcommit\s+[`*]*([0-9a-f]{7,64})\b', re.I)
 FULL = re.compile(r'[0-9a-f]{40}|[0-9a-f]{64}')  # a short hash can match two commits; only a full one names a commit
 GRACE = 30
@@ -66,12 +77,14 @@ LOSS_TICKS = 30
 START_WAIT = 300
 AGENT_PROMPT_TTL = 600  # an agent prompt that started no turn in 10 minutes no longer blocks Mak's restart
 SEND_GAP = 6
+DEFER_PROBE_GAP = 10
 TRANSCRIPT_TAIL_BYTES = 256 * 1024
 PENDING_IDLE_TICKS = 150  # about five minutes of Idle polls with an incomplete reply
 REPLY_PENDING = object()  # the request reached the transcript and its turn has yet to end
 UUID = re.compile(r'[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}')
 _lock = threading.Lock()
 _last_sent = {}
+_last_defer_probe = {}
 _feedback_in_flight = {}
 
 
@@ -138,16 +151,16 @@ def _sanitize(row):
     row.pop('follow_up_ticks', None)  # obsolete idle-poll counter
     for fields, check in (
         ((*COUNTS, 'limit', 'grant_rounds', 'mak_grants', 'parent_missing', 'confirm_ticks', 'lost_ticks', 'idle_ticks',
-          'pending_idle_ticks', 'scope_ticks', 'verify_ticks'),
+          'pending_idle_ticks', 'scope_ticks', 'verify_ticks', 'deferrals'),
          lambda value: type(value) is int and value >= 0),
         (('created', 'saved_at'), lambda value: type(value) in (int, float)),
         ((*PARENT_FIELDS, 'review_turn_at', 'upgrade_at'), _is_time),
         (('scope_since', 'scope_retry_at', 'follow_up_checked_at', 'follow_up_untimed_at'),
          lambda value: (type(value) is int or type(value) is float and math.isfinite(value)) and value >= 0),
         (('unreadable', 'pending_reset', 'pending_adoption', 'seen_working', 'upgrade_alerted',
-          'upgrade_alert_deferred', 'stale_unreadable', 'grant_pending'),
+          'upgrade_alert_deferred', 'stale_unreadable', 'grant_pending', 'request_unchanged'),
          lambda value: type(value) is bool),
-        (('name', 'escalate', 'cap_reset'), lambda value: isinstance(value, str)),
+        (('name', 'escalate', 'cap_reset', 'scope_attempt'), lambda value: isinstance(value, str)),
     ):
         for field in fields:
             if field in row and not check(row[field]):
@@ -181,6 +194,15 @@ def _sanitize(row):
         folder = row.get('review_folder')
         row['approved_state'] = approved if 'folder' in approved else {
             **approved, 'mark': None, 'folder': folder if isinstance(folder, str) else None}
+    for field, extra in (('request_scope', set()), ('deferred', {'wait'})):
+        scope = row.pop(field, None)
+        if (_is_link(row) and isinstance(scope, dict) and scope.keys() == {'commit', 'dirty', 'mark', 'folder'} | extra
+                and isinstance(scope['commit'], str)
+                and (scope['dirty'] is None or type(scope['dirty']) is bool)
+                and (scope['mark'] is None or isinstance(scope['mark'], str))
+                and (scope['folder'] is None or isinstance(scope['folder'], str))
+                and (not extra or scope['wait'] in ('commit', 'change'))):
+            row[field] = scope
     correction = row.pop('stale_correction', None)
     if (_is_link(row) and isinstance(correction, dict)
             and correction.keys() == {'commit', 'now', 'request', 'requested'}
@@ -383,6 +405,10 @@ def _write(rows, *, adopt=()):
             json.dump(retained, stream)
         _backup_legacy_store()
         os.replace(temporary, FILE)
+        if _last_defer_probe:
+            waiting = {_link_id(row) for row in retained if _is_link(row) and row.get('deferred')}
+            for key in _last_defer_probe.keys() - waiting:
+                _last_defer_probe.pop(key, None)
     finally:
         if temporary and os.path.exists(temporary):
             os.unlink(temporary)
@@ -668,6 +694,8 @@ def unreviewed_work(worker, reviewer, scope):
         if link is None:
             return False
         cap = _cap_for(rows, _cap_key(link)) or {}
+    if link.get('deferred'):
+        return True
     if cap.get('paused') or _waits_on_mak(cap):
         return False
     # An approval follow-up is open until it is cleared, or until an unchanged completion after the verdict, whose
@@ -679,7 +707,7 @@ def unreviewed_work(worker, reviewer, scope):
             or any(key.startswith('stale_') for key in link)):
         return True
     changed, target = _follow_up_change(link, worker, scope)
-    return changed is True or target is SCOPE_UNCONFIRMED
+    return changed is True or isinstance(target, ScopeUnconfirmed)
 
 
 def escalated(entries):
@@ -1067,6 +1095,10 @@ def _clear_restart_counts(cap, reviewer, fields):
 
 INTRO = ('Review its work: check the changes and the claims, then list what is wrong or missing. '
          'Start your reply with APPROVED if nothing is. Tether sends your reply to that tab.')
+DEFERRAL_RULE = ('If there is nothing for you to review, start your reply with DEFERRED and give the reason in one '
+                 'line: nothing changed since your last review and your verdict stands, or the tab says that the work '
+                 'is not ready (for example it waits for a commit). Tether then counts no round and asks you again '
+                 'after the next change or commit. Put no new findings in a DEFERRED reply. ')
 
 
 # Match the request's tab line, fixed instructions and id. Allow a folder note and wrapped whitespace.
@@ -1089,7 +1121,7 @@ def _follow_up_change(link, worker, scope):
     # With no saved folder, resolve it as the verdict's HEAD read did: the usual request rule.
     entry = dict(_review_entry(worker, folder), review_after=at) if folder else worker
     live = _call(scope, entry)
-    if live is SCOPE_UNCONFIRMED:
+    if isinstance(live, ScopeUnconfirmed):
         return None, live
     if not isinstance(live, dict) or not isinstance(live.get('commit'), str):
         return None, None
@@ -1106,8 +1138,14 @@ def _follow_up_change(link, worker, scope):
     return changed, live
 
 
-def _wait_for_scope(link, cap, reply_effect, *, unconfirmed=False):
-    """Retry this completion with bounded backoff, then pause if there is still no scope."""
+def _wait_for_scope(link, cap, reply_effect, *, unconfirmed=False, settle=True, attempt=None, reason=None):
+    """Retry this completion with bounded backoff, then pause if there is still no scope. With `settle` False the
+    timeout changes nothing: a tick that could not read the worker's turn must not pause the cap. `attempt` names
+    the unconfirmed commit attempt: a new one starts its own wait, whatever timer an earlier attempt left."""
+    if attempt is not None and link.get('scope_attempt') != attempt:
+        for key in SCOPE_RETRY_FIELDS:
+            link.pop(key, None)
+        link['scope_attempt'] = attempt
     now = time.time()
     since = min(link.get('scope_since', now), now)  # A clock rollback must not stretch the wait.
     deadline = since + SCOPE_WAIT
@@ -1116,7 +1154,7 @@ def _wait_for_scope(link, cap, reply_effect, *, unconfirmed=False):
         failures = link.get('scope_ticks', 0) if 'scope_since' in link else 0
         delay = SCOPE_BACKOFF[min(failures, len(SCOPE_BACKOFF) - 1)]
         link.update(scope_ticks=failures + 1, scope_since=since, scope_retry_at=min(now + delay, deadline))
-    else:
+    elif settle:
         # A timeout supplies no approval proof. A later user turn retries the scope read.
         for key in ('review_commit', 'review_clean', 'review_folder', 'review_repo', 'stale_commit',
                     'stale_delivered', 'stale_unreadable', 'confirm_commit', 'follow_up_folder', *SCOPE_RETRY_FIELDS):
@@ -1125,13 +1163,83 @@ def _wait_for_scope(link, cap, reply_effect, *, unconfirmed=False):
         link['seen_working'] = False
         if unconfirmed:
             _clear_follow_up(link)
-            reply_effect['unconfirmed_scope'] = True
+            reply_effect['unconfirmed_scope'] = reason or True
     return link
 
 
 def _clear_follow_up(link):
     for key in ('approved_turn', 'approved_before', 'approved_dirty', 'confirm_ticks', 'follow_up_untimed_at'):
         link.pop(key, None)
+
+
+def _approval_follow_up(link, worker, scope, last_reply, feedback, source, started_at, finished_at):
+    """Handle a completion after an approval. Return the scope only if the work changed, or SCOPE_UNCONFIRMED when a
+    gate row cannot establish the worktree yet."""
+    approved = link.get('approved_state') or {}
+    at = approved.get('at', feedback['sent_at'] if feedback is not None else None)
+    checked_at = link.get('follow_up_checked_at', 0)
+    new_finish = finished_at is not None and at is not None and finished_at > max(at, checked_at)
+    observed_finish = link['seen_working'] and (finished_at is None or finished_at > checked_at)
+    # Some Codex and Antigravity transcripts have no completion timestamp.
+    reply_mark = None
+    if finished_at is None and 'approved_before' in link and worker.get('agent') in ('codex', 'antigravity'):
+        reply_mark = _digest(last_reply(worker))
+    new_reply = not link['seen_working'] and reply_mark is not None and reply_mark != link['approved_before']
+    if not (observed_finish or new_finish or new_reply or link.get('confirm_ticks')):
+        return None
+    changed, target = _follow_up_change(link, worker, scope)
+    if isinstance(target, ScopeUnconfirmed):
+        return target  # The caller waits for the scope. This completion is not consumed and not marked checked.
+    if target is not None:
+        for key in SCOPE_RETRY_FIELDS:
+            link.pop(key, None)
+    if changed is None:
+        link['confirm_ticks'] = link.get('confirm_ticks', 0) + 1
+        if link['confirm_ticks'] < VERIFY_TICKS:
+            return None
+        # Give up on this turn after VERIFY_TICKS failed scope reads.
+    if new_finish:
+        link['follow_up_checked_at'] = finished_at
+    approved_dirty = link.get('approved_dirty')
+    if at is None or started_at is None and finished_at is None:
+        # Preserve the observed-turn and reply-digest paths when the transcript has no times.
+        handled_approval = finished_at is None and source in ('review-feedback', 'user')
+    elif started_at is None:
+        # The prompt has no time, so it may be an earlier queued prompt. Keep the marker; the idle guard
+        # still lets the reviewer close once this checked completion left the work unchanged.
+        handled_approval = False
+        if not changed:
+            link['follow_up_untimed_at'] = finished_at
+    else:
+        handled_approval = (source == 'review-feedback' and started_at >= at
+                            or source == 'user' and started_at > at)
+    if changed or handled_approval:
+        _clear_follow_up(link)
+    else:
+        link.pop('confirm_ticks', None)
+        if reply_mark is not None:
+            link['approved_before'] = reply_mark  # do not recheck the same untimed completion
+    link['seen_working'] = bool(changed)
+    if not changed:
+        return None
+    folder = target.get('folder')
+    if folder:
+        link['follow_up_folder'] = folder
+    if (approved_dirty and folder == approved.get('folder', link.get('review_folder'))
+            and target['commit'] != approved_dirty and target.get('dirty') is False):
+        link['confirm_commit'] = approved_dirty
+    return target
+
+
+def _same_scope(before, target, *, commit_only=False):
+    if (before is None or target is None or target.get('folder') != before['folder']
+            or target['commit'] != before['commit']):
+        return False
+    if commit_only:
+        return True
+    old_mark, mark = before['mark'], target.get('mark')
+    return (target.get('dirty') is before['dirty'] and isinstance(old_mark, str) and isinstance(mark, str)
+            and review_scope.same_work_mark(old_mark, mark))
 
 
 def _named_commit(reply):
@@ -1248,13 +1356,48 @@ def _review_entry(worker, folder):
     return dict(worker, review_folder=folder) if isinstance(folder, str) and folder else worker
 
 
+def _probe_deferred(link, worker, scope, commit, folder):
+    """Return the changed worktree for a commit wait, or its full scope for a change wait. The scope is SCOPE_UNCONFIRMED
+    when a gate row shows a commit attempt that Git cannot confirm."""
+    key = _link_id(link)
+    now = time.monotonic()
+    if now - _last_defer_probe.get(key, float('-inf')) < DEFER_PROBE_GAP:
+        return None, None
+    _last_defer_probe[key] = now
+    deferred = link['deferred']
+    if deferred['wait'] == 'commit':
+        current = _call(folder, worker)
+        if isinstance(current, str) and current:
+            head = _call(commit, _review_entry(worker, current))
+            if isinstance(head, str) and head and (current != deferred['folder'] or head != deferred['commit']):
+                return current, None
+        elif isinstance(target := _call(scope, worker), ScopeUnconfirmed):
+            # The folder lookup gives no folder for a commit attempt that Git cannot confirm. That attempt is a
+            # change to the work: the caller must retry and then alert, not wait in silence.
+            return None, target
+    else:
+        target = _call(scope, worker)
+        if isinstance(target, ScopeUnconfirmed):
+            return None, target
+        if (isinstance(target, dict) and isinstance(target.get('commit'), str) and target['commit']
+                and isinstance(target.get('folder'), str) and target['folder']
+                and type(target.get('dirty')) is bool and isinstance(target.get('mark'), str)
+                and not _same_scope(deferred, target)):
+            return None, target
+    # This read shows no change and no commit attempt that Git cannot confirm. A scope timer on the link belongs to an
+    # earlier attempt. Drop it: an expired timer would pause a later attempt on its first poll, before any retry.
+    for field in SCOPE_RETRY_FIELDS:
+        link.pop(field, None)
+    return None, None
+
+
 def _verdict_state(link, worker, scope, commit=None, verified_folder=None):
     """Read the verdict's worktree before delivery can start another worker turn. When the scope read fails, keep the
     approved commit and the worktree that the HEAD read just verified, so a later commit there is still a change.
     An unconfirmed gate row gives no verdict scope."""
     folder = link.get('review_folder') or verified_folder
     live = _call(scope, _review_entry(worker, folder))
-    if live is SCOPE_UNCONFIRMED:
+    if isinstance(live, ScopeUnconfirmed):
         return None
     live = live if isinstance(live, dict) else {}
     return dict(commit=live.get('commit') or commit, dirty=live.get('dirty'), mark=live.get('mark'),
@@ -1461,9 +1604,11 @@ def _parent_options(worker):
             f'To hand it to Mak: python3 {cli} escalate --pane {worker}.')
 
 
+DEFERRAL_END = 'Continue the work your instructions give. If nothing is left to do before that, stop and wait.'
 FEEDBACK = (
     (re.compile(r'^\[Tether review\] Feedback from the reviewer tab \(%[0-9]+\):\n\n'),
      '\n\nFix what it raises, then stop and wait.'),
+    (re.compile(r'^\[Tether review\] The reviewer tab \(%[0-9]+\) deferred this review:\n\n'), DEFERRAL_END),
     (re.compile(r'^\[Tether review\] Stopped after [0-9]+ review rounds: the reviewer tab \(%[0-9]+\) '
                 r'still finds blocking problems\. Do not fix them in this turn\. Mak decides the next step\.'),
      'then end with "Needs you: yes".'),
@@ -1705,8 +1850,6 @@ def _step(link, cap, snapshot, entries, status, send, last_reply, awaiting, clea
           work_mark, review_reply, stalled_replies, turn_source, turn_reads, sources, level, parent, reply_effect,
           scope=None, commit=None, fresh=None, folder=None):
     key = _cap_key(link)
-    if key in turn_reads and turn_reads[key] is None:
-        raise injected_prompts.ReceiptsUnreadable('Review turn source unavailable this tick')
     worker = entries.get(link['worker'])
     reviewer = entries.get(link['reviewer'])
     if link['reviewer_thread'] is None:
@@ -1731,6 +1874,10 @@ def _step(link, cap, snapshot, entries, status, send, last_reply, awaiting, clea
     link.pop('lost_ticks', None)
     link.pop('lost_reason', None)
     state = status(worker)['state']
+    deferred = link.get('deferred')
+    can_probe = state == 'Idle' and deferred is not None and not link.get('awaiting')
+    if key in turn_reads and turn_reads[key] is None and not can_probe:
+        raise injected_prompts.ReceiptsUnreadable('Review turn source unavailable this tick')
     turn = key, cap.get('cap_reset')
     # Only the correction's own pending turn is not a work turn. A marker left by another turn must not block reviews.
     correction_turn = ((feedback := cap.get('feedback_turn')) is not None
@@ -1739,12 +1886,21 @@ def _step(link, cap, snapshot, entries, status, send, last_reply, awaiting, clea
     clipped = False
     upgrade_paused = cap.get('paused') == UPGRADE_PAUSE
     between_ticks = state == 'Idle' and upgrade_paused and 'restart' not in cap
-    if state == 'Idle' and (between_ticks or 'restart' in cap or link['seen_working'] or link.get('approved_turn')
-                            or cap.get('review_prompts') or cap.get('feedback_turn') or turn in sources):
-        if key not in turn_reads:
-            turn_reads[key] = None  # Defer every link for this cap if the read fails.
+    read_turn = state == 'Idle' and (between_ticks or 'restart' in cap or link['seen_working']
+                                    or link.get('approved_turn') or cap.get('review_prompts')
+                                    or cap.get('feedback_turn') or turn in sources)
+    if read_turn and key not in turn_reads:
+        turn_reads[key] = None
+        try:
             read = turn_source(worker) if turn_source is not None else (None if between_ticks else 'user')
+        except injected_prompts.ReceiptsUnreadable:
+            # A state probe can still run. Leave the cap's turn markers for the next readable tick.
+            if not can_probe:
+                raise
+        else:
             turn_reads[key] = read if isinstance(read, tuple) else (read, None, None)
+    turn_unavailable = key in turn_reads and turn_reads[key] is None
+    if read_turn and not turn_unavailable:
         if upgrade_paused:
             # A parent stamps the cap before it sends the prompt. The store has it once its turn is readable.
             with _lock:
@@ -1769,7 +1925,7 @@ def _step(link, cap, snapshot, entries, status, send, last_reply, awaiting, clea
                 sources[turn] = _idle_source(link, cap, turn_reads[key])
             source, started_at, finished_at, clipped = sources[turn]
     summary = source == 'review-summary'
-    if state == 'Idle' and 'restart' in cap:
+    if state == 'Idle' and 'restart' in cap and not turn_unavailable:
         start = cap.pop('restart')
         start = start if isinstance(start, dict) else {}
         if upgrade_paused:
@@ -1810,12 +1966,16 @@ def _step(link, cap, snapshot, entries, status, send, last_reply, awaiting, clea
                 cap.pop('upgrade_alert_deferred', None)
                 cap.pop('upgrade_at', None)
             cap['cap_reset'] = secrets.token_hex(8)
-    if state == 'Idle' and link.pop('worker_busy_send', False) and not summary:
+    probe_only = turn_unavailable
+    if state == 'Idle' and not turn_unavailable and link.pop('worker_busy_send', False) and not summary:
         if any(_prompt_kind(marker) == 'review-summary' for marker in cap.get('review_prompts', ())):
             link['seen_working'] = False
         if not link.get('approved_turn') or finished_at is None:
-            return link
-        link['seen_working'] = False  # a queued approval needs transcript evidence for this completion
+            if not can_probe:
+                return link
+            probe_only = True  # The queued notice says nothing about changes to the work.
+        else:
+            link['seen_working'] = False  # a queued approval needs transcript evidence for this completion
     if source in ('review-summary', 'review-notice'):
         link['seen_working'] = False
         if summary and 'limit' in cap and 'agent_prompt' in cap and not _agent_prompt_fresh(cap):
@@ -1834,7 +1994,8 @@ def _step(link, cap, snapshot, entries, status, send, last_reply, awaiting, clea
             cap.pop('agent_prompt', None)
     if cap.get('paused') == UPGRADE_PAUSE:
         # Keep watching for a new Mak turn while all review requests and reply delivery are on hold.
-        link['seen_working'] = state == 'Working'
+        if not turn_unavailable:
+            link['seen_working'] = state == 'Working'
         return link
     if cap.get('grant_pending') or (state == 'Idle'
             and (feedback := cap.get('feedback_turn')) is not None
@@ -1881,6 +2042,7 @@ def _step(link, cap, snapshot, entries, status, send, last_reply, awaiting, clea
                 reply = raw.strip()
                 count = 'empty_rounds' if link.get('empty_turn') else 'rounds'
                 approved = reply.upper().startswith('APPROVED')
+                deferred = not approved and DEFERRED.match(reply)
                 forwarded = False
                 verdict = None
                 bound = link.get('review_commit') if approved else None
@@ -1932,6 +2094,7 @@ def _step(link, cap, snapshot, entries, status, send, last_reply, awaiting, clea
                     if verdict is not None and verdict['folder']:
                         link['follow_up_folder'] = verdict['folder']
                     _record_round(cap, link, 'stale_rounds')
+                    link.pop('deferrals', None)
                     link['seen_working'] = True
                     link['awaiting'] = False
                 elif approved:
@@ -2010,6 +2173,22 @@ def _step(link, cap, snapshot, entries, status, send, last_reply, awaiting, clea
                         link['approved_turn'] = True
                         if before is not None:
                             link['approved_before'] = before
+                elif deferred and (_at_cap(cap) or link.get('deferrals', 0) < MAX_ROUNDS):
+                    if not _at_cap(cap):
+                        wait = 'change' if link.get('request_unchanged') else 'commit'
+                        again = ('when the commit or the files change' if wait == 'change' else 'after the next commit')
+                        text = (f"[Tether review] The reviewer tab ({link['reviewer']}) deferred this review:\n\n"
+                                f'{_bounded_reply(reply, reviewer)}\n\nNo review round was counted. '
+                                f'Tether asks the reviewer again {again}. {DEFERRAL_END}')
+                        requested = link.get('request_scope')
+                        if not _send_worker(link, cap, snapshot, worker, text, state, send, clear,
+                                            entries, delivery, blocking=True):
+                            return link
+                        link['deferrals'] = link.get('deferrals', 0) + 1
+                        if requested is not None:
+                            link['deferred'] = dict(requested, wait=wait)
+                        link.pop('empty_turn', None)
+                    link['awaiting'] = False
                 else:
                     if _at_cap(cap):
                         _pause_at_limit(cap, link)
@@ -2055,6 +2234,8 @@ def _step(link, cap, snapshot, entries, status, send, last_reply, awaiting, clea
                             elif paused_now:
                                 reply_effect['alert'] = (_findings_preview(reply), limit)
                         link['awaiting'] = False
+                if forwarded:
+                    link.pop('deferrals', None)
                 if forwarded and verdict is not None:
                     # Preserve the last delivered verdict while a newer request waits for its own verdict.
                     link['approved_state'] = dict(verdict, at=cap['feedback_turn']['sent_at'])
@@ -2069,84 +2250,50 @@ def _step(link, cap, snapshot, entries, status, send, last_reply, awaiting, clea
     if state == 'Idle' and source == injected_prompts.UNKNOWN_RECEIPT:
         # This completion cannot start a review. A later turn can still do so.
         link['seen_working'] = False
-        return link
+        probe_only = True
     if state == 'Working':
         if link['worker'] not in awaiting and not correction_turn:
             link['seen_working'] = True
-    elif state == 'Idle' and (link['seen_working'] or link.get('approved_turn') or source == 'review-grant'):
-        if source == 'review-grant':
+    elif state == 'Idle':
+        probe_folder, target = None, None
+        turn_trigger = not probe_only and (link['seen_working'] or link.get('approved_turn') or source == 'review-grant')
+        if turn_trigger and source == 'review-grant':
             link['seen_working'] = True  # This turn can start and end between polls.
-        if 'scope_retry_at' in link:
+        if (turn_trigger or can_probe) and 'scope_retry_at' in link:
             now = time.time()
             # A clock rollback can put the saved retry farther away than any backoff we set.
             if now < link['scope_retry_at'] <= now + SCOPE_BACKOFF[-1]:
                 return link
-        target = None
-        if link.get('approved_turn'):
-            approved = link.get('approved_state') or {}
-            at = approved.get('at', feedback['sent_at'] if feedback is not None else None)
-            checked_at = link.get('follow_up_checked_at', 0)
-            new_finish = (finished_at is not None and at is not None
-                          and finished_at > max(at, checked_at))
-            observed_finish = link['seen_working'] and (finished_at is None or finished_at > checked_at)
-            # Some Codex and Antigravity transcripts have no completion timestamp.
-            reply_mark = None
-            if finished_at is None and 'approved_before' in link and worker.get('agent') in ('codex', 'antigravity'):
-                reply_mark = _digest(last_reply(worker))
-            new_reply = not link['seen_working'] and reply_mark is not None and reply_mark != link['approved_before']
-            if not (observed_finish or new_finish or new_reply or link.get('confirm_ticks')):
+        if turn_trigger and link.get('approved_turn'):
+            target = _approval_follow_up(link, worker, scope, last_reply, feedback, source, started_at, finished_at)
+            if isinstance(target, ScopeUnconfirmed):
+                return _wait_for_scope(link, cap, reply_effect, unconfirmed=True, attempt=target.attempt,
+                                       reason=target.reason)
+            turn_trigger = target is not None
+        if turn_trigger:
+            # Turn path. A check of how the turn ended belongs here only: a turn that ended on a limit or a login
+            # error starts no review of its own.
+            if _turn_ended_on_limit(worker):
+                link.pop('confirm_commit', None)
+                link.pop('follow_up_folder', None)
+                link['seen_working'] = False  # turn_trigger means that the turn was readable
                 return link
-            changed, target = _follow_up_change(link, worker, scope)
-            if target is SCOPE_UNCONFIRMED:
-                return _wait_for_scope(link, cap, reply_effect, unconfirmed=True)
-            if target is not None:
-                for key in SCOPE_RETRY_FIELDS:
-                    link.pop(key, None)
-            if changed is None:
-                link['confirm_ticks'] = link.get('confirm_ticks', 0) + 1
-                if link['confirm_ticks'] < VERIFY_TICKS:
-                    return link
-                # Give up on this turn after VERIFY_TICKS failed scope reads.
-            if new_finish:
-                link['follow_up_checked_at'] = finished_at
-            approved_dirty = link.get('approved_dirty')
-            if at is None or started_at is None and finished_at is None:
-                # Preserve the observed-turn and reply-digest paths when the transcript has no times.
-                handled_approval = finished_at is None and source in ('review-feedback', 'user')
-            elif started_at is None:
-                # The prompt has no time, so it may be an earlier queued prompt. Keep the marker; the idle guard
-                # still lets the reviewer close once this checked completion left the work unchanged.
-                handled_approval = False
-                if not changed:
-                    link['follow_up_untimed_at'] = finished_at
-            else:
-                handled_approval = (source == 'review-feedback' and started_at >= at
-                                    or source == 'user' and started_at > at)
-            if changed or handled_approval:
-                _clear_follow_up(link)
-            else:
-                link.pop('confirm_ticks', None)
-                if reply_mark is not None:
-                    link['approved_before'] = reply_mark  # do not recheck the same untimed completion
-            link['seen_working'] = bool(changed)
-            if not changed:
+        else:
+            # Probe path. The end of a deferral wait depends on the work state only: a commit or a file change that
+            # Git shows releases it, however the last turn ended. Add no check of the turn here.
+            if not can_probe:
                 return link
-            folder = target.get('folder')
-            if folder:
-                link['follow_up_folder'] = folder
-            if (approved_dirty and folder == approved.get('folder', link.get('review_folder'))
-                    and target['commit'] != approved_dirty and target.get('dirty') is False):
-                link['confirm_commit'] = approved_dirty
-        if _turn_ended_on_limit(worker):
-            link.pop('confirm_commit', None)
-            link.pop('follow_up_folder', None)
-            link['seen_working'] = False
-            return link
+            probe_folder, target = _probe_deferred(link, worker, scope, commit, folder)
+            if probe_folder is None and target is None:
+                return link
+        # Both paths share only the pause checks from here: the cap, the reviewer's state and the scope read. The
+        # upgrade pause and a pending grant returned above.
         if _at_cap(cap) or cap.get('unreadable'):
-            _pause_at_limit(cap, link)
-            link.pop('confirm_commit', None)
-            link.pop('follow_up_folder', None)
-            link['seen_working'] = False
+            if not turn_unavailable:
+                _pause_at_limit(cap, link)
+                link.pop('confirm_commit', None)
+                link.pop('follow_up_folder', None)
+                link['seen_working'] = False
             return link
         reviewer_state = status(reviewer)['state']
         if not (reviewer_state == 'Idle' or reviewer_state == 'Working' and reviewer.get('agent') == 'claude') \
@@ -2154,17 +2301,34 @@ def _step(link, cap, snapshot, entries, status, send, last_reply, awaiting, clea
             return link
         delivered = False
         if reviewer.get('writable'):
-            was_bound = 'review_commit' in link or 'follow_up_folder' in link
+            was_bound = probe_folder is not None or 'review_commit' in link or 'follow_up_folder' in link
             if target is None:
-                target = _call(scope, _review_entry(worker, link.get('follow_up_folder')))
-            if target is SCOPE_UNCONFIRMED:
-                return _wait_for_scope(link, cap, reply_effect, unconfirmed=True)
+                target = _call(scope, _review_entry(worker, probe_folder or link.get('follow_up_folder')))
+            if isinstance(target, ScopeUnconfirmed):
+                return _wait_for_scope(link, cap, reply_effect, unconfirmed=True, settle=not turn_unavailable,
+                                       attempt=target.attempt, reason=target.reason)
             target = target if isinstance(target, dict) and isinstance(target.get('commit'), str) else None
+            if probe_folder and target is not None and (not target['commit'] or target.get('folder') != probe_folder):
+                target = None
+            if deferred and _same_scope(deferred, target, commit_only=deferred['wait'] == 'commit'):
+                for key in SCOPE_RETRY_FIELDS:
+                    link.pop(key, None)
+                if not turn_unavailable:
+                    link['seen_working'] = False
+                return link
             if target is not None and isinstance(target.get('folder'), str):
                 # B368: the repository of this folder, read now, before the request names the commit and folder.
                 target = {**target, 'repo': review_scope.repo_identity(target['folder'])}
             if target is None and was_bound:
-                return _wait_for_scope(link, cap, reply_effect)
+                # Only a turn can settle the timeout. A probe keeps the cap and the binding and reads again: a pause
+                # here would block the probe after Git recovers, with a confirmed commit that nobody reviews.
+                if turn_trigger:
+                    return _wait_for_scope(link, cap, reply_effect)
+                # The probe reads again after DEFER_PROBE_GAP and needs no timer. One that is left here is from an
+                # earlier commit attempt and must not count against the next one.
+                for key in SCOPE_RETRY_FIELDS:
+                    link.pop(key, None)
+                return link
             stale = link.get('stale_commit')
             if isinstance(stale, str) and stale and link.get('stale_unreadable'):
                 if link.get('stale_delivered'):
@@ -2183,6 +2347,17 @@ def _step(link, cap, snapshot, entries, status, send, last_reply, awaiting, clea
                 for key in SCOPE_RETRY_FIELDS:
                     link.pop(key, None)
                 folder = shlex.quote(_request_text(str(target.get('folder') or '')))
+                untracked = target.get('untracked')
+                untracked_note = ''
+                if isinstance(untracked, dict) and untracked.get('count', 0) > 0:
+                    paths = untracked['paths'][:review_scope.MAX_UNTRACKED_PATHS]
+                    names = ', '.join(shlex.quote(_request_text(path)) for path in paths)
+                    remaining = untracked['count'] - len(paths)
+                    more = f' (and {remaining} more)' if remaining > 0 else ''
+                    untracked_note = (
+                        f'Untracked files in the folder are not part of the commit and are not reviewed: {names}{more}. '
+                        'If the commit needs one of them, do not approve. Run the tests and builds that support your '
+                        'approval in a clean checkout of the commit, or cite a CI run of this hash. ')
                 binding = (
                     f"Commit under review: {target['commit']} in {folder}"
                     + (' plus uncommitted changes' if target.get('dirty') else
@@ -2191,6 +2366,9 @@ def _step(link, cap, snapshot, entries, status, send, last_reply, awaiting, clea
                        if target.get('rules') else '')
                     + f"An approval counts only for this commit: start it with `APPROVED {target['commit']}` "
                     '(the full hash). '
+                    # After the header: the review card (ui/src/reviewText.ts HEADER) reads the commit, status, rules
+                    # and reply format as one fixed run of text.
+                    + untracked_note
                     + binding
                     + _checklist_binding(target.get('checklist'), folder))
                 confirm = link.get('confirm_commit')
@@ -2215,11 +2393,16 @@ def _step(link, cap, snapshot, entries, status, send, last_reply, awaiting, clea
                 else c for c in binding)
             agent = 'Claude' if link['agent'] == 'claude' else 'Codex'
             request_id = secrets.token_hex(4)
+            mark = work_mark(_review_entry(worker, target and target.get('folder'))) if work_mark is not None else None
+            empty = mark is not None and mark == link.get('work_mark')
+            unchanged = (target is not None and isinstance(target.get('folder'), str)
+                         and type(target.get('dirty')) is bool
+                         and _same_scope(link.get('request_scope'), target))
+            unchanged_note = 'No file and no commit changed since your last review request. ' if unchanged else ''
             text = (f"[Tether review] The {agent} tab “{link['name']}” ({link['worker']}) finished a turn. "
-                    f'{INTRO} Review id: {request_id}. {binding}'
+                    f'{INTRO} Review id: {request_id}. {binding}{unchanged_note}{DEFERRAL_RULE}'
                     f"Its last reply:\n\n{last_reply(worker)[:1500]}\n\nTranscript: {worker.get('transcript', '')}")
             before = _digest(last_reply(reviewer))
-            mark = work_mark(_review_entry(worker, target and target.get('folder'))) if work_mark is not None else None
             if not _linked(link, snapshot, entries):
                 return link  # stopped or replaced during the reads above: no request for a link that is gone
             try:
@@ -2229,6 +2412,9 @@ def _step(link, cap, snapshot, entries, status, send, last_reply, awaiting, clea
             except (DraftError, RuntimeError):
                 pass
         if delivered:
+            link.pop('deferred', None)
+            link.pop('request_scope', None)
+            link['request_unchanged'] = unchanged
             link.pop('stalled', None)
             link.pop('stalled_reply', None)
             link.pop('pending_idle_ticks', None)
@@ -2244,6 +2430,7 @@ def _step(link, cap, snapshot, entries, status, send, last_reply, awaiting, clea
             link.pop('review_folder', None)
             link.pop('review_repo', None)
             if target is not None:
+                link['request_scope'] = {key: target.get(key) for key in ('commit', 'dirty', 'mark', 'folder')}
                 link['review_commit'] = target['commit']
                 link['review_clean'] = target.get('dirty') is False
                 if isinstance(target.get('folder'), str):
@@ -2255,7 +2442,7 @@ def _step(link, cap, snapshot, entries, status, send, last_reply, awaiting, clea
             else:
                 link.pop('review_commit', None)
                 link.pop('review_clean', None)
-            if mark is not None and mark == link.get('work_mark'):
+            if empty:
                 link['empty_turn'] = True
             else:
                 link.pop('empty_turn', None)
@@ -2422,7 +2609,8 @@ def observe(entries, status, send, last_reply, *, alert=None, work_mark=None, re
                                 delivery, work_mark, review_reply, stalled_replies, turn_source,
                                 turn_reads, sources, level, parent, reply_effect, scope, commit, fresh, folder)
                 # Give any new verdict priority. Only a correction already stored before this tick can be sent.
-                if (updated is not None and 'lost_reason' not in updated and 'verdict' not in reply_effect
+                if (turn_reads.get(key, False) is not None and updated is not None
+                        and 'lost_reason' not in updated and 'verdict' not in reply_effect
                         and (correction := current.get('stale_correction')) and 'stale_correction' in updated):
                     _send_correction(updated, correction, cap, snapshot, by_pane, status, send, clear, delivery)
                 if updated is not None and updated != current:
@@ -2452,7 +2640,11 @@ def observe(entries, status, send, last_reply, *, alert=None, work_mark=None, re
                 notify(key, _cap_alert(merged, *reply_effect.get('alert', ()),
                                        unreadable=updated.get('stale_unreadable', False)))
             elif merged.get('unreadable') and not snapshot.get('unreadable'):
-                if reply_effect.get('unconfirmed_scope'):
+                if reply_effect.get('unconfirmed_scope') == 'log':
+                    message = ('Tether could not find the latest commit of that tab: the commit gate log no longer '
+                               'reaches back to when the agent started, or Tether could not read it. Make a new '
+                               'commit in the worktree you want reviewed. Then answer in that tab to retry the review.')
+                elif reply_effect.get('unconfirmed_scope'):
                     message = ('Tether could not verify the latest Git commit attempt. '
                                'Enable the HEAD reflog in the worktree you want reviewed. '
                                'Make sure the Tether commit gate reads the final commit message. '
