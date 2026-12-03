@@ -4043,9 +4043,10 @@ class FridayAPITests(unittest.IsolatedAsyncioTestCase):
 
         with patch.object(friday, 'resolve_think_grant', return_value=live), patch.object(
                 friday, 'mint_think_ticket', side_effect=['first-ticket', 'second-ticket']), patch.object(
-                friday, 'resolve_think_ticket', return_value=outcome) as resolve:
+                friday, 'resolve_think_ticket', return_value=(outcome, 2 if outcome == 'accepted' else None)) as resolve:
             _, frames = await self.tool_flow(history, [('', 1, [('think_say', {'text': 'A'}, record_result)]),
                 ('', 1, [('think_say', {'text': next_text}, record_result)])], think_grant=grant, next_speech='B')
+        self.assert_think_watch(frames, 2 if outcome == 'accepted' else None)
         self.assertEqual(frames.count(('dispatch', 'think_say')), 2)
         self.assertEqual(dispatched, ['A', next_text])
         self.assertEqual(sent, ['A', 'B'] if outcome in (None, 'accepted') else ['A B'])
@@ -4053,6 +4054,10 @@ class FridayAPITests(unittest.IsolatedAsyncioTestCase):
             resolve.assert_not_called()
         else:
             resolve.assert_called_once_with('first-ticket', 'T1')
+
+    def assert_think_watch(self, frames, n):
+        messages = [f[1] for f in frames if isinstance(f, tuple) and f[0] == 'page' and f[1]['t'] == 'think_watch']
+        self.assertEqual(messages, [{'t': 'think_watch', 'd': {'id': 'T1', 'n': n}}] if n is not None else [])
 
     async def test_think_say_reconciles_cancelled_dispatch_before_the_next_relay(self):
         for outcome, next_text in (('revoked', 'A B'), ('accepted', 'B')):
@@ -4066,9 +4071,10 @@ class FridayAPITests(unittest.IsolatedAsyncioTestCase):
                         self.assertTrue(grant['relay_inflight'].uncertain)
                         resolve.assert_not_called()
 
+                result = {'outcome': 'accepted', 'n': 3} if outcome == 'accepted' else {'outcome': 'revoked'}
                 with patch.object(friday, 'resolve_think_grant', return_value=live), patch.object(
                         friday, 'mint_think_ticket', side_effect=['first-ticket', 'second-ticket']), patch.object(
-                        friday, '_friday_request', return_value={'outcome': outcome}) as resolve:
+                        friday, '_friday_request', return_value=result) as resolve:
                     session, frames = await self.tool_flow('A', [('', 1, [('think_say', {'text': 'A'}, None)]),
                         ('', 1, [('think_say', {'text': 'A B'}, {'ok': True})])], think_grant=grant,
                         next_speech='B', after_tool_calls=after_tools, cancel_first_dispatch=True)
@@ -4078,6 +4084,7 @@ class FridayAPITests(unittest.IsolatedAsyncioTestCase):
                                  dict(action='resolve', id='T1', ticket='first-ticket'))
                 self.assertEqual(frames.count(('dispatch', 'think_say')), 2)
                 self.assertEqual(session.last_dispatch['text'], next_text)
+                self.assert_think_watch(frames, result.get('n'))
 
     async def late_thinking_say(self, first_result, next_text, *, late_result_at='check', next_speech='B'):
         first = {'role': 'user', 'content': 'A'}
@@ -4088,7 +4095,7 @@ class FridayAPITests(unittest.IsolatedAsyncioTestCase):
                      ('', 1, [('think_say', {'text': next_text}, {'ok': True})])]
         with patch.object(friday, 'resolve_think_grant', return_value=live), patch.object(
                 friday, 'mint_think_ticket', return_value='test-ticket') as mint, patch.object(
-                friday, 'resolve_think_ticket', return_value='failed'):
+                friday, 'resolve_think_ticket', return_value=('failed', None)):
             session, frames = await self.tool_flow([first], responses, think_grant=grant, next_speech=next_speech,
                 late_result_at=late_result_at, before_tool_calls=lambda session: runs.append(session.llm.tool_run))
         sent = [call.args[1]['text'] for call in mint.call_args_list]
@@ -4230,11 +4237,13 @@ class FridayAPITests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(session.last_dispatch['text'], 'A')
                 deadline = llm.browser_deadlines['0-0']
                 deadline.task.cancel()
-                with patch.object(llm, 'browser_deadline', AsyncMock()):
+                with (patch.object(llm, 'browser_deadline', AsyncMock()),
+                      patch.object(session.rtvi, 'send_server_message', wraps=session.rtvi.send_server_message) as send):
                     await llm.expire_browser_tool('0-0', deadline, llm.tool_run)
+                self.assert_think_watch([('page', item.args[0]) for item in send.await_args_list], 4)
                 self.assertEqual(session.think_grant['speech_boundary']['content'], 'A')
 
-        with patch.object(friday, 'resolve_think_ticket', return_value='accepted') as resolve:
+        with patch.object(friday, 'resolve_think_ticket', return_value=('accepted', 4)) as resolve:
             _, dispatches, sent, spoken = await self.overlapping_thinking_say(('B',), ('A', 'B'), after_tools)
         resolve.assert_called_once_with('test-ticket', 'T1')
         self.assertEqual(dispatches, 2)
@@ -4242,7 +4251,7 @@ class FridayAPITests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(spoken, ['Asking Claude.', 'Asking Claude.'])
 
     async def test_think_say_holds_uncertain_words_until_a_later_resolve_answers(self):
-        for uncertain in ('pending', 'unknown', friday.friday_notes.NotesError('Unavailable.', 503)):
+        for uncertain in (('pending', None), ('unknown', None), friday.friday_notes.NotesError('Unavailable.', 503)):
             with self.subTest(uncertain=uncertain):
                 grant = dict(id='T1', pane='%12', thread='actual-thread', role=friday.THINK_ROLE)
                 live = dict(grant, state='ready', role_ok=True)
@@ -4264,13 +4273,14 @@ class FridayAPITests(unittest.IsolatedAsyncioTestCase):
 
                 with patch.object(friday, 'resolve_think_grant', return_value=live), patch.object(
                         friday, 'mint_think_ticket', side_effect=['first-ticket', 'second-ticket']), patch.object(
-                        friday, 'resolve_think_ticket', side_effect=[uncertain, uncertain, 'accepted']) as resolve:
+                        friday, 'resolve_think_ticket', side_effect=[uncertain, uncertain, ('accepted', 2)]) as resolve:
                     _, frames = await self.tool_flow('A', [('', 1, [('think_say', {'text': 'A'}, lose_reply)]),
                         ('', 1, [('think_say', {'text': 'A B'}, succeed)]),
                         ('', 1, [('think_say', {'text': 'A B C'}, succeed)])],
                         think_grant=grant, next_speech=('B', 'C'), after_tool_calls=after_tools)
                 self.assertEqual(resolve.call_args_list, [call('first-ticket', 'T1')] * 3)
                 self.assertEqual(dispatched, ['A', 'B C'])
+                self.assert_think_watch(frames, 2)
                 self.assertIn(friday.THINK_RELAY_IN_FLIGHT,
                               [f.text for f in frames if isinstance(f, self.rt.TTSSpeakFrame)])
 
@@ -4811,7 +4821,7 @@ class FridayAPITests(unittest.IsolatedAsyncioTestCase):
         self.assertIn(('page', {'t': 'thinking', 'd': None}), frames)
         self.assertIn(friday.friday_think.GONE, [frame.text for frame in frames if isinstance(frame, self.rt.TTSSpeakFrame)])
         with patch.object(friday, 'resolve_think_grant', return_value=live), patch.object(
-                friday, 'resolve_think_ticket', return_value='failed'):
+                friday, 'resolve_think_ticket', return_value=('failed', None)):
             session, frames = await self.tool_flow('Try a STANDING desk.', [('', 1, [
                 ('think_say', args, {'error': friday.friday_think.GONE})])], think_grant=grant)
         self.assertIsNone(session.think_grant)

@@ -50,6 +50,7 @@ export interface AgentEvents {
   onVoice?: (kind: VoiceKind | null) => void
   onShowDraft?: (draft: AgentShowDraft, onShown?: () => void) => void
   onThinking?: (thinking: AgentThinking | null) => void
+  onThinkWatch?: (id: string, n: number) => void
   onApprovalBinding?: () => void
   onClosed: (reason: string) => void
   tools: Record<string, ToolHandler>
@@ -193,6 +194,12 @@ export class FridayAgent {
             } : undefined)
           }
           else if (message?.t === 'thinking') this.events.onThinking?.((message.d as AgentThinking | null) ?? null)
+          else if (message?.t === 'think_watch' && !this.closed) {
+            const watch = message.d as { id?: unknown; n?: unknown } | null
+            if (typeof watch?.id === 'string' && watch.id && typeof watch.n === 'number' && Number.isSafeInteger(watch.n) && watch.n > 0) {
+              this.events.onThinkWatch?.(watch.id, watch.n)
+            }
+          }
           else if (message?.t === 'approval_binding') {
             const peer = (message.d as { peer?: unknown } | null)?.peer
             const channel = transport.dc

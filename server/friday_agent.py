@@ -1735,7 +1735,7 @@ def mint_think_ticket(action, args):
 def resolve_think_ticket(ticket, chat_id):
     data = json.dumps({'action': 'resolve', 'ticket': ticket, 'id': chat_id}).encode()
     result = _friday_request(friday_think.FRIDAY_TICKET, 'Friday could not check this message.', data=data)
-    return result.get('outcome') if isinstance(result, dict) else None
+    return (result.get('outcome'), result.get('n')) if isinstance(result, dict) else (None, None)
 
 
 def resolve_think_grant(chat_id, *, approval=None):
@@ -2707,6 +2707,7 @@ def runtime_types():
         ticket: str | None = None
         uncertain: bool = False
         timed_out: bool = False
+        watch_sent: bool = False
 
     @dataclass
     class ToolBatch:
@@ -2870,9 +2871,9 @@ def runtime_types():
         async def reconcile_think_relay(self, grant, relay):
             # While the check runs, other attempts still see a reserved relay.
             relay.uncertain = False
-            outcome = None
+            outcome, n = None, None
             try:
-                outcome = await asyncio.to_thread(resolve_think_ticket, relay.ticket, grant['id'])
+                outcome, n = await asyncio.to_thread(resolve_think_ticket, relay.ticket, grant['id'])
             except Exception:
                 # A failed lookup leaves the delivery uncertain.
                 pass
@@ -2880,6 +2881,12 @@ def runtime_types():
                 relay.uncertain = outcome not in ('accepted', 'revoked', 'failed')
             if not relay.uncertain:
                 self.finish_think_relay(grant, relay, success=outcome == 'accepted')
+            if outcome == 'accepted' and type(n) is int and n > 0 and not relay.watch_sent:
+                relay.watch_sent = True
+                try:
+                    await self.session.rtvi.send_server_message({'t': 'think_watch', 'd': {'id': grant['id'], 'n': n}})
+                except Exception as exc:
+                    print(f'Friday could not start thinking reply watch: {type(exc).__name__}', file=sys.stderr, flush=True)
             return outcome
 
         async def finish_browser_tool(self, frame):

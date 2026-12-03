@@ -6,7 +6,7 @@ const ts = require('typescript')
 const never = new Promise(() => {})
 const microphoneMessage = 'The microphone did not open. Close other apps that use it, then try again.'
 
-function setup({ init = Promise.resolve(), connect = Promise.resolve(), importWork, transportImportWork, disconnect = Promise.resolve(), onShowDraft } = {}) {
+function setup({ init = Promise.resolve(), connect = Promise.resolve(), importWork, transportImportWork, disconnect = Promise.resolve(), onShowDraft, onThinkWatch } = {}) {
   const exports = {}
   const timeouts = new Map()
   const intervals = new Map()
@@ -56,12 +56,13 @@ function setup({ init = Promise.resolve(), connect = Promise.resolve(), importWo
     clearInterval: id => intervals.delete(id),
     console,
   })
-  const agent = new exports.FridayAgent({ tools: {}, onClosed() {}, onShowDraft })
+  const agent = new exports.FridayAgent({ tools: {}, onClosed() {}, onShowDraft, onThinkWatch })
   return {
     agent, window, PeerConnection, timeouts, intervals, stopped, sent, listeners,
     disconnects: () => disconnects,
     channel: dc => { clientOptions.transport.dc = dc },
     showDraft: d => clientOptions.callbacks.onServerMessage({ t: 'show_draft', d }),
+    serverMessage: message => clientOptions.callbacks.onServerMessage(message),
     advance: async ms => {
       await settle()
       const end = now + ms
@@ -202,4 +203,5 @@ async function main() {
   console.log('Friday startup: timeouts, cleanup, mic denial identity and import reload errors pass')
 }
 
-main().catch(error => { console.error(error); process.exitCode = 1 })
+module.exports = { setup }
+if (require.main === module) main().catch(error => { console.error(error); process.exitCode = 1 })

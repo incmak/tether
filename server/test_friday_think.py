@@ -695,8 +695,10 @@ class ThinkingTests(unittest.TestCase):
         fields = dict(id='T1', pane=PANE, thread=THREAD, text='Add a lamp.')
         approved = dict(id='T1', ticket=self.mint('say', fields))
         self.assertEqual(self.request('POST', '/say', dict(fields, **approved))[0], 200)
+        accepted = (200, {'outcome': 'accepted', 'n': 2})
+        self.assertEqual(self.ticket('resolve', approved), accepted)
         self.advance(think.TICKET_TTL + 1)
-        self.assertEqual(self.ticket('resolve', approved), (200, {'outcome': 'accepted'}))
+        self.assertEqual(self.ticket('resolve', approved), accepted)
 
         digest = hashlib.sha256(approved['ticket'].encode()).hexdigest()
         self.assertEqual(self.saved()['turns'][1]['ticket'], digest)
@@ -708,11 +710,11 @@ class ThinkingTests(unittest.TestCase):
         unused = dict(id='T1', ticket=self.mint('say', fields))
         think._tickets.clear()
         think._ticket_outcomes.clear()
-        self.assertEqual(self.ticket('resolve', approved), (200, {'outcome': 'accepted'}))
+        self.assertEqual(self.ticket('resolve', approved), accepted)
         self.assertEqual(self.ticket('resolve', unused), (200, {'outcome': 'revoked'}))
         self.assertEqual(self.ticket('resolve', dict(approved, id='T2')), (200, {'outcome': 'revoked'}))
         self.assertEqual(self.request('POST', '/close', fields)[0], 200)
-        self.assertEqual(self.ticket('resolve', approved), (200, {'outcome': 'accepted'}))
+        self.assertEqual(self.ticket('resolve', approved), accepted)
 
     def test_resolve_reports_pending_even_after_expiry_until_say_finishes(self):
         self.ready()

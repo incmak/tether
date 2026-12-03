@@ -3,6 +3,7 @@ const fs = require('fs'), path = require('path'), Module = require('module'), ts
 Module._extensions['.ts'] = (mod, file) => mod._compile(ts.transpileModule(fs.readFileSync(file, 'utf8'), {
   compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2020, esModuleInterop: true, jsx: ts.JsxEmit.ReactJSX } }).outputText, file)
 const think = require(path.resolve(__dirname, 'src/fridayThink.ts'))
+const { setup } = require('./test_friday_start.cjs')
 
 const SPEAK = '\n\n```tether-speak\nShort form.\n```\n'
 const chat = (over = {}) => ({ id: 'T1', title: 'Weekly review', state: 'ready', error: null, folder: '/srv/user/T1', context: null,
@@ -142,6 +143,45 @@ const settle = () => new Promise(resolve => realTimeout(resolve, 20))
     await settle()
     assert.strictEqual(spoken.length, 1)
   } finally { restore() }
+
+  // A recovered say starts at its saved turn. Browser success and server recovery can overlap.
+  const restoreWatchTimers = fastTimers()
+  const spoken = [], starts = []
+  let savedTurns = [turn(1, 'Old.', { short: 'Old.', short_cut: false }), turn(2, 'A.', { short: 'A.', short_cut: false })]
+  const watch = think.createThinkWatch(async () => ({ open: 'T1', chats: [chat({ turns: savedTurns })] }), text => spoken.push(text))
+  const start = (id, n) => { starts.push([id, n]); watch.start(id, n) }
+  const friday = setup({ onThinkWatch: start })
+  const message = d => friday.serverMessage({ t: 'think_watch', d })
+  try {
+    await friday.agent.open()
+    for (const invalid of [undefined, { n: 2 }, { id: '', n: 2 }, { id: 'T1', n: 0 },
+      { id: 'T1', n: '2' }, { id: 'T1', n: Number.MAX_SAFE_INTEGER + 1 }]) message(invalid)
+    assert.deepStrictEqual(starts, [])
+
+    message({ id: 'T1', n: 2 })
+    await new Promise(setImmediate)
+    assert.deepStrictEqual(starts, [['T1', 2]])
+    assert.deepStrictEqual(spoken, ['Claude: A.'])
+
+    start('T1', 2)
+    await new Promise(setImmediate)
+    assert.deepStrictEqual(spoken, ['Claude: A.'], 'the browser watch cannot speak A again')
+
+    savedTurns = [...savedTurns, turn(3, 'B.', { short: 'B.', short_cut: false })]
+    const sayB = await think.thinkSay(async () => ({ id: 'T1', n: 3, state: 'thinking' }),
+      { id: 'T1', pane: '%5', thread: 'th', text: 'B', ticket: 'b-ticket' }, start)
+    assert.strictEqual(sayB.ok, true)
+    await new Promise(setImmediate)
+    assert.deepStrictEqual(spoken, ['Claude: A.', 'Claude: B.'])
+
+    friday.agent.close()
+    message({ id: 'T1', n: 4 })
+    assert.deepStrictEqual(starts, [['T1', 2], ['T1', 2], ['T1', 3]])
+  } finally {
+    friday.agent.close()
+    watch.clear()
+    restoreWatchTimers()
+  }
 
   // Ask once to close: only for an open chat the server has not asked about.
   const asked = []

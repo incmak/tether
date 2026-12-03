@@ -718,16 +718,18 @@ def _resolve_ticket(ticket, chat_id, runtime):
     with _ticket_lock:
         _prune_tickets(runtime.monotonic())
         if _tickets.pop(ticket, None) is not None:
-            return 'revoked'
+            return {'outcome': 'revoked'}
         if ticket in _ticket_outcomes:
-            return 'pending'
+            return {'outcome': 'pending'}
         folder = paths.friday_notes()
         with _locked(folder):
             chat = _find(_load(folder, runtime.clock(), strict=True)['chats'], chat_id)
             digest = _ticket_digest(ticket)
-            if chat and any(turn.get('ticket') == digest for turn in chat['turns']):
-                return 'accepted'
-        return 'revoked'
+            if chat:
+                for turn in chat['turns']:
+                    if turn.get('ticket') == digest:
+                        return {'outcome': 'accepted', 'n': turn['n']}
+        return {'outcome': 'revoked'}
 
 
 def friday_ticket(handler, *, runtime_factory):
@@ -751,7 +753,7 @@ def friday_ticket(handler, *, runtime_factory):
             if not isinstance(ticket, str) or not ticket or not ticket.isascii():
                 raise ValueError('Use a ticket.')
             ident = _identifier(body.get('id'))
-            handler.respond(200, {'outcome': _resolve_ticket(ticket, ident, runtime)})
+            handler.respond(200, _resolve_ticket(ticket, ident, runtime))
             return
         fields = _ticket_fields(action, body)
         if action == 'start':

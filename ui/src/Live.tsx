@@ -762,6 +762,7 @@ export function Live({ api, panes, attention, selected, commands, acts, onShowPa
           if (!gone && agent.current === friday) setShownDraft({ id, rev, onShown })
         },
         onThinking: next => { if (!gone && agent.current === friday) setThinking(next) },
+        onThinkWatch: (id, n) => { if (!gone && agent.current === friday) watchThink(id, n) },
         onApprovalBinding: () => {
           if (!gone && agent.current === friday && live.current.chatFacts) friday.state(live.current.chatFacts)
         },
