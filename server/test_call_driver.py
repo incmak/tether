@@ -1,5 +1,6 @@
 """Replay gate callbacks and exercise the call state machine without phone or network."""
 import unittest_isolated  # noqa: F401
+from contextlib import nullcontext
 import json
 from pathlib import Path
 import tempfile
@@ -683,12 +684,14 @@ class CallWiringTests(unittest.TestCase):
         self.store.ask.return_value = dict(id='ask-a', later=None, snoozed_until=None)
 
     def test_send_rechecks_ask_and_thread_before_tether_broadcast(self):
+        self.store.holding.side_effect = lambda pane, thread, ask_id, due: nullcontext(ask_id == 'ask-a' and due)
         with mock.patch.object(self.server, 'send_text', return_value='submitted') as send:
             self.assertEqual(self.server._call_reply('%2', 't1', 'old-ask', 'Answer')['reason'], 'The ask changed.')
             self.assertEqual(self.server._call_reply('%2', 'old-thread', 'ask-a', 'Answer')['result'], 'skipped')
             send.assert_not_called()
             self.assertEqual(self.server._call_reply('%2', 't1', 'ask-a', 'Answer')['result'], 'sent')
-        send.assert_called_once_with(self.entry, '[Answer from Teams call] Answer', 'Idle', user=True, held=True)
+        send.assert_called_once_with(self.entry, '[Answer from Teams call] Answer', 'Idle', user=True, held=True,
+                                     hold=mock.ANY)
         self.store.clear.assert_called_once_with('%2', 't1', ask_id='ask-a')
 
     def test_approve_rechecks_quick_digest_and_audits_inside_send_lock(self):

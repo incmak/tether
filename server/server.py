@@ -1900,6 +1900,17 @@ def review_send(config, message, state=None, *, receipt=False, held=False):
     return result
 
 
+@contextmanager
+def ask_hold(pane, thread, ask_id, reason, *, due=False):
+    """Hold the Attention lock while the ask is current, else raise RuntimeError(reason). A Teams answer makes its
+    first paste under this hold, so no ask writer can change the ask between the check and the paste (B555).
+    due: the ask must also be out of Later and not snoozed."""
+    with attention.STORE.holding(pane, thread, ask_id, due=due) as current:
+        if not current:
+            raise RuntimeError(reason)
+        yield
+
+
 def teams_answer(text, item, *, classify=call_commands.classify, clock=time.time, zone=tether_zone.zone):
     """Apply a card command or deliver the answer through the broadcast guards."""
     ask_id = item.get('ask_id')
@@ -1913,12 +1924,7 @@ def teams_answer(text, item, *, classify=call_commands.classify, clock=time.time
         with attention.STORE.holding(pane, thread, ask_id) as current:
             return current
 
-    @contextmanager
-    def hold():
-        with attention.STORE.holding(pane, thread, ask_id) as current:
-            if not current:
-                raise RuntimeError(stale_reason)
-            yield
+    hold = partial(ask_hold, pane, thread, ask_id, stale_reason)
 
     # Refuse an old card before the command model runs: an unsure or busy result would post a new reply box
     # for the old ask. The checks under SEND_LOCK below still catch a newer ask that arrives meanwhile.
@@ -1987,11 +1993,12 @@ def _call_pane_state(pane, thread):
 
 
 def _call_reply(pane, thread, ask_id, text):
+    hold = partial(ask_hold, pane, thread, ask_id, 'The ask changed.', due=True)
+
     def send(entry, message, state):
-        ask = attention.STORE.ask(pane, thread)
-        if not ask or ask['id'] != ask_id or ask['later'] or (ask['snoozed_until'] or 0) > time.time():
-            raise RuntimeError('The ask changed.')
-        return send_text(entry, message, state, user=True, held=True)
+        with hold():
+            pass
+        return send_text(entry, message, state, user=True, held=True, hold=hold)
 
     with SEND_LOCK:
         result = broadcast.deliver('[Answer from Teams call] ' + text, [{'pane': pane, 'thread': thread}],

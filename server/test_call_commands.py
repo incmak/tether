@@ -439,7 +439,10 @@ class TeamsAnswerTest(unittest.TestCase):
         self.assertEqual(self.store.ask('%7', 'thread-a')['id'], self.target['ask_id'])
 
 
-class TeamsAnswerPasteTest(unittest.TestCase):
+class AskPasteCases:
+    """B555: an answer from Teams pastes nothing once its ask changes. The real send path runs with a fake tmux."""
+    stale = None
+
     def setUp(self):
         folder = self.enterContext(tempfile.TemporaryDirectory())
         self.store = attention.Attention(Path(folder) / 'attention.json', clock=lambda: NOW)
@@ -455,6 +458,7 @@ class TeamsAnswerPasteTest(unittest.TestCase):
         for patch in (mock.patch.object(server.attention, 'STORE', self.store),
                       mock.patch.object(server, 'PLANNER', mock.Mock()),
                       mock.patch.object(server, 'sessions', return_value=[self.entry]),
+                      mock.patch.object(server, 'fresh_sessions', return_value=[self.entry]),
                       mock.patch.object(server, 'live_status', return_value={'state': 'Idle'}),
                       mock.patch.object(server, 'agent_folder', return_value='/work'),
                       mock.patch.object(server, 'TASK_SEND_AT', {}),
@@ -469,10 +473,6 @@ class TeamsAnswerPasteTest(unittest.TestCase):
                       mock.patch.object(terminal.time, 'sleep')):
             self.enterContext(patch)
 
-    def submit(self, text='Use plan A.'):
-        return server.teams_answer(teams_replies.ANSWER_PREFIX + text, self.target,
-                                   classify=self.worker, clock=lambda: NOW, zone=lambda: KOLKATA)
-
     def replace_ask(self):
         self.assertFalse(self.store.lock.locked())
         self.store.note_reply('%7', 'thread-a', 'Pick another plan.\nNeeds you: yes', 'second')
@@ -481,9 +481,7 @@ class TeamsAnswerPasteTest(unittest.TestCase):
         return newer
 
     def assert_stale(self, result):
-        self.assertEqual(result, {
-            'pane': '%7', 'result': 'failed', 'reason': 'This card is for an older question. Answer in Tether.',
-        })
+        self.assertEqual(result, self.stale)
         commands = [call.args[0][1] for call in self.run.call_args_list]
         self.assertNotIn('paste-buffer', commands)
         self.assertNotIn('send-keys', commands)
@@ -508,10 +506,6 @@ class TeamsAnswerPasteTest(unittest.TestCase):
 
     def test_ask_replaced_during_folder_lookup_sends_nothing(self):
         self.check_replacement_during_folder_lookup('Use plan A.')
-
-    def test_bypass_ask_replaced_during_folder_lookup_sends_nothing(self):
-        self.check_replacement_during_folder_lookup('send: Use plan A.')
-        self.worker.assert_not_called()
 
     def test_ask_cleared_during_folder_lookup_sends_nothing(self):
         def folder_note(*_):
@@ -546,6 +540,52 @@ class TeamsAnswerPasteTest(unittest.TestCase):
                           if call.args[0][1] in ('paste-buffer', 'send-keys')],
                          [('paste-buffer', '%7'), ('send-keys', 'Enter')])
         self.assertIsNone(self.store.ask('%7', 'thread-a'))
+
+
+class TeamsAnswerPasteTest(AskPasteCases, unittest.TestCase):
+    stale = {'pane': '%7', 'result': 'failed', 'reason': 'This card is for an older question. Answer in Tether.'}
+
+    def submit(self, text='Use plan A.'):
+        return server.teams_answer(teams_replies.ANSWER_PREFIX + text, self.target,
+                                   classify=self.worker, clock=lambda: NOW, zone=lambda: KOLKATA)
+
+    def test_bypass_ask_replaced_during_folder_lookup_sends_nothing(self):
+        self.check_replacement_during_folder_lookup('send: Use plan A.')
+        self.worker.assert_not_called()
+
+
+class CallReplyPasteTest(AskPasteCases, unittest.TestCase):
+    """The Teams call answer (_call_reply) also refuses an ask that went to Later or is snoozed."""
+    stale = {'pane': '%7', 'name': '%7', 'agent': 'codex', 'result': 'failed', 'reason': 'The ask changed.'}
+
+    def submit(self, text='Use plan A.'):
+        return server._call_reply('%7', 'thread-a', self.target['ask_id'], text)
+
+    def check_action_during_folder_lookup(self, action):
+        ask_id = self.target['ask_id']
+
+        def folder_note(*_):
+            self.assertTrue(self.store.act('%7', 'thread-a', action, ask_id=ask_id))
+            return ''
+
+        self.folder_note.side_effect = folder_note
+        self.assert_refused_before_submit(self.submit())
+        self.assertEqual(self.store.ask('%7', 'thread-a')['id'], ask_id)
+
+    def test_ask_moved_to_later_during_folder_lookup_sends_nothing(self):
+        self.check_action_during_folder_lookup('later')
+
+    def test_ask_snoozed_during_folder_lookup_sends_nothing(self):
+        self.check_action_during_folder_lookup('snooze')
+
+    def test_ask_moved_to_later_during_load_buffer_sends_nothing(self):
+        def run(command, **_):
+            if command[1] == 'load-buffer':
+                self.assertTrue(self.store.act('%7', 'thread-a', 'later', ask_id=self.target['ask_id']))
+
+        self.run.side_effect = run
+        self.assert_stale(self.submit())
+        self.assertIsNotNone(self.store.ask('%7', 'thread-a')['later'])
 
 
 class EvalTest(unittest.TestCase):

@@ -129,6 +129,11 @@ class AttentionTest(unittest.TestCase):
                     self.assertIs(current, True)
                     self.assertTrue(self.store.lock.locked())
                 self.assertFalse(self.store.lock.locked())
+                # A due ask is out of Later and not snoozed.
+                with self.store.holding('%1', 't1', ask_id, due=True) as current:
+                    self.assertIs(current, action is None)
+                    self.assertTrue(self.store.lock.locked())
+                self.assertFalse(self.store.lock.locked())
 
         for pane, thread, identity in (('%1', 't1', 'older'), ('%1', 't2', ask_id), ('%2', 't1', ask_id)):
             with self.subTest(pane=pane, thread=thread, identity=identity):

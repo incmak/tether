@@ -253,14 +253,18 @@ class Attention:
             return self.public(ask) if ask and (ask.get('thread') or None) == (thread or None) else None
 
     @contextmanager
-    def holding(self, pane, thread, ask_id):
-        """Hold the lock and report whether the ask is current.
+    def holding(self, pane, thread, ask_id, *, due=False):
+        """Hold the lock and report whether the ask is current. With due, an ask in Later or still snoozed is not.
 
         Keep the body short (one tmux call). Do not call other Attention methods because the lock is not reentrant.
         """
+        now = self.clock() if due else None
         with self.lock:
             ask = self.asks.get(pane)
-            yield ask is not None and (ask.get('thread') or None) == (thread or None) and ask['id'] == ask_id
+            current = ask is not None and (ask.get('thread') or None) == (thread or None) and ask['id'] == ask_id
+            if current and due:
+                current = not ask.get('later') and (ask.get('snoozed_until') or 0) <= now
+            yield current
 
     def reply_identity(self, pane, thread):
         """The open reply ask and its transcript turn, read together."""
