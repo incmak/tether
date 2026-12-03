@@ -2346,6 +2346,17 @@ def _step(link, cap, snapshot, entries, status, send, last_reply, awaiting, clea
                 for key in SCOPE_RETRY_FIELDS:
                     link.pop(key, None)
                 folder = shlex.quote(_request_text(str(target.get('folder') or '')))
+                untracked = target.get('untracked')
+                untracked_note = ''
+                if isinstance(untracked, dict) and untracked.get('count', 0) > 0:
+                    paths = untracked['paths'][:review_scope.MAX_UNTRACKED_PATHS]
+                    names = ', '.join(shlex.quote(_request_text(path)) for path in paths)
+                    remaining = untracked['count'] - len(paths)
+                    more = f' (and {remaining} more)' if remaining > 0 else ''
+                    untracked_note = (
+                        f'Untracked files in the folder are not part of the commit and are not reviewed: {names}{more}. '
+                        'If the commit needs one of them, do not approve. Run the tests and builds that support your '
+                        'approval in a clean checkout of the commit, or cite a CI run of this hash. ')
                 binding = (
                     f"Commit under review: {target['commit']} in {folder}"
                     + (' plus uncommitted changes' if target.get('dirty') else
@@ -2354,6 +2365,9 @@ def _step(link, cap, snapshot, entries, status, send, last_reply, awaiting, clea
                        if target.get('rules') else '')
                     + f"An approval counts only for this commit: start it with `APPROVED {target['commit']}` "
                     '(the full hash). '
+                    # After the header: the review card (ui/src/reviewText.ts HEADER) reads the commit, status, rules
+                    # and reply format as one fixed run of text.
+                    + untracked_note
                     + binding
                     + _checklist_binding(target.get('checklist'), folder))
                 confirm = link.get('confirm_commit')

@@ -123,6 +123,42 @@ class PaneGuardTests(unittest.TestCase):
                 self.assertNotIn('hold', payload)
             run.assert_not_called()
 
+    def test_guarded_routes_resolve_panes_from_the_current_list(self):
+        handle = self.register()
+        panel = dict(promptId='p', expectedRevision='r', actionId='a', requestId='panel')
+        routes = [
+            *[(f'/mobile/api/{route}', fields) for route, fields, _ in fixtures.RouteTests.screen_requests()],
+            *[(f'/mobile/api/{route}', {}) for route in ('model-options', 'unqueue', 'clear-draft')],
+            ('/mobile/api/mode', {'mode': 'default'}),
+            ('/mobile/api/model', {'model': 'opus', 'label': 'Opus'}),
+            ('/mobile/api/subagent-stop', {'id': 'test'}),
+            ('/mobile/api/message', {'message': 'continue'}),
+            ('/mobile/api/prompt-action', panel),
+            ('/mobile/api/rename', {'pane': ENTRY['id'], 'name': 'Fixture'}),
+            ('/mobile/api/pane-name', {'pane': ENTRY['id'], 'name': 'Fixture'}),
+            (bridge.ANSWER_PATH, dict(handle, choice='allow', requestId='answer')),
+            *[(bridge.HOOK_PATH, dict(self.registration(), **handle, action=action, challenge='A' * 32))
+              for action in ('register', 'poll', 'retire')],
+        ]
+
+        def select(*, allow_stale=True):
+            self.assertFalse(allow_stale, 'guarded pane resolution permits a stale list')
+            return [ENTRY]
+
+        for path, fields in routes:
+            with self.subTest(path=path, action=fields.get('action'), fields=tuple(fields)):
+                body = dict({'session': ENTRY['id'], 'thread': ENTRY['thread']}, **fields)
+                handler = fixtures.handler(path, body)
+                handler.client_address = ('127.0.0.1', 1234)
+                with patch.object(server, 'sessions', side_effect=select) as sessions, \
+                        patch.object(auth, 'authenticate_hook', return_value=(body, b'fixture-key')), \
+                        patch.object(bridge, 'verify_entry', return_value=SOCKET), \
+                        patch.object(server, 'live_status', return_value={'state': 'Idle'}), \
+                        patch.object(server.subprocess, 'run') as run:
+                    handler.do_POST()
+                    sessions.assert_called_once_with(allow_stale=False)
+                    run.assert_not_called()
+
     def make_persistent_store(self, path):
         return bridge.Pending(clock=lambda: self.now, monotonic=lambda: self.now,
                               lifecycle=self.lifecycle, path=path)

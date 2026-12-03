@@ -137,10 +137,11 @@ def panel(entry, frame, meta):
     if entry.get('agent') != 'codex':
         return None
     rows = frame.splitlines()
+    if len(rows) < 7 or not plain(rows[0]).strip() or not RULE.fullmatch(plain(rows[2])):
+        return None
     styles = _styles(rows)
-    if (len(rows) < 7 or not plain(rows[0]).strip() or not any(span[0] for span in styles[0])
-            or not any(bold and (underline or background) for bold, _, underline, background in styles[1])
-            or not RULE.fullmatch(plain(rows[2]))):
+    if (not any(span[0] for span in styles[0])
+            or not any(bold and (underline or background) for bold, _, underline, background in styles[1])):
         return None
     hints, start = _footer(rows, styles)
     if not hints or start < 5:

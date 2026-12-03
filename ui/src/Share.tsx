@@ -230,7 +230,7 @@ function drops(files: ShareFile[]) {
   return out.slice(0, 2)
 }
 
-type SharePanelProps = { wide: boolean; onAddToMessage?: (paths: string[]) => void }
+type SharePanelProps = { wide: boolean; inert?: boolean; onAddToMessage?: (paths: string[]) => void }
 
 export function Share({ active, openShare, ...panel }: SharePanelProps & { active: boolean; openShare: () => void }) {
   const [uploads, setUploads] = useState<Upload[]>([])
@@ -309,7 +309,7 @@ export function Share({ active, openShare, ...panel }: SharePanelProps & { activ
     : uploads.length > 0 && !hideBar && <UploadBar uploads={uploads} open={openShare} hide={() => setHideBar(true)} />
 }
 
-function SharePanel({ wide, onAddToMessage, catalogRevision, refresh, uploads, sessionRevision, subscribe, enqueue, closeUploads }: SharePanelProps & {
+function SharePanel({ wide, inert, onAddToMessage, catalogRevision, refresh, uploads, sessionRevision, subscribe, enqueue, closeUploads }: SharePanelProps & {
   catalogRevision: number; refresh: () => void
   uploads: Upload[]; sessionRevision: number; subscribe: SubscribeUploads
   enqueue: (files: globalThis.File[], sessions: ShareUpload[], resumeOnly: boolean) => void
@@ -546,7 +546,7 @@ function SharePanel({ wide, onAddToMessage, catalogRevision, refresh, uploads, s
   const quota = usage ? `${size(usage.used)} of ${size(usage.quota)}` : ''
   const empty = trash ? 'Trash is empty.' : q ? `No files match “${q}”.` : view === 'all' ? 'Nothing here yet. Drop files anywhere on this screen, or press Add.' : 'No files of this kind.'
 
-  return <section className={['share', wide ? 'wide' : 'narrow', selecting && 'selecting', current && wide && 'with-pane'].filter(Boolean).join(' ')} aria-label="Share" {...drop}>
+  return <section className={['share', wide ? 'wide' : 'narrow', selecting && 'selecting', current && wide && 'with-pane'].filter(Boolean).join(' ')} aria-label="Share" inert={inert} {...drop}>
     <div className="sh-main">
       <header className="sh-head">
         <h1>Share</h1>

@@ -15,7 +15,7 @@ import { needsYou, isDone } from './paneState'
 import { groupOf, placesOf, tabFor, topState } from './groups'
 import { Suspense, lazy, useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import type { CSSProperties } from 'react'
-import { Archive, CalendarClock, ArchiveRestore, ListFilter, History, Asterisk, BarChart3, BookMarked, BookOpen, Bug, Cpu, Database, FileText, FlaskConical, GitBranch, Globe, LayoutDashboard, MessageSquare, MessagesSquare, Mic, Palette, Rocket, Server, Shield, Sparkles, Wrench, Zap, ChevronRight, ChevronsDownUp, ChevronsUpDown, Code2, GripVertical, Layers, Network, Pin, PinOff, Plus, RefreshCw, RotateCw, Search, Settings, SlidersHorizontal, Terminal, Trash2, X, Factory } from 'lucide-react'
+import { Archive, CalendarClock, ArchiveRestore, ListFilter, History, Asterisk, BarChart3, BookMarked, BookOpen, Bug, Cpu, Database, FileText, FlaskConical, GitBranch, Globe, LayoutDashboard, MessageSquare, MessagesSquare, Mic, Palette, Rocket, Server, Shield, Sparkles, Wrench, Zap, ChevronRight, ChevronsDownUp, ChevronsUpDown, Code2, GripVertical, Layers, Network, Orbit, Pin, PinOff, Plus, RefreshCw, RotateCw, Search, Settings, SlidersHorizontal, Terminal, Trash2, X, Factory } from 'lucide-react'
 import { KeepChoice, keepNeeded } from './Project'
 import { FolderMenu } from './SelectMenu'
 import type { Keep, ProjectMark, ProjectMarks } from './Project'
@@ -75,7 +75,8 @@ function CronMark({ pane }: { pane: Pane }) {
   return <span className="cron-mark" title={`Scheduled: ${text}`}><CalendarClock size={12} aria-hidden="true" /><span className="visually-hidden">, scheduled: {text}</span></span>
 }
 export function AgentIcon({ agent, icon, size = 16 }: { agent: Agent; icon?: string; size?: number }) {
-  const Own = agent === 'shell' ? Terminal : agent === 'codex' ? Code2 : Asterisk
+  // Each agent has its own mark: the New task switch shows Claude and Antigravity side by side.
+  const Own = agent === 'shell' ? Terminal : agent === 'codex' ? Code2 : agent === 'antigravity' ? Orbit : Asterisk
   if (icon?.startsWith('svg-')) return <span className="drawn-icon" aria-hidden="true" style={{ width: size, height: size, ['--icon' as string]: `url("/mobile/api/icon/${encodeURIComponent(icon.slice(4))}.svg")` }} />
   if (icon && icon in PANE_ICONS) { const Icon = PANE_ICONS[icon as PaneIcon]; return <Icon size={size} aria-hidden="true" /> }
   if (icon && /^[a-z0-9-]+$/.test(icon)) return <Suspense fallback={<Own size={size} aria-hidden="true" />}><LucideIcon name={icon as never} size={size} aria-hidden="true" fallback={() => <Own size={size} aria-hidden="true" />} /></Suspense>

@@ -12,7 +12,7 @@ import subprocess
 import threading
 import time
 
-from ask_bridge import ScreenReplyBlocked, screen_reply
+from ask_bridge import ScreenReplyBlocked, identity, screen_reply
 import detection_rules
 import paths
 
@@ -31,6 +31,7 @@ MAX_ANSWER = 200000
 
 # server.py sets this to its SEND_LOCK: the copy key must not interleave with a message that Tether types.
 SEND_LOCK = threading.Lock()
+current_entries = None  # The server supplies its action-safe pane list.
 BOLD = re.compile(r'\x1b\[(?:[0-9;:]*;)?1(?:;[0-9;:]*)?m')
 LOCK = threading.Lock()
 _seen = {}       # pane id -> state of the overlay that pane shows
@@ -128,32 +129,40 @@ def copy_answer(entry, shown, run=subprocess.run, sleep=time.sleep, capture=None
     import terminal_input as terminal
     capture = capture or terminal.capture
     verify = verify or terminal.verify
-    with SEND_LOCK, screen_reply(entry):
-        verify(entry, run)
-        frame = capture(entry, run, styled=True)
-        found = detect(terminal.prompt_actions.plain(frame), frame)
-        if not found or not found['done'] or found['shown'] != shown:
+    with SEND_LOCK:
+        # A status reader can schedule a copy from a stale list. Match the observed conversation before writing.
+        if current_entries is None:
             return None
-        before = _buffers(run)
-        run([paths.TMUX, 'send-keys', '-t', entry['id'], 'c'], check=True, capture_output=True, timeout=5)
-        made, waited = set(), 0.0
-        while waited < WAIT:
-            sleep(0.1)
-            waited += 0.1
-            now = _buffers(run) - before
-            if now and now == made:  # Claude sets the clipboard twice (a tmux command and an escape sequence)
-                break
-            made = now
-        answer = None
-        for row in sorted(made):
-            name = row.split('\t')[0]
-            read = run([paths.TMUX, 'show-buffer', '-b', name], check=False, capture_output=True, text=True, timeout=5)
-            ours = read.returncode == 0 and matches(read.stdout, found['text'])
-            if ours:
-                answer = answer or read.stdout.strip('\n')[:MAX_ANSWER]
-                # Remove only the buffers this key made. The user's own buffers stay.
-                run([paths.TMUX, 'delete-buffer', '-b', name], check=False, capture_output=True, timeout=5)
-        return answer
+        key = identity(entry)
+        entry = next((item for item in current_entries() if identity(item) == key), None)
+        if not entry or entry['agent'] != 'claude' or not entry.get('writable'):
+            return None
+        with screen_reply(entry):
+            verify(entry, run)
+            frame = capture(entry, run, styled=True)
+            found = detect(terminal.prompt_actions.plain(frame), frame)
+            if not found or not found['done'] or found['shown'] != shown:
+                return None
+            before = _buffers(run)
+            run([paths.TMUX, 'send-keys', '-t', entry['id'], 'c'], check=True, capture_output=True, timeout=5)
+            made, waited = set(), 0.0
+            while waited < WAIT:
+                sleep(0.1)
+                waited += 0.1
+                now = _buffers(run) - before
+                if now and now == made:  # Claude sets the clipboard twice (a tmux command and an escape sequence)
+                    break
+                made = now
+            answer = None
+            for row in sorted(made):
+                name = row.split('\t')[0]
+                read = run([paths.TMUX, 'show-buffer', '-b', name], check=False, capture_output=True, text=True, timeout=5)
+                ours = read.returncode == 0 and matches(read.stdout, found['text'])
+                if ours:
+                    answer = answer or read.stdout.strip('\n')[:MAX_ANSWER]
+                    # Remove only the buffers this key made. The user's own buffers stay.
+                    run([paths.TMUX, 'delete-buffer', '-b', name], check=False, capture_output=True, timeout=5)
+            return answer
 
 
 def _fetch(entry, state, copy, save):
@@ -177,11 +186,11 @@ def _fetch(entry, state, copy, save):
             pass
 
 
-def observe(entry, screen, styled=None, now=None, copy=copy_answer, save=None, start=None):
+def observe(entry, screen, styled=None, now=None, copy=copy_answer, save=None, start=None, *, parse_screen=None):
     """The attention card for an open /btw overlay, or None. Starts one background fetch per answer."""
     if entry.get('agent') != 'claude':
         return None
-    found = detect(screen, styled)
+    found = parse_screen(detect, screen, styled) if parse_screen else detect(screen, styled)
     key = entry['id']
     if not found and key not in _seen:
         return None  # the usual case: no clock read, no lock

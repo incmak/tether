@@ -5,7 +5,7 @@
 const http = require('node:http')
 const fs = require('node:fs/promises')
 const path = require('node:path')
-const { getBrowser, shotsDir, emptyApiFixtures } = require('./browser_test_helper.cjs')
+const { getBrowser, shotsDir, emptyApiFixtures, prefsStore } = require('./browser_test_helper.cjs')
 
 const DIST = path.resolve(process.env.DIST || path.join(__dirname, 'dist'))
 const MIME = { '.html': 'text/html', '.js': 'text/javascript', '.css': 'text/css', '.svg': 'image/svg+xml', '.png': 'image/png', '.json': 'application/json', '.webmanifest': 'application/manifest+json' }
@@ -81,7 +81,7 @@ async function main() {
     page.on('pageerror', error => pageErrors.push(error.stack))
     page.on('console', message => { if (message.type() === 'error' && !/Failed to load resource/.test(message.text())) pageErrors.push(message.text().slice(0, 600)) })
     await page.routeWebSocket('**/*', socket => socket.close())
-    let prefsVersion = 1
+    const prefs = prefsStore()
     await page.route('**/*', async route => {
       const request = route.request()
       const url = new URL(request.url())
@@ -97,15 +97,19 @@ async function main() {
         if (endpoint === 'delegate') return route.fulfill({ json: delegated,
           headers: { 'X-Tether-Undo': 'u000000000009', 'X-Tether-Undo-Label': encodeURIComponent(`Started tab \`${delegated.name}\``) } })
         if (endpoint === 'undo') { const answer = runUndo(request.postDataJSON()); return route.fulfill({ status: answer.status, json: answer.json }) }
-        if (endpoint === 'prefs' && request.method() === 'POST' && armed &&
-            Object.values(request.postDataJSON()?.changes?.drafts ?? {}).some(draft => typeof draft?.text === 'string' && draft.text.length > 0)) {
+        if (endpoint === 'prefs') {
+          if (request.method() === 'GET') return route.fulfill({ json: prefs.get() })
+          const body = request.postDataJSON()
+          const saved = prefs.post(body)
+          if (!armed || !Object.values(body.changes?.drafts ?? {}).some(draft => typeof draft?.text === 'string' && draft.text.length > 0)) {
+            return route.fulfill({ json: saved })
+          }
           armed = false
           // A reorder the server recorded: it names the step in the answer, as undo_api.headers does.
           const step = { id: 'u000000000003', at: now(), who: { by: 'user' }, label: 'Reordered tabs `a` & “b”', state: 'done', redo: false, undone_at: null, why: null }
           if (!entries.some(entry => entry.id === step.id)) entries.push(step)
-          return route.fulfill({ json: { prefs: {}, version: ++prefsVersion }, headers: { 'X-Tether-Undo': step.id, 'X-Tether-Undo-Label': encodeURIComponent(step.label) } })
+          return route.fulfill({ json: saved, headers: { 'X-Tether-Undo': step.id, 'X-Tether-Undo-Label': encodeURIComponent(step.label) } })
         }
-        if (endpoint === 'prefs') return route.fulfill({ json: { prefs: {}, version: prefsVersion } })
         return route.fulfill({ json: fixture[endpoint] || {} })
       }
       // The shared browser may not reach this machine's ports: serve the build from here.

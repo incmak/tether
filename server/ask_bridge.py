@@ -866,7 +866,7 @@ def serve(handler, body, choose, *, reply_key=None):
             challenge = body.get('challenge')
             if not isinstance(challenge, str) or not auth.HOOK_CHALLENGE.fullmatch(challenge):
                 raise ValueError('Invalid hook challenge.')
-        entry = choose(body.get('session')) if isinstance(body.get('session'), str) else None
+        entry = choose(body.get('session'), allow_stale=False) if isinstance(body.get('session'), str) else None
         if not entry or entry.get('agent') != 'claude' or not entry.get('writable') or entry.get('ambiguous'):
             raise Conflict()
         socket = verify_entry(entry)

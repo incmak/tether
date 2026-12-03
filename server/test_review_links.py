@@ -9231,10 +9231,13 @@ class ServerWatcherTests(unittest.TestCase):
             first = git('rev-parse', 'HEAD')
             self.assertEqual(review_scope.scope(folder),
                              {'commit': first, 'dirty': False, 'folder': str(folder), 'rules': False, 'ui': [],
+                              'untracked': {'paths': [], 'count': 0},
                               'checklist': {'status': 'absent', 'rows': [], 'paths': [],
                                             'reason': 'origin/main is not a readable commit'}})
             (folder / 'REVIEW.md').write_text('rules\n')
-            self.assertTrue(review_scope.scope(folder)['dirty'])  # an untracked file
+            target = review_scope.scope(folder)
+            self.assertIs(target['dirty'], False)
+            self.assertEqual(target['untracked'], {'paths': ['REVIEW.md'], 'count': 1})
             git('add', '.')
             git('commit', '-m', 'Rules')
             self.assertFalse(review_scope.scope(folder)['rules'])  # on the branch only: main does not have it yet
@@ -9242,6 +9245,7 @@ class ServerWatcherTests(unittest.TestCase):
             git('update-ref', 'refs/remotes/origin/main', second)
             self.assertEqual(review_scope.scope(folder),
                              {'commit': second, 'dirty': False, 'folder': str(folder), 'rules': True, 'ui': [],
+                              'untracked': {'paths': [], 'count': 0},
                               'checklist': {'status': 'absent', 'rows': [], 'paths': [], 'base': second,
                                             'reason': 'origin/main has no docs/reliability-checklist.md'}})
             self.assertEqual(review_scope.head(folder), second)
@@ -9271,10 +9275,11 @@ class ServerWatcherTests(unittest.TestCase):
         missing = subprocess.CompletedProcess([], 1, b'')
         root = subprocess.CompletedProcess([], 0, b'/project\n')
         none = subprocess.CompletedProcess([], 0, b'')
-        results = [status, done, missing, root, missing, none, none, none, none]
+        results = [status, done, missing, root, missing, none, none, none]
         with patch.object(review_scope.subprocess, 'run', side_effect=results) as run:
             self.assertEqual(review_scope.scope('/project'),
                              {'commit': '1f0e' * 10, 'dirty': False, 'folder': '/project', 'rules': True, 'ui': [],
+                              'untracked': {'paths': [], 'count': 0},
                               'checklist': {'status': 'absent', 'rows': [], 'paths': [],
                                             'reason': 'origin/main is not a readable commit'}})
         # Review round 6, finding 2: one command gives the commit and the status, so they are from the same moment.
@@ -9284,17 +9289,30 @@ class ServerWatcherTests(unittest.TestCase):
              ['git', 'rev-parse', '--verify', '--quiet', 'origin/main'],
              ['git', 'rev-parse', '--show-toplevel'],
              ['git', 'rev-parse', '--verify', '--quiet', 'origin/main'],
-             ['git', 'diff', '--name-only', '-z', '--no-renames', '--no-relative', 'HEAD', '--', *review_scope.UI_SPECS],
-             ['git', 'diff', '--cached', '--name-only', '-z', '--no-renames', '--no-relative', 'HEAD', '--',
-              *review_scope.UI_SPECS],
-             ['git', 'ls-files', '--others', '--exclude-standard', '-z', '--', *review_scope.UI_SPECS],
-             ['git', 'ls-files', '-z', '--', *review_scope.UI_SPECS]])
-        changed = subprocess.CompletedProcess([], 0, status.stdout + b'1 .M N... 100644 100644 100644 a b work.txt\n')
+             # B542 review 1, finding 2: a clean scope reads the UI files of the commit it names, not of HEAD.
+             ['git', 'ls-tree', '-r', '-z', '--name-only', '1f0e' * 10, '--', *review_scope.UI_SPECS]])
+        record = b'1 .M N... 100644 100644 100644 ' + b'a' * 40 + b' ' + b'b' * 40 + b' work.txt\n'
+        changed = subprocess.CompletedProcess([], 0, status.stdout + record)
         with patch.object(review_scope.subprocess, 'run', return_value=changed):
             self.assertIs(review_scope.scope('/project')['dirty'], True)
+        # B542 review 1, finding 3: a record that is cut off or has an unknown form is never read as clean.
+        # Review 2, finding 1: a quoted path that does not close or holds an unknown escape is not a path either.
+        for broken in (b'1\n', b'1 .M N... 100644 100644 100644 a b work.txt\n', b'X unknown\n', record[:-1],
+                       b'? "unclosed.txt\n', b'? "bad\\q.txt"\n', b'? a"b.txt\n', b'? "a"b"\n',
+                       record[:-10] + b'"open.txt\n'):
+            with self.subTest(broken=broken), patch.object(review_scope.subprocess, 'run',
+                                                           return_value=subprocess.CompletedProcess(
+                                                               [], 0, status.stdout + broken)):
+                target = review_scope.scope('/project')
+                self.assertEqual(target['commit'], '1f0e' * 10)
+                self.assertIsNone(target['dirty'])
+                self.assertIsNone(target['untracked'])
+                self.assertIsNone(review_scope.scope('/project', light=True)['dirty'])
         untracked = subprocess.CompletedProcess([], 0, status.stdout + b'? new.txt\n')
         with patch.object(review_scope.subprocess, 'run', return_value=untracked):
-            self.assertIs(review_scope.scope('/project')['dirty'], True)
+            target = review_scope.scope('/project')
+            self.assertIs(target['dirty'], False)
+            self.assertEqual(target['untracked'], {'paths': ['new.txt'], 'count': 1})
         # Review round 7: git exits with 0 and a warning when it cannot read a folder; that status is partial.
         partial = subprocess.CompletedProcess([], 0, status.stdout, b"warning: could not open directory 'x/': Permission denied\n")
         def warned(args, **options):
@@ -9348,9 +9366,11 @@ class ServerWatcherTests(unittest.TestCase):
                 self.assertIsNone(review_scope.scope(folder)['dirty'])
             finally:
                 hidden.chmod(0o700)  # before the temporary folder is removed
-            self.assertIs(review_scope.scope(folder)['dirty'], True)
+            target = review_scope.scope(folder)
+            self.assertIs(target['dirty'], False)
+            self.assertEqual(target['untracked'], {'paths': ['hidden/'], 'count': 1})
 
-    def test_scope_counts_untracked_files_as_dirty_when_the_repository_hides_them(self):
+    def test_scope_lists_untracked_files_when_the_repository_hides_them(self):
         import review_scope
         with tempfile.TemporaryDirectory() as folder:
             def git(*args):
@@ -9363,7 +9383,9 @@ class ServerWatcherTests(unittest.TestCase):
             git('config', 'status.showUntrackedFiles', 'no')
             self.assertFalse(review_scope.scope(folder)['dirty'])
             (Path(folder) / 'untracked.txt').write_text('new\n')
-            self.assertTrue(review_scope.scope(folder)['dirty'])
+            target = review_scope.scope(folder)
+            self.assertIs(target['dirty'], False)
+            self.assertEqual(target['untracked'], {'paths': ['untracked.txt'], 'count': 1})
 
     def test_checklist_reads_base_rows_in_a_real_repository_and_bounds_the_checker(self):
         with tempfile.TemporaryDirectory() as root:
@@ -9637,7 +9659,9 @@ class ServerWatcherTests(unittest.TestCase):
     def test_cached_scope_is_not_reused_after_an_untracked_edit_in_a_real_repository(self):
         with tempfile.TemporaryDirectory() as root:
             folder, _ = self.make_repository(root, files=(('docs/reliability-checklist.md',
-                '## R1: Stop\n- Paths: `\\.sh$`\n- Text: `kill-server`\n- Check: c\n- Incident: i\n'),))
+                '## R1: Stop\n- Paths: `\\.sh$`\n- Text: `kill-server`\n- Check: c\n- Incident: i\n'),
+                ('app.py', 'value = 1\n')))
+            (folder / 'app.py').write_text('value = 2\n')  # Request working-tree metadata.
             (folder / 'stop.sh').write_text('echo stop\n')
             (folder / 'ui').mkdir()
             (folder / 'ui/notes.txt').write_text('n\n')
@@ -10086,7 +10110,9 @@ class ApprovalTurnWorktreeTests(ApprovalTurnFixture):
         self.observe()
         text = self.assert_follow_up_requested()
         expected_folder = shlex.quote(str(self.reviewed))
-        self.assertIn(f"in {expected_folder} plus uncommitted changes", text)
+        self.assertIn(f"in {expected_folder}. An approval counts only for this commit: start it with `APPROVED ", text)
+        self.assertIn("(the full hash). Untracked files", text)
+        self.assertIn("not reviewed: notes.txt.", text)
 
     def test_new_commit_in_another_worktree_after_clean_approval_requests_review(self):
         folder = self.another_worktree()
@@ -10214,11 +10240,11 @@ class ApprovalTurnWorktreeTests(ApprovalTurnFixture):
         self.assertIn(f"Commit under review: {head}", self.assert_follow_up_requested())
 
     def test_dirty_to_clean_follow_up_is_reviewed_without_saved_fingerprint(self):
-        draft = self.reviewed / "draft.txt"
+        draft = self.make_tracked_file()
         draft.write_text("Reviewed uncommitted draft.\n", encoding="utf-8")
         head = self.approve_after_one_failed_read(server.review_scope, "fingerprint")
         self.observe("Working")
-        draft.unlink()
+        draft.write_text("Committed content.\n", encoding="utf-8")
         for _ in range(review_links.VERIFY_TICKS + 1):
             self.observe()
         self.assertIn(f"Commit under review: {head}", self.assert_follow_up_requested())
@@ -10306,11 +10332,11 @@ class ApprovalTurnWorktreeTests(ApprovalTurnFixture):
         self.assertIn(f"Commit under review: {head} in {folder}", self.assert_follow_up_requested())
 
     def test_rejected_gate_check_preserves_review_of_worktree_with_edit(self):
+        path = self.make_tracked_file()
         alternate = self.another_worktree()
         head = self.approve_reviewed_worktree()
         self.observe("Working")
         self.record_gate_check(**self.gate_fields(alternate), verdict="block")
-        path = self.reviewed / "notes.txt"
         path.write_text("Actual follow-up edit in the reviewed worktree.\n", encoding="utf-8")
         self.assertEqual(self.git("rev-parse", "HEAD", cwd=alternate), head)
         self.assertEqual(self.git("status", "--porcelain", cwd=alternate), "")
