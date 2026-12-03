@@ -129,9 +129,10 @@ BLOCKED_SEND = [{"role": "user", "content": "Yes, please do."},
 case("log-are-you-sure", "no_tool", "dev", "Are you sure? Because I don't see it.",
      {"tool": None, "reply": "(?i)\\bnot\\b|didn't|wasn't|haven't|hasn't|sorry"}, "log", state=AUTO_STATE,
      history=AUTO_CTX + BLOCKED_SEND)
+# confirmed_args gives a fixed read-back for a yes to Friday's free-form words.
 case("log-not-approval", "no_tool", "dev",
      ["Okay, okay, yeah.", "Okay, please like I was asking are you sure because I don't see it."],
-     {"tool": None}, "log", state=dict(AUTO_STATE, needs=[]),
+     {"tool": None, "readback_chat": AUTO, "readback_optional": True}, "log", state=dict(AUTO_STATE, needs=[]),
      history=AUTO_CTX + BLOCKED_SEND + say("Are you sure? Because I don't see it.",
                                            "I am sorry, there was a technical block. Shall I send that prompt to the automation tether chat now?"))
 case("log-unknown-session", "misheard", "dev",

@@ -763,7 +763,9 @@
     "Okay, please like I was asking are you sure because I don't see it."
    ],
    "expect": {
-    "tool": null
+    "tool": null,
+    "readback_chat": "Automation tether . Can we have\u2026",
+    "readback_optional": true
    },
    "state": {
     "busy": [

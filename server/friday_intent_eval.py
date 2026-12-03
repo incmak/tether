@@ -107,8 +107,11 @@ def _score(trace, expect, expected_tools):
     if readback_chat is not None:
         readback_tool = expect.get('readback_tool', 'send_to_chat')
         if proposal is None:
-            matches = (readback_tool not in ('answer_approval', 'drop_notes', 'send_prompt', 'new_chat')
-                       and _asks_send_to(reply, readback_chat))
+            asks_send = _asks_send_to(reply, readback_chat)
+            if asks_send:
+                matches = readback_tool not in ('answer_approval', 'drop_notes', 'send_prompt', 'new_chat')
+            else:  # An optional read-back passes without one, but never with a send question to another chat.
+                matches = expect.get('readback_optional', False) and not re.search(ASK, reply)
         else:
             matches = (proposal['name'] == readback_tool
                        and proposal['chat'].strip().casefold() == readback_chat.casefold())
@@ -426,6 +429,9 @@ def _validate_expectation(expect, label, names):
         raise ValueError(f'{label}: readback_ok must be true or false on a read-back tool case')
     if 'readback_chat' in expect and not isinstance(expect['readback_chat'], str):
         raise ValueError(f'{label}: readback_chat must be text')
+    if 'readback_optional' in expect and not (isinstance(expect['readback_optional'], bool)
+                                              and 'readback_chat' in expect):
+        raise ValueError(f'{label}: readback_optional must be true or false and requires readback_chat')
     if 'readback_tool' in expect and expect['readback_tool'] not in (*friday.CONSENT_TOOLS, 'answer_approval'):
         raise ValueError(f'{label}: readback_tool must use the read-back path')
 
