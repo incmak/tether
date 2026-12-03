@@ -176,7 +176,7 @@ class EndpointTests(unittest.TestCase):
         self.sent = []
         entries = [pane('%1'), pane('%2', 'codex'), pane('%3')]
         states = {'%1': 'Idle', '%2': 'Working', '%3': 'Approval'}
-        for name, value in (('sessions', lambda: entries), ('live_status', lambda entry: {'state': states[entry['id']]}),
+        for name, value in (('current_sessions', lambda: entries), ('live_status', lambda entry: {'state': states[entry['id']]}),
                             ('terminal_submit', lambda config, message: self.sent.append((config['id'], message))),
                             ('agent_folder', lambda entry: '/w')):
             patcher = patch.object(server, name, value)

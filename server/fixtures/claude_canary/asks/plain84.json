@@ -1,0 +1,21 @@
+[
+ {
+  "question": "tether-bugs (B606): who controls a sign-in pop-up that opens in the shared browser?",
+  "header": "B606 pop-up",
+  "multiSelect": false,
+  "options": [
+   {
+    "label": "Pop-up is yours (Recommended)",
+    "description": "Touch, mouse and keys all work in the pop-up."
+   },
+   {
+    "label": "Keep main's rule",
+    "description": "No work. A tap still times out."
+   },
+   {
+    "label": "Take over each time",
+    "description": "You tap Take over first."
+   }
+  ]
+ }
+]

@@ -4,13 +4,20 @@
   --tablet-panel-space: var(--tablet-panel-width);
   --tablet-dock-left: calc(var(--tablet-rail-width) + var(--tablet-panel-space));
 }
-.app-shell.tablet-shell[data-tablet-panel=closed] { --tablet-panel-space: 0px; }
-.app-shell.tablet-shell > .sidebar { width: var(--tablet-panel-width); }
+.app-shell.tablet-shell:is([data-tablet-panel=closed], [data-tablet-overlay]) { --tablet-panel-space: 0px; }
+.app-shell.tablet-shell > .sidebar { display: flex; width: var(--tablet-panel-width); }
+.tablet-shell .mobile-menu { display: none; }
 .app-shell.tablet-shell[data-tablet-panel=closed] > .sidebar { display: none; }
-.app-shell.tablet-shell:is(.phone-files, .phone-share) > .sidebar {
+.app-shell.tablet-shell:is(.phone-files, .phone-share, [data-tablet-overlay]) > .sidebar {
   position: absolute;
   inset: 0 auto 0 var(--tablet-rail-width);
   z-index: 6;
+}
+.tablet-panel-backdrop {
+  position: absolute;
+  inset: 0 0 0 var(--tablet-rail-width);
+  z-index: 6; /* Above the full-area screens, behind the later sidebar. */
+  background: rgb(0 0 0 / .22);
 }
 .app-shell.tablet-shell:is(.phone-files, .phone-share) { --tablet-dock-left: var(--tablet-rail-width); }
 .app-shell.tablet-shell.phone-home > .home { left: calc(var(--tablet-rail-width) + var(--tablet-panel-space)); }
@@ -90,13 +97,14 @@
   line-height: 16px;
   text-align: center;
 }
-.app-shell.tablet-shell > .tablet-rail:has(.phone-more-menu) { z-index: 45; }
-.tablet-shell .tablet-rail .phone-more-backdrop { inset: 0 0 0 var(--tablet-rail-width); }
-.tablet-shell .tablet-rail .phone-more-menu {
+/* The rail scrolls, and Safari on iPad hid a fixed menu inside it. PhoneTabs.tsx portals the menu into .app-shell. */
+.phone-more-backdrop.rail { inset: 0 0 0 var(--tablet-rail-width, 60px); z-index: 45; }
+.phone-more-menu.rail {
   position: fixed;
+  z-index: 45;
   right: auto;
   bottom: auto;
-  max-width: calc(100vw - var(--tablet-rail-width) - 16px);
+  max-width: calc(100vw - var(--tablet-rail-width, 60px) - 16px);
   max-height: calc(100dvh - 16px);
   overflow-y: auto;
   transform-origin: top left;

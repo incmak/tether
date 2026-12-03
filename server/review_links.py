@@ -61,11 +61,11 @@ SCOPE_RETRY_FIELDS = ('scope_ticks', 'scope_since', 'scope_retry_at', 'scope_att
 
 
 class ScopeUnconfirmed:
-    """A gate row exists but cannot establish a worktree for this request. `attempt` names that row: every commit
-    attempt gets its own scope wait, also when no poll fell between two attempts."""
+    """The gate log cannot establish a worktree for this request. `attempt` identifies the row or gap for retries."""
 
-    def __init__(self, attempt=None):
+    def __init__(self, attempt=None, reason=None):
         self.attempt = attempt if isinstance(attempt, str) and attempt else None
+        self.reason = reason
 
 
 SCOPE_UNCONFIRMED = ScopeUnconfirmed()  # an unconfirmed scope with no known attempt
@@ -1167,7 +1167,7 @@ def _follow_up_change(link, worker, scope):
     return changed, live
 
 
-def _wait_for_scope(link, cap, reply_effect, *, unconfirmed=False, settle=True, attempt=None):
+def _wait_for_scope(link, cap, reply_effect, *, unconfirmed=False, settle=True, attempt=None, reason=None):
     """Retry this completion with bounded backoff, then pause if there is still no scope. With `settle` False the
     timeout changes nothing: a tick that could not read the worker's turn must not pause the cap. `attempt` names
     the unconfirmed commit attempt: a new one starts its own wait, whatever timer an earlier attempt left."""
@@ -1193,7 +1193,7 @@ def _wait_for_scope(link, cap, reply_effect, *, unconfirmed=False, settle=True, 
         link['seen_working'] = False
         if unconfirmed:
             _clear_follow_up(link)
-            reply_effect['unconfirmed_scope'] = True
+            reply_effect['unconfirmed_scope'] = reason or True
     return link
 
 
@@ -2363,7 +2363,8 @@ def _step(link, cap, snapshot, entries, status, send, last_reply, awaiting, clea
         if turn_trigger and link.get('approved_turn'):
             target = _approval_follow_up(link, worker, scope, last_reply, feedback, source, started_at, finished_at)
             if isinstance(target, ScopeUnconfirmed):
-                return _wait_for_scope(link, cap, reply_effect, unconfirmed=True, attempt=target.attempt)
+                return _wait_for_scope(link, cap, reply_effect, unconfirmed=True, attempt=target.attempt,
+                                       reason=target.reason)
             turn_trigger = target is not None
         if turn_trigger:
             # Turn path. A check of how the turn ended belongs here only: a turn that ended on a limit or a login
@@ -2408,7 +2409,7 @@ def _step(link, cap, snapshot, entries, status, send, last_reply, awaiting, clea
                 target = _call(scope, entry)
             if isinstance(target, ScopeUnconfirmed):
                 return _wait_for_scope(link, cap, reply_effect, unconfirmed=True, settle=not turn_unavailable,
-                                       attempt=target.attempt)
+                                       attempt=target.attempt, reason=target.reason)
             target = target if isinstance(target, dict) and isinstance(target.get('commit'), str) else None
             if probe_folder and target is not None and (not target['commit'] or target.get('folder') != probe_folder):
                 target = None
@@ -2453,6 +2454,17 @@ def _step(link, cap, snapshot, entries, status, send, last_reply, awaiting, clea
                 for key in SCOPE_RETRY_FIELDS:
                     link.pop(key, None)
                 folder = shlex.quote(_request_text(str(target.get('folder') or '')))
+                untracked = target.get('untracked')
+                untracked_note = ''
+                if isinstance(untracked, dict) and untracked.get('count', 0) > 0:
+                    paths = untracked['paths'][:review_scope.MAX_UNTRACKED_PATHS]
+                    names = ', '.join(shlex.quote(_request_text(path)) for path in paths)
+                    remaining = untracked['count'] - len(paths)
+                    more = f' (and {remaining} more)' if remaining > 0 else ''
+                    untracked_note = (
+                        f'Untracked files in the folder are not part of the commit and are not reviewed: {names}{more}. '
+                        'If the commit needs one of them, do not approve. Run the tests and builds that support your '
+                        'approval in a clean checkout of the commit, or cite a CI run of this hash. ')
                 binding = (
                     f"Commit under review: {target['commit']} in {folder}"
                     + (' plus uncommitted changes' if target.get('dirty') else
@@ -2461,6 +2473,9 @@ def _step(link, cap, snapshot, entries, status, send, last_reply, awaiting, clea
                        if target.get('rules') else '')
                     + f"An approval counts only for this commit: start it with `APPROVED {target['commit']}` "
                     '(the full hash). '
+                    # After the header: the review card (ui/src/reviewText.ts HEADER) reads the commit, status, rules
+                    # and reply format as one fixed run of text.
+                    + untracked_note
                     + binding
                     + _checklist_binding(target.get('checklist'), folder))
                 confirm = link.get('confirm_commit')
@@ -2741,7 +2756,11 @@ def observe(entries, status, send, last_reply, *, alert=None, work_mark=None, re
                 notify(key, _cap_alert(merged, *reply_effect.get('alert', ()),
                                        unreadable=updated.get('stale_unreadable', False)))
             elif merged.get('unreadable') and not snapshot.get('unreadable'):
-                if reply_effect.get('unconfirmed_scope'):
+                if reply_effect.get('unconfirmed_scope') == 'log':
+                    message = ('Tether could not find the latest commit of that tab: the commit gate log no longer '
+                               'reaches back to when the agent started, or Tether could not read it. Make a new '
+                               'commit in the worktree you want reviewed. Then answer in that tab to retry the review.')
+                elif reply_effect.get('unconfirmed_scope'):
                     message = ('Tether could not verify the latest Git commit attempt. '
                                'Enable the HEAD reflog in the worktree you want reviewed. '
                                'Make sure the Tether commit gate reads the final commit message. '

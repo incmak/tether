@@ -5,7 +5,7 @@
 const http = require('node:http')
 const fs = require('node:fs/promises')
 const path = require('node:path')
-const { getBrowser, shotsDir, emptyApiFixtures } = require('./browser_test_helper.cjs')
+const { getBrowser, shotsDir, emptyApiFixtures, prefsStore } = require('./browser_test_helper.cjs')
 
 const DIST = path.resolve(process.env.DIST || path.join(__dirname, 'dist'))
 const SHOTS = shotsDir('commit-gate')
@@ -60,11 +60,13 @@ async function main() {
     page.on('console', message => { if (message.type() === 'error' && !message.text().includes('Failed to load resource')) pageErrors.push(message.text()) })  // the 500 and 403 here are on purpose
     await page.emulateMedia({ reducedMotion: 'reduce', colorScheme: 'light' })
     await page.routeWebSocket('**/*', socket => socket.close())
+    const prefs = prefsStore()
     await page.route('**/*', async route => {
       const request = route.request(), url = new URL(request.url())
       if (url.pathname.endsWith('/sw.js')) return route.fulfill({ status: 404, body: '' })
       if (url.pathname.includes('/api/')) {
         const endpoint = url.pathname.split('/api/')[1]
+        if (endpoint === 'prefs') return route.fulfill({ json: request.method() === 'GET' ? prefs.get() : prefs.post(request.postDataJSON()) })
         if (request.method() !== 'GET') {
           if (endpoint === 'commit-gate') {
             const body = request.postDataJSON()
@@ -73,7 +75,6 @@ async function main() {
             if (body.mode === 'enforce') load = 'fail'
             return route.fulfill({ json: gate })
           }
-          if (endpoint === 'prefs') return route.fulfill({ json: { prefs: {}, version: 1 } })
           return route.fulfill({ json: { ok: true } })
         }
         if (endpoint === 'commit-gate') {
@@ -81,7 +82,6 @@ async function main() {
           if (load === 'fail') return route.fulfill({ status: 500, json: { error: 'The server could not read the commit gate.' } })
           return route.fulfill({ json: gate })
         }
-        if (endpoint === 'prefs') return route.fulfill({ json: { prefs: {}, version: 1 } })
         if (endpoint.startsWith('chat')) return route.fulfill({ json: fixture.chat })
         if (endpoint === 'stream') return route.fulfill({ status: 204, body: '' })
         return route.fulfill({ json: fixture[endpoint] || {} })

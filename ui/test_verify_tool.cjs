@@ -12,7 +12,7 @@ assert.deepEqual(parseArgs([]).widths, [320, 1280], 'both widths by default')
 assert.deepEqual(parseArgs(['--widths', '320,768,1280']).widths, [320, 768, 1280])
 assert.equal(parseArgs(['--local']).local, true)
 assert.equal(parseArgs(['--touch']).touch, true)
-assert.equal(parseArgs(['--touch']).local, true, 'touch uses a local browser context')
+assert.equal(parseArgs(['--touch']).local, undefined, 'touch can use the shared browser')
 assert.equal(parseArgs(['--height', '768']).height, 768)
 assert.equal(parseArgs([]).height, undefined, 'default heights still depend on the width')
 for (const bad of [['--height'], ['--height', '0'], ['--height', '420.5'], ['--height', 'short']]) {

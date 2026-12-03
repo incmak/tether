@@ -1,0 +1,4 @@
+[{"header": "Pick", "question": "Pick any fruits.", "multiSelect": true, "options": [
+ {"label": "Apple", "description": "Red."},
+ {"label": "Pear", "description": "Green."},
+ {"label": "Plum", "description": "Purple."}]}]
