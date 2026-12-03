@@ -62,6 +62,7 @@ import { INTERRUPTED } from './injectedPrompt'
 import type { WatchRun } from './Messages'
 import { foldWatchCycles } from './watchCycles'
 import { Composer } from './Composer'
+import { PanelTools, type PanelToolActions } from './PanelColumn'
 import { ReplyFeedbackProvider, useReplyFeedback } from './ReplyFeedback'
 import { dropRefusal, useFileDrop } from './chatDrop'
 import { Bone, Skeleton, Spinner } from './Skeleton'
@@ -91,7 +92,7 @@ import { restoreReadingAnchor, takeReadingAnchor } from './readingAnchor'
 import type { ReadingAnchor } from './readingAnchor'
 
 
-interface ChatProps { inWorkspace: boolean; compactChrome?: boolean; tablet?: boolean; showTabs?: boolean; workspaceTools?: boolean; liveReplyPreview: boolean; /** Desktop: a trackpad swipe over the stack row or tab strip scrolls it, not Back/Forward (Settings). */ headerSwipe?: boolean; pane: Pane; session: Session | undefined; api: Api; onMenu: () => void; onUpdate: () => void; drafts: Drafts; editDraft: (key: string, edit: DraftEdit) => void; recoverDraft: (key: string, previous: string) => void; onOpenPane: (pane: Pane) => void; onSessionActions: (at?: Anchor) => void; onPaneActions: (pane: string, at?: Anchor) => void; onSplit: (direction: 'right' | 'down') => void; onFork: () => void; onContinued: (id: string) => void; onReorder: (ids: string[]) => void; micOk: boolean; chime: boolean; readAloud: boolean; handsFree: boolean; slot?: SlotControls; sidePanel?: string; running?: number; sidePin?: SidePinControls; allPanes: Pane[]; headerExtra?: ReactNode; statusChips?: ReactNode; askBar?: ReactNode; groupHooks?: GroupHooks; onDropGroup?: (pane: string, group: string) => void; onBacklogAdd?: (text: string, pane: Pane) => void; /** The × close and multi-select on the tab strip (tabSelection.ts). */ tabPick?: TabPickControls }
+interface ChatProps { inWorkspace: boolean; compactChrome?: boolean; tablet?: boolean; showTabs?: boolean; workspaceTools?: boolean; liveReplyPreview: boolean; /** Desktop: a trackpad swipe over the stack row or tab strip scrolls it, not Back/Forward (Settings). */ headerSwipe?: boolean; pane: Pane; session: Session | undefined; api: Api; onMenu: () => void; onUpdate: () => void; drafts: Drafts; editDraft: (key: string, edit: DraftEdit) => void; recoverDraft: (key: string, previous: string) => void; onOpenPane: (pane: Pane) => void; onSessionActions: (at?: Anchor) => void; onPaneActions: (pane: string, at?: Anchor) => void; onSplit: (direction: 'right' | 'down') => void; onFork: () => void; onContinued: (id: string) => void; onReorder: (ids: string[]) => void; micOk: boolean; chime: boolean; readAloud: boolean; handsFree: boolean; slot?: SlotControls; slotPanels?: PanelToolActions; sidePanel?: string; running?: number; sidePin?: SidePinControls; allPanes: Pane[]; headerExtra?: ReactNode; statusChips?: ReactNode; askBar?: ReactNode; groupHooks?: GroupHooks; onDropGroup?: (pane: string, group: string) => void; onBacklogAdd?: (text: string, pane: Pane) => void; /** The × close and multi-select on the tab strip (tabSelection.ts). */ tabPick?: TabPickControls }
 /** Desktop workspace controls for a Chat shown in a slot next to other slots. */
 export interface SlotControls { index: number; zoomed: boolean; onZoom: () => void; onClose?: () => void; onPick?: () => void; onDragStart?: (event: React.DragEvent) => void; onSwapTo?: (to: number) => void }
 export interface SidePinControls { pinned: boolean; index: number; total: number; note: string; onToggle(): void; onNote(text: string): void; onStep(dir: 1 | -1): void }
@@ -298,7 +299,7 @@ function useSteadyPreview(text: string | undefined) {
   return text && preview.ready ? text : undefined
 }
 
-export function Chat({ inWorkspace, compactChrome = false, tablet = false, showTabs = true, workspaceTools = false, liveReplyPreview, headerSwipe = false, pane, session, api, onMenu, onUpdate, drafts, editDraft, recoverDraft, onOpenPane, onSessionActions, onPaneActions, onSplit, onFork, onContinued, onReorder, micOk, chime, readAloud, handsFree, slot, sidePanel, running = 0, sidePin, allPanes, headerExtra, statusChips, askBar, groupHooks, onDropGroup, onBacklogAdd, tabPick }: ChatProps) {
+export function Chat({ inWorkspace, compactChrome = false, tablet = false, showTabs = true, workspaceTools = false, liveReplyPreview, headerSwipe = false, pane, session, api, onMenu, onUpdate, drafts, editDraft, recoverDraft, onOpenPane, onSessionActions, onPaneActions, onSplit, onFork, onContinued, onReorder, micOk, chime, readAloud, handsFree, slot, slotPanels, sidePanel, running = 0, sidePin, allPanes, headerExtra, statusChips, askBar, groupHooks, onDropGroup, onBacklogAdd, tabPick }: ChatProps) {
   useTetherZone()
   const desktopCompact = compactChrome && !tablet
   const agentBrowser = useAgentBrowser(api)
@@ -1495,6 +1496,7 @@ export function Chat({ inWorkspace, compactChrome = false, tablet = false, showT
       <button type="button" className={`icon-button terminal-toggle${term ? ' active' : ''}${foldTools ? ' foldable' : ''}`}
         aria-label={term ? 'Back to chat' : 'Open terminal'} aria-pressed={term} title={term ? 'Back to chat' : 'Open terminal'}
         onClick={() => setTerm(!term)}>{term ? <MessageSquare size={20} /> : <SquareTerminal size={20} />}</button>
+      {slotPanels && <PanelTools {...slotPanels} />}
       <div className="keys-container" ref={keysRef}
         onKeyDown={event => { if (event.key === 'Escape') { setKeysOpen(false); focusKeys() } }}
         onBlur={event => { if (event.relatedTarget && !event.currentTarget.contains(event.relatedTarget as Node)) setKeysOpen(false) }}>
@@ -1506,6 +1508,7 @@ export function Chat({ inWorkspace, compactChrome = false, tablet = false, showT
           <button className="keys-fold" onClick={() => { setKeysOpen(false); if (term) { focusKeys(); setTerm(false) } else openTerminal() }}>
             {term ? <MessageSquare size={16} /> : <SquareTerminal size={16} />}{term ? 'Back to chat' : 'Open terminal'}
           </button>
+          {slotPanels && <PanelTools {...slotPanels} onSelect={() => { setKeysOpen(false); focusKeys() }} />}
           {slot?.onPick && <button className="keys-fold-slot" onClick={() => { setKeysOpen(false); focusKeys(); slot.onPick?.() }}><ArrowLeftRight size={16} />Show another pane here</button>}
           {slot && <button className="keys-fold-slot" onClick={() => { setKeysOpen(false); focusKeys(); slot.onZoom() }}>
             {slot.zoomed ? <Minimize2 size={16} /> : <Maximize2 size={16} />}{slot.zoomed ? 'Show all slots' : 'Zoom this slot'}<kbd>Alt+Z</kbd>

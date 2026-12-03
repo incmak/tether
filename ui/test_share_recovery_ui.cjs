@@ -49,12 +49,9 @@ function held(label) {
 
 async function openShare(page, width) {
   const nav = page.locator(width === 320 ? '.phone-tabbar' : '.app-rail')
-  if (width === 320) {
-    await nav.getByRole('button', { name: 'More', exact: true }).click()
-    await page.getByRole('menuitem', { name: 'Share', exact: true }).click()
-  } else {
-    await nav.getByRole('button', { name: 'Share', exact: true }).click()
-  }
+  await nav.getByRole('button', { name: 'More', exact: true }).click()
+  if (width === 320) await page.getByRole('menuitem', { name: 'Share', exact: true }).click()
+  else await page.getByRole('dialog', { name: 'More', exact: true }).getByRole('button', { name: 'Share', exact: true }).click()
   await page.getByRole('heading', { name: 'Share', exact: true }).waitFor()
 }
 

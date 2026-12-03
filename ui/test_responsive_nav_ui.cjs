@@ -145,7 +145,7 @@ async function main() {
         if (box.left < -.5 || box.right > viewport.width+.5 || box.top < -.5 || box.bottom > viewport.height+.5) out.push('root leaves viewport')
         if (document.documentElement.scrollWidth > innerWidth) out.push('page horizontal scroll')
         if (!el.matches('.app-shell') && el.scrollWidth > el.clientWidth+1) out.push(`root overflow ${el.scrollWidth}/${el.clientWidth}`)
-        const controls = [...el.querySelectorAll(el.matches('.app-shell') ? '.panel-close, .panel-reopen, .panel-grip, .app-rail button' : 'button, [role=option], input, select, textarea, a[href]')].filter(visible)
+        const controls = [...el.querySelectorAll(el.matches('.app-shell') ? '.panel-close, .panel-reopen, .panel-grip, .app-rail button, .desktop-top-lead button' : 'button, [role=option], input, select, textarea, a[href]')].filter(visible)
         for (const n of controls) {
           const r=n.getBoundingClientRect(), s=getComputedStyle(n)
           // Off-screen items in scroll lists are intentionally reachable by scrolling.
@@ -158,20 +158,6 @@ async function main() {
           if (n.matches('.panel-grip')) continue // 12px existing divider needs dedicated layout space; see report.
           const pseudo=getComputedStyle(n,'::before'), hitWidth=parseFloat(pseudo.width)||r.width, hitHeight=parseFloat(pseudo.height)||r.height
           if(n.tagName==='INPUT' && n.closest('label')?.getBoundingClientRect().height>=24) continue
-          // Desktop history uses the 24px spacing exception for its four 22px targets.
-          if (n.matches('.app-rail-history .history-step') && r.width === 22 && r.height === 22) {
-            const x = r.x + r.width / 2, y = r.y + r.height / 2
-            if (controls.every(other => {
-              if (other === n) return true
-              const area = other.getBoundingClientRect()
-              if (other.matches('.app-rail-history .history-step') && area.width === 22 && area.height === 22) {
-                return Math.hypot(x - area.x - 11, y - area.y - 11) >= 24
-              }
-              const dx = Math.max(area.left - x, 0, x - area.right)
-              const dy = Math.max(area.top - y, 0, y - area.bottom)
-              return Math.hypot(dx, dy) >= 12
-            })) continue
-          }
           if (Math.max(r.width,hitWidth) < 23.5 || Math.max(r.height,hitHeight) < 23.5) out.push(`small target: ${n.className} ${r.width}x${r.height}`)
         }
         for (const n of el.querySelectorAll(el.matches('.app-shell') ? '.panel-close, .panel-reopen' : 'button')) {

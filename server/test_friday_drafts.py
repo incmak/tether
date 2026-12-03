@@ -1111,6 +1111,67 @@ class DraftTests(unittest.TestCase):
         self.assertEqual(self.request('GET', '?topic=Server&scope=draft')[1]['topics'][0]['draft']['state'], 'closed')
         self.assertEqual(self.kills, [temp['pane']])
 
+    def test_http_draft_scope_matches_the_requested_symbol_title(self):
+        self.sign_in()
+        first = self.hold('First')
+        second = self.hold('Second')
+        # Seed both titles directly so the lookup test reaches GET even if hold merges symbol titles.
+        self.change(first, title='!!!', draft=draft(chat={'pane': '%12', 'thread': THREAD, 'name': 'First draft'}))
+        self.change(second, title='???', draft=draft(chat={'pane': '%13', 'thread': REUSED, 'name': 'Second draft'}))
+        status, result = self.request('GET', '?topic=%3F%3F%3F&scope=draft')
+        self.assertEqual(status, 200, result)
+        self.assertEqual([(item['id'], item['title']) for item in result['topics']], [(second, '???')])
+
+    def test_name_match_draft_scope_does_not_partially_match_punctuation(self):
+        self.sign_in()
+        identifier = self.hold('!!! ???')
+        self.change(identifier, draft=draft())
+        status, result = self.request('GET', '?topic=%3F%3F%3F&scope=draft')
+        self.assertEqual(status, 404, result)
+        self.assertIn('No topic matches ???.', result['error'])
+
+    def test_name_match_draft_scope_rejects_a_keycap_query_for_a_plain_title(self):
+        self.sign_in()
+        identifier = self.hold('Release')
+        self.change(identifier, draft=draft())
+        query = urlencode({'topic': 'Release 1️⃣', 'scope': 'draft'})
+        status, result = self.request('GET', '?' + query)
+        self.assertEqual(status, 404, result)
+
+    def test_name_match_draft_scope_prefers_a_closed_full_match(self):
+        self.sign_in()
+        closed = self.hold('Release')
+        self.change(closed, draft=draft())
+        self.assertEqual(self.request('POST', '/draft-close', {'id': closed, 'pane': '%12', 'thread': THREAD}),
+                         (200, {'state': 'closed'}))
+        opened = self.hold('Another title')
+        self.change(opened, title='Release 🚀',
+                    draft=draft(chat={'pane': '%13', 'thread': REUSED, 'name': 'Open draft'}))
+        status, result = self.request('GET', '?topic=Release&scope=draft')
+        self.assertEqual(status, 200, result)
+        self.assertEqual([(item['id'], item['draft']['state']) for item in result['topics']], [(closed, 'closed')])
+
+    def test_name_match_draft_scope_refuses_ambiguous_spoken_matches_across_states(self):
+        self.sign_in()
+        closed = self.hold('Release 🚀')
+        self.change(closed, draft=draft())
+        self.assertEqual(self.request('GET', '?topic=release&scope=draft')[1]['topics'][0]['id'], closed)
+        self.assertEqual(self.request('POST', '/draft-close', {'id': closed, 'pane': '%12', 'thread': THREAD}),
+                         (200, {'state': 'closed'}))
+        opened = self.hold('Release 🛑')
+        self.change(opened, draft=draft(chat={'pane': '%13', 'thread': REUSED, 'name': 'Open draft'}))
+        status, result = self.request('GET', '?topic=release&scope=draft')
+        self.assertEqual(status, 400, result)
+        self.assertEqual(result['error'], 'Several topics match: Release 🛑, Release 🚀. Which one?')
+
+    def test_name_match_draft_scope_accepts_an_unambiguous_spoken_match(self):
+        self.sign_in()
+        opened = self.hold('Release 🚀')
+        self.change(opened, draft=draft())
+        status, result = self.request('GET', '?topic=release&scope=draft')
+        self.assertEqual(status, 200, result)
+        self.assertEqual([(item['id'], item['title']) for item in result['topics']], [(opened, 'Release 🚀')])
+
     def friday_target(self, chat='Work Chat', *, token='test-friday', **kwargs):
         headers = kwargs.pop('extra_headers', {})
         if token is not None:

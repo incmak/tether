@@ -1,9 +1,6 @@
 import { Loading } from './Skeleton'
 import { lazy, Suspense, useEffect, useRef, useState } from 'react'
 import { FolderOpen, Pencil, X } from 'lucide-react'
-import ReactMarkdown from 'react-markdown'
-import type { Components } from 'react-markdown'
-import remarkGfm from 'remark-gfm'
 import { useModal } from './hooks'
 import { useHost } from './host'
 import { NetworkError, reach } from './api'
@@ -14,6 +11,7 @@ import './TextEditor.css'
 
 const SourceEditor = lazy(() => loadLazyModule(import('./SourceEditor')))
 const RichEditor = lazy(() => loadLazyModule(import('./RichEditor')))
+const DocPreview = lazy(() => loadLazyModule(import('./DocPreview')))
 
 /** repo: false when the file is known to be outside a Git repository. Markdown there opens in the formatted editor.
  *  edit: open straight in the editor; Done then closes the viewer. */
@@ -23,16 +21,6 @@ const MAX_LINES = 20000
 /** Larger files open read-only. The server takes up to 3 MB of JSON. */
 const MAX_EDIT_BYTES = 2 * 1024 * 1024
 const isMarkdown = (path: string) => /\.(md|markdown)$/i.test(path)
-
-// Preview of a Markdown file. Raw HTML in the file is dropped. Web links open in a new tab; other links and images show as text,
-// because a relative path would resolve against Tether's own URL.
-const DOC: Components = {
-  a: ({ href = '', children }) => /^(https?|mailto):/i.test(href)
-    ? <a href={href} target="_blank" rel="noopener noreferrer">{children}</a>
-    : <span className="doc-link" title={href}>{children}</span>,
-  img: ({ alt, src }) => <span className="doc-image" title={typeof src === 'string' ? src : undefined}>{alt || 'Image'}</span>,
-  table: props => <div className="doc-table"><table {...props} /></div>,
-}
 
 type Loaded = { url: string; text?: string; lines?: string[]; bytes?: Uint8Array; editable?: boolean; error?: string; unreachable?: boolean }
 type EditView = 'rich' | 'source'
@@ -168,18 +156,20 @@ export function TextViewer({ file, close, onShow }: { file: TextFile | null; clo
   return <dialog {...modal} className={`text-viewer${edit ? ' editing' : ''}`} aria-labelledby="text-viewer-title">{file && <>
     <div className="text-viewer-head">
       <div className="text-viewer-title"><h2 id="text-viewer-title">{name}{target && !edit ? <span>:{target}</span> : null}</h2><p title={file.path}><bdi>{file.path}</bdi></p></div>
-      {edit ? <>
+      <div className="text-viewer-tools">{edit ? <div className="text-viewer-actions">
         <button type="button" className="primary sm" disabled={!unsaved || save.status === 'saving'} onClick={onSave}>{saveLabel}</button>
         <button type="button" className="secondary sm" onClick={() => leave(file.edit ? close : () => {})}>Done</button>
-      </> : <>
+      </div> : <>
         {markdown && <div className="view-switch" role="group" aria-label="View">
           {(['Preview', 'Source'] as const).map(view => <button key={view} type="button" aria-pressed={preview === (view === 'Preview')}
             onClick={() => setChosen({ url: file.url, preview: view === 'Preview' })}>{view}</button>)}
         </div>}
-        {canEdit && <button type="button" className="viewer-files" onClick={() => void startEdit()}><Pencil size={15} aria-hidden="true" />Edit</button>}
-        {onShow && <button type="button" className="viewer-files" onClick={onShow}><FolderOpen size={15} aria-hidden="true" />Show in Files</button>}
-      </>}
-      <button type="button" className="icon-button" aria-label="Close" onClick={guardedClose}><X /></button>
+        {(canEdit || onShow) && <div className="text-viewer-actions">
+          {canEdit && <button type="button" className="ghost sm" title="Edit" onClick={() => void startEdit()}><Pencil aria-hidden="true" /><span className="tool-label">Edit</span></button>}
+          {onShow && <button type="button" className="ghost sm" title="Show in Files" onClick={onShow}><FolderOpen aria-hidden="true" /><span className="tool-label"><span className="tool-label-long">Show in </span>Files</span></button>}
+        </div>}
+      </>}</div>
+      <button type="button" className="icon-button text-viewer-close" aria-label="Close" title="Close" onClick={guardedClose}><X /></button>
     </div>
     {edit && (markdown || save.status === 'error' || save.status === 'conflict') && <div className="text-edit-bar">
       {markdown && <div className="view-switch" role="group" aria-label="Editor">
@@ -202,7 +192,9 @@ export function TextViewer({ file, close, onShow }: { file: TextFile | null; clo
             ? <RichEditor key={`r${edit.mount}`} initial={edit.seed} path={file.path} handleRef={handle} onDirty={onDirty} onSave={onSave} />
             : <SourceEditor key={`s${edit.mount}`} initial={edit.seed} path={file.path} line={edit.mount === 0 ? target : undefined} handleRef={handle} onDirty={onDirty} onSave={onSave} />}
         </Suspense>
-        : preview ? <article className="text-viewer-doc"><ReactMarkdown remarkPlugins={[remarkGfm]} skipHtml components={DOC}>{current.text}</ReactMarkdown></article>
+        : preview ? <Suspense fallback={<Loading className="text-viewer-note" />}>
+          <DocPreview text={current.text ?? ''} onSource={() => setChosen({ url: file.url, preview: false })} />
+        </Suspense>
         : <pre className="text-viewer-source" style={{ '--gutter': `${String(first + shown.length).length + 1}ch` } as React.CSSProperties}>{first > 0 && <span className="text-viewer-skip">{first} lines above not shown</span>}
           {shown.map((text, at) => <span key={at} data-line={first + at + 1} className={first + at + 1 === target ? 'marked' : undefined}>{text || ' '}</span>)}
           {first + shown.length < lines.length && <span className="text-viewer-skip">{lines.length - first - shown.length} lines below not shown</span>}</pre>}
