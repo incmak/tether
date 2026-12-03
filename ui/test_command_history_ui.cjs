@@ -803,6 +803,101 @@ async function main() {
         'The partial delete message should be present before retry and clear after deleting the remaining entry')
       })
 
+      async function openWordDelete(word, countText) {
+        await openBulk()
+        await dialog.getByRole('radio', { name: 'A word' }).check()
+        await keyword.fill(word)
+        await dialog.getByText(countText, { exact: true }).waitFor()
+      }
+
+      async function releasePartialRowToStatus(deletion) {
+        await releaseDelete(deletion, 503)
+        await section.getByText(/\b2 entries since\b/).waitFor()
+        await exchange.getByRole('group').waitFor({ state: 'hidden' })
+        assert.ok((await notice.innerText()).includes(unfinishedPartial))
+        assert.equal(await sectionCopies(partialDeleteError), 1, 'The row failure should appear once in the page status')
+      }
+
+      async function finishBulkDelete() {
+        const deletion = historyResponse('POST', 'command-history/delete')
+        await submit.click()
+        assert.equal((await deletion).status(), 200)
+        await dialog.waitFor({ state: 'hidden' })
+        await section.getByText(/\b1 entry since\b/).waitFor()
+      }
+
+      await check('bulk success keeps a row failure that arrived while the dialog was open', {
+        ...twoRows, deleteOutcomes: ['partial', 'success'],
+      }, async () => {
+        const deletion = await startRowDelete(exchange)
+        await openWordDelete('notes', '1 entry will be deleted.')
+        await releasePartialRowToStatus(deletion)
+        await finishBulkDelete()
+        const text = await pageStatus.innerText()
+        assert.deepEqual({
+          bulkNotices: copies(text, success),
+          partialInStatus: text.includes(unfinishedPartial),
+          partialCopies: await sectionCopies('1 entry was deleted before an error'),
+        }, { bulkNotices: 1, partialInStatus: true, partialCopies: 1 },
+        `Bulk success should keep the new row failure once. Page status was ${JSON.stringify(text)}`)
+      })
+
+      await check('bulk success clears a row failure that was in the status before the dialog opened', {
+        ...twoRows, deleteOutcomes: ['partial', 'success'],
+      }, async () => {
+        const deletion = await startRowDelete(exchange)
+        await releasePartialRowToStatus(deletion)
+        await openWordDelete('notes', '1 entry will be deleted.')
+        await finishBulkDelete()
+        assert.equal(await pageStatus.innerText(), success)
+        assert.equal(await sectionCopies(partialDeleteError), 0, 'The prior row failure should be gone')
+      })
+
+      await check('reopening a failed row question keeps its message visible once', {
+        ...twoRows, deleteOutcomes: ['fail'],
+      }, async () => {
+        const deletion = await startRowDelete(exchange)
+        await releaseDelete(deletion, 503)
+        const question = exchange.getByRole('group', { name: 'Delete this exchange?' })
+        const alert = question.getByRole('alert').filter({ hasText: deleteError })
+        await alert.waitFor()
+        assert.equal(await sectionCopies(deleteError), 1, 'The open row alert should show the failure once')
+
+        await question.getByRole('button', { name: 'Cancel', exact: true }).click()
+        await status(`The delete did not finish. ${deleteError}`)
+        assert.equal(await sectionCopies(deleteError), 1, 'Cancel should move the failure to the page status once')
+
+        await rowQuestion()
+        assert.equal(await sectionCopies(deleteError), 1, 'Reopening the question should keep the row failure visible once')
+        assert.ok(await pageStatus.getByText(deleteError, { exact: false }).isVisible())
+        assert.equal(await alert.count(), 0, 'The reopened question should have no row alert')
+      })
+
+      await check('bulk partial failure stays in the dialog after a concurrent row success reloads', {
+        ...twoRows, deleteOutcomes: ['success', 'partial'],
+      }, async () => {
+        const rowDeletion = await startRowDelete(rowB)
+        await openWordDelete('reminder', '2 entries will be deleted.')
+        const bulkDeletion = historyResponse('POST', 'command-history/delete')
+        await submit.click()
+        const response = await bulkDeletion
+        assert.equal(response.status(), 503)
+        assert.deepEqual(await response.json(), { error: partialDeleteError })
+        const alert = dialog.getByRole('alert').filter({ hasText: partialDeleteError })
+        await alert.waitFor()
+        await section.getByText(/\b2 entries since\b/).waitFor()
+        await dialog.getByText('1 entry will be deleted.', { exact: true }).waitFor()
+        assert.equal(await sectionCopies(partialDeleteError), 1, 'The dialog should show the bulk failure once')
+
+        await releaseDelete(rowDeletion, 200)
+        await section.getByText(/\b1 entry since\b/).waitFor()
+        await rowB.waitFor({ state: 'hidden' })
+        assert.deepEqual({
+          dialogAlertVisible: await alert.isVisible(),
+          partialCopies: await sectionCopies(partialDeleteError),
+        }, { dialogAlertVisible: true, partialCopies: 1 }, 'The row success reload should keep the bulk failure in the dialog once')
+      })
+
       await check('a row delete conflict survives a concurrent success', {
         ...twoRows, deleteOutcomes: ['conflict', 'success'],
       }, async () => {

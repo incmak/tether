@@ -240,9 +240,12 @@ export function CommandHistory({ api }: { api: Api }) {
   // row alert shows the server's words while that question is open; once it closes (the reload changed or removed the
   // row, or another question opened), the page status shows the line instead, after the latest notice. So a count like
   // "1 entry was deleted before an error" stays on screen exactly once, also when other deletes finish meanwhile. A
-  // line goes when that row is deleted again or a bulk delete succeeds.
+  // line goes only after the person acts on it: when that row is deleted again, or when a bulk delete that the person
+  // opened while the line was in the page status succeeds (dialogSaw). The end of another request never removes it.
+  // A line whose row is gone stays until Settings closes.
   type Failure = { row: string; records: string; line: string }
   const [failures, setFailures] = useState<Failure[]>([])
+  const dialogSaw = useRef<string[]>([])
   const [reload, setReload] = useState(0)
   const heading = useRef<HTMLHeadingElement>(null)
   // After a delete, the control that had focus can leave the page (the last row, or the tools of an empty list).
@@ -382,7 +385,7 @@ export function CommandHistory({ api }: { api: Api }) {
   const groups = [...days.values()].flat()
   const total = facets?.total ?? 0
   const unreadable = facets?.unreadable ?? 0
-  const openDialog = (mode?: Mode) => { refocus.current = false; setDialog({ mode: mode ?? (query ? 'keyword' : project ? 'project' : 'range'), keyword: query, project }) }
+  const openDialog = (mode?: Mode) => { refocus.current = false; dialogSaw.current = failures.filter(item => !questions[item.records]?.error).map(item => item.row); setDialog({ mode: mode ?? (query ? 'keyword' : project ? 'project' : 'range'), keyword: query, project }) }
   // A row question belongs to records on screen. When they leave (a search, a filter, a reload), it closes for good,
   // so it cannot come back by itself when they show again. A question that is deleting stays until its answer.
   const shown = new Set(groups.map(rowRecords))
@@ -400,9 +403,10 @@ export function CommandHistory({ api }: { api: Api }) {
   // Retry leaves the page with the error; focus then goes to the heading, not the page body.
   const retry = () => { refocus.current = true; setReload(value => value + 1) }
 
-  // The page status: the latest notice, then each failed delete whose question has closed (see failures). A closed
-  // failure's line already says the delete did not finish, so the general failure notice then gives way to it.
-  const closed = failures.filter(item => !questions[item.records]).map(item => item.line)
+  // The page status: the latest notice, then each failed delete whose row does not show its error (its question
+  // closed, or opened again without it; see failures). Such a line already says the delete did not finish, so the
+  // general failure notice then gives way to it.
+  const closed = failures.filter(item => !questions[item.records]?.error).map(item => item.line)
   const lead = !notice || closed.includes(notice) || (notice === UNFINISHED && closed.length) ? '' : notice
   const status = [lead, ...closed].filter(Boolean).join(' ')
 
@@ -455,6 +459,6 @@ export function CommandHistory({ api }: { api: Api }) {
     </div>}
     <p className={status ? 'history-notice' : 'visually-hidden'} role="status">{status || (live ? `${plural(groups.length, 'exchange', 'exchanges')}${live.next ? ' or more' : ''}` : '')}</p>
     {body}
-    {dialog && <DeleteDialog api={api} zone={zone} zoneReady={zoneReady} facets={facets} start={dialog} onClose={() => setDialog(null)} onDeleted={(removed, unreadable) => { setDialog(null); setFailures([]); deleted(removed, unreadable) }} onFailed={() => setReload(value => value + 1)} />}
+    {dialog && <DeleteDialog api={api} zone={zone} zoneReady={zoneReady} facets={facets} start={dialog} onClose={() => setDialog(null)} onDeleted={(removed, unreadable) => { setDialog(null); setFailures(current => current.filter(item => !dialogSaw.current.includes(item.row))); deleted(removed, unreadable) }} onFailed={() => setReload(value => value + 1)} />}
   </section>
 }
