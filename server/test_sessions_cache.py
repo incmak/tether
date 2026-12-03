@@ -143,6 +143,28 @@ class SessionsRefreshTest(unittest.TestCase):
                     self.assertEqual(follower.result(2), expected)
                     build.assert_called_once_with()
 
+    def test_current_sessions_use_a_list_under_one_second_old_during_a_scan(self):
+        # auto_resume scans most of the time; a send must not wait for it while the list is within the 1 s freshness.
+        server.SESSIONS_CACHE[:] = [99.5, self.old]
+        entered, release = Event(), Event()
+
+        def discover():
+            entered.set()
+            if not release.wait(10):
+                raise AssertionError('Test did not release discovery')
+            return self.new
+
+        with mock.patch.object(server, 'fresh_sessions', side_effect=discover) as build, ThreadPoolExecutor(2) as pool:
+            leader = pool.submit(server.sessions, refresh=True)
+            try:
+                self.assertTrue(entered.wait(2))
+                self.assertIs(pool.submit(server.current_sessions).result(2), self.old)
+                self.assertIs(pool.submit(server.choose, '%1', allow_stale=False).result(2), self.old[0])
+            finally:
+                release.set()
+            self.assertIs(leader.result(2), self.new)
+            build.assert_called_once_with()
+
     def test_auto_resume_reads_fresh_even_with_a_warm_list_without_invalidating(self):
         server.SESSIONS_CACHE[0] = 99.5
 
