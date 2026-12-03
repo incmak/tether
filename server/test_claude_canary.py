@@ -23,6 +23,7 @@ VERSION = '2.1.336'
 NEXT_VERSION = '2.1.337'
 PANE, SPLIT, OTHER = '%1', '%2', '%3'
 IDLE = '────────────\n❯\n────────────\n'
+LOGIN_CODE = '1234-5678'
 
 
 class Clock:
@@ -36,13 +37,19 @@ class Clock:
 
 
 class World:
-    def __init__(self, clock, *, version=VERSION, width=140, refusal=None, fail=None):
+    def __init__(self, clock, *, version=VERSION, width=140, refusal=None, refusal_screen=REDRAWN, fail=None,
+                 changed_ask=None):
         self.clock, self.version, self.width, self.full_width = clock, version, width, width
         self.refusal, self.fail = refusal, fail
+        self.refusal_screen = refusal_screen
+        self.changed_ask = changed_ask
         self.commands, self.writes, self.chat_reads = [], [], []
+        self.running_records = []
         self.session = None
+        self.foreign_joined = False
         self.thread = str(uuid4())
         self.options = {OTHER: {'@tether_canary': '1'}}
+        self.pane_pids = {PANE: 321, SPLIT: 322, OTHER: 323}
         self.agent, self.stage, self.count = 'shell', 'idle', 0
 
     def tmux(self, args, **_):
@@ -60,10 +67,12 @@ class World:
         elif command == 'display-message' and words[-1] == '#{pane_width}':
             out = str(self.width)
         elif command == 'display-message' and words[-1] == '#{pane_pid}':
-            out = '321'
+            out = str(self.pane_pids[pane])
         elif command == 'display-message':
-            session = 'another-session' if pane == OTHER else self.session
+            session = 'another-session' if pane == OTHER and not self.foreign_joined else self.session
             out = f'{pane}|{session}|{self.options[pane].get("@tether_canary", "")}' if pane in self.options else ''
+            if out and words[-1].endswith('|#{pane_pid}'):
+                out += f'|{self.pane_pids[pane]}'
             code = int(pane not in self.options)
         elif command == 'split-window':
             self.width -= int(words[words.index('-l') + 1]) + 1
@@ -73,11 +82,11 @@ class World:
             out = self.screen()
         elif command == 'list-panes':
             assert pane == '=' + self.session
-            out = '\n'.join(key for key in self.options if key != OTHER)
+            out = '\n'.join(key for key in self.options if key != OTHER or self.foreign_joined)
         elif command == 'kill-pane':
-            assert pane == SPLIT and self.options[SPLIT]['@tether_canary'] == '1'
-            del self.options[SPLIT]
-            self.width = self.full_width
+            del self.options[pane]
+            if pane == SPLIT:
+                self.width = self.full_width
         elif command == 'kill-session':
             assert pane == '=' + self.session and self.options[PANE]['@tether_canary'] == '1'
             del self.options[PANE]
@@ -91,7 +100,7 @@ class World:
         assert self.options[PANE] == {'@tether_canary': '1', '@tether_role': 'canary', '@chat_name_by': 'tether',
                                       '@chat_name': f'Claude canary {VERSION}'}
         self.agent = agent
-        self.stage = 'login' if self.fail == 'login' else 'idle'
+        self.stage = 'startup problem' if self.fail in ('login', 'login URL', 'startup error') else 'idle'
         folder = paths.CLAUDE / 'sessions'
         folder.mkdir(parents=True, exist_ok=True)
         (folder / '123.json').write_text(json.dumps(dict(pid=123, kind='interactive', entrypoint='cli',
@@ -105,12 +114,16 @@ class World:
             stream.write(json.dumps(dict(type=role, message=dict(content=[part]))) + '\n')
 
     def screen(self):
-        if self.stage == 'login':
-            return f'Sign in to Claude from {self.work}'
+        if self.stage == 'startup problem':
+            if self.fail == 'login':
+                return f'Si\x1b[1mGN IN\x1b[0m to Claude from {self.work}\nOne-time code {LOGIN_CODE}\n'
+            if self.fail == 'login URL':
+                return f'Open ht\x1b[1mtps://example.invalid/{LOGIN_CODE}\x1b[0m\n'
+            return f'Unable to open {self.work}'
         if self.stage not in ('menu', 'ticked'):
             return IDLE
         if self.refusal == (self.case, self.width):
-            return REDRAWN.read_text() + f'{paths.HOME}/private\n{self.work}\n'
+            return self.refusal_screen.read_text() + f'{paths.HOME}/private\n{self.work}\n'
         return 'Enter to select · Esc to cancel\n'
 
     def card(self):
@@ -143,13 +156,16 @@ class World:
             query = parse_qs(route.query)
             assert query['watch'] == ['1'] and query['session'] == [PANE]
             self.chat_reads.append(self.clock())
+            running = canary._read(canary._store() / 'state.json')['running']
+            if not self.running_records or running != self.running_records[-1]:
+                self.running_records.append(running)
             chat = dict(thread=thread, state='Idle')
             if self.agent == 'shell' and len(self.chat_reads) == 1:
                 raise canary.ApiError('/mobile/api/chat', 503)  # a new shell pane has no conversation yet
             if self.fail == 'held' and self.stage in ('hook', 'menu'):
                 self.stage = 'menu'
                 return dict(chat, attention={'askBridge': {'id': 'bridge'}}, state='Input needed')
-            if self.stage == 'login':
+            if self.stage == 'startup problem':
                 return dict(chat, attention={'reason': 'login'}, state='Input needed')
             if self.stage == 'hook':
                 self.stage = 'menu'
@@ -164,18 +180,22 @@ class World:
             raise canary.ApiError('/mobile/api/' + endpoint, 409, hold=True)
         if endpoint == 'message':
             assert self.stage == 'idle'
+            if self.fail == 'foreign join':
+                self.foreign_joined = True
             questions = json.loads(body['message'].split('Input: ', 1)[1])['questions']
             self.case = next(name for name in canary.ASKS if questions == canary.ask_input(name))
             self.count += 1
             self.revision = f'{self.count:064x}'
             self.tool_id = f'tool-{self.count}'
+            if self.case == self.changed_ask:
+                questions = canary.ask_input('plain')
             self.question = questions[0]
-            if self.case == 'plain':
-                self.question['question'] += ' Pick one.'
-                self.question['options'][0]['label'] = 'Red "one"'
+            if self.fail == 'trailing':
+                questions = [dict(self.question, question=self.question['question'] + '  ', options=[
+                    dict(option, label=option['label'] + '  ') for option in self.question['options']])]
             if self.fail != 'no ask':
                 self.transcript('assistant', dict(type='tool_use', id=self.tool_id, name='AskUserQuestion',
-                                                 input={'questions': [self.question]}))
+                                                 input={'questions': questions}))
                 self.stage = 'hook'
         elif endpoint == 'pick' and body['then'] == 'Space':
             assert self.stage == 'menu'
@@ -226,9 +246,11 @@ class CanaryTest(unittest.TestCase):
     def state(self):
         return canary._read(canary._store() / 'state.json')
 
-    def observe(self, *entries, advance=30):
-        self.monitor.observe(entries, self.notify, spawn=self.spawn, clock=self.clock, now=self.clock)
-        self.clock.advance(advance)
+    def observe(self, *entries, advance=30, **kwargs):
+        try:
+            self.monitor.observe(entries, self.notify, spawn=self.spawn, clock=self.clock, now=self.clock, **kwargs)
+        finally:
+            self.clock.advance(advance)
 
     def run_canary(self, **kwargs):
         world = World(self.clock, **kwargs)
@@ -301,6 +323,7 @@ class CanaryTest(unittest.TestCase):
             self.assertEqual(self.state()['attempts'][VERSION], attempt)
             self.assertIsNone(self.state()['running'])
             self.assertEqual(VERSION in self.state()['checked'], attempt == 3)
+            self.notify.assert_not_called()
             self.kill.side_effect = None
             self.process_start.return_value = 'start-tick'
             self.monitor = canary.Canary()  # Persist retries across server restarts even if the original tab closed.
@@ -313,6 +336,49 @@ class CanaryTest(unittest.TestCase):
         self.assertEqual(self.notify.call_args.args[0]['priority'], 'important')
         self.assertFalse(self.notify.call_args.args[1])
         self.assertEqual(len((canary._store() / 'log.txt').read_text().splitlines()), 3)
+
+    def test_interrupted_runner_reclaims_only_owned_panes_and_safe_work(self):
+        canary.main(['enable'])
+        self.kill.side_effect = ProcessLookupError
+        for case in ('owned', 'changed pid', 'failed kill', 'outside work', 'symlink'):
+            with self.subTest(case=case):
+                world = World(self.clock)
+                world.session = 'tether-canary-interrupted'
+                world.options.update({PANE: {'@tether_canary': '1'}, SPLIT: {'@tether_canary': '1'}})
+                base = paths.TETHER / 'claude-canary'
+                work = base / f'work-{case}'
+                if case == 'outside work':
+                    work = paths.TETHER / 'work-outside'
+                if case == 'symlink':
+                    work.symlink_to(base / 'work-target', target_is_directory=True)
+                    work.resolve().mkdir()
+                else:
+                    work.mkdir(parents=True, exist_ok=True)
+                with canary._state() as state:
+                    state['running'] = dict(version=VERSION, pid=999, pane=PANE, pane_pid=321,
+                                            split=SPLIT, split_pid=322, session=world.session, work=str(work))
+                    state['attempts'].clear()
+                    canary._save(state)
+                if case == 'changed pid':
+                    world.pane_pids[PANE] = 456
+
+                def tmux(args, **kwargs):
+                    if case == 'failed kill' and args[1:] == ['kill-pane', '-t', PANE]:
+                        raise subprocess.CalledProcessError(1, args)
+                    return world.tmux(args, **kwargs)
+
+                self.spawn.reset_mock()
+                self.observe(run=tmux)
+                self.spawn.assert_not_called()
+                self.assertEqual(work.exists(), case in ('outside work', 'symlink'))
+                self.assertEqual(set(world.options), {OTHER, PANE} if case in ('changed pid', 'failed kill') else {OTHER})
+                result = self.state()['last']
+                self.assertEqual(result['result'], 'inconclusive')
+                self.assertIn('Runner was interrupted', result['issues'])
+                if case == 'failed kill':
+                    self.assertIn('Canary step failed (CalledProcessError)', result['issues'])
+                self.observe(run=tmux)
+                self.spawn.assert_called_once()
 
     def test_running_pane_and_marked_entries_are_ignored(self):
         canary.main(['enable'])
@@ -351,10 +417,13 @@ class CanaryTest(unittest.TestCase):
                     self.assertEqual((endpoint, body['then'], body['revision']), ('pick', 'Enter', revision))
                     self.assertEqual(body['labels'], [f'{option["label"]}\n{option["description"]}'])
                 else:
-                    self.assertEqual((endpoint, body['choice'], body['label']),
-                                     ('menu', 1, 'Red "one"' if name == 'plain' else option['label']))
+                    self.assertEqual((endpoint, body['choice'], body['label']), ('menu', 1, option['label']))
             self.assertEqual(writes, [])
-        self.assertEqual(len([cmd for cmd in world.commands if cmd[0] == 'kill-pane']), 2)
+        self.assertEqual(len([cmd for cmd in world.commands if cmd[0] == 'kill-pane']), 3)
+        base = dict(pane=PANE, pane_pid=321, session=world.session, work=str(world.work))
+        split = dict(base, split=SPLIT, split_pid=322)
+        self.assertEqual([{key: record[key] for key in split if key in record} for record in world.running_records],
+                         [base, split, base, split])
         self.assertEqual(world.options, {OTHER: {'@tether_canary': '1'}})
         self.assertFalse(world.work.exists())
         self.assertLessEqual(max(b - a for a, b in zip(world.chat_reads, world.chat_reads[1:])), 2)
@@ -370,7 +439,7 @@ class CanaryTest(unittest.TestCase):
         self.assertEqual(result['asks']['preview-120']['status'], 'refused')
         self.assertEqual(result['asks']['wrap-120']['status'], 'not run')
         self.assertEqual([write[1] for write in world.writes], ['message', 'menu'] * canary.ASKS.index('preview') + ['message'])
-        directory = Path(result['dir'])
+        directory = paths.HOME / result['dir'].removeprefix('~/')
         capture = (directory / 'preview-120.ansi').read_text()
         card = json.loads((directory / 'preview-120.json').read_text())
         self.assertNotIn(str(paths.HOME), capture)
@@ -397,6 +466,24 @@ class CanaryTest(unittest.TestCase):
         self.assertEqual(result['asks']['plain-120']['reason'], 'Option labels or order differ from transcript')
         self.assertEqual([write[1] for write in world.writes], ['message'])
 
+    def test_trailing_transcript_whitespace_still_passes(self):
+        result, world = self.run_canary(fail='trailing')
+        self.assertEqual(result['result'], 'pass')
+        self.assertEqual(result['asks']['plain-120']['status'], 'pass')
+        self.assertEqual(result['asks']['multi-47']['status'], 'pass')
+        self.assertEqual(world.writes[1][2]['label'], 'Red')
+        self.assertEqual(self.items, [])
+
+    def test_replacing_requested_multi_and_preview_asks_is_inconclusive(self):
+        for name in ('multi', 'preview'):
+            with self.subTest(name=name):
+                result, world = self.run_canary(changed_ask=name)
+                row = result['asks'][f'{name}-120']
+                self.assertEqual((row['status'], row['reason']), ('inconclusive', 'Claude changed the requested ask'))
+                self.assertEqual(result['result'], 'inconclusive')
+                self.assertEqual(world.writes[-1][1], 'message')
+                self.assertEqual(self.items, [])
+
     def test_card_comparison_matches_native_fixtures_including_known_refusals(self):
         cases = {
             'preview': ('tall4-120', 'tall4-opt1-47'),
@@ -415,7 +502,8 @@ class CanaryTest(unittest.TestCase):
                     entry = dict(agent='claude', id=PANE, transcript=str(transcript))
                     card = terminal_input.attention(entry, frame, False, now=self.clock(), styled_screen=frame)
                     expected = 'Question screen did not verify' if capture.startswith('wrap3') and capture.endswith('-47') else ''
-                    self.assertEqual(canary._card_problem(card or {}, tool['input']), expected)
+                    question = agents.ask_questions(tool)['questions'][0]
+                    self.assertEqual(canary._card_problem(card or {}, question), expected)
 
     def test_publication_recovers_after_the_backlog_write_without_adding_twice(self):
         def interrupted(title, **kwargs):
@@ -431,6 +519,37 @@ class CanaryTest(unittest.TestCase):
         self.notify.assert_called_once()
         canary.backlog.add.assert_not_called()
         self.assertEqual(self.state()['checked'][VERSION]['item'], 'B1')
+
+    def test_notice_repeats_with_same_tag_after_post_notify_save_fails(self):
+        self.run_canary(fail='labels')
+        canary.main(['enable'])
+        notice = self.state()['notify']
+
+        def fail_save(*_):
+            self.notify.assert_called_once()
+            raise OSError('state save failed')
+
+        with patch.object(canary.os, 'replace', side_effect=fail_save), self.assertRaises(OSError):
+            self.observe()
+        self.assertEqual(self.state()['notify'], notice)
+        self.observe()
+        self.observe()
+        self.assertEqual([call.args[0]['tag'] for call in self.notify.call_args_list], [f'claude-canary-{VERSION}'] * 2)
+        self.assertEqual(self.items, ['B1'])
+        self.assertNotIn('notify', self.state())
+
+    def test_notify_failure_leaves_notice_queued(self):
+        self.run_canary(fail='labels')
+        canary.main(['enable'])
+        notice = self.state()['notify']
+        self.notify.side_effect = OSError('push failed')
+        with self.assertRaises(OSError):
+            self.observe()
+        self.assertEqual(self.state()['notify'], notice)
+        self.notify.side_effect = None
+        self.observe()
+        self.assertEqual(self.notify.call_count, 2)
+        self.assertEqual(self.items, ['B1'])
 
     def test_narrow_starting_width_skips_120_but_checks_47(self):
         for starting_width in (80, 121):
@@ -452,24 +571,60 @@ class CanaryTest(unittest.TestCase):
                 self.assertEqual(result['result'], 'inconclusive')
                 if fail == 'login':
                     self.assertIn(reason, result['issues'])
-                    self.assertIn('~/work', (Path(result['dir']) / 'startup.ansi').read_text())
                     self.assertEqual(world.writes, [])
                 else:
                     self.assertEqual(result['asks']['plain-120']['reason'], reason)
                 self.assertEqual(set(world.options), {OTHER})
 
+    def test_result_path_uses_tilde_in_result_state_log_and_backlog(self):
+        result, _ = self.run_canary(fail='labels')
+        store = canary._store()
+        file = next(store.glob('*/result.json'))
+        folder = '~/' + str(file.parent.relative_to(paths.HOME))
+        self.assertEqual(result['dir'], folder)
+        self.assertEqual(json.loads(file.read_text())['dir'], folder)
+        self.assertEqual(self.state()['checked'][VERSION]['dir'], folder)
+        self.assertIn(folder, (store / 'log.txt').read_text())
+        self.assertIn(folder, canary.backlog.add.call_args.kwargs['details'])
+        for output in (file, store / 'state.json', store / 'log.txt'):
+            self.assertNotIn(str(paths.HOME), output.read_text())
+
+    def test_startup_capture_withholds_login_screen_and_one_time_code(self):
+        for fail in ('login', 'login URL', 'startup error'):
+            with self.subTest(fail=fail):
+                self.run_canary(fail=fail)
+                store = canary._store()
+                if fail == 'startup error':
+                    self.assertEqual(next(store.glob('*/startup.ansi')).read_text(), 'Unable to open ~/work\n')
+                else:
+                    self.assertEqual(list(store.glob('*/startup.ansi')), [])
+                    for file in store.glob('*/startup.txt'):
+                        self.assertEqual(file.read_text(), 'Screen withheld: it looked like a sign-in screen.\n')
+                    self.assertEqual(len(list(store.glob('*/startup.txt'))), 1 if fail == 'login' else 2)
+                for file in paths.HOME.rglob('*'):
+                    if file.is_file():
+                        self.assertNotIn(LOGIN_CODE, file.read_text(), file.name)
+
     def test_known_refusal_runs_last_counts_as_known_and_raises_no_item(self):
-        result, world = self.run_canary(version=NEXT_VERSION, refusal=('wrap', 47))
+        result, world = self.run_canary(version=NEXT_VERSION, refusal=('wrap', 47),
+                                        refusal_screen=PREVIEWS / 'wrap3-47.ansi')
         self.assertEqual(result['result'], 'pass')
         self.assertEqual(result['asks']['wrap-47']['status'], 'known')
         self.assertIn('B776', result['asks']['wrap-47']['reason'])
-        self.assertTrue((Path(result['dir']) / 'wrap-47.ansi').is_file())
+        self.assertTrue((paths.HOME / result['dir'].removeprefix('~/') / 'wrap-47.ansi').is_file())
         messages = [json.loads(body['message'].split('Input: ', 1)[1])['questions'][0]['question']
                     for width, endpoint, body in world.writes if width == 47 and endpoint == 'message']
         self.assertEqual(messages[-1], canary.ask_input('wrap')[0]['question'])
         self.assertEqual(len(messages), len(canary.ASKS))
         self.assertEqual(self.items, [])
         self.assertEqual(set(world.options), {OTHER})
+
+    def test_redrawn_screen_in_known_slot_is_refused_and_raises_one_item(self):
+        result, _ = self.run_canary(refusal=('wrap', 47))
+        self.assertEqual(result['asks']['wrap-47']['status'], 'refused')
+        self.assertEqual(result['asks']['wrap-47']['reason'], 'Question screen did not verify')
+        self.assertEqual(result['result'], 'refused')
+        self.assertEqual(self.items, ['B1'])
 
     def test_a_hook_that_holds_the_question_is_inconclusive_not_refused(self):
         for fail in ('hold', 'held'):
@@ -494,6 +649,17 @@ class CanaryTest(unittest.TestCase):
         self.assertEqual(set(world.options), {PANE, OTHER})
         self.assertFalse(world.work.exists())
 
+    def test_cleanup_kills_only_created_panes_when_a_foreign_pane_joins(self):
+        result, world = self.run_canary(fail='foreign join')
+        self.assertEqual(result['result'], 'pass')
+        for index, command in enumerate(world.commands):
+            if command[0] == 'kill-pane':
+                self.assertEqual(world.commands[index - 1], ['display-message', '-p', '-t', command[-1],
+                                 '#{pane_id}|#{session_name}|#{@tether_canary}|#{pane_pid}'])
+        self.assertEqual([cmd[-1] for cmd in world.commands if cmd[0] == 'kill-pane'], [SPLIT, SPLIT, PANE])
+        self.assertFalse(any(cmd[0] == 'kill-session' for cmd in world.commands))
+        self.assertEqual(set(world.options), {OTHER})
+
     def test_changelog_reads_tested_version_and_saves_only_flags(self):
         folder = paths.CLAUDE / 'cache'
         folder.mkdir(parents=True)
@@ -504,7 +670,8 @@ class CanaryTest(unittest.TestCase):
         self.assertEqual(canary._changelog('2.1.334'), 'not available')
         result, _ = self.run_canary(version=NEXT_VERSION)
         self.assertEqual(result['changelog'], flags)
-        self.assertEqual((Path(result['dir']) / 'changelog.txt').read_text().splitlines(), flags)
+        directory = paths.HOME / result['dir'].removeprefix('~/')
+        self.assertEqual((directory / 'changelog.txt').read_text().splitlines(), flags)
         self.assertIn('3 changelog lines flagged', (canary._store() / 'log.txt').read_text())
         self.assertEqual(self.items, [])
 

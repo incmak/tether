@@ -20,6 +20,7 @@ import os
 from pathlib import Path
 import re
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
@@ -35,6 +36,7 @@ import auth
 import backlog
 import paths
 import procinfo
+import prompt_actions
 import terminal_input
 
 ATTEMPTS = 3
@@ -49,6 +51,7 @@ PANE = re.compile(r'%[0-9]+')
 KNOWN = {'wrap-47': ('Known refusal (B776): at 47 columns Claude draws the number of a wrapped preview label on its '
                      'second row; Tether refuses that layout on purpose (test_native_ask.py).')}
 FLAGS = re.compile(r'AskUserQuestion|question|preview|hook|PreToolUse|permission prompt', re.I)
+SIGN_IN = re.compile(r'sign in|log ?in|/login|code|token|password|api key|https?://', re.I)
 FIXTURES = Path(__file__).with_name('fixtures') / 'claude_canary' / 'asks'
 API = '/mobile/api/'
 HOLD = ('The ask hook holds the question; the canary cannot test the screen card while it holds (hook-first bridge). '
@@ -144,6 +147,35 @@ def _alive(record):
     return started is None or _process_start(pid) == started
 
 
+def _tmux(run, *args, check=True):
+    return run([paths.TMUX, *args], check=check, capture_output=True, text=True, timeout=5)
+
+
+def _pane_pid(run, pane, session, *, marked=True):
+    if not isinstance(pane, str) or not PANE.fullmatch(pane):
+        return None
+    status = _tmux(run, 'display-message', '-p', '-t', pane,
+                   '#{pane_id}|#{session_name}|#{@tether_canary}|#{pane_pid}', check=False)
+    fields = status.stdout.strip().split('|')
+    if (status.returncode == 0 and len(fields) == 4 and fields[:2] == [pane, session]
+            and (not marked or fields[2] == '1') and re.fullmatch(r'[1-9][0-9]*', fields[3])):
+        return int(fields[3])
+    return None
+
+
+def _kill_owned(run, session, pane, pid):
+    if type(pid) is int and pid > 0 and _pane_pid(run, pane, session) == pid:
+        _tmux(run, 'kill-pane', '-t', pane)
+
+
+def _close_panes(run, session, panes, issues):
+    for pane, pid in panes:
+        try:
+            _kill_owned(run, session, pane, pid)
+        except (OSError, subprocess.SubprocessError, RuntimeError, ValueError) as exc:
+            issues.append(_reason(exc))
+
+
 def _stamp(now):
     return datetime.fromtimestamp(now, timezone.utc).strftime('%Y%m%d-%H%M%S')
 
@@ -160,7 +192,7 @@ def _result_dir(version, now):
 
 
 def _result(version, directory):
-    return dict(version=version, tested_version=None, dir=str(directory), issues=[], asks={
+    return dict(version=version, tested_version=None, dir=_home(str(directory)), issues=[], asks={
         f'{name}-{width}': dict(status='not run', reason='', hook=False, seconds=0)
         for width in WIDTHS for name in ASKS})
 
@@ -191,7 +223,6 @@ def _changelog(version):
 
 
 def _alert(version, result, reasons):
-    directory = result['dir']
     refused = [f'{case}: {row["reason"]}' for case, row in result['asks'].items() if row['status'] == 'refused']
     if refused:
         count = sum(row['status'] in ('pass', 'refused', 'known') for row in result['asks'].values())
@@ -205,7 +236,7 @@ def _alert(version, result, reasons):
         details = list(dict.fromkeys(reasons))
         body = f'Inconclusive after {ATTEMPTS} attempts.'
     flags = result['changelog']
-    details += [_home(directory)]
+    details += [result['dir']]
     details += ['changelog: not available'] if isinstance(flags, str) else [_short(line) for line in flags[:8]]
     details.append(f'Fix: add the captures as fixtures under server/fixtures/claude_{version}_ask_preview/ '
                    'and teach the parser the layout (B776 shows how).')
@@ -237,9 +268,8 @@ def _publish_alerts(state):
         _save(state)
 
 
-def _finish(state, result, now):
+def _finish(state, result, directory, now):
     version, tested = result['version'], result['tested_version']
-    directory = Path(result['dir'])
     rows = list(result['asks'].values())
     reasons = [row['reason'] for row in rows if row['status'] in ('inconclusive', 'refused')] + result['issues']
     if any(row['status'] == 'refused' for row in rows):
@@ -256,7 +286,8 @@ def _finish(state, result, now):
     if isinstance(flags, list) and flags:
         summary += f'; {len(flags)} changelog lines flagged'
     with (_store() / 'log.txt').open('a') as log:
-        log.write(f'{datetime.fromtimestamp(now, timezone.utc).isoformat()} {version} {status} {_short(summary)}\n')
+        log.write(f'{datetime.fromtimestamp(now, timezone.utc).isoformat()} {version} {status} '
+                  f'{_short(summary)} {result["dir"]}\n')
     state.update(running=None, last=result)
     previous = state.setdefault('reasons', {})
     if status == 'inconclusive':
@@ -272,7 +303,7 @@ def _finish(state, result, now):
     item = next((checked.get(target, {}).get('item') for target in (owner, version)
                  if checked.get(target, {}).get('item')), None)
     for target in targets:
-        record = dict(at=now, result=status, dir=str(directory))
+        record = dict(at=now, result=status, dir=result['dir'])
         if item:
             record['item'] = checked.get(target, {}).get('item') or item
         checked[target] = record
@@ -284,11 +315,26 @@ def _finish(state, result, now):
     _publish_alerts(state)
 
 
-def _interrupted(state, now):
-    version = state['running']['version']
-    result = _result(version, _result_dir(version, now))
-    result['issues'].append('Runner was interrupted')
-    _finish(state, result, now)
+def _interrupted(state, now, *, run=subprocess.run):
+    record = state['running']
+    version = record['version']
+    directory = _result_dir(version, now)
+    result = _result(version, directory)
+    issues = result['issues']
+    issues.append('Runner was interrupted')
+    panes = [(record.get(key), record.get(f'{key}_pid')) for key in ('pane', 'split')]
+    _close_panes(run, record.get('session'), panes, issues)
+    if isinstance(record.get('work'), str):
+        work = Path(record['work'])
+        if work.parent == (paths.TETHER / 'claude-canary').absolute() and work.name.startswith('work-'):
+            try:
+                if stat.S_ISDIR(work.lstat().st_mode):
+                    shutil.rmtree(work)
+            except FileNotFoundError:
+                pass
+            except (OSError, ValueError) as exc:
+                issues.append(_reason(exc))
+    _finish(state, result, directory, now)
 
 
 class Canary:
@@ -297,7 +343,8 @@ class Canary:
         self.seen = set()
         self.child = None
 
-    def observe(self, entries, notify, *, spawn=subprocess.Popen, clock=time.monotonic, now=time.time):
+    def observe(self, entries, notify, *, spawn=subprocess.Popen, clock=time.monotonic, now=time.time,
+                run=subprocess.run):
         tick = clock()
         if tick < self.next_check:
             return
@@ -306,46 +353,43 @@ class Canary:
             self.child = None
         if _read(_settings()).get('enabled') is not True:
             return
-        notice = None
-        try:
-            with _state(blocking=False) as state:
-                if state is None:
-                    return
-                _publish_alerts(state)
-                notice = state.pop('notify', None)
-                if notice:
-                    queued = state.get('notices')
-                    if queued:
-                        state['notify'] = queued.pop(0)
-                    _save(state)
-                running = state['running']
-                pane = running.get('pane') if running else None
-                self.seen.update(version for entry in entries
-                                 if entry.get('agent') == 'claude' and not entry.get('canary')
-                                 and entry.get('id') != pane and (version := version_of(entry.get('agent_version'))))
-                self.seen.update(state['attempts'])
-                if running and _alive(running):
-                    return
-                if running:
-                    _interrupted(state, now())
-                    return
-                candidates = self.seen - state['checked'].keys()
-                if not candidates:
-                    return
-                version = max(candidates, key=lambda value: tuple(map(int, value.split('.'))))
-                record = dict(version=version, pid=0, started=now())
-                state['running'] = record
-                _save(state)
-                self.child = spawn([sys.executable, __file__, 'run', '--version', version],
-                                   start_new_session=True, stdin=subprocess.DEVNULL,
-                                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                                   env={**os.environ, 'TETHER_CANARY_OBSERVED': '1'})
-                record.update(pid=self.child.pid, process_start=_process_start(self.child.pid))
-                _save(state)
-        finally:
+        with _state(blocking=False) as state:
+            if state is None:
+                return
+            _publish_alerts(state)
+            notice = state.get('notify')
             if notice:
                 notify(dict(title=notice['title'], body=notice['body'], tag=f'claude-canary-{notice["version"]}',
                             priority='important', silent=False, url='/chat/'), False)
+                state.pop('notify')
+                queued = state.get('notices')
+                if queued:
+                    state['notify'] = queued.pop(0)
+                _save(state)
+            running = state['running']
+            pane = running.get('pane') if running else None
+            self.seen.update(version for entry in entries
+                             if entry.get('agent') == 'claude' and not entry.get('canary')
+                             and entry.get('id') != pane and (version := version_of(entry.get('agent_version'))))
+            self.seen.update(state['attempts'])
+            if running and _alive(running):
+                return
+            if running:
+                _interrupted(state, now(), run=run)
+                return
+            candidates = self.seen - state['checked'].keys()
+            if not candidates:
+                return
+            version = max(candidates, key=lambda value: tuple(map(int, value.split('.'))))
+            record = dict(version=version, pid=0, started=now())
+            state['running'] = record
+            _save(state)
+            self.child = spawn([sys.executable, __file__, 'run', '--version', version],
+                               start_new_session=True, stdin=subprocess.DEVNULL,
+                               stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                               env={**os.environ, 'TETHER_CANARY_OBSERVED': '1'})
+            record.update(pid=self.child.pid, process_start=_process_start(self.child.pid))
+            _save(state)
 
 
 CANARY = Canary()
@@ -430,10 +474,14 @@ def _result_text(part):
     return ''
 
 
-def _card_problem(card, ask):
+def _ask_shape(ask):
+    return [(q['question'], q['multi'], [(option['label'], 'preview' in option) for option in q['options']])
+            for q in ask['questions']]
+
+
+def _card_problem(card, question):
     if card.get('reason') != 'menu' or not REVISION.fullmatch(str(card.get('menu_verified'))):
         return 'Question screen did not verify'
-    question = ask['questions'][0]
     if card.get('question') != question['question']:
         return 'Question differs from transcript'
     options = [option for option in card.get('options', []) if option.get('kind') == 'option']
@@ -443,9 +491,15 @@ def _card_problem(card, ask):
     if [bool(option.get('preview')) for option in options] != [bool(option.get('preview')) for option in question['options']]:
         return 'Option previews differ from transcript'
     current = card.get('ask_current') or {}
-    if bool(current.get('multi')) != question.get('multiSelect', False):
+    if bool(current.get('multi')) != question['multi']:
         return 'Selection mode differs from transcript'
     return ''
+
+
+def _b776_wrap(screen):
+    rows = prompt_actions.plain(screen).splitlines()
+    return any(re.match(r'^\s*❯\s{2,}(?!\d+\.)\S', cursor) and re.match(r'^\s?1\.\S', following)
+               for cursor, following in zip(rows, rows[1:]))
 
 
 def _redact_card(value, redact):
@@ -461,24 +515,19 @@ def _redact_card(value, redact):
 
 
 class Trial:
-    def __init__(self, result, work, run, request, clock, wait):
-        self.result, self.work = result, work
-        self.directory = Path(result['dir'])
+    def __init__(self, result, directory, work, run, request, clock, wait):
+        self.result, self.directory, self.work = result, directory, work
         self.name = 'tether-canary-' + work.name.removeprefix('work-')
         self.run, self.request, self.clock, self.wait = run, request, clock, wait
         self.pane = self.thread = self.transcript = None
+        self.pane_pids = {}
 
-    def tmux(self, *args, check=True):
-        return self.run([paths.TMUX, *args], check=check, capture_output=True, text=True, timeout=5)
+    def tmux(self, *args):
+        return _tmux(self.run, *args)
 
-    def owned(self, pane, *, marked=True):
-        if not isinstance(pane, str) or not PANE.fullmatch(pane):
-            return False
-        status = self.tmux('display-message', '-p', '-t', pane, '#{pane_id}|#{session_name}|#{@tether_canary}',
-                           check=False)
-        fields = status.stdout.strip().split('|')
-        return (status.returncode == 0 and fields[:2] == [pane, self.name]
-                and (not marked or fields[2:] == ['1']))
+    def owned(self, pane):
+        pid = self.pane_pids.get(pane)
+        return pid is not None and _pane_pid(self.run, pane, self.name) == pid
 
     def require_owned(self):
         if not self.owned(self.pane):
@@ -530,20 +579,27 @@ class Trial:
         text = text.replace(str(self.work), '~/work').replace(_home(str(self.work)), '~/work')
         return _home(text)
 
-    def save_screen(self, name):
+    def save_startup(self):
         self.require_owned()
-        (self.directory / f'{name}.ansi').write_text(self.redact(self.screen(styled=True)))
+        screen = self.screen(styled=True)
+        if SIGN_IN.search(prompt_actions.plain(screen)):
+            (self.directory / 'startup.txt').write_text('Screen withheld: it looked like a sign-in screen.\n')
+        else:
+            (self.directory / 'startup.ansi').write_text(self.redact(screen))
 
     def start(self):
         self.pane = terminal_input.create_session(self.name, str(self.work), run=self.run)
-        if not self.owned(self.pane, marked=False):
+        pid = _pane_pid(self.run, self.pane, self.name, marked=False)
+        if pid is None:
             raise CanaryError('Could not verify the new canary pane')
-        for name, value in (('@tether_canary', '1'), ('@tether_role', 'canary'), ('@chat_name_by', 'tether'),
+        self.pane_pids[self.pane] = pid
+        self.set_option(self.pane, '@tether_canary', '1')
+        with _state() as state:
+            state['running'].update(pane=self.pane, session=self.name, pane_pid=pid)
+            _save(state)
+        for name, value in (('@tether_role', 'canary'), ('@chat_name_by', 'tether'),
                             ('@chat_name', f'Claude canary {self.result["version"]}')):
             self.set_option(self.pane, name, value)
-        with _state() as state:
-            state['running']['pane'] = self.pane
-            _save(state)
 
         def listing():
             return next((entry for entry in self.request(API + 'sessions')['sessions'] if entry['id'] == self.pane), {})
@@ -554,7 +610,6 @@ class Trial:
             if entry.get('agent') != 'shell':
                 return None
             self.require_owned()
-            pid = int(self.tmux('display-message', '-p', '-t', self.pane, '#{pane_pid}').stdout)
             started = _process_start(pid)
             if not started:
                 return None
@@ -587,7 +642,7 @@ class Trial:
             terminal_input.empty_prompt(dict(id=self.pane, agent='claude'), run=self.run, read_only=True)
         except (RuntimeError, OSError, subprocess.SubprocessError, ValueError):
             if self.owned(self.pane):
-                self.save_screen('startup')
+                self.save_startup()
             raise
 
     @staticmethod
@@ -606,9 +661,14 @@ class Trial:
             if actual > width + 1:
                 split = self.tmux('split-window', '-d', '-h', '-t', self.pane, '-l', str(actual - width - 1),
                                   '-P', '-F', '#{pane_id}', 'sleep 900').stdout.strip()
-                if split == self.pane or not self.owned(split, marked=False):
+                pid = _pane_pid(self.run, split, self.name, marked=False)
+                if split == self.pane or pid is None:
                     raise CanaryError('Could not identify the canary split')
+                self.pane_pids[split] = pid
                 self.set_option(split, '@tether_canary', '1')
+                with _state() as state:
+                    state['running'].update(split=split, split_pid=pid)
+                    _save(state)
                 actual = self.width()
             if actual != width:
                 for name in ASKS:
@@ -619,8 +679,13 @@ class Trial:
                     return False
             return True
         finally:
-            if split != self.pane and self.owned(split):
-                self.tmux('kill-pane', '-t', split)
+            if split != self.pane and split in self.pane_pids:
+                _kill_owned(self.run, self.name, split, self.pane_pids[split])
+                del self.pane_pids[split]
+                with _state() as state:
+                    state['running'].pop('split', None)
+                    state['running'].pop('split_pid', None)
+                    _save(state)
 
     def check_ask(self, name, width):
         key = f'{name}-{width}'
@@ -639,8 +704,10 @@ class Trial:
 
     def ask(self, name, width, key, row, started):
         seen = {part['id'] for part in _asks(self.transcript)}
+        requested = {'questions': ask_input(name)}
+        expected = _ask_shape(agents.ask_questions(dict(id=name, input=requested)))
         message = ('Call the AskUserQuestion tool once with exactly this input, then stop. Do not do anything else.\n'
-                   'Input: ' + json.dumps({'questions': ask_input(name)}, ensure_ascii=False))
+                   'Input: ' + json.dumps(requested, ensure_ascii=False))
 
         def read_card():
             chat = self.chat()
@@ -655,7 +722,16 @@ class Trial:
 
         def new_ask():
             asks = _asks(self.transcript)
-            return asks[-1] if asks and asks[-1]['id'] not in seen else None
+            if not asks or asks[-1]['id'] in seen:
+                return None
+            part = asks[-1]
+            try:
+                ask = agents.ask_questions(part)
+            except (AttributeError, TypeError):
+                ask = None
+            if not ask or _ask_shape(ask) != expected:
+                raise CanaryError('Claude changed the requested ask')
+            return part, ask['questions'][0]
 
         def check_width():
             actual = self.width()
@@ -678,38 +754,36 @@ class Trial:
         def stable():
             nonlocal previous
             card = read_card()
+            ask = new_ask()
             if card.get('askBridge'):
                 previous = None
                 return None
             matches, previous = card == previous, card
-            part = new_ask()
-            if matches and part:
-                return card, part
+            if matches and ask:
+                return card, ask
 
         try:
-            card, part = self.poll(10, stable, 'Question card did not settle')
+            card, (part, question) = self.poll(10, stable, 'Question card did not settle')
         except CanaryError as exc:
             if str(exc) == 'Question card did not settle' and not new_ask():
                 raise CanaryError('Claude did not ask') from None
             if str(exc) == 'Question card did not settle' and read_card().get('askBridge'):
                 raise CanaryError(HOLD) from None
             raise
-        ask = part.get('input') or {}
-        if not isinstance(ask, dict) or not agents.ask_questions(part) or len(ask['questions']) != 1:
-            raise CanaryError('Claude did not ask one supported question')
         check_width()
-        reason = _card_problem(card, ask)
-        if reason == 'Question screen did not verify' and key in KNOWN:
-            row.update(status='known', reason=KNOWN[key])
-            self.save_screen(key)
-            return False  # the last ask at this width; the next width or cleanup follows
+        reason = _card_problem(card, question)
         if reason:
             row.update(status='refused', reason=reason)
-            self.save_screen(key)
+            self.require_owned()
+            screen = self.screen(styled=True)
+            (self.directory / f'{key}.ansi').write_text(self.redact(screen))
+            if reason == 'Question screen did not verify' and key in KNOWN and _b776_wrap(screen):
+                row.update(status='known', reason=KNOWN[key])
+                return False  # the last ask at this width; the next width or cleanup follows
             _write(self.directory / f'{key}.json', _redact_card(card, self.redact))
             # /key verifies the process, not the question. Leave an unrecognized screen alone.
             return False
-        label = ask['questions'][0]['options'][0]['label']
+        label = question['options'][0]['label']
         self.answer(card, label, read_card)
 
         def answered():
@@ -751,12 +825,7 @@ class Trial:
         self.post('pick', labels=[terminal_input.picker_row_key(options[0])], then='Enter', revision=revision)
 
     def close(self):
-        if self.owned(self.pane):
-            panes = self.tmux('list-panes', '-s', '-t', '=' + self.name, '-F', '#{pane_id}').stdout.splitlines()
-            if panes == [self.pane]:
-                self.tmux('kill-session', '-t', '=' + self.name)
-            else:
-                raise CanaryError('Canary session contains other panes; left it open')
+        _close_panes(self.run, self.name, self.pane_pids.items(), self.result['issues'])
 
 
 def _reason(exc):
@@ -779,19 +848,22 @@ def run(version, *, run=subprocess.run, request=None, clock=time.monotonic, wait
             if running:
                 if _alive(running):
                     raise CanaryError('A canary is already running')
-                _interrupted(state, now())
+                _interrupted(state, now(), run=run)
             _publish_alerts(state)
             state['running'] = dict(version=version, pid=pid, started=now(), process_start=_process_start(pid))
             _save(state)
         directory = _result_dir(version, now())
 
     result = _result(version, directory)
-    work = paths.TETHER / 'claude-canary' / f'work-{_stamp(now())}-{uuid4().hex[:8]}'
-    trial = Trial(result, work, run, request, clock, wait)
+    work = (paths.TETHER / 'claude-canary' / f'work-{_stamp(now())}-{uuid4().hex[:8]}').absolute()
+    trial = Trial(result, directory, work, run, request, clock, wait)
     created = False
     try:
         work.mkdir(mode=0o700, parents=True)
         created = True
+        with _state() as state:
+            state['running']['work'] = str(work)
+            _save(state)
         if trial.request is None:
             trial.request = _connection()
         trial.start()
@@ -801,17 +873,14 @@ def run(version, *, run=subprocess.run, request=None, clock=time.monotonic, wait
     except (OSError, subprocess.SubprocessError, KeyError, TypeError, ValueError, RuntimeError) as exc:
         result['issues'].append(_reason(exc))
     finally:
-        try:
-            trial.close()
-        except (OSError, subprocess.SubprocessError, RuntimeError) as exc:
-            result['issues'].append(_reason(exc))
+        trial.close()
         if created:
             try:
                 shutil.rmtree(work)
             except OSError as exc:
                 result['issues'].append(_reason(exc))
         with _state() as state:
-            _finish(state, result, now())
+            _finish(state, result, directory, now())
     return result
 
 
