@@ -35,9 +35,12 @@ PASSIVE_CLAIM = re.compile(r"(?i)(?:\b(?:has|have|had|was|were|is|are)|['’]s)\
                            r"(?:been\s+)?(?:sent|delivered|approved|denied)\b")
 # A clause whose subject other than Friday reports first: "The chat says the reply was sent to Build Review."
 REPORTED = re.compile(r"(?i)^\s*(?:(?!I\b)\w+\s+){1,4}(?:says?|said|states?|stated|reports?|reported|replied|wrote)\b")
-SEND_VERB = re.compile(r"(?i)\b(?:send|message|forward|pass|relay|post|deliver|give)\b")
-OFFER = re.compile(r"(?i)\b(?:shall|should|can|could|may) I\b|\bI(?:\s+can|\s+could|['’]ll|\s+will)\b|\blet me\b"
-                   r"|\bwant me to\b|\bwould you like\b|\bdo you want\b|\bif you(?:['’]d|\s+would)?\s+(?:like|want)\b")
+SEND_VERBS = r"(?:send|message|forward|pass|relay|post|deliver|give)"
+SEND_VERB = re.compile(rf"(?i)\b{SEND_VERBS}\b")
+# What Friday offers to do: an offer marker, then a send verb within a few words ("I can explain why" is not a send).
+OFFER = re.compile(r"(?i)(?:\b(?:shall|should|can|could|may) I|\bI(?:\s+can|\s+could|['’]ll|\s+will)|\blet me"
+                   r"|\bwant me to|\bwould you like (?:me )?to|\bdo you want (?:me )?to)"
+                   rf"(?:\s+\w+){{0,2}}?\s+{SEND_VERBS}\b")
 # A short completion report with no subject: "Sent to friday test.", "Approved.", "Done."
 BARE_CLAIM = re.compile(r"(?i)^\W*(?:sent|delivered|approved|denied|switched|opened|created|started|added|moved|closed|done)\b")
 
@@ -46,17 +49,21 @@ def _sentences(reply):
     return re.split(r'(?<=[!?])\s+|(?<=\S[.])\s+', reply.strip())  # "Automation tether . Production" stays one.
 
 
+def _clauses(reply):
+    return [clause for sentence in _sentences(reply)
+            for clause in re.split(r'[,;:]|\b(?:but|and|so)\b', sentence, flags=re.I)]
+
+
 def claims_action(reply):
-    clauses = [clause for sentence in _sentences(reply)
-               for clause in re.split(r'[,;:]|\b(?:but|and|so)\b', sentence, flags=re.I)]
+    clauses = _clauses(reply)
     return any(OWN_CLAIM.search(clause) or BARE_CLAIM.search(clause)
                or (PASSIVE_CLAIM.search(clause) and not REPORTED.search(clause)) for clause in clauses)
 
 
 def offers_send(reply):
-    """A send offer in Friday's own words: a send verb in a question or after "should I", "want me to"."""
-    return any(SEND_VERB.search(sentence) and (sentence.endswith('?') or OFFER.search(sentence))
-               for sentence in _sentences(reply))
+    """A send offer in Friday's own words: in one clause, a send verb in a question or right after an offer marker."""
+    return any(OFFER.search(clause) or (clause.rstrip().endswith('?') and SEND_VERB.search(clause))
+               for clause in _clauses(reply))
 
 
 ASK = r"(?:^|[.!?]\s+|[\"'])(?:Shall|Should|Can|May) I send (?:(?![.!]\s|\bor\b)[^?])*?\bto (?:the )?"  # One sentence, one target.
