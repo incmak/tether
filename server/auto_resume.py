@@ -178,7 +178,7 @@ def _eligible(entry):
     thread = entry.get('thread')
     return (entry.get('agent') in ('claude', 'codex') and entry.get('writable') is True
             and isinstance(thread, str) and UUID.fullmatch(thread)
-            and not entry.get('pending_conversation') and not entry.get('friday_draft')
+            and not entry.get('pending_conversation') and not entry.get('friday_draft') and not entry.get('canary')
             and _session(entry) != side_shells.SESSION)
 
 

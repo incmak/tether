@@ -1,5 +1,6 @@
 import unittest_isolated  # noqa: F401  (B290: isolate before fixtures)
 import io
+from itertools import count
 import json
 """Checks for session creation, shell input, and pre-conversation trust dialogs."""
 import os
@@ -202,10 +203,20 @@ class ReviewDraftTests(unittest.TestCase):
     def test_multiline_submit_preserves_preexisting_stash_only_for_review(self):
         for review, expected_enters in ((True, 1), (False, 2)):
             with self.subTest(review=review):
-                self.draft.side_effect = [[], [], ['a person stashed this earlier'], []]
                 self.run.reset_mock()
+                self.draft.return_value = []
+
+                def run(args, **kwargs):
+                    if args[1] == 'paste-buffer':
+                        self.draft.return_value = self.message.splitlines()
+                    elif args[-1] == 'Enter':
+                        self.draft.return_value = ([] if self.draft.return_value == ['a person stashed this earlier']
+                                                   else ['a person stashed this earlier'])
+                    return subprocess.CompletedProcess(args, 0, stdout='')
+
+                self.run.side_effect = run
                 with patch.object(terminal, 'leave_scrollback'), \
-                        patch.object(terminal, 'capture', return_value=''):
+                        own_time(terminal, monotonic=count(step=.05).__next__):
                     terminal.submit(dict(self.entry, **({'_review': True} if review else {})),
                                     self.message, self.run)
                 enters = [call for call in self.run.call_args_list if call.args[0][-1] == 'Enter']
@@ -597,7 +608,7 @@ class DraftHandlingTests(unittest.TestCase):
 
     def setUp(self):
         self.enterContext(patch.object(terminal, 'verify'))
-        self.enterContext(own_time(terminal, sleep=Mock()))
+        self.enterContext(own_time(terminal, sleep=Mock(), monotonic=count(step=.05).__next__))
 
     def test_existing_draft_blocks_send_with_draft_error(self):
         pane = FakeClaudePane('push it')
@@ -1941,7 +1952,7 @@ class SmallPanePromptTests(unittest.TestCase):
                         terminal.prompt_draft(entry, run)
                     self.assertNotIsInstance(caught.exception, terminal.PaneTooSmall)
 
-    def test_guarded_controls_preserve_the_small_pane_error_without_writes(self):
+    def test_guarded_controls_preserve_the_small_pane_error_without_typing(self):
         entry = {'id': '%1', 'agent': 'claude'}
         with patch.object(terminal, 'verify'), patch.object(terminal, 'leave_scrollback'):
             for action in (lambda run: terminal.empty_prompt(entry, run),
@@ -1950,19 +1961,27 @@ class SmallPanePromptTests(unittest.TestCase):
                            lambda run: terminal.unqueue(entry, run=run),
                            lambda run: terminal.submit(entry, 'hello', run=run)):
                 run, _ = self.run_pane()
+                def input_run(argv, **kwargs):
+                    if argv[1] in ('load-buffer', 'delete-buffer'):
+                        return subprocess.CompletedProcess(argv, 0, stdout='')
+                    return run(argv, **kwargs)
+
                 with self.assertRaises(terminal.PaneTooSmall):
-                    action(run)
+                    action(input_run)
 
     def test_pane_that_shrinks_after_enter_preserves_the_small_pane_error(self):
         entry = {'id': '%1', 'agent': 'claude'}
         small_run, _ = self.run_pane()
         commands = []
-        entered = False
+        pasted = entered = False
         def run(argv, **kwargs):
-            nonlocal entered
+            nonlocal pasted, entered
             commands.append(argv[1])
             if argv[1] == 'capture-pane' and not entered:
-                return subprocess.CompletedProcess(argv, 0, stdout='reply\n────\n❯\n────\n')
+                draft = ' hello' if pasted else ''
+                return subprocess.CompletedProcess(argv, 0, stdout=f'reply\n────\n❯{draft}\n────\n')
+            if argv[1] == 'paste-buffer':
+                pasted = True
             if argv[1] == 'send-keys':
                 entered = True
             if argv[1] in ('load-buffer', 'paste-buffer', 'send-keys', 'delete-buffer'):
@@ -1973,7 +1992,7 @@ class SmallPanePromptTests(unittest.TestCase):
             with self.assertRaises(terminal.PaneTooSmall):
                 terminal.submit(entry, 'hello', run=run)
         self.assertEqual(commands.count('send-keys'), 1)
-        self.assertEqual(commands[-1], 'delete-buffer')
+        self.assertNotIn('delete-buffer', commands)  # The successful paste already removed the buffer.
 
     def test_real_tmux_short_pane_on_private_socket(self):
         private = private_tmux(self, 'tsp-')
@@ -2038,7 +2057,7 @@ class PickerEnterTests(unittest.TestCase):
 
     def setUp(self):
         self.enterContext(patch.object(terminal, 'verify'))
-        self.enterContext(own_time(terminal, sleep=Mock()))
+        self.enterContext(own_time(terminal, sleep=Mock(), monotonic=count(step=.05).__next__))
 
     def run_pane(self, after_enter):
         state = {'enters': 0, 'screen': 'history\n' + '─' * 8 + '\n❯\xa0\n' + '─' * 8}

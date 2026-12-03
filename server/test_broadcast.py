@@ -148,7 +148,7 @@ class GuardedPathTests(unittest.TestCase):
                                         lambda entry, text, state: terminal_input.submit(entry, text, run=run))
         self.assertEqual(result['result'], 'skipped')
         self.assertEqual(result['reason'], 'Waits on an approval.')
-        self.assertFalse({'load-buffer', 'paste-buffer', 'send-keys'} & set(commands))
+        self.assertFalse({'paste-buffer', 'send-keys'} & set(commands))
 
     def test_a_small_pane_reports_the_full_reason_without_typing(self):
         commands = []
@@ -156,7 +156,7 @@ class GuardedPathTests(unittest.TestCase):
             commands.append(command)
             output = {'capture-pane': 'reply\nmore reply\noutput\nstatus\n',
                       'display-message': '100\t5\t100\t5\twork\tBugs\tlatest\n',
-                      'list-windows': ''}[command[1]]
+                      'list-windows': ''}.get(command[1], '')
             return SimpleNamespace(stdout=output, returncode=0)
         entry = pane('%1')
         reason = terminal_input.small_pane_reason(entry, run)
@@ -165,7 +165,7 @@ class GuardedPathTests(unittest.TestCase):
                                         lambda entry, text, state: terminal_input.submit(entry, text, run=run))
         self.assertEqual(result['result'], 'failed')
         self.assertEqual(result['reason'], reason)
-        self.assertFalse({'load-buffer', 'paste-buffer', 'send-keys'} & {command[1] for command in commands})
+        self.assertFalse({'paste-buffer', 'send-keys'} & {command[1] for command in commands})
 
 
 class EndpointTests(unittest.TestCase):

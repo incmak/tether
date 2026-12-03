@@ -354,7 +354,7 @@ class Briefer:
         for entry in entries:
             thread = entry.get('thread')
             if (entry.get('agent') not in ('claude', 'codex') or entry.get('pending_conversation') or entry.get('role')
-                    or not isinstance(thread, str) or not CHAT_ID.fullmatch(thread)):
+                    or entry.get('canary') or not isinstance(thread, str) or not CHAT_ID.fullmatch(thread)):
                 continue
             finished = finished_of(entry)
             key, before = (thread, finished), self.seen.get(entry['id'])
