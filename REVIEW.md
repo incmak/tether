@@ -15,8 +15,12 @@ The request names the commit under review and the worker's folder. Review that c
 2. Read the changes: `git -C WORKER_FOLDER diff origin/main...COMMIT`.
 3. If the request says "plus uncommitted changes", read them too: `git -C WORKER_FOLDER status --short` and
    `git -C WORKER_FOLDER diff HEAD`.
-4. Check each claim against the code and the test output. Run the tests that cover the change when you can.
-5. Check the change against `AGENTS.md` on `origin/main`.
+4. Untracked files are outside the commit. If the commit needs one, block approval. Run the tests and builds that
+   support your approval in a clean checkout of the commit, or cite CI for that hash. Add the checkout with
+   `git -C WORKER_FOLDER worktree add --detach DIR COMMIT`. Remove it with `git -C WORKER_FOLDER worktree remove DIR`
+   when you finish.
+5. Check each claim against the code and the test output. Run the tests that cover the change when you can.
+6. Check the change against `AGENTS.md` on `origin/main`.
 
 Do not change files in the worker's folder. Do not commit, push or deploy.
 

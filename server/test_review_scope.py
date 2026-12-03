@@ -657,6 +657,7 @@ class ReviewFolderTests(unittest.TestCase):
         third = root / 'third worktree'
         self.git('worktree', 'add', '-qb', 'third', str(third))
         (self.work / 'changed.txt').write_text('Fixed\n')  # Uncommitted work in the review folder.
+        self.git('add', 'changed.txt', cwd=self.work)
         work_head = self.git('rev-parse', 'HEAD', cwd=self.work)
         self.log.write_bytes(self.line())
         send = Mock()
@@ -672,18 +673,19 @@ class ReviewFolderTests(unittest.TestCase):
         with own_time(review_links, time=lambda: 101.5, monotonic=Mock(side_effect=range(0, 1200, 10))):
             observe('Working')
             observe()
-            self.assertIn(f"Commit under review: {work_head} in '{self.work}'", send.call_args.args[1])
+            self.assertIn(f"Commit under review: {work_head} in '{self.work}' plus uncommitted changes",
+                          send.call_args.args[1])
             answer = f'APPROVED {work_head}'
             observe()
             self.assertEqual(send.call_args.args[0], self.entry)  # The approval of uncommitted work reached the tab.
             answer = None
             if commit_in_review_folder:
                 folder = self.work
-                self.git('add', 'changed.txt', cwd=folder)
             else:
                 folder = third
                 (folder / 'other.txt').write_text('Other work\n')
                 self.git('add', 'other.txt', cwd=folder)
+                self.git('restore', '--staged', 'changed.txt', cwd=self.work)
                 (self.work / 'changed.txt').unlink()
             check = self.gate_fields(folder, 'Commit')
             self.git('commit', '-qm', 'Commit', cwd=folder)
