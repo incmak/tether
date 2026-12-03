@@ -25,6 +25,9 @@ def fingerprints():
     """Hash complete JSON results, including None (the parsers refused the frame)."""
     fixtures = sorted(path for path in FIXTURES.rglob('*') if path.suffix in ('.ansi', '.txt'))
     for path in fixtures:
+        # B832 changes status for these new captures. Their expected behavior lives in test_codex_command_center.
+        if path.parent.name == 'codex_0.172.0_command_center':
+            continue
         frame = path.read_text(encoding='utf-8')
 
         def capture(command, **_):

@@ -1,0 +1,40 @@
+  Agent command center  Group: Project  g
+   All 10   Needs you 0   Working 0   Ready 0   Inactive 10                                       tab/shift+tab filter
+  ────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+      Tasks                                           Status         Updated  │ Task details
+  ~/apps/tether  10                                                           │
+  › ○ Build B774 auto-grant cap                       Inactive        2h ago  │ Build B774 auto-grant cap
+    ○ Do the investigation in /srv/work/apps/tether…  Inactive        2h ago  │ ○ Inactive
+    ○ Build iPad tab row                              Inactive        2h ago  │
+    ○ Implement /srv/work/apps/tether-notes/2026-11…  Inactive        2h ago  │ Model: gpt-6.2-sol
+    ○ Read /srv/work/apps/tether-notes/2026-12-02-b…  Inactive        2h ago  │ Reasoning: max
+    ○ Implement the spec in /srv/work/apps/tether/.…  Inactive        2h ago  │
+    ○ Read and implement the spec in /srv/work/apps…  Inactive        2h ago  │ Project
+    ○ Review tether-bugs tab                          Inactive        2h ago  │ /srv/work/apps/tether-wt/b774-auto-
+    ○ Check evidence and advise agent                 Inactive        2h ago  │ grant-cap
+    ○ Check evidence and advise                       Inactive        2h ago  │
+                                                                              │ Branch
+      Show more                                                               │ b774-auto-grant-cap
+                                                                              │
+                                                                              │ Last message
+                                                                              │ Both review launches hit folder-trust
+                                                                              │ prompts in the temporary checkouts.
+                                                                              │ I’ll relaunch them from the existing
+                                                                              │ B774 worktree and keep their tests
+                                                                              │ isolated. If you already made the
+                                                                              │ browser link, I’ll check it before
+                                                                              │ asking for any further action.
+                                                                              │
+                                                                              │ Prompt
+                                                                              │ Restart the review: start a new Claude
+                                                                              │ …
+                                                                              │
+                                                                              │
+                                                                              │
+                                                                              │
+                                                                              │
+                                                                              │
+                                                                              │
+                                                                              │
+                                                                              │
+  ? help  ↑/↓ move  enter open  n new

@@ -107,7 +107,7 @@ REFUSED = {
         # These can type into, start, stop, or reconfigure a terminal or agent.
         'approval', 'ask-answer', 'ask-engage', 'attention/back', 'attention/digest', 'attention/handled',
         'attention/later', 'attention/opened', 'attention/rules', 'attention/snooze', 'auto-resume', 'broadcast', 'clear-draft',
-        'continue', 'continue-preview', 'coordinator-role', 'delegate', 'dialog', 'fork', 'groups/close', 'key',
+        'command-center', 'continue', 'continue-preview', 'coordinator-role', 'delegate', 'dialog', 'fork', 'groups/close', 'key',
         'live/summary',
         'menu', 'merge', 'message', 'mode', 'model', 'model-options', 'pane-icon', 'pane-icon/draw',
         'pane-name', 'pick', 'projects/backlog-start', 'prompt-action', 'quick-tab/move',

@@ -1096,7 +1096,8 @@ def _has_input_hint(lines, agent):
     return INPUT_HINT.search(joined_lines(hint_rows(lines, agent))) is not None
 
 
-def attention(entry, screen, working, now=None, login_screen=None, styled_screen=None, dialog=None, *, parse_screen=None):
+def attention(entry, screen, working, now=None, login_screen=None, styled_screen=None, dialog=None, *, center=None,
+              center_unread=False, parse_screen=None):
     """Catch-all for any screen that waits on the user but is not a recognized approval.
 
     Returns the visible screen once the same situation has lasted ATTENTION_DELAY seconds, so redraws and
@@ -1117,6 +1118,9 @@ def attention(entry, screen, working, now=None, login_screen=None, styled_screen
     permissions = parse_screen(permissions_dialog.parse, screen, styled_screen) if entry['agent'] == 'claude' else None
     if link:
         reason = 'prompt'
+    elif center is not None or center_unread:
+        # A layout the reader refused still belongs to navigation. Show its screen without controls.
+        reason, tail = 'command-center', lines
     elif permissions is not None:
         tab_row = max(index for index, line in enumerate(lines) if permissions_dialog.TAB_ROW.match(line))
         reason, tail = 'permissions', lines[tab_row:]
@@ -1157,11 +1161,13 @@ def attention(entry, screen, working, now=None, login_screen=None, styled_screen
     text = '\n'.join(tail).strip('\n')
     fingerprint = menu_fingerprint or hashlib.sha256(
         ('permissions' if reason == 'permissions' else 'dialog\0' + dialog['title'] if reason == 'dialog' else
+         'command-center\0' + (center['state'] if center is not None else 'unread') if reason == 'command-center' else
          reason + re.sub(r'[>❯›]|\s+', '', text)).encode()).hexdigest()
     # Complete menu chrome and a recognized dialog can be read on the first capture, including after restart.
-    immediate = reason == 'dialog' or menu_fingerprint is not None
+    immediate = reason in ('dialog', 'command-center') or menu_fingerprint is not None
     # Another dialog is another card; a panel or menu that redraws keeps its record.
-    if (not seen or seen['reason'] != reason or seen['fingerprint'] != fingerprint and (not seen['shown'] or reason == 'dialog')):
+    if (not seen or seen['reason'] != reason or seen['fingerprint'] != fingerprint
+            and (not seen['shown'] or reason in ('dialog', 'command-center'))):
         seen = _attention_seen[key] = {'fingerprint': fingerprint, 'first': now, 'last': now, 'reason': reason, 'shown': False, 'id': fingerprint}
         if not immediate:
             return None
@@ -1184,6 +1190,10 @@ def attention(entry, screen, working, now=None, login_screen=None, styled_screen
     elif reason == 'dialog':
         found['requiresResponse'] = False
         found['dialog'] = dialog
+    elif reason == 'command-center':
+        found['requiresResponse'] = False
+        if center is not None:
+            found['center'] = center
     elif reason == 'permissions':
         found['requiresResponse'] = False
         found['permissions'] = permissions
@@ -1549,12 +1559,17 @@ def _live_status(entry, run, screen, login_screen=None, styled_screen=None, *, p
         info = prompt_actions.ledger.observe(entry, styled_screen, prompt_actions.metadata(entry, run))
     else:
         prompt_actions.ledger.forget(entry['id'])
-    dialog = None
+    dialog = center = None
+    center_unread = False
     if entry['agent'] == 'claude' and not info:
         import claude_dialog
         dialog = claude_dialog.read(entry, styled_screen, run, parse_screen=parse_screen)
+    elif entry['agent'] == 'codex' and not info:
+        import codex_command_center
+        center = codex_command_center.read(entry, styled_screen, parse_screen=parse_screen)
+        center_unread = center is None and codex_command_center.on_screen(styled_screen)
     needed = info or attention(entry, screen, working, login_screen=login_screen, styled_screen=styled_screen,
-                               dialog=dialog, parse_screen=parse_screen)
+                               dialog=dialog, center=center, center_unread=center_unread, parse_screen=parse_screen)
     if needed and needed.get('requiresResponse') is False:  # navigation does not ask for an answer
         return {'state': 'Working' if working else 'Idle', 'approval': None, 'attention': needed}
     if needed:

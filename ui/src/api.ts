@@ -346,7 +346,23 @@ export type DialogBlock = { type: 'text'; lines: string[]; dim: boolean; mono: b
 export interface DialogHint { keys: { key: string; label: string }[]; effect: string; text: string; go?: boolean }
 export interface ClaudeDialog { title: string; note?: string; tabs?: string[]; tab?: string; tab_focus?: boolean; blocks: DialogBlock[]; hints: DialogHint[]; focus: 'list' | 'search' | 'none'; mode: string; text: string }
 export type DialogAction = { action: 'key'; key: string } | { action: 'row'; row: number; label: string; then?: 'Up' | 'Down' } | { action: 'tab'; tab: string } | { action: 'scale'; value: string } | { action: 'filter'; text: string } | { action: 'subtab'; tab: string } | { action: 'option'; value: string }
-export interface Attention { id: string; text: string; reason: 'menu' | 'prompt' | 'no-input-box' | 'panel' | 'picker' | 'info' | 'permissions' | 'side' | 'dialog'; permissions?: PermissionsDialog; dialog?: ClaudeDialog;
+/** Codex's full-screen "Agent command center" (/agents or ←), read from the screen by server/codex_command_center.py. */
+export interface CenterRow { name: string; truncated: boolean; mark: string; status: string | null; updated: string | null; selected: boolean; occurrence: number }
+export interface CommandCenter { state: 'list' | 'help' | 'locked'; group: string | null; filters: { name: string; count: number; selected: boolean }[]
+  /** title, count and total are null for rows whose group header is scrolled above the pane. */
+  sections: { title: string | null; count: number | null; total: number | null; rows: CenterRow[] }[]; more_above: boolean; more_below: boolean; show_more: { selected: boolean } | null
+  /** identity: a hash of the title, Project, Branch and Prompt. Open sends it, so Enter never opens a look-alike task. */
+  details: { title: string; status: string | null; fields: { label: string; value: string }[]; blocks: { label: string; text: string }[]; identity: string } | null
+  back: boolean; digest: string; message: string | null }
+export type CenterTarget = { section: string | null; name: string; occurrence: number }
+export type CenterAction = { action: 'filter'; name: string } | { action: 'select'; row: CenterTarget } | { action: 'open'; row: CenterTarget; digest: string; identity: string | null }
+  | { action: 'scroll'; direction: 'Up' | 'Down' }
+  /** folder: the marked task's Project, which the New button names. The server refuses New when another folder is marked. */
+  | { action: 'new'; folder: string | null }
+  | { action: 'group' | 'more' | 'back' | 'close' | 'retry' | 'fork' | 'center' }
+/** The server refuses an action when the screen is no longer in this state. */
+export type CenterRequest = CenterAction & { state: CommandCenter['state'] }
+export interface Attention { id: string; text: string; reason: 'menu' | 'prompt' | 'no-input-box' | 'panel' | 'picker' | 'info' | 'permissions' | 'side' | 'dialog' | 'command-center'; permissions?: PermissionsDialog; dialog?: ClaudeDialog; center?: CommandCenter;
   menu_verified?: false | string;
   /** reason 'side' (Claude's /btw): pending = no answer yet, markdown = text is the raw Markdown answer, fork = the fork key is offered. */
   pending?: boolean; markdown?: boolean; fork?: boolean;

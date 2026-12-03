@@ -1,6 +1,6 @@
 {
   "version": 1,
-  "comment": "Codex terminal replies and report chrome.",
+  "comment": "Codex terminal replies, report chrome, and agent command center.",
   "patterns": {
     "REPLIES_SPINNER": {
       "regex": "\\besc to interrupt\\b",
@@ -37,6 +37,38 @@
       "regex": "^\\s*[─━═-]{3,}\\s*$",
       "flags": [],
       "comment": "Find the rule below the Codex report tabs."
+    },
+    "CENTER_TITLE": {
+      "regex": "  Agent command center  Group: (Project|Directory|Status|Model)  g",
+      "comment": "The complete title and group hint."
+    },
+    "CENTER_FILTER": {
+      "regex": "(All|Needs you|Working|Ready|Inactive) ([0-9]+)",
+      "comment": "One filter chip and its count. The reader checks the order and active style."
+    },
+    "CENTER_HEADER": {
+      "regex": "  ([ ↑↓])   Tasks(?: +(Status) +(Updated))?(?: +(│)( Task details)?)?",
+      "comment": "List header with optional scroll marker, paired columns, and details divider."
+    },
+    "CENTER_FOOTER": {
+      "regex": "  \\? help  (esc back  )?↑/↓ move  enter open  n new",
+      "comment": "The complete list footer, including the variant entered without a thread."
+    },
+    "CENTER_SECTION": {
+      "regex": "  (\\S(?:.*?\\S)?)  ([0-9]+)(?: of ([0-9]+))?",
+      "comment": "A dim group label and its count. With a filter it shows \"1 of 2\": the tasks that match of all the group's tasks."
+    },
+    "CENTER_TASK": {
+      "regex": "  ([ ›]) ([○●]) (\\S.*)",
+      "comment": "Task row prefix, cursor and mark."
+    },
+    "CENTER_TASK_COLUMNS": {
+      "regex": "(Needs you|Working|Ready|Inactive) {2,}(\\S(?:.*\\S)?)",
+      "comment": "The two optional data columns, starting at the Status column."
+    },
+    "CENTER_LOCK": {
+      "regex": "  🔒  (This conversation is open in another app)(?: {2,}r to retry)?",
+      "comment": "First line of the conversation lock, with the wide-pane retry hint."
     }
   }
 }

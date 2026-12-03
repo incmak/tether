@@ -2,11 +2,12 @@ import { Loading } from './Skeleton'
 import { VoiceField } from './VoiceField'
 import { PermissionsPanel } from './Permissions'
 import { DialogCard } from './DialogCard'
+import { CommandCenterCard } from './CommandCenterCard'
 import { Fragment, useCallback, useEffect, useId, useRef, useState } from 'react'
 import { Search, Clock3, Check, Terminal, X, RefreshCw, Gauge, SquareTerminal, Layers, CalendarClock } from 'lucide-react'
 import { TextMessagePartProvider } from '@assistant-ui/react'
 import { cronTime, errorText, goalStatusLabel } from './api'
-import type { Api, Approval, AskBridge, Attention, ChatData, Choice, DialogAction, Footer, FooterCron, FooterTask, LiveState, Pane, PromptAction, ScheduledRun } from './api'
+import type { Api, Approval, AskBridge, Attention, CenterRequest, ChatData, Choice, DialogAction, Footer, FooterCron, FooterTask, LiveState, Pane, PromptAction, ScheduledRun } from './api'
 import { useModal, usePolling } from './hooks'
 import { Linked, PanelText, PanelPre, CopyButton, Markdown } from './Messages'
 import { Elapsed } from './Notices'
@@ -53,7 +54,7 @@ function InfoPanel({ info, disabled, onAction }: { info: Attention; disabled: bo
   </div>
 }
 
-export function ChoiceDock({ approval, attention, plan, agent, disabled, onChoose, onKey, onAction, onDialog, onAsk, onAskEngage, onType, onFocusReply, onPick, onOpenTerminal, permissionsTab }: { onDialog?: (action: DialogAction) => Promise<string | null>; plan?: ChatData['plan']; approval: Approval | null; attention: Attention | null; agent: string; disabled: boolean; permissionsTab?: string | null; onOpenTerminal?: () => void
+export function ChoiceDock({ approval, attention, plan, agent, disabled, onChoose, onKey, onAction, onDialog, onCenter, onAsk, onAskEngage, onType, onFocusReply, onPick, onOpenTerminal, permissionsTab }: { onDialog?: (action: DialogAction) => Promise<string | null>; onCenter?: (action: CenterRequest) => Promise<string | null>; plan?: ChatData['plan']; approval: Approval | null; attention: Attention | null; agent: string; disabled: boolean; permissionsTab?: string | null; onOpenTerminal?: () => void
   onChoose: (kind: 'approval' | 'menu', option: Choice, approval: Approval | null, feedback?: string) => Promise<void>; onKey: (key: string) => unknown; onAction?: (action: PromptAction) => Promise<string | null>; onAsk?: (ask: AskBridge, answers: Record<string, string | string[]> | null) => Promise<string | null>; onAskEngage?: (ask: AskBridge) => Promise<number | null>; onType?: (text: string, loginUrl?: string) => Promise<boolean>; onFocusReply?: () => void; onPick?: (row: number | undefined, labels: string[] | undefined, then: PickKey, revision?: string, ticked?: boolean) => Promise<unknown> }) {
   const [feedback, setFeedback] = useState('')
   const [feedbackVoiceBusy, setFeedbackVoiceBusy] = useState(false)
@@ -129,6 +130,19 @@ export function ChoiceDock({ approval, attention, plan, agent, disabled, onChoos
       {onOpenTerminal && <div className="choice-keys"><button type="button" onClick={onOpenTerminal}>Open terminal</button></div>}
     </section>
   }
+  // Codex's full-screen task list (/agents or ←): its filters, tasks and keys as controls. It does not ask for an answer.
+  const center = !approval && !plan && attention?.reason === 'command-center' ? attention.center : undefined
+  if (!approval && !plan && attention?.reason === 'command-center' && !(center && onCenter)) return <section ref={root} className="choice-dock dialog-dock open" aria-label={`${agent} · Agent command center`}>
+    <div className="choice-head"><span className="choice-mark" />{agent} · Agent command center</div>
+    {/* The server could not read this layout (a new Codex version, or a narrow pane). It offers no keys: none would be checked. */}
+    <p className="choice-text">Tether cannot read this command center. Use the terminal to pick a task.</p>
+    <pre className="panel-pre info-body" tabIndex={0} aria-label="Command center text">{attention.text.replace(/\s+$/, '')}</pre>
+    {onOpenTerminal && <div className="choice-keys"><button type="button" onClick={onOpenTerminal}>Open terminal</button></div>}
+  </section>
+  if (center && onCenter) return <section ref={root} className="choice-dock dialog-dock open" aria-label={`${agent} · ${center.state === 'locked' ? 'Conversation open elsewhere' : 'Agent command center'}`}>
+    <div className="choice-head"><span className="choice-mark" />{agent} · {center.state === 'locked' ? 'Conversation open elsewhere' : 'Agent command center'}</div>
+    <CommandCenterCard center={center} disabled={disabled} onAction={onCenter} />
+  </section>
   if (dialog) return <section ref={root} className="choice-dock dialog-dock open" aria-label={`${agent} · ${dialog.title}`}>
     <div className="choice-head"><span className="choice-mark" />{agent} · {dialog.title}</div>
     <DialogCard dialog={dialog} disabled={disabled} onAction={onDialog ?? (async action => { await onKey(action.action === 'key' ? action.key : 'Escape'); return null })} />
