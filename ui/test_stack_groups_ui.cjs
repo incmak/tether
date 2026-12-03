@@ -58,7 +58,7 @@ function readableSessions(count, bothChips, workspace = false) {
   return { sessions, groups }
 }
 
-async function mockStacks(page, { count = 1, theme, titles = TITLES, rejectColor = false, openStacks = [], extraStacks = 0, onlyPrimary = false, readable, twoLoose = false, sidebar = false, otherSession = false, prefsOverrides = {} } = {}) {
+async function mockStacks(page, { count = 1, theme, titles = TITLES, rejectColor = false, openStacks = [], extraStacks = 0, onlyPrimary = false, readable, twoLoose = false, sidebar = false, otherSession = false, prefsOverrides = {}, chatLines = 0 } = {}) {
   const session = titles.map((name, index) => pane(index + 1, name, { group: 'primary' }))
   if (!onlyPrimary) {
     session.push(
@@ -139,7 +139,10 @@ async function mockStacks(page, { count = 1, theme, titles = TITLES, rejectColor
         const { sessions } = sessionsData()
         const chat = sessions.find(item => item.id === url.searchParams.get('session')) ?? sessions[0]
         return json({ session: chat.id, thread: chat.thread, agent: chat.agent, state: chat.state, writable: true, busy: false,
-          earlier: 0, messages: [{ id: 'hello', role: 'assistant', text: MESSAGE }] })
+          earlier: 0, messages: [
+            ...Array.from({ length: chatLines }, (_, index) => ({ id: `line-${index}`, role: index % 2 ? 'user' : 'assistant', text: `Fixture line ${index + 1}.` })),
+            { id: 'hello', role: 'assistant', text: MESSAGE },
+          ] })
       }
       case 'split': {
         if (readable !== 'workspace') return json({})

@@ -706,8 +706,12 @@ def menu_choose(entry, choice, label=None, answer=None, run=subprocess.run, slee
         old = options[target]['text'] + (' ' + options[target]['detail'] if options[target]['detail'] else '')
         if old != 'Type something.':
             press('End', *['BSpace'] * (len(old) + 2))
-            sleep(.2)
-            if look()[0][target]['text'] != 'Type something.':
+            for _ in range(30):  # up to 3 s: Claude redraws a long draft's backspaces over several frames
+                sleep(.1)
+                row = look()[0][target]
+                if row['text'] == 'Type something.' and not row['detail']:
+                    break
+            else:
                 raise RuntimeError('Could not clear the old answer. Open the terminal to answer it.')
         buffer = 'tmux-mobile-' + uuid.uuid4().hex
         typed = ' '.join(answer.split())

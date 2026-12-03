@@ -1,0 +1,21 @@
+[
+ {
+  "question": "tether-bugs (B606): which fruits should go into the shared browser basket this week?",
+  "header": "Fruit",
+  "multiSelect": true,
+  "options": [
+   {
+    "label": "Apple",
+    "description": "Red."
+   },
+   {
+    "label": "Pear",
+    "description": "Green."
+   },
+   {
+    "label": "Plum",
+    "description": "Purple."
+   }
+  ]
+ }
+]

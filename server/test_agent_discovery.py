@@ -64,6 +64,13 @@ class AgentDiscoveryTest(unittest.TestCase):
                          ('%13', 'feature/fix', 'group', 'advisor'))
         self.assertEqual(agents.process_start.call_args_list, [call(100), call(200)])
 
+    def test_canary_role_marks_the_tab_without_making_it_a_helper(self):
+        self.run.return_value.stdout = '%13\t$1\twork\t0.0\t100\t/work\t\t\t\t\t\t\tcanary\t0\n'
+        entry = self.discover(self.registry(200, HELPER, 'cli'))
+        self.assertTrue(entry['canary'])
+        self.assertNotIn('role', entry)
+        self.assertTrue(entry['writable'])
+
     def test_missing_pane_pid_does_not_hide_live_pane(self):
         self.run.return_value.stdout = ('%14\t$1\twork\t0.1\t101\t/work\t\t\t\t\t\t\t\t0\n'
                                         + self.run.return_value.stdout)
