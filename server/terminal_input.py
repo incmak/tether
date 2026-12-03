@@ -2276,8 +2276,9 @@ def wait_for_draft(entry, run, *, present, budget):
         time.sleep(min(.05, remaining))
 
 
-# Seconds from paste to Enter. Claude 2.1.335 swallowed an Enter sent as soon as the paste showed (4 of 5 live sends at
-# 120 columns, B826), so it keeps the old pause. Codex took an immediate Enter in 20 of 20 live sends.
+# Seconds from paste to Enter. Claude keeps the old 0.2 s pause. Claude 2.1.335 can miss the first Enter in the first sends
+# after its tab starts, at 0.2, 0.35 and 0.5 s alike; the retry below recovers it (B826 live data). Codex took an
+# immediate Enter in 40 of 40 live sends.
 ENTER_SETTLE = {'codex': 0}
 # Agents whose input box is polled around Enter (live-tested in B826). Others, such as Antigravity slash commands,
 # keep the old fixed waits and one read.
