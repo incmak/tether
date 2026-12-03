@@ -221,7 +221,7 @@ class DeliveryTests(unittest.TestCase):
                             self.assertEqual(payload['priority'], priority)
                             self.assertEqual(payload['silent'], mode == 'silent')
                             self.assertEqual(urgent, priority == 'urgent')
-                            self.assertNotIn('Needs you', payload['body'])
+                            self.assertEqual(payload['body'], 'Needs you: Done.' if urgent else 'Done.')
 
     def test_defaults_drop_background_but_keep_approval(self):
         send = Mock()
@@ -301,11 +301,54 @@ class DeliveryTests(unittest.TestCase):
             transcript = Path(folder) / 'chat.jsonl'
             transcript.write_text('\n'.join(json.dumps(record) for record in [BACKGROUND, ASSISTANT]) + '\n')
             entry = {'id': '%7', 'agent': 'claude', 'transcript': str(transcript)}
-            original = server.notification_records
-            with patch.object(server, 'notification_records', wraps=original) as read:
+            original = server._transcript_tail_records
+            with patch.object(server, '_transcript_tail_records', wraps=original) as read:
                 reply, records = server.notification_context(entry)
-            read.assert_called_once_with(entry, with_offset=True, require_read=True)
+            read.assert_called_once_with(entry, server.NOTIFICATION_TAIL_BYTES,
+                                         whole=True, with_offset=True, require_read=True)
             self.assertEqual(classify('done', 'claude', records, reply), ('low', 'Done.'))
+
+    def test_long_context_recovers_prompt_provenance_for_all_agents(self):
+        codex_goal = codex('user', 'Continue', internal_chat_message_metadata_passthrough={
+            'content_item_kinds': ['goal.internal_context'],
+            'content_item_metadata': [{'provenance': {'type': 'harness'}}],
+        })
+        agy_prompt = {'type': 'USER_INPUT', 'step_index': 1}
+        for agent, background, user, output, assistant in (
+                ('claude', BACKGROUND, claude('user', 'Fix it'),
+                 claude('user', [{'type': 'tool_result', 'content': 'x' * (1100 * 1024)}]), ASSISTANT),
+                ('codex', codex_goal, codex('user', 'Fix it'),
+                 {'type': 'response_item', 'payload': {'type': 'function_call_output', 'output': 'x' * (1100 * 1024)}},
+                 codex('assistant', 'Done.', phase='final_answer')),
+                ('antigravity', dict(agy_prompt, content='<USER_REQUEST>Background\n\n[Tether id 0123456789abcdef]</USER_REQUEST>'),
+                 dict(agy_prompt, content='<USER_REQUEST>Fix it</USER_REQUEST>'),
+                 {'type': 'TOOL_OUTPUT', 'step_index': 2, 'content': 'x' * (1100 * 1024)},
+                 {'type': 'AGENT_RESPONSE', 'step_index': 3, 'content': 'Done.'}),
+        ):
+            for prompt, expected in ((background, 'low'), (user, 'important')):
+                with self.subTest(agent=agent, priority=expected), tempfile.TemporaryDirectory() as folder:
+                    transcript = Path(folder) / 'chat.jsonl'
+                    transcript.write_text(''.join(json.dumps(record) + '\n' for record in (prompt, output, assistant)))
+                    entry = {'id': '%7', 'agent': agent, 'transcript': str(transcript)}
+                    with patch.object(injected_prompts, 'bound_receipt', return_value=None) as receipt:
+                        reply, records = server.notification_context(entry)
+                        receipt.assert_not_called()
+                        self.assertEqual(classify('done', agent, records, reply, entry=entry), (expected, 'Done.'))
+                        self.assertEqual(records[:1], [dict(prompt, _offset=0) if agent == 'codex' else prompt])
+
+    def test_long_context_stops_at_32_mib_when_prompt_is_outside_the_tail(self):
+        with tempfile.TemporaryDirectory() as folder:
+            transcript = Path(folder) / 'chat.jsonl'
+            with transcript.open('wb') as stream:
+                stream.write((json.dumps(BACKGROUND) + '\n').encode())
+                stream.seek(33 * 1024 * 1024)
+                stream.write(('\n' + json.dumps(ASSISTANT) + '\n').encode())
+            entry = {'id': '%7', 'agent': 'claude', 'transcript': str(transcript)}
+            with patch.object(server, '_transcript_tail_records', wraps=server._transcript_tail_records) as read:
+                reply, records = server.notification_context(entry)
+            self.assertEqual([call.args[1] for call in read.call_args_list],
+                             [256 * 1024, 1024 ** 2, 4 * 1024 ** 2, 16 * 1024 ** 2, 32 * 1024 ** 2])
+            self.assertEqual(classify('done', 'claude', records, reply), ('important', 'Done.'))
 
     def test_persistence_and_migration(self):
         with tempfile.TemporaryDirectory() as folder:

@@ -166,7 +166,7 @@ REFUSED = {
         'friday-notes/draft', 'friday-notes/draft-edit', 'friday-notes/draft-send',
         'friday-notes/draft-close', 'friday-notes/draft-asked',
         'friday-think/start', 'friday-think/say', 'friday-think/close', 'friday-think/asked',
-        'groups/arrange', 'groups/create', 'groups/move',
+        'groups/arrange', 'groups/color', 'groups/create', 'groups/move',
         'groups/remove', 'groups/rename', 'groups/reorder', 'groups/ungroup', 'history/hide', 'passkeys',
         'projects/backlog-add', 'projects/budget', 'projects/instructions', 'projects/note',
         'projects/note-delete', 'projects/pin', 'projects/seen', 'projects/unpin',

@@ -15,6 +15,8 @@ const BROWSER_IDLE = { enabled: true, available: true, reason: '', agents: [], a
 const fixture = {
   'autonomy/review': emptyApiFixtures['autonomy/review'],
   'browser/bookmarks': { bookmarks: [] },
+  'friday-think': { open: null, chats: [] },
+  'friday-notes': { topics: [] },
   reminders: emptyApiFixtures.reminders,
   sessions: { sessions: [pane('%1', 'Deploy fix'), pane('%2', 'Docs pass')], default_thread: 't1' },
   chat: { messages: [], busy: false, thread: 't1', agent: 'claude', writable: true, session: '%1', earlier: 0, limit: 100, state: 'Idle', approval: null },
@@ -189,11 +191,14 @@ async function main() {
       await page.locator('dialog.browser-sheet').evaluate(dialog => dialog.close())
       await page.locator('dialog.browser-sheet[open]').waitFor({ state: 'detached' })
 
-      // The assistant opens.
+      // The Friday page opens without starting a call.
       await tap(more)
-      await tap(menu.getByRole('menuitem').nth(2))
-      await page.locator('.live, .lazy-float').first().waitFor({ state: 'attached' })
-      check(`${at}: the assistant opens in two taps`, await menu.count() === 0)
+      await tap(row('Friday'))
+      const friday = page.getByRole('dialog', { name: 'Friday' })
+      await friday.getByText('No thinking chat is open.', { exact: false }).waitFor()
+      check(`${at}: the Friday page opens in two taps`, await menu.count() === 0)
+      await friday.getByRole('button', { name: 'Close Friday page' }).click()
+      await friday.waitFor({ state: 'hidden' })
     }
 
     // The browser's state: busy is in the names and on the Browser row; asking adds a dot on More.

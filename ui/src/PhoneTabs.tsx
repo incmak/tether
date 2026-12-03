@@ -2,7 +2,6 @@ import { useEffect, useLayoutEffect, useRef, useState, type KeyboardEvent } from
 import { AudioLines, Ellipsis, Folder, Globe, Home, Images, MessageCircle, SquareTerminal } from 'lucide-react'
 import { ASSISTANT } from './assistant'
 import type { Screen } from './Rail'
-import { toggleButton } from './phoneScreen'
 import './ExplorerPhone.css'
 
 // The phone's bottom tab bar: Home | Chats | Files | Terminals | More. The desktop shows the left rail instead.
@@ -27,7 +26,6 @@ export interface PhoneNavigationProps {
   screen: Screen
   waiting?: number
   onScreen: (screen: Screen) => void
-  setScreen: (screen: Screen) => void
   onLive?: (event?: { currentTarget: Element | null }) => void
   onFriday?: () => void
   browser?: PhoneBrowser
@@ -37,24 +35,10 @@ export function PhoneTabs(props: PhoneNavigationProps) {
   return <nav className="phone-tabbar" aria-label="Tether"><PhoneNavigation {...props} /></nav>
 }
 
-export function PhoneNavigation({ screen, waiting = 0, onScreen, setScreen, onLive, onFriday, browser, rail = false }: PhoneNavigationProps & { rail?: boolean }) {
+export function PhoneNavigation({ screen, waiting = 0, onScreen, onLive, onFriday, browser, rail = false }: PhoneNavigationProps & { rail?: boolean }) {
   const [more, setMore] = useState(false)
   const moreButton = useRef<HTMLButtonElement>(null)
   const menu = useRef<HTMLDivElement>(null)
-  // The chat header has its own terminal button, and each pane keeps its own view. Keep the tab in step with what shows.
-  useEffect(() => {
-    if (screen === 'home' || screen === 'files' || screen === 'share') return
-    const shell = document.querySelector('.app-shell')
-    if (!shell) return
-    const sync = () => {
-      const toggle = toggleButton()
-      const shown: Screen = toggle?.getAttribute('aria-pressed') === 'true' ? 'terminals' : 'chats'
-      if (toggle && shown !== screen) setScreen(shown)
-    }
-    const observer = new MutationObserver(sync)
-    observer.observe(shell, { subtree: true, childList: true, attributes: true, attributeFilter: ['aria-pressed'] })
-    return () => observer.disconnect()
-  }, [screen, setScreen])
   // The menu opens with its first row in focus, so the arrow keys and a screen reader start inside it.
   useEffect(() => { if (more) menu.current?.querySelector<HTMLButtonElement>('[role="menuitem"]')?.focus() }, [more])
 

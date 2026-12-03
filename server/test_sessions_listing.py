@@ -31,7 +31,7 @@ class ListingParentsTests(unittest.TestCase):
         self.enterContext(patch.object(server, 'sessions', return_value=self.entries))
         self.enterContext(patch.object(server, 'session_row', side_effect=lambda entry: {'id': entry['id']}))
         self.enterContext(patch.object(server, 'settings', return_value={'thread': None}))
-        self.enterContext(patch.object(server.groups, 'all_groups', return_value={}))
+        self.enterContext(patch.object(server.groups, 'list_layouts', return_value=({}, {})))
         self.enterContext(patch.object(server.auto_resume, 'notice', return_value={'failed': False}))
         self.enterContext(patch.object(server.review_links, 'reviewed_by', return_value={'%1': ['%5']}))
         self.enterContext(patch.object(server.review_links, 'paused', return_value={}))
