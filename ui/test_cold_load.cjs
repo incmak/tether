@@ -40,20 +40,36 @@ sys.addaudithook(guard)
 import server
 with open(sys.argv[1]) as source:
     fixtures = json.load(source)
+server.prefs_sync.FILE.write_text(json.dumps(fixtures.pop('prefs')))
 class Handler(server.Handler):
     keep_sessions = True
     def log_message(self, *args): pass
+    def respond_prefs(self, saved):
+        saved['zone'] = saved['prefs'].get('timeZone', 'UTC')
+        saved['prefs'].setdefault('task_auto_close', False)
+        self.respond(200, saved)
     def do_GET(self):
         path = self.path.split('?', 1)[0]
         if path.startswith('/chat/'):
             self.serve_chat_ui(path)
+        elif path == '/mobile/api/prefs':
+            self.respond_prefs(server.prefs_sync.load())
         elif path.startswith('/mobile/api/'):
             endpoint = path[len('/mobile/api/'):]
             self.respond(204, b'') if endpoint == 'stream' else self.respond(200, fixtures.get(endpoint, {}))
         else:
             self.respond(404, {})
-    def do_POST(self): self.respond(200, {'ok': True})
-    do_PUT = do_PATCH = do_DELETE = do_OPTIONS = do_POST
+    def acknowledge(self): self.respond(200, {'ok': True})
+    def do_POST(self):
+        if self.path != '/mobile/api/prefs':
+            return self.acknowledge()
+        try:
+            body = json.loads(self.rfile.read(int(self.headers.get('Content-Length', '0'))))
+            saved = server.prefs_sync.save(body.get('changes') if isinstance(body, dict) else None)
+        except ValueError as exc:
+            return self.respond(400, {'error': str(exc)})
+        self.respond_prefs(saved)
+    do_PUT = do_PATCH = do_DELETE = do_OPTIONS = acknowledge
 http = ThreadingHTTPServer(('127.0.0.1', 0), Handler)
 print(http.server_port, flush=True)
 http.serve_forever()

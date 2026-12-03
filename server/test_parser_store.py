@@ -1,5 +1,6 @@
 import unittest_isolated  # noqa: F401  (B290: isolate before fixtures)
 import hashlib
+import io
 import json
 import os
 from pathlib import Path
@@ -43,6 +44,107 @@ def codex(role, text, **fields):
 
 def event(kind, **fields):
     return {'type': 'event_msg', 'payload': dict(type=kind, **fields)}
+
+
+class HistoryCache(unittest.TestCase):
+    def setUp(self):
+        self.folder = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.enterContext(patch.object(history, '_states', type(history._states)()))
+        self.enterContext(patch.object(history, '_last_thrash_warning', None))
+
+    def transcripts(self, count):
+        paths = [self.folder / f'{index}.jsonl' for index in range(count)]
+        for path in paths:
+            path.write_bytes(lines({'text': 'message'}))
+        return paths
+
+    def test_default_cache_covers_200_transcripts(self):
+        paths = self.transcripts(200)
+        # The ceiling the module sets when it loads, in a clean environment: not a value the test run inherits,
+        # and not one patched after import.
+        env = {key: value for key, value in os.environ.items() if key != 'TETHER_HISTORY_CACHE_ENTRIES'}
+        loaded = subprocess.run([sys.executable, '-c', 'import sys; sys.path.insert(0, sys.argv[1]); import history; '
+                                 'print(history.MAX_FILES)', str(Path(history.__file__).parent)],
+                                env=env, capture_output=True, text=True, timeout=60, check=True)
+        default = int(loaded.stdout.strip().splitlines()[-1])
+        with patch.object(history, 'MAX_FILES', default), patch('sys.stderr'), \
+                patch.object(history, 'advance', wraps=history.advance) as advance:
+            for path in paths:
+                history.read(path, list, lambda state, index, record: state.append(record))
+            self.assertEqual(sum(call.args[1] is None for call in advance.call_args_list), 200)
+            advance.reset_mock()
+            for path in paths:
+                self.assertEqual(history.read(path, list, lambda state, index, record: state.append(record)),
+                                 [{'text': 'message'}])
+            self.assertEqual(sum(call.args[1] is None for call in advance.call_args_list), 0)
+
+    def test_cache_evicts_the_least_recently_used_key(self):
+        first, second, third, fourth = self.transcripts(4)
+        with patch.object(history, 'MAX_FILES', 3), patch('sys.stderr'):
+            for path in (first, second, third, fourth):
+                history.read(path, dict, lambda *_: None)
+            self.assertEqual(list(history._states), list(map(str, (second, third, fourth))))
+            history.read(second, dict, lambda *_: None)
+            history.read(first, dict, lambda *_: None)
+            self.assertEqual(list(history._states), list(map(str, (fourth, second, first))))
+
+    def test_idle_transcript_stays_warm(self):
+        path, other = self.transcripts(2)
+        with patch.object(history, 'time') as clock:
+            clock.monotonic.return_value = 0
+            state = history.read(path, dict, lambda *_: None, namespace='chat')
+            clock.monotonic.return_value = 3600
+            history.read(other, dict, lambda *_: None)
+            self.assertIs(history.read(path, dict, lambda *_: None, namespace='chat'), state)
+
+    def test_thrash_warning_only_reports_recent_evictions_and_is_rate_limited(self):
+        paths = self.transcripts(7)
+        stderr = io.StringIO()
+        with patch.object(history, 'MAX_FILES', 2), patch.object(history, 'time') as clock, patch('sys.stderr', stderr):
+            clock.monotonic.return_value = 0
+            for path in paths[:3]:
+                history.read(path, dict, lambda *_: None)
+            warning, = stderr.getvalue().splitlines()
+            self.assertIn('ceiling of 2', warning)
+            self.assertIn('TETHER_HISTORY_CACHE_ENTRIES', warning)
+
+            clock.monotonic.return_value = 1
+            history.read(paths[3], dict, lambda *_: None)
+            self.assertEqual(stderr.getvalue().splitlines(), [warning])
+
+            clock.monotonic.return_value = 62
+            for path in paths[4:6]:
+                history.read(path, dict, lambda *_: None)
+            self.assertEqual(stderr.getvalue().splitlines(), [warning])
+
+            history.read(paths[6], dict, lambda *_: None)
+            self.assertEqual(stderr.getvalue().splitlines(), [warning, warning])
+
+            history.forget()
+            self.assertEqual(len(history._states), 0)
+            for path in paths[:3]:
+                history.read(path, dict, lambda *_: None)
+            self.assertEqual(stderr.getvalue().splitlines(), [warning, warning, warning])
+
+    def test_failed_warning_write_keeps_the_read(self):
+        paths = self.transcripts(3)
+        broken = io.StringIO()
+        broken.close()  # print raises ValueError on a closed stream, like a closed pipe raises OSError
+        with patch.object(history, 'MAX_FILES', 2), patch.object(history, 'time') as clock, patch('sys.stderr', broken):
+            clock.monotonic.return_value = 0
+            for path in paths:
+                self.assertEqual(history.read(path, list, lambda state, index, record: state.append(record)),
+                                 [{'text': 'message'}])
+        self.assertEqual(list(history._states), list(map(str, paths[1:])))
+
+    def test_history_cache_env_override(self):
+        name = 'TETHER_HISTORY_CACHE_ENTRIES'
+        for value, expected in [('240', 240), ('bad', 512), ('', 512), ('1.5', 512), ('0', 512), ('-4', 512)]:
+            with self.subTest(value=value), patch.dict(os.environ, {name: value}):
+                self.assertEqual(history._cache_entries(), expected)
+        with patch.dict(os.environ):
+            os.environ.pop(name, None)
+            self.assertEqual(history._cache_entries(), 512)
 
 
 CLAUDE_END = {'type': 'system', 'subtype': 'turn_duration'}
@@ -649,7 +751,9 @@ class ParserCheckpoints(unittest.TestCase):
                         self.assertEqual(server.review_reply(entry, REQUEST_ID), expected)
                     store.save()
                     restart = parser_store.ParserStore(store.name, 1, pending=review_links.REPLY_PENDING)
-                    with patch.object(server, 'REVIEW_PARSERS', restart), patch.object(history, '_states', {}), \
+                    with patch.object(server, 'REVIEW_PARSERS', restart), \
+                            patch.object(history, '_states', type(history._states)()), \
+                            patch.object(history, '_last_thrash_warning', None), \
                             patch.object(server, '_review_record', wraps=server._review_record) as consume:
                         result = server.review_reply(entry, REQUEST_ID)
                         if expected is review_links.REPLY_PENDING:

@@ -290,9 +290,17 @@ def _scale(rows, index, tone):
 
 def parse(frame):
     """The dialog in one styled frame (tmux capture-pane -e), or None."""
+    return _parse(_dialog_rows(frame))
+
+
+def _dialog_rows(frame):
     rows = choice_state._rows(frame)
     while rows and not rows[-1][0].strip():
         rows.pop()
+    return rows
+
+
+def _parse(rows):
     rule = next((index for index in range(len(rows) - 1, -1, -1) if RULE.match(rows[index][0])), None)
     if rule is None or not 1 <= len(rows) - rule - 1 <= MAX_ROWS:
         return None
@@ -583,9 +591,10 @@ def capture(entry, run=subprocess.run, history=0):
 def tall(frame):
     """True when the frame can be the lower part of a dialog whose top row left the pane: no rule row, every row
     indented like a dialog, and key hints at the end."""
-    rows = choice_state._rows(frame)
-    while rows and not rows[-1][0].strip():
-        rows.pop()
+    return _tall(_dialog_rows(frame))
+
+
+def _tall(rows):
     if not rows or any(RULE.match(text) for text, _ in rows):
         return False
     if any(text.strip() and len(text) - len(text.lstrip()) < INDENT for text, _ in rows):
@@ -593,13 +602,20 @@ def tall(frame):
     return bool(_footer(rows)[1])
 
 
-def read(entry, frame=None, run=subprocess.run):
+def _visible(frame):
+    rows = _dialog_rows(frame)
+    found = _parse(rows)
+    return found, found is None and _tall(rows)
+
+
+def read(entry, frame=None, run=subprocess.run, *, parse_screen=None):
     """The dialog the pane shows now, or None. `frame`: a styled capture of the visible pane the caller already has."""
     if frame is None:
         frame = capture(entry, run)
-    found = parse(frame)
-    if found is None and tall(frame):
-        found = parse(capture(entry, run, HISTORY))
+    found, needs_history = parse_screen(_visible, frame) if parse_screen else _visible(frame)
+    if needs_history:
+        history = capture(entry, run, HISTORY)
+        found = parse_screen(parse, history) if parse_screen else parse(history)
     return found
 
 

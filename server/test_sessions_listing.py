@@ -8,6 +8,7 @@ import tempfile
 import threading
 import unittest
 from unittest.mock import Mock, patch
+from concurrent.futures import ThreadPoolExecutor
 
 import paths
 import server
@@ -287,7 +288,9 @@ class SessionContextTests(unittest.TestCase):
 
 class SessionsListingTests(unittest.TestCase):
     def setUp(self):
-        server.LISTING_CACHE.update(at=0.0, generation=None, body=b'', tag='')
+        self.enterContext(patch.object(server, 'LISTING_CACHE', dict(at=0.0, generation=None, body=b'', tag='')))
+        self.enterContext(patch.object(server, 'SESSIONS_CACHE', [0.0, []]))
+        self.enterContext(patch.object(server, 'SESSIONS_GENERATION', [0]))
         self.builds = 0
         self.rows = [{'id': '%1', 'state': 'Idle'}]
 
@@ -349,6 +352,29 @@ class SessionsListingTests(unittest.TestCase):
             for thread in threads:
                 thread.join(2)
         self.assertEqual(self.builds, 1)
+
+    def test_http_read_uses_recent_json_while_discovery_is_in_progress(self):
+        first = self.route()
+        self.clock[0] += 2
+        started, release = threading.Event(), threading.Event()
+
+        def slow():
+            started.set()
+            if not release.wait(10):
+                raise AssertionError('Test did not release listing')
+            return {'sessions': [{'id': '%2'}], 'default_thread': None}
+
+        with patch.object(server, 'build_listing', side_effect=slow) as build, ThreadPoolExecutor(2) as pool:
+            rebuilding = pool.submit(self.route)
+            try:
+                self.assertTrue(started.wait(2))
+                follower = pool.submit(self.route, first[1]['ETag'])
+                status, _, body = follower.result(2)
+                self.assertEqual((status, body), (304, b''))
+                build.assert_called_once_with()
+            finally:
+                release.set()
+            self.assertNotEqual(rebuilding.result(2)[1]['ETag'], first[1]['ETag'])
 
     def test_a_write_during_a_build_is_not_cached_as_new(self):
         gate, started = threading.Event(), threading.Event()

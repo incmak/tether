@@ -1,6 +1,6 @@
 // One viewport resize stands in for the Android IME. All API calls use fixtures.
 const http = require('node:http'), fs = require('node:fs/promises'), path = require('node:path')
-const { getBrowser, emptyApiFixtures } = require('./browser_test_helper.cjs')
+const { getBrowser, emptyApiFixtures, prefsStore } = require('./browser_test_helper.cjs')
 
 const DIST = path.resolve(process.env.DIST || path.join(__dirname, 'dist'))
 const SHOTS = process.env.SHOTS || '/tmp'
@@ -12,7 +12,6 @@ const fixtures = {
   'autonomy/review': emptyApiFixtures['autonomy/review'],
   reminders: emptyApiFixtures.reminders,
   sessions: { sessions: [pane], default_thread: 't1' },
-  prefs: { prefs: {}, version: 1 },
   footer: { observed: true, model: 'Opus 5.5', mode: 'default', notices: [] },
   subagents: { main: { model: null, context: null, title: null }, agents: [], tasks: [] },
   'projects/marks': {}, 'projects/backlog': { text: '' }, 'side-shells': { shells: [] },
@@ -38,10 +37,12 @@ async function open(context, origin, count) {
   page.on('response', response => { if (response.status() >= 400 && !response.url().endsWith('/sw.js')) errors.push(`${response.status()} ${response.url()}`) })
   const messages = Array.from({ length: count }, (_, i) => ({ id: `m${i}`, role: i % 2 ? 'assistant' : 'user', text: i % 2 ? 'The numbers match across all statements.\n\n- The balance sheet balances.\n- The cash flows reconcile.' : 'Can you check the statements?' }))
   await page.routeWebSocket('**/*', socket => socket.close())
+  const prefs = prefsStore()
   await page.route('**/*', async route => {
     const { pathname } = new URL(route.request().url())
     if (pathname.startsWith('/mobile/api/')) {
       const endpoint = pathname.slice(12)
+      if (endpoint === 'prefs') return route.fulfill({ json: route.request().method() === 'GET' ? prefs.get() : prefs.post(route.request().postDataJSON()) })
       if (endpoint === 'stream') return route.fulfill({ status: 204, body: '' })
       if (endpoint === 'chat') return route.fulfill({ json: { messages, busy: false, thread: 't1', agent: 'claude', writable: true, session: '%1', earlier: 0, limit: count, state: 'Idle', approval: null } })
       return route.fulfill({ json: fixtures[endpoint] || {} })
