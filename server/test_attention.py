@@ -118,6 +118,35 @@ class AttentionTest(unittest.TestCase):
         self.assertTrue(self.store.clear('%1', 't1', ask_id=current))
         self.assertIsNone(self.store.ask('%1', 't1'))
 
+    def test_holding_checks_ask_identity_with_the_state_lock_held(self):
+        self.store.note_reply('%1', 't1', 'Pick a plan.\nNeeds you: yes', 'turn1')
+        ask_id = self.store.ask('%1', 't1')['id']
+        for action in (None, 'snooze', 'later'):
+            with self.subTest(action=action):
+                if action:
+                    self.store.act('%1', 't1', action, ask_id=ask_id)
+                with self.store.holding('%1', 't1', ask_id) as current:
+                    self.assertIs(current, True)
+                    self.assertTrue(self.store.lock.locked())
+                self.assertFalse(self.store.lock.locked())
+
+        for pane, thread, identity in (('%1', 't1', 'older'), ('%1', 't2', ask_id), ('%2', 't1', ask_id)):
+            with self.subTest(pane=pane, thread=thread, identity=identity):
+                with self.store.holding(pane, thread, identity) as current:
+                    self.assertIs(current, False)
+                    self.assertTrue(self.store.lock.locked())
+                self.assertFalse(self.store.lock.locked())
+
+    def test_holding_releases_lock_when_body_raises(self):
+        self.store.note_reply('%1', None, 'Pick a plan.\nNeeds you: yes', 'turn1')
+        ask_id = self.store.ask('%1')['id']
+        with self.assertRaisesRegex(RuntimeError, 'Paste failed'):
+            with self.store.holding('%1', '', ask_id) as current:
+                self.assertIs(current, True)
+                self.assertTrue(self.store.lock.locked())
+                raise RuntimeError('Paste failed')
+        self.assertFalse(self.store.lock.locked())
+
     def test_urgent_text_uses_last_matching_line_and_strips_markdown(self):
         for prefix in ('Urgent:', '**Urgent:**', '- **URGENT:**', '• Urgent:', '> **urgent:**', '`Urgent:`'):
             with self.subTest(prefix=prefix):

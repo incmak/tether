@@ -1,6 +1,7 @@
 import unittest_isolated  # noqa: F401 (isolate before importing the server)
 from contextlib import redirect_stderr, redirect_stdout
 from datetime import datetime
+from functools import partial
 from io import BytesIO, StringIO
 import json
 from pathlib import Path
@@ -15,6 +16,7 @@ import call_commands
 import call_commands_eval
 import server
 import teams_replies
+import terminal_input as terminal
 
 
 KOLKATA = ZoneInfo('Asia/Kolkata')
@@ -435,6 +437,115 @@ class TeamsAnswerTest(unittest.TestCase):
             self.assertEqual(self.submit('later')['reason'], 'That ask is gone.')
         self.send.assert_not_called()
         self.assertEqual(self.store.ask('%7', 'thread-a')['id'], self.target['ask_id'])
+
+
+class TeamsAnswerPasteTest(unittest.TestCase):
+    def setUp(self):
+        folder = self.enterContext(tempfile.TemporaryDirectory())
+        self.store = attention.Attention(Path(folder) / 'attention.json', clock=lambda: NOW)
+        self.store.note_reply('%7', 'thread-a', 'Pick a plan.\nNeeds you: yes', 'first')
+        self.target = dict(TARGET, ask_id=self.store.ask('%7', 'thread-a')['id'])
+        self.entry = {'id': '%7', 'thread': 'thread-a', 'writable': True, 'agent': 'codex'}
+        self.worker = mock.Mock(return_value={'action': 'answer'})
+        self.run = mock.Mock()
+        self.folder_note = self.enterContext(mock.patch.object(server.shell_log, 'folder_note', return_value=''))
+        self.prepare = self.enterContext(mock.patch.object(server.continuations, 'prepare',
+                                                           side_effect=lambda _, message: (message, None)))
+        self.leave_scrollback = self.enterContext(mock.patch.object(terminal, 'leave_scrollback'))
+        for patch in (mock.patch.object(server.attention, 'STORE', self.store),
+                      mock.patch.object(server, 'PLANNER', mock.Mock()),
+                      mock.patch.object(server, 'sessions', return_value=[self.entry]),
+                      mock.patch.object(server, 'live_status', return_value={'state': 'Idle'}),
+                      mock.patch.object(server, 'agent_folder', return_value='/work'),
+                      mock.patch.object(server, 'TASK_SEND_AT', {}),
+                      mock.patch.object(server, 'task_user_delivery'),
+                      mock.patch.object(server.helper_tabs, 'verified_thread', return_value='thread-a'),
+                      mock.patch.object(server, 'terminal_submit', partial(terminal.submit, run=self.run)),
+                      mock.patch.object(terminal, 'verify'),
+                      mock.patch.object(terminal, 'empty_prompt'),
+                      mock.patch.object(terminal, 'capture', return_value=''),
+                      mock.patch.object(terminal, 'prompt_draft', return_value=[]),
+                      mock.patch.object(terminal, 'confirm_delivery'),
+                      mock.patch.object(terminal.time, 'sleep')):
+            self.enterContext(patch)
+
+    def submit(self, text='Use plan A.'):
+        return server.teams_answer(teams_replies.ANSWER_PREFIX + text, self.target,
+                                   classify=self.worker, clock=lambda: NOW, zone=lambda: KOLKATA)
+
+    def replace_ask(self):
+        self.assertFalse(self.store.lock.locked())
+        self.store.note_reply('%7', 'thread-a', 'Pick another plan.\nNeeds you: yes', 'second')
+        newer = self.store.ask('%7', 'thread-a')
+        self.assertNotEqual(newer['id'], self.target['ask_id'])
+        return newer
+
+    def assert_stale(self, result):
+        self.assertEqual(result, {
+            'pane': '%7', 'result': 'failed', 'reason': 'This card is for an older question. Answer in Tether.',
+        })
+        commands = [call.args[0][1] for call in self.run.call_args_list]
+        self.assertNotIn('paste-buffer', commands)
+        self.assertNotIn('send-keys', commands)
+
+    def assert_refused_before_submit(self, result):
+        self.assert_stale(result)
+        self.prepare.assert_not_called()
+        self.leave_scrollback.assert_not_called()
+        self.run.assert_not_called()
+
+    def check_replacement_during_folder_lookup(self, text):
+        def folder_note(*_):
+            nonlocal newer
+            newer = self.replace_ask()
+            return ''
+
+        newer = None
+        self.folder_note.side_effect = folder_note
+        self.assert_refused_before_submit(self.submit(text))
+        self.assertIsNotNone(newer)
+        self.assertEqual(self.store.ask('%7', 'thread-a'), newer)
+
+    def test_ask_replaced_during_folder_lookup_sends_nothing(self):
+        self.check_replacement_during_folder_lookup('Use plan A.')
+
+    def test_bypass_ask_replaced_during_folder_lookup_sends_nothing(self):
+        self.check_replacement_during_folder_lookup('send: Use plan A.')
+        self.worker.assert_not_called()
+
+    def test_ask_cleared_during_folder_lookup_sends_nothing(self):
+        def folder_note(*_):
+            self.assertFalse(self.store.lock.locked())
+            self.assertTrue(self.store.clear('%7', 'thread-a', ask_id=self.target['ask_id']))
+            return ''
+
+        self.folder_note.side_effect = folder_note
+        self.assert_refused_before_submit(self.submit())
+        self.assertIsNone(self.store.ask('%7', 'thread-a'))
+
+    def test_ask_replaced_during_load_buffer_sends_nothing(self):
+        def run(command, **_):
+            nonlocal newer
+            if command[1] == 'load-buffer':
+                newer = self.replace_ask()
+
+        newer = None
+        self.run.side_effect = run
+        self.assert_stale(self.submit())
+        self.prepare.assert_called_once()
+        self.assertIsNotNone(newer)
+        self.assertEqual(self.store.ask('%7', 'thread-a'), newer)
+
+    def test_current_ask_holds_lock_only_during_paste_then_clears(self):
+        def run(command, **_):
+            self.assertEqual(self.store.lock.locked(), command[1] == 'paste-buffer')
+
+        self.run.side_effect = run
+        self.assertEqual(self.submit()['result'], 'sent')
+        self.assertEqual([(call.args[0][1], call.args[0][-1]) for call in self.run.call_args_list
+                          if call.args[0][1] in ('paste-buffer', 'send-keys')],
+                         [('paste-buffer', '%7'), ('send-keys', 'Enter')])
+        self.assertIsNone(self.store.ask('%7', 'thread-a'))
 
 
 class EvalTest(unittest.TestCase):

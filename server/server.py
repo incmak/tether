@@ -1,6 +1,6 @@
 """Mobile transcript and message bridge to one existing Codex CLI thread."""
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import nullcontext
+from contextlib import contextmanager, nullcontext
 from datetime import datetime
 from functools import partial
 import gzip
@@ -1782,10 +1782,10 @@ def friday_draft_runtime():
                                  lock=SEND_LOCK, invalidate=forget_sessions, run=subprocess.run)
 
 
-def submit(message, config=None, *, user=False):
+def submit(message, config=None, *, user=False, hold=None):
     config = config or settings()
     with SEND_LOCK:
-        submit_locked(message, config, user=user)
+        submit_locked(message, config, user=user, hold=hold)
 
 
 def _require_writable(config):
@@ -1793,14 +1793,20 @@ def _require_writable(config):
         raise RuntimeError('Messaging is unavailable for this session. Use Termius.')
 
 
-def submit_locked(message, config, *, user=False, exact=False):
+def submit_locked(message, config, *, user=False, exact=False, hold=None):
     """submit for a caller that holds SEND_LOCK already."""
+    terminal_options = {}
+    if hold is not None:
+        # Refuse before staging continuation state or leaving scrollback.
+        with hold():
+            pass
+        terminal_options['hold'] = hold
     _require_writable(config)
     wrapped, marker = (message, None) if exact else continuations.prepare(config, message)
     if marker:
         continuations.stage(config, wrapped, marker)
     started = time.time()
-    terminal_submit(config, wrapped)
+    terminal_submit(config, wrapped, **terminal_options)
     pane, thread = config['id'], helper_tabs.verified_thread(config)
     TASK_SEND_AT[pane] = time.monotonic()
     if user:
@@ -1830,7 +1836,7 @@ def task_user_delivery(entry):
         pass  # The recorded user send still invalidates the mark.
 
 
-def send_text(config, message, state=None, *, held=False, user=False, exact=False):
+def send_text(config, message, state=None, *, held=False, user=False, exact=False, hold=None):
     """The chat composer's guarded send to one pane. Returns 'queued' when the agent was working (it takes typed input
     while busy; Tether keeps no queue of its own), else 'submitted'. held: the caller already holds SEND_LOCK.
     exact: deliver an approved text without the composer's normalization or added context."""
@@ -1844,13 +1850,16 @@ def send_text(config, message, state=None, *, held=False, user=False, exact=Fals
     if not exact:
         note = '' if message.strip().startswith(('/', '!')) else shell_log.folder_note(config['id'], agent_folder(config))
         message = note + message.strip()
+    options = {'user': user}
+    if hold is not None:
+        options['hold'] = hold
     if exact:
         with nullcontext() if held else SEND_LOCK:
-            submit_locked(message, config, user=user, exact=True)
+            submit_locked(message, config, exact=True, **options)
     elif held:
-        submit_locked(message, config, user=user)
+        submit_locked(message, config, **options)
     else:
-        submit(message, config, user=user)
+        submit(message, config, **options)
     if wants_reply:  # Codex answers its slash commands on the terminal only
         threading.Thread(target=terminal_replies.record, args=(config, before, capture), daemon=True).start()
     return 'queued' if state == 'Working' else 'submitted'
@@ -1901,8 +1910,15 @@ def teams_answer(text, item, *, classify=call_commands.classify, clock=time.time
     stale_result = {'pane': pane, 'result': 'failed', 'reason': stale_reason}
 
     def current_ask():
-        ask = attention.STORE.ask(pane, thread)
-        return ask is not None and ask['id'] == ask_id
+        with attention.STORE.holding(pane, thread, ask_id) as current:
+            return current
+
+    @contextmanager
+    def hold():
+        with attention.STORE.holding(pane, thread, ask_id) as current:
+            if not current:
+                raise RuntimeError(stale_reason)
+            yield
 
     # Refuse an old card before the command model runs: an unsure or busy result would post a new reply box
     # for the old ask. The checks under SEND_LOCK below still catch a newer ask that arrives meanwhile.
@@ -1938,7 +1954,7 @@ def teams_answer(text, item, *, classify=call_commands.classify, clock=time.time
     def send(entry, message, state):
         if not current_ask():
             raise RuntimeError(stale_reason)
-        return send_text(entry, message, state, user=True, held=True)
+        return send_text(entry, message, state, user=True, held=True, hold=hold)
 
     with SEND_LOCK:
         result = broadcast.deliver(text, [item], entries=sessions, status=live_status, send=send)['results'][0]

@@ -1,4 +1,5 @@
 """Guarded input and visible permission prompts for live agent tmux panes."""
+from contextlib import nullcontext
 import hashlib
 import json
 import os
@@ -1878,7 +1879,8 @@ def leave_scrollback(entry, run=subprocess.run):
 CLAUDE_PASTE_PLACEHOLDER = re.compile(r'^\[(?:Image #\d+\]|Pasted text #\d+)')
 
 
-def submit(entry, message, run=subprocess.run):
+def submit(entry, message, run=subprocess.run, *, hold=None):
+    """The first paste is the commit point. The Enter that follows runs outside the hold."""
     if any(ord(c) < 32 and c not in '\n\t' or ord(c) == 127 for c in message):
         raise RuntimeError('The message contains terminal control characters.')
     leave_scrollback(entry, run)
@@ -1903,7 +1905,9 @@ def submit(entry, message, run=subprocess.run):
                 empty_prompt(entry, run)
             elif approval(capture(entry, run)):
                 raise RuntimeError('An approval appeared during delivery. Check Termius before retrying.')
-            run([paths.TMUX, 'paste-buffer', '-p', '-d', '-b', buffer, '-t', entry['id']], check=True, capture_output=True, timeout=5)
+            with hold() if index == 0 and hold is not None else nullcontext():
+                run([paths.TMUX, 'paste-buffer', '-p', '-d', '-b', buffer, '-t', entry['id']],
+                    check=True, capture_output=True, timeout=5)
         verify(entry, run)
         if approval(capture(entry, run)):
             raise RuntimeError('An approval appeared during delivery. Check Termius before retrying.')

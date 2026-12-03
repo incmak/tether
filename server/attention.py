@@ -7,6 +7,7 @@ when the conversation returns to a live pane. Opening the tab only marks it open
 Urgent asks get a three-minute grace period before an unopened ask can send a Teams ping.
 The state lives in one JSON file (paths.ATTENTION), written atomically, so asks survive a restart.
 """
+from contextlib import contextmanager
 from datetime import datetime
 import hashlib
 import json
@@ -250,6 +251,16 @@ class Attention:
         with self.lock:
             ask = self.asks.get(pane)
             return self.public(ask) if ask and (ask.get('thread') or None) == (thread or None) else None
+
+    @contextmanager
+    def holding(self, pane, thread, ask_id):
+        """Hold the lock and report whether the ask is current.
+
+        Keep the body short (one tmux call). Do not call other Attention methods because the lock is not reentrant.
+        """
+        with self.lock:
+            ask = self.asks.get(pane)
+            yield ask is not None and (ask.get('thread') or None) == (thread or None) and ask['id'] == ask_id
 
     def reply_identity(self, pane, thread):
         """The open reply ask and its transcript turn, read together."""

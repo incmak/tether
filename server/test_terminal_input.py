@@ -1,5 +1,6 @@
 """Permissions attention and guarded retry keys use saved screens and mocked writes."""
 import unittest_isolated  # noqa: F401  (B290: isolate before fixtures)
+from contextlib import contextmanager
 import io
 import json
 from pathlib import Path
@@ -51,6 +52,36 @@ class CodexImageSubmitTests(unittest.TestCase):
                                   ('load', ' '), ('paste', '%45'),
                                   ('load', images[1]), ('paste', '%45'),
                                   ('load', ' ' + prompt), ('paste', '%45'), ('key', 'Enter')])
+
+    def test_rejected_hold_prevents_paste_and_enter(self):
+        @contextmanager
+        def hold():
+            raise RuntimeError('The ask is stale.')
+            yield
+
+        run = Mock()
+        with self.assertRaisesRegex(RuntimeError, 'The ask is stale.'):
+            terminal.submit(self.entry, 'Use plan A.', run, hold=hold)
+
+        self.assertEqual([call.args[0][1] for call in run.call_args_list], ['load-buffer', 'delete-buffer'])
+
+    def test_hold_wraps_only_the_first_paste_of_multiple_parts(self):
+        events = []
+
+        @contextmanager
+        def hold():
+            events.append('hold')
+            yield
+            events.append('release')
+
+        def run(command, **_):
+            events.append(command[1])
+
+        terminal.submit(self.entry, ' '.join([*self.images, 'What is the progress?']), run, hold=hold)
+
+        self.assertEqual(events, ['load-buffer', 'hold', 'paste-buffer', 'release',
+                                  'load-buffer', 'paste-buffer', 'load-buffer', 'paste-buffer',
+                                  'load-buffer', 'paste-buffer', 'send-keys', 'delete-buffer'])
 
     def test_sends_second_enter_if_the_same_attachment_draft_remains(self):
         visible = ['[Image #1]  What is the progress?']
