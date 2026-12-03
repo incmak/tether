@@ -265,10 +265,12 @@ async function main() {
       const D = { at: 1, text: 'B' }, E = { at: 1, text: 'C' }, T = { at: 1, text: 'Twin' }
       const U = { at: 1, text: 'U' }, X = { at: 3, text: 'X' }, Z = { at: 9, text: 'Z' }
       const Y = { at: 10, text: 'Y' }
+      const W = { at: 11, text: 'W' }
       const t1 = notes => topic('T1', 'Urgent Call Spec', notes)
       const t2 = topic('T2', 'Blog ideas', [Z])
       const t2zy = topic('T2', 'Blog ideas', [Z, Y])
       const t2y = topic('T2', 'Blog ideas', [Y])
+      const t3w = topic('T3', 'Garden plan', [W])
       const drops = [
         { name: 'focus follows B after dropping A', notes: [A, B, C], tapped: 1, next: 'B', label: 'Remove note 1' },
         { name: 'focus follows C after dropping B', notes: [A, B, C], tapped: 2, next: 'C', label: 'Remove note 2' },
@@ -397,6 +399,30 @@ async function main() {
           start: [t1([A, B]), t2zy], tapped: 'clear', rest: [t2y], expected: ['BODY', 'Y'] },
         { name: 'clearing a topic focuses Z when it stays the next topic’s first note',
           start: [t1([A, B]), t2zy], tapped: 'clear', rest: [t2zy], expected: ['BODY', 'Z'] },
+        { name: 'clearing a topic focuses Z when T2 shows in flight',
+          start: [t1([A, B])], tapped: 'clear', moves: [['list', [t1([A, B]), t2]]], rest: [t2], expected: ['BODY', 'BODY', 'Z'] },
+        { name: 'dropping the only note focuses Z when T2 shows in flight',
+          start: [t1([A])], tapped: 1, moves: [['list', [t1([A]), t2]]], rest: [t2], expected: ['BODY', 'BODY', 'Z'] },
+        { name: 'clearing a topic focuses W when T3 replaces T2 in flight',
+          start: [t1([A, B]), t2], tapped: 'clear', moves: [['list', [t1([A, B]), t3w]]], rest: [t3w], expected: ['BODY', 'BODY', 'W'] },
+        { name: 'dropping the only note focuses W when T3 replaces T2 in flight',
+          start: [t1([A]), t2], tapped: 1, moves: [['list', [t1([A]), t3w]]], rest: [t3w], expected: ['BODY', 'BODY', 'W'] },
+        { name: 'clearing a topic focuses W when T3 shows before it in flight',
+          start: [t1([A, B])], tapped: 'clear', moves: [['list', [t3w, t1([A, B])]]], rest: [t3w], expected: ['BODY', 'BODY', 'W'] },
+        { name: 'clearing a topic focuses Z, the later topic, when T3 shows before it in flight',
+          start: [t1([A, B]), t2], tapped: 'clear', moves: [['list', [t3w, t1([A, B]), t2]]], rest: [t3w, t2],
+          expected: ['BODY', 'BODY', 'Z'] },
+        { name: 'clearing a topic keeps the old order when another client removes it in flight',
+          start: [t1([A, B]), t2], tapped: 'clear', moves: [['list', [t3w, t2]]], rest: [t3w, t2], expected: ['BODY', 'BODY', 'Z'] },
+        { name: 'control: clearing a topic focuses Z when T3 shows in flight and goes before the answer',
+          start: [t1([A, B]), t2], tapped: 'clear', moves: [['list', [t1([A, B]), t3w, t2]]], rest: [t2], expected: ['BODY', 'BODY', 'Z'] },
+        { name: 'control: a failed clear keeps focus on its Clear topic when T3 shows in flight',
+          start: [t1([A, B])], tapped: 'clear', moves: [['list', [t1([A, B]), t3w]]], fail: true, rest: [t1([A, B]), t3w],
+          expected: ['BODY', 'BODY', 'clear'], label: 'Urgent Call Spec', alert: 'Tether took too long to answer.' },
+        { name: 'control: clearing a topic focuses the sheet when T3 shows only in the drop refresh',
+          start: [t1([A, B])], tapped: 'clear', rest: [t3w], expected: ['BODY', 'sheet'] },
+        { name: 'control: clearing a topic focuses the sheet when a refresh during the drop refresh ends it with the unseen T3',
+          start: [t1([A, B])], tapped: 'clear', wait: [['list', [t3w]]], rest: [t3w], expected: ['BODY', 'sheet', 'sheet'] },
         // B520: overlapping refreshes share one read, and the newest answer ends them all. A refresh during the drop
         // refresh therefore ends the drop refresh with its list, and the drop plan applies at once (step 2). A note that
         // first shows in that list was never on screen before the plan, so it does not get focus (decision 11).
@@ -426,7 +452,7 @@ async function main() {
           return { name: at.closest('li').querySelector('span').textContent, label: at.getAttribute('aria-label') }
         }
         if (at.matches('.live-held-x')) return { name: 'close' }
-        if (at.matches('.live-held-clear')) return { name: 'clear' }
+        if (at.matches('.live-held-clear')) return { name: 'clear', label: at.closest('section')?.getAttribute('aria-label') }
         if (at.matches('.live-held-chip')) return { name: 'chip' }
         if (at.matches('.live-held-sheet')) return { name: 'sheet' }
         if (at.matches('.live-held-draft-text')) return { name: `draft ${at.closest('[data-draft]').dataset.draft}` }

@@ -18,11 +18,26 @@ function load(file, imports = {}, globals = {}) {
 
 const imports = { './api': { errorText: error => error.message } }
 const { chipLabel, closeDraft, dropNotes, editPrompt, makePrompt, sendPrompt } = load('fridayNotes.ts', imports)
-const { followNote, placeAfterDrop, withAppended } = load('heldNoteFocus.ts')
+const { followNote, otherTopics, placeAfterDrop, withAppended } = load('heldNoteFocus.ts')
 const docs = { id: 'T1', title: 'Docs', chat: '', state: 'open', notes: [{ text: 'Keep this.', at: 100 }] }
 const api = {
   id: 'T2', title: 'API', chat: '', state: 'open',
   notes: [{ text: 'Use port 8080.', at: 101 }, { text: 'Keep the route.', at: 102 }],
+}
+
+for (const [name, ids, id, old, expected] of [
+  ['puts later topics before earlier topics', ['T1', 'T2', 'T3'], 'T2', undefined, ['T3', 'T1']],
+  ['keeps the list order after the first topic', ['T1', 'T2', 'T3'], 'T1', ['T3', 'T2'], ['T2', 'T3']],
+  ['puts the nearest earlier topic first after dropping the last topic', ['T1', 'T2', 'T3'], 'T3', undefined, ['T2', 'T1']],
+  ['has no fallback after dropping the only topic', ['T1'], 'T1', undefined, []],
+  ['includes a new topic before the dropped topic', ['T3', 'T1'], 'T1', undefined, ['T3']],
+  ['keeps the old order and appends new topics when the dropped topic is gone', ['T3', 'T2'], 'T1', ['T2'], ['T2', 'T3']],
+  ['skips missing old topics when the dropped topic is gone', ['T3'], 'T1', ['T2'], ['T3']],
+  ['has no fallback when the list is empty', [], 'T1', ['T2'], []],
+]) {
+  test(`otherTopics ${name}`, () => {
+    assert.deepEqual(Array.from(otherTopics(ids, id, old)), expected)
+  })
 }
 
 const twin = { at: 1, text: 'Twin' }

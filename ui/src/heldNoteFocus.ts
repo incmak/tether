@@ -60,3 +60,11 @@ export function placeAfterDrop(before: FitNote[], after: FitNote[], tapped: numb
   }
   return followNote(rest, after, order.slice(1).map(k => k > tapped ? k - 1 : k))
 }
+
+export function otherTopics(ids: string[], id: string, old: string[] = []): string[] {
+  const index = ids.indexOf(id)
+  // Try later topics, then earlier topics from nearest to farthest.
+  if (index >= 0) return [...ids.slice(index + 1), ...ids.slice(0, index).reverse()]
+  // If the dropped topic is gone, keep the order of the topics that remain and append new ones.
+  return [...old.filter(item => ids.includes(item)), ...ids.filter(item => !old.includes(item))]
+}

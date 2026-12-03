@@ -4,10 +4,11 @@ import { StickyNote, X } from 'lucide-react'
 import { errorText, type Api } from './api'
 import { chipLabel, NOTES_PATH as PATH, type HeldTopic } from './fridayNotes'
 import { HeldDraft } from './HeldDraft'
-import { placeAfterDrop, withAppended } from './heldNoteFocus'
+import { otherTopics, placeAfterDrop, withAppended } from './heldNoteFocus'
 type HeldNote = HeldTopic['notes'][number]
 // `moved`: focus moved on purpose while the drop was in flight.
 type FocusPlan = {
+  from: string
   topic?: { id: string; before: HeldNote[]; tapped: number; dropped: boolean }
   keys: string[]
   otherIds: string[]
@@ -72,10 +73,15 @@ export function HeldNotes({ api, topics, refresh, onEmpty, show }: Props) {
   }
 
   useLayoutEffect(() => {
-    const dropping = inFlight.current?.topic
-    if (dropping) {
-      const topic = topics.find(item => item.id === dropping.id)
-      if (topic) dropping.before = withAppended(dropping.before, topic.notes)
+    const dropPlan = inFlight.current
+    if (dropPlan) {
+      // Follow the topic order and notes the user sees while the drop is in flight.
+      dropPlan.otherIds = otherTopics(topics.map(topic => topic.id), dropPlan.from, dropPlan.otherIds)
+      const dropping = dropPlan.topic
+      if (dropping) {
+        const topic = topics.find(item => item.id === dropping.id)
+        if (topic) dropping.before = withAppended(dropping.before, topic.notes)
+      }
     }
     if (busy) return
     let plan = focusNext.current
@@ -109,7 +115,12 @@ export function HeldNotes({ api, topics, refresh, onEmpty, show }: Props) {
       // Focus that left the widget clears focusInside, and a refresh must not pull it back.
       const last = lastNote.current
       if (!last || !focusInside.current || !sheet.current) return
-      plan = { topic: { id: last.id, before: last.notes, tapped: last.index, dropped: false }, keys: [], otherIds: [] }
+      plan = {
+        from: last.id,
+        topic: { id: last.id, before: last.notes, tapped: last.index, dropped: false },
+        keys: [],
+        otherIds: [],
+      }
     }
     let keys = plan.keys
     const wanted = plan.topic
@@ -192,13 +203,13 @@ export function HeldNotes({ api, topics, refresh, onEmpty, show }: Props) {
   if (!topics.length) return null
   const { lead, count } = chipLabel(topics)
 
-  // Focus order after a remove: the tapped note if it is still there, later notes, earlier notes,
-  // this topic's clear button, then the other topics.
+  // Try the tapped note, later notes, earlier notes, this topic's clear button, then the other topics.
   function afterRemove(topicIndex: number, noteIndex?: number): FocusPlan {
     const topic = topics[topicIndex]
     const plan: FocusPlan = {
+      from: topic.id,
       keys: [],
-      otherIds: [...topics.slice(topicIndex + 1), ...topics.slice(0, topicIndex).reverse()].map(other => other.id),
+      otherIds: otherTopics(topics.map(item => item.id), topic.id),
     }
     if (noteIndex !== undefined) {
       plan.topic = { id: topic.id, before: topic.notes, tapped: noteIndex, dropped: true }
