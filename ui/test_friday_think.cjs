@@ -144,16 +144,18 @@ const settle = () => new Promise(resolve => realTimeout(resolve, 20))
     assert.strictEqual(spoken.length, 1)
   } finally { restore() }
 
-  // A recovered say starts at its saved turn. Browser success and server recovery can overlap.
+  // A is spoken before its receipt reaches the server. B's first watch is lost, then sent again before C.
   const restoreWatchTimers = fastTimers()
   const spoken = [], starts = []
-  let savedTurns = [turn(1, 'Old.', { short: 'Old.', short_cut: false }), turn(2, 'A.', { short: 'A.', short_cut: false })]
+  let savedTurns = [turn(1, 'A.', { short: 'A.', short_cut: false })]
   const watch = think.createThinkWatch(async () => ({ open: 'T1', chats: [chat({ turns: savedTurns })] }), text => spoken.push(text))
   const start = (id, n) => { starts.push([id, n]); watch.start(id, n) }
   const friday = setup({ onThinkWatch: start })
   const message = d => friday.serverMessage({ t: 'think_watch', d })
   const receipts = () => friday.sent.filter(({ t }) => t === 'think_watch_started')
-  const receipt = { t: 'think_watch_started', d: { id: 'T1', n: 2 } }
+  const watchA = { id: 'T1', n: 1 }, watchB = { id: 'T1', n: 2 }
+  const receiptA = { t: 'think_watch_started', d: watchA }
+  const receiptB = { t: 'think_watch_started', d: watchB }
   try {
     await friday.agent.open()
     friday.channel({ readyState: 'open' })
@@ -162,34 +164,38 @@ const settle = () => new Promise(resolve => realTimeout(resolve, 20))
     assert.deepStrictEqual(starts, [])
     assert.deepStrictEqual(receipts(), [])
 
-    message({ id: 'T1', n: 2 })
-    assert.deepStrictEqual(receipts(), [receipt])
+    message(watchA)
+    assert.deepStrictEqual(receipts(), [receiptA])
     await new Promise(setImmediate)
-    assert.deepStrictEqual(starts, [['T1', 2]])
+    assert.deepStrictEqual(starts, [['T1', 1]])
     assert.deepStrictEqual(spoken, ['Claude: A.'])
 
-    start('T1', 2)
+    start('T1', 1)
     await new Promise(setImmediate)
     assert.deepStrictEqual(spoken, ['Claude: A.'], 'the browser watch cannot speak A again')
 
     friday.channel({ readyState: 'closed' })
-    message({ id: 'T1', n: 2 })
-    assert.deepStrictEqual(receipts(), [receipt])
+    message(watchA)
+    assert.deepStrictEqual(receipts(), [receiptA])
     friday.channel({ readyState: 'open' })
-    message({ id: 'T1', n: 2 })
-    assert.deepStrictEqual(receipts(), [receipt, receipt])
-
-    savedTurns = [...savedTurns, turn(3, 'B.', { short: 'B.', short_cut: false })]
-    const sayB = await think.thinkSay(async () => ({ id: 'T1', n: 3, state: 'thinking' }),
-      { id: 'T1', pane: '%5', thread: 'th', text: 'B', ticket: 'b-ticket' }, start)
-    assert.strictEqual(sayB.ok, true)
+    message(watchA)
+    assert.deepStrictEqual(receipts(), [receiptA, receiptA])
     await new Promise(setImmediate)
-    assert.deepStrictEqual(spoken, ['Claude: A.', 'Claude: B.'])
+    assert.deepStrictEqual(spoken, ['Claude: A.'])
+
+    savedTurns = [...savedTurns, turn(2, 'B.', { short: 'B.', short_cut: false }), turn(3, 'C.', { short: 'C.', short_cut: false })]
+    message(watchB)
+    message(watchB)
+    const sayC = await think.thinkSay(async () => ({ id: 'T1', n: 3, state: 'thinking' }),
+      { id: 'T1', pane: '%5', thread: 'th', text: 'C', ticket: 'c-ticket' }, start)
+    assert.strictEqual(sayC.ok, true)
+    await new Promise(setImmediate)
+    assert.deepStrictEqual(spoken, ['Claude: A.', 'Claude: B.', 'Claude: C.'])
 
     friday.agent.close()
     message({ id: 'T1', n: 4 })
-    assert.deepStrictEqual(starts, [['T1', 2], ['T1', 2], ['T1', 2], ['T1', 2], ['T1', 3]])
-    assert.deepStrictEqual(receipts(), [receipt, receipt])
+    assert.deepStrictEqual(starts, [['T1', 1], ['T1', 1], ['T1', 1], ['T1', 1], ['T1', 2], ['T1', 2], ['T1', 3]])
+    assert.deepStrictEqual(receipts(), [receiptA, receiptA, receiptB, receiptB])
   } finally {
     friday.agent.close()
     watch.clear()

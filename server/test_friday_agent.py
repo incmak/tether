@@ -4295,6 +4295,51 @@ class FridayAPITests(unittest.IsolatedAsyncioTestCase):
     async def test_think_say_retries_the_words_only_after_revocation(self):
         await self.check_thinking_say_after_interruption({'error': 'Failed to fetch'}, 'A B', outcome='revoked')
 
+    async def test_late_think_watch_receipt_keeps_the_later_failed_send_pending(self):
+        grant = dict(id='T1', pane='%12', thread='actual-thread', role=friday.THINK_ROLE)
+        live = dict(grant, state='ready', role_ok=True)
+        watch_a, watch_b = ({'id': 'T1', 'n': n} for n in (1, 2))
+        events, pending_after_receipts = [], []
+
+        def mock_send(session):
+            if events:
+                return
+
+            async def send(message):
+                if message['t'] != 'think_watch':
+                    return
+                watch = message['d']
+                if watch == watch_b and ('failed', watch_b) not in events:
+                    events.append(('failed', watch))
+                    raise OSError('Channel unavailable')
+                events.append(('watch', watch))
+
+            session.rtvi.send_server_message = send
+
+        def result(args):
+            text = args['text']
+            events.append(('dispatch', text))
+            return {'ok': True, 'n': 3} if text == 'C' else {'error': 'Failed to fetch'}
+
+        async def check_run(number, session, finish_first):
+            if number == 1:
+                for _ in range(2):  # A's late receipt, then a duplicate.
+                    await session.client_message('think_watch_started', watch_a)
+                    pending_after_receipts.append(list(grant.get('pending_watches', [])))
+
+        with patch.object(friday, 'resolve_think_grant', return_value=live), patch.object(
+                friday, 'mint_think_ticket', return_value='test-ticket'), patch.object(
+                friday, 'resolve_think_ticket', side_effect=[('accepted', 1), ('accepted', 2)]):
+            await self.tool_flow('A', [('', 1, [('think_say', {'text': text}, result)]) for text in ('A', 'B', 'C')],
+                                 think_grant=grant, next_speech=('B', 'C'), before_tool_calls=mock_send,
+                                 after_tool_calls=check_run)
+        self.assertEqual(events, [
+            ('dispatch', 'A'), ('watch', watch_a), ('watch', watch_a), ('watch', watch_a),
+            ('dispatch', 'B'), ('watch', watch_a), ('failed', watch_b),
+            ('watch', watch_b), ('watch', watch_b), ('dispatch', 'C'),
+        ])
+        self.assertEqual(pending_after_receipts, [[watch_b], [watch_b]])
+
     async def test_recovered_think_watch_retries_failed_send_before_later_relay(self):
         grant = dict(id='T1', pane='%12', thread='actual-thread', role=friday.THINK_ROLE)
         live = dict(grant, state='ready', role_ok=True)
@@ -4320,10 +4365,10 @@ class FridayAPITests(unittest.IsolatedAsyncioTestCase):
             if number == 0:
                 self.assertEqual(grant['speech_boundary']['content'], 'A')
                 self.assertNotIn('relay_inflight', grant)
-                self.assertEqual(grant.get('pending_watch'), watch)
+                self.assertEqual(grant.get('pending_watches'), [watch])
             elif number == 1:
                 await session.client_message('think_watch_started', watch)
-                self.assertNotIn('pending_watch', grant)
+                self.assertNotIn('pending_watches', grant)
 
         with patch.object(friday, 'resolve_think_grant', return_value=live), patch.object(
                 friday, 'mint_think_ticket', return_value='test-ticket'), patch.object(
@@ -4344,13 +4389,13 @@ class FridayAPITests(unittest.IsolatedAsyncioTestCase):
             if number == 0:
                 session.rtvi.send_server_message = AsyncMock(wraps=session.rtvi.send_server_message)
                 for stale in ({'id': 'T2', 'n': 2}, {'id': 'T1', 'n': 3}, {'id': 'T1', 'n': 2.0},
-                              {'id': 'T1', 'n': '2'}, {'id': [], 'n': 2}, None):
+                              {'id': 'T1', 'n': '2'}, {'id': 'T1', 'n': True}, {'id': [], 'n': 2}, None):
                     await session.client_message('think_watch_started', stale)
-                    self.assertEqual(grant.get('pending_watch'), watch)
+                    self.assertEqual(grant.get('pending_watches'), [watch])
             elif number == 1:
                 session.rtvi.send_server_message.assert_awaited_once_with(message)
                 await session.client_message('think_watch_started', watch)
-                self.assertNotIn('pending_watch', grant)
+                self.assertNotIn('pending_watches', grant)
 
         with patch.object(friday, 'resolve_think_grant', return_value=live), patch.object(
                 friday, 'mint_think_ticket', return_value='test-ticket'), patch.object(
@@ -4364,12 +4409,16 @@ class FridayAPITests(unittest.IsolatedAsyncioTestCase):
         grant = dict(id='T1', pane='%12', thread='actual-thread', role=friday.THINK_ROLE)
         live = dict(grant, state='ready', role_ok=True)
         lost = {'error': 'Failed to fetch'}
+        watch_a, watch_b = ({'id': 'T1', 'n': n} for n in (2, 4))
 
         async def check_run(number, session, finish_first):
             if number == 1:
                 self.assertEqual(grant['speech_boundary']['content'], 'B')
-                await session.client_message('think_watch_started', {'id': 'T1', 'n': 4})
-                self.assertEqual(grant.get('pending_watch'), {'id': 'T1', 'n': 2})
+                self.assertEqual(grant.get('pending_watches'), [watch_a, watch_b])
+                await session.client_message('think_watch_started', watch_b)
+                self.assertEqual(grant.get('pending_watches'), [watch_a])
+                await session.client_message('think_watch_started', watch_a)
+                self.assertNotIn('pending_watches', grant)
 
         with patch.object(friday, 'resolve_think_grant', return_value=live), patch.object(
                 friday, 'mint_think_ticket', return_value='test-ticket'), patch.object(
@@ -4379,17 +4428,32 @@ class FridayAPITests(unittest.IsolatedAsyncioTestCase):
                 after_tool_calls=check_run)
         watches = [frame[1]['d']['n'] for frame in frames
                    if isinstance(frame, tuple) and frame[0] == 'page' and frame[1]['t'] == 'think_watch']
-        self.assertEqual(watches, [2, 2, 2, 2])
+        self.assertEqual(watches, [2, 2, 2, 2, 4])
 
-    async def test_cleared_think_grant_drops_pending_watch(self):
+    async def test_recovery_sends_distinct_pending_watches_in_turn_order(self):
+        grant = dict(id='T1', pane='%12', thread='actual-thread', role=friday.THINK_ROLE)
+        live = dict(grant, state='ready', role_ok=True)
+        lost = {'error': 'Failed to fetch'}
+
+        with patch.object(friday, 'resolve_think_grant', return_value=live), patch.object(
+                friday, 'mint_think_ticket', return_value='test-ticket'), patch.object(
+                friday, 'resolve_think_ticket', side_effect=[('accepted', 4), ('accepted', 2), ('accepted', 2)]):
+            _, frames = await self.tool_flow('A', [('', 1, [('think_say', {'text': text}, lost)]) for text in ('A', 'B', 'C')],
+                                             think_grant=grant, next_speech=('B', 'C'))
+        watches = [frame[1]['d']['n'] for frame in frames
+                   if isinstance(frame, tuple) and frame[0] == 'page' and frame[1]['t'] == 'think_watch']
+        self.assertEqual(watches, [4, 4, 4, 2, 4, 2, 4, 2, 4, 2, 4])
+        self.assertCountEqual(grant.get('pending_watches', []), [{'id': 'T1', 'n': 2}, {'id': 'T1', 'n': 4}])
+
+    async def test_cleared_think_grant_drops_all_pending_watches(self):
         grant = dict(id='T1')
 
         async def clear_grant(number, session, finish_first):
             if number == 0:
-                grant['pending_watch'] = {'id': 'T1', 'n': 2}
+                grant['pending_watches'] = [{'id': 'T1', 'n': 2}, {'id': 'T1', 'n': 4}]
                 await session.clear_think_grant(grant)
                 self.assertIsNone(session.think_grant)
-                self.assertNotIn('pending_watch', grant)
+                self.assertNotIn('pending_watches', grant)
 
         _, frames = await self.tool_flow('A', [('', 1, []), ('', 1, [])], next_speech='B',
                                          after_tool_calls=clear_grant, think_grant=grant)
