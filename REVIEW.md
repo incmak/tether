@@ -69,3 +69,11 @@ An approval counts only for the commit in the request.
 
 Tether stops after 3 reviews that still find blocking problems and asks the user. Put every blocking finding in the first
 review. Do not hold findings back for a later round.
+
+Start your reply with `DEFERRED` when there is nothing to review. Give the reason in one line. For example, the work
+did not change and your last verdict still applies, or the worker says the work is not ready. Put no findings in a
+`DEFERRED` reply.
+
+Tether counts no round for a deferral. It asks again after the next commit. If the request says no file and no commit
+changed, Tether asks again when a file or the commit changes. After 3 deferrals in a row, the next one counts as a
+review round.
