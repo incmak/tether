@@ -97,7 +97,8 @@ export function CommandCenterCard({ center, disabled, onAction }: { center: Comm
     {busy === `scroll-${direction}` ? 'Loading…' : direction === 'Up' ? '↑ More tasks above' : '↓ More tasks below'}</button></li>
   const details = center.details
   // Codex starts a new task in the marked task's folder (checked live on 0.172.0). The details pane names it.
-  const project = selected ? details?.blocks.find(block => block.label === 'Project')?.text ?? null : null
+  // The server sets the folder only when the frame proves the Project path ended (B832 review 7).
+  const project = center.new_folder
   const folder = project?.replace(/\/+$/, '').split('/').pop()
   return <div className="dlg-card cc-card">
     {filters}
@@ -111,7 +112,7 @@ export function CommandCenterCard({ center, disabled, onAction }: { center: Comm
     </div>
     {/* Why a key is off, next to the keys. */}
     {refusal && <p id={`${why}-open`} className="dlg-text dim cc-why">{refusal}</p>}
-    {!project && <p id={`${why}-new`} className="dlg-text dim cc-why">Codex does not show which folder a new task starts in. Mark a task, or widen the terminal so Codex shows its details.</p>}
+    {!project && center.new_refusal && <p id={`${why}-new`} className="dlg-text dim cc-why">{center.new_refusal}</p>}
     {error}
     <div className={details ? "cc-body" : "cc-body solo"}>
       <ul ref={list} className="dlg-list cc-list" aria-label={filter ? `Tasks: ${filter}` : 'Tasks'} onKeyDown={rovingRows} onFocus={roving.onFocus}>

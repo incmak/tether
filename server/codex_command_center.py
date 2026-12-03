@@ -95,7 +95,8 @@ def _frame(state, group=None, filters=None, *, sections=None, more_above=False, 
     layout = [(section['title'], [(row['name'], row['status']) for row in section['rows']]) for section in sections]
     digest = hashlib.sha256(json.dumps([state, group, selected, layout], ensure_ascii=True).encode()).hexdigest()
     return dict(state=state, group=group, filters=filters, sections=sections, more_above=more_above,
-                more_below=more_below, show_more=show_more, details=details, back=back, digest=digest, message=message)
+                more_below=more_below, show_more=show_more, details=details, back=back, digest=digest, message=message,
+                new_folder=None, new_refusal=None)
 
 
 def _details(rows):
@@ -117,7 +118,9 @@ def _details(rows):
     block = []
     label = None
 
-    def finish_block():
+    def finish_block(ended):
+        # ended: a field or the next block label follows inside the pane. Codex 0.172.0 draws no closing border, and a
+        # short pane cuts a wrapped value with no marker, so a block that runs to the pane's last row may go on.
         if label is not None:
             separator = '' if label in ('Project', 'Branch') else ' '
             # A blank row inside a block (Last message, Prompt) starts a new paragraph.
@@ -128,26 +131,26 @@ def _details(rows):
                 elif lines:
                     paragraphs.append(separator.join(lines))
                     lines = []
-            blocks.append({'label': label, 'text': '\n\n'.join(paragraphs)})
+            blocks.append({'label': label, 'text': '\n\n'.join(paragraphs), 'complete': ended})
             block.clear()
 
     for text, styles in rows[1:]:
         field = FIELD.fullmatch(text)
         if field and _styled(text[:field.end(1) + 1], styles, 'dim'):
-            finish_block()
+            finish_block(True)
             label = None
             fields.append({'label': field[1], 'value': field[2]})
         elif not text:
             if label is not None:
                 block.append('')
         elif _styled(text, styles, 'dim') and text != '…':
-            finish_block()
+            finish_block(True)
             label = text
         elif label is not None:
             block.append(text)
         else:
             return None
-    finish_block()
+    finish_block(False)
     if any(not item['text'] for item in blocks):
         return None
     title = ' '.join(title)
@@ -155,6 +158,22 @@ def _details(rows):
     content.extend((field['label'], field['value']) for field in fields if field['label'] != 'Tokens')
     identity = hashlib.sha256(json.dumps(content, ensure_ascii=True).encode()).hexdigest()
     return dict(title=title, status=status[2:], fields=fields, blocks=blocks, identity=identity)
+
+
+def _new_target(center):
+    """The folder New starts in, or why Tether cannot tell: (folder, None) or (None, reason).
+
+    Codex starts a new task in the marked task's folder. The details Project block names it, and it counts only when the
+    frame proves the block ended (see _details): a cut path would name another folder.
+    """
+    details = center['details']
+    marked_task = any(row_key is not None and selected for row_key, selected in _positions(center))
+    block = next((block for block in details['blocks'] if block['label'] == 'Project'), None) if details and marked_task else None
+    if block is None:
+        return None, 'Codex does not show which folder a new task starts in. Mark a task, or widen the terminal so Codex shows its details'
+    if not block['complete']:
+        return None, 'Codex does not show the whole folder of the marked task. Make the terminal taller'
+    return block['text'], None
 
 
 def _block_text(blocks, label):
@@ -256,6 +275,9 @@ def _list(rows, group, filters, footer):
     for section in sections:
         for row in section['rows']:
             row['open_refusal'] = OPEN_REFUSAL
+    # The card offers New only for the folder act() will accept, and otherwise shows the same reason.
+    folder, refusal = _new_target(center)
+    center.update(new_folder=folder, new_refusal=refusal and f'{refusal}. Use the terminal view for Codex {VERSION}.')
     return center
 
 
@@ -529,12 +551,9 @@ def act(entry, body, run=subprocess.run, sleep=time.sleep):
             result['digest'] != center['digest'] or result['show_more'] is None
             or any(chip['count'] > old for chip, old in zip(result['filters'], before))))
     elif action == 'new':
-        details = center['details']
-        marked_task = any(row_key is not None and selected for row_key, selected in _positions(center))
-        folder = _block_text(details['blocks'], 'Project') if details is not None and marked_task else None
-        if folder is None:
-            raise changed('Codex does not show which folder the new task starts in. Mark a task and '
-                          'widen the terminal so Codex shows its details, or use the terminal view.')
+        folder, refusal = _new_target(center)
+        if refusal:
+            raise changed(refusal)
         if folder != body['folder']:
             raise changed('The marked task changed. Check the folder on the New button, then try again.')
         step('n', left_center, leaving=True)

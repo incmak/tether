@@ -164,14 +164,15 @@ class ParseTests(unittest.TestCase):
             {'label': 'Tokens', 'value': '30.6K in · 110 out'},
         ])
         self.assertEqual(details['blocks'], [
-            {'label': 'Project', 'text': REPLY['section'].rstrip('/')},
-            {'label': 'Last message', 'text': 'ready'},
-            {'label': 'Prompt', 'text': 'Reply with the single word ready and do nothing else.'},
+            {'label': 'Project', 'text': REPLY['section'].rstrip('/'), 'complete': True},
+            {'label': 'Last message', 'text': 'ready', 'complete': True},
+            # Blank rows run to the pane's last row: the frame does not prove the Prompt ended.
+            {'label': 'Prompt', 'text': 'Reply with the single word ready and do nothing else.', 'complete': False},
         ])
         blocks = center.parse(frame('reference_no_thread_120'))['details']['blocks']
         self.assertEqual(blocks[:2], [
-            {'label': 'Project', 'text': '/srv/work/apps/tether-wt/b774-auto-grant-cap'},
-            {'label': 'Branch', 'text': 'b774-auto-grant-cap'},
+            {'label': 'Project', 'text': '/srv/work/apps/tether-wt/b774-auto-grant-cap', 'complete': True},
+            {'label': 'Branch', 'text': 'b774-auto-grant-cap', 'complete': True},
         ])
 
     def test_refuses_changed_chrome(self):
@@ -510,6 +511,37 @@ class ActionTests(unittest.TestCase):
                 self.action(replay, 'new', folder=folder)
                 self.assertEqual(replay.keys, ['n'])
 
+    def test_new_requires_the_whole_project_path(self):
+        # The reviewer's replay: a short pane cuts the wrapped Project path with no marker. The folder counts only when
+        # the next field or label shows after it inside the pane.
+        lines = frame('all_120').splitlines()
+        lines[3] = lines[3].replace('      \x1b[2mTasks', '  \x1b[2m↓\x1b[0m   \x1b[2mTasks', 1)
+        lines[12] = lines[12].replace('/tmp/agent-00000/s/000000000000/', '/srv/work/projects/shared/team/folder-')
+        lines[13] = lines[13].replace('scratchpad/b832-codex', 'name')
+
+        def pane(rows):
+            return selected('\n'.join(lines[:rows] + [lines[39]]), 'Build iPad tab row')
+
+        whole = '/srv/work/projects/shared/team/folder-name'
+        for label, screen, folder in (
+            ('14 rows, cut after folder-', pane(13), '/srv/work/projects/shared/team/folder-'),
+            ('path ends on the last row', pane(14), whole),
+        ):
+            with self.subTest(label=label):
+                parsed = center.parse(screen)
+                self.assertEqual((parsed['new_folder'], parsed['details']['blocks'][0]['complete']), (None, False))
+                self.assertIn('Make the terminal taller. Use the terminal view for Codex 0.172.0.', parsed['new_refusal'])
+                replay = Replay(screen, screen, frame('chat_after_new_120'))
+                with self.assertRaisesRegex(center.Changed, 'does not show the whole folder.*Codex 0\\.172\\.0'):
+                    self.action(replay, 'new', folder=folder)
+                self.assertEqual(replay.keys, [])
+        screen = pane(15)  # Tokens: follows the path
+        parsed = center.parse(screen)
+        self.assertEqual((parsed['new_folder'], parsed['new_refusal']), (whole, None))
+        replay = Replay(screen, frame('chat_after_new_120'))
+        self.action(replay, 'new', folder=whole)
+        self.assertEqual(replay.keys, ['n'])
+
     def test_new_requires_a_marked_task_and_a_visible_project(self):
         narrow = frame('all_80')
         stale_folder = REPLY['section'].rstrip('/')
@@ -524,7 +556,7 @@ class ActionTests(unittest.TestCase):
             with self.subTest(label=label):
                 self.assertIsNotNone(center.parse(screen))
                 replay = Replay(screen, frame('chat_after_new_120'))
-                with self.assertRaisesRegex(center.Changed, 'Codex does not show which folder the new task starts in'):
+                with self.assertRaisesRegex(center.Changed, 'Codex does not show which folder a new task starts in'):
                     self.action(replay, 'new', folder=folder)
                 self.assertEqual(replay.keys, [])
 

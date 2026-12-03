@@ -353,8 +353,10 @@ export interface CommandCenter { state: 'list' | 'help' | 'locked'; group: strin
   /** title, count and total are null for rows whose group header is scrolled above the pane. */
   sections: { title: string | null; count: number | null; total: number | null; rows: CenterRow[] }[]; more_above: boolean; more_below: boolean; show_more: { selected: boolean; loading: boolean } | null
   /** identity: a hash of the title, Project, Branch and Prompt. Open sends it, so Enter never opens a look-alike task. */
-  details: { title: string; status: string | null; fields: { label: string; value: string }[]; blocks: { label: string; text: string }[]; identity: string } | null
-  back: boolean; digest: string; message: string | null }
+  details: { title: string; status: string | null; fields: { label: string; value: string }[]; blocks: { label: string; text: string; complete: boolean }[]; identity: string } | null
+  back: boolean; digest: string; message: string | null
+  /** The folder New starts in, only when the frame shows the whole path; otherwise why New is off. */
+  new_folder: string | null; new_refusal: string | null }
 export type CenterTarget = { section: string | null; name: string; occurrence: number }
 export type CenterAction = { action: 'filter'; name: string } | { action: 'select'; row: CenterTarget } | { action: 'open'; row: CenterTarget; digest: string; identity: string | null }
   | { action: 'scroll'; direction: 'Up' | 'Down' }
