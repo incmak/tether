@@ -6,7 +6,7 @@ import { chipLabel, NOTES_PATH as PATH, type HeldTopic } from './fridayNotes'
 import { HeldDraft } from './HeldDraft'
 import { otherTopics, placeAfterDrop, withAppended } from './heldNoteFocus'
 type HeldNote = HeldTopic['notes'][number]
-// `moved`: focus moved on purpose while the drop was in flight.
+// `moved`: focus moved on purpose between the tap and the render that applies the plan.
 type FocusPlan = {
   from: string
   topic?: { id: string; before: HeldNote[]; tapped: number; dropped: boolean }
@@ -47,6 +47,9 @@ export function HeldNotes({ api, topics, read, refresh, sent, onEmpty, show }: P
   // After a remove, follow a note through the refresh before trying the fallback keys.
   const focusNext = useRef<FocusPlan | null>(null)
   const inFlight = useRef<FocusPlan | null>(null)
+  // Stops the focusin listener of the drop in flight. It runs when the plan applies, or at unmount if that comes first.
+  const stopWatch = useRef<(() => void) | null>(null)
+  useEffect(() => () => stopWatch.current?.(), [])
   // True while focus is on the chip or in the sheet; both unmount with the last note (no blur event then).
   const focusInside = useRef(false)
   // The note button that had focus last, with the list it was in. Anything else in the widget that takes focus clears it.
@@ -88,7 +91,7 @@ export function HeldNotes({ api, topics, read, refresh, sent, onEmpty, show }: P
     if (busy) return
     let plan = focusNext.current
     focusNext.current = null
-    if (plan) inFlight.current = null
+    if (plan) { inFlight.current = null; stopWatch.current?.() }
     // Focus that moved during the drop stays where it went. When the drop removed that element (the draft of a
     // cleared topic, Close with the last note), focus fell to the page with no blur, so the plan applies after all.
     if (plan?.moved) {
@@ -230,10 +233,12 @@ export function HeldNotes({ api, topics, read, refresh, sent, onEmpty, show }: P
     inFlight.current = next
     // Disabling the tapped button drops focus to the page with no focusin. Focus that moves anywhere while
     // the drop is in flight (a Tab, an outside control) was moved on purpose: the drop must not move it again,
-    // unless the drop removes the element it moved to (see the layout effect).
-    let moved = false
-    const onMove = (event: FocusEvent) => { moved = true; focusInside.current = !!root.current?.contains(event.target as Node) }
+    // unless the drop removes the element it moved to (see the layout effect). React renders the end of the drop
+    // in a later task, so the listener stays until the layout effect applies the plan.
+    stopWatch.current?.()
+    const onMove = (event: FocusEvent) => { next.moved = true; focusInside.current = !!root.current?.contains(event.target as Node) }
     document.addEventListener('focusin', onMove)
+    stopWatch.current = () => { document.removeEventListener('focusin', onMove); stopWatch.current = null }
     try {
       await api(`${PATH}/drop`, noteIndex === undefined
         ? { id: topic.id, count: topic.notes.length, texts: topic.notes.map(item => item.text) }
@@ -251,8 +256,6 @@ export function HeldNotes({ api, topics, read, refresh, sent, onEmpty, show }: P
       next.until = sent()
       focusNext.current = next
       await refresh()
-      document.removeEventListener('focusin', onMove)
-      next.moved = moved
       setBusy(false)
     }
   }

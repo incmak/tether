@@ -16,9 +16,35 @@ import { useEffect, useState } from 'react'
 import { HeldNotes } from './HeldNotes'
 import { NOTES_PATH, useHeldNotes } from './fridayNotes'
 const w = window as any
+// Counts the focusin listeners on document. The shared browser allows no CDP session, so DOMDebugger is not available.
+// It keys by listener and ignores the capture flag: the drop's listener has none.
+const focusins = new Set<unknown>()
+const addListener = document.addEventListener.bind(document), removeListener = document.removeEventListener.bind(document)
+document.addEventListener = ((type: string, listener: any, options?: any) => {
+  if (type === 'focusin') focusins.add(listener)
+  addListener(type, listener, options)
+}) as typeof document.addEventListener
+document.removeEventListener = ((type: string, listener: any, options?: any) => {
+  if (type === 'focusin') focusins.delete(listener)
+  removeListener(type, listener, options)
+}) as typeof document.removeEventListener
+w.focusins = () => focusins.size
 w.listing = []; w.calls = []; w.failListing = false; w.onDrop = () => ({ ok: true })
 w.reads = 0; w.readDone = new Set(); w.receipts = []
 w.onList = () => ({ topics: w.listing })
+// Moves focus after the microtasks queued so far have run (the drop refresh answer and the end of the drop), in the
+// same task, so React has not rendered the result yet. \`busy\`: the remove buttons were still disabled then.
+w.settle = (selector: string) => new Promise(resolve => {
+  let hops = 0
+  const hop = () => {
+    if (++hops < 1000) { queueMicrotask(hop); return }
+    const busy = !!document.querySelector('.live-held-remove:disabled')
+    const target = document.querySelector(selector) as HTMLElement | null
+    target?.focus()
+    resolve({ busy, moved: !!target && document.activeElement === target })
+  }
+  queueMicrotask(hop)
+})
 const api: any = async (path: string, body?: unknown) => {
   if (path === NOTES_PATH) {
     const read = ++w.reads
@@ -51,7 +77,9 @@ function Harness() {
   }, [notes.refresh])
   return <HeldNotes api={api} topics={notes.topics} read={notes.read} sent={notes.sent} refresh={notes.refresh} onEmpty={focusControls} show={show} />
 }
-createRoot(document.getElementById('root')!).render(<Harness />)
+const root = createRoot(document.getElementById('root')!)
+w.unmount = () => root.unmount()
+root.render(<Harness />)
 `
 const PAGE = `<!doctype html><html><head><meta name="viewport" content="width=device-width"></head>
 <body style="margin:0"><div class="live" style="position:relative;height:100vh;display:flex;flex-direction:column;justify-content:flex-end;align-items:center">
@@ -480,6 +508,22 @@ async function main() {
         { name: 'control: dropping B focuses A when the drop refresh supersedes an earlier read that would show C',
           start: [t1([A, B])], tapped: 2, stale: [t1([A, B, C])], rest: [t1([A, C])], expected: ['BODY', 'A', 'A'],
           label: 'Remove note 1' },
+        // Round 10: `settle` moves focus in the task in which the drop refresh answers, after the drop ends and before
+        // React renders the plan. A move then is a move during the drop: it stays where it went.
+        { name: 'focus moved to Close after the drop refresh answers stays on Close',
+          start: [t1([A, B, C])], tapped: 1, settle: '.live-held-x', rest: [t1([B, C])], expected: ['BODY', 'close'] },
+        { name: 'focus moved to an outside control after the clear refresh answers stays there',
+          start: [t1([A, B]), t2z], tapped: 'clear', settle: '#other', rest: [t2z], expected: ['BODY', 'other'] },
+        { name: 'focus moved to an outside control after the only-note refresh answers stays there',
+          start: [t1([A])], tapped: 1, settle: '#other', rest: [], expected: ['BODY', 'other'] },
+        { name: 'focus moved to an outside control after a failed drop and its refresh stays there',
+          start: [t1([A, B, C])], tapped: 1, fail: true, settle: '#other', rest: [t1([A, B, C])], expected: ['BODY', 'other'] },
+        { name: 'focus moved to an outside control after the drop refresh fails stays there',
+          start: [t1([A, B, C])], tapped: 1, settle: '#other', settleFails: true, rest: [t1([A, B, C])], expected: ['BODY', 'other'] },
+        { name: 'focus moved to a draft that stays after the drop refresh answers keeps it',
+          start: [d1([A, B, C])], tapped: 1, settle: '.live-held-draft-text', rest: [d1([B, C])], expected: ['BODY', 'draft T1'] },
+        { name: 'control: dropping the last note focuses Talk when focus moved to Close after the drop refresh answers',
+          start: [t1([A])], tapped: 1, settle: '.live-held-x', rest: [], expected: ['BODY', 'outside'] },
       ]
       const focus = () => page.evaluate(() => {
         const at = document.activeElement
@@ -599,7 +643,7 @@ async function main() {
           checkFocus(name, width, steps, actual, expected, label)
         }
 
-        for (const { name, start, tapped, moves = [], late, lateFails = false, stale, wait, fail = false, rest, expected, label, alert } of inFlight) {
+        for (const { name, start, tapped, moves = [], late, lateFails = false, stale, wait, settle, settleFails = false, fail = false, rest, expected, label, alert } of inFlight) {
           await open(start, size)
           await page.evaluate(rest => {
             window.onDrop = () => new Promise((resolve, reject) => {
@@ -648,6 +692,7 @@ async function main() {
           }
 
           for (const move of moves) await runMove(move)
+          let settled
           if (late) {
             // One task: an earlier read answers, then the drop, and the drop's own refresh starts. React renders the
             // late list in a later task, after the drop settled.
@@ -664,6 +709,14 @@ async function main() {
             steps.push(`late list ${JSON.stringify(late)}, then release the ${fail ? 'failed' : 'successful'} drop${lateFails ? ' and fail its refresh' : ''}`)
             actual.push(await focus())
             if (lateFails) await page.evaluate(() => { window.failListing = false })
+          } else if (settleFails) {
+            // One task: the drop answers, its refresh fails, the drop ends, then focus moves before React renders.
+            settled = await page.evaluate(({ fail, settle }) => {
+              window.failListing = true
+              window.release(fail)
+              return window.settle(settle)
+            }, { fail, settle })
+            await page.evaluate(() => { window.failListing = false })
           } else {
             await page.evaluate(({ fail, hold, stale }) => {
               if (hold) window.holdListing = true
@@ -674,19 +727,26 @@ async function main() {
                 void window.refresh()
               }
               window.release(fail)
-            }, { fail, hold: !!wait, stale: !!stale })
+            }, { fail, hold: !!wait || !!settle, stale: !!stale })
           }
-          if (wait || (late && !lateFails)) {
+          if (wait || (settle && !settleFails) || (late && !lateFails)) {
             await page.waitForFunction(() => typeof window.releaseListing === 'function')
             for (const move of wait ?? []) await runMove(move)
-            await page.evaluate(listing => window.releaseListing(listing), rest)
+            // One task: the drop refresh answers, the drop ends, then focus moves before React renders.
+            if (settle) settled = await page.evaluate(({ rest, settle }) => { window.releaseListing(rest); return window.settle(settle) }, { rest, settle })
+            else await page.evaluate(listing => window.releaseListing(listing), rest)
           }
           const count = rest.reduce((total, topic) => total + topic.notes.length, 0)
           await page.waitForFunction(count => !document.querySelector('.live-held-remove:disabled')
             && (count ? document.querySelectorAll('.live-held-sheet li').length === count : !document.querySelector('.live-held-chip')), count)
           await frame()
-          steps.push(lateFails ? 'the drop ends' : wait || late ? 'release the held listing' : fail ? 'release the failed drop' : 'release the successful drop')
+          steps.push(settle ? `the ${fail ? 'failed ' : ''}drop refresh ${settleFails ? 'fails' : 'answers'}, then focus moves to ${settle} before React renders`
+            : lateFails ? 'the drop ends' : wait || late ? 'release the held listing' : fail ? 'release the failed drop' : 'release the successful drop')
           actual.push(await focus())
+          if (settle) {
+            check(`${name}: focus moved while the remove buttons were still disabled at ${width}`,
+              settled?.busy && settled?.moved, JSON.stringify(settled))
+          }
           if (stale) {
             // The superseded read answers last. Same check as the B520 rows: wait for the read to end, then a frame.
             const read = await page.evaluate(listing => { window.releaseListing(listing); return window.staleRead }, stale)
@@ -714,6 +774,26 @@ async function main() {
         await frame()
         checkFocus('control: an immediate drop of B focuses A when its refresh shows C', width,
           ['drop note 2 with an immediate response and listing'], [await focus()], ['A'], 'Remove note 1')
+
+        // The drop's focusin listener stays until its plan applies. When the widget unmounts first, the listener goes
+        // at unmount, and the end of the drop adds none back.
+        await open([t1([A, B, C])], size)
+        const focusinListeners = () => page.evaluate(() => window.focusins())
+        const idle = await focusinListeners()
+        await page.evaluate(() => {
+          window.onDrop = () => new Promise(resolve => { window.release = () => resolve({ ok: true }) })
+        })
+        await removeButton(1).first().click()
+        await page.getByRole('button', { name: 'Confirm: remove note 1', exact: true }).click()
+        await page.waitForFunction(() => typeof window.release === 'function' && document.querySelector('.live-held-remove:disabled'))
+        const dropping = await focusinListeners()
+        await page.evaluate(() => window.unmount())
+        const unmounted = await focusinListeners()
+        await page.evaluate(() => { window.listing = []; window.release() })
+        await frame()
+        const ended = await focusinListeners()
+        check(`a drop watches focusin, and unmounting the widget during the drop removes the listener at ${width}`,
+          dropping === idle + 1 && unmounted === idle && ended === idle, JSON.stringify({ idle, dropping, unmounted, ended }))
       }
     }
 
