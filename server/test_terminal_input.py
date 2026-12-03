@@ -104,6 +104,7 @@ class SubmitTimingTests(unittest.TestCase):
         self.paste_delay = self.enter_delay = 0
         self.pasted = self.clears = float('inf')
         self.swallow = 0
+        self.capture_cost = 0  # seconds one capture-pane takes on the fake clock
         self.enters = []
         self.commands = []
 
@@ -119,6 +120,9 @@ class SubmitTimingTests(unittest.TestCase):
             if len(self.enters) > self.swallow:
                 self.clears = self.clock.now + self.enter_delay
         elif operation == 'capture-pane':
+            self.clock.sleep(self.capture_cost)
+            if not self.enters:
+                self.clock_at_last_capture = self.clock.now
             draft = self.message if self.pasted <= self.clock.now < self.clears else ''
             output = f'──────\n❯ {draft}\n──────\n'
         return Mock(stdout=output)
@@ -131,18 +135,23 @@ class SubmitTimingTests(unittest.TestCase):
                                          'send-keys', 'capture-pane'])
         self.assertEqual(self.verify.call_count, 2)
 
-    def test_claude_enter_waits_the_settle_time_after_the_paste(self):
+    def test_claude_enter_waits_the_settle_time_after_the_checks(self):
+        # The old code paused 0.2 s after its reads, not 0.2 s from the paste: reads that take time must not shorten it.
+        self.capture_cost = .05
         with patch.dict(terminal.ENTER_SETTLE, clear=True), patch.dict(terminal.ENTER_SETTLE, {'codex': 0}):
             terminal.submit(self.entry, self.message, self.run_tmux)
-            self.assertEqual(self.enters, [.2])
+            last_read = self.clock_at_last_capture
+            self.assertAlmostEqual(self.enters[0], last_read + .2)
         self.assertEqual(terminal.ENTER_SETTLE.get('codex', .2), 0)
 
     def test_antigravity_slash_command_keeps_the_old_waits_and_one_read(self):
         # Not live-tested with polls (B826 review): Enter at .2 s, then one read .3 s later, even if the box empties early.
+        self.capture_cost = .05
         with patch.object(terminal, 'empty_prompt'):  # the fake screen is Claude's; this test times the send
             terminal.submit({'id': '%45', 'agent': 'antigravity'}, '/help', self.run_tmux)
-        self.assertEqual(self.enters, [.2])
-        self.assertAlmostEqual(self.clock.now, .5)
+        self.assertEqual(len(self.enters), 1)
+        self.assertAlmostEqual(self.enters[0], .05 + .2)  # a full 0.2 s after the approval read
+        self.assertAlmostEqual(self.clock.now, .05 + .2 + .3 + .05)  # one read 0.3 s after Enter
         before_enter = self.commands[:self.commands.index('send-keys')]
         self.assertEqual(before_enter, ['load-buffer', 'paste-buffer', 'capture-pane'])  # one approval read, no polls
 

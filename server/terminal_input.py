@@ -2276,9 +2276,9 @@ def wait_for_draft(entry, run, *, present, budget):
         time.sleep(min(.05, remaining))
 
 
-# Seconds from paste to Enter. Claude keeps the old 0.2 s pause. Claude 2.1.335 can miss the first Enter in the first sends
-# after its tab starts, at 0.2, 0.35 and 0.5 s alike; the retry below recovers it (B826 live data). Codex took an
-# immediate Enter in 40 of 40 live sends.
+# Seconds between the checks after the paste and Enter. Claude keeps the old 0.2 s pause: on the first sends to a new tab,
+# 0.2 s from the paste missed 9 of 15 first Enters, 0.2 s after the checks 2 of 10, 0.35 s after the checks 3 of 10.
+# The retry below recovers a miss. Codex took an immediate Enter in 40 of 40 live sends (B826).
 ENTER_SETTLE = {'codex': 0}
 # Agents whose input box is polled around Enter (live-tested in B826). Others, such as Antigravity slash commands,
 # keep the old fixed waits and one read.
@@ -2311,7 +2311,6 @@ def submit(entry, message, run=subprocess.run):
             elif approval(capture(entry, run)):
                 raise RuntimeError('An approval appeared during delivery. Check Termius before retrying.')
             run([paths.TMUX, 'paste-buffer', '-p', '-d', '-b', buffer, '-t', entry['id']], check=True, capture_output=True, timeout=5)
-            pasted_at = time.monotonic()
             buffer_pending = False
         verify(entry, run)
         if agy_prompt:
@@ -2326,7 +2325,8 @@ def submit(entry, message, run=subprocess.run):
             seen = False
             if approval(capture(entry, run)):
                 raise RuntimeError('An approval appeared during delivery. Check Termius before retrying.')
-        if (settle := pasted_at + ENTER_SETTLE.get(entry['agent'], .2) - time.monotonic()) > 0:
+        # The pause runs after the checks, as in the old code (verify, approval read, then sleep).
+        if settle := ENTER_SETTLE.get(entry['agent'], .2) if poll else .2:
             time.sleep(settle)
         # The agent can swallow an Enter that arrives right behind a bracketed paste, leaving the
         # message sitting in the input box. Give it the old .3 + .2 seconds before retrying.
