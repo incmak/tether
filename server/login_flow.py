@@ -218,7 +218,8 @@ class LoginRunner:
         flow['state'] = empty(phase, message, home=flow['home'], account=account)
 
     def update(self, agent, flow):
-        if not flow['session']:
+        # Only a running sign-in is read. A failed flow can still hold a tmux target for Clean up: never read it or send it keys.
+        if not flow['session'] or flow['state']['phase'] not in ('waiting_browser', 'waiting_code'):
             return
         if time.monotonic() >= flow['deadline']:
             self.finish(flow, 'failed', 'Sign-in timed out after 10 minutes. Try again.')

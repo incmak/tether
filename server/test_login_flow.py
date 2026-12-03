@@ -549,6 +549,34 @@ class LoginTests(unittest.TestCase):
                 self.assertIsNone(flow['session'])
                 self.assertFalse(home.exists())
 
+    def test_code_request_never_revives_a_failed_flow(self):
+        # A failed start keeps its tmux target for Clean up. /login/code must not read it, send keys, or move it to saving.
+        self.binary.return_value = '/fake/ccswap'
+        login.threading.Thread.return_value.start.side_effect = OSError('thread limit')
+        for dead in ('0:', '1:0'):
+            with self.subTest(dead=dead):
+                calls, kills = [], []
+
+                def tmux(*args, **kwargs):
+                    calls.append(args[0])
+                    if args[0] == 'new-session':
+                        return '$1'
+                    if args[0] == 'kill-session':
+                        kills.append(args[2])
+                        if len(kills) == 1:
+                            raise RuntimeError('Could not reach the login session.')
+                    return dead if args[0] == 'display-message' else self.screen if args[0] == 'capture-pane' else ''
+
+                with patch.object(self.runner, 'tmux', side_effect=tmux):
+                    with self.assertRaises(RuntimeError):
+                        self.runner.start('claude')
+                    calls.clear()
+                    with self.assertRaisesRegex(ValueError, 'not waiting for a code'):
+                        self.runner.code('claude', 'fixture-code')
+                    self.assertEqual(calls, [])
+                    self.assertEqual(self.runner.state('claude')['phase'], 'failed')
+                    self.assertEqual(self.runner.cancel('claude'), login.empty('idle', 'Cleaned up.'))
+
     def test_sweep_only_removes_abandoned_pid_owned_folders(self):
         _, owned = self.add_flow('claude')
         parent = self.root / 'cache/login-homes'
