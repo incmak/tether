@@ -85,7 +85,7 @@ export function OfficeViewer({ file, close, onShow }: { file: OfficeFile | null;
         {editing && EDITABLE.includes(kind) && (editingNow
           ? <button type="button" className="secondary sm" onClick={() => { setEdited(null); setWatchUntil(Date.now() + 30000); setRound(value => value + 1); window.setTimeout(() => setRound(value => value + 1), 12000) }}>Done</button>
           : <button type="button" className="ghost sm" title="Edit" onClick={() => setEdited(file.url)}><Pencil aria-hidden="true" /><span className="tool-label">Edit</span></button>)}
-        {onShow && !editingNow && <button type="button" className="ghost sm" title="Show in Files" onClick={onShow}><FolderOpen aria-hidden="true" /><span className="tool-label">Show in Files</span></button>}
+        {onShow && !editingNow && <button type="button" className="ghost sm" title="Show in Files" onClick={onShow}><FolderOpen aria-hidden="true" /><span className="tool-label"><span className="tool-label-long">Show in </span>Files</span></button>}
         <a className="icon-button sm" href={file.url} download={name} aria-label={`Download ${name}`} title="Download"><Download aria-hidden="true" /></a>
       </div></div>
       <button type="button" className="icon-button text-viewer-close" aria-label="Close" title="Close" onClick={close}><X /></button>

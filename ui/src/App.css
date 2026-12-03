@@ -1361,8 +1361,8 @@ button.live-chip:active { background: var(--line); }
 /* A source or log file from a reply: read-only, opens at the named line. Full screen on a phone, a large card on desktop. */
 .text-viewer { position: fixed; inset: 0; width: 100vw; height: 100dvh; max-width: none; max-height: none; margin: 0; padding: 0; border: 0; border-radius: 0; display: none; flex-direction: column; }
 .text-viewer[open] { display: flex; }
-/* Header: name and path, then the tools, then Close. It never wraps: a narrow viewer moves the tools to a second row,
-   and a very narrow one shows the action buttons as icons (the label stays as the accessible name and the tooltip). */
+/* Header: name and path, then the tools, then Close. It never wraps: a narrow viewer moves the tools to a second row.
+   Every button keeps its icon and a visible label. */
 .text-viewer { container: text-viewer / inline-size; }
 .text-viewer-head { display: grid; grid-template-columns: minmax(0, 1fr) auto auto; grid-template-areas: "title tools close"; align-items: center; gap: 8px 12px; padding: max(12px, env(safe-area-inset-top)) 12px 12px 20px; border-bottom: 1px solid var(--line); background: var(--surface); }
 .text-viewer-title { grid-area: title; min-width: 0; }
@@ -1379,12 +1379,12 @@ button.live-chip:active { background: var(--line); }
   .text-viewer-head:has(> .text-viewer-tools:empty) { row-gap: 0; }
   .text-viewer-tools:has(> *) + .text-viewer-close::before { display: none; }
   .text-viewer-actions { margin-left: auto; }
+  /* No view switch and at most one action fit beside the title: keep one row. */
+  .text-viewer-head:not(:has(.view-switch, .primary, .secondary, .text-viewer-actions > :nth-child(2))) { grid-template-columns: minmax(0, 1fr) auto auto; grid-template-areas: "title tools close"; row-gap: 0; }
 }
 @container text-viewer (max-width: 399px) {
-  .text-viewer-actions .ghost.sm { width: var(--control-sm); padding: 0; }
-  .text-viewer-actions .tool-label { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
-  /* Icons alone fit beside the title: keep one row when there is no view switch and no labelled button. */
-  .text-viewer-head:not(:has(.view-switch, .primary, .secondary)) { grid-template-columns: minmax(0, 1fr) auto auto; grid-template-areas: "title tools close"; row-gap: 0; }
+  /* "Show in Files" reads "Files"; the hidden words stay in the accessible name. */
+  .text-viewer-actions .tool-label-long { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
 }
 .text-viewer-title h2 span { color: var(--muted); font-weight: 400; }
 .text-viewer-title p { margin: 2px 0 0; color: var(--muted); font-size: 12px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; direction: rtl; text-align: left; }
