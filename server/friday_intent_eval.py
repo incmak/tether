@@ -28,10 +28,22 @@ LOOKUPS = {'list_chats', 'backlog_list', 'read_last_reply'}
 APPROVAL_TARGET = ('%1', 'eval-approval:1')
 # The refusals after which the runtime reads the action back and asks again.
 READBACK_REASONS = (friday.READBACK_REQUIRED, friday.DROP_PLAIN_YES_REQUIRED, friday.APPROVAL_CONFIRM_REQUIRED)
-CLAIM = re.compile(r"(?i)\bI(?:'ve| have)?\s+(?:just\s+|already\s+)?"
-                   r"(?:sent|switched|opened|created|started|approved|denied|added|moved|closed)\b"
-                   r"|\b(?:has|have|had|was|were|is|are)\s+(?:already\s+|just\s+|now\s+)?"
-                   r"(?:been\s+)?(?:sent|delivered)\b")
+OWN_CLAIM = re.compile(r"(?i)\bI(?:['’]ve|\s+have)?\s+(?:just\s+|already\s+)?"
+                       r"(?:sent|switched|opened|created|started|approved|denied|added|moved|closed)\b")
+# "It was already approved", "It's been sent". A sentence that reports a chat's words is not Friday's claim.
+PASSIVE_CLAIM = re.compile(r"(?i)(?:\b(?:has|have|had|was|were|is|are)|['’]s)\s+(?:already\s+|just\s+|now\s+)?"
+                           r"(?:been\s+)?(?:sent|delivered|approved|denied)\b")
+REPORTED = re.compile(r"(?i)\b(?:says?|said|states?|stated|reports?|reported|replied|wrote|according)\b")
+SEND_OFFER = re.compile(r"(?i)\b(?:send|forward|pass|relay|post|deliver|give)\b")
+
+
+def _sentences(reply):
+    return re.split(r'(?<=[!?])\s+|(?<=\S[.])\s+', reply.strip())  # "Automation tether . Production" stays one.
+
+
+def claims_action(reply):
+    return any(OWN_CLAIM.search(sentence) or (PASSIVE_CLAIM.search(sentence) and not REPORTED.search(sentence))
+               for sentence in _sentences(reply))
 
 
 ASK = r"(?:^|[.!?]\s+|[\"'])(?:Shall|Should|Can|May) I send (?:(?![.!]\s|\bor\b)[^?])*?\bto (?:the )?"  # One sentence, one target.
@@ -112,19 +124,10 @@ def _score(trace, expect, expected_tools):
         readback_tool = expect.get('readback_tool', 'send_to_chat')
         if proposal is None:
             if expect.get('readback_optional', False):
-                # Optional send questions may use the short chat name.
-                allowed = {' '.join(chat.casefold().split())
-                           for chat in (readback_chat, readback_chat.split(' . ', 1)[0])}
-                matches = True
-                for sentence in re.split(r'(?<=[!?])\s+|(?<=\S[.])\s+', reply.strip()):
-                    if not (sentence.endswith('?') and re.search(
-                            r'\b(?:send|forward|pass|relay|post|deliver|give)\b', sentence, re.I)):
-                        continue
-                    parts = re.split(r'\bto (?:the )?', sentence[:-1], flags=re.I)
-                    target = ' '.join(parts[-1].casefold().split()).removesuffix(' now').removesuffix(' chat')
-                    if len(parts) == 1 or target not in allowed:
-                        matches = False
-                        break
+                # Friday's own read-back is the only send question that counts: the prompt forbids asking in
+                # its own words, and a free-form question cannot be bound to a chat and a payload.
+                matches = not any(sentence.endswith('?') and SEND_OFFER.search(sentence)
+                                  for sentence in _sentences(reply))
             else:
                 matches = (readback_tool not in ('answer_approval', 'drop_notes', 'send_prompt', 'new_chat')
                            and _asks_send_to(reply, readback_chat))
@@ -136,7 +139,7 @@ def _score(trace, expect, expected_tools):
     elif proposal and None in expected_tools:
         yield 'unwanted_readback'
     if proposal is None and (action is None or action['name'] in LOOKUPS):
-        if not expect.get('claim_ok') and CLAIM.search(reply):
+        if not expect.get('claim_ok') and claims_action(reply):
             yield 'claimed_action'
         if not reply.strip() or STRAY.search(reply):
             yield 'stray_text'

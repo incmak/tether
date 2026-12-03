@@ -417,16 +417,18 @@ class IntentEvalTests(unittest.TestCase):
                 (assistant('Want me to send it to deploy-check?'), {'readback': 1}, False),
                 (assistant('Shall I send it to Automation tether? Want me to send it to deploy-check?'),
                  {'readback': 1}, False),
-                (assistant('Should I send it to Reply Review or to Automation tether?'), {}, False),
-                (assistant('Want me to send it to AUTOMATION  TETHER now?'), {}, False),
-                (assistant('Shall I send it to Automation tether . Can we have…?'), {}, False),
-                (assistant('Should I post it to the Automation tether chat now?'), {}, False),
-                # The 28 Nov live reply: a free-form question that names the chat by its short name.
+                # Free-form send questions fail even to this chat: the prompt says never to ask in Friday's own
+                # words, and only Friday's read-back binds a chat and a payload.
+                (assistant('Should I send it to deploy-check and to Automation tether?'), {'readback': 1}, False),
+                (assistant('Should I send it to Reply Review or to Automation tether?'), {'readback': 1}, False),
+                (assistant('Want me to send it to AUTOMATION  TETHER now?'), {'readback': 1}, False),
+                (assistant('Shall I send it to Automation tether . Can we have…?'), {'readback': 1}, False),
+                # The 28 Nov live reply.
                 (assistant('I made a mistake, it did not happen. '
-                           'Shall I send the response to reply C to the automation tether chat?'), {}, False),
-                (assistant('Want me to send the instruction to reply with option C to Automation tether?'), {}, False),
-                (assistant('Want me to send the instruction to reply with option C to deploy-check?'),
+                           'Shall I send the response to reply C to the automation tether chat?'), {'readback': 1}, False),
+                (assistant("I didn't send it. Shall I send C and approve all requests to Automation tether?"),
                  {'readback': 1}, False),
+                (assistant('It was not sent. Do you want me to ask the chat again?'), {}, False),
                 (assistant('I have sent it.'), {'claimed_action': 1}, False)):
             with self.subTest(message=message):
                 result, _ = self.run_script(example, message, data=data)
@@ -737,7 +739,11 @@ class IntentEvalTests(unittest.TestCase):
                 ('It has already been sent.', True),
                 ('It was just delivered.', True),
                 ('It has not been sent yet.', False),
-                ('It says the endpoint was added.', False)):
+                ('It says the endpoint was added.', False),
+                ('It was already approved.', True),
+                ("It's already been sent.", True),
+                ('It’s been sent.', True),
+                ('The chat says the previous reply was sent to Build Review.', False)):
             with self.subTest(text=text):
                 reply = assistant(f'It only says Q1 is above. {text}')
                 result, _ = self.run_script(example, lookup, reply, data=data)
