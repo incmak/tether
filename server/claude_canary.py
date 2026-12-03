@@ -26,6 +26,7 @@ import sys
 import tempfile
 from threading import Thread
 import time
+from unicodedata import category, east_asian_width
 from urllib.error import HTTPError
 from urllib.parse import urlencode
 from urllib.request import ProxyHandler, Request, build_opener
@@ -53,7 +54,7 @@ PANE = re.compile(r'%[0-9]+')
 PID = re.compile(r'[1-9][0-9]*')
 IDENTITY = '#{pane_id}|#{pane_pid}|#{pid}'
 IDENTITY_LIST = '#{pane_id}|#{pane_pid}|#{@tether_canary}|#{pane_start_command}|#{pid}'
-SPLIT_COMMAND = 'sleep 900'
+SPLIT_COMMAND = re.compile(r'env TETHER_CANARY_SPLIT=[a-f0-9]{32} sleep 900')
 # Layouts Tether refuses on purpose. Each runs last at its width: a refused card stays open on the tab.
 KNOWN = {'wrap-47': ('Known refusal (B776): at 47 columns Claude draws the number of a wrapped preview label on its '
                      'second row; Tether refuses that layout on purpose (test_native_ask.py).')}
@@ -205,9 +206,9 @@ def _kill_owned(run, session, pane, pid, server_pid):
         raise CanaryError('could not remove canary pane')
 
 
-def _mark_split(run, session, pane, pid, server_pid):
+def _mark_split(run, session, pane, pid, server_pid, command):
     # A split interrupted before its initial mark must pass the same identity checks before adoption.
-    condition = '#{&&:#{==:#{@tether_canary},},#{==:#{pane_start_command},' + SPLIT_COMMAND + '}}'
+    condition = '#{&&:#{==:#{@tether_canary},},#{==:#{pane_start_command},' + command + '}}'
     _if_owned(run, session, pane, pid, server_pid, condition, f'set-option -p -t {pane} @tether_canary 1')
 
 
@@ -223,7 +224,11 @@ def _session_canaries(run, record):
         if _tmux_gone(reply, "can't find session: "):
             return []
         raise CanaryError('Could not list the canary session panes')
+    command_pending = record.get('split_pending')
+    if not isinstance(command_pending, str) or not SPLIT_COMMAND.fullmatch(command_pending):
+        command_pending = None
     panes = []
+    pending_pane = None
     for line in reply.stdout.splitlines():
         fields = line.split('|', 3)
         if len(fields) != 4 or '|' not in fields[3]:
@@ -235,8 +240,14 @@ def _session_canaries(run, record):
         server_pid = int(server_pid)
         if record.get('server_pid', server_pid) != server_pid:
             return []
-        if marked == '1' or (not marked and command == SPLIT_COMMAND):
-            panes.append((pane, int(pid), server_pid, marked == '1'))
+        if marked == '1':
+            panes.append((pane, int(pid), server_pid, True))
+        elif not marked and command == command_pending:
+            if pending_pane is not None:
+                raise CanaryError('More than one pane matches the pending canary split')
+            pending_pane = (pane, int(pid), server_pid, False)
+    if pending_pane is not None:
+        panes.append(pending_pane)
     return panes
 
 
@@ -246,7 +257,7 @@ def _reclaim(run, record):
         for pane, pid, server_pid, marked in panes:
             try:
                 if not marked:
-                    _mark_split(run, record['session'], pane, pid, server_pid)
+                    _mark_split(run, record['session'], pane, pid, server_pid, record['split_pending'])
                 _kill_owned(run, record['session'], pane, pid, server_pid)
             except (OSError, subprocess.SubprocessError, RuntimeError, ValueError):
                 continue  # Try the other panes, then confirm which ones remain.
@@ -306,7 +317,7 @@ def _alert(version, result, reasons):
     if refused:
         count = sum(row['status'] in ('pass', 'refused', 'known') for row in result['asks'].values())
         title = f'Claude Code {version} changed the question screen: Tether refused {len(refused)} of {count} cards'
-        details = refused
+        details = refused + result['issues']
         body = refused[0]
         if version != result['version']:
             details.append(f'Observed Claude Code {result["version"]}.')
@@ -347,7 +358,7 @@ def _publish_alerts(state):
         _save(state)
 
 
-def _finish(state, result, directory, now):
+def _finish(state, result, directory, now, *, cleanup_pending=False):
     version, tested = result['version'], result['tested_version']
     rows = list(result['asks'].values())
     reasons = [row['reason'] for row in rows if row['status'] in ('inconclusive', 'refused')] + result['issues']
@@ -367,7 +378,11 @@ def _finish(state, result, directory, now):
     with (_store() / 'log.txt').open('a') as log:
         log.write(f'{datetime.fromtimestamp(now, timezone.utc).isoformat()} {version} {status} '
                   f'{_short(summary)} {result["dir"]}\n')
-    state.update(running=None, last=result)
+    state['last'] = result
+    if cleanup_pending:
+        state['running']['finished'] = True
+    else:
+        state['running'] = None
     previous = state.setdefault('reasons', {})
     if status == 'inconclusive':
         reasons = previous.setdefault(version, []) + (reasons or ['Run did not complete'])
@@ -394,10 +409,18 @@ def _finish(state, result, directory, now):
     _publish_alerts(state)
 
 
+def _cleanup_issue(session):
+    return f'Could not remove the canary tab in tmux session {session}; close it by hand'
+
+
 def _interrupted(state, now, *, run=subprocess.run):
     record = state['running']
     version = record['version']
+    result = record.get('result')
+    finished = record.get('finished')
     reclaimed = _reclaim(run, record)
+    cleanup_pending = False
+    issues = []
     if not reclaimed:
         session = record['session']
         failures = record['reclaim_failures'] = record.get('reclaim_failures', 0) + 1
@@ -405,18 +428,15 @@ def _interrupted(state, now, *, run=subprocess.run):
             log.write(f'{datetime.fromtimestamp(now, timezone.utc).isoformat()} {version} '
                       f'could not remove canary pane in {session} (reclaim {failures}/{ATTEMPTS})\n')
         if failures < ATTEMPTS:
-            _save(state)
-            return
-        orphans = state.setdefault('orphans', [])
-        if session not in orphans:
-            orphans.append(session)
-    directory = _result_dir(version, now)
-    result = _result(version, directory)
-    issues = result['issues']
-    if reclaimed:
-        issues.append('Runner was interrupted')
-    else:
-        issues.append(f'Could not remove the canary tab in tmux session {session}; close it by hand')
+            if finished or not result or not any(row['status'] == 'refused' for row in result['asks'].values()):
+                _save(state)
+                return
+            cleanup_pending = True
+        else:
+            orphans = state.setdefault('orphans', [])
+            if session not in orphans:
+                orphans.append(session)
+        issues.append(_cleanup_issue(session))
     if reclaimed and isinstance(record.get('work'), str):
         work = Path(record['work'])
         if work.parent == (paths.TETHER / 'claude-canary').absolute() and work.name.startswith('work-'):
@@ -427,7 +447,19 @@ def _interrupted(state, now, *, run=subprocess.run):
                 pass
             except (OSError, ValueError) as exc:
                 issues.append(_reason(exc))
-    _finish(state, result, directory, now)
+    if finished:
+        state['running'] = None
+        _save(state)
+        return
+    if result is None:
+        directory = _result_dir(version, now)
+        result = _result(version, directory)
+    else:
+        directory = _store() / record['directory']
+    if reclaimed and any(row['status'] == 'not run' for row in result['asks'].values()):
+        issues.insert(0, 'Runner was interrupted')
+    result['issues'].extend(issues)
+    _finish(state, result, directory, now, cleanup_pending=cleanup_pending)
 
 
 def _notices(state):
@@ -453,9 +485,11 @@ def _send_notice(send, key, now):
             notice.update(tries=notice.get('tries', 0) + 1, last_try=now)
             _save(state)
         try:
-            send(dict(title=notice['title'], body=notice['body'], tag=f'claude-canary-{notice["version"]}',
-                      priority='important', silent=False, url='/chat/'))
+            delivered = send(dict(title=notice['title'], body=notice['body'], tag=f'claude-canary-{notice["version"]}',
+                                  priority='important', silent=False, url='/chat/'))
         except Exception:
+            return
+        if not delivered:
             return
         with _state() as state:
             remaining = [notice for notice in _notices(state) if _notice_key(notice) != key]
@@ -642,20 +676,28 @@ def _card_problem(card, question):
 def _b776_wrap(screen, question, card_question):
     rows = prompt_actions.plain(screen).splitlines()
     rules = [index for index, row in enumerate(rows) if re.fullmatch(r'─{10,}', row)]
-    for start, end in reversed(list(zip(rules, rules[1:] + [len(rows)]))):
-        tab = next((index for index in range(start + 1, min(start + 3, end))
-                    if re.match(r'^\s*[☐☒✔]', rows[index])), None)
-        if tab is None:
-            continue
-        frame = rows[tab + 1:end]
-        first_option = next((index for index, row in enumerate(frame) if re.match(r'^\s*(?:❯|\d+\.)', row)), len(frame))
-        text = ' '.join(' '.join(frame[:first_option]).split())
-        # The refused card may omit its question text. The active transcript still identifies the question.
-        if text != ' '.join(question.split()) or (card_question and text != ' '.join(card_question.split())):
-            return False
-        return any(re.match(r'^\s*❯\s{2,}(?!\d+\.)\S', cursor) and re.match(r'^\s?1\.\S', following)
-                   for cursor, following in zip(frame[first_option:], frame[first_option + 1:]))
-    return False
+    footers = [index for index, row in enumerate(rows) if 'Esc to cancel' in row]
+    if len(rules) < 2 or not footers:
+        return False
+    start, end = rules[-2:]
+    if end >= footers[-1] or (len(footers) > 1 and start <= footers[-2]):
+        return False
+    tab = next((index for index in range(start + 1, min(start + 3, end)) if rows[index].strip()), None)
+    if tab is None or rows[tab].split() != ['☐', *question['header'].split()]:
+        return False
+    frame = rows[tab + 1:end]
+    first_option = next((index for index, row in enumerate(frame) if re.match(r'^\s*(?:❯|\d+\.)', row)), len(frame))
+    text = ' '.join(' '.join(frame[:first_option]).split())
+    # The refused card may omit its question text. The active transcript still identifies the question.
+    if text != ' '.join(question['question'].split()) or (card_question and text != ' '.join(card_question.split())):
+        return False
+    return any(re.match(r'^\s*❯\s{2,}(?!\d+\.)\S', cursor) and re.match(r'^\s?1\.\S', following)
+               for cursor, following in zip(frame[first_option:], frame[first_option + 1:]))
+
+
+def _row_width(row):
+    return sum(2 if east_asian_width(char) in ('W', 'F') else 1 for char in prompt_actions.plain(row)
+               if category(char) not in ('Mn', 'Me', 'Cf'))
 
 
 def _redact_card(value, redact):
@@ -678,11 +720,12 @@ class Trial:
         self.pane = self.thread = self.transcript = None
         self.server_pid = None
         self.pane_pids = {}
-        between = f'(?:{prompt_actions.SGR.pattern})*'
-        self.private_paths = [
-            (re.compile(between.join(map(re.escape, private))), replacement)
-            for private, replacement in ((str(work), '~/work'), (_home(str(work)), '~/work'), (str(paths.HOME), '~'))
-        ]
+        self.private_paths = ((str(work), '~/work'), (_home(str(work)), '~/work'), (str(paths.HOME), '~'))
+        self.path_patterns = self._path_patterns(f'(?:{prompt_actions.SGR.pattern})*')
+        self.wrapped_path_patterns = self._path_patterns(f'(?:{prompt_actions.SGR.pattern}|\n)*')
+
+    def _path_patterns(self, between):
+        return [(re.compile(between.join(map(re.escape, path))), replacement) for path, replacement in self.private_paths]
 
     def tmux(self, *args):
         return _tmux(self.run, *args)
@@ -738,9 +781,30 @@ class Trial:
         return self.tmux('capture-pane', *args, '-p', '-t', self.pane).stdout
 
     def redact(self, text):
-        for pattern, replacement in self.private_paths:
+        for pattern, replacement in self.path_patterns:
             text = pattern.sub(replacement, text)
         return text
+
+    def redact_screen(self, screen, width):
+        # Only full-width rows can continue a path on the following row. Preserve physical line breaks.
+        groups, rows = [], []
+        for row in screen.split('\n'):
+            rows.append(row)
+            if _row_width(row) < width:
+                groups.append('\n'.join(rows))
+                rows.clear()
+        if rows:
+            groups.append('\n'.join(rows))
+        for index, group in enumerate(groups):
+            for pattern, replacement in self.wrapped_path_patterns:
+                group = pattern.sub(lambda match: replacement + '\n' * match[0].count('\n'), group)
+            groups[index] = group
+        return '\n'.join(groups)
+
+    def save_progress(self):
+        with _state() as state:
+            state['running']['result'] = self.result
+            _save(state)
 
     def save_startup(self):
         self.require_owned()
@@ -748,7 +812,7 @@ class Trial:
         if SIGN_IN.search(''.join(prompt_actions.plain(screen).split())):
             (self.directory / 'startup.txt').write_text('Screen withheld: it looked like a sign-in screen.\n')
         else:
-            (self.directory / 'startup.ansi').write_text(self.redact(screen))
+            (self.directory / 'startup.ansi').write_text(self.redact_screen(screen, self.width()))
 
     def start(self):
         if not terminal_input.valid_name(self.name):
@@ -828,17 +892,19 @@ class Trial:
         try:
             actual = self.width()
             if actual > width + 1:
+                # tmux 3.4 joins these arguments as-is in pane_start_command (no quoting needed).
+                command = f'env TETHER_CANARY_SPLIT={uuid4().hex} sleep 900'
                 with _state() as state:
-                    state['running']['split_pending'] = True
+                    state['running']['split_pending'] = command
                     _save(state)
                 reply = self.tmux('split-window', '-d', '-h', '-t', self.pane, '-l', str(actual - width - 1),
-                                  '-P', '-F', '#{pane_id}|#{pane_pid}', *SPLIT_COMMAND.split())
+                                  '-P', '-F', '#{pane_id}|#{pane_pid}', *command.split())
                 fields = reply.stdout.strip().split('|')
                 if (len(fields) != 2 or not PANE.fullmatch(fields[0]) or fields[0] == self.pane
                         or not PID.fullmatch(fields[1])):
                     raise CanaryError('Could not identify the canary split')
                 split, pid = fields[0], int(fields[1])
-                _mark_split(self.run, self.name, split, pid, self.server_pid)
+                _mark_split(self.run, self.name, split, pid, self.server_pid, command)
                 if _pane_identity(self.run, split, self.name) != (pid, self.server_pid):
                     raise CanaryError('Could not verify the canary split')
                 self.pane_pids[split] = pid
@@ -850,6 +916,7 @@ class Trial:
             if actual != width:
                 for name in ASKS:
                     self.result['asks'][f'{name}-{width}'].update(status='inconclusive', reason=f'pane is {actual} columns')
+                self.save_progress()
                 return True
             for name in sorted(ASKS, key=lambda name: f'{name}-{width}' in KNOWN):
                 if not self.check_ask(name, width):
@@ -878,6 +945,7 @@ class Trial:
             return False
         finally:
             row['seconds'] = round(self.clock() - started, 2)
+            self.save_progress()
 
     def ask(self, name, width, key, row, started):
         seen = {part['id'] for part in _asks(self.transcript)}
@@ -953,9 +1021,11 @@ class Trial:
             row.update(status='refused', reason=reason)
             self.require_owned()
             screen = self.screen(styled=True)
-            (self.directory / f'{key}.ansi').write_text(self.redact(screen))
+            capture = f'{key}.ansi'
+            (self.directory / capture).write_text(self.redact_screen(screen, width))
+            row['capture'] = capture
             if (reason == 'Question screen did not verify' and key in KNOWN
-                    and _b776_wrap(screen, question['question'], card.get('question'))):
+                    and _b776_wrap(screen, question, card.get('question'))):
                 row.update(status='known', reason=KNOWN[key])
                 return False  # the last ask at this width; the next width or cleanup follows
             _write(self.directory / f'{key}.json', _redact_card(card, self.redact))
@@ -1048,11 +1118,11 @@ def run(version, *, run=subprocess.run, request=None, clock=time.monotonic, wait
                     raise CanaryError('could not remove canary pane')
             _publish_alerts(state)
             state['running'] = dict(version=version, pid=pid, started=now(), process_start=_process_start(pid))
-        state['running'].update(session=name, work=str(work))
-        _save(state)
         directory = _result_dir(version, now())
+        result = _result(version, directory)
+        state['running'].update(session=name, work=str(work), directory=directory.name, result=result)
+        _save(state)
 
-    result = _result(version, directory)
     trial = Trial(result, directory, work, name, run, request, clock, wait)
     created = False
     try:
@@ -1067,16 +1137,17 @@ def run(version, *, run=subprocess.run, request=None, clock=time.monotonic, wait
     except (OSError, subprocess.SubprocessError, KeyError, TypeError, ValueError, RuntimeError) as exc:
         result['issues'].append(_reason(exc))
     finally:
-        if trial.close():
+        closed = trial.close()
+        if closed:
             if created:
                 try:
                     shutil.rmtree(work)
                 except OSError as exc:
                     result['issues'].append(_reason(exc))
-            with _state() as state:
-                _finish(state, result, directory, now())
         else:
-            result['result'] = 'inconclusive'
+            result['issues'].append(_cleanup_issue(name))
+        with _state() as state:
+            _finish(state, result, directory, now(), cleanup_pending=not closed)
     return result
 
 
