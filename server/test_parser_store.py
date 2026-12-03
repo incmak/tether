@@ -60,9 +60,13 @@ class HistoryCache(unittest.TestCase):
 
     def test_default_cache_covers_200_transcripts(self):
         paths = self.transcripts(200)
-        with patch.dict(os.environ):
-            os.environ.pop('TETHER_HISTORY_CACHE_ENTRIES', None)
-            default = history._cache_entries()  # the real default, not a value the test run inherits
+        # The ceiling the module sets when it loads, in a clean environment: not a value the test run inherits,
+        # and not one patched after import.
+        env = {key: value for key, value in os.environ.items() if key != 'TETHER_HISTORY_CACHE_ENTRIES'}
+        loaded = subprocess.run([sys.executable, '-c', 'import sys; sys.path.insert(0, sys.argv[1]); import history; '
+                                 'print(history.MAX_FILES)', str(Path(history.__file__).parent)],
+                                env=env, capture_output=True, text=True, timeout=60, check=True)
+        default = int(loaded.stdout.strip().splitlines()[-1])
         with patch.object(history, 'MAX_FILES', default), patch('sys.stderr'), \
                 patch.object(history, 'advance', wraps=history.advance) as advance:
             for path in paths:
