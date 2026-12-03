@@ -21,22 +21,24 @@ import { groupNameError } from './groups'
 import './NewTask.css'
 import { zoneParts } from './zone'
 
-type Worker = 'claude' | 'codex'
+type Worker = 'claude' | 'codex' | 'antigravity'
 type Starter = Worker | 'shell'
 type Review = 'off' | 'source' | 'new'
 /** tab: a new tab beside `pane`. stack: a new stack in `session`, with a first tab or empty. session: a new tmux session. */
 export type CreateKind = 'tab' | 'stack' | 'session'
 interface TaskFile { path: string; name: string; url?: string }
-const WORKERS: Worker[] = ['claude', 'codex']
-const STARTERS: Starter[] = ['claude', 'codex', 'shell']
+// Antigravity shows only when the server lists it (agy is installed): see task_models in server/delegate.py.
+const WORKERS: Worker[] = ['claude', 'codex', 'antigravity']
+const STARTERS: Starter[] = [...WORKERS, 'shell']
 const REVIEWS: [Review, string][] = [['off', 'Off'], ['source', 'This tab reviews'], ['new', 'New tab reviews']]
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/
 interface TaskModel { id: string; label: string }
-type TaskModels = Record<Worker, TaskModel[]>
+// No antigravity key: agy is not installed, or the list came from an older server.
+type TaskModels = Record<'claude' | 'codex', TaskModel[]> & { antigravity?: TaskModel[] }
 // The model list comes from the server (claude aliases, the Codex model cache). Keep the last list for an instant first paint.
 const cachedTaskModels = (): TaskModels | null => { try { return JSON.parse(localStorage.getItem('tether.newTask.models') ?? 'null') as TaskModels | null } catch { return null } }
 const lastModel = (agent: Worker) => { try { return localStorage.getItem(`tether.newTask.model.${agent}`) ?? '' } catch { return '' } }
-const lastWorker = () => { try { return localStorage.getItem('tether.newTask.agent') === 'codex' ? 'codex' : 'claude' } catch { return 'claude' } }
+const lastWorker = (): Worker => { try { const saved = localStorage.getItem('tether.newTask.agent'); return saved === 'codex' || saved === 'antigravity' ? saved : 'claude' } catch { return 'claude' } }
 const finePointer = () => typeof matchMedia === 'function' && matchMedia('(pointer: fine)').matches
 
 /** The default name of a new session: chat-MMDD-HHMM. */
@@ -94,13 +96,19 @@ export function NewTask({ api, kind = 'tab', pane, session, at, micOk, chime, ma
   const place = useMemo(() => at && opening ? { ...at, x: at.x - 100 } : at, [at, opening])
   const popover = usePopover(modal.ref, place, onClose)
   const [text, setText] = useState('')
-  const [agent, setAgent] = useState<Starter>(lastWorker)
+  const [models, setModels] = useState<TaskModels | null>(cachedTaskModels)
+  const agyOk = !!models?.antigravity
+  const [agentPick, setAgent] = useState<Starter>(lastWorker)
+  // A remembered Antigravity falls back to Claude while the server does not list it.
+  const agent: Starter = agentPick === 'antigravity' && !agyOk ? 'claude' : agentPick
   const worker: Worker = agent === 'shell' ? 'claude' : agent
   const shell = agent === 'shell'
-  const [review, setReview] = useState<Review>('off')
-  const [models, setModels] = useState<TaskModels | null>(cachedTaskModels)
+  const [reviewPick, setReview] = useState<Review>('off')
+  // Review links work between Claude and Codex tabs only (server/delegate.py validate).
+  const reviewOk = worker !== 'antigravity'
+  const review: Review = reviewOk ? reviewPick : 'off'
   // '' = the agent's own default. A remembered model that left the list falls back to the default.
-  const [picked, setPicked] = useState<Record<Worker, string>>(() => ({ claude: lastModel('claude'), codex: lastModel('codex') }))
+  const [picked, setPicked] = useState<Record<Worker, string>>(() => ({ claude: lastModel('claude'), codex: lastModel('codex'), antigravity: lastModel('antigravity') }))
   // /start takes no model: a session without a task starts the agent's default model, so the list shows with a task only.
   const choices = shell || (kind === 'session' && !text.trim()) ? [] : models?.[worker] ?? []
   const model = choices.some(item => item.id === picked[worker]) ? picked[worker] : ''
@@ -301,7 +309,7 @@ export function NewTask({ api, kind = 'tab', pane, session, at, micOk, chime, ma
         </ul>}
         <div className="task-foot">
           <div className="task-agents" role="radiogroup" aria-label="Agent">
-            {(kind === 'session' ? STARTERS : WORKERS).map(choice => <button type="button" key={choice} role="radio" aria-checked={agent === choice} disabled={pending} className={agent === choice ? 'on' : ''} onClick={() => { if (choice === 'shell') dictation.stop(); setAgent(choice) }}>
+            {(kind === 'session' ? STARTERS : WORKERS).filter(choice => choice !== 'antigravity' || agyOk).map(choice => <button type="button" key={choice} role="radio" aria-checked={agent === choice} disabled={pending} className={agent === choice ? 'on' : ''} onClick={() => { if (choice === 'shell') dictation.stop(); setAgent(choice) }}>
               <AgentIcon agent={choice} size={14} />{agentNames[choice]}
             </button>)}
           </div>
@@ -330,8 +338,9 @@ export function NewTask({ api, kind = 'tab', pane, session, at, micOk, chime, ma
         <div className="task-review">
           <strong id="task-review-label">Review</strong>
           <div className="task-agents" role="radiogroup" aria-labelledby="task-review-label">
-            {REVIEWS.map(([choice, label]) => { const usable = choice === 'off' || (choice === 'new' ? canReviewNew : canReview); return <button type="button" key={choice} role="radio" aria-checked={review === choice} disabled={pending || !usable} className={review === choice ? 'on' : ''} title={usable ? undefined : 'Send a first message here first.'} onClick={() => setReview(choice)}>{label}</button> })}
+            {REVIEWS.map(([choice, label]) => { const usable = choice === 'off' || reviewOk && (choice === 'new' ? canReviewNew : canReview); return <button type="button" key={choice} role="radio" aria-checked={review === choice} disabled={pending || !usable} className={review === choice ? 'on' : ''} title={usable ? undefined : reviewOk ? 'Send a first message here first.' : 'Review works with Claude and Codex tabs.'} onClick={() => setReview(choice)}>{label}</button> })}
           </div>
+          {!reviewOk && <small>Review works with Claude and Codex tabs.</small>}
           {review === 'source' && <small>This tab checks each finished turn of the new tab.</small>}
           {review === 'new' && <small>The new tab checks each finished turn here and sends feedback back.</small>}
         </div>

@@ -50,6 +50,9 @@
 @media (max-width: 359px) {
   .task-rec-word { display: none; }
   .task-foot .task-agents button { padding: 0 7px; }
+  /* Four starters (New session) do not fit one row: two columns over the whole row. */
+  .task-foot .task-agents:has(> :nth-child(4)) { display: grid; grid-template-columns: 1fr 1fr; flex: 1 1 100%; }
+  .task-foot .task-agents:has(> :nth-child(4)) button { justify-content: center; }
   .task-foot { gap: 4px; }
 }
 .task-agents { display: flex; gap: 2px; margin: 0 6px 6px; padding: 2px; justify-self: start; border-radius: 9px; background: var(--hover); }
