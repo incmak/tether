@@ -19,6 +19,7 @@ from test_commit_msg_hook import EXITED_GIT_IDENTITY
 
 
 SESSION = '17b9c72a-a916-46a0-bc10-bc41a8c6249a'
+HELPER_SESSION = '93a629d1-5df4-47e3-8de2-a56da161ceb4'
 
 
 class ReviewFolderTests(unittest.TestCase):
@@ -73,6 +74,99 @@ class ReviewFolderTests(unittest.TestCase):
     def line(self, **fields):
         return (json.dumps({'event': 'check', 'via': 'commit-msg', 'source': 'claude', 'session': SESSION,
                             'at': 101, **self.work_check, **fields}) + '\n').encode()
+
+    def helper_state(self, *lineage):
+        self.entry['owner_pid'] = 42
+        path = server.paths.CACHE / 'hooks' / (HELPER_SESSION + '.json')
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps({'session_id': HELPER_SESSION, 'lineage': lineage}))
+        return path
+
+    def test_claude_review_binds_to_codex_helper_worktree(self):
+        self.helper_state({'at': 100, 'chain': [[43, '2345'], [42, '1234']]})
+        self.log.write_bytes(self.line(source='codex', session=HELPER_SESSION))
+        self.assertEqual(server.review_folder(self.entry), str(self.work))
+
+    def test_codex_review_binds_to_claude_helper_worktree(self):
+        self.entry['agent'] = 'codex'
+        self.helper_state({'at': 101, 'chain': [[45, '3456'], [44, '2345'], [42, '1234']]})
+        self.log.write_bytes(self.line(session=HELPER_SESSION))
+        self.assertEqual(server.review_folder(self.entry), str(self.work))
+
+    def test_unrelated_helper_does_not_move_review(self):
+        self.log.write_bytes(self.line(source='codex', session=HELPER_SESSION))
+        for pair in ([99, '1234'], [42, '4321']):
+            with self.subTest(pair=pair):
+                self.helper_state({'at': 100, 'chain': [pair]})
+                self.assertEqual(server.review_folder(self.entry), str(self.start))
+
+    def test_missing_or_invalid_helper_state_falls_back(self):
+        path = self.helper_state({'at': 100, 'chain': [[42, '1234']]})
+        self.log.write_bytes(self.line(source='codex', session=HELPER_SESSION))
+        valid = json.loads(path.read_text())
+        path.unlink()
+        self.assertEqual(server.review_folder(self.entry), str(self.start))
+        for data in ('{', json.dumps({**valid, 'session_id': SESSION}),
+                     json.dumps({**valid, 'lineage': [{'at': 102, 'chain': [[42, '1234']]}]}),
+                     json.dumps({**valid, 'lineage': [{'at': '100', 'chain': [[42, '1234']]}]})):
+            with self.subTest(data=data):
+                path.write_text(data)
+                self.assertEqual(server.review_folder(self.entry), str(self.start))
+
+    def test_newest_landed_row_wins_across_worker_and_helper(self):
+        self.helper_state({'at': 100, 'chain': [[42, '1234']]})
+        self.log.write_bytes(self.line(at=101, **self.start_check)
+                             + self.line(at=102, source='codex', session=HELPER_SESSION))
+        self.assertEqual(server.review_folder(self.entry), str(self.work))
+        with self.log.open('ab') as stream:
+            stream.write(self.line(at=103, **self.start_check))
+        self.assertEqual(server.review_folder(self.entry), str(self.start))
+
+    def test_pending_helper_commit_holds_review(self):
+        self.helper_state({'at': 100, 'chain': [[42, '1234']]})
+        self.log.write_bytes(self.line(at=101, **self.start_check) + self.line(
+            at=102, source='codex', session=HELPER_SESSION, **self.gate_fields(self.work, 'Pending helper commit')))
+        with patch.object(server.commit_gate, '_hook_git_alive', return_value=True):
+            self.assert_unconfirmed_target()
+
+    def test_helper_row_uses_ancestry_at_commit_time(self):
+        worker = {'at': 100, 'chain': [[42, '1234']]}
+        other = {'at': 102, 'chain': [[99, '1234']]}
+        self.log.write_bytes(self.line(source='codex', session=HELPER_SESSION))
+        path = self.helper_state(worker, other)
+        self.assertEqual(server.review_folder(self.entry), str(self.work))
+        info = path.stat()
+        self.helper_state({**other, 'at': 100}, {**worker, 'at': 102})
+        os.utime(path, ns=(info.st_atime_ns, info.st_mtime_ns + 1_000_000_000))
+        self.assertEqual(server.review_folder(self.entry), str(self.start))
+
+    def test_helper_state_is_cached_and_read_only_for_recent_rows(self):
+        path = self.helper_state({'at': 100, 'chain': [[42, '1234']]})
+        self.log.write_bytes(self.line(at=100, source='codex', session=HELPER_SESSION))
+        with patch('server.open', wraps=open, create=True) as opened:
+            self.assertEqual(server.review_folder(self.entry), str(self.start))
+            self.assertFalse(any(call.args[0] == path for call in opened.call_args_list))
+            with self.log.open('ab') as stream:
+                stream.write(self.line(at=101, source='codex', session=HELPER_SESSION))
+            for _ in range(2):
+                self.assertEqual(server.review_folder(self.entry), str(self.work))
+            self.assertEqual(sum(call.args[0] == path for call in opened.call_args_list), 1)
+            info = path.stat()
+            self.helper_state({'at': 100, 'chain': [[42, '4321']]})
+            self.assertEqual(path.stat().st_size, info.st_size)
+            os.utime(path, ns=(info.st_atime_ns, info.st_mtime_ns + 1_000_000_000))
+            self.assertEqual(server.review_folder(self.entry), str(self.start))
+            self.assertEqual(sum(call.args[0] == path for call in opened.call_args_list), 2)
+
+    def test_missing_or_invalid_worker_process_identity_uses_own_rows(self):
+        self.helper_state({'at': 100, 'chain': [[42, '1234']]})
+        self.log.write_bytes(self.line(at=101, **self.start_check)
+                             + self.line(at=102, source='codex', session=HELPER_SESSION))
+        for fields in ({'owner_pid': None}, {'owner_pid': '42'}, {'owner_pid': 42.0},
+                       {'process_start': None}, {'process_start': 'invalid'}):
+            with self.subTest(fields=fields):
+                entry = {**self.entry, 'review_after': 100, 'review_folder': str(self.work), **fields}
+                self.assertEqual(server.review_folder(entry), str(self.start))
 
     def test_aborted_new_request_uses_older_landed_worktree(self):
         self.entry['agent'] = 'codex'

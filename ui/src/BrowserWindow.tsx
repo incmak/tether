@@ -210,7 +210,7 @@ export function BrowserDock(props: PanelBodyProps) {
   if (!ready) return null
   if (placement === 'dock') return <>
     <WindowStatus status={status} />
-    <BrowserPanel {...props} onPopOut={event => popOut(event.currentTarget.closest('.browser-panel'))} />
+    <BrowserPanel {...props} docked onPopOut={event => popOut(event.currentTarget.closest('.browser-panel'))} />
   </>
   if (placement === 'window') return <div className="panel-empty browser-away">
     <p>The browser is open in its own window.</p>
