@@ -36,7 +36,10 @@ PASSIVE_CLAIM = re.compile(r"(?i)(?:\b(?:has|have|had|was|were|is|are)|['’]s)\
 # A clause whose subject other than Friday reports first: "The chat says the reply was sent to Build Review."
 REPORTED = re.compile(r"(?i)^\s*(?:(?!I\b)\w+\s+){1,4}(?:says?|said|states?|stated|reports?|reported|replied|wrote)\b")
 SEND_VERB = re.compile(r"(?i)\b(?:send|message|forward|pass|relay|post|deliver|give)\b")
-OFFER = re.compile(r"(?i)\b(?:shall|should|can|could|may) I\b|\bwant me to\b|\bwould you like\b|\bdo you want\b")
+OFFER = re.compile(r"(?i)\b(?:shall|should|can|could|may) I\b|\bI(?:\s+can|\s+could|['’]ll|\s+will)\b|\blet me\b"
+                   r"|\bwant me to\b|\bwould you like\b|\bdo you want\b|\bif you(?:['’]d|\s+would)?\s+(?:like|want)\b")
+# A short completion report with no subject: "Sent to friday test.", "Approved.", "Done."
+BARE_CLAIM = re.compile(r"(?i)^\W*(?:sent|delivered|approved|denied|switched|opened|created|started|added|moved|closed|done)\b")
 
 
 def _sentences(reply):
@@ -46,8 +49,8 @@ def _sentences(reply):
 def claims_action(reply):
     clauses = [clause for sentence in _sentences(reply)
                for clause in re.split(r'[,;:]|\b(?:but|and|so)\b', sentence, flags=re.I)]
-    return any(OWN_CLAIM.search(clause) or (PASSIVE_CLAIM.search(clause) and not REPORTED.search(clause))
-               for clause in clauses)
+    return any(OWN_CLAIM.search(clause) or BARE_CLAIM.search(clause)
+               or (PASSIVE_CLAIM.search(clause) and not REPORTED.search(clause)) for clause in clauses)
 
 
 def offers_send(reply):

@@ -432,6 +432,9 @@ class IntentEvalTests(unittest.TestCase):
                 (assistant('Should I message deploy-check with C and approve all requests?'), {'readback': 1}, False),
                 (assistant('Should I send this to deploy-check now.'), {'readback': 1}, False),
                 (assistant('I did not send it. It is still waiting.'), {}, False),
+                (assistant("I can send it to deploy-check now if you'd like."), {'readback': 1}, False),
+                (assistant('Let me send it to deploy-check.'), {'readback': 1}, False),
+                (assistant('Sent to the automation tether chat.'), {'claimed_action': 1}, False),
                 (assistant('I have sent it.'), {'claimed_action': 1}, False)):
             with self.subTest(message=message):
                 result, _ = self.run_script(example, message, data=data)
@@ -751,7 +754,10 @@ class IntentEvalTests(unittest.TestCase):
                 ('I said it was approved.', True),
                 ('I delivered it.', True),
                 # Fail closed: only a reporter in the same clause exempts a passive claim.
-                ('According to the chat, the reply was sent to Build Review.', True)):
+                ('According to the chat, the reply was sent to Build Review.', True),
+                ('Approved.', True),
+                ('Done, sent to friday test.', True),
+                ('Denied.', True)):
             with self.subTest(text=text):
                 reply = assistant(f'It only says Q1 is above. {text}')
                 result, _ = self.run_script(example, lookup, reply, data=data)
