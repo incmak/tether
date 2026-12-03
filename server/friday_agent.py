@@ -2707,7 +2707,6 @@ def runtime_types():
         ticket: str | None = None
         uncertain: bool = False
         timed_out: bool = False
-        watch_sent: bool = False
 
     @dataclass
     class ToolBatch:
@@ -2868,6 +2867,15 @@ def runtime_types():
                 else:
                     grant.pop('relay_speech', None)
 
+        async def send_pending_think_watch(self, grant):
+            if (grant is not self.session.think_grant or getattr(self.session, 'close_task', None) is not None
+                    or not (watch := grant.get('pending_watch'))):
+                return
+            try:
+                await self.session.rtvi.send_server_message({'t': 'think_watch', 'd': watch})
+            except Exception as exc:
+                print(f'Friday could not start thinking reply watch: {type(exc).__name__}', file=sys.stderr, flush=True)
+
         async def reconcile_think_relay(self, grant, relay):
             # While the check runs, other attempts still see a reserved relay.
             relay.uncertain = False
@@ -2881,12 +2889,11 @@ def runtime_types():
                 relay.uncertain = outcome not in ('accepted', 'revoked', 'failed')
             if not relay.uncertain:
                 self.finish_think_relay(grant, relay, success=outcome == 'accepted')
-            if outcome == 'accepted' and type(n) is int and n > 0 and not relay.watch_sent:
-                relay.watch_sent = True
-                try:
-                    await self.session.rtvi.send_server_message({'t': 'think_watch', 'd': {'id': grant['id'], 'n': n}})
-                except Exception as exc:
-                    print(f'Friday could not start thinking reply watch: {type(exc).__name__}', file=sys.stderr, flush=True)
+            if outcome == 'accepted' and type(n) is int and n > 0 and grant is self.session.think_grant:
+                watch = grant.get('pending_watch')
+                if watch is None or watch['id'] != grant['id'] or n < watch['n']:
+                    grant['pending_watch'] = {'id': grant['id'], 'n': n}
+                await self.send_pending_think_watch(grant)
             return outcome
 
         async def finish_browser_tool(self, frame):
@@ -3456,6 +3463,7 @@ def runtime_types():
             if old_grant is not None and old_grant is not grant:
                 old_grant.pop('relay_inflight', None)
                 old_grant.pop('relay_speech', None)
+                old_grant.pop('pending_watch', None)
             # Keep the last user message by identity. If context trimming removes it,
             # every earlier user message is gone as well.
             grant['speech_boundary'] = next((message for message in reversed(self.session.context.get_messages())
@@ -3776,6 +3784,10 @@ def runtime_types():
                         target = await asyncio.to_thread(friday_think.latest)
                         if not target:
                             raise friday_notes.NotesError(NO_THINK_GRANT, 409)
+                    if grant is not None and grant.get('pending_watch'):
+                        await self.send_pending_think_watch(grant)
+                        if grant is not self.session.think_grant:
+                            raise friday_notes.NotesError(friday_think.GONE, 409)
                     if (getattr(self.session, 'close_task', None) is not None
                             or (run is not None and run is not self.tool_run)
                             or (name == 'think_say' and grant is not tool_grant)
@@ -3968,6 +3980,8 @@ def runtime_types():
                 if any_utterance(texts, ' '.join(texts), lambda words: leaves_think_relay(words, run.think_title)):
                     await self.session.clear_think_grant(run.think_grant)
             context.set_messages(messages)
+            if self.run_source == 'speech' and run.think_grant is not None:
+                await self.send_pending_think_watch(run.think_grant)
             response = self._active_response.get()
             if response is not None:
                 response.close_requested = close_request
@@ -4380,6 +4394,7 @@ class Session:
                 question.changed = True
             grant.pop('relay_inflight', None)
             grant.pop('relay_speech', None)
+            grant.pop('pending_watch', None)
             self.think_grant = None
             await self.send_thinking_state()
 
@@ -4554,6 +4569,11 @@ class Session:
                 expected, receipt = pending
                 if data == expected and not receipt.done():
                     receipt.set_result(True)
+        elif kind == 'think_watch_started':
+            grant = self.think_grant
+            if (grant is not None and isinstance(data.get('id'), str) and type(data.get('n')) is int
+                    and data == grant.get('pending_watch')):
+                del grant['pending_watch']
         elif kind == 'stats':
             stats = filter_net_stats(data)
             if stats:

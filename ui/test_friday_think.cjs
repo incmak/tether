@@ -152,13 +152,18 @@ const settle = () => new Promise(resolve => realTimeout(resolve, 20))
   const start = (id, n) => { starts.push([id, n]); watch.start(id, n) }
   const friday = setup({ onThinkWatch: start })
   const message = d => friday.serverMessage({ t: 'think_watch', d })
+  const receipts = () => friday.sent.filter(({ t }) => t === 'think_watch_started')
+  const receipt = { t: 'think_watch_started', d: { id: 'T1', n: 2 } }
   try {
     await friday.agent.open()
+    friday.channel({ readyState: 'open' })
     for (const invalid of [undefined, { n: 2 }, { id: '', n: 2 }, { id: 'T1', n: 0 },
       { id: 'T1', n: '2' }, { id: 'T1', n: Number.MAX_SAFE_INTEGER + 1 }]) message(invalid)
     assert.deepStrictEqual(starts, [])
+    assert.deepStrictEqual(receipts(), [])
 
     message({ id: 'T1', n: 2 })
+    assert.deepStrictEqual(receipts(), [receipt])
     await new Promise(setImmediate)
     assert.deepStrictEqual(starts, [['T1', 2]])
     assert.deepStrictEqual(spoken, ['Claude: A.'])
@@ -166,6 +171,13 @@ const settle = () => new Promise(resolve => realTimeout(resolve, 20))
     start('T1', 2)
     await new Promise(setImmediate)
     assert.deepStrictEqual(spoken, ['Claude: A.'], 'the browser watch cannot speak A again')
+
+    friday.channel({ readyState: 'closed' })
+    message({ id: 'T1', n: 2 })
+    assert.deepStrictEqual(receipts(), [receipt])
+    friday.channel({ readyState: 'open' })
+    message({ id: 'T1', n: 2 })
+    assert.deepStrictEqual(receipts(), [receipt, receipt])
 
     savedTurns = [...savedTurns, turn(3, 'B.', { short: 'B.', short_cut: false })]
     const sayB = await think.thinkSay(async () => ({ id: 'T1', n: 3, state: 'thinking' }),
@@ -176,7 +188,8 @@ const settle = () => new Promise(resolve => realTimeout(resolve, 20))
 
     friday.agent.close()
     message({ id: 'T1', n: 4 })
-    assert.deepStrictEqual(starts, [['T1', 2], ['T1', 2], ['T1', 3]])
+    assert.deepStrictEqual(starts, [['T1', 2], ['T1', 2], ['T1', 2], ['T1', 2], ['T1', 3]])
+    assert.deepStrictEqual(receipts(), [receipt, receipt])
   } finally {
     friday.agent.close()
     watch.clear()

@@ -196,8 +196,13 @@ export class FridayAgent {
           else if (message?.t === 'thinking') this.events.onThinking?.((message.d as AgentThinking | null) ?? null)
           else if (message?.t === 'think_watch' && !this.closed) {
             const watch = message.d as { id?: unknown; n?: unknown } | null
-            if (typeof watch?.id === 'string' && watch.id && typeof watch.n === 'number' && Number.isSafeInteger(watch.n) && watch.n > 0) {
-              this.events.onThinkWatch?.(watch.id, watch.n)
+            if (this.events.onThinkWatch && typeof watch?.id === 'string' && watch.id &&
+                typeof watch.n === 'number' && Number.isSafeInteger(watch.n) && watch.n > 0) {
+              const channel = transport.dc
+              this.events.onThinkWatch(watch.id, watch.n)
+              if (!this.closed && this.transport === transport && channel === transport.dc && channel?.readyState === 'open') {
+                this.send('think_watch_started', { id: watch.id, n: watch.n })
+              }
             }
           }
           else if (message?.t === 'approval_binding') {
@@ -314,7 +319,7 @@ export class FridayAgent {
     })
   }
 
-  send(t: 'state' | 'event' | 'say' | 'note' | 'voice' | 'spoken' | 'interrupt' | 'stats' | 'bye' | 'draft_shown', d: unknown) {
+  send(t: 'state' | 'event' | 'say' | 'note' | 'voice' | 'spoken' | 'interrupt' | 'stats' | 'bye' | 'draft_shown' | 'think_watch_started', d: unknown) {
     try { this.client?.sendClientMessage(t, d) } catch { /* not connected yet */ }
   }
   private hasApprovalBinding() {

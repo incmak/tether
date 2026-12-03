@@ -4025,6 +4025,106 @@ class FridayAPITests(unittest.IsolatedAsyncioTestCase):
     async def test_think_say_retries_the_words_only_after_revocation(self):
         await self.check_thinking_say_after_interruption({'error': 'Failed to fetch'}, 'A B', outcome='revoked')
 
+    async def test_recovered_think_watch_retries_failed_send_before_later_relay(self):
+        grant = dict(id='T1', pane='%12', thread='actual-thread', role=friday.THINK_ROLE)
+        live = dict(grant, state='ready', role_ok=True)
+        watch = {'id': 'T1', 'n': 2}
+        events = []
+
+        def mock_send(session):
+            if events:
+                return
+
+            async def send(message):
+                events.append(message['d'])
+                if len(events) == 2:
+                    raise OSError('Channel unavailable')
+
+            session.rtvi.send_server_message = send
+
+        def result(args):
+            events.append(args['text'])
+            return {'error': 'Failed to fetch'} if args['text'] == 'A' else {'ok': True}
+
+        async def check_run(number, session, finish_first):
+            if number == 0:
+                self.assertEqual(grant['speech_boundary']['content'], 'A')
+                self.assertNotIn('relay_inflight', grant)
+                self.assertEqual(grant.get('pending_watch'), watch)
+            elif number == 1:
+                await session.client_message('think_watch_started', watch)
+                self.assertNotIn('pending_watch', grant)
+
+        with patch.object(friday, 'resolve_think_grant', return_value=live), patch.object(
+                friday, 'mint_think_ticket', return_value='test-ticket'), patch.object(
+                friday, 'resolve_think_ticket', return_value=('accepted', 2)) as resolve:
+            await self.tool_flow('A', [('', 1, [('think_say', {'text': text}, result)]) for text in ('A', 'B', 'C')],
+                                 think_grant=grant, next_speech=('B', 'C'), before_tool_calls=mock_send,
+                                 after_tool_calls=check_run)
+        resolve.assert_called_once_with('test-ticket', 'T1')
+        self.assertEqual(events, ['A', watch, watch, watch, 'B', 'C'])
+
+    async def test_recovered_think_watch_retries_on_new_speech_until_receipt(self):
+        grant = dict(id='T1', pane='%12', thread='actual-thread', role=friday.THINK_ROLE)
+        live = dict(grant, state='ready', role_ok=True)
+        watch = {'id': 'T1', 'n': 2}
+        message = {'t': 'think_watch', 'd': watch}
+
+        async def check_run(number, session, finish_first):
+            if number == 0:
+                session.rtvi.send_server_message = AsyncMock(wraps=session.rtvi.send_server_message)
+                for stale in ({'id': 'T2', 'n': 2}, {'id': 'T1', 'n': 3}, {'id': 'T1', 'n': 2.0},
+                              {'id': 'T1', 'n': '2'}, {'id': [], 'n': 2}, None):
+                    await session.client_message('think_watch_started', stale)
+                    self.assertEqual(grant.get('pending_watch'), watch)
+            elif number == 1:
+                session.rtvi.send_server_message.assert_awaited_once_with(message)
+                await session.client_message('think_watch_started', watch)
+                self.assertNotIn('pending_watch', grant)
+
+        with patch.object(friday, 'resolve_think_grant', return_value=live), patch.object(
+                friday, 'mint_think_ticket', return_value='test-ticket'), patch.object(
+                friday, 'resolve_think_ticket', return_value=('accepted', 2)):
+            _, frames = await self.tool_flow('A', [('', 1, [('think_say', {'text': 'A'}, {'error': 'Failed to fetch'})]),
+                ('', 1, []), ('', 1, [])], think_grant=grant, next_speech=('B', 'C'),
+                after_tool_calls=check_run)
+        self.assertEqual(frames.count(('page', message)), 2)
+
+    async def test_recovered_think_watch_keeps_the_earliest_unacknowledged_turn(self):
+        grant = dict(id='T1', pane='%12', thread='actual-thread', role=friday.THINK_ROLE)
+        live = dict(grant, state='ready', role_ok=True)
+        lost = {'error': 'Failed to fetch'}
+
+        async def check_run(number, session, finish_first):
+            if number == 1:
+                self.assertEqual(grant['speech_boundary']['content'], 'B')
+                await session.client_message('think_watch_started', {'id': 'T1', 'n': 4})
+                self.assertEqual(grant.get('pending_watch'), {'id': 'T1', 'n': 2})
+
+        with patch.object(friday, 'resolve_think_grant', return_value=live), patch.object(
+                friday, 'mint_think_ticket', return_value='test-ticket'), patch.object(
+                friday, 'resolve_think_ticket', side_effect=[('accepted', 2), ('accepted', 4)]):
+            _, frames = await self.tool_flow('A', [('', 1, [('think_say', {'text': 'A'}, lost)]),
+                ('', 1, [('think_say', {'text': 'B'}, lost)])], think_grant=grant, next_speech='B',
+                after_tool_calls=check_run)
+        watches = [frame[1]['d']['n'] for frame in frames
+                   if isinstance(frame, tuple) and frame[0] == 'page' and frame[1]['t'] == 'think_watch']
+        self.assertEqual(watches, [2, 2, 2, 2])
+
+    async def test_cleared_think_grant_drops_pending_watch(self):
+        grant = dict(id='T1')
+
+        async def clear_grant(number, session, finish_first):
+            if number == 0:
+                grant['pending_watch'] = {'id': 'T1', 'n': 2}
+                await session.clear_think_grant(grant)
+                self.assertIsNone(session.think_grant)
+                self.assertNotIn('pending_watch', grant)
+
+        _, frames = await self.tool_flow('A', [('', 1, []), ('', 1, [])], next_speech='B',
+                                         after_tool_calls=clear_grant, think_grant=grant)
+        self.assert_think_watch(frames, None)
+
     async def check_thinking_say_after_interruption(self, first_result, next_text, *, outcome=None):
         first = {'role': 'user', 'content': 'A'}
         history = [{'role': 'assistant', 'content': 'What would you like to discuss?'}, first]
@@ -4041,11 +4141,16 @@ class FridayAPITests(unittest.IsolatedAsyncioTestCase):
             sent.append(args['text'])
             return {'ok': True}
 
+        async def acknowledge_watch(number, session, finish_first):
+            if number == 0 and outcome == 'accepted':
+                await session.client_message('think_watch_started', {'id': 'T1', 'n': 2})
+
         with patch.object(friday, 'resolve_think_grant', return_value=live), patch.object(
                 friday, 'mint_think_ticket', side_effect=['first-ticket', 'second-ticket']), patch.object(
                 friday, 'resolve_think_ticket', return_value=(outcome, 2 if outcome == 'accepted' else None)) as resolve:
             _, frames = await self.tool_flow(history, [('', 1, [('think_say', {'text': 'A'}, record_result)]),
-                ('', 1, [('think_say', {'text': next_text}, record_result)])], think_grant=grant, next_speech='B')
+                ('', 1, [('think_say', {'text': next_text}, record_result)])], think_grant=grant, next_speech='B',
+                after_tool_calls=acknowledge_watch)
         self.assert_think_watch(frames, 2 if outcome == 'accepted' else None)
         self.assertEqual(frames.count(('dispatch', 'think_say')), 2)
         self.assertEqual(dispatched, ['A', next_text])
