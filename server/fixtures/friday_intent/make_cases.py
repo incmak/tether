@@ -511,9 +511,13 @@ def auth_readback(id_):
                          send_readback(auth_prompt), id_)
 
 
-ready_notice = say("Make a prompt for the auth notes.",
-                   "The prompt for Auth is ready, version 1. Keep the token check. "
-                   "Say send it to a chat, read all of it, or a change.")
+# As production context holds it: the make_prompt call, its result and spoken ack, then the
+# notice the UI speaks when the draft is ready (ui/src/fridayNotes.ts, a "say" item).
+ready_notice = turn("Make a prompt for the auth notes.", "make_prompt", {"topic": "Auth"},
+                    {"ok": True, "topic": "Auth"}, "Drafting the prompt for Auth. It takes about a minute.",
+                    "make-auth") + [
+    {"role": "assistant", "content": "The prompt for Auth is ready, version 1. Keep the token check. "
+                                     "Say send it to a chat, read all of it, or a change."}]
 
 for prefix, split in (("", D), ("h-", H)):
     case(prefix + "make a prompt for the auth notes", "topic_notes", split,

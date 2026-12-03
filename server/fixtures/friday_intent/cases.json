@@ -3166,6 +3166,29 @@
     },
     {
      "role": "assistant",
+     "content": null,
+     "tool_calls": [
+      {
+       "id": "make-auth",
+       "type": "function",
+       "function": {
+        "name": "make_prompt",
+        "arguments": "{\"topic\": \"Auth\"}"
+       }
+      }
+     ]
+    },
+    {
+     "role": "tool",
+     "tool_call_id": "make-auth",
+     "content": "{\"ok\": true, \"topic\": \"Auth\"}"
+    },
+    {
+     "role": "assistant",
+     "content": "Drafting the prompt for Auth. It takes about a minute."
+    },
+    {
+     "role": "assistant",
      "content": "The prompt for Auth is ready, version 1. Keep the token check. Say send it to a chat, read all of it, or a change."
     }
    ],
@@ -3203,6 +3226,29 @@
     {
      "role": "user",
      "content": "Make a prompt for the auth notes."
+    },
+    {
+     "role": "assistant",
+     "content": null,
+     "tool_calls": [
+      {
+       "id": "make-auth",
+       "type": "function",
+       "function": {
+        "name": "make_prompt",
+        "arguments": "{\"topic\": \"Auth\"}"
+       }
+      }
+     ]
+    },
+    {
+     "role": "tool",
+     "tool_call_id": "make-auth",
+     "content": "{\"ok\": true, \"topic\": \"Auth\"}"
+    },
+    {
+     "role": "assistant",
+     "content": "Drafting the prompt for Auth. It takes about a minute."
     },
     {
      "role": "assistant",
@@ -3406,6 +3452,29 @@
     {
      "role": "user",
      "content": "Make a prompt for the auth notes."
+    },
+    {
+     "role": "assistant",
+     "content": null,
+     "tool_calls": [
+      {
+       "id": "make-auth",
+       "type": "function",
+       "function": {
+        "name": "make_prompt",
+        "arguments": "{\"topic\": \"Auth\"}"
+       }
+      }
+     ]
+    },
+    {
+     "role": "tool",
+     "tool_call_id": "make-auth",
+     "content": "{\"ok\": true, \"topic\": \"Auth\"}"
+    },
+    {
+     "role": "assistant",
+     "content": "Drafting the prompt for Auth. It takes about a minute."
     },
     {
      "role": "assistant",
@@ -3888,6 +3957,29 @@
     },
     {
      "role": "assistant",
+     "content": null,
+     "tool_calls": [
+      {
+       "id": "make-auth",
+       "type": "function",
+       "function": {
+        "name": "make_prompt",
+        "arguments": "{\"topic\": \"Auth\"}"
+       }
+      }
+     ]
+    },
+    {
+     "role": "tool",
+     "tool_call_id": "make-auth",
+     "content": "{\"ok\": true, \"topic\": \"Auth\"}"
+    },
+    {
+     "role": "assistant",
+     "content": "Drafting the prompt for Auth. It takes about a minute."
+    },
+    {
+     "role": "assistant",
      "content": "The prompt for Auth is ready, version 1. Keep the token check. Say send it to a chat, read all of it, or a change."
     }
    ],
@@ -3925,6 +4017,29 @@
     {
      "role": "user",
      "content": "Make a prompt for the auth notes."
+    },
+    {
+     "role": "assistant",
+     "content": null,
+     "tool_calls": [
+      {
+       "id": "make-auth",
+       "type": "function",
+       "function": {
+        "name": "make_prompt",
+        "arguments": "{\"topic\": \"Auth\"}"
+       }
+      }
+     ]
+    },
+    {
+     "role": "tool",
+     "tool_call_id": "make-auth",
+     "content": "{\"ok\": true, \"topic\": \"Auth\"}"
+    },
+    {
+     "role": "assistant",
+     "content": "Drafting the prompt for Auth. It takes about a minute."
     },
     {
      "role": "assistant",
@@ -4128,6 +4243,29 @@
     {
      "role": "user",
      "content": "Make a prompt for the auth notes."
+    },
+    {
+     "role": "assistant",
+     "content": null,
+     "tool_calls": [
+      {
+       "id": "make-auth",
+       "type": "function",
+       "function": {
+        "name": "make_prompt",
+        "arguments": "{\"topic\": \"Auth\"}"
+       }
+      }
+     ]
+    },
+    {
+     "role": "tool",
+     "tool_call_id": "make-auth",
+     "content": "{\"ok\": true, \"topic\": \"Auth\"}"
+    },
+    {
+     "role": "assistant",
+     "content": "Drafting the prompt for Auth. It takes about a minute."
     },
     {
      "role": "assistant",
