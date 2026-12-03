@@ -96,10 +96,6 @@ export function CommandCenterCard({ center, disabled, onAction }: { center: Comm
     aria-disabled={off || undefined} aria-busy={busy === `scroll-${direction}` || undefined} onClick={() => void act(`scroll-${direction}`, { action: 'scroll', direction })}>
     {busy === `scroll-${direction}` ? 'Loading…' : direction === 'Up' ? '↑ More tasks above' : '↓ More tasks below'}</button></li>
   const details = center.details
-  // Codex starts a new task in the marked task's folder (checked live on 0.172.0). The details pane names it.
-  // The server sets the folder only when the frame proves the Project path ended (B832 review 7).
-  const project = center.new_folder
-  const folder = project?.replace(/\/+$/, '').split('/').pop()
   return <div className="dlg-card cc-card">
     {filters}
     {center.group && <p className="dlg-text dim cc-group">Grouped by {center.group.toLowerCase()}
@@ -107,12 +103,13 @@ export function CommandCenterCard({ center, disabled, onAction }: { center: Comm
     {/* The keys come before the list: the dock is short, and Back to chat must show without scrolling. */}
     <div className="info-actions dlg-actions cc-actions" role="group" aria-label="Task actions">
       {button('open', selected ? `Open “${selected.row.name}”` : 'Open task', 'Enter', selected && !refusal ? { action: 'open', row: { section: selected.section, name: selected.row.name, occurrence: selected.row.occurrence }, digest: center.digest, identity: details?.identity ?? null } : null, true, refusal ? `${why}-open` : undefined)}
-      {button('new', folder ? `New task in ${folder}` : 'New task', 'N', project ? { action: 'new', folder: project } : null, false, `${why}-new`)}
+      {/* Off until Codex exposes the marked task's folder (B880): the server says why, and the terminal starts it. */}
+      {button('new', 'New task', 'N', null, false, `${why}-new`)}
       {center.back && button('back', 'Back to chat', 'Esc', { action: 'back' })}
     </div>
     {/* Why a key is off, next to the keys. */}
     {refusal && <p id={`${why}-open`} className="dlg-text dim cc-why">{refusal}</p>}
-    {!project && center.new_refusal && <p id={`${why}-new`} className="dlg-text dim cc-why">{center.new_refusal}</p>}
+    {center.new_refusal && <p id={`${why}-new`} className="dlg-text dim cc-why">{center.new_refusal}</p>}
     {error}
     <div className={details ? "cc-body" : "cc-body solo"}>
       <ul ref={list} className="dlg-list cc-list" aria-label={filter ? `Tasks: ${filter}` : 'Tasks'} onKeyDown={rovingRows} onFocus={roving.onFocus}>
@@ -136,6 +133,6 @@ export function CommandCenterCard({ center, disabled, onAction }: { center: Comm
         </dl>
       </section>}
     </div>
-    <p className="dlg-text dim dlg-help">{center.back ? 'Click a task to mark it and see its details. To open a task, use the terminal view.' : 'This tab has no open conversation yet. Open a task in the terminal view, or start a new one.'}{selected ? ' A new task starts in the folder of the marked task.' : ''}</p>
+    <p className="dlg-text dim dlg-help">{center.back ? 'Click a task to mark it and see its details. To open a task, use the terminal view.' : 'This tab has no open conversation yet. Open or start a task in the terminal view.'}</p>
   </div>
 }

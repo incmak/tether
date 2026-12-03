@@ -165,16 +165,14 @@ class ParseTests(unittest.TestCase):
             {'label': 'Tokens', 'value': '30.6K in · 110 out'},
         ])
         self.assertEqual(details['blocks'], [
-            {'label': 'Project', 'text': REPLY['section'].rstrip('/'), 'complete': True, 'rows': 2},
-            {'label': 'Last message', 'text': 'ready', 'complete': True, 'rows': 1},
-            # Blank rows run to the pane's last row: the frame does not prove the Prompt ended.
-            {'label': 'Prompt', 'text': 'Reply with the single word ready and do nothing else.', 'complete': False,
-             'rows': 2},
+            {'label': 'Project', 'text': REPLY['section'].rstrip('/')},
+            {'label': 'Last message', 'text': 'ready'},
+            {'label': 'Prompt', 'text': 'Reply with the single word ready and do nothing else.'},
         ])
         blocks = center.parse(frame('reference_no_thread_120'))['details']['blocks']
         self.assertEqual(blocks[:2], [
-            {'label': 'Project', 'text': '/srv/work/apps/tether-wt/b774-auto-grant-cap', 'complete': True, 'rows': 2},
-            {'label': 'Branch', 'text': 'b774-auto-grant-cap', 'complete': True, 'rows': 1},
+            {'label': 'Project', 'text': '/srv/work/apps/tether-wt/b774-auto-grant-cap'},
+            {'label': 'Branch', 'text': 'b774-auto-grant-cap'},
         ])
 
     def test_refuses_changed_chrome(self):
@@ -493,138 +491,20 @@ class ActionTests(unittest.TestCase):
                 with self.assertRaisesRegex(center.Changed, re.escape(center.OPEN_REFUSAL) + r'.*Codex 0\.172\.0'):
                     self.action(replay, 'open', row=row, digest=center.parse(screen)['digest'])
                 self.assertEqual((replay.keys, replay.captures), ([], 0))
-    def test_new_accepts_the_folder_trust_menu(self):
-        trust = ('  Trust this folder? Codex can read, edit, and run files here.\n\n'
-                 '› 1. Trust and continue\n  2. Back to Agent Command Center\n\n  enter continue · esc back\n')
-        replay = Replay(frame('cursor_up2_120'), trust)
-        with patch.object(center, '_folder_on_disk', return_value=True):
-            self.action(replay, 'new', folder='/srv/work/apps/tether')
-        self.assertEqual(replay.keys, ['n'])
-
-    def test_new_requires_the_folder_shown_on_the_button(self):
-        chat = frame('chat_after_new_120')
-        with patch.object(center, '_folder_on_disk', return_value=True):
-            replay = Replay(frame('cursor_up2_120'))
-            with self.assertRaisesRegex(center.Changed, 'The marked task changed. Check the folder on the New button'):
-                self.action(replay, 'new', folder=REPLY['section'].rstrip('/'))
-            self.assertEqual(replay.keys, [])
-            replay = Replay(frame('cursor_up2_120'), chat)
-            self.action(replay, 'new', folder='/srv/work/apps/tether')
-            self.assertEqual(replay.keys, ['n'])
-
-    def test_new_refuses_a_wrapped_or_cut_project_path(self):
-        # Reviewer replays. A short pane cuts the wrapped path with no marker. With the next label visible, the wrapped
-        # path "/srv/work/projects/shared/team/folder- name" still reads as "folder-" + "name": Codex drops the space
-        # where it wraps. Only a one-row path is the exact text.
-        lines = frame('all_120').splitlines()
-        lines[3] = lines[3].replace('      \x1b[2mTasks', '  \x1b[2m↓\x1b[0m   \x1b[2mTasks', 1)
-        lines[12] = lines[12].replace('/tmp/agent-00000/s/000000000000/', '/srv/work/projects/shared/team/folder-')
-        lines[13] = lines[13].replace('scratchpad/b832-codex', 'name')
-
-        def pane(rows):
-            return selected('\n'.join(lines[:rows] + [lines[39]]), 'Build iPad tab row')
-
-        joined = '/srv/work/projects/shared/team/folder-name'
-        for label, screen, folder, reason in (
-            ('14 rows, cut after folder-', pane(13), '/srv/work/projects/shared/team/folder-', 'does not show the whole folder'),
-            ('path ends on the last row', pane(14), joined, 'does not show the whole folder'),
-            ('wrap drops a space, label visible', pane(15), joined, 'a wrap can drop characters'),
-            ('wrapped fixture path', frame('all_120'), REPLY['section'].rstrip('/'), 'a wrap can drop characters'),
-        ):
-            with self.subTest(label=label), patch.object(center, '_folder_on_disk', return_value=True):
-                parsed = center.parse(screen)
-                self.assertIsNone(parsed['new_folder'])
-                self.assertIn(reason, parsed['new_refusal'])
-                self.assertTrue(parsed['new_refusal'].endswith('Open this folder from the terminal view for Codex 0.172.0.'))
-                self.assertNotIn('widen', parsed['new_refusal'].lower())
-                self.assertNotIn('taller', parsed['new_refusal'].lower())
-                replay = Replay(screen, screen, frame('chat_after_new_120'))
-                with self.assertRaisesRegex(center.Changed, re.escape(reason) + r'.*Codex 0\.172\.0'):
-                    self.action(replay, 'new', folder=folder)
-                self.assertEqual(replay.keys, [])
-
-    def test_new_needs_exactly_one_folder_on_disk(self):
-        # On one row only a trailing space is lost: "team " shows as "team".
-        with tempfile.TemporaryDirectory() as root:
-            shown = os.path.join(root, 'team')
-            screen = '\n'.join(line[:-len('/srv/work/apps/tether')] + shown if line.endswith('\x1b[0m /srv/work/apps/tether')
-                               else line for line in frame('cursor_up2_120').splitlines())
-            self.assertEqual(center.parse(screen)['details']['blocks'][0],
-                             {'label': 'Project', 'text': shown, 'complete': True, 'rows': 1})
-            for present, opens in (
-                ([], False), (['team '], False), (['team ', 'team'], False), (['team'], True),
-                # The renderer drops characters it cannot show (zero-width, soft hyphen, bidi marks), even on one row:
-                # the reviewer's replay, the same kind with other dropped characters, and a plain twin.
-                (['team\u200b'], False), (['team', 'team\u200b'], False), (['te\u00adam'], False),
-                (['team\u200e'], False), (['\u202eteam'], False), (['team', 'te\u00adam'], False),
-                # Zero-width letters (category Lo): a Hangul jungseong filler and a Hangul filler.
-                (['team', 'team\u1160'], False), (['team', '\u3164team'], False), (['team\u1160'], False),
-                (['team', 'team\t'], False),
-            ):
-                with self.subTest(present=present):
-                    for name in os.listdir(root):
-                        os.rmdir(os.path.join(root, name))
-                    for name in present:
-                        os.mkdir(os.path.join(root, name))
-                    self.assertEqual(center.parse(screen)['new_folder'], shown if opens else None)
-                    replay = Replay(screen, frame('chat_after_new_120'))
-                    if opens:
-                        self.action(replay, 'new', folder=shown)
-                        self.assertEqual(replay.keys, ['n'])
-                    else:
-                        with self.assertRaisesRegex(center.Changed, 'exactly one folder on this computer'):
-                            self.action(replay, 'new', folder=shown)
-                        self.assertEqual(replay.keys, [])
-        with tempfile.TemporaryDirectory() as root:
-            # A dropped character in a parent folder hides the real path just as well.
-            os.makedirs(os.path.join(root, 'a\u200b', 'team'))
-            self.assertFalse(center._folder_on_disk(os.path.join(root, 'a', 'team')))
-            os.makedirs(os.path.join(root, 'b', 'team'))
-            self.assertTrue(center._folder_on_disk(os.path.join(root, 'b', 'team')))
-            os.makedirs(os.path.join(root, 'b\u2060', 'other'))
-            self.assertFalse(center._folder_on_disk(os.path.join(root, 'b', 'team')))
-        with tempfile.TemporaryDirectory() as root:
-            # The reviewer's stale-listing replay: a twin added after a good check, with the folder's old mtime put back.
-            # The folder is aged first, so a listing cache keyed by mtime would hold the first listing.
-            os.mkdir(os.path.join(root, 'team'))
-            aged = time.time_ns() - 5_000_000_000
-            os.utime(root, ns=(aged, aged))
-            self.assertTrue(center._folder_on_disk(os.path.join(root, 'team')))
-            os.mkdir(os.path.join(root, 'team\u200b'))
-            os.utime(root, ns=(aged, aged))
-            self.assertFalse(center._folder_on_disk(os.path.join(root, 'team')))
-        with tempfile.TemporaryDirectory() as root:
-            # A component made only of hidden characters shows as an empty one: base/\u200b/team reads base//team.
-            for hidden in (os.path.join(root, 'base', '\u200b', 'team'), os.path.join(root, 'base', 'team', '\u200b')):
-                os.makedirs(hidden)
-            os.makedirs(os.path.join(root, 'base', 'team'), exist_ok=True)
-            for shown in (root + '/base//team', root + '/base/team/', root + '/base/./team', root + '/base/x/../team'):
-                self.assertFalse(center._folder_on_disk(shown), shown)
-            self.assertTrue(center._folder_on_disk(root + '/base/team'))
-            # A name with a letter outside printable ASCII gets the terminal fallback: Tether cannot tell what shows.
-            os.mkdir(os.path.join(root, '\u00e9quipe'))
-            self.assertFalse(center._folder_on_disk(os.path.join(root, '\u00e9quipe')))
-        self.assertEqual(center._folder_on_disk('~'), os.path.isdir(os.path.expanduser('~')))
-        for shown in ('relative/path', '/srv/wo…/tether', '/tmp ', ''):
-            self.assertFalse(center._folder_on_disk(shown), shown)
-
-    def test_new_requires_a_marked_task_and_a_visible_project(self):
-        narrow = frame('all_80')
-        stale_folder = REPLY['section'].rstrip('/')
-        moved = selected(narrow, 'Build B774 auto-grant cap')
-        for label, screen, folder in (
-            ('stale null folder', moved, None),  # replay the old payload at the action boundary
-            ('different project, hidden details', moved, stale_folder),
-            ('same project, hidden details', selected(narrow, 'Reply ready'), stale_folder),
-            ('Show more marked', frame('cursor_show_more_120'), stale_folder),
-            ('missing Project block', frame('all_120').replace('Project\x1b[0m', 'Folder \x1b[0m', 1), stale_folder),
-        ):
-            with self.subTest(label=label):
-                self.assertIsNotNone(center.parse(screen))
-                replay = Replay(screen, frame('chat_after_new_120'))
-                with self.assertRaisesRegex(center.Changed, 'Codex does not show which folder a new task starts in'):
-                    self.action(replay, 'new', folder=folder)
-                self.assertEqual(replay.keys, [])
+    def test_new_is_refused_with_no_key(self):
+        # Codex takes New's folder from stored thread metadata, which no screen or disk check proves (rounds 8-12):
+        # any New request is refused before any capture or key, on any screen, with or without a folder.
+        for screen, body in (('all_120', {'folder': REPLY['section'].rstrip('/')}), ('cursor_up2_120', {'folder': '/srv/work/apps/tether'}),
+                             ('reference_no_thread_120', {'folder': '/srv/work/apps/tether-wt/b774-auto-grant-cap'}),
+                             ('all_80', {'folder': '/srv/work'})):
+            with self.subTest(screen=screen):
+                parsed = center.parse(frame(screen))
+                self.assertEqual(parsed['new_refusal'], 'Start a new task in the terminal view.')
+                replay = Replay(frame(screen), frame('chat_after_new_120'))
+                with self.assertRaisesRegex(center.Changed, r'Codex 0\.172\.0 starts a new task in\. Start a new task in the '
+                                                            r'terminal view\.$'):
+                    self.action(replay, 'new', **body)
+                self.assertEqual((replay.keys, replay.captures), ([], 0))
 
     def test_scroll_marks_the_edge_row_then_moves_past_it(self):
         # Live 0.172.0: the cursor on the top visible row of a scrolled list, then one Up shows the row above it.
@@ -732,7 +612,7 @@ class ActionTests(unittest.TestCase):
         for screen, state, action, version, text in (
             ('help_120', 'list', 'new', '0.173.0', 'Codex 0.173.0.*checked against Codex 0.172.0'),
             ('narrow_60', 'list', 'new', None, 'this Codex version.*checked against Codex 0.172.0'),
-            ('thread_locked_120', 'locked', 'new', '0.172.0', 'does not offer'),
+            ('thread_locked_120', 'locked', 'group', '0.172.0', 'does not offer'),
             ('all_120', 'list', 'x', '0.172.0', 'does not offer'),
         ):
             with self.subTest(screen=screen, action=action), patch.object(

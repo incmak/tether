@@ -2,7 +2,6 @@
 from collections import Counter
 import hashlib
 import json
-import os
 import re
 import subprocess
 import sys
@@ -27,6 +26,12 @@ LOCK_KEYS = '   r retry   f fork   ←/esc command center   ^c/q exit   ^t trans
 # with an equal digest. Its store cannot prove the count either (live rows without a store row, late renames). B871
 # restores Open with a verified thread id through a channel that does not use the screen.
 OPEN_REFUSAL = 'Codex shows no task ID here, so Tether cannot open a task safely. Open it in the terminal view.'
+# New is off too (B832 review rounds 8-12). Codex starts a new task in the marked task's folder, which it takes from
+# stored thread metadata (agents_overview.rs 582-611), not from the screen. Wraps drop spaces, the renderer drops
+# zero-width characters, and a folder renamed on disk keeps its old stored path, so no screen or disk check proves the
+# folder. A stable binding would need Codex to expose the marked task's folder or thread id through a channel that
+# does not use the screen (backlog B880).
+NEW_REFUSAL = 'Start a new task in the terminal view.'
 FILTER_NAMES = ('All', 'Needs you', 'Working', 'Ready', 'Inactive')
 STATES = {'list', 'help', 'locked'}
 ROW_ACTIONS = {'select', 'open'}
@@ -97,7 +102,7 @@ def _frame(state, group=None, filters=None, *, sections=None, more_above=False, 
     digest = hashlib.sha256(json.dumps([state, group, selected, layout], ensure_ascii=True).encode()).hexdigest()
     return dict(state=state, group=group, filters=filters, sections=sections, more_above=more_above,
                 more_below=more_below, show_more=show_more, details=details, back=back, digest=digest, message=message,
-                new_folder=None, new_refusal=None)
+                new_refusal=None)
 
 
 def _details(rows):
@@ -119,9 +124,7 @@ def _details(rows):
     block = []
     label = None
 
-    def finish_block(ended):
-        # ended: a field or the next block label follows inside the pane. Codex 0.172.0 draws no closing border, and a
-        # short pane cuts a wrapped value with no marker, so a block that runs to the pane's last row may go on.
+    def finish_block():
         if label is not None:
             separator = '' if label in ('Project', 'Branch') else ' '
             # A blank row inside a block (Last message, Prompt) starts a new paragraph.
@@ -132,30 +135,26 @@ def _details(rows):
                 elif lines:
                     paragraphs.append(separator.join(lines))
                     lines = []
-            while block and not block[-1]:
-                block.pop()
-            # rows: terminal rows the value fills. Codex 0.172.0 drops spaces where it wraps (wrapping.rs), so only a
-            # one-row value is the exact text.
-            blocks.append({'label': label, 'text': '\n\n'.join(paragraphs), 'complete': ended, 'rows': len(block)})
+            blocks.append({'label': label, 'text': '\n\n'.join(paragraphs)})
             block.clear()
 
     for text, styles in rows[1:]:
         field = FIELD.fullmatch(text)
         if field and _styled(text[:field.end(1) + 1], styles, 'dim'):
-            finish_block(True)
+            finish_block()
             label = None
             fields.append({'label': field[1], 'value': field[2]})
         elif not text:
             if label is not None:
                 block.append('')
         elif _styled(text, styles, 'dim') and text != '…':
-            finish_block(True)
+            finish_block()
             label = text
         elif label is not None:
             block.append(text)
         else:
             return None
-    finish_block(False)
+    finish_block()
     if any(not item['text'] for item in blocks):
         return None
     title = ' '.join(title)
@@ -163,67 +162,6 @@ def _details(rows):
     content.extend((field['label'], field['value']) for field in fields if field['label'] != 'Tokens')
     identity = hashlib.sha256(json.dumps(content, ensure_ascii=True).encode()).hexdigest()
     return dict(title=title, status=status[2:], fields=fields, blocks=blocks, identity=identity)
-
-
-def _new_target(center):
-    """The folder New starts in, or why Tether cannot tell: (folder, None) or (None, reason).
-
-    Codex starts a new task in the marked task's folder. The details Project block names it, and it counts only when the
-    frame proves the block ended (see _details): a cut path would name another folder.
-    """
-    details = center['details']
-    marked_task = any(row_key is not None and selected for row_key, selected in _positions(center))
-    block = next((block for block in details['blocks'] if block['label'] == 'Project'), None) if details and marked_task else None
-    if block is None:
-        return None, 'Codex does not show which folder a new task starts in. Mark a task, or widen the terminal so Codex shows its details'
-    # No resize fixes these: the details pane stays 38 columns wide once it shows (agent_center/render.rs).
-    if not block['complete']:
-        return None, 'Codex does not show the whole folder of the marked task'
-    if block['rows'] != 1:
-        return None, 'Codex wraps this folder, and a wrap can drop characters'
-    if not _folder_on_disk(block['text']):
-        return None, 'Tether cannot match the folder Codex shows to exactly one folder on this computer'
-    return block['text'], None
-
-
-def _shown_as(name, last):
-    """A superset of what the screen can show for a folder name: the name with every character outside printable ASCII
-    removed, and at the end of the path any trailing space too.
-
-    The renderer drops zero-width characters, and which ones are zero-width depends on unicode-width tables, not on a
-    character's category (U+1160 is a letter, category Lo, and has zero width). Every such character lies outside
-    printable ASCII, so two names that can look the same on screen always match here.
-    """
-    shown = name if name.isascii() and name.isprintable() else ''.join(char for char in name if ' ' <= char <= '~')
-    return shown.rstrip(' ') if last else shown
-
-
-def _folder_on_disk(shown):
-    """True when the one-row path Codex shows names exactly one folder here.
-
-    The path must be printable ASCII, so nothing in it can be hidden. At each level, exactly one name on disk may look
-    like the shown name (see _shown_as), and it must be the shown name itself. Each check lists the folders fresh: a
-    cached listing can miss a twin added since. Codex writes the home folder as ~.
-    """
-    path = os.path.expanduser(shown) if shown == '~' or shown.startswith('~/') else shown
-    if not os.path.isabs(path) or path != path.strip() or not (path.isascii() and path.isprintable()):
-        return False
-    # A component made only of hidden characters shows as an empty one (base/\u200b/team reads base//team), so the
-    # shown path must name every component: no empty one, no trailing slash, no . or ..
-    parts = path.split('/')[1:] if path != '/' else []
-    if any(part in ('', '.', '..') for part in parts):
-        return False
-    current = '/'
-    for index, part in enumerate(parts):
-        last = index == len(parts) - 1
-        try:
-            names = os.listdir(current)
-        except OSError:
-            return False
-        if [name for name in names if _shown_as(name, last) == part] != [part]:
-            return False
-        current = os.path.join(current, part)
-    return os.path.isdir(current)
 
 
 def _block_text(blocks, label):
@@ -325,11 +263,7 @@ def _list(rows, group, filters, footer):
     for section in sections:
         for row in section['rows']:
             row['open_refusal'] = OPEN_REFUSAL
-    # The card offers New only for the folder act() will accept, and otherwise shows the same reason.
-    folder, refusal = _new_target(center)
-    action = ('Or use the terminal view' if refusal and refusal.startswith('Codex does not show which folder')
-              else 'Open this folder from the terminal view')
-    center.update(new_folder=folder, new_refusal=refusal and f'{refusal}. {action} for Codex {VERSION}.')
+    center['new_refusal'] = NEW_REFUSAL
     return center
 
 
@@ -533,14 +467,19 @@ def act(entry, body, run=subprocess.run, sleep=time.sleep):
             return result['state'] == 'locked' and action == 'retry'
         plain = prompt_actions.plain(screen)
         lines = plain.splitlines()
-        # New in an untrusted folder asks to trust it; Retry and Fork can ask for the folder. The menu card answers.
+        # Retry and Fork can ask for the folder. The menu card answers.
         return terminal_input.codex_composer_ready(plain) or (
-            action in ('new', 'retry', 'fork') and bool(terminal_input.menu_open('codex', lines)))
+            action in ('retry', 'fork') and bool(terminal_input.menu_open('codex', lines)))
 
     if entry['agent'] != 'codex':
         raise changed('The agent command center requires a Codex pane')
     if action == 'open':
         raise changed(OPEN_REFUSAL)  # before any capture or key; an older card can still send it
+    if action == 'new':
+        version = terminal_input._agent_version(entry)
+        name = f'Codex {version}' if version else 'this Codex version'
+        raise Changed(f'Tether cannot verify which folder {name} starts a new task in. {NEW_REFUSAL}'
+                      f'{_version_note(version)}')
     center = check(_parse(capture()))
     if state == 'locked' and action in LOCK_ACTIONS:
         expected = (lambda result, _: isinstance(result, dict) and result['state'] == 'list') if action == 'center' else left_center
@@ -602,13 +541,6 @@ def act(entry, body, run=subprocess.run, sleep=time.sleep):
         step('Enter', lambda result: not (result['show_more'] or {}).get('loading') and (
             result['digest'] != center['digest'] or result['show_more'] is None
             or any(chip['count'] > old for chip, old in zip(result['filters'], before))))
-    elif action == 'new':
-        folder, refusal = _new_target(center)
-        if refusal:
-            raise changed(refusal)
-        if folder != body['folder']:
-            raise changed('The marked task changed. Check the folder on the New button, then try again.')
-        step('n', left_center, leaving=True)
     elif center['back']:
         step('Escape', left_center, leaving=True)
     else:
