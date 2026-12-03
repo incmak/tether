@@ -539,44 +539,19 @@ class ActionTests(unittest.TestCase):
             self.action(replay, 'select', row=REPLY)
         self.assertEqual(replay.guarded_keys, ['Down', 'Down'])
         self.assertEqual(replay.keys, ['Down'])
-    def test_more_requires_a_change_beyond_clock_ticks(self):
-        before = frame('cursor_show_more_120')
-        replay = Replay(frame('all_120'), before, before, before.replace('35s ago', '38s ago'),
-                        frame('show_more_loaded_120'))
-        self.action(replay, 'more')
-        self.assertEqual(replay.keys, ['Down', 'Enter'])
-        self.assertEqual(replay.captures, 5)
-        replay = Replay(before, before, before.replace('35s ago', '38s ago'))
-        with self.assertRaisesRegex(center.Changed, 'Could not confirm'):
-            self.action(replay, 'more')
-        self.assertEqual(replay.keys, ['Enter'])
-        self.assertEqual(replay.captures, 2 + center.SETTLE)
-
-    def test_more_sends_no_key_while_codex_loads(self):
-        # The reviewer's cases: the request starts on "Loading more…", or Show more turns into it before Enter.
-        before = frame('cursor_show_more_120')
-        # The reviewer's round-5 case: Loading more… shows after the first Down; no second Down may follow.
-        loading_after_down = frame('cursor_up1_120').replace('Show more    ', 'Loading more…', 1)
-        self.assertTrue(center.parse(loading_after_down)['show_more']['loading'])
-        replay = Replay(frame('cursor_up2_120'), loading_after_down)
-        with self.assertRaisesRegex(center.Changed, 'still loading more tasks'):
-            self.action(replay, 'more')
-        self.assertEqual(replay.keys, ['Down'])
-        for frames in ((frame('loading_more_120'),), (before, frame('loading_more_120'))):
-            with self.subTest(frames=len(frames)):
-                replay = Replay(*frames)
-                with self.assertRaisesRegex(center.Changed, 'still loading more tasks'):
-                    self.action(replay, 'more')
-                self.assertEqual(replay.keys, [])
-
-    def test_more_waits_while_codex_shows_loading_more(self):
-        # The live "Loading more…" frame comes from another list, so its digest differs: only the loading flag may
-        # keep More waiting. The key goes once; the action ends on the loaded list.
-        before = frame('cursor_show_more_120')
-        replay = Replay(before, before, frame('loading_more_120'), frame('loading_more_120'), frame('show_more_loaded_120'))
-        self.action(replay, 'more')
-        self.assertEqual(replay.keys, ['Enter'])
-        self.assertEqual(replay.captures, 5)
+    def test_more_and_fork_send_no_key(self):
+        # The reviewer's replay: another client moves the cursor from Show more to a task between Tether's check and its
+        # Enter, and Enter opens that task. f has the same gap on the lock screen. Both refuse before any capture or key.
+        for action, state, screen, text in (
+            ('more', 'list', 'cursor_show_more_120', 'loads more tasks with Enter'),
+            ('more', 'list', 'loading_more_120', 'loads more tasks with Enter'),
+            ('fork', 'locked', 'thread_locked_120', 'forks with f'),
+        ):
+            with self.subTest(action=action, screen=screen):
+                replay = Replay(frame(screen), frame('all_120'), frame('chat_after_new_120'))
+                with self.assertRaisesRegex(center.Changed, text + r'.*Use the terminal view for Codex 0\.172\.0'):
+                    self.action(replay, action, state)
+                self.assertEqual((replay.keys, replay.captures), ([], 0))
 
     def test_group_back_and_close(self):
         home, chat = frame('all_120'), frame('chat_after_new_120')
@@ -602,7 +577,7 @@ class ActionTests(unittest.TestCase):
 
     def test_locked_actions(self):
         chat = frame('chat_after_new_120')
-        for action, key, after in (('retry', 'r', chat), ('fork', 'f', chat), ('center', 'Escape', frame('all_120'))):
+        for action, key, after in (('retry', 'r', chat), ('center', 'Escape', frame('all_120'))):
             with self.subTest(action=action):
                 replay = Replay(frame('thread_locked_120'), after)
                 self.action(replay, action, 'locked')

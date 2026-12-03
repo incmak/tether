@@ -32,6 +32,16 @@ OPEN_REFUSAL = 'Codex shows no task ID here, so Tether cannot open a task safely
 # folder. A stable binding would need Codex to expose the marked task's folder or thread id through a channel that
 # does not use the screen (backlog B880).
 NEW_REFUSAL = 'Start a new task in the terminal view.'
+# Show more and Fork are off as well (B832 review 13). tmux cannot check the screen and send a key in one step, so
+# another client can move the cursor or leave the lock screen in between. Codex loads the next page only with Enter,
+# Right or Ctrl+L on Show more, and each of those opens the task under the cursor if the cursor moved
+# (agents_overview_view.rs 422-432). f forks the locked conversation on the lock screen, but on the task list it forks
+# the marked task (agents_overview_view.rs 771-875). The other keys stay: on any command center screen they move the
+# cursor, switch a filter or group, open a prompt or leave, and none writes to a task.
+UNSAFE_KEYS = {
+    'more': 'Codex loads more tasks with Enter, which opens the task under the cursor if the cursor moved first',
+    'fork': 'Codex forks with f, which forks the marked task instead if the lock screen closed first',
+}
 FILTER_NAMES = ('All', 'Needs you', 'Working', 'Ready', 'Inactive')
 STATES = {'list', 'help', 'locked'}
 ROW_ACTIONS = {'select', 'open'}
@@ -431,7 +441,7 @@ def act(entry, body, run=subprocess.run, sleep=time.sleep):
             raise changed('Codex did not show the next screen in time. Check the terminal view')
         raise changed('Could not confirm the command center action')
 
-    def move(center, target, guard=None):
+    def move(center, target):
         def locate(positions):
             index = next((i for i, (identity, _) in enumerate(positions) if identity == target), None)
             if index is None:
@@ -440,8 +450,6 @@ def act(entry, body, run=subprocess.run, sleep=time.sleep):
 
         limit = len(_positions(center)) + 5
         for presses in range(limit + 1):
-            if guard:
-                guard(center)  # on every fresh frame, before the next arrow key
             positions = _positions(center)
             at, to = _cursor(positions), locate(positions)
             if at == to:
@@ -467,14 +475,16 @@ def act(entry, body, run=subprocess.run, sleep=time.sleep):
             return result['state'] == 'locked' and action == 'retry'
         plain = prompt_actions.plain(screen)
         lines = plain.splitlines()
-        # Retry and Fork can ask for the folder. The menu card answers.
+        # Retry can ask for the folder. The menu card answers.
         return terminal_input.codex_composer_ready(plain) or (
-            action in ('retry', 'fork') and bool(terminal_input.menu_open('codex', lines)))
+            action == 'retry' and bool(terminal_input.menu_open('codex', lines)))
 
     if entry['agent'] != 'codex':
         raise changed('The agent command center requires a Codex pane')
     if action == 'open':
         raise changed(OPEN_REFUSAL)  # before any capture or key; an older card can still send it
+    if action in UNSAFE_KEYS:
+        raise changed(UNSAFE_KEYS[action])  # before any capture or key
     if action == 'new':
         version = terminal_input._agent_version(entry)
         name = f'Codex {version}' if version else 'this Codex version'
@@ -519,28 +529,9 @@ def act(entry, body, run=subprocess.run, sleep=time.sleep):
             return at == (0 if body['direction'] == 'Up' else len(rows) - 1) and rows[at][0] != edge
 
         step(body['direction'], scrolled)
-    elif action == 'select' or action == 'more':
-        row = body.get('row')
-        target = (row['section'], row['name'], row['occurrence']) if action == 'select' else None
-
-        def loading(result):
-            # Codex 0.172.0 shows "Loading more…" while a page loads; a key then would queue behind it. Refuse before
-            # any key: on the first frame, on each frame before an arrow key, and on the frame read just before Enter.
-            if action == 'more' and (result['show_more'] or {}).get('loading'):
-                raise changed('Codex is still loading more tasks. Wait for the list, then try again')
-
-        move(center, target, loading)
-        if action == 'select':
-            return
-        center = check(_parse(capture()))
-        loading(center)
-        positions = _positions(center)
-        if (target, True) not in positions:
-            raise changed('The task list changed. Pick the task again.')
-        before = [chip['count'] for chip in center['filters']]
-        step('Enter', lambda result: not (result['show_more'] or {}).get('loading') and (
-            result['digest'] != center['digest'] or result['show_more'] is None
-            or any(chip['count'] > old for chip, old in zip(result['filters'], before))))
+    elif action == 'select':
+        row = body['row']
+        move(center, (row['section'], row['name'], row['occurrence']))
     elif center['back']:
         step('Escape', left_center, leaving=True)
     else:

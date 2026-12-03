@@ -45,12 +45,14 @@ export function CommandCenterCard({ center, disabled, onAction }: { center: Comm
 
   if (center.state === 'locked') return <div className="dlg-card cc-card">
     <p className="dlg-text">{center.message || 'This conversation is open in another app.'}</p>
-    <p className="dlg-text dim">Close it in the other tab, then try again. Or fork it: Codex copies it into a new task here.</p>
+    <p className="dlg-text dim">Close it in the other tab, then try again. Or fork it in the terminal view: Codex copies it into a new task.</p>
     <div className="info-actions dlg-actions" role="group" aria-label="Conversation actions">
       {button('retry', 'Try again', 'R', { action: 'retry' }, true)}
-      {button('fork', 'Fork as a new task', 'F', { action: 'fork' })}
+      {/* Off: f forks the marked task instead if the lock screen closes first, and tmux cannot check and send at once. */}
+      {button('fork', 'Fork as a new task', 'F', null, false, `${why}-fork`)}
       {button('center', 'Back to tasks', 'Esc', { action: 'center' })}
     </div>
+    <p id={`${why}-fork`} className="dlg-text dim cc-why">Fork it in the terminal view.</p>
     {error}
   </div>
 
@@ -122,7 +124,7 @@ export function CommandCenterCard({ center, disabled, onAction }: { center: Comm
           ...section.rows.map(item => row(section.title, item))])}
         {center.more_below && scroll('Down')}
         {center.show_more && <li className="dlg-more"><button type="button" data-row="more" tabIndex={tab('more')} className={center.show_more.selected ? 'current' : ''} aria-current={center.show_more.selected || undefined}
-          aria-disabled={off || center.show_more.loading || undefined} aria-busy={busy === 'more' || center.show_more.loading || undefined} onClick={() => { if (!center.show_more?.loading) void act('more', { action: 'more' }) }}>{busy === 'more' || center.show_more.loading ? 'Loading…' : 'Show more tasks'}</button></li>}
+          aria-disabled="true" aria-busy={center.show_more.loading || undefined}>{center.show_more.loading ? 'Codex is loading more tasks…' : 'More tasks: show them in the terminal view'}</button></li>}
       </ul>
       {details && <section className="cc-details" aria-label="Task details">
         <h3 className="dlg-heading">{details.title}</h3>
