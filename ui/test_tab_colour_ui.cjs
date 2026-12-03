@@ -9,7 +9,8 @@ const { getBrowser, serveLocal, prefsStore, emptyApiFixtures } = require('./brow
 
 const DIST = path.resolve(process.env.DIST || path.join(__dirname, 'dist'))
 const COLOURS = { '%1': 'red', '%2': 'blue' }
-const RGB = { red: 'rgb(229, 72, 77)', blue: 'rgb(0, 144, 255)' }  // --tag-red and --tag-blue in App.css
+// --tag-red and --tag-blue in App.css: a darker set for light themes, a lighter one for dark themes.
+const RGB = { light: { red: 'rgb(206, 44, 49)', blue: 'rgb(13, 116, 206)' }, dark: { red: 'rgb(255, 149, 146)', blue: 'rgb(112, 184, 255)' } }
 
 const panes = ['A long first tab name that has to shrink', 'Second', 'Third'].map((label, i) => ({
   id: '%' + (i + 1), tmux_session: '$1', label, pane_name: label, agent: 'claude', dir: '/srv/project',
@@ -39,10 +40,10 @@ const fixture = {
   feedback: { ratings: {} }, subagents: { main: {}, agents: [], tasks: [] },
 }
 
-async function openPage(page, origin, sessions) {
+async function openPage(page, origin, sessions, theme) {
   page.setDefaultTimeout(10000)
   await page.routeWebSocket('**/*', socket => socket.close())
-  const prefs = prefsStore({ prefs: { colors: COLOURS, theme: 'light' } })
+  const prefs = prefsStore({ prefs: { colors: COLOURS, theme } })
   await page.route('**/*', route => {
     const request = route.request(), url = new URL(request.url())
     if (url.origin !== origin) return route.abort()
@@ -55,19 +56,37 @@ async function openPage(page, origin, sessions) {
     }
     return serveLocal(route)
   })
-  await page.addInitScript(() => {
+  await page.addInitScript(theme => {
     localStorage.setItem('tmux-chat.prefs.synced', '1')
-    localStorage.setItem('tmux-chat.prefs.v1', JSON.stringify({ selected: '%1', theme: 'light', voiceOff: true, agentBubble: false }))
-  })
+    localStorage.setItem('tmux-chat.prefs.v1', JSON.stringify({ selected: '%1', theme, voiceOff: true, agentBubble: false }))
+  }, theme)
   await page.goto(`${origin}/chat/?session=%251`)
   await page.locator('[role="tab"][data-pane="%1"]:visible').first().waitFor()
 }
 
-// What each tab shows: its dot, the dot's colour and box, the tab's box and its accessible name.
+// What each tab shows: its dot, the dot's colour and box, the tab's box, its accessible name, and the contrast of the dot
+// against the colour painted behind it (the backgrounds of its ancestors, blended down to the first opaque one).
 const readTabs = page => page.evaluate(() => [...document.querySelectorAll('[role="tab"][data-pane]')].filter(tab => tab.checkVisibility()).map(tab => {
   const dot = tab.querySelector('.tag-dot'), box = tab.getBoundingClientRect(), row = tab.closest('.workspace') ? 'workspace' : 'chat'
   const dotBox = dot?.getBoundingClientRect()
+  const rgba = value => {
+    const srgb = value.match(/^color\(srgb ([^)]+)\)$/)
+    const parts = (srgb ? srgb[1] : value.replace(/^rgba?\(|\)$/g, '')).split(/[\s,/]+/).filter(Boolean).map(Number)
+    return srgb ? [parts[0] * 255, parts[1] * 255, parts[2] * 255, parts[3] ?? 1] : [parts[0], parts[1], parts[2], parts[3] ?? 1]
+  }
+  const behind = element => {
+    const layers = []
+    for (let node = element; node; node = node.parentElement) {
+      const colour = rgba(getComputedStyle(node).backgroundColor)
+      if (colour[3] > 0) layers.push(colour)
+      if (colour[3] >= 1) break
+    }
+    return layers.reverse().reduce((under, [r, g, b, a]) => [r * a + under[0] * (1 - a), g * a + under[1] * (1 - a), b * a + under[2] * (1 - a)], [255, 255, 255])
+  }
+  const luminance = rgb => rgb.map(c => c / 255).map(c => c <= 0.04045 ? c / 12.92 : ((c + 0.055) / 1.055) ** 2.4).reduce((sum, c, i) => sum + c * [0.2126, 0.7152, 0.0722][i], 0)
+  const ratio = (a, b) => { const [hi, lo] = [luminance(a), luminance(b)].sort((x, y) => y - x); return (hi + 0.05) / (lo + 0.05) }
   return { id: tab.dataset.pane, row, label: tab.getAttribute('aria-label'), dot: dot ? getComputedStyle(dot).backgroundColor : null,
+    contrast: dot ? ratio(rgba(getComputedStyle(dot).backgroundColor).slice(0, 3), behind(dot.parentElement)) : null,
     inside: dotBox ? dotBox.width >= 6 && dotBox.left >= box.left && dotBox.right <= box.right + 0.5 && dotBox.top >= box.top && dotBox.bottom <= box.bottom : null,
     exposed: dotBox ? tab.contains(document.elementFromPoint(dotBox.left + dotBox.width / 2, dotBox.top + dotBox.height / 2)) : null }
 }))
@@ -91,16 +110,17 @@ async function main() {
     await new Promise((resolve, reject) => { server.once('error', reject); server.listen(0, '127.0.0.1', resolve) })
     const origin = `http://127.0.0.1:${server.address().port}`
     browser = await getBrowser({ local: true })
-    for (const [width, height, touch, row, stack] of [[320, 640, true, 'chat'], [390, 844, true, 'chat'], [390, 844, true, 'chat', true], [1280, 800, false, 'workspace']]) {
+    const cases = [[320, 640, true, 'chat'], [390, 844, true, 'chat'], [390, 844, true, 'chat', true], [1280, 800, false, 'workspace'], [1280, 800, false, 'workspace', true]]
+    for (const [width, height, touch, row, stack, theme] of [...cases.map(item => [...item.slice(0, 4), !!item[4], 'light']), ...cases.slice(2).map(item => [...item.slice(0, 4), !!item[4], 'dark'])]) {
       const context = await browser.newContext({ viewport: { width, height }, hasTouch: touch, isMobile: touch, serviceWorkers: 'block' })
       const page = await context.newPage()
       try {
-        await openPage(page, origin, stack ? stacked : fixture.sessions)
+        await openPage(page, origin, stack ? stacked : fixture.sessions, theme)
         if (stack) await page.getByRole('button', { name: /Parent of all/ }).first().waitFor()
         await page.locator('[role="tab"][data-pane="%1"]:visible .tag-dot').first().waitFor()
-        if (process.env.SHOTS) await page.screenshot({ path: path.join(process.env.SHOTS, `tab-colour-${width}${stack ? '-stack' : ''}.png`) })
+        if (process.env.SHOTS) await page.screenshot({ path: path.join(process.env.SHOTS, `tab-colour-${width}${stack ? '-stack' : ''}-${theme}.png`) })
         const tabs = await readTabs(page)
-        const label = `${width} px${stack ? ' in a stack' : ''}`
+        const label = `${width} px ${theme}${stack ? ' in a stack' : ''}`
         for (const id of ['%1', '%2', '%3']) {
           const tab = tabs.find(item => item.id === id)
           assert.ok(tab, `${label}: tab ${id} shows`)
@@ -111,7 +131,8 @@ async function main() {
             assert.ok(!/ color/.test(tab.label), `${label}: tab ${id} names no colour: ${tab.label}`)
             continue
           }
-          assert.equal(tab.dot, RGB[colour], `${label}: tab ${id} dot is ${colour}`)
+          assert.equal(tab.dot, RGB[theme][colour], `${label}: tab ${id} dot is ${colour}`)
+          assert.ok(tab.contrast >= 3, `${label}: tab ${id} ${colour} dot is ${tab.contrast.toFixed(2)}:1 on its tab, needs 3:1`)
           assert.ok(tab.label.includes(`, ${colour} color`), `${label}: tab ${id} names its colour: ${tab.label}`)
           if (id === '%1') {  // the open tab with a long name: the name shrinks, the dot stays whole and on top
             assert.ok(tab.inside, `${label}: tab ${id} dot sits inside the tab`)

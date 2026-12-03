@@ -62,6 +62,7 @@ async function openPage(page, origin, { scheme, theme, look }) {
   if (look?.layout === 'islands') await page.waitForFunction(() => !!document.getElementById('tether-layout-theme'))
   // The app stylesheet must have loaded, or the check would pass on an unstyled page.
   await page.waitForFunction(() => getComputedStyle(document.body).margin === '0px')
+  return prefs
 }
 
 const tokens = page => page.evaluate(() => {
@@ -98,6 +99,9 @@ async function main() {
   for (const system of ['light', 'dark']) {
     cases.push({ label: `fjord under Islands (system ${system})`, scheme: 'fjord', theme: 'system', system, look: { layout: 'islands', surface: 'flat', backdrop: 'ember' }, want: ISLANDS, desktop: true })
   }
+  // A scheme chosen while a themed layout is on (here on another device, then synced) adds the scheme tag after the
+  // layout's. The layout must still win.
+  cases.push({ label: 'claude to fjord under Islands, scheme tag last', scheme: 'claude', pick: 'fjord', theme: 'system', system: 'light', look: { layout: 'islands', surface: 'flat', backdrop: 'ember' }, want: ISLANDS, desktop: true })
   let browser
   try {
     await new Promise((resolve, reject) => { server.once('error', reject); server.listen(0, '127.0.0.1', resolve) })
@@ -108,7 +112,14 @@ async function main() {
       const context = await browser.newContext({ viewport: { width, height }, hasTouch: touch, isMobile: touch, serviceWorkers: 'block', colorScheme: item.system })
       const page = await context.newPage()
       try {
-        await openPage(page, origin, item)
+        const store = await openPage(page, origin, item)
+        if (item.pick) {
+          store.post({ changes: { scheme: item.pick } })
+          await page.evaluate(() => window.dispatchEvent(new Event('tether-prefs-pull')))  // PREFS_PULL_EVENT in prefs.ts
+          await page.waitForFunction(() => !!document.getElementById('tether-scheme'))
+          const order = await page.evaluate(() => [...document.querySelectorAll('#tether-scheme, #tether-layout-theme')].map(tag => tag.id))
+          assert.deepEqual(order, ['tether-layout-theme', 'tether-scheme'], `${item.label}: the scheme tag comes last, so only specificity keeps the layout on top`)
+        }
         const seen = await tokens(page)
         assert.ok(seen.stylesheetInBody, `${item.label}: the build no longer puts the app stylesheet in <body>; keep this test meaningful`)
         assert.deepEqual(seen.root, item.want, `${item.label}: root tokens`)

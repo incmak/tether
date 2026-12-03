@@ -20,6 +20,14 @@ const tabletUsageShare = Number(readFileSync('src/TabletRail.css', 'utf8').match
 const compactRollups = readFileSync('src/SidebarCompact.css', 'utf8').match(/:is\(\.side-mode-count, \.rollup\) \{([^}]*)\}/)[1]
 const compactPillFill = Number(compactRollups.match(/var\(--attention\) (\d+)%, transparent/)[1]) / 100
 const compactPillInk = Number(compactRollups.match(/var\(--attention\) (\d+)%, var\(--text\)/)[1]) / 100
+// Tab and session colors (App.css): a light-theme set and a dark-theme set. Each dot is a mark (3:1); the swatch tick is --bg.
+const appCss = readFileSync('src/App.css', 'utf8')
+const tagSet = block => Object.fromEntries([...block.matchAll(/--tag-([a-z]+):\s*(#[0-9a-f]{6})/g)].map(m => [m[1], m[2]]))
+const tagLight = tagSet(appCss.match(/^:root \{ (--tag-[^}]*)\}/m)[1])
+const tagDark = tagSet(appCss.match(/^:root\[data-theme="dark"\] \{ (--tag-[^}]*)\}/m)[1])
+assert.deepEqual(tagSet(appCss.match(/:root:not\(\[data-theme="light"\]\) \{ (--tag-[^}]*)\}/)[1]), tagDark, 'App.css: the two dark tag blocks hold the same colors')
+assert.deepEqual(Object.keys(tagLight), ['red', 'orange', 'yellow', 'green', 'blue', 'purple'], 'App.css: every tag color has a light value')
+assert.deepEqual(Object.keys(tagDark), Object.keys(tagLight), 'App.css: every tag color has a dark value')
 
 // One palette: { bg, sidebar, surface, bubble, hover, muted, accent, accentText, fill, ink }.
 function check(name, p) {
@@ -33,6 +41,10 @@ function check(name, p) {
   at('tablet plan usage on sidebar', usage, p.sidebar, 4.5)
   for (const surface of ['sidebar', 'hover', 'surface']) {
     at(`tablet count pill on ${surface}`, mix(attention, p.text, compactPillInk), mix(attention, p[surface], compactPillFill), 4.5)
+  }
+  for (const [tag, colour] of Object.entries(p.tags ?? (luminance(p.bg) < 0.2 ? tagDark : tagLight))) {
+    for (const key of SURFACES) if (p[key]) at(`${tag} color dot on ${key}`, colour, p[key], 3)
+    at(`tick on the ${tag} swatch`, p.bg, colour, 3)
   }
   for (const key of SURFACES) {
     at(`accent text on ${key}`, p.ink, p[key], 4.5)
@@ -75,6 +87,7 @@ themes.forEach((t, index) => {
 // 4. The check is real: the old pair fails, and the functions change only what fails.
 assert.throws(() => check('old claude light', { ...palette(light), fill: '#c96442', ink: '#c96442', hover: '#e4e1d8' }), /text on a filled control is 3\.76:1/)
 assert.throws(() => check('old claude light muted', { ...palette(light), muted: '#6c6a62' }), /muted text on bubble is 4\.38:1/)
+assert.throws(() => check('old tag colors', { ...palette(light), tags: { yellow: '#e2a336' } }), /yellow color dot on bg is 2\.02:1/)
 assert.equal(accentFill('#3b5bab', '#ffffff'), '#3b5bab', 'a passing accent stays as it is')
 assert.notEqual(accentFill('#c96442', '#fffaf5'), '#c96442')
 
