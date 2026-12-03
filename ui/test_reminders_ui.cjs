@@ -746,6 +746,27 @@ test('Reminders in Chromium', async t => {
     })
   }
 
+  await t.test('A wall pick enables Add only after the checked date appears', async t => {
+    const { page, sheet } = await open(t, browser, origin, { width: 1280, height: 800 })
+    const check = Promise.withResolvers()
+    t.after(() => check.resolve())
+    await page.route(`**${API}reminders/resolve`, async route => {
+      await check.promise
+      await route.fallback()
+    })
+    const text = 'Wait for the checked date'
+    const add = button(sheet, 'Add reminder')
+    await sheet.getByRole('textbox', { name: 'Remind me to' }).fill(text)
+    await button(sheet, 'Tomorrow 10:00').click()
+    await sheet.getByText('Checking time…', { exact: true }).waitFor()
+    assert.equal(await add.isDisabled(), true)
+
+    check.resolve()
+    await sheet.getByText(`Thu 19 Nov 2026, 10:00 ${KOLKATA_LABEL}`, { exact: true }).waitFor()
+    assert.equal(await add.isEnabled(), true)
+    await postWallPick(page, () => add.click(), { text, ...KOLKATA_TOMORROW, repeat: null })
+  })
+
   await t.test('A wall pick asks for confirmation when the clock changes after the preview renders', async t => {
     const now = Date.parse('2026-11-18T17:30:00Z') / 1000
     const skew = 10800
@@ -759,6 +780,12 @@ test('Reminders in Chromium', async t => {
     await button(sheet, 'Tomorrow 10:00').click()
     await oldDate.waitFor()
 
+    const check = Promise.withResolvers()
+    t.after(() => check.resolve())
+    await page.route(`**${API}reminders/resolve`, async route => {
+      if (route.request().postDataJSON().when === KOLKATA_TOMORROW.when) await check.promise
+      await route.fallback()
+    })
     const notice = sheet.getByRole('status').filter({ hasText: 'The date changed after a clock update. Check it, then press Add again.' })
     const requests = []
     const isAdd = request => new URL(request.url()).pathname === `${API}reminders/add`
@@ -780,10 +807,61 @@ test('Reminders in Chromium', async t => {
     await page.evaluate(() => window.dispatchEvent(new Event('tether-reminders-changed')))
     assert.equal(await outcome, 'showed the notice')
     assert.equal(await page.evaluate(() => window.fixturePreviewAtSubmit), `Fri 20 Nov 2026, 10:00 ${KOLKATA_LABEL}`)
-    await newDate.waitFor()
     assert.equal(requests.length, 0)
+    await preview.getByText('Checking time…', { exact: true }).waitFor()
+    await add.evaluate(button => button.click())
+    assert.equal(await add.isDisabled(), true)
+    assert.equal(requests.length, 0)
+
+    check.resolve()
+    await newDate.waitFor()
     await postWallPick(page, () => add.click(), { text, ...KOLKATA_TOMORROW, repeat: null })
     assert.equal(requests.length, 1)
+  })
+
+  const offlineHint = 'Tether checks this time when the server answers.'
+  const tomorrowHint = `Thu 19 Nov 2026, 10:00 ${KOLKATA_LABEL}. ${offlineHint}`
+  for (const [input, pick, hint, when] of [
+    ['This evening 18:00', true, `Wed 18 Nov 2026, 18:00 ${KOLKATA_LABEL}. ${offlineHint}`, '2026-11-18T18:00:00'],
+    ['tomorrow 10:00', false, tomorrowHint, KOLKATA_TOMORROW.when],
+    ['18:00', false, offlineHint, '18:00:00'],
+  ]) {
+    await t.test(`Offline Add queues ${input} as shown in the hint`, async t => {
+      const { page, sheet } = await open(t, browser, origin, { width: 320, height: 780 })
+      for (const action of ['resolve', 'add']) await page.route(`**${API}reminders/${action}`, route => route.abort('internetdisconnected'))
+      const text = 'Keep the shown time offline'
+      const form = sheet.getByRole('form', { name: 'New reminder' })
+      await form.getByRole('textbox', { name: 'Remind me to' }).fill(text)
+      if (pick) await button(form, input).click()
+      else await form.getByRole('textbox', { name: /^When/ }).fill(input)
+      const preview = form.locator('.reminder-parsed')
+      await preview.getByText(offlineHint).waitFor()
+      assert.equal(await preview.textContent(), hint)
+      assert.equal(await preview.evaluate(node => node.scrollWidth <= node.clientWidth), true)
+
+      const failed = page.waitForEvent('requestfailed', request => new URL(request.url()).pathname === `${API}reminders/add`)
+      await button(form, 'Add reminder').click()
+      const body = (await failed).postDataJSON()
+      assert.deepEqual({ when: body.when, zone: body.zone }, { when, zone: KOLKATA })
+      await sheet.getByRole('list', { name: 'Reminders saved on this device' }).getByText(text, { exact: true }).waitFor()
+    })
+  }
+
+  await t.test('An offline edit shows the date before Save', async t => {
+    const { page, sheet } = await open(t, browser, origin, { width: 320, height: 780 }, { records: [upcoming] })
+    for (const action of ['resolve', 'edit']) await page.route(`**${API}reminders/${action}`, route => route.abort('internetdisconnected'))
+    await button(sheet, `Edit: ${upcoming.text}`).click()
+    const form = sheet.getByRole('form', { name: `Edit reminder: ${upcoming.text}` })
+    await form.getByRole('textbox', { name: /^When/ }).fill('tomorrow 10:00')
+    const preview = form.locator('.reminder-parsed')
+    await preview.getByText(offlineHint).waitFor()
+    assert.equal(await preview.textContent(), tomorrowHint)
+    assert.equal(await preview.evaluate(node => node.scrollWidth <= node.clientWidth), true)
+
+    const failed = page.waitForEvent('requestfailed', request => new URL(request.url()).pathname === `${API}reminders/edit`)
+    await button(form, 'Save').click()
+    assert.deepEqual((await failed).postDataJSON(), { id: upcoming.id, ...KOLKATA_TOMORROW })
+    await sheet.getByRole('list', { name: 'Reminders saved on this device' }).getByText(upcoming.text, { exact: true }).waitFor()
   })
 
   await t.test('In 1 h keeps the picked time when the device clock goes back and a reply corrects the estimate', async t => {

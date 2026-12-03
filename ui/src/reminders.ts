@@ -189,6 +189,15 @@ export function fullLabel(at: number, local?: WallOffset | null, zone = tetherZo
   return `${DAYS[p.weekday]} ${p.date} ${MONTHS[p.month]} ${p.year}, ${clock(p)} ${reminderZoneLabel(zone, at, local)}`
 }
 
+/** The wall time's own calendar fields, before the server can resolve its offset. */
+export function wallLabel(when: string, zoneLabel: string) {
+  const match = /^(\d{4})-(\d\d)-(\d\d)T(\d\d:\d\d)(?::\d\d)?$/.exec(when)
+  if (!match) return null
+  const [, year, month, date, time] = match
+  const weekday = new Date(Date.UTC(Number(year), Number(month) - 1, Number(date))).getUTCDay()
+  return `${DAYS[weekday]} ${Number(date)} ${MONTHS[Number(month) - 1]} ${year}, ${time} ${zoneLabel}`
+}
+
 /** typed: the When text a pick fills in, so the field stays the one source of the time. */
 export interface Pick { label: string; schedule: Schedule; typed: string }
 

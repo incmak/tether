@@ -334,7 +334,7 @@ test('Offline outbox through Tether', { timeout: 600_000 }, async t => {
     offline(true)
     await sheet.getByRole('textbox', { name: 'Remind me to' }).fill(label)
     await sheet.getByRole('textbox', { name: /^When/ }).fill('tomorrow 10:00')
-    await sheet.getByText('Tether checks this time when the server answers.', { exact: true }).waitFor()
+    await sheet.getByText(/\. Tether checks this time when the server answers\.$/).waitFor()
     const first = page.waitForRequest(isPost(route))
     await sheet.getByRole('button', { name: 'Add reminder' }).click()
     await queued(sheet, label).waitFor()
@@ -1544,6 +1544,88 @@ test('Offline outbox through Tether', { timeout: 600_000 }, async t => {
     await replayIdle(other.page)
     assert.equal(await storedEntry(other.page, lastOp), undefined)
   })
+
+  for (const trigger of ['origin wakes', 'heartbeat goes stale', 'heartbeat is in the future', 'origin closes']) {
+    await t.test(`Without Web Locks, an elapsed pick replays when its ${trigger}`, async t => {
+      const { origin } = await proxy(t, info)
+      const { context, page, sheet } = await open(t, browser, origin, info, {
+        fallback: true,
+        beforeOpen: page => holdOtherApi(t, page, [route], { initialListing: true }),
+      })
+      const acknowledge = route => route.fulfill({ json: { reminder: { id: 'R1' } } })
+      let offline = true
+      await page.route('**/' + route, route => offline ? route.abort('internetdisconnected') : acknowledge(route))
+      const text = 'Keep the elapsed pick in its page'
+      await sheet.getByRole('textbox', { name: 'Remind me to' }).fill(text)
+      await sheet.getByRole('button', { name: 'In 1 h', exact: true }).click()
+      const failed = page.waitForEvent('requestfailed', isPost(route))
+      await sheet.getByRole('button', { name: 'Add reminder' }).click()
+      const first = await failed
+      await queued(sheet, text).waitFor()
+      const op = first.headers()['x-tether-op']
+      const pick = await storedEntry(page, op)
+      const next = pending(route, { text: 'Send the reminder behind the pick', due: pick.created + 3600 }, 'The later reminder')
+      next.created = pick.created + 1
+      await seedEntries(page, [next])
+
+      const sentByOther = []
+      const other = await openSecondPage(context, origin, {
+        beforeOpen: async tab => {
+          await holdOtherApi(t, tab, [route])
+          await tab.route('**/' + route, request => {
+            sentByOther.push(request.request().headers()['x-tether-op'])
+            return acknowledge(request)
+          })
+          // Keep the successful fixture reply from starting a second replay pass.
+          await tab.addInitScript(() => {
+            window.addEventListener('tether-api-success', event => event.stopImmediatePropagation(), true)
+            const remove = IDBObjectStore.prototype.delete
+            IDBObjectStore.prototype.delete = function (key) {
+              if (this.name === 'replay' && key === 'replay') {
+                this.transaction.addEventListener('complete', () => { window.outboxReplayDone = true })
+              }
+              return remove.call(this, key)
+            }
+          })
+        },
+      })
+      await other.page.waitForFunction(() => window.outboxReplayDone)
+      assert.deepEqual(sentByOther, [next.op], 'The other page must send only the row behind the live pick')
+      assert.deepEqual(await storedEntry(other.page, op), pick, 'Skipping leaves the pick and its attempt state intact')
+      assert.equal(await storedEntry(other.page, next.op), undefined)
+
+      const sender = trigger === 'origin wakes' ? page : other.page
+      const replayed = sender.waitForResponse(response => response.request().headers()['x-tether-op'] === op, { timeout: 5000 })
+      if (trigger === 'origin wakes') {
+        offline = false
+        await wake(page)
+      } else if (trigger === 'origin closes') {
+        const closed = page.waitForEvent('close')
+        await page.close({ runBeforeUnload: true })
+        await closed
+        // No wake here. Pagehide must notify the waiting page before its next interval.
+      } else {
+        await other.page.evaluate(({ session, future }) => new Promise((resolve, reject) => {
+          const opening = indexedDB.open('tether-outbox')
+          opening.onerror = () => reject(opening.error)
+          opening.onsuccess = () => {
+            const db = opening.result
+            const tx = db.transaction('replay', 'readwrite')
+            tx.onabort = () => { db.close(); reject(tx.error) }
+            tx.oncomplete = () => { db.close(); resolve() }
+            tx.objectStore('replay').put(Date.now() + (future ? 60_000 : -3 * 60_000), 'pick-session:' + session)
+          }
+        }), { session: pick.click.session, future: trigger === 'heartbeat is in the future' })
+        await wake(other.page)
+      }
+      const response = await replayed
+      assert.equal(response.status(), 200)
+      const sent = response.request()
+      assert.equal(sent.postData(), first.postData())
+      if (sender === page) assert.match(sent.headers()['x-tether-pick-age'], /^\d+$/)
+      else assert.equal(sent.headers()['x-tether-pick-age'], undefined)
+    })
+  }
 
   await t.test('Two pages without Web Locks use one replayer', async t => {
     const { origin, fault, attempts } = await proxy(t, info)

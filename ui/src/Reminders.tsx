@@ -8,7 +8,7 @@ import { useModal } from './hooks'
 import { Bone } from './Skeleton'
 import { SelectMenu } from './SelectMenu'
 import { chatTitle } from './Sidebar'
-import { act, choiceLabel, choiceOf, choiceValid, fullLabel, groupReminders, INTERVAL_MAX, NO_REPEAT, parseWhen, quickPicks, reminderZoneLabel, repeatBody, repeatLabel, repeatOptions, sameChoice, snoozePicks, TEXT_LIMIT, unitName, whenLabel } from './reminders'
+import { act, choiceLabel, choiceOf, choiceValid, fullLabel, groupReminders, INTERVAL_MAX, NO_REPEAT, parseWhen, quickPicks, reminderZoneLabel, repeatBody, repeatLabel, repeatOptions, sameChoice, snoozePicks, TEXT_LIMIT, unitName, wallLabel, whenLabel } from './reminders'
 import type { Listing, Pick, Reminder, RepeatChoice, RepeatPick, RepeatRule, RepeatUnit, ResolvedTime, Schedule, useReminders, WallOffset } from './reminders'
 import { TodosPanel } from './Todos'
 import { useTasks } from './tasks'
@@ -78,7 +78,7 @@ function useSchedule(api: Api, when: When, now: number, onClock: (now: number) =
     : request
   // A reply can correct the clock between render and submit. Refresh typed instants and keep previewed wall times.
   const save = (submittedAt: number) => body && 'due' in body ? parseWhen(when.text, submittedAt, zone, reference) ?? body : body
-  return { time, save, invalid: !!when.text.trim() && request === null,
+  return { time, wall, save, invalid: !!when.text.trim() && request === null,
     pending: wallTime !== null && resolved === undefined, unavailable: resolved?.unavailable,
     error: resolved?.error, retry: () => setAttempt(value => value + 1) }
 }
@@ -88,11 +88,12 @@ function WhenField({ id, when, onChange, schedule, now, label, picks }: {
   id: string; when: When; onChange: (when: When) => void; schedule: ReturnType<typeof useSchedule>; now: number; label: string; picks?: Pick[]
 }) {
   const value = when.text
-  const { time, invalid, pending, unavailable, error, retry } = schedule
+  const { time, wall, invalid, pending, unavailable, error, retry } = schedule
   const input = useRef<HTMLInputElement>(null)
   const hint = `${id}-hint`
+  const offlineDate = unavailable && wall ? wallLabel(wall, label) : null
   const message = invalid ? 'Not a time. Try "tomorrow 10:00" or "in 2 h".'
-    : unavailable ? 'Tether checks this time when the server answers.'
+    : unavailable ? `${offlineDate ? `${offlineDate}. ` : ''}Tether checks this time when the server answers.`
     : error ?? (pending ? 'Checking time…' : !time ? 'Type a time, or pick one.'
       : time.due <= now ? 'That time has passed.' : fullLabel(time.due, time.due_local, time.due_local?.zone))
   return <div className="reminder-when">
@@ -317,7 +318,7 @@ export function RemindersSheet({ api, polled, panes, current, onOpenPane, onOpen
   const schedule = useSchedule(api, when, now, setNow, zone, reference)
   const at = schedule.time?.due ?? null
   const picked = when.picked
-  const ready = !!text.trim() && (picked || (at !== null ? at > now : schedule.unavailable)) && choiceValid(repeat)
+  const ready = !!text.trim() && (at !== null ? at > now : schedule.unavailable) && choiceValid(repeat)
   const add = async (event: FormEvent) => {
     event.preventDefault()
     if (!ready || saving) return

@@ -131,6 +131,13 @@ test('labels use the New York day and the offset of the displayed time', () => {
   assert.equal(fullLabel(seconds('2026-07-01T14:00:00Z')), 'Wed 1 Jul 2026, 10:00 UTC-04:00')
 })
 
+test('dated wall labels keep the calendar date and clock from the request', () => {
+  const { wallLabel } = loadReminders('America/New_York')
+  assert.equal(wallLabel('2026-11-19T00:05:59', 'UTC+05:30'), 'Thu 19 Nov 2026, 00:05 UTC+05:30')
+  assert.equal(wallLabel('2028-02-29T02:30', 'UTC-05:00'), 'Tue 29 Feb 2028, 02:30 UTC-05:00')
+  assert.equal(wallLabel('18:00:00', 'UTC+05:30'), null)
+})
+
 test('repeat labels use the anchor weekday in IST', () => {
   const { repeatLabel } = loadReminders()
   const rule = { anchor: seconds('2026-11-18T19:00:00Z'), zone: 'Asia/Kolkata' }
