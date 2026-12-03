@@ -803,7 +803,7 @@ REPORT_VERBS = frozenset('confirm confirmed say said verify verified guarantee p
 # Auth were"), a verb chain ("unable to get it", "cannot be") and a report verb after never, cannot, unable or failed.
 NEGATION_BRIDGE = (DETERMINERS | NOTE_NOUNS | OTHER_NOUNS | CLAIM_ADVERBS | BE_WORDS | GET_HAVE | MODALS | REPORT_VERBS
                    | frozenset('be being do does did to of under for in from on about at any its their else new more '
-                               'other yet ever actually really even'.split()))
+                               'other yet ever actually really even or'.split()))
 # Words that cannot stand in the noun subject of a claim ("Note 2 deleted", "Auth note saved"): a pronoun, a verb,
 # a question word or a word that opens a subordinate clause ("You have notes saved", "If saved").
 NOT_SUBJECT = (PRONOUNS | LATER_VERBS | GET_HAVE | MODALS
@@ -825,11 +825,13 @@ def _not_claimed(words, index, original):
     and still, remain or stay ("Notes still saved under Auth", "Your notes remain saved"). "I still saved it" and
     "It will stay saved" claim.
     Negation: a NO-word before it negates it only when every word between them is in NEGATION_BRIDGE or is a name
-    ("No notes under Auth were deleted", "I was unable to get it saved"). A pronoun may stand between them only after
-    of ("None of them were deleted"), after get or have ("I never got it saved"), or after a report verb. Only never,
-    cannot, unable and failed reach across a report verb such as say, see or read ("I cannot confirm it's saved", "I
-    cannot read the saved notes"; "Nothing more to say the note was saved" claims). Any other word ends
-    the reach: "No problem your note is saved" and "The send failed so I saved it" claim. A NO-word followed by a
+    ("No notes under Auth were deleted", "I was unable to get it saved"). Another claim word and or may stand between
+    them ("No saved notes were deleted", "I never saved or deleted it"); that claim word gets its own check. A pronoun
+    may stand between them only after of ("None of them were deleted"), after get, have or a claim word ("I never got
+    it saved", "I never saved it or deleted it"), or after a report verb. Only never, cannot, unable and failed reach
+    across a report verb such as say, see or read ("I cannot confirm it's saved", "I cannot read the saved notes";
+    "Nothing more to say the note was saved" claims). Any other word ends the reach: "No problem your note is saved"
+    and "The send failed so I saved it" claim. A NO-word followed by a
     determiner or a pronoun opens the clause and negates nothing ("No the note was saved"); neither and nor take a
     determiner ("Neither the note nor the draft was saved"). No followed by a verb (get, have, a modal, be, or the
     claim word with an object) negates nothing: "No got it saved" and "No saved it" claim, "No saved notes" does not.
@@ -866,9 +868,12 @@ def _not_claimed(words, index, original):
         lead = words[position - 1] if position else ''
         if word in REPORT_VERBS:
             reported = True
+        if CLAIM_WORD.fullmatch(word):
+            # Another claim word gets its own check, so passing it cannot hide a claim.
+            continue
         if _pronoun(word):
             report = words[position - 2] if lead == 'that' and position >= 2 else lead
-            if lead == 'of' or (word in ('it', 'them') and lead in GET_HAVE):
+            if lead == 'of' or (word in ('it', 'them') and (lead in GET_HAVE or CLAIM_WORD.fullmatch(lead))):
                 continue
             if report not in REPORT_VERBS:
                 return False
@@ -952,9 +957,10 @@ def false_success(text):
     description with a claim shape before a question ("The notes are saved under v2.1 and v3.1. Which one?", "Notes
     saved under Auth: v2.1 and v3.1. Which one?", "Two notes saved under Auth. Which one?") is replaced; the user
     hears the tool's reason, which asks the question again. These negations are replaced: a list with no joiner
-    ("Nothing was saved, deleted."), a NO-word that is not next to the claim word ("I deleted absolutely nothing."), a
-    word outside NEGATION_BRIDGE between them ("No old notes were saved."), and no, nothing or none across a report
-    verb ("No one can confirm it's saved."). B481 replaces the word list with a rule on tool results.
+    after its last comma ("Nothing was saved, deleted.", "Nothing was saved, deleted or removed."), a NO-word that is
+    not next to the claim word ("I deleted absolutely nothing."), a word outside NEGATION_BRIDGE between them ("No old
+    notes were saved."), and no, nothing or none across a report verb ("No one can confirm it's saved."). B481
+    replaces the word list with a rule on tool results.
     """
     if (bool(re.search(r'\b(?:sent|done|approved|denied|switched|started|added|showing|opened)\b', text, re.I))
             and not re.search(r'\bnot\b|n[’\']t|\?', text, re.I)):
