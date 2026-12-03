@@ -25,6 +25,8 @@ import { PopMenu } from './PanelColumn'
 import { TabFitMenu } from './TabMenus'
 import type { TabFitChoice } from './TabMenus'
 import { WorkspaceTabCell, WorkspaceTabContent, WorkspaceTabIcon } from './WorkspaceTab'
+import { useWorkspaceHold } from './useWorkspaceHold'
+import type { HeldDrag, StartWorkspaceHold } from './useWorkspaceHold'
 
 // Put panes in the saved order. Panes not in the list (new splits) keep tmux order at the end.
 export function orderPanes(panes: Pane[], order: string[] | undefined) {
@@ -42,7 +44,7 @@ export function reorderPanes(panes: Pane[], order: string[] | undefined, ids: st
 
 export interface StackTabs {
   place: Place
-  pill: React.ReactNode
+  pill: (onHold: StartWorkspaceHold | undefined) => React.ReactNode
   expanded: boolean
   color: StackColor
 }
@@ -53,7 +55,9 @@ interface WorkspaceTabs extends TabFitChoice {
   guests: Pane[]
   swipe: boolean
   onNewStack: (at: Anchor) => void
-  recent?: React.ReactNode
+  touch: boolean
+  onDismissActions: () => void
+  recent?: (onHold: StartWorkspaceHold | undefined) => React.ReactNode
 }
 
 interface Props {
@@ -144,6 +148,10 @@ const REORDER_CURVE = 'cubic-bezier(.32,.72,0,1)'
 // A long press without a drag opens the pane actions, as before. Only Tether's order changes; tmux panes stay put.
 export const PaneTabs = forwardRef<HTMLDivElement, Props>(function PaneTabs({ session, pane, panelId, onOpenPane, onPaneActions, onSplit, onReorder, onDropGroup, stacks, fixedAdd, workspace, pick, api, onUpdate, micOk, chime, onNotice }, ref) {
   const strip = useRef<HTMLDivElement>(null)
+  const tabRow = useRef<HTMLDivElement>(null)
+  const touchRow = workspace?.touch === true
+  const startHold = useWorkspaceHold(tabRow, touchRow)
+  const startHeldDrag = useRef<(tab: HTMLElement, from: Anchor) => HeldDrag>(null)
   const words = useWords()
   useImperativeHandle(ref, () => strip.current!)
   const drag = useRef<Drag | null>(null)
@@ -434,11 +442,14 @@ export const PaneTabs = forwardRef<HTMLDivElement, Props>(function PaneTabs({ se
         move(state, state.x, (direction > 0 ? Math.max(edge, projected) : Math.min(edge, projected)) - state.x)
       }
       if (state.lifted) {
-        suppressClick.current = true
-        window.clearTimeout(clickTimer)
-        clickTimer = window.setTimeout(() => { suppressClick.current = false }, 400)
+        if (!touchRow || !state.touch) {
+          suppressClick.current = true
+          window.clearTimeout(clickTimer)
+          clickTimer = window.setTimeout(() => { suppressClick.current = false }, 400)
+        }
         const order = previewNow.current
-        rearrange(state, () => {
+        if (touchRow && state.touch && !commit) setPreview(null)
+        else rearrange(state, () => {
           if (commit && state.moved && order && order.join() !== state.centers.map(item => item.id).join()) latest.current.onReorder(order)
           setPreview(null)
         })
@@ -487,31 +498,47 @@ export const PaneTabs = forwardRef<HTMLDivElement, Props>(function PaneTabs({ se
     }
     let over: HTMLElement | null = null
     const hover = (target: HTMLElement | null) => { if (over === target) return; over?.classList.remove('drop-over'); over = target; over?.classList.add('drop-over') }
-    const mouseMove = (event: MouseEvent) => {
-      const state = drag.current
-      if (!state || state.touch) return
-      if (!state.lifted) { if (Math.abs(event.clientX - state.startX) < 6) return; lift(state) }
+    const dragAt = (state: Drag, point: Anchor) => {
       state.moved = true
-      const hit = document.elementFromPoint(event.clientX, event.clientY)
+      const hit = document.elementFromPoint(point.x, point.y)
       hover(dropAt(hit, state.tab))
-      track(state, event.clientX)
+      track(state, point.x)
     }
-    const mouseUp = (event: MouseEvent) => {
-      const state = drag.current
-      if (!state || state.touch) return
-      const hit = document.elementFromPoint(event.clientX, event.clientY)
+    const endAt = (state: Drag, point: Anchor | null) => {
+      const hit = point && document.elementFromPoint(point.x, point.y)
       const target = state.lifted ? dropAt(hit, state.tab) : null
       const source = tabListOf(state.tab)
       hover(null)
       if (target) {
         finish(false)
         if (target.dataset.groupDrop !== source?.dataset.groupDrop) latest.current.onDropGroup?.(state.id, target.dataset.groupDrop ?? '')
-      } else finish(!tabIsGuest(state.tab) && (!latest.current.fixedAdd || !!source?.contains(hit)))
+      } else finish(!!point && !tabIsGuest(state.tab) && (!latest.current.fixedAdd || !!source?.contains(hit)))
     }
-    box.addEventListener('touchstart', touchStart, { passive: true })
-    box.addEventListener('touchmove', touchMove, { passive: false })
-    box.addEventListener('touchend', touchEnd, { passive: false })
-    box.addEventListener('touchcancel', touchEnd)
+    const mouseMove = (event: MouseEvent) => {
+      const state = drag.current
+      if (!state || state.touch) return
+      if (!state.lifted) { if (Math.abs(event.clientX - state.startX) < 6) return; lift(state) }
+      dragAt(state, { x: event.clientX, y: event.clientY })
+    }
+    const mouseUp = (event: MouseEvent) => {
+      const state = drag.current
+      if (state && !state.touch) endAt(state, { x: event.clientX, y: event.clientY })
+    }
+    const armMouse = () => { suppressClick.current = false }
+    if (touchRow) {
+      startHeldDrag.current = (tab, from) => {
+        const state = begin(tab, from.x, from.y, true)
+        drag.current = state
+        lift(state)
+        return { move: point => dragAt(state, point), finish: point => endAt(state, point) }
+      }
+      box.addEventListener('pointerdown', armMouse)
+    } else {
+      box.addEventListener('touchstart', touchStart, { passive: true })
+      box.addEventListener('touchmove', touchMove, { passive: false })
+      box.addEventListener('touchend', touchEnd, { passive: false })
+      box.addEventListener('touchcancel', touchEnd)
+    }
     box.addEventListener('mousedown', mouseDown)
     window.addEventListener('mousemove', mouseMove)
     window.addEventListener('mouseup', mouseUp)
@@ -519,9 +546,12 @@ export const PaneTabs = forwardRef<HTMLDivElement, Props>(function PaneTabs({ se
       if (drag.current) window.clearTimeout(drag.current.timer)
       delete box.dataset.tabDragging
       window.clearTimeout(clickTimer)
+      suppressClick.current = false
       for (const [tab, timer] of timers) { window.clearTimeout(timer); tab.style.transition = ''; tab.style.transform = '' }
       if (drag.current) { drag.current.tab.style.transition = ''; drag.current.tab.style.transform = '' }
       drag.current = null
+      startHeldDrag.current = null
+      box.removeEventListener('pointerdown', armMouse)
       hover(null)
       box.removeEventListener('touchstart', touchStart)
       box.removeEventListener('touchmove', touchMove)
@@ -531,12 +561,13 @@ export const PaneTabs = forwardRef<HTMLDivElement, Props>(function PaneTabs({ se
       window.removeEventListener('mousemove', mouseMove)
       window.removeEventListener('mouseup', mouseUp)
     }
-  }, [])
+  }, [touchRow])
 
   const byId = new Map([...tasks, ...guests].map(item => [item.id, item]))
   const shown = preview ? preview.flatMap(id => { const item = byId.get(id); return item ? [item] : [] }) : tasks
   const addTab = <>
     <button type="button" className="tab-add" aria-label={`${words.newRight} with a task`} title={`${words.newRight} with a task`} aria-haspopup="dialog" aria-expanded={!!taskAt}
+      onPointerDown={startHold && (event => startHold(event, { open: setRowMenu }))}
       onKeyDown={workspace ? event => {
         if (event.key !== 'ContextMenu' && !(event.shiftKey && event.key === 'F10')) return
         event.preventDefault()
@@ -575,6 +606,13 @@ export const PaneTabs = forwardRef<HTMLDivElement, Props>(function PaneTabs({ se
       const content = <><button data-pane={item.id} data-select-pane={item.id} role="tab" aria-controls={panelId} aria-selected={active} aria-keyshortcuts={pick ? 'Delete' : undefined} className={[active ? 'active' : '', picked ? 'picked' : '', dragging === item.id ? 'dragging' : '', fresh === item.id ? 'task-new' : '', advisor ? 'advisor-tab' : '', advising ? 'advising' : ''].filter(Boolean).join(' ')}
       aria-label={accessible} title={cells ? accessible : undefined}
       tabIndex={item.id === tabStop ? 0 : -1} onFocus={() => setTabFocus(item.id)}
+      onPointerDown={startHold && (event => {
+        const tab = event.currentTarget
+        startHold(event, {
+          open: at => onPaneActions(item.id, at),
+          drag: from => { workspace?.onDismissActions(); return startHeldDrag.current?.(tab, from) },
+        })
+      })}
       onClick={event => {
         if (suppressClick.current) return
         // Ctrl/Cmd+click adds or removes the tab, Shift+click picks a range; while choosing on touch, a tap picks.
@@ -616,7 +654,7 @@ export const PaneTabs = forwardRef<HTMLDivElement, Props>(function PaneTabs({ se
     {stackRows ? <div className="stack-tabs-row" style={stackTracks}>
       {stackRows.map(({ place, pill, expanded, color, tabs }) => <div key={place.id} className="tab-stack" style={shared ? undefined : { gridColumn: `span ${tabs.length + 1}` }}
         data-stack-color={color} data-open={expanded || undefined}>
-        {shared ? <div className="workspace-stack-pill">{pill}</div> : pill}
+        {shared ? <div className="workspace-stack-pill">{pill(startHold)}</div> : pill(undefined)}
         {tabs.length > 0 && <div className="stack-tablist" role="tablist"
           aria-label={tabs.some(item => item.id === pane.id) ? `Tasks in ${session.name}` : place.name} data-group-drop={place.id}>
           {renderTabs(tabs)}
@@ -627,13 +665,21 @@ export const PaneTabs = forwardRef<HTMLDivElement, Props>(function PaneTabs({ se
     {!fixedAdd && addTab}
   </div>
   if (!fixedAdd) return tabList
-  return <div className={shared ? 'chat-tab-strip workspace-tabs' : 'chat-tab-strip'} data-strip-scroll={swipe || undefined} data-tab-fit={fit}
+  return <div ref={tabRow} className={shared ? 'chat-tab-strip workspace-tabs' : 'chat-tab-strip'} data-strip-scroll={swipe || undefined} data-tab-fit={fit}
+    onPointerDownCapture={startHold && (event => {
+      if (event.pointerType !== 'touch') return
+      // A browser can retarget a touch in the gap to a nearby button. Use the actual contact point.
+      const hit = document.elementFromPoint(event.clientX, event.clientY)
+      if (!hit || !event.currentTarget.contains(hit) || hit.closest('button, dialog')) return
+      event.stopPropagation()
+      startHold(event, { open: setRowMenu, ignoreTap: !!(event.target as Element).closest('button') })
+    })}
     onContextMenu={workspace ? event => {
       if (event.defaultPrevented || rowMenu) return
       event.preventDefault()
       setRowMenu(anchorOf(event))
     } : undefined}>
-    {workspace?.recent}{tabList}{addTab}
+    {workspace?.recent?.(startHold)}{tabList}{addTab}
     {workspace && rowMenu && <PopMenu at={rowMenu} label="Tab row" onClose={() => setRowMenu(null)}>
       <div className="action-list" role="menu" aria-label="Tab row actions">
         <button type="button" role="menuitem" onClick={() => { setRowMenu(null); setTaskAt(rowMenu) }}><Plus size={16} />New tab</button>
