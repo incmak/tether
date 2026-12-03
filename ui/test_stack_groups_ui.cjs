@@ -100,7 +100,7 @@ async function mockStacks(page, { count = 1, theme, titles = TITLES, rejectColor
     localStorage.setItem('tmux-chat.prefs.synced', '1')
     if (!localStorage.getItem('tmux-chat.prefs.v1')) localStorage.setItem('tmux-chat.prefs.v1', JSON.stringify(preferences))
     localStorage.setItem('tether.backlog.seen', '1')
-    localStorage.setItem('tether.tablet.sessions-panel', 'closed')
+    if (localStorage.getItem('tether.tablet.sessions-panel') === null) localStorage.setItem('tether.tablet.sessions-panel', 'closed')
     opened.forEach((ids, slot) => {
       const key = `tether.openStacks.$${slot + 1}`
       if (ids.length && localStorage.getItem(key) === null) localStorage.setItem(key, JSON.stringify(ids))
@@ -126,6 +126,9 @@ async function mockStacks(page, { count = 1, theme, titles = TITLES, rejectColor
       case 'browser/tabs': return json({ tabs: [] })
       case 'browser/signed/access': return json({ browser: 'signed', requests: [], grants: [], ended: [] })
       case 'side-shells': return json({ shells: [] })
+      case 'files/list': return json({ path: url.searchParams.get('path') || '~', entries: [], truncated: false })
+      case 'share/list': return json({ files: [], next: null, usage: { used: 0, quota: 1000, count: 0 } })
+      case 'share/uploads': return json({ uploads: [] })
       case 'reminders': return json({ now: NOW, reminders: [] })
       case 'live': return json({ goal: null, tasks: [] })
       case 'projects/backlog': return json({ text: '', version: '1', limit: 1000 })

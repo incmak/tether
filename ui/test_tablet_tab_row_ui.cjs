@@ -45,19 +45,19 @@ async function checkMenu(menu, selector, minHeight = 44) {
     return null
   })
   assert.equal(ancestor, null, 'the menu sits outside the scrolling containers')
-  const rows = await menu.locator(selector).all()
-  assert.ok(rows.length > 0, selector)
-  for (const row of rows) {
-    const hit = await row.evaluate(node => {
-      node.scrollIntoView({ block: 'center', inline: 'nearest' })
-      const box = node.getBoundingClientRect()
-      return {
-        height: box.height,
-        width: box.width,
-        text: node.textContent.trim(),
-        exposed: node.contains(document.elementFromPoint(box.x + box.width / 2, box.y + box.height / 2)),
-      }
-    })
+  assert.ok(await menu.evaluate(node => node.matches(':modal, :popover-open') || node.parentElement?.matches('.app-shell')))
+  const hits = await menu.locator(selector).evaluateAll(nodes => nodes.map(node => {
+    node.scrollIntoView({ block: 'center', inline: 'nearest' })
+    const box = node.getBoundingClientRect()
+    return {
+      height: box.height,
+      width: box.width,
+      text: node.textContent.trim(),
+      exposed: node.contains(document.elementFromPoint(box.x + box.width / 2, box.y + box.height / 2)),
+    }
+  }))
+  assert.ok(hits.length > 0, selector)
+  for (const hit of hits) {
     assert.ok(hit.height >= minHeight && hit.width >= 24 && hit.exposed, JSON.stringify(hit))
   }
   await menu.evaluate(node => { node.scrollTop = 0; node.querySelector('ul')?.scrollTo(0, 0) })
@@ -68,6 +68,7 @@ test('the tablet uses the shared row and touch targets across the approved sizes
   t.after(() => browser.close())
   for (const theme of ['light', 'dark']) for (const [width, height, panel] of [
     [1180, 820, false], [1024, 768, false], [1024, 768, true], [1366, 1024, false], [1024, 1366, false],
+    [744, 1133, false], [768, 1024, false], [820, 1180, false],
   ]) {
     await t.test(`${width}×${height} ${theme}, panel ${panel ? 'open' : 'closed'}`, async () => {
       const { page, context, errors } = await fixture(browser, { theme, viewport: { width, height } })
@@ -141,8 +142,9 @@ test('the tablet uses the shared row and touch targets across the approved sizes
 test('the tablet menus stay exposed, and Recent and tab fit use the saved device prefs', async t => {
   const browser = await getBrowser()
   t.after(() => browser.close())
-  for (const theme of ['light', 'dark']) {
-    const { context, page, errors } = await fixture(browser, { theme, openStacks: ['primary', 'factory'] })
+  for (const theme of ['light', 'dark']) for (const viewport of [{ width: 1180, height: 820 }, { width: 768, height: 1024 }]) {
+    const { context, page, errors } = await fixture(browser, { theme, viewport, openStacks: ['primary', 'factory'] })
+    const label = `${viewport.width}x${viewport.height}-${theme}`
     try {
       const row = rowOf(page)
       const add = row.locator('.tab-add')
@@ -155,26 +157,28 @@ test('the tablet menus stay exposed, and Recent and tab fit use the saved device
       const dismiss = async menu => { await page.keyboard.press('Escape'); await hide(menu) }
       await add.click({ button: 'right' })
       await checkMenu(rowMenu, '[role^="menuitem"]')
-      await shot(page, `row-menu-${theme}`)
+      await shot(page, `row-menu-${label}`)
       await rowMenu.getByRole('menuitemradio', { name: 'Scroll sideways' }).tap()
       await hide(rowMenu)
       assert.equal(await row.getAttribute('data-tab-fit'), 'scroll')
       assert.equal((await row.locator('.workspace-tab-cell[data-current]').boundingBox()).width, 184)
+      assert.equal((await row.locator('.workspace-tab-cell:not([data-current])').first().boundingBox()).width, 150)
       await tab(row, '%2').click({ button: 'right' })
       await checkMenu(tabMenu, '.action-list > button, [role="menuitemradio"]')
       await show(tabMenu.getByRole('heading', { name: /^Fix redundant status badges/ }))
-      await shot(page, `tab-menu-${theme}`)
+      await shot(page, `tab-menu-${label}`)
       await tabMenu.getByRole('menuitemradio', { name: 'Squeeze to fit' }).tap()
       await hide(tabMenu)
 
       await pill(row, 'primary').press('Shift+F10')
       await checkMenu(groupMenu, '.action-list > button')
       await show(groupMenu.getByRole('heading', { name: 'Parent of all' }))
+      await shot(page, `stack-menu-${label}`)
       await dismiss(groupMenu)
       assert.ok(await pill(row, 'primary').evaluate(node => node === document.activeElement))
       await recent.tap()
       await checkMenu(picker, '.recent-pick')
-      await shot(page, `recent-dropdown-${theme}`)
+      await shot(page, `recent-dropdown-${label}`)
       await picker.getByRole('searchbox').fill('no such chat')
       await show(picker.getByText('No matching tabs'))
       await picker.getByRole('searchbox').fill('weekly plan')
@@ -192,7 +196,7 @@ test('the tablet menus stay exposed, and Recent and tab fit use the saved device
       assert.ok((await strip.locator('.recent-open').first().boundingBox()).height >= 44)
       await strip.getByRole('button', { name: /^Lead integration reviews/ }).tap()
       await show(page.locator('.chat-panel[data-pane="%1"]'))
-      await shot(page, `recent-strip-${theme}`)
+      await shot(page, `recent-strip-${label}`)
       await page.reload()
       await show(strip)
       assert.equal(await row.getAttribute('data-tab-fit'), 'squeeze')
@@ -201,11 +205,134 @@ test('the tablet menus stay exposed, and Recent and tab fit use the saved device
       await pill(row, 'primary').tap()
       const raised = row.locator('.workspace-stack-pill:has([data-shows-chat])')
       await show(raised)
-      await shot(page, `collapsed-active-stack-${theme}`)
+      await shot(page, `collapsed-active-stack-${label}`)
       await show(page.locator('.chat-panel[data-pane="%1"]'))
+      const header = page.locator('.workspace-slot-tools')
+      const extra = [
+        [header.locator('.keys-container > button'), header.locator('.keys-menu'), ':scope > button:visible', 'tools'],
+        [header.locator('.agent-status-chip'), page.getByRole('dialog', { name: 'Agents', exact: true }), '.running-list button', 'agents'],
+        [header.locator('.pins-status-chip'), page.getByRole('dialog', { name: 'Pinned chats', exact: true }), '.side-pin-open', 'pins'],
+        [page.locator('.tablet-rail [data-ui=More]'), page.getByRole('menu', { name: 'More', exact: true }), '[role=menuitem]', 'rail-more'],
+      ]
+      for (const [button, popup, rows, kind] of extra) {
+        await button.tap()
+        await checkMenu(popup, rows)
+        await shot(page, `${kind}-${label}`)
+        await dismiss(popup)
+      }
       assert.deepEqual(errors, [])
     } finally { await context.close() }
   }
+})
+
+test('portrait sessions cover the chat and keep the wide tablet preference', async t => {
+  const browser = await getBrowser()
+  t.after(() => browser.close())
+  const { page, context, errors } = await fixture(browser, { viewport: { width: 1024, height: 768 } })
+  t.after(() => context.close())
+  const toggle = panelButton(page), panel = page.locator('#tablet-sessions')
+  const row = rowOf(page), chat = page.locator('.tablet-shell .chat-panel')
+  await show(row)
+  await toggle.tap()
+  await show(panel)
+  assert.equal((await row.boundingBox()).x, 316)
+
+  await page.setViewportSize({ width: 768, height: 1024 })
+  await hide(panel)
+  await show(row)
+  assert.equal(await toggle.getAttribute('aria-expanded'), 'false')
+  const before = await chat.boundingBox()
+  assert.equal(before.x, 60)
+  const input = chat.locator('textarea')
+  const draft = 'Keep the portrait draft'
+  await input.fill(draft)
+  await page.setViewportSize({ width: 768, height: 500 })
+  await show(page.locator('html[data-keyboard] .tablet-shell .workspace-tabs'))
+  assert.equal(await input.inputValue(), draft)
+  await page.setViewportSize({ width: 768, height: 1024 })
+  await input.blur()
+  await toggle.press('Enter')
+  await show(panel)
+  assert.equal(await toggle.getAttribute('aria-expanded'), 'true')
+  assert.ok(await panel.evaluate(node => node.contains(document.activeElement)))
+  assert.deepEqual(await chat.boundingBox(), before)
+  assert.equal(await chat.evaluate(node => node.closest('.workspace').inert), true)
+  assert.equal(await panel.evaluate(node => {
+    const box = node.getBoundingClientRect()
+    return node.contains(document.elementFromPoint(box.x + 12, box.y + 20))
+  }), true)
+  await shot(page, '768x1024-overlay-open')
+  await page.keyboard.press('Escape')
+  await hide(panel)
+  assert.ok(await toggle.evaluate(node => node === document.activeElement))
+  assert.equal(await chat.evaluate(node => node.closest('.workspace').inert), false)
+  assert.equal(await input.inputValue(), draft)
+  await toggle.tap()
+  await show(panel)
+  await page.mouse.click(700, 200)
+  await hide(panel)
+  await page.reload()
+  await show(row)
+  await hide(panel)
+  await page.setViewportSize({ width: 1024, height: 768 })
+  await show(panel)
+  assert.equal((await row.boundingBox()).x, 316)
+  await page.setViewportSize({ width: 820, height: 1180 })
+  await hide(panel)
+  await toggle.tap()
+  await show(panel)
+  assert.equal((await row.boundingBox()).x, 60)
+  assert.equal((await row.boundingBox()).width, 760)
+  await page.evaluate(() => document.documentElement.dataset.theme = 'dark')
+  await shot(page, '820x1180-overlay-open-dark')
+  assert.deepEqual(errors, [])
+})
+
+test('a short phone viewport and a width below 744 px keep the phone shell', async t => {
+  const browser = await getBrowser()
+  t.after(() => browser.close())
+  for (const viewport of [{ width: 932, height: 430 }, { width: 743, height: 1133 }]) {
+    for (const theme of ['light', 'dark']) {
+      const { page, context, errors } = await fixture(browser, { theme, viewport })
+      try {
+        await show(page.locator('.phone-tabs .phone-tabbar'))
+        assert.equal(await page.locator('.tablet-rail, .workspace-tabs').count(), 0)
+        await show(page.locator('.chat-panel .pane-tabs'))
+        await shot(page, `${viewport.width}x${viewport.height}-phone-${theme}`)
+        assert.deepEqual(errors, [])
+      } finally { await context.close() }
+    }
+  }
+})
+
+test('portrait sessions stay above Home, Files, and Share', async t => {
+  const browser = await getBrowser()
+  t.after(() => browser.close())
+  const { page, context, errors } = await fixture(browser, { viewport: { width: 768, height: 1024 } })
+  t.after(() => context.close())
+  const rail = page.locator('.tablet-rail')
+  const toggle = panelButton(page)
+  const panel = page.locator('#tablet-sessions')
+  const backdrop = page.locator('.tablet-panel-backdrop')
+  for (const [name, selector] of [['Home', '.home'], ['Files', '.xp'], ['Share', '.share.narrow']]) {
+    if (name === 'Share') {
+      await rail.locator('[data-ui="More"]').tap()
+      await page.getByRole('menuitem', { name: 'Share', exact: true }).tap()
+    } else {
+      await rail.getByRole('button', { name: new RegExp(`^${name}`) }).tap()
+    }
+    const screen = page.locator(`.tablet-shell > ${selector}`)
+    await show(screen)
+    await hide(panel)
+    await toggle.tap()
+    await show(panel)
+    assert.equal(await backdrop.evaluate(node => document.elementFromPoint(700, 200) === node), true, name)
+    assert.equal(await screen.evaluate(node => node.inert), true, name)
+    await page.mouse.click(700, 200)
+    await hide(panel)
+    assert.equal(await screen.evaluate(node => node.inert), false, name)
+  }
+  assert.deepEqual(errors, [])
 })
 
 test('touch opens each menu at 500 ms and the next tap acts once', async t => {
