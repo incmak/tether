@@ -1342,7 +1342,8 @@ def _review_entry(worker, folder):
 
 
 def _probe_deferred(link, worker, scope, commit, folder):
-    """Return the changed worktree for a commit wait, or its full scope for a change wait."""
+    """Return the changed worktree for a commit wait, or its full scope for a change wait. The scope is SCOPE_UNCONFIRMED
+    when a gate row shows a commit attempt that Git cannot confirm."""
     key = _link_id(link)
     now = time.monotonic()
     if now - _last_defer_probe.get(key, float('-inf')) < DEFER_PROBE_GAP:
@@ -1355,8 +1356,14 @@ def _probe_deferred(link, worker, scope, commit, folder):
             head = _call(commit, _review_entry(worker, current))
             if isinstance(head, str) and head and (current != deferred['folder'] or head != deferred['commit']):
                 return current, None
+        elif _call(scope, worker) is SCOPE_UNCONFIRMED:
+            # The folder lookup gives no folder for a commit attempt that Git cannot confirm. That attempt is a
+            # change to the work: the caller must retry and then alert, not wait in silence.
+            return None, SCOPE_UNCONFIRMED
     else:
         target = _call(scope, worker)
+        if target is SCOPE_UNCONFIRMED:
+            return None, target
         if (isinstance(target, dict) and isinstance(target.get('commit'), str) and target['commit']
                 and isinstance(target.get('folder'), str) and target['folder']
                 and type(target.get('dirty')) is bool and isinstance(target.get('mark'), str)
@@ -2292,8 +2299,9 @@ def _step(link, cap, snapshot, entries, status, send, last_reply, awaiting, clea
                 # B368: the repository of this folder, read now, before the request names the commit and folder.
                 target = {**target, 'repo': review_scope.repo_identity(target['folder'])}
             if target is None and was_bound:
-                # With an unreadable turn, keep the cap and binding until a readable turn can settle the timeout.
-                return _wait_for_scope(link, cap, reply_effect, settle=not turn_unavailable)
+                # Only a turn can settle the timeout. A probe keeps the cap and the binding and reads again: a pause
+                # here would block the probe after Git recovers, with a confirmed commit that nobody reviews.
+                return _wait_for_scope(link, cap, reply_effect, settle=turn_trigger)
             stale = link.get('stale_commit')
             if isinstance(stale, str) and stale and link.get('stale_unreadable'):
                 if link.get('stale_delivered'):

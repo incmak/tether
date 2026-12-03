@@ -6782,6 +6782,76 @@ class ReviewLinksTests(unittest.TestCase):
 
         self.assert_deferred_request(self.NEXT)
 
+    def test_idle_deferral_probe_retries_and_alerts_for_an_unconfirmed_commit_attempt(self):
+        # As in production: for an unconfirmed gate row the folder lookup gives None and the scope gives the marker.
+        for wait in ('commit', 'change'):
+            with self.subTest(wait=wait):
+                self.defer_between_polls('claude', wait)
+                self.alert.reset_mock()
+                self.folder.return_value = None
+                self.scope.side_effect = lambda entry: review_links.SCOPE_UNCONFIRMED
+
+                with own_time(review_links, time=Mock(return_value=self.notice_at + 1)) as wall:
+                    self.observe(elapsed=0)
+                    self.send.assert_not_called()
+                    self.alert.assert_not_called()
+                    self.assertIn('scope_retry_at', self.links()[0])
+
+                    wall.return_value += review_links.SCOPE_WAIT
+                    self.observe(elapsed=review_links.SCOPE_WAIT)
+
+                self.send.assert_not_called()
+                self.alert.assert_called_once()
+                self.assertEqual(self.alert.call_args.args[0], 'Review needs you')
+                self.assertIn('could not verify the latest Git commit attempt', self.alert.call_args.args[1])
+
+    def test_idle_deferral_probe_requests_after_an_unconfirmed_commit_attempt_is_confirmed(self):
+        for wait in ('commit', 'change'):
+            with self.subTest(wait=wait):
+                self.defer_between_polls('claude', wait)
+                self.folder.return_value = None
+                self.scope.side_effect = lambda entry: review_links.SCOPE_UNCONFIRMED
+
+                with own_time(review_links, time=Mock(return_value=self.notice_at + 1)) as wall:
+                    self.observe(elapsed=0)
+                    self.send.assert_not_called()
+
+                    self.folder.return_value = '/work/my tree'
+                    self.head = self.NEXT
+                    self.scope.side_effect = None
+                    self.scope.return_value = dict(commit=self.NEXT, dirty=False, mark='new tree', folder='/work/my tree')
+                    wall.return_value += 10
+                    self.observe(elapsed=10)
+
+                self.assert_deferred_request(self.NEXT)
+
+    def test_idle_deferral_probe_requests_after_a_scope_read_failure_longer_than_the_scope_wait(self):
+        # A probe must not pause the review for a read failure: the pause would block it after Git recovers.
+        for wait in ('commit', 'change'):
+            with self.subTest(wait=wait):
+                self.defer_between_polls('claude', wait)
+                self.alert.reset_mock()
+                cap = self.saved_review_cap()
+                self.head = self.NEXT
+                self.scope.side_effect = OSError('Git is unavailable')
+
+                with own_time(review_links, time=Mock(return_value=self.notice_at + 1)) as wall:
+                    self.observe(elapsed=0)
+                    for _ in range(3):
+                        wall.return_value += review_links.SCOPE_WAIT
+                        self.observe(elapsed=review_links.SCOPE_WAIT)
+                    self.send.assert_not_called()
+                    self.alert.assert_not_called()
+                    self.assertIn('deferred', self.links()[0])
+                    self.assertEqual(self.saved_review_cap(), cap)
+
+                    self.scope.side_effect = None
+                    self.scope.return_value = dict(commit=self.NEXT, dirty=False, mark='new tree', folder='/work/my tree')
+                    wall.return_value += review_links.DEFER_PROBE_GAP
+                    self.observe(elapsed=review_links.DEFER_PROBE_GAP)
+
+                self.assert_deferred_request(self.NEXT)
+
     def test_unreadable_turn_does_not_pause_cap_when_an_unconfirmed_gate_row_times_out(self):
         self.observe_working_during_deferral('commit')
         self.change_deferred_work('commit')
