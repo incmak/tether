@@ -1,4 +1,4 @@
-import { useState } from 'react'
+import { Fragment, useState } from 'react'
 import { Check } from 'lucide-react'
 import { ASK_NO_LONGER_WAITING, bridgePromptText } from './api'
 import type { AskAnswer, AskBridge, ChoiceState } from './api'
@@ -70,6 +70,12 @@ export function ChoiceList({ choice, label, labels, disabled, onPick }: { choice
 }
 
 // decorative: the form's real input already tells assistive tech its state.
+// The mockup Claude attached to an option (AskUserQuestion "preview"). Wide text scrolls sideways; it never wraps, so columns stay aligned.
+export function OptionPreview({ text, label }: { text?: string; label: string }) {
+  if (!text?.trim()) return null
+  return <pre className="option-preview" tabIndex={0} role="region" aria-label={`Preview: ${label}`}>{text}</pre>
+}
+
 export function Box({ checked, multi, decorative }: { checked: boolean; multi: boolean; decorative?: boolean }) {
   return <span className={`choice-box ${multi ? 'multi' : 'single'} ${checked ? 'on' : ''}`} {...decorative ? { 'aria-hidden': true } : { role: 'img', 'aria-label': checked ? 'Selected' : 'Not selected' }}>{checked && <Check size={12} strokeWidth={3} />}</span>
 }
@@ -108,10 +114,11 @@ export function AskForm({ ask, disabled, busy, onAnswer }: {
           {multi && <span className="ask-form-hint">Choose one or more.</span>}</legend>
         {item.options.map(option => {
           const on = (picked[at] ?? []).includes(option.label)
-          return <label key={option.label} className={`ask-form-option ${on ? 'on' : ''}`}>
+          return <Fragment key={option.label}><label className={`ask-form-option ${on ? 'on' : ''}`}>
             <input type={multi ? 'checkbox' : 'radio'} name={name} checked={on} disabled={off} onChange={() => toggle(at, option.label, multi)} />
             <Box checked={on} multi={multi} decorative />
             <span><strong>{option.label}</strong>{option.description && <small>{option.description}</small>}</span></label>
+            <OptionPreview text={option.preview} label={option.label} /></Fragment>
         })}
         <label className="ask-form-other"><span>{multi ? 'Add your own answer' : 'Or write your own answer'}</span>
           <input type="text" value={other[at] ?? ''} disabled={off} maxLength={2000} onChange={event => { const value = event.target.value; setOther(old => ({ ...old, [at]: value })); if (!multi && value.trim()) setPicked(old => ({ ...old, [at]: [] })) }} /></label>

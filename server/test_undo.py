@@ -46,6 +46,24 @@ class Private(unittest.TestCase):
 
 
 class StoreTests(Private):
+    def test_close_warning_reads_stored_conversation_and_legacy_drafts(self):
+        import server
+        env = server.undo_env()
+        env.entries = lambda: []
+        for pane, key, text in (
+                ('%4', '["%4","first-thread"]', 'known conversation'),
+                ('%5', '["%5",null,"codex"]', 'thread not known yet'),
+                ('%6', '%6', 'legacy pane draft')):
+            with self.subTest(key=key):
+                prefs_sync.save({'drafts': {key: {'text': text, 'at': time.time()}}})
+                effects = undo._close_effects(pane, env, name='Fixture')
+                self.assertIn(f'Its message box in Tether has unsent text: “{text}”.', effects)
+
+        prefs_sync.save({'drafts': {'["%44","other-thread"]': {'text': 'another pane', 'at': time.time()},
+                                   '["%40","cleared"]': {'text': '', 'at': time.time()}}})
+        for pane in ('%40', '%41'):
+            self.assertFalse(any('unsent text' in effect for effect in undo._close_effects(pane, env, name='Fixture')))
+
     def test_successful_close_offers_the_checkpoint_without_writing_another_step(self):
         tab = {'pane': '%1', 'name': 'Test tab', 'server': '10:20', 'options': {}, 'session_options': {}}
         with undo_store.acting('user'), undo_store.step():
@@ -449,6 +467,12 @@ class TmuxBase(Private):
     def names(self, session):
         return [g['name'] for g in groups.read(session, self.run_tmux)]
 
+    def stack_row(self, session):
+        layouts, positions = groups.list_layouts(self.run_tmux)
+        names = [g['name'] for g in layouts.get(session, [])]
+        names.insert(positions.get(session, len(names)), 'Unstacked')
+        return names
+
     def go(self, direction, confirmed, entry):
         """confirmed=True: say yes to what the confirm answer shows, as the page does (it sends back its token)."""
         result = undo.run(direction, entry, self.env)
@@ -572,6 +596,41 @@ class GroupTests(TmuxBase):
         undo.group_remove(self.a, group['id'], run)
         self.undo()
         self.assertEqual(self.names(self.a), ['First', 'Empty', 'Last'])  # its old place
+
+    def test_remove_undo_restores_the_stack_on_its_original_side_of_unstacked(self):
+        run = self.run_tmux
+        for n, (names, position, removed) in enumerate([
+            (['A', 'B', 'C'], 1, 'A'),
+            (['A', 'B', 'C'], 2, 'B'),
+            (['A', 'B'], 1, 'B'),
+            (['B'], 0, 'B'),
+        ]):
+            with self.subTest(names=names, position=position, removed=removed):
+                session = self.new(f'stack-order-{n}')
+                made = {name: groups.create(session, name, run)['id'] for name in names}
+                order = list(made.values())
+                order.insert(position, 'unstacked')
+                groups.reorder(session, order, run)
+                before = self.stack_row(session)
+                undo.group_remove(session, made[removed], run)
+                without = [name for name in before if name != removed]
+                self.assertEqual(self.stack_row(session), without)
+                self.assertEqual(self.undo()['status'], 'done')
+                self.assertEqual(self.stack_row(session), before)
+                self.assertEqual(self.redo()['status'], 'done')
+                self.assertEqual(self.stack_row(session), without)
+                self.assertEqual(self.undo()['status'], 'done')
+                self.assertEqual(self.stack_row(session), before)
+
+    def test_remove_undo_preserves_the_side_after_unstacked_moves(self):
+        run = self.run_tmux
+        before = groups.create(self.a, 'Before', run)
+        other = groups.create(self.a, 'Other', run)
+        self.assertEqual(self.stack_row(self.a), ['Before', 'Other', 'Unstacked'])
+        undo.group_remove(self.a, before['id'], run)
+        groups.reorder(self.a, ['unstacked', other['id']], run)
+        self.assertEqual(self.undo()['status'], 'done')
+        self.assertEqual(self.stack_row(self.a), ['Before', 'Unstacked', 'Other'])
 
     def test_routes_record_as_the_user(self):
         run = self.run_tmux
@@ -1324,6 +1383,30 @@ class DissolveTests(Stacked, TmuxBase):
         self.assertEqual((self.names(self.a), self.label(self.a1), self.label(self.a2)), ([], '', ''))
         self.assertEqual(self.undo()['status'], 'done')
         self.assertEqual((self.label(self.a1), self.label(self.a2)), (group['id'], group['id']))
+
+    def test_move_out_dissolve_undo_returns_the_stack_before_unstacked(self):
+        run = self.run_tmux
+        group = self.stack()
+        other = groups.create(self.a, 'Other', run)
+        groups.reorder(self.a, [group['id'], 'unstacked', other['id']], run)
+        undo.group_move(self.a, self.a2, '', run, by_user=True)
+        self.assertEqual(self.stack_row(self.a), ['Unstacked', 'Other'])
+        for expected in (['Helpers', 'Unstacked', 'Other'], ['Unstacked', 'Other'], ['Helpers', 'Unstacked', 'Other']):
+            result = self.undo() if 'Helpers' in expected else self.redo()
+            self.assertEqual(result['status'], 'done')
+            self.assertEqual(self.stack_row(self.a), expected)
+        self.assertEqual((self.label(self.a1), self.label(self.a2)), (group['id'], group['id']))
+
+    def test_close_dissolve_undo_returns_the_stack_before_unstacked(self):
+        run = self.run_tmux
+        group = self.stack()
+        other = groups.create(self.a, 'Other', run)
+        groups.reorder(self.a, [group['id'], 'unstacked', other['id']], run)
+        self.close(self.a2)
+        self.assertEqual(self.stack_row(self.a), ['Unstacked', 'Other'])
+        self.assertEqual(self.undo(confirmed=True)['status'], 'done')
+        self.assertEqual(self.stack_row(self.a), ['Helpers', 'Unstacked', 'Other'])
+        self.assertEqual((self.label(self.a1), self.label(self.reopened())), (group['id'], group['id']))
 
     def test_the_sweep_records_nothing(self):
         """inventory.md: the sweep after a close outside Tether is not a Tether step; a close undo re-adds the stack."""

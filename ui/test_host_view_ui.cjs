@@ -6,7 +6,7 @@
 // Run: cd ui && npm run test:ui (or DIST=<build> node test_host_view_ui.cjs).
 const fs = require('node:fs/promises')
 const path = require('node:path')
-const { getBrowser, shotsDir } = require('./browser_test_helper.cjs')
+const { getBrowser, shotsDir, emptyApiFixtures } = require('./browser_test_helper.cjs')
 
 const DIST = path.resolve(process.env.DIST || path.join(__dirname, 'dist'))
 const SHOTS = shotsDir('host-view')
@@ -14,6 +14,9 @@ const sizes = [[320, 720], [1280, 900]]
 const paneA = { id: '%1', tmux_session: '$1', label: 'project:0.0', pane_name: 'Fix login', agent: 'claude', dir: '/srv/project', state: 'Idle', writable: true, thread: 't1', approval: null }
 const paneB = { id: '%2', tmux_session: '$1', label: 'project:0.1', pane_name: 'Docs pass', agent: 'codex', dir: '/srv/docs', state: 'Idle', writable: true, thread: 't2', approval: null }
 const fixture = {
+  'autonomy/review': emptyApiFixtures['autonomy/review'],
+  reminders: emptyApiFixtures.reminders,
+  undo: emptyApiFixtures.undo,
   sessions: { sessions: [paneA, paneB], default_thread: 't1' },
   chat: { messages: [], busy: false, thread: 't1', agent: 'claude', writable: true, session: '%1', earlier: 0, limit: 100, state: 'Idle', approval: null },
   footer: { observed: true, model: 'Opus 5.5', mode: 'default', notices: [] },

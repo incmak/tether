@@ -347,6 +347,19 @@ These checks guard against mistakes such as a stale approval, a change outside t
 Agents on this OS account can still use your Git credentials to push directly to `main`. To require auto-merge for
 updates to `main`, give it a separate identity and block direct pushes on the Git host.
 
+## Worktree release report
+
+Tether reports which linked Git worktrees could be released and why it holds the others.
+It finds repositories through tmux panes, saved tabs, project folders and any extra roots you configure.
+It checks process use, Git status and history, protected files and delivery to the target branch.
+For GitHub repositories it can also check merged pull requests with `gh`.
+
+The report runs every six hours and deletes nothing. Find `report.md` and `report.json`
+in `~/.cache/mobile-tmux/worktree-release/` by default. To scan now, run
+`python3 server/worktree_release_cli.py report`. Use `--out DIR` to save elsewhere outside a repository.
+Optional settings, including extra roots and per-repository targets, go in
+`~/.config/mobile-tmux/worktree-release.json`.
+
 ## Usage reports
 
 Claude Code and Antigravity supply usage through status-line hooks.
@@ -449,6 +462,14 @@ To give voice a higher CPU share on a busy host, you can run the worker as a sys
 5. Remove the user copy: `systemctl --user disable --now tether-friday.service`, then delete `~/.config/systemd/user/tether-friday.service`.
 
 Check which copy runs with `systemctl status tether-friday.service` and `systemctl --user status tether-friday.service`.
+
+The server and the Friday worker must resolve the same data folders.
+If you set `MOBILE_TMUX_HOME`, `MOBILE_TMUX_CONFIG`, `MOBILE_TMUX_CACHE`, `TETHER_HOME` or `TETHER_FRIDAY_NOTES` for one unit, set the same value for the other.
+`HOME` and the unit's `User=` move all four folders, so keep them the same too.
+Live mode checks the folders at each start.
+On a mismatch, Live mode uses the basic voice and says why.
+The server log names both paths.
+
 `TETHER_FRIDAY_PORT`, `TETHER_LLM_URL`, and `TETHER_FRIDAY_MODELS` override the worker defaults.
 `TETHER_FRIDAY_URL` sets the server's signaling proxy destination.
 Set `TETHER_FRIDAY_BRAIN=gemini` for Vertex AI; `local` is the default. STT, VAD, Smart Turn, and TTS stay local.

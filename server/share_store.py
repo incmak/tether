@@ -5,6 +5,7 @@ from datetime import datetime, timezone
 import fcntl
 import hashlib
 import json
+import logging
 import math
 import mimetypes
 import os
@@ -25,7 +26,10 @@ MIN_FREE = 20 * 1024**3
 UPLOAD_TTL = 24 * 3600
 TRASH_TTL = 30 * 24 * 3600
 THUMB_LIMIT = 512 * 1024
+UPLOAD_ID = re.compile(r'[0-9a-f]{32}')
+UPLOAD_SHA256 = re.compile(r'[0-9a-f]{64}')
 OFFICE = {'.doc', '.docx', '.xls', '.xlsx', '.ppt', '.pptx', '.odt', '.ods', '.odp', '.rtf'}
+LOG = logging.getLogger(__name__)
 
 
 class ShareError(Exception):
@@ -135,6 +139,20 @@ def metadata(values):
     return result
 
 
+def check_upload_sha256(value):
+    if not isinstance(value, str) or not UPLOAD_SHA256.fullmatch(value):
+        raise ShareError(400, 'Share needs a file checksum. Reload Tether and try again.')
+
+
+def upload_chunks(stream, size):
+    while size:
+        chunk = stream.read(min(CHUNK, size))
+        if not chunk or len(chunk) > size:
+            raise ShareError(400, 'The upload stopped before the declared length.')
+        size -= len(chunk)
+        yield chunk
+
+
 class Store:
     def __init__(self, root=None):
         self.root = Path(root or paths.SHARE).absolute()
@@ -165,13 +183,17 @@ class Store:
                 CREATE TABLE IF NOT EXISTS uploads (
                     id TEXT PRIMARY KEY, owner_id TEXT NOT NULL, size INTEGER NOT NULL, expires REAL NOT NULL);
             ''')
-            if 'source' not in {row['name'] for row in db.execute('PRAGMA table_info(files)')}:
-                db.execute('ALTER TABLE files ADD COLUMN source TEXT')
+            db.execute('BEGIN IMMEDIATE')
+            file_columns = {row['name'] for row in db.execute('PRAGMA table_info(files)')}
+            for name in ('source', 'upload_receipt'):
+                if name not in file_columns:
+                    db.execute('ALTER TABLE files ADD COLUMN ' + name + ' TEXT')
             columns = {row['name'] for row in db.execute('PRAGMA table_info(uploads)')}
             for name, definition in (
                     ('name', 'TEXT'), ('mime', 'TEXT'), ('width', 'INTEGER'), ('height', 'INTEGER'),
                     ('duration', 'REAL'), ('offset', 'INTEGER NOT NULL DEFAULT 0'), ('created', 'TEXT'),
-                    ('busy_until', 'REAL NOT NULL DEFAULT 0'), ('resumable', 'INTEGER NOT NULL DEFAULT 0')):
+                    ('busy_until', 'REAL NOT NULL DEFAULT 0'), ('resumable', 'INTEGER NOT NULL DEFAULT 0'),
+                    ('sha256', 'TEXT')):
                 if name not in columns:
                     db.execute('ALTER TABLE uploads ADD COLUMN ' + name + ' ' + definition)
         self.reconcile()
@@ -202,22 +224,29 @@ class Store:
     def object_path(self, row):
         return self.root / 'objects' / row['owner_id'] / row['sha'][:2] / row['sha']
 
-    def open_private(self, path):
-        """Open each managed component without following links, including the leaf."""
+    @contextmanager
+    def _open_directory(self, path):
         fd = os.open(self.root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
         try:
-            parts = path.relative_to(self.root).parts
-            for part in parts[:-1]:
+            for part in path.relative_to(self.root).parts:
                 following = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fd)
                 os.close(fd)
                 fd = following
-            leaf = os.open(parts[-1], os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=fd)
+            yield fd
         finally:
             os.close(fd)
-        if not stat.S_ISREG(os.fstat(leaf).st_mode):
+
+    def open_private(self, path):
+        """Open each managed component without following links, including the leaf."""
+        with self._open_directory(path.parent) as fd:
+            leaf = os.open(path.name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=fd)
+        try:
+            if not stat.S_ISREG(os.fstat(leaf).st_mode):
+                raise ShareError(404, 'That file is not available.')
+            return os.fdopen(leaf, 'rb')
+        except BaseException:
             os.close(leaf)
-            raise ShareError(404, 'That file is not available.')
-        return os.fdopen(leaf, 'rb')
+            raise
 
     def row(self, db, identifier, actor=OWNER, trash=False):
         if not isinstance(identifier, str):
@@ -369,10 +398,10 @@ class Store:
 
     @staticmethod
     def public_upload(row):
-        return {key: row[key] for key in ('id', 'name', 'size', 'offset', 'mime', 'created', 'expires')}
+        return {key: row[key] for key in ('id', 'name', 'size', 'offset', 'mime', 'created', 'expires', 'sha256')}
 
     def _upload_row(self, db, identifier, actor):
-        if not isinstance(identifier, str) or not re.fullmatch(r'[0-9a-f]{32}', identifier):
+        if not isinstance(identifier, str) or not UPLOAD_ID.fullmatch(identifier):
             raise ShareError(404, 'That upload is not available.')
         row = db.execute('SELECT * FROM uploads WHERE id=? AND resumable=1', (identifier,)).fetchone()
         if row is None or row['expires'] <= time.time():
@@ -383,7 +412,7 @@ class Store:
             raise ShareError(404, 'That upload is not available.') from exc
         return row
 
-    def create_upload(self, name, size, mime='', actor=OWNER, **values):
+    def create_upload(self, name, size, mime='', actor=OWNER, *, sha256=None, **values):
         authorize(actor, {'owner_id': actor})
         if not isinstance(size, int) or isinstance(size, bool) or size < 0:
             raise ShareError(400, 'Send the file size in Content-Length.')
@@ -392,6 +421,7 @@ class Store:
         name, values = safe_name(name), metadata(values)
         if not isinstance(mime, str):
             raise ShareError(400, 'Send a MIME type.')
+        check_upload_sha256(sha256)
         identifier = uuid.uuid4().hex
         temp = self.root / 'incoming' / (identifier + '.part')
         try:
@@ -411,10 +441,10 @@ class Store:
                     os.fsync(target.fileno())
                 self._sync_dir(temp.parent)
                 db.execute('''INSERT INTO uploads
-                              (id,owner_id,size,expires,name,mime,width,height,duration,offset,created,busy_until,resumable)
-                              VALUES (?,?,?,?,?,?,?,?,?,0,?,0,1)''',
+                              (id,owner_id,size,expires,name,mime,width,height,duration,offset,created,busy_until,resumable,sha256)
+                              VALUES (?,?,?,?,?,?,?,?,?,0,?,0,1,?)''',
                            (identifier, actor, size, time.time() + UPLOAD_TTL, name, mime,
-                            values.get('width'), values.get('height'), values.get('duration'), stamp()))
+                            values.get('width'), values.get('height'), values.get('duration'), stamp(), sha256))
                 result = self.public_upload(self._upload_row(db, identifier, actor))
             return result
         except BaseException as exc:
@@ -434,56 +464,100 @@ class Store:
 
     def get_upload(self, identifier, actor=OWNER):
         with self.connection() as db:
-            return self.public_upload(self._upload_row(db, identifier, actor))
+            db.execute('BEGIN')  # Read the receipt and pending session from one snapshot.
+            receipt = self._upload_receipt(db, identifier, actor)
+            if receipt is not None:
+                return receipt['result']
+            return {'upload': self.public_upload(self._upload_row(db, identifier, actor))}
 
-    def append_upload(self, identifier, stream, size, offset, actor=OWNER):
+    @staticmethod
+    def _upload_receipt(db, identifier, actor):
+        if not isinstance(identifier, str) or not UPLOAD_ID.fullmatch(identifier):
+            return None
+        row = db.execute('SELECT upload_receipt FROM files WHERE id=? AND owner_id=?', (identifier, actor)).fetchone()
+        if actor == OWNER and row is not None and row['upload_receipt'] is not None:
+            return json.loads(row['upload_receipt'])
+        return None
+
+    @staticmethod
+    def _replay_upload(receipt, stream, size, offset, sha256):
+        result = receipt['result']
+        upload = result['upload']
+        if sha256 != upload['sha256']:
+            raise ShareError(422, 'Choose the same file to resume this upload.')
+        if offset != receipt['offset']:
+            raise UploadConflict('That upload has already finished.', upload['size'])
+        if offset + size != upload['size']:
+            raise ShareError(400, 'Send the complete final chunk again.')
+        digest = hashlib.sha256()
+        for chunk in upload_chunks(stream, size):
+            digest.update(chunk)
+        if digest.hexdigest() != receipt['chunk_sha256']:
+            raise ShareError(422, 'The final chunk differs from the one Share stored.')
+        return result
+
+    def append_upload(self, identifier, stream, size, offset, actor=OWNER, *, sha256=None):
         claim = time.time() + 120
         target = None
         committed = False
         completed = False
         try:
             with self.connection(write=True) as db:
-                row = self._upload_row(db, identifier, actor)
-                if offset != row['offset'] or row['busy_until'] > time.time():
-                    raise UploadConflict('Resume from the stored upload offset.', row['offset'])
+                receipt = self._upload_receipt(db, identifier, actor)
+                if receipt is None:
+                    row = self._upload_row(db, identifier, actor)
+                check_upload_sha256(sha256)
                 if not isinstance(size, int) or isinstance(size, bool) or not 1 <= size <= 8 * CHUNK:
                     raise ShareError(400, 'Send a chunk from 1 byte to 8 MiB.')
-                if not isinstance(offset, int) or isinstance(offset, bool) or offset < 0 or offset + size > row['size']:
-                    raise ShareError(400, 'That chunk exceeds the file size.')
-                temp = self.root / 'incoming' / (identifier + '.part')
-                target = os.fdopen(os.open(temp, os.O_RDWR | os.O_NOFOLLOW | os.O_NONBLOCK), 'r+b', buffering=0)
-                if not stat.S_ISREG(os.fstat(target.fileno()).st_mode):
-                    raise ShareError(404, 'That upload is not available.')
-                try:
-                    # A file lock also protects a writer whose lease expires during a slow read.
-                    fcntl.flock(target.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
-                except BlockingIOError as exc:
-                    raise UploadConflict('An upload chunk is already in progress.', row['offset']) from exc
-                if os.fstat(target.fileno()).st_size < offset:
-                    raise ShareError(404, 'That upload is not available.')
-                db.execute('UPDATE uploads SET busy_until=? WHERE id=?', (claim, identifier))
+                if not isinstance(offset, int) or isinstance(offset, bool) or offset < 0:
+                    raise ShareError(400, 'Send a valid upload offset.')
+                if receipt is None:
+                    expected = row['sha256']
+                    if expected is not None and sha256 != expected:
+                        raise ShareError(422, 'Choose the same file to resume this upload.')
+                    # A pre-upgrade prefix has no full-file identity. The first verified write starts at zero.
+                    stored_offset = row['offset'] if expected is not None else 0
+                    if offset != stored_offset or row['busy_until'] > time.time():
+                        raise UploadConflict('Resume from the stored upload offset.', stored_offset)
+                    if offset + size > row['size']:
+                        raise ShareError(400, 'That chunk exceeds the file size.')
+                    temp = self.root / 'incoming' / (identifier + '.part')
+                    target = os.fdopen(os.open(temp, os.O_RDWR | os.O_NOFOLLOW | os.O_NONBLOCK), 'r+b', buffering=0)
+                    if not stat.S_ISREG(os.fstat(target.fileno()).st_mode):
+                        raise ShareError(404, 'That upload is not available.')
+                    try:
+                        # A file lock also protects a writer whose lease expires during a slow read.
+                        fcntl.flock(target.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    except BlockingIOError as exc:
+                        raise UploadConflict('An upload chunk is already in progress.', stored_offset) from exc
+                    if os.fstat(target.fileno()).st_size < offset:
+                        raise ShareError(404, 'That upload is not available.')
+                    db.execute('UPDATE uploads SET busy_until=?, sha256=?, offset=? WHERE id=?',
+                               (claim, sha256, offset, identifier))
+            if receipt is not None:
+                return self._replay_upload(receipt, stream, size, offset, sha256)
             target.truncate(offset)
             target.seek(offset)
-            left = size
-            while left:
-                chunk = stream.read(min(CHUNK, left))
-                if not chunk or len(chunk) > left:
-                    raise ShareError(400, 'The upload stopped before the declared length.')
+            completed = offset + size == row['size']
+            chunk_digest = hashlib.sha256() if completed else None
+            for chunk in upload_chunks(stream, size):
+                if chunk_digest is not None:
+                    chunk_digest.update(chunk)
                 data = memoryview(chunk)
                 while data:
                     written = target.write(data)
                     if not written:
                         raise OSError('Short disk write')
                     data = data[written:]
-                left -= len(chunk)
             os.fsync(target.fileno())
-            completed = offset + size == row['size']
             if completed:
                 digest, head = hashlib.sha256(), bytearray()
                 target.seek(0)
                 while chunk := target.read(CHUNK):
                     digest.update(chunk)
                     head.extend(chunk[:max(0, 4096 - len(head))])
+                if digest.hexdigest() != sha256:
+                    raise ShareError(422, 'The uploaded bytes do not match this file. Discard the unfinished upload and add the file again.')
             with self.connection(write=True) as db:
                 current = self._upload_row(db, identifier, actor)
                 if current['busy_until'] != claim or current['offset'] != offset:
@@ -492,8 +566,10 @@ class Store:
                            (offset + size, time.time() + UPLOAD_TTL, identifier))
                 result = {'upload': self.public_upload(self._upload_row(db, identifier, actor))}
                 if completed:
-                    result['file'] = self._publish(db, identifier, actor, temp, digest.hexdigest(), row['size'],
+                    result['file'] = self._publish(db, identifier, actor, temp, sha256, row['size'],
                                                    row['name'], row['mime'], bytes(head), dict(row))
+                    receipt = {'result': result, 'offset': offset, 'chunk_sha256': chunk_digest.hexdigest()}
+                    db.execute('UPDATE files SET upload_receipt=? WHERE id=?', (json.dumps(receipt), identifier))
             committed = True
             return result
         except OSError as exc:
@@ -581,25 +657,61 @@ class Store:
             rows = [self.row(db, identifier, actor, trash=True) for identifier in dict.fromkeys(identifiers)]
             if action == 'purge' and any(not row['deleted_at'] for row in rows):
                 raise ShareError(409, 'Move files to the trash before purge.')
+            if action == 'restore' and not all(self._object_present(row) for row in rows):
+                raise ShareError(409, 'A file in this selection is missing its stored data.')
             for row in rows:
                 if action == 'purge':
-                    self._purge(db, row)
+                    self._delete_file(db, row)
                 else:
                     db.execute('UPDATE files SET deleted_at=?, modified=? WHERE id=?',
                                (stamp() if action == 'delete' else None, stamp(), row['id']))
-            return {'ok': True, 'files': [] if action == 'purge' else [self.public(self.row(db, row['id'], actor, trash=True)) for row in rows]}
+            files = [] if action == 'purge' else [self.public(self.row(db, row['id'], actor, trash=True)) for row in rows]
+        if action == 'purge':
+            self._reclaim_files(rows)
+        return {'ok': True, 'files': files}
 
-    def _purge(self, db, row):
+    def _object_present(self, row):
+        try:
+            with self.open_private(self.object_path(row)) as source:
+                return os.fstat(source.fileno()).st_size == row['size']
+        except (FileNotFoundError, ShareError):
+            return False
+
+    def _delete_file(self, db, row):
         db.execute('DELETE FROM files WHERE id=?', (row['id'],))
         if not db.execute('SELECT 1 FROM files WHERE owner_id=? AND sha=? AND size=?', (row['owner_id'], row['sha'], row['size'])).fetchone():
             db.execute('DELETE FROM objects WHERE owner_id=? AND sha=? AND size=?', (row['owner_id'], row['sha'], row['size']))
-            self.object_path(row).unlink(missing_ok=True)
-        (self.root / 'thumbs' / row['id']).unlink(missing_ok=True)
-        export = self.root / 'exports' / row['id']
-        if export.is_symlink():
-            export.unlink()
-        elif export.exists():
-            shutil.rmtree(export)
+
+    def _reclaim_files(self, rows=None):
+        # Unlink only after the catalog commit. Recheck references under the same write lock as publication.
+        try:
+            with self.connection(write=True) as db:
+                if rows is None:
+                    self._reclaim_orphans(db)
+                    return
+                objects = {(row['owner_id'], row['sha']) for row in rows}
+                for owner, sha in objects:
+                    if not db.execute('SELECT 1 FROM files WHERE owner_id=? AND sha=?', (owner, sha)).fetchone():
+                        self._reclaim(self.object_path({'owner_id': owner, 'sha': sha}))
+                for row in rows:
+                    identifier = row['id']
+                    if not db.execute('SELECT 1 FROM files WHERE id=?', (identifier,)).fetchone():
+                        self._reclaim(self.root / 'thumbs' / identifier)
+                        self._reclaim(self.root / 'exports' / identifier, tree=True)
+        except (OSError, sqlite3.Error) as exc:
+            LOG.warning('Share could not finish reclaiming committed files: %s', exc)
+
+    def _reclaim(self, path, tree=False):
+        try:
+            with self._open_directory(path.parent) as fd:
+                if tree and stat.S_ISDIR(os.stat(path.name, dir_fd=fd, follow_symlinks=False).st_mode):
+                    shutil.rmtree(path.name, dir_fd=fd)
+                else:
+                    os.unlink(path.name, dir_fd=fd)
+        except FileNotFoundError:
+            return
+        except OSError as exc:
+            LOG.warning('Share will retry cleanup of %s: %s', path.relative_to(self.root), exc)
 
     def thumbnail(self, identifier, body, mime, actor=OWNER):
         if len(body) > THUMB_LIMIT:
@@ -649,37 +761,36 @@ class Store:
         with self.connection(write=True) as db:
             cutoff = datetime.fromtimestamp(time.time() - TRASH_TTL, timezone.utc).isoformat()
             for row in db.execute('SELECT * FROM files WHERE deleted_at < ?', (cutoff,)).fetchall():
-                self._purge(db, row)
+                self._delete_file(db, row)
             self._reconcile_uploads(db)
-            live_uploads = {row[0] + '.part' for row in db.execute('SELECT id FROM uploads')}
-            for path in (self.root / 'incoming').iterdir():
-                if path.name not in live_uploads and path.lstat().st_mtime < time.time() - UPLOAD_TTL:
-                    path.unlink(missing_ok=True)
             for row in db.execute('SELECT * FROM files').fetchall():
                 try:
-                    with self.open_private(self.object_path(row)) as source:
-                        present = os.fstat(source.fileno()).st_size == row['size']
-                except (OSError, ShareError):
-                    present = False
+                    present = self._object_present(row)
+                except OSError as exc:
+                    LOG.warning('Share kept file %s after a read error: %s', row['id'], exc)
+                    continue
                 if not present:
-                    self._purge(db, row)
+                    self._delete_file(db, row)
             db.execute('DELETE FROM objects WHERE NOT EXISTS (SELECT 1 FROM files f WHERE f.owner_id=objects.owner_id AND f.sha=objects.sha AND f.size=objects.size)')
-            referenced = {str(self.object_path(row)) for row in db.execute('SELECT * FROM objects')}
-            for parent, dirs, names in os.walk(self.root / 'objects', followlinks=False):
-                for name in names:
-                    path = Path(parent) / name
-                    if str(path) not in referenced:
-                        path.unlink(missing_ok=True)
-            ids = {row[0] for row in db.execute('SELECT id FROM files')}
-            for path in (self.root / 'thumbs').iterdir():
+        self._reclaim_files()
+
+    def _reclaim_orphans(self, db):
+        rows = db.execute('SELECT id, owner_id, sha FROM files').fetchall()
+        referenced = {self.object_path(row) for row in rows}
+        for parent, _, names in os.walk(self.root / 'objects', followlinks=False):
+            for name in names:
+                path = Path(parent) / name
+                if path not in referenced:
+                    self._reclaim(path)
+        ids = {row['id'] for row in rows}
+        for folder in ('thumbs', 'exports'):
+            for path in (self.root / folder).iterdir():
                 if path.name not in ids:
-                    path.unlink(missing_ok=True)
-            for path in (self.root / 'exports').iterdir():
-                if path.name not in ids:
-                    if path.is_symlink() or not path.is_dir():
-                        path.unlink(missing_ok=True)
-                    else:
-                        shutil.rmtree(path)
+                    self._reclaim(path, tree=folder == 'exports')
+        live_uploads = {row[0] + '.part' for row in db.execute('SELECT id FROM uploads')}
+        for path in (self.root / 'incoming').iterdir():
+            if path.name not in live_uploads and path.lstat().st_mtime < time.time() - UPLOAD_TTL:
+                self._reclaim(path)
 
     def thumbnail_if_missing(self, identifier, body, mime, actor=OWNER):
         if len(body) > THUMB_LIMIT:

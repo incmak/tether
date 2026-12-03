@@ -192,13 +192,15 @@ def same_origin(origin, host):
 
 
 LOGIN_PAGE = """<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<title>Mobile Tmux</title><style>
-:root{color-scheme:dark light}body{margin:0;min-height:100dvh;display:grid;place-items:center;background:#0d1117;color:#e6edf3;font:16px system-ui,sans-serif}
-form{width:min(340px,86vw);display:grid;gap:12px}h1{font-size:1.2rem;margin:0}input,button{font:inherit;padding:12px;border-radius:8px;border:1px solid #30363d}
-input{background:#161b22;color:inherit}button{background:#2f81f7;color:#fff;border:0}p{margin:0;color:#f85149;min-height:1.2em;font-size:.9rem}
-@media(prefers-color-scheme:light){body{background:#fff;color:#1f2328}input{background:#f6f8fa}}
-</style></head><body><form method="post" action="/mobile/login"><h1>Mobile Tmux</h1>
-<input name="token" type="password" placeholder="Access token" autocomplete="current-password" autofocus required>
-<button>Sign in</button><p>__ERROR__</p></form>
+<title>Tether</title><style>
+:root{color-scheme:dark light;--focus:#58a6ff}body{margin:0;min-height:100dvh;display:grid;place-items:center;background:#0d1117;color:#e6edf3;font:16px system-ui,sans-serif}
+form{width:min(340px,86vw);display:grid;gap:12px}h1{font-size:1.2rem;margin:0}label{display:grid;gap:6px}
+input,button{font:inherit;padding:12px;border-radius:8px;border:1px solid #30363d}
+input{min-width:0;background:#161b22;color:inherit}button{background:#0969da;color:#fff;border:0}p{margin:0;color:#f85149;min-height:1.2em;font-size:.9rem}
+:focus-visible{outline:2px solid var(--focus);outline-offset:2px}
+@media(prefers-color-scheme:light){:root{--focus:#0969da}body{background:#fff;color:#1f2328}input{background:#f6f8fa}p{color:#cf222e}}
+</style></head><body><main><form method="post" action="/mobile/login"><h1>Tether</h1>
+<label for="access-token">Access token<input id="access-token" name="token" type="password" autocomplete="current-password" aria-describedby="login-error" autofocus required></label>
+<button>Sign in</button><p id="login-error">__ERROR__</p></form></main>
 <script>var t=location.hash.slice(1);if(t){history.replaceState(null,'',location.pathname);document.querySelector('input').value=decodeURIComponent(t);document.querySelector('form').submit()}</script>
 </body></html>"""

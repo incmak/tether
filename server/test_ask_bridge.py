@@ -317,6 +317,24 @@ class StoreTests(unittest.TestCase):
         self.assertEqual(self.store.poll(ENTRY, handle)['decision'], {'behavior': 'allow', 'answers': {
             fruit['question']: ', '.join(labels), drink['question']: 'A custom drink'}})
 
+    def test_option_preview_survives_the_bridge_without_changing_the_answer(self):
+        ask = fixture('ask-multi')
+        data = ask['tool_input']
+        fruit, drink = data['questions']
+        option = fruit['options'][0]
+        option['preview'] = 'Name   | Color\nApple  | Red'
+        handle = self.register(ask)
+        self.assertEqual(self.store.attention(ENTRY)['questions'], data['questions'])
+        answers = {fruit['question']: option['label'], drink['question']: 'A custom drink'}
+        self.answer(handle, 'answer', answers=answers)
+        decision = self.store.poll(ENTRY, handle)['decision']
+        self.assertEqual(decision, {'behavior': 'allow', 'answers': answers})
+        self.assertEqual(bridge.hook_decision(decision, 'ask', 'AskUserQuestion', data, []),
+                         {'behavior': 'allow', 'updatedInput': dict(data, answers=answers)})
+        option['preview'] = 'x' * bridge.MAX_PAYLOAD
+        with self.assertRaisesRegex(ValueError, 'Invalid input size'):
+            self.register(ask)
+
     def test_server_builds_plan_approval_modes(self):
         for mode in bridge.PLAN_MODES:
             handle = self.register(PLAN)
@@ -1248,7 +1266,7 @@ class HttpRoundtripTests(unittest.TestCase):
                 env = dict(os.environ, MOBILE_TMUX_HOME=folder, MOBILE_TMUX_CONFIG=folder,
                            MOBILE_TMUX_PORT=str(httpd.server_port), TETHER_INSTALL_STATE=str(state),
                            TMUX_PANE=entry['id'], TMUX=SOCKET + ',0,0')
-                worker = threading.Thread(target=httpd.serve_forever)
+                worker = threading.Thread(target=httpd.serve_forever, kwargs={'poll_interval': .01})
                 register = store.register
 
                 def signal_registration(*args):

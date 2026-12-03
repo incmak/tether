@@ -21,6 +21,7 @@ WRITES = {
     'server:resume_in_new_window': ('C', 'Starts a saved conversation in a new shell pane.'),
     'server:review_send': ('B', 'review_send reserves through stash, delivery and restore.'),
     'side_question:copy_answer': ('B', 'Automatic copy, verified on a fresh screen under the reservation.'),
+    'terminal_input:antigravity_submit': ('C', 'Antigravity only.'),
     'terminal_input:answer_program': ('B', 'The shell message route reserves before refreshing shell identity.'),
     'terminal_input:clear_draft': ('A', '/clear-draft, /unqueue and Stop. Review cleanup inherits its B reservation.'),
     'terminal_input:close_agy_panel': ('C', 'Antigravity only.'),

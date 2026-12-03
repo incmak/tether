@@ -1,30 +1,29 @@
 import { useEffect, useRef, useState } from 'react'
 import type { ReactNode } from 'react'
-import { ArrowDown, ArrowLeft, ArrowRight, ArrowUp, Check, Maximize2, Minimize2, MoreHorizontal, Plus, SquareX, X } from 'lucide-react'
+import { ArrowDown, ArrowLeft, ArrowRight, ArrowUp, Maximize2, Minimize2, MoreHorizontal, Plus, SquareX, X } from 'lucide-react'
 import { errorText } from './api'
 import type { Api, Pane } from './api'
 import { anchorOf, useModal, usePopover } from './hooks'
 import type { Anchor } from './hooks'
-import { keyLabel } from './keys'
-import { PANELS, TOOLBAR_PANELS, extraPanels, togglePanelKind } from './panels'
+import { PANELS } from './panels'
 import type { PanelItem, SetPanels } from './panels'
 import type { DesktopLayout } from './prefs'
 import { paneTitle } from './Sidebar'
 import { endShell, listShells, shellsChanged, withoutShells } from './sideShells'
 import type { SideShell } from './sideShells'
-import { addPanel, canMovePanel, clampRow, hasPanel, movePanel, newPanelId, panelCols, panelSplit, panelWidth, removePanel, rowBounds, moveBound, evenBounds, tracks } from './workspace'
+import { addPanel, canMovePanel, clampRow, movePanel, newPanelId, panelCols, panelSplit, panelWidth, removePanel, rowBounds, moveBound, evenBounds, tracks } from './workspace'
 import type { PanelMove } from './workspace'
 
 const GAP = 8
 
 /** A small menu next to a button: the same popover as the pane and session menus. */
-export function PopMenu({ at, label, onClose, children }: { at: Anchor; label: string; onClose: () => void; children: ReactNode }) {
+export function PopMenu({ at, label, onClose, children, className = '' }: { at: Anchor; label: string; onClose: () => void; children: ReactNode; className?: string }) {
   const modal = useModal(true, onClose)
   const popover = usePopover(modal.ref, at, onClose)
   // The menu unmounts instead of closing, so the browser does not put focus back on its button. Do that here.
   const [opener] = useState(() => document.activeElement as HTMLElement | null)
   useEffect(() => () => { if (opener?.isConnected && (!document.activeElement || document.activeElement === document.body)) opener.focus() }, [opener])
-  return <dialog {...modal} {...popover} className="sheet popover panel-menu" aria-label={label}>{children}</dialog>
+  return <dialog {...modal} {...popover} className={`sheet popover panel-menu ${className}`.trim()} aria-label={label}>{children}</dialog>
 }
 
 /** A drag handle between two areas. Arrow keys move it, Enter or a double-click resets it. */
@@ -65,7 +64,7 @@ interface ColumnProps {
   pane: Pane
   setPanels: SetPanels
   /** The app's chat for a side chat panel, or null when that pane has ended. */
-  renderChat: (pane: string) => ReactNode | null
+  renderChat: (pane: string, panel: string) => ReactNode | null
 }
 
 /** The right-hand panel column: one or two columns of stacked panels, a handle to resize it, and ⤢ to let one panel fill the workspace. */
@@ -127,7 +126,7 @@ export function PanelColumn({ api, desk, pane, setPanels, renderChat }: ColumnPr
             const spec = PANELS[item.kind]
             const Icon = spec.icon, Body = spec.body
             const big = shown === item.id
-            const chat = item.kind === 'chat' && item.pane ? renderChat(item.pane) : null
+            const chat = item.kind === 'chat' && item.pane ? renderChat(item.pane, item.id) : null
             const sub = item.kind === 'chat' ? '' : item.kind === 'terminal' ? item.folder ?? pane.dir : paneTitle(pane)
             return <section key={item.id} className={`panel${big ? ' expanded' : ''}${active === item.id ? ' active' : ''}`} aria-label={spec.title}
               onPointerDownCapture={() => setActive(item.id)} onFocusCapture={() => setActive(item.id)}>
@@ -208,37 +207,4 @@ function PanelOptions({ api, item, at, canMove, onMove, onClose, onRemove }: { a
         <button type="button" onClick={() => { onClose(); onRemove() }}><X size={16} />{item.kind === 'terminal' && item.pane ? 'Close panel, keep the shell' : 'Close panel'}</button>
       </div>}
   </PopMenu>
-}
-
-interface ToolsProps {
-  desk: DesktopLayout
-  pane: Pane
-  setPanels: SetPanels
-  onSideChat: () => void
-}
-
-/** The toolbar's panel buttons (Terminal, Changes, Browser, Files) and its ⋯ menu (Side chat, Background tasks, Plan). */
-export function PanelTools({ desk, pane, setPanels, onSideChat }: ToolsProps) {
-  const cols = panelCols(desk)
-  const [menu, setMenu] = useState<Anchor | null>(null)
-  const extras = extraPanels(desk, pane)
-  return <div className="panel-tools" role="group" aria-label="Panels">
-    {TOOLBAR_PANELS.map(({ kind, key }) => {
-      const { title, icon: Icon } = PANELS[kind]
-      const label = key ? `${title} (${keyLabel(key)})` : title
-      return <button key={kind} type="button" className="icon-button" aria-label={label} title={label} aria-pressed={hasPanel(cols, kind)} onClick={() => togglePanelKind(setPanels, kind)}><Icon size={17} /></button>
-    })}
-    <button type="button" className="icon-button" aria-label="More panels" title="More panels" aria-haspopup="dialog" aria-expanded={!!menu} onClick={event => setMenu(anchorOf(event))}><MoreHorizontal size={17} /></button>
-    {menu && <PopMenu at={menu} label="More panels" onClose={() => setMenu(null)}>
-      <div className="sheet-heading"><h2>More panels</h2></div>
-      <div className="action-list">
-        {extras.map(({ kind, key, open }) => {
-          const { title, icon: Icon } = PANELS[kind]
-          return <button key={kind} type="button" aria-pressed={open} onClick={() => { setMenu(null); if (kind === 'chat' && !open) onSideChat(); else togglePanelKind(setPanels, kind) }}>
-            <Icon size={16} />{kind === 'chat' && !open ? 'Side chat' : title}{open && <Check size={15} className="panel-menu-check" aria-label="Open" />}{key && <kbd>{keyLabel(key)}</kbd>}</button>
-        })}
-        {!extras.length && <p className="panel-menu-empty">Nothing more for this pane. Side chat needs a Claude or Codex chat with a first message.</p>}
-      </div>
-    </PopMenu>}
-  </div>
 }

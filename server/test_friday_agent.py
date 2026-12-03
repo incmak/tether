@@ -615,20 +615,20 @@ class FridayRulesTests(unittest.TestCase):
         topics = [dict(saved_draft('/research\n\n' + first, second), state='sent')]
         middle = friday.norm('/research ' + first)[55:185]
         for tool in ('send_to_chat', 'new_chat'):
+            args = {'chat': 'docs'} if tool == 'send_to_chat' else {'name': 'Docs', 'agent': 'codex'}
             for prompt in ('/research\n\n' + first, first, 'USE A FRESH INTRO.\n' + first,
                            middle, second.upper().replace(' ', '  ')):
                 with self.subTest(tool=tool, prompt=prompt):
-                    self.assertEqual(friday.check_tool(tool, {'chat': 'docs', 'prompt': prompt}, 'speech', 'Send it', set(),
+                    self.assertEqual(friday.check_tool(tool, dict(args, prompt=prompt), 'speech', 'Send it', set(),
                                                       draft_topics=topics), 'Use send_prompt for a drafted prompt.')
             short = friday.norm(second)[:100]
-            self.assertEqual(friday.check_tool(tool, {'chat': 'docs', 'prompt': short}, 'speech',
-                                               'Send it to docs', set(), draft_topics=topics),
-                             friday.READBACK_REQUIRED if tool == 'send_to_chat' else None)
+            self.assertEqual(friday.check_tool(tool, dict(args, prompt=short), 'speech', 'Send it to docs', set(),
+                                               draft_topics=topics), friday.READBACK_REQUIRED)
             with patch.object(friday.friday_notes, 'listing', side_effect=OSError):
-                self.assertEqual(friday.check_tool(tool, {'chat': 'docs', 'prompt': short}, 'speech', 'Send it', set()),
+                self.assertEqual(friday.check_tool(tool, dict(args, prompt=short), 'speech', 'Send it', set()),
                                  'Saved topic notes could not be read.')
             with patch.object(friday.friday_notes, 'listing', return_value={'topics': topics}) as listing:
-                self.assertEqual(friday.check_tool(tool, {'chat': 'docs', 'prompt': second}, 'speech', 'Send it', set()),
+                self.assertEqual(friday.check_tool(tool, dict(args, prompt=second), 'speech', 'Send it', set()),
                                  'Use send_prompt for a drafted prompt.')
                 listing.assert_called_once_with(strict=True, scope='stored')
 
@@ -650,21 +650,32 @@ class FridayRulesTests(unittest.TestCase):
                                                        'speech', 'Send it', set(),
                                                        draft_topics=topics), 'Use send_prompt for a drafted prompt.')
             with self.subTest(tool=tool, size=100):
-                self.assertEqual(friday.check_tool(tool, {'chat': 'docs', 'prompt': saved[30:130]}, 'speech',
+                args = {'chat': 'docs'} if tool == 'send_to_chat' else {'name': 'Docs', 'agent': 'codex'}
+                self.assertEqual(friday.check_tool(tool, dict(args, prompt=saved[30:130]), 'speech',
                                                    'Send it to docs', set(), draft_topics=topics),
-                                 friday.READBACK_REQUIRED if tool == 'send_to_chat' else None)
+                                 friday.READBACK_REQUIRED)
+
+    def test_draft_bypass_checks_an_exact_window_at_odd_offsets(self):
+        saved = ('preserve the token check and use a new endpoint for the archive document the claims '
+                 'in the existing guide so each caller knows what to expect')
+        topics = [saved_draft(saved)]
+        copy = saved[1:119]
+        self.assertEqual(len(friday.norm(copy)), 118)
+        self.assertEqual(friday.draft_bypass('Please ' + copy, topics), 'Use send_prompt for a drafted prompt.')
+        self.assertIsNone(friday.draft_bypass('Please ' + copy[:-1], topics))
 
     def test_draft_bypass_guards_a_draft_shorter_than_one_window(self):
         tiny = 'Add a regression test for the archive route.'
         topics = [saved_draft(tiny)]
         for tool in ('send_to_chat', 'new_chat'):
             with self.subTest(tool=tool):
-                self.assertEqual(friday.check_tool(tool, {'chat': 'docs', 'prompt': 'Please: ' + tiny},
+                args = {'chat': 'docs'} if tool == 'send_to_chat' else {'name': 'Docs', 'agent': 'codex'}
+                self.assertEqual(friday.check_tool(tool, dict(args, prompt='Please: ' + tiny),
                                                    'speech', 'Send it', set(),
                                                    draft_topics=topics), 'Use send_prompt for a drafted prompt.')
-                self.assertEqual(friday.check_tool(tool, {'chat': 'docs', 'prompt': 'Add a regression test.'},
+                self.assertEqual(friday.check_tool(tool, dict(args, prompt='Add a regression test.'),
                                                    'speech', 'Send it to docs', set(), draft_topics=topics),
-                                 friday.READBACK_REQUIRED if tool == 'send_to_chat' else None)
+                                 friday.READBACK_REQUIRED)
 
     def test_draft_actions_require_speech_and_run_once(self):
         for name, result, spoken in (
@@ -3191,6 +3202,21 @@ class FridayAPITests(unittest.IsolatedAsyncioTestCase):
         data = json.loads(log.call_args.args[0][len('Friday tts '):])
         self.assertIsNone(data['speed'])
 
+    async def test_stores_reports_paths_without_probing_the_llm(self):
+        import httpx
+
+        models = Mock(warmup_tasks=set(), llm_health=AsyncMock())
+        with patch.object(friday, 'Models', return_value=models), \
+                patch.object(friday.HistoryPoster, 'start'), \
+                patch.dict(friday.os.environ, {'TETHER_FRIDAY_BRAIN': 'local'}):
+            app = friday.create_app()
+            async with app.router.lifespan_context(app), httpx.AsyncClient(
+                    transport=httpx.ASGITransport(app=app), base_url='http://test') as client:
+                response = await client.get('/stores')
+            self.assertEqual(response.status_code, 200)
+            self.assertEqual(response.json(), {'stores': friday.paths.shared_roots()})
+            models.llm_health.assert_not_called()
+
     async def test_offer_replaces_session_even_when_close_hangs(self):
         import httpx
         from pipecat.transports.smallwebrtc import request_handler as handlers
@@ -3374,7 +3400,7 @@ class FridayAPITests(unittest.IsolatedAsyncioTestCase):
         return {'id': ident, 'type': 'function',
                 'function': {'name': 'list_chats', 'arguments': '{}'}}
 
-    async def tool_flow(self, user, responses, proposal=None, *, aggregate=False, trim=False):
+    async def tool_flow(self, user, responses, proposal=None, *, aggregate=False, trim=False, display=None):
         """Drive Pipecat completions and return the downstream frame and dispatch order."""
         from pipecat.processors.aggregators.llm_context import LLMContext
         from pipecat.processors.aggregators.llm_response_universal import LLMAssistantAggregator
@@ -3441,6 +3467,8 @@ class FridayAPITests(unittest.IsolatedAsyncioTestCase):
 
         async def server_message(message):
             frames.append(('page', message))
+            if display is not None and message['t'] == 'show_draft':
+                await display(session, message['d'])
 
         session.rtvi.push_transport_message = dispatch
         session.rtvi.send_server_message = server_message
@@ -3580,6 +3608,287 @@ class FridayAPITests(unittest.IsolatedAsyncioTestCase):
         proposal = friday.replace(friday.SendProposal.from_args('send_to_chat', args, 0), heard=True)
         return proposal, [{'role': 'assistant', 'content': friday.send_readback(proposal)},
                           {'role': 'user', 'content': 'Yes.'}]
+
+    async def test_browser_draft_guard_reads_and_scans_off_the_event_loop(self):
+        saved = ('Review how the archive route handles open orders. Compare the results from the old and new '
+                 'indexes, then report any difference in how each query treats empty records.')
+        topics = [dict(saved_draft(saved, 'Use the new summary.'), state='sent')]
+        event_thread = threading.get_ident()
+        normalize = friday.norm
+
+        for tool in ('send_to_chat', 'new_chat'):
+            with self.subTest(tool=tool):
+                read_threads, scan_threads = [], []
+
+                def list_notes(**kwargs):
+                    read_threads.append(threading.get_ident())
+                    return {'topics': topics}
+
+                def norm(text):
+                    if text == saved:
+                        scan_threads.append(threading.get_ident())
+                    return normalize(text)
+
+                args = {'chat': 'Docs'} if tool == 'send_to_chat' else {'name': 'Docs', 'agent': 'codex'}
+                args['prompt'] = saved[9:139]
+                words = 'Send this to Docs.' if tool == 'send_to_chat' else 'Start a chat for Docs.'
+                with patch.object(friday.friday_notes, 'listing', side_effect=list_notes) as listing, \
+                        patch.object(friday, 'norm', side_effect=norm), patch('sys.stderr'):
+                    _, frames = await self.tool_flow(words, [('', 1, [(tool, args, {})])])
+                result, = [frame.result for frame in frames if isinstance(frame, self.rt.FunctionCallResultFrame)]
+                self.assertEqual(result, {'error': 'Use send_prompt for a drafted prompt.'})
+                self.assertNotIn(('dispatch', tool), frames)
+                listing.assert_called_once_with(strict=True, scope='stored')
+                worker_thread, = read_threads
+                self.assertNotEqual(worker_thread, event_thread)
+                self.assertEqual(scan_threads, [worker_thread])
+
+    async def test_browser_draft_guard_checks_when_authority_changed(self):
+        loop = asyncio.get_running_loop()
+        stale = 'This spoken request is no longer current.'
+        for tool, change, when, reason in (
+                ('new_chat', 'turn', 'before', None),
+                ('new_chat', 'run', 'before', None),
+                ('send_to_chat', 'turn', 'before', None),
+                ('send_to_chat', 'run', 'before', None),
+                ('new_chat', 'turn', 'during', stale),
+                ('new_chat', 'close', 'during', stale),
+                ('new_chat', 'cleanup', 'during', stale),
+                ('new_chat', 'proposal', 'during', 'The send confirmation changed. Ask again.'),
+                ('new_chat', 'used', 'during', 'Only one send is allowed per spoken turn.'),
+                ('send_to_chat', 'run', 'during', stale),
+                ('send_to_chat', 'proposal', 'during', 'The send confirmation changed. Ask again.'),
+                ('send_to_chat', 'used', 'during', 'Only one send is allowed per spoken turn.')):
+            with self.subTest(tool=tool, change=change, when=when):
+                args = {'chat': 'Docs', 'prompt': 'Check the report.'}
+                pending, messages = self.send_confirmation(args)
+                if tool == 'new_chat':
+                    args = {'name': 'Docs', 'agent': 'codex'}
+                    if change in ('proposal', 'used'):
+                        args['prompt'] = 'Check the report.'
+                        pending = replace(friday.SendProposal.from_args(tool, args, 0), heard=True)
+                        messages = [{'role': 'assistant', 'content': friday.send_readback(pending)},
+                                    {'role': 'user', 'content': 'Yes.'}]
+                    else:
+                        pending, messages = None, [{'role': 'user', 'content': 'Start a chat for Docs.'}]
+                rtvi = SimpleNamespace(handle_function_call=AsyncMock())
+                session = SimpleNamespace(turn=1, pending_proposal=pending, rtvi=rtvi)
+                llm = self.rt.FridayLLM(session, friday.brain_config({}))
+                run = llm.prepare_run(messages)
+                run_token = llm._active_run.set(run)
+                response_token = llm._active_response.set(SimpleNamespace(turn=session.turn, completed=False))
+                params = SimpleNamespace(function_name=tool, tool_call_id='draft-guard', arguments=args,
+                                         result_callback=AsyncMock())
+
+                def change_authority():
+                    if change == 'turn':
+                        session.turn += 1
+                    elif change == 'close':
+                        session.close_task = object()
+                    elif change == 'cleanup':
+                        llm._browser_deadlines_closed = True
+                    elif change == 'run':
+                        llm.prepare_run([*messages, {'role': 'user', 'content': 'Thanks.'}])
+                    elif change == 'proposal':
+                        session.pending_proposal = None
+                    else:
+                        run.used.add('backlog_send')
+
+                def list_notes(**kwargs):
+                    # Enqueue the change before to_thread can signal that the scan finished.
+                    if when == 'during':
+                        loop.call_soon_threadsafe(change_authority)
+                    return {'topics': []}
+
+                try:
+                    if when == 'before':
+                        change_authority()
+                    with patch.object(friday.friday_notes, 'listing', side_effect=list_notes), patch('sys.stderr'):
+                        await llm.handle_browser_tool(params)
+                    if reason is None:
+                        params.result_callback.assert_not_awaited()
+                        rtvi.handle_function_call.assert_awaited_once_with(params)
+                        self.assertEqual(run.used, {tool} if tool == 'send_to_chat' else set())
+                    else:
+                        params.result_callback.assert_awaited_once_with({'error': reason})
+                        rtvi.handle_function_call.assert_not_awaited()
+                        self.assertNotIn(tool, run.used)
+                finally:
+                    llm._active_response.reset(response_token)
+                    llm._active_run.reset(run_token)
+                    await llm.cleanup()
+                    await llm._client.close()
+
+    async def test_browser_draft_guard_refusals_correct_false_send_claims(self):
+        loop = asyncio.get_running_loop()
+        action = ('send_to_chat', {'chat': 'Docs', 'prompt': 'Check the report.'}, {'ok': True})
+        proposal, confirmation = self.send_confirmation(action[1])
+        new_turn = friday.Session.new_turn
+        session = None
+
+        def capture_session(current):
+            nonlocal session
+            session = current
+            new_turn(current)
+
+        for change, reason in (
+                ('turn', 'This spoken request is no longer current.'),
+                ('proposal', 'The send confirmation changed. Ask again.')):
+            with self.subTest(change=change):
+                def change_authority():
+                    if change == 'turn':
+                        session.turn += 1
+                    else:
+                        session.pending_proposal = None
+
+                def list_notes(**kwargs):
+                    loop.call_soon_threadsafe(change_authority)
+                    return {'topics': []}
+
+                with patch.object(friday.Session, 'new_turn', capture_session), \
+                        patch.object(friday.friday_notes, 'listing', side_effect=list_notes), patch('sys.stderr'):
+                    _, frames = await self.tool_flow(confirmation, [
+                        ('', 1, [action]), (['I have s', 'ent that.'], 1, [])], proposal)
+                result, = [frame.result for frame in frames if isinstance(frame, self.rt.FunctionCallResultFrame)]
+                self.assertEqual(result, {'error': reason})
+                self.assertNotIn(('dispatch', 'send_to_chat'), frames)
+                self.assertFalse(any(isinstance(frame, self.rt.LLMTextFrame) for frame in frames))
+                self.assertEqual([frame.text for frame in frames if isinstance(frame, self.rt.TTSSpeakFrame)],
+                                 ['That did not go through.'])
+
+    async def test_browser_draft_guard_keeps_the_optional_new_chat_prompt_and_fails_closed(self):
+        args = {'name': 'Docs', 'agent': 'codex'}
+        for optional in ({}, {'prompt': ''}, {'prompt': None}, {'prompt': ' \n\ufeff\x85'}):
+            with self.subTest(optional=optional), patch.object(
+                    friday.friday_notes, 'listing', return_value={'topics': [saved_draft('Keep this note.')]}) as listing:
+                session, frames = await self.tool_flow('Start a chat for Docs.',
+                    [('', 1, [('new_chat', dict(args, **optional), {'ok': True})])])
+                self.assertIn(('dispatch', 'new_chat'), frames)
+                dispatched = dict(args, prompt='') if optional.get('prompt') else dict(args, **optional)
+                self.assertEqual(session.last_dispatch, dispatched)
+                self.assertIsNone(session.pending_proposal)
+                listing.assert_called_once_with(strict=True, scope='stored')
+
+        with patch.object(friday.friday_notes, 'listing', side_effect=OSError), patch('sys.stderr'):
+            _, frames = await self.tool_flow('Start a chat for Docs.', [('', 1, [('new_chat', args, {'ok': True})])])
+        result, = [frame.result for frame in frames if isinstance(frame, self.rt.FunctionCallResultFrame)]
+        self.assertEqual(result, {'error': 'Saved topic notes could not be read.'})
+        self.assertNotIn(('dispatch', 'new_chat'), frames)
+
+    async def test_new_chat_with_prompt_waits_for_a_heard_yes(self):
+        for args, answer in (
+                ({'name': 'Docs', 'agent': 'codex', 'project': 'Docs site',
+                  'prompt': 'Check the header.\n\nKeep the URL /Docs unchanged.'}, 'Yes.'),
+                ({'name': 'Build', 'agent': 'claude', 'prompt': 'Compare the two build logs.'}, 'Yes, start it.')):
+            with self.subTest(args=args), patch.object(friday.friday_notes, 'listing', return_value={'topics': []}) as listing:
+                call = ('new_chat', args, {'ok': True, 'chat': args['name']})
+                session, frames = await self.tool_flow(f"Start a chat called {args['name']} for this work.",
+                                                       [('', 1, [call])])
+                self.assertNotIn(('dispatch', 'new_chat'), frames)
+                speech, = [frame.text for frame in frames if isinstance(frame, self.rt.TTSSpeakFrame)]
+                self.assertIn(args['prompt'], speech)
+                self.assertIn(args['name'], speech)
+                self.assertIn(args['agent'].capitalize(), speech)
+                self.assertIn(args.get('project', 'current project'), speech)
+                self.assertTrue(speech.endswith('Say yes to start it, or no.'))
+
+                unheard = replace(session.pending_proposal, turn=0)
+                session.llm.mark_readback_heard(session.pending_proposal)
+                heard = replace(session.pending_proposal, turn=0)
+                readback = {'role': 'assistant', 'content': speech}
+                yes = [readback, {'role': 'user', 'content': answer}]
+                _, frames = await self.tool_flow(yes, [('', 1, [call])], unheard)
+                self.assertNotIn(('dispatch', 'new_chat'), frames)
+
+                confirmed, frames = await self.tool_flow(yes, [('', 1, [call, call])], heard)
+                self.assertEqual(frames.count(('dispatch', 'new_chat')), 1)
+                self.assertEqual(confirmed.last_dispatch, args)
+                self.assertIsNone(confirmed.pending_proposal)
+
+                listing.return_value = {'topics': [saved_draft(args['prompt'])]}
+                _, frames = await self.tool_flow(yes, [('', 1, [call])], heard)
+                self.assertNotIn(('dispatch', 'new_chat'), frames)
+                result, = [frame.result for frame in frames if isinstance(frame, self.rt.FunctionCallResultFrame)]
+                self.assertEqual(result, {'error': 'Use send_prompt for a drafted prompt.'})
+
+    def confirmed_new_chat(self, args, dispatch):
+        proposal = replace(friday.SendProposal.from_args('new_chat', args, 0), heard=True)
+        messages = [{'role': 'assistant', 'content': friday.send_readback(proposal)},
+                    {'role': 'user', 'content': 'Yes.'}]
+        session = SimpleNamespace(turn=1, pending_proposal=proposal,
+                                  rtvi=SimpleNamespace(handle_function_call=dispatch))
+        llm = self.rt.FridayLLM(session, friday.brain_config({}))
+        self.addAsyncCleanup(llm._client.close)
+        self.addAsyncCleanup(llm.cleanup)
+        self.addCleanup(llm._active_run.reset, llm._active_run.set(llm.prepare_run(messages)))
+        params = SimpleNamespace(function_name='new_chat', tool_call_id='create', arguments=args,
+                                 result_callback=AsyncMock())
+        return llm, messages, params
+
+    async def test_new_chat_consumes_consent_before_browser_dispatch(self):
+        args = {'name': 'Docs', 'agent': 'codex', 'project': 'site', 'prompt': 'Check the header.'}
+        dispatch = AsyncMock()
+        llm, _, params = self.confirmed_new_chat(args, dispatch)
+
+        async def check_consent(_):
+            self.assertIsNone(llm.session.pending_proposal)
+
+        dispatch.side_effect = check_consent
+        with patch.object(friday.friday_notes, 'listing', return_value={'topics': []}):
+            await llm.handle_browser_tool(params)
+        dispatch.assert_awaited_once_with(params)
+
+    async def test_new_chat_dispatch_failure_requires_fresh_consent(self):
+        args = {'name': 'Build', 'agent': 'claude', 'prompt': 'Compare the two build logs.'}
+        dispatch = AsyncMock(side_effect=[ConnectionError('Browser disconnected'), None])
+        llm, messages, params = self.confirmed_new_chat(args, dispatch)
+        retry = SimpleNamespace(function_name='new_chat', tool_call_id='retry', arguments=args,
+                                result_callback=AsyncMock())
+        with patch.object(friday.friday_notes, 'listing', return_value={'topics': []}):
+            with self.assertRaisesRegex(ConnectionError, 'Browser disconnected'):
+                await llm.handle_browser_tool(params)
+            with self.subTest(check='consent after transport error'):
+                self.assertIsNone(llm.session.pending_proposal)
+
+            # A second segment can repeat the yes while the old read-back is still in the consent window.
+            llm.session.turn += 1
+            messages.append({'role': 'user', 'content': 'Yes.'})
+            run = llm.prepare_run(messages)
+            self.assertFalse(run.used)
+            llm._active_run.set(run)
+            await llm.handle_browser_tool(retry)
+
+        dispatch.assert_awaited_once_with(params)
+        retry.result_callback.assert_awaited_once()
+        self.assertEqual(retry.result_callback.await_args.args[0],
+                         {'error': 'Not sent yet. Friday asked the user to confirm.'})
+
+    async def test_new_chat_needs_a_new_yes_for_a_changed_request(self):
+        args = {'name': 'Docs', 'agent': 'codex', 'project': 'site', 'prompt': 'Keep /Docs open.'}
+        pending = replace(friday.SendProposal.from_args('new_chat', args, 0), heard=True)
+        readback = {'role': 'assistant', 'content': friday.send_readback(pending)}
+        for answer, changes, status in (
+                ('No.', {}, 'The user declined the new chat.'),
+                ('Yes, don’t start it.', {}, 'The user declined the new chat.'),
+                ('Start it.', {}, 'Not sent yet. Friday asked the user to confirm.'),
+                ('Send it.', {}, 'Not sent yet. Friday asked the user to confirm.'),
+                ('Yes.', {'prompt': 'Keep /docs open.'}, 'Not sent yet. Friday asked the user to confirm.'),
+                ('Yes.', {'name': 'Docs Copy'}, 'Not sent yet. Friday asked the user to confirm.'),
+                ('Yes.', {'agent': 'claude'}, 'Not sent yet. Friday asked the user to confirm.'),
+                ('Yes.', {'project': 'staging'}, 'Not sent yet. Friday asked the user to confirm.'),
+                ('Yes.', {'prompt': ''}, 'Ask the user before starting this chat without its proposed prompt.')):
+            with self.subTest(answer=answer, changes=changes), \
+                    patch.object(friday.friday_notes, 'listing', return_value={'topics': []}):
+                session, frames = await self.tool_flow([readback, {'role': 'user', 'content': answer}],
+                    [('', 1, [('new_chat', dict(args, **changes), {'ok': True})])], pending)
+                self.assertNotIn(('dispatch', 'new_chat'), frames)
+                result, = [frame.result for frame in frames if isinstance(frame, self.rt.FunctionCallResultFrame)]
+                self.assertEqual(result, {'error': status})
+                if changes.get('prompt'):
+                    self.assertFalse(session.pending_proposal.heard)
+                    self.assertEqual(session.pending_proposal.payload, changes['prompt'])
+                if status == 'The user declined the new chat.':
+                    self.assertIsNone(session.pending_proposal)
 
     async def test_confirmed_call_send_includes_turns_trimmed_from_model_context(self):
         messages = [{'role': 'system', 'content': friday.SYSTEM_PROMPT}]
@@ -3873,7 +4182,7 @@ class FridayAPITests(unittest.IsolatedAsyncioTestCase):
         self.enterContext(patch('sys.stderr'))
         return listing, opener, destination
 
-    async def draft_tool_turn(self, words, args=None, *, pending=None, previous=None, result=None, count=1):
+    async def draft_tool_turn(self, words, args=None, *, pending=None, previous=None, result=None, count=1, display=None):
         messages = []
         if pending and previous is None:
             previous = friday.send_readback(pending)
@@ -3881,11 +4190,17 @@ class FridayAPITests(unittest.IsolatedAsyncioTestCase):
             messages.append({'role': 'assistant', 'content': previous})
         messages.append({'role': 'user', 'content': words})
         call = ('send_prompt', args if args is not None else {'topic': 'Auth'}, result or {})
-        return await self.tool_flow(messages, [('', 1, [call] * count)], pending)
+        return await self.tool_flow(messages, [('', 1, [call] * count)], pending, display=display)
 
     async def test_send_prompt_reads_store_and_resolved_chat_and_shows_exact_revision(self):
         text = '/research\n\nKeep the token check.\nRun the tests'
         listing, opener, _ = self.mock_draft_source(saved_draft(text, skill='/research'))
+
+        async def show(session, draft):
+            self.assertEqual((draft['id'], draft['rev']), ('T1', 1))
+            if 'request' in draft:
+                await session.client_message('draft_shown', draft)
+
         for full, expected in (
                 (False, 'Not sent yet. Should I send the Auth prompt, version 1, to API Server? '
                         'It starts with /research. Keep the token check. '
@@ -3894,24 +4209,86 @@ class FridayAPITests(unittest.IsolatedAsyncioTestCase):
                        'Should I send all of it to API Server? Say yes to send it, or no.')):
             with self.subTest(full=full):
                 session, frames = await self.draft_tool_turn('Send it to API Server now',
-                    {'topic': 'auth', 'read_all': full, 'text': 'Invented by model'})
+                    {'topic': 'auth', 'read_all': full, 'text': 'Invented by model'}, display=show)
                 self.assertNotIn(('dispatch', 'send_prompt'), frames)
-                self.assertIn(('page', {'t': 'show_draft', 'd': {'id': 'T1', 'rev': 1}}), frames)
+                message, = [frame[1] for frame in frames if isinstance(frame, tuple) and frame[0] == 'page']
+                self.assertEqual(message['t'], 'show_draft')
+                self.assertEqual('request' in message['d'], not full)
                 self.assertEqual([frame.text for frame in frames if isinstance(frame, self.rt.TTSSpeakFrame)], [expected])
                 self.assertEqual(session.pending_proposal.target, ('T1', 1, '%42', 'api-thread', full))
                 self.assertEqual(session.pending_proposal.payload, text)
                 self.assertFalse(session.pending_proposal.heard)
+                self.assertTrue(session.pending_proposal.follows(expected))
                 request = opener.call_args.args[0]
                 self.assertEqual(request.get_method(), 'GET')
                 self.assertEqual(request.full_url, 'http://127.0.0.1:7683/mobile/api/friday-notes/friday-target?chat=API+Server')
                 self.assertEqual(request.get_header(friday.command_history.FRIDAY_HEADER.capitalize()), 'test-friday')
                 self.assertEqual(opener.call_args.kwargs, {'timeout': 5})
         listing.assert_called_with(strict=True)
-        listing.return_value = {'topics': [saved_draft('Keep the token check.')]}
-        _, frames = await self.draft_tool_turn('Send it')
-        self.assertEqual([frame.text for frame in frames if isinstance(frame, self.rt.TTSSpeakFrame)],
-                         ['Not sent yet. Should I send the Auth prompt, version 1, to API Server? '
-                          'Keep the token check. The full draft is on screen, 21 characters. Say yes to send it, or no.'])
+
+    async def test_send_prompt_uses_neutral_readback_without_matching_display(self):
+        self.mock_draft_source(saved_draft('Keep the token check.'))
+        self.enterContext(patch.object(friday, 'DRAFT_DISPLAY_TIMEOUT', 0))
+        for override in (None, {'id': 'T2'}, {'rev': 2}, {'rev': True}, {'request': 'stale'}, 'disconnected'):
+            with self.subTest(override=override):
+                async def show(session, draft):
+                    if override == 'disconnected':
+                        raise ConnectionError('The page is closed.')
+                    if override is not None:
+                        await session.client_message('draft_shown', draft | override)
+
+                session, frames = await self.draft_tool_turn('Send it', display=show)
+                speech, = [frame.text for frame in frames if isinstance(frame, self.rt.TTSSpeakFrame)]
+                self.assertEqual(speech, 'Not sent yet. Should I send the Auth prompt, version 1, to API Server? '
+                                 'Keep the token check. The draft has 21 characters. Say yes to send it, or no.')
+                self.assertTrue(session.pending_proposal.follows(speech))
+                self.assertFalse(session.pending_proposal.heard)
+                self.assertNotIn(('dispatch', 'send_prompt'), frames)
+                self.assertIsNone(session._draft_display)
+
+    async def test_display_reply_cannot_restore_a_retired_draft_proposal(self):
+        self.mock_draft_source(saved_draft('Keep the token check.'))
+
+        for retire in ('cleared', 'invalidated'):
+            with self.subTest(retire=retire):
+                async def show(session, draft):
+                    if retire == 'cleared':
+                        session.pending_proposal = None
+                    else:
+                        friday.invalidate_readback(session)
+                    await session.client_message('draft_shown', draft)
+
+                session, frames = await self.draft_tool_turn('Send it', display=show)
+                if retire == 'cleared':
+                    self.assertIsNone(session.pending_proposal)
+                else:
+                    self.assertIsNone(session.pending_proposal.marker_id)
+                    self.assertFalse(session.pending_proposal.draft_shown)
+                self.assertFalse(any(isinstance(frame, self.rt.TTSSpeakFrame) for frame in frames))
+
+    async def test_display_reply_cannot_restart_an_interrupted_draft_readback(self):
+        self.mock_draft_source(saved_draft('Keep the token check.'))
+
+        # Change one part of the request context before the matching receipt arrives.
+        for changed in ('event_generation', 'tool_run', 'turn', 'close_task'):
+            with self.subTest(changed=changed):
+                async def show(session, draft):
+                    if changed == 'event_generation':
+                        session.event_generation += 1
+                    elif changed == 'tool_run':
+                        session.llm.tool_run = copy.copy(session.llm.tool_run)
+                    elif changed == 'turn':
+                        session.turn += 1
+                    else:
+                        session.close_task = asyncio.get_running_loop().create_future()
+                    await session.client_message('draft_shown', draft)
+
+                session, frames = await self.draft_tool_turn('Send it', display=show)
+                self.assertIsNone(session.pending_proposal.marker_id)
+                self.assertFalse(session.pending_proposal.draft_shown)
+                self.assertFalse(session.pending_proposal.heard)
+                self.assertNotIn(('dispatch', 'send_prompt'), frames)
+                self.assertFalse(any(isinstance(frame, self.rt.TTSSpeakFrame) for frame in frames))
 
     async def test_send_prompt_cue_requires_speech(self):
         self.mock_draft_source(saved_draft('Keep the token check.'))
@@ -4041,7 +4418,7 @@ class FridayAPITests(unittest.IsolatedAsyncioTestCase):
                 ({'topic': 'Auth'}, [saved_draft('Old', state='drafting')], 'There is no finished prompt for Auth yet.'),
                 ({'topic': 'Auth'}, [saved_draft(state='failed', error='Draft failed.')], 'Draft failed.'),
                 ({'topic': 'Auth', 'read_all': True}, [saved_draft('x' * 6001)],
-                 'That prompt is too long to read aloud: 6001 characters. It is on screen.')):
+                 'That prompt is too long to read aloud: 6001 characters.')):
             with self.subTest(error=error):
                 listing.return_value = {'topics': topics}
                 session, frames = await self.draft_tool_turn('Send it to a chat', args)
@@ -6501,16 +6878,25 @@ class FridayAPITests(unittest.IsolatedAsyncioTestCase):
             chat = 'friday test'
         initial = 'send the whole voice log to friday test' if attach else 'The other chat can take this work.'
         approval = tool == 'answer_approval'
+        new_chat = None
         if approval:
             chat, key, payload = 'deploy-check', 'decision', 'deny'
             initial = 'Deny the request in deploy-check.'
             expected = 'Not denied yet. Should I deny deploy-check? Yes or no?'
             proposal_error = 'Not denied yet. Friday asked the user to confirm.'
+        elif tool == 'new_chat':
+            initial = 'Start a Codex chat for the docs task.'
+            new_chat = {'name': 'Docs', 'agent': 'codex', 'project': 'site', 'prompt': 'Check the header.\n\nKeep /Docs open.'}
+            expected = friday.send_readback(friday.SendProposal.from_args(tool, new_chat, 1))
+            proposal_error = 'Not sent yet. Friday asked the user to confirm.'
         else:
             expected = friday.send_readback(draft or friday.SendProposal(tool, chat, payload, 1, attach=attach))
             proposal_error = 'Not sent yet. Friday asked the user to confirm.'
         if draft:
             initial = 'Read all of it and send it to API Server.' if draft.target[4] else 'Send the Auth draft.'
+        display_requests = []
+        if scenario == 'draft-display-replay':
+            expected = friday.send_readback(replace(draft, draft_shown=True))
         cue = 'Let me finish, then say yes.'
         cap = 'I could not finish reading it back. Please say the whole request again.'
         started, output_paused, release_output = asyncio.Event(), asyncio.Event(), asyncio.Event()
@@ -6584,6 +6970,10 @@ class FridayAPITests(unittest.IsolatedAsyncioTestCase):
         session.llm.register_function(tool, session.llm.handle_browser_tool, cancel_on_interruption=False)
 
         async def message(data):
+            if data['t'] == 'show_draft' and scenario == 'draft-display-replay':
+                display_requests.append(data['d'])
+                # Both replies describe the same topic and revision, but the replay needs its own receipt.
+                await session.client_message('draft_shown', display_requests[0])
             if data['t'] == 'say':
                 speech.append(data['d']['text'])
             if data['t'] == 'say_end' and data['d']['count']:
@@ -6617,6 +7007,8 @@ class FridayAPITests(unittest.IsolatedAsyncioTestCase):
                 args[key] = 'approve' if approval else new_payload
             if draft:
                 args = {'topic': draft.topic, 'chat': draft.chat, 'read_all': draft.target[4]}
+            elif new_chat:
+                args = new_chat
 
             async def chunks():
                 if ((scenario == 'approval-no' and text == 'No.') or text == hold_words or (text == unrelated_words
@@ -6890,7 +7282,7 @@ class FridayAPITests(unittest.IsolatedAsyncioTestCase):
                             # This key can only reset with the original payload and the attachment flag.
                             session.llm.readback_budget.offer(session.pending_proposal)
                         self.assertEqual(sends, [])
-                        yes = 'Yes.' if attach else 'Yes, send it.'
+                        yes = 'Yes.' if attach or new_chat else 'Yes, send it.'
                         await speak(yes)
                         if attach:
                             result = await results.get()
@@ -6909,7 +7301,7 @@ class FridayAPITests(unittest.IsolatedAsyncioTestCase):
                             self.assertIsNone(session.llm.readback_budget.key)
                         else:
                             self.assertEqual(await results.get(), {'ok': True})
-                            self.assertEqual(sends, [{'chat': chat, key: payload}])
+                            self.assertEqual(sends, [new_chat or {'chat': chat, key: payload}])
                         self.assertNotIn(cue, speech)
                         if scenario == 'debt-cleared':
                             self.assertEqual(await replies.get(), 'Sent.')
@@ -7048,20 +7440,26 @@ class FridayAPITests(unittest.IsolatedAsyncioTestCase):
                         else:
                             if draft:
                                 self.assertFalse(session.pending_proposal.heard)
-                            await complete()
+                            replay_text = friday.send_readback(draft) if scenario == 'draft-display-replay' else expected
+                            await complete(readback=replay_text)
                             self.assertEqual(len(requests), 1)
                             self.assertLessEqual(session.llm_calls, 1)
                             self.assertEqual(sends, [])
-                            self.assertEqual(speech[-2:], [cue, expected])
+                            self.assertEqual(speech[-2:], [cue, replay_text])
                             logged = [text for _, who, text in session.llm.call_log.turns if who == 'friday']
                             self.assertEqual(logged.count(cue), 1)
-                            self.assertEqual(logged[-2:], [cue, expected])
+                            self.assertEqual(logged[-2:], [cue, replay_text])
                             self.assertFalse(session.llm.tool_work_pending)
+                            if scenario == 'draft-display-replay':
+                                first, second = display_requests
+                                self.assertEqual((first['id'], first['rev']), (second['id'], second['rev']))
+                                self.assertNotEqual(first['request'], second['request'])
+                                self.assertFalse(session.pending_proposal.draft_shown)
                             await speak('Yes, please do.')
                             self.assertEqual(await results.get(), {'ok': True})
-                            expected_args = {'chat': chat, key: payload}
+                            expected_args = new_chat or {'chat': chat, key: payload}
                             if draft:
-                                expected_args = dict(topic=draft.topic, chat=draft.chat, read_all=True,
+                                expected_args = dict(topic=draft.topic, chat=draft.chat, read_all=draft.target[4],
                                                      **dict(zip(friday.DRAFT_GRANT_FIELDS, draft.target[:4])))
                             self.assertEqual(sends, [expected_args])
             finally:
@@ -7088,6 +7486,13 @@ class FridayAPITests(unittest.IsolatedAsyncioTestCase):
         for mode in ('server', 'client'):
             with self.subTest(mode=mode):
                 await self.readback_pipeline('send_to_chat', mode, 'complete', attach=True)
+
+    async def test_new_chat_readback_pipeline_requires_completed_playback(self):
+        with patch.object(friday.friday_notes, 'listing', return_value={'topics': []}):
+            for mode in ('server', 'client'):
+                for scenario in ('complete', 'replay'):
+                    with self.subTest(mode=mode, scenario=scenario):
+                        await self.readback_pipeline('new_chat', mode, scenario)
 
     async def test_readback_pipeline_completed_and_inline_preface(self):
         for tool in sorted(friday.SEND_TOOLS):
@@ -7137,6 +7542,14 @@ class FridayAPITests(unittest.IsolatedAsyncioTestCase):
             for mode in ('server', 'client'):
                 with self.subTest(mode=mode):
                     await self.readback_pipeline('send_prompt', mode, 'replay', draft=draft)
+
+    async def test_draft_replay_ignores_old_display_receipt_and_still_requires_a_heard_yes(self):
+        draft = draft_proposal(heard=False)
+        with patch.object(friday, 'load_prompt_readback', side_effect=lambda args, turn: replace(draft, turn=turn)), \
+                patch.object(friday, 'DRAFT_DISPLAY_TIMEOUT', 0):
+            for mode in ('server', 'client'):
+                with self.subTest(mode=mode):
+                    await self.readback_pipeline('send_prompt', mode, 'draft-display-replay', draft=draft)
 
     async def test_heard_draft_cue_and_followup_use_the_same_proposal(self):
         for mode, read_all, answers in (

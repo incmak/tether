@@ -27,23 +27,29 @@
 .task-files .chip { max-width: 100%; min-width: 0; }
 .task-thumb { width: 28px; height: 28px; flex: none; object-fit: cover; border-radius: var(--radius-sm); }
 .task-uploading { color: var(--muted); }
-.task-foot { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin: 0 6px 6px; min-width: 0; }
+/* The agent switch, the model and the mic share one row at the foot of the box. The model gives way first: it starts
+   from no width, grows up to its name and shortens the name below that. The voice status and the mic form one unit
+   that keeps its whole width, so it wraps to a second row when the first row is full. Three starters at 320 px also wrap. */
+.task-foot { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; margin: 0 6px 6px; min-width: 0; }
 .task-foot .task-agents { margin: 0; flex: none; }
-.task-foot .composer-status { flex: 1 1 auto; min-width: 0; }
-/* Model: a quiet native select (the phone gets its own picker). Default = the agent's own model. */
-.task-model { position: relative; display: flex; align-items: center; flex: none; min-width: 0; color: var(--muted); }
-.task-model select { appearance: none; min-width: 0; max-width: 132px; min-height: 28px; padding: 0 22px 0 9px; border: 0; border-radius: 7px; background: transparent;
-  color: inherit; font: inherit; font-size: 12.5px; text-overflow: ellipsis; cursor: pointer; transition: background .15s, color .15s; }
-.task-model svg { position: absolute; right: 6px; pointer-events: none; }
-.task-model:hover select:not(:disabled) { background: var(--hover); color: var(--text); }
-.task-model select:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
-.task-model select:disabled { cursor: default; opacity: .6; }
-.task-foot .mic { margin-left: auto; flex: none; }
+.task-foot .composer-status:empty { display: none; }
+.task-foot .composer-status { flex: none; color: var(--muted); font-size: 12.5px; white-space: nowrap; }
+/* Model: the chosen name with a chevron. A transparent native select covers it (the phone gets its own picker). */
+.task-model { position: relative; display: inline-flex; flex: 1 1 0; align-items: center; gap: 3px; min-width: 56px; max-width: max-content; min-height: 28px; padding: 0 6px 0 9px;
+  border-radius: 7px; color: var(--muted); font-size: 12.5px; transition: background .15s, color .15s; }
+.task-model-name { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.task-model svg { flex: none; }
+.task-model select { position: absolute; inset: 0; width: 100%; height: 100%; margin: 0; padding: 0; border: 0; opacity: 0; appearance: none; font-size: 16px; cursor: pointer; }
+.task-model:hover:not(:has(select:disabled)) { background: var(--hover); color: var(--text); }
+.task-model:has(select:focus-visible) { outline: 2px solid var(--accent); outline-offset: 1px; }
+.task-model:has(select:disabled) { opacity: .6; }
+.task-model select:disabled { cursor: default; }
+.task-voice { display: flex; flex: none; align-items: center; gap: 6px; margin-left: auto; min-width: 0; }
+.task-foot .mic { flex: none; }
 /* Phone width: keep the timer readable when the row has no room for the word. */
 @media (max-width: 359px) {
   .task-rec-word { display: none; }
   .task-foot .task-agents button { padding: 0 7px; }
-  .task-model select { max-width: 96px; }
   .task-foot { gap: 4px; }
 }
 .task-agents { display: flex; gap: 2px; margin: 0 6px 6px; padding: 2px; justify-self: start; border-radius: 9px; background: var(--hover); }

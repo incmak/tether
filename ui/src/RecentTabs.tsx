@@ -2,9 +2,12 @@ import { useLayoutEffect, useRef, useState } from 'react'
 import type { KeyboardEvent } from 'react'
 import { X } from 'lucide-react'
 import type { Pane } from './api'
+import type { TabFit } from './prefs'
 import { AgentIcon, paneTitle, sessionName } from './Sidebar'
 import type { Session } from './Sidebar'
 import { wheelSideways } from './wheelSideways'
+import { taskChildren, taskState, taskStateLabel } from './taskTree'
+import { WorkspaceTabCell, WorkspaceTabContent, WorkspaceTabIcon } from './WorkspaceTab'
 import './RecentTabs.css'
 
 interface RecentTabsProps {
@@ -13,21 +16,27 @@ interface RecentTabsProps {
   sessions: Session[]
   onOpen: (pane: Pane) => void
   onRemove: (id: string) => void
+  fit?: TabFit
 }
 
 const scrollToChip = (button?: HTMLButtonElement) => button?.scrollIntoView({ block: 'nearest', inline: 'nearest' })
 
-export function RecentTabs({ panes, selected, sessions, onOpen, onRemove }: RecentTabsProps) {
+export function RecentTabs({ panes, selected, sessions, onOpen, onRemove, fit }: RecentTabsProps) {
   const buttons = useRef(new Map<string, HTMLButtonElement>())
   const strip = useRef<HTMLDivElement>(null)
   const [lastFocused, setLastFocused] = useState<string>()
   const current = panes.find(pane => pane.id === selected)?.id
   const tabStop = panes.find(pane => pane.id === lastFocused)?.id ?? current ?? panes[0]?.id
-  useLayoutEffect(() => {
-    if (current) scrollToChip(buttons.current.get(current))
-  }, [current])
-  // A pane can close elsewhere while its chip has focus. Focus then goes to the chip that takes its place, not to the page.
   const ids = panes.map(pane => pane.id).join(' ')
+  useLayoutEffect(() => {
+    const active = current ? buttons.current.get(current) : undefined
+    scrollToChip(active)
+    if (!fit || !active || !strip.current) return
+    const resize = new ResizeObserver(() => scrollToChip(active))
+    resize.observe(strip.current)
+    return () => resize.disconnect()
+  }, [current, fit, ids])
+  // A pane can close elsewhere while its chip has focus. Focus then goes to the chip that takes its place, not to the page.
   const before = useRef({ ids: [] as string[], lost: undefined as string | undefined })
   useLayoutEffect(() => {
     const { ids: old, lost } = before.current
@@ -58,13 +67,16 @@ export function RecentTabs({ panes, selected, sessions, onOpen, onRemove }: Rece
     event.preventDefault()
   }
 
-  return <div className="recent-tabs" id="recent-tabs" role="toolbar" aria-label="Recent tabs" ref={node => { strip.current = node; return wheelSideways(node) }}>
+  return <div className="recent-tabs" id="recent-tabs" data-tab-fit={fit} role="toolbar" aria-label="Recent tabs" ref={node => { strip.current = node; return wheelSideways(node) }}>
     <span className="recent-label" aria-hidden="true">Recent</span>
     {panes.map((pane, index) => {
       const title = paneTitle(pane)
-      const session = sessions.find(item => item.id === pane.tmux_session)?.name ?? sessionName(pane)
-      return <div className="recent-chip" key={pane.id} data-on={pane.id === current || undefined}>
+      const owner = sessions.find(item => item.id === pane.tmux_session)
+      const session = owner?.name ?? sessionName(pane)
+      const state = fit ? taskState(pane, taskChildren(pane, owner?.panes ?? [])) : undefined
+      const content = <>
         <button type="button" className="recent-open" aria-current={pane.id === current ? 'true' : undefined} aria-keyshortcuts="Delete"
+          aria-label={fit ? `${title}, ${session}` : undefined} aria-description={state ? taskStateLabel[state] : undefined}
           title={`${title} · ${session}`} tabIndex={pane.id === tabStop ? 0 : -1}
           ref={node => {
             if (!node) return
@@ -77,12 +89,16 @@ export function RecentTabs({ panes, selected, sessions, onOpen, onRemove }: Rece
           }}
           onFocus={event => { setLastFocused(pane.id); scrollToChip(event.currentTarget) }}
           onKeyDown={event => onKeyDown(event, index)} onClick={() => onOpen(pane)}>
-          <AgentIcon agent={pane.agent} icon={pane.pane_icon} size={14} /><span className="recent-name">{title}</span>
+          {state ? <WorkspaceTabContent><WorkspaceTabIcon pane={pane} state={state} />
+            <span className="recent-tab-label"><span className="recent-name pane-tab-name">{title}</span><small>{session}</small></span>
+          </WorkspaceTabContent> : <><AgentIcon agent={pane.agent} icon={pane.pane_icon} size={14} /><span className="recent-name">{title}</span></>}
         </button>
         <button type="button" className="recent-remove" tabIndex={-1} aria-label={`Remove ${title} from recent tabs`}
           title="Remove from recent tabs (Delete)" onClick={() => onRemove(pane.id)}><X size={12} strokeWidth={2.4} /></button>
-      </div>
+      </>
+      return fit ? <WorkspaceTabCell key={pane.id} current={pane.id === current}>{content}</WorkspaceTabCell>
+        : <div className="recent-chip" key={pane.id} data-on={pane.id === current || undefined}>{content}</div>
     })}
-    {!panes.length && <p className="recent-empty">No recent tabs yet. A tab you open shows here.</p>}
+    {!panes.length && <p className="recent-empty">No recent tabs</p>}
   </div>
 }

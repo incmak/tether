@@ -230,6 +230,10 @@ class Access:
     def owns_context(self, context):
         return False
 
+    def owns_target(self, target_id):
+        with self.lock:
+            return any(target_id in grant.targets and self.valid(grant) for grant in self.grants.values())
+
     def busy(self):
         with self.lock:
             return bool(self.grants)
@@ -292,11 +296,15 @@ class Access:
             self.browser._bump()
         return True
 
-    def ask(self, reason, pane, duration=15, url=None):
+    def _queue_prompt(self, reason, pane, duration, url):
         slot = self._request_slot(reason, pane, duration, url)
-        if not self._queue_request(slot):
+        return slot, self._queue_request(slot)
+
+    def _wait_for_approval(self, slot, queued):
+        if not queued:
             return slot['result']
         row = slot['row']
+        pane = row['pane']
         payload = {'title': 'Agent wants signed-in browser access',
                    'body': f"{row['agent']} wants to use your signed-in browser: {row['reason']}",
                    'tag': 'browser-ask-' + pane, 'session': pane, 'priority': 'urgent',
@@ -309,6 +317,10 @@ class Access:
                 if not slot['event'].is_set():
                     self._answer(slot, {'ok': False, 'reason': 'timeout'})
         return slot['result']
+
+    def ask(self, reason, pane, duration=15, url=None):
+        slot, queued = self._queue_prompt(reason, pane, duration, url)
+        return self._wait_for_approval(slot, queued)
 
     def _identity(self, pane):
         try:

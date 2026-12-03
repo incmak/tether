@@ -6,12 +6,15 @@ const http = require('node:http')
 const os = require('node:os')
 const esbuild = require('esbuild')
 const { existsSync } = require('node:fs')
-const { getBrowser, shotsDir, prefsStore } = require('./browser_test_helper.cjs')
+const { getBrowser, shotsDir, prefsStore, emptyApiFixtures } = require('./browser_test_helper.cjs')
 
 const DIST = path.resolve(process.env.DIST || path.join(__dirname, 'dist'))
 const MIME = { '.html': 'text/html', '.js': 'text/javascript', '.css': 'text/css', '.svg': 'image/svg+xml', '.png': 'image/png', '.json': 'application/json', '.webmanifest': 'application/manifest+json' }
 const pane = (id, name, session = '$1', extra = {}) => ({ id, tmux_session: session, label: `${session === '$1' ? 'project' : 'api'}:0.${id.slice(1)}`, pane_name: name, agent: 'claude', dir: '/srv/project', state: 'Idle', writable: true, thread: `t${id.slice(1)}`, approval: null, ask: null, ...extra })
 const fixture = {
+  'autonomy/review': emptyApiFixtures['autonomy/review'],
+  reminders: emptyApiFixtures.reminders,
+  undo: emptyApiFixtures.undo,
   sessions: { sessions: [pane('%1', 'Loose tab'), pane('%2', 'Login fix'), pane('%3', 'Login review', '$1', { state: 'Working' }), pane('%4', 'Docs pass'), pane('%5', 'Api server', '$2')], default_thread: 't2', groups: {} },
   chat: { messages: [], busy: false, thread: 't2', agent: 'claude', writable: true, session: '%2', earlier: 0, limit: 100, state: 'Idle', approval: null },
   footer: { observed: true, model: 'Opus 5.5', mode: 'default', notices: [] },
@@ -330,7 +333,8 @@ async function main() {
           options: kind === 'menu' ? [{ id: 1, text: LONG, detail: ALT, selected: true }, { id: 2, text: ALT, detail: LONG }] : undefined,
           choice: { selection: 'multi', focus: 0, filter: LONG, tabs: [{ label: LONG, active: true }], items: [{ id: 1, text: LONG, detail: ALT, selected: true, checked: true }], more_above: 123, more_below: 99, hints: [] } }
         if (kind === 'menu') fixture.chat.attention.menu_verified = 'a'.repeat(64)
-        if (kind === 'bridge') fixture.chat.attention.askBridge = { id: 'live-ask', nonce: 'fixture', kind: 'ask', waiting: 1, agent: null, tool: 'AskUserQuestion', choices: [], questions: [{ header: LONG, question: ALT, options: [{ label: LONG, description: ALT }, { label: ALT, description: LONG }] }] }
+        const optionPreview = 'A   | B\n' + '-'.repeat(240)
+        if (kind === 'bridge') fixture.chat.attention.askBridge = { id: 'live-ask', nonce: 'fixture', kind: 'ask', waiting: 1, agent: null, tool: 'AskUserQuestion', choices: [], questions: [{ header: LONG, question: ALT, options: [{ label: LONG, description: ALT, preview: optionPreview }, { label: ALT, description: LONG }] }] }
         await open(w, h)
         await page.locator('.status-content:not([hidden]) .choice-dock').waitFor()
         if (kind === 'menu') check(`${w}: live menu shows verified controls`, await page.getByRole('button', { name: 'Done (Enter)', exact: true }).isVisible())
@@ -350,6 +354,10 @@ async function main() {
         if (kind === 'bridge') {
           await page.locator('.ask-form-option input').first().focus(); await page.keyboard.press('Space')
           await page.waitForFunction(() => !document.querySelector('.ask-form-actions button[type=submit]').disabled)
+          const preview = page.getByRole('region', { name: `Preview: ${LONG}`, exact: true })
+          await page.keyboard.press('Tab')
+          check(`${w}: option preview keeps its columns and accepts keyboard focus`, await preview.textContent() === optionPreview &&
+            await preview.evaluate(el => el === document.activeElement && getComputedStyle(el).whiteSpace === 'pre' && el.scrollWidth > el.clientWidth))
           for (let step = 0; step < 8 && !(await page.locator('.ask-form-actions button[type=submit]').evaluate(el => el === document.activeElement)); step++) await page.keyboard.press('Tab')
           check(`${w}: question Submit reachable by keyboard`, await page.locator('.ask-form-actions button[type=submit]').evaluate(el => { const r = el.getBoundingClientRect(); const stack = el.closest('.status-stack'), rail = stack.querySelector('.status-rail').getBoundingClientRect(); return el === document.activeElement && r.top >= rail.bottom - 1 && r.bottom <= stack.getBoundingClientRect().bottom + 1 && el.contains(document.elementFromPoint(r.x + r.width / 2, r.y + r.height / 2)) }))
         }
@@ -361,7 +369,9 @@ async function main() {
     // The desktop layout allows a chat panel to shrink below phone width.
     await open(1440, 900)
     await page.locator('.chat-panel').first().evaluate(el => { el.style.width = '180px'; el.style.flex = 'none' })
-    check('180px: title has space', await page.locator('.chat-title h1').first().evaluate(el => el.clientWidth >= 40))
+    check('180px: the details button keeps its name and a 24px target', await page.locator('.chat-title').first().evaluate(el =>
+      el.clientWidth >= 24 && el.clientHeight >= 24 && el.getAttribute('aria-label').startsWith('Session details: ') &&
+      el.querySelector('.chat-details-icon').getClientRects().length > 0))
     check('180px: model label has space', await page.locator('.composer-pills .pill-text').first().evaluate(el => el.clientWidth >= 24))
     await audit('180px: header controls fit', '.chat-header', { bounds: false })
     await audit('180px: composer controls fit', '.composer-controls', { bounds: false })

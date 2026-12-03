@@ -11,10 +11,10 @@ import stat
 import subprocess
 import threading
 import time
-import unicodedata
 import uuid
 
 from antigravity import process_start, ROOT as AGY_ROOT, CACHE as AGY_CACHE, capture_notices, current_report, BUSY_STATES
+import antigravity
 import antigravity_provider
 from quota_notices import capture as capture_quota_notices
 from codex_provider import PROFILE_NAME
@@ -26,6 +26,7 @@ import procinfo
 import window_size
 import prompt_actions
 import choice_state
+from choice_state import terminal_columns as _terminal_columns
 import claude_hooks
 import permissions_dialog
 import uploads
@@ -464,15 +465,6 @@ def menu_lines(lines, limit=80):
 MENU_HINT_START = detection_rules.pattern('common', 'MENU_HINT_START')
 
 
-def _terminal_columns(text):
-    columns = 0
-    for char in text:
-        if unicodedata.combining(char) or unicodedata.category(char) in ('Cf', 'Mn', 'Me'):
-            continue
-        columns += 2 if unicodedata.east_asian_width(char) in ('W', 'F') else 1
-    return columns
-
-
 def claude_input_box(lines, row):
     """Distinguish a ruled draft from a menu whose key hint follows its closing rule.
 
@@ -563,7 +555,7 @@ def _agent_version(entry):
 def menu_refusal(entry, *, helper=False, check=False):
     agent = entry['agent']
     version = _agent_version(entry)
-    name, captured = {'claude': ('Claude Code', '2.1.316, 2.1.318, 2.1.329 and 2.1.330'),
+    name, captured = {'claude': ('Claude Code', '2.1.316, 2.1.318, 2.1.329, 2.1.330 and 2.1.334'),
                       'codex': ('Codex', '0.169.0 and 0.170.0')}.get(agent, (agent, ''))
     if version:
         detail = f' {name} {version} may have changed the screen.'
@@ -607,12 +599,28 @@ def verified_numbered_menu(entry, frame):
     # At 22 columns a single chip can be clipped to …, while the question and all options are still visible.
     if (expected['multi'] != current['multi']
             or (headers != visible_headers and visible_headers != ['…'])
-            or normalize(expected['question']) != current['question']
-            or [(normalize(item['label']), normalize(item['description'])) for item in expected['options']]
-            != [(item['text'], item['detail']) for item in options[:-2]]):
+            or normalize(expected['question']) != current['question']):
+        return None
+    preview = current.get('preview')
+    if preview:
+        labels = [normalize(item['label']) for item in expected['options']]
+        # A cut preview hides at most as many rows as its text can wrap into: one per character, plus one per line.
+        for item, source in zip(current['options'], expected['options']):
+            text = source.get('preview') or ''
+            if item.get('hidden') and item['hidden'] > len(text) + text.count('\n') + 1:
+                return None
+        # The screen shows labels only (no descriptions), so two labels that read the same cannot be told apart.
+        if (not any(item.get('preview') for item in expected['options']) or len(set(labels)) != len(labels)
+                or labels
+                != [normalize(item['text']) for item in options[:-1]]):
+            return None
+    elif ([(normalize(item['label']), normalize(item['description'])) for item in expected['options']]
+          != [(item['text'], item['detail']) for item in options[:-2]]):
         return None
     for item, source in zip(options, expected['options']):
         item.update(text=source['label'], detail=source['description'])
+        if preview:
+            item['preview'] = source.get('preview', '')
     return {'question': expected['question'], 'options': options, 'multi': current['multi'],
             'menu_identity': [current['index'], current['total'], headers[current['index']], ask['id']],
             'control': current['control'], 'ask': ask}
@@ -1073,6 +1081,8 @@ def attention(entry, screen, working, now=None, login_screen=None, styled_screen
     reason = None
     picker = None
     current = None
+    menu = revision = None
+    menu_fingerprint = None
     link = login_link(login_screen.splitlines() if login_screen is not None else lines, entry['agent'])
     tabs = next((index for index, line in enumerate(lines) if SETTINGS_TABS.match(line)), None) if entry['agent'] == 'claude' else None
     permissions = permissions_dialog.parse(screen, styled_screen) if entry['agent'] == 'claude' else None
@@ -1091,6 +1101,12 @@ def attention(entry, screen, working, now=None, login_screen=None, styled_screen
           # Submit or Next row, and in a narrow pane whose key hint wraps to a row that starts with "· ".
           or entry['agent'] == 'claude' and (current := choice_state.ask_current(styled_screen or screen))):
         reason = 'menu'
+        frame = styled_screen or screen
+        menu = verified_numbered_menu(entry, frame)
+        revision = menu_digest(menu) if menu else None
+        # A Claude question's alert identity stays the same if its transcript becomes readable.
+        menu_fingerprint = revision if entry['agent'] == 'codex' and revision else (
+            menu_digest(choice_state.numbered_prompt(frame, entry['agent']) or {}))
     elif ((entry['agent'] == 'claude' and (picker := claude_picker(screen, styled_screen)))
           or (entry['agent'] == 'codex' and (picker := choice_state.cursor_picker(styled_screen or screen, 'codex')))):
         reason, tail = 'picker', picker['text'].splitlines()
@@ -1110,23 +1126,23 @@ def attention(entry, screen, working, now=None, login_screen=None, styled_screen
         return None
     # The cursor moves while the user answers; it must not restart the delay.
     text = '\n'.join(tail).strip('\n')
-    fingerprint = hashlib.sha256(('permissions' if reason == 'permissions' else 'dialog\0' + dialog['title'] if reason == 'dialog' else
-                                  reason + re.sub(r'[>❯›]|\s+', '', text)).encode()).hexdigest()
+    fingerprint = menu_fingerprint or hashlib.sha256(
+        ('permissions' if reason == 'permissions' else 'dialog\0' + dialog['title'] if reason == 'dialog' else
+         reason + re.sub(r'[>❯›]|\s+', '', text)).encode()).hexdigest()
+    # Complete menu chrome and a recognized dialog can be read on the first capture, including after restart.
+    immediate = reason == 'dialog' or menu_fingerprint is not None
     # Another dialog is another card; a panel or menu that redraws keeps its record.
     if (not seen or seen['reason'] != reason or seen['fingerprint'] != fingerprint and (not seen['shown'] or reason == 'dialog')):
         seen = _attention_seen[key] = {'fingerprint': fingerprint, 'first': now, 'last': now, 'reason': reason, 'shown': False, 'id': fingerprint}
-        if reason != 'dialog':
+        if not immediate:
             return None
-    # A dialog shows at once: only an open dialog has its rule row and its indented rows, so a redraw cannot look like one.
-    if reason != 'dialog' and not seen['shown'] and now - seen['first'] < ATTENTION_DELAY:
+    if not immediate and not seen['shown'] and now - seen['first'] < ATTENTION_DELAY:
         return None
     # Once shown, a panel that redraws (a /usage panel fills in, a clock ticks) stays up and keeps its id.
     # A menu takes the new id, because a new question needs a fresh card.
     seen.update(fingerprint=fingerprint, last=now, shown=True, id=fingerprint if reason in ('menu', 'picker') else seen['id'])
     found = {'id': seen['id'], 'text': text, 'reason': reason}
     if reason == 'menu':
-        menu = verified_numbered_menu(entry, styled_screen or screen)
-        revision = menu_digest(menu) if menu else None
         found['menu_verified'] = revision or False
         if revision:
             found.update(question=menu['question'], options=menu['options'])
@@ -2065,22 +2081,46 @@ def unqueue(entry, run=subprocess.run, sleep=time.sleep, *, _size_retry=True):
     return text
 
 
-AGY_BUSY = detection_rules.pattern('antigravity', 'AGY_BUSY')
+class DeliveryUnknown(RuntimeError):
+    def __init__(self, evidence):
+        super().__init__('Delivery unknown. Check the Antigravity terminal before sending again.')
+        self.evidence = evidence
 
 
-def confirm_delivery(entry, sent, run):
-    """Antigravity sometimes drops a message right after it starts or refreshes, with an empty box and no error. Its screen
-    then never shows the text, so a message missing from the screen after a moment is reported instead of silently lost."""
-    if entry.get('agent') != 'antigravity' or sent.startswith('/') or len(sent) < 3:
-        return
-    for _ in range(8):
-        time.sleep(.5)
-        screen = capture_screen(entry, 200, run)
-        # Taken if the text is on screen (the pane can cut or rewrap it, so only its start is compared), or if the agent is
-        # visibly busy: a message sent while it works may be queued out of sight.
-        if sent[:15] in ''.join(screen.split()) or AGY_BUSY.search(joined_lines(screen.splitlines()[-8:])):
-            return
-    raise RuntimeError('Antigravity did not take the message. Send it again.')
+def antigravity_submit(entry, message, run):
+    """Send Enter once. A fresh native user step in the selected conversation confirms delivery."""
+    time.sleep(.2)  # Let the bracketed paste finish before Enter.
+    verify(entry, run)
+    pid = entry['owner_pid']
+    thread = entry['thread']
+    pending = entry.get('pending_conversation')
+    live = antigravity.live_entry([pid])  # Only the process's own presence lock can prove a bound thread.
+    same_process = live.get('process_start') == entry['process_start']
+    if same_process and not live.get('pending_conversation') and live['thread'] != thread:
+        raise ConversationChanged('The Antigravity conversation changed. Reload its tab.')
+    stamp, after = None, None
+    if same_process and live['thread'] == thread:
+        stamp, after, _ = antigravity.delivery_log(live['transcript'])
+    evidence = {'after': after, 'since': int(time.time()), 'key': antigravity.attempt_key(message)}
+    try:
+        run([paths.TMUX, 'send-keys', '-t', entry['id'], 'Enter'], check=True, capture_output=True, timeout=5)
+        if after is not None:
+            for _ in range(8):
+                time.sleep(.5)
+                live = antigravity.live_entry([pid])
+                if live.get('process_start') != entry['process_start']:
+                    break
+                if live.get('pending_conversation'):
+                    continue
+                if live['thread'] != thread and not (pending and live.get('pending_thread') == thread):
+                    break
+                stamp, _, confirmed = antigravity.delivery_log(live['transcript'], stamp, thread=live['thread'], **evidence)
+                if confirmed:
+                    verify({**entry, **live, 'pending_conversation': False}, run)
+                    return 'submitted'
+    except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as exc:
+        raise DeliveryUnknown(evidence) from exc
+    raise DeliveryUnknown(evidence)
 
 
 def leave_scrollback(entry, run=subprocess.run):
@@ -2103,6 +2143,7 @@ def submit(entry, message, run=subprocess.run):
     empty_prompt(entry, run)
     parts = [message]
     codex_drafts = ()
+    agy_prompt = entry['agent'] == 'antigravity' and not re.match(r'^/[\w.:-]+(?:\s|$)', message.lstrip())
     if entry['agent'] == 'codex':
         # Codex can consume a whole paste as an image. Give each upload its own paste and keep the prose separate.
         image = rf'(?<!\S)({re.escape(str(uploads.ROOT))}/[A-Za-z0-9._-]+\.(?i:png|jpe?g|gif|webp))(?=\s|$)'
@@ -2124,6 +2165,8 @@ def submit(entry, message, run=subprocess.run):
         verify(entry, run)
         if approval(capture(entry, run)):
             raise RuntimeError('An approval appeared during delivery. Check Termius before retrying.')
+        if agy_prompt:
+            return antigravity_submit(entry, message, run)
         # The agent can swallow an Enter that arrives right behind a bracketed paste, leaving the
         # message sitting in the input box; confirm the box emptied and press Enter again if not.
         sent = ''.join(message.split())
@@ -2149,7 +2192,6 @@ def submit(entry, message, run=subprocess.run):
                     raise
                 return  # no input box on screen any more: a menu or picker took the Enter
             if not any(draft):
-                confirm_delivery(entry, sent, run)
                 return
             # Agents mark picker rows (/model ...) like the input line. A mismatch means a menu opened, except for
             # Claude paste placeholders: the box was empty before our paste, so these still hold our unsent message.
@@ -2160,7 +2202,11 @@ def submit(entry, message, run=subprocess.run):
                 return
         raise DraftError('The message reached the agent input but was not submitted. Clear it, then send again.')
     finally:
-        run([paths.TMUX, 'delete-buffer', '-b', buffer], check=False, capture_output=True, timeout=5)
+        try:
+            run([paths.TMUX, 'delete-buffer', '-b', buffer], check=False, capture_output=True, timeout=5)
+        except (OSError, subprocess.SubprocessError):
+            if not agy_prompt:
+                raise
 
 
 AGENT_TITLES = {'claude': 'Claude', 'codex': 'Codex'}

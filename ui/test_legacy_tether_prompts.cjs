@@ -168,6 +168,17 @@ async function main() {
       assert.deepEqual(write, { session: pane.id, thread: pane.thread, holdEpoch: state.holdEpoch,
         choice: 1, label: 'Blue', revision })
     }
+    const optionPreview = 'A   | B\n' + '-'.repeat(100)
+    state.attention = { id: 'ask', reason: 'prompt', text: 'Claude has questions for you.', askBridge: {
+      id: 'ask', nonce: 'fixture-ask', kind: 'ask', choices: [{ id: 'handoff', label: 'Answer in the terminal' }],
+      questions: [{ question: 'Which layout?', options: [{ label: 'Columns', preview: optionPreview }, { label: 'List' }] }],
+    } }
+    await page.setViewportSize({ width: 320, height: 740 })
+    await page.goto(`${origin}/mobile/chat/?session=%2521`)
+    const preview = page.getByRole('region', { name: 'Preview: Columns' })
+    assert.equal(await preview.textContent(), optionPreview)
+    await preview.focus()
+    assert(await preview.evaluate(el => document.activeElement === el && el.scrollWidth > el.clientWidth))
     assert.deepEqual(errors, [])
     console.log('Legacy chat: Tether prompts fold to labeled rows (also when the receipt binds late, and for inherited-name kinds); your own and pasted prompts stay user bubbles at 320, 360 and 1280 px; a Tether echo never confirms your send; the working row follows the newest prompt.')
   } finally { await browser.close() }

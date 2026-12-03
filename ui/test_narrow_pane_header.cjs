@@ -1,7 +1,7 @@
 // B378 workspace header interactions against an existing build. All requests use fixtures.
 const assert = require('node:assert/strict')
 const path = require('node:path')
-const { getBrowser } = require('./browser_test_helper.cjs')
+const { getBrowser, emptyApiFixtures } = require('./browser_test_helper.cjs')
 
 const dist = path.resolve(process.env.DIST || path.join(__dirname, 'dist'))
 const origin = 'http://127.0.0.1:5378'
@@ -46,6 +46,8 @@ async function main() {
             thread: pane.thread, agent: pane.agent, state: pane.state, writable: pane.writable, earlier: 0, limit: 40, approval: null } })
         }
         const responses = {
+          'autonomy/review': emptyApiFixtures['autonomy/review'],
+          reminders: emptyApiFixtures.reminders,
           sessions: { sessions: panes, default_thread: selected.thread }, prefs: savedPrefs,
           footer: { observed: true }, host: { name: 'Fixture' }, 'projects/marks': {}, 'projects/backlog': { text: '' },
           'side-shells': { shells: [] }, 'work/board': { revision: 1, projects: [], items: [], stages: [] },
@@ -182,7 +184,8 @@ async function main() {
     assert.ok(await focused(keys), 'Returning to chat must restore focus to the … button')
     console.log(`ok terminal opens with focus on the pressed header toggle and closes with focus on the … button (${narrow}px slot)`)
 
-    await widthIn('Keyboard activation', 393, 395)
+    // The 48px rail frees 12px across three equal slots. The slot remains in the same fold range.
+    await widthIn('Keyboard activation', 397, 399)
     const [pinResponse] = await Promise.all([
       page.waitForResponse(response => {
         const request = response.request()
@@ -338,12 +341,12 @@ async function main() {
 
     await open(3, { error: true })
     const failed = await widthIn('Failed chat request', 320, 420)
-    await show('Failed chat request', { search: true, terminal: true })
-    assert.ok(await keys.isDisabled(), 'The … button must be disabled when chat data is unavailable')
-    assert.ok(await tools.search.isDisabled(), 'Search needs chat data')
-    await tools.terminal.click()
+    await show('Failed chat request', { search: false, terminal: false })
+    await keys.click()
+    assert.ok(await menuItem('Search this chat').isDisabled(), 'Search needs chat data')
+    await menuItem('Open terminal').click()
     await liveTerminal.waitFor()
-    console.log(`ok HTTP 500 keeps the search and terminal controls visible and the terminal opens (${failed}px slot)`)
+    console.log(`ok HTTP 500 leaves terminal available in the menu and search disabled (${failed}px slot)`)
 
     await open(2)
     const wide = await widthIn('Wide slot', 420)
@@ -351,7 +354,7 @@ async function main() {
     await keys.click()
     await menu.waitFor()
     assert.deepEqual(await menu.locator('.keys-fold, .keys-fold-slot').evaluateAll(items => items.map(item => getComputedStyle(item).display)),
-      ['none', 'none', 'none', 'none'], 'The wide menu hides all four folded items')
+      ['none', 'none', 'none', 'none', 'none'], 'The wide menu hides the folded actions and shortcut hint')
     console.log(`ok a wide slot shows its header controls and hides the fold items (${wide}px slot)`)
 
     await open(2)

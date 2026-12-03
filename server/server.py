@@ -3,7 +3,7 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, contextmanager, nullcontext
 from contextvars import ContextVar
 from datetime import datetime
-from functools import partial
+from functools import lru_cache, partial
 import gzip
 import html
 import hashlib
@@ -37,7 +37,7 @@ import parser_store
 import antigravity
 import antigravity_provider
 from antigravity import snapshot as antigravity_snapshot, transcript_message as antigravity_message, window_active
-from terminal_input import NAME_HELP, valid_name, fork_chat, new_window_after, DraftError, card_key, menu_choose, picker_choose, unqueue, clear_draft as terminal_clear_draft, type_text, live_status, capture, capture_screen, submit as terminal_submit, respond_approval, plan_menu, start_agent, create_session, shell_snapshot, shell_submit, verify
+from terminal_input import NAME_HELP, valid_name, fork_chat, new_window_after, DeliveryUnknown, DraftError, card_key, menu_choose, picker_choose, unqueue, clear_draft as terminal_clear_draft, type_text, live_status, capture, capture_screen, submit as terminal_submit, respond_approval, plan_menu, start_agent, create_session, shell_snapshot, shell_submit, verify
 from quota_notices import error_message, merge as merge_quota_notices
 import tool_details
 import subagents
@@ -242,11 +242,9 @@ def deliver_reminder_push(reminder):
 
 
 REMINDERS = reminders.Ticker({'push': deliver_reminder_push, 'ping': urgent_ping.remind})
-_QUIET_HELPERS = set()
 NOTIFIER = push.Notifier(notify, watching, levels=push.pane_levels, delivery=push.delivery_settings,
                         context=lambda entry: notification_context(entry),
-                        finished_low=lambda entry: review_links.in_parent_stage(entry['id'], entry.get('thread')),
-                        quiet=lambda entry: entry['id'] in _QUIET_HELPERS)
+                        finished_low=lambda entry: review_links.in_parent_stage(entry['id'], entry.get('thread')))
 WORK_WATCHER = work_api.Watcher(notify, delivery=push.delivery_settings)
 # The worktree sweep (B210), the weekly clean-up check (B211) and the daily ops report (B212).
 UPKEEP = upkeep_api.Upkeep(notify, push.delivery_settings)
@@ -374,6 +372,49 @@ def review_gate_records():
     return records
 
 
+@lru_cache(maxsize=256)
+def _review_gate_lineage(path, size, mtime_ns, inode):
+    # The hook replaces the file by a rename, so the inode changes on each write even when size and mtime do not.
+    with open(path, 'rb', opener=lambda name, flags: os.open(name, flags | os.O_NONBLOCK)) as stream:
+        info = os.fstat(stream.fileno())
+        if not stat.S_ISREG(info.st_mode) or (info.st_size, info.st_mtime_ns, info.st_ino) != (size, mtime_ns, inode):
+            raise OSError('Hook state changed before it could be read')
+        state = json.load(stream)
+    if not isinstance(state, dict) or state.get('session_id') != path.stem:
+        return ()
+    lineage = state.get('lineage')
+    if not claude_hooks.valid_lineage(lineage):
+        return ()
+    return sorted(reversed(lineage), key=lambda item: item['at'], reverse=True)
+
+
+def review_gate_rows(entry, source, thread, threshold):
+    records = review_gate_records()
+    identity = (source, thread)
+    rows = {row['cache_key']: row for row in records.get(identity, ())}
+    owner = [entry.get('owner_pid'), entry.get('process_start')]
+    if not claude_hooks.valid_process_identity(*owner):
+        return list(rows.values())
+    for key, candidates in records.items():
+        if key == identity or candidates[0]['at'] <= threshold:
+            continue
+        path = paths.CACHE / 'hooks' / (key[1] + '.json')
+        try:
+            info = path.stat()
+            if not stat.S_ISREG(info.st_mode):
+                continue
+            lineage = _review_gate_lineage(path, info.st_size, info.st_mtime_ns, info.st_ino)
+        except (OSError, ValueError, RecursionError):
+            continue
+        for row in candidates:
+            if row['at'] <= threshold:
+                break
+            chain = next((item['chain'] for item in lineage if item['at'] <= row['at']), ())
+            if owner in chain:
+                rows.setdefault(row['cache_key'], row)
+    return sorted(rows.values(), key=lambda row: row['at'], reverse=True)
+
+
 def _review_gate_landed(row, *, deadline):
     """True, False, None or 'pending' (commit_gate.record_landed). Only a confirmed landing is cached."""
     if time.monotonic() >= deadline:
@@ -391,12 +432,11 @@ def _review_gate_landed(row, *, deadline):
     return landed
 
 
-def review_folder(entry):
+def _review_target(entry):
     """Resolve a bound request, a post-verdict scope, or a new request's folder.
 
-    B369: the gate rows of the session are read newest first. A row whose commit Git proves did not land (False) is
-    skipped. A confirmed, pending or uncertain row selects its folder, as every row did before B369: a commit still
-    in its hook, or one that Git cannot confirm, keeps the request on that worktree and its current HEAD."""
+    A confirmed landing can select its folder. Skip a proven abort. When the newest eligible row is pending or
+    uncertain, hold the request: neither that row nor an older worktree establishes where the work landed."""
     folder, after = entry.get('review_folder'), entry.get('review_after')
     follow_up = 'review_after' in entry
     if folder and not follow_up:
@@ -415,15 +455,23 @@ def review_folder(entry):
             threshold = started_ms / 1000 if started_ms is not None else None
         if threshold is not None:
             deadline = time.monotonic() + REVIEW_GATE_SECONDS
-            for record in review_gate_records().get((source, thread), ()):
+            for record in review_gate_rows(entry, source, thread, threshold):
                 if not record['at'] > threshold:
                     break
-                if _review_gate_landed(record, deadline=deadline) is False:
+                landed = _review_gate_landed(record, deadline=deadline)
+                if landed is False:
                     continue
+                if landed is not True:
+                    return review_links.SCOPE_UNCONFIRMED
                 if follow_up or review_scope.head(record['folder']):
                     return record['folder']  # the scope read checks this exact worktree
                 break
     return folder if after is not None else folder or agent_folder(entry)
+
+
+def review_folder(entry):
+    folder = _review_target(entry)
+    return None if folder is review_links.SCOPE_UNCONFIRMED else folder
 
 
 REVIEW_SCOPES = {}  # pane id -> ((folder, work mark), monotonic time, scope)
@@ -435,7 +483,9 @@ def review_scope_of(entry, *, light=False):
     again on each monitor tick. The checklist run and the UI listing then repeat only when the work changed
     (review_scope.fingerprint: commit, base, status, tracked, staged and untracked files), or after REVIEW_SCOPE_AGE
     seconds. Idle close reads an uncached scope without the review request metadata."""
-    folder = review_folder(entry)
+    folder = _review_target(entry)
+    if folder is review_links.SCOPE_UNCONFIRMED:
+        return folder
     mark = review_scope.fingerprint(folder)
     if light:
         found = review_scope.scope(folder, light=True)
@@ -548,37 +598,17 @@ def review_work_mark(entry):
         return None
 
 
-def _helper_always_shown(entry, shown):
-    if not isinstance(shown, dict) or not isinstance(saved := shown.get(entry['id']), dict):
-        return False
-    if not isinstance(saved.get('dir'), str) or 'thread' not in saved:
-        return False
-    saved_thread = saved['thread']
-    if saved_thread is not None and not isinstance(saved_thread, str):
-        return False
-    thread = entry.get('thread')
-    return (saved['dir'] == home_path(tab_folder(entry))
-            and (thread == saved_thread or thread is None or saved_thread is None))
-
-
 def _observe_push(entries):
-    global _QUIET_HELPERS
     try:
-        fields = helper_tabs.listing_fields(subprocess.run, entries)
-        prefs = prefs_sync.load()['prefs']
-        shown = prefs.get('shownHelpers')
-        # Hiding is on unless the synced value is explicitly false.
-        _QUIET_HELPERS = {entry['id'] for entry in entries
-                          if prefs.get('hideHelpers') is not False
-                          and fields.get(entry['id'], {}).get('helper') is True
-                          and not _helper_always_shown(entry, shown)}
+        options = helper_tabs.read_panes(subprocess.run)
+        opened = {pane for pane, option in options.items() if option.record and option.record['owner_pane'] != pane}
     except Exception as exc:
-        _QUIET_HELPERS = set()
-        print(f'helper notification visibility failed: {exc!r}', file=sys.stderr)
+        opened = set()
+        print(f'push tab ownership read failed: {exc!r}', file=sys.stderr)
     for entry in entries:
         try:
             if entry.get('owner_pid') and entry.get('writable'):
-                NOTIFIER.observe(entry, shared_status(entry))
+                NOTIFIER.observe(entry, shared_status(entry), opened_by_tab=entry['id'] in opened)
         except Exception:  # one odd pane must never stop the monitor for everyone
             continue
 
@@ -913,8 +943,28 @@ TMUX_WRITES = {coordinator.PATH, quick_tab.START_PATH, quick_tab.MOVE_PATH, '/mo
 
 
 def _web_draft(pane):
-    draft = (prefs_sync.load()['prefs'].get('drafts') or {}).get(pane)
-    return draft.get('text', '') if isinstance(draft, dict) and isinstance(draft.get('text'), str) else ''
+    """Closing a pane must warn about its current and recoverable drafts."""
+    drafts = prefs_sync.load()['prefs'].get('drafts', {})
+    latest_text, latest_at = '', 0
+    for key, draft in drafts.items():
+        if not isinstance(draft, dict) or not isinstance(draft.get('text'), str) or not draft['text'].strip():
+            continue
+        if key != pane:
+            if not key.startswith('['):
+                continue
+            try:
+                scope = json.loads(key)
+            except (ValueError, RecursionError):
+                continue
+            if not (isinstance(scope, list) and scope and scope[0] == pane and
+                    (len(scope) == 2 and isinstance(scope[1], str) or
+                     len(scope) == 3 and scope[1] is None and isinstance(scope[2], str))):
+                continue
+        at = draft.get('at')
+        at = at if isinstance(at, (int, float)) else 0
+        if not latest_text or at >= latest_at:
+            latest_text, latest_at = draft['text'], at
+    return latest_text
 
 
 def undo_env():
@@ -977,11 +1027,13 @@ def build_listing():
     task_tree.annotate_done(rows, by_id, options, task_user_prompt_at)
     listing = {'sessions': rows, 'default_thread': settings()['thread']}
     try:
-        found_groups = groups.all_groups()
+        found_groups, unstacked_at = groups.list_layouts()
     except Exception:  # a group read error must not hide the session list
-        found_groups = {}
+        found_groups, unstacked_at = {}, {}
     if found_groups:
         listing['groups'] = found_groups
+    if unstacked_at:
+        listing['unstacked_at'] = unstacked_at
     resume_notice = auto_resume.notice()
     if resume_notice['failed']:
         listing['auto_resume'] = resume_notice
@@ -1616,6 +1668,7 @@ def codex_metrics(config, reported_usage, model='', effort='', credits=None, *, 
 
 
 NOTIFICATION_TAIL_BYTES = 256 * 1024
+NOTIFICATION_TAIL_MAX_BYTES = 32 * 1024 * 1024
 
 
 def notification_records(entry, *, with_offset=False, require_read=False):
@@ -1682,7 +1735,13 @@ def task_user_prompt_at(entry):
 
 
 def notification_context(entry):
-    records = notification_records(entry, with_offset=True, require_read=True)
+    tail_bytes = NOTIFICATION_TAIL_BYTES
+    while True:
+        records, whole = _transcript_tail_records(entry, tail_bytes, whole=True, with_offset=True, require_read=True)
+        if (whole or tail_bytes >= NOTIFICATION_TAIL_MAX_BYTES or notification_priority.turn_source(
+                entry['agent'], records, distinguish_missing=True) not in ('unknown', 'unknown-background')):
+            break
+        tail_bytes = min(tail_bytes * 4, NOTIFICATION_TAIL_MAX_BYTES)
     return notification_reply(entry, records), records
 
 
@@ -1947,7 +2006,7 @@ def friday_draft_runtime():
 def submit(message, config=None, *, user=False):
     config = config or settings()
     with SEND_LOCK:
-        submit_locked(message, config, user=user)
+        return submit_locked(message, config, user=user)
 
 
 def _require_writable(config):
@@ -1963,7 +2022,7 @@ def submit_locked(message, config, *, user=False, exact=False):
         if marker:
             continuations.stage(config, wrapped, marker)
         started = time.time()
-        terminal_submit(config, wrapped)
+        delivery = terminal_submit(config, wrapped)
     pane, thread = config['id'], helper_tabs.verified_thread(config)
     TASK_SEND_AT[pane] = time.monotonic()
     if user:
@@ -1971,10 +2030,11 @@ def submit_locked(message, config, *, user=False, exact=False):
     elif thread:
         key = (pane, thread)
         # Match the delivery to a transcript prompt, including its time. A later identical Mak prompt is independent.
-        delivery = (helper_tabs.digest(message.strip()), started, time.time() + 1)
-        TASK_AUTOMATED[key] = (*TASK_AUTOMATED.get(key, ())[-15:], delivery)
+        task_delivery = (helper_tabs.digest(message.strip()), started, time.time() + 1)
+        TASK_AUTOMATED[key] = (*TASK_AUTOMATED.get(key, ())[-15:], task_delivery)
     if marker:
         continuations.sent(config, marker)
+    return delivery
 
 
 def task_user_delivery(entry):
@@ -1994,8 +2054,9 @@ def task_user_delivery(entry):
 
 
 def send_text(config, message, state=None, *, held=False, user=False, exact=False):
-    """The chat composer's guarded send to one pane. Returns 'queued' when the agent was working (it takes typed input
-    while busy; Tether keeps no queue of its own), else 'submitted'. held: the caller already holds SEND_LOCK.
+    """The chat composer's guarded send to one pane. Returns 'submitted' on native confirmation, else 'queued' if the
+    agent was working or 'submitted' if idle. Antigravity raises DeliveryUnknown if a prompt has no receipt.
+    held: the caller already holds SEND_LOCK.
     exact: deliver an approved text without the composer's normalization or added context."""
     state = state or live_status(config)['state']
     if not exact and config['agent'] == 'codex' and re.match(r'/ls(\s|$)', message.strip()):
@@ -2009,14 +2070,14 @@ def send_text(config, message, state=None, *, held=False, user=False, exact=Fals
         message = note + message.strip()
     if exact:
         with nullcontext() if held else SEND_LOCK:
-            submit_locked(message, config, user=user, exact=True)
+            delivery = submit_locked(message, config, user=user, exact=True)
     elif held:
-        submit_locked(message, config, user=user)
+        delivery = submit_locked(message, config, user=user)
     else:
-        submit(message, config, user=user)
+        delivery = submit(message, config, user=user)
     if wants_reply:  # Codex answers its slash commands on the terminal only
         threading.Thread(target=terminal_replies.record, args=(config, before, capture), daemon=True).start()
-    return 'queued' if state == 'Working' else 'submitted'
+    return 'queued' if state == 'Working' and delivery != 'submitted' else 'submitted'
 
 
 def review_send(config, message, state=None, *, receipt=False, held=False):
@@ -2180,6 +2241,10 @@ def chat_payload(config, shell_mode=False, limit=DEFAULT_WINDOW, preview=False):
     if earlier:
         data = dict(data, messages=messages[-limit:])
     result = dict(data, earlier=earlier + dropped, limit=limit, max_limit=MAX_WINDOW, started=thread_started.started(config), **state)
+    owner, started = config.get('owner_pid'), config.get('process_start')
+    if result.get('writable') and result.get('agent') != 'shell' and owner and started:
+        # The placeholder also identifies this process after its first thread id arrives.
+        result['pending_thread'] = agents.pending_thread(owner, started)
     if config['agent'] == 'claude' and state['state'] == 'Working':
         text = None
         try:
@@ -4129,7 +4194,11 @@ class Handler(BaseHTTPRequestHandler):
                 attention.STORE.clear(config['id'], config.get('thread'))
                 self.respond(200, {'accepted': True})
             else:
-                delivery = send_text(config, message, user=True)
+                try:
+                    delivery = send_text(config, message, user=True)
+                except DeliveryUnknown as exc:
+                    self.respond(503, {'error': str(exc), 'delivery': 'unknown', 'evidence': exc.evidence})
+                    return
                 attention.STORE.clear(config['id'], config.get('thread'))  # you answered the tab
                 self.respond(200, {'accepted': True, 'delivery': delivery})
         except undo.CloseInterrupted as exc:
@@ -4390,6 +4459,9 @@ if __name__ == '__main__':
     import browser
     import pane_view
     import detection_rules
+    browser.LOG.setLevel(logging.INFO)
+    browser.LOG.addHandler(logging.StreamHandler())
+    browser.LOG.propagate = False
     detection_rules.save_last_good()
     panel_browsers = (('test', browser.BROWSER), ('signed', browser.SIGNED_BROWSER))
     if any(not 1 <= port <= 65535 for port in (browser_container.LIVE_PORT, browser_container.SIGNED_LIVE_PORT)):
@@ -4419,6 +4491,7 @@ if __name__ == '__main__':
         print('Mobile Tmux listening on http://%s:%d/mobile/ -- sign in with the token in %s' % (host, port, auth.TOKEN_FILE), flush=True)
         auth.token()
     threading.Thread(target=monitor_notices, daemon=True).start()
+    threading.Thread(target=friday_proxy.check_stores, name='friday-stores', daemon=True).start()
     REMINDERS.start()  # its own thread: a failing session scan never delays a reminder
     task_sources.start()
     threading.Thread(target=tmux_names.watch, daemon=True).start()  # tmux renames flow back into pane names

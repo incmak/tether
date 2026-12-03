@@ -1,5 +1,6 @@
 """Isolated device credentials, connection lifetime, routing and one-tab CDP contracts."""
 import unittest_isolated  # noqa: F401  (B290: isolate before fixtures)
+from concurrent.futures import ThreadPoolExecutor
 import io
 import json
 import os
@@ -21,7 +22,7 @@ import signed_access as signed
 from test_browser import FakeHandler
 from test_browser_cdp import Capture
 from test_browser_device import playwright_modules
-from test_signed_access import wait_for, open_grant_socket, assert_grant_close, assert_ended_http
+from test_signed_access import SignedChrome, wait_for, open_grant_socket, assert_grant_close, assert_ended_http
 
 ORIGIN = 'chrome-extension://' + 'a' * 32
 
@@ -563,7 +564,7 @@ class RealContextTests(GrantHarness, unittest.TestCase):
                 self.wfile.write(data)
         server = ThreadingHTTPServer(('127.0.0.1', 0), Page)
         server.daemon_threads = True
-        thread = threading.Thread(target=server.serve_forever, name='mac-context-test-http')
+        thread = threading.Thread(target=server.serve_forever, kwargs={'poll_interval': .01}, name='mac-context-test-http')
         thread.start()
         def stop():
             server.shutdown()
@@ -648,32 +649,136 @@ class RealContextTests(GrantHarness, unittest.TestCase):
 class GrantTests(GrantHarness, unittest.TestCase):
     def standing_access(self, notifier=None):
         identity = lambda pane: ('codex', int(pane[1:]), 'start', 'thread')
-        server = signed.Access(browser.Browser(signed=True), notifier=notifier or Mock(),
+        fake = SignedChrome()
+        server_browser = browser.Browser(signed=True, profile=Path(self.temp.name) / 'signed',
+                                         chrome_finder=lambda: '/fake/chrome', launcher=fake.launcher)
+        server = signed.Access(server_browser, notifier=notifier or Mock(),
                                auto=lambda: True, identity_finder=identity, request_seconds=3)
+        server._listen = Mock()
         self.access.auto = server.auto
         self.access.identity_finder = identity
         self.access.notifier = server.notifier
+        self.addCleanup(fake.close)
+        self.addCleanup(server_browser.stop)
         self.addCleanup(server.stop)
         return mac.RoutedAccess(server, self.access)
 
-    def test_verified_auto_grants_chrome_and_enforces_chrome_limit(self):
+    def test_verified_chrome_reuses_its_grant_and_enforces_chrome_limit(self):
         routed = self.standing_access()
-        result = routed.ask('Read the requested account', '%12', verified=True)
+        result = routed.ask('Read the requested account', '%12', browser='chrome', verified=True)
         self.assertTrue(result['ok'])
         self.assertEqual((result['browser'], result['tab']), ('chrome', 'T7'))
         grant, = routed.state()['grants']
         self.assertTrue(grant['auto'])
-        self.assertEqual(routed.ask('Same task', '%12', browser='server', verified=True), result)
-        self.assertEqual(routed.ask('Another task', '%13', verified=True),
+        self.assertEqual(routed.ask('Same task', '%12', browser='mac', verified=True), result)
+        for requested in ('server', 'auto'):
+            with self.subTest(requested=requested):
+                conflict = routed.ask('Same task', '%12', browser=requested, verified=True)
+                self.assertFalse(conflict['ok'])
+                self.assertEqual(conflict['reason'], 'failed')
+                self.assertIn('Your Chrome', conflict['error'])
+                self.assertNotIn('cdp', conflict)
+        self.assertEqual(routed.state()['grants'], [grant])
+        self.assertEqual(routed.ask('Another task', '%13', browser='chrome', verified=True),
                          {'ok': False, 'reason': 'busy', 'error': 'End the active Chrome grant first.'})
         self.assertEqual([message['type'] for message in self.transport.sent].count('grant'), 1)
         self.assertFalse(self.access.pending)
         self.access.notifier.assert_not_called()
 
+    def test_verified_auto_uses_signed_in_browser_even_when_chrome_is_connected(self):
+        routed = self.standing_access()
+        self.assertIs(self.broker.connected(), self.device)
+        result = routed.ask('Task', '%12', verified=True)
+        self.assertTrue(result['ok'])
+        self.assertEqual(result['browser'], 'server')
+        for requested in ('auto', 'server'):
+            with self.subTest(requested=requested):
+                self.assertEqual(routed.ask('Same task', '%12', browser=requested, verified=True), result)
+        grant, = routed.state()['grants']
+        self.assertEqual((grant['browser'], grant['auto']), ('server', True))
+        self.assertFalse(any(message['type'] == 'grant' for message in self.transport.sent))
+        self.assertFalse(routed.state()['requests'])
+        self.access.notifier.assert_not_called()
+
+    def test_verified_cross_host_conflicts_with_standing_approval_off(self):
+        prompted = []
+
+        def deny_prompt(*args, **kwargs):
+            request, = routed.state()['requests']
+            prompted.append(request['browser'])
+            routed.deny(request['id'])
+
+        routed = self.standing_access(Mock(side_effect=deny_prompt))
+        for owner, requested, host in ((routed.mac, 'server', 'Your Chrome'),
+                                       (routed.server, 'chrome', 'Signed-in browser')):
+            with self.subTest(requested=requested):
+                prompted.clear()
+                self.assertTrue(routed.ask('Task', '%12', browser=owner.browser_id, verified=True)['ok'])
+                grant, = routed.state()['grants']
+                try:
+                    with patch.object(routed.server, 'auto', return_value=False):
+                        conflict = routed.ask('Same task', '%12', browser=requested, verified=True)
+                        self.assertFalse(conflict['ok'])
+                        self.assertEqual(conflict['reason'], 'failed')
+                        self.assertIn(host, conflict['error'])
+                        self.assertNotIn('cdp', conflict)
+                        self.assertEqual(prompted, [])
+
+                        matching = routed.ask('Same task', '%12', browser=owner.browser_id, verified=True)
+                        unverified = routed.ask('Task', '%12', browser=requested, verified=False)
+                    self.assertEqual(matching, {'ok': False, 'reason': 'denied'})
+                    self.assertEqual(unverified, {'ok': False, 'reason': 'denied'})
+                    self.assertEqual(prompted, [owner.browser_id, requested])
+                    self.assertEqual(routed.state()['grants'], [grant])
+                finally:
+                    owner.end(grant['id'], 'expired')
+
+    def test_verified_phone_queue_serializes_with_approval_on_the_other_host(self):
+        routed = self.standing_access()
+        for earlier, later in ((routed.mac, routed.server), (routed.server, routed.mac)):
+            with self.subTest(later=later.browser_id):
+                at_queue, finish_queue = threading.Event(), threading.Event()
+                queue = later._queue_request
+
+                def pause_queue(slot):
+                    at_queue.set()
+                    self.assertTrue(finish_queue.wait(2))
+                    return queue(slot)
+
+                with (patch.object(routed.server, 'auto', return_value=False),
+                      patch.object(later, '_queue_request', new=pause_queue),
+                      ThreadPoolExecutor(max_workers=2) as workers):
+                    first = workers.submit(routed.ask, 'First', '%12', browser=earlier.browser_id, verified=True)
+                    wait_for(lambda: earlier.state()['requests'])
+                    first_row, = earlier.state()['requests']
+                    second = workers.submit(routed.ask, 'Second', '%12', browser=later.browser_id, verified=True)
+                    try:
+                        self.assertTrue(at_queue.wait(2))
+                        # Approve the old request in the gap if the second request left the lock free.
+                        if routed.allow_lock.acquire(blocking=False):
+                            try:
+                                routed.allow(first_row['id'])
+                            finally:
+                                routed.allow_lock.release()
+                    finally:
+                        finish_queue.set()
+                    wait_for(lambda: later.state()['requests'])
+                    second_row, = later.state()['requests']
+                    routed.allow(second_row['id'])
+                    first_result, second_result = first.result(timeout=3), second.result(timeout=3)
+
+                grants = routed.state()['grants']
+                for grant in grants:
+                    routed._owner(grant['id']).end(grant['id'], 'expired')
+                self.assertEqual([grant['browser'] for grant in grants], [later.browser_id])
+                self.assertEqual(first_result, {'ok': False, 'reason': 'denied'})
+                self.assertTrue(second_result['ok'])
+                self.assertEqual(second_result['browser'], later.browser_id)
+
     def test_chrome_refusal_and_disconnect_fail_without_phone_requests(self):
         routed = self.standing_access()
         with patch.object(self.device, 'request', side_effect=browser.BrowserError('Chrome refused the tab.')):
-            self.assertEqual(routed.ask('Read the requested account', '%12', verified=True),
+            self.assertEqual(routed.ask('Read the requested account', '%12', browser='chrome', verified=True),
                              {'ok': False, 'reason': 'failed', 'error': 'Chrome refused the tab.'})
         self.device.close()
         self.assertEqual(routed.ask('Read the requested account', '%12', browser='chrome', verified=True),
@@ -687,7 +792,7 @@ class GrantTests(GrantHarness, unittest.TestCase):
         routed = self.standing_access(notifier)
         for reason in ('action_stop', 'local_stop', 'debugger_canceled'):
             with self.subTest(reason=reason):
-                self.assertTrue(routed.ask('Task', '%12', verified=True)['ok'])
+                self.assertTrue(routed.ask('Task', '%12', browser='chrome', verified=True)['ok'])
                 grant, = self.access.grants.values()
                 self.access.extension_end(self.device, grant.row['id'], reason)
                 wait_for(lambda: not self.access.browser.tabs)
@@ -985,20 +1090,30 @@ class GrantTests(GrantHarness, unittest.TestCase):
         self.assertEqual(tab.seq, 3)
         self.assertIn('"browser": "chrome"', browser.frame_event(tab.frame, 'chrome').decode())
 
-    def test_auto_routing_is_pinned_and_explicit_chrome_fails_offline(self):
-        server = Mock()
-        routed = mac.RoutedAccess(server, self.access)
-        with patch.object(self.access, 'ask', return_value={'ok': True}) as ask:
-            routed.ask('Task', '%12')
-            ask.assert_called_once()
-            routed.ask('Task', '%12', browser='server')
-            server.ask.assert_called_once()
+    def test_prompted_approval_routes_to_the_selected_browser(self):
+        routed = self.standing_access()
+        for requested, host in (('auto', 'server'), ('server', 'server'), ('chrome', 'chrome')):
+            with self.subTest(requested=requested):
+                results = []
+                waiter = threading.Thread(target=lambda: results.append(
+                    routed.ask('Task', '%12', browser=requested, verified=False)))
+                self.waiters.append(waiter)
+                waiter.start()
+                wait_for(lambda: routed.state()['requests'])
+                row, = routed.state()['requests']
+                routed.allow(row['id'])
+                waiter.join(timeout=3)
+                self.assertFalse(waiter.is_alive())
+                self.assertTrue(results[0]['ok'])
+                routed.end(row['id'])
+                self.assertEqual((row['browser'], results[0]['browser']), (host, host))
+
+    def test_explicit_chrome_fails_offline(self):
+        routed = self.standing_access()
         self.device.close()
-        routed.ask('Task', '%12')
-        self.assertEqual(server.ask.call_count, 2)
-        with self.assertRaises(ValueError):
+        with self.assertRaisesRegex(ValueError, 'Your Chrome is disconnected'):
             routed.ask('Task', '%12', browser='chrome')
-        with self.assertRaises(ValueError):
+        with self.assertRaisesRegex(ValueError, 'Choose auto, chrome, or server'):
             routed.ask('Task', '%12', browser='bad')
 
     def test_bad_epoch_and_routing_fields(self):
@@ -1195,7 +1310,7 @@ class WebSocketAuthTests(unittest.TestCase):
                 mac.upgrade(self, broker)
         self.httpd = ThreadingHTTPServer(('127.0.0.1', 0), Handler)
         self.httpd.daemon_threads = True
-        self.thread = threading.Thread(target=self.httpd.serve_forever)
+        self.thread = threading.Thread(target=self.httpd.serve_forever, kwargs={'poll_interval': .01})
         self.thread.start()
         self.addCleanup(self.cleanup)
 

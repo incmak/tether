@@ -18,6 +18,8 @@ from unittest import mock
 SPEC = importlib.util.spec_from_file_location('tether_installer', Path(__file__).resolve().parents[1] / 'install.py')
 installer = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(installer)
+host_occupied_ports = installer.occupied_ports
+PORT_FIXTURE_PATH = Path(__file__).resolve().parent / 'fixtures/installer_ports'
 
 
 class InstallTests(unittest.TestCase):
@@ -51,16 +53,20 @@ class InstallTests(unittest.TestCase):
             path = self.bin / name
             path.write_text(script)
             path.chmod(0o755)
-        patch = mock.patch.dict(os.environ, HOME=str(self.home), PATH=str(self.bin), INSTALL_TEST_LOG=str(self.log))
-        patch.start()
-        self.addCleanup(patch.stop)
+        python_path = os.pathsep.join(filter(None, (str(PORT_FIXTURE_PATH), os.environ.get('PYTHONPATH'))))
+        self.enterContext(mock.patch.dict(os.environ, HOME=str(self.home), PATH=str(self.bin),
+                                          INSTALL_TEST_LOG=str(self.log), PYTHONPATH=python_path))
         os.environ.pop('TETHER_WHISPER_PROMPT', None)
         os.environ.pop('MOBILE_TMUX_WHISPER_PROMPT', None)
-        # Bind only a kernel-assigned port; never bind or probe port 7683.
-        self.sock = socket.socket()
-        self.sock.bind(('127.0.0.1', 0))
-        self.port = self.sock.getsockname()[1]
-        self.sock.close()
+        # Fake services only need stable option values. Replace the OS probes
+        # so the real installer can still validate the range, owners and reservations.
+        sockets = mock.Mock(wraps=socket)
+        sockets.socket = mock.MagicMock()
+        self.enterContext(mock.patch.multiple(installer, occupied_ports=mock.Mock(return_value=set()), socket=sockets))
+        self.port = 18083
+
+    def use_host_ports(self):
+        self.enterContext(mock.patch.multiple(installer, occupied_ports=host_occupied_ports, socket=socket))
 
     def plan(self, *args):
         parsed = installer.parser().parse_args(['--plan', '--port', str(self.port), '--no-terminal', *args])
@@ -169,6 +175,7 @@ class InstallTests(unittest.TestCase):
                 self.apply(plan)
 
     def test_time_wait_rows_do_not_hold_a_port(self):
+        self.use_host_ports()
         rows = ('  sl  local_address rem_address   st\n'
                 '   0: 0100007F:1E03 0100007F:9C40 06 0\n'
                 '   1: 0100007F:1E04 00000000:0000 0A 0\n')
@@ -353,6 +360,7 @@ class InstallTests(unittest.TestCase):
         self.assertTrue(all(call[1] == '--user' and call[2] in ('show-environment', 'list-unit-files') for call in self.calls()))
 
     def test_picks_a_port_after_a_bound_socket(self):
+        self.use_host_ports()
         with socket.socket() as sock:
             sock.bind(('0.0.0.0', 0))
             port = sock.getsockname()[1]
@@ -379,7 +387,6 @@ class InstallTests(unittest.TestCase):
         self.assertFalse(plan['options']['push'])
 
     def test_reapply_accepts_only_a_port_owned_by_the_saved_service(self):
-        self.apply(self.plan())
         original = installer.probe
 
         def probe(*args):
@@ -388,8 +395,11 @@ class InstallTests(unittest.TestCase):
             return original(*args)
 
         with socket.socket() as sock:
-            sock.bind(('0.0.0.0', self.port))
+            sock.bind(('0.0.0.0', 0))
+            self.port = sock.getsockname()[1]
+            self.apply(self.plan())
             sock.listen()
+            self.use_host_ports()
             with mock.patch.object(installer, 'probe', side_effect=probe):
                 plan = self.plan()
             self.assertTrue(next(check['ok'] for check in plan['checks'] if check['name'] == 'chat port'))
@@ -844,12 +854,12 @@ class InstallTests(unittest.TestCase):
         self.apply(self.plan('--uninstall'))
 
     def test_cli_json_and_old_entry_point(self):
-        # An explicit isolated port prevents probing any production service port.
         for script in (installer.ROOT / 'install.py', installer.ROOT / 'server/deploy/install.py'):
             result = subprocess.run([sys.executable, str(script), '--plan', '--json', '--port', str(self.port),
                                      '--no-terminal', '--no-build-ui'], capture_output=True, text=True, check=True)
             parsed = json.loads(result.stdout)
             self.assertEqual(parsed['options']['port'], self.port)
+            self.assertTrue(next(check['ok'] for check in parsed['checks'] if check['name'] == 'chat port'))
             self.assertFalse((self.home / '.config').exists())
 
     def test_verbose_does_not_change_json_output(self):

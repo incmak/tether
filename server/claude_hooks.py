@@ -22,6 +22,10 @@ MODES = {'default': '', 'plan': '⏸ plan mode on', 'acceptEdits': '⏵⏵ accep
          'bypassPermissions': '⏵⏵ bypass permissions on'}
 # Slow thinking/replies can take many minutes; bound missed turn events at 30m.
 TURN_MAX_AGE = 1800
+LINEAGE_DEPTH = 32
+LINEAGE_HISTORY = 8
+LINEAGE_FRESH = 5  # seconds: a hook's own wrapper processes start this close to the hook
+PROC = Path('/proc')
 RESOLVING_EVENTS = ('PostToolUse', 'PostToolUseFailure', 'PermissionDenied')
 TURN_EVENTS = ('Stop', 'StopFailure', 'UserPromptSubmit', 'SessionEnd', 'SessionStart')
 REQUIRED_COMPLETION_EVENTS = ('PostToolUse', 'PostToolUseFailure', 'Stop', 'UserPromptSubmit', 'SessionEnd')
@@ -96,6 +100,72 @@ def executable(command):
 
 def valid_session(session):
     return isinstance(session, str) and re.fullmatch(r'[a-zA-Z0-9-]+', session)
+
+
+def valid_process_identity(pid, started):
+    return (type(pid) is int and pid > 1 and isinstance(started, str)
+            and re.fullmatch(r'[0-9]+(?:\.[0-9]{6})?', started) is not None)
+
+
+def valid_lineage(lineage):
+    if not isinstance(lineage, list) or len(lineage) > LINEAGE_HISTORY:
+        return False
+    for item in lineage:
+        if not isinstance(item, dict):
+            return False
+        at, chain = item.get('at'), item.get('chain')
+        if (type(at) not in (int, float) or type(at) is float and not math.isfinite(at)
+                or not isinstance(chain, list) or not 0 < len(chain) <= LINEAGE_DEPTH):
+            return False
+        if not all(isinstance(pair, list) and len(pair) == 2 and valid_process_identity(*pair) for pair in chain):
+            return False
+    return True
+
+
+def _proc_stat(pid, proc):
+    """(parent pid, start ticks) from /proc/PID/stat. The start ticks are what procinfo.start_ticks returns."""
+    data = (proc / str(pid) / 'stat').read_bytes()
+    fields = data[data.rindex(b')') + 2:].split()
+    return int(fields[1]), fields[19].decode('ascii')
+
+
+def process_lineage(proc=None):
+    """[pid, start ticks] of the hook's ancestors, nearest first.
+
+    The agent starts each hook through a new short-lived wrapper (Claude Code: `/bin/sh -c`). Leave out the leading
+    ancestors that started less than LINEAGE_FRESH seconds before the hook, so one session keeps one chain across
+    its events. macOS has no /proc: it records nothing (B570 limit; see the backlog)."""
+    chain = []
+    if sys.platform == 'darwin':
+        return chain
+    proc = PROC if proc is None else proc
+    try:
+        _, own = _proc_stat('self', proc)
+        cut = int(own) - LINEAGE_FRESH * os.sysconf('SC_CLK_TCK')
+        pid, fresh = os.getppid(), True
+        for _ in range(2 * LINEAGE_DEPTH):
+            if pid <= 1 or len(chain) >= LINEAGE_DEPTH:
+                break
+            parent, started = _proc_stat(pid, proc)
+            if not valid_process_identity(pid, started):
+                break
+            fresh = fresh and int(started) >= cut
+            if not fresh:
+                chain.append([pid, started])
+            pid = parent
+    except (OSError, ValueError, IndexError, UnicodeDecodeError):
+        pass  # Keep the pairs read before the process lookup failed.
+    return chain
+
+
+def update_lineage(state, now):
+    lineage = state.get('lineage', [])
+    if not valid_lineage(lineage):
+        state.pop('lineage')
+        lineage = []
+    chain = process_lineage()
+    if chain and (not lineage or chain != lineage[-1]['chain']):
+        state['lineage'] = (lineage + [{'at': now, 'chain': chain}])[-LINEAGE_HISTORY:]
 
 
 def short(value):
@@ -340,6 +410,7 @@ def capture(data, now=None, agent='claude'):
             state = {'session_id': session}
         state['agent'] = agent
         update(state, data, now)
+        update_lineage(state, now)
         temporary = folder / (session + '.' + str(os.getpid()) + '.tmp')
         try:
             with os.fdopen(os.open(temporary, os.O_CREAT | os.O_TRUNC | os.O_WRONLY, 0o600), 'w') as stream:

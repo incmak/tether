@@ -167,7 +167,7 @@ module.exports = {
       const pin = { id: ctx.pane, thread: ctx.thread, label: 'Pinned fixture', tmux_session: '$1',
         agent: 'claude', writable: true, state: 'Input needed' }
       const prefs = prefsStore({ prefs: { sidePins: [{ pane: pin.id }],
-        drafts: { [pin.id]: { text: 'Existing draft.', at: Date.now() / 1000 } } } })
+        drafts: { [JSON.stringify([pin.id, pin.thread])]: { text: 'Existing draft.', at: Date.now() / 1000 } } } })
       let serial = 1
       let active = main, fallback = null
       const posts = [], menus = [], messages = await watchMessages(page)
@@ -197,7 +197,7 @@ module.exports = {
         return route.fulfill({ json: { accepted: true } })
       })
       await page.reload()
-      await page.locator('.side-pin-bubble').click()
+      await page.locator('.side-pin-bubble, .pins-status-chip').click()
       const quick = page.locator('.side-pin-quick')
       const card = quick.locator('.bridge-dock')
       const reply = quick.locator('textarea')
@@ -230,7 +230,7 @@ module.exports = {
       }
       assert.deepEqual(messages, [])
       await page.reload()
-      await page.locator('.side-pin-bubble').click()
+      await page.locator('.side-pin-bubble, .pins-status-chip').click()
       await card.getByRole('button', { name: 'Allow once', exact: true }).waitFor()
       await page.locator('.side-pin-list').evaluate(list => { list.scrollTop = 0 })
     },

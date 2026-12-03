@@ -1,4 +1,7 @@
-import { useId, useRef, useState } from 'react'
+import { Fragment, useId, useRef, useState } from 'react'
+import { ArrowUp, ArrowUpRight } from 'lucide-react'
+import { OptionPreview } from './ChoiceExtras'
+import { Spinner } from './Skeleton'
 import { ASK_NO_LONGER_WAITING, askAnswerError, bridgePromptText, errorText, postAskAnswer } from './api'
 import type { Api, Approval, Pane } from './api'
 import { paneTitle } from './Sidebar'
@@ -31,7 +34,7 @@ function TaskAnswer({ api, task, child, onOpen, onUpdate }: {
   const menu = !bridge && child.attention?.reason === 'menu' && child.answer_digest ? child.attention : null
   const native = bridge?.kind === 'ask' && bridge.questions.length === 1 && !bridge.questions[0].multiSelect ? bridge.questions[0] : undefined
   const choicePrompt = child.state === 'Approval' && approval?.actionable && approval.id ? approval : menu
-  const options = (choicePrompt?.options ?? []).filter(option => !option.free && option.text !== 'Chat about this')
+  const options = (choicePrompt?.options ?? []).filter(option => !option.free && (option.kind ? option.kind !== 'chat' : option.text !== 'Chat about this'))
   const question = bridge ? bridgePromptText(bridge) : approval?.text || menu?.question || child.ask?.next || child.needs?.text || child.attention?.question || 'Open the helper to review its request.'
   const promptId = bridge?.id ?? approval?.id ?? child.answer_digest
   const prompt = promptId ? JSON.stringify([child.id, child.thread, promptId, bridge?.nonce]) : undefined
@@ -75,7 +78,12 @@ function TaskAnswer({ api, task, child, onOpen, onUpdate }: {
     }
   }
   return <section className="task-answer" aria-label={`${name} needs you`}>
-    <p className="task-question"><strong>{name}</strong>{bridge ? ' · ' : ' needs you: '}{question}</p>
+    <div className="task-answer-head">
+      <span className="choice-mark" aria-hidden="true" />
+      <span className="task-answer-who"><strong>{name}</strong> needs you</span>
+      <button type="button" className="task-answer-open" aria-label={`Open ${name}`} onClick={onOpen}>Open<ArrowUpRight size={14} aria-hidden="true" /></button>
+    </div>
+    <p className="task-question">{question}</p>
     {native && <p className="task-question">{native.question}</p>}
     {(canType || !!draft.text) && <form className="task-answer-field" onSubmit={event => {
       event.preventDefault()
@@ -84,19 +92,21 @@ function TaskAnswer({ api, task, child, onOpen, onUpdate }: {
       else void send({ text: draft.text.trim() })
     }}>
       <input value={draft.text} onChange={event => setDraft({ text: event.target.value, prompt: draft.text.trim() ? draft.prompt : draftPrompt })}
-        aria-label={answerLabel} aria-describedby={`${id}-destination${staleDraft ? ` ${id}-changed` : ''}`}
-        placeholder={`${answerLabel}…`} maxLength={native ? 2000 : 20000} disabled={disabled || !canType} />
-      <button type="submit" className="secondary" disabled={disabled || !canType || !draft.text.trim()} aria-label={`Send to ${name}`}>{busy ? 'Sending…' : 'Send'}</button>
+        aria-label={answerLabel} aria-describedby={[(!bridge || native) && `${id}-destination`, staleDraft && `${id}-changed`].filter(Boolean).join(' ') || undefined}
+        placeholder="Your answer…" maxLength={native ? 2000 : 20000} disabled={disabled || !canType} />
+      <button type="submit" className="task-answer-send" disabled={disabled || !canType || !draft.text.trim()} aria-label={`Send to ${name}`} title={`Send to ${name}`}>{busy ? <Spinner size={14} /> : <ArrowUp size={16} aria-hidden="true" />}</button>
     </form>}
     <div id={`${id}-changed`} className="task-draft-change" aria-live="polite">{staleDraft && 'The question changed. Check your answer, then send it again.'}</div>
-    <div className="task-answer-actions">
-      {native?.options.map((option, index) => <button type="button" key={option.label} className={index ? 'secondary' : 'primary'} disabled={disabled}
-        aria-describedby={`${id}-destination`} onClick={() => void send({ nativeChoice: option.label })}>{option.label}</button>)}
+    {(!!native?.options.length || options.length > 0) && <div className="task-answer-actions">
+      {native?.options.map((option, index) => <Fragment key={option.label}>
+        <button type="button" className={index ? 'secondary' : 'primary'} disabled={disabled}
+          aria-describedby={`${id}-destination`} onClick={() => void send({ nativeChoice: option.label })}>{option.label}</button>
+        <OptionPreview text={option.preview} label={option.label} />
+      </Fragment>)}
       {options.map((option, index) => <button type="button" key={option.id} className={index ? 'secondary' : 'primary'} disabled={disabled}
         aria-describedby={`${id}-destination`} onClick={() => void send({ choice: option.id })}>{option.text}</button>)}
-      <button type="button" className="secondary" aria-label={`Open ${name}`} onClick={onOpen}>Open</button>
-      {(!bridge || native) && <span id={`${id}-destination`} className="task-destination">Goes to the helper {name}, not to {paneTitle(task)}.</span>}
-    </div>
+    </div>}
+    {(!bridge || native) && <p id={`${id}-destination`} className="task-destination">Your answer goes to this helper, not to {paneTitle(task)}.</p>}
     {answered && <p role="status">Sent to {name}.</p>}
     {error && <p className="error" role="alert">{error}</p>}
   </section>

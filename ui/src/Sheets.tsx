@@ -24,6 +24,8 @@ import { KeepChoice, keepNeeded } from './Project'
 import type { Keep, ProjectMarks } from './Project'
 import { CopyNames } from './CopyNames'
 import { NewGroup, SuggestStacks, TabGroupPicker } from './Groups'
+import { TabFitMenu } from './TabMenus'
+import type { TabFitChoice } from './TabMenus'
 import type { MainModel } from './prefs'
 import { placeName } from './groups'
 import { fmtDateTime, useTetherZone } from './zone'
@@ -233,10 +235,11 @@ export function SessionActions({ api, session, tabCount, pane, pinned, archived,
   </dialog>
 }
 
-export function PaneActions({ api, session, tabCount, archived, pane, panes, at, place, targets, onArchive, onFork, onDone, onClose, color, onColor, mainModel, startClose = false, onSelect }: {
+export function PaneActions({ api, session, tabCount, archived, pane, panes, at, place, targets, onArchive, onFork, onDone, onClose, color, onColor, mainModel, startClose = false, onSelect, tabFit }: {
   mainModel?: MainModel
   startClose?: boolean  // the × on a tab opens this sheet at the close question; Cancel then closes the sheet
   onSelect?: () => void  // "Select tabs": start choosing several tabs (the way to multi-select on touch)
+  tabFit?: TabFitChoice
   color?: string; onColor?: (color: TagColor | null) => void
   api: Api; session: Session | undefined; tabCount: number; archived: boolean; pane: Pane; panes: Pane[]; at?: Anchor; place?: Place; targets: Session[]; onArchive: () => void; onFork?: () => void; onDone: (newPane?: string, direction?: 'right' | 'down') => void; onClose: () => void
 }) {
@@ -327,6 +330,7 @@ export function PaneActions({ api, session, tabCount, archived, pane, panes, at,
           {onSelect && <button disabled={pending} onClick={() => { onSelect(); onClose() }}><ListChecks size={18} />Select {words.panes}</button>}
           <button disabled={pending} onClick={() => { onArchive(); onClose() }}>{archived ? <ArchiveRestore size={18} /> : <Archive size={18} />}{archived ? 'Restore' : 'Archive'} {words.pane}</button>
           <button className="danger-item" disabled={pending} onClick={() => setMode('close')}><Trash2 size={18} />Close {words.pane}{words.tmux && <kbd>Ctrl-b x</kbd>}</button>
+          {tabFit && <><hr /><div role="menu" aria-label="Tab fit"><TabFitMenu fit={tabFit.fit} onFit={fit => { tabFit.onFit(fit); onClose() }} /></div></>}
         </div>}
     {error && mode !== 'coordinator' && <p className="error" role="alert">{error}</p>}
   </dialog>
