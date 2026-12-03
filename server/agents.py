@@ -1,4 +1,5 @@
 """Discover live tmux chats and use each agent's own transcript and message route."""
+from collections import Counter, defaultdict
 import json
 import os
 from pathlib import Path
@@ -37,13 +38,26 @@ def records(path):
                 continue
 
 
-def descendants(pid, processes):
+def _process_children(processes):
+    children = defaultdict(list)
+    for pid, (parent, _) in processes.items():
+        children[parent].append(pid)
+    return children
+
+
+def _descendants(pid, children):
     found = {pid}
-    while True:
-        children = {child for child, (parent, _) in processes.items() if parent in found}
-        if children <= found:
-            return found
-        found |= children
+    pending = [pid]
+    while pending:
+        for child in children.get(pending.pop(), ()):
+            if child not in found:
+                found.add(child)
+                pending.append(child)
+    return found
+
+
+def descendants(pid, processes):
+    return _descendants(pid, _process_children(processes))
 
 
 def _pane_agent(pane_pid, processes, tree, registered=()):
@@ -686,6 +700,7 @@ def discover(config, run, *, repair_zoom=True):
         panes.append((fields, role))
     processes = procinfo.table(run)
     claude = claude_registries(processes)
+    children = _process_children(processes)
     connection = codex_database()
     entries = []
     try:
@@ -712,7 +727,7 @@ def discover(config, run, *, repair_zoom=True):
                 pane_start = process_start(pane_pid)
             except (FileNotFoundError, ProcessLookupError):
                 continue  # The pane process exited after tmux listed it.
-            tree = descendants(pane_pid, processes)
+            tree = _descendants(pane_pid, children)
             registered = _pane_registries(claude, pane, tree)
             owner, agent = _pane_agent(pane_pid, processes, tree, registered)
             if agent in ('claude', 'codex'):
@@ -758,14 +773,14 @@ def discover(config, run, *, repair_zoom=True):
                 entry['agent'] = 'antigravity'
                 entry['agy_credential'] = antigravity_provider.pane_credential(owner)
                 # The native binary can hold the conversation lock inside the agy wrapper.
-                pids = [owner] + sorted(p for p in descendants(owner, processes)
+                pids = [owner] + sorted(p for p in _descendants(owner, children)
                                         if p != owner and processes[p][1] in ('agy', 'exe'))
                 entry.update(antigravity_entry(pids, cwd=cwd))
             entries.append(entry)
         bind_codex(connection, entries, run, processes)
     finally:
         connection.close()
-    counts = {e['label']: sum(other['label'] == e['label'] for other in entries) for e in entries}
+    counts = Counter(entry['label'] for entry in entries)
     for entry in entries:
         if counts[entry['label']] > 1:
             entry['label'] += ':' + entry['position']

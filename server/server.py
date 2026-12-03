@@ -88,6 +88,7 @@ import suggest_groups
 import suggest_names
 import thread_started
 import shell_log
+import send_timing
 import terminal_replies
 import side_question
 import reply_preview
@@ -194,7 +195,7 @@ def live_ancestors(host):
     if not re.fullmatch(r'[a-z0-9.-]{1,253}', name):
         return "'none'"
     return ' '.join(['https://%s http://%s:%d https://%s:%d' % (name, name, MAIN_PORT, name, MAIN_PORT)] + prefs_sync.host_origins())
-SEND_LOCK = threading.Lock()
+SEND_LOCK = send_timing.SendLock()
 side_question.SEND_LOCK = SEND_LOCK  # the copy key waits for a message that Tether types
 WATCHING = {}
 WATCHED = {}
@@ -1416,13 +1417,19 @@ def codex_consume(state, index, entry, *, offset=None):
         messages.append(message)
 
 
+# Consume a run of ordinary characters at once. Escape pairs stay indivisible.
+_JSON_CWD = rb'"cwd":"([^"\\]*(?:\\.[^"\\]*)*)"'
+_AGY_CWD = rb'"Cwd":"(?:\\")?(/[^"\\]+)'
+_CODEX_CWD = re.compile(rb'"type":"turn_context","payload":\{.*?' + _JSON_CWD)
+
+
 def claude_cwd(entry):
     """Where a Claude or Antigravity session is working now: its transcript records the folder, which changes as it moves around."""
     try:
         with open(entry['transcript'], 'rb') as handle:
             size = handle.seek(0, 2)
             window = 131072
-            pattern = rb'"Cwd":"(?:\\")?(/[^"\\]+)' if entry.get('agent') == 'antigravity' else rb'"cwd":"((?:[^"\\]|\\.)*)"'
+            pattern = _AGY_CWD if entry.get('agent') == 'antigravity' else _JSON_CWD
             while True:  # a long run of tool output can push the last folder record far from the end: widen until found
                 handle.seek(max(0, size - window))
                 found = re.findall(pattern, handle.read())
@@ -1442,7 +1449,7 @@ def codex_cwd(entry):
             window = 262144
             while True:  # long tool output can push the last turn record far from the end, so widen the search until it is found
                 handle.seek(max(0, size - window))
-                found = re.findall(rb'"type":"turn_context","payload":\{[^\n]*?"cwd":"((?:[^"\\]|\\.)*)"', handle.read())
+                found = _CODEX_CWD.findall(handle.read())
                 if found or window >= size or window >= 33554432:
                     break
                 window *= 4
@@ -2026,7 +2033,8 @@ def submit_locked(message, config, *, user=False, exact=False):
     if marker:
         continuations.stage(config, wrapped, marker)
     started = time.time()
-    delivery = terminal_submit(config, wrapped)
+    with send_timing.phase('submit'):
+        delivery = terminal_submit(config, wrapped)
     pane, thread = config['id'], helper_tabs.verified_thread(config)
     TASK_SEND_AT[pane] = time.monotonic()
     if user:
@@ -2062,7 +2070,9 @@ def send_text(config, message, state=None, *, held=False, user=False, exact=Fals
     agent was working or 'submitted' if idle. Antigravity raises DeliveryUnknown if a prompt has no receipt.
     held: the caller already holds SEND_LOCK.
     exact: deliver an approved text without the composer's normalization or added context."""
-    state = state or live_status(config)['state']
+    if not state:
+        with send_timing.phase('status'):
+            state = live_status(config)['state']
     if not exact and config['agent'] == 'codex' and re.match(r'/ls(\s|$)', message.strip()):
         message = '!' + message.strip()[1:]   # Codex has no /ls; "!ls" runs it in the shell
     # Exact drafts read the transcript. A busy pane is still showing the current turn's output.
@@ -2368,6 +2378,8 @@ class Handler(BaseHTTPRequestHandler):
                     and accepts_gzip(request.get('Accept-Encoding'))):
                 data = gzip.compress(data, compresslevel=6, mtime=0)
                 headers['Content-Encoding'] = 'gzip'
+        if (timing := send_timing.header()) is not None:
+            headers['Server-Timing'] = timing
         self.send_response(status)
         self.send_header('Content-Type', content_type + '; charset=utf-8')
         if status != 304:  # a 304 may only repeat the 200's length (RFC 9110 8.6), so it sends none
@@ -3211,6 +3223,7 @@ class Handler(BaseHTTPRequestHandler):
         except (OSError, ValueError, subprocess.TimeoutExpired, subprocess.CalledProcessError):
             self.respond(503, {'error': 'The conversation is currently unavailable.'})
 
+    @send_timing.timed_post
     def do_POST(self):
         if self.path in ('/mobile/api/office/open', '/mobile/api/files/save'):
             text_save = self.path == '/mobile/api/files/save'
@@ -3991,7 +4004,8 @@ class Handler(BaseHTTPRequestHandler):
                 label = body.get('label')
                 if not isinstance(label, str) or not label.strip():
                     raise ValueError('Refresh the page, then choose the model again.')
-            config = choose(body.get('session'), allow_stale=False)
+            with send_timing.phase('choose'):
+                config = choose(body.get('session'), allow_stale=False)
             if (self.path != '/mobile/api/subagent-stop' or 'thread' in body) and body.get('thread') != config.get('thread'):
                 self.respond(409, {'error': 'This session changed conversations. Reload its tab before sending.'})
                 return
