@@ -714,7 +714,7 @@ class EndpointTests(unittest.TestCase):
                 patch.object(server, 'choose') as choose, patch.object(delegate, 'start', side_effect=start):
             self.assertEqual(self.request(body()), (201, {'pane': '%13', 'name': 'Fix the bug'}))
         choose.assert_not_called()
-        sessions.assert_called_once_with()
+        sessions.assert_called_once_with(allow_stale=False)
 
     def test_existing_project_folder_is_used(self):
         with tempfile.TemporaryDirectory() as folder, patch.object(server, 'sessions', return_value=[entry()]), \
@@ -750,7 +750,7 @@ class EndpointTests(unittest.TestCase):
             def make(request, base):
                 entries[0] = dict(entries[0], thread='changed')
                 return made
-            with patch.object(server, 'sessions', side_effect=lambda: entries), \
+            with patch.object(server, 'current_sessions', side_effect=lambda: entries), \
                     patch.object(server, 'agent_folder', return_value=folder), \
                     patch.object(server.worktrees, 'from_body', side_effect=make) as create, \
                     patch.object(delegate, 'start') as start:
@@ -768,7 +768,7 @@ class EndpointTests(unittest.TestCase):
             def make(request, base):
                 entries.clear()
                 return made
-            with patch.object(server, 'sessions', side_effect=lambda: entries), \
+            with patch.object(server, 'current_sessions', side_effect=lambda: entries), \
                     patch.object(server, 'agent_folder', return_value=folder), \
                     patch.object(server.worktrees, 'from_body', side_effect=make) as create, \
                     patch.object(delegate, 'start') as start:

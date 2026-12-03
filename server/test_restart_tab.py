@@ -455,7 +455,7 @@ class RestartRouteTests(unittest.TestCase):
                 self.assertEqual(status, 200)
                 self.assertEqual(reply['restart'],
                                  {'project': PROJECT, 'name': 'Beta site', 'pane': '%7', 'session': 'Beta', 'thread': thread})
-                self.assertEqual(cache.mock_calls, [call.forget(), call.sessions()])
+                self.assertEqual(cache.mock_calls, [call.forget(), call.sessions(allow_stale=False)])
         with patch.object(server.undo, 'record_merge', return_value=lambda result: None), \
                 patch.object(server.tmux_merge, 'merge', return_value={'session': '$2', 'name': 'Beta', 'pane': '%7'}), \
                 patch.object(server, 'sessions') as listed:
@@ -487,7 +487,8 @@ class RestartRouteTests(unittest.TestCase):
                 status, reply = self.post(self.headers, body, '/mobile/api/quick-tab/move')[:2]
                 self.assertEqual(status, 200)
                 self.assertEqual(reply, {'pane': '%7', 'place': place, 'restart': dict(offer, pane='%7', thread=thread)})
-                self.assertEqual(cache.mock_calls, [call.sessions(), call.forget(), call.sessions()])
+                self.assertEqual(cache.mock_calls, [call.sessions(allow_stale=False), call.forget(),
+                                                     call.sessions(allow_stale=False)])
 
 
 @unittest.skipUnless(shutil.which('tmux'), 'tmux is required')

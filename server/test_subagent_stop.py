@@ -855,7 +855,7 @@ class StopRouteTests(unittest.TestCase):
         with patch.object(server, 'choose', return_value=self.config) as choose, \
                 patch.object(stop, 'stop', side_effect=apply):
             handler.do_POST()
-        choose.assert_called_once_with('%fake')
+        choose.assert_called_once_with('%fake', allow_stale=False)
         handler.respond.assert_called_once_with(200, {'ok': True, 'state': 'stopped'})
 
     def test_auth_origin_and_write_header_required_before_stop(self):
