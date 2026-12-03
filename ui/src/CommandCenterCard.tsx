@@ -1,6 +1,10 @@
 // Codex's full-screen "Agent command center" (/agents, or ← in an empty message box), read from the screen by
-// server/codex_command_center.py. Every tap is one action that the server checks against a fresh screen first.
+// server/codex_command_center.py. The card reads the list and marks a task with arrow keys, the one key that cannot
+// write on any screen another client can switch to before it arrives (B832 round 14 audit). Every other control opens
+// the terminal view, where Codex takes the key: tmux cannot check the screen and send a key in one step. B871 (Open by
+// thread id) and B880 (New, Show more, Fork) bring keys back through a channel that does not use the screen.
 import { useEffect, useId, useRef, useState } from 'react'
+import { SquareTerminal } from 'lucide-react'
 import type { CenterAction, CenterRequest, CenterRow, CommandCenter } from './api'
 import { Linked } from './Messages'
 import { rovingRows, useRovingStop } from './rovingRows'
@@ -8,7 +12,7 @@ import { rovingRows, useRovingStop } from './rovingRows'
 const TONES: Record<string, string> = { 'Needs you': 'warn', Working: 'run', Ready: 'ok', Inactive: 'off' }
 const rowKey = (section: string | null, row: CenterRow) => `${section ?? ''}\0${row.name}\0${row.occurrence}`
 
-export function CommandCenterCard({ center, disabled, onAction }: { center: CommandCenter; disabled: boolean; onAction: (action: CenterRequest) => Promise<string | null> }) {
+export function CommandCenterCard({ center, disabled, onAction, onTerminal }: { center: CommandCenter; disabled: boolean; onAction: (action: CenterRequest) => Promise<string | null>; onTerminal: () => void }) {
   const [busy, setBusy] = useState('')
   const [failed, setFailed] = useState('')
   const roving = useRovingStop()
@@ -22,10 +26,6 @@ export function CommandCenterCard({ center, disabled, onAction }: { center: Comm
   const off = disabled || !!busy
   const selected = center.sections.flatMap(section => section.rows.filter(row => row.selected).map(row => ({ section: section.title, row })))[0]
   const selectedKey = selected ? rowKey(selected.section, selected.row) : center.show_more?.selected ? 'more' : ''
-  // The server opens a task only when the screen proves which task it is (the whole list on screen, a full and
-  // unique name). It says why not, and the card shows that instead of offering a key that always fails.
-  // With the cursor on Show more, the first row says why Open is off (B832: it is off on every row until B871).
-  const refusal = (selected ? selected.row.open_refusal : center.sections.flatMap(section => section.rows)[0]?.open_refusal) ?? null
   // Keep the marked row in view inside the list only: scrollIntoView would also scroll the dock past the filters.
   useEffect(() => {
     const box = list.current, row = box?.querySelector<HTMLElement>('[aria-current="true"]')?.closest('li')
@@ -34,35 +34,32 @@ export function CommandCenterCard({ center, disabled, onAction }: { center: Comm
     else if (row.offsetTop + row.offsetHeight > box.scrollTop + box.clientHeight) box.scrollTop = row.offsetTop + row.offsetHeight - box.clientHeight
   }, [selectedKey])
 
-  // A null action shows the key but does nothing: Open with no marked task.
-  const why = useId()
-  // A key that cannot act loses its primary look and points at the note that says why.
-  const button = (id: string, label: string, kbd: string, action: CenterAction | null, primary = false, note?: string) =>
-    <button key={id} type="button" className={primary && action ? 'primary' : ''} aria-disabled={off || !action || undefined} aria-busy={busy === id || undefined}
-      aria-describedby={!action && note ? note : undefined}
-      onClick={() => { if (action) void act(id, action) }}><span>{busy === id ? `${label}…` : label}</span><kbd>{kbd}</kbd></button>
+  // A key that Codex takes in the terminal view: one click opens it, and the button names the key to press there.
+  const how = useId()
+  const key = (id: string, label: string, kbd: string) =>
+    <button key={id} type="button" className="cc-term" aria-describedby={how} onClick={onTerminal}>
+      <SquareTerminal size={14} aria-hidden="true" /><span>{label}</span><kbd>{kbd}</kbd></button>
+  const note = <p id={how} className="dlg-text dim cc-why">These buttons open the terminal view. Press the key on the button there.</p>
   const error = failed && <p className="info-error dlg-error" role="alert">{failed}</p>
 
   if (center.state === 'locked') return <div className="dlg-card cc-card">
     <p className="dlg-text">{center.message || 'This conversation is open in another app.'}</p>
-    <p className="dlg-text dim">Close it in the other tab, then try again. Or fork it in the terminal view: Codex copies it into a new task.</p>
+    <p className="dlg-text dim">Close it in the other app, then try again. Or fork it: Codex copies it into a new task.</p>
     <div className="info-actions dlg-actions" role="group" aria-label="Conversation actions">
-      {button('retry', 'Try again', 'R', { action: 'retry' }, true)}
-      {/* Off: f forks the marked task instead if the lock screen closes first, and tmux cannot check and send at once. */}
-      {button('fork', 'Fork as a new task', 'F', null, false, `${why}-fork`)}
-      {button('center', 'Back to tasks', 'Esc', { action: 'center' })}
+      {key('retry', 'Try again', 'R')}
+      {key('fork', 'Fork as a new task', 'F')}
+      {key('center', 'Back to tasks', 'Esc')}
     </div>
-    <p id={`${why}-fork`} className="dlg-text dim cc-why">Fork it in the terminal view.</p>
-    {error}
+    {note}
   </div>
 
   // Codex ignores the filter keys while its shortcut list is open: show the counts there as text, not as controls.
   const counts = <p className="perm-tabs cc-filters cc-static" aria-label="Tasks by status">
     {center.filters.map(filter => <span key={filter.name} className={filter.selected ? 'current' : ''}>{filter.name} <span className="cc-count">{filter.count}</span></span>)}
   </p>
-  const filters = <div className="perm-tabs cc-filters" role="tablist" aria-label="Filter tasks">
-    {center.filters.map(filter => <button key={filter.name} type="button" role="tab" aria-selected={filter.selected} aria-disabled={off || undefined} aria-busy={busy === `filter-${filter.name}` || undefined}
-      onClick={() => { if (!filter.selected) void act(`filter-${filter.name}`, { action: 'filter', name: filter.name }) }}>
+  // Tab switches the filter, and Tab sends a chat draft if another client left the list first: the terminal does it.
+  const filters = <div className="perm-tabs cc-filters" role="group" aria-label="Filter tasks in the terminal view">
+    {center.filters.map(filter => <button key={filter.name} type="button" aria-current={filter.selected || undefined} aria-describedby={how} onClick={onTerminal}>
       {filter.name} <span className="cc-count">{filter.count}</span></button>)}
   </div>
 
@@ -70,27 +67,24 @@ export function CommandCenterCard({ center, disabled, onAction }: { center: Comm
     {counts}
     <p className="dlg-text">Codex shows its list of keyboard shortcuts. Close it to get back to the tasks.</p>
     <div className="info-actions dlg-actions" role="group" aria-label="Shortcut list actions">
-      {button('close', 'Close shortcuts', 'Esc', { action: 'close' }, true)}
+      {key('close', 'Close shortcuts', 'Esc')}
     </div>
-    {error}
+    {note}
   </div>
 
   const filter = center.filters.find(item => item.selected)?.name
   const keys = [...center.more_above ? ['up'] : [], ...center.sections.flatMap(section => section.rows.map(row => rowKey(section.title, row))), ...center.more_below ? ['down'] : [], ...center.show_more ? ['more'] : []]
-  const tab = (key: string) => roving.tabFor(key, keys, selectedKey || keys[0])
+  const tab = (id: string) => roving.tabFor(id, keys, selectedKey || keys[0])
   const empty = !center.sections.some(section => section.rows.length)
   const row = (section: string | null, item: CenterRow) => {
-    const key = rowKey(section, item)
-    const target = { section, name: item.name, occurrence: item.occurrence }
+    const id = rowKey(section, item)
     const tone = item.status ? TONES[item.status] ?? '' : ''
-    // A click on the marked row opens it, so opening a task is two clicks at most and never an arrow key.
-    return <li key={key}>
-      <button type="button" data-row={key} tabIndex={tab(key)} className={item.selected ? 'current' : ''} aria-current={item.selected || undefined} aria-disabled={off || undefined} aria-busy={busy === key || undefined}
-        aria-label={item.selected && !item.open_refusal ? `Open ${item.name}` : undefined}
-        onClick={() => { if (!(item.selected && item.open_refusal)) void act(key, item.selected ? { action: 'open', row: target, digest: center.digest, identity: center.details?.identity ?? null } : { action: 'select', row: target }) }}>
+    // A click marks the task (arrow keys only). The marked task is already marked: the click does nothing.
+    return <li key={id}>
+      <button type="button" data-row={id} tabIndex={tab(id)} className={item.selected ? 'current' : ''} aria-current={item.selected || undefined} aria-disabled={off || undefined} aria-busy={busy === id || undefined}
+        onClick={() => { if (!item.selected) void act(id, { action: 'select', row: { section, name: item.name, occurrence: item.occurrence } }) }}>
         <span className={`dlg-mark ${tone}`} aria-hidden="true">{item.mark}</span>
         <span className="dlg-row-text"><strong>{item.name}</strong>{(item.status || item.updated) && <small>{[item.status, item.updated].filter(Boolean).join(' · ')}</small>}</span>
-        {item.selected && !item.open_refusal && <span className="dlg-row-go" aria-hidden="true">{busy === key ? '…' : 'Open'}</span>}
       </button>
     </li>
   }
@@ -101,17 +95,14 @@ export function CommandCenterCard({ center, disabled, onAction }: { center: Comm
   return <div className="dlg-card cc-card">
     {filters}
     {center.group && <p className="dlg-text dim cc-group">Grouped by {center.group.toLowerCase()}
-      <button type="button" className="cc-link" aria-disabled={off || undefined} aria-busy={busy === 'group' || undefined} onClick={() => void act('group', { action: 'group' })}>{busy === 'group' ? 'Changing…' : 'Change'}</button></p>}
+      <button type="button" className="cc-link" aria-describedby={how} onClick={onTerminal}>Change <kbd>G</kbd></button></p>}
     {/* The keys come before the list: the dock is short, and Back to chat must show without scrolling. */}
     <div className="info-actions dlg-actions cc-actions" role="group" aria-label="Task actions">
-      {button('open', selected ? `Open “${selected.row.name}”` : 'Open task', 'Enter', selected && !refusal ? { action: 'open', row: { section: selected.section, name: selected.row.name, occurrence: selected.row.occurrence }, digest: center.digest, identity: details?.identity ?? null } : null, true, refusal ? `${why}-open` : undefined)}
-      {/* Off until Codex exposes the marked task's folder (B880): the server says why, and the terminal starts it. */}
-      {button('new', 'New task', 'N', null, false, `${why}-new`)}
-      {center.back && button('back', 'Back to chat', 'Esc', { action: 'back' })}
+      {key('open', selected ? `Open “${selected.row.name}”` : 'Open task', 'Enter')}
+      {key('new', 'New task', 'N')}
+      {center.back && key('back', 'Back to chat', 'Esc')}
     </div>
-    {/* Why a key is off, next to the keys. */}
-    {refusal && <p id={`${why}-open`} className="dlg-text dim cc-why">{refusal}</p>}
-    {center.new_refusal && <p id={`${why}-new`} className="dlg-text dim cc-why">{center.new_refusal}</p>}
+    {note}
     {error}
     <div className={details ? "cc-body" : "cc-body solo"}>
       <ul ref={list} className="dlg-list cc-list" aria-label={filter ? `Tasks: ${filter}` : 'Tasks'} onKeyDown={rovingRows} onFocus={roving.onFocus}>
@@ -123,8 +114,10 @@ export function CommandCenterCard({ center, disabled, onAction }: { center: Comm
             : <><span className="cc-section">{section.title}</span> <span className="cc-count">{section.total !== section.count ? `${section.count} of ${section.total}` : section.count}</span></>}</li>,
           ...section.rows.map(item => row(section.title, item))])}
         {center.more_below && scroll('Down')}
-        {center.show_more && <li className="dlg-more"><button type="button" data-row="more" tabIndex={tab('more')} className={center.show_more.selected ? 'current' : ''} aria-current={center.show_more.selected || undefined}
-          aria-disabled="true" aria-busy={center.show_more.loading || undefined}>{center.show_more.loading ? 'Codex is loading more tasks…' : 'More tasks: show them in the terminal view'}</button></li>}
+        {/* Codex loads the next page with Enter on this row, and Enter opens a task if the cursor moved: the terminal does it. */}
+        {center.show_more && <li className="dlg-more"><button type="button" data-row="more" tabIndex={tab('more')} className={`cc-term${center.show_more.selected ? ' current' : ''}`}
+          aria-current={center.show_more.selected || undefined} aria-busy={center.show_more.loading || undefined} aria-describedby={how} onClick={onTerminal}>
+          <SquareTerminal size={14} aria-hidden="true" /><span>{center.show_more.loading ? 'Codex is loading more tasks…' : 'Show more tasks'}</span>{!center.show_more.loading && <kbd>Enter</kbd>}</button></li>}
       </ul>
       {details && <section className="cc-details" aria-label="Task details">
         <h3 className="dlg-heading">{details.title}</h3>
@@ -135,6 +128,6 @@ export function CommandCenterCard({ center, disabled, onAction }: { center: Comm
         </dl>
       </section>}
     </div>
-    <p className="dlg-text dim dlg-help">{center.back ? 'Click a task to mark it and see its details. To open a task, use the terminal view.' : 'This tab has no open conversation yet. Open or start a task in the terminal view.'}</p>
+    <p className="dlg-text dim dlg-help">{center.back ? 'Click a task to mark it and see its details.' : 'This tab has no open conversation yet. Click a task to see its details.'}</p>
   </div>
 }

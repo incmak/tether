@@ -132,16 +132,16 @@ export function ChoiceDock({ approval, attention, plan, agent, disabled, onChoos
   }
   // Codex's full-screen task list (/agents or ←): its filters, tasks and keys as controls. It does not ask for an answer.
   const center = !approval && !plan && attention?.reason === 'command-center' ? attention.center : undefined
-  if (!approval && !plan && attention?.reason === 'command-center' && !(center && onCenter)) return <section ref={root} className="choice-dock dialog-dock open" aria-label={`${agent} · Agent command center`}>
+  if (!approval && !plan && attention?.reason === 'command-center' && !(center && onCenter && onOpenTerminal)) return <section ref={root} className="choice-dock dialog-dock open" aria-label={`${agent} · Agent command center`}>
     <div className="choice-head"><span className="choice-mark" />{agent} · Agent command center</div>
     {/* The server could not read this layout (a new Codex version, or a narrow pane). It offers no keys: none would be checked. */}
     <p className="choice-text">Tether cannot read this command center. Use the terminal to pick a task.</p>
     <pre className="panel-pre info-body" tabIndex={0} aria-label="Command center text">{attention.text.replace(/\s+$/, '')}</pre>
     {onOpenTerminal && <div className="choice-keys"><button type="button" onClick={onOpenTerminal}>Open terminal</button></div>}
   </section>
-  if (center && onCenter) return <section ref={root} className="choice-dock dialog-dock open" aria-label={`${agent} · ${center.state === 'locked' ? 'Conversation open elsewhere' : 'Agent command center'}`}>
+  if (center && onCenter && onOpenTerminal) return <section ref={root} className="choice-dock dialog-dock open" aria-label={`${agent} · ${center.state === 'locked' ? 'Conversation open elsewhere' : 'Agent command center'}`}>
     <div className="choice-head"><span className="choice-mark" />{agent} · {center.state === 'locked' ? 'Conversation open elsewhere' : 'Agent command center'}</div>
-    <CommandCenterCard center={center} disabled={disabled} onAction={onCenter} />
+    <CommandCenterCard center={center} disabled={disabled} onAction={onCenter} onTerminal={onOpenTerminal} />
   </section>
   if (dialog) return <section ref={root} className="choice-dock dialog-dock open" aria-label={`${agent} · ${dialog.title}`}>
     <div className="choice-head"><span className="choice-mark" />{agent} · {dialog.title}</div>

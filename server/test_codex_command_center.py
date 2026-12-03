@@ -1,14 +1,12 @@
 import unittest_isolated  # noqa: F401
 
 from collections import deque
-from contextlib import contextmanager
 import hashlib
 import io
 import json
 import os
 from pathlib import Path
 import re
-import subprocess
 import tempfile
 import threading
 import time
@@ -30,7 +28,8 @@ ENTRY = {'id': '%832', 'agent': 'codex', 'agent_version': '0.172.0', 'thread': '
 REPLY = {'section': '/tmp/agent-00000/s/000000000000/scratchpad/b832-codex/', 'name': 'Reply ready', 'occurrence': 0}
 ASSESS = {'section': '~/apps/tether', 'name': 'Assess agent decision evidence', 'occurrence': 0}
 DIVIDER = '\x1b[2m│\x1b[0m'
-OPEN_REFUSAL = center.OPEN_REFUSAL
+ARROW_ONLY_REFUSAL = ('Tether sends only arrow keys here: another terminal client could change the screen before '
+                      'a key arrives. Use the terminal view. (Codex 0.172.0)')
 
 
 def frame(stem):
@@ -63,7 +62,6 @@ class ParseTests(unittest.TestCase):
         loading = center.parse(frame('loading_more_120'))
         self.assertEqual(loading['show_more'], {'selected': True, 'loading': True})
         self.assertEqual([(group['count'], group['total']) for group in loading['sections']], [(1, 5)])
-        self.assertEqual(loading['sections'][0]['rows'][0]['open_refusal'], OPEN_REFUSAL)
 
     def test_every_capture(self):
         # stem: (group, selected filter, rows per section, task cursor, Show more selected, details, back, scroll)
@@ -434,7 +432,6 @@ class Replay:
         send = command[-1].split()
         assert send[:3] == ['send-keys', '-t', pane] and len(send) == 4, command
         key = send[-1]
-        assert key in {'Up', 'Down', 'Tab', 'BTab', 'Enter', 'Escape', 'n', 'g', 'r', 'f'}, command
         self.guarded_keys.append(key)
         if len(self.keys) == self.copy_mode_after:
             return SimpleNamespace(stdout='in-mode\n')
@@ -468,43 +465,47 @@ class ActionTests(unittest.TestCase):
             self.action(replay, 'select', row=REPLY)
         self.assertEqual(replay.keys, ['Down'])
 
-    def test_open_is_refused_on_every_list_with_no_key(self):
-        # The screen shows no task id, so no frame proves which thread Enter activates. Reviewer replays: a complete
-        # unfiltered list where two same-title tasks swap status (Ready and Inactive groups); a complete list whose
-        # only task is replaced by another with the same title; a Ready filter hiding a twin; Show more and loading.
-        lines = frame('all_80').splitlines()
-        lines[1] = lines[1].replace('\x1b[1;4m All 21 ', '\x1b[2m All 21 ').replace('\x1b[2m Ready 1 ', '\x1b[1;4m Ready 1 ')
-        ready_filter = selected('\n'.join(lines[:4] + [lines[26].replace('  2\x1b[0m', '  1 of 2\x1b[0m'), lines[27]]
-                                          + [''] * 33 + lines[39:]), 'Run sleep command')
-        sleep_row = {'section': '/tmp/agent-00000/s/000000000000/scratchpad/b832-codex/', 'name': 'Run sleep command',
-                     'occurrence': 0}
-        for label, screen, row in (
-            ('complete unique list', complete_frame('all_120'), REPLY),
-            ('ready filter hides a twin', ready_filter, sleep_row),
-            ('show more', frame('all_120'), REPLY),
-            ('loading more', frame('loading_more_120'), REPLY),
-        ):
-            with self.subTest(label=label):
-                self.assertTrue(all(task['open_refusal'] == center.OPEN_REFUSAL
-                                    for section in center.parse(screen)['sections'] for task in section['rows']))
-                replay = Replay(screen, screen, frame('chat_after_new_120'))
-                with self.assertRaisesRegex(center.Changed, re.escape(center.OPEN_REFUSAL) + r'.*Codex 0\.172\.0'):
-                    self.action(replay, 'open', row=row, digest=center.parse(screen)['digest'])
-                self.assertEqual((replay.keys, replay.captures), ([], 0))
-    def test_new_is_refused_with_no_key(self):
-        # Codex takes New's folder from stored thread metadata, which no screen or disk check proves (rounds 8-12):
-        # any New request is refused before any capture or key, on any screen, with or without a folder.
-        for screen, body in (('all_120', {'folder': REPLY['section'].rstrip('/')}), ('cursor_up2_120', {'folder': '/srv/work/apps/tether'}),
-                             ('reference_no_thread_120', {'folder': '/srv/work/apps/tether-wt/b774-auto-grant-cap'}),
-                             ('all_80', {'folder': '/srv/work'})):
-            with self.subTest(screen=screen):
-                parsed = center.parse(frame(screen))
-                self.assertEqual(parsed['new_refusal'], 'Start a new task in the terminal view.')
-                replay = Replay(frame(screen), frame('chat_after_new_120'))
-                with self.assertRaisesRegex(center.Changed, r'Codex 0\.172\.0 starts a new task in\. Start a new task in the '
-                                                            r'terminal view\.$'):
-                    self.action(replay, 'new', **body)
-                self.assertEqual((replay.keys, replay.captures), ([], 0))
+    def test_non_arrow_actions_refuse_before_capturing_or_sending(self):
+        cases = (
+            ('open', 'list', 'all_120', {'row': REPLY}, ()),
+            ('open', 'list', 'loading_more_120', {'row': dict(REPLY, name='Reply fixture')}, ()),
+            ('new', 'list', 'cursor_up2_120', {'folder': '/srv/work/apps/tether'}, ()),
+            ('more', 'list', 'cursor_show_more_120', {}, ()),
+            ('more', 'list', 'loading_more_120', {}, ()),
+            ('filter', 'list', 'all_120', {'name': 'Inactive'}, ('filter_inactive_120',)),
+            ('group', 'list', 'all_120', {}, ('group_directory_scrolled_120',)),
+            ('back', 'list', 'all_120', {}, ('chat_after_new_120',)),
+            ('close', 'help', 'help_120', {}, ('all_120',)),
+            ('fork', 'locked', 'thread_locked_120', {}, ()),
+            ('retry', 'locked', 'thread_locked_120', {}, ('thread_locked_120',)),
+            ('center', 'locked', 'thread_locked_120', {}, ('all_120',)),
+        )
+        self.assertEqual({case[0] for case in cases}, center.ACTIONS - {'select', 'scroll'})
+        for action, state, screen, fields, after in cases:
+            with self.subTest(action=action, screen=screen):
+                before = frame(screen)
+                body = dict(session=ENTRY['id'], thread=ENTRY['thread'], action=action, state=state,
+                            digest=center.parse(before)['digest'], **fields)
+                center.validate(body)
+                replay = Replay(before, *(frame(stem) for stem in after))
+                with self.assertRaises(center.Changed) as exc:
+                    center.act(ENTRY, body, run=replay, sleep=lambda _: None)
+                self.assertEqual(str(exc.exception), ARROW_ONLY_REFUSAL)
+                self.assertEqual((replay.guarded_keys, replay.keys, replay.captures), ([], [], 0))
+
+    def test_select_and_scroll_send_only_up_and_down(self):
+        select = Replay(frame('cursor_up2_120'), frame('all_120'))
+        self.action(select, 'select', row=REPLY)
+        edge = frame('scroll_edge_120')
+        scroll = Replay(edge, edge, frame('scroll_after_up_120'))
+        self.action(scroll, 'scroll', direction='Up')
+        self.assertEqual(set(select.guarded_keys + scroll.guarded_keys), {'Up', 'Down'})
+
+    def test_scroll_rejects_non_arrow_direction_before_capture(self):
+        replay = Replay(frame('scroll_edge_120'))
+        with self.assertRaisesRegex(center.Changed, 'Choose a scroll direction'):
+            self.action(replay, 'scroll', direction='Enter')
+        self.assertEqual((replay.guarded_keys, replay.captures), ([], 0))
 
     def test_scroll_marks_the_edge_row_then_moves_past_it(self):
         # Live 0.172.0: the cursor on the top visible row of a scrolled list, then one Up shows the row above it.
@@ -523,15 +524,6 @@ class ActionTests(unittest.TestCase):
             self.action(replay, 'scroll', direction='Up')
         self.assertEqual(replay.keys, [])
 
-    def test_filter_uses_both_shortest_directions(self):
-        original = frame('all_120')
-        reverse = Replay(original, frame('filter_inactive_120'))
-        self.action(reverse, 'filter', name='Inactive', digest='0' * 64)
-        self.assertEqual(reverse.keys, ['BTab'])
-        forward = Replay(original, frame('filter_needs_you_120'), frame('filter_working_120'))
-        self.action(forward, 'filter', name='Working')
-        self.assertEqual(forward.keys, ['Tab', 'Tab'])
-
     def test_copy_mode_before_second_key_stops_the_action(self):
         start = selected(frame('cursor_show_more_120'), 'Review evidence and decide')
         replay = Replay(start, frame('cursor_up2_120'), frame('all_120'), copy_mode_after=1)
@@ -539,62 +531,17 @@ class ActionTests(unittest.TestCase):
             self.action(replay, 'select', row=REPLY)
         self.assertEqual(replay.guarded_keys, ['Down', 'Down'])
         self.assertEqual(replay.keys, ['Down'])
-    def test_more_and_fork_send_no_key(self):
-        # The reviewer's replay: another client moves the cursor from Show more to a task between Tether's check and its
-        # Enter, and Enter opens that task. f has the same gap on the lock screen. Both refuse before any capture or key.
-        for action, state, screen, text in (
-            ('more', 'list', 'cursor_show_more_120', 'loads more tasks with Enter'),
-            ('more', 'list', 'loading_more_120', 'loads more tasks with Enter'),
-            ('fork', 'locked', 'thread_locked_120', 'forks with f'),
+
+    def test_arrow_actions_refuse_wrong_state_or_unrecognized_screen(self):
+        for screen, state, version, message in (
+            ('help_120', 'list', '0.173.0', r'command center changed.*Codex 0\.173\.0.*checked against Codex 0\.172\.0'),
+            ('narrow_60', 'list', None, r'did not match.*this Codex version.*checked against Codex 0\.172\.0'),
+            ('thread_locked_120', 'locked', '0.172.0', r'does not offer.*Codex 0\.172\.0'),
         ):
-            with self.subTest(action=action, screen=screen):
-                replay = Replay(frame(screen), frame('all_120'), frame('chat_after_new_120'))
-                with self.assertRaisesRegex(center.Changed, text + r'.*Use the terminal view for Codex 0\.172\.0'):
-                    self.action(replay, action, state)
-                self.assertEqual((replay.keys, replay.captures), ([], 0))
-
-    def test_group_back_and_close(self):
-        home, chat = frame('all_120'), frame('chat_after_new_120')
-        for action, state, before, after, key in (
-            ('group', 'list', home, frame('group_directory_scrolled_120'), 'g'),
-            ('back', 'list', home, chat, 'Escape'),
-            ('close', 'help', frame('help_120'), home, 'Escape'),
-        ):
-            with self.subTest(action=action):
-                replay = Replay(before, after)
-                self.action(replay, action, state)
-                self.assertEqual(replay.keys, [key])
-        replay = Replay(frame('no_thread_120'))
-        with self.assertRaisesRegex(center.Changed, r'does not offer Esc.*Codex 0\.172\.0'):
-            self.action(replay, 'back')
-        self.assertEqual(replay.keys, [])
-
-    def test_retry_while_still_locked(self):
-        locked = frame('thread_locked_120')
-        replay = Replay(locked, locked)
-        self.action(replay, 'retry', 'locked')
-        self.assertEqual(replay.keys, ['r'])
-
-    def test_locked_actions(self):
-        chat = frame('chat_after_new_120')
-        for action, key, after in (('retry', 'r', chat), ('center', 'Escape', frame('all_120'))):
-            with self.subTest(action=action):
-                replay = Replay(frame('thread_locked_120'), after)
-                self.action(replay, action, 'locked')
-                self.assertEqual(replay.keys, [key])
-
-    def test_wrong_state_incomplete_screen_and_wrong_action_send_no_keys(self):
-        for screen, state, action, version, text in (
-            ('help_120', 'list', 'new', '0.173.0', 'Codex 0.173.0.*checked against Codex 0.172.0'),
-            ('narrow_60', 'list', 'new', None, 'this Codex version.*checked against Codex 0.172.0'),
-            ('thread_locked_120', 'locked', 'group', '0.172.0', 'does not offer'),
-            ('all_120', 'list', 'x', '0.172.0', 'does not offer'),
-        ):
-            with self.subTest(screen=screen, action=action), patch.object(
-                    terminal_input, '_codex_package_version', return_value=None):
+            with self.subTest(screen=screen), patch.object(terminal_input, '_codex_package_version', return_value=None):
                 replay = Replay(frame(screen))
-                with self.assertRaisesRegex(center.Changed, text):
-                    self.action(replay, action, state, entry=dict(ENTRY, agent_version=version))
+                with self.assertRaisesRegex(center.Changed, message):
+                    self.action(replay, 'select', state, entry=dict(ENTRY, agent_version=version), row=REPLY)
                 self.assertEqual(replay.keys, [])
 
 
@@ -651,9 +598,11 @@ class VerifyTests(unittest.TestCase):
 
 
 class RouteTests(unittest.TestCase):
-    def post(self, *, entry=ENTRY, failure=None, headers=None, denied=False, switch_to=None, **body):
-        payload = json.dumps({'session': ENTRY['id'], 'thread': ENTRY['thread'], 'action': 'group',
-                              'state': 'list', **body}).encode()
+    def post(self, *, entry=ENTRY, failure=None, headers=None, denied=False, replay=None, **body):
+        request = {'session': ENTRY['id'], 'thread': ENTRY['thread'], 'action': 'select', 'state': 'list', **body}
+        if request['action'] == 'select':
+            request.setdefault('row', REPLY)
+        payload = json.dumps(request).encode()
         handler = object.__new__(server.Handler)
         handler.path = '/mobile/api/command-center'
         handler.rfile = io.BytesIO(payload)
@@ -663,33 +612,17 @@ class RouteTests(unittest.TestCase):
         handler.deny = Mock(return_value=denied)
         lock = threading.Lock()
         calls = []
-        live_entry = entry
+        actual_act = center.act
 
         def initial_sessions():
             self.assertFalse(lock.locked())
-            return [live_entry]
-
-        @contextmanager
-        def send_lock():
-            nonlocal live_entry
-            if switch_to is not None:
-                live_entry = switch_to
-            with lock:
-                yield
+            return [entry]
 
         def verify(config, *, conversation=True):
             self.assertTrue(lock.locked())
             self.assertEqual(config, entry)
             self.assertFalse(conversation)  # a pane on the command center has no conversation to prove
             calls.append('verify')
-
-        def recheck(config, run):
-            self.assertTrue(lock.locked())
-            self.assertEqual(config, entry)
-            calls.append('recheck')
-            if isinstance(live_entry, Exception):
-                raise live_entry
-            return live_entry
 
         def act(config, supplied):
             self.assertTrue(lock.locked())
@@ -698,10 +631,11 @@ class RouteTests(unittest.TestCase):
             calls.append('act')
             if failure:
                 raise failure
+            if replay is not None:
+                actual_act(config, supplied, run=replay, sleep=lambda _: None)
 
         with patch.object(server, 'current_sessions', initial_sessions), patch.object(server, 'verify', verify), \
-                patch.object(server, 'codex_recheck', recheck), \
-                patch.object(server, 'SEND_LOCK', send_lock()), patch.object(center, 'act', act):
+                patch.object(server, 'SEND_LOCK', lock), patch.object(center, 'act', act):
             handler.do_POST()
         handler.deny.assert_called_once()
         return handler.respond.call_args.args if handler.respond.called else None, calls
@@ -724,49 +658,27 @@ class RouteTests(unittest.TestCase):
             {'action': 'select', 'row': dict(REPLY, section='\x1b')},
             {'action': 'select', 'row': dict(REPLY, name='ready\x00')},
             {'action': 'select', 'row': dict(REPLY, other='x')},
+            {'action': 'scroll', 'direction': 'Enter'},
         ):
             with self.subTest(body=body):
                 response, calls = self.post(**body)
                 self.assertEqual(response[0], 400)
                 self.assertEqual(calls, [])
 
-    def test_open_identity_and_new_folder_payloads(self):
+    def test_legacy_non_arrow_payloads_return_conflict(self):
         for body in (
             {'action': 'open', 'row': REPLY, 'digest': '0' * 64},
             {'action': 'open', 'row': REPLY, 'digest': '0' * 64, 'identity': None},
             {'action': 'open', 'row': REPLY, 'digest': 'aF' * 32, 'identity': 'aF' * 32},
             {'action': 'new', 'folder': '/srv/work'},
+            {'action': 'fork', 'state': 'locked'},
+            {'action': 'retry', 'state': 'locked'},
         ):
             with self.subTest(body=body):
-                self.assertEqual(self.post(**body), ((200, {'accepted': True}), ['verify', 'act']))
-
-    def test_fork_and_retry_recheck_the_conversation_inside_the_lock(self):
-        error = {'error': 'This tab changed conversations. Reload it before you try again.'}
-        for action in ('fork', 'retry'):
-            with self.subTest(action=action):
-                self.assertEqual(self.post(action=action, state='locked', switch_to=dict(ENTRY, thread='other')),
-                                 ((409, error), ['verify', 'recheck']))
-                self.assertEqual(self.post(action=action, state='locked', switch_to=dict(ENTRY, pending_conversation=True)),
-                                 ((409, error), ['verify', 'recheck']))
-                # The reviewer's case: the same thread, but only a guess names it.
-                unproven = {'error': 'Tether cannot confirm which Codex conversation this tab shows. Use the terminal view.'}
-                for live in (dict(ENTRY, codex_binding='guess', codex_unresolved=True), dict(ENTRY, codex_binding='guess'),
-                             dict(ENTRY, codex_binding='title', codex_unresolved=True), ENTRY):
-                    self.assertEqual(self.post(action=action, state='locked', switch_to=live),
-                                     ((409, unproven), ['verify', 'recheck']))
-                for failure in (OSError('no /proc'), subprocess.TimeoutExpired('tmux', 5), ValueError('bad pane')):
-                    self.assertEqual(self.post(action=action, state='locked', switch_to=failure),
-                                     ((409, {'error': 'Tether could not check the Codex conversation. Try again.'}),
-                                      ['verify', 'recheck']))
-                for binding in ('open', 'title'):
-                    self.assertEqual(self.post(action=action, state='locked', switch_to=dict(ENTRY, codex_binding=binding)),
-                                     ((200, {'accepted': True}), ['verify', 'recheck', 'act']))
-
-    def test_navigation_does_not_recheck_the_conversation(self):
-        for body in ({'action': 'filter', 'name': 'Ready'}, {'action': 'new', 'folder': '/srv/work'}):
-            with self.subTest(body=body):
-                self.assertEqual(self.post(switch_to=dict(ENTRY, thread='other'), **body),
-                                 ((200, {'accepted': True}), ['verify', 'act']))
+                replay = Replay()
+                self.assertEqual(self.post(replay=replay, **body),
+                                 ((409, {'error': ARROW_ONLY_REFUSAL}), ['verify', 'act']))
+                self.assertEqual((replay.guarded_keys, replay.captures), ([], 0))
 
     def test_auth_origin_header_pane_agent_and_thread(self):
         self.assertEqual(self.post(denied=True), (None, []))

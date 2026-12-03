@@ -1,4 +1,5 @@
 import { TaskChips } from './TaskChips'
+import { onShowTerminal, terminalPanes } from './terminalView'
 import { TaskNeeds } from './TaskNeeds'
 import { taskChildren, taskOf } from './taskTree'
 import { RetryButton } from './Retry'
@@ -9,7 +10,7 @@ import { terminalText } from './terminalText'
 import { ShellOutput } from './ShellOutput'
 import { ContinueWith } from './ContinueWith'
 import { shellCommand } from './shellCommand'
-import { Fragment, memo, useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from 'react'
+import { Fragment, memo, useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, useEffectEvent } from 'react'
 import type { ReactNode } from 'react'
 import { useWords } from './words'
 import { ArrowDown, Ban, CalendarClock, Paperclip, ArrowLeftRight, Blocks, GitFork, Check, ChevronDown, ChevronRight, Clock3, Columns2, CornerDownRight, Gauge, Info, Layers, Maximize2, Menu, MessageSquare, Minimize2, MoreHorizontal, PanelTop, Pencil, Pin, PinOff, Redo2, RefreshCw, RotateCcw, Rows2, Search, Server, Settings2, Shield, ShieldAlert, SquareTerminal, Target, Terminal, TriangleAlert, Undo2, WifiOff, X, Zap } from 'lucide-react'
@@ -268,8 +269,6 @@ function afterTranscript(item: Pending, data: ChatData): Pending | null {
   return { ...item, text: images.rest, key, seen: matches(data.messages, key), thread: data.thread,
     failed: 'Image delivered, but the message text was not sent.', offline: false, recoveredImageText: true }
 }
-// Panes shown as a live terminal; kept for the visit so switching panes and back keeps the mode.
-const terminalPanes = new Set<string>()
 
 // ttyd's page exposes its xterm.js terminal as window.term. Only the parts used here.
 const PREVIEW_HOLD_MS = 1600  // longer than one 1.5 s poll, so one stray sample in polling mode stays hidden too
@@ -763,6 +762,10 @@ export function Chat({ inWorkspace, compactChrome = false, tablet = false, showT
   useEffect(() => { tabs.current?.querySelector<HTMLElement>('[aria-selected="true"]')?.scrollIntoView({ inline: 'nearest', block: 'nearest' }) }, [pane.id])
   const content = useRef<HTMLDivElement>(null)
   const restore = useRef(scrollByPane.get(pane.id) ?? null)
+  // Quick Reply's command center buttons open this pane's terminal view while its chat is open. showTerminal() has
+  // marked the pane already. The chat goes back to the bottom afterwards: an effect may not change the saved place.
+  const showTerm = useEffectEvent(() => setTermState(true))
+  useEffect(() => onShowTerminal(pane.id, showTerm), [pane.id])
   const sticky = useRef(scrollByPane.get(pane.id)?.bottom ?? true)
   const anchor = useRef<{ height: number; top: number } | null>(null)
   const reading = useRef<{ width: number; anchor: ReadingAnchor | null; restoredTop: number | null }>({

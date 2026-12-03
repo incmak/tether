@@ -22,7 +22,7 @@ import zlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, quote, unquote, urlsplit
 
-from agents import claude_consume, claude_snapshot, codex_recheck, discover, usage
+from agents import claude_consume, claude_snapshot, discover, usage
 from agents import records
 import agents
 import audit
@@ -4200,22 +4200,6 @@ class Handler(BaseHTTPRequestHandler):
                         # The command center shows no conversation (from the trust prompt it has none, and Codex then
                         # titles the pane with the project only). Verify the process and pane for every key.
                         verify(config, conversation=False)
-                        if body['action'] in ('fork', 'retry'):
-                            try:
-                                live = codex_recheck(config, subprocess.run)
-                            except (OSError, subprocess.SubprocessError, ValueError):
-                                self.respond(409, {'error': 'Tether could not check the Codex conversation. Try again.'})
-                                return
-                            if (live is None or live.get('pending_conversation') or not live.get('thread')
-                                    or live['thread'] != body.get('thread')):
-                                self.respond(409, {'error': 'This tab changed conversations. Reload it before you try again.'})
-                                return
-                            # Same proof as a typed message (terminal_input.verify_codex): a folder or startup guess
-                            # may name another conversation of the same folder.
-                            if live.get('codex_unresolved') or live.get('codex_binding') not in ('open', 'title'):
-                                self.respond(409, {'error': 'Tether cannot confirm which Codex conversation this tab '
-                                                            'shows. Use the terminal view.'})
-                                return
                         codex_command_center.act(config, body)
                 except codex_command_center.Changed as exc:
                     self.respond(409, {'error': str(exc)})

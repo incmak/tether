@@ -115,13 +115,16 @@
 /* A "more" row is a button that scrolls the dialog's list. */
 .dlg-list li.dlg-more { padding: 0; }
 .dlg-list .dlg-more button { min-height: var(--control-lg); align-items: center; padding: 6px 12px; color: var(--accent-ink); font-size: 13px; }
-.dlg-list .dlg-more button[aria-disabled="true"] { color: var(--muted); cursor: default; }
+.cc-term { display: inline-flex; align-items: center; gap: 6px; }
+.cc-term > svg { flex: none; color: var(--muted); }
+.dlg-list .dlg-more button.cc-term { width: 100%; }
+.dlg-list .dlg-more button.cc-term kbd { margin-left: auto; }
 /* The action a second click on the marked row runs. */
 .dlg-row-go { margin-left: auto; align-self: center; flex-shrink: 0; padding: 2px 8px; border: 1px solid var(--line); border-radius: 999px; color: var(--muted); font-size: 12px; white-space: nowrap; }
 /* Codex's agent command center card: filter tabs, the task list and, when the card is wide, the details beside it. */
 .cc-card { container-type: inline-size; }
 .cc-count { color: var(--muted); font-weight: 400; font-variant-numeric: tabular-nums; }
-.cc-filters button[aria-selected="true"] .cc-count { color: var(--text); }
+.cc-filters button[aria-current="true"] .cc-count { color: var(--text); }
 /* Help open: the same chips as plain text. Codex ignores the filter keys there. */
 .cc-static { margin: 0; }
 .cc-static > span { flex: none; display: inline-flex; align-items: center; gap: 4px; min-height: 28px; padding: 0 10px; color: var(--muted); font-size: 12.5px; }

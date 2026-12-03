@@ -20,34 +20,18 @@ TITLE = 'Agent command center'
 LOCK_TEXT = 'This conversation is open in another app'
 LOCK_NEXT = 'Close it there and press R to continue here.'
 LOCK_KEYS = '   r retry   f fork   ←/esc command center   ^c/q exit   ^t transcript'
-# Open is off on every list (B832 review rounds 3-6). Codex 0.172.0 opens the thread id under its cursor, and the
-# screen shows no id: a row's title, status and group are not task identity. Codex updates status and membership on
-# its own (agents_overview_threads.rs), so a same-title task can take the row's place on any list, complete or not,
-# with an equal digest. Its store cannot prove the count either (live rows without a store row, late renames). B871
-# restores Open with a verified thread id through a channel that does not use the screen.
-OPEN_REFUSAL = 'Codex shows no task ID here, so Tether cannot open a task safely. Open it in the terminal view.'
-# New is off too (B832 review rounds 8-12). Codex starts a new task in the marked task's folder, which it takes from
-# stored thread metadata (agents_overview.rs 582-611), not from the screen. Wraps drop spaces, the renderer drops
-# zero-width characters, and a folder renamed on disk keeps its old stored path, so no screen or disk check proves the
-# folder. A stable binding would need Codex to expose the marked task's folder or thread id through a channel that
-# does not use the screen (backlog B880).
-NEW_REFUSAL = 'Start a new task in the terminal view.'
-# Show more and Fork are off as well (B832 review 13). tmux cannot check the screen and send a key in one step, so
-# another client can move the cursor or leave the lock screen in between. Codex loads the next page only with Enter,
-# Right or Ctrl+L on Show more, and each of those opens the task under the cursor if the cursor moved
-# (agents_overview_view.rs 422-432). f forks the locked conversation on the lock screen, but on the task list it forks
-# the marked task (agents_overview_view.rs 771-875). The other keys stay: on any command center screen they move the
-# cursor, switch a filter or group, open a prompt or leave, and none writes to a task.
-UNSAFE_KEYS = {
-    'more': 'Codex loads more tasks with Enter, which opens the task under the cursor if the cursor moved first',
-    'fork': 'Codex forks with f, which forks the marked task instead if the lock screen closed first',
-}
+# tmux cannot check the screen and send a key in one step. On every screen one foreign key can reach, Up and Down
+# only move a cursor or selection, or recall history into an empty composer (AUDIT-keys-r14.md).
+# Enter opens the task under a moved cursor, Tab submits or queues a chat draft, Esc interrupts a running turn,
+# Shift+Tab switches Default/Plan, r can grant an approval, f forks the marked task, and n starts a task in a
+# folder only stored thread data proves. B871 (Open by thread id) and B880 (New/More/Fork binding) bring those
+# controls back through a channel that does not use the screen.
+ARROW_ACTIONS = {'select', 'scroll'}
+ARROW_KEYS = ('Up', 'Down')
 FILTER_NAMES = ('All', 'Needs you', 'Working', 'Ready', 'Inactive')
 STATES = {'list', 'help', 'locked'}
 ROW_ACTIONS = {'select', 'open'}
-LIST_ACTIONS = ROW_ACTIONS | {'filter', 'group', 'more', 'new', 'back', 'scroll'}
-LOCK_ACTIONS = {'retry': 'r', 'fork': 'f', 'center': 'Escape'}
-ACTIONS = LIST_ACTIONS | {'close'} | LOCK_ACTIONS.keys()
+ACTIONS = ARROW_ACTIONS | {'open', 'new', 'more', 'fork', 'filter', 'group', 'back', 'retry', 'center', 'close'}
 HELP = (
     'Task shortcuts',
     'Navigate Tasks View',
@@ -74,7 +58,6 @@ FIELD = re.compile(r'([A-Z][\w /()-]*): (\S.*)')
 HEX_DIGEST = re.compile(r'[a-fA-F0-9]{64}')
 STEP = .15
 SETTLE = 10
-LEAVE = 40           # looks (6 s) for the screen after a key that leaves the list: Open loads the conversation first
 
 _refusals = set()
 _refusal_lock = threading.Lock()
@@ -111,8 +94,7 @@ def _frame(state, group=None, filters=None, *, sections=None, more_above=False, 
     layout = [(section['title'], [(row['name'], row['status']) for row in section['rows']]) for section in sections]
     digest = hashlib.sha256(json.dumps([state, group, selected, layout], ensure_ascii=True).encode()).hexdigest()
     return dict(state=state, group=group, filters=filters, sections=sections, more_above=more_above,
-                more_below=more_below, show_more=show_more, details=details, back=back, digest=digest, message=message,
-                new_refusal=None)
+                more_below=more_below, show_more=show_more, details=details, back=back, digest=digest, message=message)
 
 
 def _details(rows):
@@ -268,13 +250,8 @@ def _list(rows, group, filters, footer):
         return 'Task details without a heading'
     else:
         details = None
-    center = _frame('list', group, filters, sections=sections, more_above=scroll == '↑', more_below=more_below,
-                    show_more=show_more, details=details, back=bool(footer[1]))
-    for section in sections:
-        for row in section['rows']:
-            row['open_refusal'] = OPEN_REFUSAL
-    center['new_refusal'] = NEW_REFUSAL
-    return center
+    return _frame('list', group, filters, sections=sections, more_above=scroll == '↑', more_below=more_below,
+                  show_more=show_more, details=details, back=bool(footer[1]))
 
 
 def _parse(styled_frame):
@@ -359,7 +336,7 @@ def validate(body):
     session, thread = body.get('session'), body.get('thread')
     if not isinstance(session, str) or not re.fullmatch(r'%[0-9]+', session) or (thread is not None and not _clean(thread)):
         raise ValueError('Select a Codex tab.')
-    # Open must name the list it was picked from: act() refuses Enter when the loaded rows changed.
+    # Keep validating the older card's payload so act() can return the action refusal.
     if ('digest' in body or action == 'open') and (not isinstance(body.get('digest'), str) or not HEX_DIGEST.fullmatch(body['digest'])):
         raise ValueError('Invalid command center digest.')
     identity = body.get('identity')
@@ -367,7 +344,7 @@ def validate(body):
         raise ValueError('Invalid command center identity.')
     if action == 'new' and not _clean(body.get('folder')):
         raise ValueError('Check the folder on the New button.')
-    if action == 'scroll' and body.get('direction') not in ('Up', 'Down'):
+    if action == 'scroll' and body.get('direction') not in ARROW_KEYS:
         raise ValueError('Choose a scroll direction.')
     if action == 'filter' and body.get('name') not in FILTER_NAMES:
         raise ValueError('Choose a command center filter.')
@@ -401,10 +378,20 @@ def act(entry, body, run=subprocess.run, sleep=time.sleep):
     action = body['action']
     state = body['state']
 
-    def changed(reason):
+    def changed(reason, *, terminal_hint=True):
         version = terminal_input._agent_version(entry)
         name = f'Codex {version}' if version else 'this Codex version'
-        return Changed(f'{reason.rstrip(".")}. Use the terminal view for {name}.{_version_note(version)}')
+        suffix = f'Use the terminal view for {name}.' if terminal_hint else f'({name})'
+        return Changed(f'{reason.rstrip(".")}. {suffix}{_version_note(version)}')
+
+    if action not in ARROW_ACTIONS:
+        raise changed('Tether sends only arrow keys here: another terminal client could change the screen before '
+                      'a key arrives. Use the terminal view.', terminal_hint=False)
+    if entry['agent'] != 'codex':
+        raise changed('The agent command center requires a Codex pane')
+    direction = body.get('direction')
+    if action == 'scroll' and direction not in ARROW_KEYS:
+        raise changed('Choose a scroll direction')
 
     def capture():
         return run([paths.TMUX, 'capture-pane', '-p', '-e', '-t', entry['id']],
@@ -426,19 +413,13 @@ def act(entry, body, run=subprocess.run, sleep=time.sleep):
         if result.stdout.strip() == 'in-mode':
             raise changed('The terminal is in copy mode. Leave it, then try again')
 
-    def step(key, expected, *, leaving=False):
+    def step(key, expected):
         send_key(key)
-        for _ in range(LEAVE if leaving else SETTLE):
+        for _ in range(SETTLE):
             sleep(STEP)
-            screen = capture()
-            result = _parse(screen)
-            if leaving:
-                if expected(result, screen):
-                    return
-            elif expected(check(result)):
+            result = check(_parse(capture()))
+            if expected(result):
                 return result
-        if leaving:
-            raise changed('Codex did not show the next screen in time. Check the terminal view')
         raise changed('Could not confirm the command center action')
 
     def move(center, target):
@@ -469,70 +450,30 @@ def act(entry, body, run=subprocess.run, sleep=time.sleep):
             center = step('Down' if at < to else 'Up', moved)
         raise changed('Could not move to that task')
 
-    def left_center(result, screen):
-        if isinstance(result, dict):
-            # Retry shows the lock screen again while the other app still holds the task.
-            return result['state'] == 'locked' and action == 'retry'
-        plain = prompt_actions.plain(screen)
-        lines = plain.splitlines()
-        # Retry can ask for the folder. The menu card answers.
-        return terminal_input.codex_composer_ready(plain) or (
-            action == 'retry' and bool(terminal_input.menu_open('codex', lines)))
-
-    if entry['agent'] != 'codex':
-        raise changed('The agent command center requires a Codex pane')
-    if action == 'open':
-        raise changed(OPEN_REFUSAL)  # before any capture or key; an older card can still send it
-    if action in UNSAFE_KEYS:
-        raise changed(UNSAFE_KEYS[action])  # before any capture or key
-    if action == 'new':
-        version = terminal_input._agent_version(entry)
-        name = f'Codex {version}' if version else 'this Codex version'
-        raise Changed(f'Tether cannot verify which folder {name} starts a new task in. {NEW_REFUSAL}'
-                      f'{_version_note(version)}')
     center = check(_parse(capture()))
-    if state == 'locked' and action in LOCK_ACTIONS:
-        expected = (lambda result, _: isinstance(result, dict) and result['state'] == 'list') if action == 'center' else left_center
-        step(LOCK_ACTIONS[action], expected, leaving=True)
-    elif state == 'help' and action == 'close':
-        step('Escape', lambda result, _: isinstance(result, dict) and result['state'] == 'list', leaving=True)
-    elif state != 'list' or action not in LIST_ACTIONS:
+    if state != 'list':
         raise changed('This screen does not offer that command center action')
-    elif action == 'group':
-        step('g', lambda result: result['group'] != center['group'])
-    elif action == 'filter':
-        target = FILTER_NAMES.index(body['name'])
-        current = FILTER_NAMES.index(next(chip['name'] for chip in center['filters'] if chip['selected']))
-        forward = (target - current) % len(FILTER_NAMES)
-        direction = 1 if forward <= len(FILTER_NAMES) // 2 else -1
-        for distance in range(1, min(forward, len(FILTER_NAMES) - forward) + 1):
-            index = (current + direction * distance) % len(FILTER_NAMES)
-            step('Tab' if direction == 1 else 'BTab', lambda result: result['filters'][index]['selected'])
-    elif action == 'scroll':
+    if action == 'scroll':
         # Rows above or below the visible window: mark the edge row, then one more arrow scrolls the list.
         positions = [identity for identity, _ in _positions(center) if identity is not None]
-        if not positions or not center['more_above' if body['direction'] == 'Up' else 'more_below']:
+        if not positions or not center['more_above' if direction == 'Up' else 'more_below']:
             raise changed('There are no more tasks that way')
-        edge = positions[0 if body['direction'] == 'Up' else -1]
+        edge = positions[0 if direction == 'Up' else -1]
         move(center, edge)
         center = check(_parse(capture()))
         tasks = [identity for identity, _ in _positions(center) if identity is not None]
-        flag = 'more_above' if body['direction'] == 'Up' else 'more_below'
+        flag = 'more_above' if direction == 'Up' else 'more_below'
         # The arrow wraps at the ends of the list, so press it only on the edge row while the list says more is there.
-        if not center[flag] or (edge, True) not in _positions(center) or tasks[0 if body['direction'] == 'Up' else -1] != edge:
+        if not center[flag] or (edge, True) not in _positions(center) or tasks[0 if direction == 'Up' else -1] != edge:
             raise changed('The task list changed. Try again.')
 
         def scrolled(result):
             rows = [(identity, selected) for identity, selected in _positions(result) if identity is not None]
             at = next((index for index, (_, selected) in enumerate(rows) if selected), None)
             # The cursor sits on a new row at the same edge: never on Show more, never back at the other end.
-            return at == (0 if body['direction'] == 'Up' else len(rows) - 1) and rows[at][0] != edge
+            return at == (0 if direction == 'Up' else len(rows) - 1) and rows[at][0] != edge
 
-        step(body['direction'], scrolled)
-    elif action == 'select':
+        step(direction, scrolled)
+    else:
         row = body['row']
         move(center, (row['section'], row['name'], row['occurrence']))
-    elif center['back']:
-        step('Escape', left_center, leaving=True)
-    else:
-        raise changed('The agent command center does not offer Esc to return to chat')
