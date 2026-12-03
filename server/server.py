@@ -920,8 +920,8 @@ def sessions(*, allow_stale=True, refresh=False):
             if not refresh and at:
                 if SESSIONS_REFRESHING and allow_stale and age <= SESSIONS_MAX_AGE:
                     return entries
-                if not SESSIONS_REFRESHING and age <= SESSIONS_TTL:
-                    return entries
+                if age <= SESSIONS_TTL:
+                    return entries  # within the one-second freshness, even while a scan (auto_resume) runs
             if SESSIONS_REFRESHING:
                 SESSIONS_LOCK.wait()
                 continue
