@@ -216,7 +216,7 @@ export function CommandHistory({ api }: { api: Api }) {
   const [text, setText] = useState('')
   const [query, setQuery] = useState('')
   const [project, setProject] = useState(ANY)
-  const [page, setPage] = useState<{ query: string; entries: HistoryEntry[]; next: string | null } | null>(null)
+  const [page, setPage] = useState<{ query: string; key: string; entries: HistoryEntry[]; next: string | null } | null>(null)
   const [facets, setFacets] = useState<Facets | null>(null)
   // The load error and the Load more state belong to one query; a new query starts without them.
   const [failure, setFailure] = useState<{ key: string; text: string } | null>(null)
@@ -293,7 +293,7 @@ export function CommandHistory({ api }: { api: Api }) {
         next = more.next ?? null
       }
       if (controller.signal.aborted) return
-      setPage({ query: list, entries, next })
+      setPage({ query: list, key, entries, next })
       setFailure(null)
       if (answer.facets && Array.isArray(answer.facets.projects)) setFacets(answer.facets)
     })().catch(reason => { if (!controller.signal.aborted) setFailure({ key, text: failed(reason) }) })
@@ -384,11 +384,21 @@ export function CommandHistory({ api }: { api: Api }) {
     setQuestions(current => Object.fromEntries(Object.entries(current).filter(([key, value]) => value.busy || shown.has(key))))
   }
 
+  // An empty list is true only for an answered load of this list (page.key). A delete removes its row at once and
+  // reloads: until that answer comes, no rows mean loading; if it fails, the error with Retry. Neither shows the old
+  // total next to an empty list.
+  const answered = live?.key === key
+  const stale = !!error && !groups.length
+  const waiting = !!live && !answered && !groups.length && !error
+  const counted = !stale && !waiting
+  // Retry leaves the page with the error; focus then goes to the heading, not the page body.
+  const retry = () => { refocus.current = true; setReload(value => value + 1) }
+
   let body
   // A failed load shows its error and Retry whenever no rows are on screen: an empty list from before the failure
   // (a delete removed the last row) is not known to be empty.
-  if (error && (!live || !groups.length)) body = <div className="audit-state" role="alert"><p className="error">Could not load the command history. {error}</p><button type="button" className="secondary" onClick={() => setReload(value => value + 1)}><RotateCw size={15} aria-hidden="true" />Retry</button></div>
-  else if (!live) body = <SkeletonRows count={5} label="Loading the command history" className="audit-skeleton" icon={false} />
+  if (stale) body = <div className="audit-state" role="alert"><p className="error">Could not load the command history. {error}</p><button type="button" className="secondary" onClick={retry}><RotateCw size={15} aria-hidden="true" />Retry</button></div>
+  else if (!live || waiting) body = <SkeletonRows count={5} label="Loading the command history" className="audit-skeleton" icon={false} />
   else if (!groups.length && !filtered && unreadable) body = <div className="audit-state audit-empty">
     <h4>No readable commands</h4>
     <p>{plural(unreadable, 'line', 'lines')} of history cannot be read. Delete everything to remove {unreadable === 1 ? 'it' : 'them'}.</p>
@@ -404,7 +414,7 @@ export function CommandHistory({ api }: { api: Api }) {
     <button type="button" className="secondary" onClick={clear}>Clear search</button>
   </div>
   else body = <>
-    {error && <p className="error audit-stale" role="alert">Could not refresh. {error} <button type="button" className="link-button" onClick={() => setReload(value => value + 1)}>Retry</button></p>}
+    {error && <p className="error audit-stale" role="alert">Could not refresh. {error} <button type="button" className="link-button" onClick={retry}>Retry</button></p>}
     <ol className="audit-days">{[...days].map(([date, day]) => <li key={date} className="audit-day">
       <h4>{dayHeading(day[0].time, now, zone)}</h4>
       <ul className="audit-list">{day.map(exchange => <Row key={exchange.key} exchange={exchange}
@@ -419,8 +429,8 @@ export function CommandHistory({ api }: { api: Api }) {
   const since = facets?.oldest ? fmtDate(facets.oldest, { day: 'numeric', month: 'short', year: zoneParts(facets.oldest, zone).year === zoneParts(now, zone).year ? undefined : 'numeric' }) : ''
   return <section className="settings-group activity-log command-history" aria-labelledby="settings-command-history">
     <h3 id="settings-command-history" ref={heading} tabIndex={-1}>Command history</h3>
-    <p className="setting-note">Newest first. Tether keeps your words and {ASSISTANT}'s answers on this server until you delete them. It never stores audio.{total ? ` ${plural(total)}${since ? ` since ${since}` : ''}.` : ''}{total > 0 && unreadable > 0 ? ` ${plural(unreadable, 'line', 'lines')} cannot be read.` : ''}</p>
-    {!(live && !filtered && !text && !groups.length) && <div className="audit-tools">
+    <p className="setting-note">Newest first. Tether keeps your words and {ASSISTANT}'s answers on this server until you delete them. It never stores audio.{counted && total ? ` ${plural(total)}${since ? ` since ${since}` : ''}.` : ''}{counted && total > 0 && unreadable > 0 ? ` ${plural(unreadable, 'line', 'lines')} cannot be read.` : ''}</p>
+    {!(live && answered && !error && !filtered && !text && !groups.length) && <div className="audit-tools">
       <label className="audit-search"><Search size={15} aria-hidden="true" /><span className="visually-hidden">Search the command history</span>
         <input type="search" placeholder="Search history…" value={text} autoComplete="off" onChange={event => { closeIdle(); setText(event.target.value) }} />
       </label>

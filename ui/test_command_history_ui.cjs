@@ -94,8 +94,8 @@ function historyFixture({
 } = {}) {
   let all = records.map(entry => ({ ...entry }))
   const requests = []
-  function replaceWords({ id, time }, text) {
-    all = all.map(entry => entry.id === id && entry.time === time ? { ...entry, text } : entry)
+  function replaceRecord({ id, time }, changes) {
+    all = all.map(entry => entry.id === id && entry.time === time ? { ...entry, ...changes } : entry)
   }
   function respond(method, endpoint, params, body) {
     requests.push({ method, endpoint, params, body })
@@ -175,7 +175,7 @@ function historyFixture({
     if (failGetAfterDelete) failGet = true
     return { json: { removed: matches.length, unreadable: damaged.length } }
   }
-  return { respond, requests, replaceWords, get records() { return all } }
+  return { respond, requests, replaceRecord, get records() { return all } }
 }
 
 function matchesWord(entry, word) {
@@ -295,6 +295,11 @@ async function main() {
     const dialog = page.getByRole('dialog', { name: 'Delete history', exact: true })
     const submit = dialog.locator('.sheet-buttons button.danger')
     const heading = section.getByRole('heading', { name: 'Command history', exact: true, level: 3 })
+    const emptyHistory = section.getByRole('heading', { name: 'No commands yet', exact: true })
+    const headerTotal = async () => {
+      const text = await section.locator('h3 + .setting-note').innerText()
+      return text.match(/\b\d[\d,]* (?:entry|entries)\b/)?.[0] ?? null
+    }
     const keyword = dialog.getByRole('textbox', { name: /^Word or text/ })
     const rowTrash = exchange.getByRole('button', { name: 'Delete this exchange', exact: true })
     const shot = name => page.screenshot({ path: path.join(SHOTS, `${name}.png`) })
@@ -668,10 +673,35 @@ async function main() {
         assert.deepEqual(bodies('delete'), [exchangeDelete])
         await notice.getByText('That entry changed on the server, so nothing was deleted. Check it, then delete again.', { exact: true }).waitFor()
       })
+      await check('a row delete conflict restores focus to the trash button when the exchange moves to the previous day', {
+        records: crossMonthExchange, timeZone: 'UTC',
+      }, async () => {
+        const today = section.getByRole('heading', { name: 'Today', exact: true })
+        await today.waitFor()
+        assert.equal(await rows.count(), 1)
+        const question = await rowQuestion()
+        const button = question.getByRole('button', { name: 'Delete', exact: true })
+        const [answer] = crossMonthExchange
+        history.replaceRecord(answer, { time: Date.parse('2026-10-31T23:59:59.500Z') })
+        const deletion = historyResponse('POST', 'command-history/delete')
+        const reload = holdResponse('command-history', 'GET')
+        await button.focus()
+        await button.press('Enter')
+        assert.equal((await deletion).status(), 409)
+        await reload.requested
+        await today.waitFor()
+
+        reload.release()
+        await section.getByRole('heading', { name: 'Yesterday', exact: true }).waitFor()
+        assert.equal(await today.count(), 0)
+        assert.equal(await rows.count(), 1)
+        assert.deepEqual(await exchange.locator('.history-words').allTextContents(), ['Set a reminder.', 'Your reminder is set.'])
+        await focused(rowTrash)
+      })
       await check('inline delete rejects a text replacement under the same id and time', {}, async () => {
         const question = await rowQuestion()
         const replacement = 'Set a timer instead.'
-        history.replaceWords(entries[1], replacement)
+        history.replaceRecord(entries[1], { text: replacement })
         const reload = holdResponse('command-history', 'GET')
         const response = historyResponse('POST', 'command-history/delete')
         await question.getByRole('button', { name: 'Delete', exact: true }).click()
@@ -926,7 +956,7 @@ async function main() {
         await counted.waitFor()
         assert.deepEqual(bodies('count').filter(body => body.project === 'Studio'), [scope])
 
-        history.replaceWords(projectEntries[2], 'Open the revised notes.')
+        history.replaceRecord(projectEntries[2], { text: 'Open the revised notes.' })
         const recount = holdResponse('command-history/count')
         const response = historyResponse('POST', 'command-history/delete')
         await submit.click()
@@ -1008,6 +1038,53 @@ async function main() {
         assert.deepEqual(reads(), [{ facets: '1' }, { facets: '1' }])
         assert.equal(await alert.count(), 0)
       })
+      await check('deleting the only exchange shows loading until the empty list answers', {
+        records: entries.slice(0, 2),
+      }, async () => {
+        const question = await rowQuestion()
+        assert.equal(await rows.count(), 1)
+        assert.equal(await headerTotal(), '2 entries')
+        const reload = holdResponse('command-history', 'GET')
+        const deletion = historyResponse('POST', 'command-history/delete')
+        await question.getByRole('button', { name: 'Delete', exact: true }).click()
+        assert.equal((await deletion).status(), 200)
+        await reload.requested
+        await status('Deleted 2 entries.')
+        const loading = section.locator('.audit-skeleton').filter({ hasText: 'Loading the command history' })
+        const pending = {
+          rows: await rows.count(),
+          emptyState: await emptyHistory.count(),
+          headerTotal: await headerTotal(),
+          loadingVisible: await loading.isVisible(),
+        }
+
+        const answer = historyResponse('GET', 'command-history')
+        reload.release()
+        assert.equal((await answer).status(), 200)
+        await emptyHistory.waitFor()
+        assert.deepEqual(pending, {
+          rows: 0, emptyState: 0, headerTotal: null, loadingVisible: true,
+        }, 'The pending reload should show loading with no rows, empty state, or header total')
+      })
+      await check('deleting the only row on the first page waits for the next row before showing the list', {
+        records: entries.slice(1), pageSize: 1,
+      }, async () => {
+        await section.getByRole('button', { name: 'Load more', exact: true }).waitFor()
+        assert.deepEqual(await rows.locator('.history-words').allTextContents(), ['Set a reminder.'])
+        await exchange.getByRole('button', { name: 'Delete this entry', exact: true }).click()
+        const question = exchange.getByRole('group', { name: 'Delete this entry?' })
+        const reload = holdResponse('command-history', 'GET')
+        const deletion = historyResponse('POST', 'command-history/delete')
+        await question.getByRole('button', { name: 'Delete', exact: true }).click()
+        assert.equal((await deletion).status(), 200)
+        await reload.requested
+        await status('Deleted 1 entry.')
+        const pending = { rows: await rows.count(), emptyState: await emptyHistory.count() }
+
+        reload.release()
+        await rows.getByText('Open the notes.', { exact: true }).waitFor()
+        assert.deepEqual(pending, { rows: 0, emptyState: 0 }, 'The pending first-page reload should not show No commands yet')
+      })
       await check('a reload failure after deleting the last row shows Retry before the empty state', {
         records: entries.slice(0, 2), failGetAfterDelete: true,
       }, async () => {
@@ -1026,19 +1103,24 @@ async function main() {
 
         const alert = section.getByRole('alert').filter({ hasText: 'Fixture load failure.' })
         const retry = alert.getByRole('button', { name: 'Retry', exact: true })
-        const empty = section.getByRole('heading', { name: 'No commands yet', exact: true })
         assert.deepEqual({
           loadErrorVisible: await alert.isVisible(),
           retryVisible: await retry.isVisible(),
-          emptyVisible: await empty.isVisible(),
+          emptyVisible: await emptyHistory.isVisible(),
         }, { loadErrorVisible: true, retryVisible: true, emptyVisible: false }, 'The failed reload showed an empty history instead of the load error and Retry')
+        const totalWhileFailed = await headerTotal()
 
         const retryLoad = historyResponse('GET', 'command-history')
         await retry.click()
         assert.equal((await retryLoad).status(), 200)
-        await empty.waitFor()
+        await emptyHistory.waitFor()
         assert.equal(await alert.isVisible(), false)
         assert.deepEqual(reads(), [{ facets: '1' }, { facets: '1' }, { facets: '1' }])
+        await page.evaluate(() => new Promise(resolve => requestAnimationFrame(resolve)))
+        assert.deepEqual({
+          totalWhileFailed,
+          focusOnBodyAfterRetry: await page.evaluate(() => document.activeElement === document.body),
+        }, { totalWhileFailed: null, focusOnBodyAfterRetry: false }, 'The failed reload should hide the header total and Retry should keep focus off the page body')
       })
       await check('Load more sends the cursor and appends rows without duplicates', { pageSize: 3 }, async () => {
         await exchange.waitFor()
@@ -1165,7 +1247,9 @@ async function main() {
         // of 31 Oct comes between them in time.
         const dayHeadings = section.locator('.audit-day h4')
         const [late, repeated, early] = rollbackEntries
-        await section.getByText(early.text, { exact: true }).waitFor()
+        // The zone setting loads after the list: in the default zone all three rows share one date, so wait for the
+        // second heading instead of reading the first render.
+        await dayHeadings.nth(1).waitFor()
         const headings = await dayHeadings.allTextContents()
         assert.equal(headings.length, 2)
         assert.equal(new Set(headings).size, 2, 'A date has two headings')
