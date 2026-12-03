@@ -241,6 +241,138 @@ class OneRowGutterAskTests(unittest.TestCase):
         self.assertIsNone(terminal.verified_numbered_menu(self.entry('plain84'), frame))
 
 
+class FreeRowAskTests(unittest.TestCase):
+    """Claude 2.1.335 live captures of a one-question ask with a free answer."""
+    DIR = Path(__file__).parent / 'fixtures/claude_2.1.335_ask_free'
+    CAPTURES = ('cursor1-120', 'freerow-empty-120', 'freerow-empty-47', 'freerow-text-120', 'freerow-text-47')
+
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        asks = json.loads((self.DIR / 'asks.json').read_text())
+        self.question = asks['budget'][0]
+        self.typed = asks['typed']
+        transcript = Path(temp.name) / 'budget.jsonl'
+        record = {'type': 'assistant', 'message': {'role': 'assistant', 'content': [
+            {'type': 'tool_use', 'id': 'tool-budget', 'name': 'AskUserQuestion',
+             'input': {'questions': asks['budget']}}]}}
+        transcript.write_text(json.dumps(record) + '\n')
+        self.entry = {'id': '%free', 'agent': 'claude', 'transcript': str(transcript)}
+
+    def frame(self, name):
+        return (self.DIR / f'{name}.ansi').read_text()
+
+    def test_reads_the_own_answer_row(self):
+        labels = [option['label'] for option in self.question['options']]
+        for name in self.CAPTURES:
+            with self.subTest(name=name):
+                current = choice_state.ask_current(self.frame(name))
+                self.assertIsNotNone(current)
+                self.assertEqual(current['question'], self.question['question'])
+                options = current['options']
+                self.assertEqual([item['label'] for item in options[:3]], labels)
+                free, chat = options[3:]
+                self.assertEqual(free['kind'], 'free')
+                self.assertEqual(' '.join(filter(None, (free['label'], free['description']))),
+                                 self.typed if name.startswith('freerow-text') else 'Type something.')
+                self.assertEqual((chat['kind'], chat['label']), ('chat', 'Chat about this'))
+                self.assertEqual([item['id'] for item in options if item['selected']],
+                                 [1 if name == 'cursor1-120' else 4])
+
+    def test_verifies_the_same_menu_with_or_without_a_draft(self):
+        initial = terminal.verified_numbered_menu(self.entry, self.frame('cursor1-120'))
+        self.assertIsNotNone(initial)
+        revision = terminal.menu_digest(initial)
+        self.assertTrue(revision)
+        for name in self.CAPTURES:
+            with self.subTest(name=name):
+                menu = terminal.verified_numbered_menu(self.entry, self.frame(name))
+                self.assertIsNotNone(menu)
+                self.assertEqual(menu['question'], self.question['question'])
+                self.assertEqual(terminal.menu_digest(menu), revision)
+
+    def test_menu_choose_pastes_and_submits_the_own_answer(self):
+        start = self.frame('cursor1-120')
+        # Derive the two intermediate frames from cursor1 by moving only the ❯ marker.
+        marker = '\x1b[38;5;153m❯\x1b[39m'
+        clear = start.replace(marker, ' ', 1)
+        frames = [start] + [clear.replace(f'\n  \x1b[38;5;246m{row}.', f'\n{marker} \x1b[38;5;246m{row}.', 1)
+                            for row in (2, 3)] + [self.frame('freerow-empty-120')]
+        revision = terminal.menu_digest(terminal.verified_numbered_menu(self.entry, start))
+        sent = []
+        loaded = None
+        screen = start
+
+        def run(argv, **kwargs):
+            nonlocal screen, loaded
+            if argv[1] == 'send-keys':
+                sent.extend(argv[4:])
+                screen = frames[sent.count('Down')]
+            elif argv[1] == 'load-buffer':
+                loaded = kwargs['input']
+            elif argv[1] == 'paste-buffer':
+                sent.append(('paste', loaded))
+                screen = self.frame('freerow-text-120')
+            return subprocess.CompletedProcess(argv, 0)
+
+        with patch.object(terminal, 'verify'), patch.object(terminal, 'capture', side_effect=lambda *a, **kw: screen):
+            terminal.menu_choose(self.entry, 4, answer=self.typed, run=run, sleep=lambda _: None, revision=revision)
+        self.assertEqual(sent, ['Down', 'Down', 'Down', ('paste', self.typed.encode()), 'Enter'])
+
+    def replay_own_answer_clear(self, sent, *, stale_reads):
+        draft = self.frame('freerow-text-120')
+        empty = self.frame('freerow-empty-120')
+        menu = terminal.verified_numbered_menu(self.entry, draft)
+        revision = terminal.menu_digest(menu)
+        reads_after_clear = 0
+        loaded = None
+        elapsed_ms = 0
+
+        def run(argv, **kwargs):
+            nonlocal loaded
+            if argv[1] == 'send-keys':
+                sent.extend(argv[4:])
+            elif argv[1] == 'load-buffer':
+                loaded = kwargs['input']
+            elif argv[1] == 'paste-buffer':
+                sent.append(('paste', loaded))
+            return subprocess.CompletedProcess(argv, 0)
+
+        def capture(*args, **kwargs):
+            nonlocal reads_after_clear
+            if 'End' not in sent or ('paste', loaded) in sent:
+                return draft
+            reads_after_clear += 1
+            if stale_reads is None or reads_after_clear <= stale_reads:
+                return draft
+            return empty
+
+        def sleep(seconds):
+            nonlocal elapsed_ms
+            elapsed_ms += round(seconds * 1000)
+
+        with patch.object(terminal, 'verify'), patch.object(terminal, 'capture', side_effect=capture):
+            terminal.menu_choose(self.entry, 4, answer=self.typed, run=run, sleep=sleep, revision=revision)
+
+    def test_menu_choose_waits_for_the_own_answer_row_to_clear(self):
+        sent = []
+        self.replay_own_answer_clear(sent, stale_reads=5)
+        self.assertEqual(sent, ['End', *['BSpace'] * (len(self.typed) + 2), ('paste', self.typed.encode()), 'Enter'])
+
+    def test_menu_choose_times_out_when_the_own_answer_row_never_clears(self):
+        sent = []
+        with self.assertRaisesRegex(RuntimeError, 'Could not clear the old answer'):
+            self.replay_own_answer_clear(sent, stale_reads=None)
+        self.assertEqual(sent, ['End', *['BSpace'] * (len(self.typed) + 2)])
+
+    def test_bare_chip_with_multi_question_hint_is_refused(self):
+        frame = self.frame('freerow-empty-120')
+        single_hint = 'Enter to select · ↑/↓ to navigate · ctrl+g to edit in Vim · Esc to cancel'
+        multi_hint = 'Enter to select · Tab/Arrow keys to navigate · ctrl+g to edit in Vim · Esc to cancel'
+        self.assertIn(single_hint, frame)
+        self.assertIsNone(choice_state.ask_current(frame.replace(single_hint, multi_hint)))
+
+
 class EllipsisAskTests(unittest.TestCase):
     """Claude 2.1.332, captured with tmux capture-pane -e at 120 by 40."""
     DIR = Path(__file__).parent / 'fixtures/claude_2.1.332_ask_ellipsis'

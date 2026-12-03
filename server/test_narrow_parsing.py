@@ -340,6 +340,8 @@ class CapturedScreenTests(unittest.TestCase):
                 agent = fixture['agent']
                 initial = next(item for item in self.fixtures if item['agent'] == agent
                                and item['width'] == fixture['width'] and item['kind'] == 'empty')
+                typed = next(item for item in self.fixtures if item['agent'] == agent
+                             and item['width'] == fixture['width'] and item['kind'] == 'typed')
                 state = Screen(initial['screen'], fixture['width'])
                 enters = []
 
@@ -348,7 +350,9 @@ class CapturedScreenTests(unittest.TestCase):
                         self.assertEqual(argv[-1], 'Enter')
                         enters.append(True)
                         state.styled = fixture['screen']
-                    elif argv[1] not in ('load-buffer', 'paste-buffer', 'delete-buffer'):
+                    elif argv[1] == 'paste-buffer':
+                        state.styled = typed['screen'].replace('keep this draft', '/model')
+                    elif argv[1] not in ('load-buffer', 'delete-buffer'):
                         return state(argv, **kwargs)
                     return subprocess.CompletedProcess(argv, 0, '', '')
 

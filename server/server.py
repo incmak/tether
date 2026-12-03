@@ -36,7 +36,7 @@ import parser_store
 import antigravity
 import antigravity_provider
 from antigravity import snapshot as antigravity_snapshot, transcript_message as antigravity_message, window_active
-from terminal_input import NAME_HELP, valid_name, fork_chat, new_window_after, DeliveryUnknown, DraftError, card_key, menu_choose, picker_choose, unqueue, clear_draft as terminal_clear_draft, type_text, live_status, capture, capture_screen, submit as terminal_submit, respond_approval, plan_menu, start_agent, create_session, shell_snapshot, shell_submit, verify
+from terminal_input import NAME_HELP, valid_name, fork_chat, new_window_after, ConversationChanged, DeliveryUnknown, DraftError, card_key, menu_choose, picker_choose, unqueue, clear_draft as terminal_clear_draft, type_text, live_status, capture, capture_screen, submit as terminal_submit, respond_approval, plan_menu, start_agent, create_session, shell_snapshot, shell_submit, verify
 from quota_notices import error_message, merge as merge_quota_notices
 import tool_details
 import subagents
@@ -980,10 +980,11 @@ def fresh_sessions():
     return discover(settings(), subprocess.run)
 
 
-def sessions(*, allow_stale=True, refresh=False):
+def sessions(*, allow_stale=True, refresh=False, prefer_recent=False):
     """Share one discovery. Readers can use a recent list while it runs.
 
     refresh asks for a new scan without invalidating the list for other callers.
+    prefer_recent is for a caller that proves the selected entry's identity live.
     """
     global SESSIONS_REFRESHING
     while True:
@@ -991,7 +992,7 @@ def sessions(*, allow_stale=True, refresh=False):
             at, entries = SESSIONS_CACHE
             age = time.monotonic() - at
             if not refresh and at:
-                if SESSIONS_REFRESHING and allow_stale and age <= SESSIONS_MAX_AGE:
+                if allow_stale and (SESSIONS_REFRESHING or prefer_recent) and age <= SESSIONS_MAX_AGE:
                     return entries
                 if age <= SESSIONS_TTL:
                     return entries  # within the one-second freshness, even while a scan (auto_resume) runs
@@ -1301,8 +1302,11 @@ def name_together(pane, name, from_session, keep_session=False):
     return rename_agent(entry, name)
 
 
-def choose(identifier=None, *, allow_stale=True):
-    entries = sessions() if allow_stale else current_sessions()
+def choose(identifier=None, *, allow_stale=True, prefer_recent=False):
+    if not allow_stale:
+        entries = current_sessions()
+    else:
+        entries = sessions(prefer_recent=True) if prefer_recent else sessions()
     if identifier is None:
         if not entries:
             raise ValueError('No tmux sessions found. Start one (tmux new -s work) and run an agent in it.')
@@ -1311,6 +1315,22 @@ def choose(identifier=None, *, allow_stale=True):
     if not entry:
         raise ValueError('That session has ended. Select another tab.')
     return entry
+
+
+def choose_message(identifier, thread):
+    """A recent list can locate a Claude or Codex tab. submit proves its identity before writing.
+    A row whose thread differs from the client's may only be old, so it gets one fresh lookup before a 409."""
+    try:
+        entry = choose(identifier, prefer_recent=True)
+    except ValueError:
+        pass  # A new pane may not be in the list yet.
+    else:
+        if entry['agent'] in ('claude', 'codex') and entry.get('thread') == thread:
+            return entry
+    return choose(identifier, allow_stale=False)
+
+
+SEND_CONVERSATION_CHANGED = 'This session changed conversations. Reload its tab before sending.'
 
 
 CODEX_COMMAND = re.compile(r'\bcmd\s*:\s*("(?:[^"\\]|\\.)*")')
@@ -4072,9 +4092,10 @@ class Handler(BaseHTTPRequestHandler):
                 if not isinstance(label, str) or not label.strip():
                     raise ValueError('Refresh the page, then choose the model again.')
             with send_timing.phase('choose'):
-                config = choose(body.get('session'), allow_stale=False)
+                config = (choose_message(body.get('session'), body.get('thread')) if self.path == '/mobile/api/message'
+                          else choose(body.get('session'), allow_stale=False))
             if (self.path != '/mobile/api/subagent-stop' or 'thread' in body) and body.get('thread') != config.get('thread'):
-                self.respond(409, {'error': 'This session changed conversations. Reload its tab before sending.'})
+                self.respond(409, {'error': SEND_CONVERSATION_CHANGED})
                 return
             if self.path == '/mobile/api/message' and config['agent'] == 'shell' and body.get('mode') == 'shell':
                 with SEND_LOCK:
@@ -4242,6 +4263,11 @@ class Handler(BaseHTTPRequestHandler):
             else:
                 try:
                     delivery = send_text(config, message, user=True)
+                except ConversationChanged:
+                    if self.path != '/mobile/api/message':
+                        raise
+                    self.respond(409, {'error': SEND_CONVERSATION_CHANGED})
+                    return
                 except DeliveryUnknown as exc:
                     self.respond(503, {'error': str(exc), 'delivery': 'unknown', 'evidence': exc.evidence})
                     return
