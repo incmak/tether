@@ -82,6 +82,12 @@ class AttentionTest(unittest.TestCase):
     def tearDown(self):
         self.dir.cleanup()
 
+    def test_canary_does_not_start_a_needs_you_row(self):
+        self.world.status.update({'%1': APPROVAL, '%2': APPROVAL})
+        self.world.observe(entry(canary=True), entry('%2', 't2'))
+        self.assertIsNone(self.store.ask('%1', 't1'))
+        self.assertIsNotNone(self.store.ask('%2', 't2'))
+
     def test_full_ask_shape_reads_the_next_and_urgent_lines(self):
         head = 'Done.\n\nNext: run the tests first.\n\nWhat I need from you:\n1. Hand off B491?\n   A. Allow (recommended)\n'
         for closing in ('Next: hand off B491? Reply 1A.', '2. Next: hand off B491? Reply 1A.',

@@ -45,6 +45,7 @@ import activity
 import broadcast
 import catalog
 import claude_probe
+import claude_canary
 import claude_hooks
 import ask_bridge
 import footer
@@ -324,60 +325,120 @@ def review_turn_source(entry):
     return result
 
 
-REVIEW_GATE_TAIL_BYTES = 256 * 1024
-REVIEW_GATE_TAIL = (None, {})  # (path, size, mtime) -> the newest rows per (agent, thread)
-REVIEW_GATE_ROWS = 8
+REVIEW_GATE_LOG_CACHE = (None, ({}, 0))  # (path, metadata of both logs) -> (rows by identity, horizon)
 REVIEW_GATE_LANDED = {}  # digest of the log row for confirmed landings
 REVIEW_GATE_LANDED_MAX = 256
 REVIEW_GATE_LANDED_LOCK = threading.Lock()
 REVIEW_GATE_SECONDS = 1.5
 
 
-def review_gate_records():
-    """Read complete commit-msg records at the end of the gate log. Cache only the parsed log data."""
-    global REVIEW_GATE_TAIL
-    path = commit_gate.log_path()
+def _review_gate_metadata(path):
     try:
         info = path.stat()
+    except FileNotFoundError:
+        return None
+    if not stat.S_ISREG(info.st_mode):
+        raise OSError('Commit gate log is not a regular file')
+    return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns
+
+
+def _read_review_gate_log(path):
+    with open(path, 'rb', opener=lambda name, flags: os.open(name, flags | os.O_NONBLOCK)) as stream:
+        info = os.fstat(stream.fileno())  # The writer can rotate the log between stat and open.
         if not stat.S_ISREG(info.st_mode):
-            return {}
-        key = (path, info.st_size, info.st_mtime_ns)
-        cached_key, records = REVIEW_GATE_TAIL
-        if key == cached_key:
-            return records
-        with open(path, 'rb', buffering=0, opener=lambda name, flags: os.open(name, flags | os.O_NONBLOCK)) as stream:
-            info = os.fstat(stream.fileno())  # The writer can rotate the log between stat and open.
-            if not stat.S_ISREG(info.st_mode):
-                return {}
-            key = (path, info.st_size, info.st_mtime_ns)
-            start = max(0, info.st_size - REVIEW_GATE_TAIL_BYTES)
-            stream.seek(start)
-            data = stream.read(info.st_size - start)
-    except OSError:
-        return {}
-    if start:
-        data = data.partition(b'\n')[2]  # The first line may start inside a record.
-    records = {}
-    for line in reversed(data.rpartition(b'\n')[0].split(b'\n')):  # Drop a partial last line and break ties by log order.
+            raise OSError('Commit gate log is not a regular file')
+        return stream.read()
+
+
+# Seconds between a commit-msg hook's `at` stamp and its append. Each Git call in the hook times out after 0.5 s, so a
+# hook takes a few seconds at most; this bound is far above that.
+REVIEW_GATE_LEGACY_SLACK = 600
+
+
+def _review_gate_horizon(current, rotated):
+    """B553: the time before which commit-msg rows may be missing from the two logs (0: none ever discarded)."""
+    if rotated is None:
+        marker = commit_gate.log_marker(current or b'')
+        return marker['at'] if marker else 0  # A marker with no older file: that older file was removed.
+    marker = commit_gate.log_marker(rotated)
+    if marker:
+        return marker['at']
+    marker = commit_gate.log_marker(current or b'')
+    if marker and 'horizon' in marker:
+        return marker['horizon']
+    # The older file was rotated before B553 wrote markers. Its first row was stamped at most a hook's run time before
+    # the rotation that started that file, so rows of the file before it are older than this bound. It holds until
+    # the next rotation writes a marker with a known horizon.
+    for line in rotated.split(b'\n', 64)[:64]:
         try:
             row = json.loads(line)
         except (ValueError, RecursionError):
             continue
-        if not isinstance(row, dict) or row.get('via') != 'commit-msg' or row.get('verdict') == 'block':
+        at = row.get('at') if isinstance(row, dict) else None
+        if type(at) in (int, float) and math.isfinite(at) and at > 0:
+            return at + REVIEW_GATE_LEGACY_SLACK
+    return math.inf
+
+
+def review_gate_records():
+    """Return complete commit-msg records by identity and the time before which history may be missing."""
+    global REVIEW_GATE_LOG_CACHE
+    path = commit_gate.log_path()
+    sources = (path, path.with_name(path.name + '.1'))
+    try:
+        for _ in range(3):
+            before = tuple(_review_gate_metadata(source) for source in sources)
+            if before[0] is None and before[1] is not None:
+                continue  # The writer has moved the log and has yet to create the new one.
+            key = (path, *before)
+            cached_key, result = REVIEW_GATE_LOG_CACHE
+            if key == cached_key:
+                return result
+            try:
+                current, rotated = (_read_review_gate_log(source) if mark else None
+                                    for source, mark in zip(sources, before))
+            except FileNotFoundError:
+                continue
+            after = tuple(_review_gate_metadata(source) for source in sources)
+            if all((old and old[:2]) == (new and new[:2]) for old, new in zip(before, after)):
+                break
+        else:
+            return {}, math.inf
+    except OSError:
+        return {}, math.inf
+
+    records = {}
+    seen = set()
+    for data in (current, rotated):
+        if not data:
             continue
-        source, session, folder, at, head = (row.get(field) for field in ('source', 'session', 'folder', 'at', 'head'))
-        if (source not in ('claude', 'codex') or not isinstance(session, str) or not review_links.UUID.fullmatch(session)
-                or not isinstance(folder, str) or not os.path.isabs(folder)
-                or type(at) not in (int, float) or type(at) is float and not math.isfinite(at) or at <= 0
-                or head is not None and not isinstance(head, str)):
-            continue
-        identity = (source, session)
-        recent = records.setdefault(identity, [])
-        recent.append(dict(row, cache_key=hashlib.sha256(line).digest()))
-        recent.sort(key=lambda record: record['at'], reverse=True)
-        del recent[REVIEW_GATE_ROWS:]
-    REVIEW_GATE_TAIL = key, records
-    return records
+        # Drop a partial last line and break ties by newest log order.
+        for line in reversed(data.rpartition(b'\n')[0].split(b'\n')):
+            if b'commit-msg' not in line:
+                continue
+            try:
+                row = json.loads(line)
+            except (ValueError, RecursionError):
+                continue
+            if not isinstance(row, dict) or row.get('via') != 'commit-msg' or row.get('verdict') == 'block':
+                continue
+            source, session, folder, at, head = (row.get(field) for field in ('source', 'session', 'folder', 'at', 'head'))
+            if (source not in ('claude', 'codex') or not isinstance(session, str) or not review_links.UUID.fullmatch(session)
+                    or not isinstance(folder, str) or not os.path.isabs(folder)
+                    or type(at) not in (int, float) or type(at) is float and not math.isfinite(at) or at <= 0
+                    or head is not None and not isinstance(head, str)):
+                continue
+            cache_key = hashlib.sha256(line).digest()
+            if cache_key in seen:
+                continue
+            seen.add(cache_key)
+            records.setdefault((source, session), []).append(dict(row, cache_key=cache_key))
+    for rows in records.values():
+        rows.sort(key=lambda row: row['at'], reverse=True)
+    result = records, _review_gate_horizon(current, rotated)
+    if before == after:  # An append during the read can leave more rows to read on the next call.
+        REVIEW_GATE_LOG_CACHE = key, result
+    return result
 
 
 @lru_cache(maxsize=256)
@@ -397,12 +458,12 @@ def _review_gate_lineage(path, size, mtime_ns, inode):
 
 
 def review_gate_rows(entry, source, thread, threshold):
-    records = review_gate_records()
+    records, horizon = review_gate_records()
     identity = (source, thread)
     rows = {row['cache_key']: row for row in records.get(identity, ())}
     owner = [entry.get('owner_pid'), entry.get('process_start')]
     if not claude_hooks.valid_process_identity(*owner):
-        return list(rows.values())
+        return list(rows.values()), horizon
     for key, candidates in records.items():
         if key == identity or candidates[0]['at'] <= threshold:
             continue
@@ -420,7 +481,7 @@ def review_gate_rows(entry, source, thread, threshold):
             chain = next((item['chain'] for item in lineage if item['at'] <= row['at']), ())
             if owner in chain:
                 rows.setdefault(row['cache_key'], row)
-    return sorted(rows.values(), key=lambda row: row['at'], reverse=True)
+    return sorted(rows.values(), key=lambda row: row['at'], reverse=True), horizon
 
 
 def _review_gate_landed(row, *, deadline):
@@ -463,8 +524,10 @@ def _review_target(entry):
             threshold = started_ms / 1000 if started_ms is not None else None
         if threshold is not None:
             deadline = time.monotonic() + REVIEW_GATE_SECONDS
-            for record in review_gate_rows(entry, source, thread, threshold):
-                if not record['at'] > threshold:
+            rows, horizon = review_gate_rows(entry, source, thread, threshold)
+            gap = horizon > threshold  # B553: rows after the threshold may be missing from the log
+            for record in rows:
+                if not record['at'] > threshold or gap and record['at'] < horizon:
                     break
                 landed = _review_gate_landed(record, deadline=deadline)
                 if landed is False:
@@ -473,7 +536,12 @@ def _review_target(entry):
                     return review_links.ScopeUnconfirmed(record['cache_key'].hex())
                 if follow_up or review_scope.head(record['folder']):
                     return record['folder']  # the scope read checks this exact worktree
+                gap = False  # The newest landed row is after the gap; the gap does not decide this request.
                 break
+            # Hold only where a commit writes a row, so that a new commit can end the hold. In a repository without
+            # the ready hook the log never names the work, and the old fallback stays.
+            if gap and commit_gate.hook_writes_rows(folder or agent_folder(entry), deadline=deadline) is not False:
+                return review_links.ScopeUnconfirmed(f'log:{horizon!r}', reason='log')
     return folder if after is not None else folder or agent_folder(entry)
 
 
@@ -703,6 +771,10 @@ def monitor_notices():
             time.sleep(2)
             continue
         _observe_push(entries)
+        try:
+            claude_canary.CANARY.observe(entries, lambda payload: push.send_all(payload, False))
+        except Exception as exc:
+            print(f'Claude canary observe failed: {exc!r}', file=sys.stderr)
         REVIEW_PARSERS.prune({entry['id'] for entry in entries})
         review_links.observe(entries, shared_status, partial(review_send, receipt=True), last_reply,
                              alert=review_alert, work_mark=review_work_mark, review_reply=review_reply,
@@ -1130,7 +1202,7 @@ def session_row(entry):
     context = None if codex_fresh else session_context_percent(entry)
     return dict({key: entry.get(key) for key in ('id', 'tmux_session', 'label', 'agent', 'thread', 'writable', 'pane_name', 'tmux_pane_name', 'pane_icon', 'agent_name', 'codex_profile', 'worktree', 'group', 'role')},
                 **({'coordinator': entry['coordinator']} if entry.get('coordinator') in coordinator.MODES else {}),
-                dir=home_path(tab_folder(entry)), **status, **timeline(entry['id']), needs=needs.summary(status), context_percent=context,
+                dir=home_path(tab_folder(entry)), **status, **timeline(entry['id']), needs=None if entry.get('canary') else needs.summary(status), context_percent=context,
                 ask=attention.STORE.ask(entry['id'], entry.get('thread')),
                 brief=tab_brief.public(tab_brief.STORE.get(entry.get('thread'))) if entry.get('thread') else None)
 
