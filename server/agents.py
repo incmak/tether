@@ -5,6 +5,7 @@ from pathlib import Path
 import html
 import re
 import sqlite3
+import threading
 import time
 from datetime import datetime
 from antigravity import live_entry as antigravity_entry, process_start
@@ -256,25 +257,69 @@ def daemon_threads(connection, processes, strict=False):
     return loaded
 
 
+class _CodexConnection(sqlite3.Connection):
+    rollout_database = None
+
+
+_ROLLOUT_FILTER = "archived=0 AND source IN ('cli','vscode')"
+_rollout_cache = (None, {})
+_rollout_lock = threading.Lock()
+
+
+def _rollout_stamp(path, identity):
+    try:
+        db = path.stat()
+        if (db.st_dev, db.st_ino) != identity:
+            return None  # The connection may still read the inode that was replaced.
+        try:
+            wal = path.with_name(path.name + '-wal').stat()
+        except FileNotFoundError:
+            wal_stamp = None
+        else:
+            wal_stamp = (wal.st_ino, wal.st_size, wal.st_mtime_ns)
+    except OSError:
+        return None
+    return (path, identity, db.st_size, db.st_mtime_ns, wal_stamp)
+
+
+def _cached_rollouts(connection):
+    global _rollout_cache
+    if not isinstance(connection, _CodexConnection) or connection.rollout_database is None or connection.in_transaction:
+        return None  # A stand-in or explicit transaction has its own view of the table.
+    with _rollout_lock:
+        stamp = _rollout_stamp(*connection.rollout_database)
+        if stamp is None:
+            return None
+        cached_stamp, cached_rows = _rollout_cache
+        if stamp == cached_stamp:
+            return cached_rows
+        rows = {}
+        for row in connection.execute('SELECT id,rollout_path FROM threads WHERE ' + _ROLLOUT_FILTER):
+            rows.setdefault(row[1], tuple(row))  # Keep the first match, as fetchone() did.
+        if stamp == _rollout_stamp(*connection.rollout_database):
+            _rollout_cache = (stamp, rows)
+        return rows
+
+
 def open_rollout(connection, pid, *, strict=False):
     """The interactive thread whose rollout this process holds open. In-process Codex holds it; a client of the shared
     app-server daemon holds none, and several open rollouts say nothing."""
     try:
-        candidates = set()
-        for _, target in procinfo.fd_targets(pid):
-            if not Path(target).name.startswith('rollout-') or not target.endswith('.jsonl'):
-                continue
-            row = connection.execute(
-                "SELECT id,rollout_path FROM threads WHERE rollout_path=? AND archived=0 AND source IN ('cli','vscode')",
-                (target,)).fetchone()
-            if row:
-                candidates.add(tuple(row))
-        if len(candidates) == 1:
-            return candidates.pop()
+        targets = {target for _, target in procinfo.fd_targets(pid)
+                   if target.endswith('.jsonl') and Path(target).name.startswith('rollout-')}
     except OSError:
         if strict:
             raise
-    return None
+        return None
+    if not targets:
+        return None
+    rows = _cached_rollouts(connection)
+    if rows is None:
+        candidates = {tuple(row) for target in targets if (row := connection.execute(
+            'SELECT id,rollout_path FROM threads WHERE rollout_path=? AND ' + _ROLLOUT_FILTER, (target,)).fetchone())}
+    else:
+        candidates = {rows[target] for target in targets if target in rows}
+    return candidates.pop() if len(candidates) == 1 else None
 
 
 def resume_argument(connection, pid):
@@ -533,8 +578,16 @@ def codex_database():
     """Codex's thread index (newest state_N.sqlite), read-only; an empty stand-in when Codex has never run on this machine."""
     found = sorted((paths.CODEX).glob('state_*.sqlite'), key=lambda p: [int(n) for n in re.findall(r'\d+', p.name)])
     if found:
+        path = found[-1]
         try:
-            return sqlite3.connect('file:' + str(found[-1]) + '?mode=ro', uri=True)
+            info = path.stat()
+            database = (path, (info.st_dev, info.st_ino))
+        except OSError:
+            database = None
+        try:
+            connection = sqlite3.connect('file:' + str(path) + '?mode=ro', uri=True, factory=_CodexConnection)
+            connection.rollout_database = database
+            return connection
         except sqlite3.Error:
             pass
     connection = sqlite3.connect(':memory:')
