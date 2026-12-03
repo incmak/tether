@@ -2351,8 +2351,17 @@ class FridayRulesTests(unittest.TestCase):
                      'No problem, noted.', 'There was no problem and it is saved under Auth.',
                      'Nothing was deleted and the note is saved under Auth.', 'Okay, I saved it. Which topic next?',
                      'The send failed, but I saved the note.',
-                     # Kept limit: a negated list with no joiner is replaced.
-                     'Nothing was saved, deleted.'):
+                     # A NO-word later in the clause, or before a new subject, does not negate the claim word.
+                     'I saved it under Auth with no problems.', 'I saved the note after the send failed.',
+                     'Deleted with zero errors.', 'No problem I saved it.', "No worries it's saved.",
+                     # Before a question, a note noun with a claim word and no later verb claims.
+                     'Note saved under Auth. Anything else?', 'Okay, note deleted. What next?',
+                     'All notes cleared. Anything else?', 'Deleted notes for Auth. Anything else?',
+                     'Your note saved. What next?',
+                     # Kept limits: a negated list with no joiner, a NO-word away from the claim word, and a
+                     # description with no verb before a question are replaced.
+                     'Nothing was saved, deleted.', 'I deleted absolutely nothing.',
+                     'Notes saved under Auth: v2.1 and v3.1. Which one?'):
             with self.subTest(text=text):
                 self.assertTrue(friday.false_success(text))
         for text in ('It was not sent.', "It wasn't sent.", 'It wasn’t approved.',
@@ -2375,11 +2384,16 @@ class FridayRulesTests(unittest.TestCase):
                      'There is a note saved under Auth. Which one?', "Here's what's saved: v2.1 and v3.1. Which one?",
                      'These are the notes I saved under Auth: v2.1 and v3.1. Which one?',
                      "Here's what I saved: v2.1 and v3.1. Which one?",
+                     'The notes saved under Auth are v2.1 and v3.1. Which one?',
+                     'Two notes saved under Auth. Which one?', "Auth's saved notes: v2.1 and v3.1. Which one?",
                      # Accurate failure reports: no, nothing, never and none negate their clause.
                      'No notes were deleted.', 'Nothing was saved.', 'Nothing was saved, deleted, or removed.',
                      'No notes were deleted, and nothing was saved.', 'I never saved it.',
                      'None of the notes were deleted.', 'Neither note was dropped.', 'I cannot confirm it was saved.',
                      'Zero notes were deleted.', 'I was unable to get it saved.', 'It failed, and nothing was saved.',
+                     'I deleted nothing.', 'I saved no notes.', "I cannot confirm it's saved.",
+                     # Still, remain or stay names a kept state, not a done action.
+                     "They're still saved under Auth.", 'Your notes are still stored.', 'Your notes remain saved.',
                      # A folded apostrophe is a negation, as on main for "wasn't".
                      'It wasn＇t saved.', 'It wasn´t saved.'):
             with self.subTest(text=text):
@@ -5151,9 +5165,11 @@ class FridayAPITests(unittest.IsolatedAsyncioTestCase):
         cases = (
             ('Keep this for Auth: Rotate the key.', None, 'hold_note', {'topic': 'Auth', 'notes': ['Rotate the key.']},
              ('Noted for Auth. Not sent yet.', 'I saved it under Auth. Anything else?',
-              "It's saved under Auth. What next?", 'No problem, I saved it under Auth.')),
+              "It's saved under Auth. What next?", 'No problem, I saved it under Auth.',
+              'Note saved under Auth. Anything else?', 'I saved it under Auth with no problems.')),
             (confirmation, proposal, 'drop_notes', {'topic': 'Auth', 'note': 2},
-             ('Dropped the note.', 'Okay, I deleted the note. Anything else?', 'No problem, I removed it.')),
+             ('Dropped the note.', 'Okay, I deleted the note. Anything else?', 'No problem, I removed it.',
+              'All notes cleared. Anything else?', 'Deleted with zero errors.')),
         )
         for user, pending, name, args, claims in cases:
             for claim in claims:
@@ -5181,7 +5197,8 @@ class FridayAPITests(unittest.IsolatedAsyncioTestCase):
             (confirmation, proposal, 'drop_notes', {'topic': 'Auth', 'note': 2}),
         )
         replies = ('No notes were deleted.', 'Nothing was saved.', 'Nothing was saved, deleted, or removed.',
-                   'I never saved it.', 'None of the notes were deleted. The notes could not be read.')
+                   'I never saved it.', 'None of the notes were deleted. The notes could not be read.',
+                   'I deleted nothing.', "I couldn't delete the notes. They're still saved under Auth.")
         for user, pending, name, args in cases:
             for reply in replies:
                 with self.subTest(name=name, reply=reply), patch('sys.stderr') as stderr:

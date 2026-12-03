@@ -777,38 +777,77 @@ CLAIM_WORD = re.compile(r'(?:sent|done|approved|denied|switched|started|added|sh
                         r'noted|dropped|drafting|changing|saved|deleted|removed|cleared|'
                         r'kept|held|stored|recorded|remembered)', re.I)
 NOT_WORD = re.compile(r"\bnot\b|n['’]t\b", re.I)
-NO_WORD = re.compile(r'\b(?:no|nothing|never|none|neither|nor|nobody|cannot|zero|unable|failed)\b', re.I)
+NO_WORD = re.compile(r'no|nothing|never|none|neither|nor|nobody|cannot|zero|unable|failed')
+VERB_NEGATORS = frozenset('never cannot unable failed'.split())
+SUBJECT_WORD = re.compile(r"(?:i|we)(?:'\w+)?|(?:it|that|they|you|he|she)'(?:s|re)")
+STATE_WORDS = frozenset('still remain remains remained stay stays stayed'.split())
 CLAUSE_END = re.compile(r'[,，、:：]|\s[-–]\s|—|(?=\b(?:and|but)\b)', re.I)
 LIST_JOINERS = frozenset(('and', 'or', 'nor'))
 CLAIM_ADVERBS = frozenset('now just already all also both successfully finally'.split())
 CLAIM_LEADS = CLAIM_ADVERBS | frozenset('and but then so okay ok'.split())
 CLAIM_AUXILIARIES = CLAIM_ADVERBS | frozenset('am is are was were been have had'.split())
 BE_WORDS = frozenset('am is are was were been'.split())
+LATER_VERBS = BE_WORDS | frozenset('have has had'.split())
+DETERMINERS = frozenset('the a an your my our this that these those every each'.split())
 NOTE_NOUNS = frozenset('note notes topic topics prompt prompts draft drafts reminder reminders item items'.split())
 RELATIVE_LEADS = frozenset('what which one ones'.split())
+
+
+def _not_claimed(words, index):
+    """True when the claim word at words[index] (casefolded words of one clause) is negated or names a kept state.
+
+    A NO-word before it negates it ("No notes were deleted", "I never saved it"). A new subject between them ends
+    the reach of no, nothing, none, neither, nor, nobody and zero ("No problem I saved it" claims), but not of never,
+    cannot, unable and failed ("I cannot confirm it's saved"). A NO-word right after it is its object ("I deleted
+    nothing"). A NO-word later in the clause does not negate it ("I saved it with no problems", "I saved the note
+    after the send failed"). Still, remain or stay before it names a state that did not change ("They're still
+    saved under Auth").
+    """
+    if index + 1 < len(words) and NO_WORD.fullmatch(words[index + 1]):
+        return True
+    before = index
+    while before and words[before - 1] in CLAIM_ADVERBS:
+        before -= 1
+    if before and words[before - 1] in STATE_WORDS:
+        return True
+    reaches = True
+    for word in reversed(words[:index]):
+        if NO_WORD.fullmatch(word) and (reaches or word in VERB_NEGATORS):
+            return True
+        if SUBJECT_WORD.fullmatch(word):
+            reaches = False
+    return False
 
 
 def _claim_shape(words, index):
     """True when the claim word at words[index] (casefolded words of one clause) is said as a done action.
 
-    It opens the clause after only adverbs or a joiner ("Saved.", "All done.", "and saved it"), or it follows I or we
-    ("I saved it", "I've just noted it"), or a form of be ("It's saved", "Your note is saved", "You're all set").
-    It describes when a note noun follows ("saved notes"), when "there", "here" or a question word leads the be
-    ("There are notes saved", "Here's what's saved"), or when I or we start a relative clause ("the notes I saved",
-    "what we kept"). "You have notes saved under Auth" has no claim shape.
+    It opens the clause after only adverbs or a joiner ("Saved.", "All done.", "and saved it", "Deleted notes for
+    Auth"), or it follows a note noun that opens the clause after only determiners ("Note saved under Auth", "All
+    notes cleared"), or it follows I or we ("I saved it", "I've just noted it"), or a form of be ("It's saved",
+    "Your note is saved", "You're all set").
+    It describes when a note noun and a later be or have frame it ("Saved notes under Auth are v2.1 and v3.1", "The
+    notes saved under Auth are v2.1"), when a note noun follows it after be or a possessive ("Auth's saved notes"),
+    when "there", "here" or a question word leads the be ("There are notes saved", "Here's what's saved"), or when I
+    or we start a relative clause ("the notes I saved", "what we kept"). "You have notes saved under Auth" has no
+    claim shape.
     """
-    describes = index + 1 < len(words) and words[index + 1] in NOTE_NOUNS
+    noun_follows = index + 1 < len(words) and words[index + 1] in NOTE_NOUNS
+    verb_follows = any(word in LATER_VERBS for word in words[index + 1:])
     if all(word in CLAIM_LEADS for word in words[:index]):
-        return not describes
+        return not (noun_follows and verb_follows)
     start = index
     while start and words[start - 1] in CLAIM_ADVERBS:
         start -= 1
+    if (start and words[start - 1] in NOTE_NOUNS and not verb_follows
+            and all(word in CLAIM_LEADS | DETERMINERS for word in words[:start - 1])):
+        return True
     subject = start
     while subject and words[subject - 1] in CLAIM_AUXILIARIES:
         subject -= 1
     if subject and re.fullmatch(r"(?:i|we)(?:'\w+)?", words[subject - 1]):
         return subject < 2 or words[subject - 2] not in NOTE_NOUNS | RELATIVE_LEADS
-    if describes or not start:
+    if noun_follows or not start:
         return False
     before = words[start - 1]
     if before in BE_WORDS:
@@ -826,15 +865,19 @@ def false_success(text):
     sentence, and "wasn＇t" is a negation. A sentence with a question mark asks, and the user must hear it.
     Clauses: a comma, a colon, a dash, "and" or "but" starts a new one.
     Negations: "not" or "n't" exempts its sentence. No, nothing, never, none, neither, nor, nobody, cannot, zero,
-    unable and failed exempt only their clause, so "No problem, I saved it." claims. Items of a list after a negated claim share its negation
-    when the last item starts with and, or or nor: "Nothing was saved, deleted, or removed."
-    A claim is a claim word in a clause with no negation. When the reply asks something, the claim in a statement must
-    also have a claim shape (_claim_shape): "I saved it under Auth. Anything else?" claims, and "You have notes saved
-    under Auth v2.1 and v3.1. Which one?" is spoken.
+    unable and failed negate only a claim word in their clause, as _not_claimed says: "No problem, I saved it.",
+    "No problem I saved it." and "I saved it with no problems." claim. Still, remain or stay before a claim word
+    names a kept state: "They're still saved under Auth." does not claim. Items of a list after a negated claim
+    share its negation when the last item starts with and, or or nor: "Nothing was saved, deleted, or removed."
+    A claim is a claim word that is not negated. When the reply asks something, the claim in a statement must also
+    have a claim shape (_claim_shape): "I saved it under Auth. Anything else?" and "Note saved under Auth. Anything
+    else?" claim, and "You have notes saved under Auth v2.1 and v3.1. Which one?" is spoken.
     Limits: a claim in the same sentence as a question ("Saved it, anything else?") is spoken, as on main. A
-    description with a claim shape before a question ("The notes are saved under v2.1 and v3.1. Which one?") is
-    replaced; the user hears the tool's reason, which asks the question again. A negated list with no joiner
-    ("Nothing was saved, deleted.") is replaced. B481 replaces the word list with a rule on tool results.
+    description with a claim shape before a question ("The notes are saved under v2.1 and v3.1. Which one?", "Notes
+    saved under Auth: v2.1 and v3.1. Which one?") is replaced; the user hears the tool's reason, which asks the
+    question again. A negated list with no joiner ("Nothing was saved, deleted.") and a NO-word that is not next to
+    the claim word ("I deleted absolutely nothing.") are replaced. B481 replaces the word list with a rule on tool
+    results.
     """
     if (bool(re.search(r'\b(?:sent|done|approved|denied|switched|started|added|showing|opened)\b', text, re.I))
             and not re.search(r'\bnot\b|n[’\']t|\?', text, re.I)):
@@ -850,12 +893,11 @@ def false_success(text):
         clauses = [words for clause in CLAUSE_END.split(sentence) if (words := re.findall(r"\w+(?:'\w+)*", clause))]
         negated = False
         for number, words in enumerate(clauses):
-            claims = [index for index, word in enumerate(words) if CLAIM_WORD.fullmatch(word)]
+            lowered = [word.casefold() for word in words]
+            claims = [index for index, word in enumerate(lowered)
+                      if CLAIM_WORD.fullmatch(word) and not _not_claimed(lowered, index)]
             if not claims:
-                negated = False
-                continue
-            if NO_WORD.search(' '.join(words)):
-                negated = True
+                negated = any(CLAIM_WORD.fullmatch(word) for word in words)
                 continue
             if negated:
                 items = clauses[number:]
@@ -865,7 +907,6 @@ def false_success(text):
                 if end and items[end - 1][0].casefold() in LIST_JOINERS:
                     continue
             negated = False
-            lowered = [word.casefold() for word in words]
             if not asks or any(_claim_shape(lowered, index) for index in claims):
                 return True
     return False
