@@ -107,7 +107,8 @@ class HeaderTests(MessageHandler, unittest.TestCase):
     def test_stale_session_and_unrelated_route_do_not_carry_over_phases(self):
         status, headers, _ = self.post('message', message='test', thread='stale')
         self.assertEqual(status, 409)
-        self.assertEqual(headers['Server-Timing'], 'choose;dur=125.000, other;dur=0.000, total;dur=125.000')
+        # A row with another thread gets one fresh lookup before the 409, so choose runs twice.
+        self.assertEqual(headers['Server-Timing'], 'choose;dur=250.000, other;dur=0.000, total;dur=250.000')
         status, headers, _ = self.post('test-missing-route')
         self.assertEqual(status, 404)
         self.assertNotIn('Server-Timing', headers)
@@ -160,16 +161,18 @@ class CachedMessageTests(MessageHandler, unittest.TestCase):
         self.enterContext(patch.object(terminal_input.procinfo, 'comm', return_value='claude'))
         self.started = self.enterContext(patch.object(terminal_input, 'process_start', return_value='123'))
         self.draft = ''
+        self.mode = '0'  # pane_in_mode and pane_mode, as tmux reports them
         self.run = Mock(side_effect=self.tmux)
         self.enterContext(patch.object(server, 'terminal_submit', partial(terminal_input.submit, run=self.run)))
 
     def tmux(self, command, **kwargs):
         operation = command[1]
         if operation == 'display-message':
+            in_mode, _, mode = self.mode.partition('\t')
             if 'pane_pid' in command[-1]:
-                output = '42\tclaude\t0'
+                output = f'42\tclaude\t{in_mode}' + (f'\t{mode}' if '#{pane_mode}' in command[-1] else '')
             else:
-                output = '0\t'
+                output = f'{in_mode}\t{mode}'
         elif operation == 'capture-pane':
             output = f'──────\n❯ {self.draft}\n──────\n'
         else:
@@ -178,6 +181,8 @@ class CachedMessageTests(MessageHandler, unittest.TestCase):
                 self.loaded = kwargs['input'].decode()
             elif operation == 'paste-buffer':
                 self.draft = self.loaded
+            elif command[-2:] == ['-X', 'cancel']:
+                self.mode = '0'
             elif operation == 'send-keys':
                 self.draft = ''
         return subprocess.CompletedProcess(command, 0, output)
@@ -208,6 +213,50 @@ class CachedMessageTests(MessageHandler, unittest.TestCase):
                          (409, {'error': 'This session changed conversations. Reload its tab before sending.'}))
         self.assertFalse({'paste-buffer', 'send-keys'} & {call.args[0][1] for call in self.run.call_args_list})
         self.delivered.assert_not_called()
+
+    def operations(self):
+        return [call.args[0][1] if call.args[0][-2:] != ['-X', 'cancel'] else 'cancel' for call in self.run.call_args_list]
+
+    def test_copy_and_view_mode_leave_scrollback_after_the_checks_then_send(self):
+        for mode in ('copy-mode', 'view-mode'):
+            with self.subTest(mode=mode):
+                self.run.reset_mock()
+                self.mode, self.draft = f'1\t{mode}', ''
+                status, _, _ = self.post('message', message='hello')
+                self.assertEqual(status, 200)
+                operations = self.operations()
+                self.assertEqual(operations.count('cancel'), 1)
+                checked = operations.index('display-message')
+                self.assertLess(checked, operations.index('cancel'))
+                self.assertLess(operations.index('cancel'), operations.index('paste-buffer'))
+                self.assertIn('send-keys', operations[operations.index('paste-buffer'):])
+
+    def test_other_pane_modes_refuse_without_cancel_or_paste(self):
+        self.mode = '1\ttree-mode'
+        status, _, body = self.post('message', message='hello')
+        self.assertNotEqual(status, 200)
+        self.assertIn('Return to the agent prompt', body['error'])
+        self.assertFalse({'cancel', 'paste-buffer', 'send-keys'} & set(self.operations()))
+        self.delivered.assert_not_called()
+
+    def test_identity_failure_in_copy_mode_refuses_without_cancel_or_paste(self):
+        self.mode = '1\tcopy-mode'
+        self.started.return_value = '456'
+        status, _, _ = self.post('message', message='hello')
+        self.assertEqual(status, 409)
+        self.assertFalse({'cancel', 'paste-buffer', 'send-keys'} & set(self.operations()))
+        self.assertEqual(self.mode, '1\tcopy-mode')
+        self.delivered.assert_not_called()
+
+    def test_old_row_with_another_thread_gets_one_fresh_lookup_before_409(self):
+        # The client already holds the new conversation; only the cached row is old.
+        self.registry.write_text(json.dumps({'sessionId': 'new-thread', 'pid': 42}))
+        fresh = dict(self.entry, thread='new-thread')
+        with patch.object(server, 'fresh_sessions', return_value=[fresh]) as build:
+            status, _, _ = self.post('message', message='hello', thread='new-thread')
+        self.assertEqual(status, 200)
+        build.assert_called_once_with()
+        self.delivered.assert_called_once_with(fresh)
 
     def test_message_does_not_wait_for_running_discovery(self):
         self.assertEqual(self.send_during_discovery(), (200, {'accepted': True, 'delivery': 'submitted'}))

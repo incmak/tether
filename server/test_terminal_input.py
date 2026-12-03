@@ -137,6 +137,15 @@ class SubmitTimingTests(unittest.TestCase):
             self.assertEqual(self.enters, [.2])
         self.assertEqual(terminal.ENTER_SETTLE.get('codex', .2), 0)
 
+    def test_antigravity_slash_command_keeps_the_old_waits_and_one_read(self):
+        # Not live-tested with polls (B826 review): Enter at .2 s, then one read .3 s later, even if the box empties early.
+        with patch.object(terminal, 'empty_prompt'):  # the fake screen is Claude's; this test times the send
+            terminal.submit({'id': '%45', 'agent': 'antigravity'}, '/help', self.run_tmux)
+        self.assertEqual(self.enters, [.2])
+        self.assertAlmostEqual(self.clock.now, .5)
+        before_enter = self.commands[:self.commands.index('send-keys')]
+        self.assertEqual(before_enter, ['load-buffer', 'paste-buffer', 'capture-pane'])  # one approval read, no polls
+
     def test_polls_for_slow_paste_and_enter(self):
         self.paste_delay, self.enter_delay = .13, .18
         terminal.submit(self.entry, self.message, self.run_tmux)

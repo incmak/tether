@@ -2279,6 +2279,9 @@ def wait_for_draft(entry, run, *, present, budget):
 # Seconds from paste to Enter. Claude 2.1.335 swallowed an Enter sent as soon as the paste showed (4 of 5 live sends at
 # 120 columns, B826), so it keeps the old pause. Codex took an immediate Enter in 20 of 20 live sends.
 ENTER_SETTLE = {'codex': 0}
+# Agents whose input box is polled around Enter (live-tested in B826). Others, such as Antigravity slash commands,
+# keep the old fixed waits and one read.
+ENTER_POLL = ('claude', 'codex')
 
 
 def submit(entry, message, run=subprocess.run):
@@ -2315,7 +2318,13 @@ def submit(entry, message, run=subprocess.run):
                 raise RuntimeError('An approval appeared during delivery. Check Termius before retrying.')
             return antigravity_submit(entry, message, run)
         # A slow redraw is not a failure: Enter queues behind the paste, and the loop below confirms the send.
-        seen = any(wait_for_draft(entry, run, present=True, budget=.2))
+        poll = entry['agent'] in ENTER_POLL
+        if poll:
+            seen = any(wait_for_draft(entry, run, present=True, budget=.2))
+        else:
+            seen = False
+            if approval(capture(entry, run)):
+                raise RuntimeError('An approval appeared during delivery. Check Termius before retrying.')
         if (settle := pasted_at + ENTER_SETTLE.get(entry['agent'], .2) - time.monotonic()) > 0:
             time.sleep(settle)
         # The agent can swallow an Enter that arrives right behind a bracketed paste, leaving the
@@ -2323,7 +2332,7 @@ def submit(entry, message, run=subprocess.run):
         sent = ''.join(message.split())
         for attempt in range(4):
             run([paths.TMUX, 'send-keys', '-t', entry['id'], 'Enter'], check=True, capture_output=True, timeout=5)
-            if seen:
+            if seen and poll:
                 draft = wait_for_draft(entry, run, present=False, budget=.3)
             else:
                 time.sleep(.3)  # The paste was never seen, so an early empty box proves nothing. Read once, as before.
@@ -2338,7 +2347,9 @@ def submit(entry, message, run=subprocess.run):
                     and not ''.join(draft_text.split()).startswith(sent[:30])
                     and not (entry['agent'] == 'claude' and CLAUDE_PASTE_PLACEHOLDER.match(draft_text))):
                 return
-            if attempt < 3:
+            if attempt < 3 and not poll:
+                time.sleep(.2)
+            elif attempt < 3:
                 verify(entry, run)
                 current = wait_for_draft(entry, run, present=False, budget=.2)
                 if not any(current):

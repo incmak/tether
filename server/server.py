@@ -1317,14 +1317,15 @@ def choose(identifier=None, *, allow_stale=True, prefer_recent=False):
     return entry
 
 
-def choose_message(identifier):
-    """A recent list can locate a Claude or Codex tab. submit proves its identity before writing."""
+def choose_message(identifier, thread):
+    """A recent list can locate a Claude or Codex tab. submit proves its identity before writing.
+    A row whose thread differs from the client's may only be old, so it gets one fresh lookup before a 409."""
     try:
         entry = choose(identifier, prefer_recent=True)
     except ValueError:
         pass  # A new pane may not be in the list yet.
     else:
-        if entry['agent'] in ('claude', 'codex'):
+        if entry['agent'] in ('claude', 'codex') and entry.get('thread') == thread:
             return entry
     return choose(identifier, allow_stale=False)
 
@@ -4091,7 +4092,7 @@ class Handler(BaseHTTPRequestHandler):
                 if not isinstance(label, str) or not label.strip():
                     raise ValueError('Refresh the page, then choose the model again.')
             with send_timing.phase('choose'):
-                config = (choose_message(body.get('session')) if self.path == '/mobile/api/message'
+                config = (choose_message(body.get('session'), body.get('thread')) if self.path == '/mobile/api/message'
                           else choose(body.get('session'), allow_stale=False))
             if (self.path != '/mobile/api/subagent-stop' or 'thread' in body) and body.get('thread') != config.get('thread'):
                 self.respond(409, {'error': SEND_CONVERSATION_CHANGED})
