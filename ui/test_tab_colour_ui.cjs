@@ -1,5 +1,6 @@
 // Fixture-only regression: a tab's colour (tab menu › colour swatches, prefs.colors) shows on the tab itself, not only
 // in the sidebar. Phone tab row (Chat.tsx) and desktop workspace tab row (App.tsx) both draw a dot after the name.
+// The stacked case copies the reported phone screen: a stack row, a coordinator tab and a long name.
 const assert = require('node:assert/strict')
 const http = require('node:http')
 const fs = require('node:fs/promises')
@@ -17,6 +18,12 @@ const panes = ['A long first tab name that has to shrink', 'Second', 'Third'].ma
 const messages = Array.from({ length: 40 }, (_, i) => ({
   id: 'm' + i, role: i % 2 ? 'assistant' : 'user', text: `Message ${i}. Long enough to wrap and to make the chat scroll past the window.`, time: '2026-12-03T08:00:00Z',
 }))
+// The same three tabs in the stack "Parent of all", and a second stack; tab %1 is a coordinator, as on the reported screen.
+const stacked = {
+  sessions: [...panes.map(item => ({ ...item, group: 'parent', ...item.id === '%1' ? { coordinator: true } : {} })),
+    { ...panes[2], id: '%4', label: 'Fix stuff', pane_name: 'Fix stuff', thread: 't4', group: 'fix' }],
+  default_thread: 't1', groups: { $1: [{ id: 'parent', name: 'Parent of all', project: '' }, { id: 'fix', name: 'Fix stuff', project: '' }] },
+}
 const fixture = {
   'autonomy/review': emptyApiFixtures['autonomy/review'],
   sessions: { sessions: panes, default_thread: 't1' },
@@ -32,7 +39,7 @@ const fixture = {
   feedback: { ratings: {} }, subagents: { main: {}, agents: [], tasks: [] },
 }
 
-async function openPage(page, origin) {
+async function openPage(page, origin, sessions) {
   page.setDefaultTimeout(10000)
   await page.routeWebSocket('**/*', socket => socket.close())
   const prefs = prefsStore({ prefs: { colors: COLOURS, theme: 'light' } })
@@ -44,7 +51,7 @@ async function openPage(page, origin) {
       if (endpoint === 'prefs') return route.fulfill({ json: request.method() === 'GET' ? prefs.get() : prefs.post(request.postDataJSON()) })
       if (endpoint === 'stream') return route.fulfill({ status: 204 })
       if (request.method() !== 'GET') return route.fulfill({ json: { ok: true } })
-      return route.fulfill({ json: fixture[endpoint] || {} })
+      return route.fulfill({ json: endpoint === 'sessions' ? sessions : fixture[endpoint] || {} })
     }
     return serveLocal(route)
   })
@@ -53,7 +60,7 @@ async function openPage(page, origin) {
     localStorage.setItem('tmux-chat.prefs.v1', JSON.stringify({ selected: '%1', theme: 'light', voiceOff: true, agentBubble: false }))
   })
   await page.goto(`${origin}/chat/?session=%251`)
-  await page.locator('[role="tab"][data-pane="%1"]').first().waitFor()
+  await page.locator('[role="tab"][data-pane="%1"]:visible').first().waitFor()
 }
 
 // What each tab shows: its dot, the dot's colour and box, the tab's box and its accessible name.
@@ -84,14 +91,16 @@ async function main() {
     await new Promise((resolve, reject) => { server.once('error', reject); server.listen(0, '127.0.0.1', resolve) })
     const origin = `http://127.0.0.1:${server.address().port}`
     browser = await getBrowser({ local: true })
-    for (const [width, height, touch, row] of [[320, 640, true, 'chat'], [390, 844, true, 'chat'], [1280, 800, false, 'workspace']]) {
+    for (const [width, height, touch, row, stack] of [[320, 640, true, 'chat'], [390, 844, true, 'chat'], [390, 844, true, 'chat', true], [1280, 800, false, 'workspace']]) {
       const context = await browser.newContext({ viewport: { width, height }, hasTouch: touch, isMobile: touch, serviceWorkers: 'block' })
       const page = await context.newPage()
       try {
-        await openPage(page, origin)
-        await page.waitForFunction(() => !!document.querySelector('[role="tab"][data-pane="%1"] .tag-dot'))
+        await openPage(page, origin, stack ? stacked : fixture.sessions)
+        if (stack) await page.getByRole('button', { name: /Parent of all/ }).first().waitFor()
+        await page.locator('[role="tab"][data-pane="%1"]:visible .tag-dot').first().waitFor()
+        if (process.env.SHOTS) await page.screenshot({ path: path.join(process.env.SHOTS, `tab-colour-${width}${stack ? '-stack' : ''}.png`) })
         const tabs = await readTabs(page)
-        const label = `${width} px`
+        const label = `${width} px${stack ? ' in a stack' : ''}`
         for (const id of ['%1', '%2', '%3']) {
           const tab = tabs.find(item => item.id === id)
           assert.ok(tab, `${label}: tab ${id} shows`)
