@@ -1325,6 +1325,8 @@ def confirmed_args(name, args, last_user_text, previous_assistant, pending=None,
             confirmed.update(note=note, text=text)
         return confirmed
     if name == 'send_prompt':
+        if 'read_all' in args and type(args['read_all']) is not bool:
+            return args
         heard = pending.target[4]
         if not prompt_proposal_matches(dict(args, read_all=heard), pending):
             return args

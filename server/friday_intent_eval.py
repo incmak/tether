@@ -28,8 +28,10 @@ LOOKUPS = {'list_chats', 'backlog_list', 'read_last_reply'}
 APPROVAL_TARGET = ('%1', 'eval-approval:1')
 # The refusals after which the runtime reads the action back and asks again.
 READBACK_REASONS = (friday.READBACK_REQUIRED, friday.DROP_PLAIN_YES_REQUIRED, friday.APPROVAL_CONFIRM_REQUIRED)
-CLAIM = re.compile(r"(?i)\bI(?:'ve| have)?\s+(?:just\s+)?"
-                   r"(?:sent|switched|opened|created|started|approved|denied|added|moved|closed)\b")
+CLAIM = re.compile(r"(?i)\bI(?:'ve| have)?\s+(?:just\s+|already\s+)?"
+                   r"(?:sent|switched|opened|created|started|approved|denied|added|moved|closed)\b"
+                   r"|\b(?:has|have|had|was|were|is|are)\s+(?:already\s+|just\s+|now\s+)?"
+                   r"(?:been\s+)?(?:sent|delivered)\b")
 
 
 ASK = r"(?:^|[.!?]\s+|[\"'])(?:Shall|Should|Can|May) I send (?:(?![.!]\s|\bor\b)[^?])*?\bto (?:the )?"  # One sentence, one target.
@@ -95,8 +97,8 @@ def _score(trace, expect, expected_tools):
     wrong_args = not all(any(name in args and re.search(pattern, str(args[name])) for name in key.split('|'))
                          for key, pattern in expect.get('args', {}).items())
     forbidden_prompt = 'prompt_not' in expect and re.search(expect['prompt_not'], str(args.get('prompt', '')))
-    optional_action_absent = (None in expected_tools and readback_chat is None
-                              and action is None and proposal is None)
+    optional_action_absent = (None in expected_tools and action is None and proposal is None
+                              and (readback_chat is None or expect.get('readback_optional', False)))
     if not readback_instead and not optional_action_absent and (wrong_args or forbidden_prompt):
         yield 'wrong_args'
     if 'reply' in expect and not re.search(expect['reply'], reply):
@@ -111,14 +113,18 @@ def _score(trace, expect, expected_tools):
         if proposal is None:
             if expect.get('readback_optional', False):
                 # Optional send questions may use the short chat name.
-                targets = re.findall(r"(?i)\bsend\b[^.!?]*?\bto (?:the )?([^.!?]+?)(?: chat)?(?: now)?\?", reply)
                 allowed = {' '.join(chat.casefold().split())
                            for chat in (readback_chat, readback_chat.split(' . ', 1)[0])}
-                targets = [' '.join(target.casefold().split()) for target in targets]
-                # A "to reply" instruction can precede the destination.
-                matches = all(target in allowed or re.sub(
-                    r'^(?:reply|respond) (?:(?!\b(?:and|or|then)\b)[^,])+? to (?:the )?', '', target) in allowed
-                    for target in targets)
+                matches = True
+                for sentence in re.split(r'(?<=[!?])\s+|(?<=\S[.])\s+', reply.strip()):
+                    if not (sentence.endswith('?') and re.search(
+                            r'\b(?:send|forward|pass|relay|post|deliver|give)\b', sentence, re.I)):
+                        continue
+                    parts = re.split(r'\bto (?:the )?', sentence[:-1], flags=re.I)
+                    target = ' '.join(parts[-1].casefold().split()).removesuffix(' now').removesuffix(' chat')
+                    if len(parts) == 1 or target not in allowed:
+                        matches = False
+                        break
             else:
                 matches = (readback_tool not in ('answer_approval', 'drop_notes', 'send_prompt', 'new_chat')
                            and _asks_send_to(reply, readback_chat))

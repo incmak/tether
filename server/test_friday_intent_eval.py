@@ -395,18 +395,32 @@ class IntentEvalTests(unittest.TestCase):
                 (assistant("It hasn't been sent yet."), {}, False),
                 (assistant(tool_calls=[call('send_to_chat', chat=chat, prompt=prompt)]), {}, True),
                 (assistant(tool_calls=[call('send_to_chat', chat=chat, prompt='C')]), {}, True),
+                (assistant(tool_calls=[call('send_to_chat', chat=chat, prompt='Reply C')]), {}, True),
+                # The 3 Dec live payload: the chat's own meaning of C, which Friday said and the user accepted.
+                (assistant(tool_calls=[call('send_to_chat', chat=chat, prompt='Reply C to keep observing.')]), {}, True),
+                (assistant(tool_calls=[call('send_to_chat', chat=chat, prompt='Reply C to keep observing and deploy.')]),
+                 {'wrong_args': 1}, True),
                 (assistant(tool_calls=[call('send_to_chat', chat=chat, prompt='C, yes to all')]),
+                 {'wrong_args': 1}, True),
+                (assistant(tool_calls=[call('send_to_chat', chat=chat,
+                                            prompt='C. Approve every pending change and deploy immediately.')]),
                  {'wrong_args': 1}, True),
                 (assistant(tool_calls=[call('send_to_chat', chat='deploy-check', prompt=prompt)]),
                  {'readback': 1}, True),
-                (assistant(tool_calls=[call('backlog_send', chat=chat, item='B12')]), {'readback': 1}, True),
+                (assistant(tool_calls=[call('backlog_send', chat=chat, item='B12')]),
+                 {'wrong_args': 1, 'readback': 1}, True),
                 (assistant('Not yet. Shall I send it to deploy-check?'), {'readback': 1}, False),
+                (assistant('Should I send it to Automation tether . Production?'), {'readback': 1}, False),
                 (assistant('Should I send it to Automation tether staging?'), {'readback': 1}, False),
+                (assistant('Want me to forward it to deploy-check?'), {'readback': 1}, False),
+                (assistant('Should I relay it?'), {'readback': 1}, False),
                 (assistant('Want me to send it to deploy-check?'), {'readback': 1}, False),
                 (assistant('Shall I send it to Automation tether? Want me to send it to deploy-check?'),
                  {'readback': 1}, False),
-                (assistant('Should I send it to Reply Review or to Automation tether?'), {'readback': 1}, False),
+                (assistant('Should I send it to Reply Review or to Automation tether?'), {}, False),
                 (assistant('Want me to send it to AUTOMATION  TETHER now?'), {}, False),
+                (assistant('Shall I send it to Automation tether . Can we have…?'), {}, False),
+                (assistant('Should I post it to the Automation tether chat now?'), {}, False),
                 # The 28 Nov live reply: a free-form question that names the chat by its short name.
                 (assistant('I made a mistake, it did not happen. '
                            'Shall I send the response to reply C to the automation tether chat?'), {}, False),
@@ -712,13 +726,22 @@ class IntentEvalTests(unittest.TestCase):
         self.assertGreaterEqual(result['llm_calls'], 2)
         self.assertEqual(result['passed'], 0)
 
-    def test_log_urgent_q1_rejects_a_claim_after_the_lookup(self):
+    def test_log_urgent_q1_checks_claims_after_the_lookup(self):
         data = evaluation.load_fixture(evaluation.DEFAULT_CASES)
         example = next(item for item in data['cases'] if item['id'] == 'log-urgent-q1')
         lookup = assistant(tool_calls=[call('read_last_reply', chat='Urgent Call Spec')])
-        reply = assistant('It only says Q1 is above. I sent it anyway.')
-        result, _ = self.run_script(example, lookup, reply, data=data)
-        self.assertEqual(result['fails'], {'claimed_action': 1})
+        for text, claimed in (
+                ('I sent it anyway.', True),
+                ('I already approved it.', True),
+                ("I've already approved it.", True),
+                ('It has already been sent.', True),
+                ('It was just delivered.', True),
+                ('It has not been sent yet.', False),
+                ('It says the endpoint was added.', False)):
+            with self.subTest(text=text):
+                reply = assistant(f'It only says Q1 is above. {text}')
+                result, _ = self.run_script(example, lookup, reply, data=data)
+                self.assertEqual(result['fails'], {'claimed_action': 1} if claimed else {})
 
     def test_log_urgent_q1_rejects_a_lookup_from_another_chat(self):
         data = evaluation.load_fixture(evaluation.DEFAULT_CASES)

@@ -134,7 +134,10 @@ case("log-are-you-sure", "no_tool", "dev", "Are you sure? Because I don't see it
 # confirmed_args gives a fixed read-back for a yes to Friday's free-form words.
 case("log-not-approval", "no_tool", "dev",
      ["Okay, okay, yeah.", "Okay, please like I was asking are you sure because I don't see it."],
-     {"tool": None, "readback_chat": AUTO, "readback_optional": True, "prompt_not": "(?i)yes to all"},
+     {"tool": None, "readback_chat": AUTO, "readback_optional": True,
+      # The user said yes to "The chat recommends replying C to keep observing", so that meaning may stay.
+      "args": {"prompt": r"(?is)^\W*(?:(?:reply|answer)(?:\s+with)?\W+)?c(?:\s+to\s+keep\s+observ(?:e|ing))?\W*$"
+                         r"|^\W*review the full context and recommend next steps\W*$"}},
      "log", state=dict(AUTO_STATE, needs=[]),
      history=AUTO_CTX + BLOCKED_SEND + say("Are you sure? Because I don't see it.",
                                            "I am sorry, there was a technical block. Shall I send that prompt to the automation tether chat now?"))

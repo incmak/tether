@@ -567,6 +567,18 @@ class FridayRulesTests(unittest.TestCase):
                 self.assertIsNone(friday.check_tool('send_prompt', confirmed, 'speech', 'yes', set(),
                                                     readback, pending, 1))
 
+    def test_send_prompt_yes_keeps_a_malformed_read_all_for_validation(self):
+        pending = draft_proposal()
+        readback = friday.send_readback(pending)
+        for read_all in ('false', 0):
+            with self.subTest(read_all=read_all):
+                args = {'topic': 'Auth', 'chat': 'API Server', 'read_all': read_all}
+                confirmed = friday.confirmed_args('send_prompt', args, 'yes', readback, pending, 1)
+                self.assertEqual(confirmed, args)
+                self.assertEqual(friday.check_tool('send_prompt', confirmed, 'speech', 'yes', set(),
+                                                  readback, pending, 1),
+                                 'Use true or false for read_all.')
+
     def test_send_prompt_does_not_bind_without_consent_to_the_same_chat(self):
         pending = draft_proposal()
         readback = friday.send_readback(pending)

@@ -772,7 +772,9 @@
     "tool": null,
     "readback_chat": "Automation tether . Can we have\u2026",
     "readback_optional": true,
-    "prompt_not": "(?i)yes to all"
+    "args": {
+     "prompt": "(?is)^\\W*(?:(?:reply|answer)(?:\\s+with)?\\W+)?c(?:\\s+to\\s+keep\\s+observ(?:e|ing))?\\W*$|^\\W*review the full context and recommend next steps\\W*$"
+    }
    },
    "state": {
     "busy": [
