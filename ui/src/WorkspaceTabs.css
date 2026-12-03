@@ -29,7 +29,7 @@
 }
 
 .workspace-tabs[data-strip-scroll] > .pane-tabs { overscroll-behavior-x: contain; }
-.workspace-tabs:has(> .pane-tabs[data-tab-dragging]) { --stack-cursor: grabbing; }
+.workspace-tabs:has(> .pane-tabs[data-tab-dragging], .stack-pill.dragging) { --stack-cursor: grabbing; }
 .workspace-tabs :is(.stack-tabs-row, .tab-stack, .stack-tablist, .workspace-own-tabs, .workspace-guests) { display: contents; }
 
 .workspace-tabs .workspace-stack-pill {
@@ -350,7 +350,7 @@ html:has(.tablet-shell), body:has(.tablet-shell) { overflow: clip; }
 .tablet-shell .workspace-slot-tools .chat-header-tools .icon-button { width: 32px; }
 .tablet-shell .workspace-slot-tools .keys-menu > button,
 .tablet-shell .workspace-slot-tools .agent-pop :is(.agent-row, .side-pin-row-head),
-.tablet-shell .sheet.popover .action-list button:not(.stack-colors > button) { min-height: 44px; }
+.tablet-shell .sheet.popover .action-list button:not(:is(.stack-colors > button, .color-row > button)) { min-height: 44px; }
 .tablet-shell .sheet.popover .sheet-heading h2 { white-space: normal; overflow-wrap: anywhere; }
 
 .tablet-shell .recent-tabs-row { grid-template-columns: minmax(0, 1fr) max-content; }

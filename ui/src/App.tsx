@@ -97,7 +97,7 @@ import { choosePhoneScreen, isWorkspaceScreen, screenDestination, type Workspace
 import { WordsContext, wordsFor } from './words'
 import { GroupBar, GroupMenu } from './Groups'
 import type { GroupHooks } from './Groups'
-import { groupOf, placesOf, stepPlace, tabFor } from './groups'
+import { groupOf, groupPanes, placesOf, stepPlace, tabFor } from './groups'
 import './App.css'
 import './CompactChat.css'
 import './screens.css'
@@ -1191,6 +1191,19 @@ function App() {
       groupSessions(panes).find(item => item.id === session.id)?.panes ?? [], current.paneOrder[session.id], ids,
     ) },
   }))
+  const tabMoves = (target: Pane, session: Session | undefined) => {
+    if (!tablet || !sharedTabs || !session || target.task) return
+    const ids = groupPanes(session.panes, session.groups, target).filter(item => !item.task).map(item => item.id)
+    const at = ids.indexOf(target.id)
+    if (at < 0 || ids.length < 2) return
+    const move = (by: number) => {
+      const next = [...ids]
+      next.splice(at, 1)
+      next.splice(at + by, 0, target.id)
+      reorderTabs(session, next)
+    }
+    return { left: at > 0 ? () => move(-1) : undefined, right: at < ids.length - 1 ? () => move(1) : undefined }
+  }
   let workspaceRow: ReactNode
   if (sharedTabs && pane && owner) {
     const shownTasks = slotPanes.map(item => taskOf(item, panes))
@@ -1207,9 +1220,10 @@ function App() {
       onSplit={direction => void split(direction, pane)} onReorder={ids => reorderTabs(owner, ids)}
       onDropGroup={(id, group) => moveTabToStack(owner.id, id, group)} stacks={stacks} fixedAdd
       workspace={{ ...tabFit, slots: multi && !zoomed ? shownTasks.map(item => item.id) : [], focus: view?.focus ?? 0, guests,
-        swipe: prefs.headerSwipe, onNewStack: at => setNewStack({ pane, at }),
-        recent: recentTabs && <RecentChooser {...recentTabs} buttonRef={recentButton} mode={prefs.recentMode} stripOpen={recentOpen}
-          onToggleStrip={toggleRecent} onMode={recentMode => update(() => ({ recentMode }))} /> }}
+        swipe: prefs.headerSwipe, touch: tablet, onDismissActions: () => setPaneActions(null),
+        onNewStack: at => setNewStack({ pane, at }),
+        recent: recentTabs ? onHold => <RecentChooser {...recentTabs} buttonRef={recentButton} mode={prefs.recentMode} stripOpen={recentOpen}
+          onToggleStrip={toggleRecent} onMode={recentMode => update(() => ({ recentMode }))} onHold={onHold} /> : undefined }}
       pick={tabPickControls} api={api} onUpdate={() => void refresh()} micOk={!prefs.voiceOff} chime={prefs.voiceSound} onNotice={setNotice} />
     workspaceRow = groupHooks ? <GroupBar key={owner.id} compact desktop showTabs api={api} session={owner} pane={pane}
       hooks={groupHooks} onOpenPane={openWorkspaceTab} onUpdate={() => void refresh()} onNotice={setNotice}>{row}</GroupBar> : row()
@@ -1413,7 +1427,7 @@ function App() {
       onGroup={(group, created) => update(current => ({ groups: created ? [...current.groups, created] : current.groups, groupOf: withGroup(current.groupOf, actionSession.id, group?.id), ...current.groupBy === 'custom' || !group ? {} : { groupBy: 'custom' as const } }))}
       onMove={step => move(actionSession.id, step)} onProject={() => { setActions(null); setProject({ session: actionSession.id }) }} onClose={() => setActions(null)} onDone={(newPane, direction) => { setActions(null); if (newPane) void openNewPane(newPane, direction); else void refresh() }} />}
     {stackMenuView}
-    {paneActions && panes.find(item => item.id === paneActions) && (() => { const target = panes.find(item => item.id === paneActions)!; const shown = sessions.find(item => item.id === target.tmux_session); const archived = isTabArchived(target, prefs.archivedTabs) || (!!shown && shown.panes.length <= 1 && isArchived(shown, prefs.archived)); return <PaneActions key={`${target.id}-${paneClose}`} startClose={paneClose} tabFit={sharedTabs ? tabFit : undefined} onSelect={() => { setTabPick(stamp({ ids: [target.id], anchor: target.id }, paneThreads)); setChoosing(true) }} api={api} mainModel={prefs.mainModel} panes={panes} tabCount={panes.filter(item => item.tmux_session === target.tmux_session).length} archived={archived} onArchive={() => archived ? restoreTab(target) : archiveTab(target)} pane={target} color={prefs.colors?.[target.id]} onColor={color => update(current => ({ colors: withColor(current.colors, target.id, color) }))} at={menuAt} place={placeFor(target.id)} session={sessions.find(item => item.id === target.tmux_session)} targets={moveTargets} onClose={() => setPaneActions(null)} onFork={() => { setPaneActions(null); void fork(target) }} onDone={(newPane, direction) => { setPaneActions(null); if (newPane) void openNewPane(newPane, direction); else void refresh() }} /> })()}
+    {paneActions && panes.find(item => item.id === paneActions) && (() => { const target = panes.find(item => item.id === paneActions)!; const shown = sessions.find(item => item.id === target.tmux_session); const archived = isTabArchived(target, prefs.archivedTabs) || (!!shown && shown.panes.length <= 1 && isArchived(shown, prefs.archived)); return <PaneActions key={`${target.id}-${paneClose}`} startClose={paneClose} tabFit={sharedTabs ? tabFit : undefined} tabMoves={tabMoves(target, shown)} onSelect={() => { setTabPick(stamp({ ids: [target.id], anchor: target.id }, paneThreads)); setChoosing(true) }} api={api} mainModel={prefs.mainModel} panes={panes} tabCount={panes.filter(item => item.tmux_session === target.tmux_session).length} archived={archived} onArchive={() => archived ? restoreTab(target) : archiveTab(target)} pane={target} color={prefs.colors?.[target.id]} onColor={color => update(current => ({ colors: withColor(current.colors, target.id, color) }))} at={menuAt} place={placeFor(target.id)} session={shown} targets={moveTargets} onClose={() => setPaneActions(null)} onFork={() => { setPaneActions(null); void fork(target) }} onDone={(newPane, direction) => { setPaneActions(null); if (newPane) void openNewPane(newPane, direction); else void refresh() }} /> })()}
     {(choosing || tabPick.ids.length > 0) && <TabSelectionBar api={api} panes={panes} sessions={sessions} ids={tabPick.ids} threads={tabPick.threads} choosing={choosing} mainModel={prefs.mainModel} onKeep={ids => setTabPick(current => ({ ids, anchor: ids[0] ?? null, threads: current.threads }))} onClear={clearPick} onDone={() => void refresh()} />}
     {resume && <ResumeChat api={api} chat={resume} sessions={sessions} onClose={() => setResume(null)} onOpened={id => { setResume(null); openById(id) }} />}
     {notice && <div className="toast app-toast" role="status">{notice}</div>}

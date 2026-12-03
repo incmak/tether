@@ -3,7 +3,7 @@ const assert = require('node:assert/strict')
 const { mkdir } = require('node:fs/promises')
 const path = require('node:path')
 const { test } = require('node:test')
-const { getBrowser } = require('./browser_test_helper.cjs')
+const { getBrowser, pageCdp } = require('./browser_test_helper.cjs')
 const { checkStackPaint, open, pill, tab } = require('./test_stack_groups_ui.cjs')
 
 const rowOf = page => page.locator('.tablet-shell .workspace > .workspace-tabs')
@@ -21,6 +21,17 @@ const fixture = (browser, options) => open(browser, {
   ...options,
 })
 const panelButton = page => page.getByRole('button', { name: /^Sessions panel/ })
+
+async function center(locator) {
+  await locator.scrollIntoViewIfNeeded()
+  const rect = await locator.boundingBox()
+  return { x: rect.x + rect.width / 2, y: rect.y + rect.height / 2 }
+}
+
+const touchInput = page => {
+  const send = (type, point) => pageCdp(page).send('Input.dispatchTouchEvent', { type, touchPoints: point ? [point] : [] })
+  return { down: point => send('touchStart', point), move: point => send('touchMove', point), up: () => send('touchEnd'), cancel: () => send('touchCancel') }
+}
 
 async function checkMenu(menu, selector, minHeight = 44) {
   await show(menu)
@@ -195,4 +206,142 @@ test('the tablet menus stay exposed, and Recent and tab fit use the saved device
       assert.deepEqual(errors, [])
     } finally { await context.close() }
   }
+})
+
+test('touch opens each menu at 500 ms and the next tap acts once', async t => {
+  const browser = await getBrowser()
+  t.after(() => browser.close())
+  const { page, context, errors } = await fixture(browser, { openStacks: ['primary'] })
+  t.after(() => context.close())
+  const row = rowOf(page), add = row.locator('.tab-add')
+  const recent = row.getByRole('button', { name: 'Recent tabs', exact: true })
+  const stack = pill(row, 'primary')
+  const next = tab(row, '%2')
+  const tabMenu = page.getByRole('dialog', { name: /^Fix redundant status badges/ })
+  const stackMenu = page.getByRole('dialog', { name: 'Parent of all', exact: true })
+  const recentMenu = page.getByRole('dialog', { name: 'Recent tabs mode' })
+  const rowMenu = page.getByRole('dialog', { name: 'Tab row', exact: true })
+  const recentList = page.getByRole('dialog', { name: 'Recent tabs', exact: true })
+  const newTab = page.locator('dialog.task-pop')
+  await show(row)
+  const dismiss = async menu => { await page.keyboard.press('Escape'); await hide(menu) }
+  const time = new Date('2026-12-03T05:00:00Z')
+  await page.clock.install({ time })
+  await page.clock.pauseAt(new Date(time.getTime() + 1000))
+  const touch = touchInput(page)
+  await touch.down(await center(next))
+  await touch.cancel()
+  await page.clock.runFor(500)
+  assert.equal(await tabMenu.isVisible(), false)
+  const hold = async (point, menu) => {
+    await touch.down(point)
+    await page.clock.runFor(499)
+    assert.equal(await menu.isVisible(), false)
+    await page.clock.runFor(1)
+    await show(menu)
+    await touch.up()
+    await show(menu)
+    await dismiss(menu)
+  }
+  await hold(await center(next), tabMenu)
+  assert.equal(await next.getAttribute('aria-selected'), 'false')
+  await next.tap()
+  await show(page.locator('.chat-panel[data-pane="%2"]'))
+  assert.equal(await next.getAttribute('aria-selected'), 'true')
+
+  await hold(await center(stack), stackMenu)
+  assert.equal(await stack.getAttribute('aria-expanded'), 'true')
+  await stack.tap()
+  assert.equal(await stack.getAttribute('aria-expanded'), 'false')
+  await stack.tap()
+  assert.equal(await stack.getAttribute('aria-expanded'), 'true')
+
+  await hold(await center(recent), recentMenu)
+  await recent.tap()
+  await show(recentList)
+  await dismiss(recentList)
+  const box = await row.locator('.pane-tabs').boundingBox()
+  const gap = { x: box.x + box.width / 2, y: box.y + 1 }
+  await hold(gap, rowMenu)
+  await touch.down(gap)
+  await touch.up()
+  assert.equal(await next.getAttribute('aria-selected'), 'true')
+  await hold(await center(add), rowMenu)
+  await add.tap()
+  await show(newTab)
+  await dismiss(newTab)
+  assert.deepEqual(errors, [])
+})
+
+test('a tab or stack drags only after a hold and a movement over 8 px', async t => {
+  const browser = await getBrowser()
+  t.after(() => browser.close())
+  const { context, page, actions, errors } = await fixture(browser, {
+    readable: false, openStacks: ['primary', 'factory'],
+    prefsOverrides: { tabFit: 'scroll' },
+  })
+  t.after(() => context.close())
+  const row = rowOf(page)
+  await show(row)
+  const strip = row.locator('.pane-tabs')
+  const touch = touchInput(page)
+  const time = new Date('2026-12-03T05:00:00Z')
+  await page.clock.install({ time })
+  await page.clock.pauseAt(new Date(time.getTime() + 1000))
+  const second = tab(row, '%2'), third = tab(row, '%3')
+  const from = await center(second), to = await center(third)
+  const tabMenu = page.locator('dialog[aria-labelledby="pane-title"]')
+  await touch.down(from)
+  await page.clock.runFor(500)
+  await show(tabMenu)
+  await touch.move({ ...from, x: from.x + 8 })
+  await show(tabMenu)
+  await touch.move({ ...to, x: to.x + 20 })
+  await hide(tabMenu)
+  await show(strip.locator('[role=tab].dragging'))
+  await touch.up()
+  const ids = () => row.locator('.stack-tablist[data-group-drop=primary] [role=tab]').evaluateAll(tabs => tabs.map(item => item.dataset.pane))
+  assert.deepEqual(await ids(), ['%1', '%3', '%2', '%4'])
+
+  const stack = pill(row, 'primary'), factory = pill(row, 'factory')
+  const target = await center(factory)
+  await touch.down(await center(stack))
+  await page.clock.runFor(500)
+  const stackMenu = page.getByRole('dialog', { name: 'Parent of all', exact: true })
+  await show(stackMenu)
+  await touch.move({ ...target, x: target.x + 12 })
+  await hide(stackMenu)
+  await show(row.locator('.stack-pill.dragging'))
+  const posted = page.waitForResponse(response => response.ok() && response.url().endsWith('/groups/reorder'))
+  await touch.up()
+  await posted
+  assert.deepEqual(actions, [{ endpoint: 'groups/reorder', session: '$1', groups: ['factory', 'primary', 'checks', 'unstacked'] }])
+  assert.deepEqual(await ids(), ['%1', '%3', '%2', '%4'])
+  await second.click({ button: 'right' })
+  await tabMenu.getByRole('button', { name: 'Move tab left', exact: true }).tap()
+  await hide(tabMenu)
+  assert.deepEqual(await ids(), ['%1', '%2', '%3', '%4'])
+  assert.equal(await tab(row, '%1').getAttribute('aria-selected'), 'true')
+  assert.deepEqual(errors, [])
+})
+
+test('a swipe before the hold scrolls natively and keeps the open chat', async t => {
+  const browser = await getBrowser()
+  t.after(() => browser.close())
+  const { page, context, errors } = await fixture(browser, { viewport: { width: 1024, height: 768 } })
+  t.after(() => context.close())
+  const row = rowOf(page)
+  const strip = row.locator('.pane-tabs')
+  await show(strip)
+  const box = await strip.boundingBox()
+  const point = { x: box.x + box.width - 28, y: box.y + 22 }
+  const touch = touchInput(page)
+  await touch.down(point)
+  for (const dx of [20, 60, 140]) await touch.move({ ...point, x: point.x - dx })
+  await touch.up()
+  await page.waitForFunction(() => document.querySelector('.workspace-tabs .pane-tabs').scrollLeft > 0)
+  assert.equal(await tab(row, '%1').getAttribute('aria-selected'), 'true')
+  assert.equal(await page.locator('dialog[open]').count(), 0)
+  assert.equal(await strip.locator('.dragging').count(), 0)
+  assert.deepEqual(errors, [])
 })
