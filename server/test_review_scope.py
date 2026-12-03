@@ -42,6 +42,9 @@ class ReviewFolderTests(unittest.TestCase):
                       'process_start': '1234'}
         self.enterContext(patch.object(server.paths, 'COMMIT_GATE_LOG', self.log))
         self.enterContext(patch.object(server.agents, 'started_ms', return_value=100_000))
+        # B553: a log gap holds a request only where the Tether commit-msg hook writes rows for new commits.
+        server.commit_gate.install_hook(str(self.start), gate=Path(server.commit_gate.__file__).resolve(),
+                                        python=sys.executable)
 
     def gate_fields(self, folder, message='Aborted attempt', *, unborn=False):
         path = Path(self.git('rev-parse', '--absolute-git-dir', cwd=folder))
@@ -595,6 +598,35 @@ class ReviewFolderTests(unittest.TestCase):
         self.assert_unconfirmed_target(reason='log')
         self.rotated.write_bytes(self.rotation_marker(150) + self.line(at=150))
         self.assertEqual(server.review_folder(self.entry), str(self.work))
+
+    def test_log_gap_falls_back_in_a_repository_without_the_hook(self):
+        # B553 review: a commit there writes no row, so a hold could never end.
+        self.log.write_bytes(self.rotation_marker(200))
+        self.rotated.write_bytes(self.rotation_marker(150))
+        self.assert_unconfirmed_target(reason='log')
+        hook = self.start / '.git' / 'hooks' / 'commit-msg'
+        self.assertTrue(server.commit_gate.hook_writes_rows(str(self.start)))
+        for change in ('not ready', 'removed'):
+            with self.subTest(change=change):
+                if change == 'removed':
+                    hook.unlink()
+                else:
+                    hook.write_text(hook.read_text().replace('exec /bin/sh ', 'exec /bin/sh /missing/'))
+                self.assertEqual(server.review_folder(self.entry), str(self.start))
+                follow_up = {**self.entry, 'review_after': 100, 'review_folder': str(self.start)}
+                self.assertEqual(server.review_folder(follow_up), str(self.start))
+                with patch('server.open', side_effect=PermissionError, create=True):
+                    self.assertEqual(server.review_folder(self.entry), str(self.start))
+        not_git = self.start.parent / 'not git'
+        not_git.mkdir()
+        self.assertEqual(server.review_folder({**self.entry, 'cwd': str(not_git)}), str(not_git))
+
+    def test_log_gap_holds_when_git_cannot_tell_about_the_hook(self):
+        self.log.write_bytes(self.rotation_marker(200))
+        self.rotated.write_bytes(self.rotation_marker(150))
+        self.git('rev-parse', '--git-path', 'hooks')  # The real call works; only the timed-out one is unknown.
+        with patch.object(server.commit_gate, '_git', return_value=None):
+            self.assert_unconfirmed_target(reason='log')
 
     def test_unreadable_gate_log_holds_review(self):
         self.log.write_bytes(self.line())

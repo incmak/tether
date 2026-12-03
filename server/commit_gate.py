@@ -1619,16 +1619,35 @@ def _hook_ready(contents):
     return False
 
 
+def _ready_hook(hooks):
+    """True when `hooks` holds the ready Tether commit-msg hook, which writes a commit-msg row for each commit."""
+    hook = hooks / 'commit-msg'
+    contents = _owned_hook(hook) if os.access(hook, os.X_OK) else None
+    return contents is not None and _hook_ready(contents)
+
+
+def hook_writes_rows(folder, *, deadline=None):
+    """B553: True when a commit in the repository of `folder` runs the ready Tether commit-msg hook, False when it
+    does not (also for a folder outside Git), None when Git could not tell in time."""
+    if not folder:
+        return False
+    shown = _git(folder, 'rev-parse', '--path-format=absolute', '--git-path', 'hooks', text=False, deadline=deadline)
+    if shown is None:
+        return None
+    if shown.returncode != 0:
+        return False
+    hooks = Path(os.fsdecode(shown.stdout).removesuffix('\n'))
+    return _ready_hook(hooks) if hooks.is_absolute() else None
+
+
 def _defer_to_hook(tree, command, *, cwd_fallback=False):
     if tree is None:
         return False
     hooks = _git_path(tree, '--git-path', 'hooks')
     if hooks is None:
         return False
-    hook = hooks / 'commit-msg'
     try:
-        contents = _owned_hook(hook) if os.access(hook, os.X_OK) else None
-        if contents is None or not _hook_ready(contents):
+        if not _ready_hook(hooks):
             return False
         tokens = list(_tokens(command, [], for_hook=True))
         if any(isinstance(token, str) and token not in ('&&', '\n') for token in tokens):

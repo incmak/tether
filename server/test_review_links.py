@@ -10082,6 +10082,8 @@ class ApprovalTurnWorktreeTests(ApprovalTurnFixture):
         rotated = self.gate_log.with_name(self.gate_log.name + '.1')
         rotated.write_text('{"at":950,"event":"rotated"}\n')
         self.gate_log.write_text('{"at":1000,"event":"rotated"}\n')
+        # B553: the hold needs the ready hook, so that the new commit below writes a row and ends it.
+        commit_gate.install_hook(str(self.start), gate=Path(commit_gate.__file__).resolve(), python=sys.executable)
         self.alert = Mock()
 
         self.worker_turn()

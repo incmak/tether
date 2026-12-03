@@ -523,10 +523,9 @@ def _review_target(entry):
         if threshold is not None:
             deadline = time.monotonic() + REVIEW_GATE_SECONDS
             rows, horizon = review_gate_rows(entry, source, thread, threshold)
+            gap = horizon > threshold  # B553: rows after the threshold may be missing from the log
             for record in rows:
-                if not record['at'] > threshold:
-                    break
-                if horizon > threshold and record['at'] < horizon:
+                if not record['at'] > threshold or gap and record['at'] < horizon:
                     break
                 landed = _review_gate_landed(record, deadline=deadline)
                 if landed is False:
@@ -535,8 +534,11 @@ def _review_target(entry):
                     return review_links.ScopeUnconfirmed(record['cache_key'].hex())
                 if follow_up or review_scope.head(record['folder']):
                     return record['folder']  # the scope read checks this exact worktree
+                gap = False  # The newest landed row is after the gap; the gap does not decide this request.
                 break
-            if horizon > threshold:
+            # Hold only where a commit writes a row, so that a new commit can end the hold. In a repository without
+            # the ready hook the log never names the work, and the old fallback stays.
+            if gap and commit_gate.hook_writes_rows(folder or agent_folder(entry), deadline=deadline) is not False:
                 return review_links.ScopeUnconfirmed(f'log:{horizon!r}', reason='log')
     return folder if after is not None else folder or agent_folder(entry)
 
