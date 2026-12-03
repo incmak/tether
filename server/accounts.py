@@ -1,6 +1,7 @@
 """Which account each agent is signed in to: email and plan only. Never returns tokens."""
 import base64
 import json
+import os
 from pathlib import Path
 
 import paths
@@ -17,8 +18,38 @@ def as_dict(value):
     return value if isinstance(value, dict) else {}
 
 
+def claude_homes(home=None):
+    if home is None:
+        home = os.environ.get('CLAUDE_CONFIG_DIR') or None
+    return (Path(home), Path(home)) if home is not None else (paths.HOME, paths.CLAUDE)
+
+
+def codex_home(home=None):
+    if home is not None:
+        return Path(home)
+    configured = os.environ.get('CODEX_HOME')
+    return Path(os.path.expanduser(configured)) if configured else paths.CODEX
+
+
+def live_login_empty(agent):
+    if agent == 'claude':
+        config, credentials = claude_homes()
+        files = (config / '.claude.json', credentials / '.credentials.json', credentials / '.config.json')
+    else:
+        files = (codex_home() / 'auth.json',)
+    for file in files:
+        try:
+            file.lstat()
+        except FileNotFoundError:
+            continue
+        except OSError:
+            return False
+        return False
+    return True
+
+
 def claude(home=None):
-    config, credentials = (paths.HOME, paths.CLAUDE) if home is None else (Path(home), Path(home))
+    config, credentials = claude_homes(home)
     account = as_dict(read(config / '.claude.json').get('oauthAccount'))
     oauth = as_dict(read(credentials / '.credentials.json').get('claudeAiOauth'))
     tier = str(oauth.get('rateLimitTier') or '')
@@ -30,8 +61,7 @@ def claude(home=None):
 
 
 def codex(home=None):
-    directory = paths.CODEX if home is None else Path(home)
-    token = as_dict(read(directory / 'auth.json').get('tokens')).get('id_token')
+    token = as_dict(read(codex_home(home) / 'auth.json').get('tokens')).get('id_token')
     token = token.split('.') if isinstance(token, str) else []
     if len(token) < 2:
         return None

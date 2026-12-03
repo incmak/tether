@@ -45,7 +45,7 @@ export function AccountLogin({ agent, api, account, onDone }: { agent: 'claude' 
   async function run(action: 'start' | 'code' | 'cancel') {
     setPending(true); setError(''); setNote('')
     try {
-      const body = action === 'start' ? { agent, ...(agent === 'claude' ? { method, email } : {}) } : action === 'code' ? { agent, code } : { agent }
+      const body = action === 'start' ? { agent, ...(agent === 'claude' ? { method, email } : {}), ...(canSave ? { mode: 'add' } : {}) } : action === 'code' ? { agent, code } : { agent }
       setState(await api<LoginState>(`login/${action}`, body)); setChoosing(false)
       if (action === 'code') setCode('')
       await refresh()
@@ -65,8 +65,8 @@ export function AccountLogin({ agent, api, account, onDone }: { agent: 'claude' 
   const close = () => { setChoosing(false); setToken(''); setError('') }
   return <div className="account-login">
     {!active && !choosing && <SavedList key={listKey} agent={agent} api={api} loadedAtStart={listKey > 0} onList={onList} onDone={onDone} />}
-    {current && saved.length < 2 && <p className="usage-account">{[current.email, current.plan && `${current.plan} plan`].filter(Boolean).join(' · ')}</p>}
-    {!active && !choosing && <button type="button" className="secondary" disabled={pending || !state} onClick={() => { setChoosing(true); setNote(''); if (canSave && method === 'console') setMethod('claudeai') }}>{canSave ? 'Add account' : saved.length > 1 ? 'Sign in to another account' : 'Switch account'}</button>}
+    {current && (!listed(saved) || !saved.some(item => item.active)) && <p className="usage-account">{[current.email, current.plan && `${current.plan} plan`].filter(Boolean).join(' · ')}</p>}
+    {!active && !choosing && <button type="button" className="secondary" disabled={pending || !state} onClick={() => { setChoosing(true); setNote(''); if (canSave && method === 'console') setMethod('claudeai') }}>{canSave ? 'Add account' : listed(saved) ? 'Sign in to another account' : 'Switch account'}</button>}
     {choosing && <form aria-label={canSave ? `Add a ${name} account` : `Sign in to ${name}`} onSubmit={event => { event.preventDefault(); if (usesToken) void addToken(); else void run('start') }}>
       {canSave
         ? <p className="login-warning">Sign in to another {name} account. Tether saves it, so you can switch to it later.{account?.email ? ` ${account.email} stays in use.` : ''}</p>
@@ -104,6 +104,8 @@ export function AccountLogin({ agent, api, account, onDone }: { agent: 'claude' 
   </div>
 }
 
+// The list shows when there is an account to switch to, also a single saved account that is not in use.
+const listed = (list: SavedAccount[]) => list.length > 1 || list.some(account => !account.active)
 const pct = (account: SavedAccount, label: string) => account.windows.find(window => window.label === label)?.percent
 
 // Accounts saved with ccswap on the server. "Use" makes one the active account for every session of that agent.
@@ -137,8 +139,8 @@ function SavedList({ agent, api, loadedAtStart, onList, onDone }: { agent: 'clau
   return <div className="saved-accounts">
     {!loaded && <><button type="button" className="secondary" disabled={pending} onClick={() => void refresh()}>{pending ? <><Spinner /> Loading…</> : 'Load saved accounts'}</button>
       <p className="hint">Loading can refresh the sign-in that running jobs use.</p></>}
-    {loaded && list.length < 2 && <p className="hint">No other saved {name} accounts.</p>}
-    {list.length > 1 && <ul aria-label={`Saved ${name} accounts`}>{list.map(account => {
+    {loaded && !listed(list) && <p className="hint">No other saved {name} accounts.</p>}
+    {listed(list) && <ul aria-label={`Saved ${name} accounts`}>{list.map(account => {
       const week = pct(account, '7d'), five = pct(account, '5h')
       return <li key={account.number} className={account.active ? 'active' : undefined}>
         <span className="saved-who"><strong>{account.email ?? `Account ${account.number}`}</strong>

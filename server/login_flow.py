@@ -89,11 +89,28 @@ class LoginRunner:
         self.flows = {}
         self.lock = threading.RLock()
         self.save = save
-        for child in (paths.CACHE / 'login-homes').glob('*'):
-            if child.is_symlink() or not child.is_dir():
-                child.unlink()
-            else:
-                shutil.rmtree(child)
+
+    def sweep(self):
+        with self.lock:
+            owned = {os.path.abspath(flow['home']) for flow in self.flows.values() if flow['home']}
+            for child in (paths.CACHE / 'login-homes').glob('login-*'):
+                match = re.fullmatch(r'login-([1-9][0-9]{0,9})-[A-Za-z0-9_-]+', child.name)
+                if not match or child.is_symlink() or not child.is_dir():
+                    continue
+                pid = int(match[1])
+                if pid == os.getpid():
+                    if os.path.abspath(child) in owned:
+                        continue
+                else:
+                    try:
+                        os.kill(pid, 0)
+                    except ProcessLookupError:
+                        pass
+                    except (PermissionError, OverflowError):
+                        continue
+                    else:
+                        continue
+                shutil.rmtree(child, ignore_errors=True)
 
     def tmux(self, *args, missing_ok=False):
         env = dict(os.environ)
@@ -109,7 +126,12 @@ class LoginRunner:
             raise RuntimeError('Could not reach the login session.')
         return result.stdout.strip()
 
-    def start(self, agent, method=None, email=None):
+    def start(self, agent, method=None, email=None, mode=None):
+        if mode not in (None, 'add'):
+            raise ValueError('Select a sign-in mode.')
+        tool = saved_accounts.binary()
+        if mode == 'add' and not tool:
+            raise ValueError('ccswap is not installed on the server any more. Reload Plan usage.')
         argv = command(agent, method, email)
         with self.lock:
             old = self.flows.get(agent)
@@ -117,15 +139,17 @@ class LoginRunner:
                 raise ValueError('Tether is saving a new account. Try again in a moment.')
             if old and old['session']:
                 raise ValueError('A sign-in is already active. Cancel it before starting again.')
+            if old and old['home']:
+                raise ValueError('Cancel to finish cleaning up before starting another sign-in.')
             home = None
             env = ['env', 'BROWSER=true']
-            if saved_accounts.binary():
+            if tool:
                 if agent == 'claude' and method == 'console':
                     raise ValueError('Anthropic Console sign-in makes an API key. Use Add with a token or API key instead.')
                 # Codex 0.172 revokes the existing login before device sign-in. Give it a private home.
                 parent = paths.CACHE / 'login-homes'
                 parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-                home = tempfile.mkdtemp(prefix='login-', dir=parent)
+                home = tempfile.mkdtemp(prefix=f'login-{os.getpid()}-', dir=parent)
                 env.append(f'{saved_accounts.LOGIN_HOME_ENV[agent]}={home}')
                 if agent == 'codex':
                     argv += ['-c', 'cli_auth_credentials_store="file"']
@@ -139,29 +163,43 @@ class LoginRunner:
                     raise RuntimeError('Could not create the login session.')
             except RuntimeError:
                 if home:
-                    shutil.rmtree(home)
+                    shutil.rmtree(home, ignore_errors=True)
                 raise
             flow = {'session': session, 'home': home, 'deadline': time.monotonic() + LIMIT,
                     'state': empty('waiting_browser', 'Starting sign-in…'), 'submitted': False}
             self.flows[agent] = flow
-            threading.Thread(target=self.watch, args=(agent, flow), daemon=True, name='login-' + agent).start()
+            try:
+                threading.Thread(target=self.watch, args=(agent, flow), daemon=True, name='login-' + agent).start()
+            except Exception:
+                try:
+                    self.tmux('kill-session', '-t', session, missing_ok=True)
+                except RuntimeError:
+                    pass
+                self.remove_home(flow)
+                del self.flows[agent]
+                raise RuntimeError('Could not start the login watcher.') from None
             return dict(flow['state'])
 
+    @staticmethod
+    def remove_home(flow):
+        if flow['home']:
+            try:
+                shutil.rmtree(flow['home'])
+            except FileNotFoundError:
+                if os.path.lexists(flow['home']):
+                    return False
+            except OSError:
+                return False
+            flow['home'] = None
+        return True
+
     def finish(self, flow, phase, message, account=None):
-        state = dict(empty(phase, message), account=account)
-        if phase == 'saving':
-            flow['state'] = state
-        try:
-            if flow['session']:
-                self.tmux('kill-session', '-t', flow['session'], missing_ok=True)
-                flow['session'] = None
-        finally:
-            if phase != 'saving' and flow['home']:
-                # If tmux could not close, keep the path for a second cleanup on cancel.
-                shutil.rmtree(flow['home'], ignore_errors=True)
-                if not flow['session']:
-                    flow['home'] = None
-        flow['state'] = state
+        if flow['session']:
+            self.tmux('kill-session', '-t', flow['session'], missing_ok=True)
+            flow['session'] = None
+        if phase != 'saving' and not self.remove_home(flow):
+            message += ' Cancel to finish cleaning up.'
+        flow['state'] = dict(empty(phase, message), account=account)
 
     def update(self, agent, flow):
         if not flow['session']:
@@ -204,7 +242,7 @@ class LoginRunner:
                     except RuntimeError:
                         flow['state'] = empty('failed', 'Could not close the login session. Cancel to retry.')
                 if flow['state']['phase'] == 'saving':
-                    home, flow['home'] = flow['home'], None
+                    home = flow['home']
                     break
                 if not flow['session'] or time.monotonic() >= flow['deadline'] + 5:
                     return

@@ -3524,7 +3524,7 @@ class Handler(BaseHTTPRequestHandler):
             if self.path.startswith('/mobile/api/login/'):
                 action, agent = self.path.rsplit('/', 1)[1], body.get('agent')
                 if action == 'start':
-                    result = login_flow.runner.start(agent, body.get('method'), body.get('email'))
+                    result = login_flow.runner.start(agent, body.get('method'), body.get('email'), body.get('mode'))
                 elif action == 'code':
                     result = login_flow.runner.code(agent, body.get('code'))
                 else:
@@ -4460,6 +4460,7 @@ if __name__ == '__main__':
     port = int(os.environ.get('MOBILE_TMUX_PORT', '7683'))
     auth.check_startup(host)
     http = ThreadingHTTPServer((host, port), Handler)
+    login_flow.runner.sweep()
     browser_cdp.start(notify, agent_finder=lambda pane: next(
         (entry['agent'] for entry in sessions() if entry['id'] == pane), 'agent'), identity_finder=pane_identity)
     if auth.MODE == 'token':

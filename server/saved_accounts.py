@@ -1,5 +1,6 @@
 """Save and switch Claude and Codex accounts with the ccswap CLI."""
 import json
+from itertools import count
 import os
 import re
 import shutil
@@ -16,8 +17,26 @@ AGENTS = ('claude', 'codex')
 LOGIN_HOME_ENV = {'claude': 'CLAUDE_CONFIG_DIR', 'codex': 'CODEX_HOME'}
 LOCKS = {agent: threading.Lock() for agent in AGENTS}
 _stamp_lock = threading.Lock()
+_snapshot_lock = threading.Lock()
+_listing_sequence = count(1)
+_snapshot_sequence = 0
 _snapshot = None
 ANSI = re.compile(r'\x1b(?:\][^\x07\x1b]*(?:\x07|\x1b\\)|\[[0-?]*[ -/]*[@-~]|[ -/]*[@-Z\\-_])')
+SECRET_LIKE = re.compile(r'sk-|eyJ|[A-Za-z0-9+/=_-]{32,}')
+SAFE_ERRORS = {
+    'No active Claude account found. Please log in first.',
+    'Codex login changed; retry',
+    'No credentials found for current account',
+    'Failed to read credentials for current account',
+    'This shell is inside a ccswap run session profile (CLAUDE_CONFIG_DIR points at it). '
+    'Mutating accounts here would operate on the wrong live store — unset CLAUDE_CONFIG_DIR or run from a normal shell.',
+    'Token cannot be empty',
+}
+SAFE_ACCOUNT_ERROR = re.compile(
+    r"Invalid email format: [A-Za-z0-9._%+-]*@[A-Za-z0-9.-]*|"
+    r"'[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+' already exists as an (API-key|OAuth) account "
+    r"\(slot [0-9]{1,6}\); cannot add it as an (API-key|OAuth) account\. Pass a distinct --email\."
+)
 
 
 def redact(text, token):
@@ -27,26 +46,33 @@ def redact(text, token):
 
 
 def error_detail(result, token):
+    fallback = ('ccswap timed out' if isinstance(result, subprocess.TimeoutExpired) else
+                f'ccswap stopped with exit status {result.returncode}. Run "ccswap list" on the server to see why.')
     for output in (result.stderr, result.stdout):
         if isinstance(output, bytes):
             output = output.decode('utf-8', errors='replace')
         lines = ANSI.sub('', output or '').strip().splitlines()
         if lines:
-            return redact(lines[-1].strip(), token)[:200]
-    return ''
+            line = lines[-1].strip()
+            message = line.removeprefix('Error: ')
+            if len(message) <= 200 and not SECRET_LIKE.search(line):
+                keyring = ('Codex is configured to use the OS keyring. Set cli_auth_credentials_store = "file" in '
+                           f"{accounts.codex_home() / 'config.toml'}, log in with 'codex login', then retry.")
+                if message in SAFE_ERRORS or message == keyring or SAFE_ACCOUNT_ERROR.fullmatch(message):
+                    return redact(line if len(line) <= 200 else message, token)
+            break
+    return fallback
 
 
 def invoke(run, command, *, timeout=60, token=None, **kwargs):
     try:
         result = run(command, capture_output=True, text=True, timeout=timeout, **kwargs)
-    except subprocess.TimeoutExpired as exc:
-        raise ValueError(error_detail(exc, token) or 'ccswap timed out') from None
-    except subprocess.CalledProcessError as exc:
-        raise ValueError(error_detail(exc, token) or 'ccswap returned an error') from None
+    except (subprocess.TimeoutExpired, subprocess.CalledProcessError) as exc:
+        raise ValueError(error_detail(exc, token)) from None
     except (OSError, UnicodeError, subprocess.SubprocessError):
         raise ValueError('Tether could not run ccswap') from None
     if result.returncode:
-        raise ValueError(error_detail(result, token) or 'ccswap returned an error')
+        raise ValueError(error_detail(result, token))
     return result.stdout
 
 
@@ -59,7 +85,9 @@ def switched_at(agent) -> float:
 
 def snapshot():
     """Passive reads never start ccswap: even `list` can rotate Claude credentials."""
-    return _snapshot or {'available': bool(binary()), 'claude': [], 'codex': []}
+    with _snapshot_lock:
+        current = _snapshot
+    return current or {'available': bool(binary()), 'claude': [], 'codex': []}
 
 
 def binary():
@@ -90,30 +118,34 @@ def codex_account(raw):
 
 def listing(run=subprocess.run, *, token=None):
     """{'available': bool, 'claude': [...], 'codex': [...]}. Missing ccswap is not an error: the sheet then hides the list."""
-    global _snapshot
+    global _snapshot, _snapshot_sequence
+    with _snapshot_lock:
+        sequence = next(_listing_sequence)
     tool = binary()
-    if not tool:
-        return {'available': False, 'claude': [], 'codex': []}
-    try:
-        raw = invoke(run, [tool, 'list', '--json'], stdin=subprocess.DEVNULL, timeout=20, token=token)
-    except ValueError as exc:
-        raise RuntimeError(f'ccswap list failed: {exc}') from None
+    out = {'available': bool(tool), 'claude': [], 'codex': []}
+    if tool:
+        try:
+            raw = invoke(run, [tool, 'list', '--json'], stdin=subprocess.DEVNULL, timeout=20, token=token)
+        except ValueError as exc:
+            raise RuntimeError(f'ccswap list failed: {exc}') from None
 
-    def redact_fields(fields):
-        return {key: redact(value, token) if isinstance(value, str) else value for key, value in fields.items()}
+        def redact_fields(fields):
+            return {key: redact(value, token) if isinstance(value, str) else value for key, value in fields.items()}
 
-    try:
-        data = json.loads(raw, object_hook=redact_fields if token else None)
-        if not isinstance(data, dict):
-            raise ValueError
-    except (TypeError, ValueError):
-        raise RuntimeError('ccswap list did not return an account list.') from None
-    out = {'available': True}
-    for agent, shape in (('claude', claude_account), ('codex', codex_account)):
-        section = data.get(agent)
-        rows = section.get('accounts') if isinstance(section, dict) else None
-        out[agent] = [shape(a) for a in rows if isinstance(a, dict) and isinstance(a.get('number'), int)] if isinstance(rows, list) else []
-    _snapshot = out
+        try:
+            data = json.loads(raw, object_hook=redact_fields if token else None)
+            if not isinstance(data, dict):
+                raise ValueError
+        except (TypeError, ValueError):
+            raise RuntimeError('ccswap list did not return an account list.') from None
+        for agent, shape in (('claude', claude_account), ('codex', codex_account)):
+            section = data.get(agent)
+            rows = section.get('accounts') if isinstance(section, dict) else None
+            if isinstance(rows, list):
+                out[agent] = [shape(a) for a in rows if isinstance(a, dict) and isinstance(a.get('number'), int)]
+    with _snapshot_lock:
+        if sequence > _snapshot_sequence:
+            _snapshot, _snapshot_sequence = out, sequence
     return out
 
 
@@ -176,45 +208,41 @@ def switch(agent, number, run=subprocess.run):
 
 
 def add_from_home(agent, home, run=subprocess.run):
-    """Save the new login, dispose of its private home, and return a login result."""
-    try:
-        read_account = getattr(accounts, agent)
-        account = read_account(home)
-        if not account:
-            return 'failed', 'The sign-in did not leave a login Tether can save. Nothing changed.', None
-        email = account['email']
-        with LOCKS[agent]:
-            live = read_account()
-            try:
-                command = [require_tool(), *(['codex'] if agent == 'codex' else [])]
-                invoke(run, [*command, 'add'], stdin=subprocess.DEVNULL,
-                       env=dict(os.environ, **{LOGIN_HOME_ENV[agent]: str(home)}))
-            except ValueError as exc:
-                return 'failed', f'Could not save {email}: {exc}. Nothing changed.', None
-            if live:
-                old = live['email']
-                try:
-                    invoke(run, [*command, 'add'], stdin=subprocess.DEVNULL)
-                    message = f'Added {email}. {old} is still in use. Press Use to switch to it.'
-                except ValueError as exc:
-                    message = f'Saved {email}. Could not refresh the saved copy of {old}: {exc}.'
-            else:
-                try:
-                    invoke(run, [*command, 'switch', email], stdin=subprocess.DEVNULL)
-                except ValueError as exc:
-                    message = f'Saved {email}. Could not make it the active account: {exc}. Press Use to switch to it.'
-                else:
-                    record_switch(agent)
-                    message = f'Signed in as {email}.'
-    finally:
+    """Save the new login and return a login result. The runner owns the home."""
+    read_account = getattr(accounts, agent)
+    account = read_account(home)
+    if not account:
+        return 'failed', 'The sign-in did not leave a login Tether can save. Nothing changed.', None
+    email = account['email']
+    with LOCKS[agent]:
+        live = read_account()
         try:
-            shutil.rmtree(home)
-        except FileNotFoundError:
-            pass
-    try:
-        listing(run)
-    except RuntimeError:
-        pass  # The save succeeded. Keep the last snapshot until the next refresh.
+            command = [require_tool(), *(['codex'] if agent == 'codex' else [])]
+            invoke(run, [*command, 'add'], stdin=subprocess.DEVNULL,
+                   env=dict(os.environ, **{LOGIN_HOME_ENV[agent]: str(home)}))
+        except ValueError as exc:
+            return 'failed', f"Could not save {email}: {str(exc).rstrip('.')}. Nothing changed.", None
+        if live:
+            old = live['email']
+            try:
+                invoke(run, [*command, 'add'], stdin=subprocess.DEVNULL)
+                message = f'Added {email}. {old} is still in use. Press Use to switch to it.'
+            except ValueError as exc:
+                message = f"Saved {email}. Could not refresh the saved copy of {old}: {str(exc).rstrip('.')}."
+        elif accounts.live_login_empty(agent):
+            try:
+                invoke(run, [*command, 'switch', email], stdin=subprocess.DEVNULL)
+            except ValueError as exc:
+                message = f"Saved {email}. Could not make it the active account: {str(exc).rstrip('.')}. Press Use to switch to it."
+            else:
+                record_switch(agent)
+                message = f'Signed in as {email}.'
+        else:
+            message = f'Saved {email}. Press Use to switch to it.'
+        try:
+            listing(run)
+        except RuntimeError:
+            pass  # The save succeeded. Keep the last snapshot until the next refresh.
     return 'done', message, account
 
 
@@ -234,7 +262,7 @@ def add_token(agent, token, email=None, run=subprocess.run):
         try:
             invoke(run, command, token=token, input=token + '\n')
         except ValueError as exc:
-            raise ValueError(f'Could not save the token: {exc}.') from None
+            raise ValueError(f"Could not save the token: {str(exc).rstrip('.')}.") from None
         return listing(run, token=token)
     finally:
         lock.release()

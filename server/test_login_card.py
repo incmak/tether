@@ -6,11 +6,14 @@ from pathlib import Path
 import shutil
 import subprocess
 import tempfile
+from threading import Event, Thread
 import unittest
 from unittest.mock import Mock, patch
 
 import saved_accounts
 import terminal_input
+
+CCSWAP_ERROR = 'ccswap stopped with exit status 1. Run "ccswap list" on the server to see why.'
 
 LOGIN_MENU = '''
  Select login method:
@@ -118,8 +121,87 @@ class SavedAccounts(unittest.TestCase):
                 saved_accounts.switch(agent, number, self.runner([]))
 
     def test_switch_failure_reports_the_reason(self):
-        with self.assertRaisesRegex(ValueError, 'boom'):
-            saved_accounts.switch('claude', 2, self.runner([], code=1))
+        def run(command, **_):
+            if command[-2:] == ['list', '--json']:
+                return subprocess.CompletedProcess(command, 0, json.dumps(self.DATA))
+            return subprocess.CompletedProcess(command, 1, '', '\x1b[31mError: Codex login changed; retry\x1b[0m\n')
+
+        with self.assertRaisesRegex(ValueError, '^Could not switch: Error: Codex login changed; retry$'):
+            saved_accounts.switch('codex', 1, run)
+
+    def test_only_anchored_ccswap_044_errors_are_returned(self):
+        keyring_error = ('Codex is configured to use the OS keyring. Set cli_auth_credentials_store = "file" in '
+                         "/profiles/codex/config.toml, log in with 'codex login', then retry.")
+        session_error = ('This shell is inside a ccswap run session profile (CLAUDE_CONFIG_DIR points at it). '
+                         'Mutating accounts here would operate on the wrong live store — unset CLAUDE_CONFIG_DIR or run from a normal shell.')
+        collision = ("'test@example.com' already exists as an OAuth account (slot 2); cannot add it as an API-key account. "
+                     'Pass a distinct --email.')
+        cases = [(line, 'Error: ' + line) for line in (
+            'No active Claude account found. Please log in first.', keyring_error,
+            'No credentials found for current account', 'Failed to read credentials for current account',
+            'Token cannot be empty', 'Invalid email format: test@local', collision,
+        )]
+        cases.append((session_error, session_error))
+        cases.extend((line, CCSWAP_ERROR) for line in (
+            'Token cannot be empty some-extra-text', 'before Token cannot be empty',
+            'Invalid email format: test@local secret', 'Invalid email format: sk-ant-fixture@example.com',
+            'Invalid email format: eyJfixture@example.com', 'Invalid email format: ' + 'a' * 32 + '@example.com',
+            'Invalid email format: ' + 'a.' * 100 + '@example.com',
+            keyring_error.replace('/profiles/codex', '/unexpected/path'), collision + ' extra',
+        ))
+        with patch.dict(os.environ, CODEX_HOME='/profiles/codex'):
+            for line, expected in cases:
+                with self.subTest(line=line):
+                    output = f'ignore this\n\x1b[31mError: {line}\x1b[0m\n \n'
+                    result = subprocess.CompletedProcess([], 1, '', output)
+                    self.assertEqual(saved_accounts.error_detail(result, None), expected)
+
+    def test_list_switch_and_add_token_errors_do_not_echo_credentials(self):
+        for action, channel, credential in (
+            ('list', 'stderr', 'rt_' + 'aZ0_-q' * 8),
+            ('switch', 'stdout', 'eyJfixture.header.signature'),
+            ('add-token', 'stderr', 'sk-ant-fixture-credential'),
+        ):
+            def run(command, **_):
+                if command[-2:] == ['list', '--json'] and action != 'list':
+                    return subprocess.CompletedProcess(command, 0, json.dumps(self.DATA))
+                return subprocess.CompletedProcess(command, 1, **{channel: credential})
+
+            with self.subTest(action=action):
+                if action == 'list':
+                    with self.assertRaises(RuntimeError) as caught:
+                        saved_accounts.listing(run)
+                    self.assertEqual(str(caught.exception), f'ccswap list failed: {CCSWAP_ERROR}')
+                elif action == 'switch':
+                    with self.assertRaises(ValueError) as caught:
+                        saved_accounts.switch('codex', 1, run)
+                    self.assertEqual(str(caught.exception), f'Could not switch: {CCSWAP_ERROR}')
+                else:
+                    with self.assertRaises(ValueError) as caught:
+                        saved_accounts.add_token('claude', credential, run=run)
+                    self.assertEqual(str(caught.exception), f'Could not save the token: {CCSWAP_ERROR}')
+                self.assertNotIn(credential, str(caught.exception))
+
+    def test_older_list_cannot_replace_a_newer_published_snapshot(self):
+        started, release = Event(), Event()
+        results = []
+
+        def run_old(command, **_):
+            started.set()
+            self.assertTrue(release.wait(5))
+            return subprocess.CompletedProcess(command, 0, '{}')
+
+        older = Thread(target=lambda: results.append(saved_accounts.listing(run_old)), daemon=True)
+        older.start()
+        try:
+            self.assertTrue(started.wait(5))
+            newer = saved_accounts.listing(self.runner([]))
+        finally:
+            release.set()
+            older.join(5)
+        self.assertFalse(older.is_alive())
+        self.assertEqual(results, [{'available': True, 'claude': [], 'codex': []}])
+        self.assertIs(saved_accounts.snapshot(), newer)
 
     def test_add_token_sends_only_on_stdin_and_returns_one_snapshot(self):
         for token, email in (('sk-ant-oat-fixture-only', None), ('a' * 4096, 'a@example.com')):
@@ -143,7 +225,7 @@ class SavedAccounts(unittest.TestCase):
                 self.assertNotIn(token, json.dumps(result))
                 self.assertEqual(calls, [['add-token', '-'] + (['--email', email] if email else []), ['list', '--json']])
 
-    def test_add_token_redacts_exact_token_and_all_anthropic_keys_before_truncation(self):
+    def test_add_token_rejects_unknown_errors_and_still_redacts_allowlisted_text(self):
         token = 'fixture-opaque-credential'
         line = f'\x1b[31m{token} sk-ant-sample {token} sk-ant-oat-sample\x1b[0m ' + 'x' * 220
         for stderr in ('\nignored\n' + line + '\n\n', ' \n'):
@@ -151,12 +233,19 @@ class SavedAccounts(unittest.TestCase):
                 run = Mock(return_value=subprocess.CompletedProcess([], 1, line, stderr))
                 with self.assertRaises(ValueError) as caught:
                     saved_accounts.add_token('claude', token, run=run)
-                detail = ('[token] ' * 4 + 'x' * 220)[:200]
-                self.assertEqual(str(caught.exception), f'Could not save the token: {detail}.')
+                self.assertEqual(str(caught.exception), f'Could not save the token: {CCSWAP_ERROR}')
                 run.assert_called_once()
 
         run = Mock(side_effect=subprocess.TimeoutExpired('ccswap', 60, stderr=line.encode()))
-        with self.assertRaisesRegex(ValueError, r'Could not save the token: \[token\]') as caught:
+        with self.assertRaisesRegex(ValueError, r'Could not save the token: ccswap timed out') as caught:
+            saved_accounts.add_token('claude', token, run=run)
+        self.assertNotIn(token, str(caught.exception))
+
+        email = 'fixture-opaque-credential@example.com'
+        collision = (f"'{email}' already exists as an OAuth account (slot 2); cannot add it as an API-key account. "
+                     'Pass a distinct --email.')
+        run = Mock(return_value=subprocess.CompletedProcess([], 1, '', collision))
+        with self.assertRaisesRegex(ValueError, r"'\[token\]@example.com' already exists") as caught:
             saved_accounts.add_token('claude', token, run=run)
         self.assertNotIn(token, str(caught.exception))
 

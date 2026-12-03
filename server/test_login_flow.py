@@ -2,12 +2,15 @@ import unittest_isolated  # noqa: F401  (B290: isolate before fixtures)
 import base64
 from contextlib import redirect_stderr
 from functools import partial
+from importlib import import_module
 import io
 import json
+import os
 from pathlib import Path
 import shlex
 import stat
 import subprocess
+import sys
 import tempfile
 from threading import Event, Thread
 import unittest
@@ -18,6 +21,7 @@ import saved_accounts
 import server
 
 FIXTURES = Path(__file__).parent / 'test_fixtures/login'
+CCSWAP_ERROR = 'ccswap stopped with exit status 1. Run "ccswap list" on the server to see why.'
 
 
 class LoginTests(unittest.TestCase):
@@ -26,6 +30,7 @@ class LoginTests(unittest.TestCase):
         self.root = Path(folder)
         for key, folder in (('CACHE', 'cache'), ('HOME', 'live'), ('CLAUDE', 'live/.claude'), ('CODEX', 'live/.codex')):
             self.enterContext(patch.object(login.paths, key, self.root / folder))
+        self.enterContext(patch.dict(os.environ, CLAUDE_CONFIG_DIR='', CODEX_HOME=''))
         self.binary = self.enterContext(patch.object(saved_accounts, 'binary', return_value=None))
         self.enterContext(patch.object(saved_accounts, '_snapshot', None))
         self.runner = login.LoginRunner(save=partial(saved_accounts.add_from_home, run=self.ccswap))
@@ -35,7 +40,9 @@ class LoginTests(unittest.TestCase):
         self.saved = {}
         self.saves = []
         self.save_failure = None
+        self.failed_output = {'stderr': 'skip this\n\x1b[31mpermission denied sk-ant-secret\x1b[0m\n'}
         self.before_save = None
+        self.before_listing = None
         self.enterContext(patch.object(login.threading, 'Thread'))
         self.run = self.enterContext(patch.object(login.subprocess, 'run', side_effect=self.tmux))
 
@@ -44,13 +51,14 @@ class LoginTests(unittest.TestCase):
         self.assertEqual(kwargs['stdin'], subprocess.DEVNULL)
         self.saves.append((argv[1:], kwargs))
         if argv[-2:] == ['list', '--json']:
-            self.assertFalse(any((self.root / 'cache/login-homes').iterdir()))
+            if self.before_listing:
+                self.before_listing()
             return subprocess.CompletedProcess(argv, 0, json.dumps(self.saved))
         self.assertEqual(kwargs['timeout'], 60)
         if len(self.saves) == 1 and self.before_save:
             self.before_save()
         if len(self.saves) == self.save_failure:
-            return subprocess.CompletedProcess(argv, 1, '', 'skip this\n\x1b[31mpermission denied sk-ant-secret\x1b[0m\n')
+            return subprocess.CompletedProcess(argv, 1, **self.failed_output)
         return subprocess.CompletedProcess(argv, 0, '')
 
     def write_account(self, agent, home, email):
@@ -247,18 +255,34 @@ class LoginTests(unittest.TestCase):
             ('claude', 'sso', 'a@example.com', ['claude', 'auth', 'login', '--sso', '--email', 'a@example.com']),
             ('codex', None, None, ['codex', 'login', '--device-auth', '-c', 'cli_auth_credentials_store="file"']),
         ):
-            with self.subTest(agent=agent, method=method):
-                self.binary.return_value = '/fake/ccswap'
-                self.runner.start(agent, method, email)
-                home = Path(self.runner.flows[agent]['home'])
-                self.assertEqual(home.parent, self.root / 'cache/login-homes')
-                self.assertTrue(home.name.startswith('login-'))
-                for path in (home, home.parent):
-                    self.assertEqual(stat.S_IMODE(path.stat().st_mode), 0o700)
-                process = shlex.split(self.calls[-1][0][-1].split(' && exec ', 1)[1])
-                self.assertEqual(process, ['env', 'BROWSER=true', f'{saved_accounts.LOGIN_HOME_ENV[agent]}={home}', *cli])
-                self.runner.cancel(agent)
-                self.assertFalse(home.exists())
+            for mode in (None, 'add'):
+                with self.subTest(agent=agent, method=method, mode=mode):
+                    self.assert_private_cli(agent, method, email, cli, mode)
+
+    def assert_private_cli(self, agent, method, email, cli, mode):
+        self.binary.return_value = '/fake/ccswap'
+        self.runner.start(agent, method, email, mode)
+        home = Path(self.runner.flows[agent]['home'])
+        self.assertEqual(home.parent, self.root / 'cache/login-homes')
+        self.assertTrue(home.name.startswith(f'login-{os.getpid()}-'))
+        for path in (home, home.parent):
+            self.assertEqual(stat.S_IMODE(path.stat().st_mode), 0o700)
+        process = shlex.split(self.calls[-1][0][-1].split(' && exec ', 1)[1])
+        self.assertEqual(process, ['env', 'BROWSER=true', f'{saved_accounts.LOGIN_HOME_ENV[agent]}={home}', *cli])
+        self.runner.cancel(agent)
+        self.assertFalse(home.exists())
+
+    def test_explicit_add_refuses_missing_ccswap_and_rejects_other_modes(self):
+        for agent in saved_accounts.AGENTS:
+            with self.subTest(agent=agent):
+                with self.assertRaisesRegex(ValueError, r'^ccswap is not installed on the server any more\. Reload Plan usage\.$'):
+                    self.runner.start(agent, mode='add')
+                for mode in ('', 'live', [], False, 1):
+                    with self.assertRaisesRegex(ValueError, r'^Select a sign-in mode\.$'):
+                        self.runner.start(agent, mode=mode)
+        self.assertFalse(self.calls)
+        self.assertFalse(self.runner.flows)
+        self.assertFalse((self.root / 'cache/login-homes').exists())
 
     def test_console_refused_only_in_add_mode_and_legacy_cli_is_unchanged(self):
         self.binary.return_value = '/fake/ccswap'
@@ -307,15 +331,60 @@ class LoginTests(unittest.TestCase):
                 self.assertEqual(claude_probe._usage['at'], 0 if agent == 'claude' else 90)
                 self.assertEqual(live_usage._cache, {} if agent == 'codex' else {'old': True})
 
+    def test_overridden_profile_supplies_live_identity_and_preserves_the_login(self):
+        for agent in saved_accounts.AGENTS:
+            with self.subTest(agent=agent):
+                self.saves.clear()
+                default = login.paths.HOME if agent == 'claude' else login.paths.CODEX
+                self.write_account(agent, default, 'default@example.com')
+                custom = self.root / (agent + '-profile')
+                live = self.write_account(agent, custom, 'custom@example.com')
+                with patch.dict(os.environ, {saved_accounts.LOGIN_HOME_ENV[agent]: str(custom)}):
+                    flow, home = self.add_flow(agent)
+                    new = self.write_account(agent, home, 'new@example.com')
+                    self.runner.watch(agent, flow)
+                    self.assertEqual(login.accounts.summary()[agent], live)
+                self.assertEqual(self.runner.state(agent), dict(login.empty('done',
+                    'Added new@example.com. custom@example.com is still in use. Press Use to switch to it.'), account=new))
+                self.assert_save_calls(agent, home, [['add'], ['add'], ['list', '--json']])
+
+    def test_unknown_live_identity_never_allows_a_switch_or_live_add(self):
+        for agent, folder, filename in (
+            ('claude', login.paths.HOME, '.claude.json'),
+            ('claude', login.paths.CLAUDE, '.credentials.json'),
+            ('claude', login.paths.CLAUDE, '.config.json'),
+            ('codex', login.paths.CODEX, 'auth.json'),
+        ):
+            for configured in (False, True):
+                with self.subTest(agent=agent, file=filename, configured=configured):
+                    self.saves.clear()
+                    custom = self.root / 'custom'
+                    host = custom if configured else folder
+                    host.mkdir(parents=True, exist_ok=True)
+                    evidence = host / filename
+                    evidence.write_text('unreadable identity')
+                    try:
+                        with patch.dict(os.environ, {saved_accounts.LOGIN_HOME_ENV[agent]: str(custom) if configured else ''}):
+                            flow, home = self.add_flow(agent)
+                            account = self.write_account(agent, home, 'new@example.com')
+                            self.runner.watch(agent, flow)
+                        self.assertEqual(self.runner.state(agent), dict(login.empty('done',
+                            'Saved new@example.com. Press Use to switch to it.'), account=account))
+                        self.assert_save_calls(agent, home, [['add'], ['list', '--json']])
+                        self.assertEqual(evidence.read_text(), 'unreadable identity')
+                        self.assertEqual(saved_accounts.switched_at(agent), 0)
+                    finally:
+                        evidence.unlink()
+
     def test_add_failure_messages_and_cleanup(self):
         for agent in saved_accounts.AGENTS:
             for failure, live, calls, phase, message in (
                 ('missing', True, [], 'failed', 'The sign-in did not leave a login Tether can save. Nothing changed.'),
-                (1, True, [['add']], 'failed', 'Could not save new@example.com: permission denied [token]. Nothing changed.'),
+                (1, True, [['add']], 'failed', f'Could not save new@example.com: {CCSWAP_ERROR} Nothing changed.'),
                 (2, True, [['add'], ['add'], ['list', '--json']], 'done',
-                 'Saved new@example.com. Could not refresh the saved copy of old@example.com: permission denied [token].'),
+                 f'Saved new@example.com. Could not refresh the saved copy of old@example.com: {CCSWAP_ERROR}'),
                 (2, False, [['add'], ['switch', 'new@example.com'], ['list', '--json']], 'done',
-                 'Saved new@example.com. Could not make it the active account: permission denied [token]. Press Use to switch to it.'),
+                 f'Saved new@example.com. Could not make it the active account: {CCSWAP_ERROR} Press Use to switch to it.'),
             ):
                 with self.subTest(agent=agent, failure=failure, live=live):
                     self.saves.clear()
@@ -325,6 +394,8 @@ class LoginTests(unittest.TestCase):
                         self.write_account(agent, live_home, 'old@example.com')
                     else:
                         (live_home / ('.claude.json' if agent == 'claude' else 'auth.json')).unlink()
+                        if agent == 'claude':
+                            (login.paths.CLAUDE / '.credentials.json').unlink()
                     flow, home = self.add_flow(agent)
                     account = self.write_account(agent, home, '' if failure == 'missing' else 'new@example.com')
                     self.runner.watch(agent, flow)
@@ -332,7 +403,7 @@ class LoginTests(unittest.TestCase):
                     self.assert_save_calls(agent, home, calls)
                     self.assertEqual(saved_accounts.switched_at(agent), 0)
 
-    def test_private_home_cleanup_on_cli_failure_timeout_start_failure_and_restart(self):
+    def test_private_home_cleanup_on_cli_failure_timeout_and_start_failure(self):
         for agent in saved_accounts.AGENTS:
             for dead, deadline in (('1:1', None), ('0:', 0)):
                 flow, home = self.add_flow(agent)
@@ -345,50 +416,134 @@ class LoginTests(unittest.TestCase):
             with patch.object(self.runner, 'tmux', return_value='invalid'), self.assertRaisesRegex(RuntimeError, 'Could not create'):
                 self.runner.start(agent)
             self.assertFalse(list(home.parent.iterdir()))
+
+    def test_watcher_start_failure_kills_session_removes_home_and_forgets_flow(self):
+        self.binary.return_value = '/fake/ccswap'
+        login.threading.Thread.return_value.start.side_effect = OSError('thread limit')
         for agent in saved_accounts.AGENTS:
-            self.add_flow(agent)
+            with self.subTest(agent=agent):
+                with self.assertRaisesRegex(RuntimeError, r'^Could not start the login watcher\.$'):
+                    self.runner.start(agent)
+                self.assertEqual(self.calls[-1][0][5:], ['kill-session', '-t', '$1'])
+                self.assertFalse(list((self.root / 'cache/login-homes').iterdir()))
+                self.assertEqual(self.runner.state(agent), login.empty())
+
+    def test_sweep_only_removes_abandoned_pid_owned_folders(self):
+        _, owned = self.add_flow('claude')
         parent = self.root / 'cache/login-homes'
-        self.assertEqual(len(list(parent.iterdir())), 2)
-        outside = self.root / 'outside'
-        outside.mkdir()
-        (parent / 'link').symlink_to(outside, target_is_directory=True)
-        login.LoginRunner()
-        self.assertFalse(list(parent.iterdir()))
-        self.assertTrue(outside.is_dir())
+        live, dead, denied = (os.getpid() + i for i in (1, 2, 3))
+        stale = parent / f'login-{os.getpid()}-stale'
+        alive = parent / f'login-{live}-live'
+        orphan = parent / f'login-{dead}-dead'
+        private = parent / f'login-{denied}-denied'
+        unknown = parent / 'login-no-pid'
+        link = parent / f'login-{os.getpid()}-link'
+        for path in (stale, alive, orphan, private, unknown):
+            path.mkdir()
+        link.symlink_to(unknown, target_is_directory=True)
+
+        def probe(pid, sig):
+            self.assertEqual(sig, 0)
+            if pid == dead:
+                raise ProcessLookupError
+            if pid == denied:
+                raise PermissionError
+            self.assertEqual(pid, live)
+
+        relative_cache = Path(os.path.relpath(login.paths.CACHE))
+        with patch.object(login.paths, 'CACHE', relative_cache), patch.object(login.os, 'kill', side_effect=probe):
+            self.runner.sweep()
+        self.assertEqual(set(parent.iterdir()), {owned, alive, private, unknown, link})
+
+    def test_importing_login_flow_and_terminal_input_does_not_remove_any_homes(self):
+        parent = self.root / 'cache/login-homes'
+        for name in (f'login-{os.getpid()}-stale', 'unrelated'):
+            (parent / name).mkdir(parents=True)
+        before = set(parent.iterdir())
+        for name in ('login_flow', 'terminal_input'):
+            with self.subTest(module=name), patch.dict(sys.modules):
+                sys.modules.pop(name, None)
+                sys.modules.pop('login_flow', None)
+                import_module(name)
+                self.assertEqual(set(parent.iterdir()), before)
 
     def test_state_and_busy_writes_while_save_is_blocked(self):
         for agent in saved_accounts.AGENTS:
-            with self.subTest(agent=agent):
+            for stage, command_count in (('add', 1), ('list', 3)):
+                with self.subTest(agent=agent, stage=stage):
+                    self.assert_busy_writes(agent, stage, command_count)
+
+    def assert_busy_writes(self, agent, stage, command_count):
+        self.saves.clear()
+        started, release = Event(), Event()
+
+        def block():
+            started.set()
+            self.assertTrue(release.wait(5))
+
+        self.before_save = block if stage == 'add' else None
+        self.before_listing = block if stage == 'list' else None
+        flow, home = self.add_flow(agent)
+        self.write_account(agent, home, 'new@example.com')
+        watcher = Thread(target=self.runner.watch, args=(agent, flow), daemon=True)
+        watcher.start()
+        try:
+            self.assertTrue(started.wait(5))
+            self.assertEqual(self.calls[-1][0][5], 'kill-session')
+            self.assertEqual(self.runner.state(agent), login.empty('saving', 'Saving the account…'))
+            self.assertEqual(self.runner.cancel(agent)['phase'], 'saving')
+            self.assertEqual(flow['home'], str(home))
+            self.assertTrue(home.is_dir())
+            with self.assertRaisesRegex(ValueError, 'Tether is saving a new account'):
+                self.runner.start(agent)
+            with self.assertRaisesRegex(ValueError, 'Tether is saving a new account'):
+                saved_accounts.switch(agent, 1, run=self.ccswap)
+            if agent == 'claude':
+                with self.assertRaisesRegex(ValueError, 'Tether is saving a new account'):
+                    saved_accounts.add_token(agent, 'x' * 20, run=self.ccswap)
+            self.assertEqual(len(self.saves), command_count)
+        finally:
+            release.set()
+            watcher.join(5)
+        self.assertFalse(watcher.is_alive())
+        self.assertEqual(self.runner.state(agent)['phase'], 'done')
+        self.assertFalse(home.exists())
+
+    def test_cancel_retries_cleanup_when_deletion_fails_after_save(self):
+        for agent, phase in (('claude', 'done'), ('codex', 'failed')):
+            with self.subTest(agent=agent, phase=phase):
+                flow, home = self.add_flow(agent)
+                result = (phase, 'Save result.', {'email': 'new@example.com', 'plan': None} if phase == 'done' else None)
+                self.runner.save = Mock(return_value=result)
+                with patch.object(login.shutil, 'rmtree', side_effect=PermissionError):
+                    self.runner.watch(agent, flow)
+                self.runner.save.assert_called_once_with(agent, str(home))
+                self.assertEqual(self.runner.state(agent), dict(login.empty(phase,
+                    'Save result. Cancel to finish cleaning up.'), account=result[2]))
+                self.assertEqual(flow['home'], str(home))
+                self.assertTrue(home.exists())
+                with self.assertRaisesRegex(ValueError, 'Cancel to finish cleaning up'):
+                    self.runner.start(agent)
+                self.assertEqual(self.runner.cancel(agent), login.empty('idle', 'Sign-in cancelled.'))
+                self.assertIsNone(flow['home'])
+                self.assertFalse(home.exists())
+
+    def test_ccswap_failure_does_not_echo_credentials_to_login_state(self):
+        for agent, failure, channel, credential in (
+            ('codex', 1, 'stderr', 'rt_' + 'aZ0_-q' * 8),
+            ('codex', 2, 'stdout', 'eyJfixture.header.signature'),
+            ('claude', 1, 'stdout', 'sk-ant-fixture'),
+        ):
+            with self.subTest(agent=agent, step=failure, channel=channel):
                 self.saves.clear()
-                started, release = Event(), Event()
-
-                def block():
-                    started.set()
-                    self.assertTrue(release.wait(5))
-
-                self.before_save = block
+                self.save_failure = failure
+                self.failed_output = {channel: f'ccswap warning\nError: Failed to read credentials for current account {credential}'}
                 flow, home = self.add_flow(agent)
                 self.write_account(agent, home, 'new@example.com')
-                watcher = Thread(target=self.runner.watch, args=(agent, flow), daemon=True)
-                watcher.start()
-                try:
-                    self.assertTrue(started.wait(5))
-                    self.assertEqual(self.calls[-1][0][5], 'kill-session')
-                    self.assertEqual(self.runner.state(agent), login.empty('saving', 'Saving the account…'))
-                    self.assertEqual(self.runner.cancel(agent)['phase'], 'saving')
-                    with self.assertRaisesRegex(ValueError, 'Tether is saving a new account'):
-                        self.runner.start(agent)
-                    with self.assertRaisesRegex(ValueError, 'Tether is saving a new account'):
-                        saved_accounts.switch(agent, 1, run=self.ccswap)
-                    if agent == 'claude':
-                        with self.assertRaisesRegex(ValueError, 'Tether is saving a new account'):
-                            saved_accounts.add_token(agent, 'x' * 20, run=self.ccswap)
-                    self.assertEqual(len(self.saves), 1)
-                finally:
-                    release.set()
-                    watcher.join(5)
-                self.assertFalse(watcher.is_alive())
-                self.assertEqual(self.runner.state(agent)['phase'], 'done')
+                self.runner.watch(agent, flow)
+                message = self.runner.state(agent)['message']
+                self.assertIn(CCSWAP_ERROR, message)
+                self.assertNotIn(credential, message)
                 self.assertFalse(home.exists())
 
     def test_watcher_saves_when_code_request_observes_exit_first(self):
@@ -439,6 +594,17 @@ class LoginRouteTests(unittest.TestCase):
                 handler = self.handler(action, {'agent': 'claude'})
                 handler.do_POST()
                 handler.respond.assert_called_once_with(400, {'error': 'Specific login error.'})
+
+    def test_post_start_passes_mode_and_refuses_explicit_add_without_ccswap(self):
+        with patch.object(login.runner, 'start', return_value=login.empty()) as start:
+            handler = self.handler('start', {'agent': 'claude', 'method': 'sso', 'email': 'a@example.com', 'mode': 'add'})
+            handler.do_POST()
+            start.assert_called_once_with('claude', 'sso', 'a@example.com', 'add')
+        with patch.object(saved_accounts, 'binary', return_value=None), patch.object(login.runner, 'tmux') as tmux:
+            handler = self.handler('start', {'agent': 'codex', 'mode': 'add'})
+            handler.do_POST()
+            handler.respond.assert_called_once_with(400, {'error': 'ccswap is not installed on the server any more. Reload Plan usage.'})
+            tmux.assert_not_called()
 
     def test_routes_require_auth_and_same_origin(self):
         for action in ('start', 'code', 'cancel'):
@@ -537,7 +703,7 @@ class LoginRouteTests(unittest.TestCase):
         with patch.object(saved_accounts, 'binary', return_value='/fake/ccswap'), \
                 patch.object(saved_accounts, 'add_token', add), redirect_stderr(errors):
             handler.do_POST()
-        handler.respond.assert_called_once_with(503, {'error': 'ccswap list failed: list failed: [token]', 'draft': False})
+        handler.respond.assert_called_once_with(503, {'error': f'ccswap list failed: {CCSWAP_ERROR}', 'draft': False})
         self.assertNotIn(token, errors.getvalue())
 
 
