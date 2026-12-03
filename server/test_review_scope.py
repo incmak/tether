@@ -27,6 +27,7 @@ class ReviewFolderTests(unittest.TestCase):
     def setUp(self):
         root = Path(self.enterContext(tempfile.TemporaryDirectory()))
         self.log = root / 'gate.log'
+        self.rotated = self.log.with_name(self.log.name + '.1')
         self.enterContext(patch.object(server.paths, 'CACHE', root / 'cache'))
         self.start = root / 'start'
         self.work = root / 'other worktree'
@@ -75,6 +76,9 @@ class ReviewFolderTests(unittest.TestCase):
     def line(self, **fields):
         return (json.dumps({'event': 'check', 'via': 'commit-msg', 'source': 'claude', 'session': SESSION,
                             'at': 101, **self.work_check, **fields}) + '\n').encode()
+
+    def rotation_marker(self, at, **fields):
+        return (json.dumps({'at': at, 'event': 'rotated', **fields}) + '\n').encode()
 
     def helper_state(self, *lineage):
         self.entry['owner_pid'] = 42
@@ -191,14 +195,16 @@ class ReviewFolderTests(unittest.TestCase):
             self.assertEqual(server.review_folder(self.entry), str(self.work))
             landed.assert_not_called()
 
-    def assert_unconfirmed_target(self):
+    def assert_unconfirmed_target(self, reason=None):
         follow_up = {**self.entry, 'review_after': 100, 'review_folder': str(self.start)}
         for entry in (self.entry, follow_up):
             with self.subTest(follow_up='review_after' in entry):
                 self.assertIsNone(server.review_folder(entry))
                 self.assertIsNone(server.review_commit(entry))
-                self.assertNotIsInstance(server.review_scope_of(entry), dict)
-                self.assertNotIsInstance(server.review_scope_of(entry, light=True), dict)
+                for light in (False, True):
+                    target = server.review_scope_of(entry, light=light)
+                    self.assertIsInstance(target, review_links.ScopeUnconfirmed)
+                    self.assertEqual(target.reason, reason)
 
     def test_switch_to_same_tree_after_aborted_amend_holds_review(self):
         older = self.work.parent / 'older'
@@ -223,7 +229,7 @@ class ReviewFolderTests(unittest.TestCase):
                 self.git('switch', '-q', branch, cwd=self.work)
                 self.assertEqual(self.git('rev-parse', 'HEAD', cwd=self.work), expected_head)
                 self.assertEqual(self.git('rev-parse', 'HEAD^{tree}', cwd=self.work), tree)
-                row = server.review_gate_records()['claude', SESSION][0]
+                row = server.review_gate_records()[0]['claude', SESSION][0]
                 self.assertEqual(row['folder'], str(self.work))
                 self.assertEqual(row['head'], head)
                 self.assertIsNone(server.commit_gate.record_landed(row))
@@ -231,7 +237,7 @@ class ReviewFolderTests(unittest.TestCase):
 
     def test_replacement_worktree_holds_review_with_warm_and_cold_cache(self):
         self.log.write_bytes(self.line())
-        row, = server.review_gate_records()['claude', SESSION]
+        row, = server.review_gate_records()[0]['claude', SESSION]
         deadline = float('inf')
         self.assertIs(server._review_gate_landed(row, deadline=deadline), True)
         self.git('worktree', 'move', str(self.work), str(self.work.parent / 'moved'))
@@ -271,7 +277,7 @@ class ReviewFolderTests(unittest.TestCase):
         self.git('-c', f'core.hooksPath={hooks}', 'commit', '--allow-empty', '-qm', 'Work with ticket',
                  cwd=self.work, env=env)
         self.assertEqual(self.git('log', '-1', '--format=%B', cwd=self.work), 'Work with ticket\n\nTicket: test')
-        row, = server.review_gate_records()['claude', SESSION]
+        row, = server.review_gate_records()[0]['claude', SESSION]
         self.assertIsNone(server.commit_gate.record_landed(row))
         self.assert_unconfirmed_target()
 
@@ -295,7 +301,7 @@ class ReviewFolderTests(unittest.TestCase):
                     self.git(*args, cwd=self.work, env=attempt_env)
                 self.assertEqual(self.git('rev-parse', 'HEAD', cwd=self.work), head)
                 self.assertEqual(server.commit_gate._head_reflog_position(self.work), reflog)
-                row = server.review_gate_records()['claude', SESSION][0]
+                row = server.review_gate_records()[0]['claude', SESSION][0]
                 self.assertIsNone(server.commit_gate.record_landed(row))
                 self.assert_unconfirmed_target()
 
@@ -313,7 +319,7 @@ class ReviewFolderTests(unittest.TestCase):
                      'Aborted with no reflog', cwd=unlogged, env=env)
         self.assertEqual(aborted.exception.returncode, 1)
         self.assertEqual(self.git('rev-parse', 'HEAD', cwd=unlogged), head)
-        row = server.review_gate_records()['claude', SESSION][0]
+        row = server.review_gate_records()[0]['claude', SESSION][0]
         self.assertEqual(row['folder'], str(unlogged))
         self.assertIsNone(row['reflog']['ino'])
         self.assertIsNone(server.commit_gate.record_landed(row))
@@ -353,11 +359,11 @@ class ReviewFolderTests(unittest.TestCase):
 
     def test_landing_cache_does_not_confirm_a_same_time_row_with_another_message(self):
         self.log.write_bytes(self.line())
-        row, = server.review_gate_records()['claude', SESSION]
+        row, = server.review_gate_records()[0]['claude', SESSION]
         deadline = float('inf')
         self.assertIs(server._review_gate_landed(row, deadline=deadline), True)
         self.log.write_bytes(self.line(messages=['0' * 32]))
-        changed, = server.review_gate_records()['claude', SESSION]
+        changed, = server.review_gate_records()[0]['claude', SESSION]
         self.assertIsNone(server._review_gate_landed(changed, deadline=deadline))
         self.assertIs(server._review_gate_landed(row, deadline=deadline), True)
 
@@ -483,13 +489,10 @@ class ReviewFolderTests(unittest.TestCase):
         self.assertIsNone(server.commit_gate.record_landed(legacy))
         self.assert_unconfirmed_target()
 
-    def test_keeps_only_the_eight_newest_records_per_identity(self):
+    def test_more_than_eight_aborted_attempts_keep_the_older_landed_worktree(self):
         aborted = self.gate_fields(self.start)
-        self.log.write_bytes(self.line() + b''.join(self.line(at=at, **aborted) for at in range(108, 101, -1)))
+        self.log.write_bytes(self.line() + b''.join(self.line(at=at, **aborted) for at in range(110, 101, -1)))
         self.assertEqual(server.review_folder(self.entry), str(self.work))
-        with self.log.open('ab') as stream:
-            stream.write(self.line(at=109, **aborted))
-        self.assertEqual(server.review_folder(self.entry), str(self.start))
 
     def test_missing_corrupt_and_unmatched_log_fall_back(self):
         self.log.write_bytes(self.line())
@@ -533,25 +536,111 @@ class ReviewFolderTests(unittest.TestCase):
         self.log.write_bytes(self.line() + bad + self.line(at=105, folder=str(self.start)).rstrip(b'\n'))
         self.assertEqual(server.review_folder(self.entry), str(self.work))
 
-    def test_tail_is_bounded_and_cached_until_metadata_changes(self):
-        # The valid row at the front must never be found through a long run of malformed data.
+    def other_rows(self, size, *, at=102):
+        """B553: valid commit-msg rows of another session, `size` bytes or more."""
+        row = self.line(session=HELPER_SESSION, at=at)
+        return row * (size // len(row) + 1)
+
+    def test_landed_row_far_back_in_the_log_still_names_the_worktree(self):
+        # B553 (B481 review 0717c167): 263486 log bytes followed the worker's commit-msg row, and the request named
+        # the startup checkout.
+        for size in (262_144, 263_486, 1_500_000):
+            with self.subTest(size=size):
+                self.log.write_bytes(self.line() + self.other_rows(size))
+                self.assertEqual(server.review_folder(self.entry), str(self.work))
+
+    def test_landed_row_in_the_rotated_log_still_names_the_worktree(self):
+        # B553: commit_gate._log moves the log to commit-gate.log.1 above LOG_BYTES.
+        self.rotated.write_bytes(self.rotation_marker(99) + self.line() + self.other_rows(10_000))
+        self.log.write_bytes(self.rotation_marker(103) + self.other_rows(10_000) + self.other_rows(10_000, at=104))
+        self.assertEqual(server.review_folder(self.entry), str(self.work))
+        rows, horizon = server.review_gate_records()
+        self.assertEqual(horizon, 99)
+        self.assertEqual([row['at'] for row in rows['claude', HELPER_SESSION]], [104, 102])
+
+    def test_legacy_rotated_log_holds_even_with_a_landed_row(self):
+        self.rotated.write_bytes(self.line())
+        self.log.write_bytes(self.rotation_marker(150))
+        self.assert_unconfirmed_target(reason='log')
+
+    def test_first_rotation_of_a_log_without_markers_keeps_full_coverage(self):
+        # B553: the live log was never rotated. Its first rotation moves it to .1 with no marker; the new log's
+        # marker says that no file was discarded.
+        self.rotated.write_bytes(self.line(at=50, **self.start_check) + self.line())
+        self.log.write_bytes(self.rotation_marker(300, horizon=0))
+        self.assertEqual(server.review_folder(self.entry), str(self.work))
+        self.rotated.write_bytes(self.line(at=50, **self.start_check))
+        self.assertEqual(server.review_folder(self.entry), str(self.start))
+
+    def test_legacy_rotated_log_bounds_its_horizon_by_its_first_row(self):
+        self.rotated.write_bytes(self.line(at=50, **self.start_check))
+        self.log.write_bytes(self.rotation_marker(800))
+        self.assert_unconfirmed_target(reason='log')  # threshold 100 < 50 + REVIEW_GATE_LEGACY_SLACK
+        with patch.object(server.agents, 'started_ms', return_value=651_000):
+            self.assertEqual(server.review_folder(self.entry), str(self.start))
+            self.assertEqual(server.review_gate_records()[1], 650)
+        self.rotated.write_bytes(b'{broken\n')
+        self.assertEqual(server.review_gate_records()[1], float('inf'))
+
+    def test_rotation_horizon_must_cover_the_threshold_to_fall_back(self):
+        self.log.write_bytes(self.rotation_marker(200))
+        self.rotated.write_bytes(self.rotation_marker(150))
+        self.assert_unconfirmed_target(reason='log')
+        self.rotated.write_bytes(self.rotation_marker(99))
+        self.assertEqual(server.review_folder(self.entry), str(self.start))
+
+    def test_landed_row_must_reach_the_horizon_to_bind(self):
+        self.log.write_bytes(self.rotation_marker(200))
+        self.rotated.write_bytes(self.rotation_marker(150) + self.line(at=149))
+        self.assert_unconfirmed_target(reason='log')
+        self.rotated.write_bytes(self.rotation_marker(150) + self.line(at=150))
+        self.assertEqual(server.review_folder(self.entry), str(self.work))
+
+    def test_unreadable_gate_log_holds_review(self):
+        self.log.write_bytes(self.line())
+        with patch('server.open', side_effect=PermissionError, create=True):
+            self.assert_unconfirmed_target(reason='log')
+            self.assertEqual(server._review_target(self.entry).attempt, 'log:inf')
+
+    def test_missing_current_with_rotated_log_holds_review(self):
+        self.rotated.write_bytes(self.rotation_marker(99) + self.line())
+        self.assert_unconfirmed_target(reason='log')
+
+    def test_rotation_during_read_retries_with_both_new_logs(self):
+        self.rotated.write_bytes(self.rotation_marker(90))
+        self.log.write_bytes(self.rotation_marker(99))
+        read = server._read_review_gate_log
+        reads = []
+
+        def read_then_rotate(path):
+            data = read(path)
+            reads.append(path)
+            if len(reads) == 1:
+                os.replace(self.log, self.rotated)
+                self.log.write_bytes(self.rotation_marker(150) + self.line(at=151))
+            return data
+
+        with patch.object(server, '_read_review_gate_log', side_effect=read_then_rotate):
+            self.assertEqual(server.review_folder(self.entry), str(self.work))
+        self.assertEqual(reads, [self.log, self.rotated] * 2)
+
+    def test_whole_log_is_cached_until_metadata_changes(self):
         self.log.write_bytes(self.line() + b'x' * 2_000_000 + b'\n' + self.line(at=100, **self.start_check))
         with patch('server.open', wraps=open, create=True) as opened, self.log.open('rb') as stream, \
                 patch.object(stream, 'read', wraps=stream.read) as read:
             opened.return_value = stream
-            self.assertEqual(server.review_folder(self.entry), str(self.start))
-            self.assertEqual(server.review_folder(self.entry), str(self.start))
+            self.assertEqual(server.review_folder(self.entry), str(self.work))
+            self.assertEqual(server.review_folder(self.entry), str(self.work))
             opened.assert_called_once()
-            read.assert_called_once()
-            self.assertEqual(read.call_args.args[0], 256 * 1024)
-        with self.log.open('ab') as stream:
-            stream.write(self.line())
-        self.assertEqual(server.review_folder(self.entry), str(self.work))
+            read.assert_called_once_with()
         info = self.log.stat()
         self.log.write_bytes(self.log.read_bytes().replace(self.line(), self.line(session='x' * len(SESSION))))
         self.assertEqual(self.log.stat().st_size, info.st_size)
         os.utime(self.log, ns=(info.st_atime_ns, info.st_mtime_ns + 1_000_000_000))
-        self.assertEqual(server.review_folder(self.entry), str(self.start))
+        with patch('server.open', wraps=open, create=True) as opened:
+            self.assertEqual(server.review_folder(self.entry), str(self.start))
+            self.assertEqual(server.review_folder(self.entry), str(self.start))
+            opened.assert_called_once()
 
     def test_resumed_or_unknown_sessions_do_not_inherit_a_commit_folder(self):
         self.log.write_bytes(self.line(at=99) + self.line(at=100))

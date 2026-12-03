@@ -9845,7 +9845,7 @@ class ApprovalTurnWorktreeTests(ApprovalTurnFixture):
         self.worker.update(cwd=str(self.start), process_start="1234")
         self.enterContext(patch.object(server.paths, "COMMIT_GATE_LOG", self.gate_log))
         self.enterContext(patch.object(server.agents, "started_ms", return_value=900_000))
-        self.enterContext(patch.object(server, "REVIEW_GATE_TAIL", (None, {})))
+        self.enterContext(patch.object(server, "REVIEW_GATE_LOG_CACHE", (None, ({}, 0))))
         self.enterContext(patch.object(server, "REVIEW_SCOPES", {}))
         self.scope = server.review_scope_of
         self.commit = server.review_commit
@@ -10077,6 +10077,32 @@ class ApprovalTurnWorktreeTests(ApprovalTurnFixture):
             self.worker['id'],
         )
         self.assertEqual([notice.args for notice in self.alert.call_args_list], [recovery] * 3)
+
+    def test_request_with_missing_gate_history_alerts_then_retries_after_a_commit(self):
+        rotated = self.gate_log.with_name(self.gate_log.name + '.1')
+        rotated.write_text('{"at":950,"event":"rotated"}\n')
+        self.gate_log.write_text('{"at":1000,"event":"rotated"}\n')
+        self.alert = Mock()
+
+        self.worker_turn()
+        self.send.assert_not_called()
+        self.alert.assert_not_called()
+        self.now += review_links.SCOPE_WAIT
+        self.observe()
+        self.send.assert_not_called()
+        self.alert.assert_called_once_with(
+            'Review needs you',
+            '“B286 test”: Tether could not find the latest commit of that tab: the commit gate log no longer '
+            'reaches back to when the agent started, or Tether could not read it. Make a new commit in the worktree '
+            'you want reviewed. Then answer in that tab to retry the review.',
+            self.worker['id'],
+        )
+
+        self.observe('Working')
+        head = self.commit_in(self.reviewed, 'Commit after log rotation')
+        self.observe()
+        self.send.assert_called_once()
+        self.assertIn(f'Commit under review: {head} in {shlex.quote(str(self.reviewed))}', self.send.call_args.args[1])
 
     def test_bound_approval_uses_its_worktree_after_a_newer_unconfirmed_row(self):
         self.worker_turn()
@@ -10323,9 +10349,10 @@ class ApprovalTurnWorktreeTests(ApprovalTurnFixture):
 
         self.observe("Working")
         head = self.commit_in(self.reviewed, "Follow-up commit in the verified worktree")
-        # Rotation moves the records out of the file read by the worktree resolver.
-        self.gate_log.replace(self.gate_log.with_suffix(".log.1"))
-        self.gate_log.touch()
+        # The previous log started before the verdict and still contains the follow-up commit.
+        rotated = self.gate_log.with_suffix(".log.1")
+        rotated.write_bytes(b'{"at":900,"event":"rotated"}\n' + self.gate_log.read_bytes())
+        self.gate_log.write_text(json.dumps({'at': self.now + 1, 'event': 'rotated'}) + '\n')
         for _ in range(review_links.VERIFY_TICKS + 1):
             self.observe()
         folder = shlex.quote(str(self.reviewed))

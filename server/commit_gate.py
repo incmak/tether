@@ -1035,6 +1035,40 @@ class _Lock:
         self.stream.close()
 
 
+def log_marker(data):
+    """The rotation marker on the first line of a gate log's bytes: {'at', 'horizon'?}, or None (B553).
+    `at` is the rotation time. `horizon`, when known, is the time before which rows of the log pair after that
+    rotation may be missing: rows of a discarded file were all appended before it."""
+    try:
+        marker = json.loads(data.partition(b'\n')[0])
+    except (ValueError, RecursionError):
+        return None
+    if not isinstance(marker, dict) or marker.get('event') != 'rotated':
+        return None
+
+    def valid(value):
+        return type(value) in (int, float) and math.isfinite(value) and value >= 0
+
+    at, horizon = marker.get('at'), marker.get('horizon')
+    if not valid(at) or at <= 0:
+        return None
+    return {'at': at, **({'horizon': horizon} if valid(horizon) and horizon <= at else {})}
+
+
+def _rotation_horizon(path, rotated):
+    """The horizon for the log pair after `path` moves to `rotated`. Call with the lock held."""
+    try:
+        with open(path, 'rb') as stream:
+            marker = log_marker(stream.readline(4096))
+    except OSError:
+        return None
+    if marker is not None:
+        return marker['at']  # The file that this rotation discards was complete before that time.
+    if not os.path.lexists(rotated):
+        return 0  # A log with no marker and no older file: no row was ever discarded.
+    return None  # A log rotated before B553 left an older file of unknown age.
+
+
 def _log(record, *, locked=False):
     path = log_path()
     path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -1042,7 +1076,14 @@ def _log(record, *, locked=False):
     with nullcontext() if locked else _Lock():
         try:
             if path.stat().st_size > LOG_BYTES:
-                os.replace(path, path.with_name(path.name + '.1'))
+                rotated = path.with_name(path.name + '.1')
+                horizon = _rotation_horizon(path, rotated)
+                os.replace(path, rotated)
+                # B553: rows stamp `at` before they take this lock, so only this marker bounds the rotation time.
+                marker = {'at': time.time(), 'event': 'rotated'}
+                if horizon is not None:
+                    marker['horizon'] = horizon
+                line = (json.dumps(marker, separators=(',', ':')) + '\n').encode() + line
         except OSError:
             pass
         descriptor = os.open(path, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o600)
@@ -2397,7 +2438,7 @@ def _parse_rows(files):
                 row = json.loads(line.decode('utf-8', errors='replace'))
             except ValueError:
                 continue
-            if isinstance(row, dict) and isinstance(row.get('at'), (int, float)):
+            if isinstance(row, dict) and row.get('event') != 'rotated' and isinstance(row.get('at'), (int, float)):
                 yield row
 
 
