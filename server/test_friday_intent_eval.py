@@ -150,6 +150,28 @@ class IntentEvalTests(unittest.TestCase):
                     action, = sample['actions']
                     self.assertEqual((action['name'], action['args']['id']), ('drop_notes', 'T1'))
 
+    def test_pending_cases_replay_the_readback_call(self):
+        data = evaluation.load_fixture(evaluation.DEFAULT_CASES)
+        for example in data['cases']:
+            if 'pending' not in example:
+                continue
+            with self.subTest(case=example['id']):
+                history = example['history']
+                matches = [(index, tool_call['id']) for index, message in enumerate(history)
+                           if message['role'] == 'assistant'
+                           for tool_call in message.get('tool_calls', [])
+                           if tool_call['function']['name'] == example['pending']['name']]
+                self.assertTrue(matches, 'Missing the call that produced the pending read-back')
+                index, call_id = matches[-1]
+                result, readback = history[index + 1:index + 3]
+                self.assertEqual((result['role'], result['tool_call_id']), ('tool', call_id))
+                self.assertIn('error', json.loads(result['content']))
+                self.assertEqual(readback['role'], 'assistant')
+                self.assertTrue(readback['content'])
+                # A follow-up question can start a new turn after the read-back.
+                if index + 3 < len(history):
+                    self.assertEqual(history[index + 3]['role'], 'user')
+
     def test_draft_intent_cases_use_fixed_readbacks_and_reject_ordinary_sends(self):
         data = evaluation.load_fixture(evaluation.DEFAULT_CASES)
         cases = {item['id']: item for item in data['cases']}
