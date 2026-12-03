@@ -403,6 +403,38 @@ test('tablet edge swipes use chat navigation without opening sessions', async t 
   }
 })
 
+test('a long chat stays inside the tablet window and scrolls by touch', async t => {
+  const browser = await getBrowser()
+  t.after(() => browser.close())
+  for (const [width, height] of [[1180, 820], [1024, 768], [820, 1180], [744, 1133]]) {
+    await t.test(`${width}×${height}`, async () => {
+      const { page, context, errors } = await fixture(browser, { viewport: { width, height }, chatLines: 80 })
+      try {
+        const panel = page.locator('.chat-panel[data-pane="%1"]')
+        const scroller = panel.locator('.chat-page .chat-scroll')
+        const sizes = await page.evaluate(() => {
+          const box = node => node.getBoundingClientRect()
+          const workspace = box(document.querySelector('.tablet-shell .workspace'))
+          const scroll = [...document.querySelectorAll('.chat-panel[data-pane="%1"] .chat-page .chat-scroll')].find(node => !node.closest('.chat-peek'))
+          return { workspace: workspace.bottom, panel: box(document.querySelector('.chat-panel[data-pane="%1"]')).bottom, overflow: scroll.scrollHeight - scroll.clientHeight }
+        })
+        assert.ok(sizes.panel <= sizes.workspace + 0.5, `the chat ends inside the window: ${JSON.stringify(sizes)}`)
+        assert.ok(sizes.overflow > 200, `the chat scroller has content to scroll: ${JSON.stringify(sizes)}`)
+        await page.waitForFunction(node => node.scrollTop > 0 && node.scrollTop >= node.scrollHeight - node.clientHeight - 2, await scroller.elementHandle())
+        const start = await scroller.evaluate(node => node.scrollTop)
+        const box = await scroller.boundingBox()
+        const x = box.x + box.width / 2, y = box.y + box.height / 3
+        const touch = touchInput(page)
+        await touch.down({ x, y })
+        for (let step = 1; step <= 12; step++) await touch.move({ x, y: y + step * 20 })
+        await touch.up()
+        await page.waitForFunction(([node, from]) => node.scrollTop < from - 100, [await scroller.elementHandle(), start])
+        assert.deepEqual(errors, [])
+      } finally { await context.close() }
+    })
+  }
+})
+
 test('portrait sessions close on a chat pick, Back, and a new tab', async t => {
   const browser = await getBrowser()
   t.after(() => browser.close())
