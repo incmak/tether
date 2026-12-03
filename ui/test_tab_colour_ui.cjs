@@ -102,8 +102,17 @@ const readTabs = page => page.evaluate(() => [...document.querySelectorAll('[rol
   // Every part of the tab ends inside its content box, so nothing runs under the close button (it covers the right padding).
   const contentRight = box.right - parseFloat(getComputedStyle(tab).paddingRight) + 0.5
   const overflow = [...tab.children].filter(node => node.getBoundingClientRect().width > 0 && node.getBoundingClientRect().right > contentRight).map(node => node.className.baseVal ?? node.className)
+  // A "from" chip on the phone row shows at 50 px or more, or wraps out of sight in .tab-from (App.css). The name's text is
+  // measured whole: a box even a fraction narrower shows an ellipsis. A name at its max-width is cut by design.
+  const name = tab.querySelector('.pane-tab-name'), text = document.createRange(), wrap = tab.querySelector(':scope > .tab-from'), chip = tab.querySelector('.task-from')
+  text.selectNodeContents(name)
+  const contents = !wrap || getComputedStyle(wrap).display === 'contents'
+  const from = chip && { room: (contents ? chip : wrap).getBoundingClientRect().width, width: chip.getBoundingClientRect().width,
+    shown: contents || chip.getBoundingClientRect().top < wrap.getBoundingClientRect().bottom - 1 }
   return { id: tab.dataset.pane, row, label: tab.getAttribute('aria-label'), dot: dot ? getComputedStyle(dot).backgroundColor : null,
-    overflow, nameWidth: tab.querySelector('.pane-tab-name').getBoundingClientRect().width,
+    overflow, nameWidth: name.getBoundingClientRect().width, from,
+    nameCut: text.getBoundingClientRect().width > name.getBoundingClientRect().width + 0.01,
+    nameLimited: name.getBoundingClientRect().width >= parseFloat(getComputedStyle(name).maxWidth) - 0.5,
     dotShown: onScreen(dot), markShown: onScreen(tab.querySelector('.tab-coordinator')), closeShown: onScreen(close),
     contrast: dot ? ratio(rgba(getComputedStyle(dot).backgroundColor).slice(0, 3), behind(dot.parentElement)) : null,
     inside: dotBox ? dotBox.width >= 6 && dotBox.left >= box.left && dotBox.right <= box.right + 0.5 && dotBox.top >= box.top && dotBox.bottom <= box.bottom : null,
@@ -140,7 +149,11 @@ async function main() {
       { width: 320, height: 640, touch: true, row: 'chat', stack: LONG, theme: 'light' },
       { width: 320, height: 640, touch: true, row: 'chat', stack: LONG, theme: 'dark' },
       // The fullest open tab: no name of its own (so it shows its pane index), a "from" chip, a coordinator mark and a dot.
-      { width: 320, height: 640, touch: true, row: 'chat', stack: LONG, theme: 'light', marks: true },
+      // marks names the state of the chip: no room beside the long stack name, none beside the short one at 320 px (the
+      // name stays whole), and room for a cut chip at 390 px.
+      { width: 320, height: 640, touch: true, row: 'chat', stack: LONG, theme: 'light', marks: 'hidden' },
+      { width: 320, height: 640, touch: true, row: 'chat', stack: true, theme: 'light', marks: 'hidden' },
+      { width: 390, height: 844, touch: true, row: 'chat', stack: true, theme: 'light', marks: 'shown' },
       // Custom mid-grey layouts: every tab has a color, and the colors move away from the fixed sets.
       { width: 390, height: 844, touch: true, row: 'chat', stack: true, theme: 'light', look: custom(greyLayout('#888888', '#000000')), colors: { '%1': 'orange', '%2': 'red', '%3': 'yellow' } },
       { width: 390, height: 844, touch: true, row: 'chat', stack: true, theme: 'light', look: custom(greyLayout('#717171', '#ffffff')), colors: { '%1': 'red', '%2': 'purple', '%3': 'green' } },
@@ -156,7 +169,7 @@ async function main() {
         if (stack) await page.getByRole('button', { name: new RegExp(typeof stack === 'string' ? stack : 'Parent of all') }).first().waitFor()
         await page.locator('[role="tab"][data-pane="%1"]:visible .tag-dot').first().waitFor()
         const tabs = await readTabs(page)
-        const label = `${width} px ${look ? `custom ${look.custom.theme.bg}` : theme}${stack ? ` in the stack "${typeof stack === 'string' ? stack : 'Parent of all'}"` : ''}${marks ? ' with index and "from"' : ''}`
+        const label = `${width} px ${look ? `custom ${look.custom.theme.bg}` : theme}${stack ? ` in the stack "${typeof stack === 'string' ? stack : 'Parent of all'}"` : ''}${marks ? ` with index and "from" (${marks})` : ''}`
         if (process.env.SHOTS) await page.screenshot({ path: path.join(process.env.SHOTS, label.replace(/\W+/g, '-') + '.png') })
         for (const id of ['%1', '%2', '%3']) {
           const tab = tabs.find(item => item.id === id)
@@ -181,6 +194,12 @@ async function main() {
             if (row === 'chat') {  // the phone row: the name keeps a few letters, and the "from" chip gives way first
               assert.deepEqual(tab.overflow, [], `${label}: tab ${id} parts end inside the tab, before its close button`)
               assert.ok(tab.nameWidth >= 24, `${label}: tab ${id} name keeps ${tab.nameWidth.toFixed(0)} px, needs 24`)
+              if (tab.from) {
+                if (tab.from.shown) assert.ok(tab.from.width >= 49.5, `${label}: tab ${id} "from" chip shows ${tab.from.width.toFixed(1)} px: hide it below 50`)
+                // While the chip still holds room, the name gives up nothing.
+                if (tab.from.room > 0.5 && !tab.nameLimited) assert.ok(!tab.nameCut, `${label}: tab ${id} name is cut while the "from" chip holds ${tab.from.room.toFixed(1)} px`)
+                if (id === '%1' && marks) assert.equal(tab.from.shown, marks === 'shown', `${label}: tab ${id} "from" chip is ${marks}`)
+              }
             }
           }
         }

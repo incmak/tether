@@ -605,7 +605,7 @@ export const PaneTabs = forwardRef<HTMLDivElement, Props>(function PaneTabs({ se
         <span className="pane-tab-name">{title}</span>{tagDot(tag)}{index && <span className="pane-index">{index}</span>}{item.coordinator && <Network size={12} className="tab-coordinator" aria-hidden="true" />}
         {cells ? (item.from || count) && <span className="stack-tab-chips">
           {item.from && <span className="stack-tab-from">{from}</span>}{count}
-        </span> : <>{from}{count}</>}
+        </span> : <>{item.from && <span className="tab-from">{from}</span>}{count}</>}
       </>
       const content = <><button data-pane={item.id} data-select-pane={item.id} role="tab" aria-controls={panelId} aria-selected={active} aria-keyshortcuts={pick ? 'Delete' : undefined} className={[active ? 'active' : '', picked ? 'picked' : '', dragging === item.id ? 'dragging' : '', fresh === item.id ? 'task-new' : '', advisor ? 'advisor-tab' : '', advising ? 'advising' : ''].filter(Boolean).join(' ')}
       aria-label={accessible} title={cells ? accessible : undefined}
