@@ -1571,33 +1571,55 @@ class ConversationChanged(RuntimeError):
     pass
 
 
-def verify(entry, run=subprocess.run):
+def verify(entry, run=subprocess.run, *, leave_copy_mode=False):
     if not detection_rules.available(entry['agent']):
         raise RuntimeError('Tether could not load its prompt rules for this agent. Check the server log.')
     pid = entry['owner_pid']
     proc = Path(procinfo.ROOT)
     valid_comm = {'claude': ('claude',), 'codex': ('codex',), 'antigravity': ('agy', 'exe')}[entry['agent']]
-    process_comm = procinfo.comm(pid, proc)
-    if process_start(pid) != entry['process_start'] or process_comm not in valid_comm:
+    try:
+        process_comm = procinfo.comm(pid, proc)
+        started = process_start(pid)
+    except (FileNotFoundError, ProcessLookupError):
+        raise ConversationChanged('The agent restarted. Reload its tab before sending.') from None
+    if started != entry['process_start'] or process_comm not in valid_comm:
         raise ConversationChanged('The agent restarted. Reload its tab before sending.')
-    result = run([paths.TMUX, 'display-message', '-p', '-t', entry['id'],
-                  '#{pane_pid}\t#{pane_current_command}\t#{pane_in_mode}'],
+    template = '#{pane_pid}\t#{pane_current_command}\t#{pane_in_mode}'
+    if leave_copy_mode:
+        template += '\t#{pane_mode}'
+    result = run([paths.TMUX, 'display-message', '-p', '-t', entry['id'], template],
                  check=True, capture_output=True, text=True, timeout=5)
-    root, command, mode = result.stdout.strip().split('\t')
+    root, command, in_mode, *modes = result.stdout.strip().split('\t')
+    scrollback = leave_copy_mode and in_mode == '1' and modes in (['copy-mode'], ['view-mode'])
     valid_command = command in {'claude': ('claude',), 'codex': ('node', 'codex'), 'antigravity': ('agy', 'exe')}[entry['agent']]
     if procinfo.DARWIN and entry['agent'] == 'claude' and re.fullmatch(r'\d+\.\d+\.\d+', command):
         valid_command = True
-    if mode != '0' or not valid_command:
+    if (in_mode != '0' and not scrollback) or not valid_command:
         raise RuntimeError('Return to the agent prompt in Termius before sending.')
     ancestor = pid
-    while ancestor != int(root) and ancestor > 1:
-        ancestor = procinfo.parent(ancestor, proc)
+    try:
+        while ancestor != int(root) and ancestor > 1:
+            ancestor = procinfo.parent(ancestor, proc)
+    except (FileNotFoundError, ProcessLookupError):
+        raise ConversationChanged('The agent no longer belongs to this tmux pane.') from None
     if ancestor != int(root):
         raise ConversationChanged('The agent no longer belongs to this tmux pane.')
     if entry['agent'] == 'claude':
-        if not entry.get('pending_conversation'):
-            registry = json.loads(Path(entry['registry']).read_text())
-            if registry.get('sessionId') != entry['thread'] or registry.get('pid') != pid:
+        pending = entry.get('pending_conversation')
+        path = paths.HOME / '.claude/sessions' / f'{pid}.json' if pending else Path(entry['registry'])
+        try:
+            registry = json.loads(path.read_text())
+        except FileNotFoundError:
+            if not pending:
+                raise ConversationChanged('The Claude conversation changed. Reload its tab.') from None
+        except ValueError:
+            raise RuntimeError('Tether could not read the Claude conversation. Try again.') from None
+        else:
+            if pending:
+                # Discovery binds only an interactive registry of this process (agents.claude_registries).
+                if isinstance(registry, dict) and registry.get('kind') == 'interactive' and registry.get('pid') == pid:
+                    raise ConversationChanged('The Claude conversation changed. Reload its tab.')
+            elif not isinstance(registry, dict) or registry.get('sessionId') != entry['thread'] or registry.get('pid') != pid:
                 raise ConversationChanged('The Claude conversation changed. Reload its tab.')
     elif entry['agent'] == 'antigravity':
         if not entry.get('pending_conversation'):
@@ -1616,21 +1638,30 @@ def verify(entry, run=subprocess.run):
                         pass
     elif entry['agent'] == 'codex':
         verify_codex(entry, run)
+    if scrollback:
+        leave_scrollback(entry, run, mode='\t'.join((in_mode, modes[0])))
 
 
 def verify_codex(entry, run):
-    """Send only when the pane still shows the conversation of its tab, by the same binding as discovery. A new session
-    has no conversation until its first message: it must still have none."""
+    """An open rollout binds the process directly. Daemon clients need discovery's live title check."""
     from agents import codex_database, codex_recheck, open_rollout
+
+    def held_rollout():
+        db = codex_database()
+        try:
+            return open_rollout(db, entry['owner_pid'])
+        finally:
+            db.close()
+
+    if entry.get('codex_binding') == 'open' and (held := held_rollout()):
+        if entry.get('pending_conversation') or held[0] != entry['thread']:
+            raise ConversationChanged('The Codex conversation changed. Reload its tab.')
+        return
     try:
         fresh = codex_recheck(entry, run)
     except (OSError, subprocess.SubprocessError, ValueError):
         # Without the process table only an in-process rollout still proves the conversation.
-        db = codex_database()
-        try:
-            held = open_rollout(db, entry['owner_pid'])
-        finally:
-            db.close()
+        held = held_rollout()
         if held and not entry.get('pending_conversation') and held[0] == entry['thread']:
             return
         raise RuntimeError('Tether could not check the Codex conversation. Try again.') from None
@@ -2210,11 +2241,12 @@ def antigravity_submit(entry, message, run):
     raise DeliveryUnknown(evidence)
 
 
-def leave_scrollback(entry, run=subprocess.run):
+def leave_scrollback(entry, run=subprocess.run, *, mode=None):
     """With tmux mouse mode on, a wheel scroll in the terminal puts the pane in copy mode, and every send was then refused.
     Sending a message means the person is done reading back, so leave copy mode (or view mode) first. Other modes stay."""
-    mode = run([paths.TMUX, 'display-message', '-p', '-t', entry['id'], '#{pane_in_mode}\t#{pane_mode}'],
-               check=True, capture_output=True, text=True, timeout=5).stdout.strip()
+    if mode is None:
+        mode = run([paths.TMUX, 'display-message', '-p', '-t', entry['id'], '#{pane_in_mode}\t#{pane_mode}'],
+                   check=True, capture_output=True, text=True, timeout=5).stdout.strip()
     if mode in ('1\tcopy-mode', '1\tview-mode'):
         run([paths.TMUX, 'send-keys', '-t', entry['id'], '-X', 'cancel'], check=True, capture_output=True, timeout=5)
 
@@ -2222,12 +2254,32 @@ def leave_scrollback(entry, run=subprocess.run):
 CLAUDE_PASTE_PLACEHOLDER = re.compile(r'^\[(?:Image #\d+\]|Pasted text #\d+)')
 
 
+def wait_for_draft(entry, run, *, present, budget):
+    """Wait for bracketed paste to appear, or for Enter to clear it."""
+    deadline = time.monotonic() + budget
+    while True:
+        try:
+            draft = prompt_draft(entry, run)
+        except PaneTooSmall:
+            raise
+        except RuntimeError as exc:
+            if 'approval' in str(exc):
+                raise
+            draft = None  # Wait through a redraw: the input box may be missing for a frame.
+        remaining = deadline - time.monotonic()
+        if remaining <= 0 or draft is not None and bool(any(draft)) == present:
+            return draft or []
+        time.sleep(min(.05, remaining))
+
+
+# Seconds from paste to Enter. Claude 2.1.335 swallowed an Enter sent as soon as the paste showed (4 of 5 live sends at
+# 120 columns, B826), so it keeps the old pause. Codex took an immediate Enter in 20 of 20 live sends.
+ENTER_SETTLE = {'codex': 0}
+
+
 def submit(entry, message, run=subprocess.run):
     if any(ord(c) < 32 and c not in '\n\t' or ord(c) == 127 for c in message):
         raise RuntimeError('The message contains terminal control characters.')
-    leave_scrollback(entry, run)
-    verify(entry, run)
-    empty_prompt(entry, run)
     parts = [message]
     codex_drafts = ()
     agy_prompt = entry['agent'] == 'antigravity' and not re.match(r'^/[\w.:-]+(?:\s|$)', message.lstrip())
@@ -2240,46 +2292,41 @@ def submit(entry, message, run=subprocess.run):
             visible = ''.join(f'[Image #{index // 2 + 1}]' if index % 2 else part for index, part in enumerate(separated))
             codex_drafts = (' '.join(message.split()), ' '.join(visible.split()))
     buffer = 'tmux-mobile-' + uuid.uuid4().hex
+    buffer_pending = False
     try:
         for index, part in enumerate(parts):
+            buffer_pending = True
             run([paths.TMUX, 'load-buffer', '-b', buffer, '-'], input=part.encode(), check=True, capture_output=True, timeout=5)
-            verify(entry, run)
+            verify(entry, run, leave_copy_mode=not index)
             if not index:
                 empty_prompt(entry, run)
             elif approval(capture(entry, run)):
                 raise RuntimeError('An approval appeared during delivery. Check Termius before retrying.')
             run([paths.TMUX, 'paste-buffer', '-p', '-d', '-b', buffer, '-t', entry['id']], check=True, capture_output=True, timeout=5)
+            pasted_at = time.monotonic()
+            buffer_pending = False
         verify(entry, run)
-        if approval(capture(entry, run)):
-            raise RuntimeError('An approval appeared during delivery. Check Termius before retrying.')
         if agy_prompt:
+            if approval(capture(entry, run)):
+                raise RuntimeError('An approval appeared during delivery. Check Termius before retrying.')
             return antigravity_submit(entry, message, run)
+        # A slow redraw is not a failure: Enter queues behind the paste, and the loop below confirms the send.
+        seen = any(wait_for_draft(entry, run, present=True, budget=.2))
+        if (settle := pasted_at + ENTER_SETTLE.get(entry['agent'], .2) - time.monotonic()) > 0:
+            time.sleep(settle)
         # The agent can swallow an Enter that arrives right behind a bracketed paste, leaving the
-        # message sitting in the input box; confirm the box emptied and press Enter again if not.
+        # message sitting in the input box. Give it the old .3 + .2 seconds before retrying.
         sent = ''.join(message.split())
         for attempt in range(4):
-            time.sleep(.2)
-            if attempt and codex_drafts:
-                # The terminal may have accepted Enter after the previous capture. Recheck the pane and draft
-                # while excluding any unrelated prompt that has since appeared.
-                verify(entry, run)
-                current = prompt_draft(entry, run)
-                if not any(current):
-                    return
-                if ' '.join(' '.join(current).split()) not in codex_drafts:
-                    raise DraftError('The agent input changed during delivery. Check the terminal before retrying.')
             run([paths.TMUX, 'send-keys', '-t', entry['id'], 'Enter'], check=True, capture_output=True, timeout=5)
-            time.sleep(.3)
-            try:
-                draft = prompt_draft(entry, run)
-            except PaneTooSmall:
-                raise
-            except RuntimeError as exc:
-                if 'approval' in str(exc):
-                    raise
-                return  # no input box on screen any more: a menu or picker took the Enter
+            if seen:
+                draft = wait_for_draft(entry, run, present=False, budget=.3)
+            else:
+                time.sleep(.3)  # The paste was never seen, so an early empty box proves nothing. Read once, as before.
+                draft = wait_for_draft(entry, run, present=False, budget=0)
             if not any(draft):
                 return
+            seen = True
             # Agents mark picker rows (/model ...) like the input line. A mismatch means a menu opened, except for
             # Claude paste placeholders: the box was empty before our paste, so these still hold our unsent message.
             draft_text = ' '.join(draft)
@@ -2287,13 +2334,21 @@ def submit(entry, message, run=subprocess.run):
                     and not ''.join(draft_text.split()).startswith(sent[:30])
                     and not (entry['agent'] == 'claude' and CLAUDE_PASTE_PLACEHOLDER.match(draft_text))):
                 return
+            if attempt < 3:
+                verify(entry, run)
+                current = wait_for_draft(entry, run, present=False, budget=.2)
+                if not any(current):
+                    return
+                if codex_drafts and ' '.join(' '.join(current).split()) not in codex_drafts:
+                    raise DraftError('The agent input changed during delivery. Check the terminal before retrying.')
         raise DraftError('The message reached the agent input but was not submitted. Clear it, then send again.')
     finally:
-        try:
-            run([paths.TMUX, 'delete-buffer', '-b', buffer], check=False, capture_output=True, timeout=5)
-        except (OSError, subprocess.SubprocessError):
-            if not agy_prompt:
-                raise
+        if buffer_pending:  # paste-buffer -d already deletes a successfully pasted buffer.
+            try:
+                run([paths.TMUX, 'delete-buffer', '-b', buffer], check=False, capture_output=True, timeout=5)
+            except (OSError, subprocess.SubprocessError):
+                if not agy_prompt:
+                    raise
 
 
 AGENT_TITLES = {'claude': 'Claude', 'codex': 'Codex'}

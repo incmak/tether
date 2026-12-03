@@ -6,6 +6,7 @@ from pathlib import Path
 import unittest
 from unittest.mock import Mock, patch
 
+from own_time import own_time
 import paths
 import server
 import terminal_input as terminal
@@ -18,6 +19,17 @@ def frame(name, suffix='txt'):
     return (FIXTURES / f'claude_permissions_{name}.{suffix}').read_text()
 
 
+class Clock:
+    def __init__(self):
+        self.now = 0
+
+    def sleep(self, seconds):
+        self.now += seconds
+
+    def monotonic(self):
+        return self.now
+
+
 class CodexImageSubmitTests(unittest.TestCase):
     root = Path('/fixture/.cache/mobile-tmux/uploads')
     images = [str(root / '8a1502c4-image.png'), str(root / '12345678-second.jpg')]
@@ -25,12 +37,13 @@ class CodexImageSubmitTests(unittest.TestCase):
 
     def setUp(self):
         self.enterContext(patch('uploads.ROOT', self.root))
-        self.enterContext(patch.object(terminal, 'leave_scrollback'))
         self.enterContext(patch.object(terminal, 'verify'))
         self.enterContext(patch.object(terminal, 'empty_prompt'))
         self.enterContext(patch.object(terminal, 'capture', return_value=''))
-        self.enterContext(patch.object(terminal.time, 'sleep'))
-        self.draft = self.enterContext(patch.object(terminal, 'prompt_draft', return_value=[]))
+        clock = Clock()
+        self.enterContext(own_time(terminal, sleep=clock.sleep, monotonic=clock.monotonic))
+        self.visible = ['[Image #1] What is the progress?']
+        self.enterContext(patch.object(terminal, 'prompt_draft', side_effect=lambda *_: self.visible))
 
     def test_pastes_images_and_text_separately_before_one_enter(self):
         images = self.images
@@ -44,6 +57,7 @@ class CodexImageSubmitTests(unittest.TestCase):
                 events.append(('paste', command[command.index('-t') + 1]))
             elif command[1] == 'send-keys':
                 events.append(('key', command[-1]))
+                self.visible = []
 
         terminal.submit(self.entry, ' '.join([*images, prompt]), run)
 
@@ -53,23 +67,136 @@ class CodexImageSubmitTests(unittest.TestCase):
                                   ('load', ' ' + prompt), ('paste', '%45'), ('key', 'Enter')])
 
     def test_sends_second_enter_if_the_same_attachment_draft_remains(self):
-        visible = ['[Image #1]  What is the progress?']
-        self.draft.side_effect = [visible, visible, []]
-        run = Mock()
+        enters = []
+
+        def run(command, **options):
+            if command[1] == 'send-keys':
+                enters.append(command[-1])
+                if len(enters) == 2:
+                    self.visible = []
 
         terminal.submit(self.entry, f'{self.images[0]} What is the progress?', run)
-
-        self.assertEqual([call.args[0][-1] for call in run.call_args_list if call.args[0][1] == 'send-keys'],
-                         ['Enter', 'Enter'])
+        self.assertEqual(enters, ['Enter', 'Enter'])
 
     def test_does_not_send_enter_again_if_the_attachment_draft_changed(self):
-        self.draft.side_effect = [['[Image #1]  What is the progress?'], ['[Image #1] Other question.']]
-        run = Mock()
+        enters = []
+
+        def run(command, **options):
+            if command[1] == 'send-keys':
+                enters.append(command[-1])
+                self.visible = ['[Image #1] Other question.']
 
         with self.assertRaises(terminal.DraftError):
             terminal.submit(self.entry, f'{self.images[0]} What is the progress?', run)
 
-        self.assertEqual([call.args[0][-1] for call in run.call_args_list if call.args[0][1] == 'send-keys'], ['Enter'])
+        self.assertEqual(enters, ['Enter'])
+
+
+class SubmitTimingTests(unittest.TestCase):
+    entry = {'id': '%45', 'agent': 'claude'}
+    message = 'Reply OK'
+
+    def setUp(self):
+        self.clock = Clock()
+        self.enterContext(own_time(terminal, sleep=self.clock.sleep, monotonic=self.clock.monotonic))
+        self.verify = self.enterContext(patch.object(terminal, 'verify'))
+        self.enterContext(patch.dict(terminal.ENTER_SETTLE, {'claude': 0}))  # these tests time the polls, not the pause
+        self.paste_delay = self.enter_delay = 0
+        self.pasted = self.clears = float('inf')
+        self.swallow = 0
+        self.enters = []
+        self.commands = []
+
+    def run_tmux(self, command, **options):
+        operation = command[1]
+        self.commands.append(operation)
+        output = ''
+        if operation == 'paste-buffer':
+            self.pasted = self.clock.now + self.paste_delay
+        elif operation == 'send-keys':
+            self.assertEqual(command[-1], 'Enter')
+            self.enters.append(self.clock.now)
+            if len(self.enters) > self.swallow:
+                self.clears = self.clock.now + self.enter_delay
+        elif operation == 'capture-pane':
+            draft = self.message if self.pasted <= self.clock.now < self.clears else ''
+            output = f'──────\n❯ {draft}\n──────\n'
+        return Mock(stdout=output)
+
+    def test_fast_paste_and_enter_finish_with_no_sleep_or_redundant_capture(self):
+        terminal.submit(self.entry, self.message, self.run_tmux)
+        self.assertEqual(self.enters, [0])
+        self.assertEqual(self.clock.now, 0)
+        self.assertEqual(self.commands, ['load-buffer', 'capture-pane', 'paste-buffer', 'capture-pane',
+                                         'send-keys', 'capture-pane'])
+        self.assertEqual(self.verify.call_count, 2)
+
+    def test_claude_enter_waits_the_settle_time_after_the_paste(self):
+        with patch.dict(terminal.ENTER_SETTLE, clear=True), patch.dict(terminal.ENTER_SETTLE, {'codex': 0}):
+            terminal.submit(self.entry, self.message, self.run_tmux)
+            self.assertEqual(self.enters, [.2])
+        self.assertEqual(terminal.ENTER_SETTLE.get('codex', .2), 0)
+
+    def test_polls_for_slow_paste_and_enter(self):
+        self.paste_delay, self.enter_delay = .13, .18
+        terminal.submit(self.entry, self.message, self.run_tmux)
+        self.assertEqual(len(self.enters), 1)
+        self.assertAlmostEqual(self.enters[0], .15)
+        self.assertAlmostEqual(self.clock.now, .35)
+
+    def test_paste_slower_than_the_budget_still_gets_enter(self):
+        # Under load the box can redraw late. Enter queues behind the paste, so a late redraw must not refuse the send.
+        self.paste_delay = .3
+        terminal.submit(self.entry, self.message, self.run_tmux)
+        self.assertEqual(len(self.enters), 1)
+        self.assertAlmostEqual(self.enters[0], .2)
+        self.assertAlmostEqual(self.clock.now, .5)  # the old read point, not an early empty box
+
+    def test_unseen_paste_with_a_swallowed_enter_gets_a_second_enter(self):
+        self.paste_delay, self.swallow = .3, 1
+        terminal.submit(self.entry, self.message, self.run_tmux)
+        self.assertEqual(len(self.enters), 2)
+        self.assertAlmostEqual(self.enters[0], .2)
+
+    def test_missing_input_box_before_enter_waits_then_sends(self):
+        def run(command, **kwargs):
+            if command[1] == 'capture-pane' and self.clock.now < .1 and self.pasted != float('inf'):
+                return Mock(stdout='redrawing')
+            return self.run_tmux(command, **kwargs)
+
+        terminal.submit(self.entry, self.message, run)
+        self.assertEqual(len(self.enters), 1)
+        self.assertAlmostEqual(self.enters[0], .1)
+
+    def test_delayed_enter_clears_in_the_retry_window_without_another_enter(self):
+        self.enter_delay = .44
+        terminal.submit(self.entry, self.message, self.run_tmux)
+        self.assertEqual(self.enters, [0])
+        self.assertAlmostEqual(self.clock.now, .45)
+
+    def test_swallowed_enters_keep_the_four_attempt_limit_and_budget(self):
+        self.swallow = 4
+        with self.assertRaisesRegex(terminal.DraftError, 'was not submitted'):
+            terminal.submit(self.entry, self.message, self.run_tmux)
+        self.assertEqual(self.enters, [0, .5, 1.0, 1.5])
+        self.assertAlmostEqual(self.clock.now, 1.8)
+
+    def test_identity_change_after_paste_refuses_enter(self):
+        self.verify.side_effect = [None, terminal.ConversationChanged('Conversation changed.')]
+        with self.assertRaises(terminal.ConversationChanged):
+            terminal.submit(self.entry, self.message, self.run_tmux)
+        self.assertEqual(self.commands, ['load-buffer', 'capture-pane', 'paste-buffer'])
+        self.assertFalse(self.enters)
+
+    def test_approval_appearing_after_paste_refuses_enter(self):
+        def run(command, **kwargs):
+            if command[1] == 'capture-pane' and self.pasted != float('inf'):
+                return Mock(stdout='Do you want to proceed?\n❯ 1. Yes\n  2. No')
+            return self.run_tmux(command, **kwargs)
+
+        with self.assertRaisesRegex(RuntimeError, 'pending approval'):
+            terminal.submit(self.entry, self.message, run)
+        self.assertFalse(self.enters)
 
 
 class NumberedDraftTests(unittest.TestCase):
