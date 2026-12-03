@@ -36,7 +36,7 @@ import undo
 from own_time import own_time
 from test_commit_msg_hook import HOLD_COMMIT_HOOK, held_commit
 from test_notification_priority import ASSISTANT, BACKGROUND, COMPACT_BOUNDARY, COMPACT_SUMMARY, claude, codex
-from test_review_scope import GitEntryCalls, after_git_call, inject_git_entry_read, swap_git_object
+from test_review_scope import GitEntryCalls, ReviewGateLayout, after_git_call, inject_git_entry_read, swap_git_object
 from terminal_input import DraftError
 
 
@@ -97,6 +97,26 @@ def isolate_notice_monitor(test):
         test.enterContext(patch.object(observer, 'observe'))
     test.enterContext(patch.object(server.attention.STORE, 'digest_due', return_value=None))
     test.enterContext(patch.object(server.activity_time.STORE, 'maybe_publish'))
+
+
+class ReviewLocationTests(unittest.TestCase):
+    def test_normalizes_callback_location(self):
+        folder = '/worktree'
+        identity = {'path': '/repo/.git/worktrees/worktree', 'dev': 1, 'ino': 2}
+        for value, expected in (
+            (folder, (folder, None)),
+            ((folder, identity), (folder, identity)),
+            ((folder, {'path': 'relative', 'dev': 1, 'ino': 2}), (folder, None)),
+            (None, (None, None)),
+            ('', (None, None)),
+            (('', identity), (None, None)),
+            ((folder,), (None, None)),
+            ([folder, identity], (None, None)),
+        ):
+            with self.subTest(value=value):
+                self.assertEqual(review_links._location(value), expected)
+        _, returned = review_links._location((folder, identity))
+        self.assertIsNot(returned, identity)
 
 
 class ReviewLinksTests(unittest.TestCase):
@@ -9162,7 +9182,7 @@ class ServerWatcherTests(unittest.TestCase):
                                    review_reply=server.review_reply, turn_source=server.review_turn_source,
                                    level=server.review_level, parent=ANY,
                                    scope=server.review_scope_of, commit=server.review_commit,
-                                   fresh=server.fresh_status, folder=server.review_folder)
+                                   fresh=server.fresh_status, folder=server.review_location)
         send = observe.call_args.args[2]
         self.assertIs(send.func, server.review_send)
         self.assertEqual(send.keywords, {'receipt': True})
@@ -9185,7 +9205,7 @@ class ServerWatcherTests(unittest.TestCase):
                                         review_reply=server.review_reply, turn_source=server.review_turn_source,
                                         level=server.review_level, parent=ANY,
                                         scope=server.review_scope_of, commit=server.review_commit,
-                                        fresh=server.fresh_status, folder=server.review_folder)
+                                        fresh=server.fresh_status, folder=server.review_location)
         self.assertEqual([call.args for call in clock.call_args_list], [(2,), (2,)])
         self.assertEqual(stderr.getvalue(), "session discovery failed: KeyError('pane')\n")
 
@@ -9843,7 +9863,7 @@ class ApprovalTurnFixture(unittest.TestCase):
         return review_links.unreviewed_work(self.worker, self.reviewer, self.scope)
 
 
-class ApprovalTurnWorktreeTests(ApprovalTurnFixture):
+class ApprovalTurnWorktreeTests(ReviewGateLayout, ApprovalTurnFixture):
     def setUp(self):
         super().setUp()
         self.start = self.root / "start"
@@ -9859,9 +9879,9 @@ class ApprovalTurnWorktreeTests(ApprovalTurnFixture):
         self.enterContext(patch.object(server.agents, "started_ms", return_value=900_000))
         self.enterContext(patch.object(server, "REVIEW_GATE_TAIL", (None, {})))
         self.enterContext(patch.object(server, "REVIEW_SCOPES", {}))
-        self.scope = server.review_scope_of
-        self.commit = server.review_commit
-        self.folder = server.review_folder
+        self.scope = server.REVIEW_GIT_CALLBACKS["scope"]
+        self.commit = server.REVIEW_GIT_CALLBACKS["commit"]
+        self.folder = server.REVIEW_GIT_CALLBACKS["folder"]
         self.work_mark = server.review_work_mark
 
     def git(self, *args, cwd=None):
@@ -9938,13 +9958,8 @@ class ApprovalTurnWorktreeTests(ApprovalTurnFixture):
         self.assertNotEqual(replacement, before)
         return replacement
 
-    def defer_review_and_replace_worktree_at_same_commit(self, wait):
+    def defer_review(self, wait="commit"):
         self.enterContext(patch.object(review_links, "_last_defer_probe", {}))
-        self.make_tracked_file()
-        # Select the live cwd so the old commit-gate row cannot pin the moved worktree.
-        self.worker.update(cwd=str(self.reviewed))
-        self.worker.pop("process_start")
-        before = self.scope(self.worker)
         self.worker_turn()
         if wait == "change":
             self.verdict = FINDINGS
@@ -9958,6 +9973,13 @@ class ApprovalTurnWorktreeTests(ApprovalTurnFixture):
         self.assertEqual(self.saved_link()["deferred"]["wait"], wait)
         self.send.reset_mock()
 
+    def defer_review_and_replace_worktree_at_same_commit(self, wait):
+        self.make_tracked_file()
+        # Select the live cwd so the old commit-gate row cannot pin the moved worktree.
+        self.worker.update(cwd=str(self.reviewed))
+        self.worker.pop("process_start")
+        before = self.scope(self.worker)
+        self.defer_review(wait)
         self.git("worktree", "move", str(self.reviewed), str(self.root / "moved"))
         self.git("worktree", "add", "-q", "--detach", str(self.reviewed), before["commit"])
         replacement = self.scope(self.worker)
@@ -9996,6 +10018,70 @@ class ApprovalTurnWorktreeTests(ApprovalTurnFixture):
         self.scope.assert_not_called()
         self.send.assert_not_called()
         self.assertEqual(self.saved_link()["deferred"], deferred)
+
+    def unreadable_git_dir(self, folder):
+        live_key = commit_gate.live_git_dir_key
+
+        def identity(path, **kwargs):
+            return None if path == str(folder) else live_key(path, **kwargs)
+
+        return patch.object(commit_gate, "live_git_dir_key", side_effect=identity)
+
+    def assert_commit_wait_held(self, before):
+        after = self.saved_link()
+        with self.subTest(effect="delivery"):
+            self.assertEqual(self.send.call_count, 0, "The probe sent a review request")
+        for field in ("review_commit", "request_scope", "deferred"):
+            with self.subTest(effect=field):
+                self.assertEqual(after.get(field), before[field])
+
+    def test_commit_wait_keeps_gate_identity_when_row_head_read_fails(self):
+        self.defer_review()
+        before = self.saved_link()
+        outer, nested, row_key = self.nested_gate_row("above-top")
+        top = nested / "subdir"
+        self.git("config", "core.worktree", str(top), cwd=nested)
+        self.assertEqual(self.git("rev-parse", "--show-toplevel", cwd=nested), str(top))
+        self.assertNotEqual(commit_gate.live_git_dir_key(str(nested)), row_key)
+        self.worker["cwd"] = str(nested)
+        with self.failed_row_head_read(outer, simulate=True):
+            self.assertIsNone(server.review_scope_of(self.worker))
+        with self.failed_row_head_read(outer, simulate=True):
+            self.observe()
+        self.assert_commit_wait_held(before)
+
+    def assert_commit_wait_held_after_unreadable_gate_commit(self, folder):
+        self.defer_review()
+        before = self.saved_link()
+        head = self.commit_in(folder, "New gated commit")
+        self.assertNotEqual(head, before["review_commit"])
+        self.assertEqual(self.commit(self.worker), head)
+        with self.unreadable_git_dir(folder):
+            self.observe()
+        self.assert_commit_wait_held(before)
+
+    def test_commit_wait_keeps_same_worktree_when_gate_identity_is_unreadable(self):
+        self.assert_commit_wait_held_after_unreadable_gate_commit(self.reviewed)
+
+    def test_commit_wait_keeps_wait_when_new_worktree_gate_identity_is_unreadable(self):
+        self.assert_commit_wait_held_after_unreadable_gate_commit(self.another_worktree())
+
+    def test_commit_wait_releases_for_a_verified_gated_commit(self):
+        self.defer_review()
+        head = self.commit_in(self.reviewed, "New gated commit")
+        row = server.review_gate_records()["claude", WORKER_THREAD][0]
+        self.assertEqual(row["folder"], str(self.reviewed))
+        self.assertIsNotNone(row["git_dir"])
+        self.observe()
+        self.send.assert_called_once()
+        self.assertEqual(self.send.call_args.args[0], self.reviewer)
+        self.assertIn(f"Commit under review: {head} in {shlex.quote(str(self.reviewed))}",
+                      self.send.call_args.args[1])
+        link = self.saved_link()
+        self.assertNotIn("deferred", link)
+        self.assertEqual(link["review_commit"], head)
+        self.assertEqual(link["review_git_dir"], row["git_dir"])
+        self.assertEqual(link["request_scope"]["git_dir"], row["git_dir"])
 
     @contextmanager
     def unreadable_identity_after(self, owner, name):
@@ -11111,6 +11197,86 @@ class ApprovalTurnWorktreeTests(ApprovalTurnFixture):
         for _ in range(review_links.VERIFY_TICKS + 1):
             self.observe()
         self.assertIn(f"Commit under review: {head}", self.assert_follow_up_requested())
+
+    def named_approval_without_bound_request(self):
+        row = server.review_gate_records()["claude", WORKER_THREAD][0]
+        self.assertEqual(row["folder"], str(self.reviewed))
+        self.assertIsNotNone(row["git_dir"])
+        with self.unreadable_git_dir(self.reviewed):
+            self.worker_turn()
+        self.send.assert_called_once()
+        self.assertNotIn("Commit under review:", self.send.call_args.args[1])
+        self.assertNotIn("review_commit", self.saved_link())
+        return self.git("rev-parse", "HEAD", cwd=self.reviewed), row["git_dir"]
+
+    def test_named_approval_reads_verdict_scope_with_gate_identity(self):
+        head, identity = self.named_approval_without_bound_request()
+        with patch.object(self, "scope", wraps=self.scope) as scope:
+            self.deliver_approval(head)
+        self.assertEqual(self.send.call_count, 2)
+        self.assertEqual(self.send.call_args.args[0], self.worker)
+        state = self.saved_link()["approved_state"]
+        self.assertEqual(state["commit"], head)
+        self.assertEqual(state["folder"], str(self.reviewed))
+        self.assertEqual(state["git_dir"], identity)
+        self.assertIs(state["dirty"], False)
+        scope.assert_called_once_with(dict(self.worker, review_folder=str(self.reviewed), review_git_dir=identity))
+
+    def test_named_approval_pins_gate_identity_when_verdict_scope_is_unreadable(self):
+        head, identity = self.named_approval_without_bound_request()
+        entry = dict(self.worker, review_folder=str(self.reviewed), review_git_dir=identity)
+        with self.unreadable_git_dir(self.reviewed):
+            self.assertIsNone(server.review_scope_of(entry))
+            with patch.object(self, "scope", wraps=self.scope) as scope:
+                self.deliver_approval(head)
+        self.assertEqual(self.send.call_count, 2)
+        self.assertEqual(self.send.call_args.args[0], self.worker)
+        link = self.saved_link()
+        self.assertTrue(link["approved_turn"])
+        self.assertNotIn("approved_commit", link)
+        state = link["approved_state"]
+        self.assertEqual(state["commit"], head)
+        self.assertEqual(state["folder"], str(self.reviewed))
+        with self.subTest(effect="scope entry"):
+            scope.assert_called_once_with(entry)
+        with self.subTest(effect="verdict baseline"):
+            self.assertEqual(state.get("git_dir"), identity)
+            self.assertIsNone(state["dirty"])
+            self.assertIsNone(state["mark"])
+        self.assertFalse(review_links._replaced(link))
+        self.replace_reviewed_worktree()
+        with self.subTest(effect="replacement"):
+            self.assertTrue(review_links._replaced(link))
+            self.assertEqual(review_links._follow_up_change(link, self.worker, self.scope), (None, None))
+
+    def test_bound_approval_keeps_existing_git_lookup_entries(self):
+        self.worker_turn()
+        request = self.saved_link()
+        entry = dict(self.worker, review_folder=str(self.reviewed))
+        bound_entry = dict(entry, review_git_dir=request["review_git_dir"])
+        with (patch.object(self, "folder", wraps=self.folder) as folder,
+              patch.object(self, "commit", wraps=self.commit) as commit,
+              patch.object(self, "scope", wraps=self.scope) as scope):
+            self.deliver_approval(request["review_commit"])
+        folder.assert_called_once_with(entry)
+        self.assertEqual([call.args for call in commit.call_args_list], [(entry,), (entry,)])
+        self.assertEqual([call.args for call in scope.call_args_list], [(bound_entry,), (entry,)])
+        self.assertEqual(self.saved_link()["approved_commit"], request["review_commit"])
+
+    def test_bound_approval_without_saved_folder_keeps_path_only_lookup_entries(self):
+        self.worker_turn()
+        rows = review_links._read()
+        request = next(row for row in rows if row.get("reviewer") == self.reviewer["id"])
+        request.pop("review_folder")
+        request.pop("review_git_dir")
+        review_links._write(rows)
+        entry = dict(self.worker, review_folder=str(self.reviewed))
+        with (patch.object(self, "commit", wraps=self.commit) as commit,
+              patch.object(self, "scope", wraps=self.scope) as scope):
+            self.deliver_approval(request["review_commit"])
+        self.assertEqual([call.args for call in commit.call_args_list], [(entry,), (entry,)])
+        self.assertEqual([call.args for call in scope.call_args_list], [(entry,), (entry,)])
+        self.assertEqual(self.saved_link()["approved_commit"], request["review_commit"])
 
     def test_named_approval_of_unbound_request_can_review_a_follow_up_commit(self):
         self.worker["cwd"] = str(self.reviewed)

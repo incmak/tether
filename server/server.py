@@ -539,6 +539,14 @@ def review_folder(entry):
     return None if isinstance(folder, review_links.ScopeUnconfirmed) else folder
 
 
+def review_location(entry):
+    """B524: carry the selected folder and its Git directory identity into the next lookup."""
+    folder, git_dir = _review_target(entry)
+    if not folder or isinstance(folder, review_links.ScopeUnconfirmed):
+        return None
+    return folder, dict(zip(('path', 'dev', 'ino'), git_dir)) if git_dir is not None else None
+
+
 REVIEW_SCOPES = {}  # pane id -> ((folder, git dir key, work mark), monotonic time, scope)
 REVIEW_SCOPE_AGE = 60
 
@@ -587,6 +595,9 @@ def review_scope_of(entry, *, light=False):
 
 def review_commit(entry):
     return review_scope.head(review_folder(entry))
+
+
+REVIEW_GIT_CALLBACKS = dict(scope=review_scope_of, commit=review_commit, folder=review_location)
 
 
 def review_level(entry):
@@ -778,8 +789,7 @@ def monitor_notices():
                              alert=review_alert, work_mark=review_work_mark, review_reply=review_reply,
                              turn_source=review_turn_source, level=review_level,
                              parent=lambda entry: review_parent(entry, entries),
-                             scope=review_scope_of, commit=review_commit, fresh=fresh_status,
-                             folder=review_folder)
+                             fresh=fresh_status, **REVIEW_GIT_CALLBACKS)
         try:
             # B213: each commit a reviewer approved is checked once. Observe mode records the decision and merges nothing.
             auto_merge.observe(entries, review_links.approved_commits(), agent_folder, auto_merge_alert,

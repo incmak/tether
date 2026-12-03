@@ -1399,6 +1399,16 @@ def _review_entry(worker, folder, git_dir=None):
     return worker
 
 
+def _location(value):
+    if isinstance(value, str) and value:
+        return value, None
+    if isinstance(value, tuple) and len(value) == 2:
+        folder, git_dir = value
+        if isinstance(folder, str) and folder:
+            return folder, dict(git_dir) if _is_git_dir(git_dir) else None
+    return None, None
+
+
 def _save_follow_up_folder(link, target):
     link['follow_up_folder'] = target['folder']
     if _is_git_dir(target.get('git_dir')):
@@ -1408,8 +1418,8 @@ def _save_follow_up_folder(link, target):
 
 
 def _probe_deferred(link, worker, scope, commit, folder):
-    """Return the changed worktree for a commit wait, or its full scope for a change wait. The scope is ScopeUnconfirmed
-    when a gate row shows a commit attempt that Git cannot confirm."""
+    """Return the changed worktree and its Git directory for a commit wait, or the full scope for a change wait.
+    The scope is ScopeUnconfirmed when a gate row shows a commit attempt that Git cannot confirm."""
     key = _link_id(link)
     now = time.monotonic()
     if now - _last_defer_probe.get(key, float('-inf')) < DEFER_PROBE_GAP:
@@ -1417,15 +1427,15 @@ def _probe_deferred(link, worker, scope, commit, folder):
     _last_defer_probe[key] = now
     deferred = link['deferred']
     if deferred['wait'] == 'commit':
-        current = _call(folder, worker)
-        if isinstance(current, str) and current:
-            head = _call(commit, _review_entry(worker, current))
+        current, current_git_dir = _location(_call(folder, worker))
+        if current:
+            head = _call(commit, _review_entry(worker, current, current_git_dir))
             if isinstance(head, str) and head and (current != deferred['folder'] or head != deferred['commit']):
-                return current, None
+                return (current, current_git_dir), None
             if current == deferred['folder'] and _is_git_dir(deferred.get('git_dir')):
                 live = commit_gate.live_git_dir_key(current)
                 if live is not None and live != commit_gate.git_dir_key(deferred['git_dir']):
-                    return current, None
+                    return (current, current_git_dir), None
         elif isinstance(target := _call(scope, worker), ScopeUnconfirmed):
             # The folder lookup gives no folder for a commit attempt that Git cannot confirm. That attempt is a
             # change to the work: the caller must retry and then alert, not wait in silence.
@@ -1446,13 +1456,13 @@ def _probe_deferred(link, worker, scope, commit, folder):
     return None, None
 
 
-def _verdict_state(link, worker, scope, commit=None, verified_folder=None):
+def _verdict_state(link, worker, scope, commit=None, verified_folder=None, verified_git_dir=None):
     """Read the verdict's worktree before delivery can start another worker turn. When the scope read fails, keep the
     approved commit and the worktree that the HEAD read just verified, so a later commit there is still a change.
     An unconfirmed gate row gives no verdict scope."""
     bound_folder = link.get('review_folder')
     folder = bound_folder or verified_folder
-    git_dir = link.get('review_git_dir') if bound_folder else None
+    git_dir = link.get('review_git_dir') if bound_folder else verified_git_dir
     live = _call(scope, _review_entry(worker, folder, git_dir))
     if isinstance(live, ScopeUnconfirmed):
         return None
@@ -1461,7 +1471,7 @@ def _verdict_state(link, worker, scope, commit=None, verified_folder=None):
                    folder=folder or live.get('folder'))
     if _is_git_dir(live.get('git_dir')):
         git_dir = live['git_dir']
-    # Keep the bound identity when Git could not read the scope.
+    # Keep the selected identity when Git could not read the scope.
     if _is_git_dir(git_dir):
         verdict['git_dir'] = dict(git_dir)
     return verdict
@@ -2115,10 +2125,12 @@ def _step(link, cap, snapshot, entries, status, send, last_reply, awaiting, clea
                     # A working tab can still commit. The approval waits until the tab is idle.
                     return link
                 # Resolve the worktree once, so the HEAD read and the saved baseline name the same folder.
-                verified_folder = _call(folder, review_entry) if bound or named else None
-                verified_folder = verified_folder if isinstance(verified_folder, str) and verified_folder else None
+                verified_folder, verified_git_dir = (
+                    _location(_call(folder, review_entry)) if bound or named else (None, None))
+                if bound:
+                    verified_git_dir = None  # A bound verdict gets its identity from the saved request.
                 if verified_folder:
-                    review_entry = _review_entry(worker, verified_folder)
+                    review_entry = _review_entry(worker, verified_folder, verified_git_dir)
                 current = _call(commit, review_entry) if bound or named else None
                 current = current if isinstance(current, str) else None
                 misnamed = bool(bound) and named != bound  # the full hash: a prefix can be ambiguous
@@ -2137,7 +2149,7 @@ def _step(link, cap, snapshot, entries, status, send, last_reply, awaiting, clea
                 if approved and stale is None:
                     verdict = _verdict_state(link, worker, scope,
                                              current if current and current == (bound or named) else None,
-                                             verified_folder)
+                                             verified_folder, verified_git_dir)
                     if verdict is None:
                         stale = bound or named or ''
                     elif (bound or named) and verdict['commit'] is not None and verdict['commit'] != (bound or named):
@@ -2318,7 +2330,7 @@ def _step(link, cap, snapshot, entries, status, send, last_reply, awaiting, clea
         if link['worker'] not in awaiting and not correction_turn:
             link['seen_working'] = True
     elif state == 'Idle':
-        probe_folder, target = None, None
+        probe, target = None, None
         turn_trigger = not probe_only and (link['seen_working'] or link.get('approved_turn') or source == 'review-grant')
         if turn_trigger and source == 'review-grant':
             link['seen_working'] = True  # This turn can start and end between polls.
@@ -2346,8 +2358,8 @@ def _step(link, cap, snapshot, entries, status, send, last_reply, awaiting, clea
             # Git shows releases it, however the last turn ended. Add no check of the turn here.
             if not can_probe:
                 return link
-            probe_folder, target = _probe_deferred(link, worker, scope, commit, folder)
-            if probe_folder is None and target is None:
+            probe, target = _probe_deferred(link, worker, scope, commit, folder)
+            if probe is None and target is None:
                 return link
         # Both paths share only the pause checks from here: the cap, the reviewer's state and the scope read. The
         # upgrade pause and a pending grant returned above.
@@ -2365,10 +2377,11 @@ def _step(link, cap, snapshot, entries, status, send, last_reply, awaiting, clea
             return link
         delivered = False
         if reviewer.get('writable'):
+            probe_folder, probe_git_dir = probe or (None, None)
             was_bound = probe_folder is not None or 'review_commit' in link or 'follow_up_folder' in link
             if target is None:
                 if probe_folder is not None:
-                    entry = _review_entry(worker, probe_folder)
+                    entry = _review_entry(worker, probe_folder, probe_git_dir)
                 else:
                     entry = _review_entry(worker, link.get('follow_up_folder'), link.get('follow_up_git_dir'))
                 target = _call(scope, entry)

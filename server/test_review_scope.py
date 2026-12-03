@@ -193,9 +193,50 @@ def make_git_entry_replacement(root, name, path):
     return replacement
 
 
-class ReviewFolderTests(unittest.TestCase):
+class ReviewGateLayout:
+    """Git layouts and HEAD read failures shared by the scope and watcher tests."""
+
+    @contextmanager
+    def failed_row_head_read(self, folder, *, simulate=False, read_first=None):
+        read_head = review_scope.head
+        reads = []
+
+        def head(path):
+            if path != str(folder):
+                return read_head(path)
+            if not reads and read_first is not None:
+                result = read_first(path, read_head)
+            else:
+                result = None if simulate and not reads else read_head(path)
+            reads.append(result)
+            return result
+
+        with patch.object(review_scope, 'head', side_effect=head):
+            yield
+        self.assertIn(None, reads, 'Expected a failed HEAD read for the gate row')
+
+    def nested_gate_row(self, name, *, linked=False):
+        outer = self.root / name
+        nested = outer / 'nested'
+        self.git('init', '-q', str(outer))
+        check = self.gate_fields(outer, 'Outer change', unborn=True)
+        self.git('commit', '-qm', 'Outer change', '--allow-empty', cwd=outer)
+        self.record_gate_check(**check)
+        if linked:
+            # Keep the linked metadata under outer/.git so it moves with the outer checkout.
+            self.git('fetch', '-q', str(self.start), 'main', cwd=outer)
+            self.git('worktree', 'add', '-qb', name, str(nested), 'FETCH_HEAD', cwd=outer)
+        else:
+            self.git('init', '-q', str(nested))
+        self.git('commit', '-qm', 'Nested change', '--allow-empty', cwd=nested)
+        (nested / 'subdir').mkdir()
+        return outer, nested, server.commit_gate.git_dir_key(check['git_dir'])
+
+
+class ReviewFolderTests(ReviewGateLayout, unittest.TestCase):
     def setUp(self):
         root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.root = root
         self.log = root / 'gate.log'
         self.enterContext(patch.object(server.paths, 'CACHE', root / 'cache'))
         self.start = root / 'start'
@@ -254,41 +295,8 @@ class ReviewFolderTests(unittest.TestCase):
         self.git('worktree', 'add', '-qb', folder.name.replace(' ', '-') + '-replacement', str(folder), 'main')
         self.assertNotEqual(self.git('rev-parse', 'HEAD', cwd=folder), head)
 
-    @contextmanager
-    def failed_row_head_read(self, folder, *, simulate=False, read_first=None):
-        read_head = review_scope.head
-        reads = []
-
-        def head(path):
-            if path != str(folder):
-                return read_head(path)
-            if not reads and read_first is not None:
-                result = read_first(path, read_head)
-            else:
-                result = None if simulate and not reads else read_head(path)
-            reads.append(result)
-            return result
-
-        with patch.object(review_scope, 'head', side_effect=head):
-            yield
-        self.assertIn(None, reads, 'Expected a failed HEAD read for the gate row')
-
-    def nested_gate_row(self, name, *, linked=False):
-        outer = self.work.parent / name
-        nested = outer / 'nested'
-        self.git('init', '-q', str(outer))
-        check = self.gate_fields(outer, 'Outer change', unborn=True)
-        self.git('commit', '-qm', 'Outer change', '--allow-empty', cwd=outer)
-        self.log.write_bytes(self.line(**check))
-        if linked:
-            # Keep the linked metadata under outer/.git so it moves with the outer checkout.
-            self.git('fetch', '-q', str(self.start), 'main', cwd=outer)
-            self.git('worktree', 'add', '-qb', name, str(nested), 'FETCH_HEAD', cwd=outer)
-        else:
-            self.git('init', '-q', str(nested))
-        self.git('commit', '-qm', 'Nested change', '--allow-empty', cwd=nested)
-        (nested / 'subdir').mkdir()
-        return outer, nested, server.commit_gate.git_dir_key(check['git_dir'])
+    def record_gate_check(self, **fields):
+        self.log.write_bytes(self.line(**fields))
 
     def replace_outer_checkout(self, outer, nested, *, nested_repo=False):
         outer.rename(outer.with_name(outer.name + '-moved'))
@@ -2178,6 +2186,32 @@ class ReviewFolderTests(unittest.TestCase):
             self.assertIsInstance(server.review_scope_of(self.entry), review_links.ScopeUnconfirmed)
         fingerprint.assert_not_called()
 
+    def test_review_location_returns_gate_folder_and_identity(self):
+        self.log.write_bytes(self.line())
+        self.assertEqual(server.review_location(self.entry), (str(self.work), self.work_check['git_dir']))
+
+    def test_review_location_returns_fallback_folder_and_identity_after_failed_head(self):
+        outer, nested, row_key = self.nested_gate_row('location-fallback')
+        entry = {**self.entry, 'cwd': str(nested)}
+        nested_key = server.commit_gate.live_git_dir_key(str(nested))
+        self.assertIsNotNone(nested_key)
+        self.assertNotEqual(nested_key, row_key)
+        identity = dict(zip(('path', 'dev', 'ino'), nested_key))
+        with self.failed_row_head_read(outer, simulate=True):
+            self.assertEqual(server.review_location(entry), (str(nested), identity))
+
+    def test_review_location_omits_unconfirmed_or_empty_folder(self):
+        self.log.write_bytes(self.line(reflog=None))
+        self.assertIsInstance(server.review_scope_of(self.entry), review_links.ScopeUnconfirmed)
+        self.assertIsNone(server.review_location(self.entry))
+        self.assertIsNone(server.review_location({}))
+
+    def test_review_location_keeps_the_bound_folder_and_identity(self):
+        self.log.write_bytes(self.line())
+        identity = self.start_check['git_dir']
+        entry = dict(self.entry, review_folder=str(self.start), review_git_dir=identity)
+        self.assertEqual(server.review_location(entry), (str(self.start), identity))
+
     def test_scope_reports_identity_for_gate_rows_and_subdirectory_fallback(self):
         self.log.write_bytes(self.line())
         follow_up = {**self.entry, 'review_after': 100, 'review_folder': str(self.start)}
@@ -2572,8 +2606,7 @@ class ReviewFolderTests(unittest.TestCase):
             review_links.observe([self.entry, reviewer],
                                  lambda entry: {'state': worker_state if entry is self.entry else 'Idle'},
                                  send, lambda entry: 'I fixed it.', review_reply=lambda entry, request: answer,
-                                 scope=server.review_scope_of, commit=server.review_commit,
-                                 work_mark=server.review_work_mark)
+                                 work_mark=server.review_work_mark, **server.REVIEW_GIT_CALLBACKS)
 
         with own_time(review_links, monotonic=Mock(side_effect=range(0, 1200, 10))):
             observe('Working')
@@ -2641,8 +2674,7 @@ class ReviewFolderTests(unittest.TestCase):
             review_links.observe([self.entry, reviewer],
                                  lambda entry: {'state': worker_state if entry is self.entry else 'Idle'},
                                  send, lambda entry: 'I fixed it.', review_reply=lambda entry, request: answer,
-                                 scope=server.review_scope_of, commit=server.review_commit,
-                                 work_mark=server.review_work_mark)
+                                 work_mark=server.review_work_mark, **server.REVIEW_GIT_CALLBACKS)
 
         with own_time(review_links, time=lambda: 101.5, monotonic=Mock(side_effect=range(0, 1200, 10))):
             observe('Working')
