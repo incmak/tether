@@ -516,9 +516,9 @@ def ask_current(frame):
         return None
     block = [(text, styles) for text, styles in rows[top + 1:first] if text.strip()]
     lines = [text.strip() for text, _ in block]
-    # Claude 2.1.330 draws a dim "│" gutter in column 0 of each row of a question that wraps. It is not question
-    # text. The preview layout also draws that gutter on a single question row.
-    if (preview or len(block) > 1) and all(
+    # Claude draws a dim "│" gutter in column 0 of each question row: 2.1.330 on a question that wraps, 2.1.334 on a
+    # preview question, and 2.1.335 on a long question that fits on one row. It is not question text, at any row count.
+    if all(
             re.match(r'│(?: |$)', text) and styles and styles[0]['dim'] and not styles[0]['bold']
             for text, styles in block):
         lines = [text[1:].strip() for text, _ in block]
