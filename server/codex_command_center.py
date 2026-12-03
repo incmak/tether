@@ -176,33 +176,77 @@ def _new_target(center):
     block = next((block for block in details['blocks'] if block['label'] == 'Project'), None) if details and marked_task else None
     if block is None:
         return None, 'Codex does not show which folder a new task starts in. Mark a task, or widen the terminal so Codex shows its details'
+    # No resize fixes these: the details pane stays 38 columns wide once it shows (agent_center/render.rs).
     if not block['complete']:
-        return None, 'Codex does not show the whole folder of the marked task. Make the terminal taller'
+        return None, 'Codex does not show the whole folder of the marked task'
     if block['rows'] != 1:
-        return None, ('Codex wraps this folder and can drop spaces where it wraps. Widen the terminal so the folder '
-                      'fits on one line')
+        return None, 'Codex wraps this folder, and a wrap can drop characters'
     if not _folder_on_disk(block['text']):
         return None, 'Tether cannot match the folder Codex shows to exactly one folder on this computer'
     return block['text'], None
 
 
+# Characters the terminal renderer drops or cannot show as themselves: zero-width and format characters (U+200B,
+# soft hyphen, bidi marks), controls, combining marks, line and paragraph separators, unassigned and private code
+# points, and whitespace other than a plain space. Ratatui skips zero-width graphemes even on one row
+# (ratatui-widgets 0.3.2 paragraph.rs), so a name that holds one can show as another name.
+_DROPPED = frozenset(('Cc', 'Cf', 'Cs', 'Co', 'Cn', 'Mn', 'Me', 'Zl', 'Zp'))
+
+
+def _dropped(char):
+    return unicodedata.category(char) in _DROPPED or (char.isspace() and char != ' ')
+
+
+def _rendered(name, last):
+    """A folder name as the Codex 0.172.0 screen shows it. A trailing space at the end of the path does not show."""
+    shown = ''.join(char for char in name if not _dropped(char))
+    return shown.rstrip() if last else shown
+
+
+_listings = {}  # folder -> (mtime_ns, {rendered name: [names]}, {rendered name without trailing space: [names]})
+
+
+def _listing(folder):
+    """The folder's names by how the screen shows them. A folder's mtime changes when an entry is added, removed or
+    renamed. File times move in coarse kernel ticks, so a listing is kept only when the folder last changed more than
+    a second ago: a later change then always gives another mtime."""
+    mtime = os.stat(folder).st_mtime_ns
+    cached = _listings.get(folder)
+    if cached is None or cached[0] != mtime:
+        inner, last = {}, {}
+        for name in os.listdir(folder):
+            inner.setdefault(_rendered(name, False), []).append(name)
+            last.setdefault(_rendered(name, True), []).append(name)
+        cached = (mtime, inner, last)
+        if time.time_ns() - mtime > 1_000_000_000:
+            if len(_listings) > 256:
+                _listings.clear()
+            _listings[folder] = cached
+    return cached
+
+
 def _folder_on_disk(shown):
     """True when the one-row path Codex shows names exactly one folder here.
 
-    On one row Codex keeps every character but a trailing space (the terminal does not show it), and it writes the
-    home folder as ~. So the folder must exist, and no folder beside it may differ only by trailing whitespace.
+    Tether compares in the renderer's space. At each level of the path, exactly one name on disk must render as the
+    shown name, and that name must equal it: no character the renderer drops, no trailing whitespace. Codex writes
+    the home folder as ~.
     """
     path = os.path.expanduser(shown) if shown == '~' or shown.startswith('~/') else shown
-    if not os.path.isabs(path) or '…' in path or path != path.strip():
+    if not os.path.isabs(path) or '…' in path or path != path.strip() or any(_dropped(char) for char in path):
         return False
-    parent, base = os.path.split(path.rstrip('/') or '/')
-    if not base:
-        return os.path.isdir(path)
-    try:
-        twins = [name for name in os.listdir(parent) if name.rstrip() == base]
-    except OSError:
-        return False
-    return twins == [base] and os.path.isdir(path)
+    parts = [part for part in path.split('/') if part]
+    current = '/'
+    for index, part in enumerate(parts):
+        last = index == len(parts) - 1
+        try:
+            listing = _listing(current)
+        except OSError:
+            return False
+        if listing[2 if last else 1].get(part) != [part]:
+            return False
+        current = os.path.join(current, part)
+    return os.path.isdir(current)
 
 
 def _block_text(blocks, label):
@@ -306,7 +350,9 @@ def _list(rows, group, filters, footer):
             row['open_refusal'] = OPEN_REFUSAL
     # The card offers New only for the folder act() will accept, and otherwise shows the same reason.
     folder, refusal = _new_target(center)
-    center.update(new_folder=folder, new_refusal=refusal and f'{refusal}. Use the terminal view for Codex {VERSION}.')
+    action = ('Or use the terminal view' if refusal and refusal.startswith('Codex does not show which folder')
+              else 'Open this folder from the terminal view')
+    center.update(new_folder=folder, new_refusal=refusal and f'{refusal}. {action} for Codex {VERSION}.')
     return center
 
 

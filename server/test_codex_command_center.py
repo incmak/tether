@@ -11,6 +11,7 @@ import re
 import subprocess
 import tempfile
 import threading
+import time
 from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
@@ -527,14 +528,16 @@ class ActionTests(unittest.TestCase):
         for label, screen, folder, reason in (
             ('14 rows, cut after folder-', pane(13), '/srv/work/projects/shared/team/folder-', 'does not show the whole folder'),
             ('path ends on the last row', pane(14), joined, 'does not show the whole folder'),
-            ('wrap drops a space, label visible', pane(15), joined, 'drop spaces'),
-            ('wrapped fixture path', frame('all_120'), REPLY['section'].rstrip('/'), 'drop spaces'),
+            ('wrap drops a space, label visible', pane(15), joined, 'a wrap can drop characters'),
+            ('wrapped fixture path', frame('all_120'), REPLY['section'].rstrip('/'), 'a wrap can drop characters'),
         ):
             with self.subTest(label=label), patch.object(center, '_folder_on_disk', return_value=True):
                 parsed = center.parse(screen)
                 self.assertIsNone(parsed['new_folder'])
                 self.assertIn(reason, parsed['new_refusal'])
-                self.assertTrue(parsed['new_refusal'].endswith('Use the terminal view for Codex 0.172.0.'))
+                self.assertTrue(parsed['new_refusal'].endswith('Open this folder from the terminal view for Codex 0.172.0.'))
+                self.assertNotIn('widen', parsed['new_refusal'].lower())
+                self.assertNotIn('taller', parsed['new_refusal'].lower())
                 replay = Replay(screen, screen, frame('chat_after_new_120'))
                 with self.assertRaisesRegex(center.Changed, re.escape(reason) + r'.*Codex 0\.172\.0'):
                     self.action(replay, 'new', folder=folder)
@@ -548,7 +551,13 @@ class ActionTests(unittest.TestCase):
                                else line for line in frame('cursor_up2_120').splitlines())
             self.assertEqual(center.parse(screen)['details']['blocks'][0],
                              {'label': 'Project', 'text': shown, 'complete': True, 'rows': 1})
-            for present, opens in (([], False), (['team '], False), (['team ', 'team'], False), (['team'], True)):
+            for present, opens in (
+                ([], False), (['team '], False), (['team ', 'team'], False), (['team'], True),
+                # The renderer drops characters it cannot show (zero-width, soft hyphen, bidi marks), even on one row:
+                # the reviewer's replay, the same kind with other dropped characters, and a plain twin.
+                (['team\u200b'], False), (['team', 'team\u200b'], False), (['te\u00adam'], False),
+                (['team\u200e'], False), (['\u202eteam'], False), (['team', 'te\u00adam'], False),
+            ):
                 with self.subTest(present=present):
                     for name in os.listdir(root):
                         os.rmdir(os.path.join(root, name))
@@ -563,6 +572,27 @@ class ActionTests(unittest.TestCase):
                         with self.assertRaisesRegex(center.Changed, 'exactly one folder on this computer'):
                             self.action(replay, 'new', folder=shown)
                         self.assertEqual(replay.keys, [])
+        with tempfile.TemporaryDirectory() as root:
+            # A dropped character in a parent folder hides the real path just as well.
+            os.makedirs(os.path.join(root, 'a\u200b', 'team'))
+            self.assertFalse(center._folder_on_disk(os.path.join(root, 'a', 'team')))
+            os.makedirs(os.path.join(root, 'b', 'team'))
+            self.assertTrue(center._folder_on_disk(os.path.join(root, 'b', 'team')))
+            os.makedirs(os.path.join(root, 'b\u2060', 'other'))
+            self.assertFalse(center._folder_on_disk(os.path.join(root, 'b', 'team')))
+        with tempfile.TemporaryDirectory() as root:
+            # The listing cache: a twin added in the same mtime tick as the cached listing is still seen.
+            os.mkdir(os.path.join(root, 'team'))
+            old = time.time_ns() - 5_000_000_000
+            os.utime(root, ns=(old, old))
+            self.assertTrue(center._folder_on_disk(os.path.join(root, 'team')))
+            self.assertIn(root, center._listings)
+            os.mkdir(os.path.join(root, 'team\u200b'))
+            os.utime(root, ns=(old, old))  # the worst case: the folder keeps its mtime
+            center._listings.pop(root)  # a listing is cached only when its folder is older than a second
+            os.utime(root, None)
+            self.assertFalse(center._folder_on_disk(os.path.join(root, 'team')))
+            self.assertNotIn(root, center._listings)
         self.assertEqual(center._folder_on_disk('~'), os.path.isdir(os.path.expanduser('~')))
         for shown in ('relative/path', '/srv/wo…/tether', '/tmp ', ''):
             self.assertFalse(center._folder_on_disk(shown), shown)
