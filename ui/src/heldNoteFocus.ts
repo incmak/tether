@@ -64,7 +64,9 @@ export function placeAfterDrop(before: FitNote[], after: FitNote[], tapped: numb
 export function otherTopics(ids: string[], id: string, old: string[] = []): string[] {
   const index = ids.indexOf(id)
   // Try later topics, then earlier topics from nearest to farthest.
-  if (index >= 0) return [...ids.slice(index + 1), ...ids.slice(0, index).reverse()]
   // If the dropped topic is gone, keep the order of the topics that remain and append new ones.
-  return [...old.filter(item => ids.includes(item)), ...ids.filter(item => !old.includes(item))]
+  const shown = index >= 0 ? [...ids.slice(index + 1), ...ids.slice(0, index).reverse()]
+    : [...old.filter(item => ids.includes(item)), ...ids.filter(item => !old.includes(item))]
+  // A topic the user saw in an earlier list stays a fallback, after the topics on screen.
+  return [...shown, ...old.filter(item => !ids.includes(item))]
 }

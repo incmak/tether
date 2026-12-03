@@ -32,8 +32,10 @@ for (const [name, ids, id, old, expected] of [
   ['has no fallback after dropping the only topic', ['T1'], 'T1', undefined, []],
   ['includes a new topic before the dropped topic', ['T3', 'T1'], 'T1', undefined, ['T3']],
   ['keeps the old order and appends new topics when the dropped topic is gone', ['T3', 'T2'], 'T1', ['T2'], ['T2', 'T3']],
-  ['skips missing old topics when the dropped topic is gone', ['T3'], 'T1', ['T2'], ['T3']],
-  ['has no fallback when the list is empty', [], 'T1', ['T2'], []],
+  ['keeps an old topic that left after the topics on screen when the dropped topic is gone', ['T3'], 'T1', ['T2'], ['T3', 'T2']],
+  ['keeps the old topics when the list is empty', [], 'T1', ['T2'], ['T2']],
+  ['keeps a topic that left the list after the later and earlier topics', ['T1', 'T3'], 'T1', ['T2', 'T3'], ['T3', 'T2']],
+  ['keeps the only other topic after it left the list', ['T1'], 'T1', ['T2'], ['T2']],
 ]) {
   test(`otherTopics ${name}`, () => {
     assert.deepEqual(Array.from(otherTopics(ids, id, old)), expected)
