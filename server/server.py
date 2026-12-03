@@ -164,6 +164,7 @@ KEEPALIVE = 10
 UI_ASSETS = {name: (ROOT / name).read_text() for name in ('index.html', 'app.js')}
 STATIC_ASSETS = {'/mobile/' + p.name: p.read_bytes() for p in [*(ROOT / 'vendor').glob('*.js'), ROOT / 'sw.js', ROOT / 'manifest.webmanifest', *ROOT.glob('*.png')]}
 TERMINAL_ASSETS = {'html': (ROOT / 'termius.html').read_text(), 'js': (ROOT / 'termius.js').read_text()}
+TERMINAL_IME_JS = (ROOT / 'terminal_ime.js').read_text()
 CONFIG = paths.private_file('default_conversation.json')
 TTYD_PORT = int(os.environ.get('MOBILE_TMUX_TTYD_PORT', '7682'))
 MAIN_PORT = int(os.environ.get('MOBILE_TMUX_PORT', '7683'))
@@ -2923,6 +2924,8 @@ class Handler(BaseHTTPRequestHandler):
                 self.respond(200, TERMINAL_ASSETS['html'], 'text/html')
             elif path == '/mobile/termius.js':
                 self.respond(200, TERMINAL_ASSETS['js'], 'text/javascript')
+            elif path == '/mobile/terminal-ime.js':
+                self.respond(200, TERMINAL_IME_JS, 'text/javascript')
             elif path in ('/mobile/chat/', '/mobile/chat'):
                 self.respond(200, UI_ASSETS['index.html'], 'text/html')
             elif path == '/mobile/app.js':

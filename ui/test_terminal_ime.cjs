@@ -1,97 +1,19 @@
 const assert = require('node:assert/strict')
-const fs = require('node:fs')
 const path = require('node:path')
 const esbuild = require('esbuild')
 const { devices } = require('playwright-core')
 const { getBrowser } = require('./browser_test_helper.cjs')
+const { origin, livePath, textarea, stubTtyd, waitForTerminal, androidIme, assertPane, replayGboard } = require('./terminal_ime_test_helper.cjs')
 
-const fixture = fs.readFileSync(path.join(__dirname, 'fixtures/ttyd-1.7.4/index.html'), 'utf8')
-const origin = 'https://ttyd.test'
-const textarea = '.xterm-helper-textarea'
 const stock = process.argv.includes('--stock')
 
 async function open(context) {
   const page = await context.newPage()
-  page.setDefaultTimeout(5000)
-  await page.route('**/*', route => {
-    const url = new URL(route.request().url())
-    if (url.origin === origin && url.pathname === '/terminal/live/') {
-      return route.fulfill({ contentType: 'text/html', body: fixture })
-    }
-    if (url.origin === origin && url.pathname === '/terminal/live/token') {
-      return route.fulfill({ json: { token: '' } })
-    }
-    return route.abort()
-  })
-  await page.addInitScript(() => {
-    window.sentFrames = []
-    window.WebSocket = class extends EventTarget {
-      static OPEN = 1
-      readyState = 0
-
-      constructor() {
-        super()
-        queueMicrotask(() => {
-          this.readyState = WebSocket.OPEN
-          this.dispatchEvent(new Event('open'))
-          const data = new TextEncoder().encode('2{}').buffer
-          this.dispatchEvent(new MessageEvent('message', { data }))
-        })
-      }
-
-      send(data) {
-        window.sentFrames.push(Array.from(data))
-      }
-    }
-  })
-  await page.goto(origin + '/terminal/live/')
-  await page.waitForFunction(selector => window.term && document.activeElement?.matches(selector), textarea)
+  await stubTtyd(page)
+  await page.goto(origin + livePath)
+  await waitForTerminal(page)
   return page
 }
-
-async function androidIme(page) {
-  const cdp = await page.context().newCDPSession(page)
-  // Keep xterm's deferred 229 check after the trusted edit, as when Android delivers both together.
-  await page.clock.install()
-  await page.clock.pauseAt(new Date(Date.now() + 1000))
-  const edit = async (method, params) => {
-    const key = { key: 'Process', windowsVirtualKeyCode: 229, nativeVirtualKeyCode: 229 }
-    await cdp.send('Input.dispatchKeyEvent', { type: 'rawKeyDown', ...key })
-    await cdp.send(method, params)
-    await cdp.send('Input.dispatchKeyEvent', { type: 'keyUp', ...key })
-    await page.clock.runFor(1)
-  }
-  return {
-    compose: (text, replacementStart, replacementEnd) => edit('Input.imeSetComposition', {
-      text, selectionStart: text.length, selectionEnd: text.length, replacementStart, replacementEnd,
-    }),
-    insert: text => edit('Input.insertText', { text }),
-  }
-}
-
-async function readPane(page) {
-  const frames = await page.evaluate(() => window.sentFrames)
-  const data = frames.filter(frame => frame[0] === 48)
-    .map(frame => Buffer.from(frame.slice(1)).toString('utf8')).join('')
-  const submitted = []
-  let line = []
-  for (const char of data) {
-    if (char === '\x7f') line.pop()
-    else if (char === '\r') {
-      submitted.push(line.join(''))
-      line = []
-    } else line.push(char)
-  }
-  return { line: line.join(''), submitted, data }
-}
-
-async function assertPane(page, line, submitted = []) {
-  const pane = await readPane(page)
-  assert.deepEqual({ line: pane.line, submitted: pane.submitted }, { line, submitted }, JSON.stringify(pane))
-  return pane
-}
-
-const selectDraft = page => page.locator(textarea).evaluate(el => el.select())
 
 async function paste(page, text) {
   await page.locator(textarea).evaluate((el, text) => {
@@ -102,25 +24,7 @@ async function paste(page, text) {
 }
 
 async function gboard(page) {
-  const { compose, insert } = await androidIme(page)
-  for (const text of ['w', 'wh', 'wha', 'what']) {
-    await compose(text)
-    if (!stock) await assertPane(page, text)
-  }
-  await insert('what')
-  await insert(' ')
-  // Re-open the earlier word, then let the IME replace the draft with a suggestion.
-  await compose('what', 0, 4)
-  await insert('what')
-  await selectDraft(page)
-  await insert("what's ")
-  await selectDraft(page)
-  await insert('whats on ')
-  await compose('what ', 0, 9)
-  await insert('what ')
-  await compose('m')
-  await insert('m')
-  return assertPane(page, 'what m')
+  return replayGboard(page, await androidIme(page), stock)
 }
 
 const cases = [

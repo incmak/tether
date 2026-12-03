@@ -22,9 +22,10 @@ const names = load('fridayNames.ts', { './Sidebar': sidebar })
 const attention = load('attention.ts', { './paneState': paneState })
 const needs = load('needs.ts', { './Sidebar': sidebar, './paneState': paneState })
 const { homeGroups } = load('homeGroups.ts', { './needs': needs, './paneState': paneState })
-const { approvalEpochs, approvalTarget, boundApproval, chats, chatList } = load('Live.tsx', {
+const friday = load('fridayAgent.ts')
+const { approvalEpochs, approvalTarget, boundApproval, boundSend, chats, chatList } = load('Live.tsx', {
   './Sidebar': sidebar, './fridayNames': names, './fridaySessions': load('fridaySessions.ts'),
-  './speech': load('speech.ts'), './fridayAgent': load('fridayAgent.ts'),
+  './speech': load('speech.ts'), './fridayAgent': friday,
 })
 
 const plain = value => JSON.parse(JSON.stringify(value))
@@ -309,4 +310,43 @@ test('bound approval refuses missing and non-string binding fields', () => {
     assert.equal(boundApproval([prompt], epochs, pane, ticket, 'Catalog').error,
       'Friday could not check which request you meant. Nothing was decided.')
   }
+})
+
+test('bound send refuses missing and non-string binding fields', () => {
+  assert.equal(friday.UNBOUND_SEND, 'This send has no confirmed chat. Nothing was sent.')
+  for (const [id, thread] of [[undefined, prompt.thread], [prompt.id, undefined],
+    [2, prompt.thread], [prompt.id, 1], ['', prompt.thread], [prompt.id, '']]) {
+    assert.equal(boundSend([prompt], id, thread, 'Catalog').error, friday.UNBOUND_SEND)
+  }
+})
+
+test('bound send refuses a missing pane or changed conversation', () => {
+  assert.equal(boundSend([prompt], '%99', prompt.thread, 'Old title').error,
+    'Old title changed after I read it back. Nothing was sent.')
+  assert.equal(boundSend([prompt], prompt.id, 'old-thread', 'Old title').error,
+    'Catalog changed after I read it back. Nothing was sent.')
+})
+
+test('bound send uses the exact pane and thread even when earlier titles match', () => {
+  const archive = pane('%8', 'Catalog Archive', { thread: prompt.thread })
+  const twin = pane('%9', 'Catalog', { thread: prompt.thread })
+  const bound = boundSend([archive, twin, prompt], prompt.id, prompt.thread, 'Catalog')
+  assert.equal(bound.pane, prompt)
+  assert.equal(bound.thread, prompt.thread)
+})
+
+test('Friday advertises send binding with and without approval binding', () => {
+  const agent = Object.create(friday.FridayAgent.prototype)
+  const sent = []
+  agent.send = (...message) => sent.push(plain(message))
+  const state = { target: 'Catalog', approvals: [{ chat: 'Catalog', pane: '%2', ticket: 'proof:1' }] }
+  agent.state(state)
+  const channel = { readyState: 'open' }
+  agent.transport = { pc_id: 'peer', dc: channel }
+  agent.approvalConnection = { peer: 'peer', channel }
+  agent.state(state)
+  assert.deepEqual(sent, [
+    ['state', { target: 'Catalog', send_binding: true }],
+    ['state', { ...state, send_binding: true }],
+  ])
 })

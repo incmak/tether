@@ -22,6 +22,7 @@ import unittest
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock, call, patch
 from urllib.error import HTTPError, URLError
+from urllib.parse import parse_qs, urlsplit
 from zoneinfo import ZoneInfo
 from own_time import own_time
 
@@ -42,6 +43,8 @@ except ImportError:
 _asyncio_handler = logging.StreamHandler(sys.__stderr__)
 APPROVAL_TARGET = ('%41', 'hash:1')
 APPROVAL_BINDING = dict(zip(friday.APPROVAL_BINDING_FIELDS, APPROVAL_TARGET))
+SEND_TARGET = ('%42', 'docs-thread')
+SEND_BINDING = dict(pane=SEND_TARGET[0], thread=SEND_TARGET[1])
 
 
 def setUpModule():
@@ -528,6 +531,34 @@ class HistoryPosterTests(unittest.TestCase):
 
 
 class FridayRulesTests(unittest.TestCase):
+    def test_send_confirmation_requires_the_resolved_binding_and_accepts_either_name(self):
+        for tool, key, payload in (('send_to_chat', 'prompt', 'Check the header.'), ('backlog_send', 'item', 'B12')):
+            for chat in ('  THE WEEKLY REPORTING CHAT ', ' Weekly-Reporting '):
+                with self.subTest(tool=tool, chat=chat):
+                    pending = friday.SendProposal(tool, 'Weekly-Reporting', payload, 1, heard=True,
+                                                  target=SEND_TARGET, requested_chat='the weekly reporting chat')
+                    previous = friday.send_readback(pending)
+                    args = {'chat': chat, key: payload}
+                    confirmed = friday.confirmed_args(tool, args, 'Yes.', previous, pending, 2)
+                    self.assertEqual(confirmed, {'chat': pending.chat, key: payload, **SEND_BINDING})
+                    for name in (chat, pending.chat):
+                        self.assertIsNone(friday.check_tool(tool, dict(confirmed, chat=name), 'speech', 'Yes.', set(),
+                                                            previous, pending, 2))
+                    for binding in ({'pane': '%43'}, {'thread': 'other-thread'}):
+                        self.assertEqual(friday.check_tool(tool, dict(confirmed, **binding), 'speech', 'Yes.', set(),
+                                                           previous, pending, 2), friday.READBACK_REQUIRED)
+
+    def test_send_proposal_without_a_valid_target_requires_a_fresh_readback(self):
+        for tool, key, payload in (('send_to_chat', 'prompt', 'Check the header.'), ('backlog_send', 'item', 'B12')):
+            for target in ((), ('%42',), ('%42', ''), ('%42', 1), list(SEND_TARGET)):
+                with self.subTest(tool=tool, target=target):
+                    pending = friday.SendProposal(tool, 'Docs', payload, 1, heard=True, target=target)
+                    previous = friday.send_readback(pending)
+                    args = {'chat': pending.chat, key: payload}
+                    self.assertEqual(friday.confirmed_args(tool, args, 'Yes.', previous, pending, 2), args)
+                    self.assertEqual(friday.check_tool(tool, dict(args, **SEND_BINDING), 'speech', 'Yes.', set(),
+                                                       previous, pending, 2), friday.READBACK_REQUIRED)
+
     def test_send_prompt_has_no_direct_path_and_refuses_a_forged_grant(self):
         args = {'topic': 'Auth', 'chat': 'API Server'}
         grant = dict(args, id='T1', rev=1, pane='%42', thread='api-thread')
@@ -984,9 +1015,9 @@ class FridayRulesTests(unittest.TestCase):
                 self.assertIsNone(friday.check_tool(name, args, 'speech', 'Show it', {name}))
 
     def test_backlog_send_needs_a_confirmed_readback(self):
-        args = {'item': 'B12', 'chat': 'api'}
+        args = {'item': 'B12', 'chat': 'api', **SEND_BINDING}
         refusal = friday.READBACK_REQUIRED
-        proposal = friday.SendProposal('backlog_send', 'api', 'B12', 4, heard=True)
+        proposal = friday.SendProposal('backlog_send', 'api', 'B12', 4, heard=True, target=SEND_TARGET)
         self.assertIsNone(friday.check_tool('backlog_send', args, 'speech', 'yes', set(),
                                             friday.send_readback(proposal), proposal, 5))
         self.assertEqual(friday.check_tool('backlog_send', args, 'speech', 'send B 12 to api', set()), refusal)
@@ -1409,7 +1440,7 @@ class FridayRulesTests(unittest.TestCase):
         for name, args in [
                 ('send_to_chat', {'chat': 'docs', 'prompt': 'Fix the login bug'}),
                 ('answer_approval', {'chat': 'docs', 'decision': 'approve'})]:
-            target = APPROVAL_TARGET if name == 'answer_approval' else ()
+            target = APPROVAL_TARGET if name == 'answer_approval' else SEND_TARGET
             pending = friday.replace(friday.SendProposal.from_args(name, args, 0, target=target), heard=True)
             previous = friday.send_readback(pending)
             args = friday.confirmed_args(name, args, 'yes', previous, pending, 1)
@@ -1480,6 +1511,13 @@ class FridayRulesTests(unittest.TestCase):
                          'No chat called STRASSE is waiting for approval. Waiting: Straße.')
         self.assertEqual(friday.approval_target([docs, dict(weekly, chat='Docs chat')], 'Docs chat'),
                          'Multiple chats are waiting for approval: Docs, Docs chat. Ask which one.')
+
+    def test_approval_target_refuses_empty_spoken_names(self):
+        approvals = [dict(chat='🔥', **APPROVAL_BINDING)]
+        for chat in ('🚀', '?!', '🔥', 'the chat'):
+            with self.subTest(chat=chat):
+                self.assertEqual(friday.approval_target(approvals, chat),
+                                 f'No chat called {chat} is waiting for approval. Waiting: 🔥.')
 
     def test_approval_needs_an_exact_two_string_binding(self):
         proposal = friday.SendProposal('answer_approval', 'Docs', 'approve', 0, heard=True, target=APPROVAL_TARGET)
@@ -1588,7 +1626,7 @@ class FridayRulesTests(unittest.TestCase):
                 else:
                     self.assertNotEqual(friday.check_tool(proposal.name, args, 'speech', 'Yes', set(),
                                                           previous, proposal, 1), None)
-        proposal = friday.SendProposal('send_to_chat', 'Straße', 'Check the logs', 0, heard=True)
+        proposal = friday.SendProposal('send_to_chat', 'Straße', 'Check the logs', 0, heard=True, target=SEND_TARGET)
         args = friday.confirmed_args('send_to_chat', {'chat': 'STRASSE', 'prompt': 'Check the logs'}, 'Yes',
                                      friday.send_readback(proposal), proposal, 1)
         self.assertEqual(args['chat'], 'Straße')
@@ -1786,12 +1824,12 @@ class FridayRulesTests(unittest.TestCase):
             for no in ('no', 'yes but no', "yes, don't", 'yesterday'):
                 self.assertEqual(friday.check_tool('send_to_chat', args, 'speech', no, set(), readback), refusal)
         # "Okay" after a statement that holds the prompt text is not a yes to a send.
-        short = {'chat': 'ci-audit', 'prompt': 'C'}
+        short = {'chat': 'ci-audit', 'prompt': 'C', **SEND_BINDING}
         self.assertEqual(friday.check_tool('send_to_chat', short, 'speech', 'Okay', set(),
                                            'Option C keeps Observe mode active.'), refusal)
         self.assertEqual(friday.check_tool('send_to_chat', short, 'speech', 'Okay', set(),
                                            'Should I send C to ci-audit?'), refusal)
-        fixed = friday.SendProposal('send_to_chat', 'ci-audit', 'C', 4, heard=True)
+        fixed = friday.SendProposal('send_to_chat', 'ci-audit', 'C', 4, heard=True, target=SEND_TARGET)
         self.assertIsNone(friday.check_tool('send_to_chat', short, 'speech', 'Okay', set(),
                                             friday.send_readback(fixed), fixed, 5))
         self.assertEqual(friday.check_tool('send_to_chat', dict(short, chat='deploy'), 'speech', 'Okay', set(),
@@ -1815,15 +1853,15 @@ class FridayRulesTests(unittest.TestCase):
             self.assertEqual(friday.check_tool('send_to_chat', args, 'speech', 'yes', set(), readback), refusal)
 
     def test_send_binding_requires_playback_and_accepts_a_readback_suffix(self):
-        proposal = friday.SendProposal('send_to_chat', 'Docs', 'Check the header.', 1)
+        proposal = friday.SendProposal('send_to_chat', 'Docs', 'Check the header.', 1, target=SEND_TARGET)
         readback = friday.send_readback(proposal)
-        args = {'chat': 'Docs', 'prompt': proposal.payload}
+        args = {'chat': 'Docs', 'prompt': proposal.payload, **SEND_BINDING}
         def check(previous, pending, text='Yes, please do.'):
             return friday.check_tool(proposal.name, args, 'speech', text, set(), previous, pending, 2)
 
         self.assertEqual(check(readback, proposal), friday.READBACK_REQUIRED)
         self.assertEqual(check('', proposal, 'go ahead and send the message'), friday.READBACK_REQUIRED)
-        heard = friday.SendProposal(proposal.name, proposal.chat, proposal.payload, 1, heard=True)
+        heard = replace(proposal, heard=True)
         preface = 'One moment. ' + readback + '  '
         self.assertIsNone(check(preface, heard))
         self.assertEqual(check(readback + ' Stand by.', heard), friday.READBACK_REQUIRED)
@@ -1870,13 +1908,13 @@ class FridayRulesTests(unittest.TestCase):
 
     def test_yes_cannot_change_transcript_consent_in_either_direction(self):
         name = 'send_to_chat'
-        proposal = friday.SendProposal(name, 'Docs', 'Check the header.', 1, heard=True, attach=True)
+        proposal = friday.SendProposal(name, 'Docs', 'Check the header.', 1, heard=True, attach=True, target=SEND_TARGET)
         for attached in (True, False):
             pending = friday.replace(proposal, attach=attached)
             readback = friday.send_readback(pending)
             matching = {'chat': 'Docs', 'prompt': 'Reworded task.', 'attach_call': attached}
             args = friday.confirmed_args(name, matching, 'Yes.', readback, pending, 2)
-            self.assertEqual(args, dict(matching, prompt=pending.payload))
+            self.assertEqual(args, dict(matching, prompt=pending.payload, **SEND_BINDING))
             self.assertIsNone(friday.check_tool(name, args, 'speech', 'Yes.', set(), readback, pending, 2))
             mismatched = dict(args, attach_call=not attached)
             self.assertEqual(friday.confirmed_args(name, mismatched, 'Yes.', readback, pending, 2), mismatched)
@@ -1924,21 +1962,21 @@ class FridayRulesTests(unittest.TestCase):
                                                        readback_debt=True), friday.READBACK_REQUIRED)
 
     def test_yes_to_fixed_readback_binds_the_payload(self):
-        proposal = friday.SendProposal('backlog_send', 'deploy', 'B12', 1, heard=True)
+        proposal = friday.SendProposal('backlog_send', 'deploy', 'B12', 1, heard=True, target=SEND_TARGET)
         readback = friday.send_readback(proposal)
         def check(item):
-            return friday.check_tool('backlog_send', {'chat': 'deploy', 'item': item}, 'speech', 'yes', set(),
+            return friday.check_tool('backlog_send', {'chat': 'deploy', 'item': item, **SEND_BINDING}, 'speech', 'yes', set(),
                                      readback, pending=proposal, user_turn=2)
         self.assertEqual(check('B99'), friday.READBACK_REQUIRED)
         self.assertIsNone(check('B12'))
         # Added words, even the user's own, are new text: Friday reads the new send back first.
-        self.assertEqual(friday.check_tool('backlog_send', {'chat': 'deploy', 'item': 'B12 and B99'}, 'speech',
+        self.assertEqual(friday.check_tool('backlog_send', {'chat': 'deploy', 'item': 'B12 and B99', **SEND_BINDING}, 'speech',
                                            'yes, and B99 too', set(), readback, pending=proposal, user_turn=2),
                          friday.READBACK_REQUIRED)
 
     def test_yes_confirms_only_the_exact_text_that_was_read_back(self):
         text = 'Do not restart the production workers before the 10 am release.'
-        fixed = friday.SendProposal('send_to_chat', 'deploy', text, 4, heard=True)
+        fixed = friday.SendProposal('send_to_chat', 'deploy', text, 4, heard=True, target=SEND_TARGET)
         readbacks = {'fixed': friday.send_readback(fixed),
                      'free-form': f'Should I send {text[:-1]} to deploy?',
                      'plan': f'I will tell deploy to {text[0].lower() + text[1:]} Shall I send that?'}
@@ -1953,7 +1991,7 @@ class FridayRulesTests(unittest.TestCase):
         }
         for kind, readback in readbacks.items():
             def check(payload, yes='Yes.'):
-                return friday.check_tool('send_to_chat', {'chat': 'deploy', 'prompt': payload}, 'speech', yes,
+                return friday.check_tool('send_to_chat', {'chat': 'deploy', 'prompt': payload, **SEND_BINDING}, 'speech', yes,
                                          set(), readback, fixed if kind == 'fixed' else None, 5)
             with self.subTest(kind):
                 # Only the server's stored proposal confirms; Friday's own words get the fixed read-back.
@@ -1971,11 +2009,11 @@ class FridayRulesTests(unittest.TestCase):
         for readback_text, sent in (('Set the threshold at -10.', 'Set the threshold at 10.'),
                                     ('Set the threshold at 10.', 'Set the threshold at -10.'),
                                     ('Use v2.1 only.', 'Use v21 only.')):
-            proposal = friday.SendProposal('send_to_chat', 'deploy', readback_text, 4, heard=True)
+            proposal = friday.SendProposal('send_to_chat', 'deploy', readback_text, 4, heard=True, target=SEND_TARGET)
             for readback, pending in ((friday.send_readback(proposal), proposal),
                                       (f'Should I send {readback_text[:-1]} to deploy?', None)):
                 with self.subTest(readback=readback, sent=sent):
-                    args = {'chat': 'deploy', 'prompt': sent}
+                    args = {'chat': 'deploy', 'prompt': sent, **SEND_BINDING}
                     self.assertEqual(friday.check_tool('send_to_chat', args, 'speech', 'Yes.', set(),
                                                        readback, pending, 5), friday.READBACK_REQUIRED)
                     args['prompt'] = readback_text
@@ -1984,7 +2022,7 @@ class FridayRulesTests(unittest.TestCase):
 
     def test_an_answer_to_a_send_question_confirms_only_the_read_back_text(self):
         # Send words in an answer do not confirm new text.
-        proposal = friday.SendProposal('send_to_chat', 'docs', 'Keep option C.', 4, heard=True)
+        proposal = friday.SendProposal('send_to_chat', 'docs', 'Keep option C.', 4, heard=True, target=SEND_TARGET)
         questions = ((friday.send_readback(proposal), proposal),
                      ('Should I tell docs to keep option C?', None),
                      ('I will tell docs to keep option C. Shall I send that?', None),
@@ -1994,19 +2032,20 @@ class FridayRulesTests(unittest.TestCase):
                            'Yes, and tell docs to archive the draft too.', 'Yes.'):
                 with self.subTest(previous=previous, answer=answer):
                     self.assertIsNotNone(friday.check_tool(
-                        'send_to_chat', {'chat': 'docs', 'prompt': 'Keep option C. Archive the draft.'},
+                        'send_to_chat', {'chat': 'docs', 'prompt': 'Keep option C. Archive the draft.', **SEND_BINDING},
                         'speech', answer, set(), previous, pending, 5))
         for previous, pending in questions[:3]:
             with self.subTest(previous=previous):
-                self.assertEqual(friday.check_tool('send_to_chat', {'chat': 'docs', 'prompt': 'Keep option C.'},
+                args = {'chat': 'docs', 'prompt': 'Keep option C.', **SEND_BINDING}
+                self.assertEqual(friday.check_tool('send_to_chat', args,
                                                    'speech', 'Yes.', set(), previous, pending, 5),
                                  None if pending else friday.READBACK_REQUIRED)
-                self.assertIsNotNone(friday.check_tool('send_to_chat', {'chat': 'docs', 'prompt': 'Keep option C.'},
+                self.assertIsNotNone(friday.check_tool('send_to_chat', args,
                                                        'speech', 'Yes, please do not send it yet.', set(),
                                                        previous, pending, 5))
 
     def test_only_a_plain_yes_confirms_and_it_sends_the_heard_text(self):
-        proposal = friday.SendProposal('send_to_chat', 'docs', 'Keep option C.', 4, heard=True)
+        proposal = friday.SendProposal('send_to_chat', 'docs', 'Keep option C.', 4, heard=True, target=SEND_TARGET)
         readback = friday.send_readback(proposal)
         for answer in ('Yes, but later.', 'Okay, once the tests pass.', 'Sure, but make it D.',
                        'Yes, please do not send it yet.', 'Yes, why not ask deploy instead.'):
@@ -2051,8 +2090,8 @@ class FridayRulesTests(unittest.TestCase):
         # A free-form backlog question gets the fixed read-back too; its stored proposal then confirms.
         self.assertEqual(friday.check_tool('backlog_send', {'chat': 'docs', 'item': 'B12'}, 'speech', 'Yes.', set(),
                                            'Should I send B12 to docs?'), friday.READBACK_REQUIRED)
-        backlog = friday.SendProposal('backlog_send', 'docs', 'B12', 4, heard=True)
-        self.assertIsNone(friday.check_tool('backlog_send', {'chat': 'docs', 'item': 'B12'}, 'speech', 'Yes.', set(),
+        backlog = friday.SendProposal('backlog_send', 'docs', 'B12', 4, heard=True, target=SEND_TARGET)
+        self.assertIsNone(friday.check_tool('backlog_send', {'chat': 'docs', 'item': 'B12', **SEND_BINDING}, 'speech', 'Yes.', set(),
                                             friday.send_readback(backlog), backlog, 5))
         self.assertEqual(friday.check_tool('send_to_chat', {'chat': 'docs', 'prompt': 'B12'}, 'speech', 'Yes.',
                                            set(), friday.send_readback(backlog), backlog, 5), friday.READBACK_REQUIRED)
@@ -2161,8 +2200,8 @@ class FridayRulesTests(unittest.TestCase):
                     ('docs', 'yeah send it', True),
                     ('docs', 'Yes, that sounds good', True)):
                 with self.subTest(tool=tool, chat=chat, answer=answer):
-                    args = {'chat': chat, key: payload}
-                    proposal = replace(friday.SendProposal.from_args(tool, args, 0), heard=True)
+                    args = {'chat': chat, key: payload, **SEND_BINDING}
+                    proposal = replace(friday.SendProposal.from_args(tool, args, 0, target=SEND_TARGET), heard=True)
                     previous = friday.send_readback(proposal)
                     self.assertEqual(friday.confirms(proposal, answer), allowed)
                     self.assertEqual(friday.check_tool(tool, args, 'speech', answer, set(), previous, proposal, 1),
@@ -2172,8 +2211,8 @@ class FridayRulesTests(unittest.TestCase):
                                      args if allowed else reworded)
 
     def test_unclear_yes_to_a_transcript_send_gets_a_fresh_readback(self):
-        args = {'chat': 'Docs', 'prompt': 'Rerun', 'attach_call': True}
-        proposal = replace(friday.SendProposal.from_args('send_to_chat', args, 0), heard=True)
+        args = {'chat': 'Docs', 'prompt': 'Rerun', 'attach_call': True, **SEND_BINDING}
+        proposal = replace(friday.SendProposal.from_args('send_to_chat', args, 0, target=SEND_TARGET), heard=True)
         previous = friday.send_readback(proposal)
         for answer, expected in (('Yes, send it to Docs', friday.READBACK_REQUIRED),
                                  ('Yes. Cancel.', friday.READBACK_REQUIRED),
@@ -2254,8 +2293,8 @@ class FridayRulesTests(unittest.TestCase):
                                                        'Yes, send it.', set(), readback), friday.READBACK_REQUIRED)
 
     def test_send_consent_matches_pending_tool_chat_and_turn(self):
-        args = {'chat': 'Automation tether . Can we have…', 'prompt': 'Review the full context.'}
-        proposal = friday.SendProposal('send_to_chat', args['chat'], args['prompt'], 4, heard=True)
+        args = {'chat': 'Automation tether . Can we have…', 'prompt': 'Review the full context.', **SEND_BINDING}
+        proposal = friday.SendProposal('send_to_chat', args['chat'], args['prompt'], 4, heard=True, target=SEND_TARGET)
         readback = friday.send_readback(proposal)
 
         def check(text='Yes, please do.', previous=readback, pending=proposal, turn=5, **changes):
@@ -2285,13 +2324,13 @@ class FridayRulesTests(unittest.TestCase):
                                               'yes', set(), readback, proposal, 5))
         self.assertIsNotNone(friday.check_tool('send_to_chat', dict(args, chat='Another chat'),
             'speech', 'yes', set(), friday.send_readback(proposal), proposal, 5))
-        backlog = friday.SendProposal('backlog_send', 'Docs', 'B12', 4, heard=True)
+        backlog = friday.SendProposal('backlog_send', 'Docs', 'B12', 4, heard=True, target=SEND_TARGET)
         for previous, turn, reason in ((friday.send_readback(backlog), 5, None),
                                        (friday.send_readback(backlog), 6, None),
                                        (friday.send_readback(backlog), 7, friday.READBACK_REQUIRED),
                                        ('Want me to open the panel?', 5, friday.READBACK_REQUIRED)):
             with self.subTest(previous=previous, turn=turn):
-                self.assertEqual(friday.check_tool('backlog_send', {'chat': 'Docs', 'item': 'B12'},
+                self.assertEqual(friday.check_tool('backlog_send', {'chat': 'Docs', 'item': 'B12', **SEND_BINDING},
                     'speech', 'Yes.', set(), previous, backlog, turn), reason)
         # A "no" declines only the pending send; other tools in the same turn still work.
         self.assertIsNone(friday.check_tool('switch_chat', {'chat': 'Deploy'}, 'speech',
@@ -2350,7 +2389,7 @@ class FridayRulesTests(unittest.TestCase):
                                  friday.READBACK_REQUIRED)
 
     def test_copied_suggestions_require_confirmation_of_the_same_payload(self):
-        proposal = friday.SendProposal('send_to_chat', 'Docs', 'C, yes to all', 1, heard=True)
+        proposal = friday.SendProposal('send_to_chat', 'Docs', 'C, yes to all', 1, heard=True, target=SEND_TARGET)
         readback = friday.send_readback(proposal)
         for chat, prompt, expected in (
                 ('docs', 'C, yes to all', None),
@@ -2359,7 +2398,7 @@ class FridayRulesTests(unittest.TestCase):
                 ('Other', 'C, yes to all', friday.READBACK_REQUIRED),
                 ('Docs', 'C, yes to all and start work', friday.READBACK_REQUIRED)):
             with self.subTest(chat=chat, prompt=prompt):
-                self.assertEqual(friday.check_tool('send_to_chat', {'chat': chat, 'prompt': prompt},
+                self.assertEqual(friday.check_tool('send_to_chat', {'chat': chat, 'prompt': prompt, **SEND_BINDING},
                     'speech', 'yes', set(), readback, proposal, 2, suggestions=('C, yes to all',)),
                     expected)
         self.assertEqual(friday.check_tool('backlog_send', {'chat': 'Docs', 'item': 'B12'},
@@ -3124,6 +3163,14 @@ class FridayAPITests(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
         self.enterContext(patch.object(friday, 'notify_held'))
 
+        def target(request, timeout):
+            chat, = parse_qs(urlsplit(request.full_url).query)['chat']
+            return io.BytesIO(json.dumps(dict(name=chat, agent='codex', **SEND_BINDING)).encode())
+
+        self.enterContext(patch.object(friday, 'friday_loopback_opener', return_value=target))
+        self.enterContext(patch.object(friday, 'friday_server_url', return_value='http://127.0.0.1:7683'))
+        self.enterContext(patch.object(friday.command_history, 'friday_token', return_value='test-friday'))
+
     @classmethod
     def setUpClass(cls):
         cls.rt = friday.runtime_types()
@@ -3721,6 +3768,7 @@ class FridayAPITests(unittest.IsolatedAsyncioTestCase):
         session.turn = 0
         session.new_turn()
         session.pending_proposal = proposal
+        await session.client_message('state', {'send_binding': True})
         session.rtvi = RTVIProcessor()
         session.prepare_messages = friday.trim_context if trim else lambda messages: messages
         llm = session.llm = self.rt.FridayLLM(session, friday.brain_config({}))
@@ -3915,7 +3963,7 @@ class FridayAPITests(unittest.IsolatedAsyncioTestCase):
             await llm._client.close()
 
     def send_confirmation(self, args):
-        proposal = friday.replace(friday.SendProposal.from_args('send_to_chat', args, 0), heard=True)
+        proposal = replace(friday.SendProposal.from_args('send_to_chat', args, 0, target=SEND_TARGET), heard=True)
         return proposal, [{'role': 'assistant', 'content': friday.send_readback(proposal)},
                           {'role': 'user', 'content': 'Yes.'}]
 
@@ -4400,7 +4448,8 @@ class FridayAPITests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(speech.append_to_context)
         self.assertLess(frames.index(result), frames.index(speech))
         self.assertEqual(session.pending_proposal,
-                         friday.SendProposal('send_to_chat', args['chat'], args['prompt'], 1, marker_id='0-0'))
+                         friday.SendProposal('send_to_chat', args['chat'], args['prompt'], 1, marker_id='0-0',
+                                             target=SEND_TARGET, requested_chat=args['chat']))
         self.assertEqual(session.llm_calls, 1)
 
     async def test_drop_readback_uses_saved_text_and_requires_heard_consent(self):
@@ -4945,6 +4994,34 @@ class FridayAPITests(unittest.IsolatedAsyncioTestCase):
         self.assertIn({'error': 'Only one send is allowed per spoken turn.'},
                       [frame.result for frame in frames if isinstance(frame, self.rt.FunctionCallResultFrame)])
 
+    async def test_send_prompt_accepts_requested_and_resolved_chat_on_yes(self):
+        _, _, destination = self.mock_draft_source(saved_draft('Keep the token check.'))
+        destination['name'] = 'weekly-reporting'
+        for requested, repeated in (
+                ('the weekly reporting chat', 'the weekly reporting chat'),
+                ('Weekly Reporting', 'Weekly Reporting'),
+                ('the weekly reporting chat', 'weekly-reporting'),
+                ('the weekly reporting chat', '  THE weekly\t reporting chat  ')):
+            with self.subTest(requested=requested, repeated=repeated):
+                args = {'topic': 'Auth', 'chat': requested, 'read_all': True}
+                session, frames = await self.draft_tool_turn('Read all of it and send it.', args)
+                self.assertNotIn(('dispatch', 'send_prompt'), frames)
+                pending = replace(session.pending_proposal, turn=0, heard=True)
+                self.assertEqual(pending.chat, 'weekly-reporting')
+                self.assertEqual(pending.target, ('T1', 1, '%42', 'api-thread', True))
+
+                call = dict(args, chat=repeated)
+                confirmed, frames = await self.draft_tool_turn('Yes.', call, pending=pending, result={'ok': True})
+                self.assertIn(('dispatch', 'send_prompt'), frames)
+                self.assertEqual(confirmed.last_dispatch, dict(call, id='T1', rev=1, pane='%42', thread='api-thread'))
+                self.assertIsNone(confirmed.pending_proposal)
+
+                other = dict(args, chat='Docs')
+                previous = friday.send_readback(pending)
+                checked = friday.confirmed_args('send_prompt', other, 'Yes.', previous, pending, 1)
+                self.assertEqual(friday.check_tool('send_prompt', checked, 'speech', 'Yes.', set(),
+                                                   previous, pending, 1), friday.READBACK_REQUIRED)
+
     async def test_friday_target_errors_refuse_readback(self):
         _, opener, destination = self.mock_draft_source(saved_draft('Keep the token check.'))
         for status, reason in ((404, 'No chat called API Server.'), (409, 'Several chats are called API Server.'),
@@ -5022,7 +5099,8 @@ class FridayAPITests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn(('dispatch', 'send_to_chat'), frames)
         speech, = [f for f in frames if isinstance(f, self.rt.TTSSpeakFrame)]
         self.assertEqual(speech.text, 'Not sent yet. Should I send this to Automation tether, Can we have…? C, yes to all. Yes or no?')
-        self.assertEqual(session.pending_proposal, friday.SendProposal('send_to_chat', chat, args['prompt'], 1, marker_id='0-0'))
+        self.assertEqual(session.pending_proposal, friday.SendProposal('send_to_chat', chat, args['prompt'], 1,
+                         marker_id='0-0', target=SEND_TARGET, requested_chat=chat))
 
     async def test_copied_reply_from_a_read_in_the_same_turn_requires_confirmation(self):
         chat = 'Automation tether . Can we have…'
@@ -5242,7 +5320,8 @@ class FridayAPITests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(log, f'Friday dropped stray text: {dropped} chars\n' if dropped else '')
 
     async def test_joined_speech_confirms_pending_send_and_success_clears_it(self):
-        proposal = friday.SendProposal('send_to_chat', 'Automation tether . Can we have…', 'Review the context.', 0, heard=True)
+        proposal = friday.SendProposal('send_to_chat', 'Automation tether . Can we have…', 'Review the context.', 0,
+                                       heard=True, target=SEND_TARGET)
         messages = [
             {'role': 'user', 'content': 'Earlier speech with no.'},
             {'role': 'assistant', 'content': friday.send_readback(proposal)},
@@ -5289,9 +5368,9 @@ class FridayAPITests(unittest.IsolatedAsyncioTestCase):
 
     async def _split_runs(self, runs):
         """Run prepare_run once per message list, then the send in the last run. Returns (run, rtvi, session)."""
-        proposal = friday.SendProposal('send_to_chat', 'Docs', 'Run the tests', 0, heard=True)
+        proposal = friday.SendProposal('send_to_chat', 'Docs', 'Run the tests', 0, heard=True, target=SEND_TARGET)
         rtvi = SimpleNamespace(handle_function_call=AsyncMock())
-        session = SimpleNamespace(pending_proposal=proposal, rtvi=rtvi)
+        session = SimpleNamespace(pending_proposal=proposal, rtvi=rtvi, send_binding=True)
         service = self.rt.FridayLLM(session, friday.brain_config({}))
         params = SimpleNamespace(function_name='send_to_chat', tool_call_id='c1',
                                  arguments={'chat': 'Docs', 'prompt': 'Run the tests'},
@@ -6135,6 +6214,8 @@ class FridayAPITests(unittest.IsolatedAsyncioTestCase):
 
             session.models = SimpleNamespace(llm_health=AsyncMock(return_value=True))
             session.rtvi.handle_function_call = AsyncMock(side_effect=dispatched.put)
+            if readback:
+                await session.client_message('state', {'send_binding': True})
             for name, _, _ in tools:
                 session.llm.register_function(name, session.llm.handle_browser_tool, cancel_on_interruption=False)
 
@@ -7433,7 +7514,7 @@ class FridayAPITests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(session.bot_speaking)
 
     async def readback_pipeline(self, tool, mode, scenario, *, boundary='natural', attach=False, draft=None,
-                                draft_answers=()):
+                                draft_answers=(), binding_case=None):
         from pipecat.frames.frames import EndFrame, ErrorFrame, LLMMessagesAppendFrame, TTSAudioRawFrame
         from pipecat.pipeline.pipeline import Pipeline
         from pipecat.pipeline.worker import PipelineParams, PipelineWorker
@@ -7448,6 +7529,17 @@ class FridayAPITests(unittest.IsolatedAsyncioTestCase):
             'Build . Staging', 'item', 'B12')
         if attach:
             chat = 'friday test'
+        requested_chat = 'the weekly reporting chat' if binding_case else chat
+        if binding_case:
+            chat = 'weekly-reporting'
+        send_dest = dict(name=chat, agent='antigravity' if binding_case == 'antigravity' else 'codex', **SEND_BINDING)
+        binding_error = {
+            'missing': 'No chat called the weekly reporting chat.',
+            'outdated': 'This page is out of date. Reload Tether, then ask again.',
+            'antigravity': f'{chat} is not a Claude or Codex chat, so the backlog item was not sent.',
+            'stale-run': friday.READBACK_REQUIRED,
+            'stale-turn': friday.READBACK_REQUIRED,
+        }.get(binding_case)
         initial = 'send the whole voice log to friday test' if attach else 'The other chat can take this work.'
         approval = tool == 'answer_approval'
         new_chat = None
@@ -7517,6 +7609,8 @@ class FridayAPITests(unittest.IsolatedAsyncioTestCase):
                                                 audio_out_end_silence_secs=0))
         if approval:
             await session.client_message('state', {'approvals': [dict(chat=chat, **APPROVAL_BINDING)]})
+        if tool in friday.SEND_TOOLS:
+            await session.client_message('state', {} if binding_case == 'outdated' else {'send_binding': True})
         session.llm = self.rt.FridayLLM(session, friday.brain_config({}))
         session.tts = self.rt.SharedPocketTTS(SimpleNamespace(sample_rate=24000), 'test', session)
         session.context = LLMContext()
@@ -7556,12 +7650,38 @@ class FridayAPITests(unittest.IsolatedAsyncioTestCase):
             result = {'ok': True}
             if attach:
                 call = session.llm.tool_run.pending[params.tool_call_id]
-                self.assertEqual(call.args, {'chat': chat, key: payload, 'attach_call': True})
+                self.assertEqual(call.args, {'chat': chat, key: payload, 'attach_call': True, **SEND_BINDING})
                 self.assertEqual(call.call_turn_count, 3)
                 result.update(chat=chat, delivery='queued' if mode == 'client' else 'submitted')
             await params.result_callback(result)
 
         session.rtvi = SimpleNamespace(send_server_message=message, handle_function_call=dispatch)
+
+        def stale_run():
+            session.llm.prepare_run([{'role': 'user', 'content': 'I have a new request.'}])
+
+        loop = asyncio.get_running_loop()
+        event_thread = threading.get_ident()
+        second_chat = 'Archive'
+        resolvers = {name: (asyncio.Event(), asyncio.Event()) for name in (requested_chat, second_chat)
+                     if scenario == 'concurrent-send'}
+
+        def resolve(wanted):
+            self.assertNotEqual(threading.get_ident(), event_thread)
+            if resolvers:
+                entered, release = resolvers[wanted]
+                loop.call_soon_threadsafe(entered.set)
+                asyncio.run_coroutine_threadsafe(release.wait(), loop).result()
+                if wanted == second_chat:
+                    return dict(name=second_chat, agent='codex', pane='%43', thread='archive-thread')
+            self.assertEqual(wanted, requested_chat)
+            if binding_case == 'missing':
+                raise friday.friday_notes.NotesError(binding_error, 404)
+            if binding_case == 'stale-run':
+                loop.call_soon_threadsafe(stale_run)
+            if binding_case == 'stale-turn':
+                loop.call_soon_threadsafe(session.new_turn)
+            return send_dest
 
         async def completion(**kwargs):
             messages = kwargs['messages']
@@ -7569,7 +7689,9 @@ class FridayAPITests(unittest.IsolatedAsyncioTestCase):
             index = len(requests)
             text = next(m['content'] for m in reversed(messages)
                         if m['role'] == 'user' and friday.is_real_user(m))
-            args = {'chat': chat, key: payload}
+            args = {'chat': requested_chat if binding_case else chat, key: payload}
+            if binding_case:
+                args.update(pane='%99', thread='model-thread')
             if attach:
                 args['attach_call'] = True
             if (text == fresh_words
@@ -7594,6 +7716,9 @@ class FridayAPITests(unittest.IsolatedAsyncioTestCase):
                     yield self.chunk(content='One moment. ')
                 yield self.chunk(tool_calls=[{'index': 0, 'id': f'call-{index}', 'type': 'function',
                     'function': {'name': tool, 'arguments': json.dumps(args)}}])
+                if resolvers:
+                    yield self.chunk(tool_calls=[{'index': 1, 'id': 'second-send', 'type': 'function',
+                        'function': {'name': tool, 'arguments': json.dumps(dict(args, chat=second_chat))}}])
 
             return chunks()
 
@@ -7735,7 +7860,8 @@ class FridayAPITests(unittest.IsolatedAsyncioTestCase):
             while scenario != 'debt' and not replies.empty():
                 self.assertEqual(replies.get_nowait(), expected)
 
-        with patch.object(self.rt.PocketTTSService, 'run_tts', audio):
+        with patch.object(self.rt.PocketTTSService, 'run_tts', audio), \
+                patch.object(friday, 'resolve_friday_target', side_effect=resolve) as resolver:
             await runner.add_workers(worker)
             running = asyncio.create_task(runner.run())
             try:
@@ -7743,9 +7869,40 @@ class FridayAPITests(unittest.IsolatedAsyncioTestCase):
                     await started.wait()
                     failed_playback = failed_synthesis or failed_output
                     early = scenario not in ('complete', 'preface', 'debt-cleared', 'heard-reset',
-                                             'approval-no', 'approval-no-call', 'draft-answers')
+                                             'approval-no', 'approval-no-call', 'draft-answers', 'concurrent-send')
                     await speak(initial, hold=early and not failed_playback)
-                    self.assertEqual((await results.get())['error'], proposal_error)
+                    if resolvers:
+                        for entered, _ in resolvers.values():
+                            await entered.wait()
+                        self.assertIsNone(session.pending_proposal)
+                        resolvers[requested_chat][1].set()
+                    self.assertEqual((await results.get())['error'], binding_error or proposal_error)
+                    if resolvers:
+                        await complete()
+                        first = session.pending_proposal
+                        self.assertEqual((first.chat, first.payload, first.target), (chat, payload, SEND_TARGET))
+                        resolvers[second_chat][1].set()
+                        self.assertEqual(await results.get(), {'error': friday.READBACK_REQUIRED})
+                        self.assertIs(session.pending_proposal, first)
+                        self.assertEqual(speech, [expected])
+                        self.assertEqual(sends, [])
+                        return
+                    if binding_error:
+                        self.assertIsNone(session.pending_proposal)
+                        self.assertEqual(sends, [])
+                        self.assertNotIn(expected, speech)
+                        if binding_case == 'outdated':
+                            resolver.assert_not_called()
+                        else:
+                            resolver.assert_called_once_with(requested_chat)
+                        if binding_case in ('missing', 'outdated', 'antigravity'):
+                            self.assertTrue(session.llm.tool_run.failed_action)
+                            self.assertEqual(session.llm.tool_run.failed_reason, binding_error)
+                        return
+                    if binding_case:
+                        pending = session.pending_proposal
+                        self.assertEqual((pending.chat, pending.requested_chat, pending.target),
+                                         (chat, requested_chat, SEND_TARGET))
                     if failed_playback:
                         await complete(False)
                         heard = session.pending_proposal.heard
@@ -7850,7 +8007,7 @@ class FridayAPITests(unittest.IsolatedAsyncioTestCase):
                         self.assertIsNone(session.llm.readback_budget.key)
                         self.assertFalse(session.readback_debt)
                     elif scenario in ('complete', 'preface', 'debt-cleared', 'blip'):
-                        if attach:
+                        if attach or binding_case:
                             # This key can only reset with the original payload and the attachment flag.
                             session.llm.readback_budget.offer(session.pending_proposal)
                         self.assertEqual(sends, [])
@@ -7861,7 +8018,8 @@ class FridayAPITests(unittest.IsolatedAsyncioTestCase):
                             self.assertTrue(result['ok'])
                             self.assertEqual(len(sends), 1)
                             self.assertEqual(sends[0]['chat'], chat)
-                            self.assertEqual(set(sends[0]), {'chat', key})
+                            self.assertEqual({field: value for field, value in sends[0].items() if field != key},
+                                             {'chat': chat, **SEND_BINDING})
                             self.assertTrue(sends[0][key].startswith(payload + '\n\nVoice call transcript (3 turns,'))
                             self.assertTrue(sends[0][key].endswith(
                                 f'\nUser: {initial}\nFriday: {expected}\nUser: {yes}'))
@@ -7873,20 +8031,26 @@ class FridayAPITests(unittest.IsolatedAsyncioTestCase):
                             self.assertIsNone(session.llm.readback_budget.key)
                         else:
                             self.assertEqual(await results.get(), {'ok': True})
-                            self.assertEqual(sends, [new_chat or {'chat': chat, key: payload}])
+                            expected_args = new_chat or {'chat': chat, key: payload}
+                            if tool in friday.SEND_TOOLS:
+                                expected_args.update(SEND_BINDING)
+                            if binding_case:
+                                self.assertIsNone(session.llm.readback_budget.key)
+                                resolver.assert_called_once_with(requested_chat)
+                            self.assertEqual(sends, [expected_args])
                         self.assertNotIn(cue, speech)
                         if scenario == 'debt-cleared':
                             self.assertEqual(await replies.get(), 'Sent.')
                             await finish_device_voice()
                             await speak(fresh_words)
                             self.assertEqual(await results.get(), {'error': proposal_error})
-                            self.assertEqual(sends, [{'chat': chat, key: payload}])
+                            self.assertEqual(sends, [{'chat': chat, key: payload, **SEND_BINDING}])
                             fresh_proposal = session.pending_proposal
                             self.assertEqual(fresh_proposal.payload, new_payload)
                             await complete(readback=friday.send_readback(fresh_proposal))
                             await speak('Yes.')
                             self.assertEqual(await results.get(), {'ok': True})
-                            self.assertEqual(sends[-1], {'chat': chat, key: new_payload})
+                            self.assertEqual(sends[-1], {'chat': chat, key: new_payload, **SEND_BINDING})
                             self.assertEqual(speech.count(expected), 1)
                     elif scenario == 'debt':
                         if mode == 'client':
@@ -8030,12 +8194,16 @@ class FridayAPITests(unittest.IsolatedAsyncioTestCase):
                             await speak('Yes, please do.')
                             self.assertEqual(await results.get(), {'ok': True})
                             expected_args = new_chat or {'chat': chat, key: payload}
+                            if tool in friday.SEND_TOOLS:
+                                expected_args.update(SEND_BINDING)
                             if draft:
                                 expected_args = dict(topic=draft.topic, chat=draft.chat, read_all=draft.target[4],
                                                      **dict(zip(friday.DRAFT_GRANT_FIELDS, draft.target[:4])))
                             self.assertEqual(sends, [expected_args])
             finally:
                 release_output.set()
+                for _, release in resolvers.values():
+                    release.set()
                 if not running.done() and not worker.has_finished():
                     await worker.queue_frame(EndFrame())
                 await asyncio.wait_for(asyncio.shield(running), timeout=4)
@@ -8053,6 +8221,41 @@ class FridayAPITests(unittest.IsolatedAsyncioTestCase):
             for scenario in ('complete', 'approval-no', 'approval-no-call'):
                 with self.subTest(mode=mode, scenario=scenario):
                     await self.readback_pipeline('answer_approval', mode, scenario)
+
+    async def test_send_pipeline_dispatches_only_the_readback_destination(self):
+        for tool in sorted(friday.SEND_TOOLS):
+            with self.subTest(tool=tool):
+                await self.readback_pipeline(tool, 'client', 'complete', binding_case='bound')
+
+    async def test_send_pipeline_keeps_first_readback_when_two_resolvers_overlap(self):
+        await self.readback_pipeline('send_to_chat', 'client', 'concurrent-send')
+
+    async def test_send_pipeline_refuses_unresolved_unsupported_and_stale_requests(self):
+        cases = [(tool, case) for tool in sorted(friday.SEND_TOOLS)
+                 for case in ('missing', 'outdated', 'stale-run', 'stale-turn')]
+        for tool, case in [*cases, ('backlog_send', 'antigravity')]:
+            with self.subTest(tool=tool, case=case):
+                await self.readback_pipeline(tool, 'client', 'complete', binding_case=case)
+
+    async def test_successful_bound_send_resets_the_confirmed_readback_budget(self):
+        for tool, args in (('send_to_chat', {'chat': 'Docs', 'prompt': 'Check the header.'}),
+                           ('backlog_send', {'chat': 'Docs', 'item': 'B12'})):
+            with self.subTest(tool=tool):
+                pending = replace(friday.SendProposal.from_args(tool, args, 1, target=SEND_TARGET), heard=True)
+                session = SimpleNamespace(turn=2, pending_proposal=pending, readback_debt=True)
+                llm = self.rt.FridayLLM(session, friday.brain_config({}))
+                self.addAsyncCleanup(llm._client.close)
+                args.update(SEND_BINDING)
+                response = SimpleNamespace(turn=2, call_count=1)
+                call = SimpleNamespace(name=tool, args=args, response=response, call_turn_count=0)
+                llm.tool_run = SimpleNamespace(source='speech', proposal=pending, pending={'send': call})
+                llm.readback_budget.offer(pending)
+                self.assertEqual(llm.readback_budget.offer(pending), 1)
+
+                llm.finish_browser_tool(self.rt.FunctionCallResultFrame(tool, 'send', args, {'ok': True}))
+
+                self.assertIsNone(llm.readback_budget.key)
+                self.assertEqual(llm.readback_budget.count, 0)
 
     async def test_readback_pipeline_sends_call_with_one_readback_and_one_ack(self):
         for mode in ('server', 'client'):
@@ -8191,7 +8394,8 @@ class FridayAPITests(unittest.IsolatedAsyncioTestCase):
         for name, key, chat, text in (('send_to_chat', 'prompt', 'docs', 'Fix the header.'),
                                       ('backlog_send', 'item', 'docs', 'B12')):
             with self.subTest(name=name):
-                session = SimpleNamespace(rtvi=SimpleNamespace(handle_function_call=AsyncMock()), pending_proposal=None)
+                session = SimpleNamespace(rtvi=SimpleNamespace(handle_function_call=AsyncMock()),
+                                          pending_proposal=None, send_binding=True)
                 service = self.rt.FridayLLM(session, friday.brain_config({'TETHER_LLM_URL': 'http://127.0.0.1:7697'}))
                 result = AsyncMock()
                 try:
@@ -8222,13 +8426,13 @@ class FridayAPITests(unittest.IsolatedAsyncioTestCase):
                         await service.handle_browser_tool(params)
                         await service.handle_browser_tool(params)
                     self.assertEqual(session.rtvi.handle_function_call.await_count, 1)
-                    self.assertEqual(params.arguments[key], text)
+                    self.assertEqual(params.arguments, {'chat': chat, key: text, **SEND_BINDING})
                 finally:
                     await service._client.close()
 
     async def test_send_dispatch_uses_readback_from_originating_context(self):
         args = {'chat': 'ci-audit', 'prompt': 'Fix the flake.'}
-        proposal = friday.SendProposal('send_to_chat', args['chat'], args['prompt'], 0, heard=True)
+        proposal = friday.SendProposal('send_to_chat', args['chat'], args['prompt'], 0, heard=True, target=SEND_TARGET)
         cases = [('Again with a fish.', '', None),
                  ('tell ci-audit to fix the flake', '', None),
                  ('send the flake fix to ci-audit', '', None),

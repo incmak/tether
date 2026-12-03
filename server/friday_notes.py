@@ -59,6 +59,17 @@ def _title(text):
     return ' '.join(text.split()) if isinstance(text, str) else ''
 
 
+def spoken_form(text):
+    return ' '.join(''.join(char if char.isalnum() else ' ' for char in text.lower()).split())
+
+
+def spoken_chat_names(chat):
+    full = spoken_form(chat)
+    if not full:
+        return ()
+    return full, re.sub(r' (pane|chat|tab|session)$', '', full.removeprefix('the '))
+
+
 def _valid_text(text):
     return isinstance(text, str) and 1 <= len(text) <= NOTE_LIMIT and bool(text.strip())
 
