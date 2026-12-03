@@ -1,0 +1,65 @@
+{
+ "plain84": [
+  {
+   "question": "tether-bugs (B606): who controls a sign-in pop-up that opens in the shared browser?",
+   "header": "B606 pop-up",
+   "multiSelect": false,
+   "options": [
+    {
+     "label": "Pop-up is yours (Recommended)",
+     "description": "Touch, mouse and keys all work in the pop-up."
+    },
+    {
+     "label": "Keep main's rule",
+     "description": "No work. A tap still times out."
+    },
+    {
+     "label": "Take over each time",
+     "description": "You tap Take over first."
+    }
+   ]
+  }
+ ],
+ "multi84": [
+  {
+   "question": "tether-bugs (B606): which fruits should go into the shared browser basket this week?",
+   "header": "Fruit",
+   "multiSelect": true,
+   "options": [
+    {
+     "label": "Apple",
+     "description": "Red."
+    },
+    {
+     "label": "Pear",
+     "description": "Green."
+    },
+    {
+     "label": "Plum",
+     "description": "Purple."
+    }
+   ]
+  }
+ ],
+ "plain1": [
+  {
+   "question": "Who controls a pop-up in the shared browser?",
+   "header": "Pop-up",
+   "multiSelect": false,
+   "options": [
+    {
+     "label": "Pop-up is yours (Recommended)",
+     "description": "Touch, mouse and keys all work in the pop-up."
+    },
+    {
+     "label": "Keep main's rule",
+     "description": "No work. A tap still times out."
+    },
+    {
+     "label": "Take over each time",
+     "description": "You tap Take over first."
+    }
+   ]
+  }
+ ]
+}

@@ -3,7 +3,7 @@
 const http = require('node:http')
 const fs = require('node:fs/promises')
 const path = require('node:path')
-const { getBrowser, serveLocal, shotsDir, prefsStore } = require('../browser_test_helper.cjs')
+const { getBrowser, serveLocal, shotsDir, prefsStore, emptyApiFixtures } = require('../browser_test_helper.cjs')
 
 const DIST = path.resolve(process.env.DIST || path.resolve(__dirname, '../dist'))
 const SHOTS = shotsDir('responsive/tools')
@@ -33,6 +33,7 @@ const detail = id => ({ ...agents.find(item => item.id === id), prompt: 'Find th
 const messages = Array.from({ length: 12 }, (_, i) => ({ id: `m${i}`, role: i % 2 ? 'assistant' : 'user', text: `Message ${i + 1}.`, time: '2026-11-11T08:00:00Z' }))
 const pane = { id: '%1', tmux_session: '$1', label: 'Agent map test', agent: 'claude', dir: '/srv/project', state: 'Working', writable: true, thread: 'map-thread', approval: null }
 const fixture = {
+  reminders: emptyApiFixtures.reminders,
   undo: { entries: [], next_undo: null, next_redo: null, next_undo_label: null, next_redo_label: null },
   sessions: { sessions: [pane], default_thread: pane.thread },
   chat: { messages, busy: true, thread: pane.thread, agent: 'claude', writable: true, session: pane.id, earlier: 0, limit: 100, state: 'Working', approval: null },
@@ -105,7 +106,8 @@ async function main() {
   })
   await page.addInitScript(()=>{
    if('serviceWorker'in navigator)navigator.serviceWorker.register=()=>Promise.reject(new Error('off'))
-   localStorage.clear();localStorage.setItem('tmux-chat.prefs.synced','1');localStorage.setItem('tmux-chat.prefs.v1',JSON.stringify({theme:'light',voiceOff:true,voiceSound:false,selected:'%1'}))
+   // Seed the page only: the same-origin terminal frame would store these prefs again, and the page adopts that write.
+   if(window===window.top){localStorage.clear();localStorage.setItem('tmux-chat.prefs.synced','1');localStorage.setItem('tmux-chat.prefs.v1',JSON.stringify({theme:'light',voiceOff:true,voiceSound:false,selected:'%1'}))}
    Object.defineProperty(navigator,'mediaDevices',{value:{getUserMedia:async()=>{throw new DOMException('Blocked','NotAllowedError')}}})
   })
   const audit=async(selector,label)=>{const bad=await page.locator(selector).first().evaluate((root,selector)=>{const box=root.getBoundingClientRect();return [...root.querySelectorAll('button')].filter(el=>el.getClientRects().length).flatMap(el=>{const r=el.getBoundingClientRect(),s=getComputedStyle(el);return r.width<24||r.height<24||r.left<box.left-1||r.right>box.right+1||(selector==='.live'&&(r.top<box.top-1||r.bottom>box.bottom+1))||el.textContent.trim()&&el.scrollWidth>el.clientWidth+1&&s.textOverflow!=='ellipsis'?[{text:el.textContent,label:el.ariaLabel,w:r.width,h:r.height,left:r.left,right:r.right,top:r.top,bottom:r.bottom,scroll:el.scrollWidth,client:el.clientWidth}]:[]})},selector);check(label,!bad.length,JSON.stringify(bad))}

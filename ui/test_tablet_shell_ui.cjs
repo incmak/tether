@@ -4,7 +4,7 @@ const http = require('node:http')
 const { mkdir, readFile } = require('node:fs/promises')
 const path = require('node:path')
 const { test } = require('node:test')
-const { getBrowser, prefsStore, serveLocal, shotsDir } = require('./browser_test_helper.cjs')
+const { getBrowser, prefsStore, serveLocal, shotsDir, emptyApiFixtures } = require('./browser_test_helper.cjs')
 
 const DIST = path.resolve(process.env.DIST || path.join(__dirname, 'dist'))
 const SHOTS = shotsDir('tablet-shell')
@@ -19,6 +19,8 @@ const EMPTY_BOARD = { revision: 1, projects: [], items: [], stages: [] }
 const IDLE_BROWSER = { enabled: true, available: true, reason: '', agents: [], asks: [] }
 const windowReport = percent => ({ windows: [{ label: '7d', percent, resets_at: null }], reported_at: null })
 const fixture = {
+  'autonomy/review': emptyApiFixtures['autonomy/review'],
+  'browser/bookmarks': { bookmarks: [] },
   footer: { observed: true, notices: [] },
   subagents: { main: { model: null, context: null, title: null }, agents: [], tasks: [] },
   'projects/marks': {}, 'side-shells': { shells: [] },
@@ -105,6 +107,30 @@ async function focusName(page, expected) {
   await result.dispose()
 }
 const current = (rail, text) => visible(rail.locator('button[aria-current=page]', { hasText: text }))
+
+async function assertMoreMenuReachable(menu) {
+  const { scrollAncestors, blockedRows, height, inShell } = await menu.evaluate(node => {
+    const scrollAncestors = []
+    // Stop at body: html and body clip the whole page, and the app's other popups (agent pop, keys menu) work on the
+    // iPad under them. A scrolling box between the menu and body (the rail) hid the menu in Safari.
+    for (let parent = node.parentElement; parent && parent !== document.body; parent = parent.parentElement) {
+      const { overflowX, overflowY } = getComputedStyle(parent)
+      if ([overflowX, overflowY].some(value => ['auto', 'scroll', 'hidden'].includes(value))) {
+        scrollAncestors.push(`${parent.tagName}.${parent.className} (${overflowX}, ${overflowY})`)
+      }
+    }
+    const blockedRows = [...node.querySelectorAll('[role="menuitem"]')].filter(row => {
+      const { left, top, width, height } = row.getBoundingClientRect()
+      return !row.contains(document.elementFromPoint(left + width / 2, top + height / 2))
+    }).map(row => row.textContent.trim())
+    const shell = document.querySelector('.tablet-rail [data-ui=More]').closest('.app-shell')
+    const inShell = node.parentElement === shell && node.previousElementSibling?.matches('.phone-more-backdrop.rail')
+    return { scrollAncestors, blockedRows, height: innerHeight, inShell }
+  })
+  assert.deepEqual(scrollAncestors, [], `More menu has scroll ancestors at ${height}px viewport height`)
+  assert.equal(inShell, true, 'More menu and backdrop must be direct children of the app shell')
+  assert.deepEqual(blockedRows, [], `More menu row centres must receive taps at ${height}px viewport height`)
+}
 
 // Return the measurement from the frame that satisfies the layout condition.
 async function measureWhen(locator, read, expected) {
@@ -265,9 +291,11 @@ test('tablet shell destinations, panel, shared usage, and scroll at keyboard hei
   await focusName(page, 'Share')
   await measureWhen(menu, ({ node }) => {
     const box = node.getBoundingClientRect()
-    const anchor = node.closest('.tablet-rail').querySelector('[data-ui=More]').getBoundingClientRect()
+    const anchor = document.querySelector('.tablet-rail [data-ui=More]').getBoundingClientRect()
     return box.left >= anchor.right && box.top >= 0 && box.bottom <= innerHeight
   })
+  await assertMoreMenuReachable(menu)
+  await page.screenshot({ path: path.join(SHOTS, 'tablet-more.png') })
   await page.keyboard.press('ArrowDown')
   await focusName(page, /^Browser/)
   await page.keyboard.press('End')
@@ -282,6 +310,11 @@ test('tablet shell destinations, panel, shared usage, and scroll at keyboard hei
   await page.keyboard.press('Tab')
   await hidden(menu)
   await focusName(page, '1Backlog')
+  await more.press('Enter')
+  await focusName(page, 'Share')
+  await page.keyboard.press('Shift+Tab')
+  await hidden(menu)
+  await focusName(page, 'More')
   await more.tap()
   await page.touchscreen.tap(500, 200)
   await hidden(menu)
@@ -335,10 +368,11 @@ test('tablet shell destinations, panel, shared usage, and scroll at keyboard hei
     const box = node.getBoundingClientRect()
     return box.top >= 0 && box.bottom <= 420
   })
+  await assertMoreMenuReachable(menu)
   await page.screenshot({ path: path.join(SHOTS, 'tablet-short-more.png') })
-  await page.keyboard.press('Escape')
   await settings.tap()
   await visible(page.locator('dialog.preferences'))
+  await hidden(menu)
   await measureWhen(rail, ({ node }) => node.scrollTop > 0)
   await page.keyboard.press('Escape')
   await hidden(page.locator('dialog.preferences'))

@@ -2,7 +2,7 @@
 // The outline grows from the old size, the parts slide from where they were, and reduced motion turns it off.
 // Every API request stays in this page's fixtures; no terminal is touched.
 const http = require('node:http'), fs = require('node:fs/promises'), path = require('node:path')
-const { getBrowser, prefsStore } = require('./browser_test_helper.cjs')
+const { getBrowser, prefsStore, emptyApiFixtures } = require('./browser_test_helper.cjs')
 const DIST = path.resolve(process.env.DIST || path.join(__dirname, 'dist'))
 const phone = { width: 390, height: 844 }
 const keyboard = { ...phone, height: 544 }
@@ -13,6 +13,8 @@ const MIME = { '.html': 'text/html', '.js': 'text/javascript', '.css': 'text/css
 const pane = (id, name) => ({ id, tmux_session: '$1', label: `project:0.${id.slice(1)}`, pane_name: name, agent: 'claude', dir: '/srv/project', state: 'Idle', writable: true, thread: `t${id.slice(1)}`, approval: null, ask: null })
 const reply = 'The numbers add up across all the statements: the balance sheet balances, totals foot, and figures that appear in more than one place match.\n\nTwo things to know when you open it:\n\n- **Table of contents:** it is a Word field, so it starts empty.\n- **Page breaks:** a few tables run onto the next page.'
 const fixture = {
+  'autonomy/review': emptyApiFixtures['autonomy/review'],
+  reminders: emptyApiFixtures.reminders,
   sessions: { sessions: [pane('%1', 'Deploy fix'), pane('%2', 'Docs pass')], default_thread: 't1' },
   chat: { messages: [{ id: 'u1', role: 'user', text: 'Make the SEC-style doc', time: new Date().toISOString() }, { id: 'a1', role: 'assistant', text: reply, time: new Date().toISOString() }], busy: false, thread: 't1', agent: 'claude', writable: true, session: '%1', earlier: 0, limit: 100, state: 'Idle', approval: null },
   footer: { observed: true, model: 'Opus 5.5', mode: 'default', notices: [] },

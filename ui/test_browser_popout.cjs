@@ -3,7 +3,7 @@ const assert = require('node:assert/strict')
 const { readFile } = require('node:fs/promises')
 const http = require('node:http')
 const path = require('node:path')
-const { getBrowser, prefsStore } = require('./browser_test_helper.cjs')
+const { getBrowser, prefsStore, emptyApiFixtures } = require('./browser_test_helper.cjs')
 
 const DIST = path.resolve(process.env.DIST || path.join(__dirname, 'dist'))
 const mime = { '.html': 'text/html', '.js': 'text/javascript', '.css': 'text/css', '.svg': 'image/svg+xml', '.json': 'application/json' }
@@ -23,6 +23,11 @@ const sessions = { sessions: [pane(PANE, 'Fixture chat'), pane(OTHER_PANE, 'Seco
 const device = { id: 'desktop', label: 'Desktop', width: 640, height: 400, touch: false }
 const tab = { id: 'tab-1', preset: 'desktop', title: 'Fixture tab', url: 'https://example.invalid/', mode: 'private', width: 640, height: 400, touch: false }
 const fixtures = {
+  'autonomy/review': emptyApiFixtures['autonomy/review'],
+  'browser/bookmarks': { bookmarks: [] },
+  catalog: { commands: [], plugins: [], mcp: [], note: '' },
+  reminders: emptyApiFixtures.reminders,
+  undo: emptyApiFixtures.undo,
   sessions, host: { name: 'Fixture host' },
   'browser/tabs': { live: null, tabs: [tab, { ...tab, id: 'tab-2', title: 'Watched tab' }], presets: [device] },
   'browser/agents': { enabled: false, available: false, reason: 'off', agents: [], asks: [] },

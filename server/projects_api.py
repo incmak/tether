@@ -96,19 +96,19 @@ def post(handler, home=None):
                 return projects.write_note(pid, body.get('name'), body.get('text'), note_revision)
             return projects.delete_note(pid, body.get('name'), note_revision)
         revision = body.get('revision')
+        session_name = body.get('session_name')  # for archives
+        archive_name = session_name if isinstance(session_name, str) and len(session_name) <= 64 else None
         if name == 'instructions':
-            projects.set_instructions(pid, body.get('text'), revision)
+            projects.set_instructions(pid, body.get('text'), revision, archive_name=archive_name)
         elif name == 'budget':
-            projects.set_budget(pid, body.get('chars'), revision)
+            projects.set_budget(pid, body.get('chars'), revision, archive_name=archive_name)
         elif name == 'pin':
-            projects.pin(pid, body.get('path'), body.get('mode'), revision, home)
+            projects.pin(pid, body.get('path'), body.get('mode'), revision, home, archive_name=archive_name)
         elif name == 'unpin':
-            projects.unpin(pid, body.get('name'), revision)
+            projects.unpin(pid, body.get('name'), revision, archive_name=archive_name)
         elif name == 'seen':
-            projects.mark_seen(pid)
+            projects.mark_seen(pid, archive_name=archive_name)
         else:
             raise projects.ProjectError(404, 'Not found')
-        if isinstance(body.get('session_name'), str) and len(body['session_name']) <= 64:  # for archives
-            projects.set_name(pid, body['session_name'])
         return projects.state(pid, home)
     _answer(handler, work)

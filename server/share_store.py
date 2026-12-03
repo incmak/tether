@@ -5,6 +5,7 @@ from datetime import datetime, timezone
 import fcntl
 import hashlib
 import json
+import logging
 import math
 import mimetypes
 import os
@@ -28,6 +29,7 @@ THUMB_LIMIT = 512 * 1024
 UPLOAD_ID = re.compile(r'[0-9a-f]{32}')
 UPLOAD_SHA256 = re.compile(r'[0-9a-f]{64}')
 OFFICE = {'.doc', '.docx', '.xls', '.xlsx', '.ppt', '.pptx', '.odt', '.ods', '.odp', '.rtf'}
+LOG = logging.getLogger(__name__)
 
 
 class ShareError(Exception):
@@ -222,22 +224,29 @@ class Store:
     def object_path(self, row):
         return self.root / 'objects' / row['owner_id'] / row['sha'][:2] / row['sha']
 
-    def open_private(self, path):
-        """Open each managed component without following links, including the leaf."""
+    @contextmanager
+    def _open_directory(self, path):
         fd = os.open(self.root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
         try:
-            parts = path.relative_to(self.root).parts
-            for part in parts[:-1]:
+            for part in path.relative_to(self.root).parts:
                 following = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fd)
                 os.close(fd)
                 fd = following
-            leaf = os.open(parts[-1], os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=fd)
+            yield fd
         finally:
             os.close(fd)
-        if not stat.S_ISREG(os.fstat(leaf).st_mode):
+
+    def open_private(self, path):
+        """Open each managed component without following links, including the leaf."""
+        with self._open_directory(path.parent) as fd:
+            leaf = os.open(path.name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=fd)
+        try:
+            if not stat.S_ISREG(os.fstat(leaf).st_mode):
+                raise ShareError(404, 'That file is not available.')
+            return os.fdopen(leaf, 'rb')
+        except BaseException:
             os.close(leaf)
-            raise ShareError(404, 'That file is not available.')
-        return os.fdopen(leaf, 'rb')
+            raise
 
     def row(self, db, identifier, actor=OWNER, trash=False):
         if not isinstance(identifier, str):
@@ -648,25 +657,61 @@ class Store:
             rows = [self.row(db, identifier, actor, trash=True) for identifier in dict.fromkeys(identifiers)]
             if action == 'purge' and any(not row['deleted_at'] for row in rows):
                 raise ShareError(409, 'Move files to the trash before purge.')
+            if action == 'restore' and not all(self._object_present(row) for row in rows):
+                raise ShareError(409, 'A file in this selection is missing its stored data.')
             for row in rows:
                 if action == 'purge':
-                    self._purge(db, row)
+                    self._delete_file(db, row)
                 else:
                     db.execute('UPDATE files SET deleted_at=?, modified=? WHERE id=?',
                                (stamp() if action == 'delete' else None, stamp(), row['id']))
-            return {'ok': True, 'files': [] if action == 'purge' else [self.public(self.row(db, row['id'], actor, trash=True)) for row in rows]}
+            files = [] if action == 'purge' else [self.public(self.row(db, row['id'], actor, trash=True)) for row in rows]
+        if action == 'purge':
+            self._reclaim_files(rows)
+        return {'ok': True, 'files': files}
 
-    def _purge(self, db, row):
+    def _object_present(self, row):
+        try:
+            with self.open_private(self.object_path(row)) as source:
+                return os.fstat(source.fileno()).st_size == row['size']
+        except (FileNotFoundError, ShareError):
+            return False
+
+    def _delete_file(self, db, row):
         db.execute('DELETE FROM files WHERE id=?', (row['id'],))
         if not db.execute('SELECT 1 FROM files WHERE owner_id=? AND sha=? AND size=?', (row['owner_id'], row['sha'], row['size'])).fetchone():
             db.execute('DELETE FROM objects WHERE owner_id=? AND sha=? AND size=?', (row['owner_id'], row['sha'], row['size']))
-            self.object_path(row).unlink(missing_ok=True)
-        (self.root / 'thumbs' / row['id']).unlink(missing_ok=True)
-        export = self.root / 'exports' / row['id']
-        if export.is_symlink():
-            export.unlink()
-        elif export.exists():
-            shutil.rmtree(export)
+
+    def _reclaim_files(self, rows=None):
+        # Unlink only after the catalog commit. Recheck references under the same write lock as publication.
+        try:
+            with self.connection(write=True) as db:
+                if rows is None:
+                    self._reclaim_orphans(db)
+                    return
+                objects = {(row['owner_id'], row['sha']) for row in rows}
+                for owner, sha in objects:
+                    if not db.execute('SELECT 1 FROM files WHERE owner_id=? AND sha=?', (owner, sha)).fetchone():
+                        self._reclaim(self.object_path({'owner_id': owner, 'sha': sha}))
+                for row in rows:
+                    identifier = row['id']
+                    if not db.execute('SELECT 1 FROM files WHERE id=?', (identifier,)).fetchone():
+                        self._reclaim(self.root / 'thumbs' / identifier)
+                        self._reclaim(self.root / 'exports' / identifier, tree=True)
+        except (OSError, sqlite3.Error) as exc:
+            LOG.warning('Share could not finish reclaiming committed files: %s', exc)
+
+    def _reclaim(self, path, tree=False):
+        try:
+            with self._open_directory(path.parent) as fd:
+                if tree and stat.S_ISDIR(os.stat(path.name, dir_fd=fd, follow_symlinks=False).st_mode):
+                    shutil.rmtree(path.name, dir_fd=fd)
+                else:
+                    os.unlink(path.name, dir_fd=fd)
+        except FileNotFoundError:
+            return
+        except OSError as exc:
+            LOG.warning('Share will retry cleanup of %s: %s', path.relative_to(self.root), exc)
 
     def thumbnail(self, identifier, body, mime, actor=OWNER):
         if len(body) > THUMB_LIMIT:
@@ -716,37 +761,36 @@ class Store:
         with self.connection(write=True) as db:
             cutoff = datetime.fromtimestamp(time.time() - TRASH_TTL, timezone.utc).isoformat()
             for row in db.execute('SELECT * FROM files WHERE deleted_at < ?', (cutoff,)).fetchall():
-                self._purge(db, row)
+                self._delete_file(db, row)
             self._reconcile_uploads(db)
-            live_uploads = {row[0] + '.part' for row in db.execute('SELECT id FROM uploads')}
-            for path in (self.root / 'incoming').iterdir():
-                if path.name not in live_uploads and path.lstat().st_mtime < time.time() - UPLOAD_TTL:
-                    path.unlink(missing_ok=True)
             for row in db.execute('SELECT * FROM files').fetchall():
                 try:
-                    with self.open_private(self.object_path(row)) as source:
-                        present = os.fstat(source.fileno()).st_size == row['size']
-                except (OSError, ShareError):
-                    present = False
+                    present = self._object_present(row)
+                except OSError as exc:
+                    LOG.warning('Share kept file %s after a read error: %s', row['id'], exc)
+                    continue
                 if not present:
-                    self._purge(db, row)
+                    self._delete_file(db, row)
             db.execute('DELETE FROM objects WHERE NOT EXISTS (SELECT 1 FROM files f WHERE f.owner_id=objects.owner_id AND f.sha=objects.sha AND f.size=objects.size)')
-            referenced = {str(self.object_path(row)) for row in db.execute('SELECT * FROM objects')}
-            for parent, dirs, names in os.walk(self.root / 'objects', followlinks=False):
-                for name in names:
-                    path = Path(parent) / name
-                    if str(path) not in referenced:
-                        path.unlink(missing_ok=True)
-            ids = {row[0] for row in db.execute('SELECT id FROM files')}
-            for path in (self.root / 'thumbs').iterdir():
+        self._reclaim_files()
+
+    def _reclaim_orphans(self, db):
+        rows = db.execute('SELECT id, owner_id, sha FROM files').fetchall()
+        referenced = {self.object_path(row) for row in rows}
+        for parent, _, names in os.walk(self.root / 'objects', followlinks=False):
+            for name in names:
+                path = Path(parent) / name
+                if path not in referenced:
+                    self._reclaim(path)
+        ids = {row['id'] for row in rows}
+        for folder in ('thumbs', 'exports'):
+            for path in (self.root / folder).iterdir():
                 if path.name not in ids:
-                    path.unlink(missing_ok=True)
-            for path in (self.root / 'exports').iterdir():
-                if path.name not in ids:
-                    if path.is_symlink() or not path.is_dir():
-                        path.unlink(missing_ok=True)
-                    else:
-                        shutil.rmtree(path)
+                    self._reclaim(path, tree=folder == 'exports')
+        live_uploads = {row[0] + '.part' for row in db.execute('SELECT id FROM uploads')}
+        for path in (self.root / 'incoming').iterdir():
+            if path.name not in live_uploads and path.lstat().st_mtime < time.time() - UPLOAD_TTL:
+                self._reclaim(path)
 
     def thumbnail_if_missing(self, identifier, body, mime, actor=OWNER):
         if len(body) > THUMB_LIMIT:

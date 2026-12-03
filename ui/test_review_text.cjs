@@ -26,6 +26,16 @@ assert.equal(text(card.terms), `Commit under review: ${HASH} in /w. Read the rev
 assert.deepEqual(code(card.terms), ['git -C /w show origin/main:REVIEW.md'])
 assert.deepEqual([card.reply, card.transcript, card.last], ['Done.', '/t.jsonl', false])
 
+// B542: untracked files of the folder, listed after the approval sentence, keep the header and its hash.
+const untracked = 'Untracked files in the folder are not part of the commit and are not reviewed: notes.txt, plans/. '
+  + 'If the commit needs one of them, do not approve. Run the tests and builds that support your approval in a clean '
+  + 'checkout of the commit, or cite a CI run of this hash. '
+card = plain(review.parseReview(request(bound('/w', untracked))))
+assert.equal(card.commit, HASH)
+assert.equal(text(card.terms), `Commit under review: ${HASH} in /w. Read the review rules first: git -C /w show origin/main:REVIEW.md. ${untracked.trim()}`)
+card = plain(review.parseReview(request(`Commit under review: ${HASH} in /w. An approval counts only for this commit: start it with \`APPROVED ${HASH}\` (the full hash). ${untracked}`)))
+assert.equal(card.commit, HASH)
+
 // The rules command as the last term (nothing after the approval sentence) is still code.
 assert.deepEqual(code(plain(review.parseReview(request(bound('/w')))).terms), ['git -C /w show origin/main:REVIEW.md'])
 

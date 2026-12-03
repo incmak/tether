@@ -4,7 +4,7 @@ const assert = require('node:assert/strict')
 const http = require('node:http')
 const fs = require('node:fs/promises')
 const path = require('node:path')
-const { getBrowser, serveLocal, shotsDir } = require('./browser_test_helper.cjs')
+const { getBrowser, serveLocal, shotsDir, emptyApiFixtures, prefsStore } = require('./browser_test_helper.cjs')
 
 const DIST = path.resolve(process.env.DIST || path.join(__dirname, 'dist'))
 const SHOTS = shotsDir('backlog-detail')
@@ -29,12 +29,15 @@ const backlog = [
 ].join('\n')
 let saved = { text: backlog, version: 'v1', limit: 50000 }
 const fixture = {
+  'autonomy/review': emptyApiFixtures['autonomy/review'],
+  reminders: emptyApiFixtures.reminders,
+  undo: emptyApiFixtures.undo,
   sessions: { sessions: [], default_thread: null },
   footer: { observed: false, notices: [] },
   subagents: { main: { model: null, context: null, title: null }, agents: [], tasks: [] },
   catalog: { commands: [], plugins: [], mcp: [], note: '' }, 'codex-runs': { pane: '', running: 0, runs: [] },
   'work/board': { revision: 1, projects: [], items: [], stages: [] },
-  prefs: { prefs: {}, version: 1 }, 'projects/marks': {}, 'side-shells': { shells: [] },
+  'projects/marks': {}, 'side-shells': { shells: [] },
   update: { current: '0.0.0', latest: '0.0.0', available: false }, host: { name: 'Test server', office: false },
   'browser/agents': { enabled: false, available: false, reason: 'off', agents: [], asks: [] },
   'browser/signed/access': { browser: 'signed', requests: [], grants: [], ended: [] }, usage: { claude: null, codex: null },
@@ -262,9 +265,11 @@ async function main() {
     })
     await page.emulateMedia({ reducedMotion: 'reduce', colorScheme: 'light' })
     await page.routeWebSocket('**/*', socket => socket.close())
+    const prefs = prefsStore()
     await page.route('**/*', async route => {
       const request = route.request(), url = new URL(request.url())
       if (url.pathname.endsWith('/sw.js')) return route.fulfill({ status: 404, body: '' })
+      if (url.pathname === '/mobile/api/prefs') return route.fulfill({ json: request.method() === 'GET' ? prefs.get() : prefs.post(request.postDataJSON()) })
       if (url.pathname.includes('/api/')) {
         const endpoint = url.pathname.split('/api/')[1]
         if (endpoint === 'projects/backlog') {
@@ -514,10 +519,10 @@ async function main() {
       await sheet.waitFor({ state: 'detached' })
     }
 
-    // ⌘/ (Ctrl+/ off a Mac) and ? open the keyboard shortcuts on any screen. ⌘/ also works over a sheet.
+    // ⌘/ (Ctrl+/ off a Mac) opens the keyboard shortcuts on any screen, including over a sheet.
     await page.setViewportSize({ width: 1280, height: 860 })
     await page.goto(`${origin}/chat/`, { waitUntil: 'load' })
-    await page.waitForTimeout(400)
+    await page.getByRole('heading', { name: 'Space for your next task.' }).waitFor()
     const keys = page.locator('dialog.shortcuts-sheet')
     await page.keyboard.press('Control+Slash')
     await keys.waitFor()
@@ -533,9 +538,10 @@ async function main() {
     await keys.waitFor({ state: 'detached' })
     check('⌘/ again closes them', true)
     await page.keyboard.press('?')
+    check('? leaves the shortcuts closed', await keys.isHidden())
+    await page.keyboard.press('Control+Slash')
     await keys.waitFor()
-    check('? opens them when no text box has focus', true)
-    await page.keyboard.press('Escape')
+    check('Ctrl+/ still opens the shortcuts after ?', true)
     await page.keyboard.press('Escape')
     await keys.waitFor({ state: 'detached' })
     await page.keyboard.press('Alt+Shift+KeyB')

@@ -3082,3 +3082,86 @@ test("round 5c: another tab's draft reaches this tab after this tab's draft writ
   assert.deepEqual(plain(b.render()[0].drafts), bothDrafts)
   assert.deepEqual(server.get().prefs.drafts, bothDrafts)
 })
+
+for (const [name, key, initial, stored, expected] of [
+  ['invalid tabFit', 'tabFit', { tabFit: 'scroll' }, { tabFit: 'wide' }, 'squeeze'],
+  ['scroll tabFit', 'tabFit', { tabFit: 'squeeze' }, { tabFit: 'scroll' }, 'scroll'],
+  ['legacy recentStrip', 'recentMode', { recentStrip: false, recentMode: 'dropdown' }, { recentStrip: true }, 'strip'],
+  ['explicit dropdown', 'recentMode', { recentMode: 'strip' }, { recentStrip: true, recentMode: 'dropdown' }, 'dropdown'],
+  ['invalid recentMode without strip', 'recentMode', { recentMode: 'strip' }, { recentStrip: false, recentMode: 'bogus' }, 'dropdown'],
+  ['invalid recentMode with strip', 'recentMode', { recentStrip: false, recentMode: 'dropdown' }, { recentStrip: true, recentMode: 'bogus' }, 'strip'],
+]) {
+  test(`merge: stored ${name} loads normalized`, async () => {
+    const server = sharedPrefs({})
+    const a = prefsHarness(stored, server.get, server.post)
+    const [prefs] = await a.pull()
+    assert.equal(prefs[key], expected)
+  })
+
+  test(`merge: another tab's ${name} reaches this tab normalized`, async () => {
+    const tabs = storage({ tabs: true })
+    const server = sharedPrefs({})
+    const a = prefsHarness(initial, server.get, server.post, tabs.tab())
+    const [prefs] = await a.pull()
+    assert.equal(prefs[key], initial[key])
+
+    tabs.tab().setItem(prefsKey, JSON.stringify(stored))
+    await settle()
+    assert.equal(a.render()[0][key], expected)
+  })
+}
+
+test('merge: a refused tabFit and recentMode edit over an old-format disk lands', async () => {
+  const tabs = storage({ tabs: true })
+  const disk = tabs.tab()
+  const server = sharedPrefs({})
+  const batches = []
+  const post = changes => {
+    batches.push(changes)
+    return server.post(changes)
+  }
+  const setQuota = round5PrefsQuota(disk)
+  const a = prefsHarness({ tabFit: 'wide', recentStrip: true }, server.get, post, disk)
+  const b = prefsHarness(undefined, server.get, post, tabs.tab())
+  const [prefs, updateA] = await a.pull()
+  const [, updateB] = await b.pull()
+  assert.equal(prefs.tabFit, 'squeeze')
+  assert.equal(prefs.recentMode, 'strip')
+
+  const before = disk.getItem(prefsKey)
+  setQuota(true)
+  updateA(() => ({ tabFit: 'scroll', recentMode: 'dropdown' }))
+  assert.equal(a.render()[0].tabFit, 'scroll')
+  assert.equal(a.render()[0].recentMode, 'dropdown')
+  assert.equal(disk.getItem(prefsKey), before, 'A could not write to disk')
+
+  const countPrefsEvents = round5CountPrefsEvents(disk)
+  updateB(() => ({ textSize: 'large' }))
+  assert.equal(a.saved().textSize, 'large', 'B wrote to disk')
+  await settle()
+  assert.equal(countPrefsEvents(), 1, 'A received B’s prefs event')
+  assert.equal(a.render()[0].tabFit, 'scroll')
+  assert.equal(a.render()[0].recentMode, 'dropdown')
+
+  setQuota(false)
+  await a.pull()
+  await settle()
+  await a.flush()  // Any queued key would POST here; the loop below checks that none was local.
+  await b.flush()
+
+  const saved = a.saved()
+  const [prefsA] = a.render()
+  const [prefsB] = b.render()
+  assert.equal(saved.tabFit, 'scroll')
+  assert.equal(saved.recentMode, 'dropdown')
+  assert.equal(prefsA.tabFit, 'scroll')
+  assert.equal(prefsA.recentMode, 'dropdown')
+  assert.equal(prefsB.tabFit, 'scroll')
+  assert.equal(prefsB.recentMode, 'dropdown')
+  assert.equal(prefsB.textSize, 'large')
+  for (const changes of batches) {
+    for (const key of ['tabFit', 'recentMode', 'recentStrip']) {
+      assert.ok(!Object.hasOwn(changes, key), `POST carried ${key}`)
+    }
+  }
+})

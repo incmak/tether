@@ -90,13 +90,14 @@
   line-height: 16px;
   text-align: center;
 }
-.app-shell.tablet-shell > .tablet-rail:has(.phone-more-menu) { z-index: 45; }
-.tablet-shell .tablet-rail .phone-more-backdrop { inset: 0 0 0 var(--tablet-rail-width); }
-.tablet-shell .tablet-rail .phone-more-menu {
+/* The rail scrolls, and Safari on iPad hid a fixed menu inside it. PhoneTabs.tsx portals the menu into .app-shell. */
+.phone-more-backdrop.rail { inset: 0 0 0 var(--tablet-rail-width, 60px); z-index: 45; }
+.phone-more-menu.rail {
   position: fixed;
+  z-index: 45;
   right: auto;
   bottom: auto;
-  max-width: calc(100vw - var(--tablet-rail-width) - 16px);
+  max-width: calc(100vw - var(--tablet-rail-width, 60px) - 16px);
   max-height: calc(100dvh - 16px);
   overflow-y: auto;
   transform-origin: top left;

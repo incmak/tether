@@ -2,7 +2,7 @@
 const { strict: assert } = require('node:assert')
 const fs = require('node:fs/promises')
 const path = require('node:path')
-const { getBrowser, prefsStore } = require('./browser_test_helper.cjs')
+const { getBrowser, prefsStore, emptyApiFixtures } = require('./browser_test_helper.cjs')
 
 const dist = path.resolve(process.env.DIST || 'dist')
 const origin = 'http://127.0.0.1:9876'
@@ -27,6 +27,10 @@ const approvalPane = { ...pane, id: '%13', thread: 'approval-thread', state: 'Ap
   approval: { id: 'approval-1', actionable: true, text: 'Run the report?', options: [{ id: 1, text: 'Yes' }] } }
 const mime = { '.html': 'text/html', '.js': 'application/javascript', '.css': 'text/css', '.woff2': 'font/woff2' }
 const replies = {
+  'autonomy/review': emptyApiFixtures['autonomy/review'],
+  catalog: { commands: [], plugins: [], mcp: [], note: '' },
+  reminders: emptyApiFixtures.reminders,
+  undo: emptyApiFixtures.undo,
   footer: { observed: true, model: 'Opus', mode: 'default', notices: [] },
   host: { name: 'Test server', office: false },
   update: { current: '0.0.0', latest: '0.0.0', available: false },
@@ -88,6 +92,8 @@ async function main() {
       catch { return route.fulfill({ status: 404, body: '' }) }
     })
     await page.addInitScript(() => {
+      // Seed the page only: the same-origin terminal frame would store these prefs again, and the page adopts that write.
+      if (window !== window.top) return
       localStorage.setItem('tmux-chat.prefs.synced', '1')
       localStorage.setItem('tmux-chat.prefs.v1', JSON.stringify({ selected: '%12', voiceOff: true, uiUsage: false }))
     })

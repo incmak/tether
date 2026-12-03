@@ -5,7 +5,7 @@ const { readFile } = require('node:fs/promises')
 const http = require('node:http')
 const path = require('node:path')
 const { test } = require('node:test')
-const { getBrowser, serveLocal } = require('./browser_test_helper.cjs')
+const { getBrowser, serveLocal, emptyApiFixtures, prefsStore } = require('./browser_test_helper.cjs')
 
 const DIST = path.resolve(process.env.DIST || path.join(__dirname, 'dist'))
 const NOW = Date.parse('2026-11-19T06:30:00Z') / 1000  // 12:00 IST
@@ -13,10 +13,12 @@ const API = '/mobile/api/'
 const PANE = { id: '%3', tmux_session: '$1', pane_name: 'Deploy check', label: 'project:0.3', agent: 'claude',
   dir: '/srv/project', state: 'Idle', writable: true, thread: 't3', approval: null, ask: null }
 const fixtures = {
+  'autonomy/review': emptyApiFixtures['autonomy/review'],
+  undo: emptyApiFixtures.undo,
   chat: { messages: [], busy: false, thread: PANE.thread, agent: PANE.agent, writable: true, session: PANE.id, earlier: 0, limit: 100, state: 'Idle' },
   footer: { observed: false, notices: [] },
   subagents: { main: { model: null, context: null, title: null }, agents: [], tasks: [] },
-  prefs: { prefs: {}, version: 1 }, 'projects/marks': {}, 'projects/backlog': { text: '' }, 'side-shells': { shells: [] },
+  'projects/marks': {}, 'projects/backlog': { text: '' }, 'side-shells': { shells: [] },
   update: { current: '0.0.0', latest: '0.0.0', available: false }, host: { name: 'Fixture', office: false },
   catalog: { commands: [], plugins: [], mcp: [], note: '' }, 'codex-runs': { pane: PANE.id, running: 0, runs: [] },
   'browser/agents': { enabled: false, available: false, reason: 'off', agents: [], asks: [] },
@@ -73,12 +75,14 @@ async function open(t, browser, origin, viewport, { listing = LIVE(), failFirst 
   let reads = 0, closing = false, nextId = 500
   t.after(async () => { closing = true; await context.close(); assert.deepEqual(errors, [], 'uncaught page errors') })
   await context.routeWebSocket('**/*', socket => socket.close())
+  const prefs = prefsStore({ zone: 'Asia/Kolkata' })
   const respond = async route => {
     const request = route.request()
     const url = new URL(request.url())
     if (url.origin !== origin) return route.abort('blockedbyclient')
     if (url.pathname.startsWith(API)) {
       const endpoint = url.pathname.slice(API.length)
+      if (endpoint === 'prefs') return route.fulfill({ json: request.method() === 'GET' ? prefs.get() : prefs.post(request.postDataJSON()) })
       if (endpoint === 'tasks') {
         if (++reads === 1 && failFirst) return route.fulfill({ status: 503, json: { error: 'Tasks fixture unavailable' } })
         return route.fulfill({ json: listing })

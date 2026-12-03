@@ -2,13 +2,15 @@
 const assert = require('node:assert/strict')
 const fs = require('node:fs/promises')
 const path = require('node:path')
-const { getBrowser } = require('./browser_test_helper.cjs')
+const { getBrowser, emptyApiFixtures, prefsStore } = require('./browser_test_helper.cjs')
 
 const dist = path.resolve(process.env.DIST || path.join(__dirname, 'dist'))
 const shots = process.env.SHOTS
 const origin = 'http://localhost:43177'
 const pane = { id: '%1', tmux_session: '$1', label: 'example:0.1', agent: 'claude', dir: '/srv/example', state: 'Idle', thread: 't1', writable: true, approval: null, ask: null }
 const fixture = {
+  'autonomy/review': emptyApiFixtures['autonomy/review'],
+  factory: { now: 0, tools: {}, deployed: [], commits: [], sweep: { at: 0, every: 1800, lines: [] }, history: {} },
   chat: { messages: [], agent: pane.agent, thread: pane.thread, session: pane.id, writable: true, state: pane.state, busy: false, earlier: 0, limit: 100, approval: null },
   footer: { observed: false, notices: [] },
   subagents: { main: { model: null, context: null, title: null }, agents: [], tasks: [] },
@@ -17,7 +19,6 @@ const fixture = {
   'side-shells': { shells: [] },
   'browser/agents': { enabled: false, available: false, agents: [], asks: [] },
   'browser/signed/access': { browser: 'signed', requests: [], grants: [], ended: [] },
-  prefs: { prefs: {}, version: 1 },
   'projects/backlog': { text: '', version: 'v1', limit: 50000 },
   'work/board': { projects: [], items: [] },
   reminders: { reminders: [] },
@@ -69,11 +70,13 @@ async function main() {
         page.on('pageerror', error => errors.push(error.message))
         await page.emulateMedia({ reducedMotion: 'reduce', colorScheme: 'light' })
         await page.routeWebSocket('**/*', socket => socket.close())
+        const prefs = prefsStore()
         await page.route('**/*', async route => {
           const url = new URL(route.request().url())
           if (url.origin !== origin) return route.abort('blockedbyclient')
           if (url.pathname.startsWith('/mobile/api/')) {
             const endpoint = url.pathname.slice('/mobile/api/'.length)
+            if (endpoint === 'prefs') return route.fulfill({ json: route.request().method() === 'GET' ? prefs.get() : prefs.post(route.request().postDataJSON()) })
             if (endpoint === 'stream') return route.fulfill({ status: 204 })
             if (endpoint === 'sessions') return route.fulfill({ json: { sessions: workspace ? [pane] : [], default_thread: null } })
             return route.fulfill({ json: fixture[endpoint] ?? {} })

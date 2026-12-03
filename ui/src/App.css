@@ -399,6 +399,7 @@ label.broadcast-row:hover { background: var(--hover); }
 @keyframes attach-up { from { transform: translateY(24px); opacity: 0; } }
 @media (prefers-reduced-motion: reduce) { .attach-menu { animation: none; } }
 .attach-menu button:hover { background: var(--hover); }
+.attach-menu button:focus-visible { outline: 2px solid var(--focus); outline-offset: -2px; }
 .stop-button { background: var(--text); color: var(--bg); }
 button.stop-button:not(:disabled):hover { background: var(--muted); }
 /* Session actions sheet */
@@ -2196,8 +2197,24 @@ button.live-chip:active { background: var(--line); }
 
 /* Undo (Undo.tsx): the toast with Undo or Redo, the confirm dialog and the History sheet. */
 .undo-toast-region { position: fixed; left: 50%; bottom: 110px; transform: translateX(-50%); z-index: 21; width: max-content; max-width: calc(100% - 32px); pointer-events: none; }
-.undo-toast { display: flex; align-items: center; gap: 4px; margin: 0; padding: 6px 6px 6px 16px; pointer-events: auto; box-shadow: 0 6px 24px rgb(0 0 0 / 0.14); }
-.undo-toast-text { flex: 1 1 auto; min-width: 0; overflow-wrap: anywhere; padding-right: 8px; }
+/* The buttons wrap below the text when the text would get less than 14em: a phone keeps the name readable. */
+.undo-toast { display: flex; flex-wrap: wrap; align-items: center; gap: 0 4px; max-width: 560px; margin: 0; padding: 6px 6px 6px 16px; pointer-events: auto; box-shadow: 0 6px 24px rgb(0 0 0 / 0.14); }
+.undo-toast-text { flex: 1 1 14em; min-width: 0; overflow-wrap: anywhere; padding: 6px 8px 6px 0; }
+/* The restart toast places its own buttons on a second row (below). */
+/* Whatever follows the text sits at its right (Undo, or Dismiss alone in a settings toast, LevelUndo.tsx); Open keeps
+   its own margin. History and Dismiss form one group that wraps as a unit and keeps to the right
+   edge. On one row the text takes the free space, so these margins are 0 there. The restart toast places its own
+   buttons (below). */
+.undo-toast:not(.undo-toast-restart) .undo-toast-text + :not(.undo-toast-open) { margin-left: auto; }
+.undo-toast-tools { display: flex; flex: none; align-items: center; gap: 4px; margin-left: auto; }
+.undo-toast-restart .undo-toast-tools { display: contents; }
+/* The name of a tab New task started: "Started tab Fix the rail", with the name in bold. */
+.undo-toast-text .undo-name { font-weight: 600; }
+/* Open: the tab New task started in the background. The main action, so it is the one filled button. */
+.undo-toast .undo-toast-open { display: inline-flex; align-items: center; gap: 4px; min-height: 36px; margin: 0 4px; padding: 0 12px; border: 0; border-radius: var(--radius);
+  background: var(--accent-fill); color: var(--accent-text); font: inherit; font-weight: 600; cursor: pointer; }
+.undo-toast .undo-toast-open:hover { background: var(--accent-hover); }
+@media (pointer: coarse) { .undo-toast .undo-toast-open { min-height: 44px; } }
 .undo-toast button { flex: none; min-width: 44px; min-height: 44px; }
 .undo-toast-action { padding: 0 12px; border: 0; border-radius: var(--radius); background: none; color: var(--accent-ink); font: inherit; font-weight: 600; cursor: pointer; }
 .undo-toast-action:hover { background: color-mix(in srgb, var(--accent) 10%, transparent); }
@@ -2205,7 +2222,7 @@ button.live-chip:active { background: var(--line); }
 .undo-toast-more:hover { color: inherit; }
 .undo-toast :focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
 /* A restart offer (B326): the text and Dismiss on the first row, the actions on the second, so a 320 px screen fits them. */
-.undo-toast-restart { flex-wrap: wrap; width: min(440px, calc(100vw - 32px)); padding-top: 4px; }
+.undo-toast-restart { flex-wrap: wrap; row-gap: 4px; width: min(440px, calc(100vw - 32px)); padding-top: 4px; }
 .undo-toast-restart .undo-toast-text { flex: 1 1 calc(100% - 56px); padding: 8px 0; }
 .undo-toast-restart .undo-toast-close { order: 1; align-self: flex-start; }
 .undo-toast-restart .undo-toast-action { order: 2; }

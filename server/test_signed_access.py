@@ -610,7 +610,12 @@ class AutomaticAccessTests(unittest.TestCase):
         grant, = self.routed.state()['grants']
         self.assertTrue(grant['auto'])
         self.assertTrue(self.routed.state()['auto'])
-        self.assertEqual(self.routed.ask('Same task', '%12', browser='chrome', verified=True), result)
+        self.assertEqual(self.ask(verified=True), result)
+        conflict = self.routed.ask('Same task', '%12', browser='chrome', verified=True)
+        self.assertFalse(conflict['ok'])
+        self.assertEqual(conflict['reason'], 'failed')
+        self.assertIn('Signed-in browser', conflict['error'])
+        self.assertNotIn('cdp', conflict)
         self.assertEqual(set(self.real.tabs), tabs)
         self.assertTrue(self.ask('%13', verified=True)['ok'])
         self.assertEqual(self.ask('%14', verified=True), {
@@ -674,6 +679,8 @@ class AutomaticAccessTests(unittest.TestCase):
         self.assertEqual(self.phone(), {'ok': False, 'reason': 'denied'})
 
     def test_auto_does_not_reuse_a_tab_that_is_gone_controlled_or_used_by_mak(self):
+        # A deferred Target.targetCreated callback can restore a tab after this test removes it from the cache.
+        self.enterContext(patch.object(self.real, '_adopt_popup'))
         identity = self.identity
 
         def watched(tab): tab.viewers = 1
