@@ -5,11 +5,13 @@ index into items, not an input-focus claim. A bare overflow arrow has count -1
 (present, count unknown). No transcript or title supplies missing screen state.
 """
 import re
+from types import MappingProxyType
 import unicodedata
 
 
 SGR = re.compile(r'\x1b\[([0-9;:]*)m')
 OSC = re.compile(r'\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)')
+INVALID_ROW = re.compile(r'[\x00-\x08\x0a-\x1f]')
 RULE = re.compile(r'^[\s─━│┃╭╮╰╯┌┐└┘├┤┬┴┼═║-]*$')
 ROW = re.compile(r'^(?P<indent>\s*)(?:(?P<cursor>[>❯›])\s+)?'
                  r'(?:(?P<number>\d+)[.)]\s+)?'
@@ -30,20 +32,22 @@ def _rows(frame):
     """Keep character attributes; SGR state persists across physical rows."""
     state = {'bold': False, 'dim': False, 'reverse': False, 'underline': False,
              'fg': None, 'bg': None}
+    attrs = MappingProxyType(state)
     rows = []
     for raw in OSC.sub('', frame).splitlines():
         text, styles, pos = '', [], 0
         for match in SGR.finditer(raw):
             part = raw[pos:match.start()]
             text += part
-            styles.extend([state.copy() for _ in part])
+            styles.extend([attrs] * len(part))
+            # The previous run still refers to its state, including across rows.
+            state = state.copy()
             codes = [int(c or 0) for c in match[1].replace(':', ';').split(';')]
             i = 0
             while i < len(codes):
                 code = codes[i]
                 if code == 0:
-                    state = dict.fromkeys(state, False)
-                    state.update(fg=None, bg=None)
+                    state.update(bold=False, dim=False, reverse=False, underline=False, fg=None, bg=None)
                 elif code in (1, 2, 4, 7):
                     state[{1: 'bold', 2: 'dim', 4: 'underline', 7: 'reverse'}[code]] = True
                 elif code in (22, 24, 27):
@@ -61,11 +65,12 @@ def _rows(frame):
                 elif 40 <= code <= 47 or 100 <= code <= 107:
                     state['bg'] = code
                 i += 1
+            attrs = MappingProxyType(state)
             pos = match.end()
         part = raw[pos:]
         text += part
-        styles.extend([state.copy() for _ in part])
-        if '\x1b' in text or any(ord(c) < 32 and c != '\t' for c in text):
+        styles.extend([attrs] * len(part))
+        if INVALID_ROW.search(text):
             return []  # not a capture-pane SGR frame
         rows.append((text.rstrip(), styles))
     return rows
@@ -516,9 +521,9 @@ def ask_current(frame):
         return None
     block = [(text, styles) for text, styles in rows[top + 1:first] if text.strip()]
     lines = [text.strip() for text, _ in block]
-    # Claude 2.1.330 draws a dim "│" gutter in column 0 of each row of a question that wraps. It is not question
-    # text. The preview layout also draws that gutter on a single question row.
-    if (preview or len(block) > 1) and all(
+    # Claude draws a dim "│" gutter in column 0 of each question row: 2.1.330 on a question that wraps, 2.1.334 on a
+    # preview question, and 2.1.335 on a long question that fits on one row. It is not question text, at any row count.
+    if all(
             re.match(r'│(?: |$)', text) and styles and styles[0]['dim'] and not styles[0]['bold']
             for text, styles in block):
         lines = [text[1:].strip() for text, _ in block]

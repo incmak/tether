@@ -2,7 +2,7 @@
 const { strict: assert } = require('node:assert')
 const fs = require('node:fs/promises')
 const path = require('node:path')
-const { getBrowser, emptyApiFixtures } = require('./browser_test_helper.cjs')
+const { getBrowser, emptyApiFixtures, prefsStore } = require('./browser_test_helper.cjs')
 
 const DIST = path.resolve(process.env.DIST || path.join(__dirname, 'dist'))
 const ORIGIN = 'http://advisor.test'
@@ -34,11 +34,13 @@ async function main() {
     let state = 'Working'
     let messages = [scheduled, answered, { id: 'reply', role: 'assistant', text: 'Fixture reply.' }, failed, unknown, timeless,
       fallback, pending, { id: 'notice', role: 'assistant', kind: 'notice', title: 'Fixture notice', text: 'Working' }]
+    const prefs = prefsStore({ prefs: { theme: 'system', voiceOff: true } })
     await page.route('**/*', async route => {
       const url = new URL(route.request().url())
       if (url.origin !== ORIGIN) return route.abort()
       if (url.pathname.startsWith('/mobile/api/')) {
         const endpoint = url.pathname.slice('/mobile/api/'.length)
+        if (endpoint === 'prefs') return route.fulfill({ json: route.request().method() === 'GET' ? prefs.get() : prefs.post(route.request().postDataJSON()) })
         const fixture = {
           'autonomy/review': emptyApiFixtures['autonomy/review'],
           reminders: emptyApiFixtures.reminders,
@@ -52,7 +54,7 @@ async function main() {
           'browser/agents': { enabled: false, available: false, agents: [], asks: [] },
           'browser/signed/access': { browser: 'signed', requests: [], grants: [], ended: [] },
           'codex-runs': { pane: pane.id, running: 0, runs: [] },
-          prefs: { prefs: { theme: 'system', voiceOff: true }, version: 1 }, 'projects/backlog': { text: '' },
+          'projects/backlog': { text: '' },
           'work/board': { revision: 1, items: [], stages: [], projects: [] },
         }
         if (endpoint === 'stream') return route.fulfill({ status: 204 })

@@ -1,5 +1,6 @@
 """Review folder selection with a private gate log and real Git worktrees."""
 import unittest_isolated  # noqa: F401  (B290: isolate before fixtures)
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -412,7 +413,10 @@ class ReviewFolderTests(unittest.TestCase):
                         self.assertIsNone(server.review_folder(entry))
                         self.assertIsNone(server.review_commit(entry))
                         for light in (False, True):
-                            self.assertIs(server.review_scope_of(entry, light=light), review_links.SCOPE_UNCONFIRMED)
+                            found = server.review_scope_of(entry, light=light)
+                            self.assertIsInstance(found, review_links.ScopeUnconfirmed)
+                            # The marker names the gate row, so a later attempt is told apart from this one.
+                            self.assertEqual(found.attempt, hashlib.sha256(self.log.read_bytes().splitlines()[-1]).hexdigest())
                 if land:
                     read_entries = server.commit_gate._head_reflog_entries
 
@@ -653,6 +657,7 @@ class ReviewFolderTests(unittest.TestCase):
         third = root / 'third worktree'
         self.git('worktree', 'add', '-qb', 'third', str(third))
         (self.work / 'changed.txt').write_text('Fixed\n')  # Uncommitted work in the review folder.
+        self.git('add', 'changed.txt', cwd=self.work)
         work_head = self.git('rev-parse', 'HEAD', cwd=self.work)
         self.log.write_bytes(self.line())
         send = Mock()
@@ -668,18 +673,19 @@ class ReviewFolderTests(unittest.TestCase):
         with own_time(review_links, time=lambda: 101.5, monotonic=Mock(side_effect=range(0, 1200, 10))):
             observe('Working')
             observe()
-            self.assertIn(f"Commit under review: {work_head} in '{self.work}'", send.call_args.args[1])
+            self.assertIn(f"Commit under review: {work_head} in '{self.work}' plus uncommitted changes",
+                          send.call_args.args[1])
             answer = f'APPROVED {work_head}'
             observe()
             self.assertEqual(send.call_args.args[0], self.entry)  # The approval of uncommitted work reached the tab.
             answer = None
             if commit_in_review_folder:
                 folder = self.work
-                self.git('add', 'changed.txt', cwd=folder)
             else:
                 folder = third
                 (folder / 'other.txt').write_text('Other work\n')
                 self.git('add', 'other.txt', cwd=folder)
+                self.git('restore', '--staged', 'changed.txt', cwd=self.work)
                 (self.work / 'changed.txt').unlink()
             check = self.gate_fields(folder, 'Commit')
             self.git('commit', '-qm', 'Commit', cwd=folder)

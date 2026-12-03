@@ -5,7 +5,7 @@
 const http = require('node:http')
 const fs = require('node:fs/promises')
 const path = require('node:path')
-const { getBrowser, shotsDir, emptyApiFixtures } = require('./browser_test_helper.cjs')
+const { getBrowser, shotsDir, emptyApiFixtures, prefsStore } = require('./browser_test_helper.cjs')
 
 const DIST = path.resolve(process.env.DIST || path.join(__dirname, 'dist'))
 const MIME = { '.html': 'text/html', '.js': 'text/javascript', '.css': 'text/css', '.svg': 'image/svg+xml', '.png': 'image/png', '.json': 'application/json', '.webmanifest': 'application/manifest+json' }
@@ -49,6 +49,7 @@ async function main() {
     // The fixtures answer every API path with JSON, so the browser sheet's event stream is refused: not a page fault.
     page.on('console', message => { if (message.type() === 'error' && !/Failed to load resource|EventSource's response has a MIME type/.test(message.text())) pageErrors.push(message.text().slice(0, 600)) })
     await page.routeWebSocket('**/*', socket => socket.close())
+    const prefs = prefsStore()
     await page.route('**/*', async route => {
       const request = route.request()
       const url = new URL(request.url())
@@ -58,7 +59,7 @@ async function main() {
         if (endpoint === 'stream') return route.fulfill({ status: 204, body: '' })
         if (endpoint.startsWith('chat')) return route.fulfill({ json: fixture.chat })
         if (endpoint === 'sessions' && failSessions) return route.fulfill({ status: 500, json: { error: 'Server is down.' } })
-        if (endpoint === 'prefs') return route.fulfill({ json: { prefs: {}, version: 1 } })
+        if (endpoint === 'prefs') return route.fulfill({ json: request.method() === 'GET' ? prefs.get() : prefs.post(request.postDataJSON()) })
         if (endpoint.startsWith('share/list')) return route.fulfill({ json: { files: [], next: null, usage: { used: 0, quota: 1e9, count: 0 } } })
         if (endpoint === 'share/uploads') return route.fulfill({ json: { uploads: [] } })
         if (endpoint.startsWith('files')) return route.fulfill({ json: { path: '/srv/project', entries: [] } })
