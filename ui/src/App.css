@@ -326,6 +326,12 @@ label.broadcast-row:hover { background: var(--hover); }
 /* A tab is never wider than its strip. Next to a stack switch on a phone, the open tab's name gives way, so its color dot,
    marks and close button stay on screen (B860; test_tab_colour_ui.cjs). */
 .pane-tabs [role="tab"] { max-width: 100%; }
+/* On a phone, a "from" chip gives way before the name: plain text cut with an ellipsis, as in a helper row (HelperTabs.css),
+   so it can shrink to nothing and never runs under the close button. The chip is a direct child only in a plain row; a stack
+   or workspace row puts it in .stack-tab-chips, which already gives way (CompactChat.css). */
+@media (max-width: 600px) {
+  .pane-tabs [role="tab"] > .task-from { flex: 0 1000 auto; min-width: 0; padding: 0; border: 0; overflow: hidden; text-overflow: ellipsis; }
+}
 .pane-tabs .tab-add { padding: 0 10px; }
 .pane-tabs { position: relative; }
 .pane-tabs button { position: relative; }

@@ -99,7 +99,11 @@ const readTabs = page => page.evaluate(() => [...document.querySelectorAll('[rol
   const strip = tab.closest('.pane-tabs').getBoundingClientRect()
   const onScreen = node => { if (!node || !node.checkVisibility({ opacityProperty: true })) return null; const r = node.getBoundingClientRect(); return r.left >= Math.max(strip.left, 0) - 0.5 && r.right <= Math.min(strip.right, innerWidth) + 0.5 }
   const close = tab.nextElementSibling?.classList.contains('tab-close') ? tab.nextElementSibling : null
+  // Every part of the tab ends inside its content box, so nothing runs under the close button (it covers the right padding).
+  const contentRight = box.right - parseFloat(getComputedStyle(tab).paddingRight) + 0.5
+  const overflow = [...tab.children].filter(node => node.getBoundingClientRect().width > 0 && node.getBoundingClientRect().right > contentRight).map(node => node.className.baseVal ?? node.className)
   return { id: tab.dataset.pane, row, label: tab.getAttribute('aria-label'), dot: dot ? getComputedStyle(dot).backgroundColor : null,
+    overflow, nameWidth: tab.querySelector('.pane-tab-name').getBoundingClientRect().width,
     dotShown: onScreen(dot), markShown: onScreen(tab.querySelector('.tab-coordinator')), closeShown: onScreen(close),
     contrast: dot ? ratio(rgba(getComputedStyle(dot).backgroundColor).slice(0, 3), behind(dot.parentElement)) : null,
     inside: dotBox ? dotBox.width >= 6 && dotBox.left >= box.left && dotBox.right <= box.right + 0.5 && dotBox.top >= box.top && dotBox.bottom <= box.bottom : null,
@@ -135,21 +139,24 @@ async function main() {
       { width: 320, height: 640, touch: true, row: 'chat', stack: true, theme: 'light' },
       { width: 320, height: 640, touch: true, row: 'chat', stack: LONG, theme: 'light' },
       { width: 320, height: 640, touch: true, row: 'chat', stack: LONG, theme: 'dark' },
+      // The fullest open tab: no name of its own (so it shows its pane index), a "from" chip, a coordinator mark and a dot.
+      { width: 320, height: 640, touch: true, row: 'chat', stack: LONG, theme: 'light', marks: true },
       // Custom mid-grey layouts: every tab has a color, and the colors move away from the fixed sets.
       { width: 390, height: 844, touch: true, row: 'chat', stack: true, theme: 'light', look: custom(greyLayout('#888888', '#000000')), colors: { '%1': 'orange', '%2': 'red', '%3': 'yellow' } },
       { width: 390, height: 844, touch: true, row: 'chat', stack: true, theme: 'light', look: custom(greyLayout('#717171', '#ffffff')), colors: { '%1': 'red', '%2': 'purple', '%3': 'green' } },
     ]
-    for (const { width, height, touch, row, stack, theme, look, colors = COLOURS } of cases) {
+    for (const { width, height, touch, row, stack, theme, look, marks, colors = COLOURS } of cases) {
       const context = await browser.newContext({ viewport: { width, height }, hasTouch: touch, isMobile: touch, serviceWorkers: 'block' })
       const page = await context.newPage()
       try {
         const sessions = stack ? JSON.parse(JSON.stringify(stacked)) : fixture.sessions
         if (typeof stack === 'string') sessions.groups.$1[0].name = stack
+        if (marks) Object.assign(sessions.sessions[0], { pane_name: undefined, label: `${panes[0].label}:1.2`, from: { name: 'Release coordinator', id: '%9' } })
         await openPage(page, origin, sessions, theme, colors, look)
         if (stack) await page.getByRole('button', { name: new RegExp(typeof stack === 'string' ? stack : 'Parent of all') }).first().waitFor()
         await page.locator('[role="tab"][data-pane="%1"]:visible .tag-dot').first().waitFor()
         const tabs = await readTabs(page)
-        const label = `${width} px ${look ? `custom ${look.custom.theme.bg}` : theme}${stack ? ` in the stack "${typeof stack === 'string' ? stack : 'Parent of all'}"` : ''}`
+        const label = `${width} px ${look ? `custom ${look.custom.theme.bg}` : theme}${stack ? ` in the stack "${typeof stack === 'string' ? stack : 'Parent of all'}"` : ''}${marks ? ' with index and "from"' : ''}`
         if (process.env.SHOTS) await page.screenshot({ path: path.join(process.env.SHOTS, label.replace(/\W+/g, '-') + '.png') })
         for (const id of ['%1', '%2', '%3']) {
           const tab = tabs.find(item => item.id === id)
@@ -171,6 +178,10 @@ async function main() {
             // The phone row always draws the coordinator mark; squeeze-to-fit hides it on the open desktop tab (WorkspaceTabs.css).
             if ((stack && row === 'chat') || tab.markShown !== null) assert.ok(tab.markShown, `${label}: tab ${id} coordinator mark is on screen`)
             if (tab.closeShown !== null) assert.ok(tab.closeShown, `${label}: tab ${id} close button is on screen`)
+            if (row === 'chat') {  // the phone row: the name keeps a few letters, and the "from" chip gives way first
+              assert.deepEqual(tab.overflow, [], `${label}: tab ${id} parts end inside the tab, before its close button`)
+              assert.ok(tab.nameWidth >= 24, `${label}: tab ${id} name keeps ${tab.nameWidth.toFixed(0)} px, needs 24`)
+            }
           }
         }
         console.log(`PASS ${label} (${row} row)`)

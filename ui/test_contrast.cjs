@@ -105,6 +105,22 @@ const hsl = (h, s, l) => '#' + [0, 8, 4].map(n => { const k = (n + h / 30) % 12,
 const greys = Array.from({ length: 256 }, (_, v) => '#' + v.toString(16).padStart(2, '0').repeat(3))
 const hues = Array.from({ length: 12 }, (_, i) => [0.35, 0.45, 0.55, 0.65].map(l => hsl(i * 30, 0.45, l))).flat()
 for (const bg of ['#888888', '#717171', ...greys, ...hues]) { const t = customTheme(bg); dots(`custom layout on ${bg}`, t, custom(t)); checked++ }
+// The guarantee: when the layout's text reads (4.5:1) on all five surfaces, every dot reaches 3:1. Random layouts, fixed seed.
+let seed = 7
+const random = () => { seed = (seed + 0x6d2b79f5) | 0; let x = Math.imul(seed ^ (seed >>> 15), 1 | seed); x = (x + Math.imul(x ^ (x >>> 7), 61 | x)) ^ x; return ((x ^ (x >>> 14)) >>> 0) / 4294967296 }
+const anyHex = () => '#' + Math.floor(random() * 0x1000000).toString(16).padStart(6, '0')
+let readable = 0
+for (let i = 0; i < 1000000 && readable < 300; i++) {
+  const t = { bg: anyHex(), sidebar: anyHex(), surface: anyHex(), bubble: anyHex(), hover: anyHex(), text: anyHex() }
+  if (!SURFACES.every(key => contrast(t.text, t[key]) >= 4.5)) continue
+  readable++; dots(`random layout ${i}`, t, custom(t)); checked++
+}
+assert.equal(readable, 300, 'found 300 random layouts whose text reads on every surface')
+// The limit (B869): the importer checks text on bg and surface only. A white page with a #555555 sidebar imports, its text
+// fails on the sidebar, and no colour reaches 3:1 on both, so the dots stay under 3:1 there too.
+const split = { bg: '#ffffff', surface: '#ffffff', sidebar: '#555555', line: '#ffffff' }
+assert.ok(contrast('#000000', split.sidebar) < 4.5 && contrast('#ffffff', split.bg) < 4.5, 'no text colour reads on both')
+assert.throws(() => dots('white page, #555555 sidebar', split, custom(split)), /needs 3:1/)
 assert.throws(() => dots('custom #888888, fixed light set', customTheme('#888888'), tagLight), /red color dot on bg is 1\.47:1/)
 assert.throws(() => dots('custom #717171, fixed dark set', customTheme('#717171'), tagDark), /red color dot on bg is 2\.32:1/)
 
