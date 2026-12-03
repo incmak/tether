@@ -24,7 +24,8 @@ export function CommandCenterCard({ center, disabled, onAction }: { center: Comm
   const selectedKey = selected ? rowKey(selected.section, selected.row) : center.show_more?.selected ? 'more' : ''
   // The server opens a task only when the screen proves which task it is (the whole list on screen, a full and
   // unique name). It says why not, and the card shows that instead of offering a key that always fails.
-  const refusal = selected?.row.open_refusal ?? null
+  // With the cursor on Show more, the first row says why Open is off (B832: it is off on every row until B871).
+  const refusal = (selected ? selected.row.open_refusal : center.sections.flatMap(section => section.rows)[0]?.open_refusal) ?? null
   // Keep the marked row in view inside the list only: scrollIntoView would also scroll the dock past the filters.
   useEffect(() => {
     const box = list.current, row = box?.querySelector<HTMLElement>('[aria-current="true"]')?.closest('li')

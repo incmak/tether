@@ -20,7 +20,12 @@ TITLE = 'Agent command center'
 LOCK_TEXT = 'This conversation is open in another app'
 LOCK_NEXT = 'Close it there and press R to continue here.'
 LOCK_KEYS = '   r retry   f fork   ←/esc command center   ^c/q exit   ^t transcript'
-OPEN_REFUSAL = 'Tether cannot tell this task from another one here. Open it in the terminal view.'
+# Open is off on every list (B832 review rounds 3-6). Codex 0.172.0 opens the thread id under its cursor, and the
+# screen shows no id: a row's title, status and group are not task identity. Codex updates status and membership on
+# its own (agents_overview_threads.rs), so a same-title task can take the row's place on any list, complete or not,
+# with an equal digest. Its store cannot prove the count either (live rows without a store row, late renames). B871
+# restores Open with a verified thread id through a channel that does not use the screen.
+OPEN_REFUSAL = 'Codex shows no task ID here, so Tether cannot open a task safely. Open it in the terminal view.'
 FILTER_NAMES = ('All', 'Needs you', 'Working', 'Ready', 'Inactive')
 STATES = {'list', 'help', 'locked'}
 ROW_ACTIONS = {'select', 'open'}
@@ -168,38 +173,6 @@ def _column_index(text, column):
     return None
 
 
-def _open_refusal(center, target):
-    # ~/.codex/agents/ contains agent definitions. state_5.sqlite, the session index and rollouts
-    # store thread IDs, but the Codex 0.172.0 command center renders a name or preview without its ID.
-    # Codex acts on the thread id under its cursor. Behind "Show more" (and "Loading more…") a task with the same title
-    # can replace the visible row without changing the digest, and Codex's own store cannot prove the count: the list
-    # also holds live rows with no store row, and renames reach the screen late (B832 round 4 research, rust-v0.172.0
-    # agents_overview_discovery.rs and agents_overview_threads.rs). A filter hides tasks the same way: a status change
-    # can swap a shown task for a hidden twin. So Open needs the frame to show every task Codex has: no scroll marker,
-    # no Show more or Loading more…, every group complete ("k of n" only with k == n), the selected filter holding
-    # every task (its count equals All's), and as many task rows on screen as that count.
-    chips = center['filters']
-    shown = next((chip for chip in chips if chip['selected']), None)
-    everything = next((chip for chip in chips if chip['name'] == 'All'), None)
-    rows = sum(len(section['rows']) for section in center['sections'])
-    if (center['more_above'] or center['more_below'] or center['show_more'] is not None
-            or shown is None or everything is None or shown['count'] != everything['count'] or rows != shown['count']
-            or any(section['count'] != len(section['rows']) or section['total'] != section['count']
-                   for section in center['sections'])):
-        return OPEN_REFUSAL
-    name = target['name']
-    matches = [row for section in center['sections'] if section['title'] == target['section']
-               for row in section['rows'] if row['name'] == name]
-    if name.endswith('…') or len(matches) > 1:
-        return OPEN_REFUSAL
-    if matches:
-        row = matches[0]
-        details = center['details']
-        if row['truncated'] or (row['selected'] and details is not None and details['title'] != name):
-            return OPEN_REFUSAL
-    return None
-
-
 def _list(rows, group, filters, footer):
     head = HEADER.fullmatch(rows[3][0])
     if head is None:
@@ -282,7 +255,7 @@ def _list(rows, group, filters, footer):
                     show_more=show_more, details=details, back=bool(footer[1]))
     for section in sections:
         for row in section['rows']:
-            row['open_refusal'] = _open_refusal(center, {'section': section['title'], 'name': row['name']})
+            row['open_refusal'] = OPEN_REFUSAL
     return center
 
 
@@ -409,7 +382,6 @@ def act(entry, body, run=subprocess.run, sleep=time.sleep):
     """Run one verified card action. The caller holds SEND_LOCK and has verified the pane."""
     action = body['action']
     state = body['state']
-    digest = body.get('digest')
 
     def changed(reason):
         version = terminal_input._agent_version(entry)
@@ -425,11 +397,6 @@ def act(entry, body, run=subprocess.run, sleep=time.sleep):
             raise changed(f'The agent command center did not match what Tether reads ({result})')
         if state != result['state']:
             raise changed('The agent command center changed. Review the screen before trying again')
-        if action == 'open' and state == 'list':
-            if refusal := _open_refusal(result, body['row']):
-                raise changed(refusal)
-            if digest is not None and digest.lower() != result['digest']:
-                raise changed('The task list changed. Pick the task again.')
         return result
 
     def send_key(key):
@@ -488,17 +455,18 @@ def act(entry, body, run=subprocess.run, sleep=time.sleep):
 
     def left_center(result, screen):
         if isinstance(result, dict):
-            # Open can land on the lock screen; Retry shows it again while the other app still holds the task.
-            return result['state'] == 'locked' and action in ('open', 'retry')
+            # Retry shows the lock screen again while the other app still holds the task.
+            return result['state'] == 'locked' and action == 'retry'
         plain = prompt_actions.plain(screen)
         lines = plain.splitlines()
-        # Open can first ask for the folder ("Working directory · resume"); New in an untrusted folder asks to
-        # trust it. Both are numbered menus that the menu card answers.
+        # New in an untrusted folder asks to trust it; Retry and Fork can ask for the folder. The menu card answers.
         return terminal_input.codex_composer_ready(plain) or (
-            action in ('open', 'new', 'retry', 'fork') and bool(terminal_input.menu_open('codex', lines)))
+            action in ('new', 'retry', 'fork') and bool(terminal_input.menu_open('codex', lines)))
 
     if entry['agent'] != 'codex':
         raise changed('The agent command center requires a Codex pane')
+    if action == 'open':
+        raise changed(OPEN_REFUSAL)  # before any capture or key; an older card can still send it
     center = check(_parse(capture()))
     if state == 'locked' and action in LOCK_ACTIONS:
         expected = (lambda result, _: isinstance(result, dict) and result['state'] == 'list') if action == 'center' else left_center
@@ -538,9 +506,9 @@ def act(entry, body, run=subprocess.run, sleep=time.sleep):
             return at == (0 if body['direction'] == 'Up' else len(rows) - 1) and rows[at][0] != edge
 
         step(body['direction'], scrolled)
-    elif action in ROW_ACTIONS or action == 'more':
+    elif action == 'select' or action == 'more':
         row = body.get('row')
-        target = (row['section'], row['name'], row['occurrence']) if action in ROW_ACTIONS else None
+        target = (row['section'], row['name'], row['occurrence']) if action == 'select' else None
 
         def loading(result):
             # Codex 0.172.0 shows "Loading more…" while a page loads; a key then would queue behind it. Refuse before
@@ -556,17 +524,10 @@ def act(entry, body, run=subprocess.run, sleep=time.sleep):
         positions = _positions(center)
         if (target, True) not in positions:
             raise changed('The task list changed. Pick the task again.')
-        if action == 'open':
-            details = center['details']
-            identity = body.get('identity')
-            if identity is not None and (details is None or details['identity'] != identity.lower()):
-                raise changed('The task details changed. Pick the task again.')
-            step('Enter', left_center, leaving=True)
-        else:
-            before = [chip['count'] for chip in center['filters']]
-            step('Enter', lambda result: not (result['show_more'] or {}).get('loading') and (
-                result['digest'] != center['digest'] or result['show_more'] is None
-                or any(chip['count'] > old for chip, old in zip(result['filters'], before))))
+        before = [chip['count'] for chip in center['filters']]
+        step('Enter', lambda result: not (result['show_more'] or {}).get('loading') and (
+            result['digest'] != center['digest'] or result['show_more'] is None
+            or any(chip['count'] > old for chip, old in zip(result['filters'], before))))
     elif action == 'new':
         details = center['details']
         marked_task = any(row_key is not None and selected for row_key, selected in _positions(center))
