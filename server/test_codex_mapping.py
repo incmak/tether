@@ -383,6 +383,16 @@ class CodexDaemonBindingTests(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, 'could not check'):
                 terminal_input.verify_codex(dict(entry, thread=DAEMON), self.run_tmux)
 
+    def test_send_check_uses_the_current_open_rollout_without_a_pane_scan(self):
+        self.db.execute("UPDATE threads SET rollout_path='/r/rollout-gamma.jsonl' WHERE id=?", (GAMMA,))
+        entry = {'id': '%11', 'owner_pid': 11, 'thread': GAMMA, 'codex_binding': 'open'}
+        with patch.object(procinfo, 'fd_targets', return_value=[('7', '/r/rollout-gamma.jsonl')]), \
+                patch.object(agents, 'codex_recheck') as recheck:
+            terminal_input.verify_codex(entry, self.run_tmux)
+            with self.assertRaisesRegex(terminal_input.ConversationChanged, 'Codex conversation changed'):
+                terminal_input.verify_codex(dict(entry, thread=DAEMON), self.run_tmux)
+            recheck.assert_not_called()
+
     def test_a_missing_title_never_lets_the_resume_argument_send(self):
         self.argv[11] = [b'codex', b'resume', DAEMON.encode()]
         entry = {'id': '%11', 'owner_pid': 11, 'process_start': '50000', 'cwd': '/srv/u/Documents', 'thread': DAEMON}
