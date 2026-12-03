@@ -111,14 +111,20 @@ def _matches(chat, entries):
 def resolve(chat, *, runtime):
     if not isinstance(chat, str) or not chat.strip():
         raise notes.NotesError('Use a chat name.')
-    matches = _matches(chat, runtime.entries())
+    wanted = notes.spoken_chat_names(chat)
+    matches = [entry for entry in runtime.entries() if entry.get('agent') in AGENT_NAMES
+               and notes.PANE.fullmatch(entry['id']) and notes.spoken_form(_chat_name(entry)) in wanted]
+    if not matches:
+        raise notes.NotesError(f'No chat called {chat}.', 404)
     if len(matches) > 1:
         names = ', '.join(_chat_name(entry) for entry in matches)
         raise notes.NotesError(f'Several chats are called {chat}: {names}. Which one?', 409)
-    if matches and (thread := helper_tabs.verified_thread(matches[0])):
-        entry = matches[0]
-        return {'pane': entry['id'], 'thread': thread, 'name': _chat_name(entry), 'agent': entry['agent']}
-    raise notes.NotesError(f'No chat called {chat}.', 404)
+    entry = matches[0]
+    name = _chat_name(entry)
+    thread = helper_tabs.verified_thread(entry)
+    if thread is None:
+        raise notes.NotesError(f'Tether cannot confirm the conversation in {name} yet, so nothing was sent.', 409)
+    return {'pane': entry['id'], 'thread': thread, 'name': name, 'agent': entry['agent']}
 
 
 def _topic(data, topic_id, *, open_only=False):

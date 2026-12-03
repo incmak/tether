@@ -518,19 +518,17 @@ def voice_name(env):
 
 
 APPROVAL_BINDING_FIELDS = ('pane', 'ticket')
+SEND_BINDING_FIELDS = ('pane', 'thread')
+OUTDATED_PAGE = 'This page is out of date. Reload Tether, then ask again.'
 
 
 def approval_target(approvals, chat):
     """Resolve a named approval as Live.tsx's approvalTarget does."""
     if approvals is None:
-        return 'This page is out of date. Reload Tether, then ask again.'
+        return OUTDATED_PAGE
 
-    def spoken_form(text):
-        return ' '.join(''.join(c if c.isalnum() else ' ' for c in text.lower()).split())
-
-    full = spoken_form(chat)
-    stripped = re.sub(r' (pane|chat|tab|session)$', '', full.removeprefix('the '))
-    matches = [entry for entry in approvals if spoken_form(entry['chat']) in (full, stripped)]
+    names = friday_notes.spoken_chat_names(chat)
+    matches = [entry for entry in approvals if friday_notes.spoken_form(entry['chat']) in names]
     if len(matches) == 1:
         return tuple(matches[0][field] for field in APPROVAL_BINDING_FIELDS)
     if matches:
@@ -540,13 +538,19 @@ def approval_target(approvals, chat):
     return f'No chat called {chat} is waiting for approval. Waiting: {waiting}.'
 
 
-def approval_binding(target):
+def valid_binding(target):
     return isinstance(target, tuple) and len(target) == 2 and all(isinstance(s, str) and s for s in target)
 
 
-def approval_tool_args(args):
-    """The approval binding comes from Friday, never from the model."""
-    return {key: value for key, value in args.items() if key not in APPROVAL_BINDING_FIELDS}
+def unbound_tool_args(name, args):
+    """Only Friday provides approval and send bindings."""
+    if name == 'answer_approval':
+        fields = APPROVAL_BINDING_FIELDS
+    elif name in SEND_TOOLS:
+        fields = SEND_BINDING_FIELDS
+    else:
+        return args
+    return {key: value for key, value in args.items() if key not in fields}
 
 
 @dataclass(frozen=True)
@@ -568,15 +572,17 @@ class SendProposal:
     cue_given: bool = False
     ask_plain_yes: bool = False
     draft_shown: bool = False
+    requested_chat: str = ''
 
     @classmethod
-    def from_args(cls, name, args, turn, *, target=()):
+    def from_args(cls, name, args, turn, *, target=(), requested_chat=''):
         if name == 'new_chat':
             return cls(name, args.get('name') or '', args['prompt'], turn,
                        target=(args['agent'], args.get('project') or ''))
         key = {'send_to_chat': 'prompt', 'backlog_send': 'item', 'answer_approval': 'decision'}[name]
         return cls(name, str(args.get('chat') or ''), str(args.get(key) or ''), turn,
-                   attach=name == 'send_to_chat' and bool(args.get('attach_call')), target=target)
+                   attach=name == 'send_to_chat' and bool(args.get('attach_call')), target=target,
+                   requested_chat=requested_chat)
 
     @property
     def key(self):
@@ -586,6 +592,10 @@ class SendProposal:
 
     def live(self, user_turn):
         return 1 <= user_turn - self.turn <= 2
+
+    def matches_chat(self, chat):
+        chat = chat.strip().casefold()
+        return bool(chat) and chat in (self.chat.strip().casefold(), self.requested_chat.strip().casefold())
 
     def follows(self, previous):
         previous = previous.strip()
@@ -1324,17 +1334,19 @@ def confirmed_args(name, args, last_user_text, previous_assistant, pending=None,
         if not prompt_proposal_matches(args, pending):
             return args
         return dict(args, **dict(zip(DRAFT_GRANT_FIELDS, pending.target[:4])))
-    chat = str(args.get('chat') or '').strip()
-    if chat.casefold() != pending.chat.strip().casefold():
-        return args
-    # The browser resolves a chat by its own rules ("STRASSE" is not "Straße"): send the name the user heard.
-    args = dict(args, chat=pending.chat)
+    chat = str(args.get('chat') or '')
     if name == 'answer_approval':
+        if chat.strip().casefold() != pending.chat.strip().casefold():
+            return args
+        args = dict(args, chat=pending.chat)
         # Only a valid decision is rewritten; a malformed call stays malformed and check_tool refuses it.
         decision = args.get('decision')
-        if isinstance(decision, str) and decision in APPROVAL_READBACK_START and approval_binding(pending.target):
+        if isinstance(decision, str) and decision in APPROVAL_READBACK_START and valid_binding(pending.target):
             return dict(args, decision=pending.payload, **dict(zip(APPROVAL_BINDING_FIELDS, pending.target)))
         return args
+    if not pending.matches_chat(chat) or not valid_binding(pending.target):
+        return args
+    args = dict(args, chat=pending.chat, **dict(zip(SEND_BINDING_FIELDS, pending.target)))
     if name == 'send_to_chat':
         # Keep a changed attachment visible to check_tool so either mismatch fails consent.
         if bool(args.get('attach_call')) != pending.attach:
@@ -1515,7 +1527,7 @@ def check_tool(name, args, source, last_user_text, used, previous_assistant='', 
         bound = (live and pending.name == name and pending.heard and pending.follows(previous_assistant)
                  and str(args.get('chat') or '').strip() == pending.chat.strip()
                  and decision == pending.payload and confirms(pending, last_user_text)
-                 and approval_binding(pending.target)
+                 and valid_binding(pending.target)
                  and tuple(args.get(field) for field in APPROVAL_BINDING_FIELDS) == pending.target)
         if not bound:
             if '?' in previous_assistant and SEND_WORDS.search(previous_assistant):
@@ -1557,14 +1569,15 @@ def check_tool(name, args, source, last_user_text, used, previous_assistant='', 
         return 'This asks about a reply; call read_last_reply.'
     if name in SEND_TOOLS:
         payload = str(args.get('prompt' if name == 'send_to_chat' else 'item', ''))
-        chat = str(args.get('chat', '')).strip().casefold()
-        # A yes confirms the one send Friday proposed: the same tool and chat, and the read-back text exactly.
-        proposal_matches = (has_proposal and name == pending.name and chat == pending.chat.strip().casefold()
+        chat = str(args.get('chat') or '')
+        matches_readback = (has_proposal and name == pending.name and pending.matches_chat(chat)
                             and attach == pending.attach and binds(payload, pending.payload))
+        proposal_matches = (matches_readback and valid_binding(pending.target)
+                            and tuple(args.get(field) for field in SEND_BINDING_FIELDS) == pending.target)
         confirmed = proposal_matches and confirms(pending, last_user_text)
         if attach and not (CALL_LOG_INTENT.search(last_user_text) or confirmed):
             # The heard proposal already carries the transcript; an unclear yes to it gets a fresh read-back.
-            return READBACK_REQUIRED if proposal_matches else CALL_NOT_REQUESTED
+            return READBACK_REQUIRED if matches_readback else CALL_NOT_REQUESTED
         if suggestions:
             normalized_payload = norm(payload)
             normalized_speech = norm(last_user_text)
@@ -2748,11 +2761,10 @@ def runtime_types():
             if not ack:
                 return None
             if call.name in SEND_TOOLS:
-                self.readback_budget.reset(SendProposal.from_args(call.name, call.args, 0))
-                if (run.proposal is not None and run.proposal.heard
-                        and run.proposal is self.session.pending_proposal):
+                if run.proposal is not None and run.proposal is self.session.pending_proposal:
+                    self.readback_budget.reset(run.proposal)
                     self.session.readback_debt = False
-                self.session.pending_proposal = None
+                    self.session.pending_proposal = None
             if (call.response.turn == getattr(self.session, 'turn', None)
                     and frame.properties is None and frame.run_llm is None):
                 if call.response.call_count == 1:
@@ -3193,8 +3205,7 @@ def runtime_types():
             if run and (run.declined or run.proposal is getattr(self.session, 'pending_proposal', None)):
                 proposal = run.proposal
             name = params.function_name
-            if name == 'answer_approval':
-                params.arguments = approval_tool_args(params.arguments)
+            params.arguments = unbound_tool_args(name, params.arguments)
             if run:
                 params.arguments = confirmed_args(params.function_name, params.arguments, run.last_user_text,
                                                   run.previous_assistant, proposal, run.user_turn)
@@ -3290,6 +3301,30 @@ def runtime_types():
                                 await params.result_callback({'error': target})
                                 return
                             proposal = SendProposal.from_args(name, params.arguments, run.user_turn, target=target)
+                        elif name in SEND_TOOLS:
+                            chat = str(params.arguments['chat'])
+                            try:
+                                if getattr(self.session, 'send_binding', False) is not True:
+                                    raise friday_notes.NotesError(OUTDATED_PAGE)
+                                dest = await asyncio.to_thread(resolve_friday_target, chat)
+                                if (run is not self.tool_run
+                                        or (response and response.turn != getattr(self.session, 'turn', None))):
+                                    await params.result_callback({'error': READBACK_REQUIRED})
+                                    return
+                                if name == 'backlog_send' and dest['agent'] not in ('claude', 'codex'):
+                                    raise friday_notes.NotesError(
+                                        f"{dest['name']} is not a Claude or Codex chat, so the backlog item was not sent.")
+                            except friday_notes.NotesError as exc:
+                                run.failed_action = True
+                                run.failed_reason = str(exc)
+                                await params.result_callback({'error': run.failed_reason})
+                                return
+                            if run.readback_spoken:
+                                await params.result_callback({'error': READBACK_REQUIRED}, properties=properties)
+                                return
+                            proposal = SendProposal.from_args(name, dict(params.arguments, chat=dest['name']),
+                                                              run.user_turn, requested_chat=chat,
+                                                              target=(dest['pane'], dest['thread']))
                         else:
                             proposal = SendProposal.from_args(name, params.arguments, run.user_turn)
                         run.readback_spoken = True
@@ -3954,6 +3989,7 @@ class Session:
                 print('Friday net ' + json.dumps(stats, separators=(',', ':')), file=sys.stderr, flush=True)
         elif kind == 'state':
             state = json.loads(json.dumps(data))
+            self.send_binding = state.pop('send_binding', False) is True
             self.approvals = None
             if 'approvals' in state:
                 entries = state.pop('approvals')
