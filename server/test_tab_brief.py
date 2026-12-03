@@ -326,6 +326,13 @@ class StoreAndBriefer(unittest.TestCase):
                                               lambda e: {'state': 'Working'}))
         self.assertEqual(self.made, [])
 
+    def test_observe_skips_canary_when_its_turn_finishes(self):
+        self.briefer._start = lambda: None
+        for finished in (None, 100):
+            self.briefer.observe([entry(canary=True)], mock.Mock(), lambda e: finished, mock.Mock(), self.apply, lambda: True)
+        self.assertFalse(self.briefer.queue)
+        self.assertFalse(self.briefer.seen)
+
     def test_observe_skips_helpers_shells_and_known_threads(self):
         self.store.update(OTHER, state='done')
         entries = [entry(role='advisor'), entry(agent='shell', pane='%6'), entry(thread=OTHER, pane='%7'),
