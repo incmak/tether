@@ -739,6 +739,7 @@ class OutcomeCache(unittest.TestCase):
     def setUp(self):
         self.folder = Path(self.enterContext(tempfile.TemporaryDirectory()))
         self.enterContext(patch.object(history, '_states', type(history._states)()))
+        self.enterContext(patch.object(history, '_last_thrash_warning', None))
 
     def fixture(self, agent):
         path = Path(__file__).parent / 'fixtures' / 'coordinator_failed' / f'{agent}.jsonl'

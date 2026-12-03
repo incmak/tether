@@ -60,7 +60,11 @@ class HistoryCache(unittest.TestCase):
 
     def test_default_cache_covers_200_transcripts(self):
         paths = self.transcripts(200)
-        with patch('sys.stderr'), patch.object(history, 'advance', wraps=history.advance) as advance:
+        with patch.dict(os.environ):
+            os.environ.pop('TETHER_HISTORY_CACHE_ENTRIES', None)
+            default = history._cache_entries()  # the real default, not a value the test run inherits
+        with patch.object(history, 'MAX_FILES', default), patch('sys.stderr'), \
+                patch.object(history, 'advance', wraps=history.advance) as advance:
             for path in paths:
                 history.read(path, list, lambda state, index, record: state.append(record))
             self.assertEqual(sum(call.args[1] is None for call in advance.call_args_list), 200)
@@ -117,6 +121,17 @@ class HistoryCache(unittest.TestCase):
             for path in paths[:3]:
                 history.read(path, dict, lambda *_: None)
             self.assertEqual(stderr.getvalue().splitlines(), [warning, warning, warning])
+
+    def test_failed_warning_write_keeps_the_read(self):
+        paths = self.transcripts(3)
+        broken = io.StringIO()
+        broken.close()  # print raises ValueError on a closed stream, like a closed pipe raises OSError
+        with patch.object(history, 'MAX_FILES', 2), patch.object(history, 'time') as clock, patch('sys.stderr', broken):
+            clock.monotonic.return_value = 0
+            for path in paths:
+                self.assertEqual(history.read(path, list, lambda state, index, record: state.append(record)),
+                                 [{'text': 'message'}])
+        self.assertEqual(list(history._states), list(map(str, paths[1:])))
 
     def test_history_cache_env_override(self):
         name = 'TETHER_HISTORY_CACHE_ENTRIES'

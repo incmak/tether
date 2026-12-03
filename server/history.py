@@ -147,6 +147,7 @@ def read(path, fresh, consume, trim=None, *, namespace=None, with_offset=False):
     path = str(path)
     key = path if namespace is None else (path, namespace)
     trim = keep_tail if trim is None else trim  # looked up now, so it can be replaced; pass False to disable
+    warn = None
     with _lock_for(path):
         cached = advance(path, _states.get(key), fresh, consume, trim, with_offset=with_offset)
         if cached is None:
@@ -160,10 +161,16 @@ def read(path, fresh, consume, trim=None, *, namespace=None, with_offset=False):
                 _, oldest = _states.popitem(last=False)
                 if (now - oldest['last_used'] < _THRASH_INTERVAL
                         and (_last_thrash_warning is None or now - _last_thrash_warning >= _THRASH_INTERVAL)):
-                    _last_thrash_warning = now
-                    print(f'Warning: transcript cache evicted a recently used entry at its ceiling of {MAX_FILES}. '
-                          'Set TETHER_HISTORY_CACHE_ENTRIES to raise the ceiling.', file=sys.stderr)
-        return cached['state']
+                    _last_thrash_warning = now  # reserve the one warning of this interval; write it after the locks
+                    warn = (f'Warning: transcript cache evicted a recently used entry at its ceiling of {MAX_FILES}. '
+                            'Set TETHER_HISTORY_CACHE_ENTRIES to raise the ceiling.')
+        state = cached['state']
+    if warn:
+        try:  # a slow or closed log must not block other reads or fail this one
+            print(warn, file=sys.stderr)
+        except (OSError, ValueError):
+            pass
+    return state
 
 
 def forget():
