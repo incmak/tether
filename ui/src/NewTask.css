@@ -34,8 +34,8 @@
 /* Four starters (New session) need about 340 px in one row. A narrower row shows them in two columns over the
    whole row. The query reads the row itself, so it holds for the phone sheet and the popover at any viewport. */
 @container task-foot (max-width: 359px) {
-  .task-agents:has(> :nth-child(4)) { display: grid; grid-template-columns: 1fr 1fr; flex: 1 1 100%; }
-  .task-agents:has(> :nth-child(4)) button { justify-content: center; }
+  .task-foot .task-agents:has(> :nth-child(4)) { display: grid; grid-template-columns: 1fr 1fr; flex: 1 1 100%; }
+  .task-foot .task-agents:has(> :nth-child(4)) button { justify-content: center; }
 }
 .task-foot .task-agents { margin: 0; flex: none; }
 .task-foot .composer-status:empty { display: none; }
