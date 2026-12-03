@@ -1647,6 +1647,49 @@ class ReviewFolderTests(unittest.TestCase):
         # A readlink has no descriptor to check. The snapshot can contain the replacement target.
         self.assertIn(fallback, (row_key, deep_key))
 
+    def test_git_entry_write_during_read_is_a_known_limit(self):
+        """Threat model (B524, Mak 2026-12-03): a race that needs write access to the repository is a known limit,
+        not a bug. A commondir rewritten in place, or the file behind an unchanged commondir symlink replaced, after
+        the first lstat keeps every name and inode that the read checks, so the read takes the new state. The
+        fallback then binds the checkout that Git names after the write (here the enclosing one), not a mix of two
+        states. If a later change refuses this write, update this test and the threat model in the work notes."""
+        gate = server.commit_gate
+        for layout, name in (('absolute', 'commondir'), ('commondir-link', 'commondir-value')):
+            with self.subTest(layout=layout):
+                outer, nested, row_key = self.nested_gate_row(f'limit-{layout}')
+                sub = nested / 'subdir'
+                root = outer / 'race-data'
+                dot_git, names = git_entry_race_layout(root, layout, sub / '.git')
+                path = names[name]
+                replacement = make_git_entry_replacement(root, name, path)
+                before = gate._read_git_entry(str(dot_git))
+                self.assertFalse(gate.passed_over(before))
+                self.assertEqual(self.git('rev-parse', '--absolute-git-dir', cwd=sub), str(dot_git))
+
+                def rewrite_in_place(path=path, replacement=replacement):
+                    inode = path.stat().st_ino
+                    path.write_bytes(replacement.read_bytes())  # O_TRUNC keeps the inode
+                    self.assertEqual(path.stat().st_ino, inode)
+
+                if layout == 'absolute':
+                    change = rewrite_in_place
+                else:
+                    def change(path=path, replacement=replacement):
+                        swap_git_object(path, replacement)
+                calls = GitEntryCalls(after_git_call('lstat', names['commondir']), change)
+                row = {'folder': str(outer), 'git_dir': dict(zip(('path', 'dev', 'ino'), row_key))}
+                with inject_git_entry_read(dot_git, calls) as snapshots:
+                    fallback = server._fallback_git_dir(str(sub), row)
+
+                self.assertIsNotNone(calls.injected, 'The write point must be reached')
+                after = gate._read_git_entry(str(dot_git))
+                self.assertTrue(gate.passed_over(after))
+                self.assertEqual(snapshots, [after])
+                self.assertEqual(self.git('rev-parse', '--absolute-git-dir', cwd=sub), str(nested / '.git'))
+                self.assertEqual(fallback, gate.live_git_dir_key(str(sub)))
+                self.assertEqual(fallback[0], str(nested / '.git'))
+                self.assertNotEqual(fallback, row_key)
+
     def test_git_entry_replacement_sweep(self):
         gate = server.commit_gate
         counts = Counter()

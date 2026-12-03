@@ -1460,6 +1460,9 @@ def _read_git_entry(dot_git):
     - ('other', (dev, ino), ()) for another type, which is not opened;
     - ('unreadable', None, ()), also when the read cannot confirm that each value comes from the object it first saw
       at that name (B524, see _git_markers).
+    Threat model (B524): a race that needs write access to the repository is a known limit, not a bug. A write that
+    keeps each checked name and inode (commondir or HEAD rewritten in place, the file behind a symlink replaced) is
+    read as the new state.
     An identity is (real path, dev, ino) of an open directory. The file stays open while its Git directory is opened,
     and must still be the entry at dot_git afterwards, so a gitfile replaced between the reads does not match."""
     try:
