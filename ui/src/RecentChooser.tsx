@@ -13,6 +13,7 @@ import type { Session } from './Sidebar'
 import { MenuRadios } from './TabMenus'
 import { taskChildren, taskState, taskStateLabel } from './taskTree'
 import { WorkspaceTabIcon } from './WorkspaceTab'
+import type { StartWorkspaceHold } from './useWorkspaceHold'
 
 const below = (button: HTMLButtonElement): Anchor => {
   const box = button.getBoundingClientRect()
@@ -86,9 +87,10 @@ function RecentDropdown({ panes, sessions, selected, onOpen, onRemove, at, onClo
   </PopMenu>
 }
 
-export function RecentChooser({ mode, stripOpen, onToggleStrip, onMode, buttonRef, ...items }: RecentItems & {
+export function RecentChooser({ mode, stripOpen, onToggleStrip, onMode, buttonRef, onHold, ...items }: RecentItems & {
   mode: RecentMode; stripOpen: boolean; onToggleStrip: () => void; onMode: (mode: RecentMode) => void
   buttonRef: RefObject<HTMLButtonElement | null>
+  onHold?: StartWorkspaceHold
 }) {
   const [popup, setPopup] = useState<{ kind: 'tabs' | 'mode'; at: Anchor } | null>(null)
   const touch = useRef<{ id: number; x: number; y: number; started: number } | null>(null)
@@ -119,6 +121,12 @@ export function RecentChooser({ mode, stripOpen, onToggleStrip, onMode, buttonRe
       }}
       onPointerDown={event => {
         skipClick.current = false
+        touch.current = null
+        if (onHold) {
+          const button = event.currentTarget
+          onHold(event, { open: at => openModes(button, at) })
+          return
+        }
         if (event.pointerType === 'touch' && event.isPrimary) touch.current = {
           id: event.pointerId, x: event.clientX, y: event.clientY, started: performance.now(),
         }

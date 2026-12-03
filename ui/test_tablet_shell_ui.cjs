@@ -4,7 +4,7 @@ const http = require('node:http')
 const { mkdir, readFile } = require('node:fs/promises')
 const path = require('node:path')
 const { test } = require('node:test')
-const { getBrowser, prefsStore, serveLocal, shotsDir, emptyApiFixtures } = require('./browser_test_helper.cjs')
+const { getBrowser, prefsStore, serveLocal, shotsDir, emptyApiFixtures, pageCdp } = require('./browser_test_helper.cjs')
 
 const DIST = path.resolve(process.env.DIST || path.join(__dirname, 'dist'))
 const SHOTS = shotsDir('tablet-shell')
@@ -186,8 +186,8 @@ async function assertFocusRings(page, controls) {
   await page.evaluate(() => document.activeElement.blur())
 }
 
-async function screenBounds(screen, x, height = 768) {
-  await boxWhen(screen, { x, y: 0, width: 1200 - x, height })
+async function screenBounds(screen, x, height = 768, top = 0) {
+  await boxWhen(screen, { x, y: top, width: 1200 - x, height: height - top })
 }
 
 test('tablet shell destinations, panel, shared usage, and scroll at keyboard height', async t => {
@@ -253,7 +253,7 @@ test('tablet shell destinations, panel, shared usage, and scroll at keyboard hei
     assert.ok(overlap >= 3 && overlap <= 6, 'the badge overlaps the right edge of the icon')
     assert.ok(badge.y < icon.y && badge.y + badge.height > icon.y, 'the badge sits on the top corner')
   }
-  await screenBounds(chat, 60)
+  await screenBounds(chat, 60, 768, 40)
   await page.screenshot({ path: path.join(SHOTS, 'tablet-panel-closed.png') })
   await page.reload()
   await visible(rail)
@@ -377,7 +377,7 @@ test('tablet shell destinations, panel, shared usage, and scroll at keyboard hei
   await page.keyboard.press('Escape')
   await hidden(page.locator('dialog.preferences'))
 
-  await page.setViewportSize({ width: 1023, height: 768 })
+  await page.setViewportSize({ width: 932, height: 430 })
   await visible(page.locator('.app-shell.phone-tabs > .phone-tabbar'))
   assert.equal(await rail.count(), 0)
   await page.setViewportSize({ width: 1024, height: 768 })
@@ -685,7 +685,7 @@ test('tablet sessions panel meets the board grid and tree geometry with touch', 
   await visible(panel)
   if (await sessions.getAttribute('aria-pressed') === 'false') await sessions.tap()
   await visible(directTask)
-  const touch = await context.newCDPSession(page)
+  const touch = pageCdp(page)
   const sendTouch = (type, touchPoints = []) => touch.send('Input.dispatchTouchEvent', { type, touchPoints })
   const pressRow = async row => {
     await row.scrollIntoViewIfNeeded()
@@ -811,16 +811,18 @@ function chatGeometry(chat, expected = {}) {
     if (expected.viewport && (innerWidth !== expected.viewport[0] || innerHeight !== expected.viewport[1])) return false
     const rect = selector => root.querySelector(selector).getBoundingClientRect()
     const size = box => [box.width, box.height]
-    const header = rect('.chat-header'), tabs = rect('.pane-tabs'), form = rect('.chat-page .composer')
+    const header = rect('.chat-header'), form = rect('.chat-page .composer')
+    const row = root.closest('.workspace').querySelector('.workspace-tabs')
+    const tabs = row.getBoundingClientRect()
     const area = rect('.chat-page .composer-area'), send = rect('.chat-page .send-button')
     const tools = ['.search-toggle', '.terminal-toggle', '.keys-container > button']
     const style = selector => getComputedStyle(root.querySelector(selector))
     const details = root.querySelector('.chat-title > span')
     const sizes = {
-      header: header.height,
-      tabs: [tabs.height, tabs.bottom - header.bottom],
-      activeFill: style('.pane-tab-pill').backgroundColor,
-      chatFill: getComputedStyle(document.documentElement).backgroundColor,
+      header: header.height + tabs.height,
+      tabs: [tabs.height, header.top - tabs.bottom],
+      activeFill: getComputedStyle(row.querySelector('.workspace-tab-cell[data-current]')).backgroundColor,
+      toolFill: style('.chat-header').backgroundColor,
       tools: tools.map(selector => [size(rect(selector)), size(rect(selector + ' > svg'))]),
       toolGaps: [rect(tools[1]).left - rect(tools[0]).right, rect(tools[2]).left - rect(tools[1]).right, header.right - rect(tools[2]).right],
       details: [getComputedStyle(details).fontSize, getComputedStyle(details).textOverflow, details.scrollWidth > details.clientWidth],
@@ -836,7 +838,7 @@ function chatGeometry(chat, expected = {}) {
     if (expected.textWidth && sizes.textWidth !== expected.textWidth) return false
     if (expected.detailOverflow !== undefined && sizes.details[2] !== expected.detailOverflow) return false
     if (expected.header && sizes.header !== expected.header) return false
-    if (sizes.tabs[0] !== 34 || sizes.tabs[1] !== 0) return false
+    if (sizes.tabs[0] !== 40 || sizes.tabs[1] !== 0) return false
     return sizes
   }, expected)
 }
@@ -862,7 +864,7 @@ test('tablet chat shares one bar, expands the composer, and widens the closed-pa
   const { page, errors } = await openFixture(context, origin, single)
   const chat = page.locator('.compact-chat')
   const bar = chat.locator('.chat-header')
-  const details = bar.getByRole('button', { name: 'Session details: Claude · Idle · 13% · release-review', exact: true })
+  const details = bar.getByRole('button', { name: /^Session details: Review the release · Claude · Idle · 13% · release-review$/ })
   const panelToggle = page.locator('.tablet-rail-panel button')
   const form = chat.locator('.chat-page .composer')
   const input = form.locator('textarea')
@@ -871,7 +873,7 @@ test('tablet chat shares one bar, expands the composer, and widens the closed-pa
   await visible(form.getByRole('button', { name: /2 agents/ }))
   await visible(bar.getByRole('button', { name: /^Waiting on you/ }))
   await visible(bar.getByRole('button', { name: 'Pin to side tab' }))
-  await visible(bar.getByRole('tablist'))
+  await visible(page.locator('.workspace-tabs').getByRole('tablist'))
   await visible(bar.locator('.agent-status-chip'))
   await visible(bar.locator('.pins-status-chip'))
   await hidden(chat.locator('.group-row'))
@@ -882,7 +884,7 @@ test('tablet chat shares one bar, expands the composer, and widens the closed-pa
       return [box.height, getComputedStyle(chip).fontSize, box.right <= search.left]
     })
   })
-  assert.deepEqual(statusSizes, Array(3).fill([28, '12px', true]))
+  assert.deepEqual(statusSizes, Array(3).fill([32, '12px', true]))
   await hidden(bar.locator('.group-switch'))
   assert.equal(await page.locator('.agent-bubble, [data-gutter]').count(), 0)
   const agents = bar.locator('.agent-status-chip')
@@ -890,14 +892,14 @@ test('tablet chat shares one bar, expands the composer, and widens the closed-pa
   assert.equal((await agents.textContent()).trim(), '1 · 1')
   assert.equal((await pins.textContent()).trim(), '1')
   await visible(bar.getByRole('heading', { level: 1, name: 'Review the release', exact: true }))
-  assert.equal((await details.textContent()).trim(), 'Claude · Idle · 13% · release-review')
+  assert.equal((await details.locator('span').textContent()).trim(), 'Claude · Idle · 13% · release-review')
   assert.ok(await form.getByRole('button', { name: 'Send message' }).isDisabled())
   await boxWhen(form, { height: 54 })
-  const open = await chatGeometry(chat, { header: 40, detailOverflow: false })
-  assert.equal(open.header, 40)
-  assert.deepEqual(open.tabs, [34, 0])
-  assert.equal(open.activeFill, open.chatFill)
-  assert.deepEqual(open.tools, Array(3).fill([[40, 40], [20, 20]]))
+  const open = await chatGeometry(chat, { header: 76, detailOverflow: false })
+  assert.equal(open.header, 76)
+  assert.deepEqual(open.tabs, [40, 0])
+  assert.equal(open.activeFill, open.toolFill)
+  assert.deepEqual(open.tools, Array(3).fill([[32, 32], [20, 20]]))
   assert.deepEqual(open.toolGaps, [0, 0, 10])
   assert.deepEqual(open.details, ['12px', 'ellipsis', false])
   assert.equal(open.overflow, false)
@@ -905,11 +907,11 @@ test('tablet chat shares one bar, expands the composer, and widens the closed-pa
   assert.equal(open.form[1], 54)
   assert.deepEqual(open.spacing, [2, 8, 7, 7, 7])
   assert.equal(open.inputFont, '15px')
-  assert.ok(open.scroller >= 660, `open message scroller: ${open.scroller}px`)
+  assert.ok(open.scroller >= 620, `open message scroller: ${open.scroller}px`)
   assert.deepEqual([0, 3, 4].map(index => open.composerControls[index][1]), Array(3).fill([40, 40]))
   assert.ok(open.composerControls.every(([x], i, items) => !i || x > items[i - 1][0]))
   await assertFocusRings(page, bar.locator('button'))
-  await bar.locator('.tab-add').press('Tab')
+  await page.locator('.workspace-tabs .tab-add').press('Tab')
   await focused(details)
   await details.blur()
 
@@ -926,7 +928,7 @@ test('tablet chat shares one bar, expands the composer, and widens the closed-pa
   assert.equal(closed.textWidth, 860)
   assert.equal(closed.form[0], 860)
   assert.equal(closed.area, 64)
-  assert.ok(closed.scroller >= 660, `closed message scroller: ${closed.scroller}px`)
+  assert.ok(closed.scroller >= 620, `closed message scroller: ${closed.scroller}px`)
   t.diagnostic(`1200×768 touch message scroller: ${open.scroller}px open, ${closed.scroller}px closed`)
   await panelToggle.evaluate(button => button.blur())
   for (const scheme of ['light', 'dark']) {
@@ -1061,8 +1063,8 @@ test('tablet chat shares one bar, expands the composer, and widens the closed-pa
   assert.ok((await chatGeometry(chat, { viewport: [1200, 491] })).scroller > 0)
   await page.setViewportSize({ width: 1024, height: 768 })
   const resized = await chatGeometry(chat, { viewport: [1024, 768] })
-  assert.ok([40, 80].includes(resized.header))
-  assert.deepEqual(resized.tabs, [34, 0])
+  assert.equal(resized.header, 76)
+  assert.deepEqual(resized.tabs, [40, 0])
   assert.equal(resized.overflow, false)
   assert.deepEqual(errors, [])
   await page.close()
@@ -1073,7 +1075,7 @@ test('tablet chat shares one bar, expands the composer, and widens the closed-pa
   longStack.preferences.sidePins = []
   const capped = await openFixture(context, origin, longStack)
   await capped.page.setViewportSize({ width: 1024, height: 768 })
-  const cappedSwitch = capped.page.locator('.compact-chat .group-switch')
+  const cappedSwitch = capped.page.locator('.workspace-tabs .stack-pill').first()
   await measureWhen(cappedSwitch, ({ node }) => {
     const name = node.querySelector('.group-name')
     return innerWidth === 1024 && node.getBoundingClientRect().width <= 220 && name.scrollWidth > name.clientWidth
@@ -1093,14 +1095,16 @@ test('tablet chat shares one bar, expands the composer, and widens the closed-pa
   const narrowChat = narrow.page.locator('.compact-chat')
   await visible(narrowChat.getByRole('button', { name: /^Mode: Auto/ }))
   await hidden(narrowChat.locator('.group-switch'))
-  const geometry = await chatGeometry(narrowChat, { viewport: [1024, 768], header: 80, detailOverflow: true })
-  assert.equal(geometry.header, 80)
-  assert.deepEqual(geometry.tabs, [34, 0])
+  const geometry = await chatGeometry(narrowChat, { viewport: [1024, 768], header: 76, detailOverflow: true })
+  assert.equal(geometry.header, 76)
+  assert.deepEqual(geometry.tabs, [40, 0])
   assert.equal(geometry.details[2], true, 'the details text ellipsizes at 1024 px')
   assert.equal(geometry.overflow, false)
-  const strip = narrowChat.locator('.pane-tabs')
+  const strip = narrow.page.locator('.workspace-tabs .pane-tabs')
+  await narrow.page.locator('.workspace-tabs .tab-add').click({ button: 'right' })
+  await narrow.page.getByRole('menuitemradio', { name: 'Scroll sideways' }).tap()
   await measureWhen(strip, ({ node }) => node.scrollWidth > node.clientWidth)
-  const tabletTouch = await context.newCDPSession(narrow.page)
+  const tabletTouch = pageCdp(narrow.page)
   const box = await boxWhen(strip, {})
   const start = { x: box.x + box.width - 12, y: box.y + box.height / 2 }
   await tabletTouch.send('Input.dispatchTouchEvent', { type: 'touchStart', touchPoints: [start] })
@@ -1115,8 +1119,7 @@ test('tablet chat shares one bar, expands the composer, and widens the closed-pa
   await measureWhen(strip, ({ node }) => node.hasAttribute('data-touch-scroll-ended'))
   await strip.evaluate(el => el.scrollTo({ left: 0, behavior: 'instant' }))
   await measureWhen(strip, ({ node }) => node.scrollLeft === 0)
-  const moreTab = strip.getByRole('button', { name: /with a task$/ })
-  await moreTab.focus()
+  await strip.getByRole('tab').last().focus()
   await measureWhen(strip, ({ node }) => node.contains(document.activeElement) && node.scrollLeft > 0)
   await visible(narrowChat.locator(':scope > .chat-header + .task-chips + .opened-by'))
   assert.deepEqual(narrow.errors, [])
@@ -1164,10 +1167,15 @@ test('tablet rotation keeps the draft, the panel preference, and the saved bubbl
   assert.equal(await bubbles.count(), 0)
 
   await page.setViewportSize({ width: 768, height: 1024 })
+  await visible(rail)
+  await hidden(phoneBar)
+  assert.equal(await input.inputValue(), draft)
+  await hidden(page.locator('#tablet-sessions'))
+  await page.setViewportSize({ width: 390, height: 844 })
   await visible(phoneBar)
   assert.equal(await page.locator('.app-shell:is(.tablet-shell, [data-tablet-panel])').count(), 0)
   assert.equal(await input.inputValue(), draft)
-  await assertDocks({ width: 768, height: 1024, left: 0 })
+  await assertDocks({ width: 390, height: 844, left: 0 })
   await page.getByRole('button', { name: /^Open sessions/ }).tap()
   const drawer = page.getByRole('dialog', { name: 'Sessions', exact: true })
   await visible(drawer)
@@ -1240,7 +1248,7 @@ test('tablet rotation keeps the draft, the panel preference, and the saved bubbl
   const mouse = await browser.newContext({ viewport: { width: 1200, height: 768 }, serviceWorkers: 'block' })
   const changed = await openFixture(mouse, origin, chatBarFixture())
   await visible(changed.page.locator('.app-shell.with-rail .workspace'))
-  const cdp = await mouse.newCDPSession(changed.page)
+  const cdp = pageCdp(changed.page)
   await cdp.send('Emulation.setTouchEmulationEnabled', { enabled: true, maxTouchPoints: 1 })
   await visible(changed.page.locator('.app-shell.tablet-shell > .tablet-rail'))
   assert.deepEqual(changed.errors, [])
@@ -1248,147 +1256,46 @@ test('tablet rotation keeps the draft, the panel preference, and the saved bubbl
   await mouse.close()
 })
 
-test('tablet top bar gives long and numerous tabs a full row', async t => {
+test('the tablet strip follows tabs added and removed outside the browser', async t => {
   const server = await fixtureServer()
   t.after(() => server.close())
+  const origin = 'http://127.0.0.1:' + server.address().port
   const browser = await getBrowser()
   t.after(() => browser.close())
-  const context = await browser.newContext({ viewport: { width: 1200, height: 768 }, hasTouch: true, deviceScaleFactor: 2,
+  const context = await browser.newContext({ viewport: { width: 1200, height: 768 }, hasTouch: true,
     reducedMotion: 'reduce', serviceWorkers: 'block' })
-  const origin = 'http://127.0.0.1:' + server.address().port
+  t.after(() => context.close())
   const crowded = chatBarFixture()
   const names = ['Review the release and deployment plan', 'Check the revised production runbook', 'Confirm the rollout readiness checks']
   crowded.sessions.slice(0, 3).forEach((tab, i) => { tab.pane_name = names[i]; tab.group = 'review' })
-  crowded.groups.$1[0].name = 'Release checks'
-  crowded.preferences.paneOrder = { $1: ['%2', '%3', '%1'] }
-  // Use the phone layout of this build. The separate pixel proof checks that layout against origin/main.
-  const legacyContext = await browser.newContext({ viewport: { width: 1000, height: 768 }, hasTouch: true,
-    reducedMotion: 'reduce', serviceWorkers: 'block' })
-  const legacy = await openFixture(legacyContext, origin, crowded)
-  await visible(legacy.page.locator('.app-shell.phone-tabs'))
-  const legacyTabs = legacy.page.locator('.pane-tabs [role=tab]')
-  await legacyTabs.nth(2).waitFor()
-  await legacy.page.evaluate(() => document.fonts.ready)
-  const widths = await legacyTabs.evaluateAll(tabs => Object.fromEntries(tabs.map(tab => [tab.dataset.pane, tab.getBoundingClientRect().width])))
-  assert.equal(Object.keys(widths).length, 3)
-  assert.deepEqual(legacy.errors, [])
-  await legacy.page.close()
-  await legacyContext.close()
-
   const { page, errors } = await openFixture(context, origin, crowded)
-  const bar = page.locator('.compact-chat > .chat-header')
-  const toggle = page.getByRole('button', { name: 'Sessions panel' })
-  await visible(bar.locator('.chat-title[title*="13%"]'))
-  await visible(bar.locator('.pins-status-chip'))
-  const strip = bar.locator('.pane-tabs')
-  const ready = async (expected = {}) => {
-    const sizes = await measureWhen(bar, ({ node: header, expected }) => {
-      if (expected.width && innerWidth !== expected.width) return false
-      const rect = element => element.getBoundingClientRect()
-      const outer = rect(header)
-      const tabs = header.querySelector('.chat-header-tabs')
-      const tools = header.querySelector('.chat-header-tools')
-      const strip = tabs.querySelector('.pane-tabs')
-      const details = tools.querySelector('.chat-title > span')
-      const active = strip.querySelector('[aria-selected=true]')
-      if (!active) return false
-      const outside = (inner, outer) => inner.left < outer.left - .5 || inner.right > outer.right + .5
-        || inner.top < outer.top - .5 || inner.bottom > outer.bottom + .5
-      const sizes = {
-        height: outer.height, width: outer.width, tabGroup: rect(tabs).width,
-        tabTop: rect(tabs).top - outer.top, toolTop: rect(tools).top - outer.top,
-        toolRight: outer.right - rect(tools).right, stripHeight: rect(strip).height,
-        scroll: strip.scrollWidth > strip.clientWidth + 1,
-        activeVisible: !outside(rect(active), rect(strip)),
-        scrollLeft: strip.scrollLeft,
-        detailsWidth: details.clientWidth, detailOverflow: details.scrollWidth > details.clientWidth + 1,
-        outside: [...header.children, ...tools.children].filter(el => !el.matches('.visually-hidden')).some(el => rect(el).width && outside(rect(el), outer)),
-        scroller: rect(header.closest('.chat-panel').querySelector('.chat-page .chat-scroll')).height,
-        tabs: [...strip.querySelectorAll('[role=tab]')].map(tab => [tab.dataset.pane, rect(tab).width]),
-      }
-      if (expected.height && sizes.height !== expected.height) return false
-      if (expected.scroll !== undefined && sizes.scroll !== expected.scroll) return false
-      if (expected.detailOverflow !== undefined && sizes.detailOverflow !== expected.detailOverflow) return false
-      return sizes.activeVisible && (!expected.scrolled || sizes.scrollLeft > 0) && sizes
-    }, expected)
-    assert.ok([40, 80].includes(sizes.height) && sizes.stripHeight === 34, JSON.stringify(sizes))
-    assert.ok(!sizes.outside && sizes.activeVisible && sizes.toolTop === 0 && sizes.toolRight === 0, JSON.stringify(sizes))
-    assert.equal(sizes.tabTop, sizes.height - 40)
-    return sizes
-  }
-  const shot = async label => {
-    await mkdir(SHOTS, { recursive: true })
-    await page.evaluate(() => document.fonts.ready)
-    for (const scheme of ['light', 'dark']) {
-      await page.emulateMedia({ colorScheme: scheme })
-      await page.screenshot({ path: path.join(SHOTS, `${label}-${scheme}-2x.png`), animations: 'disabled' })
-    }
-  }
-  const longOpen = await ready({ height: 80, scroll: false, detailOverflow: false })
-  assert.equal(longOpen.height, 80)
-  assert.equal(longOpen.tabGroup, longOpen.width)
-  assert.ok(!longOpen.scroll && !longOpen.detailOverflow && longOpen.scroller >= 620, JSON.stringify(longOpen))
-  for (const [id, width] of longOpen.tabs) assert.ok(width >= widths[id] - .5, JSON.stringify({ id, width, baseline: widths[id] }))
-  await assertFocusRings(page, bar.locator('button'))
-  await mkdir(SHOTS, { recursive: true })
-  await bar.locator('.tab-add').focus()
-  await bar.screenshot({ path: path.join(SHOTS, 'focus-new-tab-2x.png') })
-  await strip.locator('.tab-add').press('Tab')
-  const detailButton = bar.locator('.chat-title')
-  await focused(detailButton)
-  await bar.screenshot({ path: path.join(SHOTS, 'focus-top-row-2x.png') })
-  await detailButton.blur()
-  await shot('long-tabs-open')
-  await bar.locator('.group-switch').tap()
-  const stackPicker = page.getByRole('dialog', { name: 'Stacks' })
-  await visible(stackPicker)
-  await stackPicker.getByRole('button', { name: 'Close', exact: true }).tap()
-  await hidden(stackPicker)
-
-  await toggle.tap()
-  await hidden(page.locator('#tablet-sessions'))
-  const longClosed = await ready({ scroll: false, detailOverflow: false })
-  assert.ok(!longClosed.scroll && !longClosed.detailOverflow)
-  await shot('long-tabs-closed')
+  const row = page.locator('.tablet-shell .workspace-tabs')
+  const stack = row.locator('.stack-pill[data-group-drop="review"]')
+  await visible(stack)
+  if (await stack.getAttribute('aria-expanded') === 'false') await stack.tap()
+  const strip = row.locator('.pane-tabs')
+  await visible(strip.getByRole('tab').nth(2))
+  assert.equal(await strip.getByRole('tab').count(), 3)
+  await assertFocusRings(page, row.locator('.stack-pill, .tab-add, .recent-picker-toggle'))
+  await row.locator('.tab-add').press('Tab')
+  await focused(page.locator('.workspace-slot-tools .chat-title'))
 
   const refresh = () => page.evaluate(() => document.dispatchEvent(new Event('visibilitychange')))
-  crowded.sessions.slice(0, 3).forEach((tab, i) => { tab.pane_name = ['Release', 'Build', 'Notes'][i] })
-  await refresh()
-  await visible(strip.getByRole('tab', { name: /^Notes/ }))
-  const shortClosed = await ready({ height: 40, scroll: false, detailOverflow: false })
-  assert.equal(shortClosed.height, 40)
-  assert.ok(!shortClosed.scroll && !shortClosed.detailOverflow)
-  await toggle.tap()
-  await visible(page.locator('#tablet-sessions'))
-  await page.setViewportSize({ width: 1024, height: 768 })
-  const narrow = await ready({ width: 1024, height: 80, detailOverflow: false })
-  assert.equal(narrow.height, 80)
-  assert.ok(!narrow.detailOverflow && narrow.detailsWidth >= 96)
-
-  // Reflect tabs added outside this browser, and their subsequent closure, in the real session refresh path.
   const extra = Array.from({ length: 14 }, (_, i) => ({ ...pane(10 + i, `Follow up on deployment decision ${i + 1}`, 'Idle'), group: 'review' }))
   crowded.sessions.push(...extra)
-  crowded.preferences.paneOrder.$1.push(...extra.map(tab => tab.id))
-  await page.setViewportSize({ width: 1200, height: 768 })
   await refresh()
-  await page.waitForFunction(() => document.querySelectorAll('.compact-chat .pane-tabs [role=tab]').length === 17)
+  await visible(strip.getByRole('tab').nth(16))
   await page.locator('#tablet-sessions [data-select-pane="%23"]').tap()
-  await visible(strip.locator('[data-pane="%23"][aria-selected=true]'))
-  const many = await ready({ width: 1200, height: 80, scroll: true, scrolled: true, detailOverflow: false })
-  assert.ok(many.scrollLeft > 0)
-  assert.equal(many.height, 80)
-  assert.equal(many.tabGroup, many.width)
-  assert.ok(many.scroll && !many.detailOverflow)
-  await shot('seventeen-tabs')
-  await toggle.tap()
-  await hidden(page.locator('#tablet-sessions'))
+  await measureWhen(strip, ({ node }) => {
+    const active = node.querySelector('[data-pane="%23"][aria-selected=true]')
+    if (!active || !node.scrollLeft) return false
+    const cell = active.closest('.workspace-tab-cell').getBoundingClientRect()
+    const box = node.getBoundingClientRect()
+    return cell.left >= box.left && cell.right <= box.right
+  })
   crowded.sessions.splice(-extra.length)
   await refresh()
-  await page.waitForFunction(() => document.querySelectorAll('.compact-chat .pane-tabs [role=tab]').length === 3)
-  const fewer = await ready({ height: 40, scroll: false })
-  assert.equal(fewer.height, 40)
-  assert.ok(!fewer.scroll)
-  t.diagnostic(`1200×768 touch, 3 long tabs: ${longOpen.height}px bar, ${longOpen.scroller}px scroller, ${longClosed.height}px bar with panel closed`)
+  await page.waitForFunction(() => document.querySelectorAll('.tablet-shell .workspace-tabs [role=tab]').length === 3)
+  await measureWhen(strip, ({ node }) => node.scrollWidth <= node.clientWidth)
   assert.deepEqual(errors, [])
-  await context.close()
 })

@@ -15,6 +15,7 @@ const PAD = 8, GAP = 8
 interface WorkspaceProps {
   /** No view: one pane, no workspace chrome. Same element types and keys as the full tree, so the chat stays mounted across the breakpoint (B505). */
   bare?: boolean
+  inert?: boolean
   layout: DesktopLayout
   slots: Pane[]
   focus: number
@@ -48,7 +49,7 @@ export function RecentStrip({ strip, choices, onHide }: { strip: ReactNode; choi
 }
 
 /** Desktop workspace: a grid of slots with dividers you can drag, or move with the arrow keys. */
-export function Workspace({ bare, layout, slots, focus, zoomed, onFocus, onLayout, renderSlot, tabs, tabsOnTop, recent, panels, onDropPane, onDropSession, onDropChat, onSwap }: WorkspaceProps) {
+export function Workspace({ bare, inert, layout, slots, focus, zoomed, onFocus, onLayout, renderSlot, tabs, tabsOnTop, recent, panels, onDropPane, onDropSession, onDropChat, onSwap }: WorkspaceProps) {
   const shown = zoomed ? slots.slice(focus, focus + 1) : slots
   const count = shown.length
   const stacked = count === 2 && !!layout.stack
@@ -155,9 +156,9 @@ export function Workspace({ bare, layout, slots, focus, zoomed, onFocus, onLayou
       }}><span aria-hidden="true" /></div>
   }
 
-  return <div className={bare ? 'pane-host' : 'workspace'} data-top-tabs={tabsOnTop || undefined}>
-    {!bare && recent}
-    {!bare && tabs}
+  return <div className={bare && !tabs ? 'pane-host' : 'workspace'} data-top-tabs={tabsOnTop || undefined} inert={inert}>
+    {recent}
+    {tabs}
     <div className={bare ? 'pane-host-body' : 'workspace-body'}>
       <div ref={grid} className={bare ? 'pane-host-slots' : count > 1 ? 'slots multi' : 'slots single'}
         style={bare ? undefined : { gridTemplateColumns: columns > 1 ? tracks(bounds) : undefined, gridTemplateRows: rows > 1 ? tracks([row]) : undefined }}>

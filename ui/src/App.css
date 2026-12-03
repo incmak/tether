@@ -1,5 +1,5 @@
 .app-shell { display: flex; position: fixed; inset: 0; overflow: clip; }  /* clip, not hidden: a phone keyboard can scroll a hidden box and leave a gap above the tab bar */
-.sidebar { display: none; }
+.sidebar { display: none; flex-direction: column; flex-shrink: 0; background: var(--sidebar); border-right: 1px solid var(--line); padding-top: env(safe-area-inset-top); }
 /* Sidebar: exact values from the desktop prototype (Main.dc.html). Touch screens keep 44px rows at the end. */
 .sidebar-inner { display: flex; flex-direction: column; height: 100%; min-height: 0; }
 .sidebar-top { display: flex; align-items: center; justify-content: space-between; gap: 9px; padding: max(14px, env(safe-area-inset-top)) 10px 8px 16px; }
@@ -656,7 +656,7 @@ dialog::backdrop { background: #11110e66; opacity: calc(1 - var(--sheet-progress
   .composer-area { padding-bottom: max(22px, env(safe-area-inset-bottom)); }
 }
 @media (min-width: 900px) {
-  .sidebar { display: flex; flex-direction: column; width: min(max(var(--lw-sessions, 248px), var(--need-sessions, 0px)), var(--fit-sessions, 9999px)); flex-shrink: 0; background: var(--sidebar); border-right: 1px solid var(--line); padding-top: env(safe-area-inset-top); }
+  .sidebar { display: flex; width: min(max(var(--lw-sessions, 248px), var(--need-sessions, 0px)), var(--fit-sessions, 9999px)); }
   .mobile-menu { display: none; }
   .chat-header { padding-left: 30px; }
 }

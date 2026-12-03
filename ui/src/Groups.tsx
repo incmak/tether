@@ -16,6 +16,7 @@ import { chatTitle, needsYou } from './Sidebar'
 import { groupNameError, groupOf, placesOf, rememberTab, revealLeft, STACK_COLORS, stackColor, tabFor, topState, waitingElsewhere } from './groups'
 import type { GroupState, Place } from './groups'
 import type { StackTabs } from './PaneTabs'
+import type { HeldDrag } from './useWorkspaceHold'
 import { setStackOpen, useOpenStacks } from './stackOpen'
 
 // The stack row remounts with each tab, like the tab strip: keep its scroll place for each session.
@@ -45,6 +46,12 @@ const STATE_WORD = { needs: 'needs you', done: 'done', working: 'working', idle:
 const tabCount = (count: number) => `${count} ${count === 1 ? 'tab' : 'tabs'}`
 const needsCount = (count: number) => `${count} ${count === 1 ? 'tab needs' : 'tabs need'} you`
 const orderToken = (id: string) => id || 'unstacked' // reserved by groups.py for the reorder route
+function insertStack(ids: string[], moving: string, target: string, after: boolean) {
+  if (moving === target || !ids.includes(target)) return ids
+  const rest = ids.filter(id => id !== moving)
+  const at = rest.indexOf(target) + (after ? 1 : 0)
+  return [...rest.slice(0, at), moving, ...rest.slice(at)]
+}
 
 /**
  * The laptop puts stacks inside the tab strip. The other layouts switch one stack at a time.
@@ -67,6 +74,7 @@ export function GroupBar({ api, session, pane, hooks, onOpenPane, onUpdate, onNo
   // `order` is the stack order shown while a drag runs and until the saved order comes back.
   const [dragged, setDragged] = useState<string | null>(null)
   const dragId = useRef<string | null>(null)
+  const touchPointer = useRef(false)
   const [preview, setPreview] = useState<{ ids: string[]; base: string } | null>(null)
   const [error, setError] = useState('')
   const inStrip = !!desktop && showTabs
@@ -113,20 +121,16 @@ export function GroupBar({ api, session, pane, hooks, onOpenPane, onUpdate, onNo
     if (moving === null || !ids.includes(moving)) return
     event.preventDefault()
     event.dataTransfer.dropEffect = 'move'
-    if (target.id === moving) return
     const box = event.currentTarget.getBoundingClientRect()
-    const rest = ids.filter(id => id !== moving)
-    const after = event.clientX > box.left + box.width / 2
-    const at = rest.indexOf(target.id) + (after ? 1 : 0)
-    const next = [...rest.slice(0, at), moving, ...rest.slice(at)]
+    const next = insertStack(ids, moving, target.id, event.clientX > box.left + box.width / 2)
     if (next.join() !== ids.join()) setOrder(next)
   }
-  const drop = () => {
+  const drop = (next = order) => {
     dragId.current = null
     setDragged(null)
-    if (!order || order.join() === saved) { setOrder(null); return }
+    if (!next || next.join() === saved) { setOrder(null); return }
     setError('')
-    api('groups/reorder', { session: session.id, groups: order.map(orderToken) }).then(onUpdate, failure => {
+    api('groups/reorder', { session: session.id, groups: next.map(orderToken) }).then(onUpdate, failure => {
       setOrder(null)
       setError(errorText(failure))
       if (desktop) onNotice(errorText(failure))
@@ -143,6 +147,7 @@ export function GroupBar({ api, session, pane, hooks, onOpenPane, onUpdate, onNo
   const stackDrag = (place: Place): React.ButtonHTMLAttributes<HTMLButtonElement> => (inStrip || !!place.id) && ids.length > 1 ? {
     draggable: true,
     onDragStart: event => {
+      if (touchPointer.current) { event.preventDefault(); return }
       event.dataTransfer.effectAllowed = 'move'
       event.dataTransfer.setData('text/plain', place.name)
       dragId.current = place.id
@@ -152,6 +157,27 @@ export function GroupBar({ api, session, pane, hooks, onOpenPane, onUpdate, onNo
     onDrop: event => { if (dragId.current !== null) { event.preventDefault(); drop() } },
     onDragEnd: () => { if (dragId.current !== null) { dragId.current = null; setDragged(null); setOrder(null) } },
   } : {}
+  const heldStack = (place: Place, button: HTMLButtonElement): HeldDrag | undefined => {
+    const strip = button.closest<HTMLElement>('.pane-tabs')
+    if (!strip || ids.length <= 1) return
+    setMenu(null)
+    setDragged(place.id)
+    let next = ids
+    return {
+      move: ({ x, y }) => {
+        const box = strip.getBoundingClientRect()
+        if (y < box.top || y > box.bottom) return
+        if (x < box.left + 32) strip.scrollLeft -= 8
+        else if (x > box.right - 32) strip.scrollLeft += 8
+        const hit = document.elementFromPoint(x, y)?.closest('.tab-stack')?.querySelector<HTMLButtonElement>('.stack-pill')
+        if (!hit || !strip.contains(hit)) return
+        const bounds = hit.getBoundingClientRect()
+        const reordered = insertStack(next, place.id, hit.dataset.groupDrop ?? '', x > bounds.left + bounds.width / 2)
+        if (reordered.join() !== next.join()) { next = reordered; setOrder(next) }
+      },
+      finish: at => drop(at && strip.contains(document.elementFromPoint(at.x, at.y)) ? next : null),
+    }
+  }
   const actions = (place: Place, event: React.MouseEvent | React.KeyboardEvent) => {
     event.preventDefault()
     setMenu({ place, at: anchorOf(event) })
@@ -172,15 +198,23 @@ export function GroupBar({ api, session, pane, hooks, onOpenPane, onUpdate, onNo
   const groupMenu = menu && <GroupMenu api={api} session={session} place={menu.place} order={ids}
     at={menu.at} from={pane} hooks={hooks} desktop={inStrip} onClose={() => setMenu(null)} onDone={() => { setMenu(null); onUpdate() }} />
   if (inStrip) {
-    const stacks = places.map(place => {
+    const stacks = places.map<StackTabs>(place => {
       const expanded = place.panes.length > 0 && open.has(place.id)
       const showsChat = !expanded && current === place.id
       const color = stackColor(place.id, groups?.find(group => group.id === place.id)?.color)
       const count = place.panes.filter(item => needsYou(item.state)).length
       const label = `${place.name}, ${tabCount(place.panes.length)}, ${needsCount(count)}, ${expanded ? 'open' : 'closed'}${showsChat ? ', shows the open chat' : ''}`
-      return { place, expanded, color, pill: <button type="button" className={dragged === place.id ? 'stack-pill dragging' : 'stack-pill'}
+      return { place, expanded, color, pill: onHold => <button type="button" className={dragged === place.id ? 'stack-pill dragging' : 'stack-pill'}
         data-group-drop={place.id} data-shows-chat={showsChat || undefined} {...stackDrag(place)} aria-expanded={expanded} aria-label={label}
         title={showsChat ? 'Shows the open chat. Click to show its tabs.' : place.name}
+        onPointerDown={event => {
+          touchPointer.current = !!onHold && event.pointerType === 'touch'
+          const button = event.currentTarget
+          onHold?.(event, {
+            open: at => setMenu({ place, at }),
+            drag: ids.length > 1 ? () => heldStack(place, button) : undefined,
+          })
+        }}
         onClick={event => {
           if (!place.panes.length) actions(place, event)
           else setStackOpen(session.id, place.id, !expanded)

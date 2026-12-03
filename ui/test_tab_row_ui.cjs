@@ -158,20 +158,15 @@ test('look tab variants stay on the chat-local strip', async t => {
   }
 })
 
-test('touch tablet landscape and 320 px phone keep their compact shell', async t => {
+test('a 320 px phone keeps its local tabs and stack picker', async t => {
   const browser = await getBrowser()
   t.after(() => browser.close())
-  for (const [size, shell] of [[{ width: 1024, height: 768 }, '.tablet-shell'], [{ width: 320, height: 640 }, '.phone-tabs']]) {
-    const { page, context } = await fixture(browser, { tablet: true, viewport: size })
-    try {
-      await page.locator(shell + ' .chat-panel').waitFor()
-      assert.equal(await page.locator(workspaceTabs).count(), 0)
-      assert.equal(await page.locator(tools).count(), 0)
-      await page.getByRole('button', { name: 'Stack: Parent of all. Change stack', exact: false }).waitFor()
-    } finally {
-      await context.close()
-    }
-  }
+  const { page, context } = await fixture(browser, { tablet: true, viewport: { width: 320, height: 640 } })
+  t.after(() => context.close())
+  await page.locator('.phone-tabs .chat-panel').waitFor()
+  assert.equal(await page.locator(workspaceTabs).count(), 0)
+  assert.equal(await page.locator(tools).count(), 0)
+  await page.getByRole('button', { name: 'Stack: Parent of all. Change stack', exact: false }).waitFor()
 })
 
 test('Squeeze fits the whole workspace before scrolling and preserves the active label and icon', async t => {
