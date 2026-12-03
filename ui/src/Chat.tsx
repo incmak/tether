@@ -937,7 +937,7 @@ export function Chat({ inWorkspace, compactChrome = false, tablet = false, showT
   // the top layer (popover), under the … button and inside the window, and it moves when the window or slot resizes (B378).
   useLayoutEffect(() => {
     const keys = keysRef.current, menu = keys?.querySelector<HTMLElement>('.keys-menu'), panel = panelRef.current
-    if (!keysOpen || !inWorkspace || !keys || !menu || !panel || typeof menu.showPopover !== 'function') return
+    if (!keysOpen || !(inWorkspace || (tablet && workspaceTools)) || !keys || !menu || !panel || typeof menu.showPopover !== 'function') return
     menu.popover = 'manual'
     menu.showPopover()
     const place = () => {
@@ -964,7 +964,7 @@ export function Chat({ inWorkspace, compactChrome = false, tablet = false, showT
       menu.removeAttribute('popover')
       menu.removeAttribute('style')
     }
-  }, [inWorkspace, keysOpen])
+  }, [inWorkspace, keysOpen, tablet, workspaceTools])
   // When a header or menu action hides the focused control (a menu item closes the menu, Back to chat folds the terminal
   // button, a pin folds), focus moves to the … button, not to the page (WCAG 2.4.3). Only while focus was in this header.
   // A resize can hide it too: a menu item or header button folds or unfolds at a container breakpoint.

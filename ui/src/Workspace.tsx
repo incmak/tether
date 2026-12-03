@@ -145,14 +145,14 @@ export function Workspace({ bare, layout, slots, focus, zoomed, onFocus, onLayou
       }}><span aria-hidden="true" /></div>
   }
 
-  return <div className={bare ? 'pane-host' : 'workspace'}>
-    {!bare && recent && <div className="recent-tabs-row" id="tabs-and-layout-strip">
+  return <div className={bare && !tabs ? 'pane-host' : 'workspace'}>
+    {recent && <div className="recent-tabs-row" id="tabs-and-layout-strip">
       {recent.strip}
       {recent.choices}
       <button type="button" className="icon-button recent-toggle" aria-label="Hide tabs and layout strip" title="Hide tabs and layout strip"
         aria-controls="tabs-and-layout-strip" onClick={recent.onHide}><ChevronUp size={16} aria-hidden="true" /></button>
     </div>}
-    {!bare && tabs}
+    {tabs}
     <div className={bare ? 'pane-host-body' : 'workspace-body'}>
       <div ref={grid} className={bare ? 'pane-host-slots' : count > 1 ? 'slots multi' : 'slots single'}
         style={bare ? undefined : { gridTemplateColumns: columns > 1 ? tracks(bounds) : undefined, gridTemplateRows: rows > 1 ? tracks([row]) : undefined }}>

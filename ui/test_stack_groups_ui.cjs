@@ -712,22 +712,14 @@ if (require.main === module) {
     })
   })
 
-  test('the pills stay out of the tablet switcher and the noncompact stack row', async t => {
-    const { context } = await fixture(t)
-    await context.close()
+  test('the pills stay out of the noncompact stack row', async t => {
     const browser = await getBrowser()
     t.after(() => browser.close())
-    for (const [options, selector] of [
-      [{ tablet: true, viewport: { width: 1180, height: 820 } }, '.tablet-shell .group-switch'],
-      [{ viewport: { width: 800, height: 768 } }, '.group-row .group-tab'],
-    ]) {
-      const view = await open(browser, options)
-      try {
-        await visible(view.page.locator(selector).first())
-        assert.equal(await view.page.locator('.stack-pill').count(), 0)
-        assert.deepEqual(view.errors, [])
-      } finally { await view.context.close() }
-    }
+    const { page, context, errors } = await open(browser, { viewport: { width: 800, height: 768 } })
+    t.after(() => context.close())
+    await visible(page.locator('.group-row .group-tab').first())
+    assert.equal(await page.locator('.stack-pill').count(), 0)
+    assert.deepEqual(errors, [])
   })
 
 }

@@ -425,18 +425,18 @@ function App() {
   const shownPaneId = openId
   const dataLoaded = !!data
   useEffect(() => {
-    if (!wide || !dataLoaded || !shownPaneId) return
+    if (!compactChrome || !dataLoaded || !shownPaneId) return
     update(current => {
       const recentTabs = recordRecent(current.recentTabs, shownPaneId, paneThreadsRef.current)
       return recentTabs === current.recentTabs ? {} : { recentTabs }
     })
-  }, [wide, dataLoaded, shownPaneId, update])
+  }, [compactChrome, dataLoaded, shownPaneId, update])
   const desked = !!view
   const tabPickControls = useMemo<TabPickControls>(() => ({
     picked: new Set(tabPick.ids), choosing,
     onPick: (id, mode, order, open) => setTabPick(current => choose(current, paneThreadsRef.current, id, mode, order, open)),
-    onCloseTab: (id, at) => { setDrawer(false); setMenuAt(desked ? at : undefined); setPaneClose(true); setPaneActions(id) },
-  }), [tabPick.ids, choosing, desked])
+    onCloseTab: (id, at) => { setDrawer(false); setMenuAt(desked || tablet ? at : undefined); setPaneClose(true); setPaneActions(id) },
+  }), [tabPick.ids, choosing, desked, tablet])
   const slotPanes = view ? view.slots.map(id => panes.find(item => item.id === id)).filter((item): item is Pane => !!item) : []
   const multi = slotPanes.length > 1
   const slotKey = view ? `${view.slots.join(',')}|${view.focus}` : ''
@@ -1119,7 +1119,7 @@ function App() {
   // Only the wide workspace uses the look's grid and its choice of chat tabs.
   const lookGrid = !lookKeep && lookShown.id !== 'classic' && !!view && !home && !files && !share
   const showChatTabs = !lookGrid || layoutHas(lookShown, 'agents')
-  const sharedTabs = !!view && !!owner && showChatTabs && !home && !files && !share
+  const sharedTabs = (desked || tablet) && !!owner && showChatTabs && !home && !files && !phoneFiles && !share
   const recentOpen = !!shownPaneId && prefs.recentStrip && (!sharedTabs || prefs.recentMode === 'strip')
   const toggleRecent = () => update(current => sharedTabs
     ? { recentMode: 'strip', recentStrip: current.recentMode !== 'strip' || !current.recentStrip }
@@ -1131,7 +1131,7 @@ function App() {
     const opener = recentButton.current ?? layoutButton.current
     opener?.focus({ preventScroll: true })
   }
-  const recentTabs = view && (sharedTabs || recentOpen) ? {
+  const recentTabs = sharedTabs || (view && recentOpen) ? {
     panes: shownRecent(prefs.recentTabs, panes, prefs.archivedTabs, shownPaneId), selected: shownPaneId, sessions,
     onOpen: openPane, onRemove: (id: string) => update(current => ({ recentTabs: removeRecent(current.recentTabs, id) })),
   } : null
@@ -1142,7 +1142,7 @@ function App() {
     ...(view && livePins.length > 1 ? [{ label: 'Next pinned chat', key: '⌥]', run: () => stepPin(1) }, { label: 'Previous pinned chat', key: '⌥[', run: () => stepPin(-1) }] : []),
     { label: 'New session', key: desktopKeys ? '⌥N' : undefined, run: () => setNewSession({}) },
     ...(view ? [sidebarCommand] : []),
-    ...(view && !home && !files && !share ? [{ label: recentOpen ? 'Hide recent tabs' : 'Show recent tabs', run: toggleRecent }] : []),
+    ...(sharedTabs || (view && !home && !files && !share) ? [{ label: recentOpen ? 'Hide recent tabs' : 'Show recent tabs', run: toggleRecent }] : []),
     // After the menu closes: its own entry goes first, then the step.
     ...(navAvailable.back ? [{ label: 'Back', key: BACK_KEY, run: () => setTimeout(goBack, 0) }] : []),
     ...(navAvailable.forward ? [{ label: 'Forward', key: FORWARD_KEY, run: () => setTimeout(goForward, 0) }] : []),
@@ -1172,7 +1172,7 @@ function App() {
     seen: prefs.seen, selected: openId, hidden: archivedTabs.filter(item => item.tmux_session === owner.id),
     onStart: (group, from) => void split('right', from, group),
     onContext: group => setProject({ session: owner.id, group: group.id }),
-    onNewStack: (from, at) => setNewStack({ pane: from, at: view ? at : undefined }),
+    onNewStack: (from, at) => setNewStack({ pane: from, at: view || tablet ? at : undefined }),
     mainModel: prefs.mainModel,
   } : undefined
   const showTabletChips = tablet && !!pane && !home && !phoneFiles && !share
@@ -1185,27 +1185,28 @@ function App() {
   const pinsControl = (chip = false) => livePins.length > 0 && <SidePins chip={chip} api={api} pins={prefs.sidePins} sessions={sessions}
     seen={prefs.seen} selected={openId} onOpen={openPane} onPin={pinPane} onUnpin={unpinPane} onNote={notePin} onMove={movePin} onUpdate={() => void refresh()} />
   const tabFit = { fit: prefs.tabFit, onFit: (tabFit: TabFit) => update(() => ({ tabFit })) }
-  const showPaneActions = (id: string, at?: Anchor) => { setMenuAt(view ? at : undefined); setPaneClose(false); setPaneActions(id) }
+  const showPaneActions = (id: string, at?: Anchor) => { setMenuAt(view || tablet ? at : undefined); setPaneClose(false); setPaneActions(id) }
   const reorderTabs = (session: Session, ids: string[]) => update(current => ({
     paneOrder: { ...current.paneOrder, [session.id]: reorderPanes(
       groupSessions(panes).find(item => item.id === session.id)?.panes ?? [], current.paneOrder[session.id], ids,
     ) },
   }))
   let workspaceRow: ReactNode
-  if (sharedTabs && pane && view && owner) {
+  if (sharedTabs && pane && owner) {
     const shownTasks = slotPanes.map(item => taskOf(item, panes))
     const guests = shownTasks.filter((item, index) => item.tmux_session !== owner.id && shownTasks.indexOf(item) === index)
     const groupHooks = groupHooksFor(owner)
     const openWorkspaceTab = (target: Pane) => {
+      if (!view) { openPane(target); return }
       const elsewhere = view.slots.indexOf(target.id)
       if (elsewhere >= 0 && elsewhere !== view.focus) showInSlot(target.id, view.focus)
       else openInSlot(target, view.focus)
     }
     const row = (stacks?: StackTabs[]) => <PaneTabs session={owner} pane={taskOf(pane, owner.panes)}
-      panelId={`workspace-slot-${view.focus}`} onOpenPane={openWorkspaceTab} onPaneActions={showPaneActions}
+      panelId={`workspace-slot-${view?.focus ?? 0}`} onOpenPane={openWorkspaceTab} onPaneActions={showPaneActions}
       onSplit={direction => void split(direction, pane)} onReorder={ids => reorderTabs(owner, ids)}
       onDropGroup={(id, group) => moveTabToStack(owner.id, id, group)} stacks={stacks} fixedAdd
-      workspace={{ ...tabFit, slots: multi && !zoomed ? shownTasks.map(item => item.id) : [], focus: view.focus, guests,
+      workspace={{ ...tabFit, slots: multi && !zoomed ? shownTasks.map(item => item.id) : [], focus: view?.focus ?? 0, guests,
         swipe: prefs.headerSwipe, onNewStack: at => setNewStack({ pane, at }),
         recent: recentTabs && <RecentChooser {...recentTabs} buttonRef={recentButton} mode={prefs.recentMode} stripOpen={recentOpen}
           onToggleStrip={toggleRecent} onMode={recentMode => update(() => ({ recentMode }))} /> }}
@@ -1345,7 +1346,7 @@ function App() {
       } : undefined, showDesktopChips) : () => bareChat}
       onDropPane={dropPane} onDropSession={dropSession} onDropChat={dropChat} onSwap={swap}
       recent={recentOpen && recentTabs ? { onHide: hideRecent,
-        choices: <LayoutChoices desk={desk} zoomed={zoomed && multi} onCount={setCount} />,
+        choices: view && <LayoutChoices desk={desk} zoomed={zoomed && multi} onCount={setCount} />,
         strip: <RecentTabs {...recentTabs} fit={sharedTabs ? prefs.tabFit : undefined} /> } : undefined}
       panels={view ? <PanelColumn api={api} desk={desk} pane={pane} setPanels={setPanels} renderChat={(id, panel) => { const target = panes.find(item => item.id === id); return target ? chatFor(target, undefined, undefined, panel) : null }} /> : undefined} />}
     {pane && view && wide && <BrowserFloat api={api} pane={pane} onDock={dockBrowser} onClose={() => { if (hasPanel(panelCols(desk), 'browser')) togglePanelKind(setPanels, 'browser') }} />}
