@@ -520,11 +520,11 @@ export function Chat({ inWorkspace, compactChrome = false, tablet = false, showT
     pull.current = null; setPulled(0)
   }
   const reduceMotion = () => window.matchMedia('(prefers-reduced-motion: reduce)').matches
-  // Where the chat goes next: the pane on that side, the sidebar (right swipe on the first pane), or nothing.
+  // A right swipe on the first pane opens the phone drawer. The tablet has a sessions control on its rail.
   const swipeTarget = (dx: number) => {
     const index = panes.findIndex(item => item.id === pane.id)
     const next = panes[index + (dx < 0 ? 1 : -1)]
-    return next ? next : dx > 0 && index <= 0 ? 'menu' as const : null
+    return next ? next : dx > 0 && index <= 0 && !tablet ? 'menu' as const : null
   }
   const tabs = useRef<HTMLDivElement>(null)
   // `ms` animates the move; 0 follows the finger. The tab pill slides the same share of the way.

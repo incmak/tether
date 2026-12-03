@@ -335,6 +335,144 @@ test('portrait sessions stay above Home, Files, and Share', async t => {
   assert.deepEqual(errors, [])
 })
 
+test('portrait Home uses the tablet sessions rail', async t => {
+  const browser = await getBrowser()
+  t.after(() => browser.close())
+  for (const [width, height] of [[768, 1024], [820, 1180]]) {
+    await t.test(`${width}×${height}`, async () => {
+      const { page, context, errors } = await fixture(browser, { viewport: { width, height } })
+      try {
+        const rail = page.locator('.tablet-rail')
+        const home = page.locator('.tablet-shell > .home')
+        const drawer = page.locator('dialog.drawer[open]')
+        const panel = page.locator('#tablet-sessions')
+        await rail.getByRole('button', { name: /^Home/ }).tap()
+        await show(home)
+        assert.equal(await home.locator('.mobile-menu').isVisible(), false)
+        await panelButton(page).tap()
+        await show(panel)
+        assert.equal(await drawer.count(), 0)
+        await shot(page, `home-panel-${width}x${height}`)
+
+        await rail.getByRole('button', { name: 'Chats', exact: true }).tap()
+        await page.setViewportSize({ width: 390, height: 844 })
+        await page.locator('.chat-header .mobile-menu').tap()
+        await show(drawer)
+        await page.setViewportSize({ width, height })
+        await show(rail)
+        await hide(drawer)
+        await hide(panel)
+        assert.deepEqual(errors, [])
+      } finally { await context.close() }
+    })
+  }
+})
+
+test('tablet edge swipes use chat navigation without opening sessions', async t => {
+  const browser = await getBrowser()
+  t.after(() => browser.close())
+  for (const [width, height] of [[768, 1024], [820, 1180]]) {
+    await t.test(`${width}×${height}`, async () => {
+      const { page, context, errors } = await fixture(browser, { viewport: { width, height } })
+      try {
+        const first = page.locator('.chat-panel[data-pane="%1"]')
+        const chat = first.locator('.chat-page')
+        const scroll = await chat.locator('.chat-scroll').boundingBox()
+        const chatNode = await chat.elementHandle()
+        const touch = touchInput(page)
+        const swipe = async direction => {
+          const x = direction > 0 ? scroll.x + 80 : scroll.x + scroll.width - 80
+          const y = scroll.y + scroll.height / 2
+          await touch.down({ x, y })
+          await touch.move({ x: x + direction * 30, y })
+          await page.waitForFunction(node => node.style.transform !== '', chatNode)
+          for (const dx of [100, 230, 340]) await touch.move({ x: x + direction * dx, y })
+          await touch.up()
+        }
+        await swipe(1)
+        await page.waitForFunction(node => node.style.transform === '', chatNode)
+        assert.equal(await page.locator('dialog.drawer[open]').count(), 0)
+        assert.equal(await panelButton(page).getAttribute('aria-expanded'), 'false')
+        await show(first)
+        await swipe(-1)
+        await show(page.locator('.chat-panel[data-pane="%2"]'))
+        assert.equal(await panelButton(page).getAttribute('aria-expanded'), 'false')
+        assert.deepEqual(errors, [])
+      } finally { await context.close() }
+    })
+  }
+})
+
+test('portrait sessions close on a chat pick, Back, and a new tab', async t => {
+  const browser = await getBrowser()
+  t.after(() => browser.close())
+  const { page, context, actions, errors } = await fixture(browser, { viewport: { width: 768, height: 1024 } })
+  t.after(() => context.close())
+  const panel = page.locator('#tablet-sessions')
+  const backdrop = page.locator('.tablet-panel-backdrop')
+  const toggle = panelButton(page)
+  const openPanel = async () => { await toggle.tap(); await show(panel); await show(backdrop) }
+  const checkChat = async id => {
+    await hide(panel)
+    await hide(backdrop)
+    await show(page.locator(`.workspace:not([inert]) .chat-panel[data-pane="${id}"]`))
+  }
+
+  const pickChat = async id => {
+    await openPanel()
+    await panel.locator(`[data-select-pane="${id}"]`).first().tap()
+    await checkChat(id)
+  }
+  await pickChat('%2')
+  await pickChat('%2') // Picking the active chat dismisses the panel too.
+
+  await openPanel()
+  await page.waitForFunction(() => history.state?.layer === 1)
+  await page.evaluate(() => history.back())
+  await checkChat('%2')
+  assert.equal(await toggle.evaluate(node => node === document.activeElement), true)
+
+  await openPanel()
+  await panel.getByRole('button', { name: 'New tab in Readable stacks 1', exact: true }).tap()
+  await page.locator('dialog.task-pop[open]').getByRole('button', { name: 'Empty tab', exact: true }).tap()
+  await show(page.locator('.chat-panel[data-pane="%301"]'))
+  assert.deepEqual(actions, [{ endpoint: 'split', session: '%2', direction: 'right' }])
+  await checkChat('%301')
+  assert.deepEqual(errors, [])
+})
+
+test('short tablet taps with finger drift still activate the control', async t => {
+  const browser = await getBrowser()
+  t.after(() => browser.close())
+  const { page, context, errors } = await fixture(browser, { viewport: { width: 1366, height: 1024 } })
+  t.after(() => context.close())
+  const row = rowOf(page)
+  await show(row)
+  const time = new Date('2026-12-03T05:00:00Z')
+  await page.clock.install({ time })
+  await page.clock.pauseAt(new Date(time.getTime() + 1000))
+  const touch = touchInput(page)
+  const driftTap = async control => {
+    const from = await center(control)
+    await touch.down(from)
+    await page.clock.runFor(40)
+    await touch.move({ ...from, y: from.y + 11 })
+    await page.clock.runFor(40)
+    await touch.up()
+  }
+
+  await t.test('an inactive tab opens', async () => {
+    await driftTap(tab(row, '%3'))
+    await show(page.locator('.chat-panel[data-pane="%3"]'))
+    assert.equal(await page.locator('dialog[open]').count(), 0)
+  })
+  await t.test('the Recent button opens its list', async () => {
+    await driftTap(row.getByRole('button', { name: 'Recent tabs', exact: true }))
+    await show(page.getByRole('dialog', { name: 'Recent tabs', exact: true }))
+  })
+  assert.deepEqual(errors, [])
+})
+
 test('touch opens each menu at 500 ms and the next tap acts once', async t => {
   const browser = await getBrowser()
   t.after(() => browser.close())

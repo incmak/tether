@@ -6,6 +6,7 @@
 }
 .app-shell.tablet-shell:is([data-tablet-panel=closed], [data-tablet-overlay]) { --tablet-panel-space: 0px; }
 .app-shell.tablet-shell > .sidebar { display: flex; width: var(--tablet-panel-width); }
+.tablet-shell .mobile-menu { display: none; }
 .app-shell.tablet-shell[data-tablet-panel=closed] > .sidebar { display: none; }
 .app-shell.tablet-shell:is(.phone-files, .phone-share, [data-tablet-overlay]) > .sidebar {
   position: absolute;

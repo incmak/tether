@@ -86,11 +86,13 @@ async function mockStacks(page, { count = 1, theme, titles = TITLES, rejectColor
   }
   const prefs = prefsStore({ prefs: preferences })
   const actions = []
+  const createdTabs = []
   const opened = [openStacks]
   const sessionsData = () => {
     if (readable === 'workspace') {
       const data = readableSessions(1, true, true)
       if (otherSession) data.sessions.push(pane(201, 'Draft the weekly plan', { tmux_session: '$20', label: 'Planning:0.0', pane_icon: 'calendar' }))
+      data.sessions.push(...createdTabs)
       return data
     }
     if (readable) return readableSessions(count, readable === 'both-chips')
@@ -138,6 +140,16 @@ async function mockStacks(page, { count = 1, theme, titles = TITLES, rejectColor
         const chat = sessions.find(item => item.id === url.searchParams.get('session')) ?? sessions[0]
         return json({ session: chat.id, thread: chat.thread, agent: chat.agent, state: chat.state, writable: true, busy: false,
           earlier: 0, messages: [{ id: 'hello', role: 'assistant', text: MESSAGE }] })
+      }
+      case 'split': {
+        if (readable !== 'workspace') return json({})
+        const data = request.postDataJSON()
+        const from = sessionsData().sessions.find(item => item.id === data.session)
+        assert.ok(from, 'the split targets an open fixture tab')
+        const next = pane(301 + createdTabs.length, 'New fixture tab', { tmux_session: from.tmux_session, group: data.group ?? from.group })
+        createdTabs.push(next)
+        actions.push({ endpoint, ...data })
+        return json({ pane: next.id })
       }
       case 'groups/reorder': {
         const data = request.postDataJSON()

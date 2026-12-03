@@ -44,7 +44,7 @@ export function useWorkspaceHold(row: RefObject<HTMLDivElement | null>, enabled:
       if (!state || event.pointerId !== state.id) return
       const point = { x: event.clientX, y: event.clientY }
       if (!state.dragging && Math.hypot(point.x - state.from.x, point.y - state.from.y) > MOVE_PX) {
-        if (!state.held) { skipClick.current = true; finish(null); return }
+        if (!state.held) { finish(null); return }
         // Remove the modal before the drag hit-tests the underlying row.
         if (state.actions.drag) flushSync(() => { state.dragging = state.actions.drag?.(state.from) })
       }

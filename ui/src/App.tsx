@@ -384,9 +384,12 @@ function App() {
   const documentVisible = useSyncExternalStore(subscribeVisibility, foreground)
   // The overlay starts closed and does not change the saved panel state for a wider tablet.
   const tabletCover = tablet && (tabletSessionsOverlay || screen === 'files' || screen === 'share')
-  const [tabletOverlay, setTabletOverlay] = useState<Screen | null>(null)
-  if (tabletOverlay && (!tabletCover || tabletOverlay !== screen)) setTabletOverlay(null)
-  const tabletPanelShown = tabletCover ? tabletOverlay === screen : tabletPanel
+  // A narrow overlay belongs to the chat it covers. A selection change dismisses it through any entry point.
+  const overlayPlace = { screen, pane: tabletSessionsOverlay ? pane?.id : undefined }
+  const [tabletOverlay, setTabletOverlay] = useState<typeof overlayPlace | null>(null)
+  const overlayHere = tabletOverlay?.screen === screen && tabletOverlay.pane === overlayPlace.pane
+  if (tabletOverlay && (!tabletCover || !overlayHere)) setTabletOverlay(null)
+  const tabletPanelShown = tabletCover ? overlayHere : tabletPanel
   const hideTabletOverlay = useCallback(() => {
     setTabletOverlay(null)
     document.querySelector<HTMLElement>('.tablet-shell [aria-controls="tablet-sessions"]')?.focus({ preventScroll: true })
@@ -408,12 +411,12 @@ function App() {
   }, [tabletOverlayShown, hideTabletOverlay])
   const toggleTabletPanel = () => {
     if (tabletSessionsOverlay && tabletPanelShown) hideTabletOverlay()
-    else if (tabletCover) setTabletOverlay(tabletPanelShown ? null : screen)
+    else if (tabletCover) setTabletOverlay(tabletPanelShown ? null : overlayPlace)
     else setTabletPanelOpen(!tabletPanel)
   }
   const showSessions = () => {
     if (!tablet) { setDrawer(true); return }
-    flushSync(() => { if (tabletCover) setTabletOverlay(screen); else setTabletPanelOpen(true) })
+    flushSync(() => { if (tabletCover) setTabletOverlay(overlayPlace); else setTabletPanelOpen(true) })
     document.querySelector<HTMLInputElement>('#tablet-sessions .sidebar-search input')?.focus()
   }
   // Home takes over when you pick it, and when there is no pane to show. Nothing is on screen behind it, so no pane counts as open.
@@ -959,7 +962,8 @@ function App() {
     window.addEventListener('keydown', onKey)
     return () => window.removeEventListener('keydown', onKey)
   }, [])
-  const drawerModal = useModal(drawer, () => setDrawer(false), { onInterrupt: () => setDrawer(true) })
+  if (tablet && drawer) setDrawer(false)
+  const drawerModal = useModal(!tablet && drawer, () => setDrawer(false), tablet ? undefined : { onInterrupt: showSessions })
   const [drawerPresent, setDrawerPresent] = useState(false)
   if (drawer && !drawerPresent) setDrawerPresent(true)
   useEffect(() => { if (!notice) return; const timer = setTimeout(() => setNotice(''), 5000); return () => clearTimeout(timer) }, [notice])
@@ -991,10 +995,13 @@ function App() {
     chooseScreen('chats')
   }
   const shellsEnded = (panes: string[]) => setPanels(current => withoutShells(current, panes))
-  const openPane = (target: Pane, mode?: WorkspaceScreen, focus = false) => {
-    update(current => ({ selected: target.id, lastPane: { ...current.lastPane, [target.tmux_session]: target.id } }))
+  const dismissSessionsForChat = () => {
     setDrawer(false)
     if (tabletOverlayShown) hideTabletOverlay()
+  }
+  const openPane = (target: Pane, mode?: WorkspaceScreen, focus = false) => {
+    update(current => ({ selected: target.id, lastPane: { ...current.lastPane, [target.tmux_session]: target.id } }))
+    dismissSessionsForChat()
     if (mode) setScreen(screenDestination(mode, target.id, focus))
     else if (!pane && route === 'terminals') setScreen(screenDestination('terminals', target.id))
     else if (route === 'files' || route === 'share') setScreen(screenDestination('chats', target.id))
@@ -1078,13 +1085,18 @@ function App() {
     return true
   }
   useEffect(() => { groupKeys.current = stepGroup })
-  const openById = (id: string) => { update(() => ({ selected: id })); setDrawer(false); setScreen(screenDestination('chats', id)); void refresh() }
+  const openById = (id: string) => {
+    update(() => ({ selected: id }))
+    dismissSessionsForChat()
+    setScreen(screenDestination('chats', id))
+    void refresh()
+  }
   // A new tmux pane. On the desktop workspace it opens in a new slot beside the focused one, on the same side as the tmux split.
   // The list is fetched first so the slot keeps it.
   const openNewPane = async (id: string, direction: 'right' | 'down' = 'right') => {
-    setDrawer(false)
     if (!workspaceRoute) revealWorkspace()
     if (!view) return openById(id)
+    setDrawer(false)
     await refresh()
     const shape = splitSlot(view.slots, stacked, view.focus, direction === 'down' ? 'bottom' : 'right', id)
     const next = shape ? { ...shape, focus: shape.panes.indexOf(id) } : { ...addSlot(view.slots, view.focus, id), stack: false }
@@ -1280,7 +1292,7 @@ function App() {
     return <Chat inWorkspace={desked} compactChrome={compactChrome} tablet={tablet} showTabs={showChatTabs} workspaceTools={sharedTabs && !sidePanel} sidePanel={sidePanel} statusChips={chips && <>{agentControl(true)}{pinsControl(true)}</>}
       onBacklogAdd={(text, from) => setBacklogAdd({ text, pane: from })} headerExtra={wide ? undefined : <OldestButton compact sort={waitSort} onDeck={() => setDeck(true)} items={waiting} sessions={sessions} selected={openId} onOpen={openPane} />}
       drafts={prefs.drafts} editDraft={setDraft} recoverDraft={recoverDraft}
-      groupHooks={groupHooks} onDropGroup={onDropGroup} askBar={ask && target.writable ? <AskChips api={api} pane={target} ask={ask} onDone={setNotice} onUpdate={() => void refresh()} /> : undefined} allPanes={panes} sidePin={sidePin} liveReplyPreview={prefs.liveReplyPreview} headerSwipe={prefs.headerSwipe} key={target.id} pane={target} session={owner} api={api} onMenu={() => setDrawer(true)} onUpdate={() => void refresh()} onOpenPane={slot ? (next: Pane) => openInSlot(next, slot.index) : openPane} onSessionActions={at => { if (owner) { setMenuAt(view ? at : undefined); setActionsDelete(false); setActions(owner.id) } }} onPaneActions={showPaneActions} tabPick={tabPickControls} onSplit={direction => void split(direction, target)} onFork={() => void fork(target)} onContinued={id => void openNewPane(id).catch(error => setNotice(errorText(error)))} onReorder={ids => { if (owner) reorderTabs(owner, ids) }} micOk={!prefs.voiceOff} chime={prefs.voiceSound} readAloud={prefs.readAloud} handsFree={prefs.handsFree} slot={slot} running={running} />
+      groupHooks={groupHooks} onDropGroup={onDropGroup} askBar={ask && target.writable ? <AskChips api={api} pane={target} ask={ask} onDone={setNotice} onUpdate={() => void refresh()} /> : undefined} allPanes={panes} sidePin={sidePin} liveReplyPreview={prefs.liveReplyPreview} headerSwipe={prefs.headerSwipe} key={target.id} pane={target} session={owner} api={api} onMenu={showSessions} onUpdate={() => void refresh()} onOpenPane={slot ? (next: Pane) => openInSlot(next, slot.index) : openPane} onSessionActions={at => { if (owner) { setMenuAt(view ? at : undefined); setActionsDelete(false); setActions(owner.id) } }} onPaneActions={showPaneActions} tabPick={tabPickControls} onSplit={direction => void split(direction, target)} onFork={() => void fork(target)} onContinued={id => void openNewPane(id).catch(error => setNotice(errorText(error)))} onReorder={ids => { if (owner) reorderTabs(owner, ids) }} micOk={!prefs.voiceOff} chime={prefs.voiceSound} readAloud={prefs.readAloud} handsFree={prefs.handsFree} slot={slot} running={running} />
   }
   // Panel sizes and closed panels (PanelHandles.tsx), per layout on this device. Only the wide workspace uses them.
   const panelsOn = wide && !!view && !home && !files && !share
@@ -1409,7 +1421,7 @@ function App() {
     {pane && view && wide && <BrowserFloat api={api} pane={pane} onDock={dockBrowser} onClose={() => { if (hasPanel(panelCols(desk), 'browser')) togglePanelKind(setPanels, 'browser') }} />}
     {showPanel('waiting') && <WaitingPanel api={api} cards={groups.needs} asks={(prefs.attention && (waiting.length || review)) || reminderEntry ? <WaitingBox items={waiting} sessions={sessions} selected={openId} limit={0} sort={waitSort} review={prefs.attention ? review : undefined} reminder={reminderEntry} onOpen={openPane} onDeck={() => setDeck(true)} /> : undefined} edge={lookShown.grid.columns.some(column => (column.top === 'waiting' || column.bottom === 'waiting') && (column.main !== 'sessions' || desk.sidebar))} onOpen={openPane} onUpdate={() => void refresh()} />}
     {showPanel('status') && <StatusColumn groups={groups} panes={panes} sessions={sessions} selected={openId} onOpen={openPane} />}
-    {home && <Home api={api} inert={tabletOverlayShown || undefined} groups={groups} asks={waiting} later={later} reminders={reminderEntry} sessions={sessions} sort={waitSort} decisions={decisionsGroup()} decisionCount={decisionCount} hasAgents={hasAgents(panes)} loaded={!!data} loading={loading} error={error} onRetry={() => void refresh()} onOpen={openPane} onMarkRead={markRead} onUpdate={() => void refresh()} onNew={() => setNewSession({})} onMenu={() => setDrawer(true)} onBacklog={() => setBacklog({ mode: 'sheet' })} />}
+    {home && <Home api={api} inert={tabletOverlayShown || undefined} groups={groups} asks={waiting} later={later} reminders={reminderEntry} sessions={sessions} sort={waitSort} decisions={decisionsGroup()} decisionCount={decisionCount} hasAgents={hasAgents(panes)} loaded={!!data} loading={loading} error={error} onRetry={() => void refresh()} onOpen={openPane} onMarkRead={markRead} onUpdate={() => void refresh()} onNew={() => setNewSession({})} onMenu={showSessions} onBacklog={() => setBacklog({ mode: 'sheet' })} />}
     {noTerminal && <NoTerminal inert={tabletOverlayShown || undefined} loaded={!!data} loading={loading} error={error} onRetry={() => void refresh()} onMenu={showSessions} />}
     {files && <Suspense fallback={<PanelLoading label="Files" />}><Explorer api={api} panes={panes} pane={pane} target={filesTarget} onTarget={() => setFilesTarget(null)} onAddToMessage={addToMessage} onTerminalHere={terminalHere} onPin={pinTarget} /></Suspense>}
     {(share || shareOpened) && <Suspense fallback={share && <PanelLoading label="Share" cover={!wide} />}><Share active={share} inert={tabletOverlayShown || undefined} openShare={() => chooseScreen('share')} wide={wide} onAddToMessage={wide ? addToMessage : pane ? paths => {
