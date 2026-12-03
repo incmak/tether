@@ -163,7 +163,6 @@ function readDisk(): PrefsDisk | undefined {
 
 const largestStamp = (stamps: Stamps) => Math.max(0, ...Object.values(stamps))
 const freshStamp = (largest: number) => Math.max(Date.now(), 1 + largest)
-const stampKeys = (keys: PrefKey[], at: number): Stamps => Object.fromEntries(keys.map(key => [key, at]))
 
 function diskClaim(key: PrefKey, disk: PrefsDisk): Claim {
   const at = disk.stamps[key] ?? 0
@@ -193,9 +192,10 @@ function loadForSync(): PrefsDisk {
       const at = Date.now() / 1000
       const moved = Object.fromEntries(Object.entries(old).filter(([pane, text]) => text && !prefs.drafts[pane]).map(([pane, text]) => [pane, { text, at }]))
       const next = { ...prefs, drafts: { ...moved, ...prefs.drafts } }
-      const changed = changedKeys(prefs, next)
-      const saved = changed.length ? store(next, stampKeys(changed, freshStamp(largestStamp(stamps)))) : { prefs, stamps }
-      prefs = next
+      const saved = Object.keys(moved).length ? store(next, {
+        drafts: { ...diskClaim('drafts', { prefs, stamps }), at: freshStamp(largestStamp(stamps)) },
+      })?.disk : { prefs, stamps }
+      prefs = saved?.prefs ?? next
       if (saved) {
         stamps = saved.stamps
         localStorage.removeItem('tether.drafts')
@@ -286,19 +286,25 @@ function queuedElsewhere(own: Shared): Set<SharedKey> {
 }
 
 export function savePending(pending: Shared, before: Shared = {}): Shared {
-  const kept = syncedOnly(pending)
   try {
     const stored = syncedOnly(readStoredObject(PENDING_KEY))
-    for (const key of SYNCED) {
-      if (key in kept) {
-        if (!(key in before) || differs(kept[key], before[key])) Object.assign(stored, { [key]: kept[key] })
-      } else if (key in before && !differs(stored[key], before[key])) delete stored[key]
-    }
-    const encoded = JSON.stringify(stored)
-    if (encoded === '{}') localStorage.removeItem(PENDING_KEY)
-    else localStorage.setItem(PENDING_KEY, encoded)
-    return kept
+    return writePending(stored, pending, before)
   } catch { return before }
+}
+
+function writePending(stored: Shared, pending: Shared, before: Shared, unqueued?: ReadonlySet<SharedKey>): Shared {
+  const kept = syncedOnly(pending)
+  for (const key of SYNCED) {
+    if (key in kept) {
+      if (unqueued?.has(key) || !(key in before) || differs(kept[key], before[key])) {
+        Object.assign(stored, { [key]: kept[key] })
+      }
+    } else if (key in before && !differs(stored[key], before[key])) delete stored[key]
+  }
+  const encoded = JSON.stringify(stored)
+  if (encoded === '{}') localStorage.removeItem(PENDING_KEY)
+  else localStorage.setItem(PENDING_KEY, encoded)
+  return kept
 }
 
 interface Stored { prefs: Shared; version: number; zone?: string }
@@ -342,20 +348,31 @@ function mergeDrafts(stored: Record<string, Draft>, incoming: Record<string, Dra
   return keptDrafts(merged)
 }
 
-function store(next: Prefs, changed: Stamps): PrefsDisk | undefined {
+function store(next: Prefs, claims: Claims): { disk: PrefsDisk; written: PrefKey[]; refused: PrefKey[] } | undefined {
+  const written: PrefKey[] = []
+  const refused: PrefKey[] = []
   let disk: PrefsDisk
   try {
     const stored: Partial<Prefs> & { _at?: Stamps } = readStoredObject(KEY)
-    for (const key of Object.keys(changed) as PrefKey[]) {
+    disk = prefsDisk(stored)
+    for (const key of Object.keys(claims) as PrefKey[]) {
+      const claim = claims[key]!
+      if (replaced(key, disk.prefs[key], disk.stamps[key] ?? 0, claim)) refused.push(key)
+      else written.push(key)
+    }
+    if (!written.length) return { disk, written, refused }
+    for (const key of written) {
       const value = key === 'drafts' ? mergeDrafts(stored.drafts ?? {}, next.drafts) : next[key]
       Object.assign(stored, { [key]: value })
+      const { at } = claims[key]!
+      disk.stamps[key] = key === 'drafts' ? Math.max(disk.stamps[key] ?? 0, at) : at
     }
-    stored._at = { ...readStamps(stored), ...changed }
+    stored._at = disk.stamps
     localStorage.setItem(KEY, JSON.stringify(stored))
     disk = { prefs: normalizePrefs(stored), stamps: stored._at }
   } catch { return undefined }
   window.dispatchEvent(new Event(PREFS_STORED_EVENT))
-  return disk
+  return { disk, written, refused }
 }
 
 function isPrefsStorageEvent(event: StorageEvent) {
@@ -413,8 +430,9 @@ export function usePrefs() {
   }, [])
   const latest = useRef(prefs)  // The local copy and pending writes advance together, before React renders.
   const lastStored = useRef<Stored>(undefined)
-  const pending = useRef<Shared>(loadPending())  // changed here, not saved yet
+  const pending = useRef<Shared>(loadPending())  // unsent changes
   const pendingBaseline = useRef<Shared>({ ...pending.current })
+  const unqueued = useRef(new Set<SharedKey>())
   const busy = useRef(false)
   const sending = useRef<Shared>({})  // sent, no answer yet; kept on disk until the server takes it
   // Rejected content whose marker write failed. It stays queued, so other tabs keep skipping it. This tab does not send it.
@@ -423,6 +441,7 @@ export function usePrefs() {
   const missed = useRef(new Map<PrefKey, boolean>())
   const synced = useRef(firstSyncDone())
   const unstored = useRef<Claims>({})
+  const droppedInUpdate = useRef<Set<PrefKey> | undefined>(undefined)
   const markedFor = useRef<Claims>({})
   const lastKnown = useRef<Claims>({})
   const largest = useRef(largestStamp(initial.stamps))
@@ -438,39 +457,32 @@ export function usePrefs() {
     return disk && observe(disk)
   }, [observe])
 
-  const write = useCallback((next: Prefs, changes: Stamps) => {
-    const keys = Object.keys(changes) as PrefKey[]
-    if (!keys.length) return false
-    const saved = store(next, changes)
-    if (!saved) return false
-    observe(saved)
-    for (const key of keys) {
-      delete unstored.current[key]
-      missed.current.delete(key)
-      const claim = lastKnown.current[key] = diskClaim(key, saved)
-      // A marker refused for this value follows the write to disk.
-      if (markedFor.current[key]) markedFor.current[key] = claim
-    }
-    return true
-  }, [observe])
-
   const dropClaim = useCallback((key: PrefKey) => {
     delete unstored.current[key]
-    // Cancel a superseded change that has yet to reach the server.
     delete pending.current[key as SharedKey]
+    unqueued.current.delete(key as SharedKey)
+    droppedInUpdate.current?.add(key)
     if (key !== 'selected') missed.current.set(key, true)
   }, [])
 
-  const prune = useCallback(() => {
+  const prune = useCallback((checkPending = false) => {
     const marks = localRejections.current
-    if (!marks.unsaved?.size && !Object.keys(unstored.current).length) return
+    const keys = new Set((Object.keys(unstored.current) as PrefKey[])
+      .filter(key => checkPending || !(key in pending.current)))
+    if (checkPending) {
+      for (const key of SYNCED) {
+        if (key !== 'drafts' && key in pending.current) keys.add(key)
+      }
+    }
+    if (!keys.size && (checkPending || !marks.unsaved?.size)) return
     const disk = readLatestDisk()
     if (!disk) return
-    for (const key of Object.keys(unstored.current) as PrefKey[]) {
-      if (replaced(key, disk.prefs[key], disk.stamps[key] ?? 0, unstored.current[key]!)) {
+    for (const key of keys) {
+      if (replaced(key, disk.prefs[key], disk.stamps[key] ?? 0, ownClaim(key))) {
         dropClaim(key)
       }
     }
+    if (checkPending) return  // Marker retry runs before the queue read.
     const dropped = [...marks.unsaved ?? []].filter(key => {
       const claim = markedFor.current[key]
       return claim && replaced(key, disk.prefs[key], disk.stamps[key] ?? 0, claim)
@@ -483,7 +495,39 @@ export function usePrefs() {
       delete held.current[key]
     }
     localRejections.current = loadRejections({ ...changeRejections(marks, { remove: dropped }), unsaved })
-  }, [dropClaim, readLatestDisk])
+  }, [dropClaim, ownClaim, readLatestDisk])
+
+  const saveQueue = useCallback(() => {
+    try {
+      const stored = syncedOnly(readStoredObject(PENDING_KEY))
+      prune(true)
+      const kept = writePending(stored, { ...held.current, ...sending.current, ...pending.current },
+        pendingBaseline.current, unqueued.current)
+      pendingBaseline.current = kept
+      for (const key of SYNCED) if (key in kept) unqueued.current.delete(key)
+    } catch { /* keep the baseline and marks for the retry */ }
+  }, [prune])
+
+  const write = useCallback((next: Prefs, claims: Claims) => {
+    if (!Object.keys(claims).length) return
+    const result = store(next, claims)
+    if (!result) return
+    observe(result.disk)
+    for (const key of result.written) {
+      delete unstored.current[key]
+      missed.current.delete(key)
+      const claim = lastKnown.current[key] = diskClaim(key, result.disk)
+      // A refused marker follows the prefs write to disk.
+      if (markedFor.current[key]) markedFor.current[key] = claim
+    }
+    let droppedPending = false
+    for (const key of result.refused) {
+      droppedPending ||= key in pending.current
+      dropClaim(key)
+    }
+    if (droppedPending) saveQueue()
+    return result
+  }, [dropClaim, observe, saveQueue])
 
   // Every marker write goes through here, so a refused change for a key that another tab stored since is never written.
   const mark = useCallback((delta: RejectionDelta) => {
@@ -502,20 +546,27 @@ export function usePrefs() {
   const queued = useCallback((pref: PrefKey) => {
     const key = pref as SharedKey
     const waiting = key in pending.current ? pending.current : key in sending.current ? sending.current : held.current
-    return !(key in waiting) || (key in pendingBaseline.current && !differs(waiting[key], pendingBaseline.current[key]))
+    return !(key in waiting) || (!unqueued.current.has(key) &&
+      key in pendingBaseline.current && !differs(waiting[key], pendingBaseline.current[key]))
   }, [])
 
   const persist = useCallback(() => {
-    prune()
     // Retry a marker write that failed. Once the marker is stored, its key can leave the queue.
     const marks = localRejections.current.unsaved?.size ? mark({}) : localRejections.current
     for (const key of Object.keys(held.current) as SharedKey[]) {
       if (!(marks.unsaved?.has(key) && marks.keys.has(key))) delete held.current[key]
     }
-    pendingBaseline.current = savePending({ ...held.current, ...sending.current, ...pending.current }, pendingBaseline.current)
+    saveQueue()
     const missing = (Object.keys(unstored.current) as PrefKey[]).filter(queued)
-    write(latest.current, Object.fromEntries(missing.map(key => [key, unstored.current[key]!.at])))
-  }, [mark, prune, queued, write])
+    const result = write(latest.current, Object.fromEntries(missing.map(key => [key, unstored.current[key]])))
+    if (!result && missing.length > 1) {
+      // A write that exceeds quota must leave room for the smaller edits to land.
+      for (const key of missing) {
+        const claim = unstored.current[key]
+        if (claim && queued(key)) write(latest.current, { [key]: claim })
+      }
+    }
+  }, [mark, queued, saveQueue, write])
   const timer = useRef(0)
   const flushRef = useRef<() => Promise<void>>(async () => {})
 
@@ -557,7 +608,7 @@ export function usePrefs() {
     const baseline = disk?.prefs ?? current
     next.drafts = mergeDrafts(baseline.drafts, mergeDrafts(next.drafts, current.drafts))
     const keys = SYNCED.filter(key => key in incoming && differs(next[key], baseline[key]))
-    const changes: Stamps = {}
+    const changes: Claims = {}
     const claims: Claims = {}
     let fresh: number | undefined
     for (const key of keys) {
@@ -568,7 +619,7 @@ export function usePrefs() {
       const retry = !differs(next[key], current[key]) ? previous : undefined
       const at = retry?.at ?? (fresh ??= largest.current = freshStamp(largest.current))
       claims[key] = retry ?? (!disk && previous ? { ...previous, at } : { at, seen, seenAt })
-      if (queued(key)) changes[key] = at
+      if (queued(key)) changes[key] = claims[key]
     }
     const stored = write(next, changes)
     for (const key of keys) {
@@ -579,6 +630,13 @@ export function usePrefs() {
         if ((key in incoming || key === 'drafts') && !differs(next[key], baseline[key]) && !unstored.current[key]) {
           lastKnown.current[key] = diskClaim(key, disk)
         }
+      }
+    }
+    if (stored) {
+      for (const key of stored.refused) {
+        Object.assign(next, { [key]: stored.disk.prefs[key] })
+        lastKnown.current[key] = diskClaim(key, stored.disk)
+        missed.current.delete(key)
       }
     }
     if (!changedKeys(current, next).length) return
@@ -622,7 +680,13 @@ export function usePrefs() {
       for (const [pane, draft] of newer) merged[pane] = draft
       // An entry that another tab has queued goes up with that tab's save.
       const queuedDrafts = loadPending().drafts ?? {}
-      if (newer.some(([pane, draft]) => queuedDrafts[pane]?.at !== draft.at)) { pending.current.drafts = merged; persist(); window.clearTimeout(timer.current); timer.current = window.setTimeout(() => void flushRef.current(), 400) }
+      if (newer.some(([pane, draft]) => queuedDrafts[pane]?.at !== draft.at)) {
+        pending.current.drafts = merged
+        unqueued.current.add('drafts')
+        persist()
+        window.clearTimeout(timer.current)
+        timer.current = window.setTimeout(() => void flushRef.current(), 400)
+      }
       incoming.drafts = merged
     }
     mergeLocal(incoming)
@@ -732,6 +796,7 @@ export function usePrefs() {
         lastStored.current = stored
         pending.current = stored.version === 0 ? pick(latest.current) : joined(stored.prefs, latest.current)
         for (const key of rejected) delete pending.current[key]
+        for (const key of SYNCED) if (key in pending.current) unqueued.current.add(key)
         persist()
         if (needsRestore) apply(stored, true)
         try {
@@ -772,11 +837,14 @@ export function usePrefs() {
         ...[...stamped].filter(key => (from.stamps[key] ?? 0) !== (to.stamps[key] ?? 0)),
         ...Object.keys(unstored.current) as PrefKey[],
       ])
+      let droppedPending = false
       for (const key of keys) {
-        const waits = key in pending.current || key in sending.current
-        const claim = unstored.current[key]
+        const pendingKey = key in pending.current
+        const waits = pendingKey || key in sending.current
+        const claim = pendingKey ? ownClaim(key) : unstored.current[key]
         if (key !== 'drafts' && claim) {
           if (!verified || !replaced(key, to.prefs[key], to.stamps[key] ?? 0, claim)) continue
+          droppedPending ||= pendingKey
           dropClaim(key)
         }
         // Keep this chat open and let pending requests finish.
@@ -790,6 +858,7 @@ export function usePrefs() {
         const value = key === 'drafts' ? mergeDrafts(current.drafts, to.prefs.drafts) : to.prefs[key]
         if (differs(current[key], value)) Object.assign(adopted, { [key]: value })
       }
+      if (droppedPending) saveQueue()
       if (!Object.keys(adopted).length) return
       const next = { ...current, ...adopted }
       latest.current = next
@@ -807,7 +876,7 @@ export function usePrefs() {
       window.removeEventListener('storage', adopt)
       window.removeEventListener(PREFS_PULL_EVENT, pullNow)
     }
-  }, [dropClaim, observe, pull])
+  }, [dropClaim, observe, ownClaim, pull, saveQueue])
 
   const update = useCallback((change: (current: Prefs) => Partial<Prefs>) => {
     const current = latest.current
@@ -815,24 +884,34 @@ export function usePrefs() {
     const keys = changedKeys(current, next)
     const disk = keys.length ? readLatestDisk() : undefined
     const at = keys.length ? largest.current = freshStamp(largest.current) : 0
-    const claims: Claims = {}
     for (const key of keys) {
       const before = unstored.current[key]
-      claims[key] = disk ? { ...diskClaim(key, disk), at }
+      unstored.current[key] = disk ? { ...diskClaim(key, disk), at }
         : before ? { ...before, at } : { at, seen: current[key], seenAt: ownClaim(key).seenAt }
-      delete unstored.current[key]
     }
-    for (const key of SYNCED) if (differs(next[key], current[key])) Object.assign(pending.current, { [key]: next[key] })
+    for (const key of SYNCED) {
+      if (!differs(next[key], current[key])) continue
+      Object.assign(pending.current, { [key]: next[key] })
+      unqueued.current.add(key)
+    }
     latest.current = next
+    const dropped = droppedInUpdate.current = new Set<PrefKey>()
     persist()
-    const ready = keys.filter(queued)
-    const stored = write(next, stampKeys(ready, at))
-    for (const key of keys) {
-      if (!stored || !ready.includes(key)) unstored.current[key] = claims[key]
+    droppedInUpdate.current = undefined
+    if (dropped.size) {
+      const stored = readLatestDisk()
+      if (stored) {
+        for (const key of keys) {
+          if (key === 'selected' || !dropped.has(key)) continue
+          Object.assign(next, { [key]: stored.prefs[key] })
+          lastKnown.current[key] = diskClaim(key, stored)
+          missed.current.delete(key)
+        }
+      }
     }
     window.clearTimeout(timer.current)
     timer.current = window.setTimeout(flush, 400)
-    setPrefs(next)
-  }, [flush, ownClaim, persist, queued, readLatestDisk, write])
+    setPrefs(latest.current)
+  }, [flush, ownClaim, persist, readLatestDisk])
   return [prefs, update, rejectedZone] as const
 }

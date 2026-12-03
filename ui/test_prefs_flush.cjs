@@ -1017,24 +1017,30 @@ test('tabs 6: theme follows another tab while the selected chat stays put', asyn
   assert.equal(current.selected, '%2')
 })
 
-test('tabs 7: another tab’s write leaves a pending or in-flight theme alone', async () => {
+test('tabs 7: a newer theme cancels an unsent edit and lets an in-flight edit settle', async () => {
   const tabs = storage({ tabs: true })
   const { promise, resolve } = Promise.withResolvers()
-  const a = prefsHarness(undefined, offline, offline, tabs.tab())
-  const b = prefsHarness(undefined, offline, () => promise, tabs.tab())
+  const clock = round6Clock()
+  const posts = []
+  const a = prefsHarness(undefined, offline, offline, tabs.tab(), clock)
+  const b = prefsHarness(undefined, offline, changes => { posts.push(changes); return promise }, tabs.tab(), clock)
   const [, updateA] = await a.pull()
   const [, updateB] = await b.pull()
   updateB(() => ({ theme: 'dark' }))
   updateA(() => ({ theme: 'light', textSize: 'small' }))
   await settle()
   assert.equal(b.render()[0].textSize, 'small')
-  assert.equal(b.render()[0].theme, 'dark')
+  await b.flush()
+  assert.equal(b.render()[0].theme, 'light')
+  assert.deepEqual(posts, [])
 
+  updateB(() => ({ theme: 'dark' }))
   const saving = b.flush()
   updateA(() => ({ theme: 'system', textSize: 'large' }))
   await settle()
   assert.equal(b.render()[0].textSize, 'large')
   assert.equal(b.render()[0].theme, 'dark')
+  assert.deepEqual(posts, [{ theme: 'dark' }])
   resolve({ prefs: { theme: 'dark' }, version: 1 })
   await saving
 })
@@ -1494,21 +1500,24 @@ test('tabs settle competing edits to the same preference', async t => {
   for (const [key, initial, editA, editB] of values) {
     for (const timing of ['before-send', 'in-flight']) {
       for (const outcomeB of ['queued', 'saved', 'rejected']) {
-        for (const outcomeA of ['success', 'rejected']) {
+        for (const outcomeA of timing === 'before-send' ? ['cancelled'] : ['success', 'rejected']) {
           const cell = `${key}, ${timing}, B ${outcomeB}, A ${outcomeA}`
           await t.test(cell, async () => {
             const tabs = storage({ tabs: true })
             const server = sharedPrefs({ [key]: initial })
             const reply = Promise.withResolvers()
+            const clock = round6Clock()
+            const postsA = []
             const a = prefsHarness(undefined, server.get, changes => {
+              postsA.push(changes)
               if (outcomeA === 'rejected') return reply.promise
               const response = server.post(changes)
               return reply.promise.then(() => response)
-            }, tabs.tab())
+            }, tabs.tab(), clock)
             const b = prefsHarness(undefined, server.get, changes => {
               if (outcomeB === 'rejected') throw new api.ApiError(400, `Invalid preference: ${key}.`)
               return server.post(changes)
-            }, tabs.tab())
+            }, tabs.tab(), clock)
             const [, updateA] = await a.pull()
             const [, updateB] = await b.pull()
             updateA(() => ({ [key]: editA }))
@@ -1527,7 +1536,7 @@ test('tabs settle competing edits to the same preference', async t => {
               await settle()
             }
             if (outcomeA === 'success') reply.resolve()
-            else reply.reject(new api.ApiError(400, `Invalid preference: ${key}.`))
+            if (outcomeA === 'rejected') reply.reject(new api.ApiError(400, `Invalid preference: ${key}.`))
             await savingA
             await settle()
             if (outcomeB === 'queued') {
@@ -1543,11 +1552,12 @@ test('tabs settle competing edits to the same preference', async t => {
             const expected = acceptedB || content ? editB : outcomeA === 'success' ? editA : initial
             const onServer = server.get().prefs[key]
             const markers = JSON.parse(a.localStorage.getItem(rejectedKey) ?? '{}').keys ?? []
+            assert.deepEqual(postsA, timing === 'in-flight' ? [{ [key]: editA }] : [], `${cell}: A's requests`)
             assert.deepEqual(a.saved()[key], expected, `${cell}: disk value`)
             assert.deepEqual(plain(currentA[key]), expected, `${cell}: A's value`)
             assert.deepEqual(plain(currentB[key]), expected, `${cell}: B's value`)
             assert.deepEqual(plain(currentC[key]), expected, `${cell}: C's value after reload`)
-            if (acceptedB) assert.deepEqual(onServer, editB, `${cell}: server value`)
+            assert.deepEqual(onServer, acceptedB ? editB : outcomeA === 'success' ? editA : initial, `${cell}: server value`)
             assert.deepEqual(markers, content && JSON.stringify(expected) !== JSON.stringify(onServer) ? [key] : [],
               `${cell}: shared markers`)
             assert.equal(a.queued(), null, `${cell}: shared queue is empty`)
@@ -3979,4 +3989,692 @@ test('round 6: catch-up takes an unstamped revert that matches the tab’s last 
   assert.deepEqual(plain(a.render()[0].sidePins), [], 'catch-up takes the unstamped revert')
   assert.deepEqual(posts, [], 'A does not send the superseded edit')
   assert.equal(disk.getItem(pendingKey), null)
+})
+
+// Append to test_prefs_flush.cjs in an isolated checkout.
+// Run with --test-isolation=none --test-name-pattern='review round 6 queue baseline'.
+for (const [key, rejected, accepted, , corrected] of round4Values) {
+  test(`round 7: review queue baseline: reverting an edit must not trust a displaced ${key} queue entry`, async () => {
+    const tabs = storage({ tabs: true })
+    const disk = tabs.tab()
+    const server = sharedPrefs({ [key]: [] })
+    const sent = []
+    const a = prefsHarness({ [key]: [] }, server.get, changes => {
+      sent.push(changes)
+      return round4Reject(key)()
+    }, disk)
+    const b = prefsHarness(undefined, server.get, server.post, tabs.tab())
+    const [, updateA] = await a.pull()
+    const [, updateB] = await b.pull()
+
+    updateA(() => ({ [key]: structuredClone(rejected) }))
+    assert.deepEqual(JSON.parse(a.queued())[key], rejected, 'A previously queued this value')
+    updateB(() => ({ [key]: structuredClone(accepted) }))
+    await b.flush()
+    await settle()
+    assert.equal(a.queued(), null, 'B replaced the queue entry and settled its save')
+    assert.deepEqual(a.saved()[key], accepted)
+
+    const { setItem, removeItem } = disk
+    let refused = 0
+    const quota = name => {
+      if (name === pendingKey) {
+        refused++
+        throw new DOMException('Quota reached', 'QuotaExceededError')
+      }
+    }
+    disk.setItem = (name, value) => { quota(name); setItem(name, value) }
+    disk.removeItem = name => { quota(name); removeItem(name) }
+
+    updateA(() => ({ [key]: structuredClone(corrected) }))
+    updateA(() => ({ [key]: structuredClone(rejected) }))
+    const prematurelyStored = a.saved()[key]
+    await a.flush()
+    assert.ok(refused >= 3, 'the queue backend refused each attempt')
+    assert.equal(a.queued(), null, 'A has no durable queue entry')
+    assert.deepEqual({ prematurelyStored, sent }, { prematurelyStored: accepted, sent: [] },
+      'an old baseline must not authorize storage or a request')
+
+    disk.setItem = setItem
+    disk.removeItem = removeItem
+    await a.flush()
+    await a.pull()
+    assert.equal(sent.length, 1)
+    assert.deepEqual(a.saved()[key], rejected, 'the protected edit lands after queue recovery')
+  })
+}
+
+// Append to test_prefs_flush.cjs in an isolated checkout.
+// Run with --test-isolation=none --test-name-pattern='review round 6 queue loss'.
+for (const [key, rejected, accepted, , corrected] of round4Values) {
+  test(`round 7: review queue loss: an unqueued edit cannot disappear after another tab syncs a displaced ${key} queue entry`, async () => {
+    const tabs = storage({ tabs: true })
+    const disk = tabs.tab()
+    const server = sharedPrefs({ [key]: [] })
+    const sent = []
+    const a = prefsHarness({ [key]: [] }, server.get, changes => {
+      sent.push(changes)
+      return round4Reject(key)()
+    }, disk)
+    const b = prefsHarness(undefined, server.get, server.post, tabs.tab())
+    const [, updateA] = await a.pull()
+    const [, updateB] = await b.pull()
+
+    updateA(() => ({ [key]: structuredClone(rejected) }))
+    assert.deepEqual(JSON.parse(a.queued())[key], rejected, 'A previously queued this value')
+    updateB(() => ({ [key]: structuredClone(accepted) }))
+    await b.flush()
+    await settle()
+    assert.equal(a.queued(), null, 'B replaced the queue entry and settled its save')
+    assert.deepEqual(a.saved()[key], accepted)
+
+    const { setItem, removeItem } = disk
+    let refused = 0
+    const quota = name => {
+      if (name === pendingKey) {
+        refused++
+        throw new DOMException('Quota reached', 'QuotaExceededError')
+      }
+    }
+    disk.setItem = (name, value) => { quota(name); setItem(name, value) }
+    disk.removeItem = name => { quota(name); removeItem(name) }
+
+    updateA(() => ({ [key]: structuredClone(corrected) }))
+    updateA(() => ({ [key]: structuredClone(rejected) }))
+    assert.equal(a.queued(), null, 'the new edit has no durable queue entry')
+    await settle()
+    updateB(() => ({ theme: 'dark' }))
+    await b.flush()
+    await settle()
+    disk.setItem = setItem
+    disk.removeItem = removeItem
+    await a.flush()
+    await a.pull()
+    const [reload] = await prefsHarness(undefined, server.get, server.post, tabs.tab()).pull()
+    assert.deepEqual(plain(reload[key]), rejected, 'the newest rejected edit must survive reload')
+  })
+}
+
+// Append to test_prefs_flush.cjs in an isolated checkout.
+for (const [key, initial, oldChoice, newerChoice] of [
+  ['textSize', 'default', 'large', 'small'],
+  ['recentMode', 'dropdown', 'strip', 'dropdown'],
+]) {
+  test(`round 7: review stamp boundary: a retry must not overwrite a newer stored ${key}`, async () => {
+    const tabs = storage({ tabs: true })
+    const disk = tabs.tab()
+    const server = sharedPrefs({})
+    const setQuota = round5PrefsQuota(disk)
+    const a = prefsHarness({ [key]: initial }, server.get, server.post, disk, { now: () => 2000 })
+    const b = prefsHarness(undefined, server.get, server.post, tabs.tab(), { now: () => 3000 })
+    const [, updateA] = await a.pull()
+    const [, updateB] = await b.pull()
+
+    setQuota(true)
+    updateA(() => ({ [key]: oldChoice }))
+    assert.equal(a.saved()[key], initial)
+    setQuota(false)
+
+    // Let B run between A's claim check (read of prefs) and store (after the
+    // read of the separate pending queue). Store still gets B's fresh prefs.
+    const { getItem } = disk
+    let intervened = false
+    disk.getItem = name => {
+      if (name === pendingKey && !intervened) {
+        intervened = true
+        if (initial === newerChoice) updateB(() => ({ [key]: oldChoice }))
+        updateB(() => ({ [key]: newerChoice }))
+        const authored = JSON.parse(getItem(prefsKey))
+        assert.equal(authored[key], newerChoice)
+        assert.ok(authored._at[key] >= 3000, 'B stored the newer stamp')
+      }
+      return getItem(name)
+    }
+    await a.pull()
+    await settle()
+    disk.getItem = getItem
+    assert.equal(intervened, true)
+    assert.deepEqual({ stored: a.saved()[key], otherTab: b.render()[0][key] },
+      { stored: newerChoice, otherTab: newerChoice }, 'the newest stamp must survive the retry')
+  })
+}
+
+// Advisor item 1 (round 7): A's stored, unsent change is replaced by B's newer write. A makes no new edit.
+for (const bFlush of [true, false]) {
+  for (const [key, initial, own, theirs] of [
+    ['theme', 'light', 'dark', 'system'],
+    ['sidePins', [], ['%71'], ['%72']],
+  ]) {
+    test(`round 7: displaced ${key}, B ${bFlush ? 'flushes' : 'does not flush'} first`, async () => {
+      const tabs = storage({ tabs: true })
+      const clock = round6Clock()
+      const server = sharedPrefs({ [key]: initial })
+      const postsA = []
+      const a = prefsHarness({ [key]: initial }, server.get, changes => { postsA.push(changes); return server.post(changes) }, tabs.tab(), clock)
+      const b = prefsHarness(undefined, server.get, server.post, tabs.tab(), clock)
+      const [, updateA] = await a.pull()
+      const [, updateB] = await b.pull()
+      updateA(() => ({ [key]: structuredClone(own) }))
+      assert.deepEqual(plain(a.saved()[key]), own, 'A stored its change')
+      clock.step()
+      updateB(() => ({ [key]: structuredClone(theirs) }))
+      if (bFlush) await b.flush()
+      await settle()
+      if (!bFlush) {
+        const entry = JSON.parse(a.queued() ?? '{}')[key]
+        if (entry !== undefined) assert.deepEqual(entry, theirs, 'the queue no longer holds A’s edit')
+      }
+      await a.flush()
+      await settle()
+      if (!bFlush) { await b.flush(); await settle() }
+      await settle()
+      const result = {
+        server: plain(server.get().prefs[key]),
+        disk: plain(a.saved()[key]),
+        a: plain(a.render()[0][key]),
+        b: plain(b.render()[0][key]),
+        postsA: postsA.map(plain),
+      }
+      assert.ok(result.postsA.every(post => !(key in post)), 'A never sends the lost edit')
+      assert.deepEqual(result.server, theirs, 'server ends at the newer write')
+      assert.deepEqual(result.disk, theirs, 'disk ends at the newer write')
+      assert.deepEqual(result.a, theirs, 'A adopts')
+      assert.deepEqual(result.b, theirs, 'B keeps')
+    })
+  }
+}
+
+function round7Intervene(disk, matches, intervene) {
+  const { getItem } = disk
+  let ran = false
+  disk.getItem = key => {
+    if (!ran && matches(key)) {
+      ran = true
+      disk.getItem = getItem
+      intervene()
+    }
+    return getItem(key)
+  }
+  return () => assert.ok(ran, 'the other write landed at the specified read')
+}
+
+function round7AtStore(disk, intervene) {
+  // The VM stack keeps the function name. Skip the earlier prefs reads.
+  return round7Intervene(disk, key => key === prefsKey && /\bat store\b/.test(new Error().stack), intervene)
+}
+
+const round7Queue = disk => JSON.parse(disk.getItem(pendingKey) ?? '{}')
+
+test('round 7: a return to this tab’s queued value needs a successful new queue write', async () => {
+  const initial = { theme: 'light' }
+  const { a, disk, updateA, posts } = await round6Tabs(initial, { synced: initial })
+  updateA(() => ({ theme: 'dark' }))
+  assert.equal(round7Queue(disk).theme, 'dark')
+  const allowQueue = round6QueueQuota(disk)
+  updateA(() => ({ theme: 'system' }))
+  assert.equal(a.saved().theme, 'dark', 'the intermediate edit was never stored')
+  const firstStamp = stamps(disk).theme
+  updateA(() => ({ theme: 'dark' }))
+  await a.flush()
+  assert.deepEqual(posts, [], 'the old matching entry cannot authorize a POST')
+  assert.equal(a.saved().theme, 'dark')
+  assert.equal(stamps(disk).theme, firstStamp, 'the new intent was never stored')
+  allowQueue()
+  await a.flush()
+  assert.deepEqual(posts, [{ theme: 'dark' }])
+  assert.ok(stamps(disk).theme > firstStamp, 'queue recovery also stores the new intent')
+})
+
+test('round 7: a pull retries a drafts re-queue after queue quota clears', async () => {
+  const disk = storage()
+  const drafts = { '%7:a': { text: 'Local text', at: 12 } }
+  const server = sharedPrefs({ drafts: {} })
+  const posts = []
+  const a = prefsHarness({ drafts }, server.get, changes => { posts.push(changes); return server.post(changes) }, disk, round6Clock())
+  const allowQueue = round6QueueQuota(disk)
+  await a.pull()
+  await a.flush()
+  assert.deepEqual(posts, [])
+  assert.equal(a.queued(), null)
+  allowQueue()
+  await a.flush()
+  assert.deepEqual(posts, [{ drafts }])
+})
+
+test('round 7: a lost queue mark does not block a later server copy', async () => {
+  const initial = { theme: 'light' }
+  const { a, b, disk, clock, server, posts, updateA, updateB } = await round6Tabs(initial, { synced: initial })
+  round6QueueQuota(disk)
+  updateA(() => ({ theme: 'dark' }))
+  assert.equal(a.saved().theme, 'light')
+  clock.step()
+  updateB(() => ({ theme: 'system' }))
+  await settle()
+  await b.flush()
+  await settle()
+  await a.flush()
+  assert.equal(a.render()[0].theme, 'system')
+  server.post({ theme: 'light' })
+  await a.pull()
+  assert.equal(a.saved().theme, 'light')
+  assert.equal(a.render()[0].theme, 'light')
+  assert.deepEqual(posts, [])
+})
+
+test('round 7: first sync waits for a durable queue when quota blocks it', async () => {
+  const disk = storage()
+  const server = { prefs: {}, version: 0 }
+  const posts = []
+  const a = prefsHarness({ theme: 'dark' }, server, changes => {
+    posts.push(changes)
+    return { prefs: changes, version: 1 }
+  }, disk, round6Clock())
+  disk.removeItem('tmux-chat.prefs.synced')
+  const allowQueue = round6QueueQuota(disk)
+  await a.pull()
+  assert.deepEqual(posts, [])
+  assert.equal(a.queued(), null)
+  allowQueue()
+  await a.flush()
+  assert.equal(posts.length, 1)
+  assert.equal(posts[0].theme, 'dark')
+})
+
+for (const [key, initial, own, theirs] of [
+  ['theme', 'light', 'dark', 'system'],
+  ['textSize', 'default', 'large', 'small'],
+]) {
+  test(`round 7: update adopts the newer ${key} written inside its queue read`, async () => {
+    const synced = key === 'theme' ? { theme: initial } : {}
+    const { a, b, tabs, disk, server, posts, updateA, updateB } = await round6Tabs({ [key]: initial }, {
+      synced, clock: { now: () => 2000 }, clockB: { now: () => 3000 },
+    })
+    const check = round7Intervene(disk, name => name === pendingKey, () => updateB(() => ({ [key]: theirs })))
+    updateA(() => ({ [key]: own }))
+    check()
+    assert.equal(a.saved()[key], theirs)
+    assert.equal(stamps(disk)[key], 3000)
+    assert.equal(a.render()[0][key], theirs, 'A adopts before any storage event or flush')
+    if (key === 'theme') assert.equal(round7Queue(disk).theme, theirs, 'A keeps B’s durable queue entry')
+    b.close()
+    await a.flush()
+    assert.ok(posts.every(post => !(key in post)), 'A never sends K')
+
+    const reloadPosts = []
+    const reloadDisk = tabs.tab()
+    const reload = prefsHarness(undefined, () => ({ prefs: {}, version: 0 }), changes => {
+      reloadPosts.push(changes)
+      return server.post(changes)
+    }, reloadDisk, { now: () => 4000 })
+    if (key !== 'theme') reloadDisk.removeItem('tmux-chat.prefs.synced')
+    const [view] = await reload.pull()
+    assert.equal(view[key], theirs)
+    assert.equal(reloadPosts.length, 1)
+    if (key === 'theme') assert.equal(reloadPosts[0][key], theirs)
+    else assert.ok(!(key in reloadPosts[0]), 'text size is local-only')
+  })
+}
+
+test('round 7: mergeLocal adopts the newer theme on the store read', async () => {
+  const initial = { theme: 'light' }
+  const disk = storage()
+  const server = sharedPrefs(initial)
+  const posts = []
+  const a = prefsHarness(initial, server.get, changes => { posts.push(changes); return server.post(changes) }, disk, { now: () => 2000 })
+  const b = prefsHarness(undefined, server.get, server.post, disk, { now: () => 3000 })
+  await a.pull()
+  const [, updateB] = await b.pull()
+  server.post({ theme: 'dark' })
+  const check = round7AtStore(disk, () => updateB(() => ({ theme: 'system' })))
+  const [view] = await a.pull()
+  check()
+  assert.equal(a.saved().theme, 'system')
+  assert.equal(stamps(disk).theme, 3000)
+  assert.equal(view.theme, 'system', 'A adopts within the server merge')
+  assert.deepEqual(posts, [])
+})
+
+test('round 7: update loses a stamp tie inside its queue read', async () => {
+  const initial = { theme: 'light' }
+  const { a, disk, updateA, updateB, posts } = await round6Tabs(initial, {
+    synced: initial, clock: { now: () => 2000 },
+  })
+  const check = round7Intervene(disk, key => key === pendingKey, () => updateB(() => ({ theme: 'system' })))
+  updateA(() => ({ theme: 'dark' }))
+  check()
+  assert.equal(stamps(disk).theme, 2000)
+  assert.equal(a.saved().theme, 'system')
+  assert.equal(a.render()[0].theme, 'system')
+  assert.equal(round7Queue(disk).theme, 'system')
+  await a.flush()
+  assert.deepEqual(posts, [])
+})
+
+test('round 7: drafts merge additions and clears on the store read without lowering the stamp', async () => {
+  const original = { '%7:b': { text: 'Before clear', at: 1 } }
+  const own = { '%7:a': { text: 'A’s new draft', at: 2 } }
+  const theirs = { '%7:b': { text: '', at: 3 }, '%7:c': { text: 'B’s new draft', at: 3 } }
+  const { a, disk, updateA, updateB } = await round6Tabs({ drafts: original }, {
+    synced: { drafts: original }, clock: { now: () => 2000 }, clockB: { now: () => 3000 },
+  })
+  const check = round7AtStore(disk, () => updateB(() => ({ drafts: theirs })))
+  updateA(() => ({ drafts: { ...original, ...own } }))
+  check()
+  assert.deepEqual(a.saved().drafts, { ...theirs, ...own })
+  assert.equal(stamps(disk).drafts, 3000)
+  await settle()
+  assert.deepEqual(plain(a.render()[0].drafts), { ...theirs, ...own })
+})
+
+test('round 7: one prefs write refuses the newer key and writes the other', async () => {
+  const { a, disk, updateA, updateB } = await round6Tabs({ textSize: 'default', recentMode: 'dropdown' }, {
+    clock: { now: () => 2000 }, clockB: { now: () => 3000 },
+  })
+  const check = round7AtStore(disk, () => updateB(() => ({ textSize: 'small' })))
+  updateA(() => ({ textSize: 'large', recentMode: 'strip' }))
+  check()
+  assert.equal(a.saved().textSize, 'small')
+  assert.equal(a.render()[0].textSize, 'small')
+  assert.equal(a.saved().recentMode, 'strip')
+  assert.deepEqual(stamps(disk), { textSize: 3000, recentMode: 2000 })
+})
+
+test('round 7: an unstamped change on the store read wins by value', async () => {
+  const { a, tabs, disk, updateA } = await round6Tabs({ textSize: 'default', _at: { textSize: 1000 } }, {
+    clock: { now: () => 2000 },
+  })
+  const older = tabs.tab()
+  const check = round7AtStore(disk, () => older.setItem(prefsKey, JSON.stringify({ ...a.saved(), textSize: 'small' })))
+  updateA(() => ({ textSize: 'large' }))
+  check()
+  assert.equal(a.saved().textSize, 'small')
+  assert.equal(stamps(disk).textSize, 1000)
+  assert.equal(a.render()[0].textSize, 'small')
+})
+
+test('round 7: a refusal after a durable queue write removes the lost entry before reload', async () => {
+  const initial = { theme: 'light' }
+  const { a, tabs, disk, setQuota, updateA, posts } = await round6Tabs(initial, { synced: initial })
+  setQuota(true)
+  updateA(() => ({ theme: 'dark' }))
+  assert.equal(round7Queue(disk).theme, 'dark')
+  assert.equal(a.saved().theme, 'light')
+  setQuota(false)
+  const older = tabs.tab()
+  const check = round7AtStore(disk, () => older.setItem(prefsKey, JSON.stringify({ ...a.saved(), theme: 'system' })))
+  updateA(() => ({}))
+  check()
+  assert.equal(a.saved().theme, 'system')
+  assert.ok(!('theme' in round7Queue(disk)), 'the refused write leaves the queue in the same call')
+  const reload = prefsHarness(undefined, offline, changes => { posts.push(changes); return offline() }, tabs.tab())
+  const [view] = await reload.pull()
+  assert.equal(view.theme, 'system')
+  await a.flush()
+  assert.equal(a.render()[0].theme, 'system')
+  assert.deepEqual(posts, [])
+})
+
+test('round 7: a fresh edit after a newer write keeps its own claim', async () => {
+  const initial = { theme: 'light' }
+  const { a, b, clock, server, posts, updateA, updateB } = await round6Tabs(initial, { synced: initial })
+  updateA(() => ({ theme: 'dark' }))
+  clock.step()
+  updateB(() => ({ theme: 'system' }))
+  clock.step()
+  updateA(() => ({ theme: 'light' }))
+  await a.flush()
+  await settle()
+  assert.deepEqual(posts, [{ theme: 'light' }])
+  assert.equal(a.saved().theme, 'light')
+  assert.equal(server.get().prefs.theme, 'light')
+  assert.equal(b.render()[0].theme, 'light')
+})
+
+for (const writer of ['older bundle', 'other tab']) {
+  test(`round 7: the listener drops only its lost entry after a write by an ${writer}`, async () => {
+    const initial = { theme: 'light' }
+    const { a, tabs, disk, clock, updateA, updateB, posts } = await round6Tabs(initial, { synced: initial })
+    updateA(() => ({ theme: 'dark' }))
+    assert.equal(round7Queue(disk).theme, 'dark')
+    if (writer === 'other tab') {
+      clock.step()
+      updateB(() => ({ theme: 'system' }))
+    } else {
+      tabs.tab().setItem(prefsKey, JSON.stringify({ ...a.saved(), theme: 'system' }))
+    }
+    await settle()
+    assert.equal(round7Queue(disk).theme, writer === 'other tab' ? 'system' : undefined, 'the listener settles the queue before A flushes')
+    await a.flush()
+    assert.equal(a.render()[0].theme, 'system')
+    assert.deepEqual(posts, [])
+  })
+}
+
+test('round 7 table 1.1: the accepted key settles at its own stamp', async () => {
+  const { a, disk, clock, updateA } = await round6Tabs()
+  updateA(() => ({ textSize: 'large' }))
+  assert.equal(a.saved().textSize, 'large')
+  assert.equal(stamps(disk).textSize, clock.now())
+  clock.step()
+  updateA(() => ({}))
+  assert.equal(stamps(disk).textSize, clock.now() - 1000, 'there is no claim left to retry')
+})
+
+test('round 7 table 1.3: a write preserves another key that lands at the store read', async () => {
+  const { a, disk, updateA, updateB } = await round6Tabs({ textSize: 'default', recentMode: 'dropdown' }, {
+    clock: { now: () => 2000 }, clockB: { now: () => 3000 },
+  })
+  const check = round7AtStore(disk, () => updateB(() => ({ recentMode: 'strip' })))
+  updateA(() => ({ textSize: 'large' }))
+  check()
+  assert.equal(a.saved().textSize, 'large')
+  assert.equal(a.saved().recentMode, 'strip')
+  assert.deepEqual(stamps(disk), { textSize: 2000, recentMode: 3000 })
+})
+
+test('round 7 table 1.5: a newer stamp at the store read refuses a queued prefs retry', async () => {
+  const initial = { theme: 'light' }
+  const { a, disk, setQuota, updateA, updateB, posts } = await round6Tabs(initial, {
+    synced: initial, clock: { now: () => 2000 }, clockB: { now: () => 3000 },
+  })
+  setQuota(true)
+  updateA(() => ({ theme: 'dark' }))
+  assert.equal(round7Queue(disk).theme, 'dark')
+  setQuota(false)
+  const check = round7AtStore(disk, () => updateB(() => ({ theme: 'system' })))
+  await a.flush()
+  check()
+  assert.equal(a.saved().theme, 'system')
+  assert.equal(stamps(disk).theme, 3000)
+  assert.equal(round7Queue(disk).theme, 'system')
+  assert.equal(a.render()[0].theme, 'system')
+  assert.deepEqual(posts, [])
+})
+
+test('round 7 table 1.9: an unavailable prefs write keeps the original claim', async () => {
+  const { a, disk, clock, setQuota, updateA } = await round6Tabs()
+  setQuota(true)
+  updateA(() => ({ textSize: 'large' }))
+  assert.equal(a.saved().textSize, 'default')
+  assert.equal(a.render()[0].textSize, 'large')
+  setQuota(false)
+  clock.step()
+  await a.pull()
+  assert.equal(a.saved().textSize, 'large')
+  assert.equal(stamps(disk).textSize, clock.now() - 1000)
+})
+
+test('round 7 table 2.5: a different key leaves the stored pending edit ready to send', async () => {
+  const { a, clock, updateA, updateB, posts } = await round6Tabs({ theme: 'light' }, { synced: { theme: 'light' } })
+  updateA(() => ({ theme: 'dark' }))
+  clock.step()
+  updateB(() => ({ textSize: 'large' }))
+  await settle()
+  await a.flush()
+  assert.deepEqual(posts, [{ theme: 'dark' }])
+  assert.equal(a.saved().textSize, 'large')
+})
+
+test('round 7 table 2.7: stored pending drafts still send when another tab edits drafts', async () => {
+  const { a, b, clock, updateA, updateB, posts } = await round6Tabs({ drafts: {} }, { synced: { drafts: {} } })
+  const own = { '%7:a': { text: 'A’s draft', at: 1 } }
+  const theirs = { '%7:b': { text: 'B’s draft', at: 2 } }
+  updateA(() => ({ drafts: own }))
+  clock.step()
+  updateB(() => ({ drafts: theirs }))
+  await settle()
+  assert.deepEqual(plain(a.render()[0].drafts), { ...own, ...theirs })
+  await a.flush()
+  assert.equal(posts.length, 1)
+  assert.deepEqual(posts[0].drafts, own)
+  await b.flush()
+  await settle()
+  assert.deepEqual(a.saved().drafts, { ...own, ...theirs })
+})
+
+test('round 7 table 2.8: an in-flight request settles while a newer local choice waits', async () => {
+  const initial = { theme: 'light' }
+  const reply = Promise.withResolvers()
+  const { a, b, clock, server, updateA, updateB, posts } = await round6Tabs(initial, {
+    synced: initial, post: () => reply.promise,
+  })
+  updateA(() => ({ theme: 'dark' }))
+  const saving = a.flush()
+  clock.step()
+  updateB(() => ({ theme: 'system' }))
+  await settle()
+  assert.deepEqual(posts, [{ theme: 'dark' }])
+  assert.equal(a.render()[0].theme, 'dark', 'the sent choice waits for its answer')
+  reply.resolve(server.post({ theme: 'dark' }))
+  await saving
+  assert.equal(a.render()[0].theme, 'system')
+  await b.flush()
+  assert.equal(server.get().prefs.theme, 'system')
+})
+
+test('round 7 table 1.2: store refuses a stamp tie without writing or sending an event', async () => {
+  const { a, disk, updateA, updateB } = await round6Tabs({ textSize: 'default' }, { clock: { now: () => 2000 } })
+  const { setItem } = disk
+  let writes = 0
+  let events = 0
+  disk.setItem = (key, value) => {
+    if (key === prefsKey) writes++
+    setItem(key, value)
+  }
+  disk.addEventListener('tether-prefs-stored', () => { events++ })
+  const check = round7AtStore(disk, () => updateB(() => ({ textSize: 'small' })))
+  updateA(() => ({ textSize: 'large' }))
+  check()
+  assert.equal(a.saved().textSize, 'small')
+  assert.equal(stamps(disk).textSize, 2000)
+  assert.equal(a.render()[0].textSize, 'small')
+  assert.equal(writes, 0)
+  assert.equal(events, 0)
+})
+
+test('round 7: drafts re-queued at the old baseline still need a new queue write', async () => {
+  const disk = storage()
+  const reply = Promise.withResolvers()
+  const server = sharedPrefs({ drafts: {} })
+  const posts = []
+  const queuedAtPost = []
+  const a = prefsHarness({ drafts: {} }, server.get, changes => {
+    posts.push(changes)
+    queuedAtPost.push(round7Queue(disk).drafts)
+    return posts.length === 1 ? reply.promise : server.post(changes)
+  }, disk, round6Clock())
+  const [, update] = await a.pull()
+  const drafts = { '%7:a': { text: 'Local text', at: 12 } }
+  update(() => ({ drafts }))
+  const saving = a.flush()
+  assert.deepEqual(posts, [{ drafts }])
+  disk.removeItem(pendingKey)
+  const allowQueue = round6QueueQuota(disk)
+  reply.resolve(server.post({ drafts: {} }))
+  await saving
+  await a.flush()
+  assert.equal(posts.length, 1, 'the previous queue write cannot authorize the re-queue')
+  allowQueue()
+  await a.flush()
+  assert.deepEqual(posts, [{ drafts }, { drafts }])
+  assert.deepEqual(queuedAtPost, [drafts, drafts], 'recovery rewrites the same value before sending')
+})
+
+test('round 7: first sync marks choices that match a baseline left by a failed cleanup', async () => {
+  const disk = storage()
+  disk.setItem(pendingKey, JSON.stringify({ theme: 'dark' }))
+  const reply = Promise.withResolvers()
+  const posts = []
+  const a = prefsHarness({ theme: 'dark' }, { prefs: {}, version: 0 }, changes => {
+    posts.push(changes)
+    return posts.length === 1 ? reply.promise : { prefs: changes, version: 2 }
+  }, disk, round6Clock())
+  disk.removeItem('tmux-chat.prefs.synced')
+  await a.pull()
+  assert.deepEqual(posts, [{ theme: 'dark' }])
+  disk.removeItem(pendingKey)
+  const { removeItem } = disk
+  const allowQueue = round6QueueQuota(disk)
+  disk.removeItem = key => {
+    if (key === pendingKey) throw new DOMException('Quota reached', 'QuotaExceededError')
+    removeItem(key)
+  }
+  reply.resolve({ prefs: { theme: 'dark' }, version: 1 })
+  await settle()
+  await a.pull()
+  assert.equal(posts.length, 1, 'a failed first-sync write sends none of its keys')
+  allowQueue()
+  disk.removeItem = removeItem
+  await a.flush()
+  assert.equal(posts.length, 2)
+  assert.equal(posts[1].theme, 'dark')
+})
+
+test('round 7: dropping an unqueued edit stops its mark from writing the older in-flight value', async () => {
+  const initial = { theme: 'light' }
+  const reply = Promise.withResolvers()
+  const { a, disk, clock, server, updateA, updateB } = await round6Tabs(initial, {
+    synced: initial, post: () => reply.promise,
+  })
+  updateA(() => ({ theme: 'dark' }))
+  const saving = a.flush()
+  const allowQueue = round6QueueQuota(disk)
+  updateA(() => ({ theme: 'light' }))
+  allowQueue()
+  clock.step()
+  updateB(() => ({ theme: 'system' }))
+  await settle()
+  assert.equal(round7Queue(disk).theme, 'system', 'the mark must leave with A’s cancelled edit')
+  reply.resolve(server.post({ theme: 'dark' }))
+  await saving
+})
+
+test('round 7 table 2.3: the queue read can expose a newer stamp for a stored pending key', async () => {
+  const initial = { theme: 'light' }
+  const { a, disk, clock, updateA, updateB, posts } = await round6Tabs(initial, { synced: initial })
+  updateA(() => ({ theme: 'dark' }))
+  assert.equal(a.saved().theme, 'dark')
+  assert.equal(round7Queue(disk).theme, 'dark')
+  clock.step()
+  const check = round7Intervene(disk, key => key === pendingKey, () => updateB(() => ({ theme: 'system' })))
+  await a.flush()
+  check()
+  assert.equal(round7Queue(disk).theme, 'system')
+  assert.equal(a.render()[0].theme, 'system')
+  assert.deepEqual(posts, [])
+})
+
+test('round 7: a refused claim cannot return after its old disk value comes back', async () => {
+  const disk = storage()
+  const initial = { textSize: 'default', _at: { textSize: 1000 } }
+  const a = prefsHarness(initial, offline, offline, disk, { now: () => 2000 })
+  const [, update] = await a.pull()
+  const check = round7AtStore(disk, () => disk.setItem(prefsKey, JSON.stringify({ ...initial, textSize: 'small' })))
+  update(() => ({ textSize: 'large' }))
+  check()
+  assert.equal(a.render()[0].textSize, 'small')
+  disk.setItem(prefsKey, JSON.stringify(initial))
+  update(() => ({}))
+  assert.equal(a.saved().textSize, 'default', 'the cleared claim cannot write again')
+  assert.equal(stamps(disk).textSize, 1000)
 })
