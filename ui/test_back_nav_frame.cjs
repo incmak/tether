@@ -4,7 +4,7 @@
 // Run: cd ui && DIST=<build> node test_back_nav_frame.cjs (default ui/dist).
 const fs = require('node:fs/promises')
 const path = require('node:path')
-const { getBrowser, emptyApiFixtures } = require('./browser_test_helper.cjs')
+const { getBrowser, emptyApiFixtures, prefsStore } = require('./browser_test_helper.cjs')
 
 const DIST = path.resolve(process.env.DIST || path.join(__dirname, 'dist'))
 const paneA = { id: '%1', tmux_session: '$1', label: 'project:0.0', pane_name: 'Fix login', agent: 'claude', dir: '/srv/project', state: 'Idle', writable: true, thread: 't1', approval: null }
@@ -43,6 +43,9 @@ async function main() {
     page.on('popup', popup => void popup.close())
     await page.emulateMedia({ reducedMotion: 'reduce', colorScheme: 'light' })
     await page.routeWebSocket('**/*', socket => socket.close())
+    const prefsByOrigin = Object.fromEntries(Object.entries(hosts).map(([origin, entries]) => [
+      origin, prefsStore({ prefs: { selected: '%1', hosts: entries } }),
+    ]))
     await page.route('**/*', async route => {
       const request = route.request(), url = new URL(request.url())
       if (url.origin === SILENT) return route.fulfill({ contentType: 'text/html', body: '<!doctype html><title>Old</title><p>Old Tether</p>' })
@@ -50,8 +53,10 @@ async function main() {
       if (url.pathname.endsWith('/sw.js')) return route.fulfill({ status: 404, body: '' })
       if (url.pathname.includes('/api/')) {
         const endpoint = url.pathname.split('/api/')[1]
-        const prefs = { selected: '%1', hosts: hosts[url.origin] }
-        if (endpoint === 'prefs') return route.fulfill({ json: { prefs, version: 1 } })
+        if (endpoint === 'prefs') {
+          const prefs = prefsByOrigin[url.origin]
+          return route.fulfill({ json: request.method() === 'GET' ? prefs.get() : prefs.post(request.postDataJSON()) })
+        }
         if (request.method() !== 'GET') return route.fulfill({ json: { ok: true } })
         if (endpoint === 'host') return route.fulfill({ json: { name: names[url.origin], office: false } })
         if (endpoint.startsWith('chat')) return route.fulfill({ json: fixture.chat })
