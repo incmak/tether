@@ -1,5 +1,6 @@
 import unittest_isolated  # noqa: F401  (B290: isolate before fixtures)
 from datetime import datetime, timezone
+import fcntl
 from http.client import HTTPMessage
 import io
 import json
@@ -236,7 +237,9 @@ class StoreTests(HistoryFixture):
         with (self.directory / 'history-2026-11.jsonl').open('ab') as file:
             file.write(b'corrupt\n')
         with self.assertLogs(history.LOG, level='WARNING'):
-            self.assertEqual(history.delete_all(), 1)
+            removed = history.delete_all()
+        self.assertIs(type(removed), int)
+        self.assertEqual(removed, 1)
         self.assertEqual(list(self.directory.glob('history-*')), [])
         self.assertEqual(history.friday_token(), token)
 
@@ -481,8 +484,8 @@ class RouteTests(HistoryFixture):
                         {'keyword': 'BUILD'}, {'all': True}):
             with self.subTest(kind=tuple(payload)):
                 history.append(entry(project='Tether'))
-                self.assertEqual(self.request(history.DELETE_PATH, self.confirmed(payload), self.browser),
-                                 (200, {'removed': 1}))
+                status, answer = self.request(history.DELETE_PATH, self.confirmed(payload), self.browser)
+                self.assertEqual((status, answer['removed']), (200, 1))
                 self.assertEqual(history.search()['entries'], [])
 
     def test_browser_count_matches_each_delete_without_changing_files(self):
@@ -509,8 +512,8 @@ class RouteTests(HistoryFixture):
                 self.assertRegex(count['confirm'], r'^[0-9a-f]{64}$')
                 self.assertEqual(count, {'matches': expected, 'unreadable': 0, 'confirm': count['confirm']})
                 self.assertEqual(self.snapshot(self.directory), before)
-                self.assertEqual(self.request(history.DELETE_PATH, dict(payload, confirm=count['confirm']), self.browser),
-                                 (200, {'removed': count['matches']}))
+                status, answer = self.request(history.DELETE_PATH, dict(payload, confirm=count['confirm']), self.browser)
+                self.assertEqual((status, answer['removed']), (200, count['matches']))
 
     def test_browser_days_follow_each_local_date_when_clocks_go_back_across_midnight(self):
         for place, hour, minute in (('St_Johns', 2, 30), ('Goose_Bay', 3, 0)):
@@ -523,9 +526,64 @@ class RouteTests(HistoryFixture):
                 days = {'from': '2009-11-01', 'to': '2009-11-01', 'zone': f'America/{place}'}
                 status, count = self.request(history.COUNT_PATH, days, self.browser)
                 self.assertEqual((status, count['matches'], count['unreadable']), (200, 2, 0))
-                self.assertEqual(self.request(history.DELETE_PATH, dict(days, confirm=count['confirm']), self.browser),
-                                 (200, {'removed': count['matches']}))
+                status, answer = self.request(history.DELETE_PATH, dict(days, confirm=count['confirm']), self.browser)
+                self.assertEqual((status, answer['removed']), (200, count['matches']))
                 self.assertEqual([row['id'] for row in history.search()['entries']], ['oct-repeat', 'oct-first'])
+
+    def test_confirmed_deletes_clear_interrupted_staging_files(self):
+        for name, scope, count_expected in (('everything', {'all': True}, 2), ('selective', {'project': 'Studio'}, 1)):
+            with self.subTest(scope=scope), patch.object(paths, 'CONFIG', self.root / name):
+                history.append(entry('studio-1', project='Studio'))
+                kept = history.append(entry('home-001', project='Home'))
+                directory = paths.CONFIG / 'command'
+                month = directory / 'history-2026-11.jsonl'
+                original = month.read_bytes()
+                leftovers = [directory / name for name in ('.staging-A9_x.jsonl', 'tmpa1_b2c3d')]
+                for leftover in leftovers:
+                    leftover.write_bytes(original)
+                other = directory / '.staging-A9_x.jsonl.bak'
+                other.write_bytes(b'keep this file')
+
+                status, count = self.request(history.COUNT_PATH, scope, self.browser)
+                self.assertEqual((status, count['matches']), (200, count_expected))
+                self.assertEqual(month.read_bytes(), original)
+                cleaned = []
+                unlink = os.unlink
+
+                def check_staging_cleanup(path, *args, **kwargs):
+                    candidate = Path(path)
+                    if candidate in leftovers:
+                        self.assertTrue(month.exists(), 'The month was removed before staging cleanup')
+                        self.assertEqual(month.read_bytes(), original, 'The month changed before staging cleanup')
+                        with (directory / '.lock').open('rb') as contender:
+                            with self.assertRaises(BlockingIOError, msg='Staging cleanup ran without the store lock'):
+                                fcntl.flock(contender, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                        cleaned.append(candidate)
+                    return unlink(path, *args, **kwargs)
+
+                with (patch.object(history.os, 'unlink', side_effect=check_staging_cleanup),
+                      patch.object(history.os, 'remove', side_effect=check_staging_cleanup)):
+                    status, _ = self.request(history.DELETE_PATH, dict(scope, confirm=count['confirm']), self.browser)
+                self.assertEqual(status, 200)
+                self.assertEqual(history.search()['entries'], [] if scope.get('all') else [kept])
+                self.assertEqual(other.read_bytes(), b'keep this file')
+                self.assertEqual([path.name for path in leftovers if path.exists()], [],
+                                 'An interrupted delete left staging files in the store')
+                self.assertCountEqual(cleaned, leftovers)
+
+    def test_selective_delete_uses_a_named_staging_file_in_the_store(self):
+        history.append(entry('studio-1', project='Studio'))
+        history.append(entry('home-001', project='Home'))
+        payload = self.confirmed({'project': 'Studio'})
+
+        with patch.object(history.os, 'replace', wraps=os.replace) as replace:
+            status, _ = self.request(history.DELETE_PATH, payload, self.browser)
+
+        self.assertEqual(status, 200)
+        replace.assert_called_once()
+        staged = Path(replace.call_args.args[0])
+        self.assertEqual(staged.parent, self.directory)
+        self.assertRegex(staged.name, r'^\.staging-[A-Za-z0-9_]+\.jsonl$')
 
     def test_delete_failure_on_second_month_reports_the_entries_already_deleted(self):
         scope = {'project': 'Studio'}
@@ -548,9 +606,10 @@ class RouteTests(HistoryFixture):
                             history._delete(history._project_selector('Studio'), confirm=payload['confirm'])
                         self.assertEqual(failure.exception.removed, 2)
                     else:
-                        self.assertEqual(self.request(history.DELETE_PATH, payload, self.browser),
-                                         (503, {'error': '2 entries were deleted before an error. '
-                                                         'Check what is left, then try again.', 'removed': 2}))
+                        status, answer = self.request(history.DELETE_PATH, payload, self.browser)
+                        self.assertEqual((status, answer['removed'], answer['error']),
+                                         (503, 2, '2 entries were deleted before an error. '
+                                                  'Check what is left, then try again.'))
                 self.assertEqual([call.args[1].name for call in replace.call_args_list],
                                  ['history-2026-11.jsonl', 'history-2026-10.jsonl'])
                 after = self.snapshot(directory)
@@ -558,6 +617,80 @@ class RouteTests(HistoryFixture):
                 self.assertEqual(after['history-2026-10.jsonl'], before['history-2026-10.jsonl'])
                 self.assertCountEqual([row['id'] for row in history.search()['entries']],
                                       ['keep-011', 'keep-010', 'delete-10-0'])
+
+    def test_everything_partial_failure_counts_entries_and_unreadable_lines_removed(self):
+        self.now.return_value = stamp(2026, 10)
+        history.append(entry('oct-kept'))
+        failed_month = self.directory / 'history-2026-10.jsonl'
+        with failed_month.open('ab') as file:
+            file.write(b'kept unreadable line\n')
+        original = failed_month.read_bytes()
+        self.now.return_value = stamp(2026, 11)
+        history.append(entry('nov-removed'))
+        removed_month = self.directory / 'history-2026-11.jsonl'
+        with removed_month.open('ab') as file:
+            file.write(b'broken\n{"id":\n')
+        unlink = os.unlink
+
+        def fail_second_month(path, *args, **kwargs):
+            if Path(path) == failed_month:
+                raise OSError('Could not remove the second month')
+            return unlink(path, *args, **kwargs)
+
+        with self.assertLogs(history.LOG, level='WARNING'):
+            payload = self.confirmed({'all': True})
+            with patch.object(history.os, 'unlink', side_effect=fail_second_month):
+                status, answer = self.request(history.DELETE_PATH, payload, self.browser)
+
+        self.assertEqual(status, 503)
+        self.assertFalse(removed_month.exists())
+        self.assertEqual(failed_month.read_bytes(), original)
+        self.assertIsInstance(answer.get('error'), str)
+        self.assertEqual(answer, {'error': answer['error'], 'removed': 1, 'unreadable': 2})
+
+    def test_cleanup_failure_after_delete_keeps_success_and_next_delete_cleans_up(self):
+        self.now.return_value = stamp(2026, 10)
+        history.append(entry('oct-kept'))
+        self.now.return_value = stamp(2026, 11)
+        # The whole month goes, so its staging copy stays unused and only cleanup touches it.
+        history.append(entry('nov-removed', project='Studio'))
+        month = self.directory / 'history-2026-11.jsonl'
+        original = month.read_bytes()
+        scope = {'project': 'Studio'}
+        payload = self.confirmed(scope)
+        temp_file = history.NamedTemporaryFile
+        unlink = os.unlink
+        blocked = []
+
+        def use_staging_name(*args, **kwargs):
+            # Also exercise cleanup on versions that still use the default temp names.
+            kwargs.setdefault('prefix', '.staging-')
+            kwargs.setdefault('suffix', '.jsonl')
+            return temp_file(*args, **kwargs)
+
+        def fail_staging_cleanup(path, *args, **kwargs):
+            candidate = Path(path)
+            if candidate.parent == self.directory and candidate.name.startswith('.staging-'):
+                self.assertFalse(month.exists() and month.read_bytes() == original,
+                                 'Cleanup failed before the month changed')
+                blocked.append(candidate)
+                raise OSError('Could not remove the leftover staging file')
+            return unlink(path, *args, **kwargs)
+
+        with (patch.object(history, 'NamedTemporaryFile', side_effect=use_staging_name),
+              patch.object(history.os, 'unlink', side_effect=fail_staging_cleanup)):
+            answer = self.request(history.DELETE_PATH, payload, self.browser)
+
+        self.assertTrue(blocked, 'The delete did not attempt to clean up a staging file')
+        self.assertTrue(all(path.exists() for path in blocked))
+        self.assertEqual([row['id'] for row in history.search()['entries']], ['oct-kept'])
+        with self.subTest(delete='cleanup failed'):
+            self.assertEqual(answer, (200, {'removed': 1, 'unreadable': 0}))
+        with self.subTest(delete='next confirmed delete'):
+            status, answer = self.request(history.DELETE_PATH, self.confirmed({'all': True}), self.browser)
+            self.assertEqual((status, answer['removed']), (200, 1))
+            self.assertEqual([path.name for path in blocked if path.exists()], [],
+                             'The next delete left the staging file in the store')
 
     def test_delete_failure_writing_second_temp_file_changes_nothing(self):
         self.append_two_months()
@@ -584,7 +717,8 @@ class RouteTests(HistoryFixture):
         body = entry()
         first = history.append(body)
         payload = self.confirmed({'entries': [{'id': first['id'], 'time': first['time']}]})
-        self.assertEqual(self.request(history.DELETE_PATH, payload, self.browser), (200, {'removed': 1}))
+        status, answer = self.request(history.DELETE_PATH, payload, self.browser)
+        self.assertEqual((status, answer['removed']), (200, 1))
         second = history.append(body)
         self.assertNotEqual(first['rev'], second['rev'])
         self.assertEqual(first | {'rev': second['rev']}, second)
@@ -620,9 +754,52 @@ class RouteTests(HistoryFixture):
                                      'projects': [], 'oldest': None, 'newest': None}}))
             status, count = self.request(history.COUNT_PATH, {'all': True}, self.browser)
             self.assertEqual((status, count['matches'], count['unreadable']), (200, 0, 1))
-            self.assertEqual(self.request(history.DELETE_PATH, {'all': True, 'confirm': count['confirm']}, self.browser),
-                             (200, {'removed': 0}))
+            status, answer = self.request(history.DELETE_PATH, dict(all=True, confirm=count['confirm']), self.browser)
+            self.assertEqual((status, answer['removed']), (200, 0))
         self.assertFalse(month.exists())
+
+    def test_browser_delete_counts_unreadable_lines_only_for_everything(self):
+        history.append(entry('studio-1', project='Studio'))
+        history.append(entry('home-001', project='Home'))
+        month = self.directory / 'history-2026-11.jsonl'
+        damaged = b'broken\n{"id":\n'
+        with month.open('ab') as file:
+            file.write(damaged)
+
+        with self.assertLogs(history.LOG, level='WARNING'):
+            selected = self.request(history.DELETE_PATH, self.confirmed({'project': 'Studio'}), self.browser)
+            self.assertTrue(month.read_bytes().endswith(damaged))
+            self.assertEqual(history.facets()['unreadable'], 2)
+            everything = self.request(history.DELETE_PATH, self.confirmed({'all': True}), self.browser)
+        self.assertFalse(month.exists())
+        self.assertEqual((selected, everything),
+                         ((200, {'removed': 1, 'unreadable': 0}), (200, {'removed': 1, 'unreadable': 2})))
+
+    def test_browser_list_and_facets_treat_out_of_range_times_as_unreadable(self):
+        latest = 253402214400000
+        month = self.directory / 'history-2026-11.jsonl'
+        records = [entry(name, time=time) for name, time in (
+            ('too-early', -1), ('min-time', 0), ('max-time', latest), ('too-late', latest + 1),
+        )]
+        month.write_text(''.join(json.dumps(record) + '\n' for record in records), encoding='utf-8')
+
+        status, answer = self.request(history.PATH + '?facets=1', headers=self.browser, method='GET')
+
+        self.assertEqual(status, 200)
+        self.assertEqual(([row['id'] for row in answer['entries']], answer['facets']['unreadable']),
+                         (['max-time', 'min-time'], 2))
+
+    def test_browser_days_count_skips_an_out_of_range_time(self):
+        history.append(entry('valid-day'))
+        month = self.directory / 'history-2026-11.jsonl'
+        with month.open('ab') as file:
+            file.write((json.dumps(entry('too-late', time=253402300800000)) + '\n').encode())
+
+        days = {'from': '2026-11-01', 'to': '2026-11-01', 'zone': 'Europe/Paris'}
+        status, answer = self.request(history.COUNT_PATH, days, self.browser)
+
+        self.assertEqual(status, 200, answer)
+        self.assertEqual((answer['matches'], answer['unreadable']), (1, 0))
 
     def test_browser_delete_needs_the_confirmation_token_and_refuses_changed_records(self):
         history.append(entry('studio-1', project='Studio'))
@@ -638,8 +815,8 @@ class RouteTests(HistoryFixture):
         self.assertEqual(self.request(history.DELETE_PATH, {'project': 'Studio', 'confirm': seen['confirm']}, self.browser),
                          (409, {'error': 'The history changed. Check the count and delete again.', 'matches': 2}))
         self.assertEqual(len(history.search()['entries']), 2)
-        self.assertEqual(self.request(history.DELETE_PATH, self.confirmed({'project': 'Studio'}), self.browser),
-                         (200, {'removed': 2}))
+        status, answer = self.request(history.DELETE_PATH, self.confirmed({'project': 'Studio'}), self.browser)
+        self.assertEqual((status, answer['removed']), (200, 2))
         for payload in ({'entries': 'x'}, {'entries': [{'id': 'studio-1'}]}, {'entries': [{'id': 'bad', 'time': 1}]},
                         {'entries': [{'id': 'studio-1', 'time': True}]}, {'entries': [{'id': 'studio-1', 'time': 1, 'x': 1}]},
                         {'entries': [{'id': 'studio-1', 'time': 1}] * 501}):

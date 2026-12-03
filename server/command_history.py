@@ -34,6 +34,10 @@ MAX_BYTES = 16 * 1024
 ID = re.compile(r'[A-Za-z0-9_-]{8,64}')
 CONFIRM = re.compile(r'[0-9a-f]{64}')
 MONTH_FILE = re.compile(r'history-[0-9]{4}-(?:0[1-9]|1[0-2])\.jsonl')
+# Staging copies a delete writes before it replaces month files, and the unnamed temp files of older versions.
+STAGING = re.compile(r'\.staging-[A-Za-z0-9_]+\.jsonl|tmp[a-z0-9_]{8}')
+# Stored times past this (the last day of year 9999, in ms) or before 1970 cannot be dates; such lines are unreadable.
+MAX_TIME = 253402214400000
 FRIDAY_KEYS = {'id', 'text', 'answer', 'call', 'turn', 'route', 'result', 'project'}
 # rev: a random version that append gives each stored record, so a record saved again after a delete never repeats
 # an earlier stored line (and its confirmation token, see line_token).
@@ -85,9 +89,10 @@ def _reading():
 class Partial(Exception):
     """A delete stopped on an error after it had already removed some history."""
 
-    def __init__(self, removed):
-        super().__init__(removed)
+    def __init__(self, removed, unreadable=0):
+        super().__init__(removed, unreadable)
         self.removed = removed
+        self.unreadable = unreadable
 
 
 class Changed(Exception):
@@ -156,7 +161,7 @@ def _lines(path):
                         raise ValueError('History line is too large.')
                     entry = json.loads(raw)
                     _validate(entry)
-                    if type(entry.get('time')) is not int:
+                    if type(entry.get('time')) is not int or not 0 <= entry['time'] <= MAX_TIME:
                         raise ValueError('Invalid time.')
                 except (ValueError, RecursionError):
                     entry = None
@@ -305,14 +310,26 @@ def count(matches):
     return preview(matches)['matches']
 
 
-def _delete(matches, *, all_entries=False, confirm=None):
-    """Delete the matching entries (all_entries: every line, unreadable ones too) and return how many entries went.
+def _clear_staging(directory):
+    # A delete that stopped part way (a crash, a failed cleanup) can leave staging copies that still hold history.
+    # The month files are the truth, so each delete removes these first.
+    for path in directory.iterdir():
+        if STAGING.fullmatch(path.name):
+            path.unlink(missing_ok=True)
 
-    Every changed month is written to a temporary file first; only then are the files replaced, so an error while
-    writing changes nothing. An error after a file was replaced raises Partial with the entries already gone."""
-    removed = 0
+
+def _erase(matches, *, all_entries=False, confirm=None):
+    """Delete the matching entries (all_entries: every line, unreadable ones too). Returns (entries, unreadable lines)
+    removed.
+
+    Each changed month is staged first; only then are month files replaced, so an error while staging changes
+    nothing. An error after a month file changed raises Partial with what is already gone. A failure to remove a
+    staging file afterwards does not undo the result: the next delete removes it."""
+    removed = unreadable = 0
     touched = False
+    staged = []
     with _locked() as directory:
+        _clear_staging(directory)
         # The person confirmed these records. If any came, went or changed since, delete nothing.
         if confirm is not None:
             tokens, _ = _matching(directory, None if all_entries else matches)
@@ -322,39 +339,57 @@ def _delete(matches, *, all_entries=False, confirm=None):
         try:
             for path in _month_files(directory):
                 if all_entries:
-                    plans.append((path, None, sum(entry is not None for _, entry in _lines(path))))
+                    entries = bad = 0
+                    for _, entry in _lines(path):
+                        if entry is None:
+                            bad += 1
+                        else:
+                            entries += 1
+                    plans.append((path, None, entries, bad))
+                    continue
+                if not any(entry is not None and matches(entry) for _, entry in _lines(path)):
                     continue
                 count = 0
-                with NamedTemporaryFile(mode='wb', dir=directory, delete=False) as output:
-                    plans.append((path, output.name, 0))
+                with NamedTemporaryFile(mode='wb', dir=directory, prefix='.staging-', suffix='.jsonl',
+                                        delete=False) as output:
+                    staged.append(output.name)
                     for raw, entry in _lines(path):
                         if entry is not None and matches(entry):
                             count += 1
                         else:
                             output.write(raw)
                     kept = output.tell()
-                plans[-1] = (path, output.name if kept else None, count)
-                if not kept:
-                    os.unlink(output.name)
-            for path, replacement, count in plans:
-                if not all_entries and not count:
-                    continue
-                try:
-                    if replacement:
-                        os.replace(replacement, path)
-                    else:
-                        path.unlink()
-                except OSError as error:
-                    if touched:
-                        raise Partial(removed) from error
-                    raise
+                plans.append((path, output.name if kept else None, count, 0))
+            for path, replacement, count, bad in plans:
+                if replacement:
+                    os.replace(replacement, path)
+                else:
+                    path.unlink()
                 touched = True
                 removed += count
+                unreadable += bad
+        except OSError as error:
+            if touched:
+                raise Partial(removed, unreadable) from error
+            raise
         finally:
-            for _, replacement, _ in plans:
-                if replacement and os.path.exists(replacement):
-                    os.unlink(replacement)
-    return removed
+            for name in staged:
+                try:
+                    if os.path.exists(name):
+                        os.unlink(name)
+                except FileNotFoundError:
+                    pass
+                except OSError:
+                    LOG.warning('Could not remove a command history staging file; the next delete removes it.')
+    return removed, unreadable
+
+
+def _delete(matches, *, all_entries=False, confirm=None):
+    return _erase(matches, all_entries=all_entries, confirm=confirm)[0]
+
+
+def _plural(count, one, many):
+    return f'{count} {one if count == 1 else many}'
 
 
 def _entries_selector(items):
@@ -533,11 +568,16 @@ def post(handler):
             if not isinstance(confirm, str) or not CONFIRM.fullmatch(confirm):
                 raise ValueError('Send the confirmation token.')
             matches = _delete_selector(body)
-            result = {'removed': _delete(matches, all_entries=matches is None, confirm=confirm)}
+            removed, unreadable = _erase(matches, all_entries=matches is None, confirm=confirm)
+            result = {'removed': removed, 'unreadable': unreadable}
     except Partial as partial:
-        handler.respond(503, {'error': f'{partial.removed} {"entry was" if partial.removed == 1 else "entries were"} '
-                                       'deleted before an error. Check what is left, then try again.',
-                              'removed': partial.removed})
+        parts = [_plural(partial.removed, 'entry', 'entries')] if partial.removed or not partial.unreadable else []
+        if partial.unreadable:
+            parts.append(_plural(partial.unreadable, 'unreadable line', 'unreadable lines'))
+        verb = 'was' if partial.removed + partial.unreadable == 1 else 'were'
+        handler.respond(503, {'error': f'{" and ".join(parts)} {verb} deleted before an error. Check what is left, '
+                                       'then try again.',
+                              'removed': partial.removed, 'unreadable': partial.unreadable})
     except Changed as changed:
         handler.respond(409, {'error': 'The history changed. Check the count and delete again.',
                               'matches': changed.matches})

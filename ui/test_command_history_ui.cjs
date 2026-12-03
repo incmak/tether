@@ -145,7 +145,7 @@ function historyFixture({ records = entries, unreadable = [], failGet = false, f
     if (failDelete) return { status: 503, json: { error: 'Fixture delete failure.' } }
     all = all.filter(entry => !matches.includes(entry))
     if (scope.all) unreadable = []
-    return { json: { removed: matches.length } }
+    return { json: { removed: matches.length, unreadable: damaged.length } }
   }
   return { respond, requests, replaceWords }
 }
@@ -373,6 +373,37 @@ async function main() {
         assert.equal(await questions.count(), 0)
         assert.deepEqual(bodies('delete'), [])
       })
+      for (const filter of ['search text', 'project filter']) {
+        await check(`clearing the ${filter} during a list request does not reopen a row question`, {
+          records: projectEntries,
+        }, async () => {
+          await rowQuestion()
+          const filteredList = holdResponse('command-history', 'GET')
+          const params = filter === 'search text' ? { q: 'calendar' } : { project: 'Studio' }
+          if (filter === 'search text') {
+            await search.fill('calendar')
+          } else {
+            await section.getByRole('button', { name: /^Project: All projects/ }).click()
+            await section.getByRole('option', { name: 'Studio', exact: true }).click()
+          }
+          await filteredList.requested
+          assert.deepEqual(reads().at(-1), { ...params, facets: '1' })
+          await questions.waitFor({ state: 'hidden' })
+
+          const clearedList = page.waitForResponse(response => {
+            const url = new URL(response.url())
+            return response.request().method() === 'GET' && url.pathname === '/mobile/api/command-history' &&
+              !url.searchParams.has('q') && !url.searchParams.has('project')
+          })
+          await section.getByRole('button', { name: 'Clear search', exact: true }).click()
+          filteredList.release()
+          assert.equal((await clearedList).ok(), true)
+          await exchange.waitFor()
+          assert.deepEqual({ questions: await questions.count(), trashVisible: await rowTrash.isVisible() },
+            { questions: 0, trashVisible: true }, 'Clearing the filter restored the old row question')
+          assert.deepEqual(bodies('delete'), [])
+        })
+      }
       await check('inline Delete posts both entries by ID and time with their confirmation token', {}, async () => {
         const question = await rowQuestion()
         await question.getByRole('button', { name: 'Delete', exact: true }).click()
@@ -397,13 +428,55 @@ async function main() {
         await page.evaluate(() => new Promise(resolve => requestAnimationFrame(resolve)))
         await focused(search)
       })
+      for (const failDelete of [false, true]) {
+        await check(`row A ${failDelete ? '503' : 'success'} leaves row B’s question and focus intact`, {
+          failDelete,
+        }, async () => {
+          const aQuestion = await rowQuestion()
+          const bRow = rows.filter({ hasText: 'Open the notes.' })
+          const bQuestion = bRow.getByRole('group', { name: 'Delete this entry?' })
+          const bCancel = bQuestion.getByRole('button', { name: 'Cancel', exact: true })
+          const bDelete = bQuestion.getByRole('button', { name: 'Delete', exact: true })
+          const deletion = holdResponse('command-history/delete')
+          await aQuestion.getByRole('button', { name: 'Delete', exact: true }).click()
+          await deletion.requested
+          await bRow.getByRole('button', { name: 'Delete this entry', exact: true }).click()
+          await focused(bCancel)
+          assert.equal(await bDelete.isEnabled(), true)
+          assert.deepEqual(bodies('delete'), [exchangeDelete])
+
+          const response = historyResponse('POST', 'command-history/delete')
+          deletion.release()
+          assert.equal((await response).status(), failDelete ? 503 : 200)
+          const error = 'Could not delete. Fixture delete failure.'
+          if (failDelete) {
+            await exchange.getByRole('alert').getByText(error, { exact: true }).waitFor()
+          } else {
+            await exchange.waitFor({ state: 'hidden' })
+          }
+          // Let any focus action scheduled by the completed delete run first.
+          await page.evaluate(() => new Promise(resolve => requestAnimationFrame(resolve)))
+          const state = {
+            questionVisible: await bQuestion.isVisible(),
+            cancelFocused: await bCancel.and(page.locator(':focus')).count() === 1,
+            deleteEnabled: await bDelete.and(page.locator(':enabled')).count() === 1,
+            rowErrors: await bRow.getByRole('alert').count(),
+          }
+          if (failDelete) state.errorCopies = await section.getByText(error, { exact: true }).count()
+          assert.deepEqual(state, {
+            questionVisible: true, cancelFocused: true, deleteEnabled: true, rowErrors: 0,
+            ...(failDelete ? { errorCopies: 1 } : {}),
+          }, 'Row A’s delete changed row B’s question, focus, or the scope of the error')
+        })
+      }
       await check('inline delete 503 reloads the list and reports the server error in the page status', { failDelete: true }, async () => {
         const question = await rowQuestion()
         const listReload = historyResponse('GET', 'command-history')
         await question.getByRole('button', { name: 'Delete', exact: true }).click()
         const alert = exchange.getByRole('alert').getByText('Could not delete. Fixture delete failure.', { exact: true })
         await alert.waitFor()
-        await status('Could not delete. Fixture delete failure.')
+        // The page status says it in other words, so the row's alert is the only copy of the error text.
+        await status('The delete did not finish. Fixture delete failure.')
         assert.equal((await listReload).ok(), true)
         assert.deepEqual(reads(), [{ facets: '1' }, { facets: '1' }])
         assert.equal(await exchange.locator('.history-words').count(), 2)
@@ -739,6 +812,22 @@ async function main() {
         assert.equal(await dialog.getByRole('button', { name: 'Delete everything', exact: true }).isEnabled(), true)
         assert.deepEqual(bodies('count'), [{ all: true }])
       })
+      const unreadable = ['{"id":', 'broken']
+      for (const [removed, message] of [[0, 'Deleted 2 unreadable lines.'], [3, 'Deleted 3 entries and 2 unreadable lines.']]) {
+        await check(`Everything announces ${removed} entries and 2 unreadable lines`, {
+          records: entries.slice(0, removed), unreadable,
+        }, async () => {
+          await section.getByText(removed ? '2 lines cannot be read.' : 'No readable commands', { exact: !removed }).waitFor()
+          await openBulk()
+          await dialog.getByRole('radio', { name: 'Everything' }).check()
+          const response = historyResponse('POST', 'command-history/delete')
+          await dialog.getByRole('button', { name: 'Delete everything', exact: true }).click()
+          assert.deepEqual(await (await response).json(), { removed, unreadable: 2 })
+          await dialog.waitFor({ state: 'hidden' })
+          await notice.waitFor()
+          assert.equal(await notice.textContent(), message)
+        })
+      }
       await check('load 503 shows the error and Retry makes a fresh GET', { failGet: true }, async () => {
         const alert = section.getByRole('alert').filter({ hasText: 'Could not load the command history.' })
         await alert.waitFor()

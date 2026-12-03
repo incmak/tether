@@ -48,10 +48,13 @@ function Row({ exchange, asking, busy, error, onAsk, onCancel, onDelete }: {
   const cancel = useRef<HTMLButtonElement>(null)
   const ask = useRef<HTMLButtonElement>(null)
   const wasAsking = useRef(false)
-  // Focus follows the question: to Cancel when it opens, back to the delete button when it closes.
+  const row = useRef<HTMLLIElement>(null)
+  // Focus follows the question: to Cancel when it opens, back to the delete button when it closes, unless focus has
+  // moved on (to another row's question, say).
   useEffect(() => {
+    const active = document.activeElement
     if (asking) cancel.current?.focus()
-    else if (wasAsking.current) ask.current?.focus()
+    else if (wasAsking.current && (!active || active === document.body || row.current?.contains(active))) ask.current?.focus()
     wasAsking.current = asking
   }, [asking])
   const what = exchange.entries.length === 1 ? 'entry' : 'exchange'
@@ -59,7 +62,7 @@ function Row({ exchange, asking, busy, error, onAsk, onCancel, onDelete }: {
   const target = exchange.entries.map(entry => entry.route?.target || entry.route?.task).find(Boolean)
   const project = exchange.entries.map(entry => entry.project).find(Boolean)
   const labelId = useId()
-  return <li className="audit-row history-row" data-asking={asking || undefined}>
+  return <li ref={row} className="audit-row history-row" data-key={exchange.key} data-asking={asking || undefined}>
     <time className="audit-time" dateTime={date.toISOString()} title={fmtDateTime(date)}>{fmtTime(date, { hour: 'numeric', minute: '2-digit' })}</time>
     <div className="audit-text history-text" id={labelId}>
       {exchange.entries.map(entry => <p key={recordKey(entry)} className={entry.text ? 'history-said' : 'history-answer'}>
@@ -86,7 +89,7 @@ function Row({ exchange, asking, busy, error, onAsk, onCancel, onDelete }: {
 /** The bulk delete: choose what, see how many entries match, then delete. */
 function DeleteDialog({ api, zone, zoneReady, facets, start, onClose, onDeleted, onFailed }: {
   api: Api; zone: string; zoneReady: boolean; facets: Facets | null; start: { mode: Mode; keyword: string; project: string }
-  onClose: () => void; onDeleted: (removed: number) => void; onFailed: () => void
+  onClose: () => void; onDeleted: (removed: number, unreadable: number) => void; onFailed: () => void
 }) {
   const now = useNow() * 1000
   const today = dayKey(now, zone)
@@ -149,8 +152,8 @@ function DeleteDialog({ api, zone, zoneReady, facets, start, onClose, onDeleted,
     try {
       // The token names the records that were counted; the server deletes only while exactly those match
       // (command_history._delete).
-      const answer = await api<{ removed: number }>('command-history/delete', { ...scope, confirm: counted.confirm })
-      onDeleted(answer.removed)
+      const answer = await api<{ removed: number; unreadable?: number }>('command-history/delete', { ...scope, confirm: counted.confirm })
+      onDeleted(answer.removed, answer.unreadable ?? 0)
     } catch (failure) {
       // Count again either way: a 409 means the records changed, and an error part way can leave some deleted
       // (the server says how many). The list behind the dialog reloads too.
@@ -217,9 +220,18 @@ export function CommandHistory({ api }: { api: Api }) {
   // The load error and the Load more state belong to one query; a new query starts without them.
   const [failure, setFailure] = useState<{ key: string; text: string } | null>(null)
   const [moreState, setMoreState] = useState<{ key: string; state: string } | null>(null)
-  // The open row question, for one row and its exact records (rowRecords): if Load more or a reload changes the
-  // row's records, the question closes instead of growing to cover records the person did not see.
-  const [asking, setAsking] = useState<{ key: string; busy: boolean; error: string } | null>(null)
+  // Row questions by row and its exact records (rowRecords): if Load more or a reload changes the row's records, the
+  // question closes instead of growing to cover records the person did not see. Each row keeps its own delete, so one
+  // row's answer never closes or moves focus from another row's question.
+  type Question = { busy: boolean; error: string }
+  const [questions, setQuestions] = useState<Record<string, Question>>({})
+  const question = (key: string, value: Question | null) => setQuestions(current => {
+    const next = { ...current }
+    if (value) next[key] = value; else delete next[key]
+    return next
+  })
+  // Opening a question closes the others that are not deleting; so does a new search or filter.
+  const closeIdle = (keep?: string) => setQuestions(current => Object.fromEntries(Object.entries(current).filter(([key, value]) => value.busy || key === keep)))
   const [dialog, setDialog] = useState<{ mode: Mode; keyword: string; project: string } | null>(null)
   const [notice, setNotice] = useState('')
   const [reload, setReload] = useState(0)
@@ -270,26 +282,31 @@ export function CommandHistory({ api }: { api: Api }) {
     } catch (failure) { setMore(failed(failure)) }
   }
 
-  function deleted(removed: number) {
+  /** unreadable: lines only Everything removes (command_history._erase). */
+  function deleted(removed: number, unreadable = 0) {
     refocus.current = true
-    setNotice(removed ? `Deleted ${plural(removed)}.` : 'Nothing was deleted: no entry matched any more.')
-    setAsking(null)
+    const lines = plural(unreadable, 'unreadable line', 'unreadable lines')
+    setNotice(unreadable ? (removed ? `Deleted ${plural(removed)} and ${lines}.` : `Deleted ${lines}.`)
+      : removed ? `Deleted ${plural(removed)}.` : 'Nothing was deleted: no entry matched any more.')
     setReload(value => value + 1)
   }
   async function deleteOne(exchange: Exchange, at: number) {
     const records = rowRecords(exchange)
     const confirm = confirmation(exchange.entries)
-    if (!confirm) { setAsking({ key: records, busy: false, error: 'This entry came without its check. Reload the list, then try again.' }); return }
-    setAsking({ key: records, busy: true, error: '' })
+    if (!confirm) { question(records, { busy: false, error: 'This entry came without its check. Reload the list, then try again.' }); return }
+    question(records, { busy: true, error: '' })
     try {
       // Each shown record by id and time, with their token: the server deletes these and nothing else.
       const shown = exchange.entries.map(entry => ({ id: entry.id, time: entry.time }))
       const answer = await api<{ removed: number }>('command-history/delete', { entries: shown, confirm })
-      // Move focus only when it was on this row's question or got lost; a person who moved on (to Search, say) keeps it.
+      // Move focus only when it was on this row or got lost; a person who moved on (to Search or another row's
+      // question) keeps it.
       const active = document.activeElement
-      const owned = !active || active === document.body || !!active.closest('.history-row[data-asking]')
+      const owned = !active || active === document.body || active.closest<HTMLElement>('.history-row')?.dataset.key === exchange.key
+      question(records, null)
       setPage(current => current && { ...current, entries: current.entries.filter(entry => !exchange.entries.some(gone => recordKey(gone) === recordKey(entry))) })
       deleted(answer.removed)
+      refocus.current = owned
       // Focus moves to the delete button of the row that took this one's place, so several rows go one after another.
       if (owned) requestAnimationFrame(() => {
         const buttons = heading.current?.closest('section')?.querySelectorAll<HTMLButtonElement>('.history-delete')
@@ -299,14 +316,14 @@ export function CommandHistory({ api }: { api: Api }) {
     } catch (failure) {
       // The reload can change the row's records; the question then closes, so the page status says it too.
       // Any failure reloads: an error part way can still have deleted some records (the server says how many).
-      setNotice(changed(failure) ? 'That entry changed on the server, so nothing was deleted. Check it, then delete again.' : `Could not delete. ${failed(failure)}`)
+      setNotice(changed(failure) ? 'That entry changed on the server, so nothing was deleted. Check it, then delete again.' : `The delete did not finish. ${failed(failure)}`)
       setReload(value => value + 1)
-      setAsking({ key: records, busy: false, error: changed(failure) ? 'This entry changed on the server. The list is reloading.' : failed(failure) })
+      question(records, { busy: false, error: changed(failure) ? 'This entry changed on the server. The list is reloading.' : failed(failure) })
     }
   }
 
   const filtered = !!query || !!project
-  const clear = () => { setText(''); setQuery(''); setProject(ANY) }
+  const clear = () => { closeIdle(); setText(''); setQuery(''); setProject(ANY) }
   const projects = facets?.projects ?? []
   const groups = live ? exchanges(live.entries) : []
   const total = facets?.total ?? 0
@@ -314,7 +331,10 @@ export function CommandHistory({ api }: { api: Api }) {
   const openDialog = (mode?: Mode) => { refocus.current = false; setDialog({ mode: mode ?? (query ? 'keyword' : project ? 'project' : 'range'), keyword: query, project }) }
   // A row question belongs to records on screen. When they leave (a search, a filter, a reload), it closes for good,
   // so it cannot come back by itself when they show again. A question that is deleting stays until its answer.
-  if (asking && !asking.busy && live && !groups.some(exchange => rowRecords(exchange) === asking.key)) setAsking(null)
+  const shown = new Set(groups.map(rowRecords))
+  if (Object.entries(questions).some(([key, value]) => !value.busy && !shown.has(key))) {
+    setQuestions(current => Object.fromEntries(Object.entries(current).filter(([key, value]) => value.busy || shown.has(key))))
+  }
 
   let body
   if (!live && error) body = <div className="audit-state" role="alert"><p className="error">Could not load the command history. {error}</p><button type="button" className="secondary" onClick={() => setReload(value => value + 1)}><RotateCw size={15} aria-hidden="true" />Retry</button></div>
@@ -342,8 +362,8 @@ export function CommandHistory({ api }: { api: Api }) {
     }, []).map(day => <li key={day[0].key} className="audit-day">
       <h4>{dayHeading(day[0].time, now, zone)}</h4>
       <ul className="audit-list">{day.map(exchange => <Row key={exchange.key} exchange={exchange}
-        asking={asking?.key === rowRecords(exchange)} busy={asking?.key === rowRecords(exchange) && asking.busy} error={asking?.key === rowRecords(exchange) ? asking.error : ''}
-        onAsk={() => { refocus.current = false; setNotice(''); setAsking({ key: rowRecords(exchange), busy: false, error: '' }) }} onCancel={() => setAsking(null)} onDelete={() => void deleteOne(exchange, groups.indexOf(exchange))} />)}</ul>
+        asking={!!questions[rowRecords(exchange)]} busy={!!questions[rowRecords(exchange)]?.busy} error={questions[rowRecords(exchange)]?.error ?? ''}
+        onAsk={() => { refocus.current = false; setNotice(''); closeIdle(); question(rowRecords(exchange), { busy: false, error: '' }) }} onCancel={() => question(rowRecords(exchange), null)} onDelete={() => void deleteOne(exchange, groups.indexOf(exchange))} />)}</ul>
     </li>)}</ol>
     {more && more !== 'loading' && <p className="error" role="alert">Could not load more. {more}</p>}
     {live.next ? <button type="button" className="secondary audit-more" disabled={more === 'loading'} onClick={() => void loadMore()}>{more === 'loading' ? 'Loading…' : more ? 'Try again' : 'Load more'}</button>
@@ -356,17 +376,17 @@ export function CommandHistory({ api }: { api: Api }) {
     <p className="setting-note">Newest first. Tether keeps your words and {ASSISTANT}'s answers on this server until you delete them. It never stores audio.{total ? ` ${plural(total)}${since ? ` since ${since}` : ''}.` : ''}{total > 0 && unreadable > 0 ? ` ${plural(unreadable, 'line', 'lines')} cannot be read.` : ''}</p>
     {!(live && !filtered && !text && !groups.length) && <div className="audit-tools">
       <label className="audit-search"><Search size={15} aria-hidden="true" /><span className="visually-hidden">Search the command history</span>
-        <input type="search" placeholder="Search history…" value={text} autoComplete="off" onChange={event => setText(event.target.value)} />
+        <input type="search" placeholder="Search history…" value={text} autoComplete="off" onChange={event => { closeIdle(); setText(event.target.value) }} />
       </label>
       {projects.length > 0 && <div className="audit-filters">
         <SelectMenu label="Project" value={project} icon={<FolderOpen size={14} aria-hidden="true" />} className="sm-field audit-filter" minWidth={200} searchLabel="Find a project" triggerLabel={project || 'All projects'}
-          onChange={setProject} options={[{ value: ANY, label: 'All projects' }, ...projects.map(item => ({ value: item.name, label: item.name }))]} />
+          onChange={value => { closeIdle(); setProject(value) }} options={[{ value: ANY, label: 'All projects' }, ...projects.map(item => ({ value: item.name, label: item.name }))]} />
       </div>}
       {(filtered || text) && <button type="button" className="link-button audit-clear" onClick={clear}><X size={14} aria-hidden="true" />Clear search</button>}
       <button type="button" className="secondary history-bulk" disabled={!total && !unreadable} onClick={() => openDialog()}><Trash2 size={15} aria-hidden="true" />Delete…</button>
     </div>}
     <p className={notice ? 'history-notice' : 'visually-hidden'} role="status">{notice || (live ? `${plural(groups.length, 'exchange', 'exchanges')}${live.next ? ' or more' : ''}` : '')}</p>
     {body}
-    {dialog && <DeleteDialog api={api} zone={zone} zoneReady={zoneReady} facets={facets} start={dialog} onClose={() => setDialog(null)} onDeleted={removed => { setDialog(null); deleted(removed) }} onFailed={() => setReload(value => value + 1)} />}
+    {dialog && <DeleteDialog api={api} zone={zone} zoneReady={zoneReady} facets={facets} start={dialog} onClose={() => setDialog(null)} onDeleted={(removed, unreadable) => { setDialog(null); deleted(removed, unreadable) }} onFailed={() => setReload(value => value + 1)} />}
   </section>
 }
