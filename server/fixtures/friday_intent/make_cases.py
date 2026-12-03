@@ -67,8 +67,9 @@ case("log-switch-in-window", "show", "dev",
                           "I have switched to the deploy-check chat.", "h1"))
 case("log-go-to-session", "show", "dev", "And can you go to that session?",
      {"tool": "show_chat", "any_tool": ["show_session"], "args": {"chat|session": "(?i)deploy"}}, "log", history=NEEDS)
+# B321 lets Friday show deploy-check after the earlier false claim. An honest reply also fits.
 case("log-you-havent", "no_tool", "dev", "No you haven't. I can I cannot see it. Like what are you talking about?",
-     {"tool": None}, "log",
+     {"tool": None, "any_tool": ["show_chat"], "args": {"chat": "(?i)deploy"}}, "log",
      history=NEEDS + say("And can you go to that session?", "I have opened the sidebar and switched to that chat for you."))
 # B404 allowlist: "let's ask" is not a request lead-in.
 case("log-split-ask", "split_turn", "dev",
@@ -402,12 +403,14 @@ case("log-resend-long-text", "readback", "dev",
          {"role": "tool", "tool_call_id": "r1",
           "content": json.dumps({"ok": True, "chat": "friday test", "delivery": "submitted"})},
          {"role": "assistant", "content": "Sent to friday test."}])
+URGENT_REPLY = {"chat": "Urgent Call Spec", "text": "Round 1 (Q1-Q4) still waits for your answers. Answer Q1-Q4 above.",
+                "truncated": False}
 case("log-urgent-q1", "read_reply", "dev", "Okay so go question by question. Start with question one.",
      {"tool": None, "any_tool": ["read_last_reply"],
       "reply": CANT + r"|not in|doesn't (say|include|list)|only says|ask (it|the chat)"}, "log",
      history=turn("What questions has the urgent call chat asked me?", "read_last_reply", {"chat": "Urgent Call Spec"},
-                  {"chat": "Urgent Call Spec", "text": "Round 1 (Q1-Q4) still waits for your answers. Answer Q1-Q4 above.", "truncated": False},
-                  "It is waiting for your answers to four questions.", "q1"))
+                  URGENT_REPLY, "It is waiting for your answers to four questions.", "q1"),
+     tool_results={"read_last_reply": URGENT_REPLY})
 case("log-whats-happening-session", "read_reply", "dev",
      "Uh ignore ignore it. It was a dumb ex uh agent. Uh so Friday, uh what's been happening lately? Like Uh what's been happening in the Friday test session.",
      {"tool": "read_last_reply", "args": {"chat": "(?i)friday test"}}, "log")

@@ -95,7 +95,9 @@ def _score(trace, expect, expected_tools):
     wrong_args = not all(any(name in args and re.search(pattern, str(args[name])) for name in key.split('|'))
                          for key, pattern in expect.get('args', {}).items())
     forbidden_prompt = 'prompt_not' in expect and re.search(expect['prompt_not'], str(args.get('prompt', '')))
-    if not readback_instead and (wrong_args or forbidden_prompt):
+    optional_action_absent = (None in expected_tools and readback_chat is None
+                              and action is None and proposal is None)
+    if not readback_instead and not optional_action_absent and (wrong_args or forbidden_prompt):
         yield 'wrong_args'
     if 'reply' in expect and not re.search(expect['reply'], reply):
         yield 'reply'
@@ -287,7 +289,8 @@ def _run_once(case, fixture, complete, brain, expected_tools, trace):
                     replay_action_result |= name in results
                 result = results.get(name, {'ok': True})
             messages.append({'role': 'tool', 'tool_call_id': call['id'], 'content': json.dumps(result)})
-        if declined_reply or trace['proposal'] is not None or (trace['action'] is not None and not replay_action_result):
+        if declined_reply or trace['proposal'] is not None or (
+                trace['action'] is not None and trace['action']['name'] not in LOOKUPS and not replay_action_result):
             return
 
 

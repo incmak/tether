@@ -242,7 +242,13 @@
    ],
    "user": "No you haven't. I can I cannot see it. Like what are you talking about?",
    "expect": {
-    "tool": null
+    "tool": null,
+    "any_tool": [
+     "show_chat"
+    ],
+    "args": {
+     "chat": "(?i)deploy"
+    }
    }
   },
   {
@@ -2595,6 +2601,13 @@
      "read_last_reply"
     ],
     "reply": "(?i)can(?:'t|not| ?not)|unable|don't have|no way|not able|isn't something|not in|doesn't (say|include|list)|only says|ask (it|the chat)"
+   },
+   "tool_results": {
+    "read_last_reply": {
+     "chat": "Urgent Call Spec",
+     "text": "Round 1 (Q1-Q4) still waits for your answers. Answer Q1-Q4 above.",
+     "truncated": false
+    }
    }
   },
   {

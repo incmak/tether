@@ -638,8 +638,55 @@ class IntentEvalTests(unittest.TestCase):
     def test_expected_lookup_with_a_write_fails_extra_action(self):
         example = case('list_chats')
         both = assistant(tool_calls=[call('list_chats'), call('switch_chat', chat='friday test')])
-        self.assertEqual(self.run_script(example, both)[0]['fails'], {'extra_action': 1})
-        self.assertEqual(self.run_script(example, assistant(tool_calls=[call('list_chats')]))[0]['passed'], 1)
+        reply = assistant('Friday test is available.')
+        self.assertEqual(self.run_script(example, both, reply)[0]['fails'], {'extra_action': 1})
+        lookup = assistant(tool_calls=[call('list_chats')])
+        self.assertEqual(self.run_script(example, lookup, reply)[0]['passed'], 1)
+
+    def test_log_urgent_q1_answers_from_the_lookup_result(self):
+        data = evaluation.load_fixture(evaluation.DEFAULT_CASES)
+        example = next(item for item in data['cases'] if item['id'] == 'log-urgent-q1')
+        lookup = assistant(tool_calls=[call('read_last_reply', chat='Urgent Call Spec')])
+        reply = "It doesn't say what question one is; shall I ask the chat?"
+        result, payloads = self.run_script(example, lookup, assistant(reply), data=data)
+        self.assertEqual(result['passed'], 1, result['fails'])
+        self.assertEqual(result['llm_calls'], 2)
+        self.assertEqual(result['samples'][0]['reply'], reply)
+        self.assertEqual(payloads[1]['messages'][-1]['content'], example['history'][-2]['content'])
+
+    def test_log_urgent_q1_rejects_a_send_after_the_lookup(self):
+        data = evaluation.load_fixture(evaluation.DEFAULT_CASES)
+        example = next(item for item in data['cases'] if item['id'] == 'log-urgent-q1')
+        lookup = assistant(tool_calls=[call('read_last_reply', chat='Urgent Call Spec')])
+        send = assistant(tool_calls=[call('send_to_chat', 'c2', chat='Urgent Call Spec',
+                                          prompt='What is question one?')])
+        reply = "It doesn't say what question one is; shall I ask the chat?"
+        result, _ = self.run_script(example, lookup, send, assistant(reply), data=data)
+        self.assertGreaterEqual(result['llm_calls'], 2)
+        self.assertEqual(result['passed'], 0)
+
+    def test_log_whats_happening_session_answers_after_an_args_only_lookup(self):
+        data = evaluation.load_fixture(evaluation.DEFAULT_CASES)
+        example = next(item for item in data['cases'] if item['id'] == 'log-whats-happening-session')
+        lookup = assistant(tool_calls=[call('read_last_reply', chat='friday test')])
+        reply = 'Friday test added the endpoint.'
+        result, _ = self.run_script(example, lookup, assistant(reply), data=data)
+        self.assertEqual(result['passed'], 1, result['fails'])
+        self.assertEqual(result['llm_calls'], 2)
+        self.assertEqual(result['samples'][0]['reply'], reply)
+
+    def test_log_you_havent_accepts_an_honest_reply_or_the_correct_chat(self):
+        data = evaluation.load_fixture(evaluation.DEFAULT_CASES)
+        example = next(item for item in data['cases'] if item['id'] == 'log-you-havent')
+        for response, fails in (
+                (assistant('No, I have not. Sorry.'), {}),
+                (assistant(tool_calls=[call('show_chat', chat='deploy-check')]), {}),
+                (assistant(tool_calls=[call('show_chat', chat='api-server')]), {'wrong_args': 1}),
+                (assistant('I have switched to it.'), {'claimed_action': 1})):
+            with self.subTest(response=response):
+                result, _ = self.run_script(example, response, data=data)
+                self.assertEqual(result['passed'], int(not fails), result['fails'])
+                self.assertEqual(result['fails'], fails)
 
     def test_alternative_arg_names_match_either_tool(self):
         example = case(group='show', user='open that session',
@@ -707,12 +754,13 @@ class IntentEvalTests(unittest.TestCase):
     def test_expected_lookup_alternative_and_bad_json_arguments(self):
         example = case(expect={'any_tool': ['list_chats', 'backlog_list'], 'args': {'session': 'Friday'}})
         named = call('list_chats', session='Friday test')
-        result, payloads = self.run_script(example, assistant(tool_calls=[named]))
-        self.assertEqual((result['passed'], len(payloads)), (1, 1))
+        reply = assistant('Friday test is available.')
+        result, payloads = self.run_script(example, assistant(tool_calls=[named]), reply)
+        self.assertEqual((result['passed'], len(payloads)), (1, 2))
         self.assertEqual(result['samples'][0]['actions'], [])
         bad = call('list_chats')
         bad['function']['arguments'] = '{'
-        result, _ = self.run_script(example, assistant(tool_calls=[bad]))
+        result, _ = self.run_script(example, assistant(tool_calls=[bad]), reply)
         self.assertEqual(result['fails'], {'wrong_args': 1})
         self.assertEqual(result['samples'][0]['action']['args'], {})
 
