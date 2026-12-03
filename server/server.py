@@ -4478,6 +4478,7 @@ if __name__ == '__main__':
     host = os.environ.get('MOBILE_TMUX_HOST', '127.0.0.1')
     port = int(os.environ.get('MOBILE_TMUX_PORT', '7683'))
     auth.check_startup(host)
+    ask_bridge.pending.attach(paths.ASK_RESERVATIONS)  # before the first request: a live hook keeps its pane reserved
     http = ThreadingHTTPServer((host, port), Handler)
     browser_cdp.start(notify, agent_finder=lambda pane: next(
         (entry['agent'] for entry in sessions() if entry['id'] == pane), 'agent'), identity_finder=pane_identity)

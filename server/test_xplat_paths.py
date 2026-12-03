@@ -65,8 +65,9 @@ class TestStoreIsolation(unittest.TestCase):
                     assert paths.HOME == Path.home() == Path(os.path.expanduser('~'))
                     assert not paths.CACHE.is_relative_to(original_home)
                     assert paths.friday_drafts() == paths.TETHER / 'friday-drafts'
-                    assert ask_bridge.pending.path == paths.private_file('ask-reservations.json')
-                    assert not ask_bridge.pending.path.is_relative_to(original_home)
+                    assert ask_bridge.pending.path is None  # only the backend attaches the saved reservations
+                    assert paths.ASK_RESERVATIONS == paths.private_file('ask-reservations.json')
+                    assert not paths.ASK_RESERVATIONS.is_relative_to(original_home)
 
                 result = unittest.FunctionTestCase(test).run()
                 assert result.wasSuccessful(), result.failures + result.errors

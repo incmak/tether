@@ -194,6 +194,26 @@ class PaneGuardTests(unittest.TestCase):
             self.now += bridge.MAX_WAIT
             self.assertFalse(self.make_persistent_store(path).has_request(ENTRY))
 
+    def test_only_an_attached_store_reads_or_writes_the_saved_reservations(self):
+        # A CLI or a worker imports the module too. Its store must not restore rows or replace the backend's file.
+        self.assertIsNone(bridge.Pending().path)
+        self.assertIsNone(bridge.pending.path)
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / 'reservations.json'
+            self.store = self.make_persistent_store(path)
+            self.register()
+            saved = path.read_text()
+            other = bridge.Pending(clock=lambda: self.now, monotonic=lambda: self.now, lifecycle=self.store.lifecycle)
+            self.alive.return_value = False
+            other.sample_epoch(ENTRY)
+            self.now += bridge.SETTLE_SECONDS
+            other.sample_epoch(ENTRY)
+            self.assertFalse(other.has_request(ENTRY))
+            self.assertEqual(path.read_text(), saved)
+            attached = bridge.Pending(clock=lambda: self.now, monotonic=lambda: self.now, lifecycle=self.store.lifecycle)
+            attached.attach(path)
+            self.assertTrue(attached.has_request(ENTRY))
+
     def test_corrupt_reservations_load_as_empty_without_logging_the_contents(self):
         with tempfile.TemporaryDirectory() as folder:
             path = Path(folder) / 'reservations.json'

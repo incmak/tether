@@ -473,6 +473,12 @@ class Pending:
             self.records[index] = item  # Hook request identifiers are strings and cannot match a restored row.
             self.advance_hold(item)
 
+    def attach(self, path):
+        """Load the saved reservations and keep them current. The backend calls this once, before it serves."""
+        with self.lock:
+            self.path = path
+            self.restore()
+
     def persist(self):
         """Replace the reservation snapshot under the record lock."""
         if self.path is None:
@@ -772,7 +778,9 @@ class Pending:
                        for item in self.records.values())
 
 
-pending = Pending(path=paths.ASK_RESERVATIONS if __name__ != '__main__' else None)
+# Only the backend owns the saved reservations (server.py attaches the file at startup). A CLI or a worker that
+# imports this module keeps an empty store in memory and never reads or writes the file.
+pending = Pending()
 _reserved_panes = ContextVar('ask_bridge_reserved_panes', default=frozenset())
 
 
