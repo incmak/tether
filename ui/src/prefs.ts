@@ -898,20 +898,21 @@ function createPrefsSync(
     }
   }
 
-  async function flush() {
-    if (!active || busy) return
+  // Resolves true when it sent a save, so a pull that chose the save knows whether the server answered.
+  async function flush(): Promise<boolean> {
+    if (!active || busy) return false
     busy = true
     try {
       const cleanup = await critical(() => active && prepare())
       if (cleanup) queueCleanup()
-      if (!active) return
+      if (!active) return false
       const view = inspect()
       const sent: Entries = {}
       for (const key of SYNCED) {
         const entry = entries[key]
         if (entry?.state === 'queued' && entry === durable[key] && !superseded(key, entry, view)) sent[key] = entry
       }
-      if (!prefKeys(sent).length) return
+      if (!prefKeys(sent).length) return false
       window.clearTimeout(timer)
       timer = 0
       sending = sent
@@ -947,6 +948,7 @@ function createPrefsSync(
           })
         } catch { /* offline: the markers stay for the next pull */ }
       }
+      return true
     } finally {
       sending = {}
       busy = false
@@ -967,10 +969,10 @@ function createPrefsSync(
     })
     if (cleanup) queueCleanup()
     if (!active || busy) return
-    if (send) {
-      await flush()
-      return
-    }
+    // Every pull ends with a server reply. When the chosen save finds nothing left to send (the owner tab settled
+    // it, or another tab's newer edit replaced it), ask with a GET.
+    if (send && await flush()) return
+    if (!active || busy) return
     // The pass can copy a queued entry from a closed tab. Save it after this GET.
     if (SYNCED.some(key => entries[key]?.state === 'queued')) schedule(400)
     const requestedAt = lastStored

@@ -630,6 +630,60 @@ test('prefs mount pull saves an edit that a tab closed after this tab read stora
   assert.equal(a.queued(), null)
 })
 
+// A pull that chose the save can find nothing left to send when its pass runs. Every pull ends with a server reply,
+// so it then asks the server: the server copy and zone must not wait for the next focus.
+test('prefs mount pull asks the server when the copied save settled before its pass', async () => {
+  const tabs = storage({ tabs: true })
+  const server = sharedPrefs({})
+  const batches = []
+  let gets = 0
+  const get = () => (gets++, server.get())
+  const post = changes => (batches.push(changes), server.post(changes))
+  const a = prefsHarness(undefined, get, post, tabs.tab())
+  const [, updateA] = await a.pull()
+  updateA(() => ({ theme: 'dark' }))
+  await idle()
+  const b = prefsHarness(undefined, get, post, tabs.tab())
+  b.render()  // B reads A's unsent edit, so its mount pull chooses the save.
+  await a.flush()
+  await idle()
+  assert.deepEqual(batches, [{ theme: 'dark' }])
+  const before = gets
+  b.mount()
+  await idle()
+  assert.equal(gets, before + 1, 'the mount pull asks the server')
+  assert.deepEqual(batches, [{ theme: 'dark' }], 'B does not send the edit again')
+  assert.equal(b.queued(), null)
+  const [current] = b.render()
+  assert.equal(current.theme, 'dark')
+})
+
+test('prefs focus pull asks the server when another tab replaces its edit while its pass waits', async () => {
+  const tabs = storage({ tabs: true })
+  const server = sharedPrefs({})
+  const batches = []
+  let gets = 0
+  const get = () => (gets++, server.get())
+  const post = changes => (batches.push(changes), server.post(changes))
+  const a = prefsHarness(undefined, get, post, tabs.tab())
+  const b = prefsHarness(undefined, get, post, tabs.tab())
+  const [, updateA] = await a.pull()
+  const [, updateB] = await b.pull()
+  updateB(() => ({ theme: 'light' }))
+  await idle()
+  const before = gets
+  b.localStorage.dispatchEvent(new Event('focus'))  // B has an unsent edit, so its focus pull chooses the save.
+  updateA(() => ({ theme: 'dark' }))  // A's newer edit replaces B's before B's pass picks what to send.
+  await idle()
+  assert.equal(gets, before + 1, 'the focus pull asks the server')
+  assert.deepEqual(batches, [], 'B does not send the replaced edit')
+  await a.flush()
+  await idle()
+  assert.deepEqual(batches, [{ theme: 'dark' }])
+  const [current] = b.render()
+  assert.equal(current.theme, 'dark')
+})
+
 test('prefs restores the server default after a rejected zone and a same-version GET', async () => {
   const stored = { prefs: {}, version: 1, zone: 'Pacific/Auckland' }
   const attempted = 'America/Coyhaique'
