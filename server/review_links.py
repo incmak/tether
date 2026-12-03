@@ -56,8 +56,18 @@ DELIVERY_ERROR = 'Review feedback is being delivered. Try linking again.'
 VERIFY_TICKS = 5  # ticks to wait for readable Git state at approval or after its follow-up
 SCOPE_WAIT = 60  # seconds from the first failed scope read before the review pauses
 SCOPE_BACKOFF = (2, 4, 8, 15)
-SCOPE_RETRY_FIELDS = ('scope_ticks', 'scope_since', 'scope_retry_at')
-SCOPE_UNCONFIRMED = object()  # A gate row exists but cannot establish a worktree for this request.
+SCOPE_RETRY_FIELDS = ('scope_ticks', 'scope_since', 'scope_retry_at', 'scope_attempt')
+
+
+class ScopeUnconfirmed:
+    """A gate row exists but cannot establish a worktree for this request. `attempt` names that row: every commit
+    attempt gets its own scope wait, also when no poll fell between two attempts."""
+
+    def __init__(self, attempt=None):
+        self.attempt = attempt if isinstance(attempt, str) and attempt else None
+
+
+SCOPE_UNCONFIRMED = ScopeUnconfirmed()  # an unconfirmed scope with no known attempt
 NAMED = re.compile(r'APPROVED[\s:,.(`*\u2013\u2014-]*(?:for\s+)?(?:commit\s+)?[`*]*([0-9a-f]{7,64})\b', re.I)
 DEFERRED = re.compile(r'DEFERRED\b')
 MENTIONED_COMMIT = re.compile(r'\bcommit\s+[`*]*([0-9a-f]{7,64})\b', re.I)
@@ -150,7 +160,7 @@ def _sanitize(row):
         (('unreadable', 'pending_reset', 'pending_adoption', 'seen_working', 'upgrade_alerted',
           'upgrade_alert_deferred', 'stale_unreadable', 'grant_pending', 'request_unchanged'),
          lambda value: type(value) is bool),
-        (('name', 'escalate', 'cap_reset'), lambda value: isinstance(value, str)),
+        (('name', 'escalate', 'cap_reset', 'scope_attempt'), lambda value: isinstance(value, str)),
     ):
         for field in fields:
             if field in row and not check(row[field]):
@@ -697,7 +707,7 @@ def unreviewed_work(worker, reviewer, scope):
             or any(key.startswith('stale_') for key in link)):
         return True
     changed, target = _follow_up_change(link, worker, scope)
-    return changed is True or target is SCOPE_UNCONFIRMED
+    return changed is True or isinstance(target, ScopeUnconfirmed)
 
 
 def escalated(entries):
@@ -1111,7 +1121,7 @@ def _follow_up_change(link, worker, scope):
     # With no saved folder, resolve it as the verdict's HEAD read did: the usual request rule.
     entry = dict(_review_entry(worker, folder), review_after=at) if folder else worker
     live = _call(scope, entry)
-    if live is SCOPE_UNCONFIRMED:
+    if isinstance(live, ScopeUnconfirmed):
         return None, live
     if not isinstance(live, dict) or not isinstance(live.get('commit'), str):
         return None, None
@@ -1128,9 +1138,14 @@ def _follow_up_change(link, worker, scope):
     return changed, live
 
 
-def _wait_for_scope(link, cap, reply_effect, *, unconfirmed=False, settle=True):
+def _wait_for_scope(link, cap, reply_effect, *, unconfirmed=False, settle=True, attempt=None):
     """Retry this completion with bounded backoff, then pause if there is still no scope. With `settle` False the
-    timeout changes nothing: a tick that could not read the worker's turn must not pause the cap."""
+    timeout changes nothing: a tick that could not read the worker's turn must not pause the cap. `attempt` names
+    the unconfirmed commit attempt: a new one starts its own wait, whatever timer an earlier attempt left."""
+    if attempt is not None and link.get('scope_attempt') != attempt:
+        for key in SCOPE_RETRY_FIELDS:
+            link.pop(key, None)
+        link['scope_attempt'] = attempt
     now = time.time()
     since = min(link.get('scope_since', now), now)  # A clock rollback must not stretch the wait.
     deadline = since + SCOPE_WAIT
@@ -1173,7 +1188,7 @@ def _approval_follow_up(link, worker, scope, last_reply, feedback, source, start
     if not (observed_finish or new_finish or new_reply or link.get('confirm_ticks')):
         return None
     changed, target = _follow_up_change(link, worker, scope)
-    if target is SCOPE_UNCONFIRMED:
+    if isinstance(target, ScopeUnconfirmed):
         return target  # The caller waits for the scope. This completion is not consumed and not marked checked.
     if target is not None:
         for key in SCOPE_RETRY_FIELDS:
@@ -1356,13 +1371,13 @@ def _probe_deferred(link, worker, scope, commit, folder):
             head = _call(commit, _review_entry(worker, current))
             if isinstance(head, str) and head and (current != deferred['folder'] or head != deferred['commit']):
                 return current, None
-        elif _call(scope, worker) is SCOPE_UNCONFIRMED:
+        elif isinstance(target := _call(scope, worker), ScopeUnconfirmed):
             # The folder lookup gives no folder for a commit attempt that Git cannot confirm. That attempt is a
             # change to the work: the caller must retry and then alert, not wait in silence.
-            return None, SCOPE_UNCONFIRMED
+            return None, target
     else:
         target = _call(scope, worker)
-        if target is SCOPE_UNCONFIRMED:
+        if isinstance(target, ScopeUnconfirmed):
             return None, target
         if (isinstance(target, dict) and isinstance(target.get('commit'), str) and target['commit']
                 and isinstance(target.get('folder'), str) and target['folder']
@@ -1382,7 +1397,7 @@ def _verdict_state(link, worker, scope, commit=None, verified_folder=None):
     An unconfirmed gate row gives no verdict scope."""
     folder = link.get('review_folder') or verified_folder
     live = _call(scope, _review_entry(worker, folder))
-    if live is SCOPE_UNCONFIRMED:
+    if isinstance(live, ScopeUnconfirmed):
         return None
     live = live if isinstance(live, dict) else {}
     return dict(commit=live.get('commit') or commit, dirty=live.get('dirty'), mark=live.get('mark'),
@@ -2251,8 +2266,8 @@ def _step(link, cap, snapshot, entries, status, send, last_reply, awaiting, clea
                 return link
         if turn_trigger and link.get('approved_turn'):
             target = _approval_follow_up(link, worker, scope, last_reply, feedback, source, started_at, finished_at)
-            if target is SCOPE_UNCONFIRMED:
-                return _wait_for_scope(link, cap, reply_effect, unconfirmed=True)
+            if isinstance(target, ScopeUnconfirmed):
+                return _wait_for_scope(link, cap, reply_effect, unconfirmed=True, attempt=target.attempt)
             turn_trigger = target is not None
         if turn_trigger:
             # Turn path. A check of how the turn ended belongs here only: a turn that ended on a limit or a login
@@ -2288,8 +2303,9 @@ def _step(link, cap, snapshot, entries, status, send, last_reply, awaiting, clea
             was_bound = probe_folder is not None or 'review_commit' in link or 'follow_up_folder' in link
             if target is None:
                 target = _call(scope, _review_entry(worker, probe_folder or link.get('follow_up_folder')))
-            if target is SCOPE_UNCONFIRMED:
-                return _wait_for_scope(link, cap, reply_effect, unconfirmed=True, settle=not turn_unavailable)
+            if isinstance(target, ScopeUnconfirmed):
+                return _wait_for_scope(link, cap, reply_effect, unconfirmed=True, settle=not turn_unavailable,
+                                       attempt=target.attempt)
             target = target if isinstance(target, dict) and isinstance(target.get('commit'), str) else None
             if probe_folder and target is not None and (not target['commit'] or target.get('folder') != probe_folder):
                 target = None

@@ -6919,6 +6919,70 @@ class ReviewLinksTests(unittest.TestCase):
 
                     self.second_attempt_gets_its_own_scope_wait(wait, wall)
 
+    def unconfirmed_attempt_named(self, attempt):
+        self.folder.return_value = None
+        self.scope.side_effect = lambda entry: review_links.ScopeUnconfirmed(attempt)
+
+    def test_second_commit_attempt_with_no_poll_between_gets_its_own_scope_wait(self):
+        # No poll sees the gap between the attempts. Only the identity of the gate row tells them apart.
+        for wait in ('commit', 'change'):
+            with self.subTest(wait=wait):
+                self.defer_between_polls('claude', wait)
+                self.alert.reset_mock()
+                cap = self.saved_review_cap()
+                with own_time(review_links, time=Mock(return_value=self.notice_at + 1)) as wall:
+                    self.unconfirmed_attempt_named('first attempt')
+                    self.observe(elapsed=0)
+                    first = self.links()[0]['scope_since']
+                    self.assertEqual(self.links()[0]['scope_attempt'], 'first attempt')
+
+                    # The first attempt aborts and a second one starts after the first timer has expired.
+                    self.unconfirmed_attempt_named('second attempt')
+                    wall.return_value += review_links.SCOPE_WAIT + 30
+                    self.observe(elapsed=review_links.SCOPE_WAIT + 30)
+                    self.send.assert_not_called()
+                    self.alert.assert_not_called()
+                    self.assertEqual(self.saved_review_cap(), cap)
+                    self.assertEqual(self.links()[0]['scope_attempt'], 'second attempt')
+                    self.assertGreater(self.links()[0]['scope_since'], first)
+
+                    # Git confirms the second attempt.
+                    self.folder.return_value = '/work/my tree'
+                    self.head = self.NEXT
+                    self.scope.side_effect = None
+                    self.scope.return_value = dict(commit=self.NEXT, dirty=False, mark='new tree', folder='/work/my tree')
+                    wall.return_value += 10
+                    self.observe(elapsed=10)
+
+                self.alert.assert_not_called()
+                self.assert_deferred_request(self.NEXT)
+                self.assertNotIn('scope_attempt', self.links()[0])
+
+    def test_one_named_commit_attempt_keeps_its_scope_wait_and_alerts_once(self):
+        for wait in ('commit', 'change'):
+            with self.subTest(wait=wait):
+                self.defer_between_polls('claude', wait)
+                self.alert.reset_mock()
+                self.unconfirmed_attempt_named('one attempt')
+                with own_time(review_links, time=Mock(return_value=self.notice_at + 1)) as wall:
+                    self.observe(elapsed=0)
+                    first = self.links()[0]['scope_since']
+                    wall.return_value += 20
+                    self.observe(elapsed=20)
+                    self.assertEqual(self.links()[0]['scope_since'], first)  # the same attempt does not restart the wait
+                    self.alert.assert_not_called()
+
+                    wall.return_value += review_links.SCOPE_WAIT
+                    self.observe(elapsed=review_links.SCOPE_WAIT)
+
+                self.send.assert_not_called()
+                self.alert.assert_called_once()
+                self.assertIn('could not verify the latest Git commit attempt', self.alert.call_args.args[1])
+
+    def test_scope_attempt_survives_the_store_only_as_text(self):
+        self.assertEqual(review_links._sanitize(dict(worker='%13', reviewer='%12', scope_attempt='abc'))['scope_attempt'], 'abc')
+        self.assertNotIn('scope_attempt', review_links._sanitize(dict(worker='%13', reviewer='%12', scope_attempt=7)))
+
     def test_unreadable_turn_does_not_pause_cap_when_an_unconfirmed_gate_row_times_out(self):
         self.observe_working_during_deferral('commit')
         self.change_deferred_work('commit')
