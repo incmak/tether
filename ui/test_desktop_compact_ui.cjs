@@ -394,6 +394,43 @@ test('desktop top row puts five 28 px controls beside the tabs in both display m
   }
 })
 
+test('the Classic top row keeps its fill and border on Home and Files', async t => {
+  const server = await serverForTest()
+  t.after(() => server.close())
+  const browser = await getBrowser()
+  t.after(() => browser.close())
+  const width = 1280
+  for (const overlay of [undefined, { left: 96, right: 118, height: 42 }]) {
+    const context = await browser.newContext({ viewport: { width, height: 720 }, reducedMotion: 'reduce', serviceWorkers: 'block' })
+    try {
+      const { page, errors } = await fixture(context, server, { overlay, preferences: { theme: overlay ? 'dark' : 'light' } })
+      const rail = page.getByRole('navigation', { name: 'Tether', exact: true })
+      for (const name of ['Home', 'Files']) {
+        const label = `${name}, ${overlay ? 'installed window' : 'browser tab'}`
+        await rail.getByRole('button', { name: new RegExp(`^${name}(?:,|$)`) }).click()
+        await visible(page.getByRole('region', { name, exact: true }))
+        const [lead, end] = await page.locator('.desktop-top-lead, .desktop-top-tabs').evaluateAll(parts => parts.map(part => {
+          const { x, right, y, height } = part.getBoundingClientRect()
+          const { backgroundColor, borderBottomWidth, borderBottomColor } = getComputedStyle(part)
+          return { x, right, y, height, backgroundColor, borderBottomWidth, borderBottomColor }
+        }))
+        assert.deepEqual([lead.x, lead.right, lead.y, lead.height], [0, end.x, end.y, overlay?.height ?? 36], label)
+        assert.equal(end.right, width, label)
+        assert.equal(end.height, lead.height, label)
+        assert.notEqual(lead.backgroundColor, 'rgba(0, 0, 0, 0)', label)
+        assert.notEqual(lead.borderBottomColor, 'rgba(0, 0, 0, 0)', label)
+        assert.equal(lead.borderBottomWidth, '1px', label)
+        assert.equal(end.backgroundColor, lead.backgroundColor, label)
+        assert.equal(end.borderBottomWidth, lead.borderBottomWidth, label)
+        assert.equal(end.borderBottomColor, lead.borderBottomColor, label)
+      }
+      assert.deepEqual(errors, [])
+    } finally {
+      await context.close()
+    }
+  }
+})
+
 test('the 60 px desktop rail labels its destinations and opens More beside the rail', async t => {
   const server = await serverForTest()
   t.after(() => server.close())

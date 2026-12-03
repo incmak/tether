@@ -40,8 +40,8 @@
   padding-right: max(var(--desktop-wco-r, 0px), var(--desktop-workspace-inset, 0px));
   z-index: 1;
 }
-.app-shell.with-rail > .desktop-top-tabs:empty,
-.app-shell.with-rail:is([data-gap], [data-surface="glass"]) > .desktop-top-lead {
+/* Leave the backdrop visible around floating cards, including above the chat tabs. */
+.app-shell.with-rail:is([data-gap], [data-surface="glass"]) > :is(.desktop-top-lead, .desktop-top-tabs) {
   background: transparent;
   border-bottom-color: transparent;
 }
