@@ -1,7 +1,7 @@
 """Private JSONL command history and its browser and Friday routes."""
 from collections import Counter
 from contextlib import contextmanager
-from datetime import datetime, timezone
+from datetime import date, datetime, timezone
 import fcntl
 from hashlib import sha256
 from heapq import nlargest
@@ -15,12 +15,14 @@ from tempfile import NamedTemporaryFile
 import threading
 import time
 from urllib.parse import parse_qs, urlsplit
+from zoneinfo import ZoneInfo
 
 try:
-    from . import auth, paths
+    from . import auth, paths, tether_zone
 except ImportError:
     import auth
     import paths
+    import tether_zone
 
 
 PATH = '/mobile/api/command-history'
@@ -33,7 +35,9 @@ ID = re.compile(r'[A-Za-z0-9_-]{8,64}')
 CONFIRM = re.compile(r'[0-9a-f]{64}')
 MONTH_FILE = re.compile(r'history-[0-9]{4}-(?:0[1-9]|1[0-2])\.jsonl')
 FRIDAY_KEYS = {'id', 'text', 'answer', 'call', 'turn', 'route', 'result', 'project'}
-ENTRY_KEYS = FRIDAY_KEYS | {'time', 'channel', 'source', 'device'}
+# rev: a random version that append gives each stored record, so a record saved again after a delete never repeats
+# an earlier stored line (and its confirmation token, see line_token).
+ENTRY_KEYS = FRIDAY_KEYS | {'time', 'channel', 'source', 'device', 'rev'}
 CHANNELS = ('typed', 'dictation', 'conversation')
 SOURCES = ('browser speech', 'backup recording', 'friday')
 FAILED = ('refused', 'cancelled')
@@ -78,6 +82,14 @@ def _reading():
                 os.close(fd)
 
 
+class Partial(Exception):
+    """A delete stopped on an error after it had already removed some history."""
+
+    def __init__(self, removed):
+        super().__init__(removed)
+        self.removed = removed
+
+
 class Changed(Exception):
     """The entries a delete would remove are no longer the ones the person confirmed."""
 
@@ -105,7 +117,7 @@ def _validate(entry):
         raise ValueError('Invalid channel or source.')
     if 'turn' in entry and type(entry['turn']) is not int:
         raise ValueError('Invalid turn.')
-    _check_strings(entry, {'text': 4000, 'answer': 4000, 'project': 200, 'call': 64, 'device': 200})
+    _check_strings(entry, {'text': 4000, 'answer': 4000, 'project': 200, 'call': 64, 'device': 200, 'rev': 32})
     if not (entry.get('text', '').strip() or entry.get('answer', '').strip()):
         raise ValueError('Enter text or an answer.')
     if 'route' in entry:
@@ -158,7 +170,7 @@ def _lines(path):
 def append(entry):
     _validate(entry)
     with _locked() as directory:
-        entry = dict(entry, time=_timestamp())
+        entry = dict(entry, time=_timestamp(), rev=secrets.token_hex(8))
         line = (json.dumps(entry, ensure_ascii=False, separators=(',', ':')) + '\n').encode('utf-8')
         if len(line) > MAX_BYTES:
             raise ValueError('History entry is too large.')
@@ -216,8 +228,8 @@ def search(query='', channel=None, failed=False, project=None, before=None, limi
                 and (not word or _matches(entry, word)))
 
     entries = []
-    with _locked() as directory:
-        for path in _month_files(directory):
+    with _reading() as directory:
+        for path in _month_files(directory) if directory else ():
             # With tokens, each entry carries the token of its stored line, for a row delete (see confirmation).
             candidates = ((dict(entry, token=line_token(raw)) if tokens else entry)
                           for raw, entry in _lines(path) if entry is not None and matches(entry))
@@ -230,12 +242,13 @@ def search(query='', channel=None, failed=False, project=None, before=None, limi
 
 def facets():
     projects = Counter()
-    total = 0
+    total = unreadable = 0
     oldest = newest = None
     with _reading() as directory:
         for path in _month_files(directory) if directory else ():
             for _, entry in _lines(path):
                 if entry is None:
+                    unreadable += 1
                     continue
                 total += 1
                 project = entry.get('project')
@@ -248,7 +261,7 @@ def facets():
                     newest = moment
     return {'total': total, 'projects': [{'name': name, 'count': projects[name]}
                                          for name in sorted(projects, key=str.casefold)],
-            'oldest': oldest, 'newest': newest}
+            'oldest': oldest, 'newest': newest, 'unreadable': unreadable}
 
 
 def line_token(raw):
@@ -258,8 +271,18 @@ def line_token(raw):
 
 
 def _matching(directory, matches):
-    return [line_token(raw) for path in _month_files(directory) for raw, entry in _lines(path)
-            if entry is not None and (matches is None or matches(entry))]
+    """The line tokens a delete removes and how many of those lines cannot be read. None (Everything) takes every
+    line, unreadable ones too; a selector takes only readable entries it matches."""
+    tokens, unreadable = [], 0
+    for path in _month_files(directory):
+        for raw, entry in _lines(path):
+            if entry is None:
+                if matches is None:
+                    tokens.append(line_token(raw))
+                    unreadable += 1
+            elif matches is None or matches(entry):
+                tokens.append(line_token(raw))
+    return tokens, unreadable
 
 
 def confirmation(tokens):
@@ -274,8 +297,8 @@ def preview(matches):
     """How many entries a delete with this selector would remove, and the token that confirms exactly those.
     Reads only; None counts every entry."""
     with _reading() as directory:
-        keys = _matching(directory, matches) if directory else []
-    return {'matches': len(keys), 'confirm': confirmation(keys)}
+        tokens, unreadable = _matching(directory, matches) if directory else ([], 0)
+    return {'matches': len(tokens) - unreadable, 'unreadable': unreadable, 'confirm': confirmation(tokens)}
 
 
 def count(matches):
@@ -283,37 +306,54 @@ def count(matches):
 
 
 def _delete(matches, *, all_entries=False, confirm=None):
+    """Delete the matching entries (all_entries: every line, unreadable ones too) and return how many entries went.
+
+    Every changed month is written to a temporary file first; only then are the files replaced, so an error while
+    writing changes nothing. An error after a file was replaced raises Partial with the entries already gone."""
     removed = 0
+    touched = False
     with _locked() as directory:
         # The person confirmed these records. If any came, went or changed since, delete nothing.
         if confirm is not None:
-            keys = _matching(directory, None if all_entries else matches)
-            if not hmac.compare_digest(confirmation(keys), confirm):
-                raise Changed(len(keys))
-        for path in _month_files(directory):
-            if all_entries:
-                removed += sum(entry is not None for _, entry in _lines(path))
-                path.unlink()
-                continue
-            count = 0
-            with NamedTemporaryFile(mode='wb', dir=directory, delete=False) as output:
-                try:
+            tokens, _ = _matching(directory, None if all_entries else matches)
+            if not hmac.compare_digest(confirmation(tokens), confirm):
+                raise Changed(len(tokens))
+        plans = []
+        try:
+            for path in _month_files(directory):
+                if all_entries:
+                    plans.append((path, None, sum(entry is not None for _, entry in _lines(path))))
+                    continue
+                count = 0
+                with NamedTemporaryFile(mode='wb', dir=directory, delete=False) as output:
+                    plans.append((path, output.name, 0))
                     for raw, entry in _lines(path):
                         if entry is not None and matches(entry):
                             count += 1
                         else:
                             output.write(raw)
                     kept = output.tell()
-                    output.close()
-                    if count:
-                        if kept:
-                            os.replace(output.name, path)
-                        else:
-                            path.unlink()
-                finally:
-                    if os.path.exists(output.name):
-                        os.unlink(output.name)
-            removed += count
+                plans[-1] = (path, output.name if kept else None, count)
+                if not kept:
+                    os.unlink(output.name)
+            for path, replacement, count in plans:
+                if not all_entries and not count:
+                    continue
+                try:
+                    if replacement:
+                        os.replace(replacement, path)
+                    else:
+                        path.unlink()
+                except OSError as error:
+                    if touched:
+                        raise Partial(removed) from error
+                    raise
+                touched = True
+                removed += count
+        finally:
+            for _, replacement, _ in plans:
+                if replacement and os.path.exists(replacement):
+                    os.unlink(replacement)
     return removed
 
 
@@ -330,6 +370,21 @@ def _entries_selector(items):
 def _ids_selector(ids):
     ids = set(ids)
     return lambda entry: entry['id'] in ids
+
+
+def _days_selector(first, last, zone):
+    # Whole calendar days in this zone. Each entry's own local date decides, so a day that repeats an hour (clocks
+    # back across midnight) never takes an entry from the day before.
+    if not (isinstance(first, str) and isinstance(last, str) and tether_zone.valid(zone)):
+        raise ValueError('Invalid days.')
+    try:
+        first, last = date.fromisoformat(first), date.fromisoformat(last)
+    except ValueError:
+        raise ValueError('Invalid days.') from None
+    if first > last:
+        raise ValueError('Invalid days.')
+    zone = ZoneInfo(zone)
+    return lambda entry: first <= datetime.fromtimestamp(entry['time'] / 1000, zone).date() <= last
 
 
 def _range_selector(start_ms, end_ms):
@@ -456,8 +511,8 @@ def _delete_selector(body):
         return _ids_selector(ids)
     if fields == {'entries'}:
         return _entries_selector(body['entries'])
-    if fields == {'from', 'to'}:
-        return _range_selector(body['from'], body['to'])
+    if fields == {'from', 'to', 'zone'}:
+        return _days_selector(body['from'], body['to'], body['zone'])
     if fields == {'project'}:
         return _project_selector(body['project'])
     if fields == {'keyword'}:
@@ -479,6 +534,10 @@ def post(handler):
                 raise ValueError('Send the confirmation token.')
             matches = _delete_selector(body)
             result = {'removed': _delete(matches, all_entries=matches is None, confirm=confirm)}
+    except Partial as partial:
+        handler.respond(503, {'error': f'{partial.removed} {"entry was" if partial.removed == 1 else "entries were"} '
+                                       'deleted before an error. Check what is left, then try again.',
+                              'removed': partial.removed})
     except Changed as changed:
         handler.respond(409, {'error': 'The history changed. Check the count and delete again.',
                               'matches': changed.matches})

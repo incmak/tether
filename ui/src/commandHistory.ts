@@ -1,5 +1,4 @@
 import { Sha256 } from './sha256'
-import { zonedTime } from './zone'
 
 // Command history data (server: command_history.py) and the pure helpers of CommandHistory.tsx.
 export interface HistoryEntry {
@@ -46,10 +45,3 @@ export function exchanges(entries: HistoryEntry[]) {
 /** A row and its exact stored records (key and line token). A delete question belongs to this, so it closes when the
  *  row gains or loses a record, or a record's stored line changes. */
 export const rowRecords = (exchange: Exchange) => `${exchange.key}\n${exchange.entries.map(entry => `${recordKey(entry)}:${entry.token ?? ''}`).sort().join('\n')}`
-
-/** A date input value (YYYY-MM-DD) → ms at the start of that day in Tether's zone. `end`: the last ms of that day. */
-export function dayEdge(value: string, zone: string, end = false) {
-  const [year, month, day] = value.split('-').map(Number)
-  if (!year || !month || !day) return undefined
-  return end ? zonedTime(year, month - 1, day + 1, 0, 0, zone) - 1 : zonedTime(year, month - 1, day, 0, 0, zone)
-}

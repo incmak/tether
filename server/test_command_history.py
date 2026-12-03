@@ -56,6 +56,7 @@ class StoreTests(HistoryFixture):
                                      result={'status': 'sent', 'reason': 'Started'}))
         december = self.directory / 'history-2026-12.jsonl'
         self.assertEqual(first['time'], self.now.return_value)
+        self.assertRegex(first['rev'], r'^[0-9a-f]{16}$')
         self.assertEqual(stat.S_IMODE(self.directory.stat().st_mode), 0o700)
         self.assertEqual(stat.S_IMODE(december.stat().st_mode), 0o600)
         self.assertEqual(json.loads(december.read_bytes()), first)
@@ -117,7 +118,7 @@ class StoreTests(HistoryFixture):
             history.search(before='invalid')
 
     def test_empty_facets(self):
-        self.assertEqual(history.facets(), {'total': 0, 'projects': [], 'oldest': None, 'newest': None})
+        self.assertEqual(history.facets(), {'total': 0, 'projects': [], 'oldest': None, 'newest': None, 'unreadable': 0})
 
     def test_count_and_facets_leave_a_missing_store_missing(self):
         self.assertEqual(history.count(None), 0)
@@ -332,6 +333,17 @@ class RouteTests(HistoryFixture):
         self.assertEqual(status, 200)
         return dict(payload, confirm=seen['confirm'])
 
+    @staticmethod
+    def snapshot(directory):
+        return {path.name: path.read_bytes() for path in directory.iterdir()}
+
+    def append_two_months(self):
+        for month, matches in ((10, 1), (11, 2)):
+            self.now.return_value = stamp(2026, month)
+            history.append(entry(f'keep-{month:03}'))
+            for number in range(matches):
+                history.append(entry(f'delete-{month}-{number}', project='Studio'))
+
     def test_friday_route_appends_with_forced_channel_and_source_and_touches_no_other_handler(self):
         body = {'id': 'friday-001', 'answer': 'The build is ready.', 'result': {'status': 'answered'},
                 'call': 'call', 'turn': 2, 'route': {'task': 'Build'}, 'project': 'Tether'}
@@ -343,8 +355,9 @@ class RouteTests(HistoryFixture):
             self.assertEqual(self.request(history.FRIDAY_PATH, body, self.friday),
                              (200, {'ok': True, 'id': body['id']}))
             self.assertEqual(self.request(history.FRIDAY_PATH, body, self.friday, peer='::1')[0], 200)
-        self.assertEqual(history.search()['entries'], [
-            dict(body, channel='conversation', source='friday', time=self.now.return_value)])
+        [saved] = history.search()['entries']
+        self.assertRegex(saved.pop('rev'), r'^[0-9a-f]{16}$')
+        self.assertEqual(saved, dict(body, channel='conversation', source='friday', time=self.now.return_value))
 
     def test_friday_route_refuses_wrong_or_missing_token_non_loopback_and_proxy_headers(self):
         tests = [({}, '127.0.0.1'), ({history.FRIDAY_HEADER: 'wrong'}, '127.0.0.1'),
@@ -361,7 +374,7 @@ class RouteTests(HistoryFixture):
         body = {'id': 'friday-001', 'text': 'Check it.'}
         for invalid in (b'{', b' ' * (history.MAX_BYTES + 1), [], dict(body, text=' '),
                         dict(body, channel='typed'), dict(body, source='browser speech'),
-                        dict(body, time=4), dict(body, device='Browser')):
+                        dict(body, time=4), dict(body, device='Browser'), dict(body, rev='a' * 16)):
             with self.subTest(kind=type(invalid)):
                 self.assertEqual(self.request(history.FRIDAY_PATH, invalid, self.friday)[0], 400)
         with patch.object(history, 'append', side_effect=OSError):
@@ -412,7 +425,7 @@ class RouteTests(HistoryFixture):
             file.write(b'corrupt\n')
         query = '?q=build&channel=typed&failed=1&project=beta&before=' + str(newest['time']) + ':nov-other'
         page = {'entries': self.tokened(oldest), 'next': None}
-        summary = {'total': 6, 'oldest': oldest['time'], 'newest': newest['time'],
+        summary = {'total': 6, 'oldest': oldest['time'], 'newest': newest['time'], 'unreadable': 1,
                    'projects': [{'name': 'alpha', 'count': 1}, {'name': 'beta', 'count': 2},
                                 {'name': 'Zulu', 'count': 1}]}
         for flag in ('', '&facets=0', '&facets=1'):
@@ -421,18 +434,50 @@ class RouteTests(HistoryFixture):
                 self.assertEqual(self.request(history.PATH + query + flag, headers=self.browser, method='GET'),
                                  (200, expected))
 
+    def test_browser_list_and_facets_leave_missing_and_existing_stores_unchanged(self):
+        config = self.root / 'read-only'
+        config.mkdir()
+        directory = config / 'command'
+        facets = {'total': 0, 'unreadable': 0, 'projects': [], 'oldest': None, 'newest': None}
+        url = history.PATH + '?facets=1'
+        with patch.object(paths, 'CONFIG', config):
+            for query in ('', '&q=build'):
+                with self.subTest(store='missing', query=query):
+                    self.assertEqual(self.request(url + query, headers=self.browser, method='GET'),
+                                     (200, {'entries': [], 'next': None, 'facets': facets}))
+                    self.assertFalse(directory.exists())
+
+            directory.mkdir()
+            directory.chmod(0o750)
+            saved = entry(time=self.now.return_value)
+            raw = json.dumps(saved).encode() + b'\n'
+            month = directory / 'history-2026-11.jsonl'
+            month.write_bytes(raw)
+            facets = dict(facets, total=1, oldest=saved['time'], newest=saved['time'])
+            row = dict(saved, token=history.line_token(raw))
+            for query, rows in (('', [row]), ('&q=bank', [])):
+                with self.subTest(store='existing', query=query):
+                    self.assertEqual(self.request(url + query, headers=self.browser, method='GET'),
+                                     (200, {'entries': rows, 'next': None, 'facets': facets}))
+                    self.assertEqual(stat.S_IMODE(directory.stat().st_mode), 0o750)
+                    self.assertEqual(self.snapshot(directory), {month.name: raw})
+
     def test_browser_delete_accepts_each_operation_and_rejects_mixed_or_malformed_operations(self):
         history.append(entry(project='Tether'))
+        time = self.now.return_value
+        days = {'from': '2026-11-01', 'to': '2026-11-01', 'zone': 'UTC'}
         for payload in ({'ids': ['entry-000'] * 501}, {'ids': ['bad']}, {'ids': 'entry-000'},
-                        {'from': True, 'to': 5}, {'from': 6, 'to': 5}, {'from': 0, 'to': 1.5}, {'from': 0},
+                        {'from': time, 'to': time}, {'from': days['from'], 'to': days['to']},
+                        days | {'from': True}, days | {'from': '2026-11-02'},
+                        dict(days, to='2026-11-31'), dict(days, zone='Unknown/Zone'), dict(days, all=True),
                         {'project': ['Tether']},
                         {'keyword': ' '}, {'all': False}, {'all': 1}, {'all': True, 'keyword': 'build'}, {}):
             with self.subTest(payload=payload):
                 expected = (400, {'error': 'Invalid history delete.'})
-                self.assertEqual(self.request(history.DELETE_PATH, payload, self.browser), expected)
+                self.assertEqual(self.request(history.DELETE_PATH, dict(payload, confirm='0' * 64), self.browser),
+                                 expected)
                 self.assertEqual(self.request(history.COUNT_PATH, payload, self.browser), expected)
-        time = self.now.return_value
-        for payload in ({'ids': ['entry-000']}, {'from': time, 'to': time}, {'project': 'Tether'},
+        for payload in ({'ids': ['entry-000']}, days, {'project': 'Tether'},
                         {'keyword': 'BUILD'}, {'all': True}):
             with self.subTest(kind=tuple(payload)):
                 history.append(entry(project='Tether'))
@@ -442,30 +487,142 @@ class RouteTests(HistoryFixture):
 
     def test_browser_count_matches_each_delete_without_changing_files(self):
         self.now.return_value = stamp(2026, 10)
-        start = history.append(entry('range-001'))['time']
+        history.append(entry('range-001'))
         self.now.return_value = stamp(2026, 11)
-        end = history.append(entry('range-002'))['time']
-        self.now.return_value += 1
+        history.append(entry('range-002'))
+        self.now.return_value = stamp(2026, 11, 2)
         history.append(entry('remove-id'))
         history.append(entry('project-A', project='A'))
         history.append(entry('project-a', project='a'))
         history.append(entry('keyword-1', text='Alpha'))
         history.append(entry('keyword-2', route={'task': 'ALPHA'}))
 
-        def snapshot():
-            return {path.name: path.read_bytes() for path in self.directory.iterdir()}
-
+        days = {'from': '2026-10-01', 'to': '2026-11-01', 'zone': 'UTC'}
         for payload, expected in (({'ids': []}, 0), ({'ids': ['remove-id', 'unmatched', 'remove-id']}, 1),
-                                  ({'from': start, 'to': end}, 2), ({'project': 'A'}, 1),
+                                  (days, 2), ({'project': 'A'}, 1),
                                   ({'keyword': ' alpha '}, 2), ({'all': True}, 1)):
             with self.subTest(payload=payload):
-                before = snapshot()
+                before = self.snapshot(self.directory)
                 with patch.object(history, 'NamedTemporaryFile', side_effect=AssertionError('count wrote a file')):
                     status, count = self.request(history.COUNT_PATH, payload, self.browser)
-                self.assertEqual((status, count['matches']), (200, expected))
-                self.assertEqual(snapshot(), before)
+                self.assertEqual(status, 200)
+                self.assertRegex(count['confirm'], r'^[0-9a-f]{64}$')
+                self.assertEqual(count, {'matches': expected, 'unreadable': 0, 'confirm': count['confirm']})
+                self.assertEqual(self.snapshot(self.directory), before)
                 self.assertEqual(self.request(history.DELETE_PATH, dict(payload, confirm=count['confirm']), self.browser),
                                  (200, {'removed': count['matches']}))
+
+    def test_browser_days_follow_each_local_date_when_clocks_go_back_across_midnight(self):
+        for place, hour, minute in (('St_Johns', 2, 30), ('Goose_Bay', 3, 0)):
+            with self.subTest(place=place), patch.object(paths, 'CONFIG', self.root / place):
+                first_midnight = int(datetime(2009, 11, 1, hour, minute, tzinfo=timezone.utc).timestamp()) * 1000
+                # Local Oct 31 23:30, Nov 1 00:00, Oct 31 23:30 again, Nov 1 00:00 again.
+                for offset, name in ((-30, 'oct-first'), (0, 'nov-first'), (30, 'oct-repeat'), (60, 'nov-repeat')):
+                    self.now.return_value = first_midnight + offset * 60_000
+                    history.append(entry(name))
+                days = {'from': '2009-11-01', 'to': '2009-11-01', 'zone': f'America/{place}'}
+                status, count = self.request(history.COUNT_PATH, days, self.browser)
+                self.assertEqual((status, count['matches'], count['unreadable']), (200, 2, 0))
+                self.assertEqual(self.request(history.DELETE_PATH, dict(days, confirm=count['confirm']), self.browser),
+                                 (200, {'removed': count['matches']}))
+                self.assertEqual([row['id'] for row in history.search()['entries']], ['oct-repeat', 'oct-first'])
+
+    def test_delete_failure_on_second_month_reports_the_entries_already_deleted(self):
+        scope = {'project': 'Studio'}
+        replace_file = os.replace
+        for caller in ('store', 'route'):
+            with self.subTest(caller=caller), patch.object(paths, 'CONFIG', self.root / caller):
+                directory = paths.CONFIG / 'command'
+                self.append_two_months()
+                before = self.snapshot(directory)
+                payload = self.confirmed(scope)
+
+                def fail_second_replace(source, destination):
+                    if replace.call_count == 2:
+                        raise OSError('Could not replace the second month')
+                    return replace_file(source, destination)
+
+                with patch.object(history.os, 'replace', side_effect=fail_second_replace) as replace:
+                    if caller == 'store':
+                        with self.assertRaises(history.Partial) as failure:
+                            history._delete(history._project_selector('Studio'), confirm=payload['confirm'])
+                        self.assertEqual(failure.exception.removed, 2)
+                    else:
+                        self.assertEqual(self.request(history.DELETE_PATH, payload, self.browser),
+                                         (503, {'error': '2 entries were deleted before an error. '
+                                                         'Check what is left, then try again.', 'removed': 2}))
+                self.assertEqual([call.args[1].name for call in replace.call_args_list],
+                                 ['history-2026-11.jsonl', 'history-2026-10.jsonl'])
+                after = self.snapshot(directory)
+                self.assertEqual(after.keys(), before.keys())
+                self.assertEqual(after['history-2026-10.jsonl'], before['history-2026-10.jsonl'])
+                self.assertCountEqual([row['id'] for row in history.search()['entries']],
+                                      ['keep-011', 'keep-010', 'delete-10-0'])
+
+    def test_delete_failure_writing_second_temp_file_changes_nothing(self):
+        self.append_two_months()
+        payload = self.confirmed({'project': 'Studio'})
+        before = self.snapshot(self.directory)
+        temp_file = history.NamedTemporaryFile
+        fail_write = Mock(side_effect=OSError('Could not write the second temp file'))
+
+        def fail_second_write(*args, **kwargs):
+            output = temp_file(*args, **kwargs)
+            if create_temp.call_count == 2:
+                output.write = fail_write
+            return output
+
+        with (patch.object(history, 'NamedTemporaryFile', side_effect=fail_second_write) as create_temp,
+              patch.object(history.os, 'replace', wraps=os.replace) as replace):
+            self.assertEqual(self.request(history.DELETE_PATH, payload, self.browser),
+                             (503, {'error': 'Command history is unavailable.'}))
+        fail_write.assert_called_once()
+        replace.assert_not_called()
+        self.assertEqual(self.snapshot(self.directory), before)
+
+    def test_browser_delete_rejects_old_token_after_an_identical_save(self):
+        body = entry()
+        first = history.append(body)
+        payload = self.confirmed({'entries': [{'id': first['id'], 'time': first['time']}]})
+        self.assertEqual(self.request(history.DELETE_PATH, payload, self.browser), (200, {'removed': 1}))
+        second = history.append(body)
+        self.assertNotEqual(first['rev'], second['rev'])
+        self.assertEqual(first | {'rev': second['rev']}, second)
+        self.assertEqual(self.request(history.DELETE_PATH, payload, self.browser),
+                         (409, {'error': 'The history changed. Check the count and delete again.', 'matches': 1}))
+        self.assertEqual(history.search()['entries'], [second])
+
+    def test_everything_token_changes_when_an_unreadable_line_is_added(self):
+        saved = history.append(entry())
+        status, seen = self.request(history.COUNT_PATH, {'all': True}, self.browser)
+        self.assertEqual((status, seen['matches'], seen['unreadable']), (200, 1, 0))
+        selective = {'ids': [saved['id']]}
+        self.assertEqual(self.confirmed(selective)['confirm'], seen['confirm'])
+        month = self.directory / 'history-2026-11.jsonl'
+        with month.open('ab') as file:
+            file.write(b'{"id":')
+        before = self.snapshot(self.directory)
+        with self.assertLogs(history.LOG, level='WARNING'):
+            status, updated = self.request(history.COUNT_PATH, {'all': True}, self.browser)
+            self.assertEqual((status, updated['matches'], updated['unreadable']), (200, 1, 1))
+            self.assertNotEqual(updated['confirm'], seen['confirm'])
+            self.assertEqual(self.request(history.DELETE_PATH, {'all': True, 'confirm': seen['confirm']},
+                                          self.browser)[0], 409)
+            self.assertEqual(self.request(history.COUNT_PATH, selective, self.browser), (200, seen))
+        self.assertEqual(self.snapshot(self.directory), before)
+
+    def test_everything_can_remove_a_store_with_only_an_unreadable_line(self):
+        month = self.directory / 'history-2026-11.jsonl'
+        month.write_bytes(b'{"id":')
+        with self.assertLogs(history.LOG, level='WARNING'):
+            self.assertEqual(self.request(history.PATH + '?facets=1', headers=self.browser, method='GET'),
+                             (200, {'entries': [], 'next': None, 'facets': {'total': 0, 'unreadable': 1,
+                                     'projects': [], 'oldest': None, 'newest': None}}))
+            status, count = self.request(history.COUNT_PATH, {'all': True}, self.browser)
+            self.assertEqual((status, count['matches'], count['unreadable']), (200, 0, 1))
+            self.assertEqual(self.request(history.DELETE_PATH, {'all': True, 'confirm': count['confirm']}, self.browser),
+                             (200, {'removed': 0}))
+        self.assertFalse(month.exists())
 
     def test_browser_delete_needs_the_confirmation_token_and_refuses_changed_records(self):
         history.append(entry('studio-1', project='Studio'))

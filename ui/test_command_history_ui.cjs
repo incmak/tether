@@ -12,7 +12,7 @@ const SHOTS = shotsDir('command-history')
 const sizes = [[320, 640], [1280, 900]]
 const zone = 'America/New_York'
 const cachedZone = 'Asia/Tokyo'
-// The clocks change on this day. The date range must span 25 hours in Tether's zone.
+// The clocks change on this day, and Tokyo is already on the next calendar day.
 const now = Date.parse('2026-11-01T18:00:00Z')
 const pane = { id: '%1', tmux_session: '$1', label: 'project:0.0', pane_name: 'History test', agent: 'claude', dir: '/srv/project', state: 'Idle', writable: true, thread: 't1', approval: null }
 const fixture = {
@@ -56,7 +56,7 @@ const reusedEntries = [
 const sha256 = text => createHash('sha256').update(text).digest('hex')
 // The fixture stores each record as this JSON line, without a line end.
 const lineToken = record => sha256(JSON.stringify(record))
-const confirmation = records => sha256(records.map(lineToken).sort().join('\n'))
+const confirmation = (records, unreadable = []) => sha256([...records.map(lineToken), ...unreadable.map(sha256)].sort().join('\n'))
 
 const allConfirm = confirmation(entries)
 const exchangeDelete = {
@@ -64,18 +64,16 @@ const exchangeDelete = {
   confirm: confirmation(entries.slice(0, 2)),
 }
 
-function expectedDay(timeZone = zone) {
-  const localDate = new Intl.DateTimeFormat('sv-SE', { timeZone, year: 'numeric', month: '2-digit', day: '2-digit' })
-  const today = localDate.format(now)
-  // Find the UTC hours where the local date changes. Both fixture zones use whole-hour offsets.
-  const hour = 60 * 60 * 1000
-  let from = now, next = now
-  while (localDate.format(from - hour) === today) from -= hour
-  while (localDate.format(next) === today) next += hour
-  return { today, scope: { from, to: next - 1 } }
+function localDate(timeZone) {
+  return new Intl.DateTimeFormat('sv-SE', { timeZone, year: 'numeric', month: '2-digit', day: '2-digit' }).format
 }
 
-function historyFixture({ records = entries, failGet = false, failDelete = false, conflict = false, pageSize = 0, omitTokenFor } = {}) {
+function expectedDay(timeZone = zone) {
+  const today = localDate(timeZone)(now)
+  return { today, scope: { from: today, to: today, zone: timeZone } }
+}
+
+function historyFixture({ records = entries, unreadable = [], failGet = false, failDelete = false, conflict = false, pageSize = 0, omitTokenFor } = {}) {
   let all = records.map(entry => ({ ...entry }))
   const requests = []
   function replaceWords({ id, time }, text) {
@@ -112,6 +110,7 @@ function historyFixture({ records = entries, failGet = false, failDelete = false
           projects: names.map(name => ({ name, count: all.filter(entry => entry.project === name).length })),
           oldest: all.at(-1)?.time ?? null,
           newest: all[0]?.time ?? null,
+          unreadable: unreadable.length,
         }
       }
       result.entries = result.entries.map(entry => entry.id === omitTokenFor ? entry : { ...entry, token: lineToken(entry) })
@@ -137,13 +136,15 @@ function historyFixture({ records = entries, failGet = false, failDelete = false
       conflict = false
     }
     const matches = all.filter(match)
-    const token = confirmation(matches)
-    if (!deleting) return { json: { matches: matches.length, confirm: token } }
+    const damaged = scope.all ? unreadable : []
+    const token = confirmation(matches, damaged)
+    if (!deleting) return { json: { matches: matches.length, unreadable: damaged.length, confirm: token } }
     if (confirm !== token) {
       return { status: 409, json: { error: 'The history changed. Check the count and delete again.', matches: matches.length } }
     }
     if (failDelete) return { status: 503, json: { error: 'Fixture delete failure.' } }
     all = all.filter(entry => !matches.includes(entry))
+    if (scope.all) unreadable = []
     return { json: { removed: matches.length } }
   }
   return { respond, requests, replaceWords }
@@ -159,7 +160,13 @@ function scopeMatcher(body) {
   if (keys === 'entries' && Array.isArray(body.entries)) {
     return entry => body.entries.some(shown => shown.id === entry.id && shown.time === entry.time)
   }
-  if (keys === 'from,to' && Number.isFinite(body.from) && Number.isFinite(body.to)) return entry => body.from <= entry.time && entry.time <= body.to
+  if (keys === 'from,to,zone' && [body.from, body.to].every(day => typeof day === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(day)) && typeof body.zone === 'string') {
+    const dayInZone = localDate(body.zone)
+    return entry => {
+      const day = dayInZone(entry.time)
+      return body.from <= day && day <= body.to
+    }
+  }
   if (keys === 'project' && typeof body.project === 'string') return entry => entry.project === body.project
   if (keys === 'keyword' && typeof body.keyword === 'string') return entry => matchesWord(entry, body.keyword.toLowerCase())
   if (keys === 'all' && body.all === true) return () => true
@@ -355,6 +362,17 @@ async function main() {
         await focused(rowTrash)
         assert.deepEqual(bodies('delete'), [])
       })
+      await check('a row question closes for good when search hides its exchange', {}, async () => {
+        await rowQuestion()
+        await search.fill('calendar')
+        await rows.filter({ hasText: 'Check the calendar.' }).waitFor()
+        await exchange.waitFor({ state: 'hidden' })
+        await section.getByRole('button', { name: 'Clear search', exact: true }).click()
+        await exchange.waitFor()
+        assert.equal(await rowTrash.isVisible(), true)
+        assert.equal(await questions.count(), 0)
+        assert.deepEqual(bodies('delete'), [])
+      })
       await check('inline Delete posts both entries by ID and time with their confirmation token', {}, async () => {
         const question = await rowQuestion()
         await question.getByRole('button', { name: 'Delete', exact: true }).click()
@@ -363,11 +381,31 @@ async function main() {
         assert.equal(await exchange.count(), 0)
         assert.deepEqual(bodies('delete'), [exchangeDelete])
       })
-      await check('inline delete 503 shows the row alert and preserves the exchange', { failDelete: true }, async () => {
+      await check('inline Delete keeps focus on Search if focus moved there during the request', {}, async () => {
         const question = await rowQuestion()
+        const deletion = holdResponse('command-history/delete')
         await question.getByRole('button', { name: 'Delete', exact: true }).click()
-        const alert = exchange.getByRole('alert').filter({ hasText: 'Could not delete.' })
+        await deletion.requested
+        await search.focus()
+        await focused(search)
+        const listReload = historyResponse('GET', 'command-history')
+        deletion.release()
+        await status('Deleted 2 entries.')
+        assert.equal((await listReload).ok(), true)
+        await exchange.waitFor({ state: 'hidden' })
+        // Let the next frame's focus action run before checking the focused control.
+        await page.evaluate(() => new Promise(resolve => requestAnimationFrame(resolve)))
+        await focused(search)
+      })
+      await check('inline delete 503 reloads the list and reports the server error in the page status', { failDelete: true }, async () => {
+        const question = await rowQuestion()
+        const listReload = historyResponse('GET', 'command-history')
+        await question.getByRole('button', { name: 'Delete', exact: true }).click()
+        const alert = exchange.getByRole('alert').getByText('Could not delete. Fixture delete failure.', { exact: true })
         await alert.waitFor()
+        await status('Could not delete. Fixture delete failure.')
+        assert.equal((await listReload).ok(), true)
+        assert.deepEqual(reads(), [{ facets: '1' }, { facets: '1' }])
         assert.equal(await exchange.locator('.history-words').count(), 2)
         assert.deepEqual(bodies('delete'), [exchangeDelete])
       })
@@ -423,7 +461,7 @@ async function main() {
         assert.equal(await heading.getAttribute('tabindex'), '-1')
         assert.deepEqual(reads(), [{ facets: '1' }, { facets: '1' }])
       })
-      await check('Days defaults to today and counts the inclusive Tether-zone range', {}, async () => {
+      await check('Days defaults to today and counts the local date in the Tether zone', {}, async () => {
         await exchange.waitFor()
         await openBulk()
         const { today, scope } = expectedDay()
@@ -453,7 +491,7 @@ async function main() {
         assert.equal(await submit.isEnabled(), true)
       })
       let pendingZone
-      await check('Days switches from the cached date to the confirmed Tether date and counts its bounds', {}, async () => {
+      await check('Days waits for the confirmed Tether zone and counts its local date', {}, async () => {
         await pendingZone.requested
         await openBulk()
         const from = dialog.getByLabel('From', { exact: true })
@@ -483,7 +521,7 @@ async function main() {
         await recount.requested
         const counts = bodies('count')
         const { scope } = expectedDay()
-        assert.deepEqual(counts, [scope, { ...scope, from: Date.parse('2026-10-31T04:00:00Z') }])
+        assert.deepEqual(counts, [scope, { ...scope, from: '2026-10-31' }])
         recount.release()
         await counted.waitFor()
         await from.fill('')
@@ -660,12 +698,25 @@ async function main() {
         assert.equal(await submit.isEnabled(), true)
         assert.equal(await notice.count(), 0)
       })
-      await check('bulk delete 503 leaves the alert and dialog open, then Escape closes only that dialog', { failDelete: true }, async () => {
+      await check('bulk delete 503 shows the server error, reloads the list and counts again', { failDelete: true }, async () => {
         await exchange.waitFor()
         await openBulk()
-        await dialog.getByRole('button', { name: 'Delete 4 entries', exact: true }).click()
-        await dialog.getByRole('alert').filter({ hasText: 'Could not delete.' }).waitFor()
-        assert.deepEqual(bodies('delete'), [{ ...expectedDay().scope, confirm: allConfirm }])
+        const deleteButton = dialog.getByRole('button', { name: 'Delete 4 entries', exact: true })
+        await deleteButton.waitFor()
+        const recount = holdResponse('command-history/count')
+        const listReload = historyResponse('GET', 'command-history')
+        await deleteButton.click()
+        await dialog.getByRole('alert').getByText('Could not delete. Fixture delete failure.', { exact: true }).waitFor()
+        await recount.requested
+        assert.equal((await listReload).ok(), true)
+        const { scope } = expectedDay()
+        assert.deepEqual(reads(), [{ facets: '1' }, { facets: '1' }])
+        assert.deepEqual(bodies('count'), [scope, scope])
+        assert.deepEqual(bodies('delete'), [{ ...scope, confirm: allConfirm }])
+        assert.equal(await submit.isDisabled(), true)
+        recount.release()
+        await deleteButton.waitFor()
+        assert.equal(await deleteButton.isEnabled(), true)
         await page.keyboard.press('Escape')
         await dialog.waitFor({ state: 'hidden' })
         assert.equal(await settings.isVisible(), true)
@@ -676,6 +727,17 @@ async function main() {
         assert.equal(await search.isVisible(), false)
         assert.equal(await bulk.isVisible(), false)
         await shot(`empty-${width}`)
+      })
+      await check('unreadable-only history opens Everything and enables Delete everything', {
+        records: [], unreadable: ['{"id":', 'broken'],
+      }, async () => {
+        await section.getByRole('heading', { name: 'No readable commands', exact: true }).waitFor()
+        await section.getByText('2 lines of history cannot be read. Delete everything to remove them.', { exact: true }).waitFor()
+        await openBulk()
+        assert.equal(await dialog.getByRole('radio', { name: 'Everything' }).isChecked(), true)
+        await dialog.getByRole('status').getByText('2 unreadable lines will be deleted.', { exact: true }).waitFor()
+        assert.equal(await dialog.getByRole('button', { name: 'Delete everything', exact: true }).isEnabled(), true)
+        assert.deepEqual(bodies('count'), [{ all: true }])
       })
       await check('load 503 shows the error and Retry makes a fresh GET', { failGet: true }, async () => {
         const alert = section.getByRole('alert').filter({ hasText: 'Could not load the command history.' })

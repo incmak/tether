@@ -8,7 +8,7 @@ import { useModal } from './hooks'
 import { SelectMenu } from './SelectMenu'
 import { SkeletonRows } from './Skeleton'
 import { dayKey, fmtDate, fmtDateTime, fmtTime, sameDay, useTetherZone, useTetherZoneConfirmed, zonedTime, zoneParts } from './zone'
-import { confirmation, dayEdge, exchanges, recordKey, rowRecords, type Exchange, type HistoryEntry } from './commandHistory'
+import { confirmation, exchanges, recordKey, rowRecords, type Exchange, type HistoryEntry } from './commandHistory'
 import './ActivityLog.css'
 import './CommandHistory.css'
 
@@ -16,10 +16,11 @@ import './CommandHistory.css'
 // newest first, with search and five ways to delete: one exchange, a date range, a project, a word, or all.
 // The server keeps everything until you delete it and never stores audio. The list and its delete controls do not
 // depend on Settings, so the Command center (B218) can mount this component as its history.
-interface Facets { total: number; projects: { name: string; count: number }[]; oldest: number | null; newest: number | null }
+/** unreadable: stored lines that are not valid entries; only Everything deletes them. */
+interface Facets { total: number; projects: { name: string; count: number }[]; oldest: number | null; newest: number | null; unreadable?: number }
 interface HistoryPage { entries: HistoryEntry[]; next: string | null; facets?: Facets }
 /** What a bulk delete removes. The body goes to `command-history/count` first and then to `command-history/delete`. */
-type Scope = { from: number; to: number } | { project: string } | { keyword: string } | { all: true }
+type Scope = { from: string; to: string; zone: string } | { project: string } | { keyword: string } | { all: true }
 type Mode = 'range' | 'project' | 'keyword' | 'all'
 
 const ANY = ''
@@ -83,9 +84,9 @@ function Row({ exchange, asking, busy, error, onAsk, onCancel, onDelete }: {
 }
 
 /** The bulk delete: choose what, see how many entries match, then delete. */
-function DeleteDialog({ api, zone, zoneReady, facets, start, onClose, onDeleted }: {
+function DeleteDialog({ api, zone, zoneReady, facets, start, onClose, onDeleted, onFailed }: {
   api: Api; zone: string; zoneReady: boolean; facets: Facets | null; start: { mode: Mode; keyword: string; project: string }
-  onClose: () => void; onDeleted: (removed: number) => void
+  onClose: () => void; onDeleted: (removed: number) => void; onFailed: () => void
 }) {
   const now = useNow() * 1000
   const today = dayKey(now, zone)
@@ -100,7 +101,7 @@ function DeleteDialog({ api, zone, zoneReady, facets, start, onClose, onDeleted 
   const [keyword, setKeyword] = useState(start.keyword)
   // A count answers one round. Each change starts a new round and asks again, even when the scope comes out the same
   // (Days → Everything → Days, or spaces around a word), so an earlier answer never stands for a later choice.
-  const [count, setCount] = useState<{ key: string; round: number; matches?: number; confirm?: string; error?: string } | null>(null)
+  const [count, setCount] = useState<{ key: string; round: number; matches?: number; unreadable?: number; confirm?: string; error?: string } | null>(null)
   const [round, setRound] = useState(0)
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState('')
@@ -110,12 +111,13 @@ function DeleteDialog({ api, zone, zoneReady, facets, start, onClose, onDeleted 
 
   let scope: Scope | null = null, problem = ''
   if (mode === 'range') {
-    const first = dayEdge(from, zone), last = dayEdge(to, zone, true)
-    // Days count in Tether's time zone. Until the server confirms it, the zone is this browser's guess.
+    // Whole days in Tether's time zone: the server compares each entry's own local date (command_history
+    // _days_selector), so a day with a repeated hour never takes an entry from the day before. Until the server
+    // confirms the zone, it is this browser's guess.
     if (!zoneReady) problem = 'Loading Tether’s time zone…'
-    else if (first === undefined || last === undefined) problem = 'Choose both days.'
-    else if (first > last) problem = 'The first day must come before the last day.'
-    else scope = { from: first, to: last }
+    else if (!/^\d{4}-\d{2}-\d{2}$/.test(from) || !/^\d{4}-\d{2}-\d{2}$/.test(to)) problem = 'Choose both days.'
+    else if (from > to) problem = 'The first day must come before the last day.'
+    else scope = { from, to, zone }
   } else if (mode === 'project') {
     if (project) scope = { project }; else problem = 'No entry names a project yet.'
   } else if (mode === 'keyword') {
@@ -128,8 +130,8 @@ function DeleteDialog({ api, zone, zoneReady, facets, start, onClose, onDeleted 
     if (!scope) return
     const controller = new AbortController()
     const timer = setTimeout(() => {
-      api<{ matches: number; confirm: string }>('command-history/count', scope, controller.signal).then(
-        answer => setCount({ key, round, matches: answer.matches, confirm: answer.confirm }),
+      api<{ matches: number; unreadable?: number; confirm: string }>('command-history/count', scope, controller.signal).then(
+        answer => setCount({ key, round, matches: answer.matches, unreadable: answer.unreadable ?? 0, confirm: answer.confirm }),
         failure => { if (!controller.signal.aborted) setCount({ key, round, error: failed(failure) }) })
     }, mode === 'keyword' ? 250 : 0)
     return () => { clearTimeout(timer); controller.abort() }
@@ -138,9 +140,11 @@ function DeleteDialog({ api, zone, zoneReady, facets, start, onClose, onDeleted 
   }, [api, key, mode, round])
   const counted = count?.key === key && count.round === round ? count : null
   const matches = counted?.matches
+  const unreadable = counted?.unreadable ?? 0
+  const lines = (matches ?? 0) + unreadable
 
   async function go() {
-    if (!scope || !matches || !counted?.confirm || busy) return
+    if (!scope || !lines || !counted?.confirm || busy) return
     setBusy(true); setError('')
     try {
       // The token names the records that were counted; the server deletes only while exactly those match
@@ -148,14 +152,19 @@ function DeleteDialog({ api, zone, zoneReady, facets, start, onClose, onDeleted 
       const answer = await api<{ removed: number }>('command-history/delete', { ...scope, confirm: counted.confirm })
       onDeleted(answer.removed)
     } catch (failure) {
-      if (changed(failure)) setRound(value => value + 1)
+      // Count again either way: a 409 means the records changed, and an error part way can leave some deleted
+      // (the server says how many). The list behind the dialog reloads too.
+      setRound(value => value + 1)
+      onFailed()
       setError(changed(failure) ? 'The history changed since the count. Check the new count, then delete again.' : failed(failure))
       setBusy(false)
     }
   }
 
   const choices: [Mode, string][] = [['range', 'Days'], ['project', 'A project'], ['keyword', 'A word'], ['all', 'Everything']]
-  const button = !scope || matches === undefined ? 'Delete' : mode === 'all' ? `Delete all ${plural(matches)}` : `Delete ${plural(matches)}`
+  const button = !scope || matches === undefined ? 'Delete'
+    : mode === 'all' ? (unreadable ? 'Delete everything' : `Delete all ${plural(matches)}`) : `Delete ${plural(matches)}`
+  const damaged = plural(unreadable, 'unreadable line', 'unreadable lines')
   return <dialog {...modal} onCancel={event => { event.stopPropagation(); modal.onCancel(event) }} className="sheet history-dialog" aria-labelledby={ids.title} aria-describedby={ids.text}>
     <div className="confirm-box">
       <h2 id={ids.title}>Delete history</h2>
@@ -183,12 +192,13 @@ function DeleteDialog({ api, zone, zoneReady, facets, start, onClose, onDeleted 
       <p className="history-count" role="status" aria-live="polite">{problem
         || (counted?.error ? `Could not count the entries. ${counted.error}`
           : matches === undefined ? 'Counting…'
-            : matches === 0 ? 'No entry matches. Nothing to delete.'
-              : `${plural(matches)} will be deleted.`)}</p>
+            : !lines ? 'No entry matches. Nothing to delete.'
+              : !unreadable ? `${plural(matches)} will be deleted.`
+                : matches ? `${plural(matches)} and ${damaged} will be deleted.` : `${damaged} will be deleted.`)}</p>
       {error && <p className="error" role="alert">Could not delete. {error}</p>}
       <div className="sheet-buttons">
         <button type="button" className="secondary" disabled={busy} onClick={onClose}>Cancel</button>
-        <button type="button" className="danger" disabled={busy || !matches} onClick={() => void go()}>{busy ? 'Deleting…' : button}</button>
+        <button type="button" className="danger" disabled={busy || !lines} onClick={() => void go()}>{busy ? 'Deleting…' : button}</button>
       </div>
     </div>
   </dialog>
@@ -275,17 +285,22 @@ export function CommandHistory({ api }: { api: Api }) {
       // Each shown record by id and time, with their token: the server deletes these and nothing else.
       const shown = exchange.entries.map(entry => ({ id: entry.id, time: entry.time }))
       const answer = await api<{ removed: number }>('command-history/delete', { entries: shown, confirm })
+      // Move focus only when it was on this row's question or got lost; a person who moved on (to Search, say) keeps it.
+      const active = document.activeElement
+      const owned = !active || active === document.body || !!active.closest('.history-row[data-asking]')
       setPage(current => current && { ...current, entries: current.entries.filter(entry => !exchange.entries.some(gone => recordKey(gone) === recordKey(entry))) })
       deleted(answer.removed)
       // Focus moves to the delete button of the row that took this one's place, so several rows go one after another.
-      requestAnimationFrame(() => {
+      if (owned) requestAnimationFrame(() => {
         const buttons = heading.current?.closest('section')?.querySelectorAll<HTMLButtonElement>('.history-delete')
         const next = buttons?.[Math.min(at, buttons.length - 1)]
         if (next) next.focus(); else heading.current?.focus()
       })
     } catch (failure) {
       // The reload can change the row's records; the question then closes, so the page status says it too.
-      if (changed(failure)) { setNotice('That entry changed on the server, so nothing was deleted. Check it, then delete again.'); setReload(value => value + 1) }
+      // Any failure reloads: an error part way can still have deleted some records (the server says how many).
+      setNotice(changed(failure) ? 'That entry changed on the server, so nothing was deleted. Check it, then delete again.' : `Could not delete. ${failed(failure)}`)
+      setReload(value => value + 1)
       setAsking({ key: records, busy: false, error: changed(failure) ? 'This entry changed on the server. The list is reloading.' : failed(failure) })
     }
   }
@@ -295,11 +310,20 @@ export function CommandHistory({ api }: { api: Api }) {
   const projects = facets?.projects ?? []
   const groups = live ? exchanges(live.entries) : []
   const total = facets?.total ?? 0
-  const openDialog = () => { refocus.current = false; setDialog({ mode: query ? 'keyword' : project ? 'project' : 'range', keyword: query, project }) }
+  const unreadable = facets?.unreadable ?? 0
+  const openDialog = (mode?: Mode) => { refocus.current = false; setDialog({ mode: mode ?? (query ? 'keyword' : project ? 'project' : 'range'), keyword: query, project }) }
+  // A row question belongs to records on screen. When they leave (a search, a filter, a reload), it closes for good,
+  // so it cannot come back by itself when they show again. A question that is deleting stays until its answer.
+  if (asking && !asking.busy && live && !groups.some(exchange => rowRecords(exchange) === asking.key)) setAsking(null)
 
   let body
   if (!live && error) body = <div className="audit-state" role="alert"><p className="error">Could not load the command history. {error}</p><button type="button" className="secondary" onClick={() => setReload(value => value + 1)}><RotateCw size={15} aria-hidden="true" />Retry</button></div>
   else if (!live) body = <SkeletonRows count={5} label="Loading the command history" className="audit-skeleton" icon={false} />
+  else if (!groups.length && !filtered && unreadable) body = <div className="audit-state audit-empty">
+    <h4>No readable commands</h4>
+    <p>{plural(unreadable, 'line', 'lines')} of history cannot be read. Delete everything to remove {unreadable === 1 ? 'it' : 'them'}.</p>
+    <button type="button" className="secondary history-bulk" onClick={() => openDialog('all')}><Trash2 size={15} aria-hidden="true" />Delete…</button>
+  </div>
   else if (!groups.length && !filtered) body = <div className="audit-state audit-empty">
     <h4>No commands yet</h4>
     <p>When you talk to {ASSISTANT}, each thing you say and each answer shows here.</p>
@@ -329,7 +353,7 @@ export function CommandHistory({ api }: { api: Api }) {
   const since = facets?.oldest ? fmtDate(facets.oldest, { day: 'numeric', month: 'short', year: zoneParts(facets.oldest, zone).year === zoneParts(now, zone).year ? undefined : 'numeric' }) : ''
   return <section className="settings-group activity-log command-history" aria-labelledby="settings-command-history">
     <h3 id="settings-command-history" ref={heading} tabIndex={-1}>Command history</h3>
-    <p className="setting-note">Newest first. Tether keeps your words and {ASSISTANT}'s answers on this server until you delete them. It never stores audio.{total ? ` ${plural(total)}${since ? ` since ${since}` : ''}.` : ''}</p>
+    <p className="setting-note">Newest first. Tether keeps your words and {ASSISTANT}'s answers on this server until you delete them. It never stores audio.{total ? ` ${plural(total)}${since ? ` since ${since}` : ''}.` : ''}{total > 0 && unreadable > 0 ? ` ${plural(unreadable, 'line', 'lines')} cannot be read.` : ''}</p>
     {!(live && !filtered && !text && !groups.length) && <div className="audit-tools">
       <label className="audit-search"><Search size={15} aria-hidden="true" /><span className="visually-hidden">Search the command history</span>
         <input type="search" placeholder="Search history…" value={text} autoComplete="off" onChange={event => setText(event.target.value)} />
@@ -339,10 +363,10 @@ export function CommandHistory({ api }: { api: Api }) {
           onChange={setProject} options={[{ value: ANY, label: 'All projects' }, ...projects.map(item => ({ value: item.name, label: item.name }))]} />
       </div>}
       {(filtered || text) && <button type="button" className="link-button audit-clear" onClick={clear}><X size={14} aria-hidden="true" />Clear search</button>}
-      <button type="button" className="secondary history-bulk" disabled={!total} onClick={openDialog}><Trash2 size={15} aria-hidden="true" />Delete…</button>
+      <button type="button" className="secondary history-bulk" disabled={!total && !unreadable} onClick={() => openDialog()}><Trash2 size={15} aria-hidden="true" />Delete…</button>
     </div>}
     <p className={notice ? 'history-notice' : 'visually-hidden'} role="status">{notice || (live ? `${plural(groups.length, 'exchange', 'exchanges')}${live.next ? ' or more' : ''}` : '')}</p>
     {body}
-    {dialog && <DeleteDialog api={api} zone={zone} zoneReady={zoneReady} facets={facets} start={dialog} onClose={() => setDialog(null)} onDeleted={removed => { setDialog(null); deleted(removed) }} />}
+    {dialog && <DeleteDialog api={api} zone={zone} zoneReady={zoneReady} facets={facets} start={dialog} onClose={() => setDialog(null)} onDeleted={removed => { setDialog(null); deleted(removed) }} onFailed={() => setReload(value => value + 1)} />}
   </section>
 }
