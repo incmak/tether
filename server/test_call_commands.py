@@ -553,6 +553,20 @@ class TeamsAnswerPasteTest(AskPasteCases, unittest.TestCase):
         self.check_replacement_during_folder_lookup('send: Use plan A.')
         self.worker.assert_not_called()
 
+    def check_card_answers_after(self, action):
+        # A card still answers its ask after a snooze or a move to Later. Only the call answer needs a due ask.
+        self.assertTrue(self.store.act('%7', 'thread-a', action, ask_id=self.target['ask_id']))
+        self.assertEqual(self.submit()['result'], 'sent')
+        self.assertEqual([call.args[0][1] for call in self.run.call_args_list
+                          if call.args[0][1] in ('paste-buffer', 'send-keys')], ['paste-buffer', 'send-keys'])
+        self.assertIsNone(self.store.ask('%7', 'thread-a'))
+
+    def test_snoozed_card_answer_is_pasted(self):
+        self.check_card_answers_after('snooze')
+
+    def test_later_card_answer_is_pasted(self):
+        self.check_card_answers_after('later')
+
 
 class CallReplyPasteTest(AskPasteCases, unittest.TestCase):
     """The Teams call answer (_call_reply) also refuses an ask that went to Later or is snoozed."""
