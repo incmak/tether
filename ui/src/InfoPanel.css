@@ -129,7 +129,7 @@
 .cc-filters button kbd { margin-left: 4px; font-weight: 400; }
 .cc-list button > kbd { flex: none; margin-left: auto; align-self: center; }
 .cc-list button > kbd + kbd { margin-left: 4px; }
-.cc-loading { margin: 0; padding: 10px 12px; color: var(--muted); font-size: 13px; }
+.dlg-list .dlg-more button[aria-busy="true"] { color: var(--muted); }
 /* Help open: the same chips as plain text. Codex ignores the filter keys there. */
 .cc-static { margin: 0; }
 .cc-static > span { flex: none; display: inline-flex; align-items: center; gap: 4px; min-height: 28px; padding: 0 10px; color: var(--muted); font-size: 12.5px; }

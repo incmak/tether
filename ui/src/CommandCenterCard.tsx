@@ -12,9 +12,10 @@ import { rovingRows, useRovingStop } from './rovingRows'
 
 const TONES: Record<string, string> = { 'Needs you': 'warn', Working: 'run', Ready: 'ok', Inactive: 'off' }
 const rowKey = (section: string | null, row: CenterRow) => `${section ?? ''}\0${row.name}\0${row.occurrence}`
+// A button shows a key only when the key does the button's action wherever Codex's cursor is (N, Esc, G, R, F).
+// Keys that depend on the cursor (Enter, arrows, how many Tabs) would be a guess: the screen may not prove the mark,
+// and Codex's scrolling moves the cursor in ways the card cannot follow (B832 round 17).
 const keys = (list: string[]) => list.map(item => <kbd key={item}>{item}</kbd>)
-// One arrow key, pressed `times` times: ↓, or ↓ ×3.
-const press = (arrow: '↑' | '↓', times: number) => times === 1 ? arrow : `${arrow} ×${times}`
 
 export function CommandCenterCard({ center, onTerminal }: { center: CommandCenter; onTerminal: () => void }) {
   const roving = useRovingStop()
@@ -29,12 +30,11 @@ export function CommandCenterCard({ center, onTerminal }: { center: CommandCente
     else if (row.offsetTop + row.offsetHeight > box.scrollTop + box.clientHeight) box.scrollTop = row.offsetTop + row.offsetHeight - box.clientHeight
   }, [selectedKey])
 
-  // A button names the keys that do its action from the current mark, with Codex's default bindings.
   const how = useId()
   const key = (id: string, label: string, kbd: string[]) =>
     <button key={id} type="button" className="cc-term" aria-describedby={how} onClick={onTerminal}>
       <SquareTerminal size={14} aria-hidden="true" /><span>{label}</span>{keys(kbd)}</button>
-  const note = <p id={how} className="dlg-text dim cc-why">These buttons open the terminal view. Press the keys on the button there (Codex’s default keys).</p>
+  const note = <p id={how} className="dlg-text dim cc-why">These buttons open the terminal view. Where a button shows a key, press it there (Codex’s default keys).</p>
 
   if (center.state === 'locked') return <div className="dlg-card cc-card">
     <p className="dlg-text">{center.message || 'This conversation is open in another app.'}</p>
@@ -51,18 +51,12 @@ export function CommandCenterCard({ center, onTerminal }: { center: CommandCente
   const counts = <p className="perm-tabs cc-filters cc-static" aria-label="Tasks by status">
     {center.filters.map(filter => <span key={filter.name} className={filter.selected ? 'current' : ''}>{filter.name} <span className="cc-count">{filter.count}</span></span>)}
   </p>
-  // Each filter names the fewest presses that reach it from the current one: Tab goes right, Shift+Tab goes left.
-  const at = center.filters.findIndex(filter => filter.selected)
-  const filterKeys = (index: number) => {
-    const size = center.filters.length, right = (index - at + size) % size, left = (at - index + size) % size
-    if (at < 0 || !right) return null
-    const [name, times] = right <= left ? ['Tab', right] : ['Shift+Tab', left]
-    return times === 1 ? name : `${name} ×${times}`
-  }
-  const filters = <div className="perm-tabs cc-filters" role="group" aria-label="Filter tasks in the terminal view">
-    {center.filters.map((filter, index) => <button key={filter.name} type="button" aria-current={filter.selected || undefined} aria-describedby={how} onClick={onTerminal}>
-      {filter.name} <span className="cc-count">{filter.count}</span>{filterKeys(index) && <kbd>{filterKeys(index)}</kbd>}</button>)}
+  // Tab and Shift+Tab step through the filters. How many presses depends on the current filter: the note says how.
+  const filters = <div className="perm-tabs cc-filters" role="group" aria-label="Filter tasks in the terminal view" aria-describedby={`${how}-filters`}>
+    {center.filters.map(filter => <button key={filter.name} type="button" aria-current={filter.selected || undefined} aria-describedby={how} onClick={onTerminal}>
+      {filter.name} <span className="cc-count">{filter.count}</span></button>)}
   </div>
+  const filterNote = <p id={`${how}-filters`} className="dlg-text dim cc-why">In the terminal view, Tab and Shift+Tab step through the filters.</p>
 
   if (center.state === 'help') return <div className="dlg-card cc-card">
     {counts}
@@ -77,34 +71,29 @@ export function CommandCenterCard({ center, onTerminal }: { center: CommandCente
   const ids = [...center.more_above ? ['up'] : [], ...center.sections.flatMap(section => section.rows.map(row => rowKey(section.title, row))), ...center.more_below ? ['down'] : [], ...center.show_more ? ['more'] : []]
   const tab = (id: string) => roving.tabFor(id, ids, selectedKey || ids[0])
   const empty = !center.sections.some(section => section.rows.length)
-  // ↑ and ↓ move the mark one row: each row names the presses from the mark, and the marked row needs none.
-  const order = center.sections.flatMap(section => section.rows.map(row => rowKey(section.title, row)))
-  const mark = selected ? order.indexOf(selectedKey) : center.show_more?.selected ? order.length : -1
   const row = (section: string | null, item: CenterRow) => {
-    const id = rowKey(section, item), index = order.indexOf(id)
+    const id = rowKey(section, item)
     const tone = item.status ? TONES[item.status] ?? '' : ''
-    const move = mark < 0 || index === mark ? [] : [press(index < mark ? '↑' : '↓', Math.abs(index - mark))]
     return <li key={id}>
       <button type="button" data-row={id} tabIndex={tab(id)} className={item.selected ? 'current' : ''} aria-current={item.selected || undefined} aria-describedby={how} onClick={onTerminal}>
         <span className={`dlg-mark ${tone}`} aria-hidden="true">{item.mark}</span>
         <span className="dlg-row-text"><strong>{item.name}</strong>{(item.status || item.updated) && <small>{[item.status, item.updated].filter(Boolean).join(' · ')}</small>}</span>
-        {keys(move)}
       </button>
     </li>
   }
   const scroll = (direction: 'Up' | 'Down') => <li className="dlg-more"><button type="button" className="cc-term" data-row={direction === 'Up' ? 'up' : 'down'} tabIndex={tab(direction === 'Up' ? 'up' : 'down')}
-    aria-describedby={how} onClick={onTerminal}><SquareTerminal size={14} aria-hidden="true" /><span>{direction === 'Up' ? 'More tasks above' : 'More tasks below'}</span>{keys([direction === 'Up' ? '↑' : '↓'])}</button></li>
+    aria-describedby={how} onClick={onTerminal}><SquareTerminal size={14} aria-hidden="true" /><span>{direction === 'Up' ? 'More tasks above' : 'More tasks below'}</span></button></li>
   const details = center.details
   return <div className="dlg-card cc-card">
     {filters}
+    {filterNote}
     {center.group && <p className="dlg-text dim cc-group">Grouped by {center.group.toLowerCase()}
       <button type="button" className="cc-link" aria-describedby={how} onClick={onTerminal}>Change <kbd>G</kbd></button></p>}
     {/* The keys come before the list: the dock is short, and Back to chat must show without scrolling. */}
     <div className="info-actions dlg-actions cc-actions" role="group" aria-label="Task actions">
-      {/* Enter opens the marked task. With Show more marked, Enter loads more tasks instead: ↑ first marks a task. */}
-      {selected ? key('open', `Open “${selected.row.name}”`, ['Enter'])
-        : empty ? <button type="button" aria-disabled="true" aria-describedby={`${how}-open`}><span>Open task</span><kbd>Enter</kbd></button>
-        : key('open', 'Open task', ['↑', 'Enter'])}
+      {/* Names the task only when the capture proves the mark. */}
+      {empty ? <button type="button" aria-disabled="true" aria-describedby={`${how}-open`}><span>Open task</span></button>
+        : key('open', selected ? `Open “${selected.row.name}”` : 'Open task', [])}
       {key('new', 'New task', ['N'])}
       {center.back && key('back', 'Back to chat', ['Esc'])}
     </div>
@@ -120,12 +109,10 @@ export function CommandCenterCard({ center, onTerminal }: { center: CommandCente
             : <><span className="cc-section">{section.title}</span> <span className="cc-count">{section.total !== section.count ? `${section.count} of ${section.total}` : section.count}</span></>}</li>,
           ...section.rows.map(item => row(section.title, item))])}
         {center.more_below && scroll('Down')}
-        {/* Codex loads the next page with Enter on this row. Unmarked, the row is below every task: ↓ first. */}
-        {center.show_more && <li className="dlg-more">{center.show_more.loading
-          ? <p className="cc-loading" aria-live="polite">Codex is loading more tasks…</p>
-          : <button type="button" data-row="more" tabIndex={tab('more')} className={`cc-term${center.show_more.selected ? ' current' : ''}`}
-            aria-current={center.show_more.selected || undefined} aria-describedby={how} onClick={onTerminal}>
-            <SquareTerminal size={14} aria-hidden="true" /><span>Show more tasks</span>{keys(center.show_more.selected || mark < 0 ? ['Enter'] : [press('↓', order.length - mark), 'Enter'])}</button>}</li>}
+        {/* The row stays a button while Codex loads: it can hold the list's Tab stop (the cursor may sit on it). */}
+        {center.show_more && <li className="dlg-more"><button type="button" data-row="more" tabIndex={tab('more')} className={`cc-term${center.show_more.selected ? ' current' : ''}`}
+          aria-current={center.show_more.selected || undefined} aria-busy={center.show_more.loading || undefined} aria-describedby={how} onClick={onTerminal}>
+          <SquareTerminal size={14} aria-hidden="true" /><span aria-live="polite">{center.show_more.loading ? 'Codex is loading more tasks…' : 'Show more tasks'}</span></button></li>}
       </ul>
       {details && <section className="cc-details" aria-label="Task details">
         <h3 className="dlg-heading">{details.title}</h3>
