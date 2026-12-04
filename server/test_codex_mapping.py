@@ -794,48 +794,6 @@ class CodexSlashReplyTests(unittest.TestCase):
         self.assertIsNone(mark)
         self.assert_pwd_saved(mark)
 
-    def cd_screens(self):
-        return tuple((self.fixtures / f'cd_{name}.txt').read_text() for name in ('before', 'after'))
-
-    def test_cd_confirmation_from_real_redraw_is_saved(self):
-        # Real Codex 0.172.0 /cd at 60 columns: the whole screen is redrawn, so the new-block rule refuses it,
-        # and only Codex's own confirmation row for the asked folder is kept.
-        before, after = self.cd_screens()
-        self.assertIsNone(terminal_replies.reply_block(before, after))
-        self.assert_refused(before, after, self.finished_mark())
-        notice = terminal_replies.record(self.entry, before, lambda _: after, sleep=lambda _: None,
-                                         mark=self.finished_mark(), command='/cd /srv/project/sub')
-        self.assertEqual(notice['text'], 'Working directory changed to: /srv/project/sub')
-
-    def test_cd_confirmation_must_name_the_asked_folder(self):
-        before, after = self.cd_screens()
-        for command in ('/cd /srv/other', '/cd sub', '/cd ../project/sub', '/cd'):
-            with self.subTest(command=command):
-                self.assertIsNone(terminal_replies.cd_reply(command, before, after))
-        with patch.object(terminal_replies.paths, 'HOME', Path('/srv/project/sub')):
-            self.assertEqual(terminal_replies.cd_reply('/cd', before, after), 'Working directory changed to: /srv/project/sub')
-            self.assertEqual(terminal_replies.cd_reply('/cd ~/', before, after), 'Working directory changed to: /srv/project/sub')
-
-    def test_cd_refuses_old_row_picker_turn_and_overlap(self):
-        before, after = self.cd_screens()
-        command = '/cd /srv/project/sub'
-        self.assertIsNone(terminal_replies.cd_reply(command, after, after))  # the row was already on screen
-        self.assertIsNone(terminal_replies.cd_reply(command, before, self.screen('picker')))
-        twice = after.replace('• Working directory changed to: /srv/project/sub',
-                              '• Working directory changed to: /srv/project/sub\n\n• Working directory changed to: /srv/project/sub')
-        self.assertIsNone(terminal_replies.cd_reply(command, before, twice))
-        mark = self.finished_mark()
-        self.event('task_started')
-        with patch.object(terminal_replies, 'add') as add:
-            self.assertIsNone(terminal_replies.record(self.entry, before, lambda _: after, sleep=lambda _: None,
-                                                      mark=mark, command=command))
-            self.enterContext(patch.dict(terminal_replies.WATCHES, clear=True))
-            watch = terminal_replies.watch(self.entry)
-            terminal_replies.note_send(self.entry)
-            self.assertIsNone(terminal_replies.record(self.entry, before, lambda _: after, sleep=lambda _: None,
-                                                      watch=watch, command=command))
-        add.assert_not_called()
-
     def test_watched_replies_one_after_another_both_save(self):
         self.enterContext(patch.dict(terminal_replies.WATCHES, clear=True))
         after2 = self.after.replace(self.prompt, f'• {self.pwd}\n\n{self.prompt}')
@@ -1080,6 +1038,66 @@ class CodexSendTests(unittest.TestCase):
         self.assertEqual(terminal_replies.saved(config), [])
         self.assertEqual(terminal_replies.WATCHES, {})
 
+    def overlap_run(self, finish_first_during):
+        """Send /pwd, then /status; the /pwd recorder runs to its end during one step of the /status send."""
+        import server
+        directory = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.enterContext(patch.object(terminal_replies, 'CACHE', directory / 'replies'))
+        config = {'agent': 'codex', 'id': '%fixture', 'owner_pid': 1, 'process_start': '1'}
+        fixtures = Path(__file__).with_name('fixtures') / 'codex_0.172.0_replies'
+        before = prompt_actions.plain((fixtures / 'history_quotes_hint_before_pwd.ansi').read_text())
+        after = prompt_actions.plain((fixtures / 'history_quotes_hint_after_pwd.ansi').read_text())
+        both = after.replace('› Ask Codex to do anything', '• Status card\n\n› Ask Codex to do anything')
+        threads, results = [], {}
+
+        def run(index, screen):
+            started = threads[index]
+            kwargs = dict(started.kwargs['kwargs'], sleep=lambda _: None)
+            results[index] = started.kwargs['target'](*started.kwargs['args'][:2], lambda _: screen, **kwargs)
+
+        def capture(_):
+            if len(threads) == 1 and finish_first_during == 'capture':
+                run(0, after)
+            return before  # the /pwd reply has not printed when each send reads its starting screen
+
+        def submit(message, config, **kwargs):
+            terminal_replies.note_send(config, keep=kwargs.get('reply_watch'))  # what the real submit_locked does first
+            if message == '/status' and finish_first_during == 'submit':
+                run(0, after)
+
+        def thread(**kwargs):
+            threads.append(Mock(kwargs=kwargs))
+            return Mock()
+
+        with patch.object(server, 'submit_locked', side_effect=submit), patch.object(server, 'capture', side_effect=capture), \
+                patch.object(server.threading, 'Thread', side_effect=thread):
+            server.send_text(config, '/pwd', state='Idle')
+            server.send_text(config, '/status', state='Idle')
+        run(1, both)
+        texts = [notice['text'] for notice in terminal_replies.saved(config)]
+        self.assertFalse(any('Status card' in text for text in texts), texts)
+        self.assertEqual(texts, [])
+        self.assertEqual(terminal_replies.WATCHES, {})
+
+    def test_a_send_that_fails_before_submit_releases_its_watch(self):
+        import server
+        config = {'agent': 'codex', 'id': '%fixture'}
+        for step in ('capture', 'submit_locked'):
+            with self.subTest(step=step), patch.object(server, 'capture', return_value=''), \
+                    patch.object(server, 'submit_locked'), patch.object(server, step, side_effect=OSError('tmux gone')), \
+                    patch.object(server.threading, 'Thread') as thread:
+                with self.assertRaises(OSError):
+                    server.send_text(config, '/pwd', state='Idle')
+                thread.assert_not_called()
+                self.assertEqual(terminal_replies.WATCHES, {})
+
+    def test_first_reply_ending_during_the_second_submit_drops_both(self):
+        # Review of 85020558: the /pwd recorder ended during the /status submit, so /status registered as clear.
+        self.overlap_run('submit')
+
+    def test_first_reply_ending_during_the_second_capture_drops_both(self):
+        self.overlap_run('capture')
+
     def test_every_submit_marks_replies_settling_on_its_pane(self):
         import server
 
@@ -1089,15 +1107,15 @@ class CodexSendTests(unittest.TestCase):
         with patch.object(terminal_replies, 'note_send', side_effect=Marked) as note:
             with self.assertRaises(Marked):
                 server.submit_locked('hello', {'agent': 'codex', 'id': '%fixture'})
-        note.assert_called_once_with({'agent': 'codex', 'id': '%fixture'})
+        note.assert_called_once_with({'agent': 'codex', 'id': '%fixture'}, keep=None)
 
     def test_upload_paths_are_messages_and_only_local_commands_capture_terminal_replies(self):
         import server
         local = ('/pwd', '/cwd', '/status', '/ps', '/debug-config', '/rollout', '/debug-m-drop', '/debug-m-update',
-                 '/pwd x', '/cwd\tx', '/pwd\nsecond line', '/cd', '/cd /srv', '/cd ~/work')
+                 '/pwd x', '/cwd\tx', '/pwd\nsecond line')
         other = ('/uploads/shot.png See this bug', '/fixtures/screenshots/shot.png See this',
                  '/init', '/compact', '/review', '/review x', '/goal Finish this task', '/plan x', '/new', '/clear',
-                 '/model', '/permissions', '/foo', '/prompts:x', '/diff', '/cdx', '/mcp', '/mcp verbose',
+                 '/model', '/permissions', '/foo', '/prompts:x', '/diff', '/cd', '/cd /srv', '/cd ~/work', '/cdx', '/mcp', '/mcp verbose',
                  '/status x', '/ps\nsecond line', '/rollout x', '/debug-config x', '/debug-m-drop x', '/debug-m-update x',
                  '/pwd/srv', '/pwdx', '/PWD', 'echo /pwd')
         for message in local + other:
@@ -1114,7 +1132,10 @@ class CodexSendTests(unittest.TestCase):
                 self.assertEqual(mark.called, expected)
                 self.assertEqual(thread.called, expected)
                 used, unused = (submit_locked, submit) if expected else (submit, submit_locked)
-                used.assert_called_once_with(message, config, user=False)
+                if expected:
+                    used.assert_called_once_with(message, config, user=False, reply_watch=ANY)
+                else:
+                    used.assert_called_once_with(message, config, user=False)
                 unused.assert_not_called()
 
     def test_status_captures_marks_and_submits_under_one_lock(self):
@@ -1147,10 +1168,10 @@ class CodexSendTests(unittest.TestCase):
         self.assertEqual(trace.mock_calls, [
             call.capture(config),
             call.mark(config['transcript']),
-            call.submit_locked('/status', config, user=False),
+            call.submit_locked('/status', config, user=False, reply_watch=ANY),
         ])
         thread.assert_called_once_with(target=terminal_replies.record, args=(config, 'before', trace.capture),
-                                       kwargs={'mark': mark, 'watch': ANY, 'command': '/status'}, daemon=True)
+                                       kwargs={'mark': mark, 'watch': ANY}, daemon=True)
         thread.return_value.start.assert_called_once_with()
 
     def test_status_with_lock_held_does_not_reacquire(self):
@@ -1170,5 +1191,5 @@ class CodexSendTests(unittest.TestCase):
         self.assertEqual(trace.mock_calls, [
             call.capture(config),
             call.mark(config['transcript']),
-            call.submit_locked('/status', config, user=True),
+            call.submit_locked('/status', config, user=True, reply_watch=ANY),
         ])

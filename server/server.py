@@ -2140,10 +2140,11 @@ def _require_writable(config):
         raise RuntimeError('Messaging is unavailable for this session. Use Termius.')
 
 
-def submit_locked(message, config, *, user=False, exact=False):
-    """submit for a caller that holds SEND_LOCK already."""
+def submit_locked(message, config, *, user=False, exact=False, reply_watch=None):
+    """submit for a caller that holds SEND_LOCK already. reply_watch: the watch of the slash reply this send captures."""
     _require_writable(config)
-    terminal_replies.note_send(config)  # a slash reply still settling on this pane would mix in this send's output
+    # A slash reply still settling on this pane would mix in this send's output.
+    terminal_replies.note_send(config, keep=reply_watch)
     wrapped, marker = (message, None) if exact else continuations.prepare(config, message)
     if marker:
         continuations.stage(config, wrapped, marker)
@@ -2198,12 +2199,16 @@ def send_text(config, message, state=None, *, held=False, user=False, exact=Fals
         message = note + message.strip()
     if wants_reply:
         with nullcontext() if held else SEND_LOCK:
-            before = capture(config)
-            mark = codex_rollout_mark(config.get('transcript'))
-            delivery = submit_locked(message, config, user=user)
-            watch = terminal_replies.watch(config)
+            watch = terminal_replies.watch(config)  # before the starting screen: see terminal_replies.watch
+            try:
+                before = capture(config)
+                mark = codex_rollout_mark(config.get('transcript'))
+                delivery = submit_locked(message, config, user=user, reply_watch=watch)
+            except BaseException:
+                terminal_replies.unwatch(config, watch)
+                raise
         threading.Thread(target=terminal_replies.record, args=(config, before, capture),
-                         kwargs={'mark': mark, 'watch': watch, 'command': message}, daemon=True).start()
+                         kwargs={'mark': mark, 'watch': watch}, daemon=True).start()
     elif exact:
         with nullcontext() if held else SEND_LOCK:
             delivery = submit_locked(message, config, user=user, exact=True)
