@@ -318,13 +318,28 @@ class CanaryTests(unittest.TestCase):
         self.assertEqual(self.requests.call_args.args, (shared.API + 'approval', {
             'session': '%9', 'thread': THREAD, 'choice': 1, 'approval': card['approval']['id'],
         }))
+        text = card['approval']['text']
         for extra in ('; echo wrong', '\nother continuation'):
             self.requests.reset_mock(side_effect=True)
             self.requests.return_value = {'accepted': True}
-            card['approval']['text'] += extra
-            with self.assertRaisesRegex(canary.Refused, 'did not verify'):
+            card['approval']['text'] = text + extra
+            # A card that reads fine but names another command is the model's choice: inconclusive, not refused.
+            with self.assertRaisesRegex(canary.CanaryError, 'different command') as caught:
                 trial.approve(120, yes=True)
+            self.assertNotIsInstance(caught.exception, canary.Refused)
             self.requests.assert_called_once()  # Prompt only; no approval write.
+        key = 'approve-yes-120'
+        trial.result['cases'][key].update(status='not run', reason='')
+        self.requests.reset_mock(side_effect=True)
+        self.requests.return_value = {'accepted': True}
+        self.assertFalse(trial.check(key, lambda: trial.approve(120, yes=True)))
+        self.assertEqual(trial.result['cases'][key]['status'], 'inconclusive')
+        card['approval']['text'] = text
+        card['approval']['options'] = card['approval']['options'][:2]
+        self.requests.reset_mock(side_effect=True)
+        with self.assertRaisesRegex(canary.Refused, 'did not verify the options'):
+            trial.approve(120, yes=True)
+        self.requests.assert_called_once()
 
     def test_reject_uses_no_choice_and_leaves_no_file(self):
         trial = self.trial(width=60)

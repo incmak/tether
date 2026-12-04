@@ -1351,7 +1351,8 @@ def _run(profile, version, *, run, request, clock, wait, now, observed, only=Non
             closed = False
         if closed:
             with _state(profile=profile) as state:
-                result['issues'].extend(profile.cleanup(state['running']))
+                result['issues'].extend(issue for issue in profile.cleanup(state['running'])
+                                        if issue not in result['issues'])
             if created:
                 try:
                     shutil.rmtree(work)

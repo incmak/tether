@@ -6,7 +6,11 @@ working_60col.ansi cover 60 columns. The effort menu has a 44-column fixture.
 Run model, menu, queue, stop, approve-yes, approve-no, then command center at
 the last width only. Approval refusals on 0.172.0 (B892) close the launch, so
 approvals follow the other write cases. Remove the trust answer's config entry
-after each launch and on recovery.
+after each launch and on recovery. Like the Claude canary, the prompts also land
+in Codex's own files (history.jsonl, the thread index, rollouts). The first
+untrust may create Codex's one-time config backup; it then holds the canary key.
+An approval card that reads fine but names another command is inconclusive:
+that is the model's choice, not a screen change.
 """
 from collections import OrderedDict
 import hashlib
@@ -393,9 +397,11 @@ class Trial(shared.Trial):
         # Approve only the one-time option for the exact harmless command, never the persistent rule.
         if (card.get('actionable') is not True or not shared.REVISION.fullmatch(str(card.get('id') or ''))
                 or [item.get('id') for item in options] != [1, 2, 3]
-                or not all((item.get('text') or '').startswith(label) for item, label in zip(options, APPROVAL_LABELS))
-                or [line.strip() for line in text.rstrip().splitlines()[-1:]] != ['$ ' + command]):
-            raise Refused('Command approval card did not verify the requested command and options')
+                or not all((item.get('text') or '').startswith(label) for item, label in zip(options, APPROVAL_LABELS))):
+            raise Refused('Command approval card did not verify the options')
+        if [line.strip() for line in text.rstrip().splitlines()[-1:]] != ['$ ' + command]:
+            # The card read fine; the model asked for another command. That is not a screen change.
+            raise CanaryError('Codex asked approval for a different command')
         if os.path.lexists(file):
             raise Refused('The command ran before the approval answer')
         self.screen_post('approval', approval=card['id'], choice=options[0 if yes else 2]['id'])
