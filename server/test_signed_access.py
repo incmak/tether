@@ -902,6 +902,25 @@ class AutomaticAccessTests(unittest.TestCase):
             self.real.show(other)
         self.assertFalse(self.real.shows_whole_window())
 
+    def test_successful_toggle_on_and_off_clears_the_mark(self):
+        def toggle(panel_tab):
+            with self.window_calls():
+                self.real.set_window_view(panel_tab, True)
+            with self.window_calls():
+                self.real.set_window_view(panel_tab, False)
+            self.assertFalse(self.real.shows_whole_window())
+        original, panel_tab = self.set_up_window_view_reuse(window_view=False, before_end=toggle)
+        self.poll_panel_tab(panel_tab)
+        self.assert_window_view_reuse(original, reused=True)
+
+    def test_failed_show_keeps_the_mark(self):
+        # Chromium hangs: the toggle timed out, and the show of Mak's next tab pick times out too.
+        _, panel_tab = self.set_up_window_view_reuse(window_view=False)
+        self.fail_turn_on(panel_tab)
+        with self.window_calls(fail=True, state='maximized'), self.assertRaises(browser.BrowserError):
+            self.real.show(panel_tab)
+        self.assertTrue(self.real.shows_whole_window())
+
     def test_turning_on_whole_window_without_poll_blocks_reuse(self):
         original, panel_tab = self.set_up_window_view_reuse(window_view=False)
         with patch.object(self.real, '_set_window_bounds'):
