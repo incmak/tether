@@ -1,14 +1,17 @@
-"""Check Claude's native question cards after a version change (B805).
+"""Check Claude's native question cards and model picker after a version change (B805, B883).
 
 Claude Code redraws its question screen between versions, and the screen parser refuses layouts it does not know
 (AGENTS.md). When Tether first sees a new Claude version on a live tab, this opens one throwaway Claude tab (its own
 tmux session, pane option @tether_canary), asks the questions in ASKS at 120 and 47 columns, reads each card through
 /mobile/api/chat, answers it through /mobile/api/menu or /mobile/api/pick, and checks the answer in the transcript.
+At each width it then changes the model and changes it back through /mobile/api/model.
 
 Results: pass, refused (one backlog Inbox item and one push per version, with redacted captures and the flagged
-changelog lines) or inconclusive (retried; an item after ATTEMPTS). Cases in SKIP are not asked.
+changelog lines) or inconclusive (retried; an item after ATTEMPTS). Cases in SKIP are not asked. The model checks
+add no Claude turn in a normal run.
 
 Off by default: each run spends tokens. `python3 claude_canary.py enable|disable|status`, or `run --version X`.
+Use `run --version X --only model` for a developer check with one short reply and no alert.
 Setting: paths.CONFIG/claude-canary.json. State, log and results: paths.CACHE/claude-canary/.
 """
 import argparse
@@ -61,6 +64,8 @@ FLAGS = re.compile(r'AskUserQuestion|question|preview|hook|PreToolUse|permission
 SIGN_IN = re.compile(r'signin|login|/login|code|token|password|apikey|https?://|oauth', re.I)
 FIXTURES = Path(__file__).with_name('fixtures') / 'claude_canary' / 'asks'
 API = '/mobile/api/'
+# server.py answers an OSError, a timeout or a failed subprocess with this 503 text. It says nothing about the screen.
+TRANSPORT_ERROR = 'Could not confirm delivery. Check the terminal before retrying.'
 HOLD = ('The ask hook holds the question; the canary cannot test the screen card while it holds (hook-first bridge). '
         'Update the canary to answer through /mobile/api/ask-answer.')
 
@@ -280,11 +285,18 @@ def _result_dir(version, now):
             directory = base.with_name(f'{base.name}-{uuid4().hex[:8]}')
 
 
-def _result(version, directory):
-    return dict(version=version, tested_version=None, dir=_home(str(directory)), issues=[], asks={
+def _result(version, directory, *, only=None):
+    asks = {} if only == 'model' else {
         key: dict(status='skipped', reason=SKIP[key], hook=False, seconds=0) if key in SKIP
         else dict(status='not run', reason='', hook=False, seconds=0)
-        for key in (f'{name}-{width}' for width in WIDTHS for name in ASKS)})
+        for key in (f'{name}-{width}' for width in WIDTHS for name in ASKS)}
+    model = {f'model-{width}': {'status': 'not run', 'reason': '', 'seconds': 0, 'from': None, 'to': None}
+             for width in WIDTHS}
+    return dict(version=version, tested_version=None, dir=_home(str(directory)), issues=[], asks=asks, model=model)
+
+
+def _rows(result):
+    return [*result['asks'].values(), *result.get('model', {}).values()]
 
 
 def _short(text):
@@ -313,23 +325,34 @@ def _changelog(version):
 
 
 def _alert(version, result, reasons):
-    refused = [f'{case}: {row["reason"]}' for case, row in result['asks'].items() if row['status'] == 'refused']
-    if refused:
+    model_refused = [f'{case}: {row["reason"]}' for case, row in result.get('model', {}).items()
+                     if row['status'] == 'refused']
+    ask_refused = [f'{case}: {row["reason"]}' for case, row in result['asks'].items() if row['status'] == 'refused']
+    refused = model_refused + ask_refused
+    if model_refused:
+        title = f'Claude Code {version} model picker: {model_refused[0]}'
+    elif ask_refused:
         count = sum(row['status'] in ('pass', 'refused') for row in result['asks'].values())
-        title = f'Claude Code {version} changed the question screen: Tether refused {len(refused)} of {count} cards'
+        title = f'Claude Code {version} changed the question screen: Tether refused {len(ask_refused)} of {count} cards'
+    else:
+        title = f'Claude canary could not test Claude Code {version}: {reasons[0]}'
+    if refused:
         details = refused + result['issues']
         body = refused[0]
         if version != result['version']:
             details.append(f'Observed Claude Code {result["version"]}.')
     else:
-        title = f'Claude canary could not test Claude Code {version}: {reasons[0]}'
         details = list(dict.fromkeys(reasons))
         body = f'Inconclusive after {ATTEMPTS} attempts.'
     flags = result['changelog']
     details += [result['dir']]
     details += ['changelog: not available'] if isinstance(flags, str) else [_short(line) for line in flags[:8]]
-    details.append(f'Fix: add the captures as fixtures under server/fixtures/claude_{version}_ask_preview/ '
-                   'and teach the parser the layout (B776 shows how).')
+    if model_refused:
+        details.append(f'Fix: use the model captures as fixtures under server/fixtures/claude_{version}_model_switch/ '
+                       'and check the model picker against them.')
+    elif ask_refused or result['asks']:
+        details.append(f'Fix: add the captures as fixtures under server/fixtures/claude_{version}_ask_preview/ '
+                       'and teach the parser the layout (B776 shows how).')
     return dict(version=version, title=title, body=body, details=details)
 
 
@@ -358,9 +381,9 @@ def _publish_alerts(state):
         _save(state)
 
 
-def _finish(state, result, directory, now, *, cleanup_pending=False):
+def _finish(state, result, directory, now, *, cleanup_pending=False, only=None):
     version, tested = result['version'], result['tested_version']
-    rows = list(result['asks'].values())
+    rows = _rows(result)
     reasons = [row['reason'] for row in rows if row['status'] in ('inconclusive', 'refused')] + result['issues']
     if any(row['status'] == 'refused' for row in rows):
         status = 'refused'
@@ -372,17 +395,24 @@ def _finish(state, result, directory, now, *, cleanup_pending=False):
     result.update(result=status, changelog=flags)
     (directory / 'changelog.txt').write_text(('\n'.join(flags) if isinstance(flags, list) else flags) + '\n')
     _write(directory / 'result.json', result)
-    summary = reasons[0] if reasons else f'{sum(row["status"] == "pass" for row in rows)} cards passed'
+    passed = []
+    for key, label in (('asks', 'cards'), ('model', 'model checks')):
+        if checks := result.get(key):
+            passed.append(f'{sum(row["status"] == "pass" for row in checks.values())} {label} passed')
+    summary = reasons[0] if reasons else ', '.join(passed)
     if isinstance(flags, list) and flags:
         summary += f'; {len(flags)} changelog lines flagged'
     with (_store() / 'log.txt').open('a') as log:
         log.write(f'{datetime.fromtimestamp(now, timezone.utc).isoformat()} {version} {status} '
                   f'{_short(summary)} {result["dir"]}\n')
-    state['last'] = result
     if cleanup_pending:
         state['running']['finished'] = True
     else:
         state['running'] = None
+    if only:
+        _save(state)
+        return
+    state['last'] = result
     previous = state.setdefault('reasons', {})
     if status == 'inconclusive':
         reasons = previous.setdefault(version, []) + (reasons or ['Run did not complete'])
@@ -417,6 +447,7 @@ def _interrupted(state, now, *, run=subprocess.run):
     record = state['running']
     version = record['version']
     result = record.get('result')
+    only = record.get('only')
     finished = record.get('finished')
     reclaimed = _reclaim(run, record)
     cleanup_pending = False
@@ -428,7 +459,7 @@ def _interrupted(state, now, *, run=subprocess.run):
             log.write(f'{datetime.fromtimestamp(now, timezone.utc).isoformat()} {version} '
                       f'could not remove canary pane in {session} (reclaim {failures}/{ATTEMPTS})\n')
         if failures < ATTEMPTS:
-            if finished or not result or not any(row['status'] == 'refused' for row in result['asks'].values()):
+            if finished or not result or not any(row['status'] == 'refused' for row in _rows(result)):
                 _save(state)
                 return
             cleanup_pending = True
@@ -453,13 +484,13 @@ def _interrupted(state, now, *, run=subprocess.run):
         return
     if result is None:
         directory = _result_dir(version, now)
-        result = _result(version, directory)
+        result = _result(version, directory, only=only)
     else:
         directory = _store() / record['directory']
-    if reclaimed and any(row['status'] == 'not run' for row in result['asks'].values()):
+    if reclaimed and any(row['status'] == 'not run' for row in _rows(result)):
         issues.insert(0, 'Runner was interrupted')
     result['issues'].extend(issues)
-    _finish(state, result, directory, now, cleanup_pending=cleanup_pending)
+    _finish(state, result, directory, now, cleanup_pending=cleanup_pending, only=only)
 
 
 def _notices(state):
@@ -566,9 +597,13 @@ class CanaryError(RuntimeError):
 
 
 class ApiError(CanaryError):
-    def __init__(self, route, code, hold=False):
+    def __init__(self, route, code, hold=False, error=''):
         super().__init__(f'{route} returned HTTP {code}')
-        self.code, self.hold = code, hold
+        self.code, self.hold, self.error = code, hold, error
+
+
+class ModelRefusal(CanaryError):
+    pass
 
 
 def _connection():
@@ -592,10 +627,14 @@ def _connection():
         except HTTPError as exc:
             with exc:
                 try:
-                    hold = json.loads(exc.read(65536) or b'{}').get('hold') is True
-                except (OSError, ValueError, AttributeError):
-                    hold = False
-                raise ApiError(route.split('?')[0], exc.code, hold) from None
+                    details = json.loads(exc.read(65536) or b'{}')
+                except (OSError, ValueError):
+                    details = {}
+                if not isinstance(details, dict):
+                    details = {}
+                error = details.get('error')
+                raise ApiError(route.split('?')[0], exc.code, details.get('hold') is True,
+                               error if isinstance(error, str) else '') from None
         except (OSError, ValueError):
             raise CanaryError(f'{route.split("?")[0]} failed') from None
     return request
@@ -732,7 +771,7 @@ class Trial:
             raise CanaryError('Canary conversation changed')
         return chat
 
-    def post(self, endpoint, **body):
+    def post(self, endpoint, *, require_accepted=True, **body):
         self.require_owned()
         try:
             reply = self.request(API + endpoint, dict(session=self.pane, thread=self.thread, **body))
@@ -740,8 +779,9 @@ class Trial:
             if exc.code == 409 and exc.hold:
                 raise CanaryError(HOLD) from None
             raise
-        if reply.get('accepted') is not True:
+        if require_accepted and reply.get('accepted') is not True:
             raise CanaryError(f'{endpoint} did not accept the request')
+        return reply
 
     def poll(self, seconds, condition, reason):
         deadline = self.clock() + seconds
@@ -863,6 +903,21 @@ class Trial:
     def width(self):
         return int(self.tmux('display-message', '-p', '-t', self.pane, '#{pane_width}').stdout)
 
+    def require_width(self, width):
+        actual = self.width()
+        if actual != width:
+            raise CanaryError(f'pane is {actual} columns')
+
+    def prime_model(self):
+        seen = sum(1 for _ in _tool_parts(self.transcript, 'assistant', 'text'))
+        self.post('message', message='Reply with the single word OK.')
+
+        def answered():
+            if self.idle(self.chat()) and sum(1 for _ in _tool_parts(self.transcript, 'assistant', 'text')) > seen:
+                return True
+
+        self.poll(60, answered, 'Claude did not reply and return to idle')
+
     def check_width(self, width):
         self.chat()
         self.require_owned()
@@ -892,15 +947,16 @@ class Trial:
                     _save(state)
                 actual = self.width()
             if actual != width:
-                for name in ASKS:
-                    if f'{name}-{width}' not in SKIP:
-                        self.result['asks'][f'{name}-{width}'].update(status='inconclusive', reason=f'pane is {actual} columns')
+                for key, row in self.result['asks'].items():
+                    if key.endswith(f'-{width}') and key not in SKIP:
+                        row.update(status='inconclusive', reason=f'pane is {actual} columns')
+                self.result['model'][f'model-{width}'].update(status='inconclusive', reason=f'pane is {actual} columns')
                 self.save_progress()
                 return True
-            for name in ASKS:
+            for name in ASKS if self.result['asks'] else ():
                 if f'{name}-{width}' not in SKIP and not self.check_ask(name, width):
                     return False
-            return True
+            return self.check_model(width)
         finally:
             if split != self.pane and split in self.pane_pids:
                 _kill_owned(self.run, self.name, split, self.pane_pids[split], self.server_pid)
@@ -909,6 +965,99 @@ class Trial:
                     state['running'].pop('split', None)
                     state['running'].pop('split_pid', None)
                     _save(state)
+
+    def check_model(self, width):
+        key = f'model-{width}'
+        row = self.result['model'][key]
+        started = self.clock()
+        card = None
+
+        def post(endpoint, **body):
+            self.require_width(width)
+            try:
+                return self.post(endpoint, require_accepted=False, **body)
+            except ApiError as exc:
+                # The picker reads the screen strictly: any error it names is a refusal of this Claude version.
+                # The server's transport text is not one: it stays inconclusive, so the canary tries again.
+                if exc.code in (400, 503) and exc.error.strip() and exc.error != TRANSPORT_ERROR:
+                    raise ModelRefusal(_short(self.redact(exc.error))) from None
+                raise
+
+        def options():
+            reply = post('model-options')
+            models = reply.get('models') if isinstance(reply, dict) else None
+            if not isinstance(models, list) or any(not isinstance(item, dict) or not all(
+                    isinstance(item.get(field), str) and item[field] for field in ('id', 'label')) for item in models):
+                raise CanaryError('model-options did not return model rows')
+            current = [item for item in models if item.get('current') is True]
+            if len(current) != 1:
+                raise CanaryError('model-options did not report one current model')
+            return current[0], models
+
+        def read_after_switch():
+            nonlocal card
+            chat = self.chat()
+            card = chat.get('attention') or chat.get('approval')
+            if card:
+                raise ModelRefusal('Chat still needs attention or approval after the model switch')
+            return chat
+
+        def switch(model, leg):
+            reply = post('model', model=model['id'], label=model['label'], effort=None, active=False)
+            row[f'{leg}_confirm'] = 'note' in reply if isinstance(reply, dict) else False  # Claude's "Switch model?"
+            if (not isinstance(reply, dict) or reply.get('applied') is not True
+                    or not isinstance(reply.get('message'), str) or not reply['message'].strip()):
+                raise CanaryError('model did not return an applied receipt')
+            # The picker refuses to open while Claude is working, so wait for an idle chat with no card first.
+            self.poll(20, lambda: self.idle(read_after_switch()) or None, 'Claude did not return to idle after the model switch')
+            try:
+                current, _ = options()
+            except (ApiError, ModelRefusal):
+                # A dialog that opened after the idle read can stop model-options: name the card, if there is one.
+                read_after_switch()
+                raise
+            if (current['id'], current['label']) != (model['id'], model['label']):
+                raise ModelRefusal(f'Model picker reports {self.redact(current["label"])} as current '
+                                   f'after switching to {self.redact(model["label"])}')
+            self.require_width(width)
+
+        try:
+            self.poll(20, lambda: self.idle(self.chat()) or None, 'Claude was not idle before the model check')
+            original, models = options()
+            row['from'] = self.redact(original['label'])
+            target = next((item for item in models if item['id'] != original['id'] and item['label'] != original['label']), None)
+            if target is None:
+                row.update(status='inconclusive', reason='only one model in the picker')
+                return True
+            row['to'] = self.redact(target['label'])
+            switch(target, 'to')
+            switch(original, 'back')
+            row['status'] = 'pass'
+            return True
+        except ModelRefusal as exc:
+            row.update(status='refused', reason=str(exc))
+            try:
+                self.require_owned()
+                screen = self.redact_screen(self.screen(styled=True), self.width())
+                capture = f'{key}.ansi'
+                (self.directory / capture).write_text(screen)
+                row['capture'] = capture
+                if card is None:
+                    try:
+                        chat = self.chat()
+                        card = chat.get('attention') or chat.get('approval')
+                    except CanaryError as capture_error:
+                        self.result['issues'].append(_reason(capture_error))
+                _write(self.directory / f'{key}.json', _redact_card(card or {}, self.redact))
+            except (OSError, subprocess.SubprocessError, ValueError, RuntimeError) as capture_error:
+                self.result['issues'].append(_reason(capture_error))
+            return False
+        except (OSError, subprocess.SubprocessError, ValueError, RuntimeError) as exc:
+            row.update(status='inconclusive', reason=_reason(exc))
+            return False
+        finally:
+            row['seconds'] = round(self.clock() - started, 2)
+            self.save_progress()
 
     def check_ask(self, name, width):
         key = f'{name}-{width}'
@@ -957,12 +1106,7 @@ class Trial:
                 raise CanaryError('Claude changed the requested ask layout')
             return part, ask['questions'][0]
 
-        def check_width():
-            actual = self.width()
-            if actual != width:
-                raise CanaryError(f'pane is {actual} columns')
-
-        check_width()
+        self.require_width(width)
         self.post('message', message=message)
         try:
             # The hook-first bridge (not on main yet) drops wait_seconds and holds every ask: see HOLD.
@@ -994,7 +1138,7 @@ class Trial:
             if str(exc) == 'Question card did not settle' and read_card().get('askBridge'):
                 raise CanaryError(HOLD) from None
             raise
-        check_width()
+        self.require_width(width)
         reason = _card_problem(card, question)
         if reason:
             row.update(status='refused', reason=reason)
@@ -1018,7 +1162,7 @@ class Trial:
                     if self.idle(chat):
                         return True
         self.poll(60, answered, 'Answer did not appear in the transcript or Claude did not return to idle')
-        check_width()
+        self.require_width(width)
         row.update(status='pass')
         return True
 
@@ -1073,7 +1217,7 @@ def _reason(exc):
 
 
 def run(version, *, run=subprocess.run, request=None, clock=time.monotonic, wait=time.sleep, now=time.time,
-        observed=False):
+        observed=False, only=None):
     if not version_of(version):
         raise ValueError('Expected a Claude version such as 2.1.335')
     pid = os.getpid()
@@ -1088,13 +1232,18 @@ def run(version, *, run=subprocess.run, request=None, clock=time.monotonic, wait
             if running:
                 if _alive(running):
                     raise CanaryError('A canary is already running')
+                if only and not running.get('only'):
+                    raise CanaryError('A normal canary needs recovery before starting a developer check')
                 _interrupted(state, now(), run=run)
                 if state['running']:
                     raise CanaryError('could not remove canary pane')
-            _publish_alerts(state)
+            if not only:
+                _publish_alerts(state)
             state['running'] = dict(version=version, pid=pid, started=now(), process_start=_process_start(pid))
+            if only:
+                state['running']['only'] = only
         directory = _result_dir(version, now())
-        result = _result(version, directory)
+        result = _result(version, directory, only=only)
         state['running'].update(session=name, work=str(work), directory=directory.name, result=result)
         _save(state)
 
@@ -1106,6 +1255,8 @@ def run(version, *, run=subprocess.run, request=None, clock=time.monotonic, wait
         if trial.request is None:
             trial.request = _connection()
         trial.start()
+        if only == 'model':
+            trial.prime_model()
         for width in WIDTHS:
             if not trial.check_width(width):
                 break
@@ -1122,7 +1273,7 @@ def run(version, *, run=subprocess.run, request=None, clock=time.monotonic, wait
         else:
             result['issues'].append(_cleanup_issue(name))
         with _state() as state:
-            _finish(state, result, directory, now(), cleanup_pending=not closed)
+            _finish(state, result, directory, now(), cleanup_pending=not closed, only=only)
     return result
 
 
@@ -1131,6 +1282,7 @@ def main(argv=None):
     commands = parser.add_subparsers(dest='command', required=True)
     runner = commands.add_parser('run')
     runner.add_argument('--version', required=True)
+    runner.add_argument('--only', choices=('model',))
     for command in ('status', 'enable', 'disable'):
         commands.add_parser(command)
     args = parser.parse_args(argv)
@@ -1139,8 +1291,9 @@ def main(argv=None):
     try:
         if args.command == 'run':
             paths.SCOPE_TMUX = bool(os.environ.get('INVOCATION_ID'))
-            result = run(args.version, observed=os.environ.get('TETHER_CANARY_OBSERVED') == '1')
-            if result is not None and os.environ.get('TETHER_CANARY_OBSERVED') != '1':
+            observed = not args.only and os.environ.get('TETHER_CANARY_OBSERVED') == '1'
+            result = run(args.version, observed=observed, only=args.only)
+            if result is not None and not observed:
                 print(json.dumps(result, indent=2, ensure_ascii=False))
             return int(not result or result['result'] != 'pass')
         if args.command == 'status':

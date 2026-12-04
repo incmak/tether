@@ -143,7 +143,8 @@ REFUSED = {
         'suggest-groups', 'suggest-name', 'tab-brief', 'task-models', 'tmux-sessions', 'type', 'unqueue',
         'task-tree/answer', 'task-tree/close', 'task-tree/done', 'task-tree/move',
         # These access live browsers, host services, login flows, or external workers.
-        'accounts/refresh', 'accounts/switch', 'antigravity-provider', 'browser/ack', 'browser/agents', 'browser/agents/setup',
+        'accounts/add-token', 'accounts/refresh', 'accounts/switch', 'antigravity-provider', 'browser/ack', 'browser/agents',
+        'browser/agents/setup',
         'browser/ask/dismiss', 'browser/close', 'browser/device', 'browser/extension/pair',
         'browser/extension/revoke', 'browser/history', 'browser/input', 'browser/navigate',
         'browser/new', 'browser/show', 'browser/signed/allow', 'browser/signed/deny',

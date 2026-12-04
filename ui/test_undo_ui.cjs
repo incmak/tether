@@ -142,7 +142,7 @@ async function main() {
     await page.emulateMedia({ colorScheme: 'light', reducedMotion: 'no-preference' })
     await open(1280, 900)
     check('toast region is a polite live region', await region.getAttribute('aria-live') === 'polite' && await region.getAttribute('role') === 'status')
-    const historyUndo = page.locator('.app-rail .history-buttons [aria-label^="Undo: "]')
+    const historyUndo = page.locator('.desktop-top-lead .history-buttons [aria-label^="Undo: "]')
     await historyUndo.waitFor()
     check('rail shows Undo with the next step', (await historyUndo.getAttribute('aria-label')) === 'Undo: Moved tab `Docs pass` to stack `API`', await historyUndo.getAttribute('aria-label'))
 
@@ -217,7 +217,7 @@ async function main() {
     check('⌘Z does nothing while a confirm box (alertdialog) is open', posts.length === sent)
 
     // The rail Redo button, then History with a refused older step.
-    await page.locator('.app-rail .history-buttons [aria-label^="Redo"]').click()
+    await page.locator('.desktop-top-lead .history-buttons [aria-label^="Redo"]').click()
     await dialog.waitFor({ state: 'visible' })
     await dialog.getByRole('button', { name: 'Cancel' }).click()
     Object.assign(entries[1], { state: 'done', refuse: 'Tab `Docs pass` moved to another stack since.' })
@@ -266,7 +266,7 @@ async function main() {
     const STEP = 'Moved tab `Docs pass` to stack `API`'
     const menuRow = name => page.locator('dialog.command-menu [role="option"]').filter({ hasText: name })
     const openMenu = async words => { await away(); await page.keyboard.press(`${mod}+k`); await page.locator('dialog.command-menu input').fill(words) }
-    await page.waitForFunction(() => document.querySelector('.app-rail .history-buttons [aria-label^="Undo: "]'))
+    await page.waitForFunction(() => document.querySelector('.desktop-top-lead .history-buttons [aria-label^="Undo: "]'))
     await openMenu('undo')
     check('command menu offers Undo with the step', await menuRow(`Undo: ${STEP}`).count() === 1 && await menuRow('Undo history').count() === 1, (await page.locator('dialog.command-menu [role="option"]').allTextContents()).join(' | '))
     check('command menu offers no Redo when nothing is undone', await menuRow('Redo: ').count() === 0)
@@ -275,7 +275,7 @@ async function main() {
     await page.waitForFunction(() => document.querySelector('.undo-toast')?.textContent?.includes('Undid'))
     check('the command menu Undo entry undoes the newest step', posts.length === sentBefore + 1 && posts.at(-1).action === 'undo' && entries[1].state === 'undone', JSON.stringify(posts.at(-1)))
     check('the command menu closes after Undo', await page.locator('dialog.command-menu').count() === 0)
-    await page.waitForFunction(() => document.querySelector('.app-rail .history-buttons [aria-label^="Redo: "]'))
+    await page.waitForFunction(() => document.querySelector('.desktop-top-lead .history-buttons [aria-label^="Redo: "]'))
     await openMenu('redo')
     await menuRow(`Redo: ${STEP}`).click()
     await page.waitForFunction(() => document.querySelector('.undo-toast')?.textContent?.includes('Redid'))

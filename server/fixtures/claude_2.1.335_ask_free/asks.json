@@ -1,0 +1,24 @@
+{
+ "budget": [
+  {
+   "question": "B528 (Friday intent misses) wants to run live Friday eval tests, which cost API money. Its plan costs about $6 on the Friday service account: a before/after check, a full baseline, prompt tuning and a final pass. Which budget cap do you approve?",
+   "header": "B528 budget",
+   "multiSelect": false,
+   "options": [
+    {
+     "label": "$10 cap (Recommended)",
+     "description": "Covers the plan with room for one rerun."
+    },
+    {
+     "label": "$3 cap",
+     "description": "Before/after check and one baseline only."
+    },
+    {
+     "label": "No live runs",
+     "description": "Use recorded fixtures only."
+    }
+   ]
+  }
+ ],
+ "typed": "which api will it use? is it gemini or something"
+}

@@ -1,5 +1,6 @@
 import unittest_isolated  # noqa: F401  (B290: isolate before fixtures)
 import io
+from itertools import count
 import json
 """Checks for session creation, shell input, and pre-conversation trust dialogs."""
 import os
@@ -202,10 +203,20 @@ class ReviewDraftTests(unittest.TestCase):
     def test_multiline_submit_preserves_preexisting_stash_only_for_review(self):
         for review, expected_enters in ((True, 1), (False, 2)):
             with self.subTest(review=review):
-                self.draft.side_effect = [[], [], ['a person stashed this earlier'], []]
                 self.run.reset_mock()
+                self.draft.return_value = []
+
+                def run(args, **kwargs):
+                    if args[1] == 'paste-buffer':
+                        self.draft.return_value = self.message.splitlines()
+                    elif args[-1] == 'Enter':
+                        self.draft.return_value = ([] if self.draft.return_value == ['a person stashed this earlier']
+                                                   else ['a person stashed this earlier'])
+                    return subprocess.CompletedProcess(args, 0, stdout='')
+
+                self.run.side_effect = run
                 with patch.object(terminal, 'leave_scrollback'), \
-                        patch.object(terminal, 'capture', return_value=''):
+                        own_time(terminal, monotonic=count(step=.05).__next__):
                     terminal.submit(dict(self.entry, **({'_review': True} if review else {})),
                                     self.message, self.run)
                 enters = [call for call in self.run.call_args_list if call.args[0][-1] == 'Enter']
@@ -597,7 +608,7 @@ class DraftHandlingTests(unittest.TestCase):
 
     def setUp(self):
         self.enterContext(patch.object(terminal, 'verify'))
-        self.enterContext(own_time(terminal, sleep=Mock()))
+        self.enterContext(own_time(terminal, sleep=Mock(), monotonic=count(step=.05).__next__))
 
     def test_existing_draft_blocks_send_with_draft_error(self):
         pane = FakeClaudePane('push it')
@@ -1941,7 +1952,7 @@ class SmallPanePromptTests(unittest.TestCase):
                         terminal.prompt_draft(entry, run)
                     self.assertNotIsInstance(caught.exception, terminal.PaneTooSmall)
 
-    def test_guarded_controls_preserve_the_small_pane_error_without_writes(self):
+    def test_guarded_controls_preserve_the_small_pane_error_without_typing(self):
         entry = {'id': '%1', 'agent': 'claude'}
         with patch.object(terminal, 'verify'), patch.object(terminal, 'leave_scrollback'):
             for action in (lambda run: terminal.empty_prompt(entry, run),
@@ -1950,19 +1961,27 @@ class SmallPanePromptTests(unittest.TestCase):
                            lambda run: terminal.unqueue(entry, run=run),
                            lambda run: terminal.submit(entry, 'hello', run=run)):
                 run, _ = self.run_pane()
+                def input_run(argv, **kwargs):
+                    if argv[1] in ('load-buffer', 'delete-buffer'):
+                        return subprocess.CompletedProcess(argv, 0, stdout='')
+                    return run(argv, **kwargs)
+
                 with self.assertRaises(terminal.PaneTooSmall):
-                    action(run)
+                    action(input_run)
 
     def test_pane_that_shrinks_after_enter_preserves_the_small_pane_error(self):
         entry = {'id': '%1', 'agent': 'claude'}
         small_run, _ = self.run_pane()
         commands = []
-        entered = False
+        pasted = entered = False
         def run(argv, **kwargs):
-            nonlocal entered
+            nonlocal pasted, entered
             commands.append(argv[1])
             if argv[1] == 'capture-pane' and not entered:
-                return subprocess.CompletedProcess(argv, 0, stdout='reply\n────\n❯\n────\n')
+                draft = ' hello' if pasted else ''
+                return subprocess.CompletedProcess(argv, 0, stdout=f'reply\n────\n❯{draft}\n────\n')
+            if argv[1] == 'paste-buffer':
+                pasted = True
             if argv[1] == 'send-keys':
                 entered = True
             if argv[1] in ('load-buffer', 'paste-buffer', 'send-keys', 'delete-buffer'):
@@ -1973,7 +1992,7 @@ class SmallPanePromptTests(unittest.TestCase):
             with self.assertRaises(terminal.PaneTooSmall):
                 terminal.submit(entry, 'hello', run=run)
         self.assertEqual(commands.count('send-keys'), 1)
-        self.assertEqual(commands[-1], 'delete-buffer')
+        self.assertNotIn('delete-buffer', commands)  # The successful paste already removed the buffer.
 
     def test_real_tmux_short_pane_on_private_socket(self):
         private = private_tmux(self, 'tsp-')
@@ -2038,7 +2057,7 @@ class PickerEnterTests(unittest.TestCase):
 
     def setUp(self):
         self.enterContext(patch.object(terminal, 'verify'))
-        self.enterContext(own_time(terminal, sleep=Mock()))
+        self.enterContext(own_time(terminal, sleep=Mock(), monotonic=count(step=.05).__next__))
 
     def run_pane(self, after_enter):
         state = {'enters': 0, 'screen': 'history\n' + '─' * 8 + '\n❯\xa0\n' + '─' * 8}
@@ -2548,7 +2567,7 @@ class ModelPickerTests(unittest.TestCase):
                 expected = {'id': row, 'selected': wanted.title(), 'model_label': 'GPT-6.2-Sol'}
                 if wanted == 'medium':
                     self.assertEqual(model_picker.confirm_choice(entry, expected, wanted, run, lambda _: None),
-                                     'Model changed to gpt-6.2-sol medium for this session only')
+                                     {'applied': True, 'message': 'Model changed to gpt-6.2-sol medium for this session only'})
                 else:
                     with self.assertRaisesRegex(model_picker.PickerError, r'^The terminal confirmed a different effort\.'):
                         model_picker.confirm_choice(entry, expected, wanted, run, lambda _: None)
@@ -3293,6 +3312,82 @@ class ModelPickerTests(unittest.TestCase):
                             model_picker.apply(entry, '1', run=run, sleep=lambda _: None)
                 self.assertEqual(keys, ['s'])
 
+    def switch_frames(self, width):
+        folder = Path(__file__).with_name('fixtures') / 'claude_2.1.336_model_switch'
+        dialog, receipt = (terminal.ANSI_SGR.sub('', (folder / name).read_text()) for name in
+                           (f'switch-{width}.ansi', 'receipt-120.ansi'))
+        picker = '▔' + self.screen(self.CLAUDE_MODEL).split('▔', 1)[1]
+        picker = picker.replace('    3.  Fable', '  ❯ 3.  Fable').replace('  ❯ 5.  Haiku', '    5.  Haiku')
+        return dialog.split('▔', 1)[0] + picker, dialog, receipt
+
+    def test_claude_confirms_model_switch_and_waits_for_the_receipt(self):
+        import model_picker
+        entry = {'id': '%1', 'agent': 'claude', 'agent_version': '2.1.336'}
+        for width, effort in ((120, None), (47, None), (120, 'high'), (47, 'high')):
+            with self.subTest(width=width, effort=effort), patch.object(model_picker, 'open_picker'):
+                picker, dialog, receipt = self.switch_frames(width)
+                effort_frames = (picker.replace('Medium effort (default)', 'High effort'),) if effort else ()
+                run, keys = self.replay_picker(picker, *effort_frames, dialog, receipt)
+                self.assertEqual(model_picker.apply(entry, '3', effort, run=run, sleep=lambda _: None), {
+                    'applied': True,
+                    'message': 'Set model to Fable 5.2 for this session only',
+                    'note': 'Claude re-reads the whole conversation on the next reply.',
+                })
+                self.assertEqual(keys, ['Right', 's', 'Enter'] if effort else ['s', 'Enter'])
+
+    def replay_slow_escape(self, picker, dialog, stale_reads):
+        """Frames by key count, except that the dialog stays drawn for `stale_reads` reads after the first Escape."""
+        keys, reads = [], []
+
+        def run(argv, **kwargs):
+            if argv[1] == 'send-keys':
+                keys.append(argv[-1])
+                return subprocess.CompletedProcess(argv, 0, stdout='')
+            if keys == ['s', 'Escape']:
+                reads.append(1)
+                text = dialog if len(reads) <= stale_reads else picker
+            else:
+                text = {0: picker, 1: dialog}.get(len(keys), '  ⎿  Kept model as Opus 5.5\n❯\n')
+            return subprocess.CompletedProcess(argv, 0, stdout=text)
+
+        return run, keys
+
+    def test_claude_cancels_a_switch_to_a_different_model_then_closes_the_picker(self):
+        import model_picker
+        entry = {'id': '%1', 'agent': 'claude', 'agent_version': '2.1.336'}
+        picker, dialog, _ = self.switch_frames(120)
+        # Esc on the dialog returns to the picker (2.1.336, live), but the dialog can still be drawn on the next
+        # reads. The picker must be closed after it shows, not left open.
+        run, keys = self.replay_slow_escape(picker, dialog.replace('Fable 5.2', 'Opus 5.5'), stale_reads=3)
+        with patch.object(model_picker, 'open_picker'), self.assertRaises(model_picker.PickerError) as error:
+            model_picker.apply(entry, '3', run=run, sleep=lambda _: None)
+        self.assertEqual(str(error.exception), 'Claude asked to switch to Opus 5.5, not Fable 5.2. Nothing changed.')
+        self.assertEqual(keys, ['s', 'Escape', 'Escape'])
+
+    def test_claude_cancel_says_when_the_dialog_does_not_close(self):
+        import model_picker
+        entry = {'id': '%1', 'agent': 'claude', 'agent_version': '2.1.336'}
+        picker, dialog, _ = self.switch_frames(120)
+        run, keys = self.replay_slow_escape(picker, dialog.replace('Fable 5.2', 'Opus 5.5'), stale_reads=10 ** 6)
+        with patch.object(model_picker, 'open_picker'), self.assertRaisesRegex(model_picker.PickerError, 'the dialog may still be open'):
+            model_picker.apply(entry, '3', run=run, sleep=lambda _: None)
+        self.assertEqual(keys, ['s', 'Escape'])
+
+    def test_claude_refuses_a_partial_model_switch_dialog(self):
+        import model_picker
+        entry = {'id': '%1', 'agent': 'claude', 'agent_version': '2.1.336'}
+        picker, dialog, _ = self.switch_frames(120)
+        for edited in (dialog.replace('Esc to cancel', 'Esc to exit'),
+                       dialog.replace('  ❯ 1.', '    1.').replace('    2.', '  ❯ 2.'),
+                       dialog.replace('Switching to Fable 5.2', 'Switching to Opus 5.5'),
+                       dialog.replace('Switch model?', 'Apply model?'),
+                       dialog.replace('    2. No, go back', '    2. No, go back\n    3. Change later')):
+            with self.subTest(dialog=edited.split('▔')[-1]), patch.object(model_picker, 'open_picker'):
+                run, keys = self.replay_picker(picker, edited)
+                with self.assertRaisesRegex(model_picker.PickerError, r'Could not confirm the model change.*2\.1\.336'):
+                    model_picker.apply(entry, '3', run=run, sleep=lambda _: None)
+                self.assertEqual(keys, ['s'])
+
     def test_claude_apply_rejects_failure_and_unknown_receipts(self):
         import model_picker
         entry = {'id': '%1', 'agent': 'claude'}
@@ -3420,8 +3515,9 @@ class ModelPickerTests(unittest.TestCase):
                         return subprocess.CompletedProcess(argv, 0, stdout=frame)
 
                     with patch.object(model_picker, 'open_picker'):
-                        with self.assertRaisesRegex(model_picker.PickerError,
-                                                    r'^Could not confirm the model change\. Check the terminal view\.$'):
+                        error = r'^Could not confirm the model change\. Check the terminal view\.'
+                        suffix = r' .*Claude Code.*2\.1\.336\.$' if agent == 'claude' else '$'
+                        with self.assertRaisesRegex(model_picker.PickerError, error + suffix):
                             model_picker.apply(entry, model, run=run, sleep=lambda _: None)
                     self.assertEqual(keys, ['Enter', 's'] if agent == 'codex' else [confirm_key])
 

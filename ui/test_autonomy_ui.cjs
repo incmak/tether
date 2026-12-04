@@ -4,6 +4,7 @@ const http = require('node:http')
 const fs = require('node:fs/promises')
 const path = require('node:path')
 const { getBrowser, serveLocal, shotsDir, prefsStore } = require('./browser_test_helper.cjs')
+const { desktopLinux, tabletDesktopSite, assertBrowserIdentity } = require('./android_browser_test_helper.cjs')
 
 const DIST = path.resolve(process.env.DIST || path.join(__dirname, 'dist'))
 const SHOTS = shotsDir('guided-setup')
@@ -88,7 +89,8 @@ async function main() {
     })
     await new Promise((resolve, reject) => { server.once('error', reject); server.listen(0, '127.0.0.1', resolve) })
     const origin = `http://localhost:${server.address().port}`  // a secure context with a valid WebAuthn rp id
-    browser = await getBrowser()
+    // The tablet case overrides navigator.platform. The shared browser keeps the reduced value and denies context CDP sessions.
+    browser = await getBrowser({ local: true })
     const context = browser.contexts()[0]
     if (!context || context.pages().length >= 3) throw new Error('Shared browser has no context or already has three tabs')
     page = await context.newPage()
@@ -220,6 +222,7 @@ async function main() {
       })
       check(`${width}px AskChips posts opened once and only when visible and focused`, JSON.stringify(opened) === '["visible"]', JSON.stringify(opened))
     }
+    const cdp = await context.newCDPSession(page)
     for (const [width, height] of sizes) {
       const at = `${width}px`
       autonomy = { ...autonomy, global: 2, level: 2, reviewers: { critical: auto, normal: auto, light: auto }, advisor: advisorDefault() }
@@ -227,7 +230,10 @@ async function main() {
       keys = []
       const first = posts.length
       await page.setViewportSize({ width, height })
+      const identity = width < 800 ? tabletDesktopSite : desktopLinux
+      await cdp.send('Emulation.setUserAgentOverride', identity)
       await page.goto(`${origin}/chat/`, { waitUntil: 'load' })
+      await assertBrowserIdentity(page, identity)
       // The urgent ask opens the deck by itself.
       const deck = page.locator('dialog.action-deck')
       await deck.waitFor()
@@ -273,6 +279,8 @@ async function main() {
       await page.getByRole('button', { name: 'Add passkey' }).click()
       await page.getByText('Passkey added.', { exact: false }).waitFor()
       check(`${at} passkey enrolled`, keys.length === 1 && keys[0].id === 'cred-1', JSON.stringify(keys))
+      const passkeyDevice = identity === tabletDesktopSite ? 'Android' : 'Computer'
+      check(`${at} passkey name starts with ${passkeyDevice}`, keys[0]?.name.startsWith(`${passkeyDevice} · `), keys[0]?.name)
       // The count comes from the passkey list, read again after the add.
       check(`${at} passkey count shows`, await page.getByText('1 passkey approves changes').waitFor({ timeout: 5000 }).then(() => true, () => false))
       check(`${at} hook preview shows the command`, (await page.locator('.setup-review pre').innerText()).includes('autonomy.py hook'))

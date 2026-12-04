@@ -22,6 +22,7 @@ export type AgentTurn = 'listening' | 'thinking' | 'speaking'
 export type ToolResult = Record<string, unknown>
 export type ToolHandler = (args: Record<string, unknown>) => Promise<ToolResult>
 export const UNBOUND_APPROVAL = 'Friday could not check which request you meant. Nothing was decided.'
+export const UNBOUND_SEND = 'This send has no confirmed chat. Nothing was sent.'
 export interface AgentMetrics { turn: number; stop_to_first_audio: number; stt: number; llm_ttft: number; tts_ttfb: number }
 // Speech order (B347, Mak's design Q9): answers to Mak first, then the thinking chat ('plan'), then all other news in
 // arrival order. 'now' is the old approval level; the server files it with the other news.
@@ -329,7 +330,7 @@ export class FridayAgent {
   }
   state(chats: AgentChats) {
     const { approvals, ...state } = chats
-    this.send('state', this.hasApprovalBinding() ? { ...state, approvals } : state)
+    this.send('state', { ...state, send_binding: true, ...(this.hasApprovalBinding() ? { approvals } : {}) })
   }
   event(event: AgentEvent) { this.send('event', event) }
   say(text: string, priority?: SayPriority) { this.send('say', priority ? { text, priority } : { text }) }

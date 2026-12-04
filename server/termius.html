@@ -14,6 +14,7 @@
 <main id="screen" role="tabpanel" aria-label="Active terminal"><p id="empty">Loading tmux sessions…</p></main>
 <p id="status" role="status">Connecting…</p>
 <div id="manager" class="veil" hidden><dialog open aria-labelledby="manager-title"><h2 id="manager-title">Tmux sessions</h2><div id="session-list"></div><form id="create-form"><input id="new-name" name="name" maxlength="64" pattern="[A-Za-z0-9][A-Za-z0-9_-]*" placeholder="New session name" autocomplete="off" required><button id="create-button" class="control primary" type="submit">New</button><button id="close-manager" class="control" type="button">Done</button></form><p id="manager-error" role="status"></p></dialog></div>
+<script src="/mobile/terminal-ime.js"></script>
 <script src="/mobile/termius.js"></script>
 </body>
 </html>

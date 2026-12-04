@@ -79,7 +79,7 @@ function lazyImportGuards() {
     .map(file => lazySites(parse(relative(root, file), readFileSync(file, 'utf8'))))
   const bad = scans.flatMap(scan => scan.bad)
   assert.equal(bad.length, 0, `Wrap lazy imports in loadLazyModule before export mapping:\n${bad.join('\n')}`)
-  assert.equal(scans.reduce((total, scan) => total + scan.good, 0), 8, 'guarded lazy sites')
+  assert.equal(scans.reduce((total, scan) => total + scan.good, 0), 9, 'guarded lazy sites')
 
   const examples = [
     "lazy(() => import('./X'))",
@@ -88,7 +88,7 @@ function lazyImportGuards() {
   for (const text of examples) {
     assert.deepEqual(lazySites(parse('unguarded.ts', text)), { good: 0, bad: ['unguarded.ts:1'] })
   }
-  console.log('UI B511: all 8 lazy sites guard their imports, and both bare import examples fail the check')
+  console.log('UI B511: all 9 lazy sites guard their imports, and both bare import examples fail the check')
 }
 
 function fakeDocument(files, prefetch = true) {

@@ -1116,6 +1116,8 @@ button.live-chip:active { background: var(--line); }
 .account-login input { font-size: 16px; }
 .account-login .usage-account, .account-login .hint, .account-login .error { margin: 0; }
 .account-login form > .login-warning { margin: 0 0 14px; color: var(--text); }
+.account-login .login-saving { display: flex; align-items: center; gap: 8px; }
+.account-login form > .hint { margin: -8px 0 16px; }
 .saved-accounts { width: 100%; display: grid; gap: 10px; }
 .saved-accounts ul { list-style: none; margin: 0; padding: 0; display: grid; gap: 6px; }
 .saved-accounts li { display: flex; align-items: center; gap: 10px; min-height: 52px; padding: 8px 10px 8px 12px; border: 1px solid var(--line); border-radius: var(--radius-sm); }
@@ -1191,7 +1193,7 @@ button.live-chip:active { background: var(--line); }
 .notice-card.error .notice-icon { color: var(--error); }
 .notice-icon { flex: none; display: grid; place-items: center; height: 24px; }
 .notice-text { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.notice-card.open .notice-text { white-space: normal; overflow-wrap: anywhere; }
+.notice-card.open .notice-text, .notice-card.wrap .notice-text { white-space: normal; overflow-wrap: anywhere; }
 .notice-card.open .notice-button[aria-expanded] svg { transform: rotate(180deg); }
 .notice-button { flex: none; display: grid; place-items: center; width: 32px; height: 24px; margin: 0; padding: 0; border: 0; border-radius: var(--radius); background: none; color: var(--muted); }
 .notice-button { position: relative; min-width: 0; min-height: 0; }
@@ -1361,9 +1363,31 @@ button.live-chip:active { background: var(--line); }
 /* A source or log file from a reply: read-only, opens at the named line. Full screen on a phone, a large card on desktop. */
 .text-viewer { position: fixed; inset: 0; width: 100vw; height: 100dvh; max-width: none; max-height: none; margin: 0; padding: 0; border: 0; border-radius: 0; display: none; flex-direction: column; }
 .text-viewer[open] { display: flex; }
-.text-viewer-head { display: flex; align-items: center; gap: 12px; padding: max(12px, env(safe-area-inset-top)) 12px 10px 18px; border-bottom: 1px solid var(--line); }
-.text-viewer-title { min-width: 0; flex: 1; }
-.text-viewer-title h2 { margin: 0; font-size: 16px; font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+/* Header: name and path, then the tools, then Close. It never wraps: a narrow viewer moves the tools to a second row.
+   Every button keeps its icon and a visible label. */
+.text-viewer { container: text-viewer / inline-size; }
+.text-viewer-head { display: grid; grid-template-columns: minmax(0, 1fr) auto auto; grid-template-areas: "title tools close"; align-items: center; gap: 8px 12px; padding: max(12px, env(safe-area-inset-top)) 12px 12px 20px; border-bottom: 1px solid var(--line); background: var(--surface); }
+.text-viewer-title { grid-area: title; min-width: 0; }
+.text-viewer-title h2 { margin: 0; font-size: 15px; font-weight: 600; line-height: 1.35; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.text-viewer-tools { grid-area: tools; display: flex; align-items: center; gap: 8px; min-width: 0; }
+.text-viewer-actions { display: flex; align-items: center; gap: 4px; }
+.text-viewer-actions svg { width: 16px; height: 16px; flex: none; }
+.text-viewer-close { grid-area: close; }
+.text-viewer-tools:has(> *) + .text-viewer-close { position: relative; margin-left: 1px; }
+.text-viewer-tools:has(> *) + .text-viewer-close::before { content: ""; position: absolute; left: -7px; top: 6px; bottom: 6px; width: 1px; background: var(--line); }
+@container text-viewer (max-width: 599px) {
+  .text-viewer-head { grid-template-columns: minmax(0, 1fr) auto; grid-template-areas: "title close" "tools tools"; padding-left: 16px; padding-bottom: 10px; }
+  .text-viewer-tools:empty { display: none; }
+  .text-viewer-head:has(> .text-viewer-tools:empty) { row-gap: 0; }
+  .text-viewer-tools:has(> *) + .text-viewer-close::before { display: none; }
+  .text-viewer-actions { margin-left: auto; }
+  /* No view switch and at most one action fit beside the title: keep one row. */
+  .text-viewer-head:not(:has(.view-switch, .primary, .secondary, .text-viewer-actions > :nth-child(2))) { grid-template-columns: minmax(0, 1fr) auto auto; grid-template-areas: "title tools close"; row-gap: 0; }
+}
+@container text-viewer (max-width: 399px) {
+  /* "Show in Files" reads "Files"; the hidden words stay in the accessible name. */
+  .text-viewer-actions .tool-label-long { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
+}
 .text-viewer-title h2 span { color: var(--muted); font-weight: 400; }
 .text-viewer-title p { margin: 2px 0 0; color: var(--muted); font-size: 12px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; direction: rtl; text-align: left; }
 .text-viewer-body { flex: 1; overflow: auto; background: var(--bg); padding-bottom: env(safe-area-inset-bottom); }
@@ -1375,6 +1399,7 @@ button.live-chip:active { background: var(--line); }
 .text-viewer-skip { display: block; padding: 6px 16px; color: var(--muted); font-style: italic; }
 .text-viewer-note { margin: 24px 18px; color: var(--muted); font-size: 14px; }
 .text-viewer-note[role="alert"] { color: var(--error); }
+.text-viewer-note > p { margin: 0 0 10px; }
 /* Preview and Source switch (Markdown files only), and the rendered Markdown. The document keeps a reading width. */
 .view-switch { display: flex; gap: 2px; padding: 2px; border-radius: var(--radius); background: var(--hover); flex-shrink: 0; }
 .view-switch button { height: var(--control-sm); padding: 0 10px; border-radius: var(--radius-sm); color: var(--muted); font-size: 13px; font-weight: 500; }
@@ -1382,7 +1407,6 @@ button.live-chip:active { background: var(--line); }
 .view-switch button[aria-pressed="true"] { background: var(--surface); color: var(--text); box-shadow: 0 0 0 1px var(--line), 0 1px 2px #0000001f; }
 .view-switch button:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
 /* Office viewer: sheet tabs, a spreadsheet grid with sticky headers, Word pages and slides on the page background. */
-.office-viewer .text-viewer-head a.icon-button { color: inherit; }
 .office-tabs { display: flex; gap: 2px; padding: 6px 12px; overflow-x: auto; border-bottom: 1px solid var(--line); scrollbar-width: none; flex-shrink: 0; }
 .office-tabs button { height: var(--control-sm); padding: 0 12px; border-radius: var(--radius-sm); color: var(--muted); font-size: 13px; font-weight: 500; white-space: nowrap; }
 .office-tabs button:hover { color: var(--text); background: var(--hover); }
@@ -1421,6 +1445,8 @@ button.live-chip:active { background: var(--line); }
 .text-viewer-doc ol { list-style: decimal; }
 .text-viewer-doc li { margin: 4px 0; }
 .text-viewer-doc li > ul, .text-viewer-doc li > ol { margin: 4px 0; }
+.text-viewer-doc details { margin: 0 0 14px; }
+.text-viewer-doc summary { cursor: pointer; font-weight: 600; }
 .text-viewer-doc li:has(> input[type="checkbox"]) { list-style: none; margin-left: -22px; }
 .text-viewer-doc li > input[type="checkbox"] { margin: 0 8px 0 0; vertical-align: -1px; }
 .text-viewer-doc a { color: var(--accent-ink); text-decoration: underline; text-underline-offset: 2px; }

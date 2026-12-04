@@ -16,7 +16,6 @@ export const WIDTH = { min: 180, max: 640 }
 export const HEIGHT = { min: 80 }
 /** The rail's width in screens.css, and its width as a layout's icon bar (data-activity in layouts.css). */
 export const RAIL_WIDTH = 60
-export const RAIL_NARROW = 48
 /** The chat keeps this much room if the panel floors fit. Dragging cannot take room below it. */
 export const CHAT_MIN = 320
 

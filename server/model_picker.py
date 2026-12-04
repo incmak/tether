@@ -9,6 +9,8 @@ import re
 import subprocess
 import time
 from collections import Counter
+
+import choice_state
 import detection_rules
 import paths
 
@@ -656,14 +658,14 @@ CLAUDE_LIST_CHANGED = 'The Claude model list or selection changed unexpectedly. 
 CHECKED_CLAUDE_PICKER = '2.1.332'
 
 
-def claude_picker_error(entry, message=CLAUDE_LIST_CHANGED):
+def claude_picker_error(entry, message=CLAUDE_LIST_CHANGED, *, checked=CHECKED_CLAUDE_PICKER):
     from terminal_input import _agent_version
 
     version = _agent_version(entry)
     if version:
         return PickerError(f'{message} Claude Code {version} may have changed the model picker.')
     return PickerError(f'{message} A newer Claude Code version may have changed the model picker. '
-                       f'Tether checked version {CHECKED_CLAUDE_PICKER}.')
+                       f'Tether checked version {checked}.')
 
 
 def claude_window(entry, lines):
@@ -996,6 +998,11 @@ CONFIRMATION = detection_rules.pattern('common', 'MODEL_CONFIRMATION')
 CONFIRMED_MODEL = re.compile(r'(?:set model to|model (?:set|changed) to|changed model to|kept model as)\s+(\S.*)', re.I)
 FAILED_CONFIRMATION = re.compile(r'^(?:could not|failed|error)\b', re.I)
 CLAUDE_RECEIPT_SCOPE = re.compile(r' (?:for this session only|and saved as your default(?: for new sessions)?)$')
+CLAUDE_SWITCH_BODY = re.compile(
+    r'Your next response will be slower and use more tokens '
+    r'This conversation is cached for the current model\. Switching to (\S.*?) means the full history gets re-read\.'
+)
+CLAUDE_SWITCH_NOTE = 'Claude re-reads the whole conversation on the next reply.'
 CODEX_RECEIPT_SCOPE = re.compile(r' (?:for this session only|and saved as your default)$')
 RECEIPT_LEVELS = '|'.join(ORDER)
 RECEIPT_EFFORT = {
@@ -1075,6 +1082,17 @@ def recent(text, count=16):
     return text
 
 
+def claude_switch_model(screen):
+    menu = choice_state.claude_confirm_menu(screen)
+    if not menu or menu['title'] != 'Switch model?' or not (body := CLAUDE_SWITCH_BODY.fullmatch(menu['body'])):
+        return None
+    model = body[1]
+    if [(row['text'], row['selected']) for row in menu['options']] == [(f'Yes, switch to {model}', True),
+                                                                       ('No, go back', False)]:
+        return model
+    return None
+
+
 def confirm_choice(entry, expected, effort, run, sleep, *, active=False):
     agent = entry['agent']
     before = visible(entry, run)
@@ -1105,7 +1123,24 @@ def confirm_choice(entry, expected, effort, run, sleep, *, active=False):
 
     # Claude and Codex use s for this session only, like the page promises.
     press(entry, 'Enter' if agent == 'antigravity' else 's', run=run)
+    result = {'applied': True}
     for screen in screen_reads(entry, run, sleep, COMMAND_TIMEOUT):
+        if agent == 'claude' and 'note' not in result and (switch_model := claude_switch_model(screen)):
+            if normalized_label(switch_model) != normalized_label(model_label):
+                # Esc cancels the dialog and returns to the picker (checked live on 2.1.336). Wait for the picker, so
+                # apply()'s close() sees it and closes it; a lone Escape can take a moment to redraw.
+                press(entry, 'Escape', run=run)
+                back = wait_screen(entry, lambda text: picker_open(agent, text) and not claude_switch_model(text),
+                                   run, sleep, REDRAW_TIMEOUT)
+                if back is None:
+                    raise PickerError(f'Claude asked to switch to {switch_model}, not {model_label}. Tether cancelled '
+                                      'it, but the dialog may still be open. Check the terminal view.')
+                raise PickerError(f'Claude asked to switch to {switch_model}, not {model_label}. Nothing changed.')
+            # Receipts already visible in the dialog are history. Require a new receipt after Enter.
+            previous |= Counter(confirmation_lines(screen))
+            press(entry, 'Enter', run=run)
+            result['note'] = CLAUDE_SWITCH_NOTE
+            continue
         if message := confirmation(screen):
             if not CONFIRMED_MODEL.fullmatch(message):
                 raise PickerError(f'The terminal said: {message}')
@@ -1113,8 +1148,11 @@ def confirm_choice(entry, expected, effort, run, sleep, *, active=False):
                 if confirmation_matches(agent, message, model_label):
                     raise PickerError('The terminal confirmed a different effort. Check the terminal view.')
                 raise PickerError('The terminal confirmed a different model. Check the terminal view.')
-            return message
-    raise PickerError('Could not confirm the model change. Check the terminal view.')
+            return {**result, 'message': message}
+    message = 'Could not confirm the model change. Check the terminal view.'
+    if agent == 'claude':
+        raise claude_picker_error(entry, message, checked='2.1.336')
+    raise PickerError(message)
 
 
 def apply(entry, model, effort=None, confirm=True, run=subprocess.run, sleep=time.sleep, *, label=None, active=False):
@@ -1126,6 +1164,6 @@ def apply(entry, model, effort=None, confirm=True, run=subprocess.run, sleep=tim
         result = APPLY[entry['agent']](entry, model, effort, run, sleep, label=label, active=active)
         if not confirm:
             return {key: value for key, value in result.items() if key not in ('id', 'model_label', 'kind')}
-        return {'applied': True, 'message': confirm_choice(entry, result, effort, run, sleep, active=active)}
+        return confirm_choice(entry, result, effort, run, sleep, active=active)
     finally:
         close(entry, run, sleep)
