@@ -268,6 +268,8 @@ class World:
             raise canary.ApiError('/mobile/api/' + endpoint, 409, hold=True)
         model_failure = self.model_failure if self.width == self.model_width else None
         if endpoint == 'model-options':
+            if model_failure == 'server timeout options':
+                raise canary.ApiError(path, 503, error=canary.TRANSPORT_ERROR)
             # The real picker opens only on an idle agent (model_picker.open_picker).
             if self.stage in ('model settling', 'model busy'):
                 raise canary.ApiError(path, 503, error='The agent is working. Change the model when it is idle.')
@@ -283,6 +285,8 @@ class World:
                                 effort=None, active=False)
             if model_failure == 'timeout':
                 raise TimeoutError
+            if model_failure == 'server timeout model':
+                raise canary.ApiError(path, 503, error=canary.TRANSPORT_ERROR)
             if model_failure == 'connection':
                 raise ConnectionError
             if model_failure == 'version refusal':
@@ -635,6 +639,18 @@ class CanaryTest(unittest.TestCase):
                 self.assertEqual((result['result'], row['status'], row['reason']), ('inconclusive', 'inconclusive', reason))
                 self.assertEqual(row['seconds'], 20 if failure == 'idle timeout' else 0)
                 self.assertEqual([body['model'] for _, endpoint, body in world.writes if endpoint == 'model'], ['3'])
+
+    def test_server_transport_error_on_a_model_route_is_inconclusive_and_files_nothing(self):
+        for failure in ('server timeout options', 'server timeout model'):
+            with self.subTest(failure=failure), patch.object(paths, 'CACHE', self.root / failure):
+                canary.backlog.add.reset_mock()
+                result, _ = self.run_canary(model_failure=failure)
+                row = result['model']['model-120']
+                self.assertEqual((result['result'], row['status']), ('inconclusive', 'inconclusive'))
+                self.assertIn('HTTP 503', row['reason'])
+                canary.backlog.add.assert_not_called()
+                self.assertEqual(self.state()['attempts'], {VERSION: 1})
+                self.assertNotIn(VERSION, self.state()['checked'])
 
     def test_model_receipt_with_wrong_current_row_is_refused(self):
         result, _ = self.run_canary(only='model', model_failure='wrong current')

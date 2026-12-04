@@ -64,6 +64,8 @@ FLAGS = re.compile(r'AskUserQuestion|question|preview|hook|PreToolUse|permission
 SIGN_IN = re.compile(r'signin|login|/login|code|token|password|apikey|https?://|oauth', re.I)
 FIXTURES = Path(__file__).with_name('fixtures') / 'claude_canary' / 'asks'
 API = '/mobile/api/'
+# server.py answers an OSError, a timeout or a failed subprocess with this 503 text. It says nothing about the screen.
+TRANSPORT_ERROR = 'Could not confirm delivery. Check the terminal before retrying.'
 HOLD = ('The ask hook holds the question; the canary cannot test the screen card while it holds (hook-first bridge). '
         'Update the canary to answer through /mobile/api/ask-answer.')
 
@@ -976,7 +978,8 @@ class Trial:
                 return self.post(endpoint, require_accepted=False, **body)
             except ApiError as exc:
                 # The picker reads the screen strictly: any error it names is a refusal of this Claude version.
-                if exc.code in (400, 503) and exc.error.strip():
+                # The server's transport text is not one: it stays inconclusive, so the canary tries again.
+                if exc.code in (400, 503) and exc.error.strip() and exc.error != TRANSPORT_ERROR:
                     raise ModelRefusal(_short(self.redact(exc.error))) from None
                 raise
 
