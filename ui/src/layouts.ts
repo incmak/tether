@@ -2,7 +2,7 @@ import { useEffect, useState } from 'react'
 import { fitPanelWidths } from './panelEdges'
 import type { Api } from './api'
 import manifest from '../../server/ui_manifest.json'
-import { TAG_TONES, accentFill, accentInk, contrast, groundTones, luminance, markGrounds, type MarkGround } from './tones'
+import { TAG_TONES, accentFill, accentInk, contrast, layoutTagTone, luminance } from './tones'
 import type { TitlebarSides } from './titlebar'
 
 // Layouts are data: { id, name, grid, panels, style, theme }. The desktop shell draws the same panels in a different
@@ -213,41 +213,6 @@ export const themeLabel = (layout: Layout) => layout.themeName ?? `${layout.name
 /** Dark or light, from the theme's background. A layout theme sets the page's theme to match. */
 export const themeMode = (value: LayoutTheme) => luminance(value.bg) < 0.2 ? 'dark' : 'light'
 
-/** The CSS rules that paint the ground under a tag dot or color swatch, and that ground. Each one copies its rule's
- *  selector, in the order of the CSS, so the rule that paints a row or tab also sets the tone of its dots (inheritance
- *  carries it to them). 'inherit' marks a rule that clears a ground. The open phone tab has no fill of its own: the
- *  shared .pane-tab-pill paints --bg under it, and when it is picked, the tint of .pane-tabs.has-pill button.picked over
- *  that. The desktop workspace tab row has no entries: only built-in layouts show it, and one tone serves their grounds
- *  (test_contrast.cjs). test_contrast.cjs checks that each rule is in the CSS; test_tab_colour_ui.cjs measures the dots
- *  on screen. */
-export const MARK_GROUNDS: [MarkGround | 'inherit', string][] = [
-  // App.css
-  ['sidebar', '.sidebar'],
-  ['hover', '.session-row.selected'],
-  ['hover', '.pane-children button:hover'],
-  ['drop', '.session-list > li.drop-over > .swipe-row > .session-row'],
-  ['hover', '.pane-children button.selected'],
-  ['sidebar', '.pane-tabs'],
-  ['page', '.pane-tabs button.active'],
-  ['page', 'dialog'],
-  ['sidebar', '.drawer'],
-  ['sidebar', '.swipe-row > .session-row'],
-  ['hover', '.swipe-row > .session-row.selected'],
-  ['page', '.pane-tabs button.dragging'],
-  ['sidebar', '.group-row'],
-  ['picked', '.pane-tabs button.picked, .pane-tabs.has-pill button.picked'],
-  ['pickedPage', '.pane-tabs.has-pill button.active.picked'],
-  ['picked', '.pane-children button.picked, .session-main.picked'],
-  // CompactChat.css, HelperTabs.css, layouts.css, SidebarCompact.css, TabletRail.css
-  ['sidebar', '.compact-chat > .chat-header'],
-  ['needs', '.task-row.needs.child'],
-  ['inherit', '.pane-children .task-row.child .task-row-main.selected:not(.picked, :hover)'],
-  ['sidebar', '.l-panel'],
-  ['hover', '.sidebar-inner.sidebar-compact .pane-children .task-row .task-row-main.selected:not(.picked)'],
-  ['hover', '.sidebar-compact .pane-children .task-row:has(> .task-row-main.selected:not(.picked))'],
-  ['sidebar', '.app-shell.tablet-shell > .tablet-rail'],
-]
-
 /** Apply a layout's colours: one style tag that wins over the user's colours in light and dark. Its four :root outrank
  *  the scheme's dark rules (three, schemes.ts) by specificity, so the order of the tags in the page does not matter. */
 export function applyLayoutTheme(value: LayoutTheme | null) {
@@ -264,17 +229,11 @@ export function applyLayoutTheme(value: LayoutTheme | null) {
   tokens['--accent-fill'] = accentFill(value.accent, accentText)
   const surfaces = ['--bg', '--sidebar', '--surface', '--bubble', '--hover'].map(name => tokens[name]!)
   tokens['--accent-ink'] = accentInk(value.accent, surfaces)
-  // Tab and session color dots: this theme's set (App.tsx gives the page the theme's mode), each moved only as far as
-  // the layout's grounds need. A mid-grey background can fail both sets. When no one tone reads on every ground (a white
-  // page with a #555555 sidebar), each ground gets its own tone, set by the rules that paint it (MARK_GROUNDS).
-  const grounds = markGrounds({ bg: value.bg, surface: value.surface, sidebar: tokens['--sidebar']!, hover: tokens['--hover']!, accent: value.accent, attention: value.attention })
-  const tags = Object.entries(TAG_TONES[mode]).map(([tag, colour]) => [tag, groundTones(colour, grounds)] as const)
-  for (const [tag, tones] of tags) tokens[`--tag-${tag}`] = tones.page
-  const split = tags.filter(([, tones]) => new Set(Object.values(tones)).size > 1)
-  const scoped = split.length ? MARK_GROUNDS.map(([ground, selector]) =>
-    `${selector}{${split.map(([tag, tones]) => `--tag-${tag}:${ground === 'inherit' ? 'inherit' : tones[ground]};`).join('')}}`).join('') : ''
-  // Every value passed the hex check, so the text holds no CSS other than these tokens and the fixed selectors above.
-  style.textContent = `:root:root:root:root{color-scheme:${mode};color:${value.text};background:${value.bg};${Object.entries(tokens).filter(([, colour]) => colour).map(([name, colour]) => `${name}:${colour};`).join('')}}${scoped}`
+  // Tab and session color dots: this theme's set (App.tsx gives the page the theme's mode), moved as far as the layout's
+  // surfaces need (tones.ts layoutTagTone). A mid-grey background can fail both sets.
+  for (const [tag, colour] of Object.entries(TAG_TONES[mode])) tokens[`--tag-${tag}`] = layoutTagTone(colour, value.bg, value.surface, surfaces)
+  // Every value passed the hex check, so the text holds no CSS other than these tokens.
+  style.textContent = `:root:root:root:root{color-scheme:${mode};color:${value.text};background:${value.bg};${Object.entries(tokens).filter(([, colour]) => colour).map(([name, colour]) => `${name}:${colour};`).join('')}}`
   document.querySelectorAll<HTMLMetaElement>('meta[name="theme-color"]').forEach(meta => { meta.content = value.bg })
 }
 

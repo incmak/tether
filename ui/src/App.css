@@ -2116,16 +2116,19 @@ button.live-chip:active { background: var(--line); }
 @media (max-width: 440px) { .header-started svg { display: none; } }
 
 /* Tab and session colors (Organize.tsx): a dot in the sidebar and the tab row, and the swatches in the tab and session menus.
-   Each dot is a mark, so it needs 3:1 on every surface of every scheme and layout theme (test_contrast.cjs): a darker set for
-   light themes, a lighter set for dark ones. tones.ts TAG_TONES holds the same sets; a layout theme moves them as far as
-   its own grounds need, with a tone for each ground when no one tone reads on all (layouts.ts MARK_GROUNDS). The swatch
-   tick uses --bg, which is light under the dark set and dark under the light one. */
+   Each dot is a mark, so it needs 3:1 against what is next to it: a darker set for light themes, a lighter set for dark
+   ones, each 3:1 on every surface of every scheme (test_contrast.cjs). A dot also has a ring of --bg (.tag-dot), so it
+   reads on grounds no list holds. tones.ts TAG_TONES holds the same sets; a layout theme moves them as far as its own
+   surfaces need (layouts.ts applyLayoutTheme). The swatch tick uses --bg, which is light under the dark set and dark
+   under the light one. */
 :root { --tag-red: #ce2c31; --tag-orange: #cc4e00; --tag-yellow: #ab6400; --tag-green: #218358; --tag-blue: #0d74ce; --tag-purple: #8145b5; }
 @media (prefers-color-scheme: dark) {
   :root:not([data-theme="light"]) { --tag-red: #ff9592; --tag-orange: #ffa057; --tag-yellow: #ffca16; --tag-green: #3dd68c; --tag-blue: #70b8ff; --tag-purple: #d19dff; }
 }
 :root[data-theme="dark"] { --tag-red: #ff9592; --tag-orange: #ffa057; --tag-yellow: #ffca16; --tag-green: #3dd68c; --tag-blue: #70b8ff; --tag-purple: #d19dff; }
-.tag-dot { flex-shrink: 0; display: inline-block; width: 7px; height: 7px; margin-inline: 1px 2px; border-radius: 50%; background: var(--tag); vertical-align: middle; }
+/* A ring of --bg around the dot: the fill reads against it at 3:1 or more on any ground (hover, picked tints, layout
+   variants, glass), as the tone reads on --bg (test_contrast.cjs). The margins hold the ring, so it covers no text. */
+.tag-dot { flex-shrink: 0; display: inline-block; width: 7px; height: 7px; margin-inline: 2px; border-radius: 50%; background: var(--tag); box-shadow: 0 0 0 1.5px var(--bg); vertical-align: middle; }
 .sidebar-search-row { display: flex; align-items: center; gap: 4px; margin: 4px 8px 10px 12px; }
 .sidebar-search-row .sidebar-search { flex: 1; min-width: 0; margin: 0; }
 .organize-button { flex-shrink: 0; color: var(--muted); }

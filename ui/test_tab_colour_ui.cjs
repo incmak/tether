@@ -2,11 +2,9 @@
 // in the sidebar. Phone tab row (Chat.tsx) and desktop workspace tab row (App.tsx) both draw a dot after the name.
 // The stacked case copies the reported phone screen: a stack row, a coordinator tab and a long name. At 320 px the open tab
 // must still fit beside the stack switch, with its dot, coordinator mark and close button on screen (review of db6f78f0).
-// The custom layouts use mid-grey backgrounds, where both fixed color sets fail: the dots must move to reach 3:1. Split
-// layouts (a white page with a #555555 sidebar, a dark page with a light sidebar) have no one tone for all grounds: each
-// ground gets its own (review of f6f80886). Each dot is measured on screen, against the pixels painted around it, in the
-// tab row and the Sessions list, also on a hovered or picked row and on picked tabs. The chosen swatch of the session and tab menus keeps its fill, and
-// a tick that reads, on hover and on keyboard focus.
+// At device scale 2, sample the painted dot centre and four sides of its 1.5 px ring. Every side must match --bg and
+// reach 3:1 against the fill, even on hover, picked rows and tabs, and grounds that match the fill. Swatches keep a
+// legible tick on hover and on focus, and their fills reach 3:1 against the glass dialog ground.
 const assert = require('node:assert/strict')
 const http = require('node:http')
 const fs = require('node:fs/promises')
@@ -53,6 +51,8 @@ const greyLayout = (bg, text) => ({
   theme: { bg, surface: bg, text, muted: text, line: bg, accent: text, attention: text },
 })
 const custom = layout => ({ layout: 'custom:' + layout.id, surface: 'flat', backdrop: 'ember', custom: layout })
+const glass = layout => ({ ...layout ? custom(layout) : { layout: 'classic', backdrop: 'ember' }, surface: 'glass' })
+const lookName = look => look?.custom ? `custom ${look.custom.theme.bg} page, ${look.custom.theme.sidebar ?? look.custom.theme.bg} sidebar` : 'classic'
 // The same, with a sidebar of its own. Hover defaults to line, so a selected row is a light (or dark) island in the sidebar.
 const splitLayout = (bg, sidebar, text, line) => ({ ...greyLayout(bg, text), id: 'split', name: 'Split', theme: { ...greyLayout(bg, text).theme, sidebar, line } })
 const SPLITS = [splitLayout('#ffffff', '#555555', '#000000', '#e0e0e0'), splitLayout('#ffffff', '#585858', '#000000', '#ffffff'), splitLayout('#111111', '#d0d0d0', '#ffffff', '#333333')]
@@ -60,33 +60,55 @@ const SPLITS = [splitLayout('#ffffff', '#555555', '#000000', '#e0e0e0'), splitLa
 const luminance = rgb => rgb.map(c => c / 255).map(c => c <= 0.04045 ? c / 12.92 : ((c + 0.055) / 1.055) ** 2.4).reduce((sum, c, i) => sum + c * [0.2126, 0.7152, 0.0722][i], 0)
 const ratio = (a, b) => { const [hi, lo] = [luminance(a), luminance(b)].sort((x, y) => y - x); return (hi + 0.05) / (lo + 0.05) }
 const rgbOf = value => value.replace(/^rgba?\(|\)$/g, '').split(/[\s,/]+/).slice(0, 3).map(Number)
-// Colours as painted: a screenshot of the window, read back through a canvas. Points are [x, y] in CSS pixels.
+const sides = ['up', 'down', 'left', 'right']
+const around = (x, y, dx, dy = dx) => [[x, y - dy], [x, y + dy], [x - dx, y], [x + dx, y]]
+const matchesRgb = (a, b, tolerance) => a.every((channel, i) => Math.abs(channel - b[i]) <= tolerance)
+
+// Points are in CSS pixels. Read the original device pixels from the screenshot.
 async function pixels(page, points) {
-  const png = (await page.screenshot({ scale: 'css', caret: 'hide' })).toString('base64')
+  const png = (await page.screenshot({ scale: 'device', caret: 'hide' })).toString('base64')
   return page.evaluate(async ({ png, points }) => {
     const bitmap = await createImageBitmap(new Blob([Uint8Array.from(atob(png), c => c.charCodeAt(0))], { type: 'image/png' }))
     const canvas = new OffscreenCanvas(bitmap.width, bitmap.height), context = canvas.getContext('2d')
     context.drawImage(bitmap, 0, 0)
-    return points.map(([x, y]) => [...context.getImageData(Math.floor(x), Math.floor(y), 1, 1).data].slice(0, 3))
+    return points.map(([x, y]) => [...context.getImageData(Math.floor(x * devicePixelRatio), Math.floor(y * devicePixelRatio), 1, 1).data].slice(0, 3))
   }, { png, points })
 }
-// Each visible dot that `selector` finds: its painted centre against the ground painted 3 px above and below it.
-async function dotsOnScreen(page, selector) {
+// Sample the middle of the ring, 4.25 CSS px from the centre of the 7 px dot.
+async function dotsOnScreen(page, selector, sampleGround = false) {
   const out = []
   const dots = page.locator(selector)
   for (let i = 0; i < await dots.count(); i++) {
     const dot = dots.nth(i)
     if (!await dot.isVisible()) continue
-    await dot.evaluate(node => node.scrollIntoView({ block: 'nearest', inline: 'nearest' }))
-    const box = await dot.boundingBox(), x = box.x + box.width / 2
-    const [centre, above, below] = await pixels(page, [[x, box.y + box.height / 2], [x, box.y - 3], [x, box.y + box.height + 3]])
-    const where = await dot.evaluate(node => node.closest('[data-pane]')?.dataset.pane ?? node.closest('.session-row, li')?.textContent.trim().slice(0, 24))
-    out.push({ where, centre, above, below, contrast: Math.min(ratio(centre, above), ratio(centre, below)) })
+    const { id, row, x, y, expected, shadow } = await dot.evaluate(node => {
+      // Scroll the control into view so the viewport contains its dot and shadow.
+      node.closest('button').scrollIntoView({ block: 'nearest', inline: 'nearest', behavior: 'instant' })
+      const box = node.getBoundingClientRect(), style = getComputedStyle(node)
+      const tab = node.closest('[role="tab"][data-pane]')
+      const name = tab?.querySelector('.pane-tab-name') ?? node.closest('.session-main, [data-select-pane]')
+      const canvas = new OffscreenCanvas(1, 1), context = canvas.getContext('2d')
+      context.fillStyle = style.getPropertyValue('--bg').trim()
+      context.fillRect(0, 0, 1, 1)
+      // Chromium snaps the shadow's box to CSS pixel boundaries before painting it at device scale.
+      return { id: tab?.dataset.pane, row: name?.textContent.trim(), x: Math.round(box.x) + box.width / 2, y: Math.round(box.y) + box.height / 2,
+        expected: [...context.getImageData(0, 0, 1, 1).data].slice(0, 3), shadow: style.boxShadow }
+    })
+    const points = [[x, y], ...around(x, y, 4.25)]
+    if (sampleGround) points.push([x, y - 6])
+    const [fill, up, down, left, right, ground] = await pixels(page, points)
+    out.push({ id, row, fill, rings: [up, down, left, right], expected, shadow, ground })
   }
   return out
 }
 const assertDots = (label, dots) => {
-  for (const dot of dots) assert.ok(dot.contrast >= 3, `${label}: the dot of ${dot.where} is ${dot.contrast.toFixed(2)}:1 (rgb ${dot.centre} on rgb ${dot.above} and rgb ${dot.below}), needs 3:1`)
+  const sample = (dot, ring, i) => `${label}: "${dot.row}" ${sides[i]} ring rgb(${ring}) on fill rgb(${dot.fill}), ${ratio(dot.fill, ring).toFixed(2)}:1, expected ring rgb(${dot.expected})`
+  for (const dot of dots) dot.rings.forEach((ring, i) => {
+    assert.ok(matchesRgb(ring, dot.expected, 6), `${sample(dot, ring, i)} within 6 per channel`)
+    assert.ok(ratio(dot.fill, ring) >= 3, `${sample(dot, ring, i)}, needs at least 3:1`)
+  })
+  // Where the ground itself is --bg, the screenshot alone cannot distinguish it from the shadow.
+  for (const dot of dots) assert.ok(dot.shadow.startsWith(`rgb(${dot.expected.join(', ')}) `), `${sample(dot, dot.rings[0], 0)}, needs an opaque box-shadow (got ${dot.shadow})`)
 }
 
 async function openPage(page, origin, sessions, theme, colors = COLOURS, look, ready = '[role="tab"][data-pane="%1"]:visible') {
@@ -111,6 +133,10 @@ async function openPage(page, origin, sessions, theme, colors = COLOURS, look, r
   }, { theme, look })
   await page.goto(`${origin}/chat/?session=%251`)
   await page.locator(ready).first().waitFor()
+  if (look?.custom?.theme) await page.waitForFunction(({ bg, sidebar = bg }) => {
+    const style = getComputedStyle(document.documentElement)
+    return style.getPropertyValue('--bg').trim() === bg && style.getPropertyValue('--sidebar').trim() === sidebar
+  }, look.custom.theme)
 }
 
 // What each tab shows: its dot, the dot's colour and box, the tab's box and its accessible name. dotsOnScreen measures the
@@ -160,6 +186,14 @@ async function main() {
     await new Promise((resolve, reject) => { server.once('error', reject); server.listen(0, '127.0.0.1', resolve) })
     const origin = `http://127.0.0.1:${server.address().port}`
     browser = await getBrowser({ local: true })
+    const withPage = async ({ width, height, touch }, run) => {
+      const context = await browser.newContext({ viewport: { width, height }, hasTouch: touch, isMobile: touch, deviceScaleFactor: 2, reducedMotion: 'reduce', serviceWorkers: 'block' })
+      const page = await context.newPage()
+      try { await run(page) } finally {
+        await page.unrouteAll({ behavior: 'ignoreErrors' })
+        await context.close()
+      }
+    }
     const plain = [[320, 640, true, 'chat'], [390, 844, true, 'chat'], [390, 844, true, 'chat', true], [1280, 800, false, 'workspace'], [1280, 800, false, 'workspace', true]]
       .map(([width, height, touch, row, stack]) => ({ width, height, touch, row, stack: !!stack }))
     const LONG = 'Parent of all the work in here'
@@ -183,10 +217,8 @@ async function main() {
       ...SPLITS.map(layout => ({ width: 390, height: 844, touch: true, row: 'chat', stack: true, theme: 'light', look: custom(layout), colors: { '%1': 'blue', '%2': 'blue', '%3': 'red' } })),
       { width: 320, height: 640, touch: true, row: 'chat', stack: true, theme: 'light', look: custom(SPLITS[0]), colors: { '%1': 'blue', '%2': 'yellow', '%3': 'green' } },
     ]
-    for (const { width, height, touch, row, stack, theme, look, marks, colors = COLOURS } of cases) {
-      const context = await browser.newContext({ viewport: { width, height }, hasTouch: touch, isMobile: touch, serviceWorkers: 'block' })
-      const page = await context.newPage()
-      try {
+    for (const { width, height, touch, row, stack, theme, look, marks, colors = COLOURS } of cases)
+      await withPage({ width, height, touch }, async page => {
         const sessions = stack ? JSON.parse(JSON.stringify(stacked)) : fixture.sessions
         if (typeof stack === 'string') sessions.groups.$1[0].name = stack
         if (marks) Object.assign(sessions.sessions[0], { pane_name: undefined, label: `${panes[0].label}:1.2`, from: { name: 'Release coordinator', id: '%9' } })
@@ -195,7 +227,7 @@ async function main() {
         await page.locator('[role="tab"][data-pane="%1"]:visible .tag-dot').first().waitFor()
         const tabs = await readTabs(page)
         const measured = await dotsOnScreen(page, '[role="tab"][data-pane] .tag-dot')
-        const label = `${width} px ${look ? `custom ${look.custom.theme.bg}` : theme}${stack ? ` in the stack "${typeof stack === 'string' ? stack : 'Parent of all'}"` : ''}${marks ? ` with index and "from" (${marks})` : ''}`
+        const label = `${width} px ${look ? lookName(look) : theme}${stack ? ` in the stack "${typeof stack === 'string' ? stack : 'Parent of all'}"` : ''}${marks ? ` with index and "from" (${marks})` : ''} (${row} row)`
         if (process.env.SHOTS) await page.screenshot({ path: path.join(process.env.SHOTS, label.replace(/\W+/g, '-') + '.png') })
         for (const id of ['%1', '%2', '%3']) {
           const tab = tabs.find(item => item.id === id)
@@ -208,9 +240,7 @@ async function main() {
             continue
           }
           if (!look) assert.equal(tab.dot, RGB[theme][colour], `${label}: tab ${id} dot is ${colour}`)
-          const dot = measured.find(item => item.where === id)
-          assert.ok(dot, `${label}: tab ${id} dot measured on screen`)
-          assert.ok(dot.contrast >= 3, `${label}: tab ${id} ${colour} dot is ${dot.contrast.toFixed(2)}:1 (rgb ${dot.centre} on rgb ${dot.above} and rgb ${dot.below}), needs 3:1`)
+          assert.ok(measured.some(dot => dot.id === id), `${label}: tab ${id} dot measured on screen`)
           assert.ok(tab.label.includes(`, ${colour} color`), `${label}: tab ${id} names its colour: ${tab.label}`)
           if (id === '%1') {  // the open tab with a long name: the name shrinks, the dot and marks stay whole, on top and on screen
             assert.ok(tab.inside, `${label}: tab ${id} dot sits inside the tab`)
@@ -231,32 +261,31 @@ async function main() {
             }
           }
         }
-        console.log(`PASS ${label} (${row} row)`)
-      } finally {
-        await page.unrouteAll({ behavior: 'ignoreErrors' })
-        await context.close()
-      }
-    }
-
-    const withPage = async ({ width, height, touch }, run) => {
-      const context = await browser.newContext({ viewport: { width, height }, hasTouch: touch, isMobile: touch, serviceWorkers: 'block' })
-      const page = await context.newPage()
-      try { await run(page) } finally {
-        await page.unrouteAll({ behavior: 'ignoreErrors' })
-        await context.close()
-      }
-    }
+        assertDots(label, measured)
+        console.log(`PASS ${label}`)
+      })
     const showSessions = async (page, phone) => {
       if (phone) await page.getByRole('button', { name: 'Open sessions' }).click()
       await page.locator('.side-mode-switch:visible').getByRole('button', { name: 'Sessions', exact: true }).click()
     }
-    const lookName = look => look ? `custom ${look.custom.theme.bg} page, ${look.custom.theme.sidebar ?? look.custom.theme.bg} sidebar` : 'classic'
+    const phone = { width: 390, height: 844, touch: true }
+    const mousePhone = { ...phone, touch: false }
+    const desktop = { width: 1280, height: 800, touch: false }
+    const phoneTabs = '.chat-panel .pane-tabs [role="tab"][data-pane]'
+    const workspaceTabs = '.workspace-tabs [role="tab"][data-pane]'
+    const splitColours = { '%1': 'blue', '%2': 'blue', '%3': 'red' }
+    const checkDots = async (page, label, selector, count) => {
+      const dots = await dotsOnScreen(page, selector)
+      assert.equal(dots.length, count, `${label}: expected ${count} dots`)
+      assertDots(label, dots)
+      console.log(`PASS ${label}`)
+    }
 
     // The Sessions list: the session, its open tab (a selected row, on --hover) and its other tabs (on the sidebar), at
     // 1280 px and in the 390 px drawer. At 1280 px the pointer then rests on another tab's row (on --hover).
     const listColours = { $1: 'blue', '%1': 'blue', '%2': 'red', '%3': 'purple', '%4': 'green' }
     for (const look of [undefined, ...SPLITS.map(custom)]) for (const theme of look ? ['light'] : ['light', 'dark'])
-      for (const size of [{ width: 1280, height: 800, touch: false }, { width: 390, height: 844, touch: true }]) {
+      for (const size of [desktop, phone]) {
         const label = `Sessions list ${size.width} px ${lookName(look)} ${theme}`
         await withPage(size, async page => {
           await openPage(page, origin, JSON.parse(JSON.stringify(stacked)), theme, listColours, look, size.touch ? '[role="tab"][data-pane="%1"]:visible' : '.side-mode-switch')
@@ -267,16 +296,21 @@ async function main() {
           assert.ok(rest.length >= 4, `${label}: ${rest.length} dots, needs the session and its tabs`)
           assertDots(label, rest)
           if (!size.touch) {
+            const checkList = async state => {
+              const dots = await dotsOnScreen(page, `${where} .tag-dot`)
+              assert.equal(dots.length, rest.length, `${label}, ${state}: all ${rest.length} dots remain visible`)
+              assertDots(`${label}, ${state}`, dots)
+            }
             const second = page.locator(`${where} li.pane-row:visible`, { hasText: 'Second' }).locator('button').first()
             await second.hover()
-            assertDots(`${label}, pointer on "Second"`, await dotsOnScreen(page, `${where} .tag-dot`))
+            await checkList('pointer on "Second"')
             await page.locator(`${where} .session-main:visible`).first().hover()
-            assertDots(`${label}, pointer on the session`, await dotsOnScreen(page, `${where} .tag-dot`))
+            await checkList('pointer on the session')
             // Ctrl+click picks "Second" and the open tab's row: both tinted.
             await second.click({ modifiers: ['ControlOrMeta'] })
             await page.mouse.move(640, 400)
             assert.ok(await page.locator(`${where} .picked`).count() >= 2, `${label}: Ctrl+click picks two rows`)
-            assertDots(`${label}, two rows picked`, await dotsOnScreen(page, `${where} .tag-dot`))
+            await checkList('two rows picked')
           }
           if (process.env.SHOTS) await page.screenshot({ path: path.join(process.env.SHOTS, label.replace(/\W+/g, '-') + '.png') })
           console.log(`PASS ${label} (${rest.length} dots)`)
@@ -287,15 +321,108 @@ async function main() {
     // page), the other over the sidebar.
     for (const look of SPLITS.map(custom)) for (const stack of [false, true]) {
       const label = `picked tabs 390 px ${lookName(look)}${stack ? ' in a stack' : ''}`
-      await withPage({ width: 390, height: 844, touch: false }, async page => {
-        await openPage(page, origin, stack ? JSON.parse(JSON.stringify(stacked)) : fixture.sessions, 'light', { '%1': 'blue', '%2': 'blue', '%3': 'red' }, look)
+      await withPage(mousePhone, async page => {
+        await openPage(page, origin, stack ? JSON.parse(JSON.stringify(stacked)) : fixture.sessions, 'light', splitColours, look)
         await page.locator('[role="tab"][data-pane="%2"]:visible').first().click({ modifiers: ['ControlOrMeta'] })
         await page.mouse.move(1, 1)
         assert.equal(await page.locator('[role="tab"][data-pane].picked:visible').count(), 2, `${label}: Ctrl+click picks the open tab and %2`)
-        const dots = await dotsOnScreen(page, '[role="tab"][data-pane] .tag-dot')
-        assert.equal(dots.length, 3, `${label}: 3 dots measured`)
-        assertDots(label, dots)
-        console.log(`PASS ${label}`)
+        await checkDots(page, label, `${phoneTabs} .tag-dot`, 3)
+      })
+    }
+
+    for (const layout of [undefined, ...SPLITS]) {
+      const look = layout && custom(layout), name = lookName(look)
+      await withPage(mousePhone, async page => {
+        await openPage(page, origin, fixture.sessions, 'light', splitColours, look)
+        const inactive = page.locator(`${phoneTabs}[data-pane="%2"][aria-selected="false"]`)
+        await inactive.hover()
+        assert.ok(await inactive.evaluate(node => node.matches(':hover')), `${name}: the inactive phone tab is hovered`)
+        await checkDots(page, `inactive phone tab hovered 390 px ${name}`, `${phoneTabs}[aria-selected="false"] .tag-dot`, 2)
+      })
+
+      await withPage(desktop, async page => {
+        // The stacked fixture has a heading. A single pane without a stack renders a selectable session row.
+        const single = { ...fixture.sessions, sessions: [panes[0]] }
+        await openPage(page, origin, single, 'light', { $1: 'blue' }, look, '.side-mode-switch:visible')
+        await showSessions(page, false)
+        const row = '.sidebar .session-row.selected:not(.session-head) > .session-main[data-select-pane="%1"][aria-current="page"]'
+        await page.locator(row).hover()
+        await checkDots(page, `one-pane session hovered 1280 px ${name}`, `${row}:hover .tag-dot`, 1)
+        await page.locator(row).click({ modifiers: ['ControlOrMeta'] })
+        await page.mouse.move(640, 400)
+        await checkDots(page, `open one-pane session picked 1280 px ${name}`, `${row}.picked .tag-dot`, 1)
+      })
+
+      await withPage(mousePhone, async page => {
+        const underline = layout && custom({ ...layout, variants: { tabs: 'underline' } })
+        await openPage(page, origin, fixture.sessions, 'light', splitColours, underline)
+        // Classic has no layout variant. Apply the same shell attribute over the unmodified Classic colours.
+        if (!layout) await page.locator('.app-shell').evaluate(node => node.setAttribute('data-v-tabs', 'underline'))
+        await page.locator('.app-shell[data-v-tabs="underline"]').waitFor()
+        const tabs = `.app-shell[data-v-tabs="underline"] ${phoneTabs}`
+        const open = `${tabs}[data-pane="%1"][aria-selected="true"]`
+        const inactive = `${tabs}[data-pane="%2"][aria-selected="false"]`
+        await checkDots(page, `underline tabs 390 px ${name}`, `:is(${open}, ${inactive}) .tag-dot`, 2)
+        await page.locator(inactive).click({ modifiers: ['ControlOrMeta'] })
+        await page.mouse.move(1, 1)
+        await checkDots(page, `underline tabs picked 390 px ${name}`, `:is(${open}, ${inactive}).picked .tag-dot`, 2)
+      })
+
+      await withPage(desktop, async page => {
+        const agents = layout && custom({ ...layout, panels: [...layout.panels, 'agents'] })
+        await openPage(page, origin, fixture.sessions, 'light', splitColours, agents, `${workspaceTabs}[data-pane="%1"]:visible`)
+        if (layout) await page.locator('.app-shell[data-layout="custom"][data-grid]').waitFor()
+        const inactive = page.locator(`${workspaceTabs}[data-pane="%2"][aria-selected="false"]`)
+        await inactive.hover()
+        await checkDots(page, `inactive workspace tab hovered 1280 px ${name}`, `${workspaceTabs}[aria-selected="false"]:hover .tag-dot`, 1)
+        await inactive.click({ modifiers: ['ControlOrMeta'] })
+        await page.mouse.move(640, 400)
+        await checkDots(page, `open workspace tab picked 1280 px ${name}`, `${workspaceTabs}[aria-selected="true"].picked .tag-dot`, 1)
+      })
+    }
+
+    for (const layout of [undefined, ...SPLITS]) for (const theme of layout ? ['light'] : ['light', 'dark']) {
+      const look = glass(layout)
+      await withPage(phone, async page => {
+        await openPage(page, origin, fixture.sessions, theme, splitColours, look)
+        await page.locator('.app-shell[data-surface="glass"][data-backdrop="ember"]').waitFor()
+        await checkDots(page, `inactive glass ember phone tabs 390 px ${layout ? lookName(look) : `classic ${theme}`}`, `${phoneTabs}[aria-selected="false"] .tag-dot`, 2)
+      })
+    }
+
+    // Paint the real controls through a style tag. Each row gets its own fill or opposite-theme tone.
+    for (const size of [phone, desktop]) {
+      await withPage(size, async page => {
+        const colors = size.touch ? COLOURS : { ...COLOURS, $1: 'blue' }
+        const selector = size.touch ? `${phoneTabs} .tag-dot` : '.sidebar .session-list .tag-dot'
+        await openPage(page, origin, fixture.sessions, 'light', colors)
+        if (!size.touch) await showSessions(page, false)
+        await page.locator(selector).first().waitFor()
+        const rows = await page.locator(selector).evaluateAll(dots => dots.filter(dot => dot.checkVisibility()).map((dot, i) => {
+          dot.closest('[data-select-pane], .session-main').dataset.dotGround = i
+          return { colour: dot.getAttribute('aria-label').split(' ')[0], fill: getComputedStyle(dot).backgroundColor }
+        }))
+        assert.equal(rows.length, size.touch ? 2 : 3, `${size.width} px ground test: all dots have a row`)
+        const grounds = {
+          'own fill': row => row.fill,
+          '--bg': () => 'var(--bg)',
+          '#000000': () => '#000000',
+          '#ffffff': () => '#ffffff',
+          '#808080': () => '#808080',
+          'opposite theme tag tone': row => RGB.dark[row.colour],
+        }
+        for (const [ground, colour] of Object.entries(grounds)) {
+          const label = `${size.touch ? 'phone tabs' : 'Sessions list'} ${size.width} px, ground ${ground}`
+          const style = await page.addStyleTag({ content: rows.map((row, i) => `[data-dot-ground="${i}"] { background: ${colour(row)} !important; }`).join('\n') })
+          const dots = await dotsOnScreen(page, selector, ground === 'own fill')
+          assert.equal(dots.length, rows.length, `${label}: all dots remain visible`)
+          if (ground === 'own fill') for (const dot of dots) {
+            assert.deepEqual(dot.ground, dot.fill, `${label}: "${dot.row}" ground pixel matches the painted fill`)
+          }
+          assertDots(label, dots)
+          await style.evaluate(node => node.remove())
+          console.log(`PASS ${label}`)
+        }
       })
     }
 
@@ -334,6 +461,41 @@ async function main() {
           console.log(`PASS ${label}`)
         })
       }
+
+    for (const layout of SPLITS) for (const size of [phone, desktop]) {
+      const look = glass(layout), label = `glass ember swatches ${size.width} px ${lookName(look)}`
+      await withPage(size, async page => {
+        await openPage(page, origin, stacked, 'light', {}, look, size.touch ? '[role="tab"][data-pane="%1"]:visible' : '.side-mode-switch:visible')
+        await page.locator('.app-shell[data-surface="glass"][data-backdrop="ember"]').waitFor()
+        await showSessions(page, size.touch)
+        await page.locator(`${size.touch ? '.drawer' : '.sidebar'} .session-main:visible`).first().click({ button: 'right' })
+        const colours = page.locator('dialog:visible .color-row .color-swatch:not(.none)')
+        await colours.first().waitFor()
+        assert.equal(await colours.count(), 6, `${label}: all six colour swatches are visible`)
+        for (const swatch of await colours.all()) {
+          const name = await swatch.getAttribute('aria-label')
+          await swatch.click()
+          await page.locator(`dialog:visible .color-swatch[aria-label="${name}"][aria-checked="true"]`).waitFor()
+          await page.mouse.move(1, 1)
+          const { x, y, width, height } = await swatch.boundingBox()
+          const cx = x + width / 2, cy = y + height / 2
+          // Avoid the tick in the centre and the outline, which ends 4 px past the edge.
+          const points = around(cx, cy, width / 2 + 6, height / 2 + 6)
+          const inDialog = await swatch.evaluate((node, points) => points.every(([x, y]) => {
+            const hit = document.elementFromPoint(x, y)
+            return hit && node.closest('dialog').contains(hit) && !hit.closest('.color-swatch')
+          }), points)
+          assert.ok(inDialog, `${label}, ${name}: the four ground samples are in the dialog, outside the swatches`)
+          const [fill, ...grounds] = await pixels(page, [[x + 5, cy], ...points])
+          const ratios = grounds.map(ground => ratio(fill, ground))
+          console.log(`${label}, ${name}: ${ratios.map((value, i) => `${sides[i]} ${value.toFixed(2)}:1`).join(', ')}`)
+          grounds.forEach((ground, i) => {
+            assert.ok(ratios[i] >= 3, `${label}, ${name}: ${sides[i]} ${ratios[i].toFixed(2)}:1 (fill rgb(${fill}), ground rgb(${ground})), needs 3:1`)
+          })
+        }
+        console.log(`PASS ${label}`)
+      })
+    }
   } finally {
     await browser?.close()
     if (server.listening) await new Promise(resolve => server.close(resolve))

@@ -45,30 +45,12 @@ export const TAG_TONES = {
 export const markTone = (colour: string, surfaces: string[]) =>
   nearest(colour, tone => surfaces.every(surface => contrast(tone, surface) >= MARK_CONTRAST))
 
-/** The tints that rows paint over the sidebar (App.css .picked and .drop-over, HelperTabs.css .task-row.needs.child). */
-export const MARK_TINTS = { picked: 0.14, drop: 0.12, needs: 0.13 }
-/** A tint as the browser paints it: each channel lands on one side of the exact mix (214 or 215 for 214.58), so a mark
- *  on it must read on both. */
-const blended = (one: string, two: string, share: number) => [Math.floor, Math.ceil].map(round =>
-  '#' + [1, 3, 5].map(at => round(parseInt(one.slice(at, at + 2), 16) * share + parseInt(two.slice(at, at + 2), 16) * (1 - share)).toString(16).padStart(2, '0')).join(''))
-export type MarkGround = 'page' | 'sidebar' | 'hover' | 'picked' | 'pickedPage' | 'drop' | 'needs'
-/** The grounds a tag dot or swatch sits on in a layout theme, each with the colours it must read on. A swatch is on the
- *  page ground (a dialog), and its tick is --bg, so the page ground holds --bg. A picked tab is tinted over the sidebar,
- *  or over the page when it is the open tab on its pill. */
-export const markGrounds = (t: { bg: string; surface: string; sidebar: string; hover: string; accent: string; attention: string }): Record<MarkGround, string[]> => ({
-  page: [t.bg, t.surface], sidebar: [t.sidebar], hover: [t.hover],
-  picked: blended(t.accent, t.sidebar, MARK_TINTS.picked), pickedPage: blended(t.accent, t.bg, MARK_TINTS.picked),
-  drop: blended(t.accent, t.sidebar, MARK_TINTS.drop), needs: blended(t.attention, t.sidebar, MARK_TINTS.needs),
-})
-/** A tag colour's tone on each ground. It keeps one tone on all grounds when one reaches 3:1 on every ground. Else each
- *  ground gets the nearest tone that reaches 3:1 on that ground alone: a white page and a #555555 sidebar have no common
- *  tone (B858). A ground of one colour always has a tone, as black or white reaches 4.58:1 on any colour. The page
- *  ground has one in every layout the importer accepts: its text reads (4.5:1) on both bg and surface. */
-export function groundTones(colour: string, grounds: Record<MarkGround, string[]>): Record<MarkGround, string> {
-  const all = Object.values(grounds).flat()
-  const shared = markTone(colour, all)
-  const one = all.every(surface => contrast(shared, surface) >= MARK_CONTRAST)
-  return Object.fromEntries(Object.entries(grounds).map(([ground, colours]) => [ground, one ? shared : markTone(colour, colours)])) as Record<MarkGround, string>
+/** A tag color's tone in a layout theme. A dot has a ring of --bg (App.css .tag-dot), and a swatch sits on --bg or
+ *  --surface with a --bg tick, so the tone reads on bg and surface. It also reads on every surface when one tone can; a
+ *  white page with a #555555 sidebar has none, and then the ring carries the dot. The surfaces start with bg. */
+export function layoutTagTone(colour: string, bg: string, surface: string, surfaces: string[]) {
+  const every = markTone(colour, surfaces)
+  return surfaces.every(ground => contrast(every, ground) >= MARK_CONTRAST) ? every : markTone(colour, [bg, surface])
 }
 
 /** Accent-colored text. It reads on each surface, and on an accent tint of each surface. */

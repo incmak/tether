@@ -13,7 +13,7 @@ const load = (file, require) => {
 }
 const tones = load('src/tones.ts')
 const schemes = load('src/schemes.ts', name => { assert.equal(name, './tones'); return tones })
-const { contrast, mix, luminance, accentFill, accentInk, markTone, markGrounds, groundTones, MARK_TINTS, TAG_TONES, HOVER_SHARE, TINT_SHARE } = tones
+const { contrast, mix, luminance, accentFill, accentInk, markTone, layoutTagTone, TAG_TONES, HOVER_SHARE, TINT_SHARE } = tones
 const SURFACES = ['bg', 'sidebar', 'surface', 'bubble', 'hover']
 const warningShare = Number(readFileSync('src/App.css', 'utf8').match(/\.context-mark \{[^}]+var\(--error\) (\d+)%/)[1]) / 100
 const tabletUsageShare = Number(readFileSync('src/TabletRail.css', 'utf8').match(/\.tablet-rail-attention \{[^}]+var\(--attention\) (\d+)%/)[1]) / 100
@@ -30,13 +30,12 @@ assert.deepEqual(Object.keys(tagLight), ['red', 'orange', 'yellow', 'green', 'bl
 assert.deepEqual(Object.keys(tagDark), Object.keys(tagLight), 'App.css: every tag color has a dark value')
 assert.deepEqual({ ...TAG_TONES.light }, tagLight, 'tones.ts TAG_TONES.light and App.css hold the same colors')
 assert.deepEqual({ ...TAG_TONES.dark }, tagDark, 'tones.ts TAG_TONES.dark and App.css hold the same colors')
-// The dots of a built-in layout theme, as applyLayoutTheme makes them: the set for its mode, moved as far as its grounds
-// need. Each colour has one tone on every ground there.
-const layoutTags = t => Object.fromEntries(Object.entries(luminance(t.bg) < 0.2 ? tagDark : tagLight).map(([tag, colour]) => {
-  const tones = groundTones(colour, markGrounds({ bg: t.bg, surface: t.surface, sidebar: t.sidebar ?? t.bg, hover: t.hover ?? t.line, accent: t.accent, attention: t.attention }))
-  assert.equal(new Set(Object.values(tones)).size, 1, `layout theme on ${t.bg}: ${tag} has one tone`)
-  return [tag, tones.page]
-}))
+// A layout theme's surfaces, in the order applyLayoutTheme takes them (bg first): sidebar defaults to bg, bubble and hover
+// to line.
+const surfacesOf = t => [t.bg, t.sidebar ?? t.bg, t.surface, t.bubble ?? t.line, t.hover ?? t.line]
+// The dots of a layout theme, as applyLayoutTheme makes them: the set for its mode, moved as far as its surfaces need.
+const setOf = t => luminance(t.bg) < 0.2 ? tagDark : tagLight
+const layoutTags = t => Object.fromEntries(Object.entries(setOf(t)).map(([tag, colour]) => [tag, layoutTagTone(colour, t.bg, t.surface, surfacesOf(t))]))
 
 // One palette: { bg, sidebar, surface, bubble, hover, muted, accent, accentText, fill, ink }.
 function check(name, p) {
@@ -94,27 +93,17 @@ themes.forEach((t, index) => {
 })
 
 // 3b. Custom layout themes. The importer takes any layout whose text reaches 4.5:1 on bg and surface; nothing else is
-// checked. Each dot gets a tone for each ground it sits on (tones.ts markGrounds, groundTones): the page (also the swatch,
-// whose tick is --bg), the sidebar, a hovered or selected row, and the tints rows paint over the sidebar. Sidebar
-// defaults to bg, hover to line (layouts.ts applyLayoutTheme).
-const groundsOf = t => {
-  const sidebar = t.sidebar ?? t.bg, accent = t.accent ?? t.text
-  return markGrounds({ bg: t.bg, surface: t.surface, sidebar, hover: t.hover ?? t.line, accent, attention: t.attention ?? accent })
-}
-const setOf = t => luminance(t.bg) < 0.2 ? tagDark : tagLight
-// Every dot on every ground, and the swatch tick (--bg) on the page tone.
-const dots = (name, t, toneOf) => {
-  const grounds = groundsOf(t)
-  for (const [tag, colour] of Object.entries(setOf(t))) {
-    const tones = toneOf(colour, grounds)
-    for (const [ground, colours] of Object.entries(grounds)) for (const surface of colours) {
-      assert.ok(contrast(tones[ground], surface) >= 3, `${name}: ${tag} color dot on ${ground} is ${contrast(tones[ground], surface).toFixed(2)}:1 (${tones[ground]} on ${surface}), needs 3:1`)
-    }
-    assert.ok(contrast(t.bg, tones.page) >= 3, `${name}: tick on the ${tag} swatch is ${contrast(t.bg, tones.page).toFixed(2)}:1, needs 3:1`)
+// checked. Each dot has a ring of --bg (App.css .tag-dot), so its fill must read on bg; a swatch sits on bg or surface,
+// and its tick is --bg. When one tone reads on every surface, the dot uses it (tones.ts layoutTagTone).
+const dots = (name, t) => {
+  for (const [tag, tone] of Object.entries(layoutTags(t))) {
+    const at = (what, ground) => assert.ok(contrast(tone, ground) >= 3, `${name}: ${tag} ${what} is ${contrast(tone, ground).toFixed(2)}:1 (${tone} on ${ground}), needs 3:1`)
+    at('dot on its ring (bg)', t.bg); at('swatch on surface', t.surface)
+    const every = markTone(setOf(t)[tag], surfacesOf(t))
+    if (surfacesOf(t).every(ground => contrast(every, ground) >= 3)) assert.equal(tone, every, `${name}: ${tag} uses the tone that reads on every surface`)
   }
 }
-// One tone for all grounds, as before round 4: it fails when the grounds have no common tone.
-const oneTone = (colour, grounds) => { const tone = markTone(colour, Object.values(grounds).flat()); return Object.fromEntries(Object.keys(grounds).map(key => [key, tone])) }
+const ringed = t => Object.values(layoutTags(t)).some(tone => surfacesOf(t).some(ground => contrast(tone, ground) < 3))
 const customTheme = bg => {
   const text = contrast('#000000', bg) >= contrast('#ffffff', bg) ? '#000000' : '#ffffff'
   return { bg, surface: bg, text, line: mix(text, bg, 0.12) }
@@ -122,58 +111,33 @@ const customTheme = bg => {
 const hsl = (h, s, l) => '#' + [0, 8, 4].map(n => { const k = (n + h / 30) % 12, a = s * Math.min(l, 1 - l); return Math.round(255 * (l - a * Math.max(-1, Math.min(k - 3, 9 - k, 1)))).toString(16).padStart(2, '0') }).join('')
 const greys = Array.from({ length: 256 }, (_, v) => '#' + v.toString(16).padStart(2, '0').repeat(3))
 const hues = Array.from({ length: 12 }, (_, i) => [0.35, 0.45, 0.55, 0.65].map(l => hsl(i * 30, 0.45, l))).flat()
-for (const bg of ['#888888', '#717171', ...greys, ...hues]) { dots(`custom layout on ${bg}`, customTheme(bg), groundTones); checked++ }
-// Layouts whose sidebar and page need different tones (review of f6f80886): a white page with a #555555 or #585858 sidebar,
-// and a dark page with a light sidebar. One tone for all grounds fails each of them; a tone for each ground passes.
+for (const bg of ['#888888', '#717171', ...greys, ...hues]) { dots(`custom layout on ${bg}`, customTheme(bg)); checked++ }
+// Layouts whose sidebar and page share no tone (review of f6f80886): a white page with a #555555 or #585858 sidebar, and a
+// dark page with a light sidebar. There the ring carries the dot.
 const splits = [
   ['white page, #555555 sidebar', { bg: '#ffffff', surface: '#ffffff', sidebar: '#555555', text: '#000000', line: '#e0e0e0' }],
   ['white page, #585858 sidebar', { bg: '#ffffff', surface: '#ffffff', sidebar: '#585858', text: '#000000', line: '#ffffff' }],
   ['dark page, #d0d0d0 sidebar', { bg: '#111111', surface: '#111111', sidebar: '#d0d0d0', text: '#ffffff', line: '#333333' }],
 ]
-for (const [name, t] of splits) {
-  assert.throws(() => dots(`${name}, one tone`, t, oneTone), /needs 3:1/)
-  dots(name, t, groundTones); checked++
-}
-// A colour that one tone serves keeps that one tone on every ground, so layouts that passed before look the same.
-for (const bg of ['#ffffff', '#1f1f1f', '#888888']) for (const colour of Object.values(setOf({ bg }))) {
-  const tones = groundTones(colour, groundsOf(customTheme(bg)))
-  assert.equal(new Set(Object.values(tones)).size, 1, `custom layout on ${bg}: ${colour} keeps one tone`)
-}
+for (const [name, t] of splits) { dots(name, t); assert.ok(ringed(t), `${name}: no one tone reads on every surface`); checked++ }
 // The guarantee: every layout the importer accepts. Random layouts, fixed seed; every other colour is random too.
 let seed = 7
 const random = () => { seed = (seed + 0x6d2b79f5) | 0; let x = Math.imul(seed ^ (seed >>> 15), 1 | seed); x = (x + Math.imul(x ^ (x >>> 7), 61 | x)) ^ x; return ((x ^ (x >>> 14)) >>> 0) / 4294967296 }
 const anyHex = () => '#' + Math.floor(random() * 0x1000000).toString(16).padStart(6, '0')
 let accepted = 0, split = 0
 for (let i = 0; i < 1000000 && accepted < 2000; i++) {
-  const t = { bg: anyHex(), sidebar: anyHex(), surface: anyHex(), hover: anyHex(), line: anyHex(), text: anyHex(), accent: anyHex(), attention: anyHex() }
+  const t = { bg: anyHex(), sidebar: anyHex(), surface: anyHex(), bubble: anyHex(), hover: anyHex(), line: anyHex(), text: anyHex(), accent: anyHex(), attention: anyHex() }
   if (contrast(t.text, t.bg) < 4.5 || contrast(t.text, t.surface) < 4.5) continue
-  accepted++; dots(`random layout ${i}`, t, groundTones); checked++
-  try { dots('one tone', t, oneTone) } catch { split++ }
+  accepted++; dots(`random layout ${i}`, t); checked++
+  if (ringed(t)) split++
 }
 assert.equal(accepted, 2000, 'found 2000 random layouts that the importer accepts')
-assert.ok(split > 100, `one tone for all grounds fails some of them (${split})`)
-// The tints in markGrounds are the ones the CSS paints.
-const tint = (file, rule) => Number(readFileSync(`src/${file}`, 'utf8').match(rule)[1]) / 100
-assert.equal(tint('App.css', /\.pane-children button\.picked, \.session-main\.picked \{[^}]*?background: color-mix\(in srgb, var\(--accent\) (\d+)%, transparent/), MARK_TINTS.picked, 'App.css .picked tint and tones.ts MARK_TINTS.picked match')
-assert.equal(tint('App.css', /li\.drop-over > \.swipe-row > \.session-row \{[^}]*var\(--accent\) (\d+)%, var\(--sidebar\)/), MARK_TINTS.drop, 'App.css .drop-over tint and MARK_TINTS.drop match')
-assert.equal(tint('HelperTabs.css', /\.task-row\.needs\.child \{[^}]*var\(--attention\) (\d+)%, var\(--sidebar\)/), MARK_TINTS.needs, 'HelperTabs.css .needs tint and MARK_TINTS.needs match')
-// Each MARK_GROUNDS rule is a rule of the CSS that paints its ground (or clears it), so a renamed rule fails here.
-const allCss = readdirSync('src').filter(name => name.endsWith('.css')).map(name => readFileSync(`src/${name}`, 'utf8').replace(/\/\*[\s\S]*?\*\//g, '')).join('\n')
-const painted = new Map()
-for (const [, selector, body] of allCss.matchAll(/([^{}]+)\{([^{}]*)\}/g)) {
-  const key = selector.trim().replace(/\s+/g, ' '), fill = body.match(/background(?:-color)?:\s*([^;]+)/)?.[1]
-  if (fill) painted.set(key, [...painted.get(key) ?? [], fill])
-}
-const paints = { page: /var\(--(bg|surface)\)/, sidebar: /var\(--sidebar\)/, hover: /var\(--hover\)/, picked: /var\(--accent\) \d+%, transparent/, drop: /var\(--accent\) \d+%, var\(--sidebar\)/, needs: /var\(--attention\) \d+%, var\(--sidebar\)/, inherit: /transparent/ }
-// A copy that joins two CSS rules: the open tab's pill paints --bg, and the picked tint of its button lies over it.
-const joined = { '.pane-tabs.has-pill button.active.picked': [['.pane-tab-pill', 'page'], ['.pane-tabs button.picked, .pane-tabs.has-pill button.picked', 'picked']] }
-const marks = [...readFileSync('src/layouts.ts', 'utf8').match(/MARK_GROUNDS[^=]*= \[([\s\S]*?)\n\]/)[1].matchAll(/\['(\w+)', '([^']+)'\]/g)]
-assert.ok(marks.length >= 20, 'found the MARK_GROUNDS rules')
-for (const [, ground, selector] of marks.flatMap(([all, ground, selector]) => joined[selector] ? joined[selector].map(([part, kind]) => [all, kind, part]) : [[all, ground, selector]])) {
-  const fills = painted.get(selector)
-  assert.ok(fills, `layouts.ts MARK_GROUNDS: no CSS rule ${selector} paints a ground`)
-  assert.ok(fills.some(fill => paints[ground].test(fill)), `layouts.ts MARK_GROUNDS: ${selector} paints ${fills.join(' or ')}, not the ${ground} ground`)
-}
+assert.ok(split > 100, `some of them need the ring (${split})`)
+// The ring: a solid --bg ring of at least 1.5 px, inside the dot's margins so it covers no text.
+const dotRule = appCss.match(/^\.tag-dot \{([^}]*)\}/m)[1]
+const ring = dotRule.match(/box-shadow: 0 0 0 ([\d.]+)px var\(--bg\);/)
+assert.ok(ring && Number(ring[1]) >= 1.5, `App.css .tag-dot: a ring of --bg, 1.5 px or more (${dotRule})`)
+assert.ok(Number(dotRule.match(/margin-inline: ([\d.]+)px;/)?.[1]) >= Number(ring[1]), 'App.css .tag-dot: the margins hold the ring')
 
 // 4. The check is real: the old pair fails, and the functions change only what fails.
 assert.throws(() => check('old claude light', { ...palette(light), fill: '#c96442', ink: '#c96442', hover: '#e4e1d8' }), /text on a filled control is 3\.76:1/)
