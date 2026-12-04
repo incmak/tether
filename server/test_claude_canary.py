@@ -908,7 +908,7 @@ class CanaryTest(unittest.TestCase):
                         self.assertEqual(file.read_text(), 'Screen withheld: it looked like a sign-in screen.\n')
                     self.assertEqual(len(list(store.glob('*/startup.txt'))), 1 if fail == 'login' else 2)
                 for file in paths.HOME.rglob('*'):
-                    if file.is_file():
+                    if file.is_file() and not file.name.endswith('.writer.lock'):  # empty, write-only (B605)
                         self.assertNotIn(LOGIN_CODE, file.read_text(), file.name)
 
     def test_skipped_case_is_never_asked_and_raises_no_item(self):
@@ -1141,7 +1141,7 @@ class CanaryTest(unittest.TestCase):
             self.assertEqual(list(canary._store().glob('*/startup.ansi')), [])
             self.assertEqual(len(list(canary._store().glob('*/startup.txt'))), 1)
             for file in paths.HOME.rglob('*'):
-                if file.is_file():
+                if file.is_file() and not file.name.endswith('.writer.lock'):  # empty, write-only (B605)
                     self.assertNotIn('123456', file.read_text(), file.name)
 
     def test_recovery_requires_a_unique_exact_pending_split_command(self):

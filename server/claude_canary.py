@@ -16,9 +16,9 @@ Use `run --version X --only model` for a developer check with one short reply an
 Setting: paths.CONFIG/claude-canary.json. State, log and results: paths.CACHE/claude-canary/.
 """
 import argparse
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from datetime import datetime, timezone
-import fcntl
+import file_lock
 import json
 import os
 from pathlib import Path
@@ -171,9 +171,9 @@ def _save(state, profile=CLAUDE):
 def _state(*, blocking=True, profile=CLAUDE):
     directory = _store(profile)
     directory.mkdir(mode=0o700, parents=True, exist_ok=True)
-    with (directory / 'state.lock').open('a') as lock:
+    with ExitStack() as stack:
         try:
-            fcntl.flock(lock, fcntl.LOCK_EX | (0 if blocking else fcntl.LOCK_NB))
+            stack.enter_context(file_lock.exclusive(directory / 'state.lock', blocking=blocking))
         except BlockingIOError:
             yield None
             return

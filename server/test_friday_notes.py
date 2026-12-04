@@ -670,10 +670,10 @@ class FridayNotesTests(unittest.TestCase):
         with patch.object(notes.os, 'replace', side_effect=PermissionError), self.assertRaises(PermissionError):
             self.hold('Concurrent', ['Discard this failed write.'])
         self.assertEqual(self.path.read_bytes(), before)
-        self.assertEqual({file.name for file in self.folder.iterdir()}, {'.lock', 'notes.json'})
+        self.assertEqual({file.name for file in self.folder.iterdir()}, {'.writer.lock', 'notes.json'})
         self.assertEqual(S_IMODE(self.folder.stat().st_mode), 0o700)
-        for file in self.folder.iterdir():
-            self.assertEqual(S_IMODE(file.stat().st_mode), 0o600)
+        self.assertEqual(S_IMODE((self.folder / 'notes.json').stat().st_mode), 0o600)
+        self.assertEqual(S_IMODE((self.folder / '.writer.lock').stat().st_mode), 0o200)  # B605
 
     def test_http_routes_preserve_auth_origin_and_write_header(self):
         self.enterContext(patch('friday_drafts.schedule_sweep'))

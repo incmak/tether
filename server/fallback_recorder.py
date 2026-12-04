@@ -3,7 +3,7 @@ from collections import OrderedDict
 from copy import deepcopy
 from dataclasses import dataclass, replace
 from datetime import datetime, timezone
-import fcntl
+import file_lock
 import getpass
 import hashlib
 import json
@@ -409,9 +409,7 @@ def record(job, *, run=subprocess.run, file_item=None, clock=time.time):
     root.mkdir(mode=0o700, parents=True, exist_ok=True)
     folder = root / job.digest[:16]
     index_file = root / 'index.json'
-    fd = os.open(root / '.lock', os.O_CREAT | os.O_RDWR, 0o600)
-    with os.fdopen(fd, 'rb') as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX)
+    with file_lock.exclusive(root / '.lock'):
         try:
             index = json.loads(index_file.read_text(encoding='utf-8'))
         except FileNotFoundError:

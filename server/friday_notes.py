@@ -1,6 +1,6 @@
 """Friday's saved topic notes, shared by the HTTP server and the voice worker."""
 import contextlib
-import fcntl
+import file_lock
 import json
 from math import inf
 import os
@@ -49,12 +49,8 @@ class NotesError(ValueError):
 @contextlib.contextmanager
 def _locked(folder):
     folder.mkdir(mode=0o700, parents=True, exist_ok=True)
-    handle = os.open(folder / '.lock', os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
-    try:
-        fcntl.flock(handle, fcntl.LOCK_EX)
+    with file_lock.exclusive(folder / '.lock'):
         yield
-    finally:
-        os.close(handle)
 
 
 def _title(text):

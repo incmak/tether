@@ -260,18 +260,22 @@ def capture(data, now=None, agent='claude'):
             record(agent, data['session_id'], text)
         except Exception:
             pass  # quota storage must not prevent lifecycle capture or fail the hook
-    import fcntl  # only the writer needs a process lock
+    import contextlib
+    here = str(Path(__file__).resolve().parent)
+    if here not in sys.path:
+        sys.path.insert(0, here)  # python -I omits the script's folder.
+    import file_lock  # only the writer needs a process lock
     now = time.time() if now is None else now
     folder = Path(os.environ.get('MOBILE_TMUX_CACHE') or Path.home() / '.cache/mobile-tmux') / 'hooks'
     folder.mkdir(parents=True, exist_ok=True, mode=0o700)
     session = data['session_id']
     target = folder / (session + '.json')
     # Atomic rename protects readers; a short lock also protects concurrent writers.
-    with os.fdopen(os.open(folder / (session + '.lock'), os.O_CREAT | os.O_WRONLY, 0o600), 'w') as lock:
+    with contextlib.ExitStack() as stack:
         deadline = time.monotonic() + .1
         while True:
             try:
-                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                stack.enter_context(file_lock.exclusive(folder / (session + '.lock'), blocking=False))
                 break
             except BlockingIOError:
                 if time.monotonic() >= deadline:

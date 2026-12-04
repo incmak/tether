@@ -10,7 +10,7 @@ render() builds the text an agent gets at start, resume, clear and compact. Buil
 allowance. The project budget covers the remaining content, and the whole prompt has a hard cap.
 Rename, cd, split and close do not change the id. A bundle folder exists only after the first write."""
 import errno
-import fcntl
+import file_lock
 import hashlib
 import json
 import os
@@ -230,6 +230,11 @@ def _settings_lock(pid, *, writing=True):
         yield data
 
 
+def _lock_exists(lock):
+    """A writer has taken this bundle lock: the writer lock (B605) or the file that earlier versions locked."""
+    return file_lock.writer_path(lock).exists() or lock.exists()
+
+
 def _physical_bundle(pid):
     return Path(os.path.realpath(bundle(pid)))
 
@@ -246,11 +251,11 @@ def _settings_location(pid):
 
 def _read_settings(pid, snapshot):
     folder, lock = _settings_location(pid)
-    if not lock.exists():
+    if not _lock_exists(lock):
         # A legacy or empty bundle has no lock. If a first writer appears during
         # the read, discard that snapshot and read again under its lock.
         result = snapshot(meta(pid))
-        if not lock.exists() and _physical_bundle(pid) == folder:
+        if not _lock_exists(lock) and _physical_bundle(pid) == folder:
             return result
     with _settings_lock(pid, writing=False) as data:
         return snapshot(data)
@@ -474,12 +479,8 @@ def note_write_lock(pid):
 @contextmanager
 def _bundle_file_lock(path):
     path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-    fd = os.open(path, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
-    try:
-        fcntl.flock(fd, fcntl.LOCK_EX)
+    with file_lock.exclusive(path):
         yield
-    finally:
-        os.close(fd)
 
 
 def _note_identity(info):

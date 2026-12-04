@@ -15,6 +15,7 @@ Quick create. Auto stacks never move a user-placed tab.
 A group's context is a projects.py bundle, made on first use. Removing a group archives the bundle; nothing is deleted.
 This module is the store and its rules. groups_api.py is the HTTP part."""
 import contextlib
+import file_lock
 import json
 import re
 import secrets
@@ -47,16 +48,12 @@ def _locked():
     """Hold for each read-modify-write of @groups. The server, the agent launcher (project_launch.py), auto-resume and
     tmux merge are separate processes, so a thread lock is not enough: the outermost holder also takes a file lock."""
     global _depth
-    with _THREADS:
-        handle = None
+    with _THREADS, contextlib.ExitStack() as stack:
         if _depth == 0 and fcntl is not None:
             try:
                 paths.CACHE.mkdir(mode=0o700, parents=True, exist_ok=True)
-                handle = open(paths.CACHE / 'groups.lock', 'a')
-                fcntl.flock(handle, fcntl.LOCK_EX)
+                stack.enter_context(file_lock.exclusive(paths.CACHE / 'groups.lock'))
             except OSError:
-                if handle:
-                    handle.close()
                 # Without the file lock another process could write @groups between a read and a write: refuse.
                 raise GroupError(503, LOCK_FAILED) from None
         _depth += 1
@@ -64,8 +61,6 @@ def _locked():
             yield
         finally:
             _depth -= 1
-            if handle:
-                handle.close()  # closing releases the lock
 
 
 LOCK = _locked

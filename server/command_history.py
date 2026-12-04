@@ -1,8 +1,8 @@
 """Private JSONL command history and its browser and Friday routes."""
 from contextlib import contextmanager
 from datetime import datetime, timezone
-import fcntl
 from heapq import nlargest
+import file_lock
 import hmac
 import json
 import logging
@@ -45,12 +45,8 @@ def _locked():
         directory = paths.CONFIG / 'command'
         directory.mkdir(mode=0o700, parents=True, exist_ok=True)
         directory.chmod(0o700)
-        fd = os.open(directory / '.lock', os.O_CREAT | os.O_RDWR, 0o600)
-        try:
-            fcntl.flock(fd, fcntl.LOCK_EX)
+        with file_lock.exclusive(directory / '.lock'):
             yield directory
-        finally:
-            os.close(fd)
 
 
 def _valid_id(value):
