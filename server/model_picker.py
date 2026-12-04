@@ -1121,14 +1121,17 @@ def confirm_choice(entry, expected, effort, run, sleep, *, active=False, history
         check_current_model(row, active)
     if effort and agent != 'codex' and picker_effort(agent, before) != expected['effort']:
         raise PickerError('The effort changed before confirmation. Choose again.')
-    # Receipts already in the history are not the answer. The picker covers the bottom rows, so count the screen from
-    # before it opened too: when the picker closes, Claude can redraw an old receipt before the new one (2.1.336, B891).
-    previous = Counter(confirmation_lines(before)) | Counter(confirmation_lines(history))
+    previous = Counter(confirmation_lines(before))
+    # The picker covers the bottom rows. When it closes, Claude can redraw an old receipt from under it before the new
+    # one (2.1.336, B891). A line that the screen before the picker already showed as often is that old receipt, unless
+    # it names the chosen model: then it can also be the new receipt whose old twin scrolled off, so it counts.
+    shown = Counter(confirmation_lines(history))
 
     def confirmation(text):
         lines = confirmation_lines(recent(text))
         counts = Counter(confirmation_lines(text))
-        return next((line for line in reversed(lines) if counts[line] > previous[line]), None)
+        return next((line for line in reversed(lines) if counts[line] > previous[line] and (
+            counts[line] > shown[line] or confirmation_matches(agent, line, model_label, effort=effort))), None)
 
     # Claude and Codex use s for this session only, like the page promises.
     press(entry, 'Enter' if agent == 'antigravity' else 's', run=run)

@@ -3437,6 +3437,30 @@ class ModelPickerTests(unittest.TestCase):
         self.assertEqual(result, {'applied': True, 'message': 'Set model to Fable 5.2 for this session only'})
         self.assertEqual(keys, ['s'])
 
+    def test_claude_reads_a_new_receipt_when_its_old_twin_scrolls_off(self):
+        # Review of 777550fa: the same receipt is in the history, the picker hides it, and after the switch the new copy
+        # replaces it on screen (the old one scrolled off). The count stays at one: the new receipt must still count.
+        import model_picker
+        entry = {'id': '%1', 'agent': 'claude', 'agent_version': '2.1.336'}
+        receipt = '  ⎿  Set model to Fable 5.2 for this session only'
+        rows = [f'● Reply {number}' for number in range(12)]
+        history = '\n'.join(['❯ /model', receipt, *rows, '❯ '])
+        picker = '\n'.join(rows[:4]) + '\n▔' + self.screen(self.CLAUDE_MODEL).split('▔', 1)[1].replace(
+            '    3.  Fable', '  ❯ 3.  Fable').replace('  ❯ 5.  Haiku', '    5.  Haiku')
+        final = '\n'.join([*rows, '❯ /model', receipt, '❯ '])
+        state, keys = {'open': False}, []
+
+        def run(argv, **kwargs):
+            if argv[1] == 'send-keys':
+                keys.append(argv[-1])
+                return subprocess.CompletedProcess(argv, 0, stdout='')
+            return subprocess.CompletedProcess(argv, 0, stdout=history if not state['open'] else picker if not keys else final)
+
+        with patch.object(model_picker, 'open_picker', lambda *args, **kwargs: state.update(open=True)):
+            result = model_picker.apply(entry, '3', run=run, sleep=lambda _: None)
+        self.assertEqual(result, {'applied': True, 'message': 'Set model to Fable 5.2 for this session only'})
+        self.assertEqual(keys, ['s'])
+
     def test_claude_refuses_a_partial_model_switch_dialog(self):
         import model_picker
         entry = {'id': '%1', 'agent': 'claude', 'agent_version': '2.1.336'}
