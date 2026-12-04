@@ -2,6 +2,7 @@ import { useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore } fr
 import type { KeyboardEvent, PointerEvent as ReactPointerEvent, ReactNode } from 'react'
 import { createPortal } from 'react-dom'
 import { ExternalLink, GripHorizontal, PanelRightOpen, X } from 'lucide-react'
+import { WATCH_EVENT } from './AgentBrowser'
 import { ATTACH_REFUSED, BrowserPanel } from './BrowserPanel'
 import type { Api, BrowserId, Pane } from './api'
 import { sendToComposer } from './chatDrop'
@@ -107,15 +108,20 @@ function connectMainWindow(current: () => MainWindow) {
     pendingWatch = undefined
     focusRequests.clear()
   }
-  function restore() {
+  // Leave window placement. A Watch that waited for the window goes to the browser that shows now.
+  function settle(place: () => void) {
+    const watch = pendingWatch
     clearWindow()
-    show(storedPlacement())
+    place()
+    if (watch) window.dispatchEvent(new CustomEvent(WATCH_EVENT, { detail: watch.detail }))
+  }
+  function restore() {
+    settle(() => show(storedPlacement()))
   }
   function expectHello(phase: 'opening' | 'returning') {
     startHandshake(phase, 10_000, () => {
       popup?.close()
-      clearWindow()
-      placeHere('dock', DID_NOT_OPEN)
+      settle(() => placeHere('dock', DID_NOT_OPEN))
     })
   }
   function waitThroughGrace() {
@@ -128,7 +134,9 @@ function connectMainWindow(current: () => MainWindow) {
           waitForClose()
         } else restore()
       }, error => {
-        if (handshake === grace) console.error('Cannot check the browser window:', error)
+        if (handshake !== grace) return
+        console.error('Cannot check the browser window:', error)
+        restore()
       })
     })
   }
@@ -163,9 +171,9 @@ function connectMainWindow(current: () => MainWindow) {
     if (local) post({ type: 'dock', to })
     // Keep the main view unmounted until the pop-out releases its lock.
     if (handshake?.phase === 'returning') {
-      if (local) popup?.close()
-      clearWindow()
-      show('dock')
+      // The reloading pop-out has no channel yet, so the window that holds it closes it, whoever asked.
+      popup?.close()
+      settle(() => show('dock'))
     } else if (!closing) show('dock')
     if (to === id) current().onDock()
   }
@@ -217,7 +225,7 @@ function connectMainWindow(current: () => MainWindow) {
   window.addEventListener('message', event => {
     const source = event.source
     if (event.origin !== location.origin || event.data?.type !== 'tether-browser-popout'
-      || !source || source === window || !('window' in source) || source.window !== source) return
+      || !source || source === window || !('window' in source) || source.window !== source || source.name !== WINDOW_NAME) return
     popup = source
     if (event.data.raise) popup.focus()
   }, { signal: lifetime.signal })
@@ -313,14 +321,12 @@ export function BrowserDock(props: PanelBodyProps) {
     <WindowStatus status={status} />
     <BrowserPanel {...props} docked onPopOut={event => popOut(event.currentTarget.closest('.browser-panel'))} />
   </>
-  // The status hangs below the group, so the buttons stay under the pointer when it appears.
+  // The status goes above the buttons: when it appears, a second click on Show window lands on its text, not on Put it back here.
   if (placement === 'window') return <div className="panel-empty browser-away">
-    <div className="browser-away-group">
-      <p>The browser is open in its own window.</p>
-      <button type="button" className="browser-text-button" onClick={() => controls?.focus('panel')}>Show window</button>
-      <button type="button" className="browser-text-button" onClick={() => controls?.dock()}>Put it back here</button>
-      <WindowStatus status={status} />
-    </div>
+    <p>The browser is open in its own window.</p>
+    <WindowStatus status={status} />
+    <button type="button" className="browser-text-button" onClick={() => controls?.focus('panel')}>Show window</button>
+    <button type="button" className="browser-text-button" onClick={() => controls?.dock()}>Put it back here</button>
   </div>
   return <div className="panel-empty browser-away">
     <p>The browser is floating in Tether.</p>

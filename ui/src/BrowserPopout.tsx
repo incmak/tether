@@ -12,7 +12,8 @@ type Target = Extract<BrowserWindowMessage, { type: 'target' }>
 function raiseThroughOpener(raise: boolean) {
   const opener: Window | null = window.opener
   try {
-    if (!opener || opener.closed || opener.location.origin !== location.origin) return false
+    // Only a Tether main window listens for this message. Another page in the opener tab would drop it.
+    if (!opener || opener.closed || opener.location.origin !== location.origin || !opener.location.pathname.startsWith('/chat/')) return false
     opener.postMessage({ type: 'tether-browser-popout', raise }, location.origin)
     return true
   } catch {
