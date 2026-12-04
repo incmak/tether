@@ -657,7 +657,8 @@ function App() {
       const detail = (event as CustomEvent<BrowserWatch>).detail
       const { panel, open, sheet, setPanels: change } = watchRef.current
       if (detail && forwardBrowserWatch(detail, panel && open ? 'panel' : 'app')) return
-      if (detail?.tab && (panel ? !open : !sheet)) {
+      // A replay comes from the pop-out's return: the browser that shows now has not mounted its own Watch listener.
+      if (detail?.tab && (detail.replay || (panel ? !open : !sheet))) {
         const browser = detail.browser ?? 'test'
         try { localStorage.setItem('tether-browser-which', browser) } catch { /* private mode */ }
         // The panel does not exist yet to receive the user's explicit Watch action.

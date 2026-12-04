@@ -22,7 +22,7 @@ type Rect = { x: number; y: number; width: number; height: number }
 type Placement = 'dock' | 'float' | 'window'
 type Theme = 'light' | 'dark' | 'system'
 type Labels = { id: string; label: string }[]
-export type BrowserWatch = { tab: string; pane: string; browser?: BrowserId }
+export type BrowserWatch = { tab: string; pane: string; browser?: BrowserId; replay?: boolean }
 type FocusWhere = 'panel' | 'app'
 type FocusRequest = { req: string; from: string }
 type Target = { id: string; pane: string | null; label: string; focusedAt: number; theme: Theme }
@@ -109,11 +109,12 @@ function connectMainWindow(current: () => MainWindow) {
     focusRequests.clear()
   }
   // Leave window placement. A Watch that waited for the window goes to the browser that shows now.
+  // replay: no BrowserPanel is mounted yet to take it, so App shows the tab itself.
   function settle(place: () => void) {
     const watch = pendingWatch
     clearWindow()
     place()
-    if (watch) window.dispatchEvent(new CustomEvent(WATCH_EVENT, { detail: watch.detail }))
+    if (watch) window.dispatchEvent(new CustomEvent<BrowserWatch>(WATCH_EVENT, { detail: { ...watch.detail, replay: true } }))
   }
   function restore() {
     settle(() => show(storedPlacement()))

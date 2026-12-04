@@ -15,6 +15,8 @@ const CANNOT_RAISE = 'This tab cannot bring the browser window forward. Switch t
 const DID_NOT_OPEN = 'The browser window did not open.'
 const NO_CHAT = 'Open Tether to send this to a chat.'
 const REFUSED = 'This pane does not take files. Choose a Claude or Codex pane, then send again.'
+const FIXTURE_PATH = '/browser-fixture'
+const SHOW_URL = '/mobile/api/browser/show'
 const PANE = '%1'
 const OTHER_PANE = '%2'
 const pane = (id, name) => ({
@@ -46,6 +48,7 @@ const away = page => page.getByText(AWAY, { exact: true })
 const returned = page => dockPanel(page).locator('.browser-panel').waitFor()
 const status = (page, text) => page.getByRole('status').filter({ hasText: text }).waitFor()
 const putBack = page => dockPanel(page).getByRole('button', { name: 'Put it back here', exact: true })
+const showWindow = page => dockPanel(page).getByRole('button', { name: 'Show window', exact: true })
 
 function countFocusCalls() {
   const focus = window.focus.bind(window)
@@ -99,19 +102,37 @@ function recordBrowserInsertions() {
   window.browserInsertions = insertions
 }
 
-async function refuseRaise(page) {
+async function refuseRaise(page, popup) {
+  await popup.waitForFunction(() => !window.opener || window.opener.closed)
   const panel = dockPanel(page)
-  const showWindow = panel.getByRole('button', { name: 'Show window', exact: true })
-  await showWindow.scrollIntoViewIfNeeded()
-  const box = await showWindow.boundingBox()
-  assert(box, 'Show window has a visible box before the click')
-  await showWindow.click()
+  // Activate the button without Playwright scrolling it into view.
+  const point = await showWindow(page).evaluate(button => {
+    const box = button.getBoundingClientRect()
+    const x = box.left + box.width / 2, y = box.top + box.height / 2
+    if (document.elementFromPoint(x, y)?.closest('button') !== button) return null
+    button.click()
+    return { x, y }
+  })
+  assert(point, 'Show window can be hit before the click')
   const refusal = panel.locator('.browser-away').getByRole('status').filter({ hasText: CANNOT_RAISE })
   await refusal.waitFor()
   // A second click where Show window was must not land on Put it back here.
-  const hit = await page.evaluate(([x, y]) => document.elementFromPoint(x, y)?.closest('button')?.textContent ?? '', [box.x + box.width / 2, box.y + box.height / 2])
+  const hit = await page.evaluate(({ x, y }) => document.elementFromPoint(x, y)?.closest('button')?.textContent, point)
   assert.notEqual(hit, 'Put it back here')
   return refusal
+}
+
+function fullyInPanel(control) {
+  return control.evaluate(element => {
+    const box = element.getBoundingClientRect()
+    const panel = element.closest('section.panel').getBoundingClientRect()
+    const scrollport = element.closest('.browser-away').getBoundingClientRect()
+    return box.width > 0 && box.height > 0 &&
+      box.left >= Math.max(panel.left, scrollport.left, 0) &&
+      box.right <= Math.min(panel.right, scrollport.right, innerWidth) &&
+      box.top >= Math.max(panel.top, scrollport.top, 0) &&
+      box.bottom <= Math.min(panel.bottom, scrollport.bottom, innerHeight)
+  })
 }
 
 async function withDockToggle(page, action) {
@@ -178,6 +199,10 @@ async function run() {
         return
       }
       if (url.pathname === '/chat/') { res.writeHead(200, { 'Content-Type': 'text/html' }).end(index); return }
+      if (url.pathname === FIXTURE_PATH) {
+        res.writeHead(200, { 'Content-Type': 'text/html' }).end('<title>Same-origin fixture</title>')
+        return
+      }
       const file = path.resolve(DIST, '.' + url.pathname.slice('/chat'.length))
       if (url.pathname.startsWith('/chat/') && file.startsWith(DIST + path.sep)) {
         const content = await readFile(file).catch(() => null)
@@ -239,6 +264,9 @@ async function run() {
         await test({ context, main, openDock, pop, send })
         assert.deepEqual(errors, [])
         console.log('Browser pop-out OK: ' + name)
+      } catch (error) {
+        console.error('Browser pop-out FAILED: ' + name)
+        throw error
       } finally { await context.close() }
     }
 
@@ -330,7 +358,7 @@ async function run() {
       await away(second).waitFor()
       await first.close()
 
-      await refuseRaise(second)
+      await refuseRaise(second, popup)
       await dockPanel(second).getByRole('button', { name: 'Close browser', exact: true }).click()
       await dockPanel(second).waitFor({ state: 'detached' })
       await watch(second)
@@ -338,22 +366,116 @@ async function run() {
       await popup.getByRole('tab', { name: 'Watched tab', selected: true }).waitFor()
     })
 
-    await scenario('short Browser panel: the refusal fits and the old click point does not dock', async ({ main, openDock, pop }) => {
+    for (const height of [400, 260]) {
+      await scenario(`short Browser panel at 1280 × ${height}: refusal and both buttons are reachable`, async ({ main, openDock, pop }) => {
+        const first = await main()
+        await openDock(first)
+        const popup = await pop(first)
+        const second = await main(OTHER_PANE)
+        await openDock(second)
+        await away(second).waitFor()
+        await first.close()
+
+        const refusal = await refuseRaise(second, popup)
+        const controls = [
+          ['refusal status', refusal],
+          ['Show window', showWindow(second)],
+          ['Put it back here', putBack(second)],
+        ]
+        if (height === 400) {
+          for (const [name, control] of controls) {
+            assert(await fullyInPanel(control), `the full ${name} box fits inside the Browser panel without scrolling`)
+          }
+          return
+        }
+
+        await second.setViewportSize({ width: 1280, height })
+        const scrollport = dockPanel(second).locator('.browser-away')
+        const { maxScroll, x, y } = await scrollport.evaluate(element => {
+          const { left, top, width, height } = element.getBoundingClientRect()
+          return { maxScroll: element.scrollHeight - element.clientHeight, x: left + width / 2, y: top + height / 2 }
+        })
+        assert(maxScroll > 0, 'the away content overflows at 260 px')
+        await second.mouse.move(x, y)
+        const seen = new Set()
+        let scroll = await scrollport.evaluate(element => element.scrollTop)
+        assert.equal(scroll, 0, 'the geometry check starts at the top')
+        while (true) {
+          for (const [name, control] of controls) {
+            if (await fullyInPanel(control)) seen.add(name)
+          }
+          if ((scroll > 0 && seen.size === controls.length) || scroll >= maxScroll) break
+          await second.mouse.wheel(0, 24)
+          await second.waitForFunction(previous => document.querySelector('.browser-away').scrollTop > previous, scroll)
+          scroll = await scrollport.evaluate(element => element.scrollTop)
+        }
+        assert.deepEqual(controls.map(([name]) => name).filter(name => !seen.has(name)), [],
+          'wheel scrolling reveals the full box of each control inside the Browser panel')
+      }, { width: 1280, height: 400 })
+    }
+
+    await scenario('a message from a differently named window cannot replace the pop-out proxy', async ({ main, openDock, pop }) => {
       const first = await main()
       await openDock(first)
-      await pop(first)
+      await first.evaluate(() => {
+        window.addEventListener('message', ({ origin, source, data }) => {
+          if (origin !== location.origin || data?.type !== 'tether-browser-popout' || data.raise !== false) return
+          if (source?.name === 'tether-browser') window.popupIntroduced = true
+          if (source?.name === 'unrelated-window') window.otherIntroduced = true
+        })
+      })
+      const popup = await pop(first)
+      await first.waitForFunction(() => window.popupIntroduced)
+      const [other] = await Promise.all([
+        first.waitForEvent('popup'),
+        first.evaluate(path => { window.open(path, 'unrelated-window', 'popup') }, FIXTURE_PATH),
+      ])
+      await other.waitForURL(origin + FIXTURE_PATH)
+      await pauseClock(first)
+      await first.evaluate(lock => {
+        const channel = new BroadcastChannel(lock)
+        channel.onmessage = ({ data }) => {
+          if (data.type !== 'gone' && data.type !== 'returning') return
+          channel.close()
+          window.popupVerdict = data.type
+        }
+      }, LOCK)
+      await other.evaluate(() => window.opener.postMessage({ type: 'tether-browser-popout', raise: false }, location.origin))
+      await first.waitForFunction(() => window.otherIntroduced, undefined, { polling: 50 })
+      await popup.close()
+      await afterLockRelease(first)
+      const verdict = await first.waitForFunction(() => window.popupVerdict, undefined, { polling: 50 })
+      assert.equal(await verdict.jsonValue(), 'gone', 'the real closed proxy gives an immediate gone verdict')
+      await returned(first)
+      assert.equal(other.isClosed(), false, 'the unrelated window stays open')
+    })
+
+    await scenario('Show window refuses when its opener is on another same-origin path', async ({ main, openDock, pop }) => {
+      const first = await main()
+      await openDock(first)
+      const popup = await pop(first)
       const second = await main(OTHER_PANE)
       await openDock(second)
       await away(second).waitFor()
-      await first.close()
+      await first.goto(origin + FIXTURE_PATH)
+      assert.equal(await popup.evaluate(() => window.opener.location.pathname), FIXTURE_PATH)
 
-      const refusal = await refuseRaise(second)
-      await refusal.scrollIntoViewIfNeeded()
-      const [notice, panel] = await Promise.all([refusal.boundingBox(), dockPanel(second).boundingBox()])
-      assert(notice && panel && notice.x >= panel.x && notice.y >= panel.y &&
-        notice.x + notice.width <= panel.x + panel.width && notice.y + notice.height <= panel.y + panel.height,
-      'the full refusal box fits inside the Browser panel')
-    }, { width: 1280, height: 400 })
+      await second.evaluate(lock => {
+        const channel = new BroadcastChannel(lock)
+        let request, reply
+        channel.onmessage = ({ data }) => {
+          if (data.type === 'focus') request = data
+          if (data.type === 'focused') reply = data
+          if (!request || !reply || reply.req !== request.req || reply.to !== request.from) return
+          channel.close()
+          window.focusReply = reply
+        }
+      }, LOCK)
+      await showWindow(second).click()
+      const reply = await second.waitForFunction(() => window.focusReply)
+      assert.equal((await reply.jsonValue()).ok, false, 'the pop-out returns ok: false')
+      await status(dockPanel(second), CANNOT_RAISE)
+    })
 
     await scenario('no opener: keep the dock away for 1500 ms after lock release', async ({ main, openDock, pop }) => {
       const first = await main()
@@ -371,6 +493,30 @@ async function run() {
       await away(second).waitFor()
       assert.deepEqual(await second.evaluate(() => window.browserInsertions), [])
       await second.clock.runFor(1)
+      await returned(second)
+    })
+
+    await scenario('a rejected lock query at the end of the grace returns the dock', async ({ main, openDock, pop }) => {
+      const first = await main()
+      await openDock(first)
+      const popup = await pop(first)
+      const second = await main(OTHER_PANE)
+      await openDock(second)
+      await away(second).waitFor()
+      await first.close()
+      await pauseClock(second)
+      await popup.close()
+      await afterLockRelease(second)
+      await second.evaluate(() => {
+        navigator.locks.query = () => Promise.reject(new Error('Fixture lock query failed'))
+      })
+      await second.clock.runFor(1499)
+      assert(await away(second).isVisible(), 'the dock stays away before the grace ends')
+      await Promise.all([
+        second.waitForEvent('console', { predicate: message => message.type() === 'error' &&
+          message.text().includes('Cannot check the browser window:') && message.text().includes('Fixture lock query failed') }),
+        second.clock.runFor(1),
+      ])
       await returned(second)
     })
 
@@ -428,17 +574,25 @@ async function run() {
       })
     }
 
-    for (const stalled of [false, true]) {
-      const phase = stalled ? 'a stalled reload' : 'the 1500 ms grace'
-      await scenario(`Watch during ${phase} opens the second window’s dock and makes one browser/show request`, async ({ main, openDock, pop }) => {
+    for (const [initialDock, returning] of [
+      ['closed', 'grace expiry'],
+      ['closed', 'reload expiry'],
+      ['open', 'grace expiry'],
+      ['open', 'reload expiry'],
+      ['open', 'Put it back here'],
+    ]) {
+      const stalled = returning !== 'grace expiry'
+      await scenario(`Watch with the second dock ${initialDock} replays on ${returning}`, async ({ context, main, openDock, pop }) => {
         const first = await main()
         await openDock(first)
         const popup = await pop(first)
         const second = await main(OTHER_PANE)
         await openDock(second)
         await away(second).waitFor()
-        await dockPanel(second).getByRole('button', { name: 'Close browser', exact: true }).click()
-        await dockPanel(second).waitFor({ state: 'detached' })
+        if (initialDock === 'closed') {
+          await dockPanel(second).getByRole('button', { name: 'Close browser', exact: true }).click()
+          await dockPanel(second).waitFor({ state: 'detached' })
+        }
         await pauseClock(second)
         if (stalled) {
           await pauseClock(first)
@@ -449,22 +603,23 @@ async function run() {
           await afterLockRelease(second)
         }
 
-        const showUrl = '/mobile/api/browser/show'
-        const start = requests.length
-        const showRequests = () => requests.slice(start).filter(request => request.url === showUrl)
+        const showRequests = []
+        context.on('request', request => {
+          if (new URL(request.url()).pathname === SHOW_URL) showRequests.push(request.postDataJSON())
+        })
         await watch(second)
         await second.clock.runFor(stalled ? 9999 : 1499)
-        assert.equal(await dockPanel(second).count(), 0, 'Watch leaves the dock closed before expiry')
-        assert.equal(showRequests().length, 0, 'Watch does not show the tab before expiry')
+        if (initialDock === 'closed') assert.equal(await dockPanel(second).count(), 0, 'Watch leaves the dock closed before the return')
+        else assert(await away(second).isVisible(), 'Watch leaves the open dock away before the return')
+        assert.deepEqual(showRequests, [], 'Watch does not show the tab before the return')
 
-        const [response] = await Promise.all([
-          second.waitForResponse(response => new URL(response.url()).pathname === showUrl),
-          second.clock.runFor(1),
-          dockPanel(second).getByRole('tab', { name: 'Watched tab' }).waitFor(),
-        ])
-        assert.deepEqual(response.request().postDataJSON(), { tab: 'tab-2', browser: 'test' })
-        assert.equal(showRequests().length, 1)
-        if (stalled) await status(dockPanel(second), DID_NOT_OPEN)
+        if (returning === 'Put it back here') {
+          await Promise.all([popup.waitForEvent('close'), putBack(second).click()])
+        } else await second.clock.runFor(1)
+
+        await dockPanel(second).getByRole('tab', { name: 'Watched tab', selected: true }).waitFor()
+        assert.deepEqual(showRequests, [{ tab: 'tab-2', browser: 'test' }], 'Watch sends exactly one browser/show request for tab-2')
+        if (returning === 'reload expiry') await status(dockPanel(second), DID_NOT_OPEN)
       })
     }
 
@@ -674,9 +829,12 @@ async function run() {
 }
 
 function watch(page) {
-  return page.evaluate(() => window.dispatchEvent(new CustomEvent('tether-browser-watch', {
-    detail: { tab: 'tab-2', pane: '%2', browser: 'test' },
-  })))
+  return page.evaluate(() => {
+    localStorage.setItem('tether-browser-tab', 'tab-2')
+    window.dispatchEvent(new CustomEvent('tether-browser-watch', {
+      detail: { tab: 'tab-2', pane: '%2', browser: 'test' },
+    }))
+  })
 }
 
 run().catch(error => { console.error(error); process.exitCode = 1 })
