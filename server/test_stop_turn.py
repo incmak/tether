@@ -109,11 +109,13 @@ class StopTurnTests(unittest.TestCase):
             with self.subTest(row=row):
                 self.run.reset_mock()
                 self.clear.reset_mock()
-                screens = iter([BOX])
                 screen = f'──────────\n❯ first row\n{row}\n──────────'
-                self.capture.side_effect = lambda *args, **kwargs: next(screens, screen)
+                # Claude redraws: after the unverified draft, frames with no input box at all.
+                screens = iter([BOX, screen, screen])
+                self.capture.side_effect = lambda *args, **kwargs: next(screens, 'redrawing')
                 self.verify.reset_mock()
-                self.assertEqual(self.stop(), {'restored': '', 'kept': terminal.KEPT_STOP})
+                with patch.object(terminal, 'small_pane_reason', return_value=None):
+                    self.assertEqual(self.stop(), {'restored': '', 'kept': terminal.KEPT_STOP})
                 self.assert_escape()
                 self.clear.assert_not_called()
 

@@ -188,7 +188,9 @@ class NarrowControlTests(unittest.TestCase):
         screen = '──────────\n❯ first row\n─ keep this line\n──────────'
         run = Mock()
         with patch.object(terminal, 'verify'), patch.object(terminal, 'clear_draft') as clear, \
-                patch.object(terminal, 'capture', side_effect=['❯ Press up to edit queued messages'] + [screen] * 10):
+                patch.object(terminal, 'capture',
+                             side_effect=['❯ Press up to edit queued messages', screen] + ['redrawing'] * 30), \
+                patch.object(terminal, 'small_pane_reason', return_value=None):
             with self.assertRaises(terminal.DraftKept):
                 terminal.unqueue(entry, run=run, sleep=Mock())
         clear.assert_not_called()

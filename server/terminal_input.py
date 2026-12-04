@@ -2236,7 +2236,8 @@ def stop_turn(entry, run=subprocess.run, sleep=time.sleep):
                 sleep(.2)
                 draft = prompt_draft(entry, run, verified_box=True)
         except RuntimeError as exc:
-            unverified = isinstance(exc, UnverifiedBox)
+            # A later redraw must not hide an unverified draft seen earlier: only a verified read clears this.
+            unverified = unverified or isinstance(exc, UnverifiedBox)
             continue  # Claude may temporarily hide its input while it redraws.
         unverified = False
         if any(draft):
@@ -2384,20 +2385,23 @@ def unqueue(entry, run=subprocess.run, sleep=time.sleep, *, _size_retry=True):
         raise DraftError('There is an unsent draft in the agent input. Clear it, then send again.')
     popped_after = _claude_transcript_mark(entry)
     run([paths.TMUX, 'send-keys', '-t', entry['id'], 'Up'], check=True, capture_output=True, timeout=5)
-    unverified = False
+    unverified, error = False, None
     for _ in range(10):
         sleep(.15)
         try:
             draft = prompt_draft(entry, run, verified_box=True)
-        except UnverifiedBox:
-            unverified = True  # Claude may still be redrawing; wait for a box Tether can verify.
+        except RuntimeError as exc:
+            # Claude may still be redrawing. Only a verified read clears an unverified draft seen earlier.
+            unverified, error = unverified or isinstance(exc, UnverifiedBox), exc
             continue
-        unverified = False
+        unverified, error = False, None
         if any(draft):
             break
     else:
         if unverified:
             raise DraftKept(_draft_kept_message(entry, KEPT_UNQUEUE))
+        if error is not None:
+            raise error
         raise RuntimeError('Claude did not hand back the queued message. Check the terminal.')
     text = claude_draft_text(entry, draft, popped_after=popped_after, sleep=sleep)
     try:
