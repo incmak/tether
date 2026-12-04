@@ -156,6 +156,11 @@ export function Settings({ api, prefs, update, rejectedZone, onReload, onClose, 
   // Desktop always shows a page: General until you choose another. A phone starts on the index.
   const current = selected ?? (wide ? 'general' : null)
   const visible = searching ? items.filter(item => matchesSetting(item, query)) : items.filter(item => item.group === current)
+  // The command history stays mounted, hidden, once it has shown: another page or a Settings search must not drop a
+  // delete that is still waiting for the server, or its result. It goes after the shown entries.
+  const [keepHistory, setKeepHistory] = useState(false)
+  if (!keepHistory && visible.some(item => item.id === 'command-history')) setKeepHistory(true)
+  const kept = keepHistory ? items.filter(item => item.id === 'command-history' && !visible.includes(item)) : []
   const group = SETTINGS_GROUPS.find(group => group.id === current)
   // Opened from /chat/?go=notifications: show the notification switch, not the top of its group.
   useEffect(() => { if (start === 'notifications') body.current?.querySelector('[data-setting="notifications"]')?.scrollIntoView({ block: 'start' }) }, [start])
@@ -211,7 +216,8 @@ export function Settings({ api, prefs, update, rejectedZone, onReload, onClose, 
       {searching ? <><div className="preferences-content-heading"><span className="preferences-eyebrow">Search results</span><h3>{visible.length} {visible.length === 1 ? 'match' : 'matches'}</h3><p role="status">Results for “{query.trim()}”</p></div>{!visible.length && <div className="preferences-empty"><Search size={24} aria-hidden="true" /><h4>No matching settings</h4><p>Try “folder”, “notifications”, “font” or “browser”.</p><button type="button" className="secondary" onClick={() => { setQuery(''); search.current?.focus() }}>Clear search</button></div>}</>
         : group ? <div className="preferences-content-heading"><button type="button" className="preferences-back" onClick={back}><ArrowLeft size={16} aria-hidden="true" />All settings</button><h3 ref={heading} tabIndex={-1}>{group.title}</h3><p>{group.description}</p></div>
         : <div className="preferences-index">{navigation('index')}</div>}
-      <div className="preferences-list">{visible.map((item, index) => <section key={item.id} className="preferences-entry" aria-label={item.title} data-setting={item.id}>{searching && (index === 0 || visible[index - 1].group !== item.group) && <button type="button" className="preferences-result-group" onClick={() => choose(item.group, true)}>{SETTINGS_GROUPS.find(group => group.id === item.group)!.title}<ChevronRight size={13} aria-hidden="true" /></button>}{item.content}</section>)}</div>
+      {/* One keyed list, so the history keeps its state when it moves between shown and kept. */}
+      <div className="preferences-list">{[...visible, ...kept].map((item, index) => <section key={item.id} className="preferences-entry" aria-label={item.title} data-setting={item.id} hidden={index >= visible.length}>{searching && index < visible.length && (index === 0 || visible[index - 1].group !== item.group) && <button type="button" className="preferences-result-group" onClick={() => choose(item.group, true)}>{SETTINGS_GROUPS.find(group => group.id === item.group)!.title}<ChevronRight size={13} aria-hidden="true" /></button>}{item.content}</section>)}</div>
     </div></div>
     </LevelUndoProvider>
   </dialog>

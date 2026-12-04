@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useId, useRef, useState } from 'react'
+import { useCallback, useEffect, useId, useLayoutEffect, useRef, useState } from 'react'
 import { FolderOpen, Mic, RotateCw, Search, Trash2, X } from 'lucide-react'
 import { ApiError, errorText } from './api'
 import type { Api } from './api'
@@ -27,6 +27,14 @@ const ANY = ''
 const CHANNEL: Record<HistoryEntry['channel'], string> = { conversation: 'Voice call', dictation: 'Dictation', typed: 'Typed' }
 const plural = (count: number, one = 'entry', many = 'entries') => `${count.toLocaleString()} ${count === 1 ? one : many}`
 const failed = (failure: unknown) => errorText(failure) || 'The server did not answer.'
+// Deletes still waiting for the server, from any mount of the history. Settings can close while one is pending; the
+// next mount reloads once they settle, so it never keeps showing an entry that such a delete removed.
+const pending = new Set<Promise<unknown>>()
+function track<T>(request: Promise<T>): Promise<T> {
+  pending.add(request)
+  void request.then(() => pending.delete(request), () => pending.delete(request))
+  return request
+}
 const UNFINISHED = 'The delete did not finish. The list shows what is left.'
 const CONFLICT = 'That entry changed on the server, so nothing was deleted. Check it, then delete again.'
 /** The server refused a delete because the entries changed since the count the person saw (409). */
@@ -155,7 +163,7 @@ function DeleteDialog({ api, zone, zoneReady, facets, start, onClose, onDeleted,
     try {
       // The token names the records that were counted; the server deletes only while exactly those match
       // (command_history._delete).
-      const answer = await api<{ removed: number; unreadable?: number }>('command-history/delete', { ...scope, confirm: counted.confirm })
+      const answer = await track(api<{ removed: number; unreadable?: number }>('command-history/delete', { ...scope, confirm: counted.confirm }))
       onDeleted(answer.removed, answer.unreadable ?? 0)
     } catch (failure) {
       // Count again either way: a 409 means the records changed, and an error part way can leave some deleted
@@ -252,16 +260,22 @@ export function CommandHistory({ api }: { api: Api }) {
   const [failures, setFailures] = useState<Failure[]>([])
   const failureId = useRef(0)
   const dialogSaw = useRef<number[]>([])
-  const [reload, setReload] = useState(0)
-  // Bumped with each reload, at once: a Load more answer asked for before it belongs to an old list and is dropped.
+  // Each load of the list has its own number: a reload, and every change of the search or the project, starts a new
+  // one, also when the list comes back to an earlier search. The load error, the Load more state and the page belong
+  // to one load (key), so nothing from an earlier load shows on a new one.
+  const [load, setLoad] = useState({ list: '', n: 0 })
+  // Bumped at once with each new load: a Load more answer asked for before it belongs to an old list and is dropped.
   const generation = useRef(0)
-  const reloadList = () => { generation.current += 1; setReload(value => value + 1) }
+  const reloadList = () => { generation.current += 1; setLoad(value => ({ ...value, n: value.n + 1 })) }
   const heading = useRef<HTMLHeadingElement>(null)
+  // Settings keeps the history mounted but hidden while another page or a Settings search shows. Focus waits until it
+  // shows again.
+  const hidden = () => !!heading.current?.closest('[hidden]')
   // After a delete, the control that had focus can leave the page (the last row, or the tools of an empty list).
   // Then focus goes to the heading instead of the page body.
   const refocus = useRef(false)
   useEffect(() => {
-    if (!refocus.current) return
+    if (!refocus.current || hidden()) return
     if (!document.activeElement || document.activeElement === document.body) { heading.current?.focus(); refocus.current = false }
   })
 
@@ -271,7 +285,7 @@ export function CommandHistory({ api }: { api: Api }) {
   const refocusRow = useRef('')
   useEffect(() => {
     const key = refocusRow.current
-    if (!key) return
+    if (!key || hidden()) return
     const rows = heading.current?.closest('section')?.querySelectorAll<HTMLElement>('.history-row') ?? []
     const row = [...rows].find(item => item.dataset.key === key)
     const active = document.activeElement
@@ -290,7 +304,27 @@ export function CommandHistory({ api }: { api: Api }) {
   }, [query, project])
   // A reload (Retry, after a delete) asks again for the same list and keeps it on screen until the answer comes.
   const list = `${query}\n${project}`
-  const key = `${list}\n${reload}`
+  if (load.list !== list) setLoad({ list, n: load.n + 1 })
+  const key = `${list}\n${load.n}`
+  useLayoutEffect(() => { generation.current += 1 }, [key])
+  // Shown again after Settings hid it: ask for the list again, so it is not older than a fresh open would be, unless
+  // a load (a delete's reload, say) started while it was hidden.
+  const hiddenAt = useRef<number | null>(null)
+  useLayoutEffect(() => {
+    const now = hidden()
+    if (now && hiddenAt.current === null) hiddenAt.current = generation.current
+    if (!now && hiddenAt.current !== null) {
+      if (hiddenAt.current === generation.current) reloadList()
+      hiddenAt.current = null
+    }
+  })
+  // A delete from an earlier mount (Settings closed meanwhile) can still be pending: reload once it settles.
+  useEffect(() => {
+    if (!pending.size) return
+    let alive = true
+    void Promise.allSettled([...pending]).then(() => { if (alive) reloadList() })
+    return () => { alive = false }
+  }, [])
 
   // How many rows of this list are on screen: a reload (after a delete, say) asks for as many again, so rows from
   // Load more and their open questions stay.
@@ -321,7 +355,7 @@ export function CommandHistory({ api }: { api: Api }) {
   const more = moreState?.key === key ? moreState.state : ''
   async function loadMore() {
     if (!live?.next || more === 'loading') return
-    const cursor = live.next, asked = generation.current, ticket = ++moreTicket.current
+    const cursor = live.next, from = live.key, asked = generation.current, ticket = ++moreTicket.current
     // Only this request's answer changes the state it set; an older request never resets a newer one.
     const settle = (state: string | null) => setMoreState(current => current?.ticket !== ticket ? current : state === null ? null : { ...current, state })
     setMoreState({ key, state: 'loading', ticket })
@@ -329,7 +363,7 @@ export function CommandHistory({ api }: { api: Api }) {
       const answer = await api<HistoryPage>(path(cursor))
       // A delete or a reload since the request: this page can hold records that are gone. The reload shows the truth.
       if (generation.current !== asked) { settle(null); return }
-      setPage(current => current && current.query === list && current.next === cursor
+      setPage(current => current && current.key === from && current.next === cursor
         ? { ...current, entries: [...current.entries, ...rows(answer).filter(entry => !current.entries.some(old => recordKey(old) === recordKey(entry)))], next: answer.next ?? null }
         : current)
       settle('')
@@ -354,7 +388,7 @@ export function CommandHistory({ api }: { api: Api }) {
     try {
       // Each shown record by id and time, with their token: the server deletes these and nothing else.
       const shown = exchange.entries.map(entry => ({ id: entry.id, time: entry.time }))
-      const answer = await api<{ removed: number }>('command-history/delete', { entries: shown, confirm })
+      const answer = await track(api<{ removed: number }>('command-history/delete', { entries: shown, confirm }))
       // Move focus only when it was on this row or got lost; a person who moved on (to Search or another row's
       // question) keeps it.
       const active = document.activeElement
@@ -365,6 +399,7 @@ export function CommandHistory({ api }: { api: Api }) {
       refocus.current = owned
       // Focus moves to the delete button of the row that took this one's place, so several rows go one after another.
       if (owned) requestAnimationFrame(() => {
+        if (hidden()) return
         const buttons = heading.current?.closest('section')?.querySelectorAll<HTMLButtonElement>('.history-delete')
         const next = buttons?.[Math.min(at, buttons.length - 1)]
         if (next) next.focus(); else heading.current?.focus()

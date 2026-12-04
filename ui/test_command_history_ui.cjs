@@ -99,6 +99,9 @@ function historyFixture({
   function replaceRecord({ id, time }, changes) {
     all = all.map(entry => entry.id === id && entry.time === time ? { ...entry, ...changes } : entry)
   }
+  function removeRecord({ id, time }) {
+    all = all.filter(entry => entry.id !== id || entry.time !== time)
+  }
   function receive(method, endpoint, params, body) {
     requests.push({ method, endpoint, params, body })
     if (method === 'POST' && endpoint === 'command-history/delete') {
@@ -189,7 +192,7 @@ function historyFixture({
     if (failGetAfterDelete) failGet = true
     return { json: { removed: matches.length, unreadable: damaged.length } }
   }
-  return { receive, requests, replaceRecord, get records() { return all } }
+  return { receive, requests, replaceRecord, removeRecord, get records() { return all } }
 }
 
 function matchesWord(entry, word) {
@@ -327,15 +330,18 @@ async function main() {
     const reads = () => history.requests.filter(request => request.method === 'GET' && request.endpoint === 'command-history').map(request => Object.fromEntries(request.params))
     const historyResponse = (method, endpoint) => page.waitForResponse(response =>
       response.request().method() === method && new URL(response.url()).pathname === `/mobile/api/${endpoint}`)
-    async function open(width, options) {
-      history = historyFixture(options)
-      prefs = prefsStore({ zone: options.timeZone ?? zone })
-      await page.goto(`${origin}/chat/?session=%251`, { waitUntil: 'load' })
+    async function openHistorySettings(width) {
       if (width < 800) await page.getByRole('button', { name: /menu|sessions|open the list/i }).first().click()
       await page.getByRole('button', { name: 'Settings', exact: true }).first().click()
       await settings.locator('[data-group="voice"]:visible').first().click()
       await section.scrollIntoViewIfNeeded()
       await section.waitFor()
+    }
+    async function open(width, options) {
+      history = historyFixture(options)
+      prefs = prefsStore({ zone: options.timeZone ?? zone })
+      await page.goto(`${origin}/chat/?session=%251`, { waitUntil: 'load' })
+      await openHistorySettings(width)
     }
     async function openBulk() {
       await bulk.click()
@@ -754,6 +760,85 @@ async function main() {
         return result
       }
 
+      const settingsSearch = settings.getByRole('searchbox', { name: 'Search settings' })
+      const settingsSearchResults = word => settings.getByText(`Results for “${word}”`, { exact: true })
+      const settingsHistory = { records: entries.slice(2) }
+      const partialCount = '1 entry was deleted before an error'
+
+      await check('Settings search shows current history with at most one extra list GET', settingsHistory, async () => {
+        const deletion = await startRowDelete(rowB)
+        await settingsSearch.fill('font')
+        await settingsSearchResults('font').waitFor()
+        await section.waitFor({ state: 'hidden' })
+        await releaseDelete(deletion, 200)
+        await deletion.finished
+
+        const beforeReshow = reads().length
+        await settingsSearch.fill('')
+        await rowC.waitFor()
+        await rowB.waitFor({ state: 'hidden' })
+        const addedReads = reads().slice(beforeReshow)
+        assert.ok(addedReads.length <= 1, `Re-show sent ${addedReads.length} list GETs`)
+        assert.deepEqual(await rows.locator('.history-words').allTextContents(), [entries[3].text])
+      })
+
+      async function assertSettingsDeleteResult(message) {
+        const result = pageStatus.filter({ hasText: message })
+        // Report both missing status and stale rows when the response loses its Settings section.
+        await Promise.allSettled([rowB.waitFor({ state: 'hidden' }), result.waitFor()])
+        await rowC.waitFor()
+        assert.deepEqual({
+          deletedTextCopies: await section.getByText(entries[2].text, { exact: true }).count(),
+          statusVisible: await result.isVisible(),
+          resultCopies: await sectionCopies(message),
+        }, { deletedTextCopies: 0, statusVisible: true, resultCopies: 1 })
+      }
+
+      for (const { outcome, code, message } of [
+        { outcome: 'success', code: 200, message: success },
+        { outcome: 'partial', code: 503, message: partialCount },
+      ]) {
+        await check(`Settings search preserves a pending row delete and its ${outcome} result`, {
+          ...settingsHistory, deleteOutcomes: [outcome],
+        }, async () => {
+          const deletion = await startRowDelete(rowB)
+          await settingsSearch.fill('font')
+          await settingsSearchResults('font').waitFor()
+          await section.waitFor({ state: 'hidden' })
+          await settingsSearch.fill('')
+          await rowB.waitFor()
+
+          // The fixture answers the reload normally after the held delete is released.
+          await releaseDelete(deletion, code)
+          await assertSettingsDeleteResult(message)
+        })
+      }
+
+      async function goToSettingsPage(group, title) {
+        if (width < 800) await settings.getByRole('button', { name: 'All settings', exact: true }).click()
+        await settings.locator(`[data-group="${group}"]:visible`).click()
+        await settings.getByRole('heading', { name: title, exact: true, level: 3 }).waitFor()
+      }
+
+      await check('returning from General shows a row delete result that arrived while away', settingsHistory, async () => {
+        const deletion = await startRowDelete(rowB)
+        await goToSettingsPage('general', 'General')
+        await section.waitFor({ state: 'hidden' })
+        await releaseDelete(deletion, 200)
+        await deletion.finished
+        await goToSettingsPage('voice', 'Voice')
+        await assertSettingsDeleteResult(success)
+      })
+
+      await check('Settings search for history shows Command history and its rows', settingsHistory, async () => {
+        await rowB.waitFor()
+        await settingsSearch.fill('history')
+        await settingsSearchResults('history').waitFor()
+        await heading.waitFor()
+        await rowC.waitFor()
+        assert.deepEqual(await rows.locator('.history-words').allTextContents(), [entries[2].text, entries[3].text])
+      })
+
       async function startWholeAndFilteredDeletes() {
         const [answer, prompt] = crossMonthExchange
         await rowTrash.waitFor()
@@ -919,6 +1004,31 @@ async function main() {
         await dialog.getByRole('radio', { name: 'A word' }).check()
         await keyword.fill(word)
         await dialog.getByText(countText, { exact: true }).waitFor()
+      }
+
+      for (const mode of ['row', 'A word']) {
+        await check(`reopened Settings reflects a pending ${mode} delete after it succeeds`, settingsHistory, async () => {
+          let deletion
+          if (mode === 'row') {
+            deletion = await startRowDelete(rowB)
+            await settings.getByRole('button', { name: 'Close settings', exact: true }).click()
+          } else {
+            await openWordDelete('notes', '1 entry will be deleted.')
+            deletion = holdResponse('command-history/delete')
+            await submit.click()
+            await deletion.requested
+            await dialog.getByRole('button', { name: 'Deleting…', exact: true }).waitFor()
+            // The busy modal blocks a pointer click on Settings. Browser Back can leave both layers.
+            await page.goBack()
+            await page.goBack()
+          }
+          await settings.waitFor({ state: 'detached' })
+          await openHistorySettings(width)
+          await rowC.waitFor()
+          await releaseDelete(deletion, 200)
+          await rowB.waitFor({ state: 'hidden' })
+          assert.deepEqual(await rows.locator('.history-words').allTextContents(), [entries[3].text])
+        })
       }
 
       async function releasePartialRowToStatus(deletion, remaining = /\b2 entries since\b/) {
@@ -1443,6 +1553,36 @@ async function main() {
         assert.deepEqual(reads(), [{ facets: '1' }, { facets: '1' }])
         assert.equal(await alert.count(), 0)
       })
+      await check('clearing history search hides the earlier list error while the GET is held', { failGet: true }, async () => {
+        const alert = section.getByRole('alert').filter({ hasText: 'Fixture load failure.' })
+        const retry = section.getByRole('button', { name: 'Retry', exact: true })
+        await retry.waitFor()
+        await alert.waitFor()
+
+        const searchRead = holdResponse('command-history', 'GET')
+        await search.fill('calendar')
+        await releaseHistoryRead(searchRead)
+        await rowC.waitFor()
+
+        const clearRead = holdResponse('command-history', 'GET')
+        await section.getByRole('button', { name: 'Clear search', exact: true }).click()
+        await clearRead.requested
+        const loading = section.locator('.audit-skeleton').filter({ hasText: 'Loading the command history' })
+        assert.deepEqual(reads(), [{ facets: '1' }, { q: 'calendar', facets: '1' }, { facets: '1' }])
+        assert.deepEqual({ oldError: await alert.isVisible(), retry: await retry.isVisible() }, { oldError: false, retry: false })
+        assert.ok(await loading.isVisible() || (await rows.count()) > 0, 'The pending list should show loading or rows')
+
+        await releaseHistoryRead(clearRead)
+        await exchange.waitFor()
+      })
+      await check('typing a history search word sends exactly one list GET', {}, async () => {
+        await exchange.waitFor()
+        const searchRead = holdResponse('command-history', 'GET')
+        await search.pressSequentially('calendar')
+        await releaseHistoryRead(searchRead)
+        await rowC.waitFor()
+        assert.deepEqual(reads(), [{ facets: '1' }, { q: 'calendar', facets: '1' }])
+      })
       await check('deleting the only exchange shows loading until the empty list answers', {
         records: entries.slice(0, 2),
       }, async () => {
@@ -1544,14 +1684,18 @@ async function main() {
       const pagedHistory = { records: [firstPageEntry, keptPage2Entry, { ...deletedPage2Entry, project: 'Studio' }], pageSize: 1 }
       const deletedWords = section.getByText(deletedPage2Entry.text, { exact: true })
 
-      async function startBulkDeleteWithPage2Held(mode) {
+      async function startHeldPage2() {
         await more.waitFor()
         assert.deepEqual(await rows.locator('.history-words').allTextContents(), [firstPageEntry.text])
         const page2 = holdResponse('command-history', 'GET')
         await more.click()
         const cursor = `${firstPageEntry.time}:${firstPageEntry.id}`
         assert.equal(new URL((await page2.requested).url()).searchParams.get('before'), cursor)
+        return page2
+      }
 
+      async function startBulkDeleteWithPage2Held(mode) {
+        const page2 = await startHeldPage2()
         if (mode === 'A word') {
           await openWordDelete('calendar', '1 entry will be deleted.')
         } else {
@@ -1620,6 +1764,108 @@ async function main() {
       })
 
       const pagedHistoryWithError = { ...pagedHistory, failFirstLoadMore: true }
+
+      async function revisitHistoryWithPage2Held(filter) {
+        const page2 = await startHeldPage2()
+        const firstPageWords = section.getByText(firstPageEntry.text, { exact: true })
+        if (filter === 'project') {
+          await section.getByRole('button', { name: /^Project: All projects/ }).click()
+          await section.getByRole('option', { name: 'Studio', exact: true }).click()
+          await deletedWords.waitFor()
+        } else {
+          await search.fill('notes')
+          await section.getByText(keptPage2Entry.text, { exact: true }).waitFor()
+        }
+        await firstPageWords.waitFor({ state: 'hidden' })
+        // Another client removes the entry after the old page has taken its snapshot.
+        history.removeRecord(deletedPage2Entry)
+
+        const freshList = holdResponse('command-history', 'GET')
+        if (filter === 'project') {
+          await section.getByRole('button', { name: /^Project: Studio/ }).click()
+          await section.getByRole('option', { name: 'All projects', exact: true }).click()
+        } else {
+          await section.getByRole('button', { name: 'Clear search', exact: true }).click()
+        }
+        const fresh = await releaseHistoryRead(freshList)
+        assert.deepEqual(reads().at(-1), { facets: '1' })
+        assert.equal(fresh.next, `${firstPageEntry.time}:${firstPageEntry.id}`)
+        await firstPageWords.waitFor()
+        return page2
+      }
+
+      await check('clearing history search allows new Load more while the old GET is held', pagedHistory, async () => {
+        const oldPage2 = await revisitHistoryWithPage2Held('search')
+        const loading = section.getByRole('button', { name: 'Loading…', exact: true })
+        assert.equal(await loading.isVisible(), false, 'The fresh list still shows Loading… for the old GET')
+        assert.equal(await more.and(section.locator('button:enabled')).isVisible(), true, 'The fresh list needs an enabled Load more')
+
+        const freshPage2 = holdResponse('command-history', 'GET')
+        await more.click()
+        await freshPage2.requested
+        assert.deepEqual(reads().at(-1), { before: `${firstPageEntry.time}:${firstPageEntry.id}` })
+        await releaseHistoryRead(freshPage2)
+        await section.getByText(keptPage2Entry.text, { exact: true }).waitFor()
+        const expectedWords = [firstPageEntry.text, keptPage2Entry.text]
+        assert.deepEqual(await rows.locator('.history-words').allTextContents(), expectedWords)
+
+        await releaseStalePage2(oldPage2)
+        assert.deepEqual(await rows.locator('.history-words').allTextContents(), expectedWords,
+          'The old GET must not append a duplicate or deleted row')
+      })
+
+      await check('clearing history search resets a previous Load more error', pagedHistoryWithError, async () => {
+        const loadError = section.getByRole('alert').filter({ hasText: 'Could not load more' })
+        const page2 = holdResponse('command-history', 'GET')
+        await more.click()
+        await releaseHistoryRead(page2, 503)
+        await loadError.waitFor()
+
+        await search.fill('notes')
+        await section.getByText(keptPage2Entry.text, { exact: true }).waitFor()
+        const freshList = holdResponse('command-history', 'GET')
+        await section.getByRole('button', { name: 'Clear search', exact: true }).click()
+        await releaseHistoryRead(freshList)
+        await section.getByText(firstPageEntry.text, { exact: true }).waitFor()
+
+        assert.deepEqual({ oldError: await loadError.isVisible(), loadMore: await more.isVisible() },
+          { oldError: false, loadMore: true }, 'The fresh list should show Load more without the old error')
+      })
+
+      await check('clearing history search discards a stale Load more answer', pagedHistory, async () => {
+        const page2 = await revisitHistoryWithPage2Held('search')
+        await releaseStalePage2(page2)
+        assert.equal(await deletedWords.count(), 0, 'The stale second page brought back the deleted entry')
+      })
+
+      await check('clearing history search discards a stale Load more 503', pagedHistoryWithError, async () => {
+        const page2 = await revisitHistoryWithPage2Held('search')
+        await releaseHistoryRead(page2, 503)
+        const loadError = section.getByRole('alert').filter({ hasText: 'Could not load more' })
+        assert.deepEqual({
+          loadError: await loadError.isVisible(),
+          loadMoreEnabled: await more.and(section.locator('button:enabled')).isVisible(),
+        }, { loadError: false, loadMoreEnabled: true })
+      })
+
+      await check('returning to All projects discards a stale Load more answer', pagedHistory, async () => {
+        const page2 = await revisitHistoryWithPage2Held('project')
+        await releaseStalePage2(page2)
+        assert.equal(await deletedWords.count(), 0, 'The stale second page brought back the deleted entry')
+      })
+
+      await check('a new Load more after clearing history search appends the current second page', pagedHistory, async () => {
+        const page2 = await revisitHistoryWithPage2Held('search')
+        await releaseStalePage2(page2)
+        assert.equal(await more.isVisible(), true, 'The stale answer removed the Load more button for the current list')
+        const freshPage2 = holdResponse('command-history', 'GET')
+        await more.click()
+        assert.deepEqual(reads().at(-1), { before: `${firstPageEntry.time}:${firstPageEntry.id}` })
+        await releaseHistoryRead(freshPage2)
+        await section.getByText(keptPage2Entry.text, { exact: true }).waitFor()
+        assert.deepEqual(await rows.locator('.history-words').allTextContents(), [firstPageEntry.text, keptPage2Entry.text])
+        assert.equal(await deletedWords.count(), 0)
+      })
 
       await check('a stale Load more error leaves the reloaded list and button unchanged', pagedHistoryWithError, async () => {
         const { page2, reload } = await startBulkDeleteWithPage2Held('A word')

@@ -289,7 +289,7 @@ COMPUTED_ROUTES = {
     ('CodexLevel.tsx', 'GET', 'api', 'path'): ('codex-level',),
     ('CommitGate.tsx', 'GET', 'api', 'path'): ('commit-gate',),
     ('CommandHistory.tsx', 'GET', 'api', 'path()'): ('command-history',),
-    ('CommandHistory.tsx', 'GET', 'api', 'path(live.next)'): ('command-history',),
+    ('CommandHistory.tsx', 'GET', 'api', 'path(cursor)'): ('command-history',),
     ('CommandHistory.tsx', 'GET', 'api', 'path(next)'): ('command-history',),
     ('Factory.tsx', 'GET', 'usePoll', "agent.pane.agent === 'shell' ? null : `footer?session=${id}`"): ('footer',),
     ('Project.tsx', 'GET', 'api',
