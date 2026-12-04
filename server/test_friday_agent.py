@@ -6215,11 +6215,17 @@ class FridayAPITests(unittest.IsolatedAsyncioTestCase):
             await receive(self.rt.FunctionCallResultFrame)
             clocks['switch'].set()
             await receive(self.rt.LLMFullResponseEndFrame)
+            line = friday.BROWSER_TIMEOUT_ACTION
+            self.assert_browser_timeout_notice(session.context.get_messages(), 'switch', line, told=False)
+            turn = session.tts.voice_turn
+            await session.client_message('spoken', {'turn': turn, 'state': 'start'})
+            await session.client_message('spoken', {'turn': turn, 'state': 'end', 'complete': True})
 
         session, requests, _, synth = await self.browser_timeout_pipeline(tools, check, mode='client',
             followup=followup, user_text='Switch to Docs and read the last reply.')
         self.assertEqual(len(requests), 2)
         self.assertEqual(synth, [])
+        self.assert_browser_timeout_notice(requests[1], 'switch', friday.BROWSER_TIMEOUT_ACTION)
         self.assert_browser_timeout_notice(session.context.get_messages(), 'switch', friday.BROWSER_TIMEOUT_ACTION)
         voice = [call.args[0] for call in session.rtvi.send_server_message.call_args_list
                  if call.args[0]['t'] in ('say', 'say_end')]
@@ -6229,6 +6235,96 @@ class FridayAPITests(unittest.IsolatedAsyncioTestCase):
             {'t': 'say', 'd': {'turn': turn, 'seq': 1, 'text': followup}},
             {'t': 'say_end', 'd': {'turn': turn, 'count': 2}},
         ])
+
+    async def test_standalone_device_browser_timeout_requires_complete_playback_of_its_turn(self):
+        line = friday.BROWSER_TIMEOUT_READ
+        for outcome in ('tap', 'incomplete', 'complete', 'superseded'):
+            with self.subTest(outcome=outcome):
+                async def check(session, clocks, receive):
+                    clocks['read'].set()
+                    cancel = await receive(self.rt.FunctionCallCancelFrame)
+                    self.assertFalse(cancel.run_llm)
+                    await receive(self.rt.FridayToolSpeechCompleteFrame)
+                    self.assert_browser_timeout_notice(session.context.get_messages(), 'read', line, told=False)
+                    turn = session.tts.voice_turn
+                    session.rtvi.send_server_message.assert_any_await(
+                        {'t': 'say', 'd': {'turn': turn, 'seq': 0, 'text': line}})
+                    await session.client_message('spoken', {'turn': turn, 'state': 'start'})
+                    if outcome == 'tap':
+                        await session.client_message('interrupt', {'source': 'tap'})
+                        await receive(self.rt.InterruptionFrame)
+                        session.rtvi.send_server_message.assert_any_await({'t': 'stop', 'd': {'turn': turn}})
+                        await session.client_message('spoken', {'turn': turn, 'state': 'end', 'complete': True})
+                    elif outcome in ('complete', 'incomplete'):
+                        await session.client_message('spoken', {'turn': turn - 1, 'state': 'end', 'complete': True})
+                        self.assert_browser_timeout_notice(session.context.get_messages(), 'read', line, told=False)
+                        await session.client_message('spoken', {
+                            'turn': turn, 'state': 'end', 'complete': outcome == 'complete'})
+                    self.assert_browser_timeout_notice(
+                        session.context.get_messages(), 'read', line, told=outcome == 'complete')
+
+                    session.context.add_message({'role': 'user', 'content': 'What happened?'})
+                    await session.aggregators.user().push_frame(self.rt.LLMContextFrame(session.context))
+                    await receive(self.rt.LLMFullResponseEndFrame)
+                    if outcome == 'superseded':
+                        newer = session.tts.voice_turn
+                        self.assertGreater(newer, turn)
+                        await session.client_message('spoken', {'turn': newer, 'state': 'start'})
+                        await session.client_message('spoken', {'turn': newer, 'state': 'end', 'complete': True})
+
+                session, requests, _, synth = await self.browser_timeout_pipeline(
+                    {'read': ('read_last_reply', {'chat': 'Docs'})}, check, mode='client')
+                self.assertEqual(synth, [])
+                self.assertEqual(len(requests), 2)
+                self.assert_browser_timeout_notice(requests[1], 'read', line, told=outcome == 'complete')
+                self.assert_browser_timeout_notice(
+                    session.context.get_messages(), 'read', line, told=outcome == 'complete')
+
+    async def test_device_browser_timeout_marker_can_arrive_after_playback_or_a_new_voice_turn(self):
+        line = friday.BROWSER_TIMEOUT_READ
+        for outcome in ('complete', 'incomplete', 'superseded'):
+            with self.subTest(outcome=outcome):
+                async def check(session, clocks, receive):
+                    marker_waiting, release_marker, newer_ready = (asyncio.Event() for _ in range(3))
+
+                    @session.aggregators.assistant().event_handler('on_before_process_frame')
+                    async def hold_marker(processor, frame):
+                        if isinstance(frame, self.rt.FridayTimeoutLineSpokenFrame):
+                            marker_waiting.set()
+                            await release_marker.wait()
+
+                    @session.tts.event_handler('on_after_process_frame')
+                    async def record_reply_end(processor, frame):
+                        if isinstance(frame, self.rt.LLMFullResponseEndFrame):
+                            newer_ready.set()
+
+                    try:
+                        clocks['read'].set()
+                        await marker_waiting.wait()
+                        turn = session.tts.voice_turn
+                        if outcome == 'superseded':
+                            session.context.add_message({'role': 'user', 'content': 'What happened?'})
+                            await session.aggregators.user().push_frame(self.rt.LLMContextFrame(session.context))
+                            await newer_ready.wait()
+                            self.assertGreater(session.tts.voice_turn, turn)
+                        else:
+                            await session.client_message('spoken', {'turn': turn, 'state': 'start'})
+                            await session.client_message('spoken', {
+                                'turn': turn, 'state': 'end', 'complete': outcome == 'complete'})
+                        self.assert_browser_timeout_notice(session.context.get_messages(), 'read', line, told=False)
+                    finally:
+                        release_marker.set()
+                    await receive(self.rt.FridayToolSpeechCompleteFrame)
+                    if outcome == 'superseded':
+                        await receive(self.rt.LLMFullResponseEndFrame)
+                        newer = session.tts.voice_turn
+                        await session.client_message('spoken', {'turn': newer, 'state': 'start'})
+                        await session.client_message('spoken', {'turn': newer, 'state': 'end', 'complete': True})
+                    self.assert_browser_timeout_notice(
+                        session.context.get_messages(), 'read', line, told=outcome == 'complete')
+
+                await self.browser_timeout_pipeline(
+                    {'read': ('read_last_reply', {'chat': 'Docs'})}, check, mode='client')
 
     async def test_browser_timeout_settles_only_the_silent_call_in_a_batch(self):
         tools = {'switch': ('switch_chat', {'chat': 'Docs'}),

@@ -2344,6 +2344,8 @@ def runtime_types():
             self.voice_count = 0
             self.voice_open = self.voice_client = self.voice_cancelled = False
             self.voice_speaking = self.voice_playback_ended = False
+            self.voice_playback_complete = False
+            self.device_timeout_ids = set()
             self.voice_user_turn = None
             self.voice_text = ''
             self.voice_replayed = False
@@ -2354,6 +2356,7 @@ def runtime_types():
             self._readback_voice_count = 0
 
         def begin_voice_turn(self):
+            self.device_timeout_ids.clear()
             self.voice_turn += 1
             self.voice_user_turn = self.session.turn
             self.voice_text = ''
@@ -2362,6 +2365,7 @@ def runtime_types():
             self.voice_open = True
             self.voice_client = self.session.voice_mode == 'client'
             self.voice_cancelled = self.voice_speaking = self.voice_playback_ended = False
+            self.voice_playback_complete = False
 
         async def process_frame(self, frame, direction):
             if (hasattr(frame, 'friday_event_generation')
@@ -2376,7 +2380,12 @@ def runtime_types():
                         and not self.session.llm_running):
                     self.session.release_event()
                 return
-            if isinstance(frame, FridayToolSpeechCompleteFrame) and self._readback_output:
+            if isinstance(frame, FridayTimeoutLineSpokenFrame):
+                if self.voice_cancelled:
+                    return
+                if self.voice_client:
+                    frame.voice_turn = self.voice_turn
+            elif isinstance(frame, FridayToolSpeechCompleteFrame) and self._readback_output:
                 marker_id, voice_turn, count, server_audio = self._readback_output
                 if marker_id == frame.tool_call_id:
                     frame.readback_ready = not self.voice_cancelled
@@ -2473,12 +2482,14 @@ def runtime_types():
         async def _handle_interruption(self, frame, direction):
             was_speaking = self.voice_speaking
             client_turn = self.voice_client or (self.voice_open and self.session.voice_mode == 'client')
-            if client_turn and not self.voice_cancelled and not self.voice_playback_ended:
+            stop_client = client_turn and not self.voice_cancelled and not self.voice_playback_ended
+            self.voice_cancelled = True
+            self.voice_open = False
+            self.device_timeout_ids.clear()
+            if stop_client:
                 self.voice_speaking = False
                 await self.session.rtvi.send_server_message(
                     {'t': 'stop', 'd': {'turn': self.voice_turn}})
-            self.voice_cancelled = True
-            self.voice_open = False
             self._readback_output = None
             # An interruption can reach TTS after the LLM has already queued the next replay.
             if self._readback_marker_id is not None:
@@ -2501,6 +2512,11 @@ def runtime_types():
             elif data.get('state') == 'end' and self.voice_speaking:
                 self.voice_speaking = False
                 self.voice_playback_ended = True
+                self.voice_playback_complete = data.get('complete') is True
+                if self.voice_playback_complete:
+                    for ident in self.device_timeout_ids:
+                        self.session.llm.mark_timeout_line_heard(ident)
+                self.device_timeout_ids.clear()
                 proposal = getattr(self.session, 'pending_proposal', None)
                 if (proposal and proposal.voice_turn == self.voice_turn
                         and self.session.llm.tool_run and self.session.llm.tool_run.source == 'speech'
@@ -2606,6 +2622,7 @@ def runtime_types():
     @dataclass
     class FridayTimeoutLineSpokenFrame(DataFrame):
         tool_call_id: str
+        voice_turn: int | None = None
 
     @dataclass
     class FridayReadbackSpeechFrame(TTSSpeakFrame):
@@ -2659,6 +2676,7 @@ def runtime_types():
             self._browser_deadlines_closed = False
             self._timed_out_browser_ids = {}  # Insertion order lets us evict the oldest id.
             self._heard_browser_timeout_ids = set()
+            self._assistant_context = None
             self._browser_timeout_speech = set()
             # An aggregated result awaiting inference, or the context frame that runs it.
             self.tool_followup = None
@@ -2703,6 +2721,7 @@ def runtime_types():
                 oldest = next(iter(self._timed_out_browser_ids))
                 del self._timed_out_browser_ids[oldest]
                 self._heard_browser_timeout_ids.discard(oldest)
+                self.session.tts.device_timeout_ids.discard(oldest)
             if run is not None:
                 run.browser_timed_out = True
             batch = self.tool_batches.get(tool_call_id)
@@ -2720,8 +2739,8 @@ def runtime_types():
                     for ack in batch.acks.values():
                         await self.push_frame(TTSSpeakFrame(ack))
                 await self.push_frame(TTSSpeakFrame(line, append_to_context=not siblings_pending))
-                # The marker means the line passed through output, even if a write was
-                # refused. In client voice mode it means the line was sent to the device.
+                # Server output counts even if a write was refused. Client voice waits
+                # for the device to confirm playback after this marker.
                 await self.push_frame(FridayTimeoutLineSpokenFrame(tool_call_id))
                 await self.push_frame(FridayToolSpeechCompleteFrame(tool_call_id))
 
@@ -2955,27 +2974,32 @@ def runtime_types():
                 result='TIMEOUT: the browser did not answer in time.'))
             return notice['content']
 
+        def replace_timeout_notice(self, ident, previous_tail=None, *, log_missing=False):
+            if ident not in self._timed_out_browser_ids or self._assistant_context is None:
+                return
+            for message in reversed(self._assistant_context.get_messages()):
+                if message is previous_tail:
+                    break
+                payload = async_tool_messages.parse_message(message) if isinstance(message, dict) else None
+                if payload is None or payload.tool_call_id != ident or payload.kind != 'final':
+                    continue
+                message['content'] = self.timeout_notice_content(
+                    payload, told=ident in self._heard_browser_timeout_ids)
+                return
+            if log_missing:
+                print(f'Friday browser timeout notice not found for {ident}', file=sys.stderr, flush=True)
+
+        def mark_timeout_line_heard(self, ident):
+            self._heard_browser_timeout_ids.add(ident)
+            self.replace_timeout_notice(ident)
+
         def track_assistant(self, assistant, context):
+            self._assistant_context = context
             response = None
             audio_context, audio_bytes = None, 0
             speech_snapshot = ()
             # Pipecat can process a system frame while a data frame is in progress.
             processing = ContextVar('friday_assistant_frame', default=(None, None))
-
-            def replace_timeout_notice(ident, previous_tail=None, *, log_missing=False):
-                if ident not in self._timed_out_browser_ids:
-                    return
-                for message in reversed(context.get_messages()):
-                    if message is previous_tail:
-                        break
-                    payload = async_tool_messages.parse_message(message) if isinstance(message, dict) else None
-                    if payload is None or payload.tool_call_id != ident or payload.kind != 'final':
-                        continue
-                    message['content'] = self.timeout_notice_content(
-                        payload, told=ident in self._heard_browser_timeout_ids)
-                    return
-                if log_missing:
-                    print(f'Friday browser timeout notice not found for {ident}', file=sys.stderr, flush=True)
 
             @assistant.event_handler('on_before_process_frame')
             async def before_process(processor, frame):
@@ -2999,7 +3023,7 @@ def runtime_types():
                 cause, previous_tail = processing.get()
                 if isinstance(cause, FunctionCallCancelFrame):
                     # An immediate rerun can read context before after_process fires.
-                    replace_timeout_notice(cause.tool_call_id, previous_tail, log_missing=True)
+                    self.replace_timeout_notice(cause.tool_call_id, previous_tail, log_missing=True)
                     processing.set((None, previous_tail))
                 # These paths push context upstream to run inference. Take over the
                 # tool gate before the result settles or the request reaches the LLM.
@@ -3027,14 +3051,20 @@ def runtime_types():
             async def after_process(processor, frame):
                 nonlocal response, speech_snapshot, audio_context, audio_bytes
                 cause, previous_tail = processing.get()
+                s = self.session
                 if cause is frame and isinstance(frame, FunctionCallCancelFrame):
-                    replace_timeout_notice(frame.tool_call_id, previous_tail, log_missing=True)
+                    self.replace_timeout_notice(frame.tool_call_id, previous_tail, log_missing=True)
                 if (isinstance(frame, FridayTimeoutLineSpokenFrame)
                         and self._timed_out_browser_ids.get(frame.tool_call_id)):
-                    self._heard_browser_timeout_ids.add(frame.tool_call_id)
-                    replace_timeout_notice(frame.tool_call_id)
+                    if frame.voice_turn is None:
+                        self.mark_timeout_line_heard(frame.tool_call_id)
+                    elif frame.voice_turn == s.tts.voice_turn and not s.tts.voice_cancelled:
+                        if not s.tts.voice_playback_ended:
+                            s.tts.device_timeout_ids.add(frame.tool_call_id)
+                        elif s.tts.voice_playback_complete:
+                            # The accepted device receipt can reach us before the queued marker.
+                            self.mark_timeout_line_heard(frame.tool_call_id)
                 processing.set((None, None))
-                s = self.session
                 # The output transport forwards only the PCM chunks it successfully writes.
                 # Each TTS context flushes its final chunk before the completion marker.
                 if isinstance(frame, TTSStartedFrame):
@@ -3998,6 +4028,7 @@ class Session:
                     speaking = self.tts.voice_speaking
                     self.tts.voice_speaking = False
                     self.tts.voice_playback_ended = True
+                    self.tts.device_timeout_ids.clear()
                     if speaking:
                         await self.output.broadcast_frame(self.rt.BotStoppedSpeakingFrame)
                 await self.rtvi.send_server_message({'t': 'voice', 'd': {'mode': self.voice_mode}})
