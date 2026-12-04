@@ -1,12 +1,10 @@
 """Guarded input and visible permission prompts for live agent tmux panes."""
 from collections import OrderedDict
 from copy import deepcopy
-from datetime import datetime
 import hashlib
 from io import BytesIO
 import json
 import logging
-import math
 import os
 from pathlib import Path
 import re
@@ -1925,24 +1923,25 @@ def prompt_draft(entry, run=subprocess.run, *, read_only=False, _size_retry=True
     return draft
 
 
-# A Stop prompt outside this tail cannot prove a match, so the draft stays in Claude.
-CLAUDE_DRAFT_TRANSCRIPT_TAIL = 8 * 1024 * 1024
-# In three Claude 2.1.336 probes the busy registry stamp lagged the prompt by 22–138 ms.
-# A previously stopped prompt is older than the new turn's start by at least the time the user took to send again.
-CLAUDE_TURN_SLACK_MS = 1000
 CLAUDE_DRAFT_WHITESPACE = re.compile(r'[ \t\n]*')
 
 
-def _claude_draft_records(path, thread, markers, *, offset=None):
+def _claude_transcript_size(entry):
+    try:
+        return os.path.getsize(path) if (path := entry.get('transcript')) else None
+    except OSError:
+        return None
+
+
+def _claude_draft_records(path, thread, markers, *, offset):
     try:
         with open(path, 'rb') as stream:
             end = stream.seek(0, os.SEEK_END)
-            start = max(0, end - CLAUDE_DRAFT_TRANSCRIPT_TAIL) if offset is None else offset
-            if start >= end:
+            if offset >= end:
                 return
-            stream.seek(max(0, start - 1))
-            at_line_start = not start or stream.read(1) == b'\n'
-            tail = BytesIO(stream.read(end - start))
+            stream.seek(max(0, offset - 1))
+            at_line_start = not offset or stream.read(1) == b'\n'
+            tail = BytesIO(stream.read(end - offset))
     except OSError:
         return
     if not at_line_start:
@@ -1958,9 +1957,10 @@ def _claude_draft_records(path, thread, markers, *, offset=None):
             yield record
 
 
-def _claude_draft_prompt(path, thread, turn_start):
+def _claude_draft_prompt(path, thread, prompt_after):
     prompt = None
-    for record in _claude_draft_records(path, thread, (b'"user"', b'"assistant"', b'"turn_duration"')):
+    for record in _claude_draft_records(path, thread, (b'"user"', b'"assistant"', b'"turn_duration"'),
+                                        offset=prompt_after):
         kind = record.get('type')
         if ((kind == 'assistant' and not record.get('isSidechain'))
                 or (kind == 'system' and record.get('subtype') == 'turn_duration')):
@@ -1978,15 +1978,7 @@ def _claude_draft_prompt(path, thread, turn_start):
                  and record.get('turnOrigin') != 'scheduled'
                  and not content.startswith(('[Request interrupted', '<command-name>', '<local-command-',
                                              '<task-notification>', '<bash-input>', '<bash-stdout>', '<bash-stderr>')))
-        prompt = None
-        timestamp = record.get('timestamp')
-        if typed and isinstance(timestamp, str) and timestamp.endswith('Z'):
-            try:
-                prompt_ms = datetime.fromisoformat(timestamp).timestamp() * 1000
-            except ValueError:
-                continue
-            if prompt_ms >= turn_start - CLAUDE_TURN_SLACK_MS:
-                prompt = content
+        prompt = content if typed else None
     return prompt
 
 
@@ -2022,12 +2014,13 @@ def _claude_draft_matches(text, rows):
             and text.count('\n', pos) == blank_rows)
 
 
-def claude_draft_text(entry, rows, *, turn_start=None, popped_after=None, queued=None, sleep=None):
+def claude_draft_text(entry, rows, *, prompt_after=None, popped_after=None, sleep=None):
     """Match a wrapped draft against its action's records (claude_2.1.336_wrapped_draft).
 
-    Stop uses the conversation's own user message. Claude restores a stopped prompt only when its turn
-    has no reply, so the message must belong to the current turn and no reply or turn end may follow it.
-    Cancel queued uses the popAll records after Up and the page's queued texts.
+    Claude writes the in-flight user prompt about 0.7 s after Enter. Stop uses a prompt
+    recorded after Tether's Escape, which binds it to the stopped turn. An earlier
+    record can come from a previous Stop. No reply or turn end may follow the prompt.
+    Cancel queued uses the complete popAll text recorded after Tether's Up press.
     """
     if not rows:
         return ''
@@ -2037,28 +2030,17 @@ def claude_draft_text(entry, rows, *, turn_start=None, popped_after=None, queued
         return rows[0]
     thread = entry.get('thread')
     path = entry.get('transcript')
-    # Claude 2.1.336 sometimes writes no queue record (live-stop.md), so page text is the fallback.
-    # It resolves line breaks only. The row walk still checks every visible character.
-    page = '\n'.join(queued) if isinstance(queued, list) and queued else None
-    page_match = page if page and _claude_draft_matches(page, rows) else None
-    if not path or not isinstance(thread, str) or not UUID.fullmatch(thread):
-        return page_match
-    if popped_after is None and (queued is not None or turn_start is None):
-        return page_match
+    offset = prompt_after if popped_after is None else popped_after
+    if offset is None or not path or not isinstance(thread, str) or not UUID.fullmatch(thread):
+        return None
+    read_text = _claude_draft_prompt if popped_after is None else _claude_draft_queue
     for attempt in range(6 if sleep is not None else 1):
         if attempt:
             sleep(.2)
-        if popped_after is None:
-            prompt = _claude_draft_prompt(path, thread, turn_start)
-            if prompt and _claude_draft_matches(prompt, rows):
-                return prompt
-        else:
-            popped = _claude_draft_queue(path, thread, popped_after)
-            if popped:
-                if not _claude_draft_matches(popped, rows):
-                    return page_match
-                return popped if page_match in (None, popped) else None
-    return page_match
+        text = read_text(path, thread, offset)
+        if text and _claude_draft_matches(text, rows):
+            return text
+    return None
 
 
 ANSI_SGR = re.compile(r'\x1b\[[0-9;]*m')
@@ -2212,13 +2194,6 @@ def _draft_kept_message(entry, message):
     return message
 
 
-def _same_prompt_draft(entry, run, rows):
-    try:
-        return prompt_draft(entry, run) == rows
-    except RuntimeError:
-        return False
-
-
 def stop_turn(entry, run=subprocess.run, sleep=time.sleep):
     """Interrupt Claude and return text it restores into a previously empty input."""
     if entry.get('agent') != 'claude':
@@ -2228,13 +2203,9 @@ def stop_turn(entry, run=subprocess.run, sleep=time.sleep):
         before = [line for line in prompt_draft(entry, run) if line]
     except RuntimeError:
         before = None
-    turn_start = None
+    prompt_after = None
     if not drop_double_escape(entry, run):
-        registry = claude_registry(entry)
-        changed = registry.get('statusUpdatedAt')
-        if registry.get('status') == 'busy' and (
-                type(changed) is int or isinstance(changed, float) and math.isfinite(changed)):
-            turn_start = changed
+        prompt_after = _claude_transcript_size(entry)
         run([paths.TMUX, 'send-keys', '-t', entry['id'], 'Escape'],
             check=True, capture_output=True, timeout=5)
     if before != []:
@@ -2249,10 +2220,13 @@ def stop_turn(entry, run=subprocess.run, sleep=time.sleep):
         except RuntimeError:
             continue  # Claude may temporarily hide its input while it redraws.
         if any(draft):
-            text = claude_draft_text(entry, draft, turn_start=turn_start, sleep=sleep)
-            if text is None or not _same_prompt_draft(entry, run, draft):
+            text = claude_draft_text(entry, draft, prompt_after=prompt_after, sleep=sleep)
+            try:
+                if text is None:
+                    raise DraftChanged
+                clear_draft(entry, run, expect=draft)
+            except DraftChanged:
                 return {'restored': '', 'kept': _draft_kept_message(entry, KEPT_STOP)}
-            clear_draft(entry, run)
             return {'restored': text}
         if attempt >= 4 and claude_screen_working(capture(entry, run)) is False:
             break
@@ -2327,9 +2301,22 @@ def card_key(entry, key, run=subprocess.run, sleep=time.sleep):
         raise RuntimeError('Claude did not take the key, so the card is not active now. Open the terminal to answer it.')
 
 
-def clear_draft(entry, run=subprocess.run):
+class DraftChanged(DraftError):
+    """The input box no longer holds the rows that were checked, so clearing it could erase someone's edit."""
+
+
+def clear_draft(entry, run=subprocess.run, *, expect=None):
+    """Clear the agent input. With `expect`, clear only if the box still shows exactly those rows (else DraftChanged)."""
     verify(entry, run)
-    if not any(prompt_draft(entry, run)):
+    try:
+        draft = prompt_draft(entry, run)
+    except RuntimeError as exc:
+        if expect is None:
+            raise
+        raise DraftChanged from exc
+    if expect is not None and draft != expect:
+        raise DraftChanged
+    if not any(draft):
         return
     keys = lambda *k: run([paths.TMUX, 'send-keys', '-t', entry['id'], *k], check=True, capture_output=True, timeout=5)
     keys('C-e')
@@ -2352,7 +2339,7 @@ class DraftKept(RuntimeError):
     pass
 
 
-def unqueue(entry, run=subprocess.run, sleep=time.sleep, *, queued=None, _size_retry=True):
+def unqueue(entry, run=subprocess.run, sleep=time.sleep, *, _size_retry=True):
     """Take back what waits in Claude's queue: Up pulls every queued message into its input (Claude's own "edit queued"),
     then the input is cleared if the text can be restored to the page's message box."""
     if entry.get('agent') != 'claude':
@@ -2368,15 +2355,12 @@ def unqueue(entry, run=subprocess.run, sleep=time.sleep, *, queued=None, _size_r
         if reason:
             window_size.apply(run)
             sleep(.1)
-            return unqueue(entry, run, sleep, queued=queued, _size_retry=False)
+            return unqueue(entry, run, sleep, _size_retry=False)
     if not prompts or QUEUE_HINT not in prompts[-1]:
         raise RuntimeError('Nothing is queued. Claude may already have taken the message.')
     if ANSI_SGR.search(styled) and placeholder_text(styled, '❯') != prompts[-1][1:].strip():
         raise DraftError('There is an unsent draft in the agent input. Clear it, then send again.')
-    try:
-        popped_after = os.path.getsize(path) if (path := entry.get('transcript')) else None
-    except OSError:
-        popped_after = None
+    popped_after = _claude_transcript_size(entry)
     run([paths.TMUX, 'send-keys', '-t', entry['id'], 'Up'], check=True, capture_output=True, timeout=5)
     for _ in range(10):
         sleep(.15)
@@ -2385,10 +2369,13 @@ def unqueue(entry, run=subprocess.run, sleep=time.sleep, *, queued=None, _size_r
             break
     else:
         raise RuntimeError('Claude did not hand back the queued message. Check the terminal.')
-    text = claude_draft_text(entry, draft, popped_after=popped_after, queued=queued or [], sleep=sleep)
-    if text is None or not _same_prompt_draft(entry, run, draft):
-        raise DraftKept(_draft_kept_message(entry, KEPT_UNQUEUE))
-    clear_draft(entry, run)
+    text = claude_draft_text(entry, draft, popped_after=popped_after, sleep=sleep)
+    try:
+        if text is None:
+            raise DraftChanged
+        clear_draft(entry, run, expect=draft)
+    except DraftChanged:
+        raise DraftKept(_draft_kept_message(entry, KEPT_UNQUEUE)) from None
     return text
 
 

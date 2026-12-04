@@ -841,13 +841,12 @@ export function Chat({ inWorkspace, compactChrome = false, tablet = false, showT
   const notes = pending.filter(item => item.terminal)
   const newestNote = notes[notes.length - 1]
   const queued = pending.filter(item => !item.terminal && item !== bangItem)
-  const ownQueued = queued.filter(item => !item.failed && item.deliveryUnknown === undefined)
   const notSent = queued.filter(item => item.failed).length
   const uncertain = queued.filter(item => item.deliveryUnknown !== undefined).length
   const waiting = queued.length - notSent - uncertain
   // Prompts in Claude's own input queue (the server sends them only mid-turn). One this message box sent already shows as its own bubble, so show only the rest:
   // sends from Friday, another device or the terminal.
-  const otherQueued = foreignQueued(data?.queued ?? [], ownQueued)
+  const otherQueued = foreignQueued(data?.queued ?? [], queued.filter(item => !item.failed && item.deliveryUnknown === undefined))
   const waitingAll = waiting + otherQueued.length
   // Claude's "edit queued" pulls back its whole queue. With more than one entry, the cancel button says so, without a
   // count: the server shows at most 50 entries.
@@ -1094,20 +1093,8 @@ export function Chat({ inWorkspace, compactChrome = false, tablet = false, showT
   async function unqueue(id: number | null) {
     if (activePane.agent !== 'claude') { setPending(list => list.filter(other => other.id !== id)); return }
     if (!data) return
-    // The queued texts tell the server where Claude's wrapped rows have real line breaks. The server takes at most
-    // 20 000 characters (server.UNQUEUE_MAX_CHARS); a longer list is left out and the server checks the transcript alone.
-    const items = [
-      ...ownQueued.map(item => ({ text: item.text, at: item.at })),
-      ...otherQueued.map(entry => ({ text: entry.text, at: Date.parse(entry.time ?? '') })),
-    ]
-    const queueTime = (at: number) => Number.isFinite(at) ? at : Number.MAX_VALUE
-    items.sort((a, b) => queueTime(a.at) - queueTime(b.at))
-    const texts = items.map(item => item.text)
     try {
-      const { text, kept } = await api<{ text: string; kept?: string }>('unqueue', {
-        session: pane.id, thread: draftThread,
-        ...(texts.reduce((total, item) => total + item.length, 0) <= 20_000 ? { queued: texts } : {}),
-      })
+      const { text, kept } = await api<{ text: string; kept?: string }>('unqueue', { session: pane.id, thread: draftThread })
       clearRecoveredQueue()
       if (text) setDraft(current => current ? `${current}\n${text}` : text)
       if (shownDraft.current === draftMount) setToast(kept ?? 'Cancelled. The queued text is back in your message box.')

@@ -159,84 +159,50 @@ class NarrowControlTests(unittest.TestCase):
         run.assert_called_once_with([terminal.paths.TMUX, 'send-keys', '-t', '%test', 'Up'],
                                     check=True, capture_output=True, timeout=5)
 
-    def test_unqueue_restores_and_clears_page_queue_without_a_transcript(self):
-        entry = {'id': '%test', 'agent': 'claude'}
-        fixture = Path(__file__).parent / 'fixtures' / 'claude_2.1.336_wrapped_draft' / 'unqueue_two.ansi'
-        queued = ['Queued A: a note that is long enough to wrap on this screen.', 'Queued B: short.']
-        capture = ['❯ Press up to edit queued messages', *[fixture.read_text()] * 2]
-        run, sleep = Mock(), Mock()
-        with patch.object(terminal, 'verify'), patch.object(terminal, 'capture', side_effect=capture), \
-                patch.object(terminal, 'clear_draft') as clear:
-            self.assertEqual(terminal.unqueue(entry, run=run, sleep=sleep, queued=queued), '\n'.join(queued))
-        sleep.assert_called_once_with(.15)
-        clear.assert_called_once_with(entry, run)
-
-    def test_unqueue_keeps_nonmatching_page_queue_without_waiting_for_a_transcript(self):
-        entry = {'id': '%test', 'agent': 'claude'}
-        fixture = Path(__file__).parent / 'fixtures' / 'claude_2.1.336_wrapped_draft' / 'unqueue_two.ansi'
-        queued = ['Queued B: short.', 'Queued A: a note that is long enough to wrap on this screen.']
-        capture = ['❯ Press up to edit queued messages', fixture.read_text()]
-        run, sleep = Mock(), Mock()
-        with patch.object(terminal, 'verify'), patch.object(terminal, 'capture', side_effect=capture), \
-                patch.object(terminal, 'clear_draft') as clear:
-            with self.assertRaises(terminal.DraftKept):
-                terminal.unqueue(entry, run=run, sleep=sleep, queued=queued)
-        sleep.assert_called_once_with(.15)
-        clear.assert_not_called()
-
-    def test_unqueue_waits_for_bound_pop_all_before_using_page_text(self):
+    def test_unqueue_keeps_draft_without_pop_all_after_up(self):
         entry = {'id': '%test', 'agent': 'claude', 'thread': 'e864ad36-3495-42f0-8d75-2bee0342d7b5'}
         fixture = Path(__file__).parent / 'fixtures' / 'claude_2.1.336_wrapped_draft' / 'soft_wrap.ansi'
-        screen = fixture.read_text()
-        hard = 'Probe four: write a 400 word essay about\nforests.'
-        soft = hard.replace('\n', ' ')
+        capture = ['❯ Press up to edit queued messages', fixture.read_text()]
+        record = json.dumps({
+            'type': 'queue-operation', 'operation': 'popAll',
+            'content': 'Probe four: write a 400 word essay about forests.',
+        }) + '\n'
 
         with tempfile.TemporaryDirectory() as directory:
             transcript = Path(directory) / 'transcript.jsonl'
             entry['transcript'] = transcript
-            for pop_all, waits in ((soft, 1), (None, 5), (hard, 1)):
-                with self.subTest(pop_all=pop_all):
-                    transcript.write_text('')
+            for old_record in ('', record):
+                with self.subTest(old_pop_all=bool(old_record)):
+                    transcript.write_text(old_record)
                     run, sleep = Mock(), Mock()
-
-                    def write_on_second_read(delay):
-                        if pop_all is not None and delay == .2:
-                            transcript.write_text(json.dumps({
-                                'type': 'queue-operation', 'operation': 'popAll', 'content': pop_all,
-                            }) + '\n')
-
-                    sleep.side_effect = write_on_second_read
                     with patch.object(terminal, 'verify'), patch.object(terminal, 'clear_draft') as clear, \
-                            patch.object(terminal, 'capture',
-                                         side_effect=['❯ Press up to edit queued messages', screen, screen]):
-                        if pop_all == soft:
-                            with self.assertRaises(terminal.DraftKept):
-                                terminal.unqueue(entry, run=run, sleep=sleep, queued=[hard])
-                            clear.assert_not_called()
-                        else:
-                            self.assertEqual(terminal.unqueue(entry, run=run, sleep=sleep, queued=[hard]), hard)
-                            clear.assert_called_once_with(entry, run)
-                    self.assertEqual(sleep.call_args_list, [call(.15)] + [call(.2)] * waits)
+                            patch.object(terminal, 'capture', side_effect=capture):
+                        with self.assertRaises(terminal.DraftKept):
+                            terminal.unqueue(entry, run=run, sleep=sleep)
+                    clear.assert_not_called()
+                    self.assertEqual(sleep.call_args_list, [call(.15)] + [call(.2)] * 5)
 
     def test_unqueue_keeps_draft_if_rows_change_or_cannot_be_read_before_clear(self):
         entry = {'id': '%test', 'agent': 'claude'}
         rows = ['original']
         for latest in (['edited'], RuntimeError('No input box')):
+            run = Mock()
             with self.subTest(latest=latest), patch.object(terminal, 'verify'), \
                     patch.object(terminal, 'capture', return_value='❯ Press up to edit queued messages'), \
-                    patch.object(terminal, 'prompt_draft', side_effect=[rows, latest]), \
-                    patch.object(terminal, 'clear_draft') as clear:
+                    patch.object(terminal, 'prompt_draft', side_effect=[rows, latest]):
                 with self.assertRaises(terminal.DraftKept):
-                    terminal.unqueue(entry, run=Mock(), sleep=Mock())
-                clear.assert_not_called()
+                    terminal.unqueue(entry, run=run, sleep=Mock())
+            run.assert_called_once_with([terminal.paths.TMUX, 'send-keys', '-t', '%test', 'Up'],
+                                        check=True, capture_output=True, timeout=5)
 
-    def test_unqueue_measures_transcript_before_up_and_waits_for_new_pop_all(self):
+    def test_unqueue_measures_transcript_before_up_and_waits_for_complete_pop_all(self):
         entry = {'id': '%test', 'agent': 'claude', 'thread': 'e864ad36-3495-42f0-8d75-2bee0342d7b5'}
         folder = Path(__file__).parent / 'fixtures' / 'claude_2.1.336_wrapped_draft'
         screen = (folder / 'unqueue_two.ansi').read_text()
-        capture = ['❯ Press up to edit queued messages', screen, screen]
+        capture = ['❯ Press up to edit queued messages', screen]
+        rows = ['Queued A: a note that is long enough to wrap', 'on this screen.', 'Queued B: short.']
         records = (folder / 'transcript_queue.jsonl').read_bytes().splitlines(keepends=True)
-        batch = b''.join(line for line in records if b'"popAll"' in line)
+        first, second = (line for line in records if b'"popAll"' in line)
         with tempfile.TemporaryDirectory() as directory:
             transcript = Path(directory) / 'transcript.jsonl'
             entry['transcript'] = transcript
@@ -244,23 +210,35 @@ class NarrowControlTests(unittest.TestCase):
             actions = Mock()
             actions.size.side_effect = lambda path: path.stat().st_size
 
-            def write_on_third_read(_):
-                if actions.sleep.call_count == 3:
-                    with transcript.open('ab') as stream:
-                        stream.write(batch)
+            def write_batch(*args, **kwargs):
+                with transcript.open('ab') as stream:
+                    stream.write(first)
+                    if not delayed:
+                        stream.write(second)
 
+            def write_on_third_read(_delay):
+                if delayed and actions.sleep.call_count == 3:
+                    with transcript.open('ab') as stream:
+                        stream.write(second)
+
+            actions.run.side_effect = write_batch
             actions.sleep.side_effect = write_on_third_read
-            with patch.object(terminal.os.path, 'getsize', actions.size), patch.object(terminal, 'verify'), \
-                    patch.object(terminal, 'capture', side_effect=capture), patch.object(terminal, 'clear_draft') as clear:
-                self.assertEqual(terminal.unqueue(entry, run=actions.run, sleep=actions.sleep),
-                                 'Queued A: a note that is long enough to wrap on this screen.\nQueued B: short.')
-        self.assertEqual(actions.mock_calls, [
-            call.size(transcript),
-            call.run([terminal.paths.TMUX, 'send-keys', '-t', '%test', 'Up'],
-                     check=True, capture_output=True, timeout=5),
-            call.sleep(.15), call.sleep(.2), call.sleep(.2),
-        ])
-        clear.assert_called_once_with(entry, actions.run)
+            for delayed in (False, True):
+                with self.subTest(delayed=delayed):
+                    actions.reset_mock()
+                    transcript.write_bytes(b''.join(records))
+                    with patch.object(terminal.os.path, 'getsize', actions.size), patch.object(terminal, 'verify'), \
+                            patch.object(terminal, 'capture', side_effect=capture), \
+                            patch.object(terminal, 'clear_draft') as clear:
+                        self.assertEqual(terminal.unqueue(entry, run=actions.run, sleep=actions.sleep),
+                                         'Queued A: a note that is long enough to wrap on this screen.\nQueued B: short.')
+                    self.assertEqual(actions.mock_calls, [
+                        call.size(transcript),
+                        call.run([terminal.paths.TMUX, 'send-keys', '-t', '%test', 'Up'],
+                                 check=True, capture_output=True, timeout=5),
+                        call.sleep(.15),
+                    ] + ([call.sleep(.2)] * 2 if delayed else []))
+                    clear.assert_called_once_with(entry, actions.run, expect=rows)
 
     def test_wrapped_login_code_instruction_stays_detected(self):
         self.assertTrue(terminal.login_link(['https://claude.com/cai/oauth/authorize', '', 'Paste', 'code here'])['code'])

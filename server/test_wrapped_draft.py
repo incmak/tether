@@ -13,12 +13,10 @@ THREAD = 'e864ad36-3495-42f0-8d75-2bee0342d7b5'
 UP_THREAD = '8d9ca11f-0257-40f2-befd-191452cecee2'
 SOFT = 'Probe four: write a 400 word essay about forests.'
 HARD = 'Probe four: write a 400 word essay about\nforests.'
-QUEUED = ['Queued A: a note that is long enough to wrap on this screen.', 'Queued B: short.']
-TURN_START = 1767225601000
 
 
-def user_prompt(content, *, timestamp='2026-01-01T00:00:00Z', **fields):
-    return dict(type='user', timestamp=timestamp, message={'content': content}, **fields)
+def user_prompt(content, **fields):
+    return dict(type='user', message={'content': content}, **fields)
 
 
 def queue_operation(operation, content, **fields):
@@ -43,18 +41,24 @@ class ClaudeDraftTextTests(unittest.TestCase):
 
     def recover_rows(self, rows, **kwargs):
         if not kwargs:
-            kwargs = {'turn_start': TURN_START}
+            kwargs = {'prompt_after': 0}
         return terminal.claude_draft_text(self.entry, rows, **kwargs)
 
-    def test_soft_wrap_uses_one_line_from_last_typed_prompt(self):
-        self.write_transcript(user_prompt(SOFT, sessionId=THREAD))
-        self.assertEqual(self.recover('soft_wrap.ansi'), SOFT)
+    def test_soft_wrap_uses_one_line_from_prompt_after_escape(self):
+        self.write_transcript(user_prompt(HARD, sessionId=THREAD))
+        offset = self.transcript.stat().st_size
+        with self.transcript.open('a') as transcript:
+            transcript.write(json.dumps(user_prompt(SOFT, sessionId=THREAD)) + '\n')
+        self.assertEqual(self.recover('soft_wrap.ansi', prompt_after=offset), SOFT)
 
-    def test_same_screen_keeps_real_newline_from_last_typed_prompt(self):
+    def test_same_screen_keeps_real_newline_from_prompt_after_escape(self):
         content = [{'type': 'text', 'text': HARD}]
-        self.transcript.write_text(json.dumps(user_prompt(content), separators=(',', ':')) + '\n')
+        self.write_transcript(user_prompt(SOFT, sessionId=THREAD))
+        offset = self.transcript.stat().st_size
+        with self.transcript.open('a') as transcript:
+            transcript.write(json.dumps(user_prompt(content), separators=(',', ':')) + '\n')
         self.assertEqual(self.rows('soft_wrap.ansi'), self.rows('hard_newline.ansi'))
-        self.assertEqual(self.recover('hard_newline.ansi'), HARD)
+        self.assertEqual(self.recover('hard_newline.ansi', prompt_after=offset), HARD)
 
     def test_wrapped_long_token_keeps_original_spacing(self):
         text = 'Fetch https://example.com/a/very/long/path/that/has/no/spaces/at/all/anywhere/in/it ok'
@@ -94,12 +98,6 @@ class ClaudeDraftTextTests(unittest.TestCase):
     def test_older_matching_prompt_cannot_replace_last_typed_prompt(self):
         self.write_transcript(user_prompt(SOFT), user_prompt('a different prompt'))
         self.assertIsNone(self.recover('soft_wrap.ansi'))
-
-    def test_stale_or_unreadable_prompt_timestamp_refuses_recovery(self):
-        for timestamp in ('2025-12-31T23:59:59.999Z', 'unreadable', None):
-            with self.subTest(timestamp=timestamp):
-                self.write_transcript(user_prompt(SOFT, timestamp=timestamp))
-                self.assertIsNone(self.recover('soft_wrap.ansi'))
 
     def test_sidechain_and_other_session_records_are_ignored(self):
         excluded = (
@@ -145,15 +143,11 @@ class ClaudeDraftTextTests(unittest.TestCase):
         self.write_transcript(user_prompt(SOFT), user_prompt('hook context', isMeta=True))
         self.assertEqual(self.recover('soft_wrap.ansi'), SOFT)
 
-    def test_prompt_outside_transcript_tail_cannot_match(self):
+    def test_prompt_that_started_before_offset_cannot_match(self):
         self.write_transcript(user_prompt(SOFT))
-        padding = b'{"type":"attachment","padding":"' + b'x' * 1024 + b'"}\n'
-        with self.transcript.open('ab') as transcript:
-            transcript.write(padding * 8192)
-        self.assertIsNone(self.recover('soft_wrap.ansi'))
-        with self.transcript.open('a') as transcript:
-            transcript.write(json.dumps(user_prompt(HARD)) + '\n')
-        self.assertEqual(self.recover('soft_wrap.ansi'), HARD)
+        # Starting one byte into the old line still leaves valid JSON after the offset.
+        self.transcript.write_bytes(b' ' + self.transcript.read_bytes())
+        self.assertIsNone(self.recover('soft_wrap.ansi', prompt_after=1))
 
     def test_only_pop_all_after_up_can_match(self):
         transcript = (FIXTURES / 'transcript_up_and_stop.jsonl').read_bytes()
@@ -171,25 +165,6 @@ class ClaudeDraftTextTests(unittest.TestCase):
         self.transcript.write_bytes(transcript)
         self.assertEqual(self.recover('unqueue_two.ansi', popped_after=transcript.index(first_pop)),
                          'Queued A: a note that is long enough to wrap on this screen.\nQueued B: short.')
-
-    def test_two_queued_messages_match_the_page_without_a_transcript(self):
-        del self.entry['transcript']
-        self.assertEqual(self.recover('unqueue_two.ansi', queued=QUEUED), '\n'.join(QUEUED))
-
-    def test_extra_or_reordered_page_items_refuse_recovery(self):
-        for queued in ([*QUEUED, 'Extra item'], QUEUED[::-1]):
-            with self.subTest(queued=queued):
-                self.assertIsNone(self.recover('unqueue_two.ansi', queued=queued))
-
-    def test_equal_page_and_pop_all_candidates_count_as_one_match(self):
-        self.write_transcript(*(queue_operation('popAll', text) for text in QUEUED))
-        self.assertEqual(self.recover('unqueue_two.ansi', popped_after=0, queued=QUEUED), '\n'.join(QUEUED))
-
-    def test_distinct_matching_page_and_pop_all_candidates_refuse_recovery(self):
-        hard_wrap = QUEUED[0].replace('wrap on', 'wrap\non')
-        self.write_transcript(queue_operation('popAll', hard_wrap), queue_operation('popAll', QUEUED[1]))
-        self.assertEqual(self.recover('unqueue_two.ansi', popped_after=0), '\n'.join([hard_wrap, QUEUED[1]]))
-        self.assertIsNone(self.recover('unqueue_two.ansi', popped_after=0, queued=QUEUED))
 
     def test_old_matching_pop_all_and_new_enqueue_cannot_match(self):
         self.write_transcript(queue_operation('popAll', HARD))
