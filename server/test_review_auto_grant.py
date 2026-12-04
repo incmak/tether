@@ -27,7 +27,10 @@ class AutoGrantTests(unittest.TestCase):
         self.enterContext(own_time(review_links, time=lambda: self.now, monotonic=lambda: self.now))
         self.repo = {'path': '/fixture/.git', 'dev': 1, 'ino': 2}
         self.enterContext(patch.object(review_links.review_scope, 'repo_identity', return_value=self.repo))
-        self.worker = dict(id='%13', agent='claude', thread=WORKER_THREAD, registry=True, writable=True)
+        transcript = root / 'worker.jsonl'
+        transcript.touch()
+        self.worker = dict(id='%13', agent='claude', thread=WORKER_THREAD, registry=True, writable=True,
+                           transcript=str(transcript))
         self.reviewer = dict(id='%12', agent='codex', thread=THREAD, codex_binding='open', writable=True)
         self.entries = [self.worker, self.reviewer]
         self.send, self.alert = Mock(), Mock()
@@ -130,7 +133,7 @@ class AutoGrantTests(unittest.TestCase):
     def test_worker_ask_keeps_the_existing_pause(self):
         self.assert_automatic_then_waits('### _What I need from you:_\n\nThe release needs your direction.\n\n'
                                          '#### Release decision\n\n'
-                                         '1. **Choose** the default.\n\nNeeds you: yes')
+                                         '1. **Choose** the default.\n\nNeeds you: _yes_')
 
     def test_reviewer_ask_keeps_the_existing_pause(self):
         self.assert_automatic_then_waits('Ready.', report('id-5', 'id-4', 'yes'))
@@ -178,9 +181,14 @@ class AutoGrantTests(unittest.TestCase):
             self.request(index)
             self.observe({'%12': f'APPROVED {self.head}'})
             self.assertEqual(review_links.approved_commits()['%13']['%12']['commit'], self.head)
+        self.observe(state='Working')
+        self.observe()
+        self.assertEqual(review_links.grantable({'%13': WORKER_THREAD}), {})
+        self.assertEqual(review_links.escalated(self.entries), set())
         self.alert.assert_not_called()
         self.block(12)
         self.assertEqual(self.paused()['rounds'], 11)
+        self.alert.assert_called_once()
         self.assertEqual(len(audit.query(kinds=['review.verdict'])['entries']), 11)
 
     def test_stale_approvals_spend_a_round_of_an_automatic_grant(self):
@@ -287,6 +295,34 @@ class AutoGrantTests(unittest.TestCase):
         self.request(3)
         self.observe({'%12': report('id-3', 'id-2')}, fresh=lambda entry: {'state': 'Working'})
         self.assertEqual(self.auto_limits(), [])
+
+    def test_refreshing_the_worker_does_not_reuse_an_earlier_head(self):
+        self.start_task()
+        self.request(3)
+
+        def fresh(entry):
+            self.head = 'b' * 40
+            return {'state': 'Idle'}
+
+        self.observe({'%12': report('id-3', 'id-2')}, fresh=fresh)
+        self.assertEqual(self.auto_limits(), [])
+        self.assertEqual(self.paused()['rounds'], 3)
+
+    def test_a_new_transcript_record_invalidates_the_final_grant_check(self):
+        self.start_task()
+        self.request(3)
+        checked = []
+
+        def scope(entry):
+            checked.append(entry)
+            if len(checked) == 3:
+                Path(self.worker['transcript']).write_text('New turn started.\n')
+            return self.scope(entry)
+
+        self.observe({'%12': report('id-3', 'id-2')}, scope=scope)
+        self.assertEqual(len(checked), 3)
+        self.assertEqual(self.auto_limits(), [])
+        self.assertEqual(self.paused()['rounds'], 3)
 
 
 class WorkerReviewReplyTests(unittest.TestCase):

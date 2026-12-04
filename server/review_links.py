@@ -458,7 +458,7 @@ def _grant_state(cap):
         raise ValueError("The review is paused because Tether could not read the tab's commit.")
     if _stale_limit(cap):
         raise ValueError('The review is paused because consecutive approvals could not be verified.')
-    if not _at_round_limit(cap):
+    if not _waiting_at_round_limit(cap):
         raise ValueError('This review is not at the round cap.')
     _check_delivery(*_cap_key(cap))
     failed = _failed_rounds(cap)
@@ -708,7 +708,8 @@ def _waits_on_mak(cap):
     """
     if 'escalate' in cap:
         return True
-    return 'parent_stage' not in cap and cap.get('paused') != UPGRADE_PAUSE and bool(_at_cap(cap) or cap.get('unreadable'))
+    return ('parent_stage' not in cap and cap.get('paused') != UPGRADE_PAUSE
+            and bool(cap.get('paused') or cap.get('unreadable') or _waiting_at_round_limit(cap)))
 
 
 def unreviewed_work(worker, reviewer, scope):
@@ -1094,6 +1095,11 @@ def _at_round_limit(cap):
         _counts_at_limit(cap, counts) for counts in cap.get('counts', {}).values())
 
 
+def _waiting_at_round_limit(cap):
+    # An approval can spend the last task round without leaving work to review.
+    return _at_round_limit(cap) and ('auto_until' not in cap or cap.get('paused') is True)
+
+
 def _stale_limit(cap):
     return any(counts.get('stale_rounds', 0) >= MAX_ROUNDS for counts in cap.get('counts', {}).values())
 
@@ -1140,6 +1146,18 @@ def _same_finding_scope(binding, scope):
             and (scope.get('commit'), scope.get('folder'), scope.get('repo')) == binding)
 
 
+def _verified_finding_scope(binding, scope):
+    return _same_finding_scope(binding, scope) and _call(review_scope.repo_identity, binding[1]) == binding[2]
+
+
+def _transcript_version(worker):
+    try:
+        info = os.stat(worker['transcript'])
+    except (OSError, KeyError, TypeError, ValueError):
+        return None
+    return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
+
+
 def _remember_findings(cap, link, worker, reviewer, live_scope, reply, *, empty=False, approved=False):
     thread = link.get('reviewer_thread')
     if 'auto_rounds' not in cap or thread is None:
@@ -1150,9 +1168,8 @@ def _remember_findings(cap, link, worker, reviewer, live_scope, reply, *, empty=
     previous = history.get(thread, {})
     binding = _finding_binding(link)
     worker_thread = helper_tabs.verified_thread(worker)
-    if (not _same_finding_scope(binding, live_scope) or worker_thread is None
-            or worker_thread != link.get('worker_thread') or helper_tabs.verified_thread(reviewer) != thread
-            or _call(review_scope.repo_identity, binding[1]) != binding[2]):
+    if (worker_thread is None or worker_thread != link.get('worker_thread')
+            or helper_tabs.verified_thread(reviewer) != thread or not _verified_finding_scope(binding, live_scope)):
         binding = None
     report = review_progress.parse(reply)
     if (approved and isinstance(previous, dict) and review_progress._ids(previous.get('open', []))
@@ -2319,23 +2336,32 @@ def _step(link, cap, snapshot, entries, status, send, last_reply, awaiting, clea
                         setting = _call(level, worker) if stop or 'auto_rounds' in cap else None
                         tracked = anchored and setting == 5 and 'auto_rounds' in cap
                         current = _call(scope, worker) if tracked else None
-                        same_target = _same_finding_scope(_finding_binding(link), current)
+                        binding = _finding_binding(link)
+                        same_target = _same_finding_scope(binding, current)
                         automatic = (stop and same_target
                                      and cap['auto_rounds'] + 1 + EXTRA_ROUNDS <= MAX_AUTO_ROUNDS
                                      and not _stale_limit(cap)
                                      and _peers_clear(cap, link, entries, review_reply))
-                        live_scope = _call(scope, _review_entry(worker, link.get('review_folder')))
-                        verdict = _verdict_state(link, worker, lambda _: live_scope)
+                        review_entry = _review_entry(worker, link.get('review_folder'))
+                        live_scope = _call(scope, review_entry)
                         evidence = dict(cap)
                         progress = _remember_findings(evidence, link, worker, reviewer,
                                                      live_scope if same_target else None, reply,
                                                      empty=count != 'rounds')
                         automatic = automatic and progress
                         if automatic:
+                            version = _transcript_version(worker)
                             live = _call(fresh or status, worker)
                             observed = live.get('state') if isinstance(live, dict) else None
                             state = observed or state
                             automatic = observed == 'Idle' and review_progress.ready(_call(worker_reply, worker))
+                            if automatic:
+                                # The worker can change its worktree while its state and reply are read.
+                                clean = _verified_finding_scope(binding, _call(scope, worker))
+                                if not clean:
+                                    evidence['auto_findings'][link['reviewer_thread']] = None
+                                automatic = clean and version is not None and _transcript_version(worker) == version
+                        verdict = _verdict_state(link, worker, lambda _: live_scope)
                         stage = None
                         findings = _bounded_reply(reply, reviewer)
                         if stop and not automatic:
