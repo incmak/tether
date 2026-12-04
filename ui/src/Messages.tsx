@@ -15,6 +15,7 @@ import remarkGfm from 'remark-gfm'
 import type { AdvisorCall, Api, ChatMessage, ToolSummary } from './api'
 import { AdvisorRow } from './AdvisorRow'
 import { stamp } from './messageTime'
+import { formatElapsed } from './paneState'
 import { useTetherZone } from './zone'
 import { ToolGroup } from './ToolGroup'
 import { SentContent, sentContent } from './SentImages'
@@ -116,7 +117,7 @@ function WatchGroup({ id, run, time, api, session }: { id: string; run: WatchRun
       : <div key={item.id} className="watch-reply" data-msg-id={item.id}>{item.text.split(/\n\s*\n/).map((part, at) => <p key={at}><Linked text={part.trim()} /></p>)}<MessageActions text={item.text} time={item.time} /></div>)}</div>
   </details>
 }
-export function Message({ id, role, kind, title, text, source, legacy, tabs, count, time, tools, api, session, actions = true, images, imageKey, live, runningShown, watch, advisor, reviewAction }: { reviewAction?: ReactNode; watch?: WatchRun; live?: boolean; runningShown?: boolean; images?: number; imageKey?: string; actions?: boolean; id: string; role: string; kind?: unknown; title?: string; text: string; source?: ChatMessage['source']; legacy?: ChatMessage['legacy']; tabs?: ChatMessage['tabs']; count?: unknown; time?: string; tools?: ToolSummary[]; advisor?: AdvisorCall; api: Api; session: string }) {
+export function Message({ id, role, kind, title, text, source, legacy, tabs, count, time, worked, tools, api, session, actions = true, images, imageKey, live, runningShown, watch, advisor, reviewAction }: { reviewAction?: ReactNode; watch?: WatchRun; live?: boolean; runningShown?: boolean; images?: number; imageKey?: string; actions?: boolean; id: string; role: string; kind?: unknown; title?: string; text: string; source?: ChatMessage['source']; legacy?: ChatMessage['legacy']; tabs?: ChatMessage['tabs']; count?: unknown; time?: string; worked?: number; tools?: ToolSummary[]; advisor?: AdvisorCall; api: Api; session: string }) {
   if (kind === 'watch' && watch) return <WatchGroup id={id} run={watch} time={time} api={api} session={session} />
   if (kind === 'advisor') return advisor
     ? <AdvisorRow id={id} advisor={advisor} time={time} live={live} />
@@ -185,7 +186,7 @@ export function Message({ id, role, kind, title, text, source, legacy, tabs, cou
   const sent = role === 'user' && !kind ? sentContent(text, session, images, imageKey) : null
   if (sent?.shots.length) return <MessagePrimitive.Root className="user-message" data-msg-id={id}><SentContent {...sent} /></MessagePrimitive.Root>
   return <MessagePrimitive.Root className={role === 'user' ? 'user-message' : 'assistant-message'} data-msg-id={id}>
-    {role === 'user' ? <MessagePrimitive.Parts /> : <><MessagePrimitive.Parts components={{ Text: Markdown }} />{actions && <MessageActions id={id} text={text} time={time} />}</>}
+    {role === 'user' ? <MessagePrimitive.Parts /> : <><MessagePrimitive.Parts components={{ Text: Markdown }} />{actions && <MessageActions id={id} text={text} time={time} worked={worked} />}</>}
   </MessagePrimitive.Root>
 }
 // A request starts folded: its body is the other tab's reply, which that tab already shows. Feedback starts open: it is what this tab acts on.
@@ -300,15 +301,16 @@ export function CopyButton({ text, label, className = 'icon-button', wide = fals
     {done === 'ok' ? <Check size={16} /> : <Copy size={16} />}{className !== 'icon-button' && <span>{done === 'ok' ? 'Copied' : done === 'fail' ? 'Failed' : wide ? shown ?? label : 'Copy'}</span>}
   </button>
 }
-function MessageActions({ id, text, time }: { id?: string; text: string; time?: string }) {
+function MessageActions({ id, text, time, worked }: { id?: string; text: string; time?: string; worked?: number }) {
   useTetherZone()
   const when = stamp(time)
+  const took = typeof worked === 'number' && Number.isFinite(worked) && worked >= 0 ? formatElapsed(worked / 1000) : ''
   return <div className="message-actions">
     <CopyButton text={text} label="Copy message" />
     <ShareButton text={text} />
     <SpeakButton text={text} />
     {id && <RateButtons id={id} text={text} />}
-    {when && <time className="message-time" dateTime={time}>{when}</time>}
+    {(took || when) && <span className="message-time">{took && `Worked for ${took}`}{took && when && <span aria-hidden="true"> · </span>}{when && <time dateTime={time}>{when}</time>}</span>}
   </div>
 }
 // The phone's share sheet. Without one (most desktop browsers), copy the text so it can be pasted anywhere.
@@ -349,7 +351,7 @@ function QuoteBlock(props: React.ComponentProps<'blockquote'>) {
 export function Markdown() { return <MarkdownTextPrimitive remarkPlugins={[remarkGfm, remarkPaths, remarkTabs]} smooth={false} components={{ CodeHeader, code: InlineCode, a: Link, blockquote: QuoteBlock }} /> }
 export const convertMessage = (message: ChatMessage): ThreadMessageLike => ({
   id: message.id, role: message.role, content: message.text,
-  metadata: { custom: { kind: message.kind, title: message.title, count: message.count, tools: message.tools, advisor: message.advisor, text: message.text, source: message.source, legacy: message.legacy, tabs: message.tabs, time: message.time, images: message.images, imageKey: message.image_key,
+  metadata: { custom: { kind: message.kind, title: message.title, count: message.count, tools: message.tools, advisor: message.advisor, text: message.text, source: message.source, legacy: message.legacy, tabs: message.tabs, time: message.time, worked: message.worked_ms, images: message.images, imageKey: message.image_key,
     watch: message.kind === 'watch' ? { members: message.members ?? [], watches: message.watches ?? [], cycles: message.cycles ?? 1, rearmed: !!message.rearmed, schedule: !!message.schedule, reported: !!message.reported, result: message.result } : undefined } },
 })
 

@@ -1369,7 +1369,8 @@ def codex_action_lines(payload):
 
 # The Factory view reads each agent tab's latest tool calls with the agent's own transcript parser (factory.py).
 FACTORY_READERS = {
-    'claude': (lambda: {'messages': []}, lambda state, index, record: claude_consume(state['messages'], index, record, display_text)),
+    'claude': (lambda: {'messages': []},
+               lambda state, index, record: claude_consume(state['messages'], index, record, display_text, state=state)),
     'codex': (lambda: codex_state(), lambda state, index, record: codex_consume(state, index, record)),
     'antigravity': (antigravity.factory_state, antigravity.factory_consume),
 }
@@ -1447,6 +1448,7 @@ def codex_consume(state, index, entry, *, offset=None):
         state['settings_notices'] = notices
         return
     if entry.get('type') == 'event_msg':
+        turn_id = payload.get('turn_id')
         if kind in ('error', 'warning'):
             text = error_message(payload)
             if text:
@@ -1467,7 +1469,21 @@ def codex_consume(state, index, entry, *, offset=None):
         if kind == 'task_started':
             state['busy'] = True
             state['busy_since'] = transcript_time(entry.get('timestamp'))
+            state['turn_id'] = turn_id
+            state['turn_start'] = index
         elif kind in ('task_complete', 'turn_aborted'):
+            # Each rollout holds one thread's turns, one at a time: a guardian review or a sub-agent has its own file.
+            # So the end record closes the open turn of this file when the IDs match. root_turn_id does not tell a
+            # user turn from a sub-turn: a sub-agent's user turns carry the root agent's turn there.
+            started_id = state.pop('turn_id', None)
+            if kind == 'task_complete' and (not started_id or not turn_id or started_id == turn_id):
+                duration = payload.get('duration_ms')
+                if (type(duration) is not int or duration < 0) and turn_id and turn_id == started_id:
+                    started, ended = state['busy_since'], transcript_time(entry.get('timestamp'))
+                    if started is not None and ended is not None and ended >= started:
+                        duration = round((ended - started) * 1000)
+                activity.mark_worked(messages, duration, state.get('turn_start', 0))
+            state['turn_start'] = index + 1
             state['busy'] = False
             state['busy_since'] = None
     if entry.get('type') == 'compacted' or (entry.get('type') == 'response_item' and kind == 'compaction'):
