@@ -395,6 +395,7 @@ class Browser:
         self.profile = profile if profile is not None or signed else PROFILE
         self.signed = signed
         self.window_view = False
+        self.window_watched = 0.0  # Last time Mak's panel showed the whole window, where any tab can be in front.
         self.default_mode = 'saved' if signed else 'private'
         self.lock = threading.RLock()
         # The CDP reader must be free to deliver replies even while a request holds Browser.lock.
@@ -667,6 +668,8 @@ class Browser:
                 except BrowserError:
                     pass  # the window may have closed
                 raise
+            if self.window_view != enabled:
+                self.mark_window_watched()
             self.window_view = enabled
             if not enabled:
                 self._set_front(tab.target)
@@ -691,6 +694,9 @@ class Browser:
     def mark_watched(self, tab):
         """Mak's panel shows this tab now (the live view polls it every 2 s while it is open)."""
         tab.watched = self.clock()
+
+    def mark_window_watched(self):
+        self.window_watched = self.clock()
 
     def tab(self, target):
         tab = self.tabs.get(target)
