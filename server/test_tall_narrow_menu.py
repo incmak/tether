@@ -2,6 +2,7 @@
 import unittest_isolated  # noqa: F401  (B290: isolate before fixtures)
 from pathlib import Path
 import unittest
+from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 import terminal_input as terminal
@@ -15,10 +16,21 @@ MODEL_9 = 'codex_0.172.0_narrow_menus/model-9.ansi'
 
 class TallNarrowMenuTests(unittest.TestCase):
     def test_captured_menus_keep_the_cursor_and_question(self):
-        for path, question, cursor_text, item_count in (
-            (BASH_16, 'Do you want to proceed?', '1. Yes', 4),
-            (BASH_14, 'Do you want to proceed?', '1. Yes', 4),
-            (MODEL_9, 'Selec t Model and Effor t', '1. GPT-', 8),
+        # Codex wraps the title and model names at 9 columns; the rows join with spaces, as menus that fit the tail do.
+        claude_items = lambda path_detail: [('Yes', ''), ('Yes, and', path_detail), ('Yes, and',
+                                            'switch to auto mode · auto mode handles these prompts for you'), ('No', '')]
+        bash_14 = claude_items('always allow access to /tmp /claude -1000/s /000000 000000/ scratch pad/b60 1cap from '
+                               'this project')
+        bash_14[1:3] = [('Yes,', 'and ' + bash_14[1][1]), ('Yes,', 'and ' + bash_14[2][1])]
+        for path, question, cursor_text, items in (
+            (BASH_16, 'Do you want to proceed?', '1. Yes', claude_items(
+                'always allow access to /tmp/cla ude-1000/ -home-use r-workspa ces/00000 000-0000- 0000-0000 '
+                '-00000000 0000/scra tchpad/b4 62/proj from this project')),
+            # The clipped footer "Esc to canc…" ends the options: it is not the detail of "No".
+            (BASH_14, 'Do you want to proceed?', '1. Yes', bash_14),
+            (MODEL_9, 'Selec t Model and Effor t', '1. GPT-', [
+                ('GPT-', '6.2- Sol (cur rent )'), ('GPT-', '6.2- Astr a'), ('GPT-', '6.1 Terr a'), ('GPT-', '6.1- Sol'),
+                ('GPT-', '6- Astr a'), ('GPT-', '6- Sol'), ('GPT-', '6- Luna'), ('GPT-', '5.6- Luna')]),
         ):
             with self.subTest(capture=path):
                 agent, version, _ = path.split('_', 2)
@@ -45,7 +57,7 @@ class TallNarrowMenuTests(unittest.TestCase):
                     picker = terminal.read_picker(entry, run)
                 capture.assert_called_once_with(entry, run, styled=True)
                 self.assertIsNotNone(picker)
-                self.assertEqual(len(picker['items']), item_count)
+                self.assertEqual([(item['text'], item['detail']) for item in picker['items']], items)
                 self.assertEqual([item['id'] for item in picker['items'] if item['selected']], [1])
                 self.assertIsNone(terminal.verified_numbered_menu(entry, raw))
 
@@ -67,14 +79,82 @@ class TallNarrowMenuTests(unittest.TestCase):
 
     def test_claude_panel_close_keeps_captured_permission_menus_open(self):
         entry = {'id': '%test', 'agent': 'claude'}
-        for path in (BASH_16, BASH_14):
+        # bash-16, long-120 and model-24 (a live /model picker at 24 columns whose "● High effort" row reads as
+        # chat): origin/main sent Escape into each. bash-14: approval() already guards it.
+        for path in (BASH_16, BASH_14, 'claude_2.1.334_ask_preview/long-120.ansi',
+                     'claude_2.1.337_narrow_menus/model-24.ansi'):
             with self.subTest(capture=path):
                 raw = (FIXTURES / path).read_text(encoding='utf-8')
-                run = Mock()
-                with patch.object(terminal, 'capture', return_value=terminal.prompt_actions.plain(raw)), \
-                        patch.object(terminal.time, 'sleep'):
-                    self.assertFalse(terminal.close_info_panel(entry, run))
-                run.assert_not_called()
+                self.assertFalse(self.escape(entry, terminal.prompt_actions.plain(raw)))
+        # Derived (review 1 of 6bf2c28d): the model-31 /model picker wrapped for a 28-column pane, with the effort
+        # row of Claude 2.1.336 ("● High effort"), which reads as a chat line. The cursor row is above the tail.
+        model = (FIXTURES / 'claude_2.1.332_narrow_menus/model-31.ansi').read_text(encoding='utf-8')
+        rows = terminal.prompt_actions.plain(model).rstrip().splitlines()[:23]
+        for number, (name, description) in enumerate((
+                ('Default (…', 'Opus 5.5'), ('Opus 5.5 ✔', 'For complex work and everyday tasks'),
+                ('Fable 5.2', 'For your toughest challenges'), ('Sonnet 5.5', 'Most efficient for simpler tasks'),
+                ('Haiku 5.5', 'Fastest for quick answers')), 1):
+            words = [description[i:i + 6] for i in range(0, len(description), 6)]
+            rows.append(f"  {'❯' if number == 1 else ' '} {number}.  {name:<10}  {words[0]}")
+            rows += [' ' * 20 + word for word in words[1:]]
+        rows += ['    ▸   More mode…', '', '', '  ● High effort ←/→ to', '  adjust', '',
+                 '  s to use this session', '  only · Enter to save ·', '  Esc to cancel']
+        self.assertFalse(any(terminal.CURSOR_ITEM.match(line) for line in rows[-30:]))
+        self.assertFalse(terminal.cursor_in_menu(rows, '❯'))
+        self.assertFalse(self.escape(entry, '\n'.join(rows)))
+
+    def escape(self, entry, screen):
+        run = Mock()
+        close = terminal.close_info_panel if entry['agent'] == 'claude' else terminal.close_agy_panel
+        with patch.object(terminal, 'capture', side_effect=[screen, '']), patch.object(terminal.time, 'sleep'):
+            close(entry, run)
+        return any('Escape' in call.args[0] for call in run.call_args_list)
+
+    def test_panel_close_never_presses_escape_with_a_numbered_cursor_on_screen(self):
+        # Every captured Claude and Antigravity frame: Escape only where no numbered cursor row shows anywhere.
+        closed = refused = 0
+        for path in sorted(FIXTURES.rglob('*')):
+            agent = path.relative_to(FIXTURES).parts[0].partition('_')[0]
+            if path.suffix not in ('.ansi', '.txt') or agent not in ('claude', 'antigravity'):
+                continue
+            screen = terminal.prompt_actions.plain(path.read_text(encoding='utf-8'))
+            cursor = any(terminal.CURSOR_ITEM.match(line) for line in screen.splitlines())
+            with self.subTest(capture=path.relative_to(FIXTURES)):
+                escaped = self.escape({'id': '%test', 'agent': agent}, screen)
+                self.assertFalse(cursor and escaped)
+                closed += escaped
+                refused += cursor
+        self.assertGreater(closed, 20)
+        self.assertGreater(refused, 20)
+
+    def test_tall_menu_cursor_moves_one_row_per_key(self):
+        raw = (FIXTURES / BASH_16).read_text(encoding='utf-8')
+        rows = terminal.prompt_actions.plain(raw).rstrip().splitlines()
+        options = [i for i, line in enumerate(rows) if terminal.NUMBERED_ITEM.match(line)]
+        state = {'cursor': 0, 'keys': []}
+
+        def run(args, **_):
+            if 'send-keys' in args:
+                state['keys'].append(args[-1])
+                step = {'Down': 1, 'Up': -1}.get(args[-1], 0)
+                state['cursor'] = max(0, min(len(options) - 1, state['cursor'] + step))
+            frame = list(rows)
+            for number, index in enumerate(options):
+                frame[index] = (' ❯ ' if number == state['cursor'] else '   ') + frame[index][3:]
+            return SimpleNamespace(stdout='\n'.join(frame) + '\n')
+
+        entry = {'id': '%test', 'agent': 'claude'}
+        picker = terminal.read_picker(entry, run)
+        labels = [terminal.picker_row_key(item) for item in picker['items']]
+        heading = terminal.picker_heading(picker)
+        with patch.object(terminal, 'verify'):
+            # Down on the last row asks for rows past the screen: each move shows before the next key.
+            terminal.picker_choose(entry, 3, labels, then='Down', heading=heading, run=run, sleep=lambda _: None)
+            self.assertEqual(state['keys'], ['Down'] * 4)
+            terminal.picker_choose(entry, 0, labels, then='Up', heading=heading, run=run, sleep=lambda _: None)
+        self.assertEqual(state['keys'], ['Down'] * 4 + ['Up'] * 4)
+        with patch.object(terminal, 'verify'), self.assertRaises(ValueError):
+            terminal.picker_choose(entry, 1, labels, then='Enter', heading=heading, run=run, sleep=lambda _: None)
 
     def test_fixtures_with_cursor_in_tail_or_absent_keep_the_old_result(self):
         checked = 0
@@ -117,6 +197,16 @@ class TallNarrowMenuTests(unittest.TestCase):
                 self.assertEqual(terminal.menu_window(changed), changed[-30:])
                 self.assertFalse(terminal.menu_open('claude', changed))
 
+    def test_wrapped_option_row_that_starts_with_a_dot_stays_in_the_menu(self):
+        # Derived: a wrapped option row can start with "·" ("mode · auto" wraps there). At the label column it is
+        # option text, as cursor_in_menu reads it.
+        raw = (FIXTURES / BASH_16).read_text(encoding='utf-8')
+        lines = terminal.prompt_actions.plain(raw).rstrip().splitlines()
+        after_cursor = next(i for i, line in enumerate(lines) if terminal.CURSOR_ITEM.match(line)) + 1
+        changed = lines[:after_cursor] + ['      · auto mode'] + lines[after_cursor:]
+        self.assertEqual(terminal.menu_window(changed)[0], ' ❯ 1. Yes')
+        self.assertTrue(terminal.menu_open('claude', changed))
+
     def test_window_uses_the_label_columns_and_search_limit(self):
         options = ['   1. First', '      wrapped', ' ❯ 2. Second', '  3. Third'] + ['     wrapped'] * 30
         lines = ['Question?', '', '      indented note'] + options
@@ -133,7 +223,7 @@ class TallNarrowMenuTests(unittest.TestCase):
             terminal.close_agy_panel(entry, run)
         run.assert_not_called()
 
-    def test_antigravity_panel_close_ignores_a_cursor_above_chat(self):
+    def test_antigravity_panel_close_refuses_an_old_cursor_row_above_chat(self):
         entry = {'id': '%test', 'agent': 'antigravity'}
         raw = (FIXTURES / 'antigravity_1.5.22_working/overlay_help.ansi').read_text(encoding='utf-8')
         # Use the captured help panel below its original input box.
@@ -141,6 +231,13 @@ class TallNarrowMenuTests(unittest.TestCase):
         screen = '\n'.join(['> 1. Old message', '● Done', *panel])
         run = Mock()
         with patch.object(terminal, 'capture', side_effect=[screen, '']), patch.object(terminal.time, 'sleep'):
+            terminal.close_agy_panel(entry, run)
+        # Rows that look like chat do not prove a menu is closed (Claude's "● High effort" row), so refuse.
+        run.assert_not_called()
+        # The same panel without the numbered row still closes.
+        run = Mock()
+        with patch.object(terminal, 'capture', side_effect=['\n'.join(['● Done', *panel]), '']), \
+                patch.object(terminal.time, 'sleep'):
             terminal.close_agy_panel(entry, run)
         run.assert_called_once_with([terminal.paths.TMUX, 'send-keys', '-t', '%test', 'Escape'],
                                     check=True, capture_output=True, timeout=5)

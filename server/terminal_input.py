@@ -468,8 +468,9 @@ def menu_window(lines, limit=80):
     label = re.compile(r'^\s*[>❯›]?\s*\d+[.)]\s+')
 
     def continuation(line, column):
+        # A wrapped option row can start with "·" (as in cursor_in_menu): at the label column it is option text.
         return (line.strip() and len(line) - len(line.lstrip()) >= column
-                and not (RULE_LINE.match(line) or DIALOG_FRAME.match(line) or CHAT_LINE.match(line)
+                and not (RULE_LINE.match(line) or DIALOG_FRAME.match(line)
                          or line.lstrip().startswith(('>', '❯', '›', '»'))))
 
     cursor_column = column = label.match(lines[cursor]).end()
@@ -553,10 +554,15 @@ def menu_question(lines, agent=None):
         above.insert(0, clean(lines[index]))
         index -= 1
     question = re.sub(r'^Question \d+/\d+:\s*', '', ' '.join(above))
-    options, ruled = [], False
+    options, ruled, label, blank = [], False, 0, False
     for index, line in enumerate(lines[first:], first):
         match = re.match(r'^\s*([>❯›]?)\s*(\d+)[.)]\s+(.*\S)', line)
+        if (options and blank and clean(line) and not match and not RULE_LINE.match(line)
+                and clean(line) not in ('↓', '↑', '▼', '▲') and len(line) - len(line.lstrip()) < label):
+            break  # after a blank row, text left of the option labels is the footer, even clipped ("Esc to canc…")
+        blank = not line.strip()
         if match:
+            label = match.start(3)
             text = match[3].strip()
             # Codex lays its lists out in columns: "GPT-6.2-Sol (current)  Latest workhorse model ...". The gap of two
             # or more spaces splits the name from its description. Only Codex: Claude's own-answer row holds the user's
@@ -2298,8 +2304,9 @@ def close_agy_panel(entry, run=subprocess.run):
             return
         # Panel hints quoted in chat history must not send Esc into a live draft
         # or a chooser. The real information panels replace the input box.
-        if (approval(screen) or any(CURSOR_ITEM.match(line) for line in lines[-30:])
-                or cursor_in_menu(lines, '>')):
+        # A numbered cursor row anywhere on screen may be an open menu: a tall one wraps above any fixed tail, and
+        # its rows can look like chat. Refuse rather than guess; the send then fails with the panel still open.
+        if approval(screen) or any(CURSOR_ITEM.match(line) for line in lines):
             return
         if any(line.startswith('>') and i and lines[i - 1].lstrip().startswith('─')
                and any(row.lstrip().startswith('─') for row in lines[i + 1:]) for i, line in enumerate(lines)):
@@ -2326,8 +2333,9 @@ def close_info_panel(entry, run=subprocess.run):
     footer = joined_lines(lines[-8:])
     panel = PANEL_CLOSE.search(footer) or any(SETTINGS_TABS.match(line) for line in lines)
     partial_picker = PARTIAL_PICKER_HINT.search(footer) and any(PICKER_CURSOR.match(line) for line in lines[-30:])
+    # A numbered cursor row anywhere on screen may be an open menu (see close_agy_panel): never press Esc into it.
     if (approval(screen) or cursor_picker(screen) or partial_picker or not panel
-            or any(CURSOR_ITEM.match(line) for line in lines[-30:]) or cursor_in_menu(lines, '❯')):
+            or any(CURSOR_ITEM.match(line) for line in lines)):
         return False
     run([paths.TMUX, 'send-keys', '-t', entry['id'], 'Escape'], check=True, capture_output=True, timeout=5)
     time.sleep(.4)
