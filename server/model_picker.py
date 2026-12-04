@@ -1103,21 +1103,37 @@ def switch_matches(switch_model, model_label):
     return named == picked or (picked == 'default (recommended)' and named.endswith(' (default)'))
 
 
-CLAUDE_COMMAND_OUTPUT = re.compile(r'<local-command-stdout>(.*?)</local-command-stdout>', re.S)
-CLAUDE_RECEIPT_SKEW = 0.5  # seconds: the transcript stamps come from the same clock
+CLAUDE_COMMAND_OUTPUT = re.compile(r'<local-command-stdout>((?:(?!</?local-command-stdout>).)*)</local-command-stdout>', re.S)
 
 
 def claude_transcript_mark(entry):
-    """Where the Claude transcript ends now, and when. Claude appends each /model result there as a record of its own
-    (user or system local_command, checked on 2.1.336), so a new record is the receipt. The screen cannot tell: when
-    the picker closes, Claude redraws old receipts from under it before the new one (B891)."""
+    """Where the Claude transcript ends now, and when. Take it just before the key that confirms the switch. Claude
+    appends each /model result there as a record of its own (checked on 2.1.336), so a new record is the receipt. The
+    screen cannot tell: when the picker closes, Claude redraws old receipts from under it before the new one (B891)."""
     path = entry.get('transcript')
     if not path:
         return None
     try:
-        return {'path': path, 'offset': os.path.getsize(path), 'at': time.time() - CLAUDE_RECEIPT_SKEW}
+        # Claude stamps records in whole milliseconds, so round down: a record from after the key is never earlier.
+        return {'path': path, 'offset': os.path.getsize(path), 'at': int(time.time() * 1000) / 1000}
     except OSError:
         return None
+
+
+def claude_receipt_output(record):
+    """The /model output of a receipt record, in one of the two shapes Claude 2.1.336 writes, or None:
+    a user record whose content is exactly one command output ("Set model to ..."), or a system local_command record
+    of the model command ("Kept model as ...")."""
+    if record.get('type') == 'user' and 'subtype' not in record:
+        message = record.get('message')
+        content = message.get('content') if isinstance(message, dict) and message.get('role') == 'user' else None
+    elif record.get('type') == 'system' and record.get('subtype') == 'local_command':
+        command = record.get('commandRun')
+        content = record.get('content') if isinstance(command, dict) and command.get('command') == 'model' else None
+    else:
+        return None
+    match = CLAUDE_COMMAND_OUTPUT.fullmatch(content) if isinstance(content, str) else None
+    return ' '.join(match[1].replace('`', '').split()) if match else None
 
 
 def claude_transcript_receipt(mark):
@@ -1134,21 +1150,11 @@ def claude_transcript_receipt(mark):
             at = datetime.fromisoformat(record['timestamp'].replace('Z', '+00:00')).timestamp()
         except (ValueError, TypeError, KeyError, AttributeError):
             continue
-        if not isinstance(record, dict) or at < mark['at']:
-            continue  # a late record from before the key press, such as the "Kept model" of the last close
-        message = record.get('message')
-        content = message.get('content') if isinstance(message, dict) else record.get('content')
-        if isinstance(content, str):
-            texts = [content]
-        elif isinstance(content, list):
-            texts = [part['text'] for part in content if isinstance(part, dict) and isinstance(part.get('text'), str)]
-        else:
-            texts = []
-        for text in texts:
-            for output in CLAUDE_COMMAND_OUTPUT.findall(text):
-                line = ' '.join(output.replace('`', '').split())
-                if CONFIRMED_MODEL.fullmatch(line):
-                    return line
+        if at < mark['at']:
+            continue  # written late, from before the key: such as the "Kept model" of the last picker close
+        line = claude_receipt_output(record)
+        if line and CONFIRMED_MODEL.fullmatch(line):
+            return line
     return None
 
 
@@ -1198,6 +1204,7 @@ def confirm_choice(entry, expected, effort, run, sleep, *, active=False):
                 raise PickerError(f'Claude asked to switch to {switch_model}, not {model_label}. Nothing changed.')
             # Receipts already visible in the dialog are history. Require a new receipt after Enter.
             previous |= Counter(confirmation_lines(screen))
+            mark = claude_transcript_mark(entry) if mark else None  # Enter confirms the switch: the window starts here
             press(entry, 'Enter', run=run)
             result['note'] = CLAUDE_SWITCH_NOTE
             continue

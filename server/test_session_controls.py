@@ -3402,17 +3402,21 @@ class ModelPickerTests(unittest.TestCase):
             model_picker.apply(entry, '1', run=run, sleep=lambda _: None)
         self.assertEqual(keys, ['s', 'Escape', 'Escape'])
 
-    def receipt_record(self, shape, text, age=0.0):
+    def receipt_record(self, shape, text, age=0.0, *, command='model', content=None):
         # Claude 2.1.336 writes each /model result to the transcript: "Set model" as a user record, "Kept model" as a
-        # system local_command record (scrubbed real records in the fixture).
+        # system local_command record (scrubbed real records in the fixture). shape 'assistant' quotes the text.
         folder = Path(__file__).with_name('fixtures') / 'claude_2.1.336_model_switch'
         records = [json.loads(line) for line in (folder / 'transcript-receipts.jsonl').read_text().splitlines()]
-        record = next(item for item in records if (item['type'] == 'user') == (shape == 'set'))
-        output = f'<local-command-stdout>{text}</local-command-stdout>'
-        if shape == 'set':
+        record = next(item for item in records if (item['type'] == 'user') == (shape in ('set', 'assistant')))
+        output = content if content is not None else f'<local-command-stdout>{text}</local-command-stdout>'
+        if shape == 'assistant':
+            record['type'] = 'assistant'
+            record['message'] = {'role': 'assistant', 'content': [{'type': 'text', 'text': output}]}
+        elif shape == 'set':
             record['message']['content'] = output
         else:
             record['content'] = output
+            record['commandRun'] = {'command': command, 'args': ''}
         stamp = datetime.datetime.fromtimestamp(time.time() - age, datetime.timezone.utc)
         record['timestamp'] = stamp.isoformat(timespec='milliseconds').replace('+00:00', 'Z')
         return json.dumps(record) + '\n'
@@ -3423,7 +3427,7 @@ class ModelPickerTests(unittest.TestCase):
 
     def transcript_switch(self, picker, after, appends, history=''):
         """Pick Fable 5.2 (row 3). After the key, reads show the screens in `after` (the last one repeats) and the
-        transcript gains the records in `appends` at that read."""
+        transcript gains the records in `appends` at that read (a callable builds its record at the write)."""
         import model_picker
         with tempfile.TemporaryDirectory() as folder:
             transcript = Path(folder) / 'session.jsonl'
@@ -3440,7 +3444,8 @@ class ModelPickerTests(unittest.TestCase):
                 index = len(reads)
                 reads.append(index)
                 with transcript.open('a') as stream:
-                    stream.write(''.join(appends.get(index, ())))
+                    # A callable record is built now, so Claude's stamp is the time of the write.
+                    stream.write(''.join(item() if callable(item) else item for item in appends.get(index, ())))
                 return subprocess.CompletedProcess(argv, 0, stdout=after[min(index, len(after) - 1)])
 
             with patch.object(model_picker, 'open_picker'):
@@ -3462,7 +3467,7 @@ class ModelPickerTests(unittest.TestCase):
         final = '\n'.join([*top, *old, '', '❯ /model', '  ⎿  Set model to Fable 5.2 for this session only', *bottom])
         result, keys = self.transcript_switch(
             self.fable_picker(top), [redrawn, redrawn, final],
-            {2: [self.receipt_record('set', 'Set model to `Fable 5.2` for this session only')]},
+            {2: [lambda: self.receipt_record('set', 'Set model to `Fable 5.2` for this session only')]},
             history=self.receipt_record('kept', 'Kept model as `Opus 5.5 (default)`', age=5))
         self.assertEqual(result, {'applied': True, 'message': 'Set model to Fable 5.2 for this session only'})
         self.assertEqual(keys, ['s'])
@@ -3475,7 +3480,7 @@ class ModelPickerTests(unittest.TestCase):
         final = '\n'.join([*old, *rows, '❯ /model', '  ⎿  Set model to Haiku 5.5 for this session only', '❯ '])
         result, keys = self.transcript_switch(
             self.fable_picker(rows[:2]), [redrawn, final],
-            {1: [self.receipt_record('set', 'Set model to `Haiku 5.5` for this session only')]},
+            {1: [lambda: self.receipt_record('set', 'Set model to `Haiku 5.5` for this session only')]},
             history=self.receipt_record('set', 'Set model to `Fable 5.2` for this session only', age=60))
         self.assertIsInstance(result, Exception)
         self.assertEqual(str(result), 'The terminal confirmed a different model. Check the terminal view.')
@@ -3489,18 +3494,81 @@ class ModelPickerTests(unittest.TestCase):
         picker = '\n'.join(['❯ /model', receipt, *rows[:2]]) + '\n▔' + self.fable_picker([]).split('▔', 1)[1]
         final = '\n'.join([*rows, '❯ /model', receipt, '❯ '])
         result, keys = self.transcript_switch(
-            picker, [final], {0: [self.receipt_record('set', 'Set model to `Fable 5.2` for this session only')]},
+            picker, [final], {0: [lambda: self.receipt_record('set', 'Set model to `Fable 5.2` for this session only')]},
             history=self.receipt_record('set', 'Set model to `Fable 5.2` for this session only', age=60))
         self.assertEqual(result, {'applied': True, 'message': 'Set model to Fable 5.2 for this session only'})
 
     def test_claude_ignores_a_late_record_from_before_the_key(self):
-        # The "Kept model" of the previous picker close can reach the file after the mark: its stamp is older.
+        # Review of 154fb580: the "Kept model" of the previous picker close reaches the file after the mark, stamped
+        # 200 ms before the key. Only records stamped at or after the key count.
         final = '\n'.join(['● ready', '❯ /model', '  ⎿  Set model to Fable 5.2 for this session only', '❯ '])
+        for age in (3, 0.2):
+            with self.subTest(age=age):
+                result, _ = self.transcript_switch(
+                    self.fable_picker(['● ready']), [final],
+                    {0: [self.receipt_record('kept', 'Kept model as `Haiku 5.5`', age=age)],
+                     1: [self.receipt_record('set', 'Set model to `Fable 5.2` for this session only', age=-0.05)]})
+                self.assertEqual(result, {'applied': True, 'message': 'Set model to Fable 5.2 for this session only'})
+
+    def test_claude_ignores_a_record_that_arrives_while_the_switch_dialog_is_open(self):
+        # Review of 154fb580: Enter confirms the switch, so the window starts at Enter, not at s.
+        import model_picker
+        picker, dialog, receipt = self.switch_frames(120)
+        with tempfile.TemporaryDirectory() as folder:
+            transcript = Path(folder) / 'session.jsonl'
+            transcript.write_text('')
+            entry = {'id': '%1', 'agent': 'claude', 'agent_version': '2.1.336', 'transcript': str(transcript)}
+            keys = []
+
+            def run(argv, **kwargs):
+                if argv[1] == 'send-keys':
+                    keys.append(argv[-1])
+                    if argv[-1] == 'Enter':
+                        with transcript.open('a') as stream:
+                            stream.write(self.receipt_record('set', 'Set model to `Fable 5.2` for this session only',
+                                                             age=-0.05))
+                    return subprocess.CompletedProcess(argv, 0, stdout='')
+                if keys == ['s']:
+                    with transcript.open('a') as stream:  # stamped after s, before Enter: not the receipt
+                        stream.write(self.receipt_record('kept', 'Kept model as `Haiku 5.5`'))
+                return subprocess.CompletedProcess(argv, 0, stdout=receipt if 'Enter' in keys else dialog if keys else picker)
+
+            with patch.object(model_picker, 'open_picker'):
+                result = model_picker.apply(entry, '3', run=run, sleep=lambda _: None)
+        self.assertEqual(result, {'applied': True, 'note': 'Claude re-reads the whole conversation on the next reply.',
+                                  'message': 'Set model to Fable 5.2 for this session only'})
+        self.assertEqual(keys, ['s', 'Enter'])
+
+    def test_claude_takes_only_the_two_receipt_record_shapes(self):
+        # Review of 154fb580: an assistant message that quotes a receipt, another command's output, or a user record
+        # with more than the command output is not a /model receipt. Tether waits, then refuses.
+        final = '\n'.join(['● ready', '❯ /model', '  ⎿  Set model to Fable 5.2 for this session only', '❯ '])
+        text = 'Set model to `Fable 5.2` for this session only'
+        for name, record in (
+                ('assistant quote', self.receipt_record('assistant', text, age=-0.05)),
+                ('other command', self.receipt_record('kept', text, age=-0.05, command='status')),
+                ('no command', self.receipt_record('kept', text, age=-0.05, command=None)),
+                ('extra text', self.receipt_record('set', text, age=-0.05,
+                                                   content=f'note <local-command-stdout>{text}</local-command-stdout>')),
+                ('two outputs', self.receipt_record('set', text, age=-0.05, content=(
+                    f'<local-command-stdout>{text}</local-command-stdout><local-command-stdout>x</local-command-stdout>')))):
+            with self.subTest(record=name):
+                result, _ = self.transcript_switch(self.fable_picker(['● ready']), [final], {0: [record]})
+                self.assertIsInstance(result, Exception)
+                self.assertTrue(str(result).startswith('Could not confirm the model change.'), str(result))
+        for shape in ('set', 'kept'):
+            with self.subTest(shape=shape):
+                line = text if shape == 'set' else 'Kept model as `Fable 5.2`'
+                result, _ = self.transcript_switch(self.fable_picker(['● ready']), [final],
+                                                   {0: [self.receipt_record(shape, line, age=-0.05)]})
+                self.assertEqual(result['message'], line.replace('`', ''))
+
+    def test_claude_refuses_a_new_receipt_for_another_model(self):
+        final = '\n'.join(['● ready', '❯ /model', '  ⎿  Set model to Haiku 5.5 for this session only', '❯ '])
         result, _ = self.transcript_switch(
             self.fable_picker(['● ready']), [final],
-            {0: [self.receipt_record('kept', 'Kept model as `Haiku 5.5`', age=3)],
-             1: [self.receipt_record('set', 'Set model to `Fable 5.2` for this session only')]})
-        self.assertEqual(result, {'applied': True, 'message': 'Set model to Fable 5.2 for this session only'})
+            {0: [self.receipt_record('set', 'Set model to `Haiku 5.5` for this session only', age=-0.05)]})
+        self.assertEqual(str(result), 'The terminal confirmed a different model. Check the terminal view.')
 
     def test_claude_does_not_trust_a_screen_receipt_when_the_transcript_has_none(self):
         final = '\n'.join(['● ready', '❯ /model', '  ⎿  Set model to Fable 5.2 for this session only', '❯ '])
