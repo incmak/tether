@@ -438,6 +438,9 @@ class Session:
             return None
         self._check()
         result = self.driver.send_reply(ask['pane'], ask['thread'], ask['id'], text)
+        if result.get('uncertain'):
+            self._utter('Maybe sent. Tether pressed Enter but could not confirm it. Check the tab before you answer again.')
+            return None
         if result.get('result') in ('sent', 'sent_busy'):
             self.counts['answered'] += 1
             self._utter('Sent.')

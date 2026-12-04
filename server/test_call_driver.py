@@ -211,6 +211,24 @@ class DriverTests(unittest.TestCase):
                 self.assertNotIn('private transcript', str(self.log.call_args_list))
                 self.assertNotIn('Use the private queue name', str(self.log.call_args_list))
 
+    def test_unconfirmed_answer_warns_the_caller_and_does_not_count_as_sent(self):
+        for result, speech in (
+                ({'result': 'failed', 'uncertain': True},
+                 'Maybe sent. Tether pressed Enter but could not confirm it. Check the tab before you answer again.'),
+                ({'result': 'failed', 'reason': 'Tether did not press Enter.'},
+                 'Not sent: Tether did not press Enter.')):
+            with self.subTest(result=result):
+                self.clock.now = 0
+                self.make()
+                self.send.reset_mock(return_value=True)
+                self.send.return_value = result
+                self.decision(action='answer', text='Use the private queue name')
+                self.bot.records = ['private transcript', 'Yes!', self.keypad('#', 21)]
+                heard = self.run_session()
+                self.assertIn(speech, heard)
+                self.assertEqual(heard[-2], 'No changes.')
+                self.assertEqual(self.send.call_count, 1)
+
     @mock.patch.object(call_driver, 'PHONE_APPROVALS', True)
     def test_spoken_approve_cannot_use_buffered_approval_tones(self):
         self.make()

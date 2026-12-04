@@ -190,11 +190,7 @@ def _change_mark(body, caller, entries, run, *, send_rules=None):
         _set(run, pane, mode)
         queue = FEED.queues.get(pane)
         if mode != 'off' and queue and _same_chat(caller, queue['session'], queue['chat']):
-            if queue.pop('delivery_error', None):
-                # Normal delivery keeps the most recent update per tab, in arrival order.
-                events = queue['events']
-                latest = {event['pane']: index for index, event in enumerate(events)}
-                queue['events'] = [event for index, event in enumerate(events) if latest[event['pane']] == index]
+            queue['resume'] = True
         return {'events': mode}
 
     # Hold the record lock from the placement check to the mark: a move, sort or Undo cannot place the tab in a task
@@ -737,6 +733,11 @@ class Feed:
             coordinators.setdefault(session, pane)
         for pane, queue in self.queues.items():
             coordinators.setdefault(queue['session'], pane)
+            if queue.pop('resume', None) and queue.pop('delivery_error', None):
+                # Keep the latest update per tab in arrival order. Only the feed changes the batch.
+                events = queue['events']
+                latest = {event['pane']: index for index, event in enumerate(events)}
+                events[:] = [event for index, event in enumerate(events) if latest[event['pane']] == index]
         if not coordinators:
             self.seen.clear()
             return

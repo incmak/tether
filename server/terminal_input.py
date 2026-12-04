@@ -1703,9 +1703,13 @@ class DraftUnverified(RuntimeError):
 
 
 class DeliveryUncertain(RuntimeError):
+    ENTER_MESSAGE = ('Tether pressed Enter but could not read the tab afterward, so delivery is unconfirmed. '
+                     'Check the tab before you retry.')
+    HANDOFF_MESSAGE = ('Tether sent the message but could not save its handoff state. '
+                       'Check the tab before you retry.')
+
     def __init__(self, message=None):
-        super().__init__(message or 'Tether pressed Enter but could not read the tab afterward, so delivery is unconfirmed. '
-                         'Check the tab before you retry.')
+        super().__init__(message or self.ENTER_MESSAGE)
 
 
 DRAFT_QUIET = 10
@@ -2023,24 +2027,21 @@ def prompt_draft(entry, run=subprocess.run, *, read_only=False, _size_retry=True
                       and all(not row or row.startswith('  ') for row in lines[start + 1:-1]))
         hidden = {}
         known_margin = True
-        if footerless and width is not None:
-            hidden, known_margin = _codex_margin_marks(lines, styled_rows, start, len(lines) - 1, width)
-        elif bounds is not None:
+        if bounds is not None:
             hidden = {index: match for index in (start, bounds - 1)
                       if (match := _CODEX_HIDDEN_ROWS.search(styled_rows[index]))}
-        # A clipped footer leaves one blank row. A right-margin arrow can prove this shape
-        # even when the composer starts lower in the pane, after chat history.
-        clipped = footerless and (bool(hidden) or
-                                  start <= 2 and styled_rows[start].startswith('\x1b[1m›\x1b[0m '))
-        if clipped:
+        if width is not None and (footerless or hidden):
+            hidden, known_margin = _codex_margin_marks(lines, styled_rows, start,
+                                                       bounds if bounds is not None else len(lines) - 1, width)
+        # The margin must prove that rows are hidden above and that the visible rows reach the end.
+        scrolled = (not read_only and width is not None and known_margin and bool(hidden)
+                    and all(match[1] == '↑' for match in hidden.values()))
+        if footerless and scrolled:
             bounds = len(lines) - 1
         scroll_margin = bool(hidden) or not known_margin
-        complete = bounds is not None and not (scroll_margin or clipped)
+        complete = bounds is not None and not scroll_margin
         end = bounds if bounds is not None else next((i for i in range(start + 1, len(lines))
                                                       if not lines[i].strip() or lines[i].lstrip().startswith('─')), len(lines))
-        # A down arrow means the visible rows are not the end of the paste.
-        scrolled = (not read_only and known_margin and (clipped or bool(hidden))
-                    and all(match[1] == '↑' for match in hidden.values()))
         if not read_only:
             for index, match in hidden.items():
                 lines[index] = ANSI_SGR.sub('', styled_rows[index][:match.start()]).rstrip()
@@ -2500,10 +2501,34 @@ def _paste_too_long(agent, version, message, parts):
     return False
 
 
+def _codex_draft_exceeds_rows(message, width, visible):
+    """Prove overflow at the composer width without assuming unverified wrap points."""
+    for line in message.split('\n'):
+        if re.fullmatch(r'[A-Za-z0-9]+(?: [A-Za-z0-9]+)*', line):
+            words = line.split(' ')
+            if all(len(word) <= width for word in words):
+                # Codex packs these words left to right. Count the text rows it needs.
+                columns = 0
+                for word in words:
+                    next_columns = columns + bool(columns) + len(word)
+                    if next_columns > width:
+                        visible -= 1
+                        next_columns = len(word)
+                    columns = next_columns
+                visible -= 1
+                continue
+        # With other text, count only the cells we can prove. Codex can split at punctuation,
+        # hang whitespace beyond the margin, and give a Unicode grapheme a single cell width.
+        cells = sum('!' <= char <= '~' for char in line)
+        visible -= 1 + max(0, cells - 1) // width
+    return visible < 0
+
+
 def _long_draft(agent, draft, message):
     """Check the shape and all the text that the agent exposes for a long paste."""
     if getattr(draft, 'scrolled', False):
-        if _collapsed_draft(draft):
+        if (_collapsed_draft(draft) or draft.width is None or draft.width <= 0
+                or not _codex_draft_exceeds_rows(message, draft.width, len(draft))):
             return False
         offset = len(message)
         for index in range(len(draft) - 1, -1, -1):
@@ -2586,8 +2611,7 @@ def tracked_tether_delivery(entry, text, label, kind, *, tabs=None, prepare_draf
         try:
             continuations.sent(entry, marker)
         except OSError as exc:
-            raise DeliveryUncertain('Tether sent the message but could not save its handoff state. '
-                                    'Check the tab before you retry.') from exc
+            raise DeliveryUncertain(DeliveryUncertain.HANDOFF_MESSAGE) from exc
 
 
 def wait_for_draft(entry, run, *, present, budget, submitted=None, expected_restore=None, allow_scrolled=False):

@@ -433,23 +433,28 @@ class SubmitTimingTests(unittest.TestCase):
     def test_scrolled_codex_paste_requires_its_visible_rows_and_a_fresh_rollout_record(self):
         fixture = (FIXTURES / 'codex_0.172.0_full_draft' / 'scroll.ansi').read_text()
         # Fit a 25-line draft in the same clipped composer shape, with the last 20 rows visible.
-        screen = '\n'.join(fixture.split('\n')[:-7]) + '\n\n'
+        rows = fixture.split('\n')[:-7]
+        screen = '\n'.join(rows) + '\n\n'
+        rows[2] += ' ' * (80 - 1 - len('› r30')) + '\x1b[2m↑'
+        marked = '\n'.join(rows) + '\n\n'
         message = '\n'.join(f'r{i:02d}' for i in range(25, 50))
-        for visible in ('matches', 'differs', 'no transcript'):
+        for visible in ('matches', 'differs', 'no transcript', 'no mark'):
             with self.subTest(visible=visible):
                 self.reset_pane('codex')
+                self.entry['agent_version'] = '0.172.0'
                 append = None
                 if visible != 'no transcript':
-                    self.entry['agent_version'] = '0.172.0'
                     append = self.receipt_log('codex')
 
                 def run(command, **kwargs):
                     if command[1] == 'capture-pane':
                         if self.pasted != float('inf'):
-                            body = screen.replace('r37', 'foreign') if visible == 'differs' else screen
-                            return Mock(stdout=body + ('tether-width=80\n' if append else ''))
+                            body = screen if visible == 'no mark' else marked
+                            if visible == 'differs':
+                                body = body.replace('r37', 'foreign')
+                            return Mock(stdout=body + 'tether-width=80\n')
                         result = self.run_tmux(command, **kwargs)
-                        result.stdout = '\n' * 20 + result.stdout + ('tether-width=80\n' if append else '')
+                        result.stdout = '\n' * 20 + result.stdout + 'tether-width=80\n'
                         return result
                     if command[1] == 'send-keys' and append:
                         append(message)
@@ -458,7 +463,7 @@ class SubmitTimingTests(unittest.TestCase):
                 if visible == 'matches':
                     terminal.submit(self.entry, message, run)
                     self.assertEqual(len(self.enters), 1)
-                elif visible == 'differs':
+                elif visible in ('differs', 'no mark'):
                     with self.assertRaises(terminal.DraftUnverified):
                         terminal.submit(self.entry, message, run)
                     self.assertEqual(self.enters, [])
@@ -466,6 +471,41 @@ class SubmitTimingTests(unittest.TestCase):
                     with self.assertRaises(terminal.DeliveryUncertain):
                         terminal.submit(self.entry, message, run)
                     self.assertEqual(len(self.enters), 1)
+
+    def test_footerless_codex_tail_needs_a_mark_and_enough_text_to_wrap(self):
+        for width, message, shown, marked, sends in (
+                (120, 'one\ntwo\nthree', ['two', 'three'], False, False),
+                (43, 'one\ntwo\nthree\nfour\nfive', ['three', 'four', 'five'], False, False),
+                (120, 'Use plan A.\nRun checks.', ['A.', 'Run checks.'], True, False),
+                (43, 'Check option B.\nWrite a note.', ['B.', 'Write a note.'], True, False),
+                (43, 'Check option B.\n' + 'x' * 40, ['B.', 'x' * 40], True, False),
+                (43, 'aa' + 'x' * 40 + 'bb', ['x' * 40, 'bb'], True, False),
+                (43, 'a' * 40 + 'b' * 40 + 'c' * 10, ['b' * 40, 'c' * 10], True, True),
+                (43, 'a' * 22 + ' ' + 'b' * 21 + ' ' + 'c' * 20, ['b' * 21, 'c' * 20], True, True)):
+            with self.subTest(width=width, message=message, marked=marked, sends=sends):
+                self.reset_pane('codex')
+                self.entry['agent_version'] = '0.172.0'
+                append = self.receipt_log('codex')
+                first, *rest = shown
+                first = f'\x1b[1m›\x1b[0m {first}'
+                if marked:
+                    first += ' ' * (width - 3 - len(shown[0])) + '\x1b[2m↑'
+                screen = '\n'.join([first, *('  ' + row for row in rest), '', f'tether-width={width}', ''])
+
+                def run(command, **kwargs):
+                    if command[1] == 'capture-pane' and self.pasted != float('inf'):
+                        return Mock(stdout=screen)
+                    if command[1] == 'send-keys':
+                        append(message)
+                    return self.run_tmux(command, **kwargs)
+
+                if sends:
+                    terminal.submit(self.entry, message, run)
+                else:
+                    with self.assertRaises(terminal.DraftUnverified):
+                        terminal.submit(self.entry, message, run)
+                self.assertIn('paste-buffer', self.commands)
+                self.assertEqual(len(self.enters), int(sends))
 
     def test_live_codex_scrolled_draft_without_footer(self):
         fixture = (FIXTURES / 'codex_0.172.0_full_draft' / 'scroll-120x40.ansi').read_text()

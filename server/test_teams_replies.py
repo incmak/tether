@@ -133,7 +133,11 @@ class TeamsRepliesTest(unittest.TestCase):
 
         def process(text, item):
             self.delivered.append((text, item))
-            return {'pane': item['pane'], 'result': 'failed', 'reason': str(next(failures))}
+            error = next(failures)
+            result = {'pane': item['pane'], 'result': 'failed', 'reason': str(error)}
+            if isinstance(error, DeliveryUncertain):
+                result['uncertain'] = True
+            return result
 
         self.deliver = process
         self.poll()
@@ -142,6 +146,11 @@ class TeamsRepliesTest(unittest.TestCase):
         self.assertEqual(self.statuses(), [
             ['--sequence', str(sequence), '--state', 'failed', '--tab=%7', '--reason=' + str(error)]
             for sequence, error in enumerate(errors, 1)
+        ])
+        self.assertEqual([argv[-1] for argv in self.confirms()], [
+            f'Not sent to %7: {errors[0]} Answer in Tether.',
+            'Maybe sent to %7. Tether pressed Enter but could not confirm it. '
+            'Check the tab in Tether before you answer again.',
         ])
 
     def test_command_is_done_and_question_posts_new_card_with_same_target(self):

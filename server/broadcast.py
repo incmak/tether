@@ -74,7 +74,9 @@ def send_one(pane, entry, text, status, send, thread=None, bound=False):
         delivery = send(entry, text, state)
     except DraftError:
         return row(pane, entry, 'skipped', 'Its input box has an unsent draft.')
-    except (DraftUnverified, DeliveryUncertain) as exc:
+    except DeliveryUncertain as exc:
+        return dict(row(pane, entry, 'failed', str(exc)), uncertain=True)
+    except DraftUnverified as exc:
         return row(pane, entry, 'failed', str(exc))
     except RuntimeError as exc:
         message = str(exc)
@@ -104,7 +106,7 @@ def master_text(text, targets, cli):
 def deliver(text, panes, *, entries, status, send, via='direct', master=None, exclude=None, cli='tether'):
     """Send `text` to `panes` (None: every agent pane that is idle now). entries: () -> discovered panes; status: entry ->
     live status; send: (entry, text, state) -> 'queued' | 'submitted', raising like terminal_input.submit.
-    Returns {'via', 'results': [{'pane', 'name', 'agent', 'result', 'reason'?}], 'master'?}.
+    Returns {'via', 'results': [{'pane', 'name', 'agent', 'result', 'reason'?, 'uncertain'?}], 'master'?}.
     result: sent | sent_busy | skipped | failed | handed_off (Claude master only)."""
     if not isinstance(text, str) or not text.strip() or len(text) > MAX_TEXT:
         raise ValueError(f'Enter a message of up to {MAX_TEXT} characters.')
@@ -144,6 +146,8 @@ def deliver(text, panes, *, entries, status, send, via='direct', master=None, ex
         return {'via': 'claude', 'results': results, 'master': row(master, boss, 'skipped', 'No target can take the message.')}
     head = send_one(master, boss, master_text(text, ready, cli), status, send)
     if head['result'] not in ('sent', 'sent_busy'):
-        results = [dict(item, result='skipped', reason='The master did not get the message.') if item['result'] == 'handed_off' else item
+        reason = ('Delivery to the master is unconfirmed. Check the tab before you retry.' if head.get('uncertain')
+                  else 'The master did not get the message.')
+        results = [dict(item, result='skipped', reason=reason) if item['result'] == 'handed_off' else item
                    for item in results]
     return {'via': 'claude', 'results': results, 'master': head}

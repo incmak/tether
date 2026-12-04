@@ -1029,11 +1029,40 @@ class Feed(unittest.TestCase):
                     self.assertEqual(world.sent, [])
                     self.assertEqual([e['pane'] for e in world.feed.queues['%1']['events']], ['%2', '%3'])
                     world.act('%1', action='events', events='all')
+                    self.assertEqual(world.act('%1', action='tabs')['delivery_error'], str(failure))
+                    world.tick(coordinator.JOIN)
                     self.assertNotIn('delivery_error', world.act('%1', action='tabs'))
-                world.tick(coordinator.JOIN)
                 self.assertEqual(len(world.sent), 1)
                 self.assertIn('`tab 2` (%2)', world.sent[0][1])
                 self.assertIn('`tab 3` (%3)', world.sent[0][1])
+
+    def test_resume_during_append_preserves_the_latest_update_from_each_tab(self):
+        for pane, expected in (
+                ('%3', ['- `tab 2` (%2) finished: First reply.', '- `tab 3` (%3) finished: Latest reply.']),
+                ('%2', ['- `tab 2` (%2) finished: Latest reply.'])):
+            with self.subTest(pane=pane):
+                world = World()
+                world.act('%1', action='claim')
+                world.replies['%2'] = 'First reply.'
+                world.run_turn('%2')
+                world.fail = terminal.DeliveryUncertain()
+                with contextlib.redirect_stderr(io.StringIO()):
+                    world.tick(coordinator.JOIN)
+                world.fail = None
+
+                class ResumeOnAppend(list):
+                    def append(self, event):
+                        world.act('%1', action='events', events='all')
+                        super().append(event)
+
+                queue = world.feed.queues['%1']
+                queue['events'] = ResumeOnAppend(queue['events'])
+                world.replies[pane] = 'Latest reply.'
+                with patch.object(coordinator, 'FEED', world.feed):
+                    world.run_turn(pane)
+                    world.tick(coordinator.JOIN)
+                [(_, report)] = world.sent
+                self.assertEqual(report.splitlines()[1:], expected)
 
     def test_resume_coalesces_four_distinct_completions_from_one_tab_like_normal_delivery(self):
         world = self.world

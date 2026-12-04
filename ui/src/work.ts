@@ -54,7 +54,8 @@ export type BacklogStage = 'ready' | 'building' | 'done'
 export interface BacklogCards { items: BacklogCard[]; error: string }
 /** A Build answer, or Start fix tab, opens a fix tab. When it does not start, the item stays Ready and why says so. */
 export interface FixResult { started: boolean; why: string }
-export interface AnswerResult { item: WorkItem; sent: boolean; why: string; fix?: FixResult }
+// uncertain: Tether pressed Enter but could not confirm the tab got the answer.
+export interface AnswerResult { item: WorkItem; sent: boolean; why: string; uncertain?: boolean; fix?: FixResult }
 
 export const BOARD_PATH = 'work/board'
 const POLL_MS = 5000

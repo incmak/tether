@@ -74,6 +74,10 @@ class BrokerTests(unittest.TestCase):
                 fake = Fake({'%1': 'Working'}, fail={'%1': error})
                 result = fake.run('Send the reply.', ['%1'], [pane('%1')])['results'][0]
                 self.assertEqual((result['result'], result['reason']), ('failed', str(error)))
+                if isinstance(error, terminal_input.DeliveryUncertain):
+                    self.assertIs(result['uncertain'], True)
+                else:
+                    self.assertNotIn('uncertain', result)
                 self.assertEqual(fake.log, [('status', '%1'), ('send', '%1', 'Send the reply.')])
 
     def test_reports_each_pane_and_never_types_into_one_that_waits(self):
@@ -161,6 +165,17 @@ class BrokerTests(unittest.TestCase):
         self.assertFalse([step for step in fake.log if step[0] == 'send'])
         with self.assertRaises(ValueError):
             fake.run('x', ['%1'], [pane('%1'), pane('%2', 'codex')], via='claude', master='%2')  # not a Claude pane
+
+    def test_master_handoff_distinguishes_an_unconfirmed_send_from_no_send(self):
+        for error, reason in (
+                (terminal_input.DeliveryUncertain(), 'Delivery to the master is unconfirmed. Check the tab before you retry.'),
+                (terminal_input.DraftUnverified(), 'The master did not get the message.')):
+            with self.subTest(error=error):
+                fake = Fake({'%1': 'Idle', '%2': 'Idle'}, fail={'%1': error})
+                out = fake.run('x', ['%2'], [pane('%1'), pane('%2', 'codex')], via='claude', master='%1')
+                self.assertEqual(out['master']['result'], 'failed')
+                self.assertEqual(out['results'][0]['result'], 'skipped')
+                self.assertEqual(out['results'][0]['reason'], reason)
 
 
 class GuardedPathTests(unittest.TestCase):

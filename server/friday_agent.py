@@ -44,12 +44,16 @@ from uuid import uuid4
 
 try:
     from . import auth, command_history, friday_notes, paths, tether_zone
+    from .terminal_input import DeliveryUncertain
 except ImportError:
     import auth
     import command_history
     import friday_notes
     import paths
     import tether_zone
+    from terminal_input import DeliveryUncertain
+
+UNCONFIRMED_DELIVERY = (DeliveryUncertain.ENTER_MESSAGE, DeliveryUncertain.HANDOFF_MESSAGE)
 
 SYSTEM_PROMPT = (
     'You are Friday, the voice assistant for Tether. You drive Claude Code and Codex coding agents in tmux. '
@@ -800,6 +804,8 @@ def spoken_failure(reason):
         # Browser errors end with an instruction to the model ("Ask which one."). The user must not hear it.
         reason = ' '.join(sentence for sentence in re.split(r'(?<=[.!?])\s+', reason)
                           if not re.match(r'ask\b', sentence, re.I))
+    if reason in UNCONFIRMED_DELIVERY:
+        return reason
     if not reason or len(reason) > 300:
         return 'That did not go through.'
     if not reason.endswith(('.', '!', '?')):
@@ -3531,8 +3537,10 @@ def runtime_types():
                         if declined_approval and not run.succeeded_action and declined_claim(spoken):
                             print('Friday corrected a decision claim after no', file=sys.stderr, flush=True)
                             await self.push_frame(TTSSpeakFrame(APPROVAL_DECLINED_REPLY))
-                        elif run.failed_action and not run.succeeded_action and false_success(spoken):
-                            print('Friday corrected false success', file=sys.stderr, flush=True)
+                        elif run.failed_action and not run.succeeded_action and (
+                                run.failed_reason in UNCONFIRMED_DELIVERY or false_success(spoken)):
+                            if run.failed_reason not in UNCONFIRMED_DELIVERY:
+                                print('Friday corrected false success', file=sys.stderr, flush=True)
                             await self.push_frame(TTSSpeakFrame(spoken_failure(run.failed_reason)))
                         else:
                             for frame in response.buffered_text:

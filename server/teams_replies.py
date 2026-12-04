@@ -142,6 +142,9 @@ def _outcome(result):
     if result.get('result') in CARD_REPLIES:
         return result['reason']
     name = result.get('name') or result.get('pane')
+    if result.get('uncertain'):
+        return (f'Maybe sent to {name}. Tether pressed Enter but could not confirm it. '
+                'Check the tab in Tether before you answer again.')
     if result.get('result') == 'sent':
         return f'The tab {name} has your answer.'
     if result.get('result') == 'sent_busy':
