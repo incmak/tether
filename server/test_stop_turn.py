@@ -1,6 +1,9 @@
 """Stop restores Claude's interrupted draft without touching pre-existing text."""
 import unittest_isolated  # noqa: F401  (B290: isolate before fixtures)
+import json
+from pathlib import Path
 import subprocess
+import tempfile
 import unittest
 from unittest.mock import Mock, patch
 
@@ -30,11 +33,32 @@ class StopTurnTests(unittest.TestCase):
             check=True, capture_output=True, timeout=5)
 
     def test_restores_after_redraw_then_clears(self):
-        with patch.object(terminal, 'prompt_draft', side_effect=[[''], ['partial'], ['whole message', 'second line']]):
-            self.assertEqual(self.stop(), {'restored': 'whole message\nsecond line'})
+        self.entry['thread'] = 'e864ad36-3495-42f0-8d75-2bee0342d7b5'
+        text = 'whole message\n\nsecond line'
+        drafts = [[''], ['partial'], ['whole message', '', 'second line']]
+        with tempfile.TemporaryDirectory() as directory:
+            history = Path(directory) / 'history.jsonl'
+            history.write_text(json.dumps({'sessionId': self.entry['thread'], 'display': text}) + '\n')
+            with patch.object(terminal.paths, 'CLAUDE', Path(directory)), \
+                    patch.object(terminal, 'prompt_draft', side_effect=drafts):
+                self.assertEqual(self.stop(), {'restored': text})
         self.assert_escape()
         self.clear.assert_called_once_with(self.entry, self.run)
         self.assertEqual(self.sleep.call_count, 2)
+
+    def test_unproven_restored_draft_stays_in_claude(self):
+        self.entry['agent_version'] = '2.1.336'
+        drafts = [[''], ['wrapped', 'or multiline'], ['wrapped', 'or multiline']]
+        with patch.object(terminal, 'prompt_draft', side_effect=drafts):
+            self.assertEqual(self.stop(), {
+                'restored': '',
+                'kept': 'Stopped. Claude put your message back in its own input box. '
+                        'Tether could not tell where its lines break, so it left the text there. '
+                        'Open the tab in Terminals to edit or send it. Tether checks this against '
+                        'Claude’s prompt history; Claude 2.1.336 may have changed it.',
+            })
+        self.assert_escape()
+        self.clear.assert_not_called()
 
     def test_empty_idle_box_stops_after_one_second(self):
         self.capture.return_value = '● The footer says esc to interrupt.\n' + BOX

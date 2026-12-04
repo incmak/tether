@@ -122,6 +122,24 @@ class NarrowControlTests(unittest.TestCase):
                 terminal.unqueue({'id': '%test', 'agent': 'claude'}, run=run, sleep=lambda _: None)
         self.assertTrue(all(argv[1] in ('capture-pane', 'display-message') for argv in run.commands))
 
+    def test_unqueue_keeps_unproven_wrapped_draft_in_claude(self):
+        entry = {'id': '%test', 'agent': 'claude', 'agent_version': '2.1.336'}
+        capture = Path(__file__).parent / 'fixtures' / 'claude_2.1.336_wrapped_draft' / 'unqueue_two.ansi'
+        run = Mock()
+        with patch.object(terminal, 'verify'), patch.object(terminal, 'clear_draft') as clear, \
+                patch.object(terminal, 'capture', side_effect=['❯ Press up to edit queued messages', capture.read_text()]):
+            with self.assertRaises(RuntimeError) as caught:
+                terminal.unqueue(entry, run=run, sleep=lambda _: None)
+        self.assertIsInstance(caught.exception, terminal.DraftKept)
+        self.assertEqual(str(caught.exception),
+                         'Claude put the queued text back in its own input box. '
+                         'Tether could not tell where its lines break, so it left the text there. '
+                         'Open the tab in Terminals to edit or send it. Tether checks this against '
+                         'Claude’s prompt history; Claude 2.1.336 may have changed it.')
+        clear.assert_not_called()
+        run.assert_called_once_with([terminal.paths.TMUX, 'send-keys', '-t', '%test', 'Up'],
+                                    check=True, capture_output=True, timeout=5)
+
     def test_wrapped_login_code_instruction_stays_detected(self):
         self.assertTrue(terminal.login_link(['https://claude.com/cai/oauth/authorize', '', 'Paste', 'code here'])['code'])
 

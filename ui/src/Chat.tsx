@@ -1086,7 +1086,7 @@ export function Chat({ inWorkspace, compactChrome = false, tablet = false, showT
     const ids = new Set(pending.filter(item => item.thread === draftThread && !item.terminal).map(item => item.id))
     setPending(list => list.filter(item => item.failed || !ids.has(item.id)))
   }
-  // Claude: Up pulls every queued message back into its input; Tether clears that input and returns the text to the message box.
+  // Claude: Up pulls every queued message back into its input. Tether moves the text here if it can verify it.
   // Other agents: Tether does not pull back their queue, so the × only hides a bubble this box sent. An entry read from
   // the Codex screen (B479) has no × at all.
   // id null: an entry another sender queued. Claude returns the whole queue, so it lands in the message box the same way.
@@ -1094,10 +1094,10 @@ export function Chat({ inWorkspace, compactChrome = false, tablet = false, showT
     if (activePane.agent !== 'claude') { setPending(list => list.filter(other => other.id !== id)); return }
     if (!data) return
     try {
-      const { text } = await api<{ text: string }>('unqueue', { session: pane.id, thread: draftThread })
+      const { text, kept } = await api<{ text: string; kept?: string }>('unqueue', { session: pane.id, thread: draftThread })
       clearRecoveredQueue()
       if (text) setDraft(current => current ? `${current}\n${text}` : text)
-      if (shownDraft.current === draftMount) setToast('Cancelled. The queued text is back in your message box.')
+      if (shownDraft.current === draftMount) setToast(kept ?? 'Cancelled. The queued text is back in your message box.')
     } catch (error) {
       if (shownDraft.current !== draftMount) return
       setPending(list => list.filter(other => other.id !== id))
@@ -1105,18 +1105,22 @@ export function Chat({ inWorkspace, compactChrome = false, tablet = false, showT
     }
   }
   // Stop before Claude replies: Claude drops the turn and puts the message (and any queued ones) back in its input box.
-  // The server clears that box and returns the text, so it lands in this message box instead of blocking the next send.
+  // The server moves the draft here if it can verify the text.
   async function stop() {
     if (activePane.agent !== 'claude') { void sendKey(activePane.agent === 'shell' ? 'C-c' : 'Escape'); return }
     if (!data || acting) return
     setActing(draftMount); setSendError(''); setDraftBlocked(false)
     try {
-      const { restored } = await api<{ restored?: string }>('key', { session: pane.id, thread: draftThread, key: 'Escape', stop: true })
+      const { restored, kept } = await api<{ restored?: string; kept?: string }>('key', { session: pane.id, thread: draftThread, key: 'Escape', stop: true })
       if (restored) {
         const text = expandPlaceholders(restored, [...sentPrompts, ...pending.map(item => item.text)])
         clearRecoveredQueue()
         setDraft(current => current ? `${text}\n\n${current}` : text)
         if (shownDraft.current === draftMount) setToast('Stopped. Your message is back in the box.')
+      }
+      if (kept) {
+        clearRecoveredQueue()  // Claude took the stopped and queued text back into its own input box
+        if (shownDraft.current === draftMount) setToast(kept)
       }
       await refresh(); onUpdate()
     } catch (error) {
