@@ -82,7 +82,7 @@ class CodexImageSubmitTests(unittest.TestCase):
 
         self.assertEqual([call.args[0][1] for call in run.call_args_list], ['load-buffer', 'delete-buffer'])
 
-    def test_hold_wraps_only_the_first_paste_of_multiple_parts(self):
+    def test_hold_wraps_the_first_paste_and_the_final_read_with_enter(self):
         self.visible = [' '.join([*self.images, 'What is the progress?'])]
         events = []
 
@@ -97,11 +97,16 @@ class CodexImageSubmitTests(unittest.TestCase):
             if command[1] == 'send-keys':
                 self.visible = []
 
-        terminal.submit(self.entry, ' '.join([*self.images, 'What is the progress?']), run, hold=hold)
+        def read(*_):
+            events.append('read')
+            return self.visible
 
-        self.assertEqual(events, ['load-buffer', 'hold', 'paste-buffer', 'release',
-                                  'load-buffer', 'paste-buffer', 'load-buffer', 'paste-buffer',
-                                  'load-buffer', 'paste-buffer', 'send-keys'])
+        with patch.object(terminal, 'prompt_draft', side_effect=read):
+            terminal.submit(self.entry, ' '.join([*self.images, 'What is the progress?']), run, hold=hold)
+
+        self.assertEqual(events[-5:], ['hold', 'read', 'send-keys', 'release', 'read'])
+        self.assertEqual(events[:4], ['load-buffer', 'hold', 'paste-buffer', 'release'])
+        self.assertEqual(events.count('paste-buffer'), 4)
 
     def test_numbered_image_placeholder_does_not_prove_the_attachment(self):
         for index, path in enumerate(self.images, 1):
@@ -201,10 +206,28 @@ class SubmitTimingTests(unittest.TestCase):
         with patch.object(terminal, 'empty_prompt'):  # the fake screen is Claude's; this test times the send
             terminal.submit({'id': '%45', 'agent': 'antigravity'}, '/help', self.run_tmux)
         self.assertEqual(len(self.enters), 1)
-        self.assertAlmostEqual(self.enters[0], .05 + .2)  # a full 0.2 s after the approval read
-        self.assertAlmostEqual(self.clock.now, .05 + .2 + .3 + .05)  # one read 0.3 s after Enter
+        self.assertAlmostEqual(self.enters[0], .2 + .05)
+        self.assertAlmostEqual(self.clock.now, self.enters[0] + .3 + .05)
         before_enter = self.commands[:self.commands.index('send-keys')]
         self.assertEqual(before_enter, ['load-buffer', 'paste-buffer', 'capture-pane'])  # one approval read, no polls
+
+    def test_antigravity_native_receipt_confirms_without_reading_the_composer_again(self):
+        for replacement in ('', 'Different draft'):
+            with self.subTest(replacement=replacement):
+                self.reset_pane('antigravity')
+                self.entry.update(owner_pid=10, process_start=1, thread='agy-thread', transcript='agy.jsonl')
+                live = dict(self.entry)
+
+                def screen(draft):
+                    return f'────────────────────\n> {replacement if self.enters else draft}\n────────────────────\n'
+
+                with patch.object(self, 'input_screen', side_effect=screen), \
+                        patch.object(terminal, 'close_agy_panel'), \
+                        patch.object(terminal.antigravity, 'live_entry', return_value=live), \
+                        patch.object(terminal.antigravity, 'delivery_log', side_effect=[(1, 2, False), (1, 3, True)]):
+                    self.assertEqual(terminal.submit(self.entry, self.message, self.run_tmux), 'submitted')
+                self.assertEqual(len(self.enters), 1)
+                self.assertEqual(self.commands[-1], 'send-keys')
 
     def test_polls_for_slow_paste_and_enter(self):
         self.paste_delay, self.enter_delay = .13, .18
@@ -251,8 +274,9 @@ class SubmitTimingTests(unittest.TestCase):
 
     def test_claude_model_picker_after_paste_refuses_enter(self):
         picker = (FIXTURES / 'claude_2.1.332_model_picker' / 'tall_120x40.txt').read_text()
-        self.assert_refuses_unverified_input(picker,
-                                             'Claude is asking you to pick an option. Answer it above, then send again.')
+        with patch.object(self, 'message', '/model'):
+            self.assert_refuses_unverified_input(
+                picker, 'Claude is asking you to pick an option. Answer it above, then send again.')
 
     def test_claude_model_picker_during_settle_refuses_enter(self):
         picker = (FIXTURES / 'claude_2.1.332_model_picker' / 'tall_120x40.txt').read_text()
@@ -308,7 +332,7 @@ class SubmitTimingTests(unittest.TestCase):
                             message + ' Also send a copy.'):
                 with self.subTest(agent=agent, changed=changed), patch.object(self, 'message', message):
                     self.reset_pane(agent)
-                    with self.assertRaisesRegex(terminal.DraftUnverified, 'could not verify the full draft'):
+                    with self.assertRaises(terminal.DeliveryUncertain):
                         terminal.submit(self.entry, self.message, run)
                     self.assertEqual(self.enters, [0])
 
@@ -328,7 +352,7 @@ class SubmitTimingTests(unittest.TestCase):
                             return Mock(stdout=self.input_screen(placeholder))
                         return self.run_tmux(command, **kwargs)
 
-                    with self.assertRaisesRegex(RuntimeError, 'could not verify the full draft'):
+                    with self.assertRaises(terminal.DeliveryUncertain if retry else terminal.DraftUnverified):
                         terminal.submit(self.entry, message, run)
                     self.assertEqual(self.enters, [0] if retry else [])
                     self.assertEqual(self.commands.count('paste-buffer'), 1)
@@ -404,11 +428,67 @@ class SubmitTimingTests(unittest.TestCase):
 
                 def run(command, **kwargs):
                     if command[1] == 'capture-pane' and self.pasted != float('inf') and not self.enters:
-                        return Mock(stdout=fixture)
+                        return Mock(stdout=fixture + ('tether-width=80\n' if name != 'blank' else ''))
                     return self.run_tmux(command, **kwargs)
 
+                if name != 'blank':
+                    self.entry['agent_version'] = '0.172.0'
                 terminal.submit(self.entry, message, run)
                 self.assertEqual(self.enters, [0])
+
+    def test_replayed_newline_only_matches_when_the_wrap_is_provable(self):
+        for name, message, explicit in (
+                ('hard', 'A' * 90 + 'END', 'A' * 77 + '\n' + 'A' * 13 + 'END'),
+                ('soft', 'Word ' * 20 + 'END', ' '.join(['Word'] * 15) + '\n' + 'Word ' * 5 + 'END')):
+            fixture = (FIXTURES / 'codex_0.172.0_full_draft' / f'{name}.ansi').read_text()
+            for width in (None, 80, 82):
+                for after in (0, 1):
+                    with self.subTest(name=name, width=width, after=after):
+                        self.reset_pane('codex')
+                        self.entry['agent_version'] = '0.172.0'
+                        self.swallow = after
+                        # Explicitly typing the newline makes the same two visible rows as in this capture.
+                        expected_rows = explicit.split('\n')
+                        screen = fixture + (f'tether-width={width}\n' if width else '')
+                        self.assertEqual(terminal.prompt_draft(self.entry, Mock(return_value=Mock(stdout=screen))),
+                                         expected_rows)
+
+                        def run(command, **kwargs):
+                            if (command[1] == 'capture-pane' and self.pasted != float('inf')
+                                    and len(self.enters) == after):
+                                return Mock(stdout=screen)
+                            return self.run_tmux(command, **kwargs)
+
+                        if after:
+                            # The first Enter sees the original draft on one row. The replay replaces it afterward.
+                            self.rendered_draft = message
+                        if width == 80:
+                            terminal.submit(self.entry, message, run)
+                            self.assertEqual(len(self.enters), after + 1)
+                        else:
+                            error = terminal.DeliveryUncertain if after else terminal.DraftUnverified
+                            try:
+                                with self.assertRaises(error):
+                                    terminal.submit(self.entry, message, run)
+                            finally:
+                                self.assertEqual(len(self.enters), after)
+
+    def test_claude_draft_width_rejects_a_soft_wrap_where_the_word_fits(self):
+        for word in ('under', '猫猫猫'):
+            self.reset_pane('claude')
+            first = 'A' * 33
+            self.rendered_draft = f'{first}\n  {word}'
+            border = '─' * 44  # Claude's 40-cell input can fit the space and either word.
+
+            def run(command, **kwargs):
+                result = self.run_tmux(command, **kwargs)
+                if command[1] == 'capture-pane':
+                    result.stdout = result.stdout.replace('──────', border)
+                return result
+
+            with self.subTest(word=word), self.assertRaises(terminal.DraftUnverified):
+                terminal.submit(self.entry, f'{first} {word}', run)
+            self.assertEqual(self.enters, [])
 
     def test_claude_hard_wrap_requires_a_full_row_when_width_is_known(self):
         for width, first, second, matches in ((80, 'A' * 76, 'BCD', True),
@@ -576,46 +656,124 @@ class SubmitTimingTests(unittest.TestCase):
                 self.reset_pane('codex')
                 self.assert_delivery_unconfirmed(run)
 
-    def test_model_command_can_open_the_captured_picker(self):
-        for agent, fixture in (('claude', 'claude_2.1.332_model_picker/tall_120x40.txt'),
-                               ('claude', 'claude_2.1.332_model_picker/short_80x24_step0.txt'),
-                               ('codex', 'codex_0.170.0_menus/model-wide.ansi')):
-            picker = (FIXTURES / fixture).read_text()
+    def test_slash_command_that_opens_a_picker_is_sent(self):
+        codex_resume = ('  Resume a previous session\n\n'
+                        '› 1. First session\n  2. Second session\n\n'
+                        '  enter select · esc back\n')
+        for agent, message, picker in (
+                ('claude', '/resume', (FIXTURES / 'claude_dialog_resume.ansi').read_text()),
+                ('codex', '/resume', codex_resume),
+                ('claude', '/model', (FIXTURES / 'claude_2.1.332_model_picker/tall_120x40.txt').read_text()),
+                ('claude', '/model', (FIXTURES / 'claude_2.1.332_model_picker/short_80x24_step0.txt').read_text()),
+                ('codex', '/model', (FIXTURES / 'codex_0.170.0_menus/model-wide.ansi').read_text())):
 
             def run(command, **kwargs):
                 if command[1] == 'capture-pane' and self.enters:
                     return Mock(stdout=picker)
                 return self.run_tmux(command, **kwargs)
 
-            with self.subTest(fixture=fixture), patch.object(self, 'message', '/model'):
+            with self.subTest(agent=agent, message=message), patch.object(self, 'message', message):
                 self.reset_pane(agent)
-                terminal.submit(self.entry, self.message, run)
+                self.assertIsNone(terminal.submit(self.entry, self.message, run))
                 self.assertEqual(self.enters, [0])
+                self.assertEqual(self.clock.now, 0)
 
     def test_picker_after_plain_message_leaves_delivery_unconfirmed(self):
         picker = (FIXTURES / 'claude_2.1.332_model_picker' / 'tall_120x40.txt').read_text()
 
         def run(command, **kwargs):
-            if command[1] == 'capture-pane' and self.enters:
+            if command[1] == 'capture-pane' and self.enters and self.clock.now == self.enters[-1]:
                 return Mock(stdout=picker)
             return self.run_tmux(command, **kwargs)
 
         self.assert_delivery_unconfirmed(run)
 
-    def test_approval_and_pane_size_errors_after_enter_propagate(self):
-        for error in (RuntimeError('Respond to the pending approval before sending a message.'),
-                      terminal.PaneTooSmall(terminal.SIZE_HELP)):
-            def read(*_, **_options):
-                if self.enters:
-                    raise error
-                return [self.message] if self.pasted == 0 else []
+    def test_unsafe_screen_after_either_enter_is_unconfirmed(self):
+        failures = (
+            RuntimeError('Respond to the pending approval before sending a message.'),
+            terminal.PaneTooSmall(terminal.SIZE_HELP),
+            ['A different draft'],
+            ['[Pasted text #1 +3 lines]'],
+            ['[Image #2]'],
+        )
+        for agent in ('claude', 'codex'):
+            for after in (1, 2):
+                for failure in failures:
+                    with self.subTest(agent=agent, after=after, failure=failure):
+                        self.reset_pane(agent)
+                        self.swallow = after - 1
 
-            with self.subTest(error=error), patch.object(terminal, 'prompt_draft', side_effect=read):
-                self.reset_pane('claude')
-                with self.assertRaises(type(error)) as caught:
-                    terminal.submit(self.entry, self.message, self.run_tmux)
-                self.assertIs(caught.exception, error)
-                self.assertEqual(self.enters, [0])
+                        def read(*_, **_options):
+                            if len(self.enters) == after:
+                                if isinstance(failure, Exception):
+                                    raise failure
+                                return failure
+                            return [self.message] if self.pasted == 0 else []
+
+                        with patch.object(terminal, 'prompt_draft', side_effect=read):
+                            try:
+                                with self.assertRaises(terminal.DeliveryUncertain):
+                                    terminal.submit(self.entry, self.message, self.run_tmux)
+                            finally:
+                                self.assertEqual(len(self.enters), after)
+
+    def test_enter_timeout_is_unconfirmed_on_either_attempt(self):
+        for after in (1, 2):
+            with self.subTest(after=after):
+                self.reset_pane('codex')
+                self.swallow = after - 1
+
+                def run(command, **kwargs):
+                    result = self.run_tmux(command, **kwargs)
+                    if command[1] == 'send-keys' and len(self.enters) == after:
+                        raise subprocess.TimeoutExpired(command, 5)
+                    return result
+
+                try:
+                    with self.assertRaises(terminal.DeliveryUncertain):
+                        terminal.submit(self.entry, self.message, run)
+                finally:
+                    self.assertEqual(len(self.enters), after)
+
+    def test_retry_read_error_cannot_be_hidden_by_a_later_read(self):
+        for failure in (terminal.DraftUnverified(), terminal.DraftError('Unsent draft')):
+            with self.subTest(failure=failure):
+                self.reset_pane('codex')
+                self.swallow = 1
+                failed = False
+
+                def read(*_, **_options):
+                    nonlocal failed
+                    if self.clock.now >= .35 and not failed:
+                        failed = True
+                        raise failure
+                    return [self.message] if self.pasted == 0 and len(self.enters) < 2 else []
+
+                with patch.object(terminal, 'prompt_draft', side_effect=read):
+                    self.assert_delivery_unconfirmed(self.run_tmux)
+
+    def test_each_enter_uses_a_strict_read_under_the_hold(self):
+        self.swallow = 1
+        events = []
+        held = False
+
+        @contextmanager
+        def hold():
+            nonlocal held
+            held = True
+            try:
+                yield
+            finally:
+                held = False
+
+        def run(command, **kwargs):
+            if command[1] in ('capture-pane', 'send-keys'):
+                events.append((command[1], held))
+            return self.run_tmux(command, **kwargs)
+
+        terminal.submit(self.entry, self.message, run, hold=hold)
+        attempts = [events[i - 1:i + 1] for i, event in enumerate(events) if event[0] == 'send-keys']
+        self.assertEqual(attempts, [[('capture-pane', True), ('send-keys', True)]] * 2)
 
     def test_delayed_enter_clears_in_the_retry_window_without_another_enter(self):
         self.enter_delay = .44
@@ -625,7 +783,7 @@ class SubmitTimingTests(unittest.TestCase):
 
     def test_swallowed_enters_keep_the_four_attempt_limit_and_budget(self):
         self.swallow = 4
-        with self.assertRaisesRegex(terminal.DraftError, 'was not submitted'):
+        with self.assertRaises(terminal.DeliveryUncertain):
             terminal.submit(self.entry, self.message, self.run_tmux)
         self.assertEqual(self.enters, [0, .5, 1.0, 1.5])
         self.assertEqual(self.verify.call_count, 5)  # Before paste, then before all four Enters.

@@ -35,7 +35,7 @@ import needs
 import parser_store
 import paths
 import push
-from terminal_input import DeliveryUncertain, DraftUnverified
+from terminal_input import DeliveryUncertain, DraftUnverified, tracked_tether_delivery
 import undo_store
 
 PATH = '/mobile/api/coordinator'
@@ -569,8 +569,8 @@ def deliver(pane, queue, events, *, lock, fresh, fresh_status, latest_outcome, s
                 {'pane': event['pane'], 'session': event['session'], 'thread': by_pane[event['pane']].get('thread')}
                 for event in live
             ]
-            with injected_prompts.track_send(coordinator, text, 'status', tabs=tabs) as delivery:
-                submit_locked(delivery, coordinator)
+            with tracked_tether_delivery(coordinator, text, f'{MARK} A coordinator update.', 'status', tabs=tabs) as delivery:
+                submit_locked(delivery, coordinator, exact=True)
         return live, held
     finally:
         lock.release()
@@ -760,12 +760,16 @@ class Feed:
             if event is None:
                 continue
             queue = self.queues[target]
-            if queue.get('delivery_error') or not wanted(event, queue['mode']):
+            if not wanted(event, queue['mode']):
                 continue
-            queue['events'] = [old for old in queue['events'] if old['pane'] != entry['id']]
+            # Keep the failed batch intact and retain each update until the feed's pause is cleared.
+            paused = queue.get('delivery_error')
+            if not paused:
+                queue['events'] = [old for old in queue['events'] if old['pane'] != entry['id']]
             queue['events'].append(dict(event, pane=entry['id'], name=name_of(entry), at=now,
                                         session=entry.get('tmux_session'), chat=entry.get('transcript')))
-            del queue['events'][:-MAX_EVENTS]
+            if not paused:
+                del queue['events'][:-MAX_EVENTS]
         for pane in found:
             if _chat_known(by_pane[pane]):
                 self._flush(pane, by_pane[pane], self.queues[pane], status, deliver, now)

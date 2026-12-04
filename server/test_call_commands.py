@@ -515,6 +515,22 @@ class AskPasteCases:
         self.assertIn('paste-buffer', [call.args[0][1] for call in self.run.call_args_list])
         self.assertNotIn('send-keys', [call.args[0][1] for call in self.run.call_args_list])
 
+    def test_replacement_draft_after_enter_fails_and_keeps_the_ask(self):
+        def read(*args):
+            if any(call.args[0][-1] == 'Enter' for call in self.run.call_args_list):
+                return ['The person typed a different draft.']
+            return self.read_draft(*args)
+
+        with mock.patch.object(terminal, 'prompt_draft', side_effect=read), \
+                mock.patch.object(self.store, 'clear', wraps=self.store.clear) as clear:
+            result = self.submit()
+        self.assertEqual(result['result'], 'failed')
+        self.assertIn('unconfirmed', result['reason'])
+        clear.assert_not_called()
+        self.assertEqual(self.store.ask('%7', 'thread-a')['id'], self.target['ask_id'])
+        self.assertEqual([call.args[0][-1] for call in self.run.call_args_list if call.args[0][1] == 'send-keys'],
+                         ['Enter'])
+
     def replace_ask(self):
         self.assertFalse(self.store.lock.locked())
         self.store.note_reply('%7', 'thread-a', 'Pick another plan.\nNeeds you: yes', 'second')
@@ -572,9 +588,9 @@ class AskPasteCases:
         self.assertIsNotNone(newer)
         self.assertEqual(self.store.ask('%7', 'thread-a'), newer)
 
-    def test_current_ask_holds_lock_only_during_paste_then_clears(self):
+    def test_current_ask_holds_lock_during_paste_and_enter_then_clears(self):
         def run(command, **_):
-            self.assertEqual(self.store.lock.locked(), command[1] == 'paste-buffer')
+            self.assertEqual(self.store.lock.locked(), command[1] in ('paste-buffer', 'send-keys'))
 
         self.run.side_effect = run
         self.assertEqual(self.submit()['result'], 'sent')

@@ -11,6 +11,7 @@ import os
 import time
 from datetime import datetime, timezone
 from pathlib import Path
+from functools import partial
 import re
 import signal
 import shlex
@@ -1421,6 +1422,120 @@ class ReviewLinksTests(unittest.TestCase):
                 title, body, pane = self.alert.call_args.args
                 self.assertEqual((title, pane), ('Review needs you', '%12'))
                 self.assertIn(str(failure), body)
+
+    def test_claude_review_request_sends_private_pointer_and_keeps_its_review_id(self):
+        transcript = self.file.parent / 'reviewer.jsonl'
+        self.reviewer.update(agent_version='2.1.336', transcript=str(transcript))
+        self.send.side_effect = partial(server.review_send, receipt=True)
+        wire = None
+
+        def run(command, **kwargs):
+            nonlocal wire
+            if command[1] == 'load-buffer':
+                wire = kwargs['input'].decode()
+            return Mock(stdout='')
+
+        tmux = Mock(side_effect=run)
+
+        def read(*_, **_options):
+            return wire.splitlines() if tmux.call_args.args[0][1] == 'paste-buffer' else []
+
+        with patch.object(server, 'stash_quiet_draft', return_value=None), \
+                patch.object(server, 'terminal_submit', partial(terminal_input.submit, run=tmux)), \
+                patch.object(server.shell_log, 'folder_note', return_value=''), \
+                patch.object(terminal_input, 'verify'), \
+                patch.object(terminal_input, 'prompt_draft', side_effect=read), \
+                own_time(terminal_input, sleep=Mock()):
+            self.request_review()
+        link, = self.links()
+        self.assertTrue(link.get('awaiting'), link.get('delivery_error'))
+        expected = self.send.call_args.args[1]
+        self.assertIn('\n\nI fixed it.\n\nTranscript:', expected)
+        self.assertTrue(injected_prompts.has_delivery_id(wire))
+        self.assertEqual(len(wire.splitlines()), 3)
+        self.assertIn('review request', wire)
+        self.assertIn('Read', wire)
+        files = [path for path in injected_prompts.paths.CACHE.rglob('*') if path.is_file() and path.read_text() == expected]
+        self.assertEqual(len(files), 1)
+        self.assertEqual(files[0].stat().st_mode & 0o777, 0o600)
+        self.assertIn(str(files[0]), wire)
+        self.assertEqual([call.args[0][-1] for call in tmux.call_args_list if call.args[0][1] == 'send-keys'], ['Enter'])
+        transcript.parent.mkdir(parents=True, exist_ok=True)
+        transcript.write_text('\n'.join(map(json.dumps, [claude('user', wire), claude_final('Needs a test.'), CLAUDE_DONE])) + '\n')
+        self.assertEqual(server.review_reply(self.reviewer, link['request_id']), 'Needs a test.')
+
+    def test_review_relay_does_not_retry_approval_seen_after_enter(self):
+        self.send.side_effect = server.review_send
+        run = Mock()
+
+        def read(*_, **_options):
+            operation = run.call_args.args[0][1]
+            if operation == 'send-keys':
+                raise RuntimeError('Respond to the pending approval before sending a message.')
+            if operation == 'paste-buffer':
+                return run.call_args_list[0].kwargs['input'].decode().splitlines()
+            return []
+
+        with patch.object(server, 'stash_quiet_draft', return_value='Saved draft'), \
+                patch.object(server, 'terminal_submit', partial(terminal_input.submit, run=run)), \
+                patch.object(server, 'clear_unsent') as clear, \
+                patch.object(server, 'restore_check') as restore, \
+                patch.object(server, 'prompt_draft', return_value=['Saved draft']), \
+                patch.object(server.shell_log, 'folder_note', return_value=''), \
+                patch.object(terminal_input, 'verify'), \
+                patch.object(terminal_input, 'prompt_draft', side_effect=read), \
+                own_time(terminal_input, sleep=Mock()):
+            self.request_review()
+            self.observe()
+        self.send.assert_called_once()
+        self.assertIn('unconfirmed', self.links()[0]['delivery_error']['message'])
+        clear.assert_not_called()
+        restore.assert_not_called()
+
+    def test_review_pointer_accounts_for_context_and_folder_note_before_the_receipt(self):
+        entry = dict(self.reviewer, agent_version='2.1.336', transcript=str(self.file.parent / 'worker.jsonl'))
+        text = 'Review this change.'
+        note = '[Working directory changed. Follow the task in this folder.] '
+        context = '<tether_handoff_context id="00000000000000000000000000000000">\n"Details"\n</tether_handoff_context>\n\n'
+
+        def prepare(_, message):
+            return context + message, 'handoff-id'
+
+        with patch.object(server, 'stash_quiet_draft', return_value=None), \
+                patch.object(server.shell_log, 'folder_note', return_value=note), \
+                patch.object(server.continuations, 'prepare', side_effect=prepare), \
+                patch.object(server.continuations, 'sent') as sent, \
+                patch.object(server, 'terminal_submit') as submit:
+            server.review_send(entry, text, 'Idle', receipt=True)
+
+        wire = submit.call_args.args[1]
+        self.assertEqual(len(wire.splitlines()), 3)
+        self.assertTrue(injected_prompts.has_delivery_id(wire))
+        files = [path for path in injected_prompts.paths.CACHE.rglob('*')
+                 if path.is_file() and path.read_text() == context + note + text]
+        self.assertEqual(len(files), 1)
+        self.assertIn(str(files[0]), wire)
+        sent.assert_called_once_with(dict(entry, _review=True), 'handoff-id')
+
+    def test_review_replies_keep_short_text_and_store_each_long_reply_in_its_own_file(self):
+        entry = dict(self.reviewer, agent_version='2.1.335')
+        short = 'a' * 800
+        long = '[Tether review] Feedback from the reviewer tab (%12):\n\n' + '😀' * 401 + '\n\nFix what it raises, then stop and wait.'
+        with patch.object(server, 'stash_quiet_draft', return_value=None), \
+                patch.object(server.shell_log, 'folder_note', return_value=''), \
+                patch.object(server, 'terminal_submit') as submit:
+            server.review_send(entry, short, 'Idle', receipt=True)
+            self.assertEqual(submit.call_args.args[1], short)
+            for _ in range(2):
+                server.review_send(entry, long, 'Idle', receipt=True)
+        wires = [call.args[1] for call in submit.call_args_list[1:]]
+        self.assertEqual(len(set(wires)), 2)
+        for wire in wires:
+            self.assertTrue(wire.startswith('[Tether review reply] Read the full text in '))
+            path, = shlex.split(wire.partition('Read the full text in ')[2])
+            self.assertEqual(Path(path).read_text(), long)
+            self.assertEqual(Path(path).stat().st_mode & 0o777, 0o600)
+            self.assertEqual(review_links.prompt_source(entry, {}, wire), 'review-feedback')
 
     def test_review_request_retries_an_ordinary_runtime_error(self):
         self.send.side_effect = [RuntimeError('Terminal unavailable.'), None]
@@ -4742,16 +4857,19 @@ class ReviewLinksTests(unittest.TestCase):
                             else:
                                 order.append('reset')
 
-                def folder_note(*_):
-                    order.append('claimed')
-                    claimed.set()
-                    return ''
+                class ObservedSendLock(type(server.SEND_LOCK)):
+                    def __enter__(self):
+                        if threading.current_thread() is threading.main_thread() and self.locked():
+                            order.append('claimed')
+                            claimed.set()
+                        return super().__enter__()
 
                 terminal = Mock(side_effect=lambda *_: order.append('sent'))
                 reader = threading.Thread(target=browser)
-                with (patch.object(server.agent_tabs, 'live_status', self.status),
+                with (patch.object(server, 'SEND_LOCK', ObservedSendLock()),
+                      patch.object(server.agent_tabs, 'live_status', self.status),
                       patch.object(server, 'agent_folder', return_value='/project'),
-                      patch.object(server.shell_log, 'folder_note', side_effect=folder_note),
+                      patch.object(server.shell_log, 'folder_note', return_value=''),
                       patch.object(server.continuations, 'prepare', side_effect=lambda _, msg: (msg, None)),
                       patch.object(server, 'terminal_submit', terminal)):
                     reader.start()

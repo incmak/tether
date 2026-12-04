@@ -1,6 +1,6 @@
 """Guarded input and visible permission prompts for live agent tmux panes."""
 from collections import OrderedDict
-from contextlib import nullcontext
+from contextlib import contextmanager, nullcontext
 from copy import deepcopy
 import hashlib
 import json
@@ -12,6 +12,7 @@ import shlex
 import sqlite3
 import stat
 import subprocess
+import tempfile
 import threading
 import time
 import uuid
@@ -1702,8 +1703,8 @@ class DraftUnverified(RuntimeError):
 
 
 class DeliveryUncertain(RuntimeError):
-    def __init__(self):
-        super().__init__('Tether pressed Enter but could not read the tab afterward, so delivery is unconfirmed. '
+    def __init__(self, message=None):
+        super().__init__(message or 'Tether pressed Enter but could not read the tab afterward, so delivery is unconfirmed. '
                          'Check the tab before you retry.')
 
 
@@ -1989,7 +1990,8 @@ def prompt_draft(entry, run=subprocess.run, *, read_only=False, _size_retry=True
     has_text = any(draft)
     if read_only and agent == 'codex' and not draft.complete:
         raise _unverified_restart_prompt(entry)
-    if has_text and placeholder_text(styled, marker, start=start, end=end, colour=colour) is not None:
+    if (has_text and (agent == 'antigravity' or not _collapsed_draft(draft))
+            and placeholder_text(styled, marker, start=start, end=end, colour=colour) is not None):
         return [] if agent == 'antigravity' else _DraftRows([], complete=complete, height=len(lines))
     if read_only and entry['agent'] != 'claude':
         if not has_text:
@@ -1998,7 +2000,7 @@ def prompt_draft(entry, run=subprocess.run, *, read_only=False, _size_retry=True
     # Older unstyled captures have no attributes. Retain only their exact known hints.
     if not ANSI_SGR.search(styled) and ((entry['agent'] == 'codex' and draft == ['Ask Codex to do anything'])
                                       or (entry['agent'] == 'claude' and draft == ['Press up to edit queued messages'])):
-        return []
+        return _DraftRows([], complete=complete, height=len(lines), width=width)
     return draft
 
 
@@ -2338,6 +2340,31 @@ def antigravity_submit(entry, message, run):
     raise DeliveryUnknown(evidence)
 
 
+def antigravity_command_submit(entry, message, run):
+    """Keep the fixed waits and menu handling for Antigravity slash commands."""
+    time.sleep(.2)
+    sent = ''.join(message.split())
+    for attempt in range(4):
+        run([paths.TMUX, 'send-keys', '-t', entry['id'], 'Enter'], check=True, capture_output=True, timeout=5)
+        time.sleep(.3)
+        try:
+            draft = prompt_draft(entry, run)
+        except PaneTooSmall:
+            raise
+        except RuntimeError as exc:
+            if 'approval' in str(exc):
+                raise
+            return  # The slash menu can replace the input box.
+        if not any(draft):
+            return
+        if ((entry.get('_review') or '\n' not in message.strip())
+                and not ''.join(''.join(draft).split()).startswith(sent[:30])):
+            return  # The command opened a menu.
+        if attempt < 3:
+            time.sleep(.2)
+    raise DraftError('The message reached the agent input but was not submitted. Clear it, then send again.')
+
+
 def leave_scrollback(entry, run=subprocess.run, *, mode=None):
     """With tmux mouse mode on, a wheel scroll in the terminal puts the pane in copy mode, and every send was then refused.
     Sending a message means the person is done reading back, so leave copy mode (or view mode) first. Other modes stay."""
@@ -2369,16 +2396,21 @@ def _pending_draft(draft, message):
         if index == len(draft) - 1:
             return offset == len(message)
         separator = message[offset:offset + 1]
+        # A newline typed exactly where a wrap would fall looks identical in the capture.
         if separator == '\n':
             offset += 1
             continue
         following = draft[index + 1]
-        if not row or not following:
+        if width is None or width <= 0 or not row or not following:
             return False
+        cells = _terminal_columns(row)
         if separator == ' ':
+            word = re.split(r'[ \n]', message[offset + 1:], maxsplit=1)[0]
+            if not word or cells + 1 + _terminal_columns(word) <= width:
+                return False
             offset += 1
         elif (not separator or row[-1].isspace() or following[0].isspace()
-              or width is not None and _terminal_columns(row) != width):
+              or cells != width):
             return False
     return False
 
@@ -2392,37 +2424,80 @@ def _paste_too_long(agent, version, message, parts):
     return False
 
 
-def wait_for_draft(entry, run, *, present, budget, strict=False, slash_command=False):
-    """Wait for bracketed paste to appear, or for Enter to clear it."""
+def _tether_delivery_text(entry, text, label, *, receipt):
+    """Keep short automatic sends inline and send a pointer to the full text otherwise."""
+    agent = entry['agent']
+    version = (_agent_version(entry) or '').removeprefix('v')
+    # Receipts append a blank line and a line with a 16-digit delivery ID.
+    wire = text + '\n\n[Tether id 0000000000000000]' if receipt else text
+    if (wire.count('\n') < 3 and len(wire.encode('utf-16-le')) <= 1600
+            and not _paste_too_long(agent, version, wire, [wire])):
+        return text
+    folder = (paths.CACHE / 'prompt-files').absolute()
+    try:
+        folder.mkdir(parents=True, exist_ok=True, mode=0o700)
+        with tempfile.NamedTemporaryFile(mode='w', encoding='utf-8', newline='', suffix='.txt',
+                                         dir=folder, delete=False) as output:
+            os.fchmod(output.fileno(), 0o600)
+            output.write(text)
+    except OSError as exc:
+        raise RuntimeError('Could not save the full Tether message.') from exc
+    return f'{label} Read the full text in {shlex.quote(output.name)}'
+
+
+@contextmanager
+def tracked_tether_delivery(entry, text, label, kind, *, tabs=None):
+    """Shape the complete message before binding its receipt. Submit the result exactly as yielded."""
+    import continuations
+    import injected_prompts
+
+    full, marker = continuations.prepare(entry, text)
+    delivery = _tether_delivery_text(entry, full, label, receipt=injected_prompts.keeps_receipts(entry))
+    with injected_prompts.track_send(entry, delivery, kind, tabs=tabs) as wire:
+        yield wire
+    if marker:
+        # The handoff wrapper exceeds the line limit. Its text went into the file with the message.
+        try:
+            continuations.sent(entry, marker)
+        except OSError as exc:
+            raise DeliveryUncertain('Tether sent the message but could not save its handoff state. '
+                                    'Check the tab before you retry.') from exc
+
+
+def wait_for_draft(entry, run, *, present, budget, submitted=None):
+    """Wait for bracketed paste to appear, or check the draft after Enter."""
     deadline = time.monotonic() + budget
     while True:
         error = None
         try:
             draft = prompt_draft(entry, run)
-            if strict and not getattr(draft, 'complete', True):
+            if not getattr(draft, 'complete', True):
                 raise RuntimeError('The full input box is not visible.')
-        except PaneTooSmall as exc:
-            if strict and present:
+        except (PaneTooSmall, OSError, subprocess.SubprocessError) as exc:
+            if present:
                 raise DraftUnverified() from exc
             raise
+        except (DraftError, DraftUnverified):
+            raise
         except RuntimeError as exc:
+            if submitted is not None and isinstance(exc, _PickerOpen):
+                if submitted.startswith('/'):
+                    return []  # The verified slash command opened its picker after Enter.
+                raise
             if 'approval' in str(exc):
-                if strict and present:
+                if present:
                     raise DraftUnverified() from exc
                 raise
             error = exc
             draft = None  # Wait through a redraw: the input box may be missing for a frame.
-        except (OSError, subprocess.SubprocessError) as exc:
-            if strict:
-                raise (DraftUnverified() if present else DeliveryUncertain()) from exc
-            raise
+        if submitted is not None and any(draft or ()) and not _pending_draft(draft, submitted):
+            raise DraftUnverified()
         remaining = deadline - time.monotonic()
         if remaining <= 0 or draft is not None and bool(any(draft)) == present:
-            if strict and error is not None:
+            if error is not None:
                 if present:
                     raise DraftUnverified() from error
-                if not (slash_command and isinstance(error, _PickerOpen)):
-                    raise DeliveryUncertain() from error
+                raise error
             return draft or []
         time.sleep(min(.05, remaining))
 
@@ -2431,17 +2506,15 @@ def wait_for_draft(entry, run, *, present, budget, strict=False, slash_command=F
 # 0.2 s from the paste missed 9 of 15 first Enters, 0.2 s after the checks 2 of 10, 0.35 s after the checks 3 of 10.
 # The retry below recovers a miss. Codex took an immediate Enter in 40 of 40 live sends (B826).
 ENTER_SETTLE = {'codex': 0}
-# Agents whose input box is polled around Enter (live-tested in B826). Others, such as Antigravity slash commands,
-# keep the old fixed waits and one read.
+# Agents whose input box is polled around Enter (live-tested in B826). Antigravity commands keep the fixed waits.
 ENTER_POLL = ('claude', 'codex')
 
 
 def submit(entry, message, run=subprocess.run, *, hold=None):
-    """The first paste is the commit point. The Enter that follows runs outside the hold."""
+    """Send a verified draft, preserving it whenever delivery cannot be confirmed."""
     if any(ord(c) < 32 and c not in '\n\t' or ord(c) == 127 for c in message):
         raise RuntimeError('The message contains terminal control characters.')
     agent = entry['agent']
-    poll = agent in ENTER_POLL
     parts = [message]
     agy_prompt = agent == 'antigravity' and not re.match(r'^/[\w.:-]+(?:\s|$)', message.lstrip())
     if agent == 'codex':
@@ -2450,7 +2523,7 @@ def submit(entry, message, run=subprocess.run, *, hold=None):
         separated = re.split(image, message)
         if len(separated) > 1:
             parts = [part for part in separated if part]
-    version = (_agent_version(entry) or '').removeprefix('v') if poll else ''
+    version = (_agent_version(entry) or '').removeprefix('v') if agent in ENTER_POLL else ''
     if _paste_too_long(agent, version, message, parts):
         raise DraftUnverified(too_long=True)
     draft_entry = dict(entry, agent_version=version) if agent == 'codex' and version == '0.172.0' else entry
@@ -2474,56 +2547,48 @@ def submit(entry, message, run=subprocess.run, *, hold=None):
                     check=True, capture_output=True, timeout=5)
             buffer_pending = False
         verify(entry, run)
-        if agy_prompt:
+        if agent == 'antigravity':
             if approval(capture(entry, run)):
                 raise RuntimeError('An approval appeared during delivery. Check Termius before retrying.')
-            return antigravity_submit(entry, message, run)
-        if poll:
-            current = wait_for_draft(draft_entry, run, present=True, budget=.2, strict=True)
-        else:
-            if approval(capture(entry, run)):
-                raise RuntimeError('An approval appeared during delivery. Check Termius before retrying.')
-        if settle := ENTER_SETTLE.get(agent, .2) if poll else .2:
+            if agy_prompt:
+                return antigravity_submit(entry, message, run)
+            return antigravity_command_submit(entry, message, run)
+        current = wait_for_draft(draft_entry, run, present=True, budget=.2)
+        settle = ENTER_SETTLE.get(agent, .2)
+        if settle:
             time.sleep(settle)
-            if poll:
-                verify(entry, run)
-                current = wait_for_draft(draft_entry, run, present=True, budget=0, strict=True)
+            verify(entry, run)
         # The agent can swallow an Enter that arrives right behind a bracketed paste, leaving the
         # message sitting in the input box. Give it the old .3 + .2 seconds before retrying.
-        sent = ''.join(message.split())
-        slash_command = message.startswith('/')
-        for attempt in range(4):
-            if poll:
-                if not any(current):
-                    if attempt:
-                        return  # The earlier Enter worked.
-                    raise DraftUnverified()
-                if not _pending_draft(current, message):
-                    raise DraftUnverified()
-            run([paths.TMUX, 'send-keys', '-t', entry['id'], 'Enter'], check=True, capture_output=True, timeout=5)
-            if poll:
-                draft = wait_for_draft(draft_entry, run, present=False, budget=.3, strict=True, slash_command=slash_command)
-            else:
-                time.sleep(.3)
-                draft = wait_for_draft(entry, run, present=False, budget=0)
-            if not any(draft):
-                return
-            if not poll:
-                if ((entry.get('_review') or '\n' not in message.strip())
-                        and not ''.join(''.join(draft).split()).startswith(sent[:30])):
-                    return  # The command opened a menu.
-                if attempt < 3:
-                    time.sleep(.2)
-                continue
-            # A successful Enter can open a picker or restore Claude's stashed draft.
-            if _collapsed_draft(draft):
-                raise DraftUnverified()
-            if not _pending_draft(draft, message):
-                return
-            if attempt < 3:
+        enter_attempted = False
+        try:
+            for attempt in range(4):
+                with hold() if hold is not None else nullcontext():
+                    # SEND_LOCK covers Tether terminal writers, and B555 also holds the ask here.
+                    # A human keystroke can still land between the tmux capture and send-keys.
+                    if attempt or settle or hold is not None:
+                        current = wait_for_draft(draft_entry, run, present=not attempt, budget=0,
+                                                 submitted=message if attempt else None)
+                    if attempt and not any(current):
+                        return
+                    if not _pending_draft(current, message):
+                        raise DraftUnverified()
+                    enter_attempted = True  # send-keys can time out after tmux receives the key.
+                    run([paths.TMUX, 'send-keys', '-t', entry['id'], 'Enter'], check=True, capture_output=True, timeout=5)
+                draft = wait_for_draft(draft_entry, run, present=False, budget=.3, submitted=message)
+                if not any(draft):
+                    return
+                if attempt == 3:
+                    break
                 verify(entry, run)
-                current = wait_for_draft(draft_entry, run, present=False, budget=.2, strict=True, slash_command=slash_command)
-        raise DraftError('The message reached the agent input but was not submitted. Clear it, then send again.')
+                draft = wait_for_draft(draft_entry, run, present=False, budget=.2, submitted=message)
+                if not any(draft):
+                    return
+            raise DeliveryUncertain()
+        except Exception as exc:
+            if enter_attempted and not isinstance(exc, DeliveryUncertain):
+                raise DeliveryUncertain() from exc
+            raise
     finally:
         if buffer_pending:  # paste-buffer -d already deletes a successfully pasted buffer.
             try:

@@ -28,7 +28,7 @@ import injected_prompts
 import paths
 import review_scope
 import shell_log
-from terminal_input import DeliveryUncertain, DraftError, DraftUnverified
+from terminal_input import DeliveryUncertain, DraftError, DraftUnverified, tracked_tether_delivery
 
 FILE = paths.CACHE / 'review-links.json'
 MAX_LINKS = 50
@@ -1108,10 +1108,12 @@ DEFERRAL_RULE = ('If there is nothing for you to review, start your reply with D
                  'after the next change or commit. Put no new findings in a DEFERRED reply. ')
 
 
-# Match the request's tab line, fixed instructions and id. Allow a folder note and wrapped whitespace.
+REQUEST_POINTER = '[Tether review request]'
+# Match the inline request or its file pointer. Allow a folder note and wrapped whitespace.
 REQUEST_PATTERN = re.compile(
-    r'\[Tether review\]\s+The\s+\S+\s+tab\s+“.{0,300}?”\s+\(%[0-9]+\)\s+finished\s+a\s+turn\.\s+'
-    + r'\s+'.join(re.escape(word) for word in INTRO.split()) + r'\s+Review\s+id:\s+([0-9a-f]{8})\.', re.S)
+    r'(?:' + re.escape(REQUEST_POINTER)
+    + r'|\[Tether review\]\s+The\s+\S+\s+tab\s+“.{0,300}?”\s+\(%[0-9]+\)\s+finished\s+a\s+turn\.\s+'
+    + r'\s+'.join(re.escape(word) for word in INTRO.split()) + r')\s+Review\s+id:\s+([0-9a-f]{8})\.', re.S)
 
 
 def _follow_up_change(link, worker, scope):
@@ -1643,6 +1645,22 @@ GRANT_PROMPT = re.compile(
     rf'{re.escape(GRANT_HEAD)} \(limit [1-9][0-9]*\)\. {re.escape(GRANT_ACTION)}'
     r'(?: No reviewer tab is linked: start one with python3 [^\r\n]+/agent_tab_cli\.py start --reviews-me\.)?')
 
+REVIEW_POINTERS = {
+    'review-feedback': '[Tether review reply]',
+    'review-summary': '[Tether review summary]',
+    'review-correction': '[Tether review correction]',
+    'review-notice': '[Tether review parent notice]',
+    'review-grant': '[Tether review grant]',
+}
+
+
+def track_delivery(entry, text, *, folder_note):
+    """Keep the request ID and prompt source when the review text moves to a file."""
+    request = REQUEST_PATTERN.match(text)
+    label = (f'{REQUEST_POINTER} Review id: {request[1]}.' if request
+             else REVIEW_POINTERS.get(_relay_source(text), '[Tether review]'))
+    return tracked_tether_delivery(entry, folder_note + text, label, 'review')
+
 
 def prompt_source(entry, record, text):
     """Classify a native prompt for callers that decide who started a turn."""
@@ -1659,6 +1677,9 @@ def prompt_source(entry, record, text):
 
 def _relay_source(text):
     text = injected_prompts.strip_delivery_id(shell_log.strip_folder_note(continuations.unwrap(text)))
+    for source, label in REVIEW_POINTERS.items():
+        if text.startswith(f'{label} Read the full text in '):
+            return source
     if text.startswith(PARENT_SUMMARY) and text.rstrip().endswith(PARENT_SUMMARY_END):
         return 'review-summary'
     if GRANT_PROMPT.fullmatch(text.rstrip()):

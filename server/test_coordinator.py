@@ -11,6 +11,7 @@ import multiprocessing
 import os
 from pathlib import Path
 from queue import Queue
+import shlex
 import tempfile
 import threading
 import time
@@ -125,7 +126,12 @@ class World:
         self.sent.append((entry['id'], message))
         return 'submitted'
 
-    def submit_locked(self, message, entry):
+    def submit_locked(self, message, entry, *, exact=False):
+        text = injected_prompts.strip_delivery_id(message)
+        prefix = f'{coordinator.MARK} A coordinator update. Read the full text in '
+        if text.startswith(prefix):
+            path, = shlex.split(text.removeprefix(prefix))
+            message = Path(path).read_text()
         self.send(entry, message)
 
     def act(self, caller_pane, *, entries=None, **body):
@@ -963,12 +969,16 @@ class Feed(unittest.TestCase):
                     world.fail = failure
                     world.tick(coordinator.JOIN)
                     world.fail = None
+                    world.replies['%2'] = 'Second turn from tab 2.'
                     world.run_turn('%2')
+                    world.run_turn('%3')
                     world.tick(coordinator.RETRY)
                     world.tick(coordinator.RETRY)
                 deliver.assert_called_once()
                 self.assertEqual(world.sent, [])
-                self.assertEqual(queue['events'], events)
+                self.assertEqual(queue['events'][:1], events)
+                self.assertEqual([event['pane'] for event in queue['events']], ['%2', '%2', '%3'])
+                self.assertEqual(queue['events'][1]['text'], 'Second turn from tab 2.')
                 self.assertEqual(queue['delivery_error'], str(failure))
                 self.assertIsNone(queue['retry_at'])
                 self.assertIn(str(failure), log.getvalue())
@@ -1745,6 +1755,39 @@ class ServerSend(unittest.TestCase):
         submit.assert_called_once()
         self.stash.assert_not_called()
         self.assertFalse(self.server.SEND_LOCK.locked())
+
+    def test_claude_feed_sends_private_pointer_and_keeps_the_receipt(self):
+        clock = Mock()
+        clock.monotonic.return_value = 0
+        run = Mock()
+        wire = []
+        expected = coordinator.message([{'pane': '%2', 'kind': 'needs', 'text': 'update', 'name': 'tab 2'}], 'all')
+
+        def read(*_, **_options):
+            operation = run.call_args.args[0][1]
+            if operation == 'paste-buffer':
+                wire.append(run.call_args_list[0].kwargs['input'].decode())
+                return wire[-1].splitlines()
+            return []
+
+        with tempfile.TemporaryDirectory() as folder, patch.object(paths, 'CACHE', Path(folder)), \
+                patch.object(injected_prompts, 'ROOT', Path(folder) / 'receipts'), \
+                patch.dict(self.entry, agent_version='2.1.336', transcript=str(Path(folder) / 'status.jsonl')), \
+                self.fresh('Idle'), patch.object(self.terminal, 'verify'), \
+                patch.object(self.terminal, 'prompt_draft', side_effect=read), \
+                patch.object(self.server, 'terminal_submit', partial(self.terminal.submit, run=run)), \
+                own_time(self.terminal, sleep=clock.sleep, monotonic=clock.monotonic):
+            self.assertIsNotNone(self.deliver())
+            text = injected_prompts.strip_delivery_id(wire[0])
+            self.assertTrue(injected_prompts.has_delivery_id(wire[0]))
+            self.assertIn('coordinator update', text)
+            self.assertIn('Read', text)
+            self.assertEqual(len(wire[0].splitlines()), 3)
+            files = [path for path in Path(folder).rglob('*') if path.is_file() and path.read_text() == expected]
+            self.assertEqual(len(files), 1)
+            self.assertEqual(files[0].stat().st_mode & 0o777, 0o600)
+            self.assertIn(str(files[0]), text)
+        self.assertEqual([call.args[0][-1] for call in run.call_args_list if call.args[0][1] == 'send-keys'], ['Enter'])
 
     def test_receipt_save_failure_refuses_coordinator_status(self):
         for agent in ('claude', 'codex'):

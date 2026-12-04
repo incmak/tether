@@ -2196,37 +2196,38 @@ def review_send(config, message, state=None, *, receipt=False, held=False):
     """Deliver a review around a quiet Claude draft, preserving ordinary send guards."""
     _require_writable(config)
     config = dict(config, _review=True)
-    # held: the caller holds SEND_LOCK already. A receipt needs the lock from its save to the send.
-    lock = SEND_LOCK if receipt and not held else nullcontext()
-    prompt = injected_prompts.track_send(config, message, 'review') if receipt else nullcontext(message)
-    with lock, prompt as delivery:
-        stashed = stash_quiet_draft(config) if config.get('agent') == 'claude' else None
-        try:
-            result = send_text(config, delivery, state, held=receipt or held)
-        except (DraftUnverified, DeliveryUncertain):
-            raise
-        except Exception as exc:
+    # Hold SEND_LOCK from the draft check through the send and any stash restoration.
+    with nullcontext() if held else SEND_LOCK:
+        if receipt:
+            note = shell_log.folder_note(config['id'], agent_folder(config))
+            prompt = review_links.track_delivery(config, message, folder_note=note)
+        else:
+            prompt = nullcontext(message)
+        with prompt as delivery:
+            stashed = stash_quiet_draft(config) if config.get('agent') == 'claude' else None
             try:
-                if 'reached the agent input' in str(exc):
-                    terminal_clear_draft(config)
-                else:
-                    clear_unsent(config, message)
-            except (RuntimeError, OSError, subprocess.SubprocessError):
-                pass
-            if stashed:
+                result = send_text(config, delivery, state, held=True, **({'exact': True} if receipt else {}))
+            except (DraftUnverified, DeliveryUncertain):
+                raise
+            except Exception as exc:
                 try:
-                    if not any(prompt_draft(config)):
-                        verify(config)
-                        subprocess.run([paths.TMUX, 'send-keys', '-t', config['id'], 'C-s'],
-                                       check=True, capture_output=True, timeout=5)
+                    clear_unsent(config, delivery)
                 except (RuntimeError, OSError, subprocess.SubprocessError):
                     pass
-            if isinstance(exc, (OSError, subprocess.SubprocessError)):
-                raise RuntimeError('Could not deliver the review message.') from exc
-            raise
-    if stashed:
-        restore_check(config, stashed)
-    return result
+                if stashed:
+                    try:
+                        if not any(prompt_draft(config)):
+                            verify(config)
+                            subprocess.run([paths.TMUX, 'send-keys', '-t', config['id'], 'C-s'],
+                                           check=True, capture_output=True, timeout=5)
+                    except (RuntimeError, OSError, subprocess.SubprocessError):
+                        pass
+                if isinstance(exc, (OSError, subprocess.SubprocessError)):
+                    raise RuntimeError('Could not deliver the review message.') from exc
+                raise
+        if stashed:
+            restore_check(config, stashed)
+        return result
 
 
 @contextmanager
