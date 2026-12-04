@@ -1,0 +1,8 @@
+{"type":"queue-operation","operation":"enqueue","timestamp":"2026-12-04T14:13:37.532Z","sessionId":"e864ad36-3495-42f0-8d75-2bee0342d7b5","content":"Second queued note that is long enough to wrap on screen."}
+{"type":"queue-operation","operation":"dequeue","timestamp":"2026-12-04T14:13:37.628Z","sessionId":"e864ad36-3495-42f0-8d75-2bee0342d7b5"}
+{"type":"queue-operation","operation":"enqueue","timestamp":"2026-12-04T14:13:54.868Z","sessionId":"e864ad36-3495-42f0-8d75-2bee0342d7b5","content":"Queued two: then list five rivers that start in those glaciers."}
+{"type":"queue-operation","operation":"dequeue","timestamp":"2026-12-04T14:13:54.933Z","sessionId":"e864ad36-3495-42f0-8d75-2bee0342d7b5"}
+{"type":"queue-operation","operation":"enqueue","timestamp":"2026-12-04T14:17:05.637Z","sessionId":"e864ad36-3495-42f0-8d75-2bee0342d7b5","content":"Queued A: a note that is long enough to wrap on this screen."}
+{"type":"queue-operation","operation":"enqueue","timestamp":"2026-12-04T14:17:06.127Z","sessionId":"e864ad36-3495-42f0-8d75-2bee0342d7b5","content":"Queued B: short."}
+{"type":"queue-operation","operation":"popAll","timestamp":"2026-12-04T14:17:06.497Z","sessionId":"e864ad36-3495-42f0-8d75-2bee0342d7b5","content":"Queued A: a note that is long enough to wrap on this screen."}
+{"type":"queue-operation","operation":"popAll","timestamp":"2026-12-04T14:17:06.497Z","sessionId":"e864ad36-3495-42f0-8d75-2bee0342d7b5","content":"Queued B: short."}

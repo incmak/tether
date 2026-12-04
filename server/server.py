@@ -36,7 +36,7 @@ import parser_store
 import antigravity
 import antigravity_provider
 from antigravity import snapshot as antigravity_snapshot, transcript_message as antigravity_message, window_active
-from terminal_input import NAME_HELP, valid_name, fork_chat, new_window_after, ConversationChanged, DeliveryUnknown, DraftError, card_key, menu_choose, picker_choose, unqueue, clear_draft as terminal_clear_draft, type_text, live_status, capture, capture_screen, submit as terminal_submit, respond_approval, plan_menu, start_agent, create_session, shell_snapshot, shell_submit, verify
+from terminal_input import NAME_HELP, valid_name, fork_chat, new_window_after, ConversationChanged, DeliveryUnknown, DraftError, card_key, menu_choose, picker_choose, unqueue, DraftKept, clear_draft as terminal_clear_draft, type_text, live_status, capture, capture_screen, submit as terminal_submit, respond_approval, plan_menu, start_agent, create_session, shell_snapshot, shell_submit, verify
 from quota_notices import error_message, merge as merge_quota_notices
 import tool_details
 import subagents
@@ -4268,9 +4268,13 @@ class Handler(BaseHTTPRequestHandler):
                 self.respond(200, {'accepted': True})
                 return
             if self.path == '/mobile/api/unqueue':
-                with SEND_LOCK:
-                    text = unqueue(config)
-                self.respond(200, {'text': text})
+                try:
+                    with SEND_LOCK:
+                        text = unqueue(config)
+                except DraftKept as exc:
+                    self.respond(200, {'text': '', 'kept': str(exc)})
+                else:
+                    self.respond(200, {'text': text})
                 return
             if self.path == '/mobile/api/clear-draft':
                 with SEND_LOCK:
