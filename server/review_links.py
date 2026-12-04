@@ -1176,16 +1176,19 @@ def _remember_findings(cap, link, worker, reviewer, live_scope, reply, *, empty=
             and link.get('approved_commit') == link.get('review_commit') and reply):
         report = (set(), set(previous.get('open', ())), review_progress.needs_mak(reply))
     result, progress = review_progress.advance(previous, binding, report, empty)
+    if progress:
+        result['progress_reply'] = [link.get('request_id'), _digest(reply)]
     cap['auto_findings'] = {**history, thread: result}
     return progress
 
 
-def _peers_clear(cap, link, entries, review_reply):
-    """A linked reviewer must have a readable verdict for this same request scope."""
+def _peer_progress(cap, link, entries, review_reply):
+    """Check each peer's progress or approval on this commit. None means a peer still owes its verdict."""
     binding = _finding_binding(link)
     with _lock:
         peers = [row for row in _read() if _is_link(row) and _cap_key(row) == _cap_key(cap)
                  and row['reviewer'] != link['reviewer']]
+    waiting = False
     for peer in peers:
         entry = entries.get(peer['reviewer'])
         thread = peer['reviewer_thread']
@@ -1195,11 +1198,25 @@ def _peers_clear(cap, link, entries, review_reply):
         if not isinstance(request, str) or not re.fullmatch(r'[0-9a-f]{8}', request):
             return False
         text = _call(lambda entry: review_reply(entry, request), entry)
+        if peer.get('awaiting') and (text is None or text is REPLY_PENDING):
+            waiting = True
+            continue
         if not isinstance(text, str) or review_progress.needs_mak(text):
             return False
-        if _named_commit(text.strip()) != binding[0] and review_progress.parse(text) is None:
+        if _named_commit(text.strip()) == binding[0]:
+            if peer.get('awaiting') or peer.get('approved_commit') == binding[0]:
+                continue
             return False
-    return True
+        previous = cap.get('auto_findings', {}).get(thread, {})
+        if peer.get('awaiting'):
+            _, progress = review_progress.advance(previous, binding, review_progress.parse(text),
+                                                 peer.get('empty_turn') is True)
+        else:
+            progress = (isinstance(previous, dict)
+                        and previous.get('progress_reply') == [request, _digest(text.strip())])
+        if not progress:
+            return False
+    return None if waiting else True
 
 
 def _clear_restart_counts(cap, reviewer, fields):
@@ -2071,15 +2088,18 @@ def _step(link, cap, snapshot, entries, status, send, last_reply, awaiting, clea
                 cap.pop('agent_prompt', None)
         # A clipped turn can request a review, but it cannot authorize a cap reset.
         if not by_agent and source == 'user' and not clipped:
-            new_task = (worker_reply is not None and turn_reads[key][0] == 'user' and _is_time(started_at)
-                        and _is_time(finished_at) and started_at > cap.get('auto_started', link['created'])
-                        and key[1] is not None and helper_tabs.verified_thread(worker) == key[1])
+            user_started = started_at if turn_reads[key][0] == 'user' and _is_time(started_at) else None
+            replayed = user_started is not None and user_started <= cap.get('auto_started', float('-inf'))
             cap.pop('agent_prompt', None)
             for field in ('parent_stage', 'parent_missing', 'grant_pending', 'escalate'):
                 cap.pop(field, None)
-            if new_task or 'auto_until' not in cap:
+            # Mak's answer restarts the ordinary review even when it cannot establish an automatic task.
+            if not replayed or 'auto_until' not in cap:
                 for field in ('limit', 'grant_rounds', 'mak_grants', 'auto_until'):
                     cap.pop(field, None)
+            if not replayed:
+                cap.pop('auto_rounds', None)
+                cap.pop('auto_findings', None)
             cap['counts'] = _reviewer_counts_since(cap.get('counts', {}), start.get('counts', {}))
             if start.get('paused') or not _at_round_limit(cap):
                 cap.pop('paused', None)
@@ -2088,11 +2108,11 @@ def _step(link, cap, snapshot, entries, status, send, last_reply, awaiting, clea
                 cap.pop('upgrade_alert_deferred', None)
                 cap.pop('upgrade_at', None)
             cap['cap_reset'] = secrets.token_hex(8)
-            if new_task:
-                cap['auto_started'] = started_at
-                cap.pop('auto_findings', None)
-                cap.pop('auto_rounds', None)
-                if not cap['counts']:
+            if not replayed and worker_reply is not None and user_started is not None:
+                cap['auto_started'] = user_started
+                created = link.get('created')
+                if (not cap['counts'] and _is_time(created) and user_started > created and _is_time(finished_at)
+                        and key[1] is not None and _call(helper_tabs.verified_thread, worker) == key[1]):
                     cap['auto_rounds'] = 0
     probe_only = turn_unavailable
     if state == 'Idle' and not turn_unavailable and link.pop('worker_busy_send', False) and not summary:
@@ -2340,8 +2360,7 @@ def _step(link, cap, snapshot, entries, status, send, last_reply, awaiting, clea
                         same_target = _same_finding_scope(binding, current)
                         automatic = (stop and same_target
                                      and cap['auto_rounds'] + 1 + EXTRA_ROUNDS <= MAX_AUTO_ROUNDS
-                                     and not _stale_limit(cap)
-                                     and _peers_clear(cap, link, entries, review_reply))
+                                     and not _stale_limit(cap))
                         review_entry = _review_entry(worker, link.get('review_folder'))
                         live_scope = _call(scope, review_entry)
                         evidence = dict(cap)
@@ -2355,6 +2374,11 @@ def _step(link, cap, snapshot, entries, status, send, last_reply, awaiting, clea
                             observed = live.get('state') if isinstance(live, dict) else None
                             state = observed or state
                             automatic = observed == 'Idle' and review_progress.ready(_call(worker_reply, worker))
+                            if automatic:
+                                peers = _peer_progress(cap, link, entries, review_reply)
+                                if peers is None:
+                                    return link  # The existing request stays open while a peer finishes.
+                                automatic = peers
                             if automatic:
                                 # The worker can change its worktree while its state and reply are read.
                                 clean = _verified_finding_scope(binding, _call(scope, worker))
