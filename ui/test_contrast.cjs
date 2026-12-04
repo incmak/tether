@@ -164,10 +164,12 @@ for (const [, selector, body] of allCss.matchAll(/([^{}]+)\{([^{}]*)\}/g)) {
   const key = selector.trim().replace(/\s+/g, ' '), fill = body.match(/background(?:-color)?:\s*([^;]+)/)?.[1]
   if (fill) painted.set(key, [...painted.get(key) ?? [], fill])
 }
-const paints = { page: /var\(--(bg|surface|tab-tools-fill)\)/, sidebar: /var\(--(sidebar|tab-row-fill)\)/, hover: /var\(--hover\)/, picked: /var\(--accent\) \d+%, transparent/, drop: /var\(--accent\) \d+%, var\(--sidebar\)/, needs: /var\(--attention\) \d+%, var\(--sidebar\)/, inherit: /transparent/ }
+const paints = { page: /var\(--(bg|surface)\)/, sidebar: /var\(--sidebar\)/, hover: /var\(--hover\)/, picked: /var\(--accent\) \d+%, transparent/, drop: /var\(--accent\) \d+%, var\(--sidebar\)/, needs: /var\(--attention\) \d+%, var\(--sidebar\)/, inherit: /transparent/ }
+// A copy that joins two CSS rules: the open tab's pill paints --bg, and the picked tint of its button lies over it.
+const joined = { '.pane-tabs.has-pill button.active.picked': [['.pane-tab-pill', 'page'], ['.pane-tabs button.picked, .pane-tabs.has-pill button.picked', 'picked']] }
 const marks = [...readFileSync('src/layouts.ts', 'utf8').match(/MARK_GROUNDS[^=]*= \[([\s\S]*?)\n\]/)[1].matchAll(/\['(\w+)', '([^']+)'\]/g)]
 assert.ok(marks.length >= 20, 'found the MARK_GROUNDS rules')
-for (const [, ground, selector] of marks) {
+for (const [, ground, selector] of marks.flatMap(([all, ground, selector]) => joined[selector] ? joined[selector].map(([part, kind]) => [all, kind, part]) : [[all, ground, selector]])) {
   const fills = painted.get(selector)
   assert.ok(fills, `layouts.ts MARK_GROUNDS: no CSS rule ${selector} paints a ground`)
   assert.ok(fills.some(fill => paints[ground].test(fill)), `layouts.ts MARK_GROUNDS: ${selector} paints ${fills.join(' or ')}, not the ${ground} ground`)

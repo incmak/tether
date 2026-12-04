@@ -216,8 +216,10 @@ export const themeMode = (value: LayoutTheme) => luminance(value.bg) < 0.2 ? 'da
 /** The CSS rules that paint the ground under a tag dot or color swatch, and that ground. Each one copies its rule's
  *  selector, in the order of the CSS, so the rule that paints a row or tab also sets the tone of its dots (inheritance
  *  carries it to them). 'inherit' marks a rule that clears a ground. The open phone tab has no fill of its own: the
- *  shared .pane-tab-pill paints --bg under it. test_contrast.cjs checks that each rule is in the CSS;
- *  test_tab_colour_ui.cjs measures the dots on screen. */
+ *  shared .pane-tab-pill paints --bg under it, and when it is picked, the tint of .pane-tabs.has-pill button.picked over
+ *  that. The desktop workspace tab row has no entries: only built-in layouts show it, and one tone serves their grounds
+ *  (test_contrast.cjs). test_contrast.cjs checks that each rule is in the CSS; test_tab_colour_ui.cjs measures the dots
+ *  on screen. */
 export const MARK_GROUNDS: [MarkGround | 'inherit', string][] = [
   // App.css
   ['sidebar', '.sidebar'],
@@ -234,8 +236,9 @@ export const MARK_GROUNDS: [MarkGround | 'inherit', string][] = [
   ['page', '.pane-tabs button.dragging'],
   ['sidebar', '.group-row'],
   ['picked', '.pane-tabs button.picked, .pane-tabs.has-pill button.picked'],
+  ['pickedPage', '.pane-tabs.has-pill button.active.picked'],
   ['picked', '.pane-children button.picked, .session-main.picked'],
-  // CompactChat.css, HelperTabs.css, layouts.css, SidebarCompact.css, TabletRail.css, WorkspaceTabs.css, RecentTabs.css
+  // CompactChat.css, HelperTabs.css, layouts.css, SidebarCompact.css, TabletRail.css
   ['sidebar', '.compact-chat > .chat-header'],
   ['needs', '.task-row.needs.child'],
   ['inherit', '.pane-children .task-row.child .task-row-main.selected:not(.picked, :hover)'],
@@ -243,12 +246,6 @@ export const MARK_GROUNDS: [MarkGround | 'inherit', string][] = [
   ['hover', '.sidebar-inner.sidebar-compact .pane-children .task-row .task-row-main.selected:not(.picked)'],
   ['hover', '.sidebar-compact .pane-children .task-row:has(> .task-row-main.selected:not(.picked))'],
   ['sidebar', '.app-shell.tablet-shell > .tablet-rail'],
-  ['sidebar', ':is(.with-rail, .tablet-shell) .workspace > .workspace-tabs'],
-  ['hover', '.workspace-tabs .workspace-tab-cell > [role="tab"]:hover'],
-  ['picked', '.workspace-tabs .workspace-tab-cell > [role="tab"].picked'],
-  ['page', '.workspace-tabs .workspace-tab-cell > [role="tab"].dragging'],
-  ['page', '.recent-tabs[data-tab-fit] .workspace-tab-cell[data-current]'],
-  ['hover', '.recent-tabs[data-tab-fit] .workspace-tab-cell:hover'],
 ]
 
 /** Apply a layout's colours: one style tag that wins over the user's colours in light and dark. Its four :root outrank

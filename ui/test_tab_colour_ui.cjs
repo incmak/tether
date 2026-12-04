@@ -5,7 +5,7 @@
 // The custom layouts use mid-grey backgrounds, where both fixed color sets fail: the dots must move to reach 3:1. Split
 // layouts (a white page with a #555555 sidebar, a dark page with a light sidebar) have no one tone for all grounds: each
 // ground gets its own (review of f6f80886). Each dot is measured on screen, against the pixels painted around it, in the
-// tab row and the Sessions list, also on a hovered row. The chosen swatch of the session and tab menus keeps its fill, and
+// tab row and the Sessions list, also on a hovered or picked row and on picked tabs. The chosen swatch of the session and tab menus keeps its fill, and
 // a tick that reads, on hover and on keyboard focus.
 const assert = require('node:assert/strict')
 const http = require('node:http')
@@ -267,14 +267,37 @@ async function main() {
           assert.ok(rest.length >= 4, `${label}: ${rest.length} dots, needs the session and its tabs`)
           assertDots(label, rest)
           if (!size.touch) {
-            await page.locator(`${where} li.pane-row:visible`, { hasText: 'Second' }).locator('button').first().hover()
-            const hovered = await dotsOnScreen(page, `${where} .tag-dot`)
-            assertDots(`${label}, pointer on "Second"`, hovered)
+            const second = page.locator(`${where} li.pane-row:visible`, { hasText: 'Second' }).locator('button').first()
+            await second.hover()
+            assertDots(`${label}, pointer on "Second"`, await dotsOnScreen(page, `${where} .tag-dot`))
+            await page.locator(`${where} .session-main:visible`).first().hover()
+            assertDots(`${label}, pointer on the session`, await dotsOnScreen(page, `${where} .tag-dot`))
+            // Ctrl+click picks "Second" and the open tab's row: both tinted.
+            await second.click({ modifiers: ['ControlOrMeta'] })
+            await page.mouse.move(640, 400)
+            assert.ok(await page.locator(`${where} .picked`).count() >= 2, `${label}: Ctrl+click picks two rows`)
+            assertDots(`${label}, two rows picked`, await dotsOnScreen(page, `${where} .tag-dot`))
           }
           if (process.env.SHOTS) await page.screenshot({ path: path.join(process.env.SHOTS, label.replace(/\W+/g, '-') + '.png') })
           console.log(`PASS ${label} (${rest.length} dots)`)
         })
       }
+
+    // Picked tabs in the phone tab row (Ctrl+click, at 390 px with a mouse): the open tab is tinted over its pill (the
+    // page), the other over the sidebar.
+    for (const look of SPLITS.map(custom)) for (const stack of [false, true]) {
+      const label = `picked tabs 390 px ${lookName(look)}${stack ? ' in a stack' : ''}`
+      await withPage({ width: 390, height: 844, touch: false }, async page => {
+        await openPage(page, origin, stack ? JSON.parse(JSON.stringify(stacked)) : fixture.sessions, 'light', { '%1': 'blue', '%2': 'blue', '%3': 'red' }, look)
+        await page.locator('[role="tab"][data-pane="%2"]:visible').first().click({ modifiers: ['ControlOrMeta'] })
+        await page.mouse.move(1, 1)
+        assert.equal(await page.locator('[role="tab"][data-pane].picked:visible').count(), 2, `${label}: Ctrl+click picks the open tab and %2`)
+        const dots = await dotsOnScreen(page, '[role="tab"][data-pane] .tag-dot')
+        assert.equal(dots.length, 3, `${label}: 3 dots measured`)
+        assertDots(label, dots)
+        console.log(`PASS ${label}`)
+      })
+    }
 
     // The chosen swatch of the session menu and the tab menu, at 320 px (a sheet) and 1280 px (a popover): on hover and on
     // keyboard focus it keeps its fill, and its tick reads on it (3:1). The same for "No color", whose tick is --muted.

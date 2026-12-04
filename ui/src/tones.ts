@@ -47,12 +47,18 @@ export const markTone = (colour: string, surfaces: string[]) =>
 
 /** The tints that rows paint over the sidebar (App.css .picked and .drop-over, HelperTabs.css .task-row.needs.child). */
 export const MARK_TINTS = { picked: 0.14, drop: 0.12, needs: 0.13 }
-export type MarkGround = 'page' | 'sidebar' | 'hover' | 'picked' | 'drop' | 'needs'
+/** A tint as the browser paints it: each channel lands on one side of the exact mix (214 or 215 for 214.58), so a mark
+ *  on it must read on both. */
+const blended = (one: string, two: string, share: number) => [Math.floor, Math.ceil].map(round =>
+  '#' + [1, 3, 5].map(at => round(parseInt(one.slice(at, at + 2), 16) * share + parseInt(two.slice(at, at + 2), 16) * (1 - share)).toString(16).padStart(2, '0')).join(''))
+export type MarkGround = 'page' | 'sidebar' | 'hover' | 'picked' | 'pickedPage' | 'drop' | 'needs'
 /** The grounds a tag dot or swatch sits on in a layout theme, each with the colours it must read on. A swatch is on the
- *  page ground (a dialog), and its tick is --bg, so the page ground holds --bg. */
+ *  page ground (a dialog), and its tick is --bg, so the page ground holds --bg. A picked tab is tinted over the sidebar,
+ *  or over the page when it is the open tab on its pill. */
 export const markGrounds = (t: { bg: string; surface: string; sidebar: string; hover: string; accent: string; attention: string }): Record<MarkGround, string[]> => ({
   page: [t.bg, t.surface], sidebar: [t.sidebar], hover: [t.hover],
-  picked: [mix(t.accent, t.sidebar, MARK_TINTS.picked)], drop: [mix(t.accent, t.sidebar, MARK_TINTS.drop)], needs: [mix(t.attention, t.sidebar, MARK_TINTS.needs)],
+  picked: blended(t.accent, t.sidebar, MARK_TINTS.picked), pickedPage: blended(t.accent, t.bg, MARK_TINTS.picked),
+  drop: blended(t.accent, t.sidebar, MARK_TINTS.drop), needs: blended(t.attention, t.sidebar, MARK_TINTS.needs),
 })
 /** A tag colour's tone on each ground. It keeps one tone on all grounds when one reaches 3:1 on every ground. Else each
  *  ground gets the nearest tone that reaches 3:1 on that ground alone: a white page and a #555555 sidebar have no common

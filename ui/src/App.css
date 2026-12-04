@@ -2137,7 +2137,6 @@ button.live-chip:active { background: var(--line); }
    outrank .color-swatch: the tick then read at 1.18:1 (test_tab_colour_ui.cjs). This rule outranks button:hover; the
    popover's focus rule leaves swatches out. */
 .color-row > button.color-swatch:not(.none) { background: var(--tag); }
-.color-swatch:where(:hover:not([aria-checked="true"], :disabled)) { outline: 2px solid var(--line); outline-offset: 2px; }
 .color-swatch[aria-checked="true"] { outline: 2px solid var(--tag, var(--muted)); outline-offset: 2px; }
 .color-swatch:focus-visible { outline: 2px solid var(--focus, var(--accent)); outline-offset: 2px; }
 .picker-space { display: inline-block; width: 18px; flex-shrink: 0; }
