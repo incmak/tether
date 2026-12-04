@@ -269,6 +269,11 @@ also accept a clean merge of remote `main` into that commit; a tag push and auto
 pushes pass. Any lookup error refuses. Add `--uninstall` to remove the block.
 All agents run as one OS user, so `git push --no-verify` still bypasses the gate: it guards against mistakes and races.
 
+The leak check blocks pushes with secrets, private text, or an unexpected author or committer email.
+Install it from the main checkout with `python3 server/leak_gate.py install-hook`.
+Set `tether.pushEmail` in local Git config to the one allowed email address.
+Add one `tether.leakPattern` value for each private regular expression.
+
 The gate compares possible cleanup results for `#` and any single configured comment character. If the results
 disagree, the gate lets the commit through and records `unknown` with reason `cleanup`. It also records `unknown`
 when the result is `would_block` but any raw message line is a valid stamp or starts with `fixup! `, `squash! `
