@@ -902,9 +902,9 @@ test('Reminders in Chromium', async t => {
   })
 
   for (const [mode, width, zone, when, shownAt, label, browserZone] of [
-    ['quick pick', 320, 'America/New_York', '2027-03-14T10:00', '2027-03-14T14:00:00Z', 'Sun 14 Mar 2027, 10:00 UTC-04:00'],
-    ['typed Add', 1280, 'America/New_York', '2027-03-14T02:30', '2027-03-14T07:30:00Z', 'Sun 14 Mar 2027, 03:30 UTC-04:00'],
-    ['typed Edit', 320, 'America/New_York', '2027-03-14T02:30', '2027-03-14T07:30:00Z', 'Sun 14 Mar 2027, 03:30 UTC-04:00'],
+    ['quick pick', 320, 'America/New_York', '2026-03-08T10:00', '2026-03-08T14:00:00Z', 'Sun 8 Mar 2026, 10:00 UTC-04:00'],
+    ['typed Add', 1280, 'America/New_York', '2026-03-08T02:30', '2026-03-08T07:30:00Z', 'Sun 8 Mar 2026, 03:30 UTC-04:00'],
+    ['typed Edit', 320, 'America/New_York', '2026-03-08T02:30', '2026-03-08T07:30:00Z', 'Sun 8 Mar 2026, 03:30 UTC-04:00'],
     ['typed Add', 320, 'America/Havana', '2027-03-14T00:30', '2027-03-14T05:30:00Z', 'Sun 14 Mar 2027, 01:30 UTC-04:00',
       { before: 'Etc/GMT+5', after: 'Etc/GMT+4', transition: Date.parse('2027-03-14T05:00:00Z') }],
     ['typed Add', 1280, 'America/Havana', '2026-11-01T01:30', '2026-11-01T06:30:00Z', 'Sun 1 Nov 2026, 01:30 UTC-05:00', 'Etc/GMT+5'],
