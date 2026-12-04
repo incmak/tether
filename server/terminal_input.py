@@ -1550,7 +1550,10 @@ def _live_status(entry, run, screen, login_screen=None, styled_screen=None, *, p
         working = transcript_busy(entry.get('transcript'))
     elif entry['agent'] == 'antigravity':
         report = current_report(entry)
-        working = report.get('agent_state') in BUSY_STATES
+        # The hook report and agy's own status row on the composer (B579). Reply text can quote the row, so the
+        # reader refuses unknown screens and only an unindented spinner row on the top rule counts.
+        working = (report.get('agent_state') in BUSY_STATES
+                   or parse_screen(antigravity_screen_working, screen) is True)
         if report.get('tool_confirmation_pending'):
             return {'state': 'Approval', 'approval': {'id': None, 'text': screen.strip(), 'actionable': False}}
     else:
@@ -1848,6 +1851,49 @@ def antigravity_input_box(lines):
     if not completion and (any(line.startswith('>') for line in below) or INPUT_HINT.search(joined_lines(below))):
         return None
     return start, end
+
+
+AGY_STATUS_ROW = detection_rules.pattern('antigravity', 'AGY_STATUS_ROW')
+AGY_STATUS_TIP = detection_rules.pattern('antigravity', 'AGY_STATUS_TIP')
+AGY_QUEUED_LAST = detection_rules.pattern('antigravity', 'AGY_QUEUED_LAST')
+AGY_TASK_ROW = detection_rules.pattern('antigravity', 'AGY_TASK_ROW')
+AGY_FOOTER = detection_rules.pattern('antigravity', 'AGY_FOOTER')
+
+
+def antigravity_screen_working(plain_screen):
+    """Read Antigravity's status row or return None if the composer is hidden or unknown."""
+    rows = [row.rstrip() for row in plain_screen.splitlines()]
+    while rows and not rows[-1]:
+        rows.pop()
+    if not rows:
+        return None
+    if not re.fullmatch(r'─{3,}', rows[-1]):
+        if not AGY_FOOTER.fullmatch(rows[-1]):
+            return None
+        rows.pop()
+    if not rows or not re.fullmatch(r'─{3,}', rows[-1]):
+        return None
+    rule = rows[-1]
+    index = len(rows) - 2
+    if index >= 0 and AGY_TASK_ROW.match(rows[index]):
+        while index >= 0 and AGY_TASK_ROW.match(rows[index]):
+            index -= 1
+        if index < 0 or rows[index] != rule:
+            return None
+        index -= 1
+    while index >= 0 and (not rows[index] or rows[index].startswith('  ')):
+        index -= 1
+    if index < 1 or not re.match(r'^>(?: |$)', rows[index]) or rows[index - 1] != rule:
+        return None
+
+    # Replies can quote the status row. Only the column-0 row on the composer counts (B579).
+    index -= 2
+    if index >= 0 and AGY_QUEUED_LAST.match(rows[index]):
+        while index >= 0 and rows[index].startswith('▸ '):
+            index -= 1
+    while index >= 0 and AGY_STATUS_TIP.match(rows[index]):
+        index -= 1
+    return index >= 0 and AGY_STATUS_ROW.match(rows[index]) is not None
 
 
 def _unverified_restart_prompt(entry):

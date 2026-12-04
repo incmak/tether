@@ -23,7 +23,10 @@ EXPECTED = FIXTURES / 'b818_pane_status.sha256'
 
 def fingerprints():
     """Hash complete JSON results, including None (the parsers refused the frame)."""
-    fixtures = sorted(path for path in FIXTURES.rglob('*') if path.suffix in ('.ansi', '.txt'))
+    # The B818 hash covers the frames that existed before B818. B579's agy 1.5.22 frames came later;
+    # test_agy_working checks them.
+    fixtures = sorted(path for path in FIXTURES.rglob('*') if path.suffix in ('.ansi', '.txt')
+                      and path.parent.name != 'antigravity_1.5.22_working')
     for path in fixtures:
         frame = path.read_text(encoding='utf-8')
 
