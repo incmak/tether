@@ -55,7 +55,8 @@ done
 class PatternTest(unittest.TestCase):
     def test_tailnet_host_boundaries(self):
         for value in ('par' + TAILNET + 'loc', 'resul' + TAILNET + 'work',
-                      'hos' + TAILNET, 'pos' + TAILNET + 'work', 'x' + TAILNET):
+                      'hos' + TAILNET, 'pos' + TAILNET + 'work', 'x' + TAILNET,
+                      'self.' + TAILNET + 'loc', 'x.' + TAILNET + 'work', '/' + TAILNET + 'flix'):
             with self.subTest(value=value):
                 self.assertFalse(leak_gate.matches_private_text(value))
         for value in (f'host.tail1234.{TAILNET}', f'user@x.{TAILNET}', f'https://x.{TAILNET}/chat/',
@@ -123,7 +124,10 @@ class InstallerTest(GitCase):
         original = self.hook.read_bytes()
         self.assertTrue(original.startswith(b'#!/bin/sh\n# >>> Tether review gate'))
         self.install()
-        self.assertTrue(self.hook.read_bytes().startswith(original + START))
+        gate = original.removesuffix(b'# Another check\n')
+        updated = self.hook.read_bytes()
+        self.assertTrue(updated.startswith(gate + START))
+        self.assertTrue(updated.endswith(END + b'# Another check\n'))
         self.assertEqual(self.hook.stat().st_mode & 0o777, 0o751)
         self.install(uninstall=True)
         self.assertEqual(self.hook.read_bytes(), original)
@@ -137,7 +141,8 @@ class InstallerTest(GitCase):
         self.assertNotIn(EMAIL, output)
         self.assertNotIn('acmecorp', output)
         updated = self.hook.read_bytes()
-        self.assertTrue(updated.startswith(prefix + START))
+        self.assertTrue(updated.startswith(b'#!/usr/bin/env bash\n' + START))
+        self.assertTrue(updated.endswith(END + b'# Another check\n'))
         self.assertNotIn(LEGACY.splitlines()[0], updated)
         self.assertEqual(self.git('config', '--local', '--get', 'tether.pushEmail').stdout.strip(), EMAIL)
         self.assertEqual(self.git('config', '--local', '--get-all', 'tether.leakPattern').stdout.splitlines(),
@@ -169,6 +174,17 @@ class InstallerTest(GitCase):
             self.install()
         self.assertEqual(self.hook.read_bytes(), original)
         self.assertEqual((self.repo / '.git' / 'config').read_bytes(), config)
+
+    def test_legacy_term_with_ere_only_syntax_refuses_without_changes(self):
+        for term in (rb'\<word\>', b'[[:alpha:]]x'):
+            with self.subTest(term=term):
+                original = b'#!/bin/bash\n' + LEGACY.replace(b'acmecorp', term, 1)
+                self.put_hook(original)
+                config = (self.repo / '.git' / 'config').read_bytes()
+                with self.assertRaisesRegex(leak_gate.GateRefused, 'ERE-only syntax'):
+                    self.install()
+                self.assertEqual(self.hook.read_bytes(), original)
+                self.assertEqual((self.repo / '.git' / 'config').read_bytes(), config)
 
     def test_conflicting_identity_refuses_without_changes(self):
         original = b'#!/bin/bash\n' + LEGACY
@@ -320,6 +336,20 @@ fi
             hook.write(b'cat > received-refs\n')
         self.push()
         self.assertEqual((self.repo / 'received-refs').read_text(), f'refs/heads/main {tip} refs/heads/main {ZERO}\n')
+
+    def test_check_runs_before_an_early_exit_in_the_hook(self):
+        self.install(uninstall=True)
+        self.put_hook(b'#!/bin/sh\nexit 0\n')
+        self.install()
+        self.commit('Add a host', f'host = "x.{TAILNET}"\n'.encode())
+        self.push(blocked_by='private-looking text:')
+
+    def test_malformed_ref_lines_refuse(self):
+        tip = self.commit('Add ordinary text')
+        for line in (f'local {tip} remote', f'local {tip} remote {"g" * 40}', f'local {tip[:39]} remote {ZERO}'):
+            with self.subTest(line=line), redirect_stderr(io.StringIO()) as errors:
+                self.assertEqual(leak_gate.pre_push(self.repo, [line]), 1)
+                self.assertIn('pre-push ref line', errors.getvalue())
 
     def test_missing_gitleaks_refuses(self):
         tip = self.commit('Add ordinary text')

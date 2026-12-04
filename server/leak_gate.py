@@ -22,6 +22,7 @@ _PATTERN_KEY = 'tether.leakPattern'
 _OBJECT_ID = re.compile(r'[0-9a-f]{40}|[0-9a-f]{64}')
 _HOOK_START = b'# >>> Tether leak check >>>'
 _HOOK_END = b'# <<< Tether leak check <<<'
+_REVIEW_GATE_END = b'# <<< Tether review gate <<<'
 _LEGACY = rb'''# Blocks a push to the public repo when the new commits hold secrets, private text, or a non-noreply identity.
 set -euo pipefail
 OK_EMAIL=
@@ -180,9 +181,19 @@ def _hook_contents(original, gate, python, uninstall):
         interpreter = words[0].rsplit(b'/', 1)[-1] if words else b''
         if interpreter not in shells and not (interpreter == b'env' and shells.intersection(words[1:])):
             raise GateRefused('The pre-push hook must use a shell to run the leak check.')
-    if contents and not contents.endswith(b'\n'):
-        contents += b'\n'
-    return contents + _hook_block(gate, python)
+    # Run before any other hook code: an earlier exit, exec or stdin read would skip the check.
+    # The review gate block keeps its place first, so its stdin handoff stays intact.
+    lines = contents.splitlines(keepends=True)
+    if lines and not lines[-1].endswith(b'\n'):
+        lines[-1] += b'\n'
+    gate_ends = [i for i, line in enumerate(lines) if line.removesuffix(b'\n') == _REVIEW_GATE_END]
+    if len(gate_ends) > 1:
+        raise GateRefused('The pre-push hook has more than one review gate block.')
+    if gate_ends:
+        at = gate_ends[0] + 1
+    else:
+        at = 1 if lines and lines[0].startswith(b'#!') else 0
+    return b''.join(lines[:at]) + _hook_block(gate, python) + b''.join(lines[at:])
 
 
 def _split_alternatives(pattern):
@@ -214,6 +225,9 @@ def _legacy_config(original):
         raise GateRefused('The legacy block differs from the known version.')
     terms = tuple(term for term in _split_alternatives(pattern[1]) if term not in _LEGACY_GENERIC)
     for term in terms:
+        # GNU ERE word anchors and POSIX classes compile in Python but mean something else there.
+        if re.search(rb'\\[<>]|\[[.:=]', term):
+            raise GateRefused('A legacy LEAK_RE term uses ERE-only syntax. Rewrite it as a Python regex first.')
         try:
             re.compile(term.decode(errors='replace'), re.IGNORECASE)
         except (re.error, OverflowError, RecursionError):
