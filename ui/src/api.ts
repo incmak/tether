@@ -351,14 +351,8 @@ export interface CenterRow { name: string; truncated: boolean; mark: string; sta
 export interface CommandCenter { state: 'list' | 'help' | 'locked'; group: string | null; filters: { name: string; count: number; selected: boolean }[]
   /** title, count and total are null for rows whose group header is scrolled above the pane. */
   sections: { title: string | null; count: number | null; total: number | null; rows: CenterRow[] }[]; more_above: boolean; more_below: boolean; show_more: { selected: boolean; loading: boolean } | null
-  /** identity: a hash of the title, Project, Branch and other fields: the task the details pane shows. */
-  details: { title: string; status: string | null; fields: { label: string; value: string }[]; blocks: { label: string; text: string }[]; identity: string } | null
-  back: boolean; digest: string; message: string | null }
-export type CenterTarget = { section: string | null; name: string; occurrence: number }
-/** The card sends only arrow keys: select and scroll. The other keys are the terminal view's (B832 round 15). */
-export type CenterAction = { action: 'select'; row: CenterTarget } | { action: 'scroll'; direction: 'Up' | 'Down' }
-/** The server refuses an action when the screen is no longer in this state. */
-export type CenterRequest = CenterAction & { state: CommandCenter['state'] }
+  details: { title: string; status: string | null; fields: { label: string; value: string }[]; blocks: { label: string; text: string }[] } | null
+  back: boolean; message: string | null }
 export interface Attention { id: string; text: string; reason: 'menu' | 'prompt' | 'no-input-box' | 'panel' | 'picker' | 'info' | 'permissions' | 'side' | 'dialog' | 'command-center'; permissions?: PermissionsDialog; dialog?: ClaudeDialog; center?: CommandCenter;
   menu_verified?: false | string;
   /** reason 'side' (Claude's /btw): pending = no answer yet, markdown = text is the raw Markdown answer, fork = the fork key is offered. */

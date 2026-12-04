@@ -1,6 +1,5 @@
 import unittest_isolated  # noqa: F401
 
-from collections import deque
 import hashlib
 import io
 import json
@@ -8,8 +7,6 @@ import os
 from pathlib import Path
 import re
 import tempfile
-import threading
-import time
 from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
@@ -28,8 +25,7 @@ ENTRY = {'id': '%832', 'agent': 'codex', 'agent_version': '0.172.0', 'thread': '
 REPLY = {'section': '/tmp/agent-00000/s/000000000000/scratchpad/b832-codex/', 'name': 'Reply ready', 'occurrence': 0}
 ASSESS = {'section': '~/apps/tether', 'name': 'Assess agent decision evidence', 'occurrence': 0}
 DIVIDER = '\x1b[2m│\x1b[0m'
-ARROW_ONLY_REFUSAL = ('Tether sends only arrow keys here: another terminal client could change the screen before '
-                      'a key arrives. Use the terminal view. (Codex 0.172.0)')
+
 
 
 def frame(stem):
@@ -38,22 +34,6 @@ def frame(stem):
 
 def complete_frame(stem):
     return frame(stem).replace('Show more', ' ' * len('Show more'))
-
-
-def selected(styled, title, occurrence=0):
-    """Move the fixture's Show more cursor to an unselected task in its left pane."""
-    lines = styled.splitlines()
-    candidates = []
-    for index, line in enumerate(lines):
-        left, divider, right = line.partition(DIVIDER)
-        plain = prompt_actions.plain(left)
-        if plain.startswith('  ›   Show more'):
-            lines[index] = '  ' + plain[2:].replace('›', ' ', 1) + divider + right
-        if re.match(r'    [○●] ' + re.escape(title) + r'(?: |$)', plain):
-            candidates.append((index, plain, divider, right))
-    index, plain, divider, right = candidates[occurrence]
-    lines[index] = '  \x1b[1;7m›' + plain[3:] + '\x1b[0m' + divider + right
-    return '\n'.join(lines)
 
 
 class ParseTests(unittest.TestCase):
@@ -249,16 +229,31 @@ class ParseTests(unittest.TestCase):
         self.assertEqual(center.parse(styled.replace('~/apps/tether  9', '~/apps/tether  8', 1))
                          ['sections'][0]['count'], 8)
 
-    def test_digest_tracks_order_without_following_cursor_or_clock(self):
+    def test_rows_preserve_order_cursor_and_clock(self):
+        def rows(styled):
+            return [row for section in center.parse(styled)['sections'] for row in section['rows']]
+
         styled = frame('all_120')
-        digest = center.parse(styled)['digest']
-        self.assertEqual(digest, center.parse(styled.replace('8s ago', '9s ago'))['digest'])
-        self.assertEqual(digest, center.parse(styled.replace('      now', 'yesterday', 1))['digest'])
-        self.assertEqual(digest, center.parse(frame('cursor_up2_120'))['digest'])
-        self.assertEqual(digest, center.parse(frame('cursor_show_more_120'))['digest'])
+        original = rows(styled)
+        for old, new in (('8s ago', '9s ago'), ('now', 'yesterday')):
+            with self.subTest(updated=new):
+                tick = rows(styled.replace(old.rjust(9), new.rjust(9), 1))
+                index = next(i for i, row in enumerate(original) if row['updated'] == old)
+                expected = original.copy()
+                expected[index] = dict(original[index], updated=new)
+                self.assertEqual(tick, expected)
+
+        for stem, marked in (('cursor_up2_120', ASSESS['name']), ('cursor_show_more_120', None)):
+            with self.subTest(stem=stem):
+                moved = rows(frame(stem))
+                self.assertEqual([row['name'] for row in moved], [row['name'] for row in original])
+                self.assertEqual([row['name'] for row in moved if row['selected']], [marked] if marked else [])
+
         lines = styled.splitlines()
         lines[8], lines[9] = lines[9], lines[8]
-        self.assertNotEqual(digest, center.parse('\n'.join(lines))['digest'])
+        reordered = [row['name'] for row in original]
+        reordered[3], reordered[4] = reordered[4], reordered[3]
+        self.assertEqual([row['name'] for row in rows('\n'.join(lines))], reordered)
 
     def test_read_uses_memo_and_limits_refusal_logs(self):
         styled = frame('all_120')
@@ -410,141 +405,6 @@ class StatusTests(unittest.TestCase):
         run.assert_not_called()
 
 
-class Replay:
-    def __init__(self, *frames, copy_mode_after=None):
-        self.frames = deque(frames)
-        self.current = None
-        self.keys = []
-        self.guarded_keys = []
-        self.copy_mode_after = copy_mode_after
-        self.captures = 0
-
-    def __call__(self, command, **kwargs):
-        assert command[0] == paths.TMUX
-        if command[1:] == ['capture-pane', '-p', '-e', '-t', ENTRY['id']]:
-            self.captures += 1
-            if self.frames:
-                self.current = self.frames.popleft()
-            assert self.current is not None
-            return SimpleNamespace(stdout=self.current)
-        pane = ENTRY['id']
-        assert command[1:-1] == ['if-shell', '-F', '-t', pane, '#{pane_in_mode}', 'display-message -p in-mode'], command
-        send = command[-1].split()
-        assert send[:3] == ['send-keys', '-t', pane] and len(send) == 4, command
-        key = send[-1]
-        self.guarded_keys.append(key)
-        if len(self.keys) == self.copy_mode_after:
-            return SimpleNamespace(stdout='in-mode\n')
-        self.keys.append(key)
-        return SimpleNamespace(stdout='')
-
-
-class ActionTests(unittest.TestCase):
-    def action(self, replay, action, state='list', entry=ENTRY, **fields):
-        center.act(entry, dict(state=state, action=action, **fields), run=replay, sleep=lambda _: None)
-
-    def test_select_moves_down_across_groups_and_waits_out_a_tick(self):
-        start = selected(frame('cursor_show_more_120'), 'Review evidence and decide')
-        replay = Replay(start, start.replace('35s ago', '36s ago'), frame('cursor_up2_120'), frame('all_120'))
-        self.action(replay, 'select', row=REPLY, digest='0' * 64)
-        self.assertEqual(replay.keys, ['Down', 'Down'])
-        self.assertEqual(replay.captures, 4)
-
-    def test_select_uses_occurrence_when_moving_up(self):
-        original = frame('working_120')
-        title = 'Read and implement the spec in /srv/work/apps…'
-        start = selected(original, 'Review B805 Claude canary')
-        target_frame = selected(original, title, occurrence=1)
-        replay = Replay(start, target_frame)
-        self.action(replay, 'select', row=dict(section='~/apps/tether', name=title, occurrence=1))
-        self.assertEqual(replay.keys, ['Up'])
-
-    def test_select_refuses_when_target_vanishes(self):
-        replay = Replay(frame('cursor_up2_120'), frame('filter_inactive_120'))
-        with self.assertRaisesRegex(center.Changed, r'Pick the task again.*Codex 0\.172\.0'):
-            self.action(replay, 'select', row=REPLY)
-        self.assertEqual(replay.keys, ['Down'])
-
-    def test_non_arrow_actions_refuse_before_capturing_or_sending(self):
-        cases = (
-            ('open', 'list', 'all_120', {'row': REPLY}, ()),
-            ('open', 'list', 'loading_more_120', {'row': dict(REPLY, name='Reply fixture')}, ()),
-            ('new', 'list', 'cursor_up2_120', {'folder': '/srv/work/apps/tether'}, ()),
-            ('more', 'list', 'cursor_show_more_120', {}, ()),
-            ('more', 'list', 'loading_more_120', {}, ()),
-            ('filter', 'list', 'all_120', {'name': 'Inactive'}, ('filter_inactive_120',)),
-            ('group', 'list', 'all_120', {}, ('group_directory_scrolled_120',)),
-            ('back', 'list', 'all_120', {}, ('chat_after_new_120',)),
-            ('close', 'help', 'help_120', {}, ('all_120',)),
-            ('fork', 'locked', 'thread_locked_120', {}, ()),
-            ('retry', 'locked', 'thread_locked_120', {}, ('thread_locked_120',)),
-            ('center', 'locked', 'thread_locked_120', {}, ('all_120',)),
-        )
-        self.assertEqual({case[0] for case in cases}, center.ACTIONS - {'select', 'scroll'})
-        for action, state, screen, fields, after in cases:
-            with self.subTest(action=action, screen=screen):
-                before = frame(screen)
-                body = dict(session=ENTRY['id'], thread=ENTRY['thread'], action=action, state=state,
-                            digest=center.parse(before)['digest'], **fields)
-                center.validate(body)
-                replay = Replay(before, *(frame(stem) for stem in after))
-                with self.assertRaises(center.Changed) as exc:
-                    center.act(ENTRY, body, run=replay, sleep=lambda _: None)
-                self.assertEqual(str(exc.exception), ARROW_ONLY_REFUSAL)
-                self.assertEqual((replay.guarded_keys, replay.keys, replay.captures), ([], [], 0))
-
-    def test_select_and_scroll_send_only_up_and_down(self):
-        select = Replay(frame('cursor_up2_120'), frame('all_120'))
-        self.action(select, 'select', row=REPLY)
-        edge = frame('scroll_edge_120')
-        scroll = Replay(edge, edge, frame('scroll_after_up_120'))
-        self.action(scroll, 'scroll', direction='Up')
-        self.assertEqual(set(select.guarded_keys + scroll.guarded_keys), {'Up', 'Down'})
-
-    def test_scroll_rejects_non_arrow_direction_before_capture(self):
-        replay = Replay(frame('scroll_edge_120'))
-        with self.assertRaisesRegex(center.Changed, 'Choose a scroll direction'):
-            self.action(replay, 'scroll', direction='Enter')
-        self.assertEqual((replay.guarded_keys, replay.captures), ([], 0))
-
-    def test_scroll_marks_the_edge_row_then_moves_past_it(self):
-        # Live 0.172.0: the cursor on the top visible row of a scrolled list, then one Up shows the row above it.
-        edge, after = frame('scroll_edge_120'), frame('scroll_after_up_120')
-        replay = Replay(edge, edge, after)
-        self.action(replay, 'scroll', direction='Up')
-        self.assertEqual(replay.keys, ['Up'])
-        # A wrap to the other end of the list (the cursor on Show more) is not a scroll.
-        replay = Replay(edge, edge, *[frame('scrolled_headless_120')] * center.SETTLE)
-        with self.assertRaisesRegex(center.Changed, 'Could not confirm'):
-            self.action(replay, 'scroll', direction='Up')
-        self.assertEqual(replay.keys, ['Up'])
-        # No marker, no key: the top of an unscrolled list would wrap.
-        replay = Replay(frame('all_120'))
-        with self.assertRaisesRegex(center.Changed, 'no more tasks'):
-            self.action(replay, 'scroll', direction='Up')
-        self.assertEqual(replay.keys, [])
-
-    def test_copy_mode_before_second_key_stops_the_action(self):
-        start = selected(frame('cursor_show_more_120'), 'Review evidence and decide')
-        replay = Replay(start, frame('cursor_up2_120'), frame('all_120'), copy_mode_after=1)
-        with self.assertRaisesRegex(center.Changed, 'The terminal is in copy mode. Leave it, then try again'):
-            self.action(replay, 'select', row=REPLY)
-        self.assertEqual(replay.guarded_keys, ['Down', 'Down'])
-        self.assertEqual(replay.keys, ['Down'])
-
-    def test_arrow_actions_refuse_wrong_state_or_unrecognized_screen(self):
-        for screen, state, version, message in (
-            ('help_120', 'list', '0.173.0', r'command center changed.*Codex 0\.173\.0.*checked against Codex 0\.172\.0'),
-            ('narrow_60', 'list', None, r'did not match.*this Codex version.*checked against Codex 0\.172\.0'),
-            ('thread_locked_120', 'locked', '0.172.0', r'does not offer.*Codex 0\.172\.0'),
-        ):
-            with self.subTest(screen=screen), patch.object(terminal_input, '_codex_package_version', return_value=None):
-                replay = Replay(frame(screen))
-                with self.assertRaisesRegex(center.Changed, message):
-                    self.action(replay, 'select', state, entry=dict(ENTRY, agent_version=version), row=REPLY)
-                self.assertEqual(replay.keys, [])
-
-
 class VersionTests(unittest.TestCase):
     """A Codex tab with no conversation has no transcript: the refusal still names the version (B832 live check)."""
 
@@ -574,125 +434,28 @@ class VersionTests(unittest.TestCase):
             self.assertIsNone(terminal_input._agent_version(entry))
 
 
-class VerifyTests(unittest.TestCase):
-    """The route proves the process and pane, not a conversation: the command center shows none (B832 live check)."""
+class ReadOnlyTests(unittest.TestCase):
+    def test_module_has_no_send_function(self):
+        self.assertFalse(hasattr(center, 'act'))
+        source = Path(center.__file__).read_text(encoding='utf-8')
+        self.assertNotIn('send-keys', source)
+        self.assertNotIn('send_keys', source)
 
-    def check(self, *, conversation, pane_root='1', mode='0'):
-        entry = dict(ENTRY, owner_pid=1, process_start=5)
-        run = Mock(return_value=SimpleNamespace(stdout=f'{pane_root}\tnode\t{mode}\n'))
-        with patch.object(terminal_input.detection_rules, 'available', return_value=True), \
-                patch.object(terminal_input.procinfo, 'comm', return_value='codex'), \
-                patch.object(terminal_input, 'process_start', return_value=5), \
-                patch.object(terminal_input, 'verify_codex', side_effect=RuntimeError('title')) as codex:
-            terminal_input.verify(entry, run, conversation=conversation)
-        return codex
-
-    def test_command_center_skips_only_the_conversation_proof(self):
-        self.assertFalse(self.check(conversation=False).called)
-        with self.assertRaisesRegex(RuntimeError, 'title'):
-            self.check(conversation=True)
-
-    def test_command_center_still_checks_the_pane(self):
-        with self.assertRaisesRegex(RuntimeError, 'Return to the agent prompt'):
-            self.check(conversation=False, mode='1')  # copy mode
-
-
-class RouteTests(unittest.TestCase):
-    def post(self, *, entry=ENTRY, failure=None, headers=None, denied=False, replay=None, **body):
-        request = {'session': ENTRY['id'], 'thread': ENTRY['thread'], 'action': 'select', 'state': 'list', **body}
-        if request['action'] == 'select':
-            request.setdefault('row', REPLY)
-        payload = json.dumps(request).encode()
-        handler = object.__new__(server.Handler)
-        handler.path = '/mobile/api/command-center'
-        handler.rfile = io.BytesIO(payload)
-        handler.headers = {'Host': 'phone.test', 'Origin': 'http://phone.test', 'X-Codex-Mobile': '1',
-                           'Content-Length': str(len(payload)), **(headers or {})}
-        handler.respond = Mock()
-        handler.deny = Mock(return_value=denied)
-        lock = threading.Lock()
-        calls = []
-        actual_act = center.act
-
-        def initial_sessions():
-            self.assertFalse(lock.locked())
-            return [entry]
-
-        def verify(config, *, conversation=True):
-            self.assertTrue(lock.locked())
-            self.assertEqual(config, entry)
-            self.assertFalse(conversation)  # a pane on the command center has no conversation to prove
-            calls.append('verify')
-
-        def act(config, supplied):
-            self.assertTrue(lock.locked())
-            self.assertEqual(config, entry)
-            self.assertEqual(supplied, json.loads(payload))
-            calls.append('act')
-            if failure:
-                raise failure
-            if replay is not None:
-                actual_act(config, supplied, run=replay, sleep=lambda _: None)
-
-        with patch.object(server, 'current_sessions', initial_sessions), patch.object(server, 'verify', verify), \
-                patch.object(server, 'SEND_LOCK', lock), patch.object(center, 'act', act):
-            handler.do_POST()
-        handler.deny.assert_called_once()
-        return handler.respond.call_args.args if handler.respond.called else None, calls
-
-    def test_strict_validation(self):
-        for body in (
-            {'action': []}, {'action': 'x'}, {'state': 'unknown'}, {'session': None}, {'session': '%8\n'},
-            {'thread': 'thread\x85'}, {'action': 'filter', 'name': 'Ready\x1b'}, {'name': 'Ready'},
-            {'digest': 'z' * 64}, {'digest': None}, {'action': 'open', 'row': []},
-            {'action': 'open', 'row': REPLY, 'identity': 'z' * 64},
-            {'action': 'open', 'row': REPLY, 'identity': 64},
-            {'action': 'open', 'row': REPLY, 'identity': None},
-            {'action': 'select', 'row': REPLY, 'identity': None},
-            {'action': 'new', 'identity': None, 'folder': None},
-            {'action': 'new'}, {'action': 'new', 'folder': []},
-            *({'action': 'new', 'folder': folder} for folder in (None, '', '  ', '/srv/work\x85', '/srv/work\ud800')),
-            {'action': 'open', 'row': REPLY, 'folder': None},
-            {'action': 'select', 'row': dict(REPLY, occurrence=True)},
-            {'action': 'select', 'row': dict(REPLY, occurrence=-1)},
-            {'action': 'select', 'row': dict(REPLY, section='\x1b')},
-            {'action': 'select', 'row': dict(REPLY, name='ready\x00')},
-            {'action': 'select', 'row': dict(REPLY, other='x')},
-            {'action': 'scroll', 'direction': 'Enter'},
-        ):
-            with self.subTest(body=body):
-                response, calls = self.post(**body)
-                self.assertEqual(response[0], 400)
-                self.assertEqual(calls, [])
-
-    def test_legacy_non_arrow_payloads_return_conflict(self):
-        for body in (
-            {'action': 'open', 'row': REPLY, 'digest': '0' * 64},
-            {'action': 'open', 'row': REPLY, 'digest': '0' * 64, 'identity': None},
-            {'action': 'open', 'row': REPLY, 'digest': 'aF' * 32, 'identity': 'aF' * 32},
-            {'action': 'new', 'folder': '/srv/work'},
-            {'action': 'fork', 'state': 'locked'},
-            {'action': 'retry', 'state': 'locked'},
-        ):
-            with self.subTest(body=body):
-                replay = Replay()
-                self.assertEqual(self.post(replay=replay, **body),
-                                 ((409, {'error': ARROW_ONLY_REFUSAL}), ['verify', 'act']))
-                self.assertEqual((replay.guarded_keys, replay.captures), ([], 0))
-
-    def test_auth_origin_header_pane_agent_and_thread(self):
-        self.assertEqual(self.post(denied=True), (None, []))
-        for headers in ({'Origin': 'http://outside.test'}, {'X-Codex-Mobile': ''}):
-            response, calls = self.post(headers=headers)
-            self.assertEqual(response[0], 403)
-            self.assertEqual(calls, [])
-        for options, status in (({'entry': dict(ENTRY, agent='claude')}, 400),
-                                ({'thread': 'stale'}, 409), ({'entry': dict(ENTRY, writable=False)}, 503)):
-            response, calls = self.post(**options)
-            self.assertEqual(response[0], status)
-            self.assertEqual(calls, [])
-
-    def test_success_and_changed_mapping(self):
-        self.assertEqual(self.post(), ((200, {'accepted': True}), ['verify', 'act']))
-        reason = 'The task list changed. Use the terminal view for Codex 0.172.0.'
-        self.assertEqual(self.post(failure=center.Changed(reason)), ((409, {'error': reason}), ['verify', 'act']))
+    def test_removed_post_route_returns_not_found(self):
+        for action in ({'action': 'select', 'row': None}, {'action': 'scroll', 'direction': 'Down'}):
+            with self.subTest(action=action['action']):
+                payload = json.dumps({
+                    'session': ENTRY['id'], 'thread': ENTRY['thread'], 'state': 'list',
+                    'digest': '0' * 64, **action,
+                }).encode()
+                handler = object.__new__(server.Handler)
+                handler.path = '/mobile/api/command-center'
+                handler.rfile = io.BytesIO(payload)
+                handler.headers = {'Host': 'phone.test', 'Origin': 'http://phone.test', 'X-Codex-Mobile': '1',
+                                   'Content-Length': str(len(payload))}
+                handler.respond = Mock()
+                handler.deny = Mock(return_value=False)
+                with patch.object(server, 'choose', side_effect=AssertionError('Unknown route chose a pane')):
+                    handler.do_POST()
+                handler.respond.assert_called_once_with(404, {'error': 'Not found'})
+                handler.deny.assert_not_called()

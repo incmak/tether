@@ -1,17 +1,13 @@
-"""Read Codex's agent command center and drive only the verified screen."""
+"""Read Codex's agent command center screen."""
 from collections import Counter
 import hashlib
 import json
 import re
-import subprocess
 import sys
 import threading
-import time
-import unicodedata
 
 import choice_state
 import detection_rules
-import paths
 import prompt_actions
 import terminal_input
 
@@ -20,18 +16,10 @@ TITLE = 'Agent command center'
 LOCK_TEXT = 'This conversation is open in another app'
 LOCK_NEXT = 'Close it there and press R to continue here.'
 LOCK_KEYS = '   r retry   f fork   ←/esc command center   ^c/q exit   ^t transcript'
-# tmux cannot check the screen and send a key in one step. On every screen one foreign key can reach, Up and Down
-# only move a cursor or selection, or recall history into an empty composer (AUDIT-keys-r14.md).
-# Enter opens the task under a moved cursor, Tab submits or queues a chat draft, Esc interrupts a running turn,
-# Shift+Tab switches Default/Plan, r can grant an approval, f forks the marked task, and n starts a task in a
-# folder only stored thread data proves. B871 (Open by thread id) and B880 (New/More/Fork binding) bring those
-# controls back through a channel that does not use the screen.
-ARROW_ACTIONS = {'select', 'scroll'}
-ARROW_KEYS = ('Up', 'Down')
+# The card reads the screen and sends nothing. Every key goes through the terminal view.
+# tmux cannot check the screen and send a key in one step. A key's meaning depends on the screen and the live
+# keymap, which /cd can replace. B871 and B880 bring back actions through a channel that does not use the screen.
 FILTER_NAMES = ('All', 'Needs you', 'Working', 'Ready', 'Inactive')
-STATES = {'list', 'help', 'locked'}
-ROW_ACTIONS = {'select', 'open'}
-ACTIONS = ARROW_ACTIONS | {'open', 'new', 'more', 'fork', 'filter', 'group', 'back', 'retry', 'center', 'close'}
 HELP = (
     'Task shortcuts',
     'Navigate Tasks View',
@@ -55,9 +43,6 @@ TASK = detection_rules.pattern('codex', 'CENTER_TASK', groups=3)
 TASK_COLUMNS = detection_rules.pattern('codex', 'CENTER_TASK_COLUMNS', groups=2)
 LOCK = detection_rules.pattern('codex', 'CENTER_LOCK')
 FIELD = re.compile(r'([A-Z][\w /()-]*): (\S.*)')
-HEX_DIGEST = re.compile(r'[a-fA-F0-9]{64}')
-STEP = .15
-SETTLE = 10
 
 _refusals = set()
 _refusal_lock = threading.Lock()
@@ -88,13 +73,8 @@ def _filters(text, styles):
 
 def _frame(state, group=None, filters=None, *, sections=None, more_above=False, more_below=False,
            show_more=None, details=None, back=False, message=None):
-    filters, sections = filters or [], sections or []
-    selected = next((chip['name'] for chip in filters if chip['selected']), None)
-    # The displayed order and names identify the list. Clock ticks and cursor movement do not.
-    layout = [(section['title'], [(row['name'], row['status']) for row in section['rows']]) for section in sections]
-    digest = hashlib.sha256(json.dumps([state, group, selected, layout], ensure_ascii=True).encode()).hexdigest()
-    return dict(state=state, group=group, filters=filters, sections=sections, more_above=more_above,
-                more_below=more_below, show_more=show_more, details=details, back=back, digest=digest, message=message)
+    return dict(state=state, group=group, filters=filters or [], sections=sections or [], more_above=more_above,
+                more_below=more_below, show_more=show_more, details=details, back=back, message=message)
 
 
 def _details(rows):
@@ -315,165 +295,3 @@ def read(entry, styled_screen, *, parse_screen=None):
                 print(f'{name}: agent command center did not match ({result}).{_version_note(version)}',
                       file=sys.stderr, flush=True)
     return None
-
-
-def _clean(text):
-    return isinstance(text, str) and bool(text.strip()) and not any(
-        unicodedata.category(char) in ('Cc', 'Cs') for char in text)
-
-
-def validate(body):
-    """Validate the card payload, including the pane and conversation binding."""
-    action, state = body.get('action'), body.get('state')
-    if not isinstance(action, str) or action not in ACTIONS or not isinstance(state, str) or state not in STATES:
-        raise ValueError('Choose a command center action.')
-    extra = {
-        'open': {'row', 'identity'}, 'select': {'row'}, 'new': {'folder'},
-        'filter': {'name'}, 'scroll': {'direction'},
-    }.get(action, set())
-    if body.keys() - ({'session', 'thread', 'action', 'state', 'digest'} | extra):
-        raise ValueError('Invalid command center request.')
-    session, thread = body.get('session'), body.get('thread')
-    if not isinstance(session, str) or not re.fullmatch(r'%[0-9]+', session) or (thread is not None and not _clean(thread)):
-        raise ValueError('Select a Codex tab.')
-    # Keep validating the older card's payload so act() can return the action refusal.
-    if ('digest' in body or action == 'open') and (not isinstance(body.get('digest'), str) or not HEX_DIGEST.fullmatch(body['digest'])):
-        raise ValueError('Invalid command center digest.')
-    identity = body.get('identity')
-    if action == 'open' and identity is not None and (not isinstance(identity, str) or not HEX_DIGEST.fullmatch(identity)):
-        raise ValueError('Invalid command center identity.')
-    if action == 'new' and not _clean(body.get('folder')):
-        raise ValueError('Check the folder on the New button.')
-    if action == 'scroll' and body.get('direction') not in ARROW_KEYS:
-        raise ValueError('Choose a scroll direction.')
-    if action == 'filter' and body.get('name') not in FILTER_NAMES:
-        raise ValueError('Choose a command center filter.')
-    if action in ROW_ACTIONS:
-        row = body.get('row')
-        if (not isinstance(row, dict) or row.keys() != {'section', 'name', 'occurrence'}
-                or not (row['section'] is None or _clean(row['section'])) or not _clean(row['name'])
-                or type(row['occurrence']) is not int or row['occurrence'] < 0):
-            raise ValueError('Choose a command center task.')
-
-
-class Changed(RuntimeError):
-    """The requested action could not be verified against the screen."""
-
-
-def _positions(center):
-    """Cursor positions in key order, skipping group headers and blank rows."""
-    positions = [((section['title'], row['name'], row['occurrence']), row['selected'])
-                 for section in center['sections'] for row in section['rows']]
-    if center['show_more'] is not None:
-        positions.append((None, center['show_more']['selected']))
-    return positions
-
-
-def _cursor(positions):
-    return next((index for index, (_, selected) in enumerate(positions) if selected), None)
-
-
-def act(entry, body, run=subprocess.run, sleep=time.sleep):
-    """Run one verified card action. The caller holds SEND_LOCK and has verified the pane."""
-    action = body['action']
-    state = body['state']
-
-    def changed(reason, *, terminal_hint=True):
-        version = terminal_input._agent_version(entry)
-        name = f'Codex {version}' if version else 'this Codex version'
-        suffix = f'Use the terminal view for {name}.' if terminal_hint else f'({name})'
-        return Changed(f'{reason.rstrip(".")}. {suffix}{_version_note(version)}')
-
-    if action not in ARROW_ACTIONS:
-        raise changed('Tether sends only arrow keys here: another terminal client could change the screen before '
-                      'a key arrives. Use the terminal view.', terminal_hint=False)
-    if entry['agent'] != 'codex':
-        raise changed('The agent command center requires a Codex pane')
-    direction = body.get('direction')
-    if action == 'scroll' and direction not in ARROW_KEYS:
-        raise changed('Choose a scroll direction')
-
-    def capture():
-        return run([paths.TMUX, 'capture-pane', '-p', '-e', '-t', entry['id']],
-                   check=True, capture_output=True, text=True, timeout=5).stdout
-
-    def check(result):
-        if isinstance(result, str):
-            raise changed(f'The agent command center did not match what Tether reads ({result})')
-        if state != result['state']:
-            raise changed('The agent command center changed. Review the screen before trying again')
-        return result
-
-    def send_key(key):
-        pane = entry['id']
-        # tmux checks the pane's mode and delivers the key in the same command queue.
-        result = run([paths.TMUX, 'if-shell', '-F', '-t', pane, '#{pane_in_mode}',
-                      'display-message -p in-mode', f'send-keys -t {pane} {key}'],
-                     check=True, capture_output=True, text=True, timeout=5)
-        if result.stdout.strip() == 'in-mode':
-            raise changed('The terminal is in copy mode. Leave it, then try again')
-
-    def step(key, expected):
-        send_key(key)
-        for _ in range(SETTLE):
-            sleep(STEP)
-            result = check(_parse(capture()))
-            if expected(result):
-                return result
-        raise changed('Could not confirm the command center action')
-
-    def move(center, target):
-        def locate(positions):
-            index = next((i for i, (identity, _) in enumerate(positions) if identity == target), None)
-            if index is None:
-                raise changed('The task list changed. Pick the task again.')
-            return index
-
-        limit = len(_positions(center)) + 5
-        for presses in range(limit + 1):
-            positions = _positions(center)
-            at, to = _cursor(positions), locate(positions)
-            if at == to:
-                return
-            if presses == limit:
-                break
-            if at is None:
-                raise changed('The task list cursor is no longer visible')
-            before = positions[at][0]
-
-            def moved(current):
-                positions_now = _positions(current)
-                locate(positions_now)
-                index = _cursor(positions_now)
-                return index is not None and positions_now[index][0] != before
-
-            center = step('Down' if at < to else 'Up', moved)
-        raise changed('Could not move to that task')
-
-    center = check(_parse(capture()))
-    if state != 'list':
-        raise changed('This screen does not offer that command center action')
-    if action == 'scroll':
-        # Rows above or below the visible window: mark the edge row, then one more arrow scrolls the list.
-        positions = [identity for identity, _ in _positions(center) if identity is not None]
-        if not positions or not center['more_above' if direction == 'Up' else 'more_below']:
-            raise changed('There are no more tasks that way')
-        edge = positions[0 if direction == 'Up' else -1]
-        move(center, edge)
-        center = check(_parse(capture()))
-        tasks = [identity for identity, _ in _positions(center) if identity is not None]
-        flag = 'more_above' if direction == 'Up' else 'more_below'
-        # The arrow wraps at the ends of the list, so press it only on the edge row while the list says more is there.
-        if not center[flag] or (edge, True) not in _positions(center) or tasks[0 if direction == 'Up' else -1] != edge:
-            raise changed('The task list changed. Try again.')
-
-        def scrolled(result):
-            rows = [(identity, selected) for identity, selected in _positions(result) if identity is not None]
-            at = next((index for index, (_, selected) in enumerate(rows) if selected), None)
-            # The cursor sits on a new row at the same edge: never on Show more, never back at the other end.
-            return at == (0 if direction == 'Up' else len(rows) - 1) and rows[at][0] != edge
-
-        step(direction, scrolled)
-    else:
-        row = body['row']
-        move(center, (row['section'], row['name'], row['occurrence']))

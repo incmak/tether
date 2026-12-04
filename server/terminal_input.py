@@ -1624,9 +1624,7 @@ class ConversationChanged(RuntimeError):
     pass
 
 
-def verify(entry, run=subprocess.run, *, leave_copy_mode=False, conversation=True):
-    # conversation=False keeps the process, pane and mode checks and skips the proof of which conversation the pane
-    # shows: for keys that act on a screen with no conversation in it (Codex's agent command center).
+def verify(entry, run=subprocess.run, *, leave_copy_mode=False):
     if not detection_rules.available(entry['agent']):
         raise RuntimeError('Tether could not load its prompt rules for this agent. Check the server log.')
     pid = entry['owner_pid']
@@ -1691,7 +1689,7 @@ def verify(entry, run=subprocess.run, *, leave_copy_mode=False, conversation=Tru
                             raise ConversationChanged('The Antigravity conversation changed. Reload its tab.')
                     except (OSError, ValueError):
                         pass
-    elif entry['agent'] == 'codex' and conversation:
+    elif entry['agent'] == 'codex':
         verify_codex(entry, run)
     if scrollback:
         leave_scrollback(entry, run, mode='\t'.join((in_mode, modes[0])))
