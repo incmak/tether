@@ -109,23 +109,25 @@ class ProjectTests(unittest.TestCase):
         self.assertIn('Use your own subagents', text[text.index('## New tabs and reviewers'):text.index('## Backlog')])
         self.assertIn(str(Path(projects.__file__).with_name('agent_tab_cli.py')), text)
         for option in ('--review-it', '--reviews-me', '--agent claude|codex', '--name NAME',
-                       '--cwd DIR', '--worktree BRANCH', '--context', '--owner self|%N', 'stop --worker %N [--reviewer %N]', '`list`',
+                       '--cwd DIR', '--worktree BRANCH', '--context', '--owner self|%N', '`list`',
+                       '`stop --worker %N [--reviewer %N]` ends a review and closes its reviewer;',
+                       '`hold` (same options) pauses requests during a fix and keeps the reviewer;',
+                       '`resume` reviews the work since.', "`list` shows this tab's links.",
                        '`escalate --pane %N` sends a helper tab\'s paused review to Mak.',
                        '`link --worker %N --reviewer %N` makes one open tab review another.', 'Start your review reply with APPROVED when nothing is wrong.',
                        'send --pane %N "text"', 'wait --pane %N [--timeout SECONDS]',
                        'max 600', '3 timeout (still working)', '4 gone', '5 needs_input (with prompt), 6 no_turn (none in 60 s; message may be lost).'):
             self.assertIn(option, text)
         self.assertIn(
-            'not raw tmux. Options: `--review-it` '
-            '(this tab reviews each turn of the new tab), '
-            '`--reviews-me` (the new tab reviews this tab), ', text)
+            'instead of tmux. `--review-it`: review each new tab turn. '
+            '`--reviews-me`: let the new tab review you. ', text)
         self.assertIn("`--stack GOAL` (1–3 words; names the new tab. A helper opens in its owner's stack; `--stack Unstacked` = none)", text)
         self.assertIn(
             'Start your review reply with APPROVED when nothing is wrong. '
             '`send --pane %N "text"` (`-` = stdin) steers a tab you started. '
             '`wait --pane %N [--timeout SECONDS]` (max 600) prints its new reply as JSON. '
             'Exit: 0 finished, 3 timeout (still working), 4 gone, 5 needs_input (with prompt), 6 no_turn (none in 60 s; message may be lost). '
-            'When a tab you started or review is done, save a note in notes/ (what it did, outcome, findings), '
+            'Save worker and review results in notes/ (work, outcome, findings), '
             'then run `close --pane %N`. Busy tabs stay open.', text)
         self.assertIn('Asked to close this tab: run `close --self` (exit 0 = it closes after your reply). '
                       "When this tab's task is finished and verified and your reply ends Needs you: no, run "
