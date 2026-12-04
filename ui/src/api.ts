@@ -182,6 +182,7 @@ export interface ChatMessage {
   images?: number  // Claude: images inside this user message. GET message-image serves them by image_key.
   image_key?: string
   agy_input?: string  // Fingerprint of the native prompt before display formatting.
+  worked_ms?: number  // The last reply of a turn: how long the turn took, from the agent's transcript.
 }
 // Chat data comes from the server and is not trusted. A message needs a role and text to render or to match a send.
 // Its optional fields must have their declared types, or the readers that walk them (tools, members) would throw.
