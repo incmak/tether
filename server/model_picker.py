@@ -5,10 +5,13 @@ Codex a numbered model list followed by a numbered reasoning-level list; Antigra
 slider. This module opens the picker, reads it, moves the selection with arrow keys (checking the screen after every key),
 and always closes it again. Nothing is chosen unless apply() is asked to confirm.
 """
+import json
+import os
 import re
 import subprocess
 import time
 from collections import Counter
+from datetime import datetime
 
 import choice_state
 import detection_rules
@@ -1100,7 +1103,56 @@ def switch_matches(switch_model, model_label):
     return named == picked or (picked == 'default (recommended)' and named.endswith(' (default)'))
 
 
-def confirm_choice(entry, expected, effort, run, sleep, *, active=False, history=''):
+CLAUDE_COMMAND_OUTPUT = re.compile(r'<local-command-stdout>(.*?)</local-command-stdout>', re.S)
+CLAUDE_RECEIPT_SKEW = 0.5  # seconds: the transcript stamps come from the same clock
+
+
+def claude_transcript_mark(entry):
+    """Where the Claude transcript ends now, and when. Claude appends each /model result there as a record of its own
+    (user or system local_command, checked on 2.1.336), so a new record is the receipt. The screen cannot tell: when
+    the picker closes, Claude redraws old receipts from under it before the new one (B891)."""
+    path = entry.get('transcript')
+    if not path:
+        return None
+    try:
+        return {'path': path, 'offset': os.path.getsize(path), 'at': time.time() - CLAUDE_RECEIPT_SKEW}
+    except OSError:
+        return None
+
+
+def claude_transcript_receipt(mark):
+    """The first /model receipt that Claude wrote to the transcript after the mark, or None."""
+    try:
+        with open(mark['path'], 'rb') as stream:
+            stream.seek(mark['offset'])
+            data = stream.read()
+    except OSError:
+        return None
+    for raw in data.split(b'\n')[:-1]:  # the last piece is still being written
+        try:
+            record = json.loads(raw)
+            at = datetime.fromisoformat(record['timestamp'].replace('Z', '+00:00')).timestamp()
+        except (ValueError, TypeError, KeyError, AttributeError):
+            continue
+        if not isinstance(record, dict) or at < mark['at']:
+            continue  # a late record from before the key press, such as the "Kept model" of the last close
+        message = record.get('message')
+        content = message.get('content') if isinstance(message, dict) else record.get('content')
+        if isinstance(content, str):
+            texts = [content]
+        elif isinstance(content, list):
+            texts = [part['text'] for part in content if isinstance(part, dict) and isinstance(part.get('text'), str)]
+        else:
+            texts = []
+        for text in texts:
+            for output in CLAUDE_COMMAND_OUTPUT.findall(text):
+                line = ' '.join(output.replace('`', '').split())
+                if CONFIRMED_MODEL.fullmatch(line):
+                    return line
+    return None
+
+
+def confirm_choice(entry, expected, effort, run, sleep, *, active=False):
     agent = entry['agent']
     before = visible(entry, run)
     if not picker_open(agent, before):
@@ -1122,17 +1174,13 @@ def confirm_choice(entry, expected, effort, run, sleep, *, active=False, history
     if effort and agent != 'codex' and picker_effort(agent, before) != expected['effort']:
         raise PickerError('The effort changed before confirmation. Choose again.')
     previous = Counter(confirmation_lines(before))
-    # The picker covers the bottom rows. When it closes, Claude can redraw an old receipt from under it before the new
-    # one (2.1.336, B891). A line that the screen before the picker already showed as often is that old receipt, unless
-    # it names the chosen model: then it can also be the new receipt whose old twin scrolled off, so it counts.
-    shown = Counter(confirmation_lines(history))
 
     def confirmation(text):
         lines = confirmation_lines(recent(text))
         counts = Counter(confirmation_lines(text))
-        return next((line for line in reversed(lines) if counts[line] > previous[line] and (
-            counts[line] > shown[line] or confirmation_matches(agent, line, model_label, effort=effort))), None)
+        return next((line for line in reversed(lines) if counts[line] > previous[line]), None)
 
+    mark = claude_transcript_mark(entry) if agent == 'claude' else None
     # Claude and Codex use s for this session only, like the page promises.
     press(entry, 'Enter' if agent == 'antigravity' else 's', run=run)
     result = {'applied': True}
@@ -1153,7 +1201,10 @@ def confirm_choice(entry, expected, effort, run, sleep, *, active=False, history
             press(entry, 'Enter', run=run)
             result['note'] = CLAUDE_SWITCH_NOTE
             continue
-        if message := confirmation(screen):
+        message = claude_transcript_receipt(mark) if mark else None
+        if message is None and (message := confirmation(screen)) and mark and CONFIRMED_MODEL.fullmatch(message):
+            message = None  # with a transcript, a receipt on the screen can be an old one that Claude redrew
+        if message:
             if not CONFIRMED_MODEL.fullmatch(message):
                 raise PickerError(f'The terminal said: {message}')
             if not confirmation_matches(agent, message, model_label, effort=effort):
@@ -1171,12 +1222,11 @@ def apply(entry, model, effort=None, confirm=True, run=subprocess.run, sleep=tim
     """Choose a model (and effort) in the picker. With confirm=False the selection is moved and read, then cancelled."""
     if (label is not None and not isinstance(label, str)) or not isinstance(active, bool):
         raise ValueError('Choose a model first.')
-    history = visible(entry, run) if confirm else ''
     open_picker(entry, run, sleep)
     try:
         result = APPLY[entry['agent']](entry, model, effort, run, sleep, label=label, active=active)
         if not confirm:
             return {key: value for key, value in result.items() if key not in ('id', 'model_label', 'kind')}
-        return confirm_choice(entry, result, effort, run, sleep, active=active, history=history)
+        return confirm_choice(entry, result, effort, run, sleep, active=active)
     finally:
         close(entry, run, sleep)

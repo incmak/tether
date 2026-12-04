@@ -1,4 +1,5 @@
 import unittest_isolated  # noqa: F401  (B290: isolate before fixtures)
+import datetime
 import io
 from itertools import count
 import json
@@ -3401,65 +3402,111 @@ class ModelPickerTests(unittest.TestCase):
             model_picker.apply(entry, '1', run=run, sleep=lambda _: None)
         self.assertEqual(keys, ['s', 'Escape', 'Escape'])
 
-    def test_claude_ignores_an_old_receipt_that_the_picker_hid(self):
-        # B891 rerun of the canary (2.1.336): the picker covered "Kept model as Opus 5.5 (default)". When the picker
-        # closed, Claude redrew that old line before the new receipt, and Tether read it as a different model.
+    def receipt_record(self, shape, text, age=0.0):
+        # Claude 2.1.336 writes each /model result to the transcript: "Set model" as a user record, "Kept model" as a
+        # system local_command record (scrubbed real records in the fixture).
+        folder = Path(__file__).with_name('fixtures') / 'claude_2.1.336_model_switch'
+        records = [json.loads(line) for line in (folder / 'transcript-receipts.jsonl').read_text().splitlines()]
+        record = next(item for item in records if (item['type'] == 'user') == (shape == 'set'))
+        output = f'<local-command-stdout>{text}</local-command-stdout>'
+        if shape == 'set':
+            record['message']['content'] = output
+        else:
+            record['content'] = output
+        stamp = datetime.datetime.fromtimestamp(time.time() - age, datetime.timezone.utc)
+        record['timestamp'] = stamp.isoformat(timespec='milliseconds').replace('+00:00', 'Z')
+        return json.dumps(record) + '\n'
+
+    def fable_picker(self, top):
+        return '\n'.join(top) + '\n▔' + self.screen(self.CLAUDE_MODEL).split('▔', 1)[1].replace(
+            '    3.  Fable', '  ❯ 3.  Fable').replace('  ❯ 5.  Haiku', '    5.  Haiku')
+
+    def transcript_switch(self, picker, after, appends, history=''):
+        """Pick Fable 5.2 (row 3). After the key, reads show the screens in `after` (the last one repeats) and the
+        transcript gains the records in `appends` at that read."""
         import model_picker
-        entry = {'id': '%1', 'agent': 'claude', 'agent_version': '2.1.336'}
+        with tempfile.TemporaryDirectory() as folder:
+            transcript = Path(folder) / 'session.jsonl'
+            transcript.write_text(history)
+            entry = {'id': '%1', 'agent': 'claude', 'agent_version': '2.1.336', 'transcript': str(transcript)}
+            keys, reads = [], []
+
+            def run(argv, **kwargs):
+                if argv[1] == 'send-keys':
+                    keys.append(argv[-1])
+                    return subprocess.CompletedProcess(argv, 0, stdout='')
+                if not keys:
+                    return subprocess.CompletedProcess(argv, 0, stdout=picker)
+                index = len(reads)
+                reads.append(index)
+                with transcript.open('a') as stream:
+                    stream.write(''.join(appends.get(index, ())))
+                return subprocess.CompletedProcess(argv, 0, stdout=after[min(index, len(after) - 1)])
+
+            with patch.object(model_picker, 'open_picker'):
+                try:
+                    return model_picker.apply(entry, '3', run=run, sleep=lambda _: None), keys
+                except model_picker.PickerError as error:
+                    return error, keys
+
+    def test_claude_takes_the_receipt_from_the_transcript_not_a_redrawn_line(self):
+        # B891, the canary's rerun on 2.1.336: when the picker closed, Claude redrew the old "Kept model as Opus 5.5
+        # (default)" from under it before the new receipt. Tether read it as the answer: "a different model".
         folder = Path(__file__).with_name('fixtures') / 'claude_2.1.336_model_switch'
         lines = terminal.ANSI_SGR.sub('', (folder / 'canary-back-120.ansi').read_text()).splitlines()
         start = next(i for i, line in enumerate(lines) if 'Kept model as Haiku 5.5' in line) - 1
         end = next(i for i, line in enumerate(lines) if 'Kept model as Opus 5.5 (default)' in line) + 1
-        last = next(i for i, line in enumerate(lines) if 'Set model to Haiku 5.5' in line)  # the canary's own switch back
+        last = next(i for i, line in enumerate(lines) if 'Set model to Haiku 5.5' in line)
         top, old, bottom = lines[:start], lines[start:end], lines[last + 1:]
-        picker = '\n'.join(top) + '\n▔' + self.screen(self.CLAUDE_MODEL).split('▔', 1)[1].replace(
-            '    3.  Fable', '  ❯ 3.  Fable').replace('  ❯ 5.  Haiku', '    5.  Haiku')
-        history = '\n'.join([*top, *old, *bottom])
-        new = ['', '❯ /model', '  ⎿  Set model to Fable 5.2 for this session only']
-        final = '\n'.join([*top, *old, *new, *bottom])
-        state, keys = {'open': False, 'after': 0}, []
-
-        def run(argv, **kwargs):
-            if argv[1] == 'send-keys':
-                keys.append(argv[-1])
-                return subprocess.CompletedProcess(argv, 0, stdout='')
-            if not state['open']:
-                text = history
-            elif not keys:
-                text = picker
-            else:
-                state['after'] += 1
-                text = history if state['after'] <= 2 else final  # the old line is back before the new receipt
-            return subprocess.CompletedProcess(argv, 0, stdout=text)
-
-        with patch.object(model_picker, 'open_picker', lambda *args, **kwargs: state.update(open=True)):
-            result = model_picker.apply(entry, '3', run=run, sleep=lambda _: None)
+        redrawn = '\n'.join([*top, *old, *bottom])
+        final = '\n'.join([*top, *old, '', '❯ /model', '  ⎿  Set model to Fable 5.2 for this session only', *bottom])
+        result, keys = self.transcript_switch(
+            self.fable_picker(top), [redrawn, redrawn, final],
+            {2: [self.receipt_record('set', 'Set model to `Fable 5.2` for this session only')]},
+            history=self.receipt_record('kept', 'Kept model as `Opus 5.5 (default)`', age=5))
         self.assertEqual(result, {'applied': True, 'message': 'Set model to Fable 5.2 for this session only'})
+        self.assertEqual(keys, ['s'])
+
+    def test_claude_refuses_when_the_transcript_names_another_model_after_a_redrawn_match(self):
+        # Review of 3b4bad6a: an old Fable receipt redraws first, then Claude confirms Haiku. Not a success.
+        old = ['❯ /model', '  ⎿  Set model to Fable 5.2 for this session only']
+        rows = [f'● Reply {number}' for number in range(6)]
+        redrawn = '\n'.join([*old, *rows, '❯ '])
+        final = '\n'.join([*old, *rows, '❯ /model', '  ⎿  Set model to Haiku 5.5 for this session only', '❯ '])
+        result, keys = self.transcript_switch(
+            self.fable_picker(rows[:2]), [redrawn, final],
+            {1: [self.receipt_record('set', 'Set model to `Haiku 5.5` for this session only')]},
+            history=self.receipt_record('set', 'Set model to `Fable 5.2` for this session only', age=60))
+        self.assertIsInstance(result, Exception)
+        self.assertEqual(str(result), 'The terminal confirmed a different model. Check the terminal view.')
         self.assertEqual(keys, ['s'])
 
     def test_claude_reads_a_new_receipt_when_its_old_twin_scrolls_off(self):
-        # Review of 777550fa: the same receipt is in the history, the picker hides it, and after the switch the new copy
-        # replaces it on screen (the old one scrolled off). The count stays at one: the new receipt must still count.
-        import model_picker
-        entry = {'id': '%1', 'agent': 'claude', 'agent_version': '2.1.336'}
+        # Review of 777550fa and 3b4bad6a: the old twin is visible above the picker, then scrolls out as the new copy
+        # arrives. The screen shows one copy before and after; the transcript has a new record.
         receipt = '  ⎿  Set model to Fable 5.2 for this session only'
         rows = [f'● Reply {number}' for number in range(12)]
-        history = '\n'.join(['❯ /model', receipt, *rows, '❯ '])
-        picker = '\n'.join(rows[:4]) + '\n▔' + self.screen(self.CLAUDE_MODEL).split('▔', 1)[1].replace(
-            '    3.  Fable', '  ❯ 3.  Fable').replace('  ❯ 5.  Haiku', '    5.  Haiku')
+        picker = '\n'.join(['❯ /model', receipt, *rows[:2]]) + '\n▔' + self.fable_picker([]).split('▔', 1)[1]
         final = '\n'.join([*rows, '❯ /model', receipt, '❯ '])
-        state, keys = {'open': False}, []
-
-        def run(argv, **kwargs):
-            if argv[1] == 'send-keys':
-                keys.append(argv[-1])
-                return subprocess.CompletedProcess(argv, 0, stdout='')
-            return subprocess.CompletedProcess(argv, 0, stdout=history if not state['open'] else picker if not keys else final)
-
-        with patch.object(model_picker, 'open_picker', lambda *args, **kwargs: state.update(open=True)):
-            result = model_picker.apply(entry, '3', run=run, sleep=lambda _: None)
+        result, keys = self.transcript_switch(
+            picker, [final], {0: [self.receipt_record('set', 'Set model to `Fable 5.2` for this session only')]},
+            history=self.receipt_record('set', 'Set model to `Fable 5.2` for this session only', age=60))
         self.assertEqual(result, {'applied': True, 'message': 'Set model to Fable 5.2 for this session only'})
-        self.assertEqual(keys, ['s'])
+
+    def test_claude_ignores_a_late_record_from_before_the_key(self):
+        # The "Kept model" of the previous picker close can reach the file after the mark: its stamp is older.
+        final = '\n'.join(['● ready', '❯ /model', '  ⎿  Set model to Fable 5.2 for this session only', '❯ '])
+        result, _ = self.transcript_switch(
+            self.fable_picker(['● ready']), [final],
+            {0: [self.receipt_record('kept', 'Kept model as `Haiku 5.5`', age=3)],
+             1: [self.receipt_record('set', 'Set model to `Fable 5.2` for this session only')]})
+        self.assertEqual(result, {'applied': True, 'message': 'Set model to Fable 5.2 for this session only'})
+
+    def test_claude_does_not_trust_a_screen_receipt_when_the_transcript_has_none(self):
+        final = '\n'.join(['● ready', '❯ /model', '  ⎿  Set model to Fable 5.2 for this session only', '❯ '])
+        result, _ = self.transcript_switch(self.fable_picker(['● ready']), [final], {})
+        self.assertIsInstance(result, Exception)
+        self.assertTrue(str(result).startswith('Could not confirm the model change.'), str(result))
 
     def test_claude_refuses_a_partial_model_switch_dialog(self):
         import model_picker
