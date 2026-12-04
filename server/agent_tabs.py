@@ -54,7 +54,7 @@ def link_pair(body, entries, last_reply, *, reset=False):
     links = review_links.reviewed_by()
     if reviewer in links.get(worker, []):
         if reviewer in review_links.held().get(worker, []):
-            raise ValueError('That review link is on hold. Run resume to restart it.')
+            raise ValueError('That review link is on hold. The worker or reviewer tab can resume it, or you can stop it.')
         raise ValueError('That review link already exists.')
     pending, visited = [reviewer], set()
     while pending:

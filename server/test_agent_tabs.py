@@ -658,8 +658,9 @@ class AgentTabsTests(unittest.TestCase):
         self.link()
         pair = dict(worker='%12', reviewer='%13')
         self.assertEqual(self.request(dict(action='hold', **pair)), (200, {'held': True}))
-        self.assertEqual(self.request(dict(action='link', **pair)),
-                         (400, {'error': 'That review link is on hold. Run resume to restart it.'}))
+        error = 'That review link is on hold. The worker or reviewer tab can resume it, or you can stop it.'
+        self.assertEqual(self.request(dict(action='link', **pair)), (400, {'error': error}))
+        self.assertEqual(self.request(pair, path='/mobile/api/review-link'), (400, {'error': error}))
         self.assertEqual(self.request(dict(action='stop', **pair)), (200, {'stopped': True}))
         self.assertEqual(review_links.reviewed_by(), {})
 

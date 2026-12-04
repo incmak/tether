@@ -158,7 +158,7 @@ def _sanitize(row):
         (('scope_since', 'scope_retry_at', 'follow_up_checked_at', 'follow_up_untimed_at', 'held_at'),
          lambda value: (type(value) is int or type(value) is float and math.isfinite(value)) and value >= 0),
         (('unreadable', 'pending_reset', 'pending_adoption', 'seen_working', 'upgrade_alerted',
-          'upgrade_alert_deferred', 'stale_unreadable', 'grant_pending', 'request_unchanged', 'held'),
+          'upgrade_alert_deferred', 'stale_unreadable', 'grant_pending', 'request_unchanged', 'held', 'held_work'),
          lambda value: type(value) is bool),
         (('name', 'escalate', 'cap_reset', 'scope_attempt'), lambda value: isinstance(value, str)),
     ):
@@ -707,7 +707,7 @@ def unreviewed_work(worker, reviewer, scope):
     verdict_at = (link.get('approved_state') or {}).get('at')
     open_follow_up = link.get('approved_turn') and not (
         verdict_at is not None and link.get('follow_up_untimed_at', 0) > verdict_at)
-    if (open_follow_up or any(link.get(key) for key in ('seen_working', 'awaiting', 'stalled', 'request_id'))
+    if (open_follow_up or any(link.get(key) for key in ('seen_working', 'held_work', 'awaiting', 'stalled', 'request_id'))
             or any(key.startswith('stale_') for key in link)):
         return True
     changed, target = _follow_up_change(link, worker, scope)
@@ -809,6 +809,8 @@ def _set_hold(worker, reviewer, holding):
                 at = time.time()
                 for link in changed:
                     link.update(held=True, held_at=at)
+                    if link['seen_working']:
+                        link['held_work'] = True
         else:
             changed = [link for link in links if 'held' in link or 'held_at' in link]
             for link in changed:
@@ -1922,6 +1924,7 @@ def _step(link, cap, snapshot, entries, status, send, last_reply, awaiting, clea
     link.pop('lost_reason', None)
     state = status(worker)['state']
     on_hold = link.get('held', False)
+    resumed_work = not on_hold and link.get('held_work', False)
     deferred = link.get('deferred')
     can_probe = state == 'Idle' and deferred is not None and not link.get('awaiting')
     if key in turn_reads and turn_reads[key] is None and not can_probe:
@@ -2019,7 +2022,7 @@ def _step(link, cap, snapshot, entries, status, send, last_reply, awaiting, clea
         if any(_prompt_kind(marker) == 'review-summary' for marker in cap.get('review_prompts', ())):
             link['seen_working'] = False
         if not link.get('approved_turn') or finished_at is None:
-            if not can_probe:
+            if not (can_probe or resumed_work):
                 return link
             probe_only = True  # The queued notice says nothing about changes to the work.
         else:
@@ -2052,6 +2055,11 @@ def _step(link, cap, snapshot, entries, status, send, last_reply, awaiting, clea
             and (feedback := cap.get('feedback_turn')) is not None
             and ['review-grant', feedback['sent_at']] in cap.get('review_prompts', ())):
         return link  # The grant's turn must start before work can go back to a reviewer.
+    if on_hold and state == 'Idle' and not probe_only and source != injected_prompts.UNKNOWN_RECEIPT:
+        if ((link['seen_working'] or source == 'review-grant') and not link.get('held_work')
+                and not _turn_ended_on_limit(worker)):
+            # Later turn classifications can clear seen_working before this work gets a request.
+            link['held_work'] = True
     if link.get('awaiting', False):
         if cap.get('unreadable'):
             link['awaiting'] = False
@@ -2312,7 +2320,7 @@ def _step(link, cap, snapshot, entries, status, send, last_reply, awaiting, clea
             return link  # Keep the completed turn and any follow-up or deferral for resume.
         probe_folder, target = None, None
         turn_trigger = not probe_only and (link['seen_working'] or link.get('approved_turn'))
-        if (turn_trigger or can_probe) and 'scope_retry_at' in link:
+        if (turn_trigger or can_probe or resumed_work) and 'scope_retry_at' in link:
             now = time.time()
             # A clock rollback can put the saved retry farther away than any backoff we set.
             if now < link['scope_retry_at'] <= now + SCOPE_BACKOFF[-1]:
@@ -2323,10 +2331,10 @@ def _step(link, cap, snapshot, entries, status, send, last_reply, awaiting, clea
                 return _wait_for_scope(link, cap, reply_effect, unconfirmed=True, attempt=target.attempt,
                                        reason=target.reason)
             turn_trigger = target is not None
+        turn_trigger = turn_trigger or resumed_work
         if turn_trigger:
-            # Turn path. A check of how the turn ended belongs here only: a turn that ended on a limit or a login
-            # error starts no review of its own.
-            if _turn_ended_on_limit(worker):
+            # A limit or login error starts no review of its own. Work from a hold still needs a request.
+            if not resumed_work and _turn_ended_on_limit(worker):
                 link.pop('confirm_commit', None)
                 link.pop('follow_up_folder', None)
                 link['seen_working'] = False  # turn_trigger means that the turn was readable
@@ -2552,13 +2560,13 @@ def _apply_step(old, updated, snapshot, cap, entries, delivery):
                 return False, None
             if stored.get('cap_reset') != snapshot.get('cap_reset'):
                 return False, None
+            request_delivered = updated is not None and updated.get('awaiting') and not old.get('awaiting')
             if (link is not None and link.get('held') and not old.get('held') and not reserved
-                    and updated is not None and 'lost_reason' not in updated
-                    and not (updated.get('awaiting') and not old.get('awaiting'))):
+                    and updated is not None and 'lost_reason' not in updated and not request_delivered):
                 # A hold raced with this tick. Keep observed work but leave any unsent request and cap decision
                 # pending. A request already delivered above has to stay awaiting so its reply can be forwarded.
-                if updated['seen_working'] and not link['seen_working']:
-                    link['seen_working'] = True
+                if updated['seen_working'] and not link.get('held_work'):
+                    link['held_work'] = True
                     _write(rows)
                 return False, None
             if _decision(stored) != _decision(snapshot) and not reserved:
@@ -2571,6 +2579,8 @@ def _apply_step(old, updated, snapshot, cap, entries, delivery):
                     rows.remove(link)
                 else:
                     merged_link = _merge(old, updated, link)
+                    if request_delivered:
+                        merged_link.pop('held_work', None)
                     if not reserved and old.get('stale_correction') != link.get('stale_correction'):
                         # A request send must not restore a correction another tick has already retired.
                         merged_link.pop('stale_correction', None)

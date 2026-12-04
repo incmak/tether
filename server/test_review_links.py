@@ -1231,6 +1231,174 @@ class ReviewLinksTests(unittest.TestCase):
         self.send.assert_called_once()
         self.assertEqual(self.send.call_args.args[0], self.reviewer)
 
+    def assert_resumed_work_after(self, source, *, error=None, hold_during_work=False):
+        self.bind()
+        if error:
+            self.worker['agent'] = 'claude'
+        self.turn_source = Mock(return_value='background')
+        if hold_during_work:
+            self.observe(**{'%13': 'Working'})
+        self.assertTrue(review_links.hold('%13', '%12'))
+        if not hold_during_work:
+            self.request_review()
+        self.turn_source.return_value = source
+        if error:
+            self.end_worker_turn_on(error)
+        self.request_review()
+        self.send.assert_not_called()
+        self.head = self.NEXT
+        self.assertTrue(review_links.resume('%13', '%12'))
+        self.observe()
+        self.send.assert_called_once()
+        self.assertEqual(self.send.call_args.args[0], self.reviewer)
+        self.assertIn(f'Commit under review: {self.NEXT}', self.send.call_args.args[1])
+        self.observe()
+        self.send.assert_called_once()
+
+    def test_resume_reviews_held_work_after_review_notice(self):
+        self.assert_resumed_work_after('review-notice')
+
+    def test_resume_reviews_held_work_after_review_summary(self):
+        self.assert_resumed_work_after('review-summary')
+
+    def test_resume_reviews_held_work_after_unknown_receipt(self):
+        self.assert_resumed_work_after(injected_prompts.UNKNOWN_RECEIPT)
+
+    def test_resume_reviews_held_work_after_usage_limit(self):
+        self.assert_resumed_work_after('background', error='rate_limit')
+
+    def test_hold_captures_work_already_latched_when_hold_starts(self):
+        self.assert_resumed_work_after('review-notice', hold_during_work=True)
+
+    def test_resume_ignores_non_work_turns_when_no_work_was_held(self):
+        for source in ('review-notice', 'review-summary', injected_prompts.UNKNOWN_RECEIPT):
+            with self.subTest(source=source):
+                self.add()
+                self.turn_source = Mock(return_value=source)
+                self.assertTrue(review_links.hold('%13', '%12'))
+                self.request_review()
+                self.assertTrue(review_links.resume('%13', '%12'))
+                self.observe()
+                self.observe()
+                self.send.assert_not_called()
+
+    def test_resume_does_not_request_review_for_only_a_usage_limit_turn(self):
+        self.worker['agent'] = 'claude'
+        self.assertTrue(review_links.hold('%13', '%12'))
+        self.end_worker_turn_on('rate_limit')
+        self.request_review()
+        self.assertTrue(review_links.resume('%13', '%12'))
+        self.observe()
+        self.observe()
+        self.send.assert_not_called()
+
+    def test_unheld_link_uses_ordinary_turn_tracking_after_a_refused_request(self):
+        self.turn_source = Mock(return_value='background')
+        self.reviewer['writable'] = False
+        self.request_review()
+        self.send.assert_not_called()
+        self.turn_source.return_value = 'review-summary'
+        self.request_review()
+        self.reviewer['writable'] = True
+
+        self.observe()
+
+        self.send.assert_not_called()
+
+    def test_resume_reviews_work_observed_while_an_earlier_request_is_in_flight(self):
+        self.bind()
+        self.turn_source = Mock(return_value='background')
+        self.request_review()
+        self.assertTrue(self.links()[0]['awaiting'])
+        self.assertTrue(review_links.hold('%13', '%12'))
+        self.request_review()
+        self.turn_source.return_value = 'review-notice'
+        self.request_review()
+        self.finish_review(FINDINGS)
+        self.assertEqual(self.send.call_args.args[0], self.worker)
+        self.send.reset_mock()
+        self.head = self.NEXT
+        self.assertTrue(review_links.resume('%13', '%12'))
+        self.observe()
+        self.send.assert_called_once()
+        self.assertEqual(self.send.call_args.args[0], self.reviewer)
+        self.assertIn(f'Commit under review: {self.NEXT}', self.send.call_args.args[1])
+
+    def test_resumed_work_is_sent_on_first_idle_with_queued_feedback(self):
+        self.worker['agent'] = 'claude'
+        self.bind()
+        self.turn_source = Mock(return_value='background')
+        self.request_review()
+        self.assertTrue(review_links.hold('%13', '%12'))
+        self.request_review()
+        self.observe(**{'%13': 'Working'})
+        self.finish_review(FINDINGS)
+        self.assertTrue(self.links()[0]['worker_busy_send'])
+        self.send.reset_mock()
+        self.assertTrue(review_links.resume('%13', '%12'))
+
+        self.observe(**{'%13': 'Idle'})
+
+        self.send.assert_called_once()
+        self.assertEqual(self.send.call_args.args[0], self.reviewer)
+
+    def test_held_work_keeps_the_reviewer_open_and_retries_until_delivery(self):
+        self.turn_source = Mock(return_value='background')
+        self.assertTrue(review_links.hold('%13', '%12'))
+        self.request_review()
+        self.turn_source.return_value = 'review-summary'
+        self.request_review()
+        self.assertTrue(review_links.unreviewed_work(self.worker, self.reviewer, self.scope))
+        self.assertTrue(review_links.resume('%13', '%12'))
+        self.send.side_effect = RuntimeError('Reviewer input refused the request')
+        self.observe()
+        self.send.assert_called_once()
+        self.assertFalse(self.links()[0].get('awaiting'))
+        self.send.reset_mock(side_effect=True)
+        self.observe()
+        self.send.assert_called_once()
+        self.assertEqual(self.send.call_args.args[0], self.reviewer)
+        self.finish_review(FINDINGS)
+        self.send.reset_mock()
+        self.observe()
+        self.observe()
+        self.send.assert_not_called()
+
+    def test_resumed_work_waits_to_retry_an_unconfirmed_scope(self):
+        self.bind()
+        self.turn_source = Mock(return_value='background')
+        self.assertTrue(review_links.hold('%13', '%12'))
+        self.request_review()
+        self.turn_source.return_value = 'review-notice'
+        self.request_review()
+        self.assertTrue(review_links.resume('%13', '%12'))
+        read = self.scope
+        self.scope = Mock(return_value=review_links.SCOPE_UNCONFIRMED)
+
+        with own_time(review_links, time=Mock(return_value=1000)) as wall:
+            self.observe()
+            self.send.assert_not_called()
+            self.observe()
+            self.scope.assert_called_once()
+            wall.return_value = self.links()[0]['scope_retry_at']
+            self.scope.side_effect = read
+            self.observe()
+
+        self.send.assert_called_once()
+        self.assertEqual(self.send.call_args.args[0], self.reviewer)
+
+    def test_stopping_a_link_discards_its_pending_work(self):
+        self.turn_source = Mock(return_value='background')
+        self.assertTrue(review_links.hold('%13', '%12'))
+        self.request_review()
+        self.assertTrue(review_links.resume('%13', '%12'))
+        self.assertTrue(review_links.remove('%13', '%12'))
+        self.add(reset=False)
+
+        self.observe()
+
+        self.send.assert_not_called()
+
     def test_hold_and_resume_are_idempotent_and_preserve_saved_review_state(self):
         self.bind()
         self.request_review()
@@ -1263,9 +1431,10 @@ class ReviewLinksTests(unittest.TestCase):
         link = dict(worker='%13', reviewer='%12')
         for held, held_at in (('true', '1'), (1, True), (None, -1), ([], float('inf')), ({}, float('nan'))):
             with self.subTest(held=held, held_at=held_at):
-                clean = review_links._sanitize(dict(link, held=held, held_at=held_at))
+                clean = review_links._sanitize(dict(link, held=held, held_at=held_at, held_work=held))
                 self.assertNotIn('held', clean)
                 self.assertNotIn('held_at', clean)
+                self.assertNotIn('held_work', clean)
         clean = review_links._sanitize(dict(link, held=False, held_at=0))
         self.assertIs(clean['held'], False)
         self.assertEqual(clean['held_at'], 0)
@@ -1690,6 +1859,8 @@ class ReviewLinksTests(unittest.TestCase):
         self.send.assert_not_called()
         self.assertTrue(self.links()[0]['seen_working'])
         self.assertNotIn('feedback_turn', self.links()[0])
+        self.turn_source.return_value = 'review-notice'
+        self.request_review()
         self.assertTrue(review_links.resume('%13', '%12'))
         self.observe()
         self.observe()
@@ -6865,6 +7036,20 @@ class ReviewLinksTests(unittest.TestCase):
         self.folder.assert_called_once_with(self.worker)
         self.assert_deferred_request(self.NEXT)
 
+    def test_hold_does_not_record_a_queued_deferral_notice_as_work(self):
+        self.worker['agent'] = 'claude'
+        self.bind()
+        self.request_review()
+        self.assertTrue(review_links.hold('%13', '%12'))
+        self.anchored_reply = 'DEFERRED: waiting for the commit.'
+        self.observe(**{'%13': 'Working'})
+        self.assertTrue(self.links()[0]['worker_busy_send'])
+        self.assertIn('deferred', self.links()[0])
+
+        self.observe(**{'%13': 'Idle'})
+
+        self.assertNotIn('held_work', self.links()[0])
+
     def test_seen_working_deferral_probes_when_receipt_does_not_bind(self):
         self.defer_between_polls('claude', 'change')
         self.observe(**{'%13': 'Working'})
@@ -7249,18 +7434,21 @@ class ReviewLinksTests(unittest.TestCase):
         for wait in ('commit', 'change'):
             with self.subTest(wait=wait):
                 self.defer_between_polls('codex', wait)
-                self.change_deferred_work(wait)
+                self.observe(elapsed=0)  # A pre-hold probe starts the throttle window.
+                self.send.assert_not_called()
+                for lookup in (self.commit, self.scope):
+                    lookup.reset_mock()
                 state = self.links()[0]['deferred']
                 self.assertTrue(review_links.hold('%13', '%12'))
-                self.observe()
-                self.observe(elapsed=review_links.DEFER_PROBE_GAP)
+                self.change_deferred_work(wait)
+                self.observe(elapsed=0)
+                self.observe(elapsed=0)
                 self.send.assert_not_called()
                 self.commit.assert_not_called()
                 self.scope.assert_not_called()
                 self.assertEqual(self.links()[0]['deferred'], state)
                 self.assertTrue(review_links.resume('%13', '%12'))
-                self.observe()
-                self.observe()
+                self.observe(elapsed=0)
                 self.assert_deferred_request(self.NEXT if wait == 'commit' else self.HASH)
 
     def test_idle_deferral_probes_only_readable_state_and_recovers(self):
@@ -8540,6 +8728,7 @@ class ReviewLinksTests(unittest.TestCase):
         self.head = self.NEXT
         self.reply.return_value = 'Committed the follow-up.'
         read = self.scope
+        self.turn_source = Mock(return_value='review-feedback')
 
         def scope(entry):
             review_links.hold('%13', '%12')
@@ -8550,10 +8739,33 @@ class ReviewLinksTests(unittest.TestCase):
         self.send.assert_not_called()
         self.assertTrue(self.links()[0]['approved_turn'])
         self.scope = read
+        self.turn_source.return_value = 'review-notice'
+        self.reply.return_value = f'APPROVED {self.HASH}'  # The notice supplies no new reply to the follow-up.
+        self.observe()
         self.assertTrue(review_links.resume('%13', '%12'))
         self.observe()
         self.send.assert_called_once()
         self.assertIn(f'Commit under review: {self.NEXT}', self.send.call_args.args[1])
+
+    def test_hold_after_delivery_does_not_queue_the_delivered_work_again(self):
+        self.turn_source = Mock(return_value='background')
+        apply_step = review_links._apply_step
+
+        def apply_after_hold(*args):
+            self.assertTrue(review_links.hold('%13', '%12'))
+            return apply_step(*args)
+
+        self.observe(**{'%13': 'Working'})
+        with patch.object(review_links, '_apply_step', side_effect=apply_after_hold):
+            self.observe(**{'%13': 'Idle'})
+        self.send.assert_called_once()
+        self.assertTrue(self.links()[0].get('awaiting'))
+        self.assertEqual(review_links.held(), {'%13': ['%12']})
+        self.finish_review(FINDINGS)
+        self.send.reset_mock()
+        self.assertTrue(review_links.resume('%13', '%12'))
+        self.observe()
+        self.send.assert_not_called()
 
     def test_work_approved_while_uncommitted_is_reviewed_again_when_the_tab_commits_it(self):
         # Agents usually commit after the approval. That commit has no approval, so auto-merge finds nothing.
