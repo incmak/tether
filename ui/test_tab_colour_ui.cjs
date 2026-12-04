@@ -4,7 +4,8 @@
 // must still fit beside the stack switch, with its dot, coordinator mark and close button on screen (review of db6f78f0).
 // At device scale 2, sample the painted dot centre and four sides of its 1.5 px ring. Every side must match --bg and
 // reach 3:1 against the fill, even on hover, picked rows and tabs, and grounds that match the fill. Swatches keep a
-// legible tick on hover and on focus, and their fills reach 3:1 against the glass dialog ground.
+// legible tick on hover and on focus, and their fills reach 3:1 against the glass dialog ground. A carried row or slot
+// dims each part, not the group, and forced colors keep a dot's and a swatch's color (review of 4491cff5).
 const assert = require('node:assert/strict')
 const http = require('node:http')
 const fs = require('node:fs/promises')
@@ -186,8 +187,8 @@ async function main() {
     await new Promise((resolve, reject) => { server.once('error', reject); server.listen(0, '127.0.0.1', resolve) })
     const origin = `http://127.0.0.1:${server.address().port}`
     browser = await getBrowser({ local: true })
-    const withPage = async ({ width, height, touch }, run) => {
-      const context = await browser.newContext({ viewport: { width, height }, hasTouch: touch, isMobile: touch, deviceScaleFactor: 2, reducedMotion: 'reduce', serviceWorkers: 'block' })
+    const withPage = async ({ width, height, touch, forced }, run) => {
+      const context = await browser.newContext({ viewport: { width, height }, hasTouch: touch, isMobile: touch, deviceScaleFactor: 2, reducedMotion: 'reduce', serviceWorkers: 'block', forcedColors: forced ? 'active' : 'none' })
       const page = await context.newPage()
       try { await run(page) } finally {
         await page.unrouteAll({ behavior: 'ignoreErrors' })
@@ -423,6 +424,98 @@ async function main() {
           await style.evaluate(node => node.remove())
           console.log(`PASS ${label}`)
         }
+      })
+    }
+
+    // A carried session row (a mouse drag in the Sessions list) dims each part, not the group: group opacity blended a
+    // dot's fill and ring with the ground (review of 4491cff5: 2.49:1). The dots keep full strength; the name still dims.
+    for (const look of [undefined, ...SPLITS.map(custom)]) for (const theme of look ? ['light'] : ['light', 'dark']) {
+      const label = `carried session row 1280 px ${lookName(look)} ${theme}`
+      await withPage(desktop, async page => {
+        await openPage(page, origin, JSON.parse(JSON.stringify(stacked)), theme, listColours, look, '.side-mode-switch')
+        await showSessions(page, false)
+        const box = await page.locator('.sidebar .session-main:visible').first().boundingBox()
+        await page.mouse.move(box.x + 20, box.y + box.height / 2)
+        await page.mouse.down()
+        await page.mouse.move(box.x + 30, box.y + box.height / 2 + 5, { steps: 3 })
+        await page.mouse.move(box.x + 40, box.y + 200, { steps: 5 })
+        await page.locator('.sidebar li.carried').waitFor()
+        const dots = await dotsOnScreen(page, '.sidebar li.carried .tag-dot')
+        assert.ok(dots.length >= 4, `${label}: ${dots.length} dots, needs the session and its tabs`)
+        assertDots(label, dots)
+        assert.equal(await page.locator('.sidebar li.carried .session-title-name').first().evaluate(node => getComputedStyle(node).opacity), '0.45', `${label}: the carried row's name dims`)
+        await page.mouse.up()
+        console.log(`PASS ${label}`)
+      })
+    }
+    // A carried chat slot (a touch hold on its header; Chat.tsx sets data-carried) has the same rule. No built-in layout
+    // puts a dot in a slot, so the test adds a tab button with a dot to the slot's header.
+    for (const theme of ['light', 'dark']) {
+      const label = `carried chat slot 1280 px ${theme}`
+      await withPage(desktop, async page => {
+        await openPage(page, origin, fixture.sessions, theme, COLOURS)
+        await page.locator('.slot[data-slot]').first().evaluate(slot => {
+          const button = document.createElement('button')
+          button.type = 'button'
+          button.innerHTML = '<span class="carried-name">Added tab</span><span class="tag-dot" style="--tag: var(--tag-blue)" role="img" aria-label="blue color"></span>'
+          ;(slot.querySelector('.chat-header') ?? slot).prepend(button)
+          slot.setAttribute('data-carried', '')
+        })
+        assertDots(label, await dotsOnScreen(page, '.slot[data-carried] .tag-dot'))
+        assert.equal(await page.locator('.slot[data-carried] .carried-name').evaluate(node => getComputedStyle(node).opacity), '0.6', `${label}: the slot's text dims`)
+        console.log(`PASS ${label}`)
+      })
+    }
+
+    // Forced colors (Windows High Contrast; review of 4491cff5: the dot painted white with no ring, 1.00:1). A dot's and
+    // a swatch's color is their content: they keep it, and the dot keeps its ring.
+    for (const look of [undefined, custom(SPLITS[0])]) for (const theme of look ? ['light'] : ['light', 'dark'])
+      for (const size of [phone, desktop]) {
+        const label = `forced colors ${size.touch ? 'phone tabs' : 'Sessions list'} ${size.width} px ${lookName(look)} ${theme}`
+        await withPage({ ...size, forced: true }, async page => {
+          await openPage(page, origin, JSON.parse(JSON.stringify(stacked)), theme, listColours, look, size.touch ? '[role="tab"][data-pane="%1"]:visible' : '.side-mode-switch')
+          assert.ok(await page.evaluate(() => matchMedia('(forced-colors: active)').matches), `${label}: forced colors are on`)
+          if (!size.touch) await showSessions(page, false)
+          const selector = size.touch ? `${phoneTabs} .tag-dot` : '.sidebar .tag-dot'
+          await page.locator(`${selector}:visible`).first().waitFor()
+          const dots = await dotsOnScreen(page, selector)
+          assert.ok(dots.length >= 2, `${label}: ${dots.length} dots`)
+          assertDots(label, dots)
+          console.log(`PASS ${label}`)
+        })
+      }
+    for (const theme of ['light', 'dark']) {
+      const label = `forced colors session menu swatches 1280 px ${theme}`
+      await withPage({ ...desktop, forced: true }, async page => {
+        await openPage(page, origin, JSON.parse(JSON.stringify(stacked)), theme, {}, undefined, '.side-mode-switch')
+        await showSessions(page, false)
+        await page.locator('.session-main:visible').first().click({ button: 'right' })
+        const group = page.locator('[role="radiogroup"][aria-label="Color"]:visible')
+        const red = group.getByRole('radio', { name: 'red', exact: true })
+        await red.click()
+        await page.waitForFunction(() => document.querySelector('[role="radiogroup"][aria-label="Color"] [aria-label="red"][aria-checked="true"] svg'))
+        await page.mouse.move(1, 1)
+        const fills = []
+        for (const name of ['red', 'orange', 'yellow', 'green', 'blue', 'purple']) {
+          const swatch = group.getByRole('radio', { name, exact: true })
+          const box = await swatch.boundingBox()
+          const [fill] = await pixels(page, [[box.x + 6, box.y + box.height / 2]])
+          // The color from the token itself, through a canvas: an element would be repainted by forced colors too.
+          const tone = await page.evaluate(name => {
+            const context = new OffscreenCanvas(1, 1).getContext('2d')
+            context.fillStyle = getComputedStyle(document.documentElement).getPropertyValue(`--tag-${name}`).trim()
+            context.fillRect(0, 0, 1, 1)
+            return [...context.getImageData(0, 0, 1, 1).data].slice(0, 3)
+          }, name)
+          assert.ok(matchesRgb(fill, tone, 6), `${label}: the ${name} swatch paints rgb(${fill}), not its color rgb(${tone})`)
+          fills.push(fill.join(','))
+        }
+        assert.equal(new Set(fills).size, 6, `${label}: six different swatch colors`)
+        const box = await red.boundingBox()
+        const [fill] = await pixels(page, [[box.x + 6, box.y + box.height / 2]])
+        const tick = rgbOf(await red.evaluate(node => getComputedStyle(node.querySelector('svg')).color))
+        assert.ok(ratio(tick, fill) >= 3, `${label}: the tick on the chosen red swatch is ${ratio(tick, fill).toFixed(2)}:1 (rgb ${tick} on rgb ${fill}), needs 3:1`)
+        console.log(`PASS ${label}`)
       })
     }
 

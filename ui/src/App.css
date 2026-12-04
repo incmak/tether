@@ -224,7 +224,12 @@ label.broadcast-row:hover { background: var(--hover); }
 .keep-choice .hint, .merge-confirm .keep-choice .hint { margin: 8px 0 0; font-size: 13px; }
 .merge-hint { flex: none; margin-right: 8px; padding: 2px 8px; border-radius: var(--radius-sm); background: var(--accent-fill); color: var(--accent-text); font-size: 12px; font-weight: 500; pointer-events: none; }
 .new-session-drop { display: flex; align-items: center; gap: 10px; min-height: 40px; margin: 4px 0 8px; padding: 0 10px; border: 1.5px dashed var(--line); border-radius: var(--radius); color: var(--muted); font-size: 13px; }
-.session-list > li.carried > .swipe-row { opacity: .45; }
+.session-list > li.carried > .swipe-row { --carried: .45; }
+/* A carried session row or chat slot dims each part on its own, not as a group: group opacity blends a color dot's fill
+   and ring with the ground (2.49:1 at .45). The dots, and the boxes that hold them, keep full strength. */
+:is(.session-list > li.carried > .swipe-row, .slot[data-carried]):not(:has(.tag-dot)),
+:is(.session-list > li.carried > .swipe-row, .slot[data-carried]):has(.tag-dot) > :not(:has(.tag-dot)),
+:is(.session-list > li.carried > .swipe-row, .slot[data-carried]) :has(.tag-dot) > :not(:has(.tag-dot), .tag-dot) { opacity: var(--carried); }
 .pane-children button { -webkit-touch-callout: none; user-select: none; }
 .touch-carrying .session-groups { overscroll-behavior-y: contain; }
 .touch-ghost { position: fixed; left: 0; top: 0; z-index: 60; pointer-events: none; transition: none; will-change: transform; }
@@ -1530,7 +1535,7 @@ button.live-chip:active { background: var(--line); }
 .drop-hint { position: absolute; inset: 6px; z-index: 5; display: flex; align-items: center; justify-content: center; border: 2px dashed var(--accent); border-radius: 10px; background: color-mix(in srgb, var(--accent) 10%, transparent); pointer-events: none; }
 .touch-drop-hint { display: none; }
 .slot[data-touch-drop] > .touch-drop-hint { display: flex; }
-.slot[data-carried] { opacity: .6; }
+.slot[data-carried] { --carried: .6; }
 .drop-hint.left { right: 50%; } .drop-hint.right { left: 50%; } .drop-hint.top { bottom: 50%; } .drop-hint.bottom { top: 50%; }
 .drop-hint span { padding: 6px 12px; border-radius: 999px; background: var(--surface); color: var(--text); font-size: 13px; font-weight: 500; box-shadow: 0 2px 8px #00000026; }
 
@@ -2129,6 +2134,14 @@ button.live-chip:active { background: var(--line); }
 /* A ring of --bg around the dot: the fill reads against it at 3:1 or more on any ground (hover, picked tints, layout
    variants, glass), as the tone reads on --bg (test_contrast.cjs). The margins hold the ring, so it covers no text. */
 .tag-dot { flex-shrink: 0; display: inline-block; width: 7px; height: 7px; margin-inline: 2px; border-radius: 50%; background: var(--tag); box-shadow: 0 0 0 1.5px var(--bg); vertical-align: middle; }
+/* Forced colors: a dot's or swatch's color is its content, so it stays, as the stack colors do (CompactChat.css). The dot
+   keeps its ring. A swatch gets a system border, and system colors mark the chosen one and focus. */
+@media (forced-colors: active) {
+  .tag-dot, .color-swatch:not(.none) { forced-color-adjust: none; }
+  .color-swatch:not(.none) { border-color: ButtonText; }
+  .color-swatch:not(.none)[aria-checked="true"] { outline-color: CanvasText; }
+  .color-swatch:not(.none):focus-visible { outline-color: Highlight; }
+}
 .sidebar-search-row { display: flex; align-items: center; gap: 4px; margin: 4px 8px 10px 12px; }
 .sidebar-search-row .sidebar-search { flex: 1; min-width: 0; margin: 0; }
 .organize-button { flex-shrink: 0; color: var(--muted); }
