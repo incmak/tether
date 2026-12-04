@@ -1255,46 +1255,50 @@ def codex_rollout_state(path, window=262144):
     """Return the last turn event and token usage info without parsing chat messages."""
     window = max(1, window)
     try:
-        with _busy_lock:
-            cached = _rollout_cache.get(path)
-        with os.fdopen(os.open(path, os.O_RDONLY | os.O_NONBLOCK), 'rb', buffering=0) as stream:
-            info = os.fstat(stream.fileno())
-            if not stat.S_ISREG(info.st_mode):
-                return None, None
-            identity = (info.st_dev, info.st_ino)
-            # The cached offset ends at the last newline. The saved tail has already been read.
-            offset = cached['offset'] + len(cached['partial']) if cached else 0
-            if cached and identity == cached['identity'] and info.st_size == offset and info.st_mtime_ns == cached['modified']:
-                return cached['last'], cached['usage_info']
-            if cached and identity == cached['identity'] and info.st_size > offset:
-                last, usage_info = cached['last'], cached['usage_info']
-                stream.seek(offset)
-                partial, remaining = cached['partial'], info.st_size - offset
-                while remaining:  # bounded blocks: a large append must not be loaded at once
-                    block = _rollout_read(stream, min(window, remaining))
-                    remaining -= len(block)
-                    lines = (partial + block).split(b'\n')
-                    partial = lines.pop()
-                    for line in lines:
-                        kind, usage = _rollout_event(line)
-                        if kind in _TURN_EVENTS:
-                            last = kind
-                        elif kind == 'token_count' and usage is not None:
-                            usage_info = usage
-            else:
-                backward = _rollout_lines_backward(stream, info.st_size, window)
-                partial = next(backward)
-                last = usage_info = None
-                for line in backward:
-                    kind, usage = _rollout_event(line)
-                    if last is None and kind in _TURN_EVENTS:
-                        last = kind
-                    elif usage_info is None and kind == 'token_count':
-                        usage_info = usage
-                    if last is not None and usage_info is not None:
-                        break
+        return _codex_rollout_state(path, window)
     except (OSError, TypeError, ValueError):
         return None, None
+
+
+def _codex_rollout_state(path, window):
+    with _busy_lock:
+        cached = _rollout_cache.get(path)
+    with os.fdopen(os.open(path, os.O_RDONLY | os.O_NONBLOCK), 'rb', buffering=0) as stream:
+        info = os.fstat(stream.fileno())
+        if not stat.S_ISREG(info.st_mode):
+            raise OSError('Codex rollout is not a regular file')
+        identity = (info.st_dev, info.st_ino)
+        # The cached offset ends at the last newline. The saved tail has already been read.
+        offset = cached['offset'] + len(cached['partial']) if cached else 0
+        if cached and identity == cached['identity'] and info.st_size == offset and info.st_mtime_ns == cached['modified']:
+            return cached['last'], cached['usage_info']
+        if cached and identity == cached['identity'] and info.st_size > offset:
+            last, usage_info = cached['last'], cached['usage_info']
+            stream.seek(offset)
+            partial, remaining = cached['partial'], info.st_size - offset
+            while remaining:  # bounded blocks: a large append must not be loaded at once
+                block = _rollout_read(stream, min(window, remaining))
+                remaining -= len(block)
+                lines = (partial + block).split(b'\n')
+                partial = lines.pop()
+                for line in lines:
+                    kind, usage = _rollout_event(line)
+                    if kind in _TURN_EVENTS:
+                        last = kind
+                    elif kind == 'token_count' and usage is not None:
+                        usage_info = usage
+        else:
+            backward = _rollout_lines_backward(stream, info.st_size, window)
+            partial = next(backward)
+            last = usage_info = None
+            for line in backward:
+                kind, usage = _rollout_event(line)
+                if last is None and kind in _TURN_EVENTS:
+                    last = kind
+                elif usage_info is None and kind == 'token_count':
+                    usage_info = usage
+                if last is not None and usage_info is not None:
+                    break
     with _busy_lock:
         # Another poll may have updated this path while the file was being read.
         if _rollout_cache.get(path) is cached:
@@ -1303,6 +1307,63 @@ def codex_rollout_state(path, window=262144):
             _rollout_cache[path] = dict(identity=identity, modified=info.st_mtime_ns, offset=info.st_size - len(partial),
                                         last=last, usage_info=usage_info, partial=partial)
     return last, usage_info
+
+
+def codex_rollout_mark(path):
+    """Mark the bound rollout's last complete line boundary and lifecycle state."""
+    if not path:
+        return None
+    window = 262144
+    try:
+        try:
+            fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK)
+        except FileNotFoundError:
+            return None
+        with os.fdopen(fd, 'rb', buffering=0) as stream:
+            info = os.fstat(stream.fileno())
+            if not stat.S_ISREG(info.st_mode):
+                raise OSError('Codex rollout is not a regular file')
+            offset = 0
+            if info.st_size:
+                start = max(0, info.st_size - window)
+                stream.seek(start)
+                newline = _rollout_read(stream, info.st_size - start).rfind(b'\n')
+                if newline == -1:
+                    raise OSError('No complete Codex rollout line in the mark window')
+                offset = start + newline + 1
+            last, _ = _codex_rollout_state(path, window)
+        return {'file': (info.st_dev, info.st_ino, offset), 'last': last}
+    except (OSError, TypeError, ValueError):
+        return {'file': None, 'last': None, 'error': True}
+
+
+def codex_turn_since(path, mark, window=262144):
+    """Veto a terminal reply on lifecycle evidence or a failed read of the marked rollout."""
+    if mark is None:
+        return False
+    if mark.get('error') or mark['last'] == 'task_started':
+        return True
+    try:
+        dev, ino, offset = mark['file']
+        window = max(1, window)
+        with os.fdopen(os.open(path, os.O_RDONLY | os.O_NONBLOCK), 'rb', buffering=0) as stream:
+            info = os.fstat(stream.fileno())
+            if (not stat.S_ISREG(info.st_mode) or (info.st_dev, info.st_ino) != (dev, ino)
+                    or info.st_size < offset):
+                return True
+            stream.seek(offset)
+            partial, remaining = b'', info.st_size - offset
+            while remaining:
+                block = _rollout_read(stream, min(window, remaining))
+                remaining -= len(block)
+                lines = (partial + block).split(b'\n')
+                partial = lines.pop()
+                for line in lines:
+                    if _rollout_event(line)[0] in _TURN_EVENTS:
+                        return True
+        return b'"event_msg"' in partial
+    except (OSError, TypeError, ValueError):
+        return True
 
 
 def transcript_busy(path, window=262144):

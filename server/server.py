@@ -57,7 +57,7 @@ import saved_accounts
 import history
 import chat_hidden
 import live as live_state
-from terminal_input import resume_command, resume_session, rename_agent, codex_rollout_state, fresh_codex_screen
+from terminal_input import resume_command, resume_session, rename_agent, codex_rollout_mark, codex_rollout_state, fresh_codex_screen
 from terminal_input import stash_quiet_draft, restore_check, clear_unsent, prompt_draft
 import model_picker
 import prompt_actions
@@ -1598,6 +1598,12 @@ def antigravity_cwd(entry):
         return None
 
 
+def codex_session_folder(entry):
+    """The one folder that a wrapped Codex /pwd reply may spell: the entry's current thread_cwd when it is set, else the
+    cwd of the latest turn. An older turn never overrides thread_cwd: it predates a /cd until the next turn."""
+    return entry.get('thread_cwd') or codex_cwd(entry)
+
+
 def agent_folder(entry):
     """Where the agent itself says it is working."""
     agent = entry.get('agent')
@@ -2140,9 +2146,11 @@ def _require_writable(config):
         raise RuntimeError('Messaging is unavailable for this session. Use Termius.')
 
 
-def submit_locked(message, config, *, user=False, exact=False):
-    """submit for a caller that holds SEND_LOCK already."""
+def submit_locked(message, config, *, user=False, exact=False, reply_watch=None):
+    """submit for a caller that holds SEND_LOCK already. reply_watch: the watch of the slash reply this send captures."""
     _require_writable(config)
+    # A slash reply still settling on this pane would mix in this send's output.
+    terminal_replies.note_send(config, keep=reply_watch)
     wrapped, marker = (message, None) if exact else continuations.prepare(config, message)
     if marker:
         continuations.stage(config, wrapped, marker)
@@ -2191,20 +2199,34 @@ def send_text(config, message, state=None, *, held=False, user=False, exact=Fals
         message = '!' + message.strip()[1:]   # Codex has no /ls; "!ls" runs it in the shell
     # Exact drafts read the transcript. A busy pane is still showing the current turn's output.
     wants_reply = (not exact and config['agent'] == 'codex' and state != 'Working'
-                   and re.match(r'^/[a-z][a-z0-9_-]*(?:\s|$)', message.strip(), re.I) and message.strip() != '/model')
-    before = capture(config) if wants_reply else ''
+                   and terminal_replies.codex_local_command(message.strip()))
     if not exact:
         note = '' if message.strip().startswith(('/', '!')) else shell_log.folder_note(config['id'], agent_folder(config))
         message = note + message.strip()
-    if exact:
+    if wants_reply:
+        with nullcontext() if held else SEND_LOCK:
+            watch = terminal_replies.watch(config)  # before the starting screen: see terminal_replies.watch
+            try:
+                before = capture(config)
+                mark = codex_rollout_mark(config.get('transcript'))
+                delivery = submit_locked(message, config, user=user, reply_watch=watch)
+            except BaseException:
+                terminal_replies.unwatch(config, watch)
+                raise
+        try:
+            threading.Thread(target=terminal_replies.record, args=(config, before, capture),
+                             kwargs={'mark': mark, 'watch': watch, 'command': message,
+                                     'folder': lambda: codex_session_folder(config)}, daemon=True).start()
+        except BaseException:
+            terminal_replies.unwatch(config, watch)  # no recorder will release it
+            raise
+    elif exact:
         with nullcontext() if held else SEND_LOCK:
             delivery = submit_locked(message, config, user=user, exact=True)
     elif held:
         delivery = submit_locked(message, config, user=user)
     else:
         delivery = submit(message, config, user=user)
-    if wants_reply:  # Codex answers its slash commands on the terminal only
-        threading.Thread(target=terminal_replies.record, args=(config, before, capture), daemon=True).start()
     return 'queued' if state == 'Working' and delivery != 'submitted' else 'submitted'
 
 

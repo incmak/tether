@@ -1721,8 +1721,11 @@ class ShortcutTests(unittest.TestCase):
 
 
 class TerminalReplyTests(unittest.TestCase):
-    BEFORE = '  >_ OpenAI Codex\n     ~/work\n\n› Ask Codex to do anything\n\n  GPT medium · Context 100% left · ~/work'
-    AFTER = '  >_ OpenAI Codex\n     ~/work\n\n• Working directory changed to: /home/user/work\n\n• Current working directory: /home/user/work\n\n› Ask Codex to do anything\n\n  GPT medium · Context 100% left · ~/work'
+    # A footer in the Codex 0.172.0 layout, so the input box verifies.
+    FOOTER = '  GPT-6.2-Sol medium · ~/work · Context 100% left\n  ← for agents · ? for shortcuts'
+    BEFORE = '  >_ OpenAI Codex\n     ~/work\n\n› Ask Codex to do anything\n\n' + FOOTER
+    AFTER = '  >_ OpenAI Codex\n     ~/work\n\n• Working directory changed to: /srv/work\n\n• Current working directory: /srv/work\n\n› Ask Codex to do anything\n\n' + FOOTER
+    REPLY = '  >_ OpenAI Codex\n     ~/work\n\n• Current working directory: /srv/work\n\n› Ask Codex to do anything\n\n' + FOOTER  # one cell
 
     def setUp(self):
         import terminal_replies
@@ -1738,7 +1741,7 @@ class TerminalReplyTests(unittest.TestCase):
 
     def test_only_what_the_terminal_added_is_kept_without_prompt_or_footer(self):
         self.assertEqual(self.replies.added_lines(self.BEFORE, self.AFTER),
-                         ['Working directory changed to: /home/user/work', 'Current working directory: /home/user/work'])
+                         ['Working directory changed to: /srv/work', 'Current working directory: /srv/work'])
 
     def test_nothing_new_means_no_notice(self):
         self.assertIsNone(self.replies.record(self.entry, self.BEFORE, lambda entry: self.BEFORE, sleep=lambda seconds: None))
@@ -1746,11 +1749,12 @@ class TerminalReplyTests(unittest.TestCase):
 
     def test_reply_is_saved_and_merged_by_time_even_when_text_repeats(self):
         for _ in range(2):
-            self.replies.record(self.entry, self.BEFORE, lambda entry: self.AFTER, sleep=lambda seconds: None)
+            self.replies.record(self.entry, self.BEFORE, lambda entry: self.REPLY, sleep=lambda seconds: None,
+                                command='/pwd')
         merged = self.replies.merge(self.entry, [{'id': '1', 'role': 'user', 'text': 'hi', 'time': '2000-01-01T00:00:00Z'}])
         self.assertEqual([message['id'] for message in merged][0], '1')
         self.assertEqual(sum(message.get('kind') == 'notice' for message in merged), 2)
-        self.assertIn('Working directory changed', merged[-1]['text'])
+        self.assertIn('Current working directory', merged[-1]['text'])
 
 
 class CodexMetricsTests(unittest.TestCase):
