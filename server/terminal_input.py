@@ -558,8 +558,13 @@ def menu_question(lines, agent=None):
     for index, line in enumerate(lines[first:], first):
         match = re.match(r'^\s*([>❯›]?)\s*(\d+)[.)]\s+(.*\S)', line)
         if (options and blank and clean(line) and not match and not RULE_LINE.match(line)
-                and clean(line) not in ('↓', '↑', '▼', '▲') and len(line) - len(line.lstrip()) < label):
-            break  # after a blank row, text left of the option labels is the footer, even clipped ("Esc to canc…")
+                and clean(line) not in ('↓', '↑', '▼', '▲') and len(line) - len(line.lstrip()) < label
+                and all(row.strip() and not NUMBERED_ITEM.match(row)
+                        for row in '\n'.join(lines[index:]).rstrip().splitlines())):
+            # After a blank row, the last paragraph left of the option labels, with no numbered row, is the footer,
+            # even clipped ("Esc to canc…"). Text with more paragraphs or numbered rows below is not: a numbered line
+            # of chat prose ("1. Send the task ...") runs on into the real menu or draft, as before.
+            break
         blank = not line.strip()
         if match:
             label = match.start(3)

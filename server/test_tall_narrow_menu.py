@@ -197,6 +197,34 @@ class TallNarrowMenuTests(unittest.TestCase):
                 self.assertEqual(terminal.menu_window(changed), changed[-30:])
                 self.assertFalse(terminal.menu_open('claude', changed))
 
+    def test_feedback_waits_while_a_question_with_numbered_prose_above_is_open(self):
+        # Review 2 of 730decf5: on these frames the first numbered row is chat prose ("1. Send the task ..."). The
+        # clipped-footer rule must not end the menu there, or the post-answer check reads no question and goes on.
+        from test_plan_review import SCREEN
+        for name in ('claude_2.1.335_ask_free/cursor1-120.ansi', 'claude_2.1.335_ask_free/freerow-empty-120.ansi',
+                     'claude_2.1.335_ask_free/freerow-text-120.ansi', 'claude_2.1.335_ask_gutter/plain1-120.ansi'):
+            with self.subTest(capture=name):
+                question = terminal.prompt_actions.plain((FIXTURES / name).read_text(encoding='utf-8'))
+                self.assertIsNotNone(terminal.menu_question(question.splitlines()[-30:]))
+                approval = SCREEN.replace('❯ 1.', '  1.').replace('  3.', '❯ 3.')
+                keys = []
+
+                def run(args, **_):
+                    if 'send-keys' in args:
+                        keys.append(args[-1])
+                    return SimpleNamespace(stdout=question if 'Enter' in keys else approval, returncode=0)
+
+                clock = iter(range(1000))
+                with patch.object(terminal, 'verify'), patch.object(terminal, 'empty_prompt') as empty, \
+                        patch.object(terminal, 'submit') as submit, \
+                        patch.object(terminal.time, 'monotonic', side_effect=lambda: next(clock)), \
+                        patch.object(terminal.time, 'sleep'), self.assertRaises(RuntimeError):
+                    terminal.respond_approval({'id': '%test', 'agent': 'claude'}, terminal.approval(approval)['id'],
+                                              choice=3, feedback='Change it', run=run)
+                self.assertEqual(keys, ['Enter'])
+                empty.assert_not_called()
+                submit.assert_not_called()
+
     def test_wrapped_option_row_that_starts_with_a_dot_stays_in_the_menu(self):
         # Derived: a wrapped option row can start with "·" ("mode · auto" wraps there). At the label column it is
         # option text, as cursor_in_menu reads it.
