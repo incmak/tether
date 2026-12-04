@@ -790,9 +790,9 @@ class AutomaticAccessTests(unittest.TestCase):
         now[0] += after_end
         return original['tab'], panel_tab
 
-    def window_calls(self, fail=False):
+    def window_calls(self, fail=False, state=None):
         # The fake Chrome has no window: answer the two window calls so the real _set_window_bounds runs.
-        state = ['maximized' if self.real.window_view else 'fullscreen']
+        state = [state or ('maximized' if self.real.window_view else 'fullscreen')]
         call = self.real.conn.call
 
         def answer(method, params=None, *args, **kwargs):
@@ -882,6 +882,25 @@ class AutomaticAccessTests(unittest.TestCase):
         original, panel_tab = self.set_up_window_view_reuse(window_view=False, before_end=fail_then_show)
         self.poll_panel_tab(panel_tab)
         self.assert_window_view_reuse(original, reused=True)
+
+    def test_failed_turn_on_mark_ends_with_the_browser(self):
+        _, panel_tab = self.set_up_window_view_reuse(window_view=False)
+        self.fail_turn_on(panel_tab)
+        self.assertTrue(self.real.shows_whole_window())
+        self.real.stop()
+        self.assertFalse(self.real.shows_whole_window())
+
+    def test_failed_turn_on_mark_stays_until_show_also_after_its_tab_closes(self):
+        # Another window call is no proof: only show() puts a known window on top. Closing the tab leaves its window.
+        _, panel_tab = self.set_up_window_view_reuse(window_view=False)
+        self.fail_turn_on(panel_tab)
+        with self.window_calls(state='maximized'):  # the timed-out command landed late; adoption sets fullscreen
+            other = self.real.new_tab()['id']
+            self.assertTrue(self.real.shows_whole_window())
+            self.real.close_tab(panel_tab)
+            self.assertTrue(self.real.shows_whole_window())
+            self.real.show(other)
+        self.assertFalse(self.real.shows_whole_window())
 
     def test_turning_on_whole_window_without_poll_blocks_reuse(self):
         original, panel_tab = self.set_up_window_view_reuse(window_view=False)
