@@ -245,7 +245,7 @@ def gained_lines(before, after):
 
 
 def record(entry, before, read, sleep=time.sleep, polls=8, mark=None):
-    """Save a settled slash reply, using rollout events as turn evidence when available."""
+    """Save a settled slash reply only when rollout evidence shows no turn."""
     import terminal_input
 
     previous, after = None, before
@@ -261,10 +261,10 @@ def record(entry, before, read, sleep=time.sleep, polls=8, mark=None):
     gained = gained_lines(before, after)
     if any(PICKER.search(line) for line in gained):
         return None
-    turn = terminal_input.codex_turn_since(entry.get('transcript'), mark)
-    if turn is True:
+    if any(SPINNER.search(line) for line in gained):
         return None
-    if turn is None and any(SPINNER.search(line) for line in gained):
+    turn = terminal_input.codex_turn_since(entry.get('transcript'), mark)
+    if turn is not False:
         return None
     lines = added_lines(before, after)
     text = unwrap(lines)

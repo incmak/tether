@@ -2192,21 +2192,23 @@ def send_text(config, message, state=None, *, held=False, user=False, exact=Fals
     # Exact drafts read the transcript. A busy pane is still showing the current turn's output.
     wants_reply = (not exact and config['agent'] == 'codex' and state != 'Working'
                    and re.match(r'^/[a-z][a-z0-9_-]*(?:\s|$)', message.strip(), re.I) and message.strip() != '/model')
-    before = capture(config) if wants_reply else ''
-    mark = codex_rollout_mark(config.get('transcript')) if wants_reply else None
     if not exact:
         note = '' if message.strip().startswith(('/', '!')) else shell_log.folder_note(config['id'], agent_folder(config))
         message = note + message.strip()
-    if exact:
+    if wants_reply:  # Codex answers its slash commands on the terminal only
+        with nullcontext() if held else SEND_LOCK:
+            before = capture(config)
+            mark = codex_rollout_mark(config.get('transcript'))
+            delivery = submit_locked(message, config, user=user)
+        threading.Thread(target=terminal_replies.record, args=(config, before, capture),
+                         kwargs={'mark': mark}, daemon=True).start()
+    elif exact:
         with nullcontext() if held else SEND_LOCK:
             delivery = submit_locked(message, config, user=user, exact=True)
     elif held:
         delivery = submit_locked(message, config, user=user)
     else:
         delivery = submit(message, config, user=user)
-    if wants_reply:  # Codex answers its slash commands on the terminal only
-        threading.Thread(target=terminal_replies.record, args=(config, before, capture),
-                         kwargs={'mark': mark}, daemon=True).start()
     return 'queued' if state == 'Working' and delivery != 'submitted' else 'submitted'
 
 

@@ -1730,6 +1730,9 @@ class TerminalReplyTests(unittest.TestCase):
         self.directory = tempfile.TemporaryDirectory()
         self.patch = patch.object(terminal_replies, 'CACHE', Path(self.directory.name))
         self.patch.start()
+        self.enterContext(patch.object(terminal, 'codex_sessions_root',
+                                       return_value=Path(self.directory.name) / 'sessions', create=True))
+        self.mark = terminal.codex_rollout_mark(None)
         self.entry = {'owner_pid': 42, 'process_start': '7', 'agent': 'codex'}
 
     def tearDown(self):
@@ -1741,12 +1744,13 @@ class TerminalReplyTests(unittest.TestCase):
                          ['Working directory changed to: /home/user/work', 'Current working directory: /home/user/work'])
 
     def test_nothing_new_means_no_notice(self):
-        self.assertIsNone(self.replies.record(self.entry, self.BEFORE, lambda entry: self.BEFORE, sleep=lambda seconds: None))
+        self.assertIsNone(self.replies.record(self.entry, self.BEFORE, lambda entry: self.BEFORE, sleep=lambda seconds: None,
+                                              mark=self.mark))
         self.assertEqual(self.replies.saved(self.entry), [])
 
     def test_reply_is_saved_and_merged_by_time_even_when_text_repeats(self):
         for _ in range(2):
-            self.replies.record(self.entry, self.BEFORE, lambda entry: self.AFTER, sleep=lambda seconds: None)
+            self.replies.record(self.entry, self.BEFORE, lambda entry: self.AFTER, sleep=lambda seconds: None, mark=self.mark)
         merged = self.replies.merge(self.entry, [{'id': '1', 'role': 'user', 'text': 'hi', 'time': '2000-01-01T00:00:00Z'}])
         self.assertEqual([message['id'] for message in merged][0], '1')
         self.assertEqual(sum(message.get('kind') == 'notice' for message in merged), 2)
