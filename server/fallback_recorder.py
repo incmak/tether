@@ -159,7 +159,8 @@ def _kind(status):
 
 
 def observe(entry, status, styled_screen, *, now=None):
-    if not _enabled:
+    # A canary tab is a throwaway test of a new agent version: the canary files its own refusals.
+    if not _enabled or entry.get('canary'):
         return
     try:
         pane = entry['id']

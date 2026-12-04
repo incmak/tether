@@ -1005,22 +1005,17 @@ class Trial:
             if (not isinstance(reply, dict) or reply.get('applied') is not True
                     or not isinstance(reply.get('message'), str) or not reply['message'].strip()):
                 raise CanaryError('model did not return an applied receipt')
+            # The picker refuses to open while Claude is working, so wait for an idle chat with no card first.
+            self.poll(20, lambda: self.idle(read_after_switch()) or None, 'Claude did not return to idle after the model switch')
             try:
                 current, _ = options()
             except (ApiError, ModelRefusal):
-                # An open dialog can stop model-options before it returns any rows: name the card, if there is one.
+                # A dialog that opened after the idle read can stop model-options: name the card, if there is one.
                 read_after_switch()
                 raise
-
-            def settled():
-                chat = read_after_switch()
-                if (current['id'], current['label']) != (model['id'], model['label']):
-                    raise ModelRefusal(f'Model picker reports {self.redact(current["label"])} as current '
-                                       f'after switching to {self.redact(model["label"])}')
-                if self.idle(chat):
-                    return True
-
-            self.poll(20, settled, 'Claude did not return to idle after the model switch')
+            if (current['id'], current['label']) != (model['id'], model['label']):
+                raise ModelRefusal(f'Model picker reports {self.redact(current["label"])} as current '
+                                   f'after switching to {self.redact(model["label"])}')
             self.require_width(width)
 
         try:

@@ -296,6 +296,14 @@ class FallbackRecorderTests(unittest.TestCase):
         self.assertEqual(self.backlog.call_args.args[0],
                          'Terminal fallback: claude 2.1.334 "/tmp/…" 0L, 0B 0,0-1 All')
 
+    def test_canary_tab_records_nothing(self):
+        recorder.enable()
+        entry = dict(ENTRY, canary=True)
+        recorder.observe(entry, self.status, self.screen, now=0)
+        recorder.observe(entry, self.status, self.screen, now=terminal_input.ATTENTION_DELAY)
+        self.submit.assert_not_called()
+        self.assertFalse(recorder._seen)
+
     def test_failed_record_waits_an_hour_before_another_try(self):
         job = self.observe()
         jobs = Mock(get=Mock(side_effect=[job, SystemExit]))

@@ -268,9 +268,12 @@ class World:
             raise canary.ApiError('/mobile/api/' + endpoint, 409, hold=True)
         model_failure = self.model_failure if self.width == self.model_width else None
         if endpoint == 'model-options':
-            assert self.stage in ('idle', 'model settling', 'model busy', 'model dialog')
-            if model_failure == 'blocked options' and self.stage == 'model dialog':
+            # The real picker opens only on an idle agent (model_picker.open_picker).
+            if self.stage in ('model settling', 'model busy'):
+                raise canary.ApiError(path, 503, error='The agent is working. Change the model when it is idle.')
+            if self.stage == 'model dialog':
                 raise canary.ApiError(path, 503, error='The agent is waiting for you. Change the model when it is idle.')
+            assert self.stage == 'idle'
             models = self.models[:1] if model_failure == 'only one' else self.models
             return {'models': [dict(id=model, label=label, current=model == self.model) for model, label in models]}
         if endpoint == 'model':
@@ -597,9 +600,10 @@ class CanaryTest(unittest.TestCase):
                 self.assertEqual(set(world.options), {OTHER})
 
     def test_model_attention_and_approval_cards_refuse_both_legs(self):
-        for failure, width, last_write in (('attention', 120, 'model-options'),
-                                           ('blocked options', 120, 'model-options'),
-                                           ('approval', 47, 'model-options')):
+        # The card is found while waiting for idle, before model-options is asked.
+        for failure, width, last_write in (('attention', 120, 'model'),
+                                           ('blocked options', 120, 'model'),
+                                           ('approval', 47, 'model')):
             with self.subTest(failure=failure):
                 result, world = self.run_canary(only='model', model_failure=failure, model_width=width)
                 self.assertEqual(result['result'], 'refused')
