@@ -25,12 +25,27 @@ const unmarked = structuredClone(CENTERS.all_80)
 for (const section of unmarked.sections) for (const row of section.rows) row.selected = false
 if (unmarked.show_more) unmarked.show_more.selected = false
 CENTERS.all_80_unmarked = unmarked
-const NAMES = (process.env.ONLY || Object.keys(CENTERS).join(',')).split(',')
+// Layouts the reader refuses (review 18): the lock card with a remapped Left key in Codex 0.173.0, and a 60-column list.
+// The server sends attention.unread, whose message names the Codex version; the card offers only the terminal view.
+const UNREAD = JSON.parse(execFileSync('python3', ['-c', `
+import json, sys
+sys.path.insert(0, sys.argv[1])
+import codex_command_center, prompt_actions
+folder = sys.argv[1] + '/fixtures/codex_0.172.0_command_center/'
+lock = open(folder + 'thread_locked_120.ansi').read().replace('\\x1b[1m←/esc\\x1b[0m', '\\x1b[1mesc\\x1b[0m').replace('\\x1b[1m^t\\x1b[0m', '\\x1b[1m←\\x1b[0m')
+narrow = open(folder + 'narrow_60.ansi').read()
+entry = {'agent': 'codex', 'agent_version': '0.173.0'}
+print(json.dumps({name: {'unread': codex_command_center.unread(dict(entry, agent_version=version), screen), 'text': prompt_actions.plain(screen).strip()}
+                  for name, version, screen in (('unread_locked', '0.173.0', lock), ('unread_list', '0.172.0', narrow))}))
+`, SERVER], { encoding: 'utf8', maxBuffer: 1 << 24 }))
+for (const [name, { unread }] of Object.entries(UNREAD)) if (!unread) throw new Error(`The server does not mark ${name} as unread`)
+const NAMES = (process.env.ONLY || [...Object.keys(CENTERS), ...Object.keys(UNREAD)].join(',')).split(',')
 const ALLOWED_KEYS = new Set(['N', 'Esc', 'G', 'R', 'F'])
 
 function fixtures(name) {
   const center = CENTERS[name]
-  const attention = { id: 'center-' + name, reason: 'command-center', requiresResponse: false, text: 'Agent command center', center }
+  const attention = UNREAD[name] ? { id: 'center-' + name, reason: 'command-center', requiresResponse: false, ...UNREAD[name] }
+    : { id: 'center-' + name, reason: 'command-center', requiresResponse: false, text: 'Agent command center', center }
   const pane = { id: '%1', tmux_session: '$1', label: 'Center test', agent: 'codex', dir: '/srv/project', state: 'Idle',
     writable: true, thread: 'center-thread', approval: null }
   const messages = [{ id: 'm1', role: 'user', text: 'Start the work.', time: '2026-11-15T08:00:00Z' },
@@ -114,6 +129,28 @@ async function main() {
         await page.setViewportSize({ width, height: 800 })
         await page.goto(`${origin}/chat/?session=%251`, { waitUntil: 'load' })
         await page.waitForSelector('.composer textarea')
+        if (UNREAD[state]) {
+          // 5. A refused layout names the Codex version and offers only the terminal view: no key reaches the pane.
+          const dock = page.locator('.dialog-dock')
+          await dock.waitFor()
+          const { unread } = UNREAD[state]
+          const said = await dock.locator('.choice-text').innerText()
+          if (!said.includes(unread.message) || !/Codex \d+\.\d+\.\d+/.test(said)) errors.push(`the card says ${JSON.stringify(said)}`)
+          // The tab's dock chip and the card heading both name the screen.
+          const head = (await page.locator('.choice-head').allInnerTexts()).join(' ') + ' ' + (await page.getByText(unread.kind === 'locked' ? 'Conversation open elsewhere' : 'Agent command center').allInnerTexts()).join(' ')
+          if (unread.kind === 'locked' && await page.getByText('Agent command center', { exact: true }).count()) errors.push('a chip still says Agent command center')
+          if (!head.includes(unread.kind === 'locked' ? 'Conversation open elsewhere' : 'Agent command center')) errors.push(`the heading says ${JSON.stringify(head)}`)
+          const buttons = (await dock.locator('button').allInnerTexts()).map(text => text.trim())
+          if (JSON.stringify(buttons) !== JSON.stringify(['Open terminal'])) errors.push(`the card offers ${JSON.stringify(buttons)}`)
+          await page.route('**/terminal/live/**', route => route.fulfill({ contentType: 'text/html', body: '<!doctype html><title>terminal stub</title>' }))
+          if (SHOTS) await page.screenshot({ path: path.join(SHOTS, `${name}.png`) })
+          await dock.locator('button', { hasText: 'Open terminal' }).click()
+          await page.locator('.terminal-toggle.active').waitFor({ timeout: 5000 }).catch(() => errors.push('the click did not open the terminal view'))
+          const writes = sent.filter(item => !['prefs', 'ui-usage'].includes(item.endpoint) && !(item.endpoint === 'codex-trust' && item.op === 'status'))
+          if (writes.length) errors.push(`the click sent ${JSON.stringify(writes.map(item => item.endpoint))}`)
+          check(name, [...errors, ...pageErrors.map(text => `page error: ${text}`)])
+          continue
+        }
         const card = page.locator('.dialog-dock .cc-card')
         await card.waitFor()
         const center = CENTERS[state]

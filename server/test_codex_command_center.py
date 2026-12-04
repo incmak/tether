@@ -459,3 +459,102 @@ class ReadOnlyTests(unittest.TestCase):
                     handler.do_POST()
                 handler.respond.assert_called_once_with(404, {'error': 'Not found'})
                 handler.deny.assert_not_called()
+
+
+B, E, ACCENT = '\x1b[1m', '\x1b[0m', '\x1b[1m\x1b[38;5;75m'
+TITLE = f'  🔒  {B}This conversation is open in another app{E}'
+MESSAGE = f'      \x1b[2mClose it there and press R to continue here.{E}'
+
+
+def lock_screen(*card):
+    """thread_locked_120 with its lock card (the last four rows) drawn in another layout."""
+    return '\n'.join([*frame('thread_locked_120').rstrip('\n').split('\n')[:-4], *card]) + '\n'
+
+
+# Codex 0.172.0's own layouts (rendering_tests.rs external_writer_command_center_60; background_exit_tests.rs
+# external_writer_view_respects_remapped_left), with the glyphs a live tmux capture shows.
+LOCK_LAYOUTS = {
+    'wrapped at 60 columns': lock_screen(
+        f'{TITLE}  {ACCENT}r{E} to retry', MESSAGE, '',
+        f'   {B}r{E} retry   {B}f{E} fork   {B}←/esc{E} command center   {B}^c/q{E} exit   {B}^t{E}', '  transcript'),
+    'remapped Left key': lock_screen(
+        f'{TITLE}{" " * 46}{ACCENT}r{E} to retry', MESSAGE, '',
+        f'   {B}r{E} retry   {B}f{E} fork   {B}esc{E} command center   {B}^c/q{E} exit   {B}←{E} transcript'),
+    # Not from the review: at 40 columns the title, the retry hint and the message all wrap.
+    'wrapped at 40 columns': lock_screen(
+        f'  🔒  {B}This conversation is open in{E}', f'  {B}another app{E}', f'  {ACCENT}r{E} to retry',
+        '      \x1b[2mClose it there and press R to', f'      continue here.{E}', '',
+        f'   {B}r{E} retry   {B}f{E} fork   {B}←/esc{E} command', f'  center   {B}^c/q{E} exit   {B}^t{E} transcript'),
+}
+
+
+class LockLayoutTests(unittest.TestCase):
+    """Review 18 R8: a lock card in a layout the reader does not know must not fall back to the generic key card."""
+
+    def status(self, styled, entry=ENTRY):
+        with patch.object(terminal_input, '_attention_seen', {}), patch.object(
+                terminal_input.claude_hooks, 'codex_live', return_value=None), patch.object(
+                terminal_input, 'capture_quota_notices'), patch.object(terminal_input, 'transcript_busy', return_value=False):
+            run = Mock(return_value=SimpleNamespace(stdout=styled))
+            # The generic card waits ATTENTION_DELAY before it shows: read again after it.
+            for now in (100.0, 100.0 + terminal_input.ATTENTION_DELAY + 1):
+                with patch.object(terminal_input.time, 'monotonic', return_value=now):
+                    status = terminal_input.live_status(entry, run)
+            return status
+
+    def test_known_layout_still_parses(self):
+        self.assertEqual(center.parse(frame('thread_locked_120'))['state'], 'locked')
+
+    def test_other_layouts_are_quiet_and_unread(self):
+        for name, styled in LOCK_LAYOUTS.items():
+            with self.subTest(name=name):
+                self.assertIsNone(center.parse(styled))
+                status = self.status(styled)
+                attention = status['attention']
+                self.assertEqual(status['state'], 'Idle')
+                self.assertIsNone(needs.summary(status))
+                self.assertEqual(attention['reason'], 'command-center')
+                self.assertIs(attention['requiresResponse'], False)
+                self.assertNotIn('center', attention)
+                self.assertEqual(attention['unread'], {
+                    'kind': 'locked', 'message': 'Tether cannot read this lock screen in Codex 0.172.0.'})
+                self.assertEqual(attention['id'], hashlib.sha256('command-center\0unread\0locked'.encode()).hexdigest())
+
+    def test_a_chat_that_quotes_the_lock_card_is_not_the_lock(self):
+        chat = frame('chat_after_new_120').rstrip('\n').split('\n')
+        card = frame('thread_locked_120').rstrip('\n').split('\n')[-4:]
+        quoted = '\n'.join([*chat[:-6], *card, *chat[-6:]]) + '\n'
+        self.assertIsNone(center.unread(ENTRY, quoted))
+        self.assertIsNone(center.read(ENTRY, quoted))
+        self.assertNotEqual((self.status(quoted).get('attention') or {}).get('reason'), 'command-center')
+
+
+class RefusalMessageTests(unittest.TestCase):
+    """Review 18: the card names the Codex version that the reader refused, as the server log does."""
+
+    def test_message_names_the_version(self):
+        changed_footer = frame('all_120').replace(' new', ' …')
+        changed_help = frame('help_120').replace('Page up', 'Some new key', 1)
+        cases = {
+            ('0.173.0', changed_footer): ('list', 'Tether cannot read this command center in Codex 0.173.0. '
+                                                  'Tether was checked against Codex 0.172.0.'),
+            ('0.173.0', changed_help): ('list', 'Tether cannot read this command center in Codex 0.173.0. '
+                                                'Tether was checked against Codex 0.172.0.'),
+            ('0.172.0', frame('narrow_60')): ('list', 'Tether cannot read this command center in Codex 0.172.0.'),
+            ('0.173.0', LOCK_LAYOUTS['remapped Left key']): (
+                'locked', 'Tether cannot read this lock screen in Codex 0.173.0. Tether was checked against Codex 0.172.0.'),
+        }
+        for (version, styled), (kind, message) in cases.items():
+            with self.subTest(version=version, kind=kind, message=message):
+                self.assertIsNone(center.parse(styled))
+                self.assertEqual(center.unread(dict(ENTRY, agent_version=version), styled), {'kind': kind, 'message': message})
+
+    def test_unknown_version_says_so(self):
+        with patch.object(terminal_input, '_agent_version', return_value=None):
+            self.assertEqual(center.unread(ENTRY, frame('narrow_60'))['message'],
+                             'Tether cannot read this command center, and cannot tell which Codex version runs here. '
+                             'Tether was checked against Codex 0.172.0.')
+
+    def test_screens_that_are_not_the_center(self):
+        self.assertIsNone(center.unread(ENTRY, frame('chat_after_new_120')))
+        self.assertIsNone(center.unread(dict(ENTRY, agent='claude'), frame('narrow_60')))

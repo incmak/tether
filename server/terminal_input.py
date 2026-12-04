@@ -1128,7 +1128,7 @@ def _has_input_hint(lines, agent):
 
 
 def attention(entry, screen, working, now=None, login_screen=None, styled_screen=None, dialog=None, *, center=None,
-              center_unread=False, parse_screen=None):
+              center_unread=None, parse_screen=None):
     """Catch-all for any screen that waits on the user but is not a recognized approval.
 
     Returns the visible screen once the same situation has lasted ATTENTION_DELAY seconds, so redraws and
@@ -1193,7 +1193,8 @@ def attention(entry, screen, working, now=None, login_screen=None, styled_screen
     text = '\n'.join(tail).strip('\n')
     fingerprint = menu_fingerprint or hashlib.sha256(
         ('permissions' if reason == 'permissions' else 'dialog\0' + dialog['title'] if reason == 'dialog' else
-         'command-center\0' + (center['state'] if center is not None else 'unread') if reason == 'command-center' else
+         'command-center\0' + (center['state'] if center is not None else 'unread' if center_unread['kind'] == 'list'
+                               else 'unread\0' + center_unread['kind']) if reason == 'command-center' else
          reason + re.sub(r'[>❯›]|\s+', '', text)).encode()).hexdigest()
     # Complete menu chrome and a recognized dialog can be read on the first capture, including after restart.
     immediate = reason in ('dialog', 'command-center') or menu_fingerprint is not None
@@ -1226,6 +1227,8 @@ def attention(entry, screen, working, now=None, login_screen=None, styled_screen
         found['requiresResponse'] = False
         if center is not None:
             found['center'] = center
+        else:
+            found['unread'] = center_unread  # {kind, message}: the refusal names the Codex version
     elif reason == 'permissions':
         found['requiresResponse'] = False
         found['permissions'] = permissions
@@ -1559,12 +1562,12 @@ def _live_status(entry, run, screen, login_screen=None, styled_screen=None, *, p
             pending = dict(pending, text=parse_screen(reflow_prompt, pending['text']))
         return {'state': 'Approval', 'approval': {k: v for k, v in pending.items() if not k.startswith('_')}}
     center = None
-    center_unread = False
+    center_unread = None
     if entry['agent'] == 'codex':
         import codex_command_center
         center = codex_command_center.read(entry, styled_screen, parse_screen=parse_screen)
-        center_unread = center is None and codex_command_center.on_screen(styled_screen)
-    in_center = center is not None or center_unread
+        center_unread = codex_command_center.unread(entry, styled_screen) if center is None else None
+    in_center = center is not None or bool(center_unread)
     live = claude_hooks.codex_live(entry, parse_screen=parse_screen) if entry['agent'] == 'codex' else None
     if live is not None and live['waiting'] and not in_center:
         if parse_screen(codex_composer_ready, screen):

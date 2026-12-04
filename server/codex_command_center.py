@@ -16,6 +16,10 @@ TITLE = 'Agent command center'
 LOCK_TEXT = 'This conversation is open in another app'
 LOCK_NEXT = 'Close it there and press R to continue here.'
 LOCK_KEYS = '   r retry   f fork   ←/esc command center   ^c/q exit   ^t transcript'
+# Codex 0.172.0 draws the lock card at any width and names a remapped Left key in its footer (rendering.rs
+# read_only_card_lines and footer_lines). R, F and the title are fixed there (read_only.rs 22-29).
+LOCK_START = re.compile(r'  🔒 +This conversation\b')
+LOCK_FOOTER = '   r retry   f fork   '
 # The card reads the screen and sends nothing. Every key goes through the terminal view.
 # tmux cannot check the screen and send a key in one step. A key's meaning depends on the screen and the live
 # keymap, which /cd can replace. B871 and B880 bring back actions through a channel that does not use the screen.
@@ -234,6 +238,18 @@ def _list(rows, group, filters, footer):
                   show_more=show_more, details=details, back=bool(footer[1]))
 
 
+def _lock_like(texts):
+    """Codex's lock card at the foot of the screen, in any layout: the key row after the last blank row, the 🔒
+    title in the card above it. A chat that quotes the card still has its composer below, so it does not match."""
+    texts = list(texts)
+    while texts and not texts[-1].strip():
+        texts.pop()
+    blank = next((at for at in range(len(texts) - 1, -1, -1) if not texts[at].strip()), None)
+    if blank is None or not texts[blank + 1].startswith(LOCK_FOOTER):
+        return False
+    return any(LOCK_START.match(text) for text in texts[max(0, blank - 6):blank])
+
+
 def _parse(styled_frame):
     """Return a parsed frame or a short refusal reason."""
     rows = choice_state._rows(styled_frame)
@@ -244,6 +260,9 @@ def _parse(styled_frame):
         lock = [text for text, _ in rows if text][-3:]
         if len(lock) == 3 and LOCK.fullmatch(lock[0]) and lock[1] == '      ' + LOCK_NEXT:
             return _frame('locked', message=f'{LOCK_TEXT}.')  # the card words the next step itself
+        return 'unrecognized conversation lock'
+    if _lock_like(text for text, _ in rows):
+        # A wrapped card or a remapped key: its keys may not be the ones the card names, so show it unread.
         return 'unrecognized conversation lock'
     if len(rows) < 5 or (title := TITLE_ROW.fullmatch(rows[0][0])) is None:
         return 'no complete title row'
@@ -279,14 +298,39 @@ def on_screen(styled_screen):
     return first.startswith('  ' + TITLE + '  ')
 
 
+def _kind(styled_screen):
+    """'list' for the command center, 'locked' for the lock card, None for any other screen."""
+    if on_screen(styled_screen):
+        return 'list'
+    if '🔒' in styled_screen and _lock_like(prompt_actions.plain(styled_screen).split('\n')):
+        return 'locked'
+    return None
+
+
+def refusal(entry, kind):
+    """What the card says when the reader refused this screen. It names the Codex version (AGENTS.md rule 5)."""
+    what = 'lock screen' if kind == 'locked' else 'command center'
+    version = terminal_input._agent_version(entry)
+    if version is None:
+        return f'Tether cannot read this {what}, and cannot tell which Codex version runs here.{_version_note(version)}'
+    return f'Tether cannot read this {what} in Codex {version}.{_version_note(version)}'
+
+
+def unread(entry, styled_screen):
+    """The screen is the command center or its lock card, but the reader refused it: the card offers no keys."""
+    if entry['agent'] != 'codex' or (kind := _kind(styled_screen)) is None:
+        return None
+    return {'kind': kind, 'message': refusal(entry, kind)}
+
+
 def read(entry, styled_screen, *, parse_screen=None):
     """Use the status reader's existing capture and per-frame memo."""
-    if entry['agent'] != 'codex' or not (on_screen(styled_screen) or LOCK_TEXT in styled_screen):
+    if entry['agent'] != 'codex' or not (on_screen(styled_screen) or LOCK_TEXT in styled_screen or '🔒' in styled_screen):
         return None
     result = (parse_screen or terminal_input._parse_screen)(_parse, styled_screen)
     if isinstance(result, dict):
         return result
-    if on_screen(styled_screen):
+    if _kind(styled_screen):
         version = terminal_input._agent_version(entry)
         with _refusal_lock:
             if (version, result) not in _refusals:

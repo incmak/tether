@@ -354,6 +354,8 @@ export interface CommandCenter { state: 'list' | 'help' | 'locked'; group: strin
   details: { title: string; status: string | null; fields: { label: string; value: string }[]; blocks: { label: string; text: string }[] } | null
   back: boolean; message: string | null }
 export interface Attention { id: string; text: string; reason: 'menu' | 'prompt' | 'no-input-box' | 'panel' | 'picker' | 'info' | 'permissions' | 'side' | 'dialog' | 'command-center'; permissions?: PermissionsDialog; dialog?: ClaudeDialog; center?: CommandCenter;
+  /** reason 'command-center' without center: the reader refused this layout. message names the Codex version. */
+  unread?: { kind: 'list' | 'locked'; message: string };
   menu_verified?: false | string;
   /** reason 'side' (Claude's /btw): pending = no answer yet, markdown = text is the raw Markdown answer, fork = the fork key is offered. */
   pending?: boolean; markdown?: boolean; fork?: boolean;
