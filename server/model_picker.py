@@ -1127,8 +1127,14 @@ def confirm_choice(entry, expected, effort, run, sleep, *, active=False):
     for screen in screen_reads(entry, run, sleep, COMMAND_TIMEOUT):
         if agent == 'claude' and 'note' not in result and (switch_model := claude_switch_model(screen)):
             if normalized_label(switch_model) != normalized_label(model_label):
-                # Esc cancels the dialog and returns to the picker (checked live on 2.1.336); apply() then closes it.
+                # Esc cancels the dialog and returns to the picker (checked live on 2.1.336). Wait for the picker, so
+                # apply()'s close() sees it and closes it; a lone Escape can take a moment to redraw.
                 press(entry, 'Escape', run=run)
+                back = wait_screen(entry, lambda text: picker_open(agent, text) and not claude_switch_model(text),
+                                   run, sleep, REDRAW_TIMEOUT)
+                if back is None:
+                    raise PickerError(f'Claude asked to switch to {switch_model}, not {model_label}. Tether cancelled '
+                                      'it, but the dialog may still be open. Check the terminal view.')
                 raise PickerError(f'Claude asked to switch to {switch_model}, not {model_label}. Nothing changed.')
             # Receipts already visible in the dialog are history. Require a new receipt after Enter.
             previous |= Counter(confirmation_lines(screen))

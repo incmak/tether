@@ -3335,16 +3335,43 @@ class ModelPickerTests(unittest.TestCase):
                 })
                 self.assertEqual(keys, ['Right', 's', 'Enter'] if effort else ['s', 'Enter'])
 
+    def replay_slow_escape(self, picker, dialog, stale_reads):
+        """Frames by key count, except that the dialog stays drawn for `stale_reads` reads after the first Escape."""
+        keys, reads = [], []
+
+        def run(argv, **kwargs):
+            if argv[1] == 'send-keys':
+                keys.append(argv[-1])
+                return subprocess.CompletedProcess(argv, 0, stdout='')
+            if keys == ['s', 'Escape']:
+                reads.append(1)
+                text = dialog if len(reads) <= stale_reads else picker
+            else:
+                text = {0: picker, 1: dialog}.get(len(keys), '  ⎿  Kept model as Opus 5.5\n❯\n')
+            return subprocess.CompletedProcess(argv, 0, stdout=text)
+
+        return run, keys
+
     def test_claude_cancels_a_switch_to_a_different_model_then_closes_the_picker(self):
         import model_picker
         entry = {'id': '%1', 'agent': 'claude', 'agent_version': '2.1.336'}
         picker, dialog, _ = self.switch_frames(120)
-        # Esc on the dialog returns to the picker (2.1.336, live); the picker must not stay open.
-        run, keys = self.replay_picker(picker, dialog.replace('Fable 5.2', 'Opus 5.5'), picker, '  ⎿  Kept model as Opus 5.5\n❯\n')
+        # Esc on the dialog returns to the picker (2.1.336, live), but the dialog can still be drawn on the next
+        # reads. The picker must be closed after it shows, not left open.
+        run, keys = self.replay_slow_escape(picker, dialog.replace('Fable 5.2', 'Opus 5.5'), stale_reads=3)
         with patch.object(model_picker, 'open_picker'), self.assertRaises(model_picker.PickerError) as error:
             model_picker.apply(entry, '3', run=run, sleep=lambda _: None)
         self.assertEqual(str(error.exception), 'Claude asked to switch to Opus 5.5, not Fable 5.2. Nothing changed.')
         self.assertEqual(keys, ['s', 'Escape', 'Escape'])
+
+    def test_claude_cancel_says_when_the_dialog_does_not_close(self):
+        import model_picker
+        entry = {'id': '%1', 'agent': 'claude', 'agent_version': '2.1.336'}
+        picker, dialog, _ = self.switch_frames(120)
+        run, keys = self.replay_slow_escape(picker, dialog.replace('Fable 5.2', 'Opus 5.5'), stale_reads=10 ** 6)
+        with patch.object(model_picker, 'open_picker'), self.assertRaisesRegex(model_picker.PickerError, 'the dialog may still be open'):
+            model_picker.apply(entry, '3', run=run, sleep=lambda _: None)
+        self.assertEqual(keys, ['s', 'Escape'])
 
     def test_claude_refuses_a_partial_model_switch_dialog(self):
         import model_picker
