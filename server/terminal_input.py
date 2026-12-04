@@ -454,17 +454,61 @@ def cursor_picker(screen):
             'text': '\n'.join(lines[top + 1:end]).strip()}
 
 
+def menu_window(lines, limit=80):
+    """Extend the tail only when contiguous option rows connect it to a numbered cursor above it."""
+    tail = lines[-30:]
+    if any(CURSOR_ITEM.match(line) for line in tail):
+        return tail
+    tail_start = len(lines) - len(tail)
+    cursor = next((i for i in range(tail_start - 1, max(0, len(lines) - limit) - 1, -1)
+                   if CURSOR_ITEM.match(lines[i])), None)
+    if cursor is None:
+        return tail
+
+    label = re.compile(r'^\s*[>❯›]?\s*\d+[.)]\s+')
+
+    def continuation(line, column):
+        return (line.strip() and len(line) - len(line.lstrip()) >= column
+                and not (RULE_LINE.match(line) or DIALOG_FRAME.match(line) or CHAT_LINE.match(line)
+                         or line.lstrip().startswith(('>', '❯', '›', '»'))))
+
+    cursor_column = column = label.match(lines[cursor]).end()
+    for line in lines[cursor + 1:tail_start]:
+        if NUMBERED_ITEM.match(line):
+            column = label.match(line).end()
+        elif not continuation(line, column):
+            return tail
+
+    start = cursor
+    for index in range(cursor - 1, -1, -1):
+        line = lines[index]
+        if NUMBERED_ITEM.match(line):
+            start = index
+        elif not continuation(line, cursor_column):
+            break
+    return lines[start:]
+
+
 def menu_lines(lines, limit=80):
-    """The lines of the menu at the bottom of the screen. Long options in a narrow pane push the question above
-    the last 30 lines, so start at the rule line Claude draws above the question (at most `limit` lines up)."""
+    """Include the question above the numbered menu, within the last `limit` rows."""
     lines = lines[-limit:]
     cursor = next((i for i in range(len(lines) - 1, -1, -1) if CURSOR_ITEM.match(lines[i])), None)
-    if cursor is None:
-        return lines[-30:]
-    # Skip the rule between options ("Type something." / "Chat about this"): the top rule has the question below it.
-    after = lambda i: next((line for line in lines[i + 1:] if line.strip()), '')
-    top = next((i for i in range(cursor - 1, -1, -1) if lines[i].strip() and RULE_LINE.match(lines[i]) and not NUMBERED_ITEM.match(after(i))), None)
-    return lines[top + 1:] if top is not None else lines[-30:]
+    if cursor is not None:
+        # Skip the rule between options ("Type something." / "Chat about this"): the top rule has the question below it.
+        after = lambda i: next((line for line in lines[i + 1:] if line.strip()), '')
+        top = next((i for i in range(cursor - 1, -1, -1) if lines[i].strip() and RULE_LINE.match(lines[i]) and not NUMBERED_ITEM.match(after(i))), None)
+        if top is not None:
+            return lines[top + 1:]
+
+    window = menu_window(lines, limit)
+    if len(window) <= 30:
+        return window
+    index = len(lines) - len(window) - 1
+    while index >= 0 and not lines[index].strip():
+        index -= 1
+    while index >= 0 and lines[index].strip() and not RULE_LINE.match(lines[index]):
+        index -= 1
+    return lines[index + 1:]
 
 
 MENU_HINT_START = detection_rules.pattern('common', 'MENU_HINT_START')
@@ -742,7 +786,7 @@ def menu_open(agent, lines):
     """A numbered menu waits at the bottom of the screen: two numbered rows, the cursor in the menu, and for Claude
     not a ruled draft that only looks like one. read_picker() uses the same test. attention() also accepts a Claude question that choice_state.ask_current
     reads whole."""
-    tail = lines[-30:]
+    tail = menu_window(lines)
     marker = PROMPT_MARKERS.get(agent)
     cursor_row = next((i for i in reversed(range(len(lines))) if CURSOR_ITEM.match(lines[i])), -1)
     return (sum(1 for line in tail if NUMBERED_ITEM.match(line)) >= 2 and cursor_in_menu(tail, marker)
@@ -1139,6 +1183,7 @@ def attention(entry, screen, working, now=None, login_screen=None, styled_screen
               (current := parse_screen(choice_state.ask_current, styled_screen or screen))
               or parse_screen(choice_state.claude_confirm_menu, styled_screen or screen))):
         reason = 'menu'
+        tail = menu_window(lines)
         frame = styled_screen or screen
         menu = verified_numbered_menu(entry, frame, parse_screen=parse_screen)
         revision = menu_digest(menu) if menu else None
@@ -2253,7 +2298,8 @@ def close_agy_panel(entry, run=subprocess.run):
             return
         # Panel hints quoted in chat history must not send Esc into a live draft
         # or a chooser. The real information panels replace the input box.
-        if approval(screen) or any(CURSOR_ITEM.match(line) for line in lines[-30:]):
+        if (approval(screen) or any(CURSOR_ITEM.match(line) for line in lines[-30:])
+                or cursor_in_menu(lines, '>')):
             return
         if any(line.startswith('>') and i and lines[i - 1].lstrip().startswith('─')
                and any(row.lstrip().startswith('─') for row in lines[i + 1:]) for i, line in enumerate(lines)):
@@ -2280,7 +2326,8 @@ def close_info_panel(entry, run=subprocess.run):
     footer = joined_lines(lines[-8:])
     panel = PANEL_CLOSE.search(footer) or any(SETTINGS_TABS.match(line) for line in lines)
     partial_picker = PARTIAL_PICKER_HINT.search(footer) and any(PICKER_CURSOR.match(line) for line in lines[-30:])
-    if approval(screen) or cursor_picker(screen) or partial_picker or not panel or any(CURSOR_ITEM.match(line) for line in lines[-30:]):
+    if (approval(screen) or cursor_picker(screen) or partial_picker or not panel
+            or any(CURSOR_ITEM.match(line) for line in lines[-30:]) or cursor_in_menu(lines, '❯')):
         return False
     run([paths.TMUX, 'send-keys', '-t', entry['id'], 'Escape'], check=True, capture_output=True, timeout=5)
     time.sleep(.4)
