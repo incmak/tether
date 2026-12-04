@@ -23,6 +23,9 @@ function load(name, imports = {}, globals = {}) {
 const zone = load('zone', { react: {} })
 const api = load('api', { './zone': zone })
 const imports = { react: {}, './prefsStore': load('prefsStore'), './api': api, './layouts': { DEFAULT_LOOK: {} }, './zone': zone }
+// Earlier tests assert draft text and timestamps. R10 tests also assert the per-edit stamp.
+const draftContents = drafts => Object.fromEntries(Object.entries(drafts).map(([id, { text, at }]) =>
+  [id, { text, at }]))
 const pendingKey = 'tmux-chat.prefs.pending'
 const prefsKey = 'tmux-chat.prefs.v1'
 const rejectedKey = 'tmux-chat.prefs.rejected'
@@ -411,7 +414,7 @@ async function testFlush(error, newer, expected, retries, warns) {
   if (retries) assert.equal(prefs.retryDelay(), 2000)
 }
 
-function prefsHarness(initial, get, post, localStorage = storage(), { reader = false, now, noIDB = false } = {}) {
+function prefsHarness(initial, get, post, localStorage = storage(), { reader = false, now, noIDB = false, tabByte } = {}) {
   const lockTimers = new Set()
   const warnings = []
   const errors = []
@@ -444,7 +447,9 @@ function prefsHarness(initial, get, post, localStorage = storage(), { reader = f
   }
   const globals = {
     Object, Event, localStorage, AbortController, DOMException,
-    crypto: globalThis.crypto,
+    crypto: tabByte === undefined ? globalThis.crypto : {
+      getRandomValues: bytes => bytes.fill(tabByte),
+    },
     navigator: !baselineR9 || locksEnabled ? { locks: { request: (...args) => {
       lockCalls++
       return localStorage.locks.request(...args)
@@ -1058,9 +1063,13 @@ function sharedPrefs(initial, version = 1, savedStamps = {}) {
         }
         if (key === 'drafts' || key === 'seen') {
           const items = { ...prefs[key] }
-          const at = value => key === 'drafts' ? value?.at ?? 0 : value ?? 0
+          const draftStamp = value => validStamp(value.stamp) ? value.stamp : [0, '']
           for (const [item, value] of Object.entries(incoming)) {
-            if (at(value) > at(items[item])) items[item] = value
+            const previous = items[item]
+            const newer = key === 'drafts'
+              ? !previous || (value.at - previous.at || stampOrder(draftStamp(value), draftStamp(previous))) > 0
+              : value > (previous ?? 0)
+            if (newer) items[item] = value
           }
           prefs[key] = items
         } else prefs[key] = incoming
@@ -1433,16 +1442,20 @@ test('prefs merges drafts by conversation and timestamp even while drafts are pe
   const cleared = { text: '', at: at + 2 }
   const local = { text: 'Local conversation', at }
   const other = { text: 'Other conversation', at }
+  const releaseDelivery = a.localStorage.holdDelivery()
+  const releaseBroadcast = a.localStorage.holdBroadcast()
   updateB(() => ({ drafts: { [first]: cleared, [second]: local } }))
   updateA(() => ({ drafts: {
     [first]: { text: 'Older draft', at },
     [second]: { text: 'Same time', at },
     [third]: other,
   } }))
+  releaseDelivery()
+  releaseBroadcast()
   await idle()
   const expected = { [first]: cleared, [second]: local, [third]: other }
-  assert.deepEqual(a.saved().drafts, expected)
-  assert.deepEqual(plain(b.render()[0].drafts), expected)
+  assert.deepEqual(draftContents(a.saved().drafts), expected)
+  assert.deepEqual(draftContents(b.render()[0].drafts), expected)
 })
 
 test('a late storage event keeps this tab’s newer draft and adds the other tab’s draft', async () => {
@@ -2636,7 +2649,7 @@ for (const [key, initial, value] of [
     assert.equal(a.render()[0].voiceOff, true)
     setQuota(false)
     await a.flush()
-    assert.deepEqual(a.saved()[key], value)
+    assert.deepEqual(key === 'drafts' ? draftContents(a.saved().drafts) : a.saved()[key], value)
     assert.equal(a.saved().voiceOff, true)
   })
 }
@@ -2659,23 +2672,23 @@ test('round 6: edits and a clear merge into a refused draft through events and a
   updateB(prefs => ({ drafts: { ...prefs.drafts, [second]: clear } }))
   await b.flush()
   await idle()
-  assert.deepEqual(plain(a.render()[0].drafts), { [first]: own, [second]: clear }, 'A sees the clear tombstone at once')
+  assert.deepEqual(draftContents(a.render()[0].drafts), { [first]: own, [second]: clear }, 'A sees the clear tombstone at once')
   await a.pull()
-  assert.deepEqual(plain(a.render()[0].drafts), { [first]: own, [second]: clear }, 'the pull keeps the clear')
+  assert.deepEqual(draftContents(a.render()[0].drafts), { [first]: own, [second]: clear }, 'the pull keeps the clear')
   clock.step()
   updateB(prefs => ({ drafts: { ...prefs.drafts, [second]: edit } }))
   await b.flush()
   await idle()
-  assert.deepEqual(plain(a.render()[0].drafts), { [first]: own, [second]: edit }, 'A sees the edit at once')
+  assert.deepEqual(draftContents(a.render()[0].drafts), { [first]: own, [second]: edit }, 'A sees the edit at once')
   clock.step()
   updateB(prefs => ({ drafts: { ...prefs.drafts, [first]: newerOwn } }))
   await b.flush()
   await idle()
-  assert.deepEqual(plain(a.render()[0].drafts), { [first]: newerOwn, [second]: edit }, 'A also merges an edit to its own entry')
+  assert.deepEqual(draftContents(a.render()[0].drafts), { [first]: newerOwn, [second]: edit }, 'A also merges an edit to its own entry')
   allow()
   await a.pull()
   const [reload] = await prefsHarness(undefined, server.get, server.post, tabs.tab(), clock).pull()
-  assert.deepEqual(plain(reload.drafts), { [first]: newerOwn, [second]: edit })
+  assert.deepEqual(draftContents(reload.drafts), { [first]: newerOwn, [second]: edit })
 })
 
 for (const [key, initial, own, other] of [
@@ -2717,11 +2730,11 @@ async function round6DraftMarker() {
   clock.step()
   updateB(current => ({ drafts: { ...current.drafts, '%7:b': other } }))
   await idle()
-  assert.deepEqual(plain(a.render()[0].drafts), { '%6:a': own, '%7:b': other }, 'A sees B’s draft immediately')
+  assert.deepEqual(draftContents(a.render()[0].drafts), { '%6:a': own, '%7:b': other }, 'A sees B’s draft immediately')
   setMarksFull(false)
   await a.pull()
   assert.equal(round4bHasMarker(disk, 'drafts'), true, 'A stores its marker')
-  assert.deepEqual(await round4bReload(tabs, server, 'drafts'), { '%6:a': own, '%7:b': other })
+  assert.deepEqual(draftContents(await round4bReload(tabs, server, 'drafts')), { '%6:a': own, '%7:b': other })
 }
 
 test('round 6: mixed edit retries the owner record before prefs and POST', async () => {
@@ -2884,10 +2897,10 @@ test('round 6 table 7: a clear of another draft merges and survives the retry', 
   updateB(() => ({ drafts: { '%7:b': clear } }))
   await b.flush()
   await idle()
-  assert.deepEqual(plain(a.render()[0].drafts), { '%6:a': own, '%7:b': clear })
+  assert.deepEqual(draftContents(a.render()[0].drafts), { '%6:a': own, '%7:b': clear })
   setQuota(false)
   await a.flush()
-  assert.deepEqual(a.saved().drafts, { '%6:a': own, '%7:b': clear })
+  assert.deepEqual(draftContents(a.saved().drafts), { '%6:a': own, '%7:b': clear })
 })
 
 test('round 6 table 8: a newer stamp replaces an equal-valued disk baseline', requiresIDB, async () => {
@@ -2992,11 +3005,11 @@ test('round 6: catch-up merges a draft when the refused draft write missed the e
   clock.step()
   updateB(() => ({ drafts: { '%7:b': other } }))
   await idle()
-  assert.deepEqual(plain(a.render()[0].drafts), { '%6:a': own }, 'A missed the event')
+  assert.deepEqual(draftContents(a.render()[0].drafts), { '%6:a': own }, 'A missed the event')
   allow()
   await a.pull()
   release()
-  assert.deepEqual(plain(a.render()[0].drafts), { '%6:a': own, '%7:b': other }, 'catch-up merges the two entries')
+  assert.deepEqual(draftContents(a.render()[0].drafts), { '%6:a': own, '%7:b': other }, 'catch-up merges the two entries')
 })
 
 test('round 6: a late POST cannot clear the marker for a newer equal-valued edit', requiresIDB, async () => {
@@ -3301,13 +3314,13 @@ test('round 7 table 2.7: stored pending drafts still send when another tab edits
   clock.step()
   updateB(() => ({ drafts: theirs }))
   await idle()
-  assert.deepEqual(plain(a.render()[0].drafts), { ...own, ...theirs })
+  assert.deepEqual(draftContents(a.render()[0].drafts), { ...own, ...theirs })
   await a.flush()
   assert.equal(posts.length, 1)
-  assert.deepEqual(posts[0].drafts, { ...own, ...theirs })
+  assert.deepEqual(draftContents(posts[0].drafts), { ...own, ...theirs })
   await b.flush()
   await idle()
-  assert.deepEqual(a.saved().drafts, { ...own, ...theirs })
+  assert.deepEqual(draftContents(a.saved().drafts), { ...own, ...theirs })
 })
 
 test('round 7 table 2.8: an in-flight request settles while a newer local choice waits', requiresIDB, async () => {
@@ -4074,7 +4087,7 @@ test('r9 rule 5: no seal deletion without a completed application', requiresIDB,
   disk.onTransaction = info => {
     if (info.mode === 'readwrite') {
       hit = true
-      info.tx.abort()
+      queueMicrotask(() => info.tx.abort())
     }
   }
   await p.pull()
@@ -4144,7 +4157,7 @@ test('r9 rule 6: cache event and channel each read IndexedDB, including useStore
 for (const failure of ['missing', 'open error', 'blocked']) {
   test(`r9 rule 7: ${failure} uses the owner record and sends stamps without browser id`, async () => {
     const disk = storage()
-    const [peer, text] = seedRecord(disk, 'peer', 'headerSwipe', false, { closed: true })
+    const [peer] = seedRecord(disk, 'peer', 'headerSwipe', false, { closed: true })
     disk.indexedDB.open = () => {
       const request = {}
       setImmediate(() => {
@@ -4171,7 +4184,8 @@ for (const failure of ['missing', 'open error', 'blocked']) {
     const own = Object.values(p.records()).find(record => record.tab !== 'peer')
     assert.equal(own.entries.theme, undefined)
     assert.equal(own.entries.textSize.value, 'large')
-    assert.equal(disk.getItem(peer), text)
+    assert.equal(disk.getItem(peer), null)
+    assert.deepEqual(own.entries.headerSwipe, { value: false, at: 30, tab: 'peer', state: 'queued' })
     assert.equal(p.warnings.length, 1)
   })
 }
@@ -4395,9 +4409,9 @@ test('r9 rule 4: two later conversations do not requeue an unchanged rejected dr
   await p.idle()
   edit(prefs => ({ drafts: { ...prefs.drafts, c: third } }))
   await p.flush()
-  assert.deepEqual(posts.map(post => post.drafts), [{ a: rejected }, { b: second, c: third }])
+  assert.deepEqual(posts.map(post => draftContents(post.drafts)), [{ a: rejected }, { b: second, c: third }])
   assert.equal((await pendingEntries(disk)).drafts.state, 'rejected')
-  assert.deepEqual((await stored(disk)).drafts, { a: rejected, b: second, c: third })
+  assert.deepEqual(draftContents((await stored(disk)).drafts), { a: rejected, b: second, c: third })
 })
 
 test('r9 store: a commit callback that throws still settles, and the next transaction runs', { ...requiresIDB, timeout: 10_000 }, async () => {
@@ -4420,4 +4434,370 @@ test('r9 store: a commit callback that throws still settles, and the next transa
   }
   assert.deepEqual(reported.map(error => (error.errors?.[0] ?? error).message), ['commit callback failed', 'read callback failed'])
   assert.equal(store.fallback, false)
+})
+
+for (const [key, original, edited] of [
+  ['theme', 'light', 'dark'],
+  ['sidePins', [], [{ pane: '%23', note: 'unsent note' }]],
+]) {
+  for (const noIDB of [false, true]) {
+    test(`review new r9: fallback ${key} survives reload with IndexedDB ${noIDB ? 'still unavailable' : 'available'}`, requiresIDB, async () => {
+      const tabs = storage({tabs: true})
+      const diskA = tabs.tab()
+      const server = sharedPrefs({[key]: original})
+      const requests = []
+      const post = (changes, context) => { requests.push(changes); return server.post(changes, context) }
+      const a = prefsHarness({[key]: original}, server.get, post, diskA, {noIDB: true})
+      const [, update] = await a.pull()
+      update(() => ({[key]: edited}))
+      await a.idle()
+      assert.deepEqual(a.saved()[key], edited)
+      assert.deepEqual(requests, [], 'the first page has not yet sent the edit')
+      a.close()
+      const diskB = tabs.tab()
+      const [source] = Object.values(records(diskB))
+      assert.equal(source.closed, true)
+      assert.deepEqual(source.entries[key].value, edited)
+      const b = prefsHarness(undefined, server.get, post, diskB, {noIDB})
+      await b.pull()
+      if (b.retryDelay() !== undefined) await b.flush()
+      console.log({ key, noIDB, requests, value: plain(b.render()[0][key]), server: server.get().prefs[key],
+        records: Object.keys(records(diskB)), pending: noIDB ? null : await pendingEntries(diskB) })
+      assert.deepEqual({value: plain(b.render()[0][key]), server: server.get().prefs[key]}, {value: edited, server: edited})
+    })
+  }
+}
+
+for (const [first, second, valid] of [
+  ['a', 'b', 'c'],
+  ['%2:old', '%2:new', '%3:thread'],
+]) {
+  test(`review new r9: consecutive rejected drafts never rejoin the next valid draft (${first})`, requiresIDB, async () => {
+    const server = sharedPrefs({drafts:{}})
+    const draftsSent = []
+    const post = (changes, context) => {
+      draftsSent.push(Object.keys(changes.drafts ?? {}).sort())
+      if (Object.values(changes.drafts ?? {}).some(d => d.text.length > 20_000)) {
+        throw new api.ApiError(400, 'Invalid preference: drafts.')
+      }
+      return server.post(changes, context)
+    }
+    const a = prefsHarness(undefined, server.get, post)
+    const [, update] = await a.pull()
+    for (const [id, text, at] of [[first, 'x'.repeat(20_001), 1], [second, 'y'.repeat(20_001), 2], [valid, 'valid draft', 3]]) {
+      update(p => ({drafts: {...p.drafts,[id]: {text, at}}}))
+      await a.flush()
+      await a.idle()
+    }
+    console.log({ draftsSent, server: server.get().prefs.drafts })
+    assert.deepEqual(draftsSent, [[first], [second], [valid]])
+    assert.equal(server.get().prefs.drafts[valid]?.text, 'valid draft')
+  })
+}
+
+for (const second of ['new edit', '']) {
+  test(`review new r9: an already saved equal-time draft does not beat the newer stamp (${second || 'clear'})`, requiresIDB, async () => {
+    const tabs = storage({tabs:true,lag:true})
+    const before = {text:'initial', at:Date.now()/1000 - 1}
+    const server = sharedPrefs({drafts:{chat: before}})
+    const ad = tabs.tab()
+    const bd = tabs.tab()
+    const a = prefsHarness(undefined, server.get, server.post, ad, {now:()=>100})
+    const b = prefsHarness(undefined, server.get, server.post, bd, {now:()=>101})
+    const [, editA] = await a.pull()
+    const [, editB] = await b.pull()
+    const release = bd.holdDelivery()
+    const releaseBroadcast = bd.holdBroadcast()
+    // Both editors started from the same saved draft; production editDraft increments that draft time
+    // by 1 ms. Fixed equal times also model two writes placed in the same millisecond.
+    const at = Date.now() / 1000
+    editA(() => ({drafts: {chat: {text:'earlier',at}}}))
+    await a.flush()
+    await a.idle()
+    assert.equal(server.get().prefs.drafts.chat.text, 'earlier')
+    assert.deepEqual(plain(b.render()[0].drafts.chat), before)
+    editB(() => ({drafts: {chat: {text:second,at}}}))
+    await b.flush()
+    release()
+    releaseBroadcast()
+    await b.idle()
+    await a.pull()
+    console.log({ local: (await stored(ad)).drafts.chat, server: server.get().prefs.drafts.chat, pending:(await pendingEntries(ad)).drafts })
+    assert.equal(server.get().prefs.drafts.chat.text, second, 'the winner must also sync to the server')
+  })
+}
+
+for (const winningText of ['winning draft', '']) {
+  test(`review new r9: a different conversation cannot restore a stale equal-time draft (${winningText || 'clear'})`, requiresIDB, async () => {
+    const tabs = storage({ tabs: true, lag: true })
+    const at = Date.now() / 1000
+    const original = { chat: { text: 'original', at: at - 1 } }
+    const server = sharedPrefs({ drafts: original })
+    const aDisk = tabs.tab()
+    const bDisk = tabs.tab()
+    let aClock = 100
+    const a = prefsHarness(undefined, server.get, server.post, aDisk, { now: () => aClock })
+    const b = prefsHarness(undefined, server.get, server.post, bDisk, { now: () => 101 })
+    const [, updateA] = await a.pull()
+    const [, updateB] = await b.pull()
+    const aStorage = aDisk.holdDelivery()
+    const aBroadcast = aDisk.holdBroadcast()
+    const bStorage = bDisk.holdDelivery()
+    const bBroadcast = bDisk.holdBroadcast()
+    updateA(() => ({ drafts: { chat: { text: 'stale edit', at } } }))
+    await a.idle()
+    updateB(() => ({ drafts: { chat: { text: winningText, at } } }))
+    await a.idle()
+    assert.equal((await stored(aDisk)).drafts.chat.text, winningText)
+    assert.equal(a.render()[0].drafts.chat.text, 'stale edit')
+    aClock = 102
+    updateA(prefs => ({ drafts: { ...prefs.drafts, other: { text: 'independent edit', at: at + 1 } } }))
+    await a.idle()
+    const local = (await stored(aDisk)).drafts
+    console.log({ afterSecondConversation: local.chat.text, other: local.other.text, wanted: winningText })
+    aStorage()
+    aBroadcast()
+    bStorage()
+    bBroadcast()
+    await a.idle()
+    assert.equal(local.chat.text, winningText)
+  })
+}
+
+test('r10 neighbor: confirmed IndexedDB edits stay settled with open and sealed record copies', requiresIDB, async () => {
+  const tabs = storage({ tabs: true })
+  const disk = tabs.tab()
+  const server = sharedPrefs({ theme: 'light' })
+  const first = prefsHarness(undefined, server.get, server.post, disk)
+  const [, edit] = await first.pull()
+  edit(() => ({ theme: 'dark' }))
+  await first.flush()
+  const [at, tab] = (await stamps(disk)).theme
+  assert.equal((await pendingEntries(disk)).theme, undefined)
+  first.close()
+
+  const next = tabs.tab()
+  const entries = { theme: { value: 'dark', state: 'queued', at, tab } }
+  const open = r8Record(next, 'open', entries)
+  const sealed = r8Record(next, 'sealed', entries, { closed: true })
+  const posts = []
+  const page = prefsHarness(undefined, server.get, changes => posts.push(changes), next)
+  await page.pull()
+  assert.deepEqual(posts, [])
+  assert.equal(page.render()[0].theme, 'dark')
+  assert.equal(next.getItem(sealed), null)
+  assert.ok(next.getItem(open))
+})
+
+test('r10 neighbor: fallback adopts sealed refusals without posting them', async () => {
+  const tabs = storage({ tabs: true })
+  const firstDisk = tabs.tab()
+  const server = { prefs: { sidePins: [], drafts: {} }, version: 1 }
+  const sidePins = [{ pane: '%17', note: 'refused pin' }]
+  const draft = { text: 'refused draft', at: 10 }
+  const first = prefsHarness(undefined, server, changes => {
+    const [key] = Object.keys(changes)
+    throw new api.ApiError(400, 'Invalid preference: ' + key + '.')
+  }, firstDisk, { noIDB: true })
+  const [, edit] = await first.pull()
+  edit(() => ({ sidePins }))
+  await first.flush()
+  edit(() => ({ drafts: { chat: draft } }))
+  await first.flush()
+  first.close()
+
+  const next = tabs.tab()
+  const [sealed] = Object.keys(records(next))
+  assert.ok(records(next)[sealed].closed)
+  const posts = []
+  const second = prefsHarness(undefined, server, changes => posts.push(changes), next, { noIDB: true })
+  await second.pull()
+  await second.flush()
+  assert.deepEqual(plain(second.render()[0].sidePins), sidePins)
+  assert.equal(second.render()[0].drafts.chat.text, draft.text)
+  assert.deepEqual(posts, [])
+  assert.equal(next.getItem(sealed), null)
+  const [adopted] = Object.values(records(next))
+  assert.equal(adopted.entries.sidePins.state, 'rejected')
+  assert.equal(adopted.entries.drafts.state, 'rejected')
+  assert.equal(adopted.entries.drafts.refused.chat.text, draft.text)
+})
+
+for (const noIDB of [false, true]) {
+  test(`r10 neighbor: correcting a refused draft sends only that conversation and keeps the other after reload (fallback ${noIDB})`,
+    noIDB ? {} : requiresIDB, async () => {
+      const tabs = storage({ tabs: true })
+      const disk = tabs.tab()
+      const server = sharedPrefs({ drafts: {} })
+      const posts = []
+      const post = (changes, context) => {
+        posts.push(Object.keys(changes.drafts ?? {}))
+        if (Object.values(changes.drafts ?? {}).some(draft => draft.text === 'invalid')) {
+          throw new api.ApiError(400, 'Invalid preference: drafts.')
+        }
+        return server.post(changes, context)
+      }
+      const page = prefsHarness(undefined, server.get, post, disk, { noIDB })
+      const [, edit] = await page.pull()
+      for (const [id, text, at] of [['a', 'invalid', 10], ['b', 'invalid', 11], ['a', 'valid', 12]]) {
+        edit(prefs => ({ drafts: { ...prefs.drafts, [id]: { text, at } } }))
+        await page.flush()
+      }
+      assert.deepEqual(posts, [['a'], ['b'], ['a']])
+      assert.equal(server.get().prefs.drafts.a.text, 'valid')
+      page.close()
+
+      const next = tabs.tab()
+      const reloaded = prefsHarness(undefined, server.get, post, next, { noIDB })
+      await reloaded.pull()
+      await reloaded.flush()
+      assert.equal(reloaded.render()[0].drafts.b.text, 'invalid')
+      const pending = noIDB ? Object.values(records(next)).find(record => !record.closed).entries.drafts :
+        (await pendingEntries(next)).drafts
+      assert.deepEqual(Object.keys(pending.refused), ['b'])
+      assert.deepEqual(posts, [['a'], ['b'], ['a']])
+    })
+}
+
+for (const [aByte, bByte] of [[1, 2], [2, 1]]) {
+  test(`r10 neighbor: draft milliseconds beat tab id order (${aByte}, ${bByte})`, requiresIDB, async () => {
+    const tabs = storage({ tabs: true, lag: true })
+    const at = Date.now() / 1000
+    const server = sharedPrefs({ drafts: { chat: { text: 'original', at: at - 1 } } })
+    const aDisk = tabs.tab()
+    const bDisk = tabs.tab()
+    let aClock = 100
+    const a = prefsHarness(undefined, server.get, server.post, aDisk, { now: () => aClock, tabByte: aByte })
+    const b = prefsHarness(undefined, server.get, server.post, bDisk, { now: () => 101, tabByte: bByte })
+    const [, editA] = await a.pull()
+    const [, editB] = await b.pull()
+    const release = [aDisk.holdDelivery(), aDisk.holdBroadcast(), bDisk.holdDelivery(), bDisk.holdBroadcast()]
+    try {
+      editA(() => ({ drafts: { chat: { text: 'earlier', at } } }))
+      await a.idle()
+      editB(() => ({ drafts: { chat: { text: 'later', at } } }))
+      await b.idle()
+      assert.equal(a.render()[0].drafts.chat.text, 'earlier')
+      aClock = 102
+      editA(prefs => ({ drafts: { ...prefs.drafts, other: { text: 'independent', at: at + 1 } } }))
+      await a.idle()
+      const { chat, other } = (await stored(aDisk)).drafts
+      assert.deepEqual(chat, { text: 'later', at, stamp: [101, ('0' + bByte).repeat(16)] })
+      assert.equal(other.text, 'independent')
+    } finally {
+      release.forEach(resume => resume())
+      await a.idle()
+    }
+  })
+}
+
+test('r10 neighbor: an old server must echo the edit before the client drops it', async () => {
+  const posts = []
+  const at = 10
+  const server = { prefs: { drafts: { chat: { text: 'old copy', at } } }, version: 1 }
+  const disk = storage()
+  const page = prefsHarness(undefined, server, changes => {
+    posts.push(changes.drafts.chat)
+    if (posts.length === 1) return { ...server, version: 2 }
+    return { prefs: { drafts: { chat: { text: changes.drafts.chat.text, at } } }, version: 3 }
+  }, disk)
+  const [, edit] = await page.pull()
+  edit(() => ({ drafts: { chat: { text: 'my edit', at } } }))
+  await page.flush()
+  assert.equal(page.render()[0].drafts.chat.text, 'my edit')
+  assert.equal(page.retryDelay(), 2000)
+  assert.equal(JSON.parse(await page.queued()).drafts.chat.text, 'my edit')
+  await page.flush()
+  assert.equal(await page.queued(), null)
+  await page.flush()
+  assert.equal(posts.length, 2)
+  assert.deepEqual(posts[1], posts[0])
+})
+
+test('r10 neighbor: a newer fallback edit in another conversation keeps the sealed refusal', async () => {
+  const tabs = storage({ tabs: true })
+  const server = sharedPrefs({ drafts: {} })
+  const posts = []
+  const post = (changes, context) => {
+    posts.push(Object.keys(changes.drafts))
+    if (changes.drafts.refused) throw new api.ApiError(400, 'Invalid preference: drafts.')
+    return server.post(changes, context)
+  }
+  const first = prefsHarness(undefined, server.get, post, tabs.tab(), { noIDB: true, now: () => 100 })
+  const [, editFirst] = await first.pull()
+  editFirst(() => ({ drafts: { refused: { text: 'kept locally', at: 10 } } }))
+  await first.flush()
+
+  const nextDisk = tabs.tab()
+  const second = prefsHarness(undefined, server.get, post, nextDisk, { noIDB: true, now: () => 101 })
+  const [, editSecond] = await second.pull()
+  editSecond(prefs => ({ drafts: { ...prefs.drafts, good: { text: 'saved', at: 11 } } }))
+  await second.flush()
+  first.close()
+  await second.pull()
+  assert.deepEqual(posts, [['refused'], ['good']])
+  second.close()
+
+  const reloaded = prefsHarness(undefined, server.get, post, tabs.tab(), { noIDB: true })
+  await reloaded.pull()
+  await reloaded.flush()
+  const [own] = Object.values(reloaded.records())
+  assert.equal(own.entries.drafts.refused.refused.text, 'kept locally')
+  assert.equal(reloaded.render()[0].drafts.refused.text, 'kept locally')
+  assert.deepEqual(posts, [['refused'], ['good']])
+})
+
+test('r10 neighbor: a live fallback record overlays an equal cache stamp until its owner sends it', async () => {
+  const tabs = storage({ tabs: true })
+  const server = sharedPrefs({ theme: 'light' })
+  const first = prefsHarness(undefined, server.get, server.post, tabs.tab(), { noIDB: true })
+  const [, edit] = await first.pull()
+  edit(() => ({ theme: 'dark' }))
+  await first.idle()
+
+  const second = prefsHarness(undefined, server.get, () => assert.fail('only the owner may send'), tabs.tab(), { noIDB: true })
+  await second.pull()
+  await second.flush()
+  assert.equal(second.render()[0].theme, 'dark')
+  assert.equal(server.get().prefs.theme, 'light')
+  assert.equal(Object.values(second.records())[0].closed, false)
+  await first.flush()
+  assert.equal(server.get().prefs.theme, 'dark')
+})
+
+test('r10 neighbor: a pruned typed draft keeps its local text, a pruned clear leaves', async () => {
+  const posts = []
+  const tabs = storage({ tabs: true })
+  const get = () => ({ prefs: { drafts: {} }, version: 1 + posts.length })
+  const post = changes => {
+    posts.push(Object.keys(changes.drafts ?? {}))
+    return get()
+  }
+  const page = prefsHarness(undefined, get, post, tabs.tab())
+  const peer = prefsHarness(undefined, get, post, tabs.tab())
+  const [, edit] = await page.pull()
+  await peer.pull()
+  const at = Date.now() / 1000
+  edit(() => ({ drafts: { typed: { text: 'keep me', at }, cleared: { text: '', at } } }))
+  await page.flush()
+  assert.deepEqual(posts, [['typed', 'cleared']])
+  assert.equal(await page.queued(), null)
+  const drafts = page.render()[0].drafts
+  assert.equal(drafts.typed.text, 'keep me')
+  assert.equal(drafts.cleared, undefined)
+  // Neither tab sends the pruned draft again on its own.
+  await page.idle()
+  await page.flush()
+  await peer.flush()
+  assert.deepEqual(posts, [['typed', 'cleared']])
+  // Past the server cap, each pull sends the kept text once; it does not bounce between tabs.
+  await peer.pull()
+  await peer.flush()
+  await page.flush()
+  assert.deepEqual(posts, [['typed', 'cleared'], ['typed']])
+  await page.pull()
+  await page.flush()
+  await peer.flush()
+  assert.deepEqual(posts, [['typed', 'cleared'], ['typed'], ['typed']])
+  assert.equal(peer.render()[0].drafts.typed.text, 'keep me')
 })

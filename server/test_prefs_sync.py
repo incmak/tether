@@ -311,6 +311,36 @@ class PrefsStampTests(unittest.TestCase):
         self.assertEqual(reply['version'], version)
         self.assertEqual(prefs_sync.FILE.read_bytes(), before)
 
+    def test_equal_time_drafts_keep_the_later_stamp_in_either_arrival_order(self):
+        at = time.time()
+        earlier = {'text': 'earlier', 'at': at, 'stamp': [100, 'tab-a']}
+        for text in ('new edit', ''):
+            later = {'text': text, 'at': at, 'stamp': [101, 'tab-b']}
+            for first, second in ((earlier, later), (later, earlier)):
+                with self.subTest(text=text, first=first['stamp']):
+                    prefs_sync.FILE.unlink(missing_ok=True)
+                    saved = prefs_sync.save({'drafts': {'chat': first}}, {'drafts': first['stamp']}, 'browser')
+                    reply = prefs_sync.save({'drafts': {'chat': second}}, {'drafts': second['stamp']}, 'browser')
+                    self.assertEqual(reply['version'], saved['version'] + 1)
+                    self.assertEqual(reply['skipped'], [])
+                    self.assertEqual(reply['prefs']['drafts']['chat'], later)
+                    self.assertEqual(prefs_sync.load()['prefs']['drafts']['chat'], later)
+
+    def test_draft_refuses_an_invalid_per_item_stamp(self):
+        for stamp in ([False, 'tab-a'], [10, None], [10, 'tab-a', 1]):
+            with self.subTest(stamp=stamp):
+                draft = {'text': 'draft', 'at': 10, 'stamp': stamp}
+                with self.assertRaisesRegex(ValueError, r'^Invalid draft\.$'):
+                    prefs_sync.merge_drafts({}, {'chat': draft})
+                with self.assertRaisesRegex(ValueError, r'^Invalid preference: drafts\.$'):
+                    prefs_sync.save({'drafts': {'chat': draft}})
+
+    def test_equal_time_stamped_draft_beats_legacy_draft(self):
+        prefs_sync.save({'drafts': {'chat': {'text': 'legacy', 'at': 10}}})
+        draft = {'text': 'current', 'at': 10, 'stamp': [1, 'tab']}
+        reply = prefs_sync.save({'drafts': {'chat': draft}})
+        self.assertEqual(reply['prefs']['drafts']['chat'], draft)
+
 
 if __name__ == '__main__':
     unittest.main()

@@ -1,8 +1,9 @@
 """Sidebar and tab choices (pins, order, pane-tab order, seen marks, ...) kept on the server so every device shares them.
 
 Each save sends only the keys that changed; the newest value of a key wins. 'seen' merges per pane and keeps the latest time,
-so two devices never undo each other's Done marks. 'drafts' ({pane: {text, at}}) keeps the newest edit per pane; an empty text is a
-cleared draft, kept for two days so an old copy on another device cannot bring it back.
+so two devices never undo each other's Done marks. 'drafts' ({conversation: {text, at, stamp?}}) keeps the newest edit
+per conversation by (at, stamp time, stamp tab). An empty text is a cleared draft, kept for two days so an old copy
+on another device cannot bring it back.
 'repos' ({folder: [repo, ...]}) is the Changes panel's repository choice per parent folder; it merges per folder.
 'hosts' ([{name, url}, ...]) is the host menu's other Tether servers; the newest list wins.
 'timeZone' is the shared IANA time zone for Tether's clocks and schedules.
@@ -240,15 +241,22 @@ def merge_repos(stored, incoming):
     return dict(list(merged.items())[-MAX_REPO_FOLDERS:])
 
 
+def _draft_order(entry):
+    stamp = entry.get('stamp')
+    return (entry['at'], *stamp) if _valid_stamp(stamp) else (entry['at'], 0, '')
+
+
 def merge_drafts(stored, incoming, now=None):
-    """Newest edit per pane wins. Raises ValueError for a bad entry."""
+    """Newest edit per conversation wins. Raises ValueError for a bad entry."""
     now = now or time.time()
     merged = dict(stored)
     for pane, entry in incoming.items():
         if not (isinstance(entry, dict) and isinstance(entry.get('text'), str) and len(entry['text']) <= MAX_DRAFT_TEXT
-                and isinstance(entry.get('at'), (int, float)) and not isinstance(entry.get('at'), bool)):
+                and isinstance(entry.get('at'), (int, float)) and not isinstance(entry.get('at'), bool)
+                and ('stamp' not in entry or _valid_stamp(entry['stamp']))):
             raise ValueError('Invalid draft.')
-        if entry['at'] > (merged.get(pane) or {}).get('at', 0):
-            merged[pane] = {'text': entry['text'], 'at': entry['at']}
+        previous = merged.get(pane)
+        if previous is None or _draft_order(entry) > _draft_order(previous):
+            merged[pane] = {key: entry[key] for key in ('text', 'at', 'stamp') if key in entry}
     kept = {pane: entry for pane, entry in merged.items() if entry['text'] or now - entry['at'] < CLEARED_KEEP}
     return dict(sorted(kept.items(), key=lambda item: item[1]['at'])[-MAX_DRAFTS:])
