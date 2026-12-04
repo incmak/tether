@@ -9126,7 +9126,8 @@ class ServerWatcherTests(unittest.TestCase):
                                    review_reply=server.review_reply, turn_source=server.review_turn_source,
                                    level=server.review_level, parent=ANY,
                                    scope=server.review_scope_of, commit=server.review_commit,
-                                   fresh=server.fresh_status, folder=server.review_folder)
+                                   fresh=server.fresh_status, folder=server.review_folder,
+                                   worker_reply=server.auto_grant_worker_reply)
         send = observe.call_args.args[2]
         self.assertIs(send.func, server.review_send)
         self.assertEqual(send.keywords, {'receipt': True})
@@ -9149,7 +9150,8 @@ class ServerWatcherTests(unittest.TestCase):
                                         review_reply=server.review_reply, turn_source=server.review_turn_source,
                                         level=server.review_level, parent=ANY,
                                         scope=server.review_scope_of, commit=server.review_commit,
-                                        fresh=server.fresh_status, folder=server.review_folder)
+                                        fresh=server.fresh_status, folder=server.review_folder,
+                                        worker_reply=server.auto_grant_worker_reply)
         self.assertEqual([call.args for call in clock.call_args_list], [(2,), (2,)])
         self.assertEqual(stderr.getvalue(), "session discovery failed: KeyError('pane')\n")
 

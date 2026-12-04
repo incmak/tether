@@ -26,6 +26,7 @@ import continuations
 import helper_tabs
 import injected_prompts
 import paths
+import review_progress
 import review_scope
 import shell_log
 from terminal_input import DraftError
@@ -35,11 +36,13 @@ MAX_LINKS = 50
 MAX_SAVED_CAPS = 100
 MAX_ROUNDS = 3
 EXTRA_ROUNDS = 2
+MAX_AUTO_ROUNDS = 11
 # Counts that pause a review at MAX_ROUNDS: failed reviews, reviews of turns that changed nothing, and approvals
 # that could not be verified for the current commit.
 COUNTS = ('rounds', 'empty_rounds', 'stale_rounds')
 CAP_DECISION = ('counts', 'limit', 'grant_rounds', 'mak_grants', 'grant_pending', 'paused', 'unreadable',
                 'parent_stage', 'parent_missing', 'escalate', 'cap_reset')
+AUTO_TASK_FIELDS = ('auto_started', 'auto_rounds', 'auto_findings')
 # Parent evidence: the marker after delivery, the stamp before delivery, and the window renewed after an earlier turn.
 PARENT_FIELDS = ('agent_prompt', 'parent_send_at', 'parent_window_at')
 CAP_FIELDS = (*CAP_DECISION, 'restart', 'review_prompts', 'review_turn_at', *PARENT_FIELDS, 'feedback_turn')
@@ -154,7 +157,7 @@ def _sanitize(row):
           'pending_idle_ticks', 'scope_ticks', 'verify_ticks', 'deferrals'),
          lambda value: type(value) is int and value >= 0),
         (('created', 'saved_at'), lambda value: type(value) in (int, float)),
-        ((*PARENT_FIELDS, 'review_turn_at', 'upgrade_at'), _is_time),
+        ((*PARENT_FIELDS, 'review_turn_at', 'upgrade_at', 'auto_started'), _is_time),
         (('scope_since', 'scope_retry_at', 'follow_up_checked_at', 'follow_up_untimed_at'),
          lambda value: (type(value) is int or type(value) is float and math.isfinite(value)) and value >= 0),
         (('unreadable', 'pending_reset', 'pending_adoption', 'seen_working', 'upgrade_alerted',
@@ -180,6 +183,13 @@ def _sanitize(row):
         row.setdefault('seen_working', False)
     if 'counts' in row:
         row['counts'] = _clean_reviewer_counts(row['counts'])
+    if ('auto_started' not in row or type(row.get('auto_rounds')) is not int
+            or not 0 <= row['auto_rounds'] <= MAX_AUTO_ROUNDS or not isinstance(row.get('auto_findings', {}), dict)):
+        row.pop('auto_rounds', None)
+        row.pop('auto_findings', None)
+    if (type(row.get('auto_until')) is not int or not 0 < row['auto_until'] <= MAX_AUTO_ROUNDS
+            or 'mak_grants' not in row):
+        row.pop('auto_until', None)
     approved = row.pop('approved_state', None)
     if (_is_link(row) and isinstance(approved, dict)
             and approved.keys() - {'folder', 'at'} == {'commit', 'dirty', 'mark'}
@@ -435,6 +445,8 @@ def check_cap(worker, thread):
 
 
 def _failed_rounds(cap):
+    if 'auto_until' in cap:
+        return cap.get('auto_rounds', MAX_AUTO_ROUNDS)
     return max((entry.get('rounds', 0) + entry.get('empty_rounds', 0)
                 for entry in cap.get('counts', {}).values()), default=0)
 
@@ -454,6 +466,27 @@ def _grant_state(cap):
     return dict(rounds=failed, limit=_round_limit(cap), token=token, thread=cap.get('worker_thread'))
 
 
+def _allow_more(cap, rounds, *, delivered=False):
+    limit = rounds + EXTRA_ROUNDS
+    cap.update(limit=limit, grant_rounds=rounds, mak_grants=cap.get('mak_grants', 0) + 1, grant_pending=True)
+    for field in ('paused', 'parent_stage', 'parent_missing', 'escalate', 'auto_until'):
+        cap.pop(field, None)
+    if delivered:
+        cap.pop('grant_pending')
+        cap['auto_until'] = limit
+    if _saved(cap):
+        cap['saved_at'] = time.time()
+    return limit
+
+
+def _audit_grant(cap, *, automatic=False):
+    who = 'Tether' if automatic else 'Mak'
+    after = f' after {cap["grant_rounds"]} rounds' if automatic else ''
+    audit.record('review.grant', f'{who} allowed 2 more review rounds for {cap["name"]}{after}',
+                 actor={'source': 'server'} if automatic else None, worker=cap['worker'],
+                 reviewer=', '.join(sorted(cap['counts'])), limit=cap['limit'])
+
+
 def grant(worker, worker_thread, expect):
     """Let Mak resume one conversation from its current review round cap."""
     if not isinstance(worker, str) or not re.fullmatch(r'%[0-9]+', worker):
@@ -466,16 +499,9 @@ def grant(worker, worker_thread, expect):
         state = _grant_state(cap)
         if expect != state['token']:
             raise ValueError('The review cap changed. Reload and try again.')
-        failed = state['rounds']
-        limit = failed + EXTRA_ROUNDS
-        cap.update(limit=limit, grant_rounds=failed, mak_grants=cap.get('mak_grants', 0) + 1, grant_pending=True)
-        for field in ('paused', 'parent_stage', 'parent_missing', 'escalate'):
-            cap.pop(field, None)
-        if _saved(cap):
-            cap['saved_at'] = time.time()
+        limit = _allow_more(cap, state['rounds'])
         _write(rows)
-        audit.record('review.grant', f'Mak allowed 2 more review rounds for {cap["name"]}', worker=worker,
-                     reviewer=', '.join(sorted(cap['counts'])), limit=limit)
+        _audit_grant(cap)
         return limit
 
 
@@ -534,6 +560,7 @@ def _bind_worker(rows, worker, thread):
     pending_reset = unbound.pop('pending_reset', False)
     if bound is None or pending_reset:
         if bound is not None:
+            unbound.update({field: bound[field] for field in AUTO_TASK_FIELDS if field in bound})
             rows.remove(bound)
         unbound['worker_thread'] = thread
     else:
@@ -547,7 +574,7 @@ def _bind_worker(rows, worker, thread):
                 first_counts = _reviewer_counts_since(first_counts, first.get('counts', {}))
             if not second.get('agent'):
                 second_counts = _reviewer_counts_since(second_counts, second.get('counts', {}))
-            for field in (*CAP_DECISION, 'restart'):
+            for field in (*CAP_DECISION, 'restart', 'auto_until'):
                 bound.pop(field, None)
             bound['paused'] = UPGRADE_PAUSE
             for field in PARENT_FIELDS:
@@ -638,7 +665,8 @@ def add(*, worker, reviewer, reviewer_thread, name, agent, seen_working=False, w
         if reset and cap is not None:
             rows.remove(cap)
         if cap is None or reset:
-            cap = _new_cap(worker, worker_thread, name)
+            auto = {field: cap[field] for field in AUTO_TASK_FIELDS if field in cap} if cap else {}
+            cap = {**_new_cap(worker, worker_thread, name), **auto}
             if reset:
                 cap['cap_reset'] = secrets.token_hex(8)
                 if worker_thread is None:
@@ -1042,6 +1070,9 @@ def _round_limit(cap):
 
 def _counts_at_limit(cap, counts, next_round=None):
     failed = [counts.get(key, 0) + (key == next_round) for key in ('rounds', 'empty_rounds')]
+    if 'auto_until' in cap:
+        return (cap.get('auto_rounds', MAX_AUTO_ROUNDS) + (next_round in ('rounds', 'empty_rounds')) >= cap['auto_until']
+                or counts.get('stale_rounds', 0) >= MAX_ROUNDS)
     if 'mak_grants' in cap:
         return (max(failed) >= _round_limit(cap) or sum(failed) >= cap['grant_rounds'] + EXTRA_ROUNDS
                 or counts.get('stale_rounds', 0) >= MAX_ROUNDS)
@@ -1053,7 +1084,8 @@ def _counts_at_limit(cap, counts, next_round=None):
 
 
 def _at_round_limit(cap):
-    return any(_counts_at_limit(cap, counts) for counts in cap.get('counts', {}).values())
+    return ('auto_until' in cap and _failed_rounds(cap) >= cap['auto_until']
+            or any(_counts_at_limit(cap, counts) for counts in cap.get('counts', {}).values()))
 
 
 def _stale_limit(cap):
@@ -1082,7 +1114,68 @@ def _record_round(cap, link, field):
         _clear_restart_counts(cap, reviewer, ('stale_rounds',))
     own[field] = own.get(field, 0) + 1
     cap['counts'] = {**counts, reviewer: own}
+    if 'auto_rounds' in cap and field in ('rounds', 'empty_rounds'):
+        cap['auto_rounds'] = min(cap['auto_rounds'] + 1, MAX_AUTO_ROUNDS)
     return _pause_at_limit(cap, link)
+
+
+def _finding_binding(link):
+    head, folder, repo = (link.get(field) for field in ('review_commit', 'review_folder', 'review_repo'))
+    if (link.get('review_clean') is True and isinstance(head, str) and FULL.fullmatch(head)
+            and isinstance(folder, str) and folder and _is_repo(repo)):
+        return head, folder, repo
+    return None
+
+
+def _remember_findings(cap, link, worker, reviewer, scope, reply, *, empty=False, approved=False):
+    thread = link.get('reviewer_thread')
+    if 'auto_rounds' not in cap or thread is None:
+        return False
+    history = cap.get('auto_findings', {})
+    if thread not in history and len(history) >= MAX_LINKS:
+        return False
+    previous = history.get(thread, {})
+    binding = _finding_binding(link)
+    worker_thread = helper_tabs.verified_thread(worker)
+    if (binding is None or worker_thread is None or worker_thread != link.get('worker_thread')
+            or helper_tabs.verified_thread(reviewer) != thread):
+        binding = None
+    elif (not isinstance(live := _call(scope, worker), dict) or live.get('dirty') is not False
+          or (live.get('commit'), live.get('folder'), live.get('repo')) != binding
+          or _call(review_scope.repo_identity, binding[1]) != binding[2]):
+        binding = None
+    report = review_progress.parse(reply)
+    if (approved and isinstance(previous, dict) and review_progress._ids(previous.get('open', []))
+            and link.get('approved_commit') == link.get('review_commit') and reply):
+        report = (set(), set(previous.get('open', ())), bool(review_progress.NEEDS_MAK.search(reply)))
+    result, progress = review_progress.advance(previous, binding, report, empty)
+    cap['auto_findings'] = {**history, thread: result}
+    return progress
+
+
+def _peers_clear(cap, link, entries, review_reply):
+    """A linked reviewer must have a readable verdict for this same request scope."""
+    binding = _finding_binding(link)
+    with _lock:
+        peers = [row for row in _read() if _is_link(row) and _cap_key(row) == _cap_key(cap)
+                 and row['reviewer'] != link['reviewer']]
+    for peer in peers:
+        entry = entries.get(peer['reviewer'])
+        thread = peer['reviewer_thread']
+        if thread is None or helper_tabs.verified_thread(entry) != thread or _finding_binding(peer) != binding:
+            return False
+        if peer.get('awaiting') and peer.get('request_id'):
+            text = _call(lambda entry: review_reply(entry, peer['request_id']), entry)
+            if not isinstance(text, str) or review_progress.NEEDS_MAK.search(text):
+                return False
+            if _named_commit(text.strip()) != binding[0] and review_progress.parse(text) is None:
+                return False
+        else:
+            evidence = cap.get('auto_findings', {}).get(thread)
+            if (not isinstance(evidence, dict)
+                    or (evidence.get('head'), evidence.get('folder'), evidence.get('repo')) != binding):
+                return False
+    return True
 
 
 def _clear_restart_counts(cap, reviewer, fields):
@@ -1284,7 +1377,7 @@ def _link_for(rows, link):
 
 
 def _decision(cap):
-    return tuple(cap.get(field) for field in CAP_DECISION)
+    return tuple(cap.get(field) for field in (*CAP_DECISION, 'auto_until', 'auto_rounds'))
 
 
 def _reviewer_ready(link, entries):
@@ -1848,7 +1941,7 @@ def _turn_ended_on_limit(worker):
 
 def _step(link, cap, snapshot, entries, status, send, last_reply, awaiting, clear, delivery,
           work_mark, review_reply, stalled_replies, turn_source, turn_reads, sources, level, parent, reply_effect,
-          scope=None, commit=None, fresh=None, folder=None):
+          scope=None, commit=None, fresh=None, folder=None, worker_reply=None):
     key = _cap_key(link)
     worker = entries.get(link['worker'])
     reviewer = entries.get(link['reviewer'])
@@ -1954,10 +2047,15 @@ def _step(link, cap, snapshot, entries, status, send, last_reply, awaiting, clea
                 cap.pop('agent_prompt', None)
         # A clipped turn can request a review, but it cannot authorize a cap reset.
         if not by_agent and source == 'user' and not clipped:
+            new_task = (worker_reply is not None and turn_reads[key][0] == 'user' and _is_time(started_at)
+                        and _is_time(finished_at) and started_at > cap.get('auto_started', link['created'])
+                        and key[1] is not None and helper_tabs.verified_thread(worker) == key[1])
             cap.pop('agent_prompt', None)
-            for field in ('parent_stage', 'parent_missing', 'limit', 'grant_rounds', 'mak_grants',
-                          'grant_pending', 'escalate'):
+            for field in ('parent_stage', 'parent_missing', 'grant_pending', 'escalate'):
                 cap.pop(field, None)
+            if new_task or 'auto_until' not in cap:
+                for field in ('limit', 'grant_rounds', 'mak_grants', 'auto_until'):
+                    cap.pop(field, None)
             cap['counts'] = _reviewer_counts_since(cap.get('counts', {}), start.get('counts', {}))
             if start.get('paused') or not _at_round_limit(cap):
                 cap.pop('paused', None)
@@ -1966,6 +2064,12 @@ def _step(link, cap, snapshot, entries, status, send, last_reply, awaiting, clea
                 cap.pop('upgrade_alert_deferred', None)
                 cap.pop('upgrade_at', None)
             cap['cap_reset'] = secrets.token_hex(8)
+            if new_task:
+                cap['auto_started'] = started_at
+                cap.pop('auto_findings', None)
+                cap.pop('auto_rounds', None)
+                if not cap['counts']:
+                    cap['auto_rounds'] = 0
     probe_only = turn_unavailable
     if state == 'Idle' and not turn_unavailable and link.pop('worker_busy_send', False) and not summary:
         if any(_prompt_kind(marker) == 'review-summary' for marker in cap.get('review_prompts', ())):
@@ -2167,6 +2271,9 @@ def _step(link, cap, snapshot, entries, status, send, last_reply, awaiting, clea
                                     repo = link.get('review_repo')
                                     if _is_repo(repo) and review_scope.repo_identity(named) == repo:
                                         link['approved_repo'] = deepcopy(repo)
+                        if 'auto_rounds' in cap:
+                            _remember_findings(cap, link, worker, reviewer, scope,
+                                               reply if anchored else '', approved=True)
                         if uncommitted:
                             link['approved_dirty'] = bound
                         link['awaiting'] = False
@@ -2198,11 +2305,21 @@ def _step(link, cap, snapshot, entries, status, send, last_reply, awaiting, clea
                             return link
                         own = cap.get('counts', {}).get(_reviewer_key(link), {})
                         stop = _counts_at_limit(cap, own, count)
+                        setting = _call(level, worker) if stop or 'auto_rounds' in cap else None
+                        evidence = dict(cap)
+                        progress = _remember_findings(evidence, link, worker, reviewer, scope,
+                                                     reply if anchored and setting == 5 else '',
+                                                     empty=count != 'rounds')
+                        automatic = (stop and progress and state == 'Idle'
+                                     and cap['auto_rounds'] + 1 + EXTRA_ROUNDS <= MAX_AUTO_ROUNDS
+                                     and not _stale_limit(cap)
+                                     and _peers_clear(cap, link, entries, review_reply)
+                                     and review_progress.ready(_call(worker_reply, worker)))
                         stage = None
                         findings = _bounded_reply(reply, reviewer)
-                        if stop:
+                        if stop and not automatic:
                             failed = own.get('rounds', 0) + own.get('empty_rounds', 0) + 1
-                            parent_level = 'limit' not in cap and _call(level, worker) in (4, 5)
+                            parent_level = 'limit' not in cap and setting in (4, 5)
                             capped = parent_level and failed >= MAX_ROUNDS + EXTRA_ROUNDS
                             stage = _parent_stage(worker, entries, reply, parent) if parent_level and not capped else None
                             limit = failed if capped else _round_limit(cap)
@@ -2226,10 +2343,16 @@ def _step(link, cap, snapshot, entries, status, send, last_reply, awaiting, clea
                             link.pop(key, None)
                         link.pop('stale_correction', None)
                         paused_now = _record_round(cap, link, count)
+                        if 'auto_findings' in evidence:
+                            cap['auto_findings'] = evidence['auto_findings']
                         link.pop('empty_turn', None)
                         if stop:
                             cap['name'] = link['name']
-                            if stage is not None:
+                            if automatic:
+                                # The ordinary feedback above already tells the worker to fix the findings.
+                                _allow_more(cap, cap['auto_rounds'], delivered=True)
+                                reply_effect['auto_grant'] = True
+                            elif stage is not None:
                                 cap['parent_stage'] = stage
                             elif paused_now:
                                 reply_effect['alert'] = (_findings_preview(reply), limit)
@@ -2399,6 +2522,9 @@ def _step(link, cap, snapshot, entries, status, send, last_reply, awaiting, clea
                          and type(target.get('dirty')) is bool
                          and _same_scope(link.get('request_scope'), target))
             unchanged_note = 'No file and no commit changed since your last review request. ' if unchanged else ''
+            if worker_reply is not None and _call(level, worker) == 5:
+                prior = cap.get('auto_findings', {}).get(link.get('reviewer_thread'))
+                binding += review_progress.terms(prior.get('open', ()) if isinstance(prior, dict) else ())
             text = (f"[Tether review] The {agent} tab “{link['name']}” ({link['worker']}) finished a turn. "
                     f'{INTRO} Review id: {request_id}. {binding}{unchanged_note}{DEFERRAL_RULE}'
                     f"Its last reply:\n\n{last_reply(worker)[:1500]}\n\nTranscript: {worker.get('transcript', '')}")
@@ -2552,7 +2678,7 @@ def _claim_upgrade_alerts(rows, entries, unavailable):
 
 
 def observe(entries, status, send, last_reply, *, alert=None, work_mark=None, review_reply=None, turn_source=None,
-            level=None, parent=None, scope=None, commit=None, fresh=None, folder=None):
+            level=None, parent=None, scope=None, commit=None, fresh=None, folder=None, worker_reply=None):
     """Callbacks run outside the store lock: send takes SEND_LOCK, while add already holds it."""
     try:
         by_pane = {entry['id']: entry for entry in entries}
@@ -2607,7 +2733,7 @@ def observe(entries, status, send, last_reply, *, alert=None, work_mark=None, re
                 cap = dict(snapshot)
                 updated = _step(link, cap, snapshot, by_pane, status, send, last_reply, awaiting, clear,
                                 delivery, work_mark, review_reply, stalled_replies, turn_source,
-                                turn_reads, sources, level, parent, reply_effect, scope, commit, fresh, folder)
+                                turn_reads, sources, level, parent, reply_effect, scope, commit, fresh, folder, worker_reply)
                 # Give any new verdict priority. Only a correction already stored before this tick can be sent.
                 if (turn_reads.get(key, False) is not None and updated is not None
                         and 'lost_reason' not in updated and 'verdict' not in reply_effect
@@ -2623,6 +2749,8 @@ def observe(entries, status, send, last_reply, *, alert=None, work_mark=None, re
                 continue
             if not applied:
                 continue
+            if reply_effect.get('auto_grant'):
+                _audit_grant(merged, automatic=True)
             name = link['name']
             if 'verdict' in reply_effect:
                 approved, named = reply_effect['verdict']
