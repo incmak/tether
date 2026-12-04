@@ -938,6 +938,8 @@ test('Offline outbox through Tether', { timeout: 600_000 }, async t => {
     await abortEntryWrites(page, ['delete'])
     fault.set(route, 400)
     await add(sheet, 'Keep the durable row when rejection cleanup fails')
+    // The row stays stored. Pause the outbox timers, which run on real time, so none can resend it before the count.
+    await page.clock.pauseAt(await page.evaluate(() => Date.now()) + 1000)
     await sheet.getByRole('status').filter({ hasText: reminderNotice }).waitFor()
     assert.equal(await sheet.getByRole('alert').count(), 0)
     assert.equal(attempts.length, 1)
@@ -951,6 +953,9 @@ test('Offline outbox through Tether', { timeout: 600_000 }, async t => {
     await abortEntryWrites(page, ['delete'])
     const text = 'Trust the confirmed write when cleanup fails'
     await add(sheet, text)
+    // The outbox timers (the 30 s interval and the first-send timer) run on real time, even under setFixedTime, and
+    // each resends this row. Pause them until page 1 closes, so only the test's own wake sends while it counts.
+    await page.clock.pauseAt(await page.evaluate(() => Date.now()) + 1000)
     await sheet.getByRole('button', { name: 'Add reminder' }).waitFor()
     await sheet.getByRole('button', { name: 'Done: ' + text }).waitFor()
     assert.equal(await sheet.getByRole('status').filter({ hasText: reminderNotice }).count(), 0)
@@ -971,6 +976,7 @@ test('Offline outbox through Tether', { timeout: 600_000 }, async t => {
     assert.equal(stored.sendingUntil, undefined)
     assert.deepEqual(attempts.map(attempt => attempt.op), [op, op])
     await page.close()
+    await context.clock.resume()
     const other = await context.newPage()
     other.setDefaultTimeout(15000)
     await other.clock.setFixedTime(entry.sendingUntil + 1)
