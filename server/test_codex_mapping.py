@@ -799,7 +799,7 @@ class CodexSlashReplyTests(unittest.TestCase):
         # Review of 372538c3: /status typed by another route (legacy /mobile/api/type, Termius) while /pwd settled.
         # One slash command adds one history cell; a second cell starts at column 0 again.
         mark = self.finished_mark()
-        card = '/status\n\n  >_ OpenAI Codex (v0.172.0)\n\n  Model:               GPT-6.2-Sol\n'
+        card = self.real_block('status') + '\n'
         for extra in (card, '• Working directory changed to: /srv/project/sub\n', '■ Usage: /pwd\n'):
             with self.subTest(extra=extra.splitlines()[0]):
                 after = self.after.replace(self.prompt, f'{extra}\n{self.prompt}')
@@ -821,8 +821,77 @@ class CodexSlashReplyTests(unittest.TestCase):
         wrapped = self.after.replace(f'• {self.pwd}', '• Current working directory: /srv/project/a/very/long\n  /folder/name')
         notice = self.record(self.before, wrapped, mark)
         self.assertEqual(notice['text'], 'Current working directory: /srv/project/a/very/long /folder/name')
-        card = self.after.replace(f'• {self.pwd}', '/status\n\n  >_ OpenAI Codex (v0.172.0)\n\n  Model:               GPT-6.2-Sol')
-        self.assertIsNotNone(self.record(self.before, card, mark, command='/status'))
+        self.assertIsNotNone(self.record(self.before, self.with_block(self.real_block('status')), mark, command='/status'))
+
+    def real_block(self, command):
+        """The reply rows of a real Codex 0.172.0 capture, from the echo to the input box."""
+        rows = self.real(f'real_{command}_after').splitlines()
+        start = rows.index(f'/{command}')
+        end = next(index for index in range(start, len(rows)) if rows[index].startswith('› '))
+        return '\n'.join(rows[start:end]).rstrip()
+
+    def real_pair(self, command, block=None):
+        before, after = self.real(f'real_{command}_before'), self.real(f'real_{command}_after')
+        return before, after if block is None else after.replace(self.real_block(command), block)
+
+    def test_status_counts_only_with_its_real_card(self):
+        # Review of 67901f02: the /status echo alone, or the echo over another command's card, was saved.
+        mark = self.finished_mark()
+        ps_body = self.real_block('ps').split('\n\n', 1)[1]  # Background terminals and its items
+        self.assertTrue(ps_body.startswith('Background terminals'))
+        cases = {'echo alone': '/status', 'echo + Background terminals card': f'/status\n\n{ps_body}',
+                 'echo + indented Background terminals card': '/status\n\n' + '\n'.join(
+                     f'  {row}' if row else row for row in ps_body.splitlines())}
+        for name, block in cases.items():
+            with self.subTest(name):
+                with patch.object(terminal_replies, 'add') as add:
+                    self.assertIsNone(self.record(*self.real_pair('status', block), mark, command='/status'))
+                add.assert_not_called()
+        notice = self.record(*self.real_pair('status'), mark, command='/status')
+        self.assertIsNotNone(notice)
+        for row in ('/status', 'OpenAI Codex (v0.172.0)', 'Model:', 'Directory:', 'Permissions:', 'Agents.md:'):
+            self.assertIn(row, notice['text'])
+
+    def test_a_message_reply_with_a_card_after_a_blank_row_is_refused(self):
+        # A message cell has no blank row inside it: an indented card after one is another reply.
+        mark = self.finished_mark()
+        ps_body = self.real_block('ps').split('\n\n', 1)[1]
+        indented = '\n'.join(f'  {row}' if row else row for row in ps_body.splitlines())
+        for command, first in (('/pwd', f'• {self.pwd}'), ('/pwd x', '■ Usage: /pwd'),
+                               ('/debug-m-drop', '■ Memory maintenance: Not available in TUI yet.')):
+            with self.subTest(command):
+                self.assertIsNotNone(self.record(self.before, self.with_block(first), mark, command=command))
+                self.assertIsNone(self.record(self.before, self.with_block(f'{first}\n\n{indented}'), mark,
+                                              command=command))
+
+    def test_the_command_is_matched_without_its_surrounding_whitespace(self):
+        # send_text decides on message.strip() and hands the recorder the message as typed.
+        mark = self.finished_mark()
+        for command in (' /status', '/status ', '/status\n'):
+            with self.subTest(repr(command)):
+                self.assertIsNotNone(self.record(*self.real_pair('status'), mark, command=command))
+
+    def test_ps_counts_only_with_its_real_card(self):
+        # A second echo command of the same kind: the rule is the command's own shape, not a /status special case.
+        mark = self.finished_mark()
+        status_card = self.real_block('status').split('\n', 1)[1]
+        for name, block in {'echo alone': '/ps', 'echo + status card': f'/ps\n{status_card}',
+                            'header without items': '/ps\n\nBackground terminals'}.items():
+            with self.subTest(name):
+                self.assertIsNone(self.record(*self.real_pair('ps', block), mark, command='/ps'))
+        notice = self.record(*self.real_pair('ps'), mark, command='/ps')
+        self.assertEqual(notice['text'], '/ps\n\nBackground terminals\n\nNo background terminals running.')
+        self.assertIsNone(self.record(*self.real_pair('ps'), mark, command='/status'))
+        self.assertIsNone(self.record(*self.real_pair('status'), mark, command='/ps'))
+
+    def test_a_wrapped_path_row_that_starts_with_a_slash_stays_in_its_reply(self):
+        # Review of 67901f02: at 64 columns the path can wrap just before "/probe"; that row is no command echo.
+        before, after = (self.real(f'narrow_pwd_{name}').replace('\nwwwwwwwwww/probe', '\n/probe')
+                         for name in ('before', 'after'))
+        self.assertIn('\n/probe\n', after)
+        notice = self.record(before, after, self.finished_mark())
+        self.assertIsNotNone(notice)
+        self.assertTrue(notice['text'].endswith('/probe'))
 
     def with_block(self, rows):
         return self.after.replace(f'• {self.pwd}', rows)
@@ -830,20 +899,22 @@ class CodexSlashReplyTests(unittest.TestCase):
     def test_one_new_reply_must_answer_the_command_sent(self):
         # Review of 54d2195a: /pwd was sent, but the one new cell was a /status card typed by another route.
         mark = self.finished_mark()
-        status = self.with_block('/status\n\n  >_ OpenAI Codex (v0.172.0)\n\n  Model:               GPT-6.2-Sol')
+        status = self.with_block(self.real_block('status'))
         self.assert_refused(self.before, status, mark)  # self.record sends /pwd
         self.assertIsNotNone(self.record(self.before, status, mark, command='/status'))
         self.assertIsNone(self.record(self.before, self.after, mark, command='/status'))
         self.assertIsNone(self.record(self.before, self.after, mark, command='/pwd x'))
         self.assertIsNone(self.record(self.before, self.after, mark, command=None))  # no command: no attribution
 
-    def test_each_command_is_matched_by_its_real_first_row(self):
-        # First rows from live Codex 0.172.0 captures.
+    def test_each_command_is_matched_by_its_real_reply_shape(self):
+        # Replies from live Codex 0.172.0 captures.
         mark = self.finished_mark()
+        debug_config = ('/debug-config\n\nConfig layer stack (lowest precedence first):\n  1. packaged defaults (/usr/lib/x\n'
+                        'linux-musl/bin/codex) (enabled)\n\nRequirements:\n  <none>')
+        self.assertIsNone(self.record(self.before, self.with_block(debug_config), mark, command='/debug-config'))
         cases = {
-            '/ps': '/ps\n\nBackground terminals\n\n  • No background terminals running.',
-            '/debug-config': '/debug-config\n\nConfig layer stack (lowest precedence first):\n  1. packaged defaults (/usr/lib/x\n'
-                             'linux-musl/bin/codex) (enabled)\nRequirements:\n  <none>\n[agents]:\n  - enabled = true',
+            '/ps': self.real_block('ps'),
+            '/status': self.real_block('status'),
             '/pwd x': '■ Usage: /pwd',
             '/cwd x': '■ Usage: /pwd',
             '/debug-m-drop': '■ Memory maintenance: Not available in TUI yet.',
@@ -853,7 +924,7 @@ class CodexSlashReplyTests(unittest.TestCase):
         for command, rows in cases.items():
             with self.subTest(command=command):
                 self.assertIsNotNone(self.record(self.before, self.with_block(rows), mark, command=command))
-                other = '/pwd' if command != '/pwd' and not command.startswith('/cwd') else '/status'
+                other = '/pwd' if not command.startswith(('/pwd', '/cwd')) else '/status'
                 self.assertIsNone(self.record(self.before, self.with_block(rows), mark, command=other))
 
     def test_a_second_cell_after_an_echo_reply_is_refused(self):
@@ -951,10 +1022,11 @@ class CodexSlashReplyTests(unittest.TestCase):
 
     def test_scrolled_reply_preserves_paragraphs_and_drops_noise(self):
         before = f'Old first row  \n\nOld last row  \n{self.prompt}{self.footer()}'
-        after = f'Old last row\n\n/status\n\n  First paragraph\n  wraps here.\n\n  Second paragraph.\n  ──────\n{self.prompt}{self.footer()}'
+        after = f'Old last row\n\n{self.real_block("status")}\n\n{self.prompt}{self.footer()}'
         notice = self.record(before, after, self.finished_mark(), command='/status')
         self.assertIsNotNone(notice)
-        self.assertEqual(notice['text'], '/status\n\nFirst paragraph wraps here.\n\nSecond paragraph.')
+        self.assertTrue(notice['text'].startswith('/status\n\n>_ OpenAI Codex (v0.172.0)\n\nVisit https://chatgpt.com/'
+                                                  'settings/usage for up-to-date information on rate limits and credits\n\n'))
 
     def test_screen_with_no_history_overlap_is_refused(self):
         before = f'Old history\n{self.prompt}{self.footer()}'
@@ -1197,11 +1269,11 @@ class CodexSendTests(unittest.TestCase):
 
     def test_upload_paths_are_messages_and_only_local_commands_capture_terminal_replies(self):
         import server
-        local = ('/pwd', '/cwd', '/status', '/ps', '/debug-config', '/debug-m-drop', '/debug-m-update',
+        local = ('/pwd', '/cwd', '/status', '/ps', '/debug-m-drop', '/debug-m-update',
                  '/pwd x', '/cwd\tx', '/pwd\nsecond line')
         other = ('/uploads/shot.png See this bug', '/fixtures/screenshots/shot.png See this',
                  '/init', '/compact', '/review', '/review x', '/goal Finish this task', '/plan x', '/new', '/clear',
-                 '/model', '/permissions', '/foo', '/prompts:x', '/diff', '/rollout', '/cd', '/cd /srv', '/cd ~/work', '/cdx', '/mcp', '/mcp verbose',
+                 '/model', '/permissions', '/foo', '/prompts:x', '/diff', '/rollout', '/debug-config', '/cd', '/cd /srv', '/cd ~/work', '/cdx', '/mcp', '/mcp verbose',
                  '/status x', '/ps\nsecond line', '/rollout x', '/debug-config x', '/debug-m-drop x', '/debug-m-update x',
                  '/pwd/srv', '/pwdx', '/PWD', 'echo /pwd')
         for message in local + other:

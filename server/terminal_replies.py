@@ -20,11 +20,10 @@ MAX_TEXT = 2000
 SPINNER = detection_rules.pattern('codex', 'REPLIES_SPINNER')
 BOX = detection_rules.pattern('codex', 'REPLIES_BOX')
 
-# History-only commands in codex-rs/tui/src/chatwidget/slash_dispatch.rs at rust-v0.172.0. /rollout is left out: it
-# exists only in debug builds (slash_command.rs is_visible). /cd is left out: Codex redraws its whole screen after it.
-CODEX_LOCAL_COMMANDS = frozenset({
-    '/pwd', '/cwd', '/status', '/ps', '/debug-config', '/debug-m-drop', '/debug-m-update',
-})
+# History-only commands in codex-rs/tui/src/chatwidget/slash_dispatch.rs at rust-v0.172.0 whose reply has a known
+# shape (REPLY_SHAPES). Left out: /rollout exists only in debug builds (slash_command.rs is_visible); /cd redraws the
+# whole screen; /debug-config has no fixed end (its sections depend on the config, and long values wrap to column 0).
+CODEX_LOCAL_COMMANDS = frozenset({'/pwd', '/cwd', '/status', '/ps', '/debug-m-drop', '/debug-m-update'})
 
 
 def codex_local_command(message):
@@ -312,49 +311,86 @@ def reply_block(before, after):
     return None
 
 
-def cell_starts(block):
-    """Count history cells: column-0 rows after a blank row (indented rows after one belong to a card body).
-    A block whose first row is indented has no known start: 0."""
-    rows = [line for line in block if line.strip()]
-    if not rows or rows[0][0].isspace():
-        return 0
-    starts, after_blank = 0, True
+def cells(block):
+    """Split the block into history cells. Codex puts a blank row between cells and starts each cell at column 0. A
+    wrapped row follows its row with no blank, at any column; an indented row after a blank belongs to a card body,
+    and the cell keeps one '' row for that blank."""
+    out, after_blank = [], True
     for line in block:
+        line = re.sub(r'^([•■])[\s\u200a]+', r'\1 ', line.rstrip())  # Codex puts a hair space after an error mark
         if not line.strip():
             after_blank = True
             continue
-        if after_blank and not line[0].isspace():
-            starts += 1
+        if not out or (after_blank and not line[0].isspace()):
+            out.append([])
+        elif after_blank:
+            out[-1].append('')
+        out[-1].append(line)
         after_blank = False
-    return starts
+    return out
 
 
-# A row at column 0 that starts a history cell: a message, error, warning or prompt marker, or a slash-command echo.
-CELL_START = re.compile(r'^(?:[•◦■›⚠]|/[a-z][a-z0-9_-]*(?:\s|$))')
+def _one_message(text, prefix=False):
+    """One message cell with this text; its rows may wrap at a word or inside a long path, never past a blank row."""
+    def shape(found):
+        if len(found) != 1 or found[0][0][0].isspace() or '' in found[0]:
+            return False
+        return found[0][0].startswith(text) if prefix else ' '.join(row.strip() for row in found[0]) == text
+    return shape
 
 
-def first_row(command):
-    """The first row of a command's reply in Codex 0.172.0 (live captures), as ('exact' or 'prefix', text)."""
-    words = command.split(maxsplit=1)
-    if words[0] in ('/pwd', '/cwd'):  # one alias of one command: any argument gives the usage error
-        return ('prefix', '• Current working directory: ') if len(words) == 1 else ('exact', '■ Usage: /pwd')
-    if words[0] in ('/debug-m-drop', '/debug-m-update'):
-        return 'prefix', '■ Memory maintenance: '
-    return 'exact', command  # /status, /ps and /debug-config echo the command, then their body
+def _status(found):
+    """The /status echo, then the status card (status/card.rs at rust-v0.172.0), one cell since the card is indented:
+    the title row first, and the Model, Directory, Permissions and Agents.md rows, which the card always draws, in
+    this order. A card row at column 0 would start another cell."""
+    if len(found) != 1 or found[0][0] != '/status' or len(found[0]) < 2:
+        return False
+    card = [row for row in found[0][1:] if row]
+    if not card or not all(row.startswith('  ') for row in card) or not re.match(r'  >_ OpenAI Codex \(v\d', card[0]):
+        return False
+    labels = iter(('Model', 'Directory', 'Permissions', 'Agents.md'))
+    label = next(labels)
+    for row in card[1:]:
+        if re.match(rf'  {re.escape(label)}:\s', row):
+            label = next(labels, None)
+            if label is None:
+                return True
+    return False
+
+
+def _ps(found):
+    """The /ps echo cell, then the terminals cell (history_cell/exec.rs at rust-v0.172.0): the header at column 0, then
+    indented rows, the first one an item."""
+    if len(found) != 2 or found[0] != ['/ps'] or found[1][0] != 'Background terminals':
+        return False
+    items = [row for row in found[1][1:] if row]
+    return bool(items) and items[0].startswith('  • ') and all(row.startswith('  ') for row in items)
+
+
+# The reply each captured command draws in Codex 0.172.0, read from live captures and the rust-v0.172.0 source. A
+# command without a known shape is refused, never saved.
+REPLY_SHAPES = {
+    '/pwd': _one_message('• Current working directory: ', prefix=True),
+    '/pwd x': _one_message('■ Usage: /pwd'),  # any argument to /pwd or /cwd
+    '/status': _status,
+    '/ps': _ps,
+    '/debug-m-drop': _one_message('■ Memory maintenance: Not available in TUI yet.'),
+    '/debug-m-update': _one_message('■ Memory maintenance: Not available in TUI yet.'),
+}
 
 
 def answers(command, block):
-    """True when the block is the reply of this command only: its first row is the command's own row, and no later
-    row at column 0 starts another cell. A one-row reply (message or error) must also stay one cell."""
-    rows = [re.sub(r'^([•■])[\s\u200a]+', r'\1 ', line) for line in block if line.strip()]
-    if not command or not rows:
+    """True when the new block is exactly the reply that this command draws: its own cells in its own shape."""
+    command = (command or '').strip()  # the server decides on message.strip() (codex_local_command)
+    if not command:
         return False
-    kind, text = first_row(command)
-    if not (rows[0] == text if kind == 'exact' else rows[0].startswith(text)):
-        return False
-    if any(CELL_START.match(line) for line in rows[1:]):
-        return False
-    return not text.startswith(('•', '■')) or cell_starts(block) == 1
+    words = command.split(maxsplit=1)
+    if words[0] in ('/pwd', '/cwd'):  # one command with an alias
+        key = '/pwd x' if len(words) == 2 else '/pwd'
+    else:
+        key = command
+    shape = REPLY_SHAPES.get(key)
+    return bool(shape) and shape(cells(block))
 
 
 def record(entry, before, read, sleep=time.sleep, polls=8, mark=None, watch=None, command=None):
