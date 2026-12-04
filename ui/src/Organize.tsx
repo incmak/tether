@@ -11,7 +11,7 @@ import { useListSearch } from './listSearch'
 import { useActionsDialog } from './Sheets'
 import type { Session } from './Sidebar'
 
-// Colors a session or a tab can wear in the sidebar: an accent bar plus a light tint of the row.
+// Colors a session or a tab can wear: a dot after its name in the sidebar and in the tab row.
 export const TAG_COLORS = ['red', 'orange', 'yellow', 'green', 'blue', 'purple'] as const
 export type TagColor = typeof TAG_COLORS[number]
 export interface SessionGroup { id: string; name: string }
@@ -30,8 +30,10 @@ export function withGroup(groupOf: Record<string, string> | undefined, id: strin
   if (group) next[id] = group; else delete next[id]
   return next
 }
+/** The color if it is one of TAG_COLORS, or nothing. */
+export const tagColor = (color: string | undefined) => color && (TAG_COLORS as readonly string[]).includes(color) ? color as TagColor : undefined
 /** The row style for a color, or nothing. */
-export const tagStyle = (color: string | undefined) => color && (TAG_COLORS as readonly string[]).includes(color) ? { ['--tag' as string]: `var(--tag-${color})` } : undefined
+export const tagStyle = (color: string | undefined) => tagColor(color) ? { ['--tag' as string]: `var(--tag-${color})` } : undefined
 
 /** The small dot after a row's name that shows its color, or nothing. A dot, not a tinted row: a tint reads as the open tab. */
 export const tagDot = (color: string | undefined) => {
