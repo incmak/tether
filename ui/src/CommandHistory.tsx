@@ -27,8 +27,9 @@ const ANY = ''
 const CHANNEL: Record<HistoryEntry['channel'], string> = { conversation: 'Voice call', dictation: 'Dictation', typed: 'Typed' }
 const plural = (count: number, one = 'entry', many = 'entries') => `${count.toLocaleString()} ${count === 1 ? one : many}`
 const failed = (failure: unknown) => errorText(failure) || 'The server did not answer.'
-/** The server refused a delete because the entries changed since the count the person saw (409). */
 const UNFINISHED = 'The delete did not finish. The list shows what is left.'
+const CONFLICT = 'That entry changed on the server, so nothing was deleted. Check it, then delete again.'
+/** The server refused a delete because the entries changed since the count the person saw (409). */
 const changed = (failure: unknown) => failure instanceof ApiError && failure.status === 409
 /** The entries of a page; an older server or a proxy can answer without the list. */
 const rows = (page: HistoryPage) => Array.isArray(page?.entries) ? page.entries.filter(entry => entry && typeof entry.id === 'string' && typeof entry.time === 'number') : []
@@ -221,7 +222,9 @@ export function CommandHistory({ api }: { api: Api }) {
   const [facets, setFacets] = useState<Facets | null>(null)
   // The load error and the Load more state belong to one query; a new query starts without them.
   const [failure, setFailure] = useState<{ key: string; text: string } | null>(null)
-  const [moreState, setMoreState] = useState<{ key: string; state: string } | null>(null)
+  // ticket: the Load more request that set this state; only that request's answer changes it again.
+  const [moreState, setMoreState] = useState<{ key: string; state: string; ticket: number } | null>(null)
+  const moreTicket = useRef(0)
   // Row questions by row and its exact records (rowRecords): if Load more or a reload changes the row's records, the
   // question closes instead of growing to cover records the person did not see. Each row keeps its own delete, so one
   // row's answer never closes or moves focus from another row's question.
@@ -236,17 +239,23 @@ export function CommandHistory({ api }: { api: Api }) {
   const closeIdle = (keep?: string) => setQuestions(current => Object.fromEntries(Object.entries(current).filter(([key, value]) => value.busy || key === keep)))
   const [dialog, setDialog] = useState<{ mode: Mode; keyword: string; project: string } | null>(null)
   const [notice, setNotice] = useState('')
-  // Each failed row delete, by row (exchange key): the records its question belongs to and its page status line. The
-  // row alert shows the server's words while that question is open; once it closes (the reload changed or removed the
-  // row, or another question opened), the page status shows the line instead, after the latest notice. So a count like
-  // "1 entry was deleted before an error" stays on screen exactly once, also when other deletes finish meanwhile. A
-  // line goes only after the person acts on it: when that row is deleted again, or when a bulk delete that the person
-  // opened while the line was in the page status succeeds (dialogSaw). The end of another request never removes it.
-  // A line whose row is gone stays until Settings closes.
-  type Failure = { row: string; records: string; line: string }
+  // The latest success notice. A failure never replaces it: the failures below follow it in the page status.
+  // Each failed delete request (id), with its row (exchange key), the records its question belongs to and its page
+  // status line. Two requests of one row can be pending at once (the whole row, and part of it under a search), so
+  // each keeps its own line. The row alert shows the server's words while that question shows the error; otherwise
+  // the page status shows the line, after the notice. So a count like "1 entry was deleted before an error" stays on
+  // screen exactly once, also when other deletes finish meanwhile. A line goes only after the person acts on it: when
+  // a new delete of that row starts, or when a bulk delete that the person opened while the line was in the page
+  // status succeeds (dialogSaw). The end of another request never removes it. A line whose row is gone stays until
+  // Settings closes.
+  type Failure = { id: number; row: string; records: string; line: string; conflict: boolean }
   const [failures, setFailures] = useState<Failure[]>([])
-  const dialogSaw = useRef<string[]>([])
+  const failureId = useRef(0)
+  const dialogSaw = useRef<number[]>([])
   const [reload, setReload] = useState(0)
+  // Bumped with each reload, at once: a Load more answer asked for before it belongs to an old list and is dropped.
+  const generation = useRef(0)
+  const reloadList = () => { generation.current += 1; setReload(value => value + 1) }
   const heading = useRef<HTMLHeadingElement>(null)
   // After a delete, the control that had focus can leave the page (the last row, or the tools of an empty list).
   // Then focus goes to the heading instead of the page body.
@@ -310,17 +319,21 @@ export function CommandHistory({ api }: { api: Api }) {
   const live = page?.query === list ? page : null
   const error = failure?.key === key ? failure.text : ''
   const more = moreState?.key === key ? moreState.state : ''
-  const setMore = (state: string) => setMoreState({ key, state })
   async function loadMore() {
     if (!live?.next || more === 'loading') return
-    setMore('loading')
+    const cursor = live.next, asked = generation.current, ticket = ++moreTicket.current
+    // Only this request's answer changes the state it set; an older request never resets a newer one.
+    const settle = (state: string | null) => setMoreState(current => current?.ticket !== ticket ? current : state === null ? null : { ...current, state })
+    setMoreState({ key, state: 'loading', ticket })
     try {
-      const answer = await api<HistoryPage>(path(live.next))
-      setPage(current => current && current.query === list && current.next === live.next
+      const answer = await api<HistoryPage>(path(cursor))
+      // A delete or a reload since the request: this page can hold records that are gone. The reload shows the truth.
+      if (generation.current !== asked) { settle(null); return }
+      setPage(current => current && current.query === list && current.next === cursor
         ? { ...current, entries: [...current.entries, ...rows(answer).filter(entry => !current.entries.some(old => recordKey(old) === recordKey(entry)))], next: answer.next ?? null }
         : current)
-      setMore('')
-    } catch (failure) { setMore(failed(failure)) }
+      settle('')
+    } catch (failure) { settle(generation.current === asked ? failed(failure) : null) }
   }
 
   /** unreadable: lines only Everything removes (command_history._erase). */
@@ -329,7 +342,7 @@ export function CommandHistory({ api }: { api: Api }) {
     const lines = plural(unreadable, 'unreadable line', 'unreadable lines')
     setNotice(unreadable ? (removed ? `Deleted ${plural(removed)} and ${lines}.` : `Deleted ${lines}.`)
       : removed ? `Deleted ${plural(removed)}.` : 'Nothing was deleted: no entry matched any more.')
-    setReload(value => value + 1)
+    reloadList()
   }
   async function deleteOne(exchange: Exchange, at: number) {
     const records = rowRecords(exchange)
@@ -362,11 +375,11 @@ export function CommandHistory({ api }: { api: Api }) {
       // Focus was in this row (its disabled Delete button leaves it on the page body): see refocusRow.
       const active = document.activeElement
       refocusRow.current = !active || active === document.body || active.closest<HTMLElement>('.history-row')?.dataset.key === exchange.key ? exchange.key : ''
-      const status = changed(failure) ? 'That entry changed on the server, so nothing was deleted. Check it, then delete again.' : UNFINISHED
-      setNotice(status)
-      const line = changed(failure) ? status : `The delete did not finish. ${failed(failure)}`
-      setFailures(current => [...current.filter(item => item.row !== exchange.key), { row: exchange.key, records, line }])
-      setReload(value => value + 1)
+      const conflict = changed(failure)
+      const line = conflict ? CONFLICT : `The delete did not finish. ${failed(failure)}`
+      const id = ++failureId.current
+      setFailures(current => [...current, { id, row: exchange.key, records, line, conflict }])
+      reloadList()
       question(records, { busy: false, error: changed(failure) ? 'This entry changed on the server. The list is reloading.' : failed(failure) })
     }
   }
@@ -385,7 +398,8 @@ export function CommandHistory({ api }: { api: Api }) {
   const groups = [...days.values()].flat()
   const total = facets?.total ?? 0
   const unreadable = facets?.unreadable ?? 0
-  const openDialog = (mode?: Mode) => { refocus.current = false; dialogSaw.current = failures.filter(item => !questions[item.records]?.error).map(item => item.row); setDialog({ mode: mode ?? (query ? 'keyword' : project ? 'project' : 'range'), keyword: query, project }) }
+  const showing = (item: Failure) => !!questions[item.records]?.error
+  const openDialog = (mode?: Mode) => { refocus.current = false; dialogSaw.current = failures.filter(item => !showing(item)).map(item => item.id); setDialog({ mode: mode ?? (query ? 'keyword' : project ? 'project' : 'range'), keyword: query, project }) }
   // A row question belongs to records on screen. When they leave (a search, a filter, a reload), it closes for good,
   // so it cannot come back by itself when they show again. A question that is deleting stays until its answer.
   const shown = new Set(groups.map(rowRecords))
@@ -401,14 +415,16 @@ export function CommandHistory({ api }: { api: Api }) {
   const waiting = !!live && !answered && !groups.length && !error
   const counted = !stale && !waiting
   // Retry leaves the page with the error; focus then goes to the heading, not the page body.
-  const retry = () => { refocus.current = true; setReload(value => value + 1) }
+  const retry = () => { refocus.current = true; reloadList() }
 
-  // The page status: the latest notice, then each failed delete whose row does not show its error (its question
-  // closed, or opened again without it; see failures). Such a line already says the delete did not finish, so the
-  // general failure notice then gives way to it.
-  const closed = failures.filter(item => !questions[item.records]?.error).map(item => item.line)
-  const lead = !notice || closed.includes(notice) || (notice === UNFINISHED && closed.length) ? '' : notice
-  const status = [lead, ...closed].filter(Boolean).join(' ')
+  // The page status: the latest success notice; then, while a row shows its error, the general failure line; then
+  // each failed delete whose row does not show its error (its question closed, or opened again without it; see
+  // failures). Such a line already says what happened, so the general line then gives way to it; the row alert says
+  // the rest. The conflict line names no count, so it shows once however many requests got it.
+  const closed = failures.filter(item => !showing(item)).map(item => item.line).filter((line, at, all) => line !== CONFLICT || all.indexOf(line) === at)
+  const open = failures.filter(showing)
+  const general = !open.length || closed.length ? '' : open.some(item => !item.conflict) ? UNFINISHED : CONFLICT
+  const status = [notice, general, ...closed].filter(Boolean).join(' ')
 
   let body
   // A failed load shows its error and Retry whenever no rows are on screen: an empty list from before the failure
@@ -459,6 +475,6 @@ export function CommandHistory({ api }: { api: Api }) {
     </div>}
     <p className={status ? 'history-notice' : 'visually-hidden'} role="status">{status || (live ? `${plural(groups.length, 'exchange', 'exchanges')}${live.next ? ' or more' : ''}` : '')}</p>
     {body}
-    {dialog && <DeleteDialog api={api} zone={zone} zoneReady={zoneReady} facets={facets} start={dialog} onClose={() => setDialog(null)} onDeleted={(removed, unreadable) => { setDialog(null); setFailures(current => current.filter(item => !dialogSaw.current.includes(item.row))); deleted(removed, unreadable) }} onFailed={() => setReload(value => value + 1)} />}
+    {dialog && <DeleteDialog api={api} zone={zone} zoneReady={zoneReady} facets={facets} start={dialog} onClose={() => setDialog(null)} onDeleted={(removed, unreadable) => { setDialog(null); setFailures(current => current.filter(item => !dialogSaw.current.includes(item.id))); deleted(removed, unreadable) }} onFailed={reloadList} />}
   </section>
 }
