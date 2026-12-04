@@ -132,10 +132,28 @@ class NarrowControlTests(unittest.TestCase):
                 terminal.unqueue(entry, run=run, sleep=lambda _: None)
         self.assertIsInstance(caught.exception, terminal.DraftKept)
         self.assertEqual(str(caught.exception),
-                         'Claude put the queued text back in its own input box. '
-                         'Tether could not tell where its lines break, so it left the text there. '
+                         'Draft kept in Claude. The queued text is back in Claude’s input box; '
+                         'Tether could not tell where its lines break. '
                          'Open the tab in Terminals to edit or send it. Tether checks this against '
                          'Claude’s prompt history; Claude 2.1.336 may have changed it.')
+        clear.assert_not_called()
+        run.assert_called_once_with([terminal.paths.TMUX, 'send-keys', '-t', '%test', 'Up'],
+                                    check=True, capture_output=True, timeout=5)
+
+    def test_unqueue_refuses_a_match_from_prompt_history(self):
+        entry = {'id': '%test', 'agent': 'claude', 'thread': 'e864ad36-3495-42f0-8d75-2bee0342d7b5'}
+        fixture = Path(__file__).parent / 'fixtures' / 'claude_2.1.336_wrapped_draft' / 'soft_wrap.ansi'
+        capture = ['❯ Press up to edit queued messages', fixture.read_text()]
+        run = Mock()
+        with tempfile.TemporaryDirectory() as directory:
+            folder = Path(directory)
+            (folder / 'history.jsonl').write_text(json.dumps({
+                'sessionId': entry['thread'], 'display': 'Probe four: write a 400 word essay about forests.',
+            }) + '\n')
+            with patch.object(terminal.paths, 'CLAUDE', folder), patch.object(terminal, 'verify'), \
+                    patch.object(terminal, 'capture', side_effect=capture), patch.object(terminal, 'clear_draft') as clear:
+                with self.assertRaises(terminal.DraftKept):
+                    terminal.unqueue(entry, run=run, sleep=lambda _: None)
         clear.assert_not_called()
         run.assert_called_once_with([terminal.paths.TMUX, 'send-keys', '-t', '%test', 'Up'],
                                     check=True, capture_output=True, timeout=5)

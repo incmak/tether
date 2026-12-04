@@ -2,6 +2,7 @@
 from collections import OrderedDict
 from copy import deepcopy
 import hashlib
+from io import BytesIO
 import json
 import logging
 import os
@@ -1922,8 +1923,96 @@ def prompt_draft(entry, run=subprocess.run, *, read_only=False, _size_retry=True
     return draft
 
 
-def claude_draft_text(entry, rows, *, history=None):
-    """Recover multiple rows only if session records prove one text (see claude_2.1.336_wrapped_draft)."""
+# A candidate outside these tails cannot prove a match, so the draft stays in Claude.
+CLAUDE_DRAFT_HISTORY_TAIL = 1024 * 1024
+CLAUDE_DRAFT_TRANSCRIPT_TAIL = 8 * 1024 * 1024
+CLAUDE_DRAFT_WHITESPACE = re.compile(r'[ \t\n]*')
+
+
+def _claude_draft_records(path, limit, *, marker=None):
+    try:
+        with open(path, 'rb') as stream:
+            end = stream.seek(0, os.SEEK_END)
+            start = max(0, end - limit)
+            stream.seek(max(0, start - 1))
+            at_line_start = not start or stream.read(1) == b'\n'
+            tail = BytesIO(stream.read(end - start))
+    except OSError:
+        return
+    if not at_line_start:
+        tail.readline()
+    for line in tail:
+        if marker is not None and marker not in line:
+            continue
+        try:
+            record = json.loads(line)
+        except (ValueError, RecursionError):
+            continue
+        if isinstance(record, dict):
+            yield record
+
+
+def _claude_draft_prompt(path, thread):
+    prompt = None
+    for record in _claude_draft_records(path, CLAUDE_DRAFT_HISTORY_TAIL):
+        if record.get('sessionId') == thread and isinstance(display := record.get('display'), str):
+            prompt = display
+    return prompt
+
+
+def _claude_draft_queue(path, thread):
+    pending, popped = [], []
+    previous_operation = None
+    for record in _claude_draft_records(path, CLAUDE_DRAFT_TRANSCRIPT_TAIL, marker=b'"queue-operation"'):
+        if (record.get('type') != 'queue-operation' or record.get('isSidechain')
+                or record.get('sessionId', thread) != thread):
+            continue
+        operation, content = record.get('operation'), record.get('content')
+        if operation == 'enqueue':
+            popped.clear()
+            if isinstance(content, str):
+                pending.append(content)
+        elif operation == 'dequeue' and pending:
+            # Match agents.claude_queue: take the oldest notification only if no prompt is pending.
+            first = next((i for i, text in enumerate(pending)
+                          if not text.lstrip().startswith('<task-notification>')), 0)
+            pending.pop(first)
+        elif operation == 'remove':
+            try:
+                pending.remove(content)
+            except ValueError:
+                pass
+        elif operation == 'popAll':
+            if previous_operation != 'popAll':
+                popped.clear()
+            if isinstance(content, str):
+                popped.append(content)
+            pending.clear()
+        previous_operation = operation
+    return '\n'.join(pending or popped)
+
+
+def _claude_draft_matches(text, rows):
+    pos = blank_rows = 0
+    for index, row in enumerate(rows):
+        if not row:
+            blank_rows += 1
+            continue
+        end = CLAUDE_DRAFT_WHITESPACE.match(text, pos).end()
+        if index:
+            newlines = text.count('\n', pos, end)
+            min_newlines = blank_rows + 1 if blank_rows else 0
+            if not min_newlines <= newlines <= blank_rows + 1:
+                return False
+        if not text.startswith(row, end):
+            return False
+        pos = end + len(row)
+        blank_rows = 0
+    return CLAUDE_DRAFT_WHITESPACE.fullmatch(text, pos) is not None
+
+
+def claude_draft_text(entry, rows, *, sources=('prompt', 'queued'), history=None):
+    """Recover a wrapped draft only if current session records prove one text (claude_2.1.336_wrapped_draft)."""
     while rows and not rows[0]:
         rows = rows[1:]
     while rows and not rows[-1]:
@@ -1934,65 +2023,13 @@ def claude_draft_text(entry, rows, *, history=None):
     if not isinstance(thread, str) or not UUID.fullmatch(thread):
         return None
 
-    prompts = []
-    try:
-        with open(history or paths.CLAUDE / 'history.jsonl', 'rb') as stream:
-            stream.seek(0, 2)
-            end = stream.tell()
-            start = max(0, end - 1024 * 1024)
-            stream.seek(max(0, start - 1))
-            at_line_start = not start or stream.read(1) == b'\n'
-            tail = stream.read(end - start)
-            if not at_line_start:
-                tail = tail.partition(b'\n')[2]
-            for line in tail.split(b'\n'):
-                try:
-                    record = json.loads(line)
-                except ValueError:
-                    continue
-                if (isinstance(record, dict) and record.get('sessionId') == thread
-                        and isinstance(display := record.get('display'), str)):
-                    prompts.append(display)
-    except OSError:
-        prompts = []
-
-    def consume(queued, _, record):
-        if (isinstance(record, dict) and not record.get('isSidechain')
-                and record.get('type') == 'queue-operation' and record.get('operation') == 'enqueue'
-                and isinstance(text := record.get('content'), str)):
-            queued.append(text)
-            del queued[:-20]
-
-    queued = []
-    if path := entry.get('transcript'):
-        import history as transcript_history  # history imports this module through continuations
-        try:
-            queued = list(transcript_history.read(path, list, consume, namespace='draft-candidates'))
-        except OSError:
-            pass
-
-    def compact_lines(lines):
-        chunks, starts = [], set()
-        offset = 0
-        for line in lines:
-            if chunk := ''.join(line.split()):
-                starts.add(offset)
-                chunks.append(chunk)
-                offset += len(chunk)
-        return ''.join(chunks), starts
-
-    screen_text, row_starts = compact_lines(rows)
-    matches = set()
-    for source in (prompts[-20:], queued):
-        for start in range(len(source)):
-            for end in range(start + 1, min(start + 10, len(source)) + 1):
-                text = '\n'.join(source[start:end])
-                compact, line_starts = compact_lines(text.split('\n'))
-                if compact == screen_text and line_starts <= row_starts:
-                    matches.add(text)
-                    if len(matches) > 1:
-                        return None
-    return next(iter(matches), None)
+    candidates = set()
+    if 'prompt' in sources:
+        candidates.add(_claude_draft_prompt(history or paths.CLAUDE / 'history.jsonl', thread))
+    if 'queued' in sources and (path := entry.get('transcript')):
+        candidates.add(_claude_draft_queue(path, thread))
+    matches = [text for text in candidates if text and _claude_draft_matches(text, rows)]
+    return matches[0] if len(matches) == 1 else None
 
 
 ANSI_SGR = re.compile(r'\x1b\[[0-9;]*m')
@@ -2134,9 +2171,10 @@ def drop_double_escape(entry, run=subprocess.run, now=None):
         return False  # a picker, approval or hidden input box must still receive Esc
 
 
-_DRAFT_KEPT_HELP = (' Tether could not tell where its lines break, so it left the text there.'
-                    ' Open the tab in Terminals to edit or send it.')
-KEPT_STOP = 'Stopped. Claude put your message back in its own input box.' + _DRAFT_KEPT_HELP
+KEPT_STOP = ('Draft kept in Claude. Stopped; Tether could not tell where the draft’s lines break, '
+             'so it stays in Claude’s input box. Open the tab in Terminals to edit or send it.')
+KEPT_UNQUEUE = ('Draft kept in Claude. The queued text is back in Claude’s input box; '
+                'Tether could not tell where its lines break. Open the tab in Terminals to edit or send it.')
 
 
 def _draft_kept_message(entry, message):
@@ -2301,10 +2339,9 @@ def unqueue(entry, run=subprocess.run, sleep=time.sleep, *, _size_retry=True):
             break
     else:
         raise RuntimeError('Claude did not hand back the queued message. Check the terminal.')
-    text = claude_draft_text(entry, draft)
+    text = claude_draft_text(entry, draft, sources=('queued',))
     if text is None:
-        raise DraftKept(_draft_kept_message(
-            entry, 'Claude put the queued text back in its own input box.' + _DRAFT_KEPT_HELP))
+        raise DraftKept(_draft_kept_message(entry, KEPT_UNQUEUE))
     clear_draft(entry, run)
     return text
 

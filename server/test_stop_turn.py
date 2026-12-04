@@ -52,13 +52,26 @@ class StopTurnTests(unittest.TestCase):
         with patch.object(terminal, 'prompt_draft', side_effect=drafts):
             self.assertEqual(self.stop(), {
                 'restored': '',
-                'kept': 'Stopped. Claude put your message back in its own input box. '
-                        'Tether could not tell where its lines break, so it left the text there. '
+                'kept': 'Draft kept in Claude. Stopped; Tether could not tell where the draft’s lines break, '
+                        'so it stays in Claude’s input box. '
                         'Open the tab in Terminals to edit or send it. Tether checks this against '
                         'Claude’s prompt history; Claude 2.1.336 may have changed it.',
             })
         self.assert_escape()
         self.clear.assert_not_called()
+
+    def test_stop_restores_queued_text_without_a_matching_prompt(self):
+        self.entry['thread'] = 'e864ad36-3495-42f0-8d75-2bee0342d7b5'
+        self.entry['transcript'] = (Path(__file__).parent / 'fixtures' / 'claude_2.1.336_wrapped_draft'
+                                    / 'transcript_queue.jsonl')
+        rows = ['Queued A: a note that is long enough to wrap on', 'this screen.', 'Queued B: short.']
+        with tempfile.TemporaryDirectory() as directory, patch.object(terminal.paths, 'CLAUDE', Path(directory)), \
+                patch.object(terminal, 'prompt_draft', side_effect=[[], rows, rows]):
+            self.assertEqual(self.stop(), {
+                'restored': 'Queued A: a note that is long enough to wrap on this screen.\nQueued B: short.',
+            })
+        self.assert_escape()
+        self.clear.assert_called_once_with(self.entry, self.run)
 
     def test_empty_idle_box_stops_after_one_second(self):
         self.capture.return_value = '● The footer says esc to interrupt.\n' + BOX
