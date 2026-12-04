@@ -427,6 +427,22 @@ class VersionTests(unittest.TestCase):
             entry = self.entry(root, self.package(root, '0.172.0-linux-x64'))
             self.assertEqual(terminal_input._agent_version(entry), '0.172.0')
 
+    def test_the_running_package_wins_over_the_transcript_header(self):
+        # Review 19: Codex keeps the first version's session_meta on resume. The running binary drew the screen.
+        with tempfile.TemporaryDirectory() as root, patch.object(terminal_input.procinfo, 'ROOT', str(Path(root, 'proc'))), \
+                patch.object(terminal_input, '_package_versions', {}):
+            transcript = Path(root, 'rollout.jsonl')
+            transcript.write_text(json.dumps({'type': 'session_meta', 'payload': {'cli_version': '0.170.0'}}) + '\n')
+            exe = self.package(root, '0.172.0-linux-x64')
+            entry = dict(self.entry(root, exe), transcript=str(transcript))
+            self.assertEqual(terminal_input._agent_version(entry), '0.172.0')
+            self.assertEqual(center.refusal(entry, 'list'), 'Tether cannot read this command center in Codex 0.172.0.')
+            self.assertIn('Codex 0.172.0 may have changed the screen.', terminal_input.menu_refusal(entry))
+            # The header is the fallback when the package cannot be read.
+            entry = dict(self.entry(root, exe + ' (deleted)', pid=4322),
+                         transcript=str(transcript))
+            self.assertEqual(terminal_input._agent_version(entry), '0.170.0')
+
     def test_a_replaced_binary_names_no_version(self):
         with tempfile.TemporaryDirectory() as root, patch.object(terminal_input.procinfo, 'ROOT', str(Path(root, 'proc'))), \
                 patch.object(terminal_input, '_package_versions', {}):
@@ -487,6 +503,37 @@ LOCK_LAYOUTS = {
         f'   {B}r{E} retry   {B}k{E} kill   {B}←/esc{E} command center   {B}^c/q{E} exit'),
     'reworded title': lock_screen(
         f'  🔒  {B}This task is open in another window{E}', MESSAGE, '', f'   {B}r{E} retry   {B}f{E} fork   {B}←/esc{E} command center'),
+    # Codex 0.172.0 draws provider errors with the same 🔒 card (rendering_tests.rs provider_errors snapshot), so the
+    # card's cause is unclear: the heading stays neutral.
+    'provider unavailable, 80 columns': lock_screen(
+        f'  🔒   {B}Model provider unavailable{E}',
+        '      \x1b[2mThis chat uses model provider “old-provider”, which is no longer',
+        f'      configured. Restore this provider’s configuration to continue.{E}', '',
+        f'  {B}c{E} continue in new chat · {B}n{E} start fresh · {B}←{E} command center · {B}esc{E} other chats'),
+    'new chat needed, 40 columns': lock_screen(
+        f'  🔒   {B}Continue in a new chat{E}', '      \x1b[2mThis chat uses Team Gateway, but',
+        '      Codex now uses Amazon Bedrock', '      Runtime, so this chat is read-', f'      only.{E}', '',
+        f'  {B}c{E} continue in new chat · {B}n{E} start fresh', f'  · {B}←{E} command center · {B}esc{E} other chats'),
+}
+
+
+def chat_with_draft(*draft, footer=None):
+    """chat_after_new_120 with a draft in its composer in place of the placeholder row."""
+    rows = frame('chat_after_new_120').rstrip('\n').split('\n')
+    at = next(index for index, row in enumerate(rows) if 'Ask Codex to do anything' in row)
+    tail = rows[at + 1:] if footer is None else ['', *footer]
+    return '\n'.join([*rows[:at], *draft, *tail]) + '\n'
+
+
+ULTRA = (Path(__file__).with_name('test_fixtures') / 'pickers' / 'codex_0.170.0_receipt_ultra_120x40.txt').read_text()
+LOCK_ROW = '  🔒  This conversation is open in another app'
+# Review 19 R8: a live draft that holds a 🔒 row is a chat, not a blocked card.
+DRAFTS = {
+    'Ultra draft, 🔒 on line 2': ULTRA.replace('» Ask Codex to do anything', '» quoting the card:\n' + LOCK_ROW),
+    'draft, blank line before 🔒': chat_with_draft('› quoting the card:', '', LOCK_ROW),
+    # Not from the review: the same draft typed mid-turn, under the queue hint.
+    'queued draft, blank line before 🔒': chat_with_draft(
+        '› next step:', '', LOCK_ROW, footer=['  tab to queue message                                   ⚠ 4 warnings · f2 to view']),
 }
 
 
@@ -519,8 +566,8 @@ class LockLayoutTests(unittest.TestCase):
                 self.assertIs(attention['requiresResponse'], False)
                 self.assertNotIn('center', attention)
                 self.assertEqual(attention['unread'], {
-                    'kind': 'locked', 'message': 'Tether cannot read this lock screen in Codex 0.172.0.'})
-                self.assertEqual(attention['id'], hashlib.sha256('command-center\0unread\0locked'.encode()).hexdigest())
+                    'kind': 'blocked', 'message': 'Tether cannot read this screen in Codex 0.172.0.'})
+                self.assertEqual(attention['id'], hashlib.sha256('command-center\0unread\0blocked'.encode()).hexdigest())
 
     def test_a_chat_that_quotes_the_lock_card_is_not_the_lock(self):
         chat = frame('chat_after_new_120').rstrip('\n').split('\n')
@@ -529,6 +576,17 @@ class LockLayoutTests(unittest.TestCase):
         self.assertIsNone(center.unread(ENTRY, quoted))
         self.assertIsNone(center.read(ENTRY, quoted))
         self.assertNotEqual((self.status(quoted).get('attention') or {}).get('reason'), 'command-center')
+
+
+class DraftTests(unittest.TestCase):
+    def test_a_live_draft_with_a_lock_row_is_a_chat(self):
+        for name, screen in DRAFTS.items():
+            with self.subTest(name=name):
+                self.assertIn(LOCK_ROW, screen)
+                self.assertIsNone(center.unread(ENTRY, screen))
+                self.assertIsNone(center.read(ENTRY, screen))
+                status = LockLayoutTests().status(screen)
+                self.assertNotEqual((status.get('attention') or {}).get('reason'), 'command-center')
 
 
 class RefusalMessageTests(unittest.TestCase):
@@ -544,7 +602,7 @@ class RefusalMessageTests(unittest.TestCase):
                                                 'Tether was checked against Codex 0.172.0.'),
             ('0.172.0', frame('narrow_60')): ('list', 'Tether cannot read this command center in Codex 0.172.0.'),
             ('0.173.0', LOCK_LAYOUTS['remapped Left key']): (
-                'locked', 'Tether cannot read this lock screen in Codex 0.173.0. Tether was checked against Codex 0.172.0.'),
+                'blocked', 'Tether cannot read this screen in Codex 0.173.0. Tether was checked against Codex 0.172.0.'),
         }
         for (version, styled), (kind, message) in cases.items():
             with self.subTest(version=version, kind=kind, message=message):

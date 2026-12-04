@@ -132,11 +132,11 @@ export function ChoiceDock({ approval, attention, plan, agent, disabled, onChoos
   }
   // Codex's full-screen task list (/agents or ←): its filters, tasks and details, each a button to the terminal view. It does not ask for an answer.
   const center = !approval && !plan && attention?.reason === 'command-center' ? attention.center : undefined
-  const unreadLock = attention?.unread?.kind === 'locked'
-  if (!approval && !plan && attention?.reason === 'command-center' && !(center && onOpenTerminal)) return <section ref={root} className="choice-dock dialog-dock open" aria-label={`${agent} · ${unreadLock ? 'Conversation open elsewhere' : 'Agent command center'}`}>
-    <div className="choice-head"><span className="choice-mark" />{agent} · {unreadLock ? 'Conversation open elsewhere' : 'Agent command center'}</div>
+  const blocked = attention?.unread?.kind === 'blocked'  // a 🔒 card: a lock or a provider error, cause not read
+  if (!approval && !plan && attention?.reason === 'command-center' && !(center && onOpenTerminal)) return <section ref={root} className="choice-dock dialog-dock open" aria-label={`${agent} · ${blocked ? 'Codex is blocked here' : 'Agent command center'}`}>
+    <div className="choice-head"><span className="choice-mark" />{agent} · {blocked ? 'Codex is blocked here' : 'Agent command center'}</div>
     {/* The server could not read this layout (a new Codex version, a narrow pane, a remapped key). It offers no keys: none would be checked. */}
-    <p className="choice-text">{attention.unread?.message ?? 'Tether cannot read this command center.'} {unreadLock ? 'Use the terminal to continue.' : 'Use the terminal to pick a task.'}</p>
+    <p className="choice-text">{attention.unread?.message ?? 'Tether cannot read this command center.'} {blocked ? 'Use the terminal to continue.' : 'Use the terminal to pick a task.'}</p>
     <pre className="panel-pre info-body" tabIndex={0} aria-label="Command center text">{attention.text.replace(/\s+$/, '')}</pre>
     {onOpenTerminal && <div className="choice-keys"><button type="button" onClick={onOpenTerminal}>Open terminal</button></div>}
   </section>

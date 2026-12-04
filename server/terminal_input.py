@@ -542,6 +542,9 @@ class MenuChanged(RuntimeError):
 def _agent_version(entry):
     version = entry.get('agent_version')
     if entry['agent'] == 'codex' and not version:
+        # The running binary drew the screen. Codex keeps the first version's session_meta on resume (review 19).
+        version = _codex_package_version(entry)
+    if entry['agent'] == 'codex' and not version:
         try:
             with open(entry['transcript'], 'rb') as stream:
                 first = json.loads(stream.readline(65536))
@@ -549,9 +552,6 @@ def _agent_version(entry):
                 version = first['payload'].get('cli_version')
         except (KeyError, AttributeError, OSError, TypeError, ValueError):
             pass
-    if entry['agent'] == 'codex' and not version:
-        # A tab with no conversation yet (a new task, or the command center from the trust prompt) has no transcript.
-        version = _codex_package_version(entry)
     if isinstance(version, str) and re.fullmatch(r'v?\d+\.\d+\.\d+(?:[-+][\w.-]+)?', version):
         return version
     return None

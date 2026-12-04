@@ -237,19 +237,33 @@ def _list(rows, group, filters, footer):
                   show_more=show_more, details=details, back=bool(footer[1]))
 
 
-def _lock_like(texts):
-    """Codex's lock card at the foot of the screen, in any layout or wording: a 🔒 row in the last block above the
-    last blank row (the card), a short key block below it, and no composer row (›) in either. A chat that quotes
-    the card keeps its composer below it, so it does not match."""
+def _composer_footer(rows):
+    """Codex's composer footer below a draft: the model status row or the Ultra banner, or the hint row last (with the
+    queue and Plan mode hints mapped as terminal_input.codex_composer_row maps them). A 🔒 card has none of them."""
+    rows = [row.strip() for row in rows if row.strip()]
+    if not rows:
+        return False
+    last = terminal_input.CODEX_PLAN_MODE.sub(lambda m: '  ← for agents' if m.group().startswith('  ') else '', '  ' + rows[-1])
+    last = terminal_input.CODEX_QUEUE_HINT.sub('  ← for agents', last).strip()
+    return (terminal_input.CODEX_HINT_ROW.fullmatch(last) is not None
+            or any(row == 'U L T R A' or terminal_input.CODEX_STATUS_START.match(row) for row in rows))
+
+
+def _blocked_card(texts):
+    """A 🔒 card at the foot of the screen in place of the composer, in any layout or wording: the lock, a provider
+    error (Codex 0.172.0 draws both alike). The 🔒 row is in the block above the last blank row and at most four key
+    rows follow. A screen with a live input box is a chat, even when a draft holds a 🔒 row (review 19)."""
     texts = list(texts)
     while texts and not texts[-1].strip():
         texts.pop()
+    if terminal_input.codex_composer_row(texts) is not None:
+        return False
     blank = next((at for at in range(len(texts) - 1, -1, -1) if not texts[at].strip()), None)
     if blank is None or len(texts) - blank - 1 > 4:
         return False
     top = next((at + 1 for at in range(blank - 1, -1, -1) if not texts[at].strip()), 0)
     card, keys = texts[top:blank], texts[blank + 1:]
-    if any(text.startswith('›') for text in card + keys):
+    if _composer_footer(keys) or any(text.startswith(terminal_input.PROMPT_MARKERS['codex']) for text in card + keys):
         return False
     return any(text.startswith(LOCK_MARK) for text in card)
 
@@ -265,9 +279,9 @@ def _parse(styled_frame):
         if len(lock) == 3 and LOCK.fullmatch(lock[0]) and lock[1] == '      ' + LOCK_NEXT:
             return _frame('locked', message=f'{LOCK_TEXT}.')  # the card words the next step itself
         return 'unrecognized conversation lock'
-    if _lock_like(text for text, _ in rows):
-        # A wrapped card or a remapped key: its keys may not be the ones the card names, so show it unread.
-        return 'unrecognized conversation lock'
+    if _blocked_card(text for text, _ in rows):
+        # A wrapped card, a remapped key or a provider error: its keys may not be the ones the card names.
+        return 'unrecognized blocked card'
     if len(rows) < 5 or (title := TITLE_ROW.fullmatch(rows[0][0])) is None:
         return 'no complete title row'
     filters = _filters(*rows[1])
@@ -303,17 +317,17 @@ def on_screen(styled_screen):
 
 
 def _kind(styled_screen):
-    """'list' for the command center, 'locked' for the lock card, None for any other screen."""
+    """'list' for the command center, 'blocked' for a 🔒 card (its cause is not read), None for any other screen."""
     if on_screen(styled_screen):
         return 'list'
-    if '🔒' in styled_screen and _lock_like(prompt_actions.plain(styled_screen).split('\n')):
-        return 'locked'
+    if '🔒' in styled_screen and _blocked_card(prompt_actions.plain(styled_screen).split('\n')):
+        return 'blocked'
     return None
 
 
 def refusal(entry, kind):
     """What the card says when the reader refused this screen. It names the Codex version (AGENTS.md rule 5)."""
-    what = 'lock screen' if kind == 'locked' else 'command center'
+    what = 'screen' if kind == 'blocked' else 'command center'
     version = terminal_input._agent_version(entry)
     if version is None:
         return f'Tether cannot read this {what}, and cannot tell which Codex version runs here.{_version_note(version)}'

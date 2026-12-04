@@ -25,14 +25,14 @@ const unmarked = structuredClone(CENTERS.all_80)
 for (const section of unmarked.sections) for (const row of section.rows) row.selected = false
 if (unmarked.show_more) unmarked.show_more.selected = false
 CENTERS.all_80_unmarked = unmarked
-// Layouts the reader refuses (review 18): the lock card with a remapped Left key in Codex 0.173.0, and a 60-column list.
+// Layouts the reader refuses (reviews 18-19): the live 44-column lock card in Codex 0.173.0, and a 60-column list.
 // The server sends attention.unread, whose message names the Codex version; the card offers only the terminal view.
 const UNREAD = JSON.parse(execFileSync('python3', ['-c', `
 import json, sys
 sys.path.insert(0, sys.argv[1])
 import codex_command_center, prompt_actions
 folder = sys.argv[1] + '/fixtures/codex_0.172.0_command_center/'
-lock = open(folder + 'thread_locked_120.ansi').read().replace('\\x1b[1m←/esc\\x1b[0m', '\\x1b[1mesc\\x1b[0m').replace('\\x1b[1m^t\\x1b[0m', '\\x1b[1m←\\x1b[0m')
+lock = open(folder + 'thread_locked_44.ansi').read()
 narrow = open(folder + 'narrow_60.ansi').read()
 entry = {'agent': 'codex', 'agent_version': '0.173.0'}
 print(json.dumps({name: {'unread': codex_command_center.unread(dict(entry, agent_version=version), screen), 'text': prompt_actions.plain(screen).strip()}
@@ -137,9 +137,12 @@ async function main() {
           const said = await dock.locator('.choice-text').innerText()
           if (!said.includes(unread.message) || !/Codex \d+\.\d+\.\d+/.test(said)) errors.push(`the card says ${JSON.stringify(said)}`)
           // The tab's dock chip and the card heading both name the screen.
-          const head = (await page.locator('.choice-head').allInnerTexts()).join(' ') + ' ' + (await page.getByText(unread.kind === 'locked' ? 'Conversation open elsewhere' : 'Agent command center').allInnerTexts()).join(' ')
-          if (unread.kind === 'locked' && await page.getByText('Agent command center', { exact: true }).count()) errors.push('a chip still says Agent command center')
-          if (!head.includes(unread.kind === 'locked' ? 'Conversation open elsewhere' : 'Agent command center')) errors.push(`the heading says ${JSON.stringify(head)}`)
+          // A 🔒 card Tether cannot read may be a lock or a provider error (review 19): the heading stays neutral.
+          const want = unread.kind === 'blocked' ? 'Codex is blocked here' : 'Agent command center'
+          const head = (await page.locator('.choice-head').allInnerTexts()).join(' ') + ' ' + (await page.getByText(want).allInnerTexts()).join(' ')
+          for (const other of ['Agent command center', 'Conversation open elsewhere', 'Codex is blocked here'].filter(text => text !== want))
+            if (await page.getByText(other, { exact: true }).count()) errors.push(`a chip says ${other}`)
+          if (!head.includes(want)) errors.push(`the heading says ${JSON.stringify(head)}`)
           const buttons = (await dock.locator('button').allInnerTexts()).map(text => text.trim())
           if (JSON.stringify(buttons) !== JSON.stringify(['Open terminal'])) errors.push(`the card offers ${JSON.stringify(buttons)}`)
           await page.route('**/terminal/live/**', route => route.fulfill({ contentType: 'text/html', body: '<!doctype html><title>terminal stub</title>' }))
