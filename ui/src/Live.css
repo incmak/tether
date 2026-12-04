@@ -242,7 +242,7 @@
 @media (prefers-reduced-motion: reduce) {
   .live-orb { transition: none; }
   .live-reply { animation: none; }
-  .live-past li, .live-latest { animation: none; }
+  .live-past li, .live .live-latest { animation: none; }
   .live-bubble[data-asking="true"]::after { animation: none; opacity: 0; }
   .live, .live-window, .live-bubble, .live .live-icon { transition: none; }
 }

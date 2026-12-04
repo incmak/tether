@@ -12,4 +12,7 @@
   button.retry-button:is(.sm, .browser-text-button),
   .reconnect-banner button.retry-button { min-height: 44px; }
 }
-@media (prefers-reduced-motion: reduce) { .retry-button:active:not(:disabled) { transform: none; } }
+@media (prefers-reduced-motion: reduce) {
+  .retry-button:active:not(:disabled) { transform: none; }
+  .retry-button:is(.primary, .secondary, .ghost, .danger) { transition: none; }
+}
