@@ -1,11 +1,12 @@
 // Reminders (server/reminders.py): Tether delivers reminders at their time on the urgent channels
 // (push, urgent ping, Waiting on you). Typed wall times resolve on the server. Schedules use epoch seconds.
-import { useCallback, useEffect } from 'react'
+import { useCallback, useEffect, useState } from 'react'
 import { parse as parseDate } from 'chrono-node'
 import type { Api } from './api'
 import type { MenuOption } from './SelectMenu'
 import { usePolling } from './hooks'
-import { offsetMinutes, pickZone, tetherZone, zoneParts } from './zone'
+import { REMINDERS_CHANGED, writeOutbox, type PickClick } from './outbox'
+import { canFormat, dayParts, offsetMinutes, pickZone, tetherZone, zoneParts, zonedTime } from './zone'
 
 export type ReminderState = 'scheduled' | 'due' | 'done'
 export type Repeat = 'day' | 'weekday' | 'week' | 'month' | 'year'
@@ -39,8 +40,7 @@ export const PATH = 'reminders'
 export const TEXT_LIMIT = 500
 const DONE_SHOWN = 20
 const POLL_MS = 15000
-/** Others (the sheet, the sidebar) refresh at once after a change, instead of after the next poll. */
-const EVENT = 'tether-reminders-changed'
+const LIST_KEY = 'tether.reminders.list.v1'
 
 /** Keep the zone on stored rules. An unknown stored zone uses Tether's current zone. */
 function parts(at: number, zone = tetherZone(), local?: WallOffset | null) {
@@ -189,6 +189,23 @@ export function fullLabel(at: number, local?: WallOffset | null, zone = tetherZo
   return `${DAYS[p.weekday]} ${p.date} ${MONTHS[p.month]} ${p.year}, ${clock(p)} ${reminderZoneLabel(zone, at, local)}`
 }
 
+/** Resolve on the device: earliest in a fold, shifted forward in a gap. */
+export function wallInstant(when: string, zone: string): number | null {
+  const match = /^(\d{4}-\d\d-\d\d)T([01]\d|2[0-3]):([0-5]\d)(?::([0-5]\d))?$/.exec(when)
+  if (!match || !canFormat(zone)) return null
+  const [, day, hour, minute, second = '0'] = match
+  const parts = dayParts(day)
+  if (!parts?.year) return null
+  const at = zonedTime(parts.year, parts.month, parts.date, Number(hour), Number(minute), zone, Number(second))
+  return Number.isFinite(at) ? at / 1000 : null
+}
+
+/** The instant to show and send when the server preview is unavailable. */
+export function deviceWallTime({ when, zone }: WallTime) {
+  const due = wallInstant(when, zone)
+  return due === null ? null : { due, zone }
+}
+
 /** typed: the When text a pick fills in, so the field stays the one source of the time. */
 export interface Pick { label: string; schedule: Schedule; typed: string }
 
@@ -200,7 +217,7 @@ function wallPick({ year, month, date }: ReturnType<typeof parts>, zone: string,
 /** Quick picks for a new reminder (research: Slack, Apple Reminders, Things). "This evening" only before 17:00. */
 export function quickPicks(now: number, zone = tetherZone(), reference?: WallOffset | null): Pick[] {
   const p = parts(now, zone, reference)
-  const picks: Pick[] = [{ label: 'In 1 h', schedule: { due: Math.round(now / 60) * 60 + 3600 }, typed: 'in 1 hour' }]
+  const picks: Pick[] = [{ label: 'In 1 h', schedule: { due: now + 3600 }, typed: 'in 1 hour' }]
   if (p.hour < 17) picks.push({ label: 'This evening 18:00', schedule: wallPick(p, zone, 0, 18), typed: 'today 18:00' })
   picks.push({ label: 'Tomorrow 10:00', schedule: wallPick(p, zone, 1, 10), typed: 'tomorrow 10:00' })
   return picks
@@ -259,25 +276,40 @@ export function groupReminders(list: Reminder[]): Groups {
   }
 }
 
-/** Ask the sheet and the sidebar to load the list again. */
-export const announce = () => window.dispatchEvent(new Event(EVENT))
+export const announce = () => window.dispatchEvent(new Event(REMINDERS_CHANGED))
 
-/** POST one action. The server answers with the reminder (null after delete). */
-export async function act(api: Api, action: Action, body: Record<string, unknown>) {
-  const result = await api<{ reminder: Reminder | null }>(`${PATH}/${action}`, body)
-  announce()
-  return result.reminder
+export function act(api: Api, action: Action, body: Record<string, unknown>, label: string, click?: PickClick) {
+  return writeOutbox<{ reminder: Reminder | null }>(api, `${PATH}/${action}`, body, label, click)
+}
+
+function isListing(data: Listing | undefined): data is Listing {
+  return !!data && Array.isArray(data.reminders) && (data.deleted === undefined || Array.isArray(data.deleted))
+}
+
+function cachedListing(): Listing | undefined {
+  try {
+    const data = JSON.parse(localStorage.getItem(LIST_KEY) ?? 'null') as Listing | undefined
+    if (isListing(data)) return data
+  } catch { /* The first poll can still load the list. */ }
 }
 
 /** The list, polled every 15 s while visible and loaded again after any change in this page. */
 export function useReminders(api: Api, priority: RequestPriority = 'auto') {
-  const fetcher = useCallback((signal: AbortSignal) => api<Listing>(PATH, undefined, signal, undefined, undefined, priority), [api, priority])
-  const polled = usePolling(fetcher, POLL_MS)
+  const fetcher = useCallback(async (signal: AbortSignal) => {
+    const data = await api<Listing>(PATH, undefined, signal, undefined, undefined, priority)
+    if (!isListing(data)) throw new Error('Tether could not read the reminder list.')
+    if (!signal.aborted) {
+      try { localStorage.setItem(LIST_KEY, JSON.stringify(data)) } catch { /* This page can still show the list. */ }
+    }
+    return data
+  }, [api, priority])
+  const [initial] = useState(cachedListing)
+  const polled = usePolling(fetcher, POLL_MS, undefined, initial)
   const { refresh } = polled
   useEffect(() => {
     const changed = () => void refresh()
-    window.addEventListener(EVENT, changed)
-    return () => window.removeEventListener(EVENT, changed)
+    window.addEventListener(REMINDERS_CHANGED, changed)
+    return () => window.removeEventListener(REMINDERS_CHANGED, changed)
   }, [refresh])
   return polled
 }

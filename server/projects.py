@@ -87,21 +87,34 @@ def session_project(session_id, run=subprocess.run):
 
 # ---- files on disk ----
 
-def _write(path, text, *, before_replace=None, create=False):
-    """Write a file in one step: a reader sees the old file or the new one."""
+def _sync_directory(path):
+    directory = os.open(path, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        os.fsync(directory)
+    finally:
+        os.close(directory)
+
+
+def _write(path, text, *, durable=False, before_replace=None, create=False):
+    """Publish exact UTF-8 bytes atomically and return the published file's stat."""
     if before_replace is None:
         path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     temp = path.with_name(f'.{path.name}.{secrets.token_hex(4)}.tmp')
     try:
-        with open(temp, 'x', encoding='utf-8') as out:
+        with open(temp, 'x', encoding='utf-8', newline='') as out:
             out.write(text)
             out.flush()
+            if durable:
+                os.fsync(out.fileno())
             if create:
                 os.link(temp, path)  # Refuse to replace any existing name.
+                temp.unlink()
             else:
                 if before_replace is not None:
                     before_replace()
                 os.replace(temp, path)
+            if durable:
+                _sync_directory(path.parent)
             return os.fstat(out.fileno())
     finally:
         temp.unlink(missing_ok=True)
