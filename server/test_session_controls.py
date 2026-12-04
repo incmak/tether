@@ -1749,7 +1749,8 @@ class TerminalReplyTests(unittest.TestCase):
 
     def test_reply_is_saved_and_merged_by_time_even_when_text_repeats(self):
         for _ in range(2):
-            self.replies.record(self.entry, self.BEFORE, lambda entry: self.REPLY, sleep=lambda seconds: None)
+            self.replies.record(self.entry, self.BEFORE, lambda entry: self.REPLY, sleep=lambda seconds: None,
+                                command='/pwd')
         merged = self.replies.merge(self.entry, [{'id': '1', 'role': 'user', 'text': 'hi', 'time': '2000-01-01T00:00:00Z'}])
         self.assertEqual([message['id'] for message in merged][0], '1')
         self.assertEqual(sum(message.get('kind') == 'notice' for message in merged), 2)

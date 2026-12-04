@@ -2209,7 +2209,7 @@ def send_text(config, message, state=None, *, held=False, user=False, exact=Fals
                 raise
         try:
             threading.Thread(target=terminal_replies.record, args=(config, before, capture),
-                             kwargs={'mark': mark, 'watch': watch}, daemon=True).start()
+                             kwargs={'mark': mark, 'watch': watch, 'command': message}, daemon=True).start()
         except BaseException:
             terminal_replies.unwatch(config, watch)  # no recorder will release it
             raise

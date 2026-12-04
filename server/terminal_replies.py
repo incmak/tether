@@ -20,10 +20,11 @@ MAX_TEXT = 2000
 SPINNER = detection_rules.pattern('codex', 'REPLIES_SPINNER')
 BOX = detection_rules.pattern('codex', 'REPLIES_BOX')
 
-# History-only commands in codex-rs/tui/src/chatwidget/slash_dispatch.rs at rust-v0.172.0 whose reply is one history
-# cell with one row at column 0 (live 0.172.0). /ps and /debug-config print several column-0 headers, which the screen
-# cannot tell apart from two replies; /rollout and the debug-m commands exist only in debug builds.
-CODEX_LOCAL_COMMANDS = frozenset({'/pwd', '/cwd', '/status'})
+# History-only commands in codex-rs/tui/src/chatwidget/slash_dispatch.rs at rust-v0.172.0. /rollout is left out: it
+# exists only in debug builds (slash_command.rs is_visible). /cd is left out: Codex redraws its whole screen after it.
+CODEX_LOCAL_COMMANDS = frozenset({
+    '/pwd', '/cwd', '/status', '/ps', '/debug-config', '/debug-m-drop', '/debug-m-update',
+})
 
 
 def codex_local_command(message):
@@ -328,16 +329,44 @@ def cell_starts(block):
     return starts
 
 
-def record(entry, before, read, sleep=time.sleep, polls=8, mark=None, watch=None):
+# A row at column 0 that starts a history cell: a message, error, warning or prompt marker, or a slash-command echo.
+CELL_START = re.compile(r'^(?:[•◦■›⚠]|/[a-z][a-z0-9_-]*(?:\s|$))')
+
+
+def first_row(command):
+    """The first row of a command's reply in Codex 0.172.0 (live captures), as ('exact' or 'prefix', text)."""
+    words = command.split(maxsplit=1)
+    if words[0] in ('/pwd', '/cwd'):  # one alias of one command: any argument gives the usage error
+        return ('prefix', '• Current working directory: ') if len(words) == 1 else ('exact', '■ Usage: /pwd')
+    if words[0] in ('/debug-m-drop', '/debug-m-update'):
+        return 'prefix', '■ Memory maintenance: '
+    return 'exact', command  # /status, /ps and /debug-config echo the command, then their body
+
+
+def answers(command, block):
+    """True when the block is the reply of this command only: its first row is the command's own row, and no later
+    row at column 0 starts another cell. A one-row reply (message or error) must also stay one cell."""
+    rows = [re.sub(r'^([•■])[\s\u200a]+', r'\1 ', line) for line in block if line.strip()]
+    if not command or not rows:
+        return False
+    kind, text = first_row(command)
+    if not (rows[0] == text if kind == 'exact' else rows[0].startswith(text)):
+        return False
+    if any(CELL_START.match(line) for line in rows[1:]):
+        return False
+    return not text.startswith(('•', '■')) or cell_starts(block) == 1
+
+
+def record(entry, before, read, sleep=time.sleep, polls=8, mark=None, watch=None, command=None):
     """Save a settled block above the input unless the screen, the rollout or another send to the pane vetoes it."""
     try:
-        return _record(entry, before, read, sleep, polls, mark, watch)
+        return _record(entry, before, read, sleep, polls, mark, watch, command)
     finally:
         if watch is not None:
             _overlapped(entry, watch, done=True)
 
 
-def _record(entry, before, read, sleep, polls, mark, watch):
+def _record(entry, before, read, sleep, polls, mark, watch, command):
     import terminal_input
 
     previous, after = None, before
@@ -355,10 +384,9 @@ def _record(entry, before, read, sleep, polls, mark, watch):
     block = reply_block(before, after)
     if not block or any(PICKER.search(line) or SPINNER.search(line) or line.strip().startswith('›') for line in block):
         return None
-    # One slash command adds one history cell. Codex separates cells with a blank row, and a cell starts at column 0;
-    # a wrapped message continues on the next row, also at column 0 (live 0.172.0). A second cell means another send
-    # reached the pane by a route no watch sees (another endpoint, Termius).
-    if cell_starts(block) != 1:
+    # The new block must be this command's reply and nothing else: another route (another endpoint, Termius) can add
+    # a cell that no watch sees.
+    if not answers(command, block):
         return None
     if terminal_input.codex_turn_since(entry.get('transcript'), mark):
         return None

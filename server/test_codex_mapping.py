@@ -765,8 +765,9 @@ class CodexSlashReplyTests(unittest.TestCase):
         self.event('task_complete')
         return terminal_input.codex_rollout_mark(self.rollout)
 
-    def record(self, before, after, mark=None):
-        return terminal_replies.record(self.entry, before, lambda _: after, sleep=lambda _: None, mark=mark)
+    def record(self, before, after, mark=None, command='/pwd'):
+        return terminal_replies.record(self.entry, before, lambda _: after, sleep=lambda _: None, mark=mark,
+                                       command=command)
 
     def assert_pwd_saved(self, mark):
         notice = self.record(self.before, self.after, mark)
@@ -821,7 +822,49 @@ class CodexSlashReplyTests(unittest.TestCase):
         notice = self.record(self.before, wrapped, mark)
         self.assertEqual(notice['text'], 'Current working directory: /srv/project/a/very/long /folder/name')
         card = self.after.replace(f'• {self.pwd}', '/status\n\n  >_ OpenAI Codex (v0.172.0)\n\n  Model:               GPT-6.2-Sol')
-        self.assertIsNotNone(self.record(self.before, card, mark))
+        self.assertIsNotNone(self.record(self.before, card, mark, command='/status'))
+
+    def with_block(self, rows):
+        return self.after.replace(f'• {self.pwd}', rows)
+
+    def test_one_new_reply_must_answer_the_command_sent(self):
+        # Review of 54d2195a: /pwd was sent, but the one new cell was a /status card typed by another route.
+        mark = self.finished_mark()
+        status = self.with_block('/status\n\n  >_ OpenAI Codex (v0.172.0)\n\n  Model:               GPT-6.2-Sol')
+        self.assert_refused(self.before, status, mark)  # self.record sends /pwd
+        self.assertIsNotNone(self.record(self.before, status, mark, command='/status'))
+        self.assertIsNone(self.record(self.before, self.after, mark, command='/status'))
+        self.assertIsNone(self.record(self.before, self.after, mark, command='/pwd x'))
+        self.assertIsNone(self.record(self.before, self.after, mark, command=None))  # no command: no attribution
+
+    def test_each_command_is_matched_by_its_real_first_row(self):
+        # First rows from live Codex 0.172.0 captures.
+        mark = self.finished_mark()
+        cases = {
+            '/ps': '/ps\n\nBackground terminals\n\n  • No background terminals running.',
+            '/debug-config': '/debug-config\n\nConfig layer stack (lowest precedence first):\n  1. packaged defaults (/usr/lib/x\n'
+                             'linux-musl/bin/codex) (enabled)\nRequirements:\n  <none>\n[agents]:\n  - enabled = true',
+            '/pwd x': '■ Usage: /pwd',
+            '/cwd x': '■ Usage: /pwd',
+            '/debug-m-drop': '■ Memory maintenance: Not available in TUI yet.',
+            '/debug-m-update': '■ Memory maintenance: Not available in TUI yet.',
+            '/cwd': f'• {self.pwd}',
+        }
+        for command, rows in cases.items():
+            with self.subTest(command=command):
+                self.assertIsNotNone(self.record(self.before, self.with_block(rows), mark, command=command))
+                other = '/pwd' if command != '/pwd' and not command.startswith('/cwd') else '/status'
+                self.assertIsNone(self.record(self.before, self.with_block(rows), mark, command=other))
+
+    def test_a_second_cell_after_an_echo_reply_is_refused(self):
+        mark = self.finished_mark()
+        ps = '/ps\n\nBackground terminals\n\n  • No background terminals running.'
+        for extra in (f'• {self.pwd}', '■ Usage: /pwd', '/status', '› Check this', '⚠ Heads up'):
+            with self.subTest(extra=extra):
+                self.assert_refused(self.before, self.with_block(f'{ps}\n\n{extra}'), mark)
+                with patch.object(terminal_replies, 'add') as add:
+                    self.assertIsNone(self.record(self.before, self.with_block(f'{ps}\n\n{extra}'), mark, command='/ps'))
+                add.assert_not_called()
 
     def test_watched_replies_one_after_another_both_save(self):
         self.enterContext(patch.dict(terminal_replies.WATCHES, clear=True))
@@ -829,7 +872,7 @@ class CodexSlashReplyTests(unittest.TestCase):
         for before, after in ((self.before, self.after), (self.after, after2)):
             watch = terminal_replies.watch(self.entry)
             self.assertIsNotNone(terminal_replies.record(self.entry, before, lambda _, a=after: a,
-                                                         sleep=lambda _: None, watch=watch))
+                                                         sleep=lambda _: None, watch=watch, command='/pwd'))
         self.assertEqual([notice['text'] for notice in terminal_replies.saved(self.entry)], [self.pwd, self.pwd])
         self.assertEqual(terminal_replies.WATCHES, {})
 
@@ -908,10 +951,10 @@ class CodexSlashReplyTests(unittest.TestCase):
 
     def test_scrolled_reply_preserves_paragraphs_and_drops_noise(self):
         before = f'Old first row  \n\nOld last row  \n{self.prompt}{self.footer()}'
-        after = f'Old last row\n\n• First paragraph\n  wraps here.\n\n  Second paragraph.\n  ──────\n{self.prompt}{self.footer()}'
-        notice = self.record(before, after, self.finished_mark())
+        after = f'Old last row\n\n/status\n\n  First paragraph\n  wraps here.\n\n  Second paragraph.\n  ──────\n{self.prompt}{self.footer()}'
+        notice = self.record(before, after, self.finished_mark(), command='/status')
         self.assertIsNotNone(notice)
-        self.assertEqual(notice['text'], 'First paragraph wraps here.\n\nSecond paragraph.')
+        self.assertEqual(notice['text'], '/status\n\nFirst paragraph wraps here.\n\nSecond paragraph.')
 
     def test_screen_with_no_history_overlap_is_refused(self):
         before = f'Old history\n{self.prompt}{self.footer()}'
@@ -1154,10 +1197,11 @@ class CodexSendTests(unittest.TestCase):
 
     def test_upload_paths_are_messages_and_only_local_commands_capture_terminal_replies(self):
         import server
-        local = ('/pwd', '/cwd', '/status', '/pwd x', '/cwd\tx', '/pwd\nsecond line')
+        local = ('/pwd', '/cwd', '/status', '/ps', '/debug-config', '/debug-m-drop', '/debug-m-update',
+                 '/pwd x', '/cwd\tx', '/pwd\nsecond line')
         other = ('/uploads/shot.png See this bug', '/fixtures/screenshots/shot.png See this',
                  '/init', '/compact', '/review', '/review x', '/goal Finish this task', '/plan x', '/new', '/clear',
-                 '/model', '/permissions', '/foo', '/prompts:x', '/diff', '/ps', '/debug-config', '/rollout', '/debug-m-drop', '/debug-m-update', '/cd', '/cd /srv', '/cd ~/work', '/cdx', '/mcp', '/mcp verbose',
+                 '/model', '/permissions', '/foo', '/prompts:x', '/diff', '/rollout', '/cd', '/cd /srv', '/cd ~/work', '/cdx', '/mcp', '/mcp verbose',
                  '/status x', '/ps\nsecond line', '/rollout x', '/debug-config x', '/debug-m-drop x', '/debug-m-update x',
                  '/pwd/srv', '/pwdx', '/PWD', 'echo /pwd')
         for message in local + other:
@@ -1213,7 +1257,7 @@ class CodexSendTests(unittest.TestCase):
             call.submit_locked('/status', config, user=False, reply_watch=ANY),
         ])
         thread.assert_called_once_with(target=terminal_replies.record, args=(config, 'before', trace.capture),
-                                       kwargs={'mark': mark, 'watch': ANY}, daemon=True)
+                                       kwargs={'mark': mark, 'watch': ANY, 'command': '/status'}, daemon=True)
         thread.return_value.start.assert_called_once_with()
 
     def test_status_with_lock_held_does_not_reacquire(self):
