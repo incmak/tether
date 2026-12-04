@@ -17,6 +17,52 @@ import terminal_input as terminal
 FIXTURES = Path(__file__).parent / 'test_fixtures/native_ask'
 
 
+class ClaudeConfirmMenuTests(unittest.TestCase):
+    ENTRY = {'id': '%1', 'agent': 'claude'}
+    FOLDER = Path(__file__).with_name('fixtures') / 'claude_2.1.336_model_switch'
+
+    def test_model_switch_card_reads_both_widths_and_refuses_an_unknown_footer(self):
+        revisions = []
+        for width in (120, 47):
+            with self.subTest(width=width), patch.object(terminal, '_attention_seen', {}):
+                frame = (self.FOLDER / f'switch-{width}.ansi').read_text()
+                screen = terminal.ANSI_SGR.sub('', frame)
+                attention = terminal.attention(self.ENTRY, screen, False, styled_screen=frame)
+                self.assertEqual(attention['reason'], 'menu')
+                self.assertTrue(attention['menu_verified'])
+                self.assertEqual([option['text'] for option in attention['options']],
+                                 ['Yes, switch to Fable 5.2', 'No, go back'])
+                revisions.append(attention['menu_verified'])
+                unknown = frame.replace('Esc to cancel', 'Esc to exit')
+                self.assertIsNone(terminal.verified_numbered_menu(self.ENTRY, unknown))
+        self.assertEqual(revisions[0], revisions[1])
+
+    def test_another_numbered_confirm_dialog_can_be_answered(self):
+        frame = ('▔' * 47 + '\n  Use this theme?\n  It applies to this session.\n\n'
+                 '  ❯ 1. Use it\n    2. Go back\n\n  Enter to confirm · Esc to cancel\n')
+        menu = terminal.verified_numbered_menu(self.ENTRY, frame)
+        self.assertIsNotNone(menu)
+        self.assertEqual([option['text'] for option in menu['options']], ['Use it', 'Go back'])
+        selected_second = frame.replace('  ❯ 1.', '    1.').replace('    2.', '  ❯ 2.')
+        keys = []
+
+        def run(argv, **kwargs):
+            if argv[1] == 'send-keys':
+                keys.append(argv[-1])
+            return subprocess.CompletedProcess(argv, 0, stdout=selected_second if keys else frame)
+
+        with patch.object(terminal, 'verify'):
+            terminal.menu_choose(self.ENTRY, 2, 'Go back', run=run, sleep=lambda _: None,
+                                 revision=terminal.menu_digest(menu))
+        self.assertEqual(keys, ['Down', 'Enter'])
+
+        for partial in (frame.split('\n', 1)[1], frame.replace('    2. Go back\n', ''),
+                        frame.replace('    2.', '  ❯ 2.'), frame + '❯ New prompt\n',
+                        frame.replace('    2. Go back', '    3. Go back')):
+            with self.subTest(frame=partial):
+                self.assertIsNone(terminal.verified_numbered_menu(self.ENTRY, partial))
+
+
 class NativeAskTests(unittest.TestCase):
     def frame(self, name):
         return (FIXTURES / (name + '.txt')).read_text()

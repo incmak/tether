@@ -2567,7 +2567,7 @@ class ModelPickerTests(unittest.TestCase):
                 expected = {'id': row, 'selected': wanted.title(), 'model_label': 'GPT-6.2-Sol'}
                 if wanted == 'medium':
                     self.assertEqual(model_picker.confirm_choice(entry, expected, wanted, run, lambda _: None),
-                                     'Model changed to gpt-6.2-sol medium for this session only')
+                                     {'applied': True, 'message': 'Model changed to gpt-6.2-sol medium for this session only'})
                 else:
                     with self.assertRaisesRegex(model_picker.PickerError, r'^The terminal confirmed a different effort\.'):
                         model_picker.confirm_choice(entry, expected, wanted, run, lambda _: None)
@@ -3312,6 +3312,55 @@ class ModelPickerTests(unittest.TestCase):
                             model_picker.apply(entry, '1', run=run, sleep=lambda _: None)
                 self.assertEqual(keys, ['s'])
 
+    def switch_frames(self, width):
+        folder = Path(__file__).with_name('fixtures') / 'claude_2.1.336_model_switch'
+        dialog, receipt = (terminal.ANSI_SGR.sub('', (folder / name).read_text()) for name in
+                           (f'switch-{width}.ansi', 'receipt-120.ansi'))
+        picker = '▔' + self.screen(self.CLAUDE_MODEL).split('▔', 1)[1]
+        picker = picker.replace('    3.  Fable', '  ❯ 3.  Fable').replace('  ❯ 5.  Haiku', '    5.  Haiku')
+        return dialog.split('▔', 1)[0] + picker, dialog, receipt
+
+    def test_claude_confirms_model_switch_and_waits_for_the_receipt(self):
+        import model_picker
+        entry = {'id': '%1', 'agent': 'claude', 'agent_version': '2.1.336'}
+        for width, effort in ((120, None), (47, None), (120, 'high'), (47, 'high')):
+            with self.subTest(width=width, effort=effort), patch.object(model_picker, 'open_picker'):
+                picker, dialog, receipt = self.switch_frames(width)
+                effort_frames = (picker.replace('Medium effort (default)', 'High effort'),) if effort else ()
+                run, keys = self.replay_picker(picker, *effort_frames, dialog, receipt)
+                self.assertEqual(model_picker.apply(entry, '3', effort, run=run, sleep=lambda _: None), {
+                    'applied': True,
+                    'message': 'Set model to Fable 5.2 for this session only',
+                    'note': 'Claude re-reads the whole conversation on the next reply.',
+                })
+                self.assertEqual(keys, ['Right', 's', 'Enter'] if effort else ['s', 'Enter'])
+
+    def test_claude_cancels_a_switch_to_a_different_model_then_closes_the_picker(self):
+        import model_picker
+        entry = {'id': '%1', 'agent': 'claude', 'agent_version': '2.1.336'}
+        picker, dialog, _ = self.switch_frames(120)
+        # Esc on the dialog returns to the picker (2.1.336, live); the picker must not stay open.
+        run, keys = self.replay_picker(picker, dialog.replace('Fable 5.2', 'Opus 5.5'), picker, '  ⎿  Kept model as Opus 5.5\n❯\n')
+        with patch.object(model_picker, 'open_picker'), self.assertRaises(model_picker.PickerError) as error:
+            model_picker.apply(entry, '3', run=run, sleep=lambda _: None)
+        self.assertEqual(str(error.exception), 'Claude asked to switch to Opus 5.5, not Fable 5.2. Nothing changed.')
+        self.assertEqual(keys, ['s', 'Escape', 'Escape'])
+
+    def test_claude_refuses_a_partial_model_switch_dialog(self):
+        import model_picker
+        entry = {'id': '%1', 'agent': 'claude', 'agent_version': '2.1.336'}
+        picker, dialog, _ = self.switch_frames(120)
+        for edited in (dialog.replace('Esc to cancel', 'Esc to exit'),
+                       dialog.replace('  ❯ 1.', '    1.').replace('    2.', '  ❯ 2.'),
+                       dialog.replace('Switching to Fable 5.2', 'Switching to Opus 5.5'),
+                       dialog.replace('Switch model?', 'Apply model?'),
+                       dialog.replace('    2. No, go back', '    2. No, go back\n    3. Change later')):
+            with self.subTest(dialog=edited.split('▔')[-1]), patch.object(model_picker, 'open_picker'):
+                run, keys = self.replay_picker(picker, edited)
+                with self.assertRaisesRegex(model_picker.PickerError, r'Could not confirm the model change.*2\.1\.336'):
+                    model_picker.apply(entry, '3', run=run, sleep=lambda _: None)
+                self.assertEqual(keys, ['s'])
+
     def test_claude_apply_rejects_failure_and_unknown_receipts(self):
         import model_picker
         entry = {'id': '%1', 'agent': 'claude'}
@@ -3439,8 +3488,9 @@ class ModelPickerTests(unittest.TestCase):
                         return subprocess.CompletedProcess(argv, 0, stdout=frame)
 
                     with patch.object(model_picker, 'open_picker'):
-                        with self.assertRaisesRegex(model_picker.PickerError,
-                                                    r'^Could not confirm the model change\. Check the terminal view\.$'):
+                        error = r'^Could not confirm the model change\. Check the terminal view\.'
+                        suffix = r' .*Claude Code.*2\.1\.336\.$' if agent == 'claude' else '$'
+                        with self.assertRaisesRegex(model_picker.PickerError, error + suffix):
                             model_picker.apply(entry, model, run=run, sleep=lambda _: None)
                     self.assertEqual(keys, ['Enter', 's'] if agent == 'codex' else [confirm_key])
 

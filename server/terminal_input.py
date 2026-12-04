@@ -585,7 +585,11 @@ def verified_numbered_menu(entry, frame, *, parse_screen=None):
     parse_screen = parse_screen or _parse_screen
     if entry['agent'] == 'codex':
         return parse_screen(choice_state.codex_numbered_menu, frame)
-    if entry['agent'] != 'claude' or not (current := parse_screen(choice_state.ask_current, frame)):
+    if entry['agent'] != 'claude':
+        return None
+    if confirm := parse_screen(choice_state.claude_confirm_menu, frame):
+        return confirm
+    if not (current := parse_screen(choice_state.ask_current, frame)):
         return None
     ask = _open_claude_ask(entry)
     if ask is None or len(ask['questions']) != current['total']:
@@ -1128,7 +1132,9 @@ def attention(entry, screen, working, now=None, login_screen=None, styled_screen
     elif (parse_screen(menu_open, entry['agent'], lines)
           # Claude's own question, read whole by the strict parser. menu_open misses it with the cursor on the
           # Submit or Next row, and in a narrow pane whose key hint wraps to a row that starts with "· ".
-          or entry['agent'] == 'claude' and (current := parse_screen(choice_state.ask_current, styled_screen or screen))):
+          or entry['agent'] == 'claude' and (
+              (current := parse_screen(choice_state.ask_current, styled_screen or screen))
+              or parse_screen(choice_state.claude_confirm_menu, styled_screen or screen))):
         reason = 'menu'
         frame = styled_screen or screen
         menu = verified_numbered_menu(entry, frame, parse_screen=parse_screen)

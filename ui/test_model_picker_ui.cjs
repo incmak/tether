@@ -28,7 +28,7 @@ const fixture = {
 async function main() {
   let browser, page, server, failed = 0
   const pageErrors = [], applied = []
-  let optionReads = 0, nextApply = null, holdOptions = null
+  let optionReads = 0, nextApply = null, holdOptions = null, holdApply = null
   const check = (name, ok, why = '') => { if (ok) console.log(`ok ${name}`); else { failed++; console.log(`FAIL ${name} ${why}`) } }
   try {
     await fs.mkdir(SHOTS, { recursive: true })
@@ -65,6 +65,7 @@ async function main() {
           applied.push(route.request().postDataJSON())
           const answer = nextApply ?? { json: { message: 'Model changed.' } }
           nextApply = null
+          if (holdApply) await holdApply
           return route.fulfill(answer)
         }
         return fixture[endpoint] ? route.fulfill({ json: fixture[endpoint] }) : route.fulfill({ status: 404, json: { error: 'Not in this test.' } })
@@ -143,9 +144,13 @@ async function main() {
     check('effort pick: no duplicate toast while open', await page.locator('.toast').filter({ hasText: 'with xhigh effort' }).count() === 0)
 
     // A model pick sends no effort; the agent keeps its own level for that model.
-    nextApply = { json: { message: 'Set model to Sonnet 5.5 for this session only' } }
+    const switchResult = { message: 'Set model to Sonnet 5.5 for this session only',
+      note: 'Claude re-reads the whole conversation on the next reply.' }
+    const switchFeedback = `${switchResult.message} · ${switchResult.note}`
+    nextApply = { json: switchResult }
     await row('Sonnet 5.5').click()
-    await picker.getByText('Set model to Sonnet 5.5').waitFor()
+    await picker.getByText(switchFeedback, { exact: true }).waitFor()
+    await page.screenshot({ path: path.join(SHOTS, 'switch-note-1280.png') })
     check('model pick sends no effort', applied.at(-1).model === 'sonnet' && applied.at(-1).label === 'Sonnet 5.5' && applied.at(-1).effort === null, JSON.stringify(applied.at(-1)))
     check('model pick moves the check', await row('Sonnet 5.5').getAttribute('aria-current') === 'true' && await row('Opus 5.5').getAttribute('aria-current') !== 'true')
 
@@ -232,8 +237,26 @@ async function main() {
       check(`320: ${name} is at least 24 px tall and inside the screen`, size && size.height >= 24 && size.x >= 0 && size.x + size.width <= 320, JSON.stringify(size))
     }
     await page.screenshot({ path: path.join(SHOTS, 'model-320.png') })
-    await picker.getByRole('button', { name: 'Close' }).click()
-    await picker.waitFor({ state: 'detached' })
+    // If the sheet closes during the switch, the same receipt and note appear in the chat toast.
+    let finishApply
+    holdApply = new Promise(resolve => { finishApply = resolve })
+    nextApply = { json: switchResult }
+    try {
+      await row('Sonnet 5.5').click()
+      await picker.getByRole('status').filter({ hasText: 'Switching model' }).waitFor()
+      await picker.getByRole('button', { name: 'Close' }).click()
+      await picker.waitFor({ state: 'detached' })
+    } finally {
+      finishApply()
+      holdApply = null
+    }
+    const toast = page.locator('.notice-card[role="status"]').filter({ hasText: switchFeedback })
+    await toast.waitFor()
+    check('320: switch toast shows the whole note', await toast.evaluate(node => {
+      const box = node.getBoundingClientRect(), text = node.querySelector('.notice-text')
+      return box.left >= 0 && box.right <= innerWidth && text.scrollWidth <= text.clientWidth + 1
+    }))
+    await page.screenshot({ path: path.join(SHOTS, 'switch-toast-320.png') })
 
     // Codex: six levels (Max and Ultra too) fit one track at both widths, and an Ultra pick reads its level from the
     // Codex receipt ("… gpt-6.2-sol ultra for this session only").

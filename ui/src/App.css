@@ -1193,7 +1193,7 @@ button.live-chip:active { background: var(--line); }
 .notice-card.error .notice-icon { color: var(--error); }
 .notice-icon { flex: none; display: grid; place-items: center; height: 24px; }
 .notice-text { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.notice-card.open .notice-text { white-space: normal; overflow-wrap: anywhere; }
+.notice-card.open .notice-text, .notice-card.wrap .notice-text { white-space: normal; overflow-wrap: anywhere; }
 .notice-card.open .notice-button[aria-expanded] svg { transform: rotate(180deg); }
 .notice-button { flex: none; display: grid; place-items: center; width: 32px; height: 24px; margin: 0; padding: 0; border: 0; border-radius: var(--radius); background: none; color: var(--muted); }
 .notice-button { position: relative; min-width: 0; min-height: 0; }

@@ -384,7 +384,7 @@ export function Chat({ inWorkspace, compactChrome = false, tablet = false, showT
     setSendError('')
     setDraftBlocked(false)
   }
-  const [toast, setToast] = useState('')
+  const [toast, setToast] = useState<string | { fullText: string }>('')
   // The /permissions tab to open once the dialog shows, such as Recently blocked from a blocked notice.
   const [permissionsTab, setPermissionsTab] = useState<string | null>(null)
   useEffect(() => {
@@ -1632,7 +1632,8 @@ export function Chat({ inWorkspace, compactChrome = false, tablet = false, showT
     {/* Notice cards and the work line, after T3 Code's banner stack and status line (see Notices.tsx). */}
     <NoticeStack items={[
       ...(data && !writable ? [{ id: 'read-only', group: 'environment' as const, variant: 'info' as const, icon: <Info size={15} />, title: 'This pane is read-only.' }] : []),
-      ...(toast ? [{ id: 'toast', icon: <Info size={15} />, title: toast, live: true }] : []),
+      ...(toast ? [{ id: 'toast', icon: <Info size={15} />, title: typeof toast === 'string' ? toast : toast.fullText,
+        live: true, wrap: typeof toast !== 'string' }] : []),
       ...visibleNotices.map((note): NoticeItem => {
         const base = { id: `notice:${note}`, dismissLabel: `Hide notice: ${note}`, onDismiss: () => hideNotice(note) }
         // Auto mode's safety check stopped a tool call. Say what Claude tried in words; the command waits behind the toggle.
@@ -1669,7 +1670,7 @@ export function Chat({ inWorkspace, compactChrome = false, tablet = false, showT
     {continueSheet && <ContinueWith api={api} pane={activePane} thread={data?.thread ?? null} idle={state === 'Idle' || state === 'Stopped'} onClose={() => setContinueSheet(false)} onCreated={id => { setContinueSheet(false); onContinued(id) }} />}
     {modelSheet && <ModelPicker key={`${activePane.id} ${data?.thread ?? ''}`} api={api} pane={activePane} thread={data?.thread ?? null} at={modelSheet === true ? undefined : modelSheet}
       currentLabel={model} currentEffort={footer.effort} advisor={footer.advisor} onClose={() => setModelSheet(false)}
-      onApplied={(message, shown) => { if (!shown) setToast(message); readFooter.current() }}
+      onApplied={(message, shown, wrap) => { if (!shown) setToast(wrap ? { fullText: message } : message); readFooter.current() }}
       onContinue={activePane.agent === 'claude' || activePane.agent === 'codex' ? () => { setModelSheet(false); setContinueSheet(true) } : undefined} />}
     {activePane.agent === 'antigravity' && data?.usage?.billing === 'Gemini API key' && <p className="agy-billing">Gemini API key · usage in Google AI Studio</p>}
     <Composer key={draftMount} keepInputFocus={keepComposerFocus} desktopCompact={desktopCompact} recoverable={recoverable} onRecover={previous => recoverDraft(draftKey, previous)}
