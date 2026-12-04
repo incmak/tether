@@ -342,21 +342,31 @@ def _one_message(text):
 PWD = '• Current working directory: '
 
 
+def walks(rows, text):
+    """True when the rows spell exactly this text, each row break standing for nothing or for one space (Codex wraps
+    at a space, which it drops, after a '/' or at a hyphen; wrapping.rs RtOptions::new). Every visible character is
+    checked against the text."""
+    starts = {0}
+    for index, row in enumerate(rows):
+        joints = ('',) if index == 0 else ('', ' ')
+        starts = {start + len(joint) + len(row) for start in starts for joint in joints
+                  if text.startswith(joint + row, start)}
+        if not starts:
+            return False
+    return len(text) in starts
+
+
 def _pwd(found, folder):
-    """The /pwd message. Codex wraps it at a space, after a '/' or at a hyphen (wrapping.rs RtOptions::new: Unicode
-    break rules, HyphenSplitter), so the screen cannot show whether a wrap point held a space. A wrapped path is saved
-    only when one way to join its rows is the folder Codex itself reports (folder(): the cwd of its last turn in the
-    rollout, else the tab's folder); otherwise None."""
-    if len(found) != 1 or '' in found[0] or not found[0][0].startswith(PWD) or len(found[0]) > 9:
+    """The /pwd message. A one-row path is saved as drawn. A wrapped path is saved only when its rows spell the one
+    folder Tether knows for the session (folder(): the entry's current thread_cwd, else the cwd of the latest turn)
+    under walks(); otherwise None. The screen alone cannot show whether a row break held a space."""
+    if len(found) != 1 or '' in found[0] or not found[0][0].startswith(PWD):
         return None
-    parts = [found[0][0][len(PWD):]] + found[0][1:]
-    if len(parts) == 1:
-        return PWD[2:] + parts[0]
-    paths = {parts[0]}
-    for part in parts[1:]:
-        paths = {path + joint + part for path in paths for joint in ('', ' ')}
+    rows = [found[0][0][len(PWD):]] + found[0][1:]
+    if len(rows) == 1:
+        return PWD[2:] + rows[0]
     known = folder() if folder else None
-    return PWD[2:] + known if known and known in paths else None
+    return PWD[2:] + known if known and walks(rows, known) else None
 
 
 STATUS_TITLE = re.compile(r'  >_ OpenAI Codex \(v\d+(?:\.\d+)*\)$')

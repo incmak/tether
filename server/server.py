@@ -1598,6 +1598,12 @@ def antigravity_cwd(entry):
         return None
 
 
+def codex_session_folder(entry):
+    """The one folder that a wrapped Codex /pwd reply may spell: the entry's current thread_cwd when it is set, else the
+    cwd of the latest turn. An older turn never overrides thread_cwd: it predates a /cd until the next turn."""
+    return entry.get('thread_cwd') or codex_cwd(entry)
+
+
 def agent_folder(entry):
     """Where the agent itself says it is working."""
     agent = entry.get('agent')
@@ -2210,7 +2216,7 @@ def send_text(config, message, state=None, *, held=False, user=False, exact=Fals
         try:
             threading.Thread(target=terminal_replies.record, args=(config, before, capture),
                              kwargs={'mark': mark, 'watch': watch, 'command': message,
-                                     'folder': lambda: agent_folder(config)}, daemon=True).start()
+                                     'folder': lambda: codex_session_folder(config)}, daemon=True).start()
         except BaseException:
             terminal_replies.unwatch(config, watch)  # no recorder will release it
             raise

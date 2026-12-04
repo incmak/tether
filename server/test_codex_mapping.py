@@ -817,20 +817,48 @@ class CodexSlashReplyTests(unittest.TestCase):
         notice = self.record(before, after, mark, folder=path)
         self.assertEqual(notice['text'], f'Current working directory: {path}')
 
-    def test_a_wrapped_pwd_is_saved_only_as_the_folder_codex_reports(self):
-        # Review of 2e260248: "my project" wrapped at the space was saved as "myproject" because that folder existed.
-        # A folder on disk does not show what Codex printed; the folder Codex reports for the session does.
-        mark = self.finished_mark()
-        spaced = self.with_block('• Current working directory: /srv/my\nproject')
-        cases = {'/srv/my project': 'Current working directory: /srv/my project',
-                 '/srv/myproject': 'Current working directory: /srv/myproject',
-                 '/srv/other': None, None: None}
-        for folder, text in cases.items():
+    def session_pwd(self, rows, thread_cwd=None, turn_cwd=None):
+        """Record a /pwd reply drawn on these rows, with the folder lookup the server uses (codex_session_folder)."""
+        import server
+        entry = dict(self.entry)
+        if thread_cwd:
+            entry['thread_cwd'] = thread_cwd
+        if turn_cwd:
+            rollout = Path(self.enterContext(tempfile.TemporaryDirectory())) / 'rollout.jsonl'
+            rollout.write_text(json.dumps({'type': 'turn_context', 'payload': {'turn_id': 'a', 'cwd': turn_cwd}}, separators=(',', ':')) + '\n')
+            entry['transcript'] = str(rollout)
+        block = self.with_block('• Current working directory: ' + '\n'.join(rows))
+        notice = terminal_replies.record(entry, self.before, lambda _: block, sleep=lambda _: None, command='/pwd',
+                                         folder=lambda: server.codex_session_folder(entry))
+        return notice and notice['text'].removeprefix('Current working directory: ')
+
+    def test_a_wrapped_pwd_spells_the_current_thread_folder_not_an_older_turn(self):
+        # Review of 2b55f010: an older turn's folder won over the entry's current thread_cwd and was saved.
+        rows = ['/srv/my pro', 'ject']  # wrapped mid-word; the space is on screen
+        self.assertEqual(self.session_pwd(rows, thread_cwd='/srv/my project', turn_cwd='/srv/myproject'), '/srv/my project')
+        self.assertIsNone(self.session_pwd(rows, thread_cwd='/srv/myproject', turn_cwd='/srv/myproject'))
+        self.assertIsNone(self.session_pwd(rows, thread_cwd='/srv/myproject', turn_cwd='/srv/my project'))
+        # Only without a thread_cwd does the latest turn stand in.
+        self.assertEqual(self.session_pwd(rows, turn_cwd='/srv/my project'), '/srv/my project')
+        self.assertIsNone(self.session_pwd(rows, turn_cwd='/srv/myproject'))
+        self.assertIsNone(self.session_pwd(rows))  # no known folder
+
+    def test_a_wrapped_pwd_is_walked_row_by_row_against_the_known_folder(self):
+        # A second path of each kind: wrapped right after a space (Codex drops it) and wrapped mid-word.
+        after_space = ['/opt/team', 'notes/q4']
+        self.assertEqual(self.session_pwd(after_space, thread_cwd='/opt/team notes/q4'), '/opt/team notes/q4')
+        self.assertIsNone(self.session_pwd(after_space, thread_cwd='/opt/team notes/q5'))
+        self.assertIsNone(self.session_pwd(after_space, thread_cwd='/opt/team  notes/q4'))  # a break is one space at most
+        mid_word = ['/opt/longfol', 'dername/q4']
+        self.assertEqual(self.session_pwd(mid_word, thread_cwd='/opt/longfoldername/q4'), '/opt/longfoldername/q4')
+        for folder in ('/opt/longfoldername', '/opt/longfoldername/q4/x', '/opt/longfolXername/q4', '/opt/longfol'):
             with self.subTest(folder=folder):
-                notice = self.record(self.before, spaced, mark, folder=folder)
-                self.assertEqual(notice and notice['text'], text)
-        # One row needs no join, so the screen alone proves the path.
-        self.assertEqual(self.record(self.before, self.after, mark)['text'], self.pwd)
+                self.assertIsNone(self.session_pwd(mid_word, thread_cwd=folder))
+        # Many rows: every row is walked, with no limit on the number of breaks.
+        deep = '/srv/' + '/'.join(f'level{n:02}' for n in range(30))
+        rows = [deep[at:at + 20] for at in range(0, len(deep), 20)]
+        self.assertGreater(len(rows), 9)
+        self.assertEqual(self.session_pwd(rows, thread_cwd=deep), deep)
 
     def test_one_cell_with_wrapped_or_card_rows_is_saved(self):
         mark = self.finished_mark()
