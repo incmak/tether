@@ -4,7 +4,8 @@ Claude Code redraws its question screen between versions, and the screen parser 
 (AGENTS.md). When Tether first sees a new Claude version on a live tab, this opens one throwaway Claude tab (its own
 tmux session, pane option @tether_canary), asks the questions in ASKS at 120 and 47 columns, reads each card through
 /mobile/api/chat, answers it through /mobile/api/menu or /mobile/api/pick, and checks the answer in the transcript.
-At each width it then changes the model and changes it back through /mobile/api/model.
+At 120 columns it then changes the model and changes it back through /mobile/api/model. The model check at
+47 columns is skipped because Claude cuts the Default model name and Tether refuses cut names (B893).
 
 Results: pass, refused (one backlog Inbox item and one push per version, with redacted captures and the flagged
 changelog lines) or inconclusive (retried; an item after ATTEMPTS). Cases in SKIP are not asked. The model checks
@@ -58,8 +59,10 @@ PID = re.compile(r'[1-9][0-9]*')
 IDENTITY = '#{pane_id}|#{pane_pid}|#{pid}'
 IDENTITY_LIST = '#{pane_id}|#{pane_pid}|#{@tether_canary}|#{pane_start_command}|#{pid}'
 SPLIT_COMMAND = re.compile(r'env TETHER_CANARY_SPLIT=[a-f0-9]{32} sleep 900')
-# Tether refuses these layouts on purpose, so a test there cannot find a regression. The canary does not ask them.
-SKIP = {'wrap-47': 'not tested: Tether refuses this layout on purpose (B776)'}
+# Tether refuses these layouts on purpose, so the canary skips them.
+SKIP = {'wrap-47': 'not tested: Tether refuses this layout on purpose (B776)',
+        'model-47': "not tested: Claude cuts the name 'Default (recommended)' below 49 columns, "
+                    'and Tether refuses a cut model name on purpose (B893)'}
 FLAGS = re.compile(r'AskUserQuestion|question|preview|hook|PreToolUse|permission prompt', re.I)
 SIGN_IN = re.compile(r'signin|login|/login|code|token|password|apikey|https?://|oauth', re.I)
 FIXTURES = Path(__file__).with_name('fixtures') / 'claude_canary' / 'asks'
@@ -337,8 +340,9 @@ def _result(version, directory, *, only=None):
         key: dict(status='skipped', reason=SKIP[key], hook=False, seconds=0) if key in SKIP
         else dict(status='not run', reason='', hook=False, seconds=0)
         for key in (f'{name}-{width}' for width in WIDTHS for name in ASKS)}
-    model = {f'model-{width}': {'status': 'not run', 'reason': '', 'seconds': 0, 'from': None, 'to': None}
-             for width in WIDTHS}
+    model = {key: {'status': 'skipped' if key in SKIP else 'not run', 'reason': SKIP.get(key, ''),
+                   'seconds': 0, 'from': None, 'to': None}
+             for key in (f'model-{width}' for width in WIDTHS)}
     return dict(version=version, tested_version=None, dir=_home(str(directory)), issues=[], asks=asks, model=model)
 
 
@@ -446,6 +450,8 @@ def _finish(state, result, directory, now, *, cleanup_pending=False, only=None, 
     for key, label in profile.counts(result):
         if checks := result.get(key):
             passed.append(f'{sum(row["status"] == "pass" for row in checks.values())} {label} passed')
+    if skipped := sum(row['status'] == 'skipped' for row in rows):
+        passed.append(f'{skipped} skipped')
     summary = reasons[0] if reasons else ', '.join(passed)
     if isinstance(flags, list) and flags:
         summary += f'; {len(flags)} changelog lines flagged'
@@ -1023,18 +1029,23 @@ class Trial:
                     _save(state, self.profile)
 
     def check_width(self, width):
+        model_key = f'model-{width}'
+        asks = [name for name in ASKS if self.result['asks'] and f'{name}-{width}' not in SKIP]
+        if model_key in SKIP and not asks:
+            return True
         with self.narrow(width) as actual:
             if actual != width:
                 for key, row in self.result['asks'].items():
                     if key.endswith(f'-{width}') and key not in SKIP:
                         row.update(status='inconclusive', reason=f'pane is {actual} columns')
-                self.result['model'][f'model-{width}'].update(status='inconclusive', reason=f'pane is {actual} columns')
+                if model_key not in SKIP:
+                    self.result['model'][model_key].update(status='inconclusive', reason=f'pane is {actual} columns')
                 self.save_progress()
                 return True
-            for name in ASKS if self.result['asks'] else ():
-                if f'{name}-{width}' not in SKIP and not self.check_ask(name, width):
+            for name in asks:
+                if not self.check_ask(name, width):
                     return False
-            return self.check_model(width)
+            return model_key in SKIP or self.check_model(width)
 
     def check_model(self, width):
         key = f'model-{width}'

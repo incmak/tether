@@ -2089,6 +2089,24 @@ class PickerEnterTests(unittest.TestCase):
 
 
 class ModelPickerTests(unittest.TestCase):
+    def test_claude_2_1_336_model_picker_narrow_widths(self):
+        import model_picker
+        folder = Path(__file__).parent / 'fixtures/claude_2.1.336_model_picker_narrow'
+        entry = {'agent': 'claude', 'id': '%1', 'agent_version': '2.1.336'}
+        for width in (60, 49, 48, 47, 40):
+            with self.subTest(width=width):
+                screen = terminal.prompt_actions.plain((folder / f'model-{width}.ansi').read_text())
+                run = Mock(return_value=subprocess.CompletedProcess([], 0, screen, ''))
+                if width in (60, 49):
+                    view = model_picker.claude_view(entry, run, screen)
+                    self.assertEqual((len(view['rows']), view['model_count'], view['total']), (5, 5, 6))
+                    self.assertEqual(view['rows']['1']['label'], 'Default (recommended)')
+                    self.assertEqual(view['rows']['5']['label'], 'Haiku 5.5')
+                else:
+                    with self.assertRaisesRegex(model_picker.PickerError, 'too narrow') as error:
+                        model_picker.claude_view(entry, run, screen)
+                    self.assertEqual(str(error.exception), model_picker.NARROW_MODELS)
+
     def test_narrow_pane_keeps_the_cut_more_row_and_refuses_cut_names(self):
         import model_picker
         folder = Path(__file__).parent / 'test_fixtures/pickers'
