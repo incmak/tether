@@ -6,9 +6,10 @@ from notification_priority import status_line
 FINDING = re.compile(r'[a-z][a-z0-9-]{0,39}')
 GRANT = re.compile(r'(?:please\s+)?(?:tap\s+)?[“"]?allow 2 more rounds[”"]?(?: in tether)?\.?', re.I)
 HEADING = re.compile(r'^(?:#{1,6}[ \t]+)?What I need from you:[ \t]*(.*)$', re.I)
+END_ASK = re.compile(r'^(?:#{1,6}[ \t]+|(?:Next|Urgent):)', re.I)
 ITEM = re.compile(r'^(?:[0-9]+[.)]|[-*+•])[ \t]+(\S.*)$')
 FENCE = re.compile(r'^ {0,3}(`{3,}|~{3,})(.*)$')
-NEEDS_MAK = re.compile(r'^Needs Mak:[ \t]*yes[ \t\r]*$', re.M)
+NEEDS_MAK = re.compile(r'^Needs Mak:[ \t]*yes\.?[ \t]*$', re.I)
 MAX_IDS = 16
 
 
@@ -30,6 +31,10 @@ def _ids(value):
             and len(set(value)) == len(value))
 
 
+def needs_mak(reply):
+    return any(NEEDS_MAK.fullmatch(re.sub(r'[*_`]', '', line).strip()) for line in reply.splitlines())
+
+
 def parse(reply):
     _, lines = status_line(reply)
     if not lines or re.match(r'\s*(?:APPROVED|DEFERRED)\b', lines[0], re.I):
@@ -43,7 +48,7 @@ def parse(reply):
     opened, fixed, ask = (line[len(prefix):].rstrip(' \t') for line, prefix in zip(fields[1:], prefixes))
     opened, fixed = opened.split(', '), [] if fixed == 'none' else fixed.split(', ')
     if _ids(opened) and _ids(fixed) and not set(opened) & set(fixed) and ask in ('yes', 'no'):
-        return set(opened), set(fixed), ask == 'yes' or bool(NEEDS_MAK.search(reply))
+        return set(opened), set(fixed), needs_mak(reply)
     return None
 
 
@@ -61,21 +66,20 @@ def ready(reply):
                 fence = match[1]
             elif match[1].startswith(fence) and not match[2].strip():
                 fence = ''
-            block_start = None
             continue
         if fence:
             continue
         plain = line.replace('**', '').replace('`', '').strip()
         if heading := HEADING.fullmatch(plain):
             block_start, plain = len(items), heading[1].strip()
+        elif END_ASK.match(plain):
+            block_start = None
         if block_start is None or not plain:
             continue
         if item := ITEM.fullmatch(plain):
             items.append(item[1].strip('*'))
-        elif len(items) > block_start and line[:1].isspace() and not plain.lower().startswith('next:'):
+        elif len(items) > block_start and line[:1].isspace():
             items[-1] += ' ' + plain
-        else:
-            block_start = None
     return not fence and all(GRANT.fullmatch(item) for item in items)
 
 
@@ -98,6 +102,6 @@ def advance(previous, binding, report, empty):
     remaining = (known - verified) | opened
     if len(remaining) > MAX_IDS or not opened.isdisjoint(closed) or ask:
         return None, False
-    progress = bool(previous and new_head and known == fixed)
+    progress = bool(known and new_head and known == fixed)
     return dict(folder=folder, repo=repo, open=sorted(remaining), fixed=sorted(set(closed) | verified),
                 heads=[*heads, head] if head not in heads else heads, head=head), progress

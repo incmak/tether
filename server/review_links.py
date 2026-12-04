@@ -184,10 +184,10 @@ def _sanitize(row):
     if 'counts' in row:
         row['counts'] = _clean_reviewer_counts(row['counts'])
     if ('auto_started' not in row or type(row.get('auto_rounds')) is not int
-            or not 0 <= row['auto_rounds'] <= MAX_AUTO_ROUNDS or not isinstance(row.get('auto_findings', {}), dict)):
+            or row['auto_rounds'] < 0 or not isinstance(row.get('auto_findings', {}), dict)):
         row.pop('auto_rounds', None)
         row.pop('auto_findings', None)
-    if (type(row.get('auto_until')) is not int or not 0 < row['auto_until'] <= MAX_AUTO_ROUNDS
+    if (type(row.get('auto_until')) is not int or not 0 < row['auto_until'] == row.get('limit')
             or 'mak_grants' not in row):
         row.pop('auto_until', None)
     approved = row.pop('approved_state', None)
@@ -446,7 +446,7 @@ def check_cap(worker, thread):
 
 def _failed_rounds(cap):
     if 'auto_until' in cap:
-        return cap.get('auto_rounds', MAX_AUTO_ROUNDS)
+        return cap.get('auto_rounds', cap['auto_until'])
     return max((entry.get('rounds', 0) + entry.get('empty_rounds', 0)
                 for entry in cap.get('counts', {}).values()), default=0)
 
@@ -469,10 +469,11 @@ def _grant_state(cap):
 def _allow_more(cap, rounds, *, delivered=False):
     limit = rounds + EXTRA_ROUNDS
     cap.update(limit=limit, grant_rounds=rounds, mak_grants=cap.get('mak_grants', 0) + 1, grant_pending=True)
-    for field in ('paused', 'parent_stage', 'parent_missing', 'escalate', 'auto_until'):
+    for field in ('paused', 'parent_stage', 'parent_missing', 'escalate'):
         cap.pop(field, None)
     if delivered:
         cap.pop('grant_pending')
+    if delivered or 'auto_until' in cap:
         cap['auto_until'] = limit
     if _saved(cap):
         cap['saved_at'] = time.time()
@@ -1006,6 +1007,7 @@ def resume_stalled(worker, reviewer, request_id, action, *, last_reply=None, rev
             raise ValueError('The reviewer replied again. Open the tab.')
         if action == 'latest':
             link['send_reply'] = link['stalled_reply']
+        link.pop('last_review_request', None)
         link.pop('stalled')
         link.pop('stalled_reply', None)
         if action == 'resend':
@@ -1071,7 +1073,7 @@ def _round_limit(cap):
 def _counts_at_limit(cap, counts, next_round=None):
     failed = [counts.get(key, 0) + (key == next_round) for key in ('rounds', 'empty_rounds')]
     if 'auto_until' in cap:
-        return (cap.get('auto_rounds', MAX_AUTO_ROUNDS) + (next_round in ('rounds', 'empty_rounds')) >= cap['auto_until']
+        return (_failed_rounds(cap) + (next_round in COUNTS) >= cap['auto_until']
                 or counts.get('stale_rounds', 0) >= MAX_ROUNDS)
     if 'mak_grants' in cap:
         return (max(failed) >= _round_limit(cap) or sum(failed) >= cap['grant_rounds'] + EXTRA_ROUNDS
@@ -1106,6 +1108,8 @@ def _pause_at_limit(cap, link):
 
 def _record_round(cap, link, field):
     """Stage the increment and its pause for the same locked write in _apply_step."""
+    if 'auto_until' in cap and _failed_rounds(cap) >= cap['auto_until']:
+        return _pause_at_limit(cap, link)
     reviewer = _reviewer_key(link)
     counts = cap.get('counts', {})
     own = dict(counts.get(reviewer, {}))
@@ -1114,8 +1118,8 @@ def _record_round(cap, link, field):
         _clear_restart_counts(cap, reviewer, ('stale_rounds',))
     own[field] = own.get(field, 0) + 1
     cap['counts'] = {**counts, reviewer: own}
-    if 'auto_rounds' in cap and field in ('rounds', 'empty_rounds'):
-        cap['auto_rounds'] = min(cap['auto_rounds'] + 1, MAX_AUTO_ROUNDS)
+    if 'auto_rounds' in cap:
+        cap['auto_rounds'] += 1
     return _pause_at_limit(cap, link)
 
 
@@ -1127,7 +1131,12 @@ def _finding_binding(link):
     return None
 
 
-def _remember_findings(cap, link, worker, reviewer, scope, reply, *, empty=False, approved=False):
+def _same_finding_scope(binding, scope):
+    return (binding is not None and isinstance(scope, dict) and scope.get('dirty') is False
+            and (scope.get('commit'), scope.get('folder'), scope.get('repo')) == binding)
+
+
+def _remember_findings(cap, link, worker, reviewer, live_scope, reply, *, empty=False, approved=False):
     thread = link.get('reviewer_thread')
     if 'auto_rounds' not in cap or thread is None:
         return False
@@ -1137,17 +1146,14 @@ def _remember_findings(cap, link, worker, reviewer, scope, reply, *, empty=False
     previous = history.get(thread, {})
     binding = _finding_binding(link)
     worker_thread = helper_tabs.verified_thread(worker)
-    if (binding is None or worker_thread is None or worker_thread != link.get('worker_thread')
-            or helper_tabs.verified_thread(reviewer) != thread):
-        binding = None
-    elif (not isinstance(live := _call(scope, worker), dict) or live.get('dirty') is not False
-          or (live.get('commit'), live.get('folder'), live.get('repo')) != binding
-          or _call(review_scope.repo_identity, binding[1]) != binding[2]):
+    if (not _same_finding_scope(binding, live_scope) or worker_thread is None
+            or worker_thread != link.get('worker_thread') or helper_tabs.verified_thread(reviewer) != thread
+            or _call(review_scope.repo_identity, binding[1]) != binding[2]):
         binding = None
     report = review_progress.parse(reply)
     if (approved and isinstance(previous, dict) and review_progress._ids(previous.get('open', []))
             and link.get('approved_commit') == link.get('review_commit') and reply):
-        report = (set(), set(previous.get('open', ())), bool(review_progress.NEEDS_MAK.search(reply)))
+        report = (set(), set(previous.get('open', ())), review_progress.needs_mak(reply))
     result, progress = review_progress.advance(previous, binding, report, empty)
     cap['auto_findings'] = {**history, thread: result}
     return progress
@@ -1164,17 +1170,14 @@ def _peers_clear(cap, link, entries, review_reply):
         thread = peer['reviewer_thread']
         if thread is None or helper_tabs.verified_thread(entry) != thread or _finding_binding(peer) != binding:
             return False
-        if peer.get('awaiting') and peer.get('request_id'):
-            text = _call(lambda entry: review_reply(entry, peer['request_id']), entry)
-            if not isinstance(text, str) or review_progress.NEEDS_MAK.search(text):
-                return False
-            if _named_commit(text.strip()) != binding[0] and review_progress.parse(text) is None:
-                return False
-        else:
-            evidence = cap.get('auto_findings', {}).get(thread)
-            if (not isinstance(evidence, dict)
-                    or (evidence.get('head'), evidence.get('folder'), evidence.get('repo')) != binding):
-                return False
+        request = peer.get('request_id') or peer.get('last_review_request')
+        if not isinstance(request, str) or not re.fullmatch(r'[0-9a-f]{8}', request):
+            return False
+        text = _call(lambda entry: review_reply(entry, request), entry)
+        if not isinstance(text, str) or review_progress.needs_mak(text):
+            return False
+        if _named_commit(text.strip()) != binding[0] and review_progress.parse(text) is None:
+            return False
     return True
 
 
@@ -2272,7 +2275,7 @@ def _step(link, cap, snapshot, entries, status, send, last_reply, awaiting, clea
                                     if _is_repo(repo) and review_scope.repo_identity(named) == repo:
                                         link['approved_repo'] = deepcopy(repo)
                         if 'auto_rounds' in cap:
-                            _remember_findings(cap, link, worker, reviewer, scope,
+                            _remember_findings(cap, link, worker, reviewer, _call(scope, worker),
                                                reply if anchored else '', approved=True)
                         if uncommitted:
                             link['approved_dirty'] = bound
@@ -2306,15 +2309,21 @@ def _step(link, cap, snapshot, entries, status, send, last_reply, awaiting, clea
                         own = cap.get('counts', {}).get(_reviewer_key(link), {})
                         stop = _counts_at_limit(cap, own, count)
                         setting = _call(level, worker) if stop or 'auto_rounds' in cap else None
-                        evidence = dict(cap)
-                        progress = _remember_findings(evidence, link, worker, reviewer, scope,
-                                                     reply if anchored and setting == 5 else '',
-                                                     empty=count != 'rounds')
-                        automatic = (stop and progress and state == 'Idle'
+                        tracked = anchored and setting == 5 and 'auto_rounds' in cap
+                        current = _call(scope, worker) if tracked else None
+                        same_target = _same_finding_scope(_finding_binding(link), current)
+                        automatic = (stop and same_target and state == 'Idle'
                                      and cap['auto_rounds'] + 1 + EXTRA_ROUNDS <= MAX_AUTO_ROUNDS
                                      and not _stale_limit(cap)
                                      and _peers_clear(cap, link, entries, review_reply)
                                      and review_progress.ready(_call(worker_reply, worker)))
+                        live_scope = _call(scope, _review_entry(worker, link.get('review_folder')))
+                        verdict = _verdict_state(link, worker, lambda _: live_scope)
+                        evidence = dict(cap)
+                        progress = _remember_findings(evidence, link, worker, reviewer,
+                                                     live_scope if same_target else None, reply,
+                                                     empty=count != 'rounds')
+                        automatic = automatic and progress
                         stage = None
                         findings = _bounded_reply(reply, reviewer)
                         if stop and not automatic:
@@ -2334,7 +2343,6 @@ def _step(link, cap, snapshot, entries, status, send, last_reply, awaiting, clea
                         else:
                             text = (f"[Tether review] Feedback from the reviewer tab ({link['reviewer']}):\n\n"
                                     f'{findings}\n\nFix what it raises, then stop and wait.')
-                        verdict = _verdict_state(link, worker, scope)
                         if not _send_worker(link, cap, snapshot, worker, text, state, send, clear,
                                             entries, delivery, summary=stage is not None, blocking=True):
                             return link
@@ -2546,6 +2554,8 @@ def _step(link, cap, snapshot, entries, status, send, last_reply, awaiting, clea
             link.pop('pending_idle_ticks', None)
             link.pop('send_reply', None)
             link['request_id'] = request_id
+            if worker_reply is not None:
+                link['last_review_request'] = request_id
             link.pop('stale_commit', None)
             link.pop('stale_delivered', None)
             link.pop('stale_unreadable', None)

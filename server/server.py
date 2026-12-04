@@ -2075,7 +2075,7 @@ def auto_grant_worker_reply(entry):
 def review_worker_reply(entry):
     """Read a stable, finished native reply. An older turn cannot authorize a grant."""
     agent = entry.get('agent')
-    if agent not in ('claude', 'codex', 'antigravity') or entry.get('ambiguous'):
+    if agent not in ('claude', 'codex') or entry.get('ambiguous'):
         return None
     try:
         path = entry['transcript']
@@ -2089,7 +2089,7 @@ def review_worker_reply(entry):
         if not tail.endswith(b'\n'):
             return None
         rows = [json.loads(line) for line in (tail.partition(b'\n')[2] if start else tail).splitlines()]
-        reply = _finished_worker_review(rows, agent, whole=start == 0)
+        reply = _finished_worker_review(rows, agent)
         after = os.stat(path)
         if (before.st_dev, before.st_ino, before.st_size, before.st_mtime_ns) == (
                 after.st_dev, after.st_ino, after.st_size, after.st_mtime_ns):
@@ -2099,18 +2099,7 @@ def review_worker_reply(entry):
     return None
 
 
-def _finished_worker_review(rows, agent, *, whole):
-    if agent == 'antigravity':
-        if not whole or any(type(row.get('step_index')) is not int for row in rows):
-            return None
-        steps = {row['step_index']: row for row in rows}
-        for index, row in sorted(steps.items(), reverse=True):
-            if row.get('type') in ('USER_INPUT', 'PLANNER_RESPONSE'):
-                return None
-            if row.get('type') == 'AGENT_RESPONSE':
-                message = antigravity_message(row, index, display_text)
-                return message and message['text']
-        return None
+def _finished_worker_review(rows, agent):
     state = {'replies': {}, 'draft': ''}
     for index, row in enumerate(rows):
         if agent == 'claude':

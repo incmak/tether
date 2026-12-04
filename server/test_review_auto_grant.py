@@ -33,6 +33,7 @@ class AutoGrantTests(unittest.TestCase):
         self.send, self.alert = Mock(), Mock()
         self.level = 5
         self.finished = 'The patch is ready.\n\nNeeds you: no'
+        self.verdicts = {}
         self.head = ''
         self.user_started = None
         self.add(self.reviewer)
@@ -41,15 +42,24 @@ class AutoGrantTests(unittest.TestCase):
         review_links.add(worker='%13', worker_thread=WORKER_THREAD, reviewer=reviewer['id'],
                          reviewer_thread=reviewer['thread'], name='Task', agent='claude', reset=reset)
 
-    def observe(self, verdicts=None, *, state='Idle', source='review-feedback'):
+    def scope(self, entry):
+        return {'commit': self.head, 'folder': '/fixture', 'repo': self.repo, 'dirty': False, 'mark': self.head}
+
+    def observe(self, verdicts=None, *, state='Idle', source='review-feedback', scope=None):
         self.now += 10
+
+        def review_reply(entry, request):
+            row = entry['id'], request
+            if entry['id'] in (verdicts or {}):
+                self.verdicts[row] = verdicts[entry['id']]
+            return self.verdicts.get(row)
+
         return review_links.observe(
             self.entries, lambda entry: {'state': state if entry is self.worker else 'Idle'},
             self.send, lambda entry: self.finished or '', alert=self.alert,
-            review_reply=lambda entry, req: (verdicts or {}).get(entry['id']),
+            review_reply=review_reply,
             work_mark=lambda entry: self.head, commit=lambda entry: self.head,
-            scope=lambda entry: {'commit': self.head, 'folder': '/fixture', 'repo': self.repo,
-                                 'dirty': False, 'mark': self.head},
+            scope=self.scope if scope is None else scope,
             turn_source=lambda entry: (source, self.user_started if source == 'user' else self.now - 3, self.now - 2),
             level=lambda entry: self.level, worker_reply=lambda entry: self.finished)
 
@@ -118,7 +128,8 @@ class AutoGrantTests(unittest.TestCase):
         self.assert_automatic_then_waits('Ready.', report('id-4'))
 
     def test_worker_ask_keeps_the_existing_pause(self):
-        self.assert_automatic_then_waits('What I need from you:\n\n1. Choose the default.\n\nNeeds you: yes')
+        self.assert_automatic_then_waits('### What I need from you:\n\nThe release needs your direction.\n\n'
+                                         '1. **Choose** the default.\n\nNeeds you: yes')
 
     def test_reviewer_ask_keeps_the_existing_pause(self):
         self.assert_automatic_then_waits('Ready.', report('id-5', 'id-4', 'yes'))
@@ -129,10 +140,13 @@ class AutoGrantTests(unittest.TestCase):
     def test_lower_project_level_keeps_the_existing_pause(self):
         self.assert_automatic_then_waits('Ready.', level=4)
 
+    def auto_limits(self):
+        return sorted(row['detail']['limit'] for row in self.grants() if row['actor']['source'] == 'server')
+
     def test_the_eleventh_round_stays_paused(self):
         for index in range(1, 12):
             self.block(index)
-        self.assertEqual(sorted(row['detail']['limit'] for row in self.grants()), [5, 7, 9, 11])
+        self.assertEqual(self.auto_limits(), [5, 7, 9, 11])
         self.assertEqual(self.paused()['rounds'], 11)
         self.assertEqual(self.alert.call_count, 1)
 
@@ -144,16 +158,44 @@ class AutoGrantTests(unittest.TestCase):
         self.observe({'%12': report('id-10', 'id-9')})
         for index in range(11, 13):
             self.block(index)
-        self.assertEqual(sorted(row['detail']['limit'] for row in self.grants()), [5, 7, 9, 11])
+        self.assertEqual(self.auto_limits(), [5, 7, 9, 11])
 
-    def test_approval_does_not_cancel_the_spent_part_of_an_auto_grant(self):
+    def test_a_new_blocker_after_an_approval_does_not_prove_a_fix(self):
         self.start_task()
         self.block(3)
-        self.request(4)
+        self.block(4)
+        self.request(5)
         self.observe({'%12': f'APPROVED {self.head}'})
-        self.block(5, report('new'))
         self.block(6, report('new'))
         self.assertEqual(self.paused()['rounds'], 5)
+        self.assertEqual(self.auto_limits(), [5])
+
+    def test_stale_approvals_spend_a_round_of_an_automatic_grant(self):
+        self.start_task()
+        self.block(3)
+        self.request(40)
+        self.observe({'%12': 'APPROVED ' + 'f' * 40})
+        for index in range(4, 11):
+            self.block(index)
+        self.assertEqual(self.paused()['rounds'], 11)
+        self.assertEqual(self.auto_limits(), [5, 7, 9, 11])
+        self.assertIn('Stopped after 11 review rounds', self.send.call_args.args[1])
+
+    def test_a_browser_grant_keeps_the_automatic_tasks_cumulative_count(self):
+        for index in range(1, 11):
+            self.block(index)
+        self.add_peer()
+        self.request(11)
+        self.observe({'%14': report('peer')})
+        with audit.acting('ui'):
+            self.assertEqual(review_links.grant('%13', WORKER_THREAD, self.paused()['token']), 13)
+        self.observe()
+        self.head = f'{12:040x}'
+        self.observe(state='Working')
+        self.observe(source='review-grant')
+        self.observe({'%12': report('new')})
+        self.block(13, report('still-open'))
+        self.assertEqual(self.paused()['rounds'], 13)
 
     def test_past_open_ids_cannot_be_omitted_to_earn_a_grant(self):
         self.block(1, report('alpha, beta'))
@@ -165,27 +207,55 @@ class AutoGrantTests(unittest.TestCase):
     def test_the_plain_grant_request_and_prose_are_not_product_asks(self):
         self.start_task()
         self.finished = ('Choose between A and B in the next review.\n\nWhat I need from you:\n\n'
-                         '1. Tap Allow 2 more rounds in Tether.\n\nNeeds you: yes')
+                         'Please continue the review.\n\n1. Tap Allow 2 more rounds in Tether.\n\nNeeds you: yes')
         self.block(3)
         self.assertEqual(len(self.grants()), 1)
 
-    def finish_with_peer(self, needs_mak):
-        self.start_task()
+    def add_peer(self):
         peer = dict(self.reviewer, id='%14', thread='99fa8832-ceae-44ca-9882-aed1e62328bd')
         self.entries.append(peer)
         self.add(peer)
+        return peer
+
+    def request_from_pair(self):
+        self.start_task()
+        peer = self.add_peer()
         self.request(3)
         self.assertTrue(any(call.args[0] == peer and 'Review id:' in call.args[1] for call in self.send.call_args_list))
-        self.observe({'%12': report('id-3', 'id-2'), '%14': report('peer', needs_mak=needs_mak)})
 
     def test_a_peer_asking_for_mak_blocks_a_progressing_reviewer(self):
-        self.finish_with_peer('yes')
+        self.request_from_pair()
+        self.observe({'%12': report('id-3', 'id-2'), '%14': report('peer', needs_mak='yes')})
         self.assertEqual(self.grants(), [])
         self.assertEqual(self.paused()['rounds'], 3)
 
     def test_a_readable_peer_verdict_can_confirm_the_grant(self):
-        self.finish_with_peer('no')
+        self.request_from_pair()
+        self.observe({'%14': report('peer')})
+        self.observe({'%12': report('id-3', 'id-2')})
         self.assertEqual(len(self.grants()), 1)
+
+    def test_a_peers_new_deferral_replaces_its_old_verdict(self):
+        self.request_from_pair()
+        self.observe({'%14': report('peer')})
+        self.request(3)
+        self.observe({'%14': 'DEFERRED. Wait.\n\nNeeds Mak: yes'})
+        self.observe({'%12': report('id-3', 'id-2')})
+        self.assertEqual(self.grants(), [])
+
+    def test_a_peer_approval_with_a_formatted_ask_refuses_the_grant(self):
+        self.request_from_pair()
+        self.observe({'%12': report('id-3', 'id-2'), '%14': f'APPROVED {self.head}\n\n**Needs Mak: yes**'})
+        self.assertEqual(self.grants(), [])
+
+    def test_the_final_named_scope_read_must_still_verify_the_commit(self):
+        self.start_task()
+        self.request(3)
+        scope = Mock(side_effect=[self.scope(self.worker), None])
+        self.observe({'%12': report('id-3', 'id-2')}, scope=scope)
+        self.assertEqual(scope.call_args.args[0]['review_folder'], '/fixture')
+        self.assertEqual(self.paused()['rounds'], 3)
+        self.assertEqual(self.grants(), [])
 
 
 class WorkerReviewReplyTests(unittest.TestCase):
