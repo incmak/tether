@@ -10,10 +10,12 @@ import { createRoot } from 'react-dom/client'
 import { request } from './api'
 import { Live } from './Live'
 
-createRoot(document.getElementById('root')).render(
+const root = createRoot(document.getElementById('root'))
+root.render(
   <Live api={request} panes={[]} attention={{ asks: [], count: 0, done: [] }}
     commands={[]} acts onShowPane={() => null} onShowSession={() => ({})} onClose={() => {}} />
 )
+window.unmountLive = () => root.unmount()
 `
 const mocks = {
   '@pipecat-ai/client-js': `
@@ -79,6 +81,44 @@ async function exercise(browser, code, width, reducedMotion) {
     assert.deepEqual(errors, [], `No page errors after level samples. Canvas center alpha: ${JSON.stringify(levels)}`)
     assert.ok(levels.afterUndefined > 0, 'The orb draws after an undefined level')
     assert.ok(levels.afterNumericString > 0, 'The orb draws after the next numeric string')
+
+    // One frame that throws for another reason must not stop the loop, and unmount must cancel the queued frame.
+    const recovery = await page.evaluate(async () => {
+      const canvas = document.querySelector('.live canvas')
+      const context = canvas.getContext('2d')
+      const frames = count => new Promise(resolve => {
+        let seen = 0
+        const tick = () => { if (++seen === count) resolve(); else requestAnimationFrame(tick) }
+        requestAnimationFrame(tick)
+      })
+      let draws = 0
+      const clear = context.clearRect
+      context.clearRect = function (...args) { draws++; return clear.apply(this, args) }
+      const gradient = context.createRadialGradient
+      let thrown
+      const failed = new Promise(resolve => { thrown = resolve })
+      context.createRadialGradient = function () {
+        context.createRadialGradient = gradient
+        thrown()
+        throw new Error('B563 injected draw failure')
+      }
+      await failed
+      const atThrow = draws
+      await frames(5)
+      context.clearRect(0, 0, canvas.width, canvas.height)
+      draws--
+      await frames(2)
+      const alpha = context.getImageData(Math.floor(canvas.width / 2), Math.floor(canvas.height / 2), 1, 1).data[3]
+      const afterThrow = draws - atThrow
+      window.unmountLive()
+      const atUnmount = draws
+      await frames(5)
+      return { afterThrow, alpha, afterUnmount: draws - atUnmount }
+    })
+    assert.deepEqual(errors, ['B563 injected draw failure'], 'Only the injected failure is reported')
+    assert.ok(recovery.afterThrow >= 5, `The loop keeps drawing after a frame throws: ${JSON.stringify(recovery)}`)
+    assert.ok(recovery.alpha > 0, 'The orb is drawn again after the failed frame')
+    assert.equal(recovery.afterUnmount, 0, 'Unmount cancels the queued frame')
   } finally {
     await context.close()
   }
@@ -104,7 +144,7 @@ test('Live keeps drawing through an undefined Friday level', async t => {
       },
     }],
   })
-  const browser = await getBrowser({ local: true })
+  const browser = await getBrowser()
   try {
     for (const width of [320, 1280]) {
       for (const reducedMotion of [undefined, 'reduce']) {
