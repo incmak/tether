@@ -1,6 +1,6 @@
 """Mobile transcript and message bridge to one existing Codex CLI thread."""
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import nullcontext
+from contextlib import ExitStack, nullcontext
 from datetime import datetime
 from functools import lru_cache, partial
 import gzip
@@ -783,12 +783,13 @@ def monitor_notices():
         except Exception as exc:
             print(f'Codex canary observe failed: {exc!r}', file=sys.stderr)
         REVIEW_PARSERS.prune({entry['id'] for entry in entries})
-        review_links.observe(entries, shared_status, partial(review_send, receipt=True), last_reply,
+        send_review = partial(review_send, receipt=True)
+        review_links.observe(entries, shared_status, send_review, last_reply,
                              alert=review_alert, work_mark=review_work_mark, review_reply=review_reply,
                              turn_source=review_turn_source, level=review_level,
                              parent=lambda entry: review_parent(entry, entries),
                              scope=review_scope_of, commit=review_commit, fresh=fresh_status,
-                             folder=review_folder)
+                             folder=review_folder, request_send=send_review)
         try:
             # B213: each commit a reviewer approved is checked once. Observe mode records the decision and merges nothing.
             auto_merge.observe(entries, review_links.approved_commits(), agent_folder, auto_merge_alert,
@@ -1099,9 +1100,11 @@ def build_listing():
     try:
         links = review_links.reviewed_by()
         paused = review_links.paused()
+        held = review_links.held()
     except Exception:  # a review-store read error must not hide the session list
         links = {}
         paused = {}
+        held = {}
     try:
         grants = review_links.grantable({entry['id']: helper_tabs._thread(entry) for entry in entries})
     except Exception:  # a review-store read error must not hide the session list
@@ -1120,6 +1123,7 @@ def build_listing():
         if links.get(row['id']):
             row['reviewers'] = links[row['id']]
         row['reviewers_paused'] = paused.get(row['id'], [])
+        row['reviewers_held'] = held.get(row['id'], [])
         if row['id'] in grants:
             row['review_grant'] = grants[row['id']]
         row.update(helper_fields.get(row['id'], {}))
@@ -2231,17 +2235,21 @@ def send_text(config, message, state=None, *, held=False, user=False, exact=Fals
     return 'queued' if state == 'Working' and delivery != 'submitted' else 'submitted'
 
 
-def review_send(config, message, state=None, *, receipt=False, held=False):
+def review_send(config, message, state=None, *, receipt=False, held=False, ready=None):
     """Deliver a review around a quiet Claude draft, preserving ordinary send guards."""
     _require_writable(config)
     config = dict(config, _review=True)
-    # held: the caller holds SEND_LOCK already. A receipt needs the lock from its save to the send.
-    lock = SEND_LOCK if receipt and not held else nullcontext()
-    prompt = injected_prompts.track_send(config, message, 'review') if receipt else nullcontext(message)
-    with lock, prompt as delivery:
+    # The CLI changes links under this lock. Check the request after acquiring it and before saving its receipt.
+    locked = receipt or ready is not None
+    with ExitStack() as stack:
+        if locked and not held:
+            stack.enter_context(SEND_LOCK)
+        if ready is not None and not ready():
+            return None
+        delivery = stack.enter_context(injected_prompts.track_send(config, message, 'review')) if receipt else message
         stashed = stash_quiet_draft(config) if config.get('agent') == 'claude' else None
         try:
-            result = send_text(config, delivery, state, held=receipt or held)
+            result = send_text(config, delivery, state, held=locked or held)
         except Exception as exc:
             try:
                 if 'reached the agent input' in str(exc):

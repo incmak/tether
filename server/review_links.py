@@ -155,10 +155,10 @@ def _sanitize(row):
          lambda value: type(value) is int and value >= 0),
         (('created', 'saved_at'), lambda value: type(value) in (int, float)),
         ((*PARENT_FIELDS, 'review_turn_at', 'upgrade_at'), _is_time),
-        (('scope_since', 'scope_retry_at', 'follow_up_checked_at', 'follow_up_untimed_at'),
+        (('scope_since', 'scope_retry_at', 'follow_up_checked_at', 'follow_up_untimed_at', 'held_at'),
          lambda value: (type(value) is int or type(value) is float and math.isfinite(value)) and value >= 0),
         (('unreadable', 'pending_reset', 'pending_adoption', 'seen_working', 'upgrade_alerted',
-          'upgrade_alert_deferred', 'stale_unreadable', 'grant_pending', 'request_unchanged'),
+          'upgrade_alert_deferred', 'stale_unreadable', 'grant_pending', 'request_unchanged', 'held'),
          lambda value: type(value) is bool),
         (('name', 'escalate', 'cap_reset', 'scope_attempt'), lambda value: isinstance(value, str)),
     ):
@@ -672,6 +672,10 @@ def paused():
     return _reviewers(paused_only=True)
 
 
+def held():
+    return _reviewers(held_only=True)
+
+
 def _waits_on_mak(cap):
     """The review waits on Mak: an escalation not yet sent, or a pause that only Mak's answer ends.
 
@@ -728,12 +732,14 @@ def in_parent_stage(pane, thread=None):
         return False
 
 
-def _reviewers(*, paused_only=False):
+def _reviewers(*, paused_only=False, held_only=False):
     with _lock:
         rows = _read()
         result = {}
         for link in rows:
             if not _is_link(link) or not all(re.fullmatch(r'%[0-9]+', link[key]) for key in ('worker', 'reviewer')):
+                continue
+            if held_only and not link.get('held'):
                 continue
             if paused_only:
                 cap = _cap_for(rows, _cap_key(link)) or {}
@@ -777,6 +783,45 @@ def remove(worker, reviewer=None):
         _write([row for row in rows if row not in stopped], adopt={_cap_key(row) for row in stopped})
         audit.record('review.stop', f"Stopped review for {stopped[0]['name']}", worker=worker,
                      **({'reviewer': reviewer} if reviewer else {}))
+        return True
+
+
+def hold(worker, reviewer=None):
+    """Hold new requests on the matching links. Return True if any link matches."""
+    return _set_hold(worker, reviewer, True)
+
+
+def resume(worker, reviewer=None):
+    """Release the hold on matching links. Return True if any link matches."""
+    return _set_hold(worker, reviewer, False)
+
+
+def _set_hold(worker, reviewer, holding):
+    with _lock:
+        rows = _read()
+        links = [row for row in rows if _is_link(row) and row['worker'] == worker
+                 and reviewer in (None, row['reviewer'])]
+        if not links:
+            return False
+        if holding:
+            changed = [link for link in links if not link.get('held')]
+            if changed:
+                at = time.time()
+                for link in changed:
+                    link.update(held=True, held_at=at)
+        else:
+            changed = [link for link in links if 'held' in link or 'held_at' in link]
+            for link in changed:
+                link.pop('held', None)
+                link.pop('held_at', None)
+        if changed:
+            _write(rows)
+            if not holding:
+                for link in changed:
+                    _last_defer_probe.pop(_link_id(link), None)
+            action, verb = ('hold', 'Held') if holding else ('resume', 'Resumed')
+            audit.record(f'review.{action}', f"{verb} review for {changed[0]['name']}", worker=worker,
+                         **({'reviewer': reviewer} if reviewer else {}))
         return True
 
 
@@ -1315,6 +1360,8 @@ def _linked(link, snapshot, entries, *, delivery=None, blocking=None, correction
                 or _decision(cap) != _decision(snapshot) or key in _feedback_in_flight
                 or _binding_pending(rows, key, entries)):
             return False
+        if delivery is None and stored.get('held'):
+            return False
         if blocking is not None and _at_cap(blocking):
             return False
         if delivery is not None:
@@ -1848,7 +1895,7 @@ def _turn_ended_on_limit(worker):
 
 def _step(link, cap, snapshot, entries, status, send, last_reply, awaiting, clear, delivery,
           work_mark, review_reply, stalled_replies, turn_source, turn_reads, sources, level, parent, reply_effect,
-          scope=None, commit=None, fresh=None, folder=None):
+          scope=None, commit=None, fresh=None, folder=None, request_send=None):
     key = _cap_key(link)
     worker = entries.get(link['worker'])
     reviewer = entries.get(link['reviewer'])
@@ -1874,6 +1921,7 @@ def _step(link, cap, snapshot, entries, status, send, last_reply, awaiting, clea
     link.pop('lost_ticks', None)
     link.pop('lost_reason', None)
     state = status(worker)['state']
+    on_hold = link.get('held', False)
     deferred = link.get('deferred')
     can_probe = state == 'Idle' and deferred is not None and not link.get('awaiting')
     if key in turn_reads and turn_reads[key] is None and not can_probe:
@@ -1985,8 +2033,11 @@ def _step(link, cap, snapshot, entries, status, send, last_reply, awaiting, clea
         if feedback is not None:
             if feedback['phase'] == 'pending':
                 cap['feedback_turn'] = {**feedback, 'phase': 'working'}
-        elif (not link['seen_working'] or cap.get('paused') == UPGRADE_PAUSE) and link['worker'] not in awaiting:
+        elif (not link['seen_working'] or on_hold or upgrade_paused) and link['worker'] not in awaiting:
+            # While held, seen_working can still be latched from a previous turn.
             cap.setdefault('restart', _restart_state(cap))
+        if on_hold and link['worker'] not in awaiting and not correction_turn:
+            link['seen_working'] = True  # Keep a work turn even while its earlier review is in flight.
     if state == 'Working' and isinstance(cap.get('restart'), dict) and _agent_prompt_fresh(cap):
         cap['restart'] = {**cap['restart'], 'agent': True}
         # During an upgrade pause the marker stays: a queued parent turn may start after this one.
@@ -2255,10 +2306,12 @@ def _step(link, cap, snapshot, entries, status, send, last_reply, awaiting, clea
         if link['worker'] not in awaiting and not correction_turn:
             link['seen_working'] = True
     elif state == 'Idle':
+        if not probe_only and source == 'review-grant':
+            link['seen_working'] = True  # This turn can start and end between polls, including while held.
+        if on_hold:
+            return link  # Keep the completed turn and any follow-up or deferral for resume.
         probe_folder, target = None, None
-        turn_trigger = not probe_only and (link['seen_working'] or link.get('approved_turn') or source == 'review-grant')
-        if turn_trigger and source == 'review-grant':
-            link['seen_working'] = True  # This turn can start and end between polls.
+        turn_trigger = not probe_only and (link['seen_working'] or link.get('approved_turn'))
         if (turn_trigger or can_probe) and 'scope_retry_at' in link:
             now = time.time()
             # A clock rollback can put the saved retry farther away than any backoff we set.
@@ -2403,10 +2456,13 @@ def _step(link, cap, snapshot, entries, status, send, last_reply, awaiting, clea
                     f'{INTRO} Review id: {request_id}. {binding}{unchanged_note}{DEFERRAL_RULE}'
                     f"Its last reply:\n\n{last_reply(worker)[:1500]}\n\nTranscript: {worker.get('transcript', '')}")
             before = _digest(last_reply(reviewer))
-            if not _linked(link, snapshot, entries):
-                return link  # stopped or replaced during the reads above: no request for a link that is gone
             try:
-                send(reviewer, text, reviewer_state)
+                if request_send is None:
+                    if not _linked(link, snapshot, entries):
+                        return link
+                    send(reviewer, text, reviewer_state)
+                elif not request_send(reviewer, text, reviewer_state, ready=lambda: _linked(link, snapshot, entries)):
+                    return link
                 _last_sent[link['reviewer']] = time.monotonic()
                 delivered = True
             except (DraftError, RuntimeError):
@@ -2496,6 +2552,15 @@ def _apply_step(old, updated, snapshot, cap, entries, delivery):
                 return False, None
             if stored.get('cap_reset') != snapshot.get('cap_reset'):
                 return False, None
+            if (link is not None and link.get('held') and not old.get('held') and not reserved
+                    and updated is not None and 'lost_reason' not in updated
+                    and not (updated.get('awaiting') and not old.get('awaiting'))):
+                # A hold raced with this tick. Keep observed work but leave any unsent request and cap decision
+                # pending. A request already delivered above has to stay awaiting so its reply can be forwarded.
+                if updated['seen_working'] and not link['seen_working']:
+                    link['seen_working'] = True
+                    _write(rows)
+                return False, None
             if _decision(stored) != _decision(snapshot) and not reserved:
                 if _decision(cap) != _decision(snapshot) or old.get('awaiting') and not (
                         updated is not None and updated.get('awaiting')):
@@ -2552,7 +2617,7 @@ def _claim_upgrade_alerts(rows, entries, unavailable):
 
 
 def observe(entries, status, send, last_reply, *, alert=None, work_mark=None, review_reply=None, turn_source=None,
-            level=None, parent=None, scope=None, commit=None, fresh=None, folder=None):
+            level=None, parent=None, scope=None, commit=None, fresh=None, folder=None, request_send=None):
     """Callbacks run outside the store lock: send takes SEND_LOCK, while add already holds it."""
     try:
         by_pane = {entry['id']: entry for entry in entries}
@@ -2607,7 +2672,7 @@ def observe(entries, status, send, last_reply, *, alert=None, work_mark=None, re
                 cap = dict(snapshot)
                 updated = _step(link, cap, snapshot, by_pane, status, send, last_reply, awaiting, clear,
                                 delivery, work_mark, review_reply, stalled_replies, turn_source,
-                                turn_reads, sources, level, parent, reply_effect, scope, commit, fresh, folder)
+                                turn_reads, sources, level, parent, reply_effect, scope, commit, fresh, folder, request_send)
                 # Give any new verdict priority. Only a correction already stored before this tick can be sent.
                 if (turn_reads.get(key, False) is not None and updated is not None
                         and 'lost_reason' not in updated and 'verdict' not in reply_effect

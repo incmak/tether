@@ -53,6 +53,8 @@ def link_pair(body, entries, last_reply, *, reset=False):
         raise ValueError('Review needs Claude or Codex tabs.')
     links = review_links.reviewed_by()
     if reviewer in links.get(worker, []):
+        if reviewer in review_links.held().get(worker, []):
+            raise ValueError('That review link is on hold. Run resume to restart it.')
         raise ValueError('That review link already exists.')
     pending, visited = [reviewer], set()
     while pending:
@@ -353,7 +355,7 @@ def _serve(handler, body, *, sessions, folder, snapshot, last_reply, run, lock, 
             if caller['id'] not in (body.get('worker'), body.get('reviewer')):
                 raise ValueError('That review link is not on this tab.')
             result = 200, link_pair(body, entries, last_reply)
-        elif action == 'stop':
+        elif action in ('stop', 'hold', 'resume'):
             worker, reviewer = review_pair(body)
             if caller['id'] != worker:
                 if reviewer is None:
@@ -362,7 +364,13 @@ def _serve(handler, body, *, sessions, folder, snapshot, last_reply, run, lock, 
                     reviewer = caller['id']
                 elif reviewer != caller['id']:
                     raise ValueError('That review link is not on this tab.')
-            result = 200, {'stopped': review_links.remove(worker, reviewer)}
+            if action == 'stop':
+                result = 200, {'stopped': review_links.remove(worker, reviewer)}
+            else:
+                change, field = (review_links.hold, 'held') if action == 'hold' else (review_links.resume, 'resumed')
+                if not change(worker, reviewer):
+                    raise ValueError('That review link is not on this tab.')
+                result = 200, {field: True}
         elif action == 'escalate':
             worker = next((entry for entry in entries if entry['id'] == body.get('pane')), {})
             review_links.escalate(body.get('pane'), caller['id'], caller.get('thread'),
@@ -372,15 +380,19 @@ def _serve(handler, body, *, sessions, folder, snapshot, last_reply, run, lock, 
             result = 200, close_tab(body, caller, entries, run, status, sessions, lock)
         elif action == 'list':
             links = review_links.reviewed_by()
+            held = review_links.held()
             by_pane = {entry['id']: entry for entry in entries}
 
-            def row(pane):
+            def row(pane, on_hold):
                 entry = by_pane.get(pane, {})
-                return {'pane': pane, 'name': entry.get('pane_name') or entry.get('agent_name') or entry.get('label') or ''}
+                return {'pane': pane, 'name': entry.get('pane_name') or entry.get('agent_name') or entry.get('label') or '',
+                        'held': on_hold}
 
+            pane = caller['id']
             result = 200, {
-                'reviewing': [row(worker) for worker, reviewers in links.items() if caller['id'] in reviewers],
-                'reviewers': [row(reviewer) for reviewer in links.get(caller['id'], [])]}
+                'reviewing': [row(worker, pane in held.get(worker, ()))
+                              for worker, reviewers in links.items() if pane in reviewers],
+                'reviewers': [row(reviewer, reviewer in held.get(pane, ())) for reviewer in links.get(pane, [])]}
         else:
             raise ValueError('Unknown action.')
     handler.respond(*result)
