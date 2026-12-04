@@ -143,7 +143,7 @@ async function openPage(page, origin, sessions, theme, colors = COLOURS, look, r
 // What each tab shows: its dot, the dot's colour and box, the tab's box and its accessible name. dotsOnScreen measures the
 // dot's contrast.
 const readTabs = page => page.evaluate(() => [...document.querySelectorAll('[role="tab"][data-pane]')].filter(tab => tab.checkVisibility()).map(tab => {
-  const dot = tab.querySelector('.tag-dot'), box = tab.getBoundingClientRect(), row = tab.closest('.workspace') ? 'workspace' : 'chat'
+  const dot = tab.querySelector('.tag-dot'), box = tab.getBoundingClientRect(), row = tab.closest('.workspace-tabs') ? 'workspace' : 'chat'
   const dotBox = dot?.getBoundingClientRect()
   // On screen: inside the visible part of the tab strip and of the window, so no scroll is needed to see it.
   const strip = tab.closest('.pane-tabs').getBoundingClientRect()

@@ -10,6 +10,15 @@
 .recent-tabs-row > .layout-switch button { flex: none; }
 .recent-tabs-row :is(.layout-switch button, .recent-toggle):focus-visible { outline: 2px solid var(--focus); outline-offset: -2px; }
 .recent-tabs-row > .recent-toggle { width: 30px; height: 26px; min-height: 0; margin-right: 4px; }
+/* Keep the optional strip before the workspace tabs in focus order. Place it over
+   the space reserved at the top of the workspace, including when Sessions is closed. */
+.desktop-top-tabs > .recent-tabs-row {
+  position: absolute;
+  top: var(--desktop-recent-top, 100%);
+  left: var(--desktop-recent-left, 0px);
+  right: var(--desktop-workspace-inset, 0px);
+}
+.with-rail > .workspace { padding-top: var(--desktop-recent-height, 0px); }
 .recent-tabs {
   min-width: 0;
   display: flex;

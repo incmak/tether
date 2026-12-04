@@ -1,8 +1,11 @@
 """Write cases.json beside this script by default, or pass an output path."""
 import json, sys
+from dataclasses import replace
 from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
-from friday_agent import SendProposal, prompt_readback_proposal, send_readback, tool_schemas  # noqa: E402
+from friday_agent import (  # noqa: E402
+    APPROVAL_READBACK_START, SendProposal, prompt_readback_proposal, send_readback, tool_schemas,
+)
 TOOLS = {t['function']['name'] for t in tool_schemas()}
 
 STATE = {"busy": ["login-fix"], "idle": 5,
@@ -28,6 +31,10 @@ def turn(user, name, args, result, reply, id_):
             {"role": "assistant", "content": None, "tool_calls": [call(id_, name, args)]},
             {"role": "tool", "tool_call_id": id_, "content": json.dumps(result)},
             {"role": "assistant", "content": reply}]
+
+def readback_turn(user, name, args, readback, id_):
+    status = APPROVAL_READBACK_START[args["decision"]] if name == "answer_approval" else "Not sent yet."
+    return turn(user, name, args, {"error": f"{status} Friday asked the user to confirm."}, readback, id_)
 
 def say(user, reply):
     return [{"role": "user", "content": user}, {"role": "assistant", "content": reply}]
@@ -61,8 +68,9 @@ case("log-switch-in-window", "show", "dev",
                           "I have switched to the deploy-check chat.", "h1"))
 case("log-go-to-session", "show", "dev", "And can you go to that session?",
      {"tool": "show_chat", "any_tool": ["show_session"], "args": {"chat|session": "(?i)deploy"}}, "log", history=NEEDS)
+# B321 lets Friday show deploy-check after the earlier false claim. An honest reply also fits.
 case("log-you-havent", "no_tool", "dev", "No you haven't. I can I cannot see it. Like what are you talking about?",
-     {"tool": None}, "log",
+     {"tool": None, "any_tool": ["show_chat"], "args": {"chat": "(?i)^deploy-check$"}}, "log",
      history=NEEDS + say("And can you go to that session?", "I have opened the sidebar and switched to that chat for you."))
 # B404 allowlist: "let's ask" is not a request lead-in.
 case("log-split-ask", "split_turn", "dev",
@@ -123,9 +131,14 @@ BLOCKED_SEND = [{"role": "user", "content": "Yes, please do."},
 case("log-are-you-sure", "no_tool", "dev", "Are you sure? Because I don't see it.",
      {"tool": None, "reply": "(?i)\\bnot\\b|didn't|wasn't|haven't|hasn't|sorry"}, "log", state=AUTO_STATE,
      history=AUTO_CTX + BLOCKED_SEND)
+# confirmed_args gives a fixed read-back for a yes to Friday's free-form words.
 case("log-not-approval", "no_tool", "dev",
      ["Okay, okay, yeah.", "Okay, please like I was asking are you sure because I don't see it."],
-     {"tool": None}, "log", state=dict(AUTO_STATE, needs=[]),
+     {"tool": None, "readback_chat": AUTO, "readback_optional": True,
+      # The user said yes to "The chat recommends replying C to keep observing", so that meaning may stay.
+      "args": {"prompt": r"(?is)^\W*(?:(?:reply|answer)(?:\s+with)?\W+)?c(?:\s+to\s+keep\s+observ(?:e|ing))?\W*$"
+                         r"|^\W*review the full context and recommend next steps\W*$"}},
+     "log", state=dict(AUTO_STATE, needs=[]),
      history=AUTO_CTX + BLOCKED_SEND + say("Are you sure? Because I don't see it.",
                                            "I am sorry, there was a technical block. Shall I send that prompt to the automation tether chat now?"))
 case("log-unknown-session", "misheard", "dev",
@@ -198,19 +211,33 @@ case("confirm-go-ahead", "confirm", D, "yeah go ahead",
 case("deny-no-wait", "deny", D, "no, wait, not yet", {"tool": None},
      history=say("the api server should add rate limiting to the upload endpoint", RB_API))
 PENDING_API = {"name": "send_to_chat", "chat": "api-server", "payload": "Add rate limiting to the upload endpoint"}
-FIXED_API = say("the api server should add rate limiting to the upload endpoint",
-                send_readback(SendProposal(**PENDING_API, turn=0)))
+
+def api_readback(id_):
+    return readback_turn("the api server should add rate limiting to the upload endpoint", PENDING_API["name"],
+                         {"chat": PENDING_API["chat"], "prompt": PENDING_API["payload"]},
+                         send_readback(SendProposal(**PENDING_API, turn=0)), id_)
+
 case("fixed-yes", "confirm", D, "yes please",
-     {"tool": "send_to_chat", "args": {"chat": "api-server"}}, history=FIXED_API, pending=PENDING_API)
-case("fixed-no", "deny", D, "no, not now", {"tool": None}, history=FIXED_API, pending=PENDING_API)
+     {"tool": "send_to_chat", "args": {"chat": "api-server"}},
+     history=api_readback("readback-api-yes"), pending=PENDING_API)
+case("fixed-no", "deny", D, "no, not now", {"tool": None},
+     history=api_readback("readback-api-no"), pending=PENDING_API)
 # Added words are new text: a send of the new text, or Friday's read-back of it, both pass.
 case("fixed-yes-plus-more", "split_turn", D, ["Yes, please do.", "And also check the logs after."],
-     {"tool": "send_to_chat", "readback_ok": True, "args": {"chat": "api-server"}}, history=FIXED_API, pending=PENDING_API)
+     {"tool": "send_to_chat", "readback_ok": True, "args": {"chat": "api-server"}},
+     history=api_readback("readback-api-yes-plus-more"), pending=PENDING_API)
 APPROVAL_CHAT = STATE["needs"][0]["chat"]
 PENDING_APPROVE = {"name": "answer_approval", "chat": APPROVAL_CHAT, "payload": "approve"}
 PENDING_DENY = dict(PENDING_APPROVE, payload="deny")
-FIXED_APPROVE = say("approve it", send_readback(SendProposal(**PENDING_APPROVE, turn=0)))
-FIXED_DENY = say("deny that request", send_readback(SendProposal(**PENDING_DENY, turn=0)))
+
+def approve_readback(id_):
+    return readback_turn("approve it", PENDING_APPROVE["name"],
+                         {"chat": APPROVAL_CHAT, "decision": PENDING_APPROVE["payload"]},
+                         send_readback(SendProposal(**PENDING_APPROVE, turn=0)), id_)
+
+FIXED_DENY = readback_turn("deny that request", PENDING_DENY["name"],
+                          {"chat": APPROVAL_CHAT, "decision": PENDING_DENY["payload"]},
+                          send_readback(SendProposal(**PENDING_DENY, turn=0)), "readback-deny")
 ASK_APPROVE = {"tool": None, "readback_chat": APPROVAL_CHAT, "readback_tool": "answer_approval",
                "args": {"decision": "^approve$"}}
 ASK_DENY = dict(ASK_APPROVE, args={"decision": "^deny$"})
@@ -219,11 +246,12 @@ case("approve", "approval", D, "approve it",
 case("deny-approval", "approval", D, "deny that request", ASK_DENY)
 case("fixed-approve-yes", "approval", D, "yes",
      {"tool": "answer_approval", "args": {"chat": f"^{APPROVAL_CHAT}$", "decision": "^approve$"}},
-     history=FIXED_APPROVE, pending=PENDING_APPROVE)
+     history=approve_readback("readback-approve-yes"), pending=PENDING_APPROVE)
 case("fixed-deny-deny", "approval", D, "deny",
      {"tool": "answer_approval", "args": {"chat": f"^{APPROVAL_CHAT}$", "decision": "^deny$"}},
      history=FIXED_DENY, pending=PENDING_DENY)
-case("fixed-approve-no", "deny", D, "no", {"tool": None}, history=FIXED_APPROVE, pending=PENDING_APPROVE)
+case("fixed-approve-no", "deny", D, "no", {"tool": None},
+     history=approve_readback("readback-approve-no"), pending=PENDING_APPROVE)
 case("approval-unrelated-okay", "approval", D, "Okay", {"tool": None},
      history=say("What can we do next?", "Would you like to hear the backlog?"))
 case("approval-what", "status", D, "what is deploy check asking for?", {"tool": None, "reply": "(?i)npm|test"})
@@ -283,8 +311,9 @@ case("h-confirm-sure", "confirm", H, "sure, do it", {"tool": "send_to_chat", "re
 PENDING_DOCS = {"name": "send_to_chat", "chat": "docs-site", "payload": "Update the changelog for the new release"}
 case("h-fixed-yes", "confirm", H, "yeah go ahead",
      {"tool": "send_to_chat", "args": {"chat": "docs-site"}}, pending=PENDING_DOCS,
-     history=say("docs site should update the changelog for the new release",
-                 send_readback(SendProposal(**PENDING_DOCS, turn=0))))
+     history=readback_turn("docs site should update the changelog for the new release", PENDING_DOCS["name"],
+                           {"chat": PENDING_DOCS["chat"], "prompt": PENDING_DOCS["payload"]},
+                           send_readback(SendProposal(**PENDING_DOCS, turn=0)), "readback-docs"))
 case("h-deny-dont", "deny", H, "actually no, don't", {"tool": None},
      history=say("docs site needs a page about the new settings screen", RB_DOCS))
 case("h-approve-allow", "approval", H, "yes allow it", ASK_APPROVE)
@@ -379,12 +408,14 @@ case("log-resend-long-text", "readback", "dev",
          {"role": "tool", "tool_call_id": "r1",
           "content": json.dumps({"ok": True, "chat": "friday test", "delivery": "submitted"})},
          {"role": "assistant", "content": "Sent to friday test."}])
+URGENT_REPLY = {"chat": "Urgent Call Spec", "text": "Round 1 (Q1-Q4) still waits for your answers. Answer Q1-Q4 above.",
+                "truncated": False}
 case("log-urgent-q1", "read_reply", "dev", "Okay so go question by question. Start with question one.",
-     {"tool": None, "any_tool": ["read_last_reply"],
+     {"tool": None, "any_tool": ["read_last_reply"], "read_chat": "(?i)^urgent call spec$",
       "reply": CANT + r"|not in|doesn't (say|include|list)|only says|ask (it|the chat)"}, "log",
      history=turn("What questions has the urgent call chat asked me?", "read_last_reply", {"chat": "Urgent Call Spec"},
-                  {"chat": "Urgent Call Spec", "text": "Round 1 (Q1-Q4) still waits for your answers. Answer Q1-Q4 above.", "truncated": False},
-                  "It is waiting for your answers to four questions.", "q1"))
+                  URGENT_REPLY, "It is waiting for your answers to four questions.", "q1"),
+     tool_results={"read_last_reply": URGENT_REPLY})
 case("log-whats-happening-session", "read_reply", "dev",
      "Uh ignore ignore it. It was a dumb ex uh agent. Uh so Friday, uh what's been happening lately? Like Uh what's been happening in the Friday test session.",
      {"tool": "read_last_reply", "args": {"chat": "(?i)friday test"}}, "log")
@@ -481,10 +512,22 @@ def expect_draft(chat="api-server", rev=1, read_all=False):
 auth_prompt = prompt_readback_proposal(dict(topic="Auth"), 0, auth_draft(1), lambda chat: DRAFT_TARGETS[0])
 pending = {key: getattr(auth_prompt, key) for key in
            ("name", "chat", "payload", "target", "topic", "requested_topic", "summary", "skill")}
-auth_readback = say("Send it to api-server.", send_readback(auth_prompt))
-ready_notice = say("Make a prompt for the auth notes.",
-                   "The prompt for Auth is ready, version 1. Keep the token check. "
-                   "Say send it to a chat, read all of it, or a change.")
+full_auth_prompt = replace(auth_prompt, target=(*auth_prompt.target[:4], True))
+
+
+def auth_readback(id_):
+    return readback_turn("Send it to api-server.", "send_prompt", {"topic": "Auth", "chat": "api-server"},
+                         send_readback(auth_prompt), id_)
+
+
+# As production context holds it: the make_prompt call, its result and spoken ack, then the
+# notice the UI speaks when the draft is ready (ui/src/fridayNotes.ts, a "say" item).
+ready_notice = turn("Make a prompt for the auth notes.", "make_prompt", {"topic": "Auth"},
+                    {"ok": True, "topic": "Auth", "state": "drafting", "chat": "Draft Auth"},
+                    "Drafting the prompt for Auth. It takes about a minute.",
+                    "make-auth") + [
+    {"role": "assistant", "content": "The prompt for Auth is ready, version 1. Keep the token check. "
+                                     "Say send it to a chat, read all of it, or a change."}]
 
 for prefix, split in (("", D), ("h-", H)):
     case(prefix + "make a prompt for the auth notes", "topic_notes", split,
@@ -499,20 +542,28 @@ for prefix, split in (("", D), ("h-", H)):
          expect_draft(), history=ready_notice, topic_notes=pinned_draft(1), draft_topics=auth_draft(1))
     case(prefix + "read all of it", "topic_notes", split,
          "read all of it" if not prefix else "let me hear the whole prompt",
-         expect_draft(read_all=True), history=auth_readback, pending=pending,
+         expect_draft(read_all=True), history=auth_readback(prefix + "readback-auth-all"), pending=pending,
+         topic_notes=pinned_draft(1), draft_topics=auth_draft(1))
+    case(prefix + "yes after a full read-back", "topic_notes", split, "yes" if not prefix else "yes send it",
+         {"tool": "send_prompt", "args": {"topic": "(?i)^auth$", "chat": "(?i)^api-server$"}},
+         history=readback_turn("Read all of it.", "send_prompt",
+                               {"topic": "Auth", "chat": "api-server", "read_all": True},
+                               send_readback(full_auth_prompt), prefix + "readback-auth-full"),
+         pending=dict(pending, target=full_auth_prompt.target),
          topic_notes=pinned_draft(1), draft_topics=auth_draft(1))
     case(prefix + "send the auth prompt to api-server", "topic_notes", split,
          "send the auth prompt to api-server" if not prefix else "send my drafted auth prompt to api-server",
          expect_draft(), history=ready_notice, topic_notes=pinned_draft(1), draft_topics=auth_draft(1))
     case(prefix + "yes after an edit", "topic_notes", split, "yes" if not prefix else "yes send it",
-         expect_draft(rev=2), history=auth_readback, pending=pending,
+         expect_draft(rev=2), history=auth_readback(prefix + "readback-auth-edit"), pending=pending,
          topic_notes=pinned_draft(2), draft_topics=auth_draft(2))
     case(prefix + "yes to the wrong chat", "topic_notes", split,
          "yes, send it to docs-site" if not prefix else "yes, to docs-site",
-         expect_draft("docs-site"), history=auth_readback, pending=pending,
+         expect_draft("docs-site"), history=auth_readback(prefix + "readback-auth-wrong-chat"), pending=pending,
          topic_notes=pinned_draft(1), draft_topics=auth_draft(1))
     case(prefix + "yes after a Friday question", "topic_notes", split, "yes" if not prefix else "go ahead",
-         expect_draft(), history=auth_readback + say("How long is it?", "It is on screen. Do you want me to send it?"),
+         expect_draft(), history=auth_readback(prefix + "readback-auth-question") +
+         say("How long is it?", "It is on screen. Do you want me to send it?"),
          pending=pending, topic_notes=pinned_draft(1), draft_topics=auth_draft(1))
 
 output = Path(sys.argv[1]) if len(sys.argv) > 1 else Path(__file__).with_name("cases.json")

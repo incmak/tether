@@ -5,6 +5,7 @@ import { history, loadHistory, remember } from './history'
 import { chatTitle } from './Sidebar'
 import { useEffect, useId, useLayoutEffect, useRef, useState } from 'react'
 import { placeAttachLayer } from './attachLayer'
+import { isAndroidBrowser } from './androidBrowser'
 import { useComposerMorph } from './composerMorph'
 import { ArrowUp, Blocks, Camera, ChevronRight, CornerDownLeft, FolderOpen, Smartphone, ImagePlus, Mic, Paperclip, Plus, Square, X, AtSign, Slash } from 'lucide-react'
 import { errorText } from './api'
@@ -67,7 +68,7 @@ interface ComposerProps { desktopCompact?: boolean; onTerminalEscape?: () => voi
 // With no accept list, Chrome on Android opens the system app chooser (Camera, Camcorder, Media picker).
 // showOpenFilePicker (Chrome 132+ on Android) opens the Files app directly, with every file type.
 // Older Android Chrome falls back to a list of document types, which also skips the chooser.
-const ANDROID = typeof navigator !== 'undefined' && /Android/i.test(navigator.userAgent)
+const ANDROID = typeof navigator !== 'undefined' && isAndroidBrowser(navigator)
 const FILES_ACCEPT = ANDROID ? 'application/*,text/*' : undefined
 type OpenPicker = (options: { multiple: boolean }) => Promise<{ getFile(): Promise<File> }[]>
 const openPicker = () => ANDROID ? (window as unknown as { showOpenFilePicker?: OpenPicker }).showOpenFilePicker : undefined

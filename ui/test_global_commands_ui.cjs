@@ -112,7 +112,7 @@ async function main() {
         await page.goto(`${origin}/chat/${width < 900 ? '?go=search' : ''}`)
         if (workspace) {
           await page.waitForFunction(id => history.state?.place?.pane === id, pane.id)
-          const historyGroup = page.locator('.app-rail').getByRole('group', { name: 'History' })
+          const historyGroup = page.locator('.desktop-top-lead').getByRole('group', { name: 'History' })
           assert.deepEqual(await historyGroup.getByRole('button').evaluateAll(buttons => buttons.map(button => button.getAttribute('aria-label'))),
             ['Back', 'Forward', 'Undo', 'Redo'])
           await page.getByRole('button', { name: 'Command menu' }).click()
@@ -162,7 +162,8 @@ async function main() {
           }
           await page.keyboard.press('Escape')
           await menu.waitFor({ state: 'detached' })
-          await page.getByRole('button', { name: 'Files', exact: true }).click()
+          const nav = page.locator(width < 900 ? '.phone-tabbar' : '.app-rail')
+          await nav.getByRole('button', { name: 'Files', exact: true }).click()
           await page.locator(width < 900 ? '.phone-files' : '.screen-files').waitFor()
           // Wait for the listing, so it lands before search opens and not at a random later point.
           await page.getByText('notes.md', { exact: true }).first().waitFor()
