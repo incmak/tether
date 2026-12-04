@@ -57,7 +57,7 @@ import saved_accounts
 import history
 import chat_hidden
 import live as live_state
-from terminal_input import resume_command, resume_session, rename_agent, codex_rollout_state, fresh_codex_screen
+from terminal_input import resume_command, resume_session, rename_agent, codex_rollout_mark, codex_rollout_state, fresh_codex_screen
 from terminal_input import stash_quiet_draft, restore_check, clear_unsent, prompt_draft
 import model_picker
 import prompt_actions
@@ -2193,6 +2193,7 @@ def send_text(config, message, state=None, *, held=False, user=False, exact=Fals
     wants_reply = (not exact and config['agent'] == 'codex' and state != 'Working'
                    and re.match(r'^/[a-z][a-z0-9_-]*(?:\s|$)', message.strip(), re.I) and message.strip() != '/model')
     before = capture(config) if wants_reply else ''
+    mark = codex_rollout_mark(config.get('transcript')) if wants_reply else None
     if not exact:
         note = '' if message.strip().startswith(('/', '!')) else shell_log.folder_note(config['id'], agent_folder(config))
         message = note + message.strip()
@@ -2204,7 +2205,8 @@ def send_text(config, message, state=None, *, held=False, user=False, exact=Fals
     else:
         delivery = submit(message, config, user=user)
     if wants_reply:  # Codex answers its slash commands on the terminal only
-        threading.Thread(target=terminal_replies.record, args=(config, before, capture), daemon=True).start()
+        threading.Thread(target=terminal_replies.record, args=(config, before, capture),
+                         kwargs={'mark': mark}, daemon=True).start()
     return 'queued' if state == 'Working' and delivery != 'submitted' else 'submitted'
 
 

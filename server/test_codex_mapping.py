@@ -1,6 +1,7 @@
 import unittest_isolated  # noqa: F401  (B290: isolate before fixtures)
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
+import json
 import os
 from pathlib import Path
 import sqlite3
@@ -8,11 +9,12 @@ import subprocess
 import tempfile
 from threading import Barrier
 import unittest
-from unittest.mock import Mock, patch
+from unittest.mock import call, Mock, patch
 from types import SimpleNamespace
 
 import agents
 import procinfo
+import prompt_actions
 import terminal_input
 import terminal_replies
 
@@ -736,6 +738,112 @@ class CodexTerminalNoiseTests(unittest.TestCase):
         self.assertEqual(len(notices), 2)
 
 
+class CodexSlashReplyTests(unittest.TestCase):
+    fixtures = Path(__file__).with_name('fixtures') / 'codex_0.172.0_replies'
+
+    def setUp(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.enterContext(patch.object(terminal_replies, 'CACHE', root / 'replies'))
+        self.rollout = root / 'rollout.jsonl'
+        self.entry = {'agent': 'codex', 'owner_pid': 42, 'process_start': '7', 'transcript': self.rollout}
+        self.before = self.screen('before_pwd')
+        self.after = self.screen('after_pwd')
+
+    def screen(self, name):
+        return prompt_actions.plain((self.fixtures / f'history_quotes_hint_{name}.ansi').read_text())
+
+    def append(self, record, end='\n'):
+        with self.rollout.open('a') as stream:
+            stream.write(json.dumps(record) + end)
+
+    def event(self, kind, end='\n'):
+        self.append({'type': 'event_msg', 'payload': {'type': kind}}, end)
+
+    def finished_mark(self):
+        self.event('task_complete')
+        mark = terminal_input.codex_rollout_mark(self.rollout)
+        info = self.rollout.stat()
+        self.assertEqual(mark, (info.st_dev, info.st_ino, info.st_size))
+        return mark
+
+    def assert_refused(self, entry, before, after, **kwargs):
+        with patch.object(terminal_replies, 'add') as add:
+            self.assertIsNone(terminal_replies.record(entry, before, lambda _: after, sleep=lambda _: None, **kwargs))
+        add.assert_not_called()
+
+    def test_pwd_after_history_quotes_hints_with_rollout(self):
+        mark = self.finished_mark()
+        terminal_replies.record(self.entry, self.before, lambda _: self.after, sleep=lambda _: None, mark=mark)
+        self.assertIn('Current working directory: /srv/project',
+                      [notice['text'] for notice in terminal_replies.saved(self.entry)])
+
+    def test_pwd_after_history_quotes_hints_without_rollout(self):
+        self.entry.pop('transcript')
+        terminal_replies.record(self.entry, self.before, lambda _: self.after, sleep=lambda _: None)
+        self.assertIn('Current working directory: /srv/project',
+                      [notice['text'] for notice in terminal_replies.saved(self.entry)])
+
+    def test_new_picker_is_refused(self):
+        picker = self.screen('picker')
+        self.assert_refused({}, self.after, picker)
+        self.assert_refused(self.entry, self.after, picker, mark=self.finished_mark())
+
+    def test_new_turn_without_spinner_is_refused(self):
+        mark = self.finished_mark()
+        self.event('task_started')
+        self.assert_refused(self.entry, 'Ready', 'Ready\n• Checking the code', mark=mark)
+
+    def test_quick_turn_without_spinner_is_refused(self):
+        mark = self.finished_mark()
+        self.event('task_started')
+        self.event('task_complete')
+        self.assert_refused(self.entry, 'Ready', 'Ready\n• Checked the code', mark=mark)
+
+    def test_running_turn_without_mark_is_refused(self):
+        self.event('task_started')
+        self.assert_refused(self.entry, 'Ready', 'Ready\n• Checking the code')
+
+    def test_new_spinner_without_rollout_is_refused(self):
+        self.assert_refused({}, 'Ready', 'Ready\n• Checking the code\n• Working (1s • esc to interrupt)')
+
+    def test_new_reply_can_quote_spinner_when_rollout_is_idle(self):
+        mark = self.finished_mark()
+        after = 'Ready\n• Model: GPT\n• Use esc to interrupt a turn\n• Approval policy: default'
+        terminal_replies.record(self.entry, 'Ready', lambda _: after, sleep=lambda _: None, mark=mark)
+        self.assertEqual([notice['text'] for notice in terminal_replies.saved(self.entry)],
+                         ['Model: GPT Approval policy: default'])
+
+    def test_replaced_rollout_has_no_evidence(self):
+        mark = self.finished_mark()
+        self.rollout.rename(self.rollout.with_suffix('.old'))
+        self.event('task_complete')
+        self.assertIsNone(terminal_input.codex_turn_since(self.rollout, mark))
+
+    def test_shrunk_rollout_has_no_evidence(self):
+        mark = self.finished_mark()
+        self.rollout.write_text('')
+        self.assertIsNone(terminal_input.codex_turn_since(self.rollout, mark))
+
+    def test_unterminated_event_does_not_count(self):
+        mark = self.finished_mark()
+        self.event('task_started', end='')
+        self.assertIs(terminal_input.codex_turn_since(self.rollout, mark), False)
+
+    def test_response_item_quoting_lifecycle_event_does_not_count(self):
+        mark = self.finished_mark()
+        self.append({'type': 'response_item', 'payload': {'text': 'task_started'}})
+        self.assertIs(terminal_input.codex_turn_since(self.rollout, mark), False)
+
+    def test_quick_turn_is_found_across_bounded_reads(self):
+        mark = self.finished_mark()
+        self.event('task_started')
+        self.event('task_complete')
+        with patch.object(terminal_input, '_rollout_read', wraps=terminal_input._rollout_read) as read:
+            self.assertIs(terminal_input.codex_turn_since(self.rollout, mark, window=16), True)
+        self.assertTrue(read.call_args_list)
+        self.assertLessEqual(max(call.args[1] for call in read.call_args_list), 16)
+
+
 class CodexSendTests(unittest.TestCase):
     def test_upload_paths_are_messages_and_only_commands_capture_terminal_replies(self):
         import server
@@ -747,3 +855,22 @@ class CodexSendTests(unittest.TestCase):
                 self.assertEqual(capture.called, expected)
                 self.assertEqual(thread.called, expected)
                 submit.assert_called_once_with(message, {'agent': 'codex', 'id': '%fixture'}, user=False)
+
+    def test_status_marks_rollout_after_capture_and_before_submit(self):
+        import server
+        config = {'agent': 'codex', 'id': '%fixture', 'transcript': '/r/status.jsonl'}
+        trace = Mock()
+        trace.capture.return_value = 'before'
+        trace.mark.return_value = (1, 2, 3)
+        with patch.object(server, 'submit', trace.submit), patch.object(server, 'capture', trace.capture), \
+                patch.object(server, 'codex_rollout_mark', trace.mark), \
+                patch.object(server.threading, 'Thread') as thread:
+            server.send_text(config, '/status', state='Idle')
+        self.assertEqual(trace.mock_calls, [
+            call.capture(config),
+            call.mark(config['transcript']),
+            call.submit('/status', config, user=False),
+        ])
+        thread.assert_called_once_with(target=terminal_replies.record, args=(config, 'before', trace.capture),
+                                       kwargs={'mark': (1, 2, 3)}, daemon=True)
+        thread.return_value.start.assert_called_once_with()

@@ -233,8 +233,21 @@ def saved_side(entry):
         return []
 
 
-def record(entry, before, read, sleep=time.sleep, polls=8):
-    """Wait for the terminal to settle after a slash command, then keep whatever it printed."""
+def gained_lines(before, after):
+    """Return the raw lines added or replaced between two captures."""
+    old = [line.rstrip() for line in before.splitlines()]
+    new = [line.rstrip() for line in after.splitlines()]
+    result = []
+    for tag, _, _, start, end in difflib.SequenceMatcher(None, old, new, autojunk=False).get_opcodes():
+        if tag in ('insert', 'replace'):
+            result.extend(new[start:end])
+    return result
+
+
+def record(entry, before, read, sleep=time.sleep, polls=8, mark=None):
+    """Save a settled slash reply, using rollout events as turn evidence when available."""
+    import terminal_input
+
     previous, after = None, before
     for poll in range(polls):
         sleep(0.4)
@@ -245,7 +258,13 @@ def record(entry, before, read, sleep=time.sleep, polls=8):
         if after == previous and poll >= 1:
             break
         previous = after
-    if PICKER.search(after) or SPINNER.search(after):  # menus and active turns are not terminal-only replies
+    gained = gained_lines(before, after)
+    if any(PICKER.search(line) for line in gained):
+        return None
+    turn = terminal_input.codex_turn_since(entry.get('transcript'), mark)
+    if turn is True:
+        return None
+    if turn is None and any(SPINNER.search(line) for line in gained):
         return None
     lines = added_lines(before, after)
     text = unwrap(lines)

@@ -1305,6 +1305,53 @@ def codex_rollout_state(path, window=262144):
     return last, usage_info
 
 
+def codex_rollout_mark(path):
+    """Record the rollout's file identity and size before a command is sent."""
+    if not path:
+        return None
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK)
+        try:
+            info = os.fstat(fd)
+        finally:
+            os.close(fd)
+        if stat.S_ISREG(info.st_mode):
+            return info.st_dev, info.st_ino, info.st_size
+    except (OSError, TypeError, ValueError):
+        return None
+
+
+def codex_turn_since(path, mark, window=262144):
+    """Return whether a turn is active or ran since the mark, or None without evidence."""
+    if not path:
+        return None
+    window = max(1, window)
+    if codex_rollout_state(path, window)[0] == 'task_started':
+        return True
+    if mark is None:
+        return None
+    try:
+        dev, ino, offset = mark
+        with os.fdopen(os.open(path, os.O_RDONLY | os.O_NONBLOCK), 'rb', buffering=0) as stream:
+            info = os.fstat(stream.fileno())
+            if (not stat.S_ISREG(info.st_mode) or (info.st_dev, info.st_ino) != (dev, ino)
+                    or info.st_size < offset):
+                return None
+            stream.seek(offset)
+            partial, remaining = b'', info.st_size - offset
+            while remaining:
+                block = _rollout_read(stream, min(window, remaining))
+                remaining -= len(block)
+                lines = (partial + block).split(b'\n')
+                partial = lines.pop()
+                for line in lines:
+                    if _rollout_event(line)[0] in _TURN_EVENTS:
+                        return True
+        return False
+    except (OSError, TypeError, ValueError):
+        return None
+
+
 def transcript_busy(path, window=262144):
     """True when the last lifecycle event in a Codex rollout file is a started turn."""
     return codex_rollout_state(path, window)[0] == 'task_started'
