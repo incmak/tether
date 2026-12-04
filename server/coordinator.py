@@ -190,7 +190,11 @@ def _change_mark(body, caller, entries, run, *, send_rules=None):
         _set(run, pane, mode)
         queue = FEED.queues.get(pane)
         if mode != 'off' and queue and _same_chat(caller, queue['session'], queue['chat']):
-            queue.pop('delivery_error', None)
+            if queue.pop('delivery_error', None):
+                # Normal delivery keeps the most recent update per tab, in arrival order.
+                events = queue['events']
+                latest = {event['pane']: index for index, event in enumerate(events)}
+                queue['events'] = [event for index, event in enumerate(events) if latest[event['pane']] == index]
         return {'events': mode}
 
     # Hold the record lock from the placement check to the mark: a move, sort or Undo cannot place the tab in a task

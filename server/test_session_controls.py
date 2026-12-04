@@ -285,9 +285,9 @@ class ReviewDraftTests(unittest.TestCase):
             self.run.assert_not_called()
             self.assertEqual(list(Path(folder).iterdir()), [])
 
-    def test_review_pointer_cleanup_depends_on_whether_enter_may_have_reached_tmux(self):
+    def test_review_pointer_cleanup_depends_on_whether_paste_reached_tmux(self):
         message = 'review details ' * 100
-        for stage, failure in (('load-buffer', RuntimeError), ('verify draft', terminal.DraftUnverified),
+        for stage, failure in (('load-buffer', RuntimeError), ('read draft', terminal.DraftUnverified),
                                ('send-keys', terminal.DeliveryUncertain)):
             with self.subTest(stage=stage), tempfile.TemporaryDirectory() as folder, \
                     patch.object(paths, 'CACHE', Path(folder)), \
@@ -306,20 +306,25 @@ class ReviewDraftTests(unittest.TestCase):
                     if operation == stage:
                         raise subprocess.TimeoutExpired(operation, 5)
                     if operation == 'paste-buffer':
-                        self.draft.return_value = ['Unexpected draft'] if stage == 'verify draft' else [wire]
+                        self.draft.return_value = [wire]
                     return subprocess.CompletedProcess(command, 0, stdout='')
 
                 self.run.side_effect = run
-                with self.assertRaises(failure) as caught:
+                def read(*args, **kwargs):
+                    if stage == 'read draft' and self.draft.return_value:
+                        raise terminal.PaneTooSmall(terminal.SIZE_HELP)
+                    return self.draft.return_value
+
+                with patch.object(terminal, 'prompt_draft', side_effect=read), self.assertRaises(failure) as caught:
                     server.review_send(dict(self.entry, agent='codex'), message, 'Idle', receipt=True)
                 self.assertIs(type(caught.exception), failure)
                 keys = [call.args[0][-1] for call in self.run.call_args_list if call.args[0][1] == 'send-keys']
                 files = list((Path(folder) / 'prompt-files').glob('*.txt'))
-                if stage == 'send-keys':
-                    self.assertEqual(keys, ['Enter'])
+                self.assertEqual(keys, ['Enter'] if stage == 'send-keys' else [])
+                if stage != 'load-buffer':
                     self.assertEqual([path.read_text() for path in files], [message])
                 else:
-                    self.assertEqual((keys, files), ([], []))
+                    self.assertEqual(files, [])
 
     def test_review_delivery_accepts_the_exact_restored_draft(self):
         self.check_review_delivery_with_restored_draft('my draft', sent=True)
@@ -754,15 +759,12 @@ class DraftHandlingTests(unittest.TestCase):
         self.assertEqual(pane.enters, 3)
         self.assertEqual(pane.text, '')
 
-    def test_claude_placeholders_are_kept_without_enter(self):
-        for text, placeholder in (('/tmp/image.png', '[Image #14]'),
-                                  ('\n'.join(f'Pasted line {i}' for i in range(21)), '[Pasted text #1 +20 lines]')):
-            with self.subTest(placeholder=placeholder):
-                pane = FakeClaudePane(placeholder=placeholder)
-                with self.assertRaises(terminal.DraftUnverified):
-                    terminal.submit(self.entry, text, run=pane)
-                self.assertEqual(pane.enters, 0)
-                self.assertEqual(pane.text, placeholder)
+    def test_claude_image_placeholder_is_kept_without_enter(self):
+        pane = FakeClaudePane(placeholder='[Image #14]')
+        with self.assertRaises(terminal.DraftUnverified):
+            terminal.submit(self.entry, '/tmp/image.png', run=pane)
+        self.assertEqual(pane.enters, 0)
+        self.assertEqual(pane.text, '[Image #14]')
 
     def test_non_placeholder_mismatch_is_uncertain_after_one_enter(self):
         pane = FakeClaudePane(swallow_enters=99)

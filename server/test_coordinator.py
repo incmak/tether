@@ -1035,6 +1035,27 @@ class Feed(unittest.TestCase):
                 self.assertIn('`tab 2` (%2)', world.sent[0][1])
                 self.assertIn('`tab 3` (%3)', world.sent[0][1])
 
+    def test_resume_coalesces_four_distinct_completions_from_one_tab_like_normal_delivery(self):
+        world = self.world
+        replies = ['First turn.', 'Second turn.', 'Third turn.', 'Fourth turn.']
+        world.replies['%2'] = replies[0]
+        world.run_turn('%2')
+        world.fail = terminal.DeliveryUncertain()
+        with contextlib.redirect_stderr(io.StringIO()):
+            self.wait_for_send()
+        for reply in replies[1:]:
+            world.replies['%2'] = reply
+            world.run_turn('%2')
+        self.assertEqual([event['text'] for event in world.feed.queues['%1']['events']], replies)
+
+        world.fail = None
+        with patch.object(coordinator, 'FEED', world.feed):
+            world.act('%1', action='events', events='all')
+        self.wait_for_send()
+
+        [(_, report)] = world.sent
+        self.assertEqual(report.splitlines()[1:], ['- `tab 2` (%2) finished: Fourth turn.'])
+
     def test_release_stops_the_feed(self):
         self.world.act('%1', action='release')
         self.world.run_turn('%2')

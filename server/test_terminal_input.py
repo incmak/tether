@@ -1,10 +1,12 @@
 """Permissions attention and guarded retry keys use saved screens and mocked writes."""
 import unittest_isolated  # noqa: F401  (B290: isolate before fixtures)
 from contextlib import contextmanager
+from datetime import datetime, timezone
 import io
 import json
 from pathlib import Path
 import subprocess
+import tempfile
 import unittest
 from unittest.mock import Mock, patch
 
@@ -377,46 +379,227 @@ class SubmitTimingTests(unittest.TestCase):
                 finally:
                     self.assertEqual(self.enters, [])
 
-    def test_long_claude_one_line_refuses_with_draft_left_in_place(self):
-        for message, placeholder in (('a' * 801, '[Pasted text #1]'), ('b' * 1200, '[Pasted text #2]')):
-            with self.subTest(length=len(message)):
-                self.reset_pane('claude', placeholder)
-                with self.assertRaisesRegex(RuntimeError, 'could not verify the full draft'):
-                    terminal.submit(self.entry, message, self.run_tmux)
-                self.assertIn('paste-buffer', self.commands)
-                self.assertNotIn('send-keys', self.commands)
-                self.assertEqual(terminal.prompt_draft(self.entry, self.run_tmux), [placeholder])
+    def receipt_log(self, agent):
+        folder = self.enterContext(tempfile.TemporaryDirectory())
+        path = Path(folder) / 'transcript.jsonl'
+        fixture = (FIXTURES.parent / 'tests' / 'fixtures' / f'started-{agent}.jsonl').read_text()
+        path.write_text(fixture)
+        self.entry['transcript'] = str(path)
+        records = list(map(json.loads, fixture.splitlines()))
 
-    def test_known_paste_limits_refuse_before_pasting(self):
-        for agent, version, message in (
-                ('claude', '2.1.336', 'a' * 801),
-                ('claude', '2.1.336', 'one\ntwo\nthree\nfour'),
-                ('codex', '0.172.0', 'é' * 1001),
-                ('codex', '0.172.0', 'x' * 1002)):
-            with self.subTest(agent=agent, message=message[:20]):
-                self.reset_pane(agent, message)
-                self.entry['agent_version'] = version
-                with self.assertRaisesRegex(RuntimeError, 'too long for Tether to verify'):
-                    terminal.submit(self.entry, message, self.run_tmux)
-                self.assertNotIn('paste-buffer', self.commands)
-                self.assertEqual(self.enters, [])
+        def append(text, *, when=None):
+            timestamp = datetime.fromtimestamp(when or terminal.time.time() + .01, timezone.utc).isoformat()
+            if agent == 'claude':
+                record = dict(records[1], timestamp=timestamp)
+                record['message'] = dict(record['message'], content=text)
+            else:
+                record = dict(records[-1], timestamp=timestamp)
+                record['payload'] = dict(record['payload'], content=[{'type': 'input_text', 'text': text}])
+            with path.open('a') as stream:
+                stream.write(json.dumps(record) + '\n')
 
-    def test_explicit_rows_taller_than_the_codex_capture_refuse_before_pasting(self):
-        for rows in (28, 29):
-            with self.subTest(rows=rows):
+        return append
+
+    def test_collapsed_claude_paste_requires_a_fresh_exact_transcript_record(self):
+        for message, placeholder in (('a' * 801, '[Pasted text #1]'),
+                                     ('one\ntwo\nthree\nfour', '[Pasted text #2 +3 lines]')):
+            for receipt in ('matches', 'differs', 'missing', 'old timestamp', 'no transcript'):
+                with self.subTest(placeholder=placeholder, receipt=receipt):
+                    self.reset_pane('claude', placeholder)
+                    self.entry['agent_version'] = '2.1.336'
+                    append = self.receipt_log('claude')
+                    append(message)  # Even an already recorded match with a current timestamp is old.
+                    if receipt == 'no transcript':
+                        del self.entry['transcript']
+
+                    def run(command, **kwargs):
+                        if command[1] == 'send-keys':
+                            if receipt == 'matches':
+                                append(f'\n\n<pasted_content id="349c">\n{message}\n</pasted_content id="349c">\n')
+                            elif receipt == 'differs':
+                                append(message + ' different')
+                            elif receipt == 'old timestamp':
+                                append(message, when=1)
+                        return self.run_tmux(command, **kwargs)
+
+                    if receipt == 'matches':
+                        terminal.submit(self.entry, message, run)
+                    else:
+                        with self.assertRaises(terminal.DeliveryUncertain):
+                            terminal.submit(self.entry, message, run)
+                    self.assertEqual(len(self.enters), 1)
+                    self.assertLessEqual(self.clock.now, 5)
+
+    def test_scrolled_codex_paste_requires_its_visible_rows_and_a_fresh_rollout_record(self):
+        fixture = (FIXTURES / 'codex_0.172.0_full_draft' / 'scroll.ansi').read_text()
+        # Fit a 25-line draft in the same clipped composer shape, with the last 20 rows visible.
+        screen = '\n'.join(fixture.split('\n')[:-7]) + '\n\n'
+        message = '\n'.join(f'r{i:02d}' for i in range(25, 50))
+        for visible in ('matches', 'differs', 'no transcript'):
+            with self.subTest(visible=visible):
                 self.reset_pane('codex')
-                self.entry['agent_version'] = '0.172.0'
+                append = None
+                if visible != 'no transcript':
+                    self.entry['agent_version'] = '0.172.0'
+                    append = self.receipt_log('codex')
 
                 def run(command, **kwargs):
-                    result = self.run_tmux(command, **kwargs)
                     if command[1] == 'capture-pane':
-                        result.stdout = '\n' * 25 + result.stdout  # 25 blank rows plus the 3-row composer and footer.
-                    return result
+                        if self.pasted != float('inf'):
+                            body = screen.replace('r37', 'foreign') if visible == 'differs' else screen
+                            return Mock(stdout=body + ('tether-width=80\n' if append else ''))
+                        result = self.run_tmux(command, **kwargs)
+                        result.stdout = '\n' * 20 + result.stdout + ('tether-width=80\n' if append else '')
+                        return result
+                    if command[1] == 'send-keys' and append:
+                        append(message)
+                    return self.run_tmux(command, **kwargs)
 
-                with self.assertRaisesRegex(terminal.DraftUnverified, 'too long for Tether to verify'):
-                    terminal.submit(self.entry, '\n'.join(f'Row {i}' for i in range(rows)), run)
+                if visible == 'matches':
+                    terminal.submit(self.entry, message, run)
+                    self.assertEqual(len(self.enters), 1)
+                elif visible == 'differs':
+                    with self.assertRaises(terminal.DraftUnverified):
+                        terminal.submit(self.entry, message, run)
+                    self.assertEqual(self.enters, [])
+                else:
+                    with self.assertRaises(terminal.DeliveryUncertain):
+                        terminal.submit(self.entry, message, run)
+                    self.assertEqual(len(self.enters), 1)
+
+    def test_live_codex_scrolled_draft_without_footer(self):
+        fixture = (FIXTURES / 'codex_0.172.0_full_draft' / 'scroll-120x40.ansi').read_text()
+        visible = [f'filler line {i}' for i in range(24)]
+        message = '\n'.join(['Do not run tools. Reply with only the one word X.', *visible])
+        self.reset_pane('codex')
+        self.entry['agent_version'] = '0.172.0'
+        screen = fixture + 'tether-width=120\n'
+        draft = terminal.prompt_draft(self.entry, Mock(return_value=Mock(stdout=screen)))
+        self.assertFalse(draft.complete)
+        self.assertTrue(draft.scrolled)
+        self.assertEqual(draft, visible)
+
+        below = screen.replace('  filler line 23\n', '  filler line 23'.ljust(119) + '\x1b[2m↓\n')
+        draft = terminal.prompt_draft(self.entry, Mock(return_value=Mock(stdout=below)))
+        self.assertFalse(draft.complete)
+        self.assertFalse(draft.scrolled)
+        self.assertEqual(draft, visible)
+        first, remaining = below.split('\x1b[2m↑', 1)
+        top = visible[0]
+        blank_first = screen.replace(top, ' ' * len(top), 1)
+        for name, outgoing, frame, matches in (
+                ('match', message, screen, True),
+                ('blank first row', message.replace(top, '', 1), blank_first, True),
+                ('changed row', message.replace('filler line 12', 'different line 12'), screen, False),
+                ('unknown mark', message, screen.replace('↑', '⇧'), False),
+                ('unknown lower mark', message, below.replace('↓', '⇩'), False),
+                ('wrong column', message, screen.replace(' \x1b[2m↑', '\x1b[2m↑'), False),
+                ('rows above and below', message, below, False),
+                ('only rows below', '\n'.join([*visible, 'Hidden last line']),
+                 first.rstrip(' ') + remaining, False)):
+            with self.subTest(name=name):
+                self.reset_pane('codex')
+                self.entry['agent_version'] = '0.172.0'
+                append = self.receipt_log('codex')
+
+                def run(command, **kwargs):
+                    if command[1] == 'capture-pane':
+                        if self.pasted != float('inf'):
+                            return Mock(stdout=frame)
+                        result = self.run_tmux(command, **kwargs)
+                        result.stdout += 'tether-width=120\n'
+                        return result
+                    if command[1] == 'send-keys':
+                        append(outgoing)
+                    return self.run_tmux(command, **kwargs)
+
+                if matches:
+                    terminal.submit(self.entry, outgoing, run)
+                    self.assertEqual(len(self.enters), 1)
+                else:
+                    with self.assertRaises(terminal.DraftUnverified):
+                        terminal.submit(self.entry, outgoing, run)
+                    self.assertEqual(self.enters, [])
+
+        # The dim mark at the end of a blank row must not turn a foreign draft into a placeholder.
+        self.reset_pane('codex')
+        self.entry['agent_version'] = '0.172.0'
+        run = Mock(return_value=Mock(stdout=blank_first))
+        with self.assertRaises(terminal.DraftError):
+            terminal.submit(self.entry, message, run)
+        self.assertNotIn('paste-buffer', [call.args[0][1] for call in run.call_args_list])
+
+    def test_collapsed_codex_paste_uses_the_character_count_and_trims_only_the_outer_whitespace(self):
+        self.reset_pane('codex', '[Pasted Content 1005 chars]')
+        self.entry['agent_version'] = '0.172.0'
+        append = self.receipt_log('codex')
+        text = 'é' * 1001
+        message = ' \t' + text + '\n '
+
+        def run(command, **kwargs):
+            if command[1] == 'send-keys':
+                append(text)
+            return self.run_tmux(command, **kwargs)
+
+        terminal.submit(self.entry, message, run)
+        self.assertEqual(len(self.enters), 1)
+
+    def test_long_send_can_confirm_a_delayed_receipt_after_enter_times_out(self):
+        self.reset_pane('claude', '[Pasted text #1]')
+        append = self.receipt_log('claude')
+        message = 'b' * 1200
+
+        def run(command, **kwargs):
+            result = self.run_tmux(command, **kwargs)
+            if command[1] == 'send-keys':
+                raise subprocess.TimeoutExpired(command, 5)
+            return result
+
+        def advance(seconds):
+            self.clock.sleep(seconds)
+            if self.clock.now == .05:
+                append(message)
+
+        with own_time(terminal, sleep=advance):
+            terminal.submit(self.entry, message, run)
+        self.assertEqual(self.enters, [0])
+        self.assertAlmostEqual(self.clock.now, .05)
+
+    def test_long_send_cannot_paste_over_an_existing_draft(self):
+        for agent, version, draft in (('claude', '2.1.336', '[Pasted text #1]'),
+                                      ('codex', '0.172.0', 'Someone else’s draft')):
+            with self.subTest(agent=agent):
+                self.reset_pane(agent)
+                self.entry['agent_version'] = version
+
+                def run(command, **kwargs):
+                    if command[1] == 'capture-pane':
+                        return Mock(stdout=self.input_screen(draft))
+                    return self.run_tmux(command, **kwargs)
+
+                with self.assertRaises(terminal.DraftError):
+                    terminal.submit(self.entry, 'a' * 1200, run)
                 self.assertNotIn('paste-buffer', self.commands)
                 self.assertEqual(self.enters, [])
+
+    def test_identical_stash_needs_a_transcript_record_before_reporting_success(self):
+        for received in (False, True):
+            with self.subTest(received=received):
+                self.reset_pane('claude')
+                self.swallow = 1  # After Enter the input box still shows the outgoing text.
+                append = self.receipt_log('claude')
+
+                def run(command, **kwargs):
+                    if command[1] == 'send-keys' and received:
+                        append(self.message)
+                    return self.run_tmux(command, **kwargs)
+
+                if received:
+                    terminal.submit(self.entry, self.message, run, expected_restore=self.message)
+                else:
+                    with self.assertRaises(terminal.DeliveryUncertain):
+                        terminal.submit(self.entry, self.message, run, expected_restore=self.message)
+                self.assertEqual(len(self.enters), 1)
 
     def test_live_codex_blank_rows_and_soft_and_hard_wrap_send(self):
         for name, message in (('blank', 'START  double   triple\n\n  indent END'),
@@ -539,7 +722,7 @@ class SubmitTimingTests(unittest.TestCase):
 
     def test_scrolled_codex_composer_cannot_prove_a_match_even_for_its_visible_suffix(self):
         scrolled = (FIXTURES / 'codex_0.172.0_full_draft' / 'scroll.ansi').read_text()
-        for start, screen in ((0, scrolled), (30, scrolled),
+        for start, screen in ((0, scrolled.replace('\x1b[1m›\x1b[0m', '›')), (30, scrolled),
                               (30, scrolled + '\n  ? for shortcuts\n')):
             with self.subTest(start=start, screen=screen[-25:]):
                 self.reset_pane('codex')
@@ -581,7 +764,6 @@ class SubmitTimingTests(unittest.TestCase):
                 ('claude', claude_message, '[Pasted text #2 +21 lines]'),
                 ('claude', claude_message, '[Pasted text #2 +19 lines]'),
                 ('claude', claude_message, '[Pasted text #2 +20 lines] extra text'),
-                ('claude', 'Long text ' * 120, '[Pasted text #2]'),
                 ('claude', 'Long text ' * 120, '[Pasted text #2 +0 lines]'),
                 ('claude', 'Read the image', '[Image #14]')):
             with self.subTest(agent=agent, placeholder=placeholder):

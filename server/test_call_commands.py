@@ -1,6 +1,6 @@
 import unittest_isolated  # noqa: F401 (isolate before importing the server)
 from contextlib import redirect_stderr, redirect_stdout
-from datetime import datetime
+from datetime import datetime, timezone
 from functools import partial
 from io import BytesIO, StringIO
 from itertools import count
@@ -527,6 +527,35 @@ class AskPasteCases:
         self.assertEqual(result['result'], 'failed')
         self.assertIn('unconfirmed', result['reason'])
         clear.assert_not_called()
+        self.assertEqual(self.store.ask('%7', 'thread-a')['id'], self.target['ask_id'])
+        self.assertEqual([call.args[0][-1] for call in self.run.call_args_list if call.args[0][1] == 'send-keys'],
+                         ['Enter'])
+
+    def test_mismatched_long_send_receipt_fails_and_keeps_the_ask(self):
+        folder = self.enterContext(tempfile.TemporaryDirectory())
+        transcript = Path(folder) / 'rollout.jsonl'
+        fixture = Path(__file__).parent / 'tests' / 'fixtures' / 'started-codex.jsonl'
+        meta, record = map(json.loads, fixture.read_text().splitlines())
+        transcript.write_text(json.dumps(meta) + '\n')
+        self.entry.update(transcript=str(transcript), agent_version='0.172.0')
+        pasted = ''
+
+        def run(command, **kwargs):
+            nonlocal pasted
+            if command[1] == 'load-buffer':
+                pasted = kwargs['input'].decode()
+            elif command[-1] == 'Enter':
+                record['timestamp'] = datetime.now(timezone.utc).isoformat()
+                record['payload']['content'][0]['text'] = pasted + ' altered'
+                with transcript.open('a') as stream:
+                    stream.write(json.dumps(record) + '\n')
+
+        self.run.side_effect = run
+        with mock.patch.object(terminal, 'prompt_draft',
+                               side_effect=lambda *_: [f'[Pasted Content {len(pasted)} chars]']):
+            result = self.submit('Detail ' * 200)
+        self.assertEqual(result['result'], 'failed')
+        self.assertIn('unconfirmed', result['reason'])
         self.assertEqual(self.store.ask('%7', 'thread-a')['id'], self.target['ask_id'])
         self.assertEqual([call.args[0][-1] for call in self.run.call_args_list if call.args[0][1] == 'send-keys'],
                          ['Enter'])
