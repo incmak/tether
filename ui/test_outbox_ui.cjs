@@ -93,10 +93,19 @@ async function open(t, browser, origin, info, options = {}) {
     localStorage.setItem('tmux-chat.prefs.synced', '1')
     if (!localStorage.getItem('tmux-chat.prefs.v1')) localStorage.setItem('tmux-chat.prefs.v1', JSON.stringify({ selected: pane, theme: 'light', voiceOff: true }))
   }, { pane: info.pane, fallback: !!options.fallback })
+  // paused: the outbox timers (the 30 s interval and the first-send timer) never fire on their own, so a test that
+  // counts sends only sees its own wakes. The calls go to the context before the page exists: Playwright then replays
+  // them in the new document, and a replayed pause sets the time without a fast-forward, so a slow runner cannot
+  // make it fail. Move the clock by hand where the app needs its timers.
+  if (options.paused) {
+    const time = options.time ?? Date.now()
+    await context.clock.install({ time })
+    await context.clock.pauseAt(time)
+  }
   const page = await context.newPage()
   page.setDefaultTimeout(15000)
   // Install before navigation so an API reply cannot sample the clock during its initial change.
-  await page.clock.install({ time: options.time })
+  if (!options.paused) await page.clock.install({ time: options.time })
   await options.beforeOpen?.(page)
   const query = new URLSearchParams({ session: info.pane })
   if (!options.chat) query.set('go', 'reminders')
@@ -934,28 +943,49 @@ test('Offline outbox through Tether', { timeout: 600_000 }, async t => {
 
   await t.test('A failed delete after a first-send 400 reports queued and leaves the row', async t => {
     const { origin, fault, attempts } = await proxy(t, info)
-    const { page, sheet } = await open(t, browser, origin, info)
+    // The row stays stored. A paused clock keeps the outbox timers from resending it before the count.
+    const { page, sheet } = await open(t, browser, origin, info, { paused: true })
     await abortEntryWrites(page, ['delete'])
     fault.set(route, 400)
     await add(sheet, 'Keep the durable row when rejection cleanup fails')
-    // The row stays stored. Pause the outbox timers, which run on real time, so none can resend it before the count.
-    await page.clock.pauseAt(await page.evaluate(() => Date.now()) + 1000)
     await sheet.getByRole('status').filter({ hasText: reminderNotice }).waitFor()
     assert.equal(await sheet.getByRole('alert').count(), 0)
     assert.equal(attempts.length, 1)
     assert.equal((await storedEntry(page, attempts[0].op))?.op, attempts[0].op)
   })
 
+  // Review 13: the old pause read the page time in one call and paused 1 s later in another, so a runner that stalled
+  // for more than 1 s between them failed with "Cannot fast-forward to the past". The stall is the point of this test.
+  await t.test('A paused page clock holds through a stall of more than 1 s after the page loads', async t => {
+    const { origin, fault, attempts } = await proxy(t, info)
+    const time = Date.now()
+    const { page, sheet } = await open(t, browser, origin, info, { paused: true, time })
+    await abortEntryWrites(page, ['delete'])
+    fault.set(route, 400)
+    await add(sheet, 'Hold the clock through a slow runner')
+    await sheet.getByRole('status').filter({ hasText: reminderNotice }).waitFor()
+    await new Promise(resolve => setTimeout(resolve, 1500)) // The injected stall, where the old two calls were.
+    assert.equal(await page.evaluate(() => Date.now()), time)
+    await replayIdle(page)
+    assert.equal(attempts.length, 1)
+    // The outbox timers run only when the test moves the clock: 31 s by hand lets the stored row send once more.
+    const resend = page.waitForResponse(response => response.request().headers()['x-tether-op'] === attempts[0].op)
+    await page.clock.runFor(31_000)
+    assert.equal((await resend).status(), 400)
+    await replayIdle(page)
+    assert.equal(attempts.length, 2)
+    assert.equal(await page.evaluate(() => Date.now()), time + 31_000)
+  })
+
   await t.test('A failed delete after a first-send 200 still confirms the change', async t => {
     const { origin, attempts } = await proxy(t, info)
     let quiet
-    const { context, page, sheet } = await open(t, browser, origin, info, { beforeOpen: async page => { quiet = await quietableApi(page) } })
+    // The outbox timers run on real time, even under setFixedTime, and each would resend this row. The clock stays
+    // paused until page 1 closes, so only the test's own wake sends while it counts.
+    const { context, page, sheet } = await open(t, browser, origin, info, { paused: true, beforeOpen: async page => { quiet = await quietableApi(page) } })
     await abortEntryWrites(page, ['delete'])
     const text = 'Trust the confirmed write when cleanup fails'
     await add(sheet, text)
-    // The outbox timers (the 30 s interval and the first-send timer) run on real time, even under setFixedTime, and
-    // each resends this row. Pause them until page 1 closes, so only the test's own wake sends while it counts.
-    await page.clock.pauseAt(await page.evaluate(() => Date.now()) + 1000)
     await sheet.getByRole('button', { name: 'Add reminder' }).waitFor()
     await sheet.getByRole('button', { name: 'Done: ' + text }).waitFor()
     assert.equal(await sheet.getByRole('status').filter({ hasText: reminderNotice }).count(), 0)
