@@ -9,6 +9,17 @@ import './BrowserPopout.css'
 const NO_CHAT = 'Open Tether to send this to a chat.'
 type Target = Extract<BrowserWindowMessage, { type: 'target' }>
 
+function raiseThroughOpener(raise: boolean) {
+  const opener: Window | null = window.opener
+  try {
+    if (!opener || opener.closed || opener.location.origin !== location.origin) return false
+    opener.postMessage({ type: 'tether-browser-popout', raise }, location.origin)
+    return true
+  } catch {
+    return false
+  }
+}
+
 export default function BrowserPopout() {
   const [held, setHeld] = useState(false)
   const [target, setTarget] = useState<Target | null>(null)
@@ -27,6 +38,7 @@ export default function BrowserPopout() {
     if (!navigator.locks || typeof BroadcastChannel === 'undefined') return
     const channel = new BroadcastChannel(BROWSER_WINDOW)
     const targets = new Map<string, Target>()
+    const seenTargets = new Set<string>()
     const pending = replies.current
     const lifetime = new AbortController()
     let release: (() => void) | undefined
@@ -35,6 +47,10 @@ export default function BrowserPopout() {
       const message = event.data
       switch (message.type) {
         case 'target': {
+          if (!seenTargets.has(message.id)) {
+            seenTargets.add(message.id)
+            raiseThroughOpener(false)
+          }
           if (message.focusedAt < 0) targets.delete(message.id)
           else targets.set(message.id, message)
           const latest = [...targets.values()].reduce<Target | null>(
@@ -45,11 +61,15 @@ export default function BrowserPopout() {
         }
         case 'labels': setPaneLabels(message.labels); break
         case 'dock': window.close(); break
-        case 'focus': window.focus(); break
+        case 'focus':
         case 'watch': {
-          const { tab, pane, browser } = message
-          window.dispatchEvent(new CustomEvent(WATCH_EVENT, { detail: { tab, pane, browser } }))
+          if (message.type === 'watch') {
+            const { tab, pane, browser } = message
+            window.dispatchEvent(new CustomEvent(WATCH_EVENT, { detail: { tab, pane, browser } }))
+          }
+          const ok = raiseThroughOpener(true)
           window.focus()
+          channel.postMessage({ type: 'focused', req: message.req, to: message.from, ok } satisfies BrowserWindowMessage)
           break
         }
         case 'attached': pending.get(message.req)?.(message.ok ? null : message.error ?? ATTACH_REFUSED); break

@@ -87,7 +87,7 @@ import { requestUndo, useUndoNext } from './undoState'
 import { ASSISTANT } from './assistant'
 import { Loading } from './Skeleton'
 import { Explorer, ExplorerPhone, Live, prefetchPanels, Share } from './lazyPanels'
-import { BrowserFloat, forwardBrowserWatch, useBrowserWindow, type BrowserWatch } from './BrowserWindow'
+import { BrowserFloat, focusBrowserWindow, forwardBrowserWatch, useBrowserWindow, type BrowserWatch } from './BrowserWindow'
 import { BrowserSheet, WATCH_EVENT, browserAsks, setPaneLabels, useAgentBrowser, watchTab } from './AgentBrowser'
 import { AgentBubble } from './AgentBubble'
 import { SidePins } from './SidePins'
@@ -176,6 +176,8 @@ const subscribeVisibility = (notify: () => void) => {
   document.addEventListener('visibilitychange', notify)
   return () => document.removeEventListener('visibilitychange', notify)
 }
+
+const browserPaneLabel = (pane: Pane) => [paneTitle(pane), shownIndex(pane)].filter(Boolean).join(' ')
 
 function App() {
   const [unauthorized, setUnauthorized] = useState(false)
@@ -639,31 +641,34 @@ function App() {
   // "Watch" in a chat's browser card (AgentBrowser.tsx): show the Browser panel, or the full-screen sheet without a workspace.
   const watchRef = useRef({ panel: false, open: false, sheet: false, setPanels })
   useLayoutEffect(() => { watchRef.current = { panel: !!view, open: hasPanel(panelCols(desk), 'browser'), sheet: browserSheet, setPanels } })
-  const paneLabels = useMemo(() => panes.map(item => ({ id: item.id, label: [paneTitle(item), shownIndex(item)].filter(Boolean).join(' ') })), [panes])
+  const paneLabels = useMemo(() => panes.map(item => ({ id: item.id, label: browserPaneLabel(item) })), [panes])
   const dockBrowser = () => {
     const { open, setPanels: change } = watchRef.current
     if (!open) togglePanelKind(change, 'browser')
   }
   const browserInWindow = useBrowserWindow({
-    pane: pane?.id ?? null, label: pane ? paneTitle(pane) : '', labels: paneLabels, theme: themeShown, onDock: dockBrowser,
+    pane: pane?.id ?? null, label: pane ? browserPaneLabel(pane) : '', labels: paneLabels, theme: themeShown, onDock: dockBrowser, onNotice: setNotice,
   })
+  const openBrowserSheet = useCallback(() => {
+    if (!focusBrowserWindow('app')) setBrowserSheet(true)
+  }, [])
   useEffect(() => {
     const onWatch = (event: Event) => {
       const detail = (event as CustomEvent<BrowserWatch>).detail
-      if (detail && forwardBrowserWatch(detail)) return
       const { panel, open, sheet, setPanels: change } = watchRef.current
+      if (detail && forwardBrowserWatch(detail, panel && open ? 'panel' : 'app')) return
       if (detail?.tab && (panel ? !open : !sheet)) {
         const browser = detail.browser ?? 'test'
         try { localStorage.setItem('tether-browser-which', browser) } catch { /* private mode */ }
         // The panel does not exist yet to receive the user's explicit Watch action.
         if (browser !== 'chrome') void api('browser/show', { tab: detail.tab, browser }).catch(error => setNotice(errorText(error)))
       }
-      if (!panel) setBrowserSheet(true)
+      if (!panel) openBrowserSheet()
       else if (!open) togglePanelKind(change, 'browser')
     }
     window.addEventListener(WATCH_EVENT, onWatch)
     return () => window.removeEventListener(WATCH_EVENT, onWatch)
-  }, [api])
+  }, [api, openBrowserSheet])
   useEffect(() => setPaneLabels(paneLabels), [paneLabels])
   const focusSlot = (index: number) => {
     const target = slotPanes[index]
@@ -1375,7 +1380,7 @@ function App() {
     screen: home ? 'home' : screen, waiting: waitingCount, onScreen: chooseScreen, onLive: openLive,
     browser: pane ? {
       // An open ask goes straight to the agent's page. Otherwise the browser opens on the last tab.
-      onOpen: () => { const ask = asks.find(item => item.tab); if (ask?.tab && ask.pane) watchTab(ask.tab, ask.pane); else setBrowserSheet(true) },
+      onOpen: () => { const ask = asks.find(item => item.tab); if (ask?.tab && ask.pane) watchTab(ask.tab, ask.pane); else openBrowserSheet() },
       busy: Array.isArray(agentBrowser?.agents) && agentBrowser.agents.some(agent => Array.isArray(agent?.tabs) && agent.tabs.length > 0),
       asking: asks.length > 0,
     } : undefined,

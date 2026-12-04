@@ -11,6 +11,7 @@ const LOCK = 'tether-browser-window'
 const COOKIE = 'tether_fixture=browser-popout'
 const AWAY = 'The browser is open in its own window.'
 const BLOCKED = 'Your browser blocked the new window. Allow pop-ups for this site to open the browser in its own window.'
+const CANNOT_RAISE = 'This tab cannot bring the browser window forward. Switch to the “Browser · Tether” window, or put the browser back here.'
 const NO_CHAT = 'Open Tether to send this to a chat.'
 const REFUSED = 'This pane does not take files. Choose a Claude or Codex pane, then send again.'
 const PANE = '%1'
@@ -43,6 +44,43 @@ const dockPanel = page => page.locator('section.panel[aria-label="Browser"]')
 const away = page => page.getByText(AWAY, { exact: true })
 const returned = page => dockPanel(page).locator('.browser-panel').waitFor()
 const status = (page, text) => page.getByRole('status').filter({ hasText: text }).waitFor()
+
+function countFocusCalls() {
+  const focus = window.focus.bind(window)
+  window.focusCalls = 0
+  window.focus = () => { window.focusCalls++; focus() }
+}
+
+async function pauseClock(page) {
+  const time = Date.now()
+  await page.clock.install({ time })
+  await page.clock.pauseAt(time + 60_000)
+}
+
+// This request runs after the main window's queued lock request.
+const afterLockRelease = page => page.evaluate(lock => navigator.locks.request(lock, () => {}), LOCK)
+
+async function reloadWithoutHello(popup, main) {
+  await popup.route('**/chat/?browser=window', route => route.fulfill({ contentType: 'text/html', body: '<title>Reload fixture</title>' }))
+  await popup.reload()
+  await afterLockRelease(main)
+}
+
+function recordBrowserInsertions() {
+  const selector = '.browser-panel, iframe.browser-live'
+  const insertions = []
+  const observer = new MutationObserver(records => {
+    for (const { addedNodes } of records) {
+      for (const node of addedNodes) {
+        if (!(node instanceof Element)) continue
+        const elements = node.matches(selector) ? [node, ...node.querySelectorAll(selector)] : node.querySelectorAll(selector)
+        for (const element of elements) insertions.push(element.className)
+      }
+    }
+  })
+  observer.observe(document.body, { childList: true, subtree: true })
+  window.browserInsertions = insertions
+}
 
 async function withDockToggle(page, action) {
   await page.locator('.app-rail').getByRole('button', { name: /^Panels(?:,|$)/ }).click()
@@ -172,6 +210,31 @@ async function run() {
       } finally { await context.close() }
     }
 
+    await scenario('reload does not mount a browser in either main window', async ({ main, openDock, pop }) => {
+      const first = await main()
+      await openDock(first)
+      const popup = await pop(first)
+      const second = await main(OTHER_PANE)
+      await openDock(second)
+      await away(second).waitFor()
+      await Promise.all([first.evaluate(recordBrowserInsertions), second.evaluate(recordBrowserInsertions)])
+      await popup.addInitScript(() => {
+        const post = BroadcastChannel.prototype.postMessage
+        BroadcastChannel.prototype.postMessage = function (message) {
+          if (this.name === 'tether-browser-window' && message.type === 'hello') window.reloadToHelloMs = performance.now()
+          post.call(this, message)
+        }
+      })
+      await popup.reload()
+      await popup.locator('.browser-popout-page .browser-panel').waitFor()
+      await popup.waitForFunction(() => typeof window.reloadToHelloMs === 'number')
+      await Promise.all([away(first).waitFor(), away(second).waitFor()])
+      const elapsed = await popup.evaluate(() => window.reloadToHelloMs)
+      console.log('Browser pop-out reload to hello: ' + elapsed.toFixed(1) + ' ms')
+      const insertions = await Promise.all([first, second].map(page => page.evaluate(() => window.browserInsertions)))
+      assert.deepEqual(insertions, [[], []], 'browser insertions in the opener and second main window')
+    })
+
     await scenario('a–d: named window, shared cookie, reload, second main, lock release', async ({ context, main, openDock, pop }) => {
       const first = await main()
       await openDock(first)
@@ -185,8 +248,26 @@ async function run() {
       await popup.waitForFunction(() => document.documentElement.dataset.theme === 'dark')
       assert(requests.some(req => req.url === '/chat/?browser=window' && req.cookie === COOKIE))
       assert(requests.some(req => req.url === '/mobile/api/browser/tabs' && req.cookie === COOKIE))
+      await first.addInitScript(() => {
+        const post = BroadcastChannel.prototype.postMessage
+        window.broadcastFocuses = 0
+        BroadcastChannel.prototype.postMessage = function (message) {
+          if (this.name === 'tether-browser-window' && message.type === 'focus') window.broadcastFocuses++
+          post.call(this, message)
+        }
+        window.addEventListener('message', event => {
+          if (event.origin === location.origin && event.data?.type === 'tether-browser-popout' && event.data.raise === false)
+            window.popupIntroduced = true
+        })
+      })
       await first.reload()
       await away(first).waitFor()
+      await first.waitForFunction(() => window.popupIntroduced)
+      await popup.evaluate(countFocusCalls)
+      await first.getByRole('button', { name: 'Show window' }).click()
+      await popup.waitForFunction(() => window.focusCalls > 0)
+      assert.equal(await first.evaluate(() => window.broadcastFocuses), 0)
+      assert.equal(await dockPanel(first).getByRole('status').count(), 0)
 
       const second = await main(OTHER_PANE)
       await openDock(second)
@@ -197,21 +278,132 @@ async function run() {
       await show.press('Tab')
       await second.keyboard.press('Shift+Tab')
       assert(await show.evaluate(button => button.matches(':focus-visible') && getComputedStyle(button).outlineStyle === 'solid'))
-      await popup.evaluate(() => {
-        const focus = window.focus.bind(window)
-        window.focusCalls = 0
-        window.focus = () => { window.focusCalls++; focus() }
-      })
+      await popup.evaluate(countFocusCalls)
       await show.press('Enter')
       await popup.waitForFunction(() => window.focusCalls > 0, undefined, { polling: 50 })
       assert.equal(context.pages().length, 3)
       assert.equal(popup.url(), origin + '/chat/?browser=window')
 
+      await pauseClock(second)
       await popup.close()
       await Promise.all([returned(first), returned(second)])
     })
 
-    await scenario('e: Put back reopens a closed dock. Put it back here also closes the pop-out', async ({ main, openDock, pop }) => {
+    await scenario('no opener: refusal appears in the away panel and Watch shows an App notice', async ({ main, openDock, pop }) => {
+      const first = await main()
+      await openDock(first)
+      const popup = await pop(first)
+      const second = await main(OTHER_PANE)
+      await openDock(second)
+      await away(second).waitFor()
+      await first.close()
+
+      const showWindow = second.getByRole('button', { name: 'Show window' })
+      const before = await showWindow.boundingBox()
+      await showWindow.click()
+      await dockPanel(second).getByRole('status').filter({ hasText: CANNOT_RAISE }).waitFor()
+      // The status must not move the buttons: a second click on Show window would land on Put it back here.
+      assert.deepEqual(await showWindow.boundingBox(), before)
+      await dockPanel(second).getByRole('button', { name: 'Close browser', exact: true }).click()
+      await dockPanel(second).waitFor({ state: 'detached' })
+      await watch(second)
+      await second.locator('.app-toast[role="status"]').filter({ hasText: CANNOT_RAISE }).waitFor()
+      await popup.getByRole('tab', { name: 'Watched tab', selected: true }).waitFor()
+    })
+
+    await scenario('no opener: keep the dock away for 1500 ms after lock release', async ({ main, openDock, pop }) => {
+      const first = await main()
+      await openDock(first)
+      const popup = await pop(first)
+      const second = await main(OTHER_PANE)
+      await openDock(second)
+      await away(second).waitFor()
+      await first.close()
+      await pauseClock(second)
+      await second.evaluate(recordBrowserInsertions)
+      await popup.close()
+      await afterLockRelease(second)
+      await second.clock.runFor(1499)
+      await away(second).waitFor()
+      assert.deepEqual(await second.evaluate(() => window.browserInsertions), [])
+      await second.clock.runFor(1)
+      await returned(second)
+    })
+
+    await scenario('no hello after reload: close the stalled window after 10 s', async ({ main, openDock, pop }) => {
+      const first = await main()
+      await openDock(first)
+      const popup = await pop(first)
+      await pauseClock(first)
+      await reloadWithoutHello(popup, first)
+      await first.clock.runFor(9999)
+      await away(first).waitFor()
+      assert.equal(popup.isClosed(), false)
+      await Promise.all([popup.waitForEvent('close'), first.clock.runFor(1)])
+      await returned(first)
+      await status(first, 'The browser window did not open.')
+    })
+
+    await scenario('unnamed panes have distinct indexes in the pop-out header at 320 px', async ({ context, main, openDock, pop }) => {
+      await context.route('**/mobile/api/sessions', route => route.fulfill({
+        json: { ...sessions, sessions: [pane(PANE), pane(OTHER_PANE)] },
+      }))
+      const first = await main()
+      await openDock(first)
+      const popup = await pop(first)
+      const label = popup.locator('.browser-popout-head > span')
+      await label.getByText('Claude 0.1', { exact: true }).waitFor()
+      const second = await main(OTHER_PANE)
+      await second.evaluate(() => window.dispatchEvent(new Event('focus')))
+      await label.getByText('Claude 0.2', { exact: true }).waitFor()
+
+      await popup.setViewportSize({ width: 320, height: 800 })
+      for (const [page, index] of [[first, '0.1'], [second, '0.2']]) {
+        await page.evaluate(() => window.dispatchEvent(new Event('focus')))
+        const text = label.getByText('Claude ' + index, { exact: true })
+        await text.waitFor()
+        assert(await text.evaluate(el => {
+          const span = el.parentElement.getBoundingClientRect()
+          const fragments = [...el.getClientRects()]
+          return fragments.length > 0 && fragments.every(rect =>
+            rect.width > 0 && rect.left >= span.left && rect.right <= Math.min(span.right, innerWidth) &&
+            rect.top >= span.top && rect.bottom <= span.bottom)
+        }))
+      }
+      assert.equal(await popup.evaluate(() => document.documentElement.scrollWidth), 320)
+    })
+
+    await scenario('phone Browser navigation focuses the window without queuing a sheet', async ({ context, main, openDock, pop }) => {
+      const first = await main()
+      await openDock(first)
+      const popup = await pop(first)
+      const phone = await context.newPage()
+      await phone.setViewportSize({ width: 390, height: 800 })
+      await main(OTHER_PANE, phone)
+      await popup.evaluate(countFocusCalls)
+      await phone.getByRole('button', { name: 'More', exact: true }).click()
+      await phone.getByRole('menuitem', { name: 'Browser', exact: true }).click()
+      await popup.waitForFunction(() => window.focusCalls > 0)
+      assert.equal(await phone.locator('.browser-sheet').count(), 0)
+
+      await phone.evaluate(lock => {
+        const channel = new BroadcastChannel(lock)
+        channel.onmessage = ({ data }) => {
+          if (data.type !== 'gone') return
+          channel.close()
+          // Wait for the placement change to render before checking for a sheet.
+          requestAnimationFrame(() => requestAnimationFrame(() => { window.browserGone = true }))
+        }
+      }, LOCK)
+      await popup.close()
+      await phone.waitForFunction(() => window.browserGone)
+      assert.equal(await phone.locator('.browser-sheet').count(), 0)
+      await phone.getByRole('button', { name: 'More', exact: true }).click()
+      await phone.getByRole('menuitem', { name: 'Browser', exact: true }).click()
+      await phone.locator('.browser-sheet[open]').waitFor()
+    })
+
+    await scenario('e: Put back reopens the dock. Put it back here closes the live or returning pop-out', async ({ main, openDock, pop }) => {
       const page = await main()
       await openDock(page)
       let popup = await pop(page)
@@ -222,6 +414,12 @@ async function run() {
       await returned(page)
 
       popup = await pop(page)
+      await Promise.all([popup.waitForEvent('close'), page.getByRole('button', { name: 'Put it back here' }).click()])
+      await returned(page)
+
+      popup = await pop(page)
+      await pauseClock(page)
+      await reloadWithoutHello(popup, page)
       await Promise.all([popup.waitForEvent('close'), page.getByRole('button', { name: 'Put it back here' }).click()])
       await returned(page)
     })
