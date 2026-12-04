@@ -748,8 +748,10 @@ class RoutedAccess:
                 else:
                     slot, queued = access._queue_prompt(reason, pane, duration, url)
         if opening is not None:
-            # The open answers its slot on every exit; its slowest step (Chrome, 65 s) ends after the deadline.
-            if not opening['event'].wait(max(0, opening['deadline'] - time.monotonic()) + 70):
+            # The open publishes a grant only before the slot deadline (its final check), so wait no longer.
+            # The deadline (120 s) also stays under the CLI's 125 s read timeout.
+            if (not opening['event'].wait(max(0, opening['deadline'] - time.monotonic()))
+                    and not opening['event'].is_set()):
                 return {'ok': False, 'reason': 'timeout'}
             return dict(opening['result'])
         if auto:

@@ -906,6 +906,41 @@ class GrantTests(GrantHarness, unittest.TestCase):
         self.assertEqual([message['type'] for message in self.transport.sent].count('grant'), 1)
         self.assertEqual(list(routed.mac.browser.tabs), [grant['tab']])
 
+    def test_same_chat_wait_stops_at_the_deadline_and_the_first_open_still_grants(self):
+        routed = self.standing_access()
+        opening, finish_open = threading.Event(), threading.Event()
+        request = self.device.request
+
+        def pause_open(message, timeout):
+            if message['type'] == 'grant':
+                opening.set()
+                self.assertTrue(finish_open.wait(10))
+            return request(message, timeout)
+
+        with (patch.object(self.device, 'request', side_effect=pause_open),
+              ThreadPoolExecutor(max_workers=2) as workers):
+            first = workers.submit(routed.ask, 'First task', '%12', browser='chrome', verified=True)
+            try:
+                self.assertTrue(opening.wait(2))
+                slot, = self.access.pending.values()
+                deadlines = []
+
+                def deadline_passed(timeout=None):
+                    deadlines.append(timeout)
+                    return False  # The deadline passed with no answer; no clock runs.
+
+                with patch.object(slot['event'], 'wait', side_effect=deadline_passed):
+                    self.assertEqual(routed.ask('Same chat', '%12', browser='chrome', verified=True),
+                                     {'ok': False, 'reason': 'timeout'})
+                self.assertEqual(len(deadlines), 1)
+                self.assertLessEqual(deadlines[0], self.access.request_seconds)
+            finally:
+                finish_open.set()
+            grant = first.result(timeout=2)
+        self.assertTrue(grant['ok'])
+        self.assertEqual([message['type'] for message in self.transport.sent].count('grant'), 1)
+        self.assertEqual([row['id'] for row in routed.state()['grants']], [slot['row']['id']])
+
     def test_published_chrome_grant_counts_once_during_refresh(self):
         routed = self.standing_access()
         refreshing, finish_refresh = threading.Event(), threading.Event()
