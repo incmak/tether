@@ -1553,7 +1553,7 @@ button.live-chip:active { background: var(--line); }
 .sheet.popover .action-list button { min-height: var(--control); gap: 10px; padding: 0 8px; border-radius: var(--radius-sm); font-size: 13.5px; }
 .sheet.popover .coordinator-picker .action-list button { padding-block: 6px; }
 .sheet.popover .action-list button svg { width: 16px; height: 16px; flex: none; }
-.sheet.popover .action-list button:focus-visible { outline: 2px solid var(--focus); outline-offset: -2px; background: var(--hover); }
+.sheet.popover .action-list button:where(:not(.color-swatch)):focus-visible { outline: 2px solid var(--focus); outline-offset: -2px; background: var(--hover); }
 .sheet.popover .action-list hr { margin: 4px 0; }
 .sheet.popover :is(.rename-form, .confirm-box) { padding: 2px 8px 8px; }
 .sheet.popover :is(.rename-form, .confirm-box), .sheet.task-close-sheet { font-size: 13.5px; }
@@ -2118,7 +2118,8 @@ button.live-chip:active { background: var(--line); }
 /* Tab and session colors (Organize.tsx): a dot in the sidebar and the tab row, and the swatches in the tab and session menus.
    Each dot is a mark, so it needs 3:1 on every surface of every scheme and layout theme (test_contrast.cjs): a darker set for
    light themes, a lighter set for dark ones. tones.ts TAG_TONES holds the same sets; a layout theme moves them as far as
-   its own surfaces need (layouts.ts). The swatch tick uses --bg, which is light under the dark set and dark under the light one. */
+   its own grounds need, with a tone for each ground when no one tone reads on all (layouts.ts MARK_GROUNDS). The swatch
+   tick uses --bg, which is light under the dark set and dark under the light one. */
 :root { --tag-red: #ce2c31; --tag-orange: #cc4e00; --tag-yellow: #ab6400; --tag-green: #218358; --tag-blue: #0d74ce; --tag-purple: #8145b5; }
 @media (prefers-color-scheme: dark) {
   :root:not([data-theme="light"]) { --tag-red: #ff9592; --tag-orange: #ffa057; --tag-yellow: #ffca16; --tag-green: #3dd68c; --tag-blue: #70b8ff; --tag-purple: #d19dff; }
@@ -2132,6 +2133,11 @@ button.live-chip:active { background: var(--line); }
 .color-row { display: flex; gap: 8px; padding: 6px 12px 10px; }
 .color-swatch { display: grid; place-items: center; width: 30px; height: 30px; min-height: 0; padding: 0; border-radius: 50%; border: 1px solid transparent; background: var(--tag); color: var(--bg); }
 .color-swatch.none { border-color: var(--line); background: transparent; color: var(--muted); }
+/* A swatch keeps its color on hover and focus. The hover and focus rules of buttons and action lists paint --hover, and they
+   outrank .color-swatch: the tick then read at 1.18:1 (test_tab_colour_ui.cjs). This rule outranks button:hover; the
+   popover's focus rule leaves swatches out. */
+.color-row > button.color-swatch:not(.none) { background: var(--tag); }
+.color-swatch:where(:hover:not([aria-checked="true"], :disabled)) { outline: 2px solid var(--line); outline-offset: 2px; }
 .color-swatch[aria-checked="true"] { outline: 2px solid var(--tag, var(--muted)); outline-offset: 2px; }
 .color-swatch:focus-visible { outline: 2px solid var(--focus, var(--accent)); outline-offset: 2px; }
 .picker-space { display: inline-block; width: 18px; flex-shrink: 0; }
