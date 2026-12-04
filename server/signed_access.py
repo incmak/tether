@@ -403,9 +403,12 @@ class Access:
                     if url is not None:
                         self.browser.navigate(tab.target, url)
                 else:
-                    row = self.browser.new_tab(url or 'about:blank', 'saved')
+                    # Open blank, then navigate: a navigate failure must still close the new tab.
+                    row = self.browser.new_tab('about:blank', 'saved')
                     created_target = row['id']
                     tab = self.browser.tab(created_target)
+                    if url is not None:
+                        self.browser.navigate(created_target, url)
                 grant = Grant(slot['row'], tab.target, duration, self.clock(), auto=slot['auto'])
                 with self.lock, self.history.lock:
                     if slot['event'].is_set() or time.monotonic() >= slot['deadline'] or self.stopped:
@@ -518,7 +521,9 @@ class Access:
                 if grant.watch:
                     grant.watch.cancel()
             for slot in list(self.pending.values()):
-                self._answer(slot, {'ok': False, 'reason': 'denied'})
+                # An automatic open is not Mak's refusal: tell the agent why it failed.
+                self._answer(slot, {'ok': False, 'reason': 'failed', 'error': 'The signed-in browser stopped. Ask again.'}
+                             if slot['auto'] else {'ok': False, 'reason': 'denied'})
             clients = list(self.clients)
         for client in clients:
             client.revoke()

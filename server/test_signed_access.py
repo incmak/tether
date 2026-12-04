@@ -765,6 +765,33 @@ class AutomaticAccessTests(unittest.TestCase):
                 self.assertEqual(set(self.real.tabs), tabs)
                 self.assertFalse(self.routed.state()['grants'])
 
+    def test_browser_stop_during_open_fails_with_its_cause_and_closes_the_tab(self):
+        self.enterContext(patch.object(self.real, '_adopt_popup'))
+        new_tab = self.real.new_tab
+        new_tab()
+        tabs = set(self.real.tabs)
+
+        def open_then_stop(*args):
+            row = new_tab(*args)
+            self.server.browser_stopped()  # The pipe reader's path: it answers the slot, not Mak.
+            return row
+
+        with patch.object(self.real, 'new_tab', side_effect=open_then_stop):
+            self.assertEqual(self.ask(verified=True), {
+                'ok': False, 'reason': 'failed', 'error': 'The signed-in browser stopped. Ask again.'})
+        self.assertEqual(set(self.real.tabs), tabs)
+        self.assertFalse(self.routed.state()['grants'])
+
+    def test_navigate_failure_after_create_closes_the_new_tab(self):
+        self.enterContext(patch.object(self.real, '_adopt_popup'))
+        self.real.new_tab()
+        tabs = set(self.real.tabs)
+        with patch.object(self.real, '_navigate', side_effect=browser.BrowserError('Navigation timed out.')):
+            self.assertEqual(self.ask(url='https://example.test/slow', verified=True), {
+                'ok': False, 'reason': 'failed', 'error': 'Navigation timed out.'})
+        self.assertEqual(set(self.real.tabs), tabs)
+        self.assertFalse(self.routed.state()['grants'])
+
     def test_grant_setup_exception_closes_the_new_tab(self):
         self.enterContext(patch.object(self.real, '_adopt_popup'))
         self.real.new_tab()

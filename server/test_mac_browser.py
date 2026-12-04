@@ -835,6 +835,40 @@ class GrantTests(GrantHarness, unittest.TestCase):
             self.assertEqual(chrome.result(timeout=2)['browser'], 'chrome')
         self.assertEqual({row['browser'] for row in routed.state()['grants']}, {'server', 'chrome'})
 
+    def test_chrome_disconnect_during_auto_open_fails_with_its_cause(self):
+        routed = self.standing_access()
+        opening, finish_open = threading.Event(), threading.Event()
+        request = self.device.request
+
+        def pause_open(message, timeout):
+            if message['type'] == 'grant':
+                opening.set()
+                self.assertTrue(finish_open.wait(10))
+            return request(message, timeout)
+
+        with (patch.object(self.device, 'request', side_effect=pause_open),
+              ThreadPoolExecutor(max_workers=1) as workers):
+            ask = workers.submit(routed.ask, 'Chrome task', '%12', browser='chrome', verified=True)
+            try:
+                self.assertTrue(opening.wait(2))
+                self.device.close()  # disconnect answers the in-flight slot before the open returns
+            finally:
+                finish_open.set()
+            self.assertEqual(ask.result(timeout=5), {
+                'ok': False, 'reason': 'failed', 'error': 'Your Chrome disconnected. Ask again.'})
+        self.assertFalse(routed.state()['grants'])
+
+    def test_chrome_timeout_during_auto_open_fails_with_its_cause(self):
+        routed = self.standing_access()
+        request = self.device.request
+        # Chrome never answers the grant. A zero wait takes the real timeout path (close, then raise) with no clock.
+        with (patch.object(self.transport, 'message', side_effect=self.transport.sent.append),
+              patch.object(self.device, 'request', side_effect=lambda message, timeout: request(message, 0))):
+            self.assertEqual(routed.ask('Chrome task', '%12', browser='chrome', verified=True), {
+                'ok': False, 'reason': 'failed', 'error': 'Chrome command timed out. Ask again.'})
+        self.assertTrue(self.device.closed)
+        self.assertFalse(routed.state()['grants'])
+
     def test_same_chat_waits_for_inflight_chrome_grant(self):
         routed = self.standing_access()
         opening, finish_open, following = threading.Event(), threading.Event(), threading.Event()
@@ -855,9 +889,9 @@ class GrantTests(GrantHarness, unittest.TestCase):
                 event = slot['event']
                 wait = event.wait
 
-                def wait_for_grant():
+                def wait_for_grant(*args):
                     following.set()
-                    return wait()
+                    return wait(*args)
 
                 with patch.object(event, 'wait', side_effect=wait_for_grant):
                     second = workers.submit(routed.ask, 'Same chat', '%12', browser='chrome', verified=True)

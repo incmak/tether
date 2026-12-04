@@ -194,7 +194,7 @@ class Device:
                         break
                 if left <= 0:
                     # Uncertain delivery must never leave authority available for a retry.
-                    self.close()
+                    self.close('Chrome command timed out. Ask again.')
                     raise browser.BrowserError('Chrome command timed out. Ask again.')
                 event.wait(left)
             reply = slot['reply']
@@ -293,11 +293,12 @@ class Device:
         else:
             raise ValueError('Invalid extension message.')
 
-    def close(self):
+    def close(self, reason='Your Chrome disconnected. Ask again.'):
         with self.lock:
             if self.closed:
                 return
             self.closed = True
+            self.close_reason = reason  # Agent-facing text for an automatic open that this close ends.
             self.assemblies.clear()
             self.assembly_bytes = 0
             for slot in self.waiters.values():
@@ -679,7 +680,10 @@ class MacAccess(signed.Access):
             ids = [ident for ident, grant in self.grants.items() if grant.device is device]
             for slot in list(self.pending.values()):
                 if slot.get('binding') is device:
-                    self._answer(slot, {'ok': False, 'reason': 'denied'})
+                    # An automatic open is not Mak's refusal: tell the agent why it failed.
+                    error = getattr(device, 'close_reason', None) or 'Your Chrome disconnected. Ask again.'
+                    self._answer(slot, {'ok': False, 'reason': 'failed', 'error': error}
+                                 if slot['auto'] else {'ok': False, 'reason': 'denied'})
         for ident in ids:
             self.extension_end(device, ident, 'connection_lost')
 
@@ -744,7 +748,9 @@ class RoutedAccess:
                 else:
                     slot, queued = access._queue_prompt(reason, pane, duration, url)
         if opening is not None:
-            opening['event'].wait()
+            # The open answers its slot on every exit; its slowest step (Chrome, 65 s) ends after the deadline.
+            if not opening['event'].wait(max(0, opening['deadline'] - time.monotonic()) + 70):
+                return {'ok': False, 'reason': 'timeout'}
             return dict(opening['result'])
         if auto:
             return self._allow_automatically(access, slot)
@@ -764,6 +770,7 @@ class RoutedAccess:
             message = 'The signed-in browser could not open a tab.'
         reason = 'busy' if isinstance(exc, signed.GrantLimit) else 'failed'
         with access.lock:
+            # The first answer wins: a newer ask, a disconnect or a stop names the cause; this error is its echo.
             if not slot['event'].is_set():
                 access._answer(slot, {'ok': False, 'reason': reason, 'error': message[:180]})
         return slot['result']
