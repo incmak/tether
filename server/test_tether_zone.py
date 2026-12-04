@@ -140,6 +140,15 @@ class TetherZoneTests(unittest.TestCase):
                 self.assertEqual(tether_zone.stamp_exact(at), row['stamp'])
                 self.assertEqual(tether_zone.parse(tether_zone.stamp_exact(at)), at)
 
+    def test_reminder_wall_time_vectors_round_trip_with_an_explicit_offset(self):
+        rows = json.loads((Path(__file__).parent / 'fixtures' / 'wall_time_vectors.json').read_text())
+        for row in rows:
+            prefs_sync.save({'timeZone': row['zone']})
+            wall = datetime.fromisoformat(row['when'])
+            for due in tether_zone.wall_times(wall, ZoneInfo(row['zone'])):
+                with self.subTest(**row, due=due):
+                    self.assertEqual(tether_zone.parse(tether_zone.stamp_exact(due)), due)
+
     def test_explicit_offset_ignores_the_current_zone(self):
         prefs_sync.save({'timeZone': 'Pacific/Auckland'})
         for stamp, instant in (('2026-11-01 01:30 -0400', '2026-11-01T05:30:00Z'),

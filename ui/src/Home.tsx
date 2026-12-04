@@ -17,6 +17,8 @@ import type { WaitSort } from './Attention'
 import type { Waiting } from './attention'
 import type { DueReminders } from './Attention'
 import { act, fullLabel, whenLabel } from './reminders'
+import { useOutbox, useOutboxNotice } from './outbox'
+import { OutboxFeedback } from './OutboxFeedback'
 import type { Reminder, WallOffset } from './reminders'
 import { errorText } from './api'
 import { age } from './needs'
@@ -150,14 +152,19 @@ function ReminderCard({ api, item, now, reference, onOpen }: { api: Api; item: R
   useTetherZone()
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState('')
+  const waiting = useOutbox('reminders').find(entry => entry.body.id === item.id)
+  const openButton = useRef<HTMLButtonElement>(null)
   const date = whenLabel(item.due, now, item.due_local, reference)
   const when = `${item.late ? 'Late, was due' : 'Due'} ${date}`
   const run = async (action: 'done' | 'snooze', body: Record<string, unknown>) => {
     setBusy(true); setError('')
-    try { await act(api, action, { id: item.id, occ: item.occ, ...body }) } catch (failure) { setError(errorText(failure)); setBusy(false) }
+    try {
+      const result = await act(api, action, { id: item.id, occ: item.occ, ...body }, item.text)
+      if (result.queued) setBusy(false)
+    } catch (failure) { setError(errorText(failure)); setBusy(false) }
   }
   return <li className="home-card asks home-reminder">
-    <button type="button" className="home-open" onClick={onOpen} aria-label={`Reminder: ${item.text}. ${when}. Open Reminders`}>
+    <button type="button" className="home-open" ref={openButton} onClick={onOpen} aria-label={`Reminder: ${item.text}. ${when}. Open Reminders`}>
       <span className="home-card-top">
         <span className="home-icon"><BellRing size={14} aria-hidden="true" /></span>
         <span className="home-source">Reminder</span>
@@ -165,10 +172,11 @@ function ReminderCard({ api, item, now, reference, onOpen }: { api: Api; item: R
       </span>
       <span className="home-status" title={item.text}>{item.text}</span>
     </button>
-    <div className="inbox-actions" role="group" aria-label={`Reminder: ${item.text}`}>
+    {waiting ? <div className="home-outbox"><OutboxFeedback entry={waiting} change discardOnly focusOnDiscard={() => openButton.current?.focus()} /></div>
+    : <div className="inbox-actions" role="group" aria-label={`Reminder: ${item.text}`}>
       <button type="button" className="inbox-yes" disabled={busy} onClick={() => void run('done', {})}>Done</button>
       <button type="button" disabled={busy} onClick={() => void run('snooze', { for: 3600 })}>Snooze 1 h</button>
-    </div>
+    </div>}
     {error && <p className="inbox-error" role="alert">{error}</p>}
   </li>
 }
@@ -196,6 +204,9 @@ export function Home({ api, groups: all, asks = [], later, reminders, sessions =
   onRetry: () => unknown; onOpen: (pane: Pane) => void; onMarkRead: (panes: string[]) => void; onUpdate: () => void; onNew: () => void; onMenu: () => void; onBacklog?: () => void
 }) {
   const root = useRef<HTMLElement>(null)
+  const [outboxNotice, setOutboxNotice] = useState('')
+  useOutboxNotice('reminders', setOutboxNotice)
+  const discardStatus = <p className="outbox-status outbox-notice" role="status">{outboxNotice}</p>
   // A tab that waits on you shows in Waiting on you only, not again in Done.
   const asking = new Set(asks.map(item => item.pane.id))
   const groups = asking.size ? { ...all, done: all.done.filter(card => !asking.has(card.pane.id)) } : all
@@ -257,7 +268,7 @@ export function Home({ api, groups: all, asks = [], later, reminders, sessions =
   // The first paint, before any list has come back, and a server that never answered.
   if (!loaded && !loading) return <Blank title="Could not load sessions" text={error || 'The session list did not load.'} onMenu={onMenu} inert={inert}><span className="home-blank-action"><RetryButton onRetry={onRetry} className="secondary" /></span></Blank>
   // With no agent and no open question, the blank page still shows the last answer's result (sent or not).
-  if (loaded && !hasAgents && !decisionCount && !reminders) return <Blank rootRef={root} title="Space for your next task." text="No agent is running. Open a session, or start something new." onMenu={onMenu} inert={inert}><button type="button" className="primary home-blank-action" onClick={onNew}><Plus size={18} />New session</button>{decisions}</Blank>
+  if (loaded && !hasAgents && !decisionCount && !reminders) return <Blank rootRef={root} title="Space for your next task." text="No agent is running. Open a session, or start something new." onMenu={onMenu} inert={inert}><button type="button" className="primary home-blank-action" onClick={onNew}><Plus size={18} />New session</button>{decisions}{discardStatus}</Blank>
 
   return <section className="home" ref={root} aria-label="Home" onFocus={onFocus} inert={inert}>
     <div className="home-inner">
@@ -277,6 +288,7 @@ export function Home({ api, groups: all, asks = [], later, reminders, sessions =
           </button>)}
         </div>}
       </header>
+      {discardStatus}
       {loaded && onBacklog && <BacklogNews api={api} onOpen={onBacklog} />}
       {error && loaded && <p className="home-stale" role="alert"><span>Could not refresh this list. {error}</span><RetryButton onRetry={onRetry} className="ghost sm" /></p>}
       <div className={`home-board${loaded ? '' : ' loading skeleton'}`} aria-busy={!loaded}>

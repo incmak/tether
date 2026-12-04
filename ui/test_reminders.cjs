@@ -34,7 +34,7 @@ function loadReminders(tetherZone = 'Asia/Kolkata') {
   const zone = loadSource('zone.ts')
   zone.setTetherZone(tetherZone)
   // The polling hook is not called. Load the real chrono-node package via its CJS exports.
-  return loadSource('reminders.ts', name => name === './zone' ? zone : name === './hooks' ? {} : require(name))
+  return loadSource('reminders.ts', name => name === './zone' ? zone : ['./hooks', './outbox'].includes(name) ? {} : require(name))
 }
 
 if (process.argv[2] === '--elapsed-across-device-dst') {
@@ -129,6 +129,49 @@ test('labels use the New York day and the offset of the displayed time', () => {
   for (const [iso, expected] of labels) assert.equal(whenLabel(seconds(iso), NOW), expected)
   assert.equal(fullLabel(seconds('2026-11-19T15:00:00Z')), 'Thu 19 Nov 2026, 10:00 UTC-05:00')
   assert.equal(fullLabel(seconds('2026-07-01T14:00:00Z')), 'Wed 1 Jul 2026, 10:00 UTC-04:00')
+})
+
+test('the offline save body carries the instant shown in the hint', async t => {
+  const { deviceWallTime, wallInstant, fullLabel } = loadReminders()
+  const labels = {
+    'America/New_York': {
+      '2027-03-14T02:30': 'Sun 14 Mar 2027, 03:30 UTC-04:00',
+      '2027-11-07T01:30': 'Sun 7 Nov 2027, 01:30 UTC-04:00',
+      '2027-03-13T10:00': 'Sat 13 Mar 2027, 10:00 UTC-05:00',
+      '2027-03-14T10:00': 'Sun 14 Mar 2027, 10:00 UTC-04:00',
+      '2027-07-14T10:00': 'Wed 14 Jul 2027, 10:00 UTC-04:00',
+    },
+    'Europe/Berlin': {
+      '2027-03-28T02:30': 'Sun 28 Mar 2027, 03:30 UTC+02:00',
+      '2027-10-31T02:30': 'Sun 31 Oct 2027, 02:30 UTC+02:00',
+      '2027-07-14T10:00': 'Wed 14 Jul 2027, 10:00 UTC+02:00',
+    },
+    'Asia/Kolkata': { '2027-03-14T10:00': 'Sun 14 Mar 2027, 10:00 UTC+05:30' },
+    'America/Havana': {
+      '2026-03-08T00:30': 'Sun 8 Mar 2026, 01:30 UTC-04:00',
+      '2027-07-14T10:00': 'Wed 14 Jul 2027, 10:00 UTC-04:00',
+    },
+  }
+  for (const { zone, when } of require('../server/fixtures/wall_time_vectors.json')) {
+    await t.test(`${zone} ${when}`, () => {
+      const instant = wallInstant(when, zone)
+      assert.ok(Number.isFinite(instant))
+      const hint = fullLabel(instant, null, zone)
+      if (labels[zone][when]) assert.equal(hint, labels[zone][when])
+      const body = deviceWallTime({ when, zone })
+      assert.deepEqual(body, { due: instant, zone })
+      assert.equal(fullLabel(body.due, null, body.zone), hint)
+    })
+  }
+})
+
+test('wall times preserve seconds and reject inputs the device cannot resolve', () => {
+  const { wallInstant } = loadReminders()
+  assert.equal(wallInstant('2027-03-14T02:30:59', 'America/New_York'), seconds('2027-03-14T07:30:59Z'))
+  assert.equal(wallInstant('2027-03-14T10:00', 'Not/AZone'), null)
+  for (const when of ['18:00:00', '2027-02-30T10:00', '2027-03-14T24:00']) {
+    assert.equal(wallInstant(when, 'UTC'), null, when)
+  }
 })
 
 test('repeat labels use the anchor weekday in IST', () => {
